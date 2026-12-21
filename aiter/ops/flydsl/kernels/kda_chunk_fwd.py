@@ -491,6 +491,7 @@ def compile_intra(
     row_sum = _row_sum_dpp if packed_wy else _row_sum
     extend_gate = packed_wy and use_gate and use_lower_bound
     row_gate = extend_gate and GN is BF
+    four_rows = row_gate and l2norm_qk
 
     @fx.struct
     class Smem:
@@ -633,8 +634,13 @@ def compile_intra(
                 lds_st(s_b, bix(r), beta_r)
             if const_expr(store_qkb):  # noqa: SIM102 (compile-time vs runtime branch)
                 if rv:
-                    _row_st(_vflat(qn, hk, 128 // _bits(QN)), r * (H * K), c0, q_r, QN)
-                    _row_st(_vflat(kn, hk, 128 // _bits(QN)), r * (H * K), c0, k_r, QN)
+                    if const_expr(not four_rows):
+                        _row_st(
+                            _vflat(qn, hk, 128 // _bits(QN)), r * (H * K), c0, q_r, QN
+                        )
+                        _row_st(
+                            _vflat(kn, hk, 128 // _bits(QN)), r * (H * K), c0, k_r, QN
+                        )
                     if seg == 0:
                         stg(_flat(bn, hb), r * H, beta_r, fx.Float32)
             gpu.barrier()
@@ -653,49 +659,96 @@ def compile_intra(
                         prefix = _sel(fx.Int32(t) < nvalid, prefix, _zero())
                     lds_st(s_g, _swz(t, tid, K), prefix)
             gpu.barrier()
-            g_r = []
-            for m in range_constexpr(NE // 4):
-                g4 = lds_ld4(s_g4, _swz(r, c0 + 4 * m, K))
-                g_r += [g4[vi] for vi in range_constexpr(4)]
-            gc_row = (r == nvalid - 1) if const_expr(compact) else rv
-            if gc_row:
-                _row_st(_vflat(gc, hk, 4), r * (H * K), c0, g_r, fx.Float32)
-            # qg / kg now, while the rows are in registers: nothing after this
-            # keeps q_r / k_r / g_r alive through the MFMA tiles.
-            # beta k exp2(g) too, from the bf16 k the MFMA tiles use; it waits in
-            # registers for the transposed store after the tiles.
-            # With store_qkb (training) qg / kg also start from the bf16 q / k:
-            # the backward reads those rows, and the gate gradient summed over a
-            # long sequence drifts when kg and w round k differently.
-            qg_r, kg_r, kb_r = [], [], []
-            last = BT - 1 if const_expr(extend_gate) else nvalid - 1
-            for m in range_constexpr(NE // 4):
-                gl4 = lds_ld4(s_g4, _swz(last, c0 + 4 * m, K))
-                for vi in range_constexpr(4):
-                    e = 4 * m + vi
-                    eg = _exp2(g_r[e])
-                    k16 = k_r[e].to(BF).to(fx.Float32)
-                    if const_expr(store_qkb):
-                        qx = q_r[e].to(BF).to(fx.Float32)
-                        kx = k16
-                    else:
-                        qx = q_r[e]
-                        kx = k_r[e]
-                    qg_r.append(qx * eg)
-                    kg_r.append(kx * _exp2(gl4[vi] - g_r[e]))
-                    kb_r.append(k16 * beta_r * eg)
-            if rv:
-                _row_st(_vflat(qg, hk, 8), r * (H * K), c0, qg_r, BF)
-                _row_st(_vflat(kg, hk, 8), r * (H * K), c0, kg_r, BF)
-                if const_expr(rsolve):
-                    _row_st(_vflat(w, hk, 8), r * (H * K), c0, kb_r, BF)
-                    if seg == 0:
-                        stg(
-                            _flat(bt, fx.Int64(i_bh) * fx.Int64(T + BT) + fx.Int64(t0)),
-                            r,
-                            beta_r,
-                            fx.Float32,
-                        )
+            if const_expr(four_rows):
+                # Return to the gate's four-token, eight-channel mapping.
+                # The four beta values are contiguous in the spare block of L.
+                betas = lds_ld4(_lds4(lds.l, BT * BT), bix(gt))
+                g_end = [
+                    lds_ld4(s_g4, _swz(BT - 1, gc8 + p * 4, K))
+                    for p in range_constexpr(2)
+                ]
+                qs = _lds_n(lds.q, BT * K, 8)
+                ks = _lds_n(lds.k, BT * K, 8)
+                kb_r = []
+                cache_rows = []
+                for j in range_constexpr(4):
+                    t = gt + j
+                    # Two four-column XOR groups in one b128. The halves
+                    # are reversed on odd rows; gt is a multiple of four.
+                    off8 = _swz(t, gc8, K) // 8 * 8
+                    qr = lds_ld_n(qs, off8, 8, BF)
+                    kr = lds_ld_n(ks, off8, 8, BF)
+                    q8, k8, g8_row, qg8, kg8 = [], [], [], [], []
+                    for p in range_constexpr(2):
+                        g4 = lds_ld4(s_g4, _swz(t, gc8 + p * 4, K))
+                        for vi in range_constexpr(4):
+                            ix = (p ^ (j % 2)) * 4 + vi
+                            eg = _exp2(g4[vi])
+                            q8.append(qr[ix])
+                            k8.append(kr[ix])
+                            g8_row.append(g4[vi])
+                            qg8.append(qr[ix] * eg)
+                            kg8.append(kr[ix] * _exp2(g_end[p][vi] - g4[vi]))
+                            kb_r.append(kr[ix] * betas[j] * eg)
+                    cache_rows.append((q8, k8, g8_row, qg8, kg8))
+                # Keep all four row loads above the first tail predicate.
+                for j in range_constexpr(4):
+                    t = gt + j
+                    q8, k8, g8_row, qg8, kg8 = cache_rows[j]
+                    if t < nvalid:
+                        dst = t * (H * K) + gc8
+                        stg_n(_vflat(qn, hk, 8), dst, q8, BF)
+                        stg_n(_vflat(kn, hk, 8), dst, k8, BF)
+                        stg_n(_vflat(gc, hk, 4), dst, g8_row[:4], fx.Float32)
+                        stg_n(_vflat(gc, hk, 4), dst + 4, g8_row[4:], fx.Float32)
+                        stg_n(_vflat(qg, hk, 8), dst, qg8, BF)
+                        stg_n(_vflat(kg, hk, 8), dst, kg8, BF)
+            else:
+                g_r = []
+                for m in range_constexpr(NE // 4):
+                    g4 = lds_ld4(s_g4, _swz(r, c0 + 4 * m, K))
+                    g_r += [g4[vi] for vi in range_constexpr(4)]
+                gc_row = (r == nvalid - 1) if const_expr(compact) else rv
+                if gc_row:
+                    _row_st(_vflat(gc, hk, 4), r * (H * K), c0, g_r, fx.Float32)
+                # qg / kg now, while the rows are in registers: nothing after this
+                # keeps q_r / k_r / g_r alive through the MFMA tiles.
+                # beta k exp2(g) too, from the bf16 k the MFMA tiles use; it waits in
+                # registers for the transposed store after the tiles.
+                # With store_qkb (training) qg / kg also start from the bf16 q / k:
+                # the backward reads those rows, and the gate gradient summed over a
+                # long sequence drifts when kg and w round k differently.
+                qg_r, kg_r, kb_r = [], [], []
+                last = BT - 1 if const_expr(extend_gate) else nvalid - 1
+                for m in range_constexpr(NE // 4):
+                    gl4 = lds_ld4(s_g4, _swz(last, c0 + 4 * m, K))
+                    for vi in range_constexpr(4):
+                        e = 4 * m + vi
+                        eg = _exp2(g_r[e])
+                        k16 = k_r[e].to(BF).to(fx.Float32)
+                        if const_expr(store_qkb):
+                            qx = q_r[e].to(BF).to(fx.Float32)
+                            kx = k16
+                        else:
+                            qx = q_r[e]
+                            kx = k_r[e]
+                        qg_r.append(qx * eg)
+                        kg_r.append(kx * _exp2(gl4[vi] - g_r[e]))
+                        kb_r.append(k16 * beta_r * eg)
+                if rv:
+                    _row_st(_vflat(qg, hk, 8), r * (H * K), c0, qg_r, BF)
+                    _row_st(_vflat(kg, hk, 8), r * (H * K), c0, kg_r, BF)
+                    if const_expr(rsolve):
+                        _row_st(_vflat(w, hk, 8), r * (H * K), c0, kb_r, BF)
+                        if seg == 0:
+                            stg(
+                                _flat(
+                                    bt, fx.Int64(i_bh) * fx.Int64(T + BT) + fx.Int64(t0)
+                                ),
+                                r,
+                                beta_r,
+                                fx.Float32,
+                            )
 
             lane = tid % 64
             wave = tid // 64
@@ -912,7 +965,15 @@ def compile_intra(
                         if j // 16 > r // 16:
                             stg(aqk_v, r * (H * BT) + j, _zero(), fx.Float32)
 
-            if const_expr(not rsolve):
+            if const_expr(four_rows):
+                vb_r = []
+                for j in range_constexpr(4):
+                    t = gt + j
+                    ok = t < nvalid
+                    src = _sel(ok, t, 0) * (H * K) + gc8
+                    vals = ldg_n(_vflat(v, hk, 8), src, 8, BF)
+                    vb_r += [_sel(ok, x, _zero()) * betas[j] for x in vals]
+            elif const_expr(not rsolve):
                 vb_r = [
                     x * beta_r
                     for x in _row_ld(_vflat(v, hk, 128 // _bits(VN)), row, c0, rv, VN)
@@ -925,7 +986,11 @@ def compile_intra(
                 s_q8 = _lds_n(lds.q, BT * K, 8)
                 s_k8 = _lds_n(lds.k, BT * K, 8)
                 for m in range_constexpr(NE // 8):
-                    off = _wy_offset(r, c0 + m * 8)
+                    off = (
+                        _wy_offset(gt + m, gc8)
+                        if four_rows
+                        else _wy_offset(r, c0 + m * 8)
+                    )
                     lds_st_n(s_q8, off, kb_r[m * 8 : m * 8 + 8], BF)
                     lds_st_n(s_k8, off, vb_r[m * 8 : m * 8 + 8], BF)
                 for j in range_constexpr(1, BT // 16):
