@@ -5,8 +5,11 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as llvm_dialect
+from flydsl._mlir.dialects import rocdl as rocdl_dialect
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr.primitive import to_llvm_ptr
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
@@ -16,9 +19,12 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    SCHED_BARRIER_LOCK_WMMA,
+    WGP_BARRIER_ID,
     compute_kernel_k_pair,
     flush_lds_store,
     get_flush_lds_size,
+    k_zigzag_quad_schedule,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -110,10 +116,20 @@ def _xcd_remap(bid_x, bid_y, m_chunk, cm, cluster_n, group):
     return m_chunk, cx2 * cm + lx, cy2 * cn + ly
 
 
-def _sa_panel_stages(num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, kpair):
+def _sa_panel_stages(
+    num_buffers,
+    k_tiles_class,
+    persistent_n_tiles,
+    rotate_n,
+    kpair,
+    tile_m=256,
+    tile_n=256,
+    b_scale_32x32=False,
+):
     """Row-major A-scale panel width in K-steps. Persistent nb2 (C relocation) keeps one
     stage; nb4 with one K-tile per slot takes 16 (a 1-stage panel is a 4-byte-wide TDM
-    per step and stalls the A/B fragment reads); the rest use the tuned defaults."""
+    per step and stalls the A/B fragment reads); three 192-row slots take 2-step panels
+    to stay within LDS, and tile_n 384 uses 4-step interleaved panels."""
     if num_buffers == 2:
         if persistent_n_tiles > 1 and (
             k_tiles_class == 0 or (k_tiles_class == 1 and rotate_n)
@@ -121,8 +137,23 @@ def _sa_panel_stages(num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, k
             return 1
         return 4 if k_tiles_class == 0 else 8
     if num_buffers == 3:
+        if tile_m == 192:
+            return 2
+        if tile_n == 384:
+            return 4
         return 4 if k_tiles_class == 0 else 8
-    return 16 if kpair == 1 and k_tiles_class >= 1 else 1
+    if kpair == 1 and k_tiles_class >= 1:
+        if not b_scale_32x32 and tile_m == 192:
+            return 8
+        return 16
+    if (
+        not b_scale_32x32
+        and kpair == 1
+        and k_tiles_class == 0
+        and persistent_n_tiles == 1
+    ):
+        return 4
+    return 1
 
 
 @flyc.jit
@@ -155,6 +186,8 @@ def launch_gemm_a8w8_256x256(
     split_k: Constexpr[int] = 1,
     a_preshuffle: Constexpr[bool] = False,
     persistent_n_tiles: Constexpr[int] = 1,
+    early_a: Constexpr[bool] = False,
+    early_b: Constexpr[bool] = False,
     fused_splitk: Constexpr[bool] = False,
     a_scale_preshuffled: Constexpr[bool] = False,
     k_tiles_class: Constexpr[int] = 2,
@@ -162,6 +195,11 @@ def launch_gemm_a8w8_256x256(
     batched: Constexpr[bool] = False,
     batch: fx.Int32 = 1,
     fuse_quant_out: Constexpr[bool] = False,
+    ragged_n: Constexpr[bool] = False,
+    l2_prefetch: Constexpr[int] = 0,
+    split_fence: Constexpr[bool] = False,
+    wave_order: Constexpr[int] = 0,
+    n_major: Constexpr[bool] = False,
     m_run_cap: Constexpr[int] = 32,
     c_vmem_store: Constexpr[bool] = False,
     xcd_swizzle: Constexpr[int] = 0,
@@ -202,12 +240,32 @@ def launch_gemm_a8w8_256x256(
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
         (256, 256, 128, 2, 2, 2),
+        (256, 192, 128, 2, 2, 2),
+        (192, 256, 128, 2, 2, 4),
+        (192, 256, 128, 2, 2, 2),
+        (192, 192, 128, 2, 2, 2),
         (256, 128, 128, 2, 2, 4),
+        (192, 128, 128, 2, 2, 3),
         (128, 128, 128, 2, 2, 4),
+        (128, 128, 128, 2, 2, 2),
         (128, 256, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 3),
+        (256, 128, 128, 2, 2, 2),
+        (256, 384, 128, 2, 2, 3),
+        (128, 192, 128, 2, 2, 3),
+        (256, 192, 128, 2, 2, 4),
+        (192, 192, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
+    assert not ragged_n or (
+        split_k == 1
+        and persistent_n_tiles == 1
+        and not fuse_quant_out
+        and not batched
+        and not fused_splitk
+        and block_size == 32
+        and not b_scale_32x32
+    ), "ragged_n needs split_k 1, no persistent tiles, batch or fused quant, mxfp8_32"
     assert split_k in (1, 2, 4, 8), f"split_k must be 1/2/4/8, got {split_k}"
     assert (
         m_run_cap >= 1 and m_run_cap & (m_run_cap - 1) == 0
@@ -218,6 +276,17 @@ def launch_gemm_a8w8_256x256(
     assert (
         persistent_n_tiles == 1 or split_k == 1
     ), "persistent_n_tiles>1 requires split_k=1"
+    assert (
+        not (early_a or early_b) or split_k == 1
+    ), "early A/B merge currently requires split_k=1"
+    assert l2_prefetch in (0, 1, 2), f"l2_prefetch must be 0, 1 or 2, got {l2_prefetch}"
+    assert wave_order in (0, 1, 2), f"wave_order must be 0, 1 or 2, got {wave_order}"
+    assert not n_major or (
+        split_k == 1 and not batched and persistent_n_tiles == 1 and not xcd_swizzle
+    ), "n_major needs split_k 1, no batch, no persistent tiles and no xcd_swizzle"
+    assert not l2_prefetch or (
+        not batched and persistent_n_tiles == 1
+    ), "l2_prefetch needs a non-batched, non-persistent launch"
     assert xcd_swizzle >= 0, f"xcd_swizzle must be >= 0, got {xcd_swizzle}"
     # The launch checks that xcd_swizzle > 1 is a multiple of its cluster_m.
     assert not xcd_swizzle or (
@@ -227,6 +296,9 @@ def launch_gemm_a8w8_256x256(
     assert not fused_splitk or (
         split_k > 1 and tile_m % split_k == 0
     ), "a fused split-K epilogue needs split_k > 1 dividing tile_m"
+    assert (
+        not fused_splitk or tile_n % 64 == 0
+    ), "the fused split-K reduction takes 64-column chunks of a row"
     cluster_k = split_k if cluster_splitk else 1
     assert (
         use_cluster or cluster_n * cluster_k == 1
@@ -268,33 +340,76 @@ def launch_gemm_a8w8_256x256(
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
+    # tile_n 384: each wave holds a 128x192 fp32 tile (768 VGPRs); one K-tile a slot.
+    wide = tile_n == 384
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
+    assert not wide or (
+        tile_m == 256
+        and block_size == 32
+        and split_k == 1
+        and persistent_n_tiles == 1
+        and not l2_prefetch
+        and not wave_order
+        and not (a_preshuffle or a_scale_preshuffled or b_scale_32x32)
+        and not (batched or fuse_quant_out)
+    ), "tile_n 384 needs mxfp8_32, split_k 1, row-major A and scales, no options"
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
+    # 4-half stall-free KPAIR=2 Source C Reuse for 1x32 128x128 nb4 short/mid-K
+    # (keeps 32x32 and 128x128 ISA bit-exact; +2-3% on 1x32 128x128 nb4).
+    _QUAD_SRC_C = const_expr(
+        KPAIR == 2
+        and mx32
+        and not b_scale_32x32
+        and not wide
+        and n_acc == 16
+        and num_buffers == 4
+        and split_k == 1
+        and k_tiles_class <= 1
+    )
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
+    # For 1x32: skip pinning on 128x128 nb2 (pinning at v[512] halves occupancy 2->1 wave/SIMD)
+    # and 192x256 (unpinned + 8-stage scale panels run 5-8% faster).
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
+        and not wide
+        and not _QUAD_SRC_C
+        and not (
+            mx32
+            and not b_scale_32x32
+            and (
+                (tile_m == 128 and tile_n == 128 and num_buffers == 2)
+                or (tile_m == 192 and tile_n == 256)
+            )
+        )
         and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
     )
-    base_32x32 = (
-        b_scale_32x32
+    base_mx32 = (
+        mx32
         and persistent_n_tiles == 1
         and split_k == 1
         and not (a_preshuffle or a_scale_preshuffled or out_is_f16)
     )
-    plain_32x32 = base_32x32 and not (batched or fuse_quant_out)
-    small_32x32 = base_32x32 and tile_m == tile_n == 128
-    square = plain_32x32 and tile_m == tile_n == 256
+    plain_mx32 = base_mx32 and not (batched or fuse_quant_out)
+    small_mx32 = base_mx32 and tile_m == tile_n == 128
+    square = plain_mx32 and tile_m == tile_n == 256
     SA_PANEL_STAGES = (
         _sa_panel_stages(
-            num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, KPAIR
+            num_buffers,
+            k_tiles_class,
+            persistent_n_tiles,
+            rotate_n,
+            KPAIR,
+            tile_m,
+            tile_n,
+            b_scale_32x32,
         )
         if mx32 and not a_scale_preshuffled
         else 1
     )
     # Mid-K 128x128 has four slots of two K-tiles. Read a whole
     # revolution of A and B scales (32 bytes per row) in one panel.
-    if small_32x32 and k_tiles_class == 1:
+    if small_mx32 and k_tiles_class == 1:
         SA_PANEL_STAGES = num_buffers
     elif square and num_buffers == 4 and k_tiles_class == -1:
         # Small grids and single-panel K lose throughput with 32-byte loads.
@@ -302,8 +417,14 @@ def launch_gemm_a8w8_256x256(
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
+    # tile_n 384 keeps its three A-scale panels side by side in one padded LDS row,
+    # so K-step s reads byte (s % 12) * 4 of the row: linear in s, and the panel a
+    # K-step refills always lands in that K-step's slot column.
+    SA_IL = wide and SA_PANEL_STAGES > 1
+    assert not SA_IL or (num_buffers, SA_PANEL_STAGES, KPAIR) == (3, 4, 1)
+    SA_RING_ROW = num_buffers * SA_PANEL_WIDTH + SA_PANEL_PAD if SA_IL else SA_PANEL_ROW
     # A-scale panel slots; a panel is loaded (SA_RING - 1) panels ahead of use.
-    SA_RING = 2 if SA_PANEL_STAGES >= 8 else num_buffers
+    SA_RING = num_buffers if SA_IL else (2 if SA_PANEL_STAGES >= 8 else num_buffers)
     # A panel spanning whole K-loop revolutions is read by every K-step of a
     # revolution, so its slot, base address and refill state are per revolution.
     SA_REV_PANEL = SA_PANEL_STAGES > 1 and SA_PANEL_STAGES % num_buffers == 0
@@ -325,6 +446,9 @@ def launch_gemm_a8w8_256x256(
         if mx32
         else SC_K * (((tile_m + 15) // 16) * 16)
     )
+    SA_BYTES = tile_m * SA_RING_ROW if SA_IL else SA_RING * STAGE_SA
+    if SA_IL:
+        STAGE_SA = SA_PANEL_WIDTH  # a slot is a column of the shared row
     # The row-major 32x32 B scale ([N/32, K/32]) is laid out like the A scale and
     # rides its panel: per K-step it is an 8-row x 4-byte TDM that alone costs ~6%.
     SB_PANEL = b_scale_32x32 and SA_PANEL_STAGES > 1
@@ -337,7 +461,7 @@ def launch_gemm_a8w8_256x256(
     PLANAR_B_BASE = 0
     PLANAR_A_BASE = PLANAR_B_BASE + num_buffers * STAGE_B
     PLANAR_SA_BASE = PLANAR_A_BASE + num_buffers * STAGE_A
-    PLANAR_SB_BASE = PLANAR_SA_BASE + SA_RING * STAGE_SA
+    PLANAR_SB_BASE = PLANAR_SA_BASE + SA_BYTES
     PLANAR_END = PLANAR_SB_BASE + SB_SLOTS * STAGE_SB
 
     partial_elem = (
@@ -446,11 +570,21 @@ def launch_gemm_a8w8_256x256(
         + ("" if use_cluster else "_plain")
         + ("_apre" if a_preshuffle else "")
         + (f"_ps{persistent_n_tiles}" if persistent_n_tiles > 1 else "")
+        + (
+            "_eab"
+            if early_a and early_b
+            else ("_ea" if early_a else ("_eb" if early_b else ""))
+        )
         + ("_fsk" if cluster_splitk else "")
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_mbn" if batched else "")
         + ("_fq" if fuse_quant_out else "")
+        + ("_rgn" if ragged_n else "")
+        + (f"_pf{l2_prefetch}" if l2_prefetch else "")
+        + ("_sf" if split_fence else "")
+        + (f"_wo{wave_order}" if wave_order else "")
+        + ("_nm" if n_major else "")
         + (f"_mr{m_run_cap}" if m_run_cap != 32 else "")
         + (f"_xcd{xcd_swizzle}" if xcd_swizzle else "")
         + ("_cv" if c_vmem_store else "")
@@ -494,6 +628,13 @@ def launch_gemm_a8w8_256x256(
             m_chunk = fx.Int32(0) if const_expr(batched) else bid_z
             kt_base = fx.Int64(0)
         cm_rt = i32_cm if const_expr(use_cluster) else fx.Int32(1)
+        if const_expr(n_major):
+            # Renumber whole clusters N-major; a cluster keeps its cm x cn shape.
+            n_cx = fx.Int32(fx.grid_dim.x) // cm_rt
+            n_cy = fx.Int32(fx.grid_dim.y) // cluster_n
+            c_lin = fx.Int32(bid_x) // cm_rt + n_cx * (fx.Int32(bid_y) // cluster_n)
+            bid_x = (c_lin // n_cy) * cm_rt + fx.Int32(bid_x) % cm_rt
+            bid_y = (c_lin % n_cy) * cluster_n + fx.Int32(bid_y) % cluster_n
         # Remap launch tiles before the persistent N advance so one CTA keeps a
         # contiguous N strip.
         if const_expr(xcd_swizzle > 0):
@@ -550,8 +691,8 @@ def launch_gemm_a8w8_256x256(
         b_oob = None
         sb_oob = None
         c_rows = mn_oob
+        n_oob = i32_n - blk_n
         if const_expr(N_PAD):
-            n_oob = i32_n - blk_n
             if n_oob <= 0:
                 mirror_n = blk_n - cluster_n * tile_n
                 last_n = (i32_n > tile_n).select(i32_n - tile_n, fx.Int32(0))
@@ -562,6 +703,9 @@ def launch_gemm_a8w8_256x256(
             b_oob = n_oob_ld // 16
             sb_oob = n_oob_ld // 32
             c_rows = (n_oob > 0).select(mn_oob, fx.Int32(0))
+        elif const_expr(ragged_n):
+            b_oob = n_oob // 16
+            sb_oob = n_oob // 32
         blk_n64_ld = fx.Int64(blk_n_ld)
         sa_oob = (
             (
@@ -613,6 +757,63 @@ def launch_gemm_a8w8_256x256(
 
         gA_base = fx.recast_iter(fx.Int8, arg_a)
         gB_base = fx.recast_iter(fx.Int8, arg_b)
+
+        # L2 prefetch (l2_prefetch = D): each steady rev hints the A rows and B column
+        # groups the TDM refills will read D revs later, so those refills hit L2. CTAs
+        # of a cluster that share an operand split its lines. Hints only: no data,
+        # order or result changes.
+        PF_SPAN = num_buffers * SUPER_K  # K bytes one steady rev covers
+        PF_LINE = 128
+
+        def _pf_hint(base_iter, off64):
+            rocdl_dialect.global_prefetch(
+                to_llvm_ptr(fx.add_offset(base_iter, off64)),
+                cache_policy=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 8),
+            )
+
+        def _l2_prefetch_k(k_pf):
+            k_hi = fx.Int64(kt_base * tile_k) + fx.Int64(K_TILES * tile_k - PF_SPAN)
+            k_pf = (k_pf < k_hi).select(k_pf, k_hi)
+            if const_expr(not a_preshuffle):
+                a_lpr = PF_SPAN // PF_LINE
+                a_share = cluster_n if const_expr(use_cluster) else 1
+                a_me = fx.Int32(local_y) if const_expr(use_cluster) else fx.Int32(0)
+                for j in range_constexpr(tile_m * a_lpr // (block * a_share)):
+                    idx = (tid + j * block) * a_share + a_me
+                    row = blk_m + idx // a_lpr
+                    row = (row < i32_m).select(row, i32_m - 1)
+                    _pf_hint(
+                        gA_base,
+                        fx.Int64(row) * lda64
+                        + k_pf
+                        + fx.Int64((idx % a_lpr) * PF_LINE),
+                    )
+            b_lpg = PF_SPAN * 16 // PF_LINE
+            b_me = fx.Int32(local_x) if const_expr(use_cluster) else fx.Int32(0)
+
+            def _pf_b(share):
+                for j in range_constexpr((tile_n // 16) * b_lpg // (block * share)):
+                    idx = (tid + j * block) * share + b_me
+                    grp = blk_n // 16 + idx // b_lpg
+                    grp = (grp < i32_n // 16).select(grp, i32_n // 16 - 1)
+                    _pf_hint(
+                        gB_base,
+                        fx.Int64(grp) * Kp16
+                        + k_pf * 16
+                        + fx.Int64((idx % b_lpg) * PF_LINE),
+                    )
+
+            if const_expr(use_cluster):
+                # B is shared by the cluster_m CTAs of a cluster column (1, 2 or 4).
+                if i32_cm == 4:
+                    _pf_b(4)
+                else:
+                    if i32_cm == 2:
+                        _pf_b(2)
+                    else:
+                        _pf_b(1)
+            else:
+                _pf_b(1)
 
         k_elem0 = kt_base * tile_k
         a_off0 = blk_m64 * lda64 + k_elem0 * A_PAIR
@@ -677,7 +878,7 @@ def launch_gemm_a8w8_256x256(
                 else (tile_m, SA_PANEL_WIDTH)
             )
             SB_SHAPE = (SB_SUPERS, SB_ROW)
-            SA_LDS_STRIDE = SUPER_K if const_expr(a_scale_preshuffled) else SA_PANEL_ROW
+            SA_LDS_STRIDE = SUPER_K if const_expr(a_scale_preshuffled) else SA_RING_ROW
             SB_LDS_STRIDE = SB_ROW
             sa_gstride = (
                 i32_k
@@ -720,7 +921,12 @@ def launch_gemm_a8w8_256x256(
                     SA_SHAPE,
                     SA_LDS_STRIDE,
                 )
-                stride, mask, bound, pad = sa_gstride, a_mask, sa_bound, SA_PANEL_PAD
+                stride, mask, bound, pad = (
+                    sa_gstride,
+                    a_mask,
+                    sa_bound,
+                    SA_RING_ROW - SA_PANEL_WIDTH if SA_IL else SA_PANEL_PAD,
+                )
             else:
                 tensor, offset, shape, lds_stride = (
                     gSB,
@@ -749,7 +955,12 @@ def launch_gemm_a8w8_256x256(
                 pad_amount=pad,
                 num_warps=1,
                 workgroup_mask=mask,
-                early_timeout=owner > 1 or k_tiles_class > 1,
+                early_timeout=(
+                    owner > 1
+                    or k_tiles_class > 1
+                    or (owner == 0 and early_a)
+                    or (owner == 1 and early_b)
+                ),
                 oob_outer_bound=bound,
                 oob_inner_bound=inner_bound,
             )
@@ -761,10 +972,15 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(owner == 1)
                 else (sb_tile_shift if const_expr(owner == 3) else fx.Int32(0))
             )
+            lds_step = (
+                SA_PANEL_WIDTH
+                if const_expr(SA_IL and owner == 2)
+                else shape[0] * lds_stride
+            )
             return (
                 Vec(desc.dgroup0),
                 Vec(desc.dgroup1),
-                fx.Int32(shape[0] * lds_stride),
+                fx.Int32(lds_step),
                 fx.Int32(global_step),
                 tile_shift,
             )
@@ -879,7 +1095,7 @@ def launch_gemm_a8w8_256x256(
         # A single mx32 tile zeroes its accumulators behind the prologue TDMs,
         # while the TDM queue is full; left in place they land after the
         # first-stage wait. Unpinned mx128 keeps zeroing before the prologue.
-        ZERO_IN_PROLOGUE = persistent_n_tiles == 1 and mx32
+        ZERO_IN_PROLOGUE = persistent_n_tiles == 1 and mx32 and not wide
         if const_expr(not ZERO_IN_PROLOGUE):
             _zero_accs()
 
@@ -944,7 +1160,7 @@ def launch_gemm_a8w8_256x256(
                 (
                     (sa_row // 32) * SUPER_K + (sa_row % 32) * 4
                     if const_expr(a_scale_preshuffled)
-                    else sa_row * SA_PANEL_ROW
+                    else sa_row * SA_RING_ROW
                 ),
             )
             sb_byte = fx.index_cast(
@@ -1110,8 +1326,24 @@ def launch_gemm_a8w8_256x256(
             )
             return addr, step_c * (SUPER_K // 32) + (stage % KPAIR) * (tile_k // 32)
 
+        SA_IL_STEPS = num_buffers * SA_PANEL_STAGES
+
         def _stage_load_sa_raw(stage, sm, sa_pos):
             if const_expr(mx32):
+                if const_expr(SA_IL):
+                    if const_expr(isinstance(sa_pos, tuple) and sa_pos[0] == "off"):
+                        off = sa_pos[1]
+                    elif const_expr(isinstance(sa_pos, tuple)):
+                        flat = sa_pos[0] * num_buffers + sa_pos[1]
+                        off = (flat % SA_IL_STEPS) * (SUPER_K // 32)
+                    else:
+                        off = (fx.Int32(sa_pos) % SA_IL_STEPS) * (SUPER_K // 32)
+                    addr = (
+                        _planar_base(PLANAR_SA_BASE, 0, 0)
+                        + sa_byte
+                        + fx.index_cast(T.index, off)
+                    )
+                    return lds_load_b32(addr, sm * 32 * SA_RING_ROW)[0]
                 if const_expr(SA_PANEL_STAGES > 1):
                     addr, off = _panel_scale_addr(
                         sa_pos, stage, PLANAR_SA_BASE, STAGE_SA, sa_byte
@@ -1137,8 +1369,11 @@ def launch_gemm_a8w8_256x256(
         def _sb_of(word):
             return word if const_expr(mx32) else _bcast_byte(word, sb_sel)
 
-        N_SA = half_m // 2 * 2
-        N_SB = half_n // 2 * 2 if const_expr(mx32) else 1
+        # MX32 has one scale word for each pair of 16-row/column WMMAs.
+        # half_m/half_n are exactly those pair counts, including odd counts
+        # for 192-wide tile dimensions.
+        N_SA = half_m
+        N_SB = half_n if const_expr(mx32) else 1
         # Rectangular 128x256 / 256x128 mx32 tiles pin A/B VGPRs and have >=256
         # spare VGPRs per SIMD (1 wave/SIMD); ping-ponging their seed banks across
         # even/odd K-steps removes Q2/Q3 WAR hazards with pinned a0/b0/scales.
@@ -1150,7 +1385,7 @@ def launch_gemm_a8w8_256x256(
             k_tiles_class <= 0
             or (k_tiles_class == 1 and (num_buffers == 2 or cluster_n < 4))
         )
-        dual_small = small_32x32 and k_tiles_class <= 1
+        dual_small = small_mx32 and k_tiles_class <= 1
         SEED_BANKS = 2 if const_expr(rectangular or dual_square or dual_small) else 1
 
         def _seed_bank(count, width):
@@ -1214,6 +1449,13 @@ def launch_gemm_a8w8_256x256(
             n_slots = half_m * half_n
             if const_expr(SEED_BANKS == 2):
                 head = [lambda h=head: [fn() for fn in h]]
+                if const_expr(
+                    len(early) > 0
+                    and 1 + len(early) + len(tail) > 2 * n_slots - max(1, n_slots // 4)
+                ):
+                    h0, e0 = head[0], early[0]
+                    head = []
+                    early = [lambda a=h0, b=e0: (a(), b())] + early[1:]
             elif const_expr(
                 mx32
                 and N_SA == N_SB
@@ -1225,6 +1467,184 @@ def launch_gemm_a8w8_256x256(
                     for i in range_constexpr(N_SA)
                 ]
             return head + early, tail
+
+        # Wide tile (tile_n 384): each wave's 128x192 tile is A-stationary. A stage
+        # keeps its eight A fragments and streams B in pairs: pass p runs (i, 2p) and
+        # (i, 2p + 1) for i = 0..7 while B pair p + 1 loads into the registers pair
+        # p - 1 left. Each fragment is read from LDS once per K-tile: 427 LDS bytes
+        # per WMMA against 512 for the 128x128 wave tile, and 213 TDM bytes against 256.
+        # The previous stage seeds A 0..3, B pair 0 and the scales; a stage loads A 4..7
+        # itself so peak live VGPRs stay under 1024 with zero scratch spill on FlyDSL >= 0.5.5.
+        # In the last pass A fragment i retires at WMMA 2i + 1 and the next stage's A i
+        # loads W_WAR WMMAs later, so no ds_load overwrites registers an in-flight WMMA reads.
+        W_SEED_A = wmma_m_rep - 4
+        W_PASS = 2 * wmma_m_rep
+        W_PAIRS = wmma_n_rep // 2
+        W_WAR = 3
+        wseed_a = [
+            fx.make_rmem_tensor(16, fx.Int32)
+            for _ in range_constexpr(W_SEED_A if wide else 0)
+        ]
+        wseed_b = [
+            fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(2 if wide else 0)
+        ]
+
+        def _wide_load(kind, stg, idx, js, parts, sink):
+            """Parts js of fragment idx; the last part hands the fragment to sink."""
+
+            def go():
+                addr, row, span = _frag_geom(kind, stg)
+                got = parts.setdefault((kind, idx), {})
+                for j in js:
+                    got[j] = Vec(lds_load_b128(addr, idx * row + span * j))
+                if len(got) == DS_PER_FRAG:
+                    sink(_join([got[j] for j in range(DS_PER_FRAG)]))
+
+            return go, len(js)
+
+        def _wide_scales(stage, sa_super, sms, sns):
+            def go():
+                for sm in sms:
+                    seed_sa_b[0][sm].store(
+                        Vec.from_elements(
+                            [_stage_load_sa_raw(stage, sm, sa_super)], fx.Int32
+                        )
+                    )
+                for sn in sns:
+                    seed_sb_b[0][sn].store(
+                        Vec.from_elements(
+                            [_stage_load_sb_raw(stage, sn, (fx.Int32(0), 0))], fx.Int32
+                        )
+                    )
+
+            return go, len(sms) + len(sns)
+
+        def _wide_seed_all(stage, sa_super):
+            parts, all_parts = {}, range(DS_PER_FRAG)
+            loads = [
+                _wide_load("a", stage, i, all_parts, parts, wseed_a[i].store)
+                for i in range_constexpr(W_SEED_A)
+            ] + [
+                _wide_load("b", stage, n, all_parts, parts, wseed_b[n].store)
+                for n in range_constexpr(2)
+            ]
+            loads.append(_wide_scales(stage, sa_super, range(N_SA), range(N_SB)))
+            for go, _ in loads:
+                go()
+
+        def _wide_stage(
+            stage, next_stage, has_next, sa_next, sa_k, sb_k, sig, wait_refill
+        ):
+            # fx.gemm takes register tensors; the seeds are read before the last
+            # pass stores the next stage's fragments into them.
+            acts = {i: wseed_a[i] for i in range_constexpr(W_SEED_A)}
+            wts = {0: wseed_b[0], 1: wseed_b[1]}
+            parts, nparts = {}, {}
+
+            def _into(d, k):
+                return lambda v: d.__setitem__(k, _rmem(16, v))
+
+            for p in range_constexpr(W_PAIRS):
+                loads = {}
+
+                def add(pos, item, loads=loads):
+                    loads.setdefault(pos, []).append(item)
+
+                b_at = W_WAR
+                if const_expr(p == 0):
+                    # A 6 and 7 retired at WMMAs 13 and 15 of the previous last pass.
+                    for k in range_constexpr(wmma_m_rep - W_SEED_A):
+                        i = W_SEED_A + k
+                        add(
+                            2 * k,
+                            _wide_load("a", stage, i, (0, 1), parts, _into(acts, i)),
+                        )
+                        add(
+                            2 * k + 1,
+                            _wide_load("a", stage, i, (2, 3), parts, _into(acts, i)),
+                        )
+                    b_at = 2 * (wmma_m_rep - W_SEED_A)
+                if const_expr(p + 1 < W_PAIRS):
+                    for q in range_constexpr(2):
+                        n = 2 * (p + 1) + q
+                        add(
+                            b_at + 2 * q,
+                            _wide_load("b", stage, n, (0, 1), parts, _into(wts, n)),
+                        )
+                        add(
+                            b_at + 2 * q + 1,
+                            _wide_load("b", stage, n, (2, 3), parts, _into(wts, n)),
+                        )
+                at = {}
+                last = const_expr(p == W_PAIRS - 1)
+                if const_expr(last):
+                    sig()
+                    at = {W_WAR - 1: wait_refill}
+                    if const_expr(has_next):
+                        add(
+                            W_WAR,
+                            _wide_load(
+                                "b", next_stage, 0, range(4), nparts, wseed_b[0].store
+                            ),
+                        )
+                        add(
+                            W_WAR + 2,
+                            _wide_load(
+                                "b", next_stage, 1, (0, 1), nparts, wseed_b[1].store
+                            ),
+                        )
+                        add(
+                            W_WAR + 3,
+                            _wide_load(
+                                "b", next_stage, 1, (2, 3), nparts, wseed_b[1].store
+                            ),
+                        )
+                        for i in range_constexpr(W_SEED_A):
+                            add(
+                                2 * i + 1 + W_WAR,
+                                _wide_load(
+                                    "a", next_stage, i, (0, 1), nparts, wseed_a[i].store
+                                ),
+                            )
+                            add(
+                                2 * i + 2 + W_WAR,
+                                _wide_load(
+                                    "a", next_stage, i, (2, 3), nparts, wseed_a[i].store
+                                ),
+                            )
+                        # The next stage's scale words, spread between the A loads.
+                        half_sb = N_SB // 2
+                        add(7, _wide_scales(next_stage, sa_next, range(N_SA), ()))
+                        add(9, _wide_scales(next_stage, sa_next, (), range(half_sb)))
+                        add(
+                            11,
+                            _wide_scales(next_stage, sa_next, (), range(half_sb, N_SB)),
+                        )
+                seq = []
+
+                def _flush(seq=seq):
+                    for kind, c in seq:
+                        if kind == 0:
+                            rocdl.sched_mfma(c)
+                        else:
+                            rocdl.sched_dsrd(c)
+                    seq.clear()
+                    rocdl.sched_barrier(0)
+
+                for pos in range_constexpr(W_PASS):
+                    i, n = pos // 2, 2 * p + pos % 2
+                    _mma_one(i, n, acts[i], wts[n], sa_k, sb_k)
+                    seq.append((0, 1))
+                    if const_expr(pos in at):
+                        _flush()
+                        at[pos]()
+                    cnt = 0
+                    for go, c in loads.get(pos, []):
+                        go()
+                        cnt += c
+                    if const_expr(cnt > 0):
+                        seq.append((1, cnt))
+                _flush()
 
         def _k_step(
             stage,
@@ -1240,6 +1660,7 @@ def launch_gemm_a8w8_256x256(
             fence_extra=0,
             pref_gate=None,
             first_hook=None,
+            wide_rev=None,
         ):
             """One K-tile as four quadrants (each a half_m x half_n block of WMMAs), at most three
             fragment groups live."""
@@ -1263,6 +1684,10 @@ def launch_gemm_a8w8_256x256(
             prep_box = [None]
 
             def _prep():
+                if const_expr(wide_rev is not None):
+                    if const_expr(refill):
+                        prep_box[0] = _wide_refill_desc(future_slot, wide_rev)
+                    return
                 if const_expr(SA_PANEL_STAGES > 1):
                     panel, step, step_c = _sa_panel(sa_super)
                     sa_next_panel = panel + SA_RING
@@ -1373,9 +1798,23 @@ def launch_gemm_a8w8_256x256(
             def _signal(outstanding):
                 pipeline_fence_signal(outstanding=outstanding, use_cluster=False)
 
+            # Split fence: the first barrier only frees this slot for its refill; the
+            # refill is issued before this wave waits for the next slot's TDM load, and
+            # a second barrier publishes that load to every wave.
+            split = const_expr(
+                split_fence
+                and boundary
+                and has_next
+                and refill
+                and not prefetch
+                and fence_extra == 0
+            )
+
             def _sig():
                 _drain_ds()
-                if const_expr(boundary and (has_next or prefetch)):
+                if const_expr(split):
+                    rocdl.s_barrier_signal(WGP_BARRIER_ID)
+                elif const_expr(boundary and (has_next or prefetch)):
                     if const_expr(fence_extra > 0):
                         if has_next_tile:
                             _signal(fence_outstanding + fence_extra)
@@ -1401,7 +1840,30 @@ def launch_gemm_a8w8_256x256(
                             tdm_ops.tensor_load_2d(prep_box[0])
                     elif const_expr(refill):
                         tdm_ops.tensor_load_2d(prep_box[0])
+                    if const_expr(split):
+                        # The next slot's load is this wave's oldest but the refill.
+                        pipeline_fence_signal(
+                            outstanding=fence_outstanding + 1, use_cluster=False
+                        )
+                        pipeline_fence_wait(use_cluster=False)
                 rocdl.sched_barrier(0)
+
+            if const_expr(wide):
+                _wide_stage(
+                    stage,
+                    next_stage,
+                    has_next,
+                    (
+                        _sa_next(sa_super, 1)
+                        if const_expr(wide_rev is None)
+                        else wide_rev["sa"][stage]
+                    ),
+                    sa_k,
+                    sb_k,
+                    _sig,
+                    _wait_refill,
+                )
+                return
 
             if const_expr(WAR_SCHED):
                 # Every fragment dies only in the last four WMMAs of a quadrant and
@@ -1510,7 +1972,7 @@ def launch_gemm_a8w8_256x256(
             # Long K keeps a single seed bank. Start the Q2 refill
             # wait earlier to overlap the LDS reads with more WMMAs.
             early_wait = square and num_buffers == 4 and k_tiles_class == 2
-            SLACK = 1 if early_wait else n_slots // 4
+            SLACK = max(1, 1 if early_wait else n_slots // 4)
             early, tail = (
                 _seed_thunks(
                     next_stage,
@@ -1694,42 +2156,383 @@ def launch_gemm_a8w8_256x256(
                 tdm_ops.tensor_load_2d(_prepare_tdm(s, _seed_delta(s)))
             rocdl.sched_barrier(0)
 
-        for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
-            for thunk in group:
-                thunk()
-        if const_expr(WAR_SCHED):
-            _broadcast_seed_scales()
+        if const_expr(wide):
+            _wide_seed_all(0, fx.Int32(0))
+        elif const_expr(_QUAD_SRC_C):
+
+            def _pair_regs(count, width):
+                return [
+                    [
+                        fx.make_rmem_tensor(width, fx.Int32)
+                        for _ in range_constexpr(count)
+                    ]
+                    for _ in range_constexpr(2)
+                ]
+
+            r_a, r_b = _pair_regs(half_m, 16), _pair_regs(half_n, 16)
+            r_sa, r_sb = _pair_regs(N_SA, 1), _pair_regs(N_SB, 1)
+
+            def _load_pair_scales(kslot, sa_pos):
+                for lk, stg in ((0, 2 * kslot), (1, 2 * kslot + 1)):
+                    for sm in range_constexpr(N_SA):
+                        r_sa[lk][sm].store(
+                            Vec.from_elements(
+                                [_stage_load_sa_raw(stg, sm, sa_pos)], fx.Int32
+                            )
+                        )
+                    for sn in range_constexpr(N_SB):
+                        r_sb[lk][sn].store(
+                            Vec.from_elements(
+                                [_stage_load_sb_raw(stg, sn, sa_pos)], fx.Int32
+                            )
+                        )
+
+            def _prep_pair_tdm(kslot, future_kt, sa_super):
+                if const_expr(SA_PANEL_STAGES > 1):
+                    panel, step, step_c = _sa_panel(sa_super)
+                    sa_next_panel = panel + SA_RING
+                    sa_refill = (
+                        fx.Int32(0)
+                        if const_expr(SA_REV_PANEL and step_c != num_buffers - 1)
+                        else (
+                            (step + step_c == SA_PANEL_STAGES - 1)
+                            & (
+                                sa_next_panel
+                                < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
+                            )
+                        ).select(fx.Int32(1), fx.Int32(0))
+                    )
+                    return _prepare_tdm(kslot, future_kt, sa_next_panel, sa_refill)
+                prep = _prepare_tdm(kslot, future_kt)
+                if const_expr(short_drain and kslot == 1):
+                    valid = ((sa_super[0] + 1) * num_buffers + kslot < SUPERS).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    prep = tdm_ops.update_tensor_descriptor_2d_pred(prep, valid)
+                return prep
+
+            _LEN_Q = 2 * half_m * half_n
+            _Q_HEAD = tuple(range(1, max(3, _LEN_Q - 4), 2))
+            _Q_SHORT = tuple(range(1, min(9, max(3, _LEN_Q - 2)), 2))
+            _WAIT_SLOT = 3 if _LEN_Q >= 12 else 1
+            _Q2_SLOTS = tuple(range(_WAIT_SLOT + 2, _LEN_Q, 2))
+            _Q2_SHORT = tuple(range(_WAIT_SLOT + 2, min(_WAIT_SLOT + 10, _LEN_Q), 2))
+
+            def _k_pair_step(
+                kslot,
+                next_kslot,
+                future_kt,
+                fence_out,
+                has_next,
+                parity,
+                sa_super,
+                prefetch=False,
+                fence_extra=0,
+                pref_gate=None,
+                first_hook=None,
+            ):
+                sa_cur = [
+                    [_sa_of(r_sa[lk][sm].load()[0]) for sm in range_constexpr(N_SA)]
+                    for lk in range_constexpr(2)
+                ]
+                sb_cur = [
+                    [_sb_of(r_sb[lk][sn].load()[0]) for sn in range_constexpr(N_SB)]
+                    for lk in range_constexpr(2)
+                ]
+                rocdl.sched_barrier(0)
+                refill = const_expr(future_kt is not None)
+                prep = (
+                    _prep_pair_tdm(kslot, future_kt, sa_super)
+                    if const_expr(refill)
+                    else None
+                )
+
+                def _sig():
+                    rocdl.sched_barrier(0)
+                    rocdl.s_wait_dscnt(0)
+                    if const_expr(has_next or prefetch):
+                        if const_expr(fence_extra > 0):
+                            if has_next_tile:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out + fence_extra,
+                                    use_cluster=False,
+                                )
+                            else:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out, use_cluster=False
+                                )
+                        else:
+                            pipeline_fence_signal(
+                                outstanding=fence_out, use_cluster=False
+                            )
+                    rocdl.sched_barrier(0)
+
+                def _wait_refill():
+                    if const_expr(has_next or prefetch):
+                        rocdl.sched_barrier(0)
+                        pipeline_fence_wait(use_cluster=False)
+                        if const_expr(first_hook is not None):
+                            first_hook()
+                        if const_expr(refill and prefetch and pref_gate is not None):
+                            if pref_gate == 1:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill and prefetch):
+                            if has_next_tile:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill):
+                            tdm_ops.tensor_load_2d(prep)
+                        if const_expr(has_next):
+                            _load_pair_scales(next_kslot, _sa_next(sa_super, 1))
+                    rocdl.sched_barrier(0)
+
+                def _run_q(wm0, wn0, act, wt, prod, n_fast, pre=None):
+                    if const_expr(pre is not None):
+                        pre()
+                    sched = k_zigzag_quad_schedule(half_m, half_n, n_fast)
+                    for pos in range_constexpr(len(sched)):
+                        lk, i, j = sched[pos]
+                        _mma_one(
+                            wm0 + i,
+                            wn0 + j,
+                            act[lk][i],
+                            wt[lk][j],
+                            sa_cur[lk],
+                            sb_cur[lk],
+                        )
+                        if const_expr((pos + 1) % 2 == 0):
+                            rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
+                        if const_expr(pos in prod):
+                            for fn in prod[pos]:
+                                fn()
+                    rocdl.sched_barrier(0)
+
+                s0, s1 = 2 * kslot, 2 * kslot + 1
+                ns0, ns1 = 2 * next_kslot, 2 * next_kslot + 1
+                is_p0 = const_expr(parity == 0)
+
+                def _spread_odd(thunks, odd_slots):
+                    prod = {}
+                    for ti, fn in enumerate(thunks):
+                        slot = odd_slots[(ti * len(odd_slots)) // len(thunks)]
+                        prod.setdefault(slot, []).append(fn)
+                    return prod
+
+                def _mk_fresh(kind, stgs, base_i, cnt):
+                    buf = [[None] * cnt for _ in range(2)]
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+
+                            def _put(v, lk=lk, idx=idx, b=buf):
+                                b[lk][idx] = _rmem(16, v)
+
+                            thunks.extend(
+                                _frag_loads(kind, stg, base_i + idx, _put, DS_PER_FRAG)
+                            )
+                    return buf, thunks
+
+                def _mk_seed(kind, stgs, dst, cnt):
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+                            thunks.extend(
+                                _frag_loads(
+                                    kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                                )
+                            )
+                    return thunks
+
+                a1, a1_th = _mk_fresh("a", (s0, s1), half_m, half_m)
+                b1, b1_th = _mk_fresh("b", (s0, s1), half_n, half_n)
+                na_th = (
+                    _mk_seed("a", (ns0, ns1), r_a, half_m)
+                    if const_expr(has_next)
+                    else []
+                )
+                nb_th = (
+                    _mk_seed("b", (ns0, ns1), r_b, half_n)
+                    if const_expr(has_next)
+                    else []
+                )
+                q_spec = (
+                    (
+                        (
+                            a1_th,
+                            _Q_SHORT,
+                            b1_th,
+                            _Q_HEAD,
+                            nb_th,
+                            _Q2_SLOTS,
+                            na_th,
+                            _Q_SHORT,
+                        ),
+                        ((half_m, 0, a1, r_b), (0, half_n, r_a, b1)),
+                    )
+                    if is_p0
+                    else (
+                        (
+                            b1_th,
+                            _Q_HEAD,
+                            a1_th,
+                            _Q_SHORT,
+                            na_th,
+                            _Q2_SHORT,
+                            nb_th,
+                            _Q_HEAD,
+                        ),
+                        ((0, half_n, r_a, b1), (half_m, 0, a1, r_b)),
+                    )
+                )
+                (t0, s0_q, t1, s1_q, t2, s2_q, t3, s3_q), (q1_op, q2_op) = q_spec
+                q0_prod = _spread_odd(t0, s0_q)
+                q1_prod = _spread_odd(t1, s1_q)
+                q2_prod = _spread_odd(t2, s2_q) if const_expr(has_next) else {}
+                q2_prod[_WAIT_SLOT] = [_wait_refill]
+                q3_prod = _spread_odd(t3, s3_q) if const_expr(has_next) else {}
+                _run_q(0, 0, r_a, r_b, q0_prod, is_p0)
+                _run_q(*q1_op, q1_prod, not is_p0)
+                _run_q(*q2_op, q2_prod, is_p0, _sig)
+                _run_q(half_m, half_n, a1, b1, q3_prod, not is_p0)
+
+            _load_pair_scales(0, (fx.Int32(0), 0))
+            for lk, stg in ((0, 0), (1, 1)):
+                for kind, cnt, dst in (("a", half_m, r_a), ("b", half_n, r_b)):
+                    for idx in range_constexpr(cnt):
+                        for fn in _frag_loads(
+                            kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                        ):
+                            fn()
+        else:
+            for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
+                for thunk in group:
+                    thunk()
+            if const_expr(WAR_SCHED):
+                _broadcast_seed_scales()
 
         slot_delta = [
             fx.Int32(c + num_buffers) * tdm_global_step
             for c in range_constexpr(num_buffers)
         ]
 
+        def _wide_wave_consts():
+            """Per-wave forms of the tile_n 384 refill descriptor that need no select in
+            the K loop: the A-scale wave moves only by its panel, the others by K-steps.
+            """
+            is_sa = wave == 2
+            g1 = Vec(tdm_desc.dgroup1)
+            dim0 = (fx.Uint32(g1[1]) >> 16) | ((fx.Uint32(g1[2]) & 0xFFFF) << 16)
+            return {
+                "mask": is_sa.select(fx.Int32(-1), fx.Int32(0)),
+                "step": is_sa.select(fx.Int32(0), tdm_global_step),
+                "last": is_sa.select(fx.Int32(0x7FFFFFFF), last_delta),
+                "ext0": is_sa.select(
+                    i32_k // 32 - fx.Int32(k_elem0 // 32), fx.Int32(dim0)
+                ),
+                "pred": is_sa.select(fx.Int32(0), fx.Int32((1 << num_buffers) - 1)),
+                "g1_lo": fx.Uint32(g1[1]) & 0xFFFF,
+                "g1_hi": fx.Uint32(g1[2]) & fx.Uint32(0xFFFF0000),
+                "g1": g1,
+            }
+
+        def _wide_rev(rev, wc):
+            """A-scale panel state of a steady rev (tile_n 384), shared by its K-steps.
+
+            Rev r runs K-steps 3r..3r+2. With t = r % 4, the A-scale wave refills at
+            K-step cg = t - 1 (none when t is 0), always into slot cg, the panel
+            (3r + t) / 4 + 2; the next stage's scale column is (3r + cg + 1) % 12.
+            """
+            r = fx.Int32(rev)
+            t = r & 3
+            panel = ((r * 3 + t) >> 2) + (num_buffers - 1)
+            sa_delta = (panel * SA_PANEL_WIDTH) & wc["mask"]
+            sa_on = panel < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
+            ext = wc["ext0"] - sa_delta
+            ext = fx.Uint32((ext > 0).select(ext, fx.Int32(0)))
+            g1 = wc["g1"]
+            lanes = [fx.Uint32(g1[i]) for i in range(8)]
+            lanes[1] = wc["g1_lo"] | (ext << 16)
+            lanes[2] = wc["g1_hi"] | (ext >> 16)
+            step_b = SUPER_K // 32
+            col = t * (num_buffers * step_b)
+            return {
+                # The K-step deltas of the non-A-scale waves are rev-linear; sa_delta is
+                # zero for them, and their step is zero on the A-scale wave.
+                "base": sa_delta + r * (num_buffers * wc["step"]),
+                "g1": Vec.from_elements(lanes, fx.Uint32).ir_value(),
+                "pred": sa_on.select((fx.Int32(1) << t) >> 1, fx.Int32(0)) | wc["pred"],
+                "wc": wc,
+                "sa": [
+                    ("off", col + (c + 1) * step_b)
+                    for c in range_constexpr(num_buffers - 1)
+                ]
+                + [("off", ((r + 1) & 3) * (num_buffers * step_b))],
+            }
+
+        def _wide_refill_desc(slot, rv):
+            wc = rv["wc"]
+            delta = rv["base"] + (slot + num_buffers) * wc["step"]
+            delta = (delta < wc["last"]).select(delta, wc["last"])
+            desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
+                tdm_desc, tdm_base_lds + tdm_lds_step * fx.Int32(slot)
+            )
+            desc = tdm_ops.update_tensor_descriptor_2d_addr64(
+                desc, tdm_base_lo, tdm_base_hi, delta
+            )
+            desc = tdm_ops.TDMDescriptor2D(desc.dgroup0, rv["g1"])
+            return tdm_ops.update_tensor_descriptor_2d_pred(
+                desc, (rv["pred"] >> slot) & 1
+            )
+
         def _run_steady(owner_parity):
+            wide_c = _wide_wave_consts() if const_expr(SA_IL) else None
             for rev in range(n_full):
                 rev_delta = (rev * num_buffers) * tdm_global_step
+                wide_rev = _wide_rev(rev, wide_c) if const_expr(SA_IL) else None
+                if const_expr(l2_prefetch > 0):
+                    _l2_prefetch_k(
+                        fx.Int64(kt_base * tile_k)
+                        + fx.Int64(rev + 1 + l2_prefetch) * fx.Int64(PF_SPAN)
+                    )
                 do_sync = (rev % cluster_sync_revs) == (cluster_sync_revs - 1)
 
                 def _first_refill(rev=rev):
                     if (rev == 0).select(defer, fx.Int32(0)) == 1:
                         _deferred_slots()
 
-                for g in range_constexpr(UNROLL):
-                    kslot = g // KPAIR
-                    _k_step(
-                        g,
-                        (g + 1) % UNROLL,
-                        kslot,
-                        _min_i32(rev_delta + slot_delta[kslot], last_delta),
-                        num_buffers - 2,
-                        has_next=True,
-                        boundary=g % KPAIR == KPAIR - 1,
-                        parity=owner_parity,
-                        sa_super=(rev, kslot),
-                        first_hook=(
-                            _first_refill if const_expr(BB_OK and g == 0) else None
-                        ),
-                    )
+                if const_expr(_QUAD_SRC_C):
+                    for kslot in range_constexpr(num_buffers):
+                        _k_pair_step(
+                            kslot,
+                            (kslot + 1) % num_buffers,
+                            _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                            num_buffers - 2,
+                            has_next=True,
+                            parity=owner_parity,
+                            sa_super=(rev, kslot),
+                            first_hook=(
+                                _first_refill
+                                if const_expr(BB_OK and kslot == 0)
+                                else None
+                            ),
+                        )
+                else:
+                    for g in range_constexpr(UNROLL):
+                        kslot = g // KPAIR
+                        _k_step(
+                            g,
+                            (g + 1) % UNROLL,
+                            kslot,
+                            _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                            num_buffers - 2,
+                            has_next=True,
+                            boundary=g % KPAIR == KPAIR - 1,
+                            parity=owner_parity,
+                            sa_super=(rev, kslot),
+                            first_hook=(
+                                _first_refill if const_expr(BB_OK and g == 0) else None
+                            ),
+                            wide_rev=wide_rev,
+                        )
                 if const_expr(use_cluster):  # noqa: SIM102
                     if do_sync:
                         cluster.cluster_barrier()
@@ -1743,43 +2546,83 @@ def launch_gemm_a8w8_256x256(
                 has_side_effects=True,
             )
         )
-        if wave_parity == 0:
+        if const_expr(l2_prefetch > 0):
+            for pf_rev in range_constexpr(1, l2_prefetch + 1):
+                _l2_prefetch_k(fx.Int64(kt_base * tile_k) + fx.Int64(pf_rev * PF_SPAN))
+        if const_expr(wide):
+            # The A-stationary schedule has no operand order to alternate.
             _run_steady(0)
+        elif const_expr(wave_order > 0):
+            _run_steady(wave_order - 1)
         else:
-            _run_steady(1)
+            if wave_parity == 0:
+                _run_steady(0)
+            else:
+                _run_steady(1)
 
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
 
-        def _drain_step(g, has_next):
-            kslot = g // KPAIR
-            prefetch = const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
-            _k_step(
-                g,
-                (g + 1) % UNROLL,
-                kslot,
-                pref_delta[kslot] if prefetch else None,
-                num_buffers - 2 - kslot,
-                has_next=has_next,
-                boundary=g % KPAIR == KPAIR - 1,
-                sa_super=(fx.Int32(n_full), kslot),
-                prefetch=prefetch,
-                fence_extra=DRAIN_PREF_BEFORE[g],
-                pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
-            )
+        if const_expr(_QUAD_SRC_C):
 
-        for g in range_constexpr(UNROLL):
-            if g < drain_s * KPAIR:
-                if const_expr(short_drain and g == KPAIR - 1):
-                    # The last K-pair still prefetches the next N tile. Only
-                    # seed slot 1 if the current N tile will consume it.
-                    if drain_s == 1:
-                        _drain_step(g, False)
+            def _drain_pair(kslot, has_next):
+                g_end = kslot * KPAIR + KPAIR - 1
+                prefetch = const_expr(DRAIN_PREF[g_end] or (BB_OK and g_end == BB_SLOT))
+                _k_pair_step(
+                    kslot,
+                    (kslot + 1) % num_buffers,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=has_next,
+                    parity=0,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
+                    fence_extra=DRAIN_PREF_BEFORE[g_end],
+                    pref_gate=(
+                        pref_bb if const_expr(BB_OK and g_end == BB_SLOT) else None
+                    ),
+                )
+
+            for kslot in range_constexpr(num_buffers):
+                if kslot < drain_s:
+                    if const_expr(kslot < num_buffers - 1):
+                        if kslot + 1 < drain_s:
+                            _drain_pair(kslot, True)
+                        else:
+                            _drain_pair(kslot, False)
                     else:
-                        _drain_step(g, True)
-                else:
-                    _drain_step(g, g < UNROLL - 1)
+                        _drain_pair(kslot, False)
+        else:
+
+            def _drain_step(g, has_next):
+                kslot = g // KPAIR
+                prefetch = const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
+                _k_step(
+                    g,
+                    (g + 1) % UNROLL,
+                    kslot,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=has_next,
+                    boundary=g % KPAIR == KPAIR - 1,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
+                    fence_extra=DRAIN_PREF_BEFORE[g],
+                    pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
+                )
+
+            for g in range_constexpr(UNROLL):
+                if g < drain_s * KPAIR:
+                    if const_expr(short_drain and g == KPAIR - 1):
+                        # The last K-pair still prefetches the next N tile. Only
+                        # seed slot 1 if the current N tile will consume it.
+                        if drain_s == 1:
+                            _drain_step(g, False)
+                        else:
+                            _drain_step(g, True)
+                    else:
+                        _drain_step(g, g < UNROLL - 1)
         accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
 
         if const_expr(c_relocate):
@@ -1977,9 +2820,11 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(cluster_splitk):
                     # Put the locally reduced stripe last so all peer rows form
                     # one contiguous TDM store, with no packing copy in LDS.
-                    row_rel = (
-                        row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
-                    ) & (tile_m - 1)
+                    rot = row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
+                    if const_expr(tile_m & (tile_m - 1) == 0):
+                        row_rel = rot & (tile_m - 1)
+                    else:
+                        row_rel = (rot >= tile_m).select(rot - tile_m, rot)
                 for wn in range_constexpr(wmma_n_rep):
                     col_rel = wnb + wn * 16 + kgrp * 8
                     h = accs[wm * wmma_n_rep + wn].to(partial_elem)
@@ -2014,9 +2859,15 @@ def launch_gemm_a8w8_256x256(
                     split_idx=split_idx,
                     mn_oob=c_rows,
                     flat_tile=_flat_tile,
+                    nt_loads=True,
                 )
             else:
-                gtC = _gv(gC_base, c_off_rt, (c_rows, tile_n), (ldc64, 1))
+                c_cols = (
+                    (n_oob < tile_n).select(n_oob, fx.Int32(tile_n))
+                    if const_expr(ragged_n)
+                    else tile_n
+                )
+                gtC = _gv(gC_base, c_off_rt, (c_rows, c_cols), (ldc64, 1))
                 _tdm_store(
                     gtC,
                     lambda: fx.recast_iter(partial_elem, base_ptr),
