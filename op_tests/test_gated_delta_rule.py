@@ -1213,6 +1213,47 @@ def test_chunk_opt_vk_indice(
     ), "non-indexed pool slots were modified by the kernel"
 
 
+@pytest.mark.skipif(not IS_AMD, reason="HIP backend requires an AMD device")
+@pytest.mark.parametrize("selected_bv", [None, 16, 32])
+@pytest.mark.parametrize(
+    "cu_seqlens",
+    [
+        pytest.param([0, 15, 100, 300, 1200, 2000], id="5seq"),
+        pytest.param([0, 356, 5136, 6539], id="3seq"),
+    ],
+)
+def test_chunk_fwd_h_hip_varlen_repeatable(
+    cu_seqlens: list[int], selected_bv: int | None
+):
+    """Identical multi-sequence calls must give bit-identical outputs (LDS reuse races)."""
+    torch.manual_seed(0)
+    T, N, H, Hg, D = cu_seqlens[-1], len(cu_seqlens) - 1, 48, 16, 128
+    k = (torch.randn(1, T, Hg, D, device=device) * 0.1).bfloat16()
+    w = (torch.randn(1, H, T, D, device=device) * 0.1).bfloat16()
+    u = torch.randn(1, H, T, D, dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.rand(1, H, T, device=device))
+    h0 = torch.randn(N, H, D, D, device=device) * 0.1
+    cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device)
+
+    def run():
+        return chunk_gated_delta_rule_fwd_h_hip_fn(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=h0.clone(),
+            output_final_state=True,
+            cu_seqlens=cu,
+            selected_bv=selected_bv,
+            g_head_major=True,
+        )
+
+    first = run()
+    for _ in range(8):
+        for name, ref, out in zip(("h", "v_new", "final_state"), first, run()):
+            assert torch.equal(ref, out), f"{name} differs between identical calls"
+
+
 @pytest.mark.parametrize(
     "backend",
     [

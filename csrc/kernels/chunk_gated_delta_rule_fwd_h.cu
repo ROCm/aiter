@@ -686,9 +686,7 @@ __device__ __forceinline__ float run_gemm1_fulltile_bvp(
 
     // gated_v_panel aliases h_state_panel1. All waves must finish reading the
     // state panel before any wave overwrites it with gated values.
-#if defined(__gfx1200__) || defined(__gfx1201__)
     __syncthreads();
-#endif
 
     const int row_base_local = row_base + row_group * 4;
     const int gated_row_block = row_base_local >> 2;
@@ -977,9 +975,7 @@ __device__ __forceinline__ void process_tail_chunk_bvp_vk_lds_v(
 
     // gated_v_panel aliases h_state_panel1. All waves must finish reading the
     // state panel before any wave overwrites it with gated values.
-#if defined(__gfx1200__) || defined(__gfx1201__)
     __syncthreads();
-#endif
 
     const int row_base_local = row_base + row_group * 4;
     const int gated_row_block = row_base_local >> 2;
@@ -1222,6 +1218,11 @@ void chunk_gated_delta_rule_fwd_h_hip_kernel(
     }
 
     if (tail_bt > 0) {
+        // The last full chunk's GEMM2 ends without a barrier and may still read
+        // gated_v_panel, which the tail overwrites when it stages the state.
+        if (full_chunks > 0) {
+            __syncthreads();
+        }
         const int tail_token_base_local = full_chunks * BT;
         const int tail_global_token_base = bos + tail_token_base_local;
         int tail_token_base;
