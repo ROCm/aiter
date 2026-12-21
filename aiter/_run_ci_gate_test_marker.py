@@ -3,4 +3,3 @@
 This PR is intentionally opened as DO NOT MERGE and should be closed after the
 run-ci sticky label behavior is verified.
 """
-
