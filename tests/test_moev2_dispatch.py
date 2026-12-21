@@ -6117,8 +6117,20 @@ def test_whole_graph_param_space_lists_the_e2e_tune_configs():
 
     space = set(get_tune_space())
     direct, decode = "16_16_16_False_True:default:0", "16_16_16_False:default:0"
+    # hip runs only DeepSeek-V4.1-Flash TP4's shape (385 experts, top 7, 5120 x 576).
+    hip = "16_16_16_False:default:0:hip"
+    w8 = torch.float8_e4m3fnuz
+    v41 = MoeProblem.from_legacy_key(
+        *(4, 5120, 576, 385, 7, dtypes.bf16, w8, w8, QuantType.per_Token, True),
+        *(ActivationType.Silu, False, 0, 0),
+        is_shuffled=True,
+        arch="gfx942",
+        cu_num=80,
+    )
+    assert hip in {c for c, _ in _whole_graph_configs(v41)}
+    space.discard(hip)
     fp8 = _whole_graph_configs(_whole_graph_key(token=4))
-    assert {c for c, _ in fp8} == space  # every config runs this shape
+    assert {c for c, _ in fp8} == space  # every other config runs this shape
     assert all(block_m == Config.from_string(c).BLOCK_M for c, block_m in fp8)
     per_tensor = _whole_graph_configs(_whole_graph_key(4, QuantType.per_Tensor))
     assert per_tensor == fp8
