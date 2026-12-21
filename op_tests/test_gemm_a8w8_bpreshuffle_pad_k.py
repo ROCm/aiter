@@ -42,12 +42,46 @@ def test_preshuffle_flat_buffers_stay_below_4gib():
 
 
 def test_preshuffle_row_block_size():
-    """Rows per launch when the launcher splits M: PRESHUFFLE_M_MAX, or fewer
-    when a block's bf16 C would reach 4 GiB (N=57344: 37449 rows)."""
+    """Rows per launch when the launcher splits M: PRESHUFFLE_M_MAX, or the
+    whole M tiles that keep a block's bf16 C below 4 GiB (N=57344: 37449 rows,
+    so 146 tiles of 256 = 37376)."""
     from aiter.ops.flydsl.gemm_kernels import _preshuffle_row_block
 
-    assert _preshuffle_row_block(65537, 6144, 7168, 1, 2) == 65536
-    assert _preshuffle_row_block(65537, 57344, 8192, 1, 2) == 37449
+    assert _preshuffle_row_block(6144, 7168, 1, 2, 128) == 65536
+    assert _preshuffle_row_block(6144, 7168, 1, 2, 80) == 65536
+    assert _preshuffle_row_block(57344, 8192, 1, 2, 256) == 37376
+
+
+def test_preshuffle_row_block_tail_does_not_wrap():
+    """A 40000 x 57344 bf16 C is past 4 GiB, so the launch runs in row blocks.
+    A block cut at 37449 rows left its last 256-row tile computing rows whose
+    byte offsets passed 2^32 and wrapped onto row 0; blocks now end on a tile."""
+    if get_gfx() != "gfx950":
+        pytest.skip("the 256x128x128 async-copy tile is a gfx950 kernel")
+    from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
+
+    m, n, k = 40000, 57344, 512
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    out = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_preshuffle_gemm_a8(
+        xq,
+        shuffle_weight(wq, layout=(16, 16)),
+        x_scale,
+        w_scale,
+        out,
+        256,
+        128,
+        128,
+        1,
+        0,
+        0,
+        lds_stage=2,
+    )
+    for r0 in (0, 37372, m - 4):
+        rows = slice(r0, r0 + 4)
+        ref = run_torch(xq[rows], x_scale[rows], wq, w_scale)
+        err = checkAllclose(ref.float(), out[rows].float(), rtol=1e-2, atol=1e-2)
+        assert err == 0, (r0, err)
 
 
 @pytest.mark.parametrize(
@@ -200,17 +234,38 @@ def _meta_operands(m, n, k, out_dtype=torch.bfloat16):
     )
 
 
-def test_gfx950_8wave_fp16_out_uses_preshuffle(monkeypatch):
-    """The 8-wave kernel writes bf16 only; on gfx950 an fp16 call on an 8-wave
-    row runs the FlyDSL preshuffle default instead (CK took it before)."""
+@pytest.mark.parametrize(
+    "m, n, k, out_dtype",
+    [
+        # The 8-wave kernel writes bf16 only.
+        (256, 512, 1024, torch.float16),
+        # A of 2 GiB or more: the Qwen3-14B 8-wave M=8192 row, which padded-M
+        # lookup serves to M=131072 (A is 2.125 GiB, C 1.25 GiB).
+        (131072, 5120, 17408, torch.bfloat16),
+        # B of 2 GiB or more.
+        (256, 131072, 16384, torch.bfloat16),
+    ],
+    ids=["fp16-out", "a-2gib", "b-2gib"],
+)
+def test_gfx950_8wave_row_falls_back_to_preshuffle(monkeypatch, m, n, k, out_dtype):
+    """A call the 8-wave launcher rejects (fp16 C, or an A, B or C of 2 GiB or
+    more) on an 8-wave row runs the FlyDSL preshuffle default on gfx950 (CK
+    took it before), over row blocks when M needs them."""
+    from aiter.ops.flydsl import gemm_a8w8_bpreshuffle_8wave
+
+    def no_8wave(*args, **kwargs):
+        raise AssertionError("the 8-wave launcher rejects this call")
+
     launches = _record_gfx950_launches(monkeypatch)
-    m, n, k = 256, 512, 1024
+    monkeypatch.setattr(
+        gemm_a8w8_bpreshuffle_8wave, "run_gemm_a8w8_bpreshuffle_8wave", no_8wave
+    )
     row = {"kernelName": "flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x4"}
-    args = _meta_operands(m, n, k, torch.float16)
+    args = _meta_operands(m, n, k, out_dtype)
 
     gemm_mod.gemm_a8w8_bpreshuffle_flydsl(*args, row, None)
 
-    assert [launch[0] for launch in launches] == [m]
+    assert launches and sum(launch[0] for launch in launches) == m
 
 
 def test_gfx950_xtile_row_passes_prefetch_to_launch(monkeypatch):

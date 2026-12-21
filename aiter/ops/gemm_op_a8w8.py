@@ -250,10 +250,17 @@ def _gfx950_fp8_pad_k(XQ: Tensor, WQ: Tensor) -> tuple[Tensor, Tensor]:
     return XQ, WQ
 
 
-def _8wave_runs(m: int, n: int, out: Tensor) -> bool:
-    """Whether the 8-wave kernel can write ``out``: bf16 only, and its C buffer
-    descriptor indexes bytes in signed 32 bits."""
-    return out.dtype == torch.bfloat16 and m * n * 2 < 1 << 31
+def _8wave_runs(m: int, n: int, k: int, out: Tensor) -> bool:
+    """Whether the 8-wave kernel takes this call: bf16 output only, and its A,
+    B and C buffer descriptors index bytes in signed 32 bits (the launcher's
+    ``_validate`` rejects an FP8 A or B, or a bf16 C, of 2 GiB or more)."""
+    limit = 1 << 31
+    return (
+        out.dtype == torch.bfloat16
+        and m * n * 2 < limit
+        and m * k < limit
+        and n * k < limit
+    )
 
 
 @functools.cache
@@ -307,7 +314,7 @@ def gemm_a8w8_bpreshuffle_flydsl(
     flydsl_only = get_gfx() == "gfx950"
 
     if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
-        if not (flydsl_only and not _8wave_runs(m, n, Out)):
+        if not (flydsl_only and not _8wave_runs(m, n, k, Out)):
             from .flydsl.gemm_a8w8_bpreshuffle_8wave import (
                 run_gemm_a8w8_bpreshuffle_8wave,
             )

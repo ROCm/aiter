@@ -725,15 +725,22 @@ def _check_preshuffle_split_capacity(
         )
 
 
-def _preshuffle_row_block(m: int, n: int, k: int, a_bytes: int, out_bytes: int) -> int:
+def _preshuffle_row_block(
+    n: int, k: int, a_bytes: int, out_bytes: int, tile_m: int
+) -> int:
     """Rows one preshuffle launch takes: at most PRESHUFFLE_M_MAX, and few
-    enough that its A and C stay below the 4 GiB flat-buffer limit."""
+    enough that A and C stay below the 4 GiB flat-buffer limit over every row
+    the launch's M tiles cover, not only the rows it owns.
+
+    The kernel drops the rows its last M tile computes past M at the buffer
+    descriptor, but their 32-bit byte offsets wrap past 4 GiB and land inside
+    the buffer: a tail row would overwrite the first rows of C. The byte limit
+    is therefore applied in whole M tiles. A block of PRESHUFFLE_M_MAX rows
+    stays within it, as the tile-aligned limit is then above it.
+    """
     limit = PRESHUFFLE_FLAT_BUFFER_LIMIT_BYTES - 1
-    return min(
-        PRESHUFFLE_M_MAX,
-        limit // max(1, n * out_bytes),
-        limit // max(1, k * a_bytes),
-    )
+    rows = min(limit // max(1, n * out_bytes), limit // max(1, k * a_bytes))
+    return min(PRESHUFFLE_M_MAX, rows // tile_m * tile_m)
 
 
 def flydsl_preshuffle_gemm_a8(
@@ -763,7 +770,7 @@ def flydsl_preshuffle_gemm_a8(
     """
     m, k = XQ.shape[0], XQ.shape[-1]
     n = WQ.shape[0]
-    block = _preshuffle_row_block(m, n, k, XQ.element_size(), Out.element_size())
+    block = _preshuffle_row_block(n, k, XQ.element_size(), Out.element_size(), tile_m)
     tile = (tile_m, tile_n, tile_k, use_async_copy, waves_per_eu, xcd_swizzle)
     if m <= block or block < 1:
         _flydsl_preshuffle_gemm_a8_block(
