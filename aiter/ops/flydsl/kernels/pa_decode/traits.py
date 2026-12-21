@@ -374,7 +374,7 @@ class PaDecodeSchedule:
         causal: bool = True,
         direct_output: bool = False,
         grid_slots: int | None = None,
-        context_hint: bool = True,
+        bound_below_table_width: bool = True,
     ) -> PaDecodeSchedule:
         """Choose the existing policy from host-known grid and query bounds.
 
@@ -382,10 +382,14 @@ class PaDecodeSchedule:
         ``compile_pa_decode_tile``; this is their one conversion to FlyDSL types.
         ``grid_slots`` (gfx950) is the plan slots a bounded call may launch; see
         ``gfx950_trims_grid``. It changes only the launch order.
-        ``context_hint=False`` (gfx950) says ``max_context_length`` is only the
-        block table's width, which bounds every row of a padded table whatever
-        its live length; rules that need short tasks to stay short then do
-        not apply (``pages_early``).
+        ``bound_below_table_width`` (gfx950) says the caller passed a
+        ``max_context_length`` below the block table's width. When it is
+        False, ``max_context_length`` is the table's width: the caller passed
+        no bound, or one that reaches the width. That includes an exact-width
+        table bounded by its longest row, which the host cannot tell from a
+        padded table whose live rows may all be short, so rules that need
+        short tasks to stay short do not apply (per-tensor FP8
+        ``pages_early``).
         """
         if isinstance(work_capacity, bool) or not isinstance(work_capacity, int):
             raise TypeError("work_capacity must be a positive int")
@@ -993,9 +997,11 @@ class PaDecodeSchedule:
         # at the tile start; once a task can own many KV tiles they issue the
         # next tile's page ids ahead of that V (PaDecodeTraits.PAGES_EARLY).
         # BF16 head-128 page-128 rows run the fused MTP tile instead. A bound
-        # that is only the table's width says nothing about the live rows:
-        # FP8 tasks of a few tiles ran 2-4% slower with early page ids
-        # (padded 131072-token tables, 8-32 rows of 256-4096 tokens).
+        # that is not below the table's width says nothing about the live
+        # rows: FP8 tasks of a few tiles ran 2-4% slower with early page ids
+        # (padded 131072-token tables, 8-32 rows of 256-4096 tokens). So FP8
+        # needs a caller bound below the width; exact-width tables bounded by
+        # their longest row look the same as padded ones and go without.
         pages_early = False
         if (
             is_gfx950
@@ -1007,7 +1013,7 @@ class PaDecodeSchedule:
             and not D256_PIPE
             and not single_tile_plan
             and max_context_length is not None
-            and (context_hint or kv_dtype == fx.BFloat16)
+            and (bound_below_table_width or kv_dtype == fx.BFloat16)
         ):
             task_context = (
                 min(max_context_length, window_tiles * KV_COMPUTE_BLOCK)

@@ -3231,8 +3231,10 @@ def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
     [
         # Four FP8 M-tiles with 9+ tiles a task: next page ids ahead of V.
         pytest.param(torch.float8_e4m3fn, 4, 16, 128, 131072, True, True, id="fp8"),
-        # The same bound when it is only a padded table's width: off (short
-        # live rows ran 2-4% slower with early page ids).
+        # The same bound when it is not below the table's width (no caller
+        # bound, a bound equal to the width, or an exact-width table bounded
+        # by its longest row): off (short live rows ran 2-4% slower with
+        # early page ids).
         pytest.param(
             torch.float8_e4m3fn, 4, 16, 128, 131072, False, False, id="fp8-table"
         ),
@@ -3255,7 +3257,7 @@ def test_pa_decode_gfx950_pages_early(
         work_capacity=512,
         num_partitions=256,
         max_context_length=context,
-        context_hint=hint,
+        bound_below_table_width=hint,
     )
     assert traits.M_TILES >= 3 and key.pages_early == early
     assert traits.PAGES_EARLY == early
@@ -4245,6 +4247,71 @@ _FP8_PT_MTP4 = {
             True,
             None,
             id="pages-early-bf16",
+        ),
+        # Per-tensor FP8 keeps them behind V when the bound is not below the
+        # table's width: no bound (ATOM graph decode), the width itself
+        # (ATOM's runtime bound), or an exact-width table (33 columns)
+        # bounded by its longest row. BF16 keeps them without a bound.
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": None,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-no-bound",
+        ),
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": 64 * 128,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-width-bound",
+        ),
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-exact-width",
+        ),
+        pytest.param(
+            {
+                "query_length": 5,
+                "group_size": 12,
+                "head_dim": 64,
+                "block_size": 128,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": None,
+            },
+            "PAGES_EARLY",
+            True,
+            None,
+            id="pages-early-bf16-no-bound",
         ),
     ],
 )

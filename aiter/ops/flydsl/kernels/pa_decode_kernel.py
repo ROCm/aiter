@@ -279,7 +279,7 @@ def compile_pa_decode_tile(
     wave_dims: bool = False,
     causal: bool = True,
     grid_slots: int | None = None,
-    context_hint: bool = True,
+    bound_below_table_width: bool = True,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -336,8 +336,9 @@ def compile_pa_decode_tile(
     accepts it, the caller launches that many slots, slot-major, and strides
     each KV head's partials by them (``query_splits`` and ``split_major`` of
     the returned dict decide it); otherwise it launches ``work_capacity``.
-    ``context_hint=False`` says ``max_context_length`` is only the block
-    table's width (the caller gave no tighter bound); see
+    ``bound_below_table_width=False`` says ``max_context_length`` is the block
+    table's width: the caller passed no bound, or one that reaches the width
+    (also an exact-width table bounded by its longest row); see
     ``PaDecodeSchedule.select``.
     Positive ``sliding_window`` includes the query token.
     Plans cover the MTP window union; scores are masked per query row.
@@ -464,7 +465,7 @@ def compile_pa_decode_tile(
         causal=causal,
         direct_output=direct_output,
         grid_slots=grid_slots,
-        context_hint=context_hint,
+        bound_below_table_width=bound_below_table_width,
     )
     cached = _PA_DECODE_TILE_CACHE.get(schedule.cache_key)
     if cached is not None:
