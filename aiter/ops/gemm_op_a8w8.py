@@ -2030,6 +2030,28 @@ def _gemm_a8w8_blockscale_native(
         if is_group32
         else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
     )
+    if (
+        not is_group32
+        and dtype == dtypes.bf16
+        and torch.are_deterministic_algorithms_enabled()
+        and get_gfx() == "gfx942"
+    ):
+        # Ordered split-K makes a fixed launch repeatable, but changing either
+        # the K partition or the MFMA shape with M can still change a row's bits.
+        # Use the decode CK tile for every M, including misses and large prefill
+        # batches that would otherwise switch to Triton. An empty name selects
+        # the same built-in CK tile for all M.
+        decode = get_CKGEMM_config(1, n, k, tuned_file)
+        name = decode["kernelName"] if decode and decode["libtype"] == "ck" else ""
+        return gemm_a8w8_blockscale_ck(
+            XQ,
+            WQ,
+            x_scale,
+            w_scale,
+            torch.empty((m, n), dtype=dtype, device=XQ.device),
+            splitK=0,
+            kernelName=name,
+        )
     config = get_CKGEMM_config(m, n, k, tuned_file)
     if config is not None:
         libtype = config["libtype"]
@@ -2107,6 +2129,8 @@ def gemm_a8w8_blockscale(
     queried through get_CKGEMM_config before choosing a fallback. A split-K CK
     or CK-Tile row runs without split-K for output other than BF16. Group32
     currently supports libtype="triton", also its default on a config miss.
+    On gfx942, PyTorch deterministic algorithms pin plain BF16-output 128x128
+    GEMMs to the unsplit M=1 CK tile (or the default CK tile) across all M.
     Triton tile and split-K parameters come from its own tuning tables.
     For native group32 operands, split_k optionally overrides the positive
     partition count without changing configured backend selection.

@@ -165,6 +165,45 @@ def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     assert all(arg.alias_info is None for arg in schema.arguments)
 
 
+@pytest.mark.parametrize(
+    "gfx,deterministic,decode,expected",
+    [
+        ("gfx942", False, "ck", (2048, "prefill", 2)),
+        ("gfx950", True, "ck", (2048, "prefill", 2)),
+        ("gfx942", True, "ck", (1, "decode", 0)),
+        ("gfx942", True, "triton", (1, "", 0)),
+        ("gfx942", True, None, (1, "", 0)),
+    ],
+)
+def test_blockscale_batch_invariant_dispatch(
+    monkeypatch, gfx, deterministic, decode, expected
+):
+    calls = []
+
+    def config(m, n, k, path):
+        calls.append(m)
+        if m == 1:
+            if decode is None:
+                return None
+            return {"libtype": decode, "kernelName": "decode", "splitK": 3}
+        return {"libtype": "ck", "kernelName": "prefill", "splitK": 2}
+
+    def ck(x, w, xs, ws, out, *, kernelName, splitK):
+        calls.extend((kernelName, splitK))
+        return out
+
+    monkeypatch.setattr(
+        torch, "are_deterministic_algorithms_enabled", lambda: deterministic
+    )
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", config)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    x = torch.empty((2048, 128), dtype=torch.float8_e4m3fn)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    gemm_op_a8w8.gemm_a8w8_blockscale(x, w, torch.empty(2048, 1), torch.empty(1, 1))
+    assert tuple(calls) == expected
+
+
 @pytest.fixture
 def backend_config_files(tmp_path, monkeypatch):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")

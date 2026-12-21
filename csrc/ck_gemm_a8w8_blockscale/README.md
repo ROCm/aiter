@@ -26,6 +26,27 @@ Test the performance, modify the test instance in `op_tests/test_gemm_a8w8_block
 `python3 op_tests/test_gemm_a8w8_blockscale.py`
 If you have built gemm_a8w8 kernels before tuning new GEMM shapes, please add `AITER_REBUILD=1` before your test cmd, such as `AITER_REBUILD=1 python3 op_tests/test_gemm_a8w8_blockscale.py`. It will rebuild kernels from `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE`, the default one will be results merged from `aiter/configs/a8w8_blockscale_tuned_gemm.csv` and tuned fmoe csv under `aiter/configs/model_configs/xx_a8w8_blockscale_tuned_gemm_xx.csv`, the merged result is store in `/tmp/aiter_configs/a8w8_blockscale_tuned_gemm.csv`.
 
+## Repeatability and batch invariance
+
+For tuned `splitK=2` or `3` (four or eight K partitions), gfx942 and gfx950
+reduce FP32 partials in partition order and round once. CK fuses the reduction
+into the last workgroup for each tile; CK-Tile launches a separate reduction.
+The ordered paths require a workspace of `4 * (1 << splitK) * M * N` bytes
+that fits in `INT32_MAX`. Unsupported CK launches and oversized workspaces
+retain the original atomic path.
+
+Repeatability at a fixed M does not guarantee the same bits across M: the
+tuner may change both the number of partitions and the MFMA instruction shape.
+For batch-invariant `aiter.gemm_a8w8_blockscale` on gfx942, enable
+`torch.use_deterministic_algorithms(True)` before calling the op or capturing
+a graph. For plain weights, FP32 128x128 scales and BF16 output, this uses
+the M=1 CK kernel without splitting K for every M (the default CK kernel if
+the M=1 lookup misses or selects another backend). This can cost throughput
+at large M. With the setting off, normal M-dependent tuning applies.
+
+Run the split-K and batch-invariance checks without the benchmark sweep:
+`python3 op_tests/test_gemm_a8w8_blockscale.py -m`.
+
 ## More Options
 
 ### FlyDSL blockscale (gfx950, gfx942)
