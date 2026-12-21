@@ -1236,8 +1236,9 @@ def _order(
             cost = (split[e] != 0).select((steps + 1 - part) >> 1, cost)
             valid = valid & ((part == 0) | (split[e] != 0))
         # A CTA sorts its own chunk of SIZE <= 4096 entries, so the key breaks cost ties
-        # by the position in the chunk. cost <= block_capacity / 16 < 2**12 (at most 42
-        # rows of 1025 blocks), so the key stays below 2**24.
+        # by the position in the chunk. cost <= block_capacity / 16; _launches refuses a
+        # plan whose keys could reach 2**31 (at most 42 rows of 1025 blocks keep them below
+        # 2**24).
         rank_key = (cost << SHIFT) + (SIZE - 1 - (tid * WIDTH + e))
         keys.append(valid.select(rank_key, fx.Int32(-1)))
     cta = (scratch, tid, wave)
@@ -1985,6 +1986,22 @@ def _compiled(launch, args, grid, constants):
 def _launches(inputs, plan, stream):
     """(compiled, args) of K1-K3 in launch order; K1's first argument is the indices, K3's
     the slot table (a stand-in without one)."""
+    union = plan is not None and plan.num_tiles > 0
+    if union:
+        numel = plan.task_order.numel()
+        # One order CTA sorts the whole task order up to the widest variant, else chunks of
+        # it (a split plan always fits one), runnable entries of every chunk first.
+        size = min(THREADS * SORT_WIDTHS[-1], numel)
+        shift = max(1, (size - 1).bit_length())  # bits of a position in a chunk
+        # K3 sorts int32 keys (cost << shift) + (size - 1 - position in chunk). A task's
+        # cost is at most its tile's N64 steps, (blocks + 15) >> 4 of at most
+        # block_capacity blocks (a multiple of 16); a key at 2**31 or above turns negative
+        # and K3 drops the task. Checked before K1, so a refused plan launches nothing.
+        if ((plan.block_capacity >> 4) << shift) + size - 1 >= 2**31:
+            raise ValueError(
+                f"Union tiles of {plan.block_capacity} blocks overflow K3's int32 sort "
+                f"keys over chunks of {size} tasks"
+            )
     args = (
         inputs.indices,
         inputs.query_positions,
@@ -1994,7 +2011,7 @@ def _launches(inputs, plan, stream):
         stream,
     )
     yield _compiled(_recover_launch, args, 3, (inputs.topk,)), args
-    if plan is None or plan.num_tiles == 0:
+    if not union:
         return
     members64 = plan.query_tile > 32
     # BQ > 21 tiles take the larger compact CTA.
@@ -2030,11 +2047,6 @@ def _launches(inputs, plan, stream):
     # Order CTAs cover every tile (a direct-only tile publishes 0 and raises the direct flag);
     # mask CTAs only the union tiles.
     tasks = plan.num_tiles * hk * slices
-    numel = plan.task_order.numel()
-    # One order CTA sorts the whole task order up to the widest variant, else chunks of it
-    # (a split plan always fits one), runnable entries of every chunk first.
-    size = min(THREADS * SORT_WIDTHS[-1], numel)
-    shift = max(1, (size - 1).bit_length())  # bits of a position in a chunk
     chunked = numel > size
     standin = plan.counts  # slot-table tensors K3 does not read without a slot table
     args = (

@@ -374,17 +374,9 @@ def test_a_warmup_for_a_second_pool_compiles_every_kernel_its_layouts_take(
     assert swept == warm, sorted(map(str, swept - warm))
 
 
-def _order_kernels(monkeypatch, tiles):
-    """The constexpr values of the K3 (sparse_prefill_order_masks) variants a group-1
-    plan of BQ32 tiles over 128 KV heads (tiles x 128 tasks of one slice) compiles on a
-    cold cache, and of the variant it launches."""
-    compiled = []
-
-    def compile_once(launch, args, grid, constants):
-        if launch is prepare._order_masks_launch:
-            compiled.append(constants)
-
-    monkeypatch.setattr(prepare, "_compiled", compile_once)
+def _order_plan(tiles, capacity=8224):
+    """inputs and plan of a group-1 plan of BQ32 tiles over 128 KV heads (tiles x 128
+    tasks of one slice) with block capacity `capacity`, for K1-K3's launch builders."""
     one = torch.zeros(1, dtype=torch.int32)
     inputs = SimpleNamespace(
         indices=one,
@@ -402,7 +394,7 @@ def _order_kernels(monkeypatch, tiles):
         union_tiles=tiles,
         query_tile=32,
         group_padded=1,
-        block_capacity=8224,
+        block_capacity=capacity,
         max_blocks=8224,
         grid=grid,
         task_order=torch.zeros(-(-tasks // grid) * grid, dtype=torch.int32),
@@ -425,6 +417,20 @@ def _order_kernels(monkeypatch, tiles):
         slotted=False,
         direct_groups=0,
     )
+    return inputs, plan
+
+
+def _order_kernels(monkeypatch, tiles):
+    """The constexpr values of the K3 (sparse_prefill_order_masks) variants the plan of
+    `_order_plan(tiles)` compiles on a cold cache, and of the variant it launches."""
+    compiled = []
+
+    def compile_once(launch, args, grid, constants):
+        if launch is prepare._order_masks_launch:
+            compiled.append(constants)
+
+    monkeypatch.setattr(prepare, "_compiled", compile_once)
+    inputs, plan = _order_plan(tiles)
     list(prepare._launches(inputs, plan, None))
     return compiled, compiled[-1]
 
@@ -438,6 +444,41 @@ def test_the_task_count_compiles_no_new_order_kernel(monkeypatch):
     compiled, _ = _order_kernels(monkeypatch, 1)
     _, launched = _order_kernels(monkeypatch, 16385)
     assert launched in compiled
+
+
+@pytest.mark.parametrize(
+    ("capacity", "refused"),
+    [
+        # The largest block capacity a plan gets: BQ42 tiles of 1025 blocks a row
+        # (T = 1024), 16 x ceil(42 x 1025 / 16). Keys up to 2691 x 2**12 + 4095.
+        (43056, False),
+        # The largest capacity, a multiple of 16, whose keys stay below 2**31 at
+        # shift 12: (2**19 - 1) x 2**12 + 4095 = 2**31 - 1. Then the next one.
+        (2**23 - 16, False),
+        (2**23, True),
+    ],
+)
+def test_a_plan_whose_task_sort_keys_reach_2_31_is_refused_before_any_launch(
+    monkeypatch, capacity, refused
+):
+    # 32 tiles x 128 KV heads: 4096 tasks, one chunk of 4096, positions of 12 bits.
+    # prepare.run launches each kernel _launches yields; the recorder notes each launch.
+    launched = []
+
+    def recorder(launch, args, grid, constants):
+        return lambda *args: launched.append(launch)
+
+    monkeypatch.setattr(prepare, "_compiled", recorder)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    inputs, plan = _order_plan(32, capacity)
+    if refused:
+        with pytest.raises(ValueError, match="int32 sort keys"):
+            prepare.run(inputs=inputs, plan=plan)
+        assert launched == []
+    else:
+        prepare.run(inputs=inputs, plan=plan)
+        kernels = [prepare._recover_launch, prepare._compact_launch]
+        assert launched == [*kernels, prepare._order_masks_launch]
 
 
 @pytest.mark.parametrize(
