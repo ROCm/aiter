@@ -47,6 +47,19 @@ _TDM_PAGE_SIZE = 128
 _TDM_NO_SPLIT = 1 << 30
 
 
+def _needs_int64_offsets(cache: torch.Tensor) -> bool:
+    if cache.numel() >= 2**31:
+        return True
+    # A view can span more elements than its logical size.
+    return (
+        not cache.is_contiguous()
+        and sum(
+            (size - 1) * stride for size, stride in zip(cache.shape, cache.stride())
+        )
+        >= 2**31
+    )
+
+
 def _pick_partition_size(
     num_programs: int,
     max_seq_len: int,
@@ -375,6 +388,9 @@ def paged_attn_decode_v1(
     #TODO: Add Doc
     """
 
+    use_int64_offsets = _needs_int64_offsets(key_cache) or _needs_int64_offsets(
+        value_cache
+    )
     num_seqs = query.shape[0]
     num_q_heads = query.shape[1]
     kv_blk_sz = key_cache.shape[2]
@@ -407,6 +423,7 @@ def paged_attn_decode_v1(
             key_cache.stride(1),
             key_cache.stride(2),
             block_tables.stride(0),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             KV_BLK_SZ=kv_blk_sz,
             KV_BLK_SZ_POW2=kv_blk_sz_pow2,
@@ -446,6 +463,7 @@ def paged_attn_decode_v1(
             key_cache.stride(2),
             key_cache.stride(3),
             block_tables.stride(0),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
@@ -483,6 +501,9 @@ def paged_attn_decode_v2(
     #TODO: Add Doc
     """
 
+    use_int64_offsets = _needs_int64_offsets(key_cache) or _needs_int64_offsets(
+        value_cache
+    )
     num_seqs = query.shape[0]
     num_q_heads = query.shape[1]
     kv_blk_sz = key_cache.shape[2]
@@ -540,6 +561,7 @@ def paged_attn_decode_v2(
             key_cache.stride(2),
             block_tables.stride(0),
             block_tables.stride(1),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             KV_BLK_SZ=kv_blk_sz,
             KV_BLK_SZ_POW2=kv_blk_sz_pow2,
@@ -610,6 +632,7 @@ def paged_attn_decode_v2(
             key_cache.stride(1),
             key_cache.stride(2),
             block_tables.stride(0),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
@@ -774,6 +797,9 @@ def paged_attn_decode_v1_per_token_quant(
     #TODO: Add Doc
     """
 
+    use_int64_offsets = _needs_int64_offsets(key_cache) or _needs_int64_offsets(
+        value_cache
+    )
     num_seqs = query.shape[0]
     num_q_heads = query.shape[1]
     kv_blk_sz = key_cache.shape[2]
@@ -808,6 +834,7 @@ def paged_attn_decode_v1_per_token_quant(
             k_scale.stride(0),
             k_scale.stride(1),
             k_scale.stride(2),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             KV_BLK_SZ=kv_blk_sz,
             KV_BLK_SZ_POW2=kv_blk_sz_pow2,
@@ -846,6 +873,7 @@ def paged_attn_decode_v1_per_token_quant(
             k_scale.stride(0),
             k_scale.stride(1),
             k_scale.stride(2),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
@@ -883,6 +911,9 @@ def paged_attn_decode_v2_per_token_quant(
     #TODO: Add Doc
     """
 
+    use_int64_offsets = _needs_int64_offsets(key_cache) or _needs_int64_offsets(
+        value_cache
+    )
     num_seqs = query.shape[0]
     num_q_heads = query.shape[1]
     kv_blk_sz = key_cache.shape[2]
@@ -942,6 +973,7 @@ def paged_attn_decode_v2_per_token_quant(
             k_scale.stride(0),
             k_scale.stride(1),
             k_scale.stride(2),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             KV_BLK_SZ=kv_blk_sz,
             KV_BLK_SZ_POW2=kv_blk_sz_pow2,
@@ -1011,6 +1043,7 @@ def paged_attn_decode_v2_per_token_quant(
             k_scale.stride(0),
             k_scale.stride(1),
             k_scale.stride(2),
+            USE_INT64_OFFSETS=use_int64_offsets,
             compute_type=compute_type,
             HEAD_SZ=head_sz,
             HEAD_SZ_POW2=head_sz_pow2,
