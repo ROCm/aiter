@@ -895,7 +895,21 @@ def _mla_sparse_prefill_native(
 
                 splits = 1
                 query_heads = q.size(0) * q.size(1)
-                if num_kv_splits is None and q.size(2) % 256 == 0 and query_heads <= 8192:
+                decode_layout = (
+                    num_kv_splits is None
+                    and q.shape[1:] == (64, 512)
+                    and kv_indices_prefix.numel() in (0, 512 * q.size(0))
+                    and kv_indices_extend.numel() == 128 * q.size(0)
+                )
+                pipeline_decode = decode_layout and (
+                    q.size(0) in (64, 96, 128, 192, 256)
+                    or (q.size(0) in (16, 32, 48) and not kv_indices_prefix.numel())
+                )
+                kv64_decode = decode_layout and q.size(0) in (320, 384, 448, 512)
+                if (
+                    not pipeline_decode and num_kv_splits is None
+                    and q.size(2) % 256 == 0 and query_heads <= 8192
+                ):
                     entries = kv_indices_prefix.numel() + kv_indices_extend.numel()
                     short_context = query_heads >= 3072 and entries <= q.size(0) * 256
                     splits = 4 if query_heads > 4096 or short_context else 8
@@ -922,13 +936,13 @@ def _mla_sparse_prefill_native(
                     build_tiled_sparse_mla(
                         q.device.index, q.size(2), q.size(1), 4, splits,
                         optimized_merge=q.size(0) <= 128 and q.size(1) == 64 and q.size(2) == 512,
-                        pipelined_prefill=(
+                        pipelined_prefill=pipeline_decode or (
                             num_kv_splits is None and splits == 1
                             and q.size(0) == 256 and q.size(1) == 64 and q.size(2) == 512
                             and kv_indices_prefix.numel() == 256 * 640
                             and kv_indices_extend.numel() == 256 * 128
                         ),
-                        optimized_prefill=(
+                        optimized_prefill=kv64_decode or (
                             num_kv_splits is None and splits == 1
                             and q.size(1) == 64 and q.size(2) == 512
                             and kv_indices_extend.numel() == q.size(0) * 128
