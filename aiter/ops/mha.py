@@ -263,15 +263,32 @@ def _dense_on_gfx950():
     return get_gfx_runtime() == "gfx950"
 
 
+@torch.compiler.assume_constant_result
+def _dense_on_gfx942():
+    return get_gfx_runtime() == "gfx942"
+
+
 def _use_dense_flydsl():
-    return _FLYDSL_AVAILABLE and _dense_on_gfx950()
+    return _FLYDSL_AVAILABLE and (_dense_on_gfx950() or _dense_on_gfx942())
+
+
+def _dense_triton_compat():
+    # gfx942 always exposes the same dense API, including LSE and dropout.
+    return not _dense_on_gfx942() and not ENABLE_CK
+
+
+def _is_dense_fp8(q):
+    dtype = torch.float8_e4m3fnuz if _dense_on_gfx942() else torch.float8_e4m3fn
+    return q.dtype == dtype
 
 
 def _supports_dense_flydsl(q, v):
     return (
         _use_dense_flydsl()
-        and q.dtype
-        in (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn)
+        and (
+            q.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            or _is_dense_fp8(q)
+        )
         and (
             (q.size(-1) <= 256 and v.size(-1) <= 256)
             or (
@@ -281,6 +298,26 @@ def _supports_dense_flydsl(q, v):
             )
         )
     )
+
+
+def _gfx942_fwd_backend(q, v, causal, descales):
+    """Prefer measured v3 paths, subject to the usual ASM capability check."""
+    b, sq, h, d = q.shape
+    _, sk, hk, dv = v.shape
+    if not sk:
+        return "flydsl"
+    if _is_dense_fp8(q):
+        # Causal ASM fails accuracy. Only scalar descales qualify.
+        scalar = all(s is not None and s.shape == (1,) for s in descales)
+        return "asm" if scalar and not causal else "flydsl"
+    if q.dtype != torch.bfloat16:
+        return "flydsl"
+    if d == dv == 128 and sq == sk:
+        if sq <= 512 and (causal or (b * h <= 16 and h > hk)):
+            return "flydsl"
+        if causal and sq >= 4096 and sq % 128 == 0:
+            return "flydsl"
+    return "asm"
 
 
 def _gfx950_bf16_fwd_backend(
@@ -396,7 +433,7 @@ def mha_fwd(
     signed_scores: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     if signed_scores and not _use_dense_flydsl():
-        raise ValueError("signed dropout scores require gfx950 FlyDSL")
+        raise ValueError("signed dropout scores require gfx942 or gfx950 FlyDSL")
     # Keep aliases visible to Inductor. A custom op cannot both mutate a
     # supplied buffer and return that same tensor as a fresh result.
     compiled = torch.compiler.is_compiling()
@@ -446,6 +483,8 @@ def _dispatch_mha_fwd(*args, **kwargs):
         from .flydsl.fmha_kernels import flydsl_mha_fwd
 
         return flydsl_mha_fwd(*args, **kwargs)
+    if _dense_on_gfx942():
+        raise RuntimeError("gfx942 dense attention requires FlyDSL")
     return _mha_fwd_ck(*args, **kwargs)
 
 
@@ -2073,6 +2112,8 @@ def _dispatch_mha_bwd(*args, **kwargs):
         from .flydsl.fmha_kernels import flydsl_mha_bwd
 
         return flydsl_mha_bwd(*args, **kwargs)
+    if _dense_on_gfx942():
+        raise RuntimeError("gfx942 dense attention backward requires FlyDSL")
     return _mha_bwd_ck(*args, **kwargs)
 
 
@@ -2516,7 +2557,7 @@ def fmha_v3_varlen_bwd(
 
 
 def _reject_sink_autograd(entry, bwd_entry, grad_enabled, sink_ptr, q, k, v):
-    """Only the gfx950 dense backward can return a sink gradient to autograd."""
+    """The dense FlyDSL backward can return a sink gradient to autograd."""
     if (
         sink_ptr is not None
         and entry == "flash_attn_func"
@@ -2901,11 +2942,12 @@ def _flash_attn_forward(
     _validate_cu("cu_seqlens_kv", cu_seqlens_kv)
 
     assert num_splits >= 0, f"num_splits must be >= 0 (0=auto), got {num_splits}"
-    # Keep the original dispatch on other architectures and when FlyDSL is
-    # unavailable. A rejected preference falls through to the dense kernel.
+    # A rejected preference falls through to the dense kernel.
     preferred = None
     empty_lse = None
-    if _supports_dense_flydsl(q, v):
+    if _dense_on_gfx942():
+        preferred = _gfx942_fwd_backend(q, v, causal, (q_descale, k_descale, v_descale))
+    elif _supports_dense_flydsl(q, v):
         if seqlen_k == 0:
             # Keep normal argument validation, output and RNG handling in
             # Dense. Allocate the public LSE once, without a backend rewrite.
@@ -3059,7 +3101,7 @@ def _flash_attn_forward(
         )
     elif (
         preferred is not None
-        and q.dtype == torch.float8_e4m3fn
+        and _is_dense_fp8(q)
         and q_descale is not None
         and k_descale is not None
         and v_descale is not None
@@ -3113,7 +3155,9 @@ def _flash_attn_forward(
             v_descale,
             sink_ptr,
             None,
-            signed_scores=preferred is not None and not ENABLE_CK and return_softmax,
+            signed_scores=preferred is not None
+            and _dense_triton_compat()
+            and return_softmax,
         )
     if empty_lse is not None:
         softmax_lse = empty_lse
@@ -3669,7 +3713,7 @@ class FlashAttnFunc(torch.autograd.Function):
             )
             ctx.use_flydsl = _use_dense_flydsl()
             # The CK-free empty-KV zero is a constant, even with a sink.
-            ctx.use_dlse = return_lse and (k.size(1) != 0 or ENABLE_CK)
+            ctx.use_dlse = return_lse and (k.size(1) != 0 or not _dense_triton_compat())
             ctx.head_size_v_og = head_size_v_og
             ctx.dropout_p = dropout_p
             ctx.softmax_scale = softmax_scale
@@ -3685,7 +3729,7 @@ class FlashAttnFunc(torch.autograd.Function):
         if return_lse:
             result.append(softmax_lse)
         if return_softmax:
-            result.append(None if not ENABLE_CK and not dropout_p else S_dmask)
+            result.append(None if _dense_triton_compat() and not dropout_p else S_dmask)
 
         return result[0] if len(result) == 1 else tuple(result)
 
@@ -3899,6 +3943,9 @@ def flash_attn_func(
 ):
     """dropout_p should be set to 0.0 during evaluation
 
+    On gfx942, dense attention selects ASM v3 or FlyDSL for either value
+    of ENABLE_CK. The scaled FP8 path accepts E4M3 FNUZ and returns BF16.
+
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
     Triton-style dropout scores and empty-KV LSE. Symmetric BF16 OPUS
@@ -3983,10 +4030,10 @@ def flash_attn_func(
     # The dedicated FP8 and gfx1250 kernels bypass FlashAttnFunc autograd.
     is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, k, v])
     dense_flydsl = _supports_dense_flydsl(q, v)
-    use_dense_dispatch = ENABLE_CK or dense_flydsl
+    use_dense_dispatch = dense_flydsl or not _dense_triton_compat()
     if (
         dense_flydsl
-        and q.dtype == torch.float8_e4m3fn
+        and _is_dense_fp8(q)
         and _has_any_descale
         and not is_grad
         and not dropout_p
@@ -6021,7 +6068,7 @@ def flash_attn_fp8_pertensor_func(
     sink_ptr=None,
 ):
     if (
-        not ENABLE_CK
+        _dense_triton_compat()
         and sink_ptr is None
         and _supports_dense_flydsl(q, v)
         and q.dtype == torch.float8_e4m3fn
@@ -6046,7 +6093,7 @@ def flash_attn_fp8_pertensor_func(
             True,
         )
         return out
-    if not ENABLE_CK and sink_ptr is None:
+    if _dense_triton_compat() and sink_ptr is None:
         from .triton.attention.mha_v3 import (
             flash_attn_func as flash_attn_func_v3_triton,
         )
