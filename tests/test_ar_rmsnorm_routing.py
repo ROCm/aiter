@@ -64,8 +64,14 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
         (False, CAP + 1, 6144, False, True, "lamport"),
         (False, 16, 6144, False, False, "lamport"),
         (False, 16, 4096, False, True, "gluon_fused"),  # power-of-2 hidden
-        (False, 340, 6152, False, True, "gluon_norm"),  # not a Lamport hidden
-        (False, 341, 6152, False, True, "custom_fused"),  # past 4 MiB
+        (False, 213, 2880, False, False, "lamport"),  # a ragged row, one-shot
+        (False, 214, 2880, False, False, "split"),  # past it: main's route
+        (False, 256, 2880, False, True, "gluon_norm"),
+        (True, 256, 2880, False, False, "split"),
+        (False, 340, 6152, False, True, "gluon_norm"),  # ragged, past the one-shot
+        (False, 341, 6152, False, True, "lamport"),  # past 4 MiB, the LL range
+        (False, 728, 2880, False, False, "split"),
+        (False, 729, 2880, False, False, "lamport"),
         (True, 1, 6144, False, True, "gluon_norm"),
         (True, CAP + 1, 6144, False, True, "lamport"),
         (True, 16, 6144, True, True, "lamport"),  # only Lamport has the bf16 out
@@ -74,7 +80,7 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
         (True, 682, 6144, False, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
         (True, 683, 6144, False, True, "custom_fused"),
         (True, 513, 8192, False, True, "split"),
-        (True, 341, 6152, False, True, "split"),
+        (True, 341, 6152, False, True, "lamport"),
     ],
 )
 def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
@@ -85,6 +91,7 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         disabled=False,
         has_old_arch_fused_kernels=False,
         _is_gfx1250=True,
+        world_size=4,
         _lamport_max_bytes=8 << 20,
         _fly_rms=None,
         should_custom_ar=lambda *args: True,
@@ -98,6 +105,7 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
     for name in (
         "can_fuse_ar_rms",
         "should_fuse_ar_rms",
+        "can_lamport_ar_rms",
         "should_lamport_ar_rms",
         "should_fly_allreduce_rmsnorm",
     ):
@@ -170,8 +178,13 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         (1, 6144, False, "lamport"),
         (682, 6144, False, "lamport"),  # 8 MiB, the TP4 Lamport cap
         (683, 6144, False, "split"),
-        (16, 2880, True, "gluon"),  # not a Lamport hidden
-        (16, 2880, False, "split"),
+        (16, 2880, True, "lamport"),  # a row that is not whole waves of packs
+        (213, 2880, True, "lamport"),  # 1278 KiB of inbox: the TP4 one-shot
+        (214, 2880, True, "gluon"),  # above it a ragged row keeps main's route
+        (214, 2880, False, "split"),
+        (729, 2880, True, "lamport"),  # past the LL range
+        (16, 12288, True, "gluon"),  # not a Lamport hidden
+        (16, 12288, False, "split"),
     ],
 )
 def test_mxfp8_route(m, n, gluon, expected):
@@ -180,10 +193,12 @@ def test_mxfp8_route(m, n, gluon, expected):
     out = (x, x, x)
     ca = SimpleNamespace(
         disabled=False,
+        world_size=4,
         _lamport_max_bytes=8 << 20,
         lamport_fused_ar_rms_quant=Mock(return_value=out),
     )
-    ca.should_lamport_ar_rms = MethodType(CustomAllreduce.should_lamport_ar_rms, ca)
+    for name in ("can_lamport_ar_rms", "should_lamport_ar_rms"):
+        setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
     comm = SimpleNamespace(
         ca_comm=ca,
         cpu_group="group",

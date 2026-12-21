@@ -20,7 +20,7 @@ import re
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 # Fixed by the kernel: MFMA_Scale(16, 16, 128) over a 128-deep K step, a 256x256 parent
 # tile, scales gathered a 256-K block at a time (K >= 4 steps for the pipelined K loop).
