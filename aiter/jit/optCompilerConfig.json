@@ -2276,14 +2276,10 @@
     "module_fused_ar_short_conv": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/fused_ar_short_conv_pybind.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/fused_ar_short_conv.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/custom_all_reduce.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/custom_all_reduce_ext.cu'"
+            "f'{AITER_CSRC_DIR}/kernels/fused_ar_short_conv.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [
-            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
-        ],
+        "flags_extra_hip": [],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
