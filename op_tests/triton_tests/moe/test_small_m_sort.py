@@ -63,6 +63,14 @@ def test_small_m_sort_returns_fallback_without_writing_output(tokens):
     assert (output == 9).all()
 
 
+def test_small_m_sort_returns_fallback_off_gfx942(monkeypatch):
+    monkeypatch.setattr(f"{small_m_sort.__module__}.get_gfx_runtime", lambda: "gfx950")
+    ids, weights = generate_small_m_sort_inputs(8)
+    output = torch.full((8, 5120), 9, device="cuda", dtype=torch.bfloat16)
+    assert small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output) is None
+    assert (output == 9).all()
+
+
 @pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
 def test_small_m_sort_rejects_bad_output_before_writing():
     ids = torch.zeros(8, 6, device="cuda", dtype=torch.int32)
