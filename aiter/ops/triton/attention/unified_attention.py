@@ -1,5 +1,6 @@
 # The kernels in this file are adapted from vLLM:
 # https://github.com/vllm-project/vllm/blob/main/vllm/attention/ops/triton_unified_attention.py
+import math
 import os
 from typing import NamedTuple
 
@@ -18,6 +19,7 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_sms
+from aiter.ops.triton.utils.fused_splitk import split_counters
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
@@ -253,6 +255,8 @@ class _UAParams(NamedTuple):
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
     deterministic: bool = False  # batch-invariant decode, see unified_attention
+    block_skip_threshold: float = 0.0  # BLASST; 0 when the call cannot skip
+    skip_counter: torch.Tensor | None = None
 
 
 def gfx950_gluon_supported(
@@ -748,6 +752,8 @@ def unified_attention(
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
     bidirectional_query_block: bool = False,
+    block_skip_threshold: float = 0.0,
+    skip_counter: torch.Tensor | None = None,
 ):
     """Paged attention over a ragged batch.
 
@@ -757,6 +763,15 @@ def unified_attention(
     never from the batch (sequence count, longest KV length, CU occupancy), and
     the KV range is not split. Only decode (max_seqlen_q == 1) on gfx950 and
     gfx942 is supported.
+
+    With block_skip_threshold > 0 (BLASST, arXiv:2512.12087), a prefill without a
+    sliding window that routes to the 2D kernel runs the Triton kernel and skips
+    each KV tile whose scores are, in every row, below the running row maximum
+    by more than log(block_skip_threshold). The output is then approximate.
+    Calibrate the threshold for the model, the sequence length and the tile
+    size. All other calls ignore the threshold, except that backend="gluon" with
+    a threshold that applies raises ValueError. skip_counter (int64 [2]) adds
+    [tiles visited, tiles skipped] of each skipping call.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
@@ -776,6 +791,7 @@ def unified_attention(
         # on it cannot follow the batch.
         max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K
 
+    backend_arg = backend
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
     backend = backend.lower()
@@ -955,6 +971,25 @@ def unified_attention(
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
         deterministic=deterministic,
     )
+
+    # BLASST runs on the Triton 2d kernel for a prefill without a sliding window.
+    # Every other call ignores the threshold and is exact.
+    if (
+        block_skip_threshold > 0
+        and not params.all_decode
+        and params.sliding_window <= 0
+        and not deterministic
+        and use_2d_kernel(params, "triton")
+    ):
+        if (backend_arg or "").lower() == "gluon":
+            raise ValueError("block_skip_threshold needs backend='triton'")
+        if skip_counter is not None:
+            assert skip_counter.dtype == torch.int64 and skip_counter.shape == (2,)
+            assert skip_counter.is_contiguous() and skip_counter.device == q.device
+        backend = "triton"
+        params = params._replace(
+            block_skip_threshold=block_skip_threshold, skip_counter=skip_counter
+        )
 
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
@@ -1316,6 +1351,8 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_2d", params, backend="triton")
+    # waves_per_eu of the BLASST launch, when the entry gives one
+    block_skip_waves_per_eu = config.pop("block_skip_waves_per_eu", None)
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
@@ -1333,6 +1370,17 @@ def _unified_attention_2d_triton(params: _UAParams):
         total_num_q_blocks = params.num_seqs
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
+
+    blasst = {}
+    if params.block_skip_threshold > 0:
+        if block_skip_waves_per_eu is not None:
+            config["waves_per_eu"] = block_skip_waves_per_eu
+        blasst = {
+            "ENABLE_BLOCK_SKIP": True,
+            "log2_threshold": math.log2(params.block_skip_threshold),
+            "sched_counter_ptr": split_counters(params.q.device),
+            "skip_counter_ptr": params.skip_counter,
+        }
 
     kernel_unified_attention[
         (
@@ -1390,6 +1438,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        **blasst,
         **config,
         enable_fp_fusion=True,
     )

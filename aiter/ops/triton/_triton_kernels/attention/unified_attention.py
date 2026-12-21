@@ -32,6 +32,14 @@ def apply_softcap(S, x):
 
 
 @triton.jit
+def blasst_tile_elided(S, M, log2_threshold, BLOCK_M: tl.constexpr):
+    """True when every row's tile max is below its prior running max M by more
+    than the threshold (BLASST, arXiv:2512.12087)."""
+    skip = (tl.max(S, axis=1) - M) < log2_threshold
+    return tl.sum(skip.to(tl.int32)) == BLOCK_M
+
+
+@triton.jit
 def find_seq_idx(
     query_start_len_ptr,
     target_idx,
@@ -89,6 +97,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "ENABLE_BLOCK_SKIP",
     ],
 )
 
@@ -921,7 +930,17 @@ def initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx):
 
 @triton.jit
 def attention_loop(
-    pgm, kv_loader, M, L, acc, tile_start, tile_end, MASKED: tl.constexpr
+    pgm,
+    kv_loader,
+    M,
+    L,
+    acc,
+    tile_start,
+    tile_end,
+    MASKED: tl.constexpr,
+    ENABLE_BLOCK_SKIP: tl.constexpr = False,
+    log2_threshold=0.0,
+    n_elided=0,
 ):
     """Online softmax over tiles [tile_start, tile_end)."""
     cfg = pgm.cfg
@@ -932,7 +951,8 @@ def attention_loop(
         k_load = kv_loader.prepare_k_load(j, seq_offset, block_idx, tile_mask)
         v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
         K = kv_loader.load_k(k_load, pgm.q.dtype)
-        V = kv_loader.load_v(v_load, pgm.q.dtype)
+        if not ENABLE_BLOCK_SKIP:
+            V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
             seq_mask = pgm.causal_mask(seq_offset)
@@ -940,9 +960,18 @@ def attention_loop(
         if MASKED:
             S = pgm.apply_mask_qk(S, seq_offset, seq_mask)
         S = pgm.apply_score_bias(S, seq_offset)
-        P, M, L, acc = pgm.softmax_update(S, M, L, acc)
-        acc = pgm.compute_pv(P, V, acc)
-    return M, L, acc
+        if ENABLE_BLOCK_SKIP:
+            elided = blasst_tile_elided(S, M, log2_threshold, cfg.BLOCK_M)
+            n_elided += elided.to(tl.int32)
+        else:
+            elided = False
+        if not (ENABLE_BLOCK_SKIP and elided):
+            if ENABLE_BLOCK_SKIP:
+                # an elided tile never loads V
+                V = kv_loader.load_v(v_load, pgm.q.dtype)
+            P, M, L, acc = pgm.softmax_update(S, M, L, acc)
+            acc = pgm.compute_pv(P, V, acc)
+    return M, L, acc, n_elided
 
 
 @triton.jit(repr=_kernel_unified_attention_repr)
@@ -1013,6 +1042,11 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    # BLASST block skipping, 2d prefill only
+    ENABLE_BLOCK_SKIP: tl.constexpr = False,  # bool
+    log2_threshold=0.0,  # float32, runtime so a new threshold does not recompile
+    sched_counter_ptr=None,  # int32, zero on entry; None: no work ticket
+    skip_counter_ptr=None,  # int64 [tiles visited, tiles elided]
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1034,6 +1068,10 @@ def kernel_unified_attention(
         "NUM_SEGMENTS_PER_SEQ > 1 needs the 3d grid",
     )
     tl.static_assert(
+        not (ENABLE_BLOCK_SKIP and (GRID_3D or ALL_DECODE)),
+        "ENABLE_BLOCK_SKIP needs the 2d prefill grid",
+    )
+    tl.static_assert(
         not SHUFFLED_KV_CACHE
         or (TILE_SIZE % K_WIDTH == 0 and BLOCK_SIZE % K_WIDTH == 0),
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
@@ -1043,6 +1081,21 @@ def kernel_unified_attention(
         q_block_global_idx = tl.program_id(0)
         kv_head_idx = tl.program_id(1)
         segm_idx = tl.program_id(2)
+    elif ENABLE_BLOCK_SKIP:
+        # Skipping makes the work per KV head data-dependent, and this grid puts
+        # all of one KV head on one XCD. Take the work from a ticket instead, so
+        # each head spreads over all XCDs, and start the largest causal blocks first.
+        num_q_blocks = tl.num_programs(1)
+        if sched_counter_ptr is not None:
+            ticket = tl.atomic_add(sched_counter_ptr, 1, sem="relaxed", scope="gpu")
+            if ticket == tl.num_programs(0) * num_q_blocks - 1:
+                tl.atomic_xchg(sched_counter_ptr, 0, sem="relaxed", scope="gpu")
+            kv_head_idx = ticket // num_q_blocks
+            q_block_global_idx = num_q_blocks - 1 - ticket % num_q_blocks
+        else:
+            kv_head_idx = tl.program_id(0)
+            q_block_global_idx = num_q_blocks - 1 - tl.program_id(1)
+        segm_idx = 0
     else:
         kv_head_idx = tl.program_id(0)
         q_block_global_idx = tl.program_id(1)
@@ -1223,14 +1276,39 @@ def kernel_unified_attention(
     )
 
     masked_tile_start = pgm.tile_start
+    n_elided = 0
     if SPLIT_UNMASKED_LOOP:
-        M, L, acc = attention_loop(
-            pgm, kv_loader, M, L, acc, pgm.tile_start, pgm.unmasked_tile_end, False
+        M, L, acc, n_elided = attention_loop(
+            pgm,
+            kv_loader,
+            M,
+            L,
+            acc,
+            pgm.tile_start,
+            pgm.unmasked_tile_end,
+            False,
+            ENABLE_BLOCK_SKIP,
+            log2_threshold,
+            n_elided,
         )
         masked_tile_start = pgm.unmasked_tile_end
-    M, L, acc = attention_loop(
-        pgm, kv_loader, M, L, acc, masked_tile_start, pgm.tile_end, True
+    M, L, acc, n_elided = attention_loop(
+        pgm,
+        kv_loader,
+        M,
+        L,
+        acc,
+        masked_tile_start,
+        pgm.tile_end,
+        True,
+        ENABLE_BLOCK_SKIP,
+        log2_threshold,
+        n_elided,
     )
+    if ENABLE_BLOCK_SKIP and skip_counter_ptr is not None:
+        n_visited = tl.maximum(pgm.tile_end - pgm.tile_start, 0)
+        tl.atomic_add(skip_counter_ptr, n_visited.to(tl.int64))
+        tl.atomic_add(skip_counter_ptr + 1, n_elided.to(tl.int64))
 
     # epilogue
     if NUM_SEGMENTS_PER_SEQ > 1:

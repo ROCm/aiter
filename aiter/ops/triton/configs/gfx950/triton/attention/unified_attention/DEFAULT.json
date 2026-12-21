@@ -262,6 +262,7 @@
       "num_warps": 4,
       "num_stages": 2,
       "waves_per_eu": 1,
+      "block_skip_waves_per_eu": 2,
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "SPLIT_UNMASKED_LOOP": true
