@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark fused RMSNorm + indexed gate + residual against eager PyTorch."""
+"""Benchmark fused RMSNorm + indexed gate + residual."""
 
 import functools
 import sys
@@ -29,11 +29,10 @@ from op_tests.triton_tests.fusions.test_fused_rmsnorm_indexed_gated_residual imp
     make,
 )
 
-_PROVIDERS = ("fused", "eager")
-# [M, N] arrays moved: fused reads residual and x and writes out. Eager also
-# writes the RMSNorm output and gathered gate, then writes/re-reads the gated
-# product before the residual add. Weight and gate tables are cache-resident.
-_ARRAYS = {"fused": 3, "eager": 9}
+_PROVIDERS = ("fused",)
+# [M, N] arrays moved: fused reads residual and x and writes out. Weight and
+# gate tables are cache-resident.
+_ARRAYS = {"fused": 3}
 _HIDDEN = 3840
 _TOKENS = (256, 1024, 4096, 16384)
 _OUT_VAL_KEYS = ["residual", "x", "weight", "gate", "indices", "out"]
@@ -47,11 +46,6 @@ def _generate_pool_inputs(M, N, G, scattered):
     return residual, x, weight, gate, indices, out
 
 
-def _eager_fn(residual, x, weight, gate, indices, out, **_):
-    normed = torch.nn.functional.rms_norm(x, (x.shape[-1],), weight, 1e-5)
-    return residual + gate[indices] * normed
-
-
 def _fused_fn(residual, x, weight, gate, indices, out, **_):
     return fused_rmsnorm_indexed_gated_residual(
         residual, x, weight, gate, indices, out=out
@@ -62,8 +56,7 @@ def bench_fn_impl(bencher, M, N, provider, metric, args):
     generate = functools.partial(_generate_pool_inputs, M, N, args.G, args.scattered)
     buffers = bencher.build_pool([generate], [_OUT_VAL_KEYS])
     memory = _ARRAYS[provider] * M * N * buffers[0]["residual"].element_size()
-    kernel = _fused_fn if provider == "fused" else _eager_fn
-    milliseconds = bencher.bench(kernel)
+    milliseconds = bencher.bench(_fused_fn)
     if metric == "time":
         return milliseconds * 1000
     if metric == "bandwidth":
@@ -128,8 +121,6 @@ def parse_args():
         choices=["all", "time", "bandwidth"],
         default="all",
     )
-    parser.add_argument("--warmup", type=int, default=25)
-    parser.add_argument("--rep", type=int, default=100)
     parser.add_argument("-print_vgpr", action="store_true", default=False)
     parser.add_argument("-o", action="store_true", default=False)
     return parser.parse_args()
