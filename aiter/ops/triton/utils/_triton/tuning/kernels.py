@@ -1052,8 +1052,6 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             block_m // ctas_m,
             block_n // ctas_n,
         )  # one CTA's share of the tile
-        if config.get("SCALE_MODE") == "block":
-            return True  # MXFP4 scales are always preshuffled
         if (M < 32) != (block_m <= 16):
             return True  # x_scales are un-shuffled below M=32: BLOCK_SIZE_M <= 16 there, >= 32 above
         if M >= 32 and (cta_m < 32 or cta_m % 32):
@@ -1106,6 +1104,7 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
 
     M, N, K = shape["M"], shape["N"], shape["K"]
     # Callers pass block scales (128-element activation groups, 128x128 weight blocks).
+    scale_mode = "block"
     x, _, w_kernel, _, x_scales, w_scales = generate_inputs(
         M, N, K, shuffle=True, x_scale_group_size=128
     )
@@ -1126,6 +1125,7 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
             config=config,
             x_scale_group_size=128,
             backend=backend,
+            scale_mode=scale_mode,
         )
 
     def should_skip(config):
@@ -1136,8 +1136,8 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
             config["BLOCK_SIZE_N"],
             config["BLOCK_SIZE_K"],
         )
-        if config["SCALE_MODE"] != "block":
-            return True  # the wrapper takes the layout of the caller's scales, block
+        if config["SCALE_MODE"] != scale_mode:
+            return True  # the wrapper takes only the layout of the inputs
         num_buffers = config["NUM_BUFFERS"]
         split_k = cdiv(K, config["NUM_KSPLIT"])
         k_tiles = cdiv(split_k, block_k)
