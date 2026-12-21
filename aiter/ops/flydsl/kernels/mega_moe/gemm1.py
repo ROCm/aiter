@@ -201,7 +201,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 if mfma_amajor
                 else mfma.call_pipe
             )
-            if const_expr(khalf):
+            if const_expr(khalf and (b_loader._w_fp8 or not m_groups)):
 
                 def load_next_k(ni, ks, _kn=spn):
                     return b_tile_loader.load_pack(w_row, ni, _kn, ks)
@@ -303,7 +303,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 a_scale_lds,
                 last,
             )
-        if const_expr(khalf):
+        if const_expr(khalf and b_loader._w_fp8):
             acc, _ = mfma.call_pipe_km(
                 final_a_load,
                 b_prev,

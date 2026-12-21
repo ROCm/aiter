@@ -2802,7 +2802,8 @@ def compile_mega_moe_stage1(
             consumer_active = has_work != fx.Int32(0)
             g1_fetch = fx.Int32(1)
             if const_expr(G2_EARLY_K > 0):
-                g1_leave = ((has_work != fx.Int32(0)) & (work_raw - shard_base >= early_thr)).select(
+                g1_leave_work = work_raw if const_expr(G1_PAIR_EN) else work
+                g1_leave = ((has_work != fx.Int32(0)) & (g1_leave_work - shard_base >= early_thr)).select(
                     fx.Int32(1), fx.Int32(0))
 
         if const_expr(SH_G2_PRE):

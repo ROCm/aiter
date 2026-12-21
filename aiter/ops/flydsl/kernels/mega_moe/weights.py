@@ -33,53 +33,62 @@ def _spec(tensor, name="", *, w_dtype="fp4"):
     return tuple(tensor.shape), dtype, tensor.device
 
 
+def validate_weight_tensor(
+    name, tensor, *, w_dtype="fp4", epr, model_dim, inter_dim, device
+):
+    """Validate one weight or scale tensor for ``w_dtype`` (used by __init__ and direct setters)."""
+    if w_dtype != "fp8":
+        return
+    rules = {
+        "w1": (_FP8_WEIGHT_DTYPES, epr * 2 * inter_dim * model_dim, True),
+        "w1_scale": (_FP8_SCALE_DTYPES, epr * 2 * inter_dim * (model_dim // 32), False),
+        "w2": (_FP8_WEIGHT_DTYPES, epr * model_dim * inter_dim, True),
+        "w2_scale": (_FP8_SCALE_DTYPES, epr * model_dim * (inter_dim // 32), False),
+    }
+    allowed, need, exact = rules[name]
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"quant='a8w8': {name} must be a torch.Tensor")
+    if not tensor.is_contiguous():
+        raise ValueError(f"quant='a8w8': {name} must be contiguous")
+    if tensor.dtype not in allowed:
+        raise ValueError(
+            f"quant='a8w8': {name} must have dtype in {allowed}, got {tensor.dtype}"
+        )
+    if tensor.device != device:
+        raise ValueError(
+            f"quant='a8w8': {name} is on {tensor.device}; expected {device}"
+        )
+    got = tensor.numel() * tensor.element_size()
+    if got != need if exact else got < need:
+        raise ValueError(
+            f"quant='a8w8': {name} has {got} bytes, expected "
+            f"{'' if exact else 'at least '}{need} (MXFP8)"
+        )
+    if tensor.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"quant='a8w8': {name} must be 16-byte aligned (data_ptr={tensor.data_ptr():#x})"
+        )
+
+
 def validate_weights(weights, *, w_dtype="fp4", epr, model_dim, inter_dim, device):
     """Validate construction weights for ``w_dtype`` before symmetric-memory setup.
 
-    For ``w_dtype == "fp8"`` (``quant="a8w8"``), validates tensor type, OCP FP8 / E8M0
+    For ``w_dtype == "fp8"`` (``quant="a8w8"``), validates tensor type, contiguity, OCP FP8 / E8M0
     dtype, device placement, byte extents (exact for weights, minimum for possibly padded
     scales), and 16-byte pointer alignment required by 128-bit weight loaders.
     """
     if w_dtype != "fp8":
         return
-    for name, tensor, allowed, need, exact in (
-        ("w1", weights[0], _FP8_WEIGHT_DTYPES, epr * 2 * inter_dim * model_dim, True),
-        (
-            "w1_scale",
-            weights[1],
-            _FP8_SCALE_DTYPES,
-            epr * 2 * inter_dim * (model_dim // 32),
-            False,
-        ),
-        ("w2", weights[2], _FP8_WEIGHT_DTYPES, epr * model_dim * inter_dim, True),
-        (
-            "w2_scale",
-            weights[3],
-            _FP8_SCALE_DTYPES,
-            epr * model_dim * (inter_dim // 32),
-            False,
-        ),
-    ):
-        if not isinstance(tensor, torch.Tensor):
-            raise TypeError(f"quant='a8w8': {name} must be a torch.Tensor")
-        if tensor.dtype not in allowed:
-            raise ValueError(
-                f"quant='a8w8': {name} must have dtype in {allowed}, got {tensor.dtype}"
-            )
-        if tensor.device != device:
-            raise ValueError(
-                f"quant='a8w8': {name} is on {tensor.device}; expected {device}"
-            )
-        got = tensor.numel() * tensor.element_size()
-        if got != need if exact else got < need:
-            raise ValueError(
-                f"quant='a8w8': {name} has {got} bytes, expected "
-                f"{'' if exact else 'at least '}{need} (MXFP8)"
-            )
-        if tensor.data_ptr() % 16 != 0:
-            raise ValueError(
-                f"quant='a8w8': {name} must be 16-byte aligned (data_ptr={tensor.data_ptr():#x})"
-            )
+    for name, tensor in zip(WEIGHT_NAMES, weights):
+        validate_weight_tensor(
+            name,
+            tensor,
+            w_dtype=w_dtype,
+            epr=epr,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            device=device,
+        )
 
 
 def weight_spec(weights, *, w_dtype="fp4"):

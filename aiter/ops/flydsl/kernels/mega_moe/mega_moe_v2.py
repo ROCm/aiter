@@ -51,6 +51,7 @@ from .weights import (
     check_forward_inputs,
     contiguous_weights,
     m31_ep8_expert_order,
+    validate_weight_tensor,
     validate_weights,
     weight_spec,
 )
@@ -476,6 +477,18 @@ class MegaMoEV2:
             yield large_m
         yield from getattr(self, "_small_m_runtimes", ())
 
+    def _validate_weight_attr(self, name: str, value) -> None:
+        if self._w_dtype == "fp8":
+            validate_weight_tensor(
+                name,
+                value,
+                w_dtype=self._w_dtype,
+                epr=self.epr,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                device=self.dev,
+            )
+
     # Weight attributes: assigning one rebinds it on every route. Callers may set
     # these directly between calls (ATOM does, per layer); bind_weights() checks
     # the binding first.
@@ -485,6 +498,7 @@ class MegaMoEV2:
 
     @_s1_w1.setter
     def _s1_w1(self, value):
+        self._validate_weight_attr("w1", value)
         self._bound_w1 = value
         for runtime in self._fused_runtimes():
             runtime._s1_w1 = value
@@ -495,6 +509,7 @@ class MegaMoEV2:
 
     @_s1_w1_scale.setter
     def _s1_w1_scale(self, value):
+        self._validate_weight_attr("w1_scale", value)
         self._bound_w1_scale = value
         for runtime in self._fused_runtimes():
             runtime._s1_w1_scale = value
@@ -505,6 +520,7 @@ class MegaMoEV2:
 
     @w2.setter
     def w2(self, value):
+        self._validate_weight_attr("w2", value)
         self._bound_w2 = value
         for runtime in self._fused_runtimes():
             runtime.w2 = value
@@ -515,6 +531,7 @@ class MegaMoEV2:
 
     @w2_scale.setter
     def w2_scale(self, value):
+        self._validate_weight_attr("w2_scale", value)
         self._bound_w2_scale = value
         for runtime in self._fused_runtimes():
             runtime.w2_scale = value
