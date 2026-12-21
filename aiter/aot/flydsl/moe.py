@@ -626,6 +626,20 @@ def compile_one_config(**job) -> dict:
     return result
 
 
+def _prepare_call(arch: str, cu_num: int) -> None:
+    # With grouped MoE on, gfx1250 calls take grouped_gemm_gfx1250_a8w4, which
+    # never queries the generated two-stage sort, so skip building its module.
+    # With AITER_USE_GROUPED_GEMM off or AITER_DISABLE_GROUPED_A8W4=1 the call
+    # may fall back to the two-stage path: preload as on other archs so forked
+    # replay workers do not each build it.
+    if is_gfx1250_family(arch):
+        from aiter.moev2.segments import grouped_gfx1250
+
+        if grouped_gfx1250.enabled():
+            return
+    _load_host_helpers(arch, cu_num)
+
+
 def _load_host_helpers(arch: str, cu_num: int) -> None:
     """Load (building if needed) the C++ module of the host-side query the
     replay calls for real, once here instead of in every worker."""
