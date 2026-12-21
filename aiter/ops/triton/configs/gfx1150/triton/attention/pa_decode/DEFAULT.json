@@ -1,28 +1,47 @@
 {
-    "dispatch": {
+    "mha_dispatch": {
         "bf16": {
-            "v1_max_partitions": 1,
-            "split_target_programs": 64,
-            "split_sizes": [1024, 512, 256, 128],
-            "split_max_partitions": 64,
-            "split_short_seq": 1024,
-            "split_short_min_programs": 16
+            "split_shapes": [[8, 8, 64, 16]],
+            "split_target_programs": 48,
+            "split_sizes": [1024, 256, 128],
+            "split_max_partitions": 8,
+            "split_max_programs": 9,
+            "split_short_seq": 384,
+            "split_short_min_programs": 1
         },
         "fp16": {
-            "v1_max_partitions": 1,
-            "split_target_programs": 64,
-            "split_sizes": [1024, 512, 256, 128],
-            "split_max_partitions": 64,
-            "split_short_seq": 1024,
-            "split_short_min_programs": 16
+            "split_shapes": [[8, 8, 64, 16]],
+            "split_target_programs": 48,
+            "split_sizes": [1024, 256, 128],
+            "split_max_partitions": 8,
+            "split_max_programs": 9,
+            "split_short_seq": 384,
+            "split_short_min_programs": 1
+        }
+    },
+    "gqa_dispatch": {
+        "bf16": {
+            "split_shapes": [[28, 4, 64, 128], [28, 4, 128, 128], [32, 8, 128, 128]],
+            "split_target_programs": 96,
+            "split_sizes": [1024, 128],
+            "split_max_partitions": 16,
+            "split_max_programs": 33,
+            "split_short_seq": 1536,
+            "split_short_min_programs": 1
+        },
+        "fp16": {
+            "split_shapes": [[28, 4, 64, 128], [28, 4, 128, 128], [32, 8, 128, 128]],
+            "split_target_programs": 96,
+            "split_sizes": [1024, 128],
+            "split_max_partitions": 16,
+            "split_max_programs": 33,
+            "split_short_seq": 1536,
+            "split_short_min_programs": 1
         }
     },
     "launch": {
         "v1_w_dot": {
             "any": {"num_stages": 1, "waves_per_eu": 3}
-        },
-        "v2_w_dot": {
-            "any": {"num_stages": 1, "num_warps": 4, "waves_per_eu": 3}
         }
     }
 }
