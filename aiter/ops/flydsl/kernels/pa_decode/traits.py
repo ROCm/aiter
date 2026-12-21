@@ -331,6 +331,7 @@ class PaDecodeCacheKey(NamedTuple):
     split_major: bool
     xcd_query_remap: int
     pages_early: bool
+    one_tile_tasks: bool
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -1039,6 +1040,21 @@ class PaDecodeSchedule:
                 )
                 >= PAGES_EARLY_MIN_TILES
             )
+        # gfx950: every planned task owns one 256-token KV tile. Under a
+        # window that is single_tile_plan. Without one, a bound of t tiles
+        # does the same when num_partitions >= t and the plan holds t slots
+        # per sequence: each sequence gets at least min(tiles,
+        # num_partitions) tasks and the remaining capacity in proportion to
+        # its tiles, as in the window case.
+        one_tile_tasks = is_gfx950 and (
+            single_tile_plan
+            or (
+                sliding_window == 0
+                and max_context_length is not None
+                and num_partitions >= context_tiles
+                and work_capacity >= num_seqs * context_tiles
+            )
+        )
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
             query_group_size=query_group_size,
@@ -1068,6 +1084,7 @@ class PaDecodeSchedule:
             split_major=split_major,
             xcd_query_remap=xcd_query_remap,
             pages_early=pages_early,
+            one_tile_tasks=one_tile_tasks,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -1514,6 +1531,13 @@ class PaDecodeTraits:
         # element offsets: with page bases they ran at 0.78-0.94x the speed
         # (ATOM-style busy calls 0.65-0.85x), warm and cold. Unstreamed
         # two-M-tile and streamed four-M-tile head-256 tiles gain from them.
+        # Below head 256 page bases pay only once a task owns more than one
+        # 256-token KV tile (1.04-1.49x; e.g. windows of 1024-8192 tokens
+        # over a few tasks a sequence, uniform 1K-32K batches of 128-256
+        # rows). Multi-query tiles whose tasks the host knows to own one
+        # tile ran 0.86-0.98x with them (short windows over many tasks,
+        # short or single bounded sequences), so they keep the offsets;
+        # head-192 tiles of more than two M-tiles still gain (1.12x).
         WIDE_KV_PAGE_BASE = (
             is_gfx950
             and (kv_dtype == fx.BFloat16)
@@ -1525,6 +1549,11 @@ class PaDecodeTraits:
             and not BF16_DECODE_NT_KV
             and not BF16_MTP_FUSED
             and not (STREAM_KV and M_TILES == 2 and head_dim == 256)
+            and not (
+                cache_key.one_tile_tasks
+                and query_length > 1
+                and (head_dim <= 128 or (head_dim < 256 and M_TILES <= 2))
+            )
         )
         # Their head-512/1024 multi-query tiles hold 418-479 of the 512
         # registers, and the default occupancy scheduler then issues a K load

@@ -4198,6 +4198,18 @@ def test_pa_decode_gfx950_wide_kv_page_base(
         assert (traits.query_splits > 1) == ilp
 
 
+# BF16 q4 G16 D128 tiles of 64 sequences, one KV head, 256 slots (gfx950).
+_WIDE_D128_MTP = {
+    "head_dim": 128,
+    "block_size": 128,
+    "query_length": 4,
+    "query_group_size": 16,
+    "num_kv_heads": 1,
+    "work_capacity": 256,
+    "max_context_length": 8192,
+}
+
+
 @pytest.mark.parametrize(
     "overrides, page_base, ilp, nt",
     [
@@ -4243,6 +4255,40 @@ def test_pa_decode_gfx950_wide_kv_page_base(
             False,
             False,
             id="mtp-fused",
+        ),
+        # Below head 256, multi-query tasks of one 256-token KV tile keep
+        # 64-bit element offsets (0.86-0.98x with page bases); tasks of more
+        # tiles take page bases. The host knows from the window, or from the
+        # bound when the plan has a slot for each of its tiles.
+        *(
+            pytest.param(
+                {**_WIDE_D128_MTP, **case},
+                page_base,
+                False,
+                nt,
+                id=name,
+            )
+            for name, case, page_base, nt in (
+                ("d128-window700-one-tile", {"sliding_window": 700}, False, False),
+                (
+                    "d128-window4096-two-tiles",
+                    {"sliding_window": 4096, "num_seqs": 16},
+                    True,
+                    False,
+                ),
+                (
+                    "d128-bound1024-one-tile",
+                    {"block_size": 64, "max_context_length": 1024},
+                    False,
+                    False,
+                ),
+                (
+                    "d128-bound8192-many-tiles",
+                    {"block_size": 64},
+                    True,
+                    True,
+                ),
+            )
         ),
     ],
 )
