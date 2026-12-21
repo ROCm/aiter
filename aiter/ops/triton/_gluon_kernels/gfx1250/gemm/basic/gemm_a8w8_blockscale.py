@@ -5,6 +5,7 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import depreshuffle_b
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.logger import AiterTritonLogger  # debug
@@ -798,28 +799,6 @@ _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_repr = make_kernel_repr(
     "_gemm_a8w8_blockscale_preshuffle_gfx1250_bandwidth_bound_kernel",
     _PRESHUFFLE_GLUON_REPR_KEYS,
 )
-
-
-@gluon.jit
-def depreshuffle_b(
-    smem_b_raw,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_K: gl.constexpr,
-):
-    """Unshuffle preshuffled weight tile in shared memory.
-
-    Host shuffle: (N//16, 16, K//32, 2, 16) -> permute(0, 2, 3, 1, 4)
-                  -> stored as (N//16, K*16)
-    Inverse:      (N//16, K//32, 2, 16, 16)
-                  -> permute(0, 3, 1, 2, 4)
-                  -> (N, K) then transpose to (K, N)
-    """
-    return (
-        smem_b_raw.reshape((BLOCK_SIZE_N // 16, BLOCK_SIZE_K // 32, 2, 16, 16))
-        .permute((0, 3, 1, 2, 4))
-        .reshape((BLOCK_SIZE_N, BLOCK_SIZE_K))
-        .permute((1, 0))
-    )
 
 
 @triton.heuristics(
