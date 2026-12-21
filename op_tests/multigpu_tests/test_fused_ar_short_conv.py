@@ -28,6 +28,8 @@ raise before any launch ("throws err").
 
     python3 test_fused_ar_short_conv.py           # the largest TP that fits
     python3 test_fused_ar_short_conv.py --full    # TP 2, 4 and 8
+
+On an arch outside FUSED_AR_SHORT_CONV_GFX (gfx942, gfx950) it skips.
 """
 
 import argparse
@@ -48,7 +50,11 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.ops.custom_all_reduce import launch_fused_allreduce_short_conv
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.custom_all_reduce import (
+    FUSED_AR_SHORT_CONV_GFX,
+    launch_fused_allreduce_short_conv,
+)
 from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 set_start_method("spawn", force=True)
@@ -355,6 +361,13 @@ add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=None)
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
+    gfx = get_gfx_runtime()
+    if gfx not in FUSED_AR_SHORT_CONV_GFX:
+        print(
+            "fused_allreduce_short_conv runs on "
+            f"{', '.join(FUSED_AR_SHORT_CONV_GFX)}, not {gfx}; skipping"
+        )
+        raise SystemExit(0)
     tps, _ = resolve_multigpu_args(args)
     if not tps:
         print("fused_allreduce_short_conv needs at least 2 GPUs; skipping")

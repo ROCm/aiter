@@ -5,11 +5,16 @@
 import torch
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 
 MD_NAME = "module_custom_all_reduce"
 GFX1250_MD_NAME = "module_custom_all_reduce_gfx1250"
 FUSED_AR_MHC_MD_NAME = "module_fused_ar_mhc"
 FUSED_AR_SHORT_CONV_MD_NAME = "module_fused_ar_short_conv"
+# The archs fused_allreduce_short_conv runs on. It takes _fa as the
+# CustomAllreduce of custom_all_reduce.cuh; on gfx1250, _fa is the class of
+# custom_all_reduce_gfx1250.cuh.
+FUSED_AR_SHORT_CONV_GFX = ("gfx942", "gfx950")
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
@@ -804,8 +809,15 @@ def launch_fused_allreduce_short_conv(
     same fp32 steps in a separate kernel (csrc/kernels/fused_ar_short_conv.cu).
     has_state and track_mask are bool (or uint8), one per row. reg_ptr /
     reg_bytes: the registered input buffer inp is first copied into, or 0 when
-    inp itself is registered (graph capture).
+    inp itself is registered (graph capture). Raises RuntimeError on an arch
+    outside FUSED_AR_SHORT_CONV_GFX, before any launch.
     """
+    gfx = get_gfx_runtime()
+    if gfx not in FUSED_AR_SHORT_CONV_GFX:
+        raise RuntimeError(
+            "launch_fused_allreduce_short_conv runs on "
+            f"{', '.join(FUSED_AR_SHORT_CONV_GFX)}, not {gfx}"
+        )
 
     def as_u8(mask):
         # torch.bool has no AiterDtype; other dtypes pass on for the op to reject
