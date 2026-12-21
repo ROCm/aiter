@@ -260,6 +260,40 @@ class RocmHeaderDiagnosticsTest(RocmHeaderTestCase):
         for include in (self.runtime, self.runtime / "hipccl"):
             self.assertIn(f"-isystem {include}", cuda_cflags)
 
+    def test_compiler_default_includes_are_not_passed_with_isystem(self):
+        # ROCM_HOME is /usr on a distribution ROCm install, so the ROCm include
+        # path is one the compiler searches by default, and it searches it last.
+        # -isystem moves it ahead of the C++ header directory, and libstdc++'s
+        # "#include_next <math.h>" from <cmath> then finds nothing.
+        cases = [
+            ("/usr", "-isystem /usr/include", False),
+            (str(self.runtime.parent), f"-isystem {self.runtime}", True),
+        ]
+        for rocm_home, flag, expected in cases:
+            with self.subTest(rocm_home=rocm_home):
+                with patch.object(
+                    self.cpp_extension, "ROCM_HOME", rocm_home
+                ), patch.object(
+                    self.cpp_extension, "_write_ninja_file"
+                ) as write, patch.object(
+                    self.cpp_extension, "_get_rocm_arch_flags", return_value=[]
+                ):
+                    self.cpp_extension._write_ninja_file_to_build_library(
+                        path=str(self.root / "build.ninja"),
+                        name="module_test",
+                        sources=["kernel.cu"],
+                        extra_cflags=[],
+                        extra_cuda_cflags=[],
+                        extra_ldflags=[],
+                        extra_include_paths=[],
+                        with_cuda=True,
+                        is_python_module=False,
+                        is_standalone=False,
+                        torch_exclude=True,
+                    )
+                cuda_cflags = write.call_args.kwargs["cuda_cflags"]
+                self.assertEqual(flag in cuda_cflags, expected)
+
     def test_sdk_hint_pins_full_installed_version_for_selected_trampoline(self):
         for version in ("7.2.1", "7.15.0a20261013", "7.15.0a20261013+build.42"):
             with self.subTest(version=version):
