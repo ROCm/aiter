@@ -115,11 +115,14 @@ class MegaMoEV2:
             raise ValueError("m31_rank_xor requires m31_full_a4w4")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
         # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs). "fp8": as
-        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine only) can
-        # take a call: a layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with
-        # A4W4 above a 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged.
-        if combine_wire not in ("auto", "bf16", "fp8"):
-            raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
+        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel can take a call: a
+        # layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with A4W4 above a
+        # 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged. "int4": as
+        # "fp8", and the large-input kernel compresses its combine wire to ~0.57 B/elem INT4 (int4_blockwise_1x16,
+        # wave-shared exponent + per-16 signed 7-bit log-step; uses 48 B vs 16 B per (m_block, n_block, row) in
+        # rank-local scale_stage when scale_stage=True); small-input and staged routes keep their normal wires.
+        if combine_wire not in ("auto", "bf16", "fp8", "int4"):
+            raise ValueError(f"combine_wire must be 'auto', 'bf16', 'fp8' or 'int4', got {combine_wire!r}")
         self.combine_wire = combine_wire
         if combine_wire == "bf16":
             if stage2_p2p_quant not in ("auto", "none"):
@@ -329,6 +332,7 @@ class MegaMoEV2:
                 act=self.act,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
+                combine_wire=self.combine_wire,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -658,10 +662,26 @@ class MegaMoEV2:
         # Every route writes a peer's combine input only after that peer has
         # entered the same call and reads its own before the call ends, so one
         # copy sized for the route of largest capacity serves all of them.
+        large_comb_cfg = cfg
+        if plan.fused_only and plan.large_m and self.combine_wire == "int4":
+            from .mega_moe_large_m import LargeMRuntime
+
+            large_comb_cfg = replace(
+                cfg,
+                combine_input_row_bytes=LargeMRuntime.combine_input_row_nbytes(
+                    world_size=self.world_size,
+                    model_dim=self.model_dim,
+                    inter_dim=self.inter_dim,
+                    experts=self.experts,
+                    max_tok_per_rank=self.mtpr,
+                    a_dtype=self._a_dtype,
+                    combine_wire=self.combine_wire,
+                ),
+            )
         self._combine_input = FlyDSLDispatchCombineIntraNodeOp.allocate_combine_input(
             [
-                replace(cfg, max_num_inp_token_per_rank=m)
-                for m in (self.mtpr, *self._small_m_shared)
+                large_comb_cfg,
+                *(replace(cfg, max_num_inp_token_per_rank=m) for m in self._small_m_shared),
             ]
         )
 
@@ -699,7 +719,15 @@ class MegaMoEV2:
         return FlyDSLDispatchCombineIntraNodeOp(
             self.comb_cfg,
             gm_payload_arena=None if self._bundle_plan.fused_only else self._payload_arena,
-            combine_input=self._combine_input,
+            combine_input=(
+                None
+                if (
+                    self._bundle_plan.fused_only
+                    and self._bundle_plan.large_m
+                    and self.combine_wire == "int4"
+                )
+                else self._combine_input
+            ),
         )
 
     def _staged_route(self):

@@ -469,7 +469,7 @@ def run(argv: list[str] | None = None) -> int:
     return subprocess.run(command, env=replay_env(ARCH), check=False).returncode
 
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mtpr", type=int, nargs="+", default=list(DEFAULT_MTPRS))
     parser.add_argument(
@@ -491,9 +491,9 @@ def main():
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
     # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in that builds the EP8 DSpark draft's large-input kernel (A4W4,
-    # max tokens a rank above 1024).
+    # max tokens a rank above 1024). int4: opt-in ~0.57 B/elem INT4 combine wire on large_m.
     parser.add_argument(
-        "--combine-wire", default="auto", choices=("auto", "bf16", "fp8")
+        "--combine-wire", default="auto", choices=("auto", "bf16", "fp8", "int4")
     )
     parser.add_argument(
         "--quant",
@@ -506,23 +506,23 @@ def main():
         action="store_true",
         help="compile nothing; fail on any kernel the replay needs but the cache lacks",
     )
-    args = parser.parse_args()
-    if args.check:
-        # Every launch the replay reaches must load from the cache instead of compiling.
-        os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
-    if os.environ.get("AITER_AOT_REPLAY") != "1":
-        raise SystemExit(run(sys.argv[1:]))
-    check_replay_process(ARCH)
+    return parser
+
+
+def _jobs_for_args(args: argparse.Namespace) -> list[dict]:
+    """Select production_jobs() for default CLI arguments, or default_jobs() when a custom shape/wire/act is given."""
     default_shape = (
         list(args.experts_per_rank) == list(DEFAULT_EXPERTS_PER_RANKS)
         and args.topk == TOPK
         and args.model_dim == MODEL_DIM
         and args.inter_dim == INTER_DIM
+        and args.combine_wire == "auto"
+        and args.act == "silu"
     )
     if default_shape:
         # An explicit --mtpr also applies to V4.1-Flash, M3.1 EP4 / EP8 and Muse Spark.
         default_mtprs = list(args.mtpr) == list(DEFAULT_MTPRS)
-        jobs = production_jobs(
+        return production_jobs(
             tuple(args.mtpr),
             quants=tuple(args.quant),
             world_size=args.world_size,
@@ -534,21 +534,31 @@ def main():
             m31_mtprs=M31_MTPRS if default_mtprs else tuple(args.mtpr),
             muse_spark_mtprs=MUSE_SPARK_MTPRS if default_mtprs else tuple(args.mtpr),
         )
-    else:
-        jobs = default_jobs(
-            tuple(args.mtpr),
-            tuple(args.experts_per_rank),
-            quants=tuple(args.quant),
-            world_size=args.world_size,
-            topk=args.topk,
-            model_dim=args.model_dim,
-            inter_dim=args.inter_dim,
-            swiglu_limit=args.swiglu_limit,
-            act=args.act,
-            situ_beta=args.situ_beta,
-            situ_linear_beta=args.situ_linear_beta,
-            combine_wire=args.combine_wire,
-        )
+    return default_jobs(
+        tuple(args.mtpr),
+        tuple(args.experts_per_rank),
+        quants=tuple(args.quant),
+        world_size=args.world_size,
+        topk=args.topk,
+        model_dim=args.model_dim,
+        inter_dim=args.inter_dim,
+        swiglu_limit=args.swiglu_limit,
+        act=args.act,
+        situ_beta=args.situ_beta,
+        situ_linear_beta=args.situ_linear_beta,
+        combine_wire=args.combine_wire,
+    )
+
+
+def main():
+    args = _build_arg_parser().parse_args()
+    if args.check:
+        # Every launch the replay reaches must load from the cache instead of compiling.
+        os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
+    if os.environ.get("AITER_AOT_REPLAY") != "1":
+        raise SystemExit(run(sys.argv[1:]))
+    check_replay_process(ARCH)
+    jobs = _jobs_for_args(args)
     results = run_jobs_parallel(compile_one_config, jobs)
     failed = sum(result["compile_time"] is None for result in results)
     print(

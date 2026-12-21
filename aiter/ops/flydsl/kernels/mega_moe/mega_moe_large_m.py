@@ -114,6 +114,17 @@ from .weights import (
     contiguous_weights,
     weight_spec,
 )
+from .wire_int4 import (
+    INT4_STAGE_UNIT_BYTES,
+    INT4_STAGE_UNIT_GROUPS,
+    bcast_gb_even_to_pair,
+    decode_int4_x8_raw,
+    decode_step16d_f32,
+    int4_gb_nbytes,
+    int4_payload_nbytes,
+    pack_ew_to_vec4,
+    validate_int4_model_dim,
+)
 
 
 class DispatchSlot(IntEnum):
@@ -2627,8 +2638,8 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
         raise ValueError(f"BM={BM} must be divisible by NW={NW} (A-load rows / scatter rows per wave)")
     if BN // 8 > 64:
         raise ValueError(f"BN={BN} exceeds one 64-lane scatter row (BN // 8 <= 64)")
-    if p2p_quant_type == "fp8_blockwise_1x32" and g2_bf16_lds:
-        raise ValueError("fp8_blockwise_1x32 requires f32 CShuffle input (g2_bf16_lds=False)")
+    if p2p_quant_type in ("fp8_blockwise_1x32", "int4_blockwise_1x16") and g2_bf16_lds:
+        raise ValueError(f"{p2p_quant_type} requires f32 CShuffle input (g2_bf16_lds=False)")
     if (BN // NW) // 16 >= 2 and ((BN // NW) // 16) % 2 != 0:
         raise ValueError(f"per-wave subblock count must be even (BN={BN}, NW={NW})")
     is_f8 = a_dtype == "fp8"
@@ -2659,8 +2670,8 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
 
 class RetMerge(NamedTuple):
     """Byte offsets, from the rank-local scale staging buffer, of the return-merge arena (FusedStage2Knobs.ret_merge):
-    per (pair, n-block) arrival counters, per pair close counters, per (pair, n-block) 16-byte scale groups and
-    `rows` BF16 rows a pair; a pair is (remote source rank, token)."""
+    per (pair, n-block) arrival counters, per pair close counters, per (pair, n-block) scale groups (16 B FP8 or
+    48 B unified INT4 gb+ew) and `rows` BF16 rows a pair; a pair is (remote source rank, token)."""
 
     rows: int
     off_done: int
@@ -2672,21 +2683,30 @@ class RetMerge(NamedTuple):
     total: int
 
     @classmethod
-    def at(cls, spec, *, npes, mtpr, model_dim, bn):
+    def at(cls, spec, *, npes, mtpr, model_dim, bn, int4=False):
         off, rows = spec
         # Peers are indexed (source - rank - 1) mod npes: a power-of-two rank count keeps the mask.
         assert npes & (npes - 1) == 0 and mtpr & (mtpr - 1) == 0
         pairs, nb = npes * mtpr, model_dim // bn
         off_closed = off + pairs * nb * 4
         off_pscale = off_closed + pairs * 4
-        off_stage = ceildiv(off_pscale + pairs * nb * 16, 4096) * 4096
-        return cls(rows, off, off_closed, off_pscale, off_stage, 2 * model_dim, pairs * nb * 16,
-            off_stage + (npes - 1) * mtpr * rows * 2 * model_dim)
+        pscale_bytes = pairs * nb * (INT4_STAGE_UNIT_BYTES if int4 else 16)
+        off_stage = ceildiv(off_pscale + pscale_bytes, 4096) * 4096
+        return cls(
+            rows,
+            off,
+            off_closed,
+            off_pscale,
+            off_stage,
+            2 * model_dim,
+            pscale_bytes,
+            off_stage + (npes - 1) * mtpr * rows * 2 * model_dim,
+        )
 
 
-def ret_merge_offset(model_dim, bn, num_valid_max):
+def ret_merge_offset(model_dim, bn, num_valid_max, scale_bytes=16):
     """Where the return-merge arena starts: past the staged scales of any Stage2 block_m."""
-    return ceildiv((num_valid_max + 256) * (model_dim // bn) * 16, 1 << 16) << 16
+    return ceildiv((num_valid_max + 256) * (model_dim // bn) * int(scale_bytes), 1 << 16) << 16
 
 
 # fmt: off
@@ -2744,11 +2764,13 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     p2p_cache_mod = int(p2p_cache_mod)
     scale_stage_nbytes = int(scale_stage_nbytes)
     num_n_blocks_c = N_OUT // BN
+    is_int4 = p2p_quant_type == "int4_blockwise_1x16"
+    payload_bytes = int4_payload_nbytes(N_OUT) if is_int4 else N_OUT
     mg = None
     if ret_merge:
-        assert publish and scale_stage_nbytes and epi_lean and route_i8 and topk <= 6
+        assert publish and scale_stage_nbytes and epi_lean and (route_i8 or is_int4) and topk <= 6
         assert scale_stage_nbytes <= int(ret_merge[0])
-        mg = RetMerge.at(ret_merge, npes=npes, mtpr=max_tok, model_dim=N_OUT, bn=BN)
+        mg = RetMerge.at(ret_merge, npes=npes, mtpr=max_tok, model_dim=N_OUT, bn=BN, int4=is_int4)
 
     def _mg_index(t, rank):
         pe = t >> fx.Int32(log2_max_tok)
@@ -2768,13 +2790,18 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         # Bit k of the mask is slot k below the row's own slot, slot k + 1 from it on.
         return ntot, (low < s).select(low, s)
     if scale_stage_nbytes:
-        assert publish and p2p_quant_type == "fp8_blockwise_1x32"
-        # Row scales: N_OUT // 32 bytes at N_OUT, sent as 16-byte groups up to the end of the row.
-        scale_groups = (int(p2p_row_nbytes) - N_OUT) // 16
-        assert num_n_blocks_c * (BN // 32) == 16 * num_n_blocks_c and num_n_blocks_c <= scale_groups <= 64
-        assert (N_OUT + scale_groups * 16) % 128 == 0
+        assert publish and p2p_quant_type in ("fp8_blockwise_1x32", "int4_blockwise_1x16")
+        scale_groups = (int(p2p_row_nbytes) - payload_bytes) // 16
+        if is_int4:
+            # INT4 metadata: 32 B gb per 512-col block (2 x 16 B) + 16 B ew group (up to 16 blocks).
+            assert num_n_blocks_c <= 16 and scale_stage_nbytes % INT4_STAGE_UNIT_BYTES == 0
+            assert 2 * num_n_blocks_c + 1 <= scale_groups <= 64
+        else:
+            # Row scales: N_OUT // 32 bytes at N_OUT, sent as 16-byte groups up to the end of the row.
+            assert num_n_blocks_c * (BN // 32) == 16 * num_n_blocks_c and num_n_blocks_c <= scale_groups <= 64
+        assert (payload_bytes + scale_groups * 16) % 128 == 0
         # The closing unit addresses the scale lines in 16-byte groups.
-        assert N_OUT % 16 == 0 and int(p2p_row_nbytes) % 16 == 0
+        assert payload_bytes % 16 == 0 and int(p2p_row_nbytes) % 16 == 0
 
     def _meta(lds_base_i32):
         return Stage2Meta(lds_base_i32, lds_packed_off, lds_weight_off, lds_peer_off, lds_flag_off)
@@ -2788,16 +2815,50 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         if const_expr(meta_row0 == 0):
             comm_ops.fence_agent_acquire()
         meta = _meta(lds_base_i32).rows_from(meta_row0)
-        # One 16-byte scale group per unit; masked lanes read past the stage's bound.
-        stage_buf = ptr_buf_tensor(addr_scale_stage, fx.Int32, unit_elems=4, num_records_bytes=scale_stage_nbytes)
-        lane_has_scales = lane < fx.Int32(num_n_blocks_c)
         groups = []
         mg_sends = []
-        for row_iter in range_constexpr(rows // NW):
-            row = wave + fx.Int32(row_iter * NW)
-            group = (m_block_idx * fx.Int32(num_n_blocks_c) + lane) * fx.Int32(BM) + row
-            group = lane_has_scales.select(group, fx.Int32(ceildiv(scale_stage_nbytes, 16)))
-            groups.append(buf_copy_load(stage_buf, group, unit_elems=4))
+        if const_expr(is_int4):
+            # Opaque per-unit lane keeps stage-load indices out of GEMM1/GEMM2 live ranges.
+            lane_i4 = lane + (m_block_idx < fx.Int32(0)).select(m_block_idx, fx.Int32(0))
+            stage_buf = ptr_buf_tensor(addr_scale_stage, fx.Int32, unit_elems=4, num_records_bytes=scale_stage_nbytes)
+            # One dwordx4 load/row: lanes 0..2*nb-1 fetch gb halves (groups 0, 1); lanes 32..32+nb-1 fetch ew (group 2).
+            lane_is_gb = lane_i4 < fx.Int32(2 * num_n_blocks_c)
+            lane_is_ew = (lane_i4 >= fx.Int32(32)) & (lane_i4 < fx.Int32(32 + num_n_blocks_c))
+            lane_has = lane_is_gb | lane_is_ew
+            nb_sel = lane_is_ew.select(lane_i4 - fx.Int32(32), lane_i4 >> fx.Int32(1))
+            sub_sel = lane_is_ew.select(fx.Int32(2), lane_i4 & fx.Int32(1))
+            is_ew_dst = lane_i4 == fx.Int32(2 * num_n_blocks_c)
+
+            def _pack_int4_stage_group(raw_val):
+                # Mask non-gb/non-ew_dst lanes to 0 so padding lanes (e.g. lanes 33..39 at D=8192) transmit zeros.
+                ew_vec = pack_ew_to_vec4(fx.Int32(raw_val[0]), base_lane=32)
+                return Vec.from_elements(
+                    [
+                        is_ew_dst.select(ew_vec[i], lane_is_gb.select(raw_val[i], fx.Int32(0)))
+                        for i in range_constexpr(4)
+                    ],
+                    fx.Int32,
+                )
+
+            raw_loads = []
+            for row_iter in range_constexpr(rows // NW):
+                row = wave + fx.Int32(row_iter * NW)
+                grp = (
+                    (m_block_idx * fx.Int32(num_n_blocks_c) + nb_sel) * fx.Int32(BM) + row
+                ) * fx.Int32(INT4_STAGE_UNIT_GROUPS) + sub_sel
+                grp = lane_has.select(grp, fx.Int32(scale_stage_nbytes // 16))
+                raw_loads.append(Vec(buf_copy_load(stage_buf, grp, unit_elems=4)))
+            for row_iter in range_constexpr(rows // NW):
+                groups.append(_pack_int4_stage_group(raw_loads[row_iter]))
+        else:
+            # One 16-byte scale group per unit; masked lanes read past the stage's bound.
+            stage_buf = ptr_buf_tensor(addr_scale_stage, fx.Int32, unit_elems=4, num_records_bytes=scale_stage_nbytes)
+            lane_has_scales = lane < fx.Int32(num_n_blocks_c)
+            for row_iter in range_constexpr(rows // NW):
+                row = wave + fx.Int32(row_iter * NW)
+                group = (m_block_idx * fx.Int32(num_n_blocks_c) + lane) * fx.Int32(BM) + row
+                group = lane_has_scales.select(group, fx.Int32(ceildiv(scale_stage_nbytes, 16)))
+                groups.append(buf_copy_load(stage_buf, group, unit_elems=4))
         vec = int(epi_lean) >= 2 and mg is None
         if const_expr(vec):
             # Lane l decodes row (wave + l * NW) once: its peer base and first scale group (out of bounds when invalid).
@@ -2809,7 +2870,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             peer_lo_l, peer_hi_l = meta.peer_pair(valid_l.select(pe_l, fx.Int32(0)))
             group0_l = valid_l.select(
                 ((t_l & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s_l) * fx.Int32(p2p_row_nbytes // 16)
-                + fx.Int32(N_OUT // 16),
+                + fx.Int32(payload_bytes // 16),
                 fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
             )
             lane_group = (lane < fx.Int32(scale_groups)).select(lane, fx.Int32(ceildiv(_comb_inp_nbytes, 16)))
@@ -2832,7 +2893,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             valid = (t < fx.Int32(_recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
             dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
             peer_base = fx.Int64(fx.rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
-            # 16-byte scale groups of the peer's rows (p2p_row_nbytes and N_OUT are multiples of 16).
+            # 16-byte scale groups of the peer's rows (p2p_row_nbytes and payload_bytes are multiples of 16).
             dst = ptr_buf_tensor(peer_base, fx.Int32, unit_elems=4, num_records_bytes=_comb_inp_nbytes)
             group = groups[row_iter]
             if const_expr(mg is not None):
@@ -2846,20 +2907,43 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 mg_send = mg_row & (fx.Int32(fx.rocdl.readfirstlane(T.i32, mg_prev)) == mg_ntot - fx.Int32(1))
                 if mg_send & (lane == fx.Int32(0)):
                     comm_ops.atomic_add_agent(mg_closed, fx.Int32(0) - mg_ntot)
-                mg_group = buf_copy_load(
-                    ptr_buf_tensor(addr_scale_stage + fx.Int64(mg.off_pscale), fx.Int32, unit_elems=4,
-                        num_records_bytes=mg.pscale_bytes),
-                    (mg_send & lane_has_scales).select(_mg_index(t, rank) * fx.Int32(num_n_blocks_c) + lane,
-                        fx.Int32(mg.pscale_bytes // 16)),
-                    unit_elems=4, cache_modifier=p2p_cache_mod)
+                if const_expr(is_int4):
+                    mg_raw = Vec(
+                        buf_copy_load(
+                            ptr_buf_tensor(
+                                addr_scale_stage + fx.Int64(mg.off_pscale),
+                                fx.Int32,
+                                unit_elems=4,
+                                num_records_bytes=mg.pscale_bytes,
+                            ),
+                            (mg_send & lane_has).select(
+                                (_mg_index(t, rank) * fx.Int32(num_n_blocks_c) + nb_sel)
+                                * fx.Int32(INT4_STAGE_UNIT_GROUPS)
+                                + sub_sel,
+                                fx.Int32(mg.pscale_bytes // 16),
+                            ),
+                            unit_elems=4,
+                            cache_modifier=p2p_cache_mod,
+                        )
+                    )
+                    mg_group = _pack_int4_stage_group(mg_raw)
+                else:
+                    mg_group = buf_copy_load(
+                        ptr_buf_tensor(addr_scale_stage + fx.Int64(mg.off_pscale), fx.Int32, unit_elems=4,
+                            num_records_bytes=mg.pscale_bytes),
+                        (mg_send & lane_has_scales).select(_mg_index(t, rank) * fx.Int32(num_n_blocks_c) + lane,
+                            fx.Int32(mg.pscale_bytes // 16)),
+                        unit_elems=4, cache_modifier=p2p_cache_mod)
                 valid = valid & ~mg_row
                 buf_copy_store(dst, (mg_send & (lane < fx.Int32(scale_groups))).select(
-                    (dest_lid * fx.Int32(topk) + mg_s0) * fx.Int32(p2p_row_nbytes // 16) + fx.Int32(N_OUT // 16) + lane,
+                    (dest_lid * fx.Int32(topk) + mg_s0) * fx.Int32(p2p_row_nbytes // 16)
+                    + fx.Int32(payload_bytes // 16) + lane,
                     fx.Int32(ceildiv(_comb_inp_nbytes, 16))), mg_group, unit_elems=4, cache_modifier=p2p_cache_mod)
                 mg_sends.append((mg_send, dest_pe_safe, dest_lid, mg_ntot))
             # Lanes past the n-blocks send zeros so the row's scale lines are written whole.
             scale_group = (valid & (lane < fx.Int32(scale_groups))).select(
-                (dest_lid * fx.Int32(topk) + s) * fx.Int32(p2p_row_nbytes // 16) + fx.Int32(N_OUT // 16) + lane,
+                (dest_lid * fx.Int32(topk) + s) * fx.Int32(p2p_row_nbytes // 16)
+                + fx.Int32(payload_bytes // 16) + lane,
                 fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
             )
             buf_copy_store(dst, scale_group, group, unit_elems=4, cache_modifier=p2p_cache_mod)
@@ -3179,12 +3263,15 @@ def large_m_kernel_specs(
     if model_dim % s2_bn:
         raise ValueError(f"model_dim={model_dim} is not divisible by fused Stage2 BN={s2_bn}")
     p2p_quant = config.p2p_quant
-    assert p2p_quant == "fp8_blockwise_1x32", p2p_quant
+    assert p2p_quant in ("fp8_blockwise_1x32", "int4_blockwise_1x16"), p2p_quant
+    is_int4 = p2p_quant == "int4_blockwise_1x16"
+    if is_int4:
+        validate_int4_model_dim(model_dim, s2_bn)
     g2_bhoist, g2_ascale_pf, _sp, _gn, _m01, _bf = _resolve_g2_knobs(
         stage2.b_hoist, stage2.ascale_prefetch, stage2.spatial_partition, False, False
     )
-    # The P2P rows are FP8 with one E8M0 scale per 32 values.
-    row_nbytes = stage2_p2p_row_nbytes(model_dim, "fp8_blockwise_1x32")
+    # The P2P rows are FP8 (1x32 E8M0) or opt-in INT4 (1x16 shared-exponent).
+    row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant)
     if k2.row_align:
         row_nbytes = ceildiv(row_nbytes, int(k2.row_align)) * int(k2.row_align)
     # fmt: off
@@ -3253,17 +3340,27 @@ def large_m_kernel_specs(
         assert k2.skip_pad and k2.m_group and k2.ascale_lds
         s2_spec += (("g2_a_ahead", 2 if k2.a_ahead_claim_only else 1),)
     if k2.epi_lean:
-        assert p2p_quant == "fp8_blockwise_1x32"
+        assert p2p_quant in ("fp8_blockwise_1x32", "int4_blockwise_1x16")
         s2_spec += (("epi_lean", 2 if k2.epi_vec else True),)
-    if k2.route_i8:
+    if k2.route_i8 and (not is_int4 or (k2.ret_merge and getattr(k2, "ret_merge_i8", False))):
         assert k2.epi_lean
         s2_spec += (("route_i8", True),)
     if k2.meta_batch:
         s2_spec += (("meta_batch", True),)
     if k2.ret_merge:
-        assert k2.scale_stage and k2.epi_lean and k2.route_i8 and k2.comb_tok_wait and k1.batch_rows and topk <= 6
+        assert k2.scale_stage and k2.epi_lean and (k2.route_i8 or is_int4) and k2.comb_tok_wait and k1.batch_rows and topk <= 6
         assert 2 <= int(k2.ret_merge) <= topk
-        s2_spec += (("ret_merge", (ret_merge_offset(model_dim, s2_bn, num_valid_max), int(k2.ret_merge))),)
+        s2_spec += (
+            (
+                "ret_merge",
+                (
+                    ret_merge_offset(
+                        model_dim, s2_bn, num_valid_max, INT4_STAGE_UNIT_BYTES if is_int4 else 16
+                    ),
+                    int(k2.ret_merge),
+                ),
+            ),
+        )
     if k2.unit_fresh:
         s2_spec += (("g2_fresh", 1),)
     if k2.fast_next:
@@ -3436,7 +3533,9 @@ def large_m_kernel_specs(
     )
     if k2.comb_tok_wait:
         c_spec += (("tok_wait", True),)
-    if k2.route_i8:
+    if is_int4:
+        c_spec += (("wire_int4", True),)
+    elif k2.route_i8:
         c_spec += (("route_i8", True),)
     if k2.comb_split > 1:
         c_spec += (("split", int(k2.comb_split)),)
@@ -3677,7 +3776,10 @@ def compile_mega_moe_stage1(
     ctl_words += 1 if SH else 0
     G1_W_EARLY = int(_s2.get("g1_w_early", 0))
     G1_AS_WIDE = bool(_s2.get("g1_as_wide", 0))
-    G1_FRESH = bool(_s2.get("g1_fresh", 0))
+    _C_WIRE_INT4_SPEC = bool(dict(fused_combine).get("wire_int4", False))
+    # Recompute per-unit lane address vectors under INT4 combine wire so INT4 epilogue/combine registers do not
+    # evict GEMM1/GEMM2 preheader address vectors to scratch (drops Kimi-K3 A8W4 spills 232 B -> 72 B).
+    G1_FRESH = bool(_s2.get("g1_fresh", 0)) or _C_WIRE_INT4_SPEC
     # g1_trim: a full tile with 5, 6 or 7 of its 8 16-row groups holding rows runs a body whose K-steps skip the
     # others (tile kinds 7, 8, 9); a tile of at most 64 rows is a mid or short one.
     G1_TRIM = (5, 6, 7) if _s2.get("g1_trim", 0) else ()
@@ -3753,11 +3855,16 @@ def compile_mega_moe_stage1(
     # bytes GEMM2 leaves unused.
     G2_CLASS_BYTE = 32
     G2_FAST_NEXT = bool(_s2.get("g2_fast_next", 0))
-    G2_FRESH = bool(_s2.get("g2_fresh", 0))
-    # g2_scale_stage: GEMM2 row scales go through a rank-local staging buffer (16 bytes per row and n-block,
-    # s2_scale_stage) and leave once per row from the m-block's closing unit.
+    G2_FRESH = bool(_s2.get("g2_fresh", 0)) or _C_WIRE_INT4_SPEC
+    # g2_scale_stage: GEMM2 row scales go through a rank-local staging buffer (16 B FP8 or 48 B INT4 per row
+    # and n-block, s2_scale_stage) and leave once per row from the m-block's closing unit.
     if _s2.get("g2_scale_stage", 0):
-        _emit_kw["scale_stage_nbytes"] = MAX_G2_M_BLOCKS * (int(_s2["model_dim"]) // int(_s2["BN"])) * int(_s2["BM"]) * 16
+        _unit_scale_bytes = (
+            INT4_STAGE_UNIT_BYTES if _s2["p2p_quant_type"] == "int4_blockwise_1x16" else 16
+        )
+        _emit_kw["scale_stage_nbytes"] = (
+            MAX_G2_M_BLOCKS * (int(_s2["model_dim"]) // int(_s2["BN"])) * int(_s2["BM"]) * _unit_scale_bytes
+        )
     # g2_a_uni: every GEMM2 K-step issues its A copy (no waitcnt-merge wait on the copy two steps ahead).
     if _s2.get("g2_a_uni", 0):
         _emit_kw["a_dma_uniform"] = True
@@ -3839,30 +3946,40 @@ def compile_mega_moe_stage1(
     G2_SKEWED_CHUNK = 8
     _c = dict(fused_combine)
     if not _c["blockwise"]:
-        raise ValueError("the fused combine reads the FP8 blockwise transport")
+        raise ValueError("the fused combine reads the blockwise transport")
     C_TOPK, C_MTPR = int(_c["topk"]), int(_c["max_tok"])
     C_OUT_BYTES = int(_c["combine_token_bytes"])
+    C_WIRE_INT4 = bool(_c.get("wire_int4", False))
     if int(_c["model_dim"]) != model_dim or model_dim % 256:
         raise ValueError("fused Combine model_dim must match Stage1 and tile by 256")
-    # One i32 (4 FP8 values) per lane step.
-    C_N_I32 = model_dim // 4
+    C_NB = validate_int4_model_dim(model_dim, S2_BN) if C_WIRE_INT4 else model_dim // 512
+    # One i32 per lane step: 8 INT4 values (one 512-col block per wave) or 4 FP8 values.
+    C_N_I32 = model_dim // (8 if C_WIRE_INT4 else 4)
     C_LOAD_CACHE = 19
     C_STORE_CACHE = 2
-    # Reduce unroll: 4 i32 sub-steps per lane step when the row tiles by 256 i32.
-    C_U = 4 if C_N_I32 % 256 == 0 else (2 if C_N_I32 % 128 == 0 else 1)
+    # Reduce unroll: 4 i32 sub-steps per lane step when the row tiles by 256 i32 (capped to 2 for top-16 INT4).
+    if C_WIRE_INT4:
+        C_U = 4 if C_NB % 4 == 0 and C_TOPK <= 8 else (2 if C_NB >= 2 else 1)
+    else:
+        C_U = 4 if C_N_I32 % 256 == 0 else (2 if C_N_I32 % 128 == 0 else 1)
     C_MAIN_END = (C_N_I32 // (64 * C_U)) * (64 * C_U)
     # split: `split` waves share a Combine token, each reducing its own 1/split of the row's columns, and a Combine
     # block is NUM_WAVES // split tokens. A token's reduce is one wave's serial chain of loads, so the tokens that
     # complete last (the launch ends with them) finish split times sooner.
     C_SPLIT = int(_c.get("split", 1))
     assert C_SPLIT in (1, 2, 4) and NUM_WAVES % C_SPLIT == 0
+    if C_WIRE_INT4:
+        # Each INT4 wave step covers one 512-col block; clamp split to a divisor of C_NB (same load-chain depth).
+        while C_SPLIT > 1 and C_NB % C_SPLIT != 0:
+            C_SPLIT //= 2
     C_TOK_PER_BLOCK = NUM_WAVES // C_SPLIT
     # i32 columns one wave reduces.
     C_SPAN = C_N_I32 // C_SPLIT
     if C_SPLIT > 1:
         assert C_N_I32 % (64 * C_SPLIT) == 0
-        # The largest unroll that tiles the wave's span (640 i32: 5 sub-steps, two lane steps).
-        C_U = next(u for u in (5, 4, 2, 1) if (C_SPAN // 64) % u == 0)
+        # The largest unroll that tiles the wave's span (640 i32: 5 sub-steps, two lane steps); cap top-16 INT4 at 2.
+        _u_cands = (2, 1) if (C_WIRE_INT4 and C_TOPK > 8) else (5, 4, 2, 1)
+        C_U = next(u for u in _u_cands if (C_SPAN // 64) % u == 0)
         C_MAIN_END = C_SPAN
     # tok_wait: the owner clears the per-token arrival counts before the launch gate; a Combine wave waits until
     # its token's count reaches its valid top-k slots (one per GEMM2 row closed) instead of the generation barrier.
@@ -3981,6 +4098,183 @@ def compile_mega_moe_stage1(
         c_lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=False)
         c_hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=True)
         return c_lo.shuffle(c_hi, [0, 1, 2, 3]) * c_sc
+
+    def _c_decode_int4(c_word, c_gb_raw, c_ew_lanes_k, step_u, c_valid_k, c_coef_k=None):
+        # Every lane participates in DPP; readlane with SGPR step_u avoids ds_bpermute / lgkmcnt waits.
+        gb_b = bcast_gb_even_to_pair(c_gb_raw)
+        ew_b = fx.Int32(rocdl.readlane(T.i32, c_ew_lanes_k, step_u))
+        step16d = c_valid_k.select(decode_step16d_f32(gb_b, ew_b), fx.Float32(0.0))
+        if const_expr(c_coef_k is not None):
+            step16d = step16d * c_coef_k
+        return decode_int4_x8_raw(c_word) * step16d
+
+    def _c_gain_int4(c_gain_u4, c_ec):
+        g = Vec(buf_copy_load(c_gain_u4, c_ec, fx.Int32, unit_elems=4)).bitcast(fx.BFloat16).to(fx.Float32)
+        if const_expr(C_NORM_ZERO_CENTERED):
+            g = g + Vec.filled(8, 1.0, fx.Float32)
+        return g
+
+    def _c_norm_coefs_int4(
+        c_tok, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_keep_bits, c_gain_u4, c_wts_addr, c_eps, c_ew_lanes
+    ):
+        # 0 for an invalid slot, whose weight may be NaN. Native ptr_buf_tensor loads (zero buffer_ops).
+        _gb_off = int4_payload_nbytes(model_dim)
+        c_row_i32 = c_row_nbytes >> fx.Int32(2)
+        c_oob_i8 = fx.Int32(C_TOPK) * c_row_nbytes
+        c_oob_i32 = c_oob_i8 >> fx.Int32(2)
+        even_lane = (c_lane & fx.Int32(1)) == fx.Int32(0)
+        sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
+        for j in range_constexpr(C_N_I32 // 64):
+            c_ec = c_lane + fx.Int32(j * 64)
+            words = []
+            sc_raw = []
+            for c_k in range_constexpr(C_TOPK):
+                c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+                words.append(
+                    fx.Int32(
+                        buf_copy_load(
+                            c_tok_i32,
+                            c_keep_k.select(fx.Int32(c_k) * c_row_i32 + c_ec, c_oob_i32),
+                            fx.Int32,
+                            cache_modifier=C_LOAD_CACHE,
+                        )
+                    )
+                )
+                gb_idx = (c_keep_k & even_lane).select(
+                    fx.Int32(c_k) * c_row_nbytes + fx.Int32(_gb_off) + (c_ec >> fx.Int32(1)), c_oob_i8
+                )
+                gb_b = buf_copy_load(c_tok_i8, gb_idx, fx.Int8, cache_modifier=C_LOAD_CACHE)
+                sc_raw.append(gb_b.bitcast(fx.Uint8).to(fx.Uint32).bitcast(fx.Int32))
+            g = _c_gain_int4(c_gain_u4, c_ec)
+            for c_k in range_constexpr(C_TOPK):
+                c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+                z = _c_decode_int4(words[c_k], sc_raw[c_k], c_ew_lanes[c_k], fx.Int32(j), c_keep_k) * g
+                zz = z * z
+                sumsq[c_k] = (
+                    sumsq[c_k]
+                    + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
+                    + ((zz[4] + zz[5]) + (zz[6] + zz[7]))
+                )
+        coefs = []
+        for c_k in range_constexpr(C_TOPK):
+            c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+            s = sumsq[c_k]
+            for sh in range_constexpr(6):
+                s = s + s.shuffle_xor(32 >> sh, 64)
+            w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
+            coef = w * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
+            coefs.append(c_keep_k.select(coef, fx.Float32(0.0)))
+        return coefs
+
+    def _c_accum_step_int4(
+        c_ec, U, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u4, c_keep_bits, c_ew_lanes,
+        c_coefs=None, c_gain_u4=None,
+    ):
+        # Single bounded native ptr_buf_tensor across all C_TOPK slots (4 SGPRs total, zero buffer_ops).
+        _gb_off = int4_payload_nbytes(model_dim)
+        c_row_i32 = c_row_nbytes >> fx.Int32(2)
+        c_oob_i8 = fx.Int32(C_TOPK) * c_row_nbytes
+        c_oob_i32 = c_oob_i8 >> fx.Int32(2)
+        even_lane = (c_lane & fx.Int32(1)) == fx.Int32(0)
+        vals = [[] for _ in range(U)]
+        sc_raw = [[] for _ in range(U)]
+        for c_k in range_constexpr(C_TOPK):
+            c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+            k_i32 = fx.Int32(c_k) * c_row_i32
+            k_gb = fx.Int32(c_k) * c_row_nbytes + fx.Int32(_gb_off)
+            if const_expr(RET_MERGE > 0):
+
+                @flyc.jit
+                def _load_k():
+                    vs = [fx.Int32(0) for _ in range_constexpr(U)]
+                    ss = [fx.Int32(0) for _ in range_constexpr(U)]
+                    if c_keep_k:
+                        for u in range_constexpr(U):
+                            col_u = c_ec + fx.Int32(u * 64)
+                            vs[u] = fx.Int32(
+                                buf_copy_load(c_tok_i32, k_i32 + col_u, fx.Int32, cache_modifier=C_LOAD_CACHE)
+                            )
+                            gb_idx = even_lane.select(k_gb + (col_u >> fx.Int32(1)), c_oob_i8)
+                            gb_b = buf_copy_load(c_tok_i8, gb_idx, fx.Int8, cache_modifier=C_LOAD_CACHE)
+                            ss[u] = gb_b.bitcast(fx.Uint8).to(fx.Uint32).bitcast(fx.Int32)
+                    return (*vs, *ss)
+
+                loaded_k = _load_k()
+                for u in range_constexpr(U):
+                    vals[u].append(loaded_k[u])
+                    sc_raw[u].append(loaded_k[U + u])
+            else:
+                for u in range_constexpr(U):
+                    col_u = c_ec + fx.Int32(u * 64)
+                    vals[u].append(
+                        fx.Int32(
+                            buf_copy_load(
+                                c_tok_i32,
+                                c_keep_k.select(k_i32 + col_u, c_oob_i32),
+                                fx.Int32,
+                                cache_modifier=C_LOAD_CACHE,
+                            )
+                        )
+                    )
+                    gb_idx = (c_keep_k & even_lane).select(k_gb + (col_u >> fx.Int32(1)), c_oob_i8)
+                    gb_b = buf_copy_load(c_tok_i8, gb_idx, fx.Int8, cache_modifier=C_LOAD_CACHE)
+                    sc_raw[u].append(gb_b.bitcast(fx.Uint8).to(fx.Uint32).bitcast(fx.Int32))
+        c_shared = []
+        if const_expr(SH):
+            for u in range_constexpr(U):
+                c_shared.append(
+                    buf_copy_load(
+                        c_out_u4, c_ec + fx.Int32(u * 64), fx.Int32, unit_elems=4, cache_modifier=_SC0_SC1_CACHE
+                    )
+                )
+        step0 = fx.Int32(rocdl.readfirstlane(T.i32, c_ec >> fx.Int32(6)))
+        for u in range_constexpr(U):
+            step_u = step0 + fx.Int32(u)
+            out_idx = c_ec + fx.Int32(u * 64)
+            c_acc = Vec.filled(8, 0.0, fx.Float32)
+            for c_k in range_constexpr(C_TOPK):
+                c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+                if const_expr(RET_MERGE > 0):
+
+                    @flyc.jit
+                    def _decode_k(acc_in):
+                        acc_out = acc_in
+                        if c_keep_k:
+                            acc_out = acc_in + _c_decode_int4(
+                                vals[u][c_k], sc_raw[u][c_k], c_ew_lanes[c_k], step_u, c_keep_k
+                            )
+                        return acc_out
+
+                    c_acc = _decode_k(c_acc)
+                else:
+                    c_acc = c_acc + _c_decode_int4(
+                        vals[u][c_k],
+                        sc_raw[u][c_k],
+                        c_ew_lanes[c_k],
+                        step_u,
+                        c_keep_k,
+                        c_coefs[c_k] if C_NORM else None,
+                    )
+            if const_expr(C_NORM):
+                c_acc = c_acc * _c_gain_int4(c_gain_u4, out_idx)
+                buf_copy_store(
+                    c_out_u4, out_idx, c_acc.to(fx.BFloat16).bitcast(fx.Int32), fx.Int32, unit_elems=4,
+                    cache_modifier=C_STORE_CACHE,
+                )
+                continue
+            c_res = c_acc.to(fx.BFloat16)
+            if const_expr(shared_add):
+                c_mine = (
+                    c_shared[u]
+                    if SH
+                    else buf_copy_load(c_out_u4, out_idx, fx.Int32, unit_elems=4)
+                )
+                c_res = (
+                    c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)
+                ).to(fx.BFloat16)
+            buf_copy_store(
+                c_out_u4, out_idx, c_res.bitcast(fx.Int32), fx.Int32, unit_elems=4, cache_modifier=C_STORE_CACHE
+            )
 
     def _c_gain(c_gain_rsrc, c_ec):
         g = Vec(buffer_load(c_gain_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32)).bitcast(fx.BFloat16)
@@ -6023,69 +6317,157 @@ def compile_mega_moe_stage1(
                 c_tok = c_claim_b * fx.Int32(C_TOK_PER_BLOCK) + c_wave // fx.Int32(C_SPLIT)
             if (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
                 c_row0 = c_comb_inp + fx.Int64(c_tok * fx.Int32(C_TOPK)) * fx.Int64(c_row_nbytes)
-                c_rsrcs = []
-                c_srsrcs = []
-                c_valid = []
-                c_eids = []
-                for c_k in range_constexpr(C_TOPK):
-                    c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
-                    c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
-                    # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
-                    c_srsrcs.append(create_buffer_resource_from_addr(
-                        c_base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
-                    c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
-                    c_eids.append(c_eid)
-                    c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
-                c_out_rsrc = create_buffer_resource_from_addr(
-                    _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
-                )
-                if const_expr(C_TOK_WAIT):
-                    c_nvalid = fx.Int32(0)
-                    for c_k in range_constexpr(C_TOPK):
-                        c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
-                    if c_lane == fx.Int32(0):
-                        comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
-                        if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
-                            if c_tok < sh_rows:
-                                comm_ops.wait_i32_until_equals(
-                                    _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)), fx.Int32(1))
-                if const_expr(RET_MERGE > 0):
-                    # The first RET_MERGE routes of a token to one remote rank came back as one row, in the lowest of
-                    # their slots.
-                    c_dest = [c_eids[c_k] // fx.Int32(fz_epr) for c_k in range_constexpr(C_TOPK)]
-                    c_first = []
-                    for c_k in range_constexpr(C_TOPK):
-                        c_before = fx.Int32(0)
-                        for c_j in range_constexpr(c_k):
-                            c_before = c_before + (c_valid[c_j] & (c_dest[c_j] == c_dest[c_k])).select(
-                                fx.Int32(1), fx.Int32(0))
-                        c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
-                            & (c_dest[c_k] != i32_rank)))
-                    c_valid = c_first
-                c_coefs = None
-                c_gain_rsrc = None
-                if const_expr(C_NORM):
-                    c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
-                    c_coefs = _c_norm_coefs(
-                        c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
-                    )
-                # U-way unrolled reducer: each lane step issues U*topk independent i32
-                # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
-                # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
-                # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
-                if const_expr(C_SPLIT > 1):
-                    for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
-                        _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
-                else:
-                    for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
-                        _c_accum_step(
-                            c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
-                        )
-                    if const_expr(C_MAIN_END < C_N_I32):
-                        for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
-                            _c_accum_step(
-                                c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                if const_expr(C_WIRE_INT4):
+                    c_lane_u = c_lane + (c_tok < fx.Int32(0)).select(c_tok, fx.Int32(0))
+                    # Wave-parallel slot validation and RetMerge deduplication into 1 SGPR (c_keep_bits),
+                    # paired with one bounded native ptr_buf_tensor spanning all C_TOPK slots (4 SGPRs).
+                    c_in_k = c_lane_u < fx.Int32(C_TOPK)
+                    c_idx_off = c_tok * fx.Int32(C_TOPK) + c_in_k.select(c_lane_u, fx.Int32(0))
+                    c_eid_l = load_at(AddrBuffer(addr_in_idx), c_idx_off, fx.Int32, 1)
+                    c_valid_l = c_in_k & (c_eid_l >= fx.Int32(0)) & (c_eid_l < fx.Int32(fz_total_experts))
+                    c_valid_bits = fx.Int64(rocdl.ballot(T.i64, c_valid_l)).to(fx.Int32)
+                    if const_expr(C_TOK_WAIT):
+                        c_nvalid = fx.Int32(fmath.ctpop(c_valid_bits))
+                        if c_lane == fx.Int32(0):
+                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                            if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
+                                if c_tok < sh_rows:
+                                    comm_ops.wait_i32_until_equals(
+                                        _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)),
+                                        fx.Int32(1),
+                                    )
+                    if const_expr(RET_MERGE > 0):
+                        c_dest_l = c_eid_l // fx.Int32(fz_epr)
+                        c_keep_l = c_valid_l
+                        for p_idx in range_constexpr(fz_npes):
+                            m_p = fx.Int64(rocdl.ballot(T.i64, c_valid_l & (c_dest_l == fx.Int32(p_idx)))).to(fx.Int32)
+                            before_p = fx.Int32(rocdl.mbcnt_lo(T.i32, m_p.ir_value(), fx.Int32(0).ir_value()))
+                            drop_p = (
+                                c_valid_l
+                                & (c_dest_l == fx.Int32(p_idx))
+                                & (fx.Int32(p_idx) != i32_rank)
+                                & (before_p > fx.Int32(0))
+                                & (before_p < fx.Int32(RET_MERGE))
                             )
+                            c_keep_l = c_keep_l & ~drop_p
+                        c_keep_bits = fx.Int64(rocdl.ballot(T.i64, c_keep_l)).to(fx.Int32)
+                    else:
+                        c_keep_bits = c_valid_bits
+                    c_row0_u = _wave_uniform_i64(c_row0)
+                    c_tok_bytes = fx.Int32(C_TOPK) * c_row_nbytes
+                    c_tok_i32 = ptr_buf_tensor(c_row0_u, fx.Int32, num_records_bytes=c_tok_bytes)
+                    c_tok_i8 = ptr_buf_tensor(c_row0_u, fx.Int8, num_records_bytes=c_tok_bytes)
+                    c_out_u4 = ptr_buf_tensor(
+                        _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES)),
+                        fx.Int32,
+                        unit_elems=4,
+                        num_records_bytes=C_OUT_BYTES,
+                    )
+                    # Preload each slot's per-512-col ew bytes once per token (after C_TOK_WAIT), in lanes 0..C_NB-1.
+                    c_ew_lanes = []
+                    _ew_off = int4_payload_nbytes(model_dim) + int4_gb_nbytes(model_dim)
+                    c_lane_ew = c_lane_u < fx.Int32(C_NB)
+                    for c_k in range_constexpr(C_TOPK):
+                        c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
+                        ew_idx = (c_keep_k & c_lane_ew).select(
+                            fx.Int32(c_k) * c_row_nbytes + fx.Int32(_ew_off) + c_lane_u, c_tok_bytes
+                        )
+                        ew_b = buf_copy_load(c_tok_i8, ew_idx, fx.Int8, cache_modifier=C_LOAD_CACHE)
+                        c_ew_lanes.append(ew_b.bitcast(fx.Uint8).to(fx.Uint32).bitcast(fx.Int32))
+                    c_coefs = None
+                    c_gain_u4 = None
+                    if const_expr(C_NORM):
+                        c_gain_u4 = ptr_buf_tensor(
+                            c_norm_gain, fx.Int32, unit_elems=4, num_records_bytes=C_OUT_BYTES
+                        )
+                        c_coefs = _c_norm_coefs_int4(
+                            c_tok, c_lane_u, c_tok_i32, c_tok_i8, c_row_nbytes, c_keep_bits,
+                            c_gain_u4, addr_in_wts, c_norm_eps, c_ew_lanes,
+                        )
+                    if const_expr(C_SPLIT > 1):
+                        for c_ec in range(c_col0 + c_lane_u, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
+                            _c_accum_step_int4(
+                                c_ec, C_U, c_lane_u, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u4,
+                                c_keep_bits, c_ew_lanes,
+                            )
+                    else:
+                        for c_ec in range(c_lane_u, fx.Int32(C_MAIN_END), 64 * C_U):
+                            _c_accum_step_int4(
+                                c_ec, C_U, c_lane_u, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u4,
+                                c_keep_bits, c_ew_lanes, c_coefs, c_gain_u4,
+                            )
+                        if const_expr(C_MAIN_END < C_N_I32):
+                            for c_ec in range(c_lane_u + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
+                                _c_accum_step_int4(
+                                    c_ec, 1, c_lane_u, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u4,
+                                    c_keep_bits, c_ew_lanes, c_coefs, c_gain_u4,
+                                )
+                else:
+                    c_rsrcs = []
+                    c_srsrcs = []
+                    c_valid = []
+                    c_eids = []
+                    for c_k in range_constexpr(C_TOPK):
+                        c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
+                        c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
+                        # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
+                        c_srsrcs.append(create_buffer_resource_from_addr(
+                            c_base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
+                        c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
+                        c_eids.append(c_eid)
+                        c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
+                    c_out_rsrc = create_buffer_resource_from_addr(
+                        _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
+                    )
+                    if const_expr(C_TOK_WAIT):
+                        c_nvalid = fx.Int32(0)
+                        for c_k in range_constexpr(C_TOPK):
+                            c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
+                        if c_lane == fx.Int32(0):
+                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                            if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
+                                if c_tok < sh_rows:
+                                    comm_ops.wait_i32_until_equals(
+                                        _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)),
+                                        fx.Int32(1),
+                                    )
+                    if const_expr(RET_MERGE > 0):
+                        # The first RET_MERGE routes of a token to one remote rank came back as one row, in the
+                        # lowest of their slots.
+                        c_dest = [c_eids[c_k] // fx.Int32(fz_epr) for c_k in range_constexpr(C_TOPK)]
+                        c_first = []
+                        for c_k in range_constexpr(C_TOPK):
+                            c_before = fx.Int32(0)
+                            for c_j in range_constexpr(c_k):
+                                c_before = c_before + (c_valid[c_j] & (c_dest[c_j] == c_dest[c_k])).select(
+                                    fx.Int32(1), fx.Int32(0))
+                            c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
+                                & (c_dest[c_k] != i32_rank)))
+                        c_valid = c_first
+                    c_coefs = None
+                    c_gain_rsrc = None
+                    if const_expr(C_NORM):
+                        c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
+                        c_coefs = _c_norm_coefs(
+                            c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
+                        )
+                    # U-way unrolled reducer: each lane step issues U*topk independent i32
+                    # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
+                    # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
+                    # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
+                    if const_expr(C_SPLIT > 1):
+                        for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
+                            _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
+                    else:
+                        for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
+                            _c_accum_step(
+                                c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                            )
+                        if const_expr(C_MAIN_END < C_N_I32):
+                            for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
+                                _c_accum_step(
+                                    c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                                )
             if const_expr(SH):  # noqa: SIM102
                 # Every workgroup ends on one claim past the blocks: the one that draws the last of them (every
                 # other workgroup made its last shared claim and combined) rewinds the shared heads and flags for
@@ -6289,6 +6671,38 @@ class LargeMRuntime:
     # one per source token under dedup_rows (indexed_payload).
     GM_UNIT_SIZE = 128
     GM_COMPACT = True
+    _combine_wire = "fp8"
+
+    @classmethod
+    def combine_input_row_nbytes(
+        cls,
+        *,
+        world_size,
+        model_dim,
+        inter_dim,
+        experts,
+        max_tok_per_rank,
+        a_dtype="fp8",
+        combine_wire="fp8",
+    ):
+        """Byte stride per (token, slot) row of this runtime's combine wire."""
+        wire = "int4" if combine_wire == "int4" else "fp8"
+        config = select_fused_config(
+            max_tok_per_rank,
+            max_tok_per_rank,
+            world_size=world_size,
+            experts_per_rank=experts // world_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            quant=fused_quant(a_dtype),
+            combine_wire=wire,
+        )
+        row_nbytes = stage2_p2p_row_nbytes(model_dim, config.p2p_quant)
+        if config.fused_stage2.row_align:
+            row_nbytes = ceildiv(row_nbytes, int(config.fused_stage2.row_align)) * int(
+                config.fused_stage2.row_align
+            )
+        return row_nbytes
 
     @classmethod
     def indexed_payload(
@@ -6300,11 +6714,13 @@ class LargeMRuntime:
         experts,
         max_tok_per_rank,
         a_dtype="fp8",
+        combine_wire="fp8",
     ):
         """Whether the dispatch stores one payload row per (source rank, token): dedup_rows sends a token's row to a
         destination once, at row rank * mtpr + token, so the route-major rows are never written.
         """
         # The large-input config is the same for every token count.
+        wire = "int4" if combine_wire == "int4" else "fp8"
         return select_fused_config(
             1,
             max_tok_per_rank,
@@ -6313,7 +6729,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
-            combine_wire="fp8",
+            combine_wire=wire,
         ).fused_stage1.dedup_rows
 
     @classmethod
@@ -6327,6 +6743,7 @@ class LargeMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        combine_wire="fp8",
     ):
         """group_major_capacity() of this runtime's dispatch (rows of the ``a_dtype`` GEMM1 A), for a shared
         payload arena."""
@@ -6347,6 +6764,7 @@ class LargeMRuntime:
                 experts=experts,
                 max_tok_per_rank=max_tok_per_rank,
                 a_dtype=a_dtype,
+                combine_wire=combine_wire,
             ),
         )
 
@@ -6361,6 +6779,7 @@ class LargeMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        combine_wire="fp8",
     ):
         """Whether every launch ends only once every rank finished its GEMM2 (the combine's generation barrier).
 
@@ -6369,6 +6788,7 @@ class LargeMRuntime:
         storage with another route.
         """
         # The large-input config is the same for every token count.
+        wire = "int4" if combine_wire == "int4" else "fp8"
         return not select_fused_config(
             1,
             max_tok_per_rank,
@@ -6377,7 +6797,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
-            combine_wire="fp8",
+            combine_wire=wire,
         ).fused_stage2.comb_tok_wait
 
     # fmt: off
@@ -6387,7 +6807,7 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, combine_wire: str = "fp8"):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6398,9 +6818,16 @@ class LargeMRuntime:
         ``post_gemm2_rmsnorm`` / ``post_gemm2_rms_zero_centered``: MegaMoEV2's post-GEMM2 RMSNorm, whose
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
 
-        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
+        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe).
+
+        ``combine_wire``: ``"fp8"`` (default, also ``"auto"``) or ``"int4"`` (~0.57 B/elem INT4 combine wire)."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
+        if combine_wire not in ("auto", "fp8", "int4"):
+            raise ValueError(
+                f"LargeMRuntime combine_wire must be 'auto', 'fp8' or 'int4', got {combine_wire!r}"
+            )
+        self._combine_wire = "int4" if combine_wire == "int4" else "fp8"
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -6409,9 +6836,9 @@ class LargeMRuntime:
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
         ) or not large_m_layout_mtpr(
-            # This runtime sends FP8 combine rows: it is the combine_wire="fp8" instance's large-input route.
+            # This runtime sends quantized combine rows (FP8 or opt-in INT4).
             max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
-            model_dim=model_dim, inter_dim=inter_dim, quant=quant, combine_wire="fp8",
+            model_dim=model_dim, inter_dim=inter_dim, quant=quant, combine_wire=self._combine_wire,
         ):
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
@@ -6465,15 +6892,26 @@ class LargeMRuntime:
         self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
+        comb_inp_row_bytes = (
+            self.combine_input_row_nbytes(
+                world_size=self.world_size, model_dim=self.model_dim, inter_dim=self.inter_dim,
+                experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype,
+                combine_wire=self._combine_wire,
+            )
+            if self._combine_wire == "int4"
+            else 0
+        )
         # fmt: off
         self.comb_cfg = FlyDSLDispatchCombineConfig(rank=self.rank, world_size=self.world_size,
             hidden_dim=self.model_dim, max_num_inp_token_per_rank=self.mtpr, num_experts_per_rank=self.epr,
             num_experts_per_token=self.topk, combine_dtype=torch.bfloat16,
+            combine_input_row_bytes=comb_inp_row_bytes,
             dispatch_dtype=_dispatch_dtype(self._a_dtype), scale_dim=self._s1_scale_dim, scale_type_size=1,
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
             gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
-                inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype),
+                inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype,
+                combine_wire=self._combine_wire),
             max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
@@ -6745,7 +7183,7 @@ class LargeMRuntime:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
-            combine_wire="fp8",
+            combine_wire=self._combine_wire,
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
@@ -6962,11 +7400,27 @@ class LargeMRuntime:
                 )[0])
                 for config in self._bucket_configs
             ]
-            nbytes = max(spec["max_g2_m_blocks"] * (self.model_dim // spec["BN"]) * spec["BM"] * 16 for spec in specs)
+            nbytes = max(
+                spec["max_g2_m_blocks"]
+                * (self.model_dim // spec["BN"])
+                * spec["BM"]
+                * (INT4_STAGE_UNIT_BYTES if spec["p2p_quant_type"] == "int4_blockwise_1x16" else 16)
+                for spec in specs
+            )
             if nbytes >= _BUFFER_OFFSET_ABI_BYTES:
                 raise ValueError("the GEMM2 scale staging buffer exceeds the 32-bit buffer-resource ABI")
-            merge = [RetMerge.at(spec["ret_merge"], npes=self.world_size, mtpr=self.mtpr,
-                model_dim=self.model_dim, bn=spec["BN"]) for spec in specs if spec.get("ret_merge")]
+            merge = [
+                RetMerge.at(
+                    spec["ret_merge"],
+                    npes=self.world_size,
+                    mtpr=self.mtpr,
+                    model_dim=self.model_dim,
+                    bn=spec["BN"],
+                    int4=spec["p2p_quant_type"] == "int4_blockwise_1x16",
+                )
+                for spec in specs
+                if spec.get("ret_merge")
+            ]
             if merge:
                 # The staged scales, then the return-merge arena (its counters start at zero and end every launch there).
                 assert all(m == merge[0] for m in merge) and nbytes <= merge[0].off_done
@@ -7181,10 +7635,18 @@ class LargeMRuntime:
     __call__ = forward
 
     def _build_stage2_invariants(self):
-        # The P2P rows are FP8 with one E8M0 scale per 32 values (fp8_blockwise_1x32).
+        # The P2P rows follow the runtime's combine wire (FP8 1x32 E8M0 or opt-in INT4 1x16).
         comb_cfg = self.comb_cfg
         k = int(comb_cfg.num_experts_per_token)
-        row_nbytes = int(comb_cfg.hidden_dim) + int(comb_cfg.hidden_dim) // 32
+        row_nbytes = self.combine_input_row_nbytes(
+            world_size=self.world_size,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            experts=self.experts,
+            max_tok_per_rank=self.mtpr,
+            a_dtype=self._a_dtype,
+            combine_wire=self._combine_wire,
+        )
         self._g2_inv = {
             "model_dim": int(comb_cfg.hidden_dim), "experts": int(comb_cfg.num_experts_per_rank), "topk": k,
             "rank": int(comb_cfg.rank), "npes": int(comb_cfg.world_size),

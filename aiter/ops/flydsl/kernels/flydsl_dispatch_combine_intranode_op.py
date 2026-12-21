@@ -280,6 +280,9 @@ class FlyDSLDispatchCombineConfig:
     combine_dtype: torch.dtype | None = None
     combine_quant_type: str | None = None
     stage2_p2p_quant: str = "none"
+    # Optional byte stride override for shmem_comb_inp_tok when the combine wire is narrower than combine_dtype
+    # (e.g., MegaMoE large_m INT4 wire); 0 sizes by combine_token_bytes.
+    combine_input_row_bytes: int = 0
     enable_group_major: bool = False
     gm_unit_size: int = 0
     gm_scheme: str = "fixedslot"
@@ -310,6 +313,14 @@ class FlyDSLDispatchCombineConfig:
             raise ValueError("quant_type conflicts with combine_quant_type")
         self.combine_quant_type = self.combine_quant_type or self.quant_type or "none"
         self.quant_type = self.combine_quant_type
+        if self.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {self.combine_input_row_bytes}"
+            )
+        if self.combine_input_row_bytes > 0 and self.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
+            )
 
     @property
     def is_fp4(self):
@@ -802,13 +813,34 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
 
     @classmethod
+    def _full_combine_input_row_bytes(cls, cfg):
+        return max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+
+    def _check_full_combine_input_buffer(self, caller: str):
+        """Reject full-width combine paths when ``shmem_comb_inp_tok`` is sized for a narrower wire."""
+        cfg = self.cfg
+        full_row_bytes = self._full_combine_input_row_bytes(cfg)
+        if 0 < cfg.combine_input_row_bytes < full_row_bytes:
+            raise ValueError(
+                f"{caller} requires a full-width combine input buffer "
+                f"(>= {full_row_bytes} B/row for combine_dtype={cfg.combine_dtype}, "
+                f"hidden_dim={cfg.hidden_dim}), but cfg.combine_input_row_bytes="
+                f"{cfg.combine_input_row_bytes} sized shmem_comb_inp_tok for a narrower "
+                "fused wire; access shmem_comb_inp_tok directly from the fused kernel."
+            )
+
+    @classmethod
     def combine_input_numel(cls, cfg):
         """Elements of the (int16 token, float32 weight) combine input for ``cfg``."""
         k = cfg.num_experts_per_token
         mr_worst = cfg.max_recv
         # Size combine input for both sender-major and fused dest_lid*topk layouts.
         mr_worst_inp = max(mr_worst, cfg.max_num_inp_token_per_rank * k)
-        comb_tb = max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+        comb_tb = (
+            cfg.combine_input_row_bytes
+            if cfg.combine_input_row_bytes > 0
+            else cls._full_combine_input_row_bytes(cfg)
+        )
         return (mr_worst_inp * comb_tb + 1) // 2, mr_worst * k
 
     @classmethod
@@ -827,7 +859,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
 
         legacy_tb = self._legacy_token_bytes(cfg)
         disp_tb = max(cfg.dispatch_token_bytes, legacy_tb)
-        comb_tb = max(cfg.combine_token_bytes, legacy_tb)
+        comb_tb = self._full_combine_input_row_bytes(cfg)
         tok_i16_mr = (mr * disp_tb + 1) // 2  # dispatch output (dispatch_dtype)
         tok_i16_mr_worst, wts_mr_worst = self.combine_input_numel(cfg)
         tok_i16_mt = (mt * comb_tb + 1) // 2  # combine output (combine_dtype)
@@ -933,6 +965,14 @@ class FlyDSLDispatchCombineIntraNodeOp:
         if cfg.max_token_type_size < 0:
             raise ValueError(
                 f"max_token_type_size must be non-negative, got {cfg.max_token_type_size}"
+            )
+        if cfg.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {cfg.combine_input_row_bytes}"
+            )
+        if cfg.combine_input_row_bytes > 0 and cfg.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
             )
         # k <= 64: ballot only covers 64 warp lanes.
         if cfg.num_experts_per_token > 64:
@@ -1473,6 +1513,12 @@ class FlyDSLDispatchCombineIntraNodeOp:
     ):
         """Launch regular or skip-stage1 combine."""
         cfg = self.cfg
+        caller = (
+            "combine_no_stage1()"
+            if skip_stage1
+            else ("zero-copy combine()" if cfg.zero_copy else "combine()")
+        )
+        self._check_full_combine_input_buffer(caller)
         stream = torch.cuda.current_stream()
         # skip_stage1 treats input as a placeholder -> relax the dtype check.
         self._check_combine_inputs(
@@ -1727,6 +1773,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         zero_centered = bool(post_norm) and bool(post_norm_zero_centered)
         if not type(self)._ENABLE_COMBINE_NO_STAGE1:
             raise NotImplementedError("combine_no_stage1 preload is not enabled")
+        self._check_full_combine_input_buffer("preload_combine_no_stage1()")
         cfg = self.cfg
         self._check_combine_inputs(input, None, None, None, strict_input_dtype=False)
         p2p_quant = (
@@ -1829,6 +1876,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
 
     def get_registered_combine_input_buffer(self, dtype=None, hidden_dim=-1):
         """Return the registered combine input with the requested view."""
+        self._check_full_combine_input_buffer("get_registered_combine_input_buffer()")
         cfg = self.cfg
         dt = dtype if dtype is not None else cfg.combine_dtype
         if dt != cfg.combine_dtype:
