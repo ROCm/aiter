@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEV2 ``shared_in`` (DeepSeek-V4.1-Flash's FP8 shared expert) on gfx950: which calls compute it in a kernel
+"""MegaMoEV2 ``shared_in`` (V4.1-Flash and M3.1 FP8 shared experts) on gfx950: which calls compute it in a kernel
 and which run it dense, the input contract and the AOT declarations -- no GPU needed.
 
-The kernels' numbers (bit for bit ``routed + shared_in.dense()``) are checked on GPUs by
+The kernel outputs are checked on GPUs by
 op_tests/test_mega_moe_v41_shared.py (the tiles against the dense launches, one GPU) and
-op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes --network v41_flash (its [SHARED_IN] check).
+op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes --network v41_flash or m31.
 """
 
 import contextlib
@@ -44,18 +44,28 @@ MODEL_DIM, INTER_DIM = 5120, 2304
 CPU = torch.device("cpu")
 
 
-def _shared(rows, *, dense=None, model_dim=MODEL_DIM, inter_dim=INTER_DIM, device=CPU):
+def _shared(
+    rows,
+    *,
+    dense=None,
+    model_dim=MODEL_DIM,
+    inter_dim=INTER_DIM,
+    device=CPU,
+    per_row=False
+):
     def t(n):
         return torch.zeros(n, dtype=torch.uint8, device=device)
 
+    block = 1 if per_row else 32
     return SharedExpertInput(
         x_fp8=t(rows * model_dim).view(rows, model_dim),
         x_scale=t(rows * model_dim // 32).view(rows, model_dim // 32),
         gate_up=t(2 * inter_dim * model_dim),
-        gate_up_scale=t((2 * inter_dim // 32) * (model_dim // 32)),
+        gate_up_scale=t((2 * inter_dim // block) * (model_dim // 32)),
         down=t(model_dim * inter_dim),
-        down_scale=t((model_dim // 32) * (inter_dim // 32)),
+        down_scale=t((model_dim // block) * (inter_dim // 32)),
         dense=dense or (lambda: torch.zeros(rows, model_dim, dtype=torch.bfloat16)),
+        w_scale_1x32=per_row,
     )
 
 
@@ -229,9 +239,10 @@ def test_tiles_fit_two_workgroups_a_cu():
             )
             <= 64 << 10
         )
-    # The sync words hold an m-tile count and a ready epoch for each 32-row m-tile of the largest capacity.
-    assert _SH_SYNC_WORDS >= 16 + 2 * 512 // 32
-    assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
+    # Both shared GEMMs need a counter and an epoch per 32-row tile.
+    assert _SH_SYNC_WORDS >= 16 + 4 * 512 // 32
+    assert DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
+    assert max(DispatchSlot) == DispatchSlot.P2P_ARRIVED == DispatchSlot.SEND_CNT + 4
 
 
 def test_preloaded_variants_cover_the_calls(monkeypatch):
@@ -270,28 +281,36 @@ def test_preloaded_variants_follow_the_tuned_table(monkeypatch):
         assert set(v41.v41_shared_variants(bucket, 512)) == want, bucket
 
 
-def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):
-    configs = {
+def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48, *, oai=False):
+    stub = SmallMRuntime.__new__(SmallMRuntime)
+    stub._v41_shared, stub._shared_oai = layout_ok, oai
+    stub.mtpr, stub.dev = mtpr, CPU
+    stub.model_dim, stub.inter_dim = (6144, 3072) if oai else (MODEL_DIM, INTER_DIM)
+    stub._configs = {
         b: select_fused_config(
             b,
             mtpr,
             world_size=world,
             experts_per_rank=epr,
-            model_dim=MODEL_DIM,
-            inter_dim=INTER_DIM,
+            model_dim=stub.model_dim,
+            inter_dim=stub.inter_dim,
             quant="a8w4",
         )
         for b in FUSED_TOKEN_BUCKETS
         if b <= mtpr
     }
-    return types.SimpleNamespace(
-        _v41_shared=layout_ok,
-        mtpr=mtpr,
-        _configs=configs,
-        model_dim=MODEL_DIM,
-        inter_dim=INTER_DIM,
-        dev=CPU,
-    )
+    return stub
+
+
+@pytest.mark.parametrize("world", (4, 8))
+def test_m31_requires_per_row_scales(world):
+    stub = _small_stub(world=world, epr=128 // world, oai=True)
+    dims = {"model_dim": stub.model_dim, "inter_dim": stub.inter_dim}
+    shared = _shared(8, **dims, per_row=True)
+    assert stub.shared_in_ready(8, shared) == 1
+    assert not stub.shared_in_ready(8, _shared(8, **dims))
+    shared.down_scale = shared.down_scale[:-1]
+    assert not stub.shared_in_ready(8, shared)
 
 
 def test_small_route_takes_shared_in(monkeypatch):
@@ -308,6 +327,7 @@ def test_small_route_takes_shared_in(monkeypatch):
         expected = 0 if tok_done else (2 if 33 <= rows <= 64 else 1)
         assert ready(stub, rows, _shared(rows)) == expected, rows
     assert ready(stub, 8, _shared(7)) == 0  # x of another row count
+    assert not ready(stub, 8, _shared(8, per_row=True))  # V4.1 needs 32x32 scales.
     assert ready(stub, 0, _shared(1)) == 0
     assert ready(stub, 513, _shared(513)) == 0
     assert ready(_small_stub(layout_ok=False), 8, _shared(8)) == 0
@@ -323,6 +343,7 @@ def test_large_route_takes_shared_in(monkeypatch):
     )
     ready = LargeMRuntime.shared_in_ready
     assert ready(stub, 600, _shared(600))
+    assert not ready(stub, 600, _shared(600, per_row=True))
     assert not ready(stub, 600, _shared(601))
     assert not ready(stub, 0, _shared(1))
     assert not ready(
