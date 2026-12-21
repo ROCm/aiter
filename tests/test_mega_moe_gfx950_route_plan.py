@@ -1378,7 +1378,6 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
-    "g2_ready_first",
     "g2_a4",
 )
 
@@ -3176,20 +3175,6 @@ def test_g2_a4_opt_in_specs_and_ready_first(dry):
                 grid_mult=base.stage1.grid_mult,
                 num_dispatch_cu=base.stage1.num_dispatch_cu,
                 a_dtype="fp8",
-            )
-        # Ready-first modes (1, 2) wire cleanly; invalid mode rejected.
-        for rf in (1, 2):
-            cfg_rf = replace(
-                base, fused_stage2=replace(base.fused_stage2, g2_ready_first=rf)
-            )
-            s2_rf = dict(large_m_kernel_specs(cfg_rf, **kw)[0])
-            assert s2_rf["g2_ready_first"] == rf
-        with pytest.raises(AssertionError):
-            large_m_kernel_specs(
-                replace(
-                    base, fused_stage2=replace(base.fused_stage2, g2_ready_first=3)
-                ),
-                **kw,
             )
 
     # 3. General average-rows-per-expert W1 caching rule on EP4 H4608:

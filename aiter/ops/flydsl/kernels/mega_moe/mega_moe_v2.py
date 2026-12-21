@@ -402,11 +402,34 @@ class MegaMoEV2:
         """
         if not self._small_m_runtimes:
             raise RuntimeError("this instance has no small-input route")
-        if int(max_tokens) > self.small_m_mtpr:
+        max_tokens = int(max_tokens)
+        run_tokens = int(x_bf16.shape[0])
+        if max_tokens > self.small_m_mtpr:
             raise ValueError(f"{max_tokens} tokens exceed the largest small-input mtpr {self.small_m_mtpr}")
-        return self.forward(
-            x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
-            mask_invalid_slots=True, max_tokens=max_tokens,
+        if not run_tokens <= max_tokens <= self.mtpr:
+            raise ValueError(
+                f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
+            )
+        if max_tokens <= self._bundle_plan.small_m_max_tokens:
+            return self.forward(
+                x_bf16,
+                wts,
+                topk_ids,
+                stream=stream,
+                slice_output=slice_output,
+                mask_invalid_slots=True,
+                max_tokens=max_tokens,
+            )
+        capacity = next(c for c in self._bundle_plan.small_m_mtprs if max_tokens <= c)
+        return self._forward_route(
+            (ROUTE_SMALL_M, capacity),
+            x_bf16,
+            wts,
+            topk_ids,
+            stream=stream,
+            slice_output=slice_output,
+            mask_invalid_slots=True,
+            max_tokens=max_tokens,
         )
 
     @property
@@ -637,7 +660,7 @@ class MegaMoEV2:
             from .mega_moe_large_m import LargeMRuntime
 
             capacity = LargeMRuntime.payload_capacity(max_tok_per_rank=self.mtpr, **fused)
-            route_outputs.append((capacity[0], "fp8"))
+            route_outputs.append((capacity[0], "fp4" if self.g2_a4 else "fp8"))
             self._large_m_shares_payload = LargeMRuntime.ends_all_ranks(
                 max_tok_per_rank=self.mtpr, **fused
             )

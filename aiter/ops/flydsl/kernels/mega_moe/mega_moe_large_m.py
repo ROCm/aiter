@@ -3228,9 +3228,6 @@ def large_m_kernel_specs(
     )
     if k2.xcd_chunk:
         s2_spec += (("g2_xcd_chunk", int(k2.xcd_chunk)),)
-    if k2.g2_ready_first:
-        assert k2.xcd_chunk and not k2.xcd_n and int(k2.g2_ready_first) in (1, 2)
-        s2_spec += (("g2_ready_first", int(k2.g2_ready_first)),)
     if k2.m_group:
         assert k2.xcd_chunk
         s2_spec += (("g2_m_group", int(k2.m_group)),)
@@ -3641,9 +3638,6 @@ def compile_mega_moe_stage1(
     # chunks of that many units, so the m-blocks sharing a W2 (expert, n-block) slab run together on one
     # XCD and its L2 fetches the slab once. An exhausted XCD steals from the others.
     G2_XCD_CHUNK = int(_s2.get("g2_xcd_chunk", 0))
-    G2_READY_FIRST = int(_s2.get("g2_ready_first", 0))
-    assert G2_READY_FIRST in (0, 1, 2)
-    assert not G2_READY_FIRST or (G2_XCD_CHUNK > 0 and not bool(_s2.get("g2_xcd_n", 0)))
     G2_SHARDS = 8 if G2_XCD_CHUNK else WORK_SHARDS
     # g2_m_group > 0: the XCD claims walk groups of that many m-blocks, all n-blocks of a group before the next
     # group (n-major inside the group), so m-blocks close, and their tokens complete, throughout GEMM2.
@@ -3673,7 +3667,7 @@ def compile_mega_moe_stage1(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_ordered", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "g2_ready_first")
+            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -5650,64 +5644,6 @@ def compile_mega_moe_stage1(
                     if g2x_u < g2_total:
                         g2_unit = g2x_u
                         g2_has = fx.Int32(1)
-            elif const_expr(G2_XCD_CHUNK > 0 and G2_READY_FIRST > 0):
-                g2_xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
-                g2_scan = fx.Int32(1)
-                while (g2_has == fx.Int32(0)) & (g2_scan != fx.Int32(0)):
-                    g2_best_sh = fx.Int32(-1)
-                    g2_best_u = fx.Int32(0x7FFFFFFF)
-                    for g2_i in range_constexpr(8):
-                        if g2_has == fx.Int32(0):
-                            g2_sh = (g2_xcd + fx.Int32(g2_i)) & fx.Int32(7)
-                            g2_haddr = addr_mtile_ctr + fx.Int64(G2_HEAD_BYTE_OFF) + fx.Int64(g2_sh) * fx.Int64(64)
-                            g2_pj = fx.Int32(comm_ops.load_i32_acquire(g2_haddr))
-                            g2_pq = g2_pj // fx.Int32(G2_XCD_CHUNK)
-                            g2_pu = (g2_pq * fx.Int32(8) + g2_sh) * fx.Int32(G2_XCD_CHUNK) + (
-                                g2_pj - g2_pq * fx.Int32(G2_XCD_CHUNK))
-                            if g2_pu < g2_total:
-                                if g2_pu < g2_best_u:
-                                    g2_best_u = g2_pu
-                                    g2_best_sh = g2_sh
-                                g2_pm = _g2_unit_m(g2_pu)
-                                g2_rdy = fx.Int32(0)
-                                if const_expr(G2_SKIP_PAD):  # noqa: SIM102
-                                    if (fx.ptr_load(g2_class + g2_pm).to(fx.Int32) & fx.Int32(1)) != fx.Int32(0):
-                                        g2_rdy = fx.Int32(1)
-                                if g2_rdy == fx.Int32(0):
-                                    g2_pt = g2_pm * g2_m_rows // fx.Int32(S2_SBM)
-                                    g2_pctr = fx.Int32(comm_ops.load_i32_acquire(
-                                        addr_mtile_ctr + fx.Int64(g2_pt) * fx.Int64(4)))
-                                    if g2_pctr > fx.Int32(N_TILES - 1):
-                                        g2_rdy = fx.Int32(1)
-                                if g2_rdy != fx.Int32(0):
-                                    g2_j = fx.Int32(comm_ops.atomic_add_agent(g2_haddr, fx.Int32(1)))
-                                    g2_q = g2_j // fx.Int32(G2_XCD_CHUNK)
-                                    g2_u = (g2_q * fx.Int32(8) + g2_sh) * fx.Int32(G2_XCD_CHUNK) + (
-                                        g2_j - g2_q * fx.Int32(G2_XCD_CHUNK))
-                                    if g2_u < g2_total:
-                                        g2_unit = g2_u
-                                        g2_has = fx.Int32(1)
-                    if g2_has == fx.Int32(0):
-                        if g2_best_sh < fx.Int32(0):
-                            # Every shard head is past g2_total (monotonic): all work is claimed.
-                            g2_scan = fx.Int32(0)
-                        elif const_expr(nonblocking):
-                            # Defer claim to _g2_head so claim_ahead never blocks or commits an unready unit.
-                            g2_has = fx.Int32(-1)
-                            g2_scan = fx.Int32(0)
-                        elif const_expr(G2_READY_FIRST == 1):
-                            # Fallback: commit the earliest unready shard (smallest peek_u).
-                            g2_haddr = addr_mtile_ctr + fx.Int64(G2_HEAD_BYTE_OFF) + fx.Int64(g2_best_sh) * fx.Int64(64)
-                            g2_j = fx.Int32(comm_ops.atomic_add_agent(g2_haddr, fx.Int32(1)))
-                            g2_q = g2_j // fx.Int32(G2_XCD_CHUNK)
-                            g2_u = (g2_q * fx.Int32(8) + g2_best_sh) * fx.Int32(G2_XCD_CHUNK) + (
-                                g2_j - g2_q * fx.Int32(G2_XCD_CHUNK))
-                            if g2_u < g2_total:
-                                g2_unit = g2_u
-                                g2_has = fx.Int32(1)
-                        else:
-                            # Mode 2: spin briefly until any shard head becomes ready (or all shards exhaust).
-                            fx.rocdl.s_sleep(1)
             elif const_expr(G2_XCD_CHUNK > 0):
                 g2_xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
                 for g2_i in range_constexpr(8):

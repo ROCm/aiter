@@ -893,11 +893,6 @@ class FusedStage2Knobs:
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
     # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
     comb_split: int = 1
-    # Large-input fused kernel (with xcd_chunk): ready-first peek across the 8 XCD G2 queues before committing an
-    # atomic_add claim so early GEMM2 CTAs prioritize already-ready tiles instead of spin-blocking on unready hot
-    # tiles. 1: peek ready first, fallback to smallest-unit unexhausted shard (nonblocking claim-ahead defers);
-    # 2: spin-poll the 8 shard heads until any shard has a ready unit (never commits an unready tile). 0: off.
-    g2_ready_first: int = 0
     # Large-input fused kernel (opt-in, quant="a4w4" only): quantize GEMM1 intermediate activations to 1x32 MXFP4
     # (instead of MXFP8) and run GEMM2 with 16-cycle FP4xFP4 scaled MFMAs.
     g2_a4: bool = False
