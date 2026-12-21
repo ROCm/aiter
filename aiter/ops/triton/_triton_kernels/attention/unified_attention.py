@@ -90,6 +90,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
         "MAX_MM_RANGES",
+        "MM_PREFIX_CLAMP_SW",
     ],
 )
 
@@ -112,6 +113,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "IS_Q_FP8",
         "IS_KV_FP8",
         "MAX_MM_RANGES",
+        "MM_PREFIX_CLAMP_SW",
     ],
 )
 

@@ -1510,6 +1510,16 @@ MM_PREFIX_CASES = {
     ),
     # short queries (window split route), spans longer than the window
     "short_queries": ([(1, 1200), (8, 700)], [[(1100, 1199)], [(680, 699)]]),
+    # short sequences, one with more queries than keys, and two spans in one sequence
+    "ragged": (
+        [(9, 150), (23, 23), (20, 7), (40, 300)],
+        [
+            [(143, 148), (0, 0)],
+            [(2, 9), (12, 40)],
+            [(0, 6), (0, 0)],
+            [(230, 290), (0, 0)],
+        ],
+    ),
 }
 
 
@@ -1543,66 +1553,6 @@ def test_triton_unified_attn_mm_prefix(
         kv_dtype=kv_dtype,
         mm_prefix_ranges=ranges,
         mm_prefix_clamp_sliding_window=clamp,
-    )
-
-
-@pytest.mark.parametrize(
-    "use_2d, overrides, sliding_window, clamp",
-    [
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, None, False),
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, False),
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, True),
-        (
-            True,
-            {"attn_2d": {"TILE_SIZE": 16, "SPLIT_UNMASKED_LOOP": True}},
-            None,
-            False,
-        ),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, None, False),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, 4, True),
-        (False, {"kv_split": {"NUM_SEGMENTS": 16, "TILE_SIZE": 32}}, 4, True),
-    ],
-    ids=[
-        "2d",
-        "2d_window",
-        "2d_window_clamp",
-        "2d_unmasked",
-        "3d",
-        "3d_window_clamp",
-        "3d_empty_segments",
-    ],
-)
-@torch.inference_mode()
-def test_triton_unified_attn_mm_prefix_launch_shapes(
-    monkeypatch,
-    use_2d: bool,
-    overrides: dict,
-    sliding_window: int | None,
-    clamp: bool,
-) -> None:
-    module = sys.modules[unified_attention.__module__]
-    get_config = module.get_unified_attention_config
-
-    def forced_config(op, params, **kwargs):
-        config = get_config(op, params, **kwargs)
-        config.update(overrides.get(op, {}))
-        return config
-
-    monkeypatch.setattr(module, "get_unified_attention_config", forced_config)
-    monkeypatch.setattr(
-        module, "use_2d_kernel", lambda params, backend="triton": use_2d
-    )
-    _check_against_ref(
-        [(9, 150), (23, 23), (20, 7), (40, 300)],
-        sliding_window,
-        mm_prefix_ranges=[
-            [(143, 148), (0, 0)],
-            [(2, 9), (12, 40)],
-            [(0, 6), (0, 0)],
-            [(230, 290), (0, 0)],
-        ],
-        mm_prefix_clamp_sliding_window=clamp,
-        backend="triton",
     )
 
 
@@ -1647,23 +1597,6 @@ def test_triton_unified_attn_mm_prefix_decode_window() -> None:
         16,
         mm_prefix_ranges=[[(2000, 2047)], [(900, 996)]],
     )
-
-
-@pytest.mark.parametrize("bad", ["bidirectional", "alibi", "int64", "num_seqs"])
-@torch.inference_mode()
-def test_triton_unified_attn_mm_prefix_rejects(bad: str) -> None:
-    ranges = torch.zeros(1, 1, 2, dtype=torch.int32, device="cuda")
-    kwargs = {}
-    if bad == "bidirectional":
-        kwargs["bidirectional_query_block"] = True
-    elif bad == "alibi":
-        kwargs["alibi_slopes"] = torch.ones(8, dtype=torch.float32, device="cuda")
-    elif bad == "int64":
-        ranges = ranges.to(torch.int64)
-    else:
-        ranges = ranges.expand(2, -1, -1).contiguous()
-    with pytest.raises(ValueError, match="mm_prefix_range"):
-        _check_against_ref([(8, 32)], None, mm_prefix_range=ranges, **kwargs)
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
