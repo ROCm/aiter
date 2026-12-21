@@ -215,7 +215,7 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
     if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
       fail flow 6 "the $1 never started: AITER_RUN_BUDGET=${AITER_RUN_BUDGET}s for the whole run was already spent. Raising AITER_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
     fi
-    fail flow 6 "the $1 did not finish within AITER_AGENT_TIMEOUT=${AITER_AGENT_TIMEOUT}s; the backend answered normally -- raise it in the runner .env"
+    fail flow 6 "the $1 did not finish within AITER_AGENT_TIMEOUT=${AITER_AGENT_TIMEOUT}s; check the agent transcript on the runner for the last tool call or model request"
   fi
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }

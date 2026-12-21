@@ -542,7 +542,7 @@ class TestMhaVarlenForward(unittest.TestCase):
         """Dispatch once on gfx942 with ``entry`` mocked; return the selections."""
         q, k, v, cu_q, cu_k = _dummy_varlen_tensors()
         with (
-            mock.patch.object(mha, "get_gfx", return_value="gfx942"),
+            mock.patch.object(mha, "_FMHA_ARCH", "gfx942"),
             mock.patch.object(
                 mha, entry, return_value=tuple(torch.empty(1) for _ in range(4))
             ) as backend,
@@ -582,7 +582,7 @@ class TestMhaVarlenForward(unittest.TestCase):
             with self.subTest(AITER_ENABLE_FMHA_OPUS=enabled):
                 with (
                     mock.patch.dict(os.environ, {"AITER_ENABLE_FMHA_OPUS": enabled}),
-                    mock.patch.object(mha, "get_gfx", return_value="gfx950"),
+                    mock.patch.object(mha, "_FMHA_ARCH", "gfx950"),
                     mock.patch.object(
                         mha, "fmha_fwd_bf16_opus_varlen_fwd", return_value=q
                     ),
@@ -615,7 +615,9 @@ class TestMhaVarlenForward(unittest.TestCase):
 class TestFlashAttnVarlenFunc(_Table):
     def _route(self, backend, flydsl="flydsl", **kwargs):
         q, k, v, cu_q, cu_k = _dummy_varlen_tensors()
+        # gfx950 sends inference without FlyDSL to Triton before any row is read.
         with (
+            mock.patch.object(mha, "_FMHA_ARCH", "gfx942"),
             mock.patch.object(mha, "get_mha_fwd_tuned_backend", return_value=backend),
             mock.patch.object(
                 mha.FlashAttnVarlenFunc, "apply", return_value="aiter"
@@ -655,6 +657,7 @@ class TestFlashAttnVarlenFunc(_Table):
         cu_k = torch.tensor([0, 8, 16], dtype=torch.int32)
         with (
             _on_hardware(),
+            mock.patch.object(mha, "_FMHA_ARCH", "gfx942"),
             mock.patch.object(mha.FlashAttnVarlenFunc, "apply") as apply,
         ):
             mha.flash_attn_varlen_func(q, k, v, cu_q, cu_k, 4, 8)
