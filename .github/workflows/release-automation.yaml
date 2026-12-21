@@ -246,7 +246,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   build:
-    name: Build release wheels
+    name: Build release wheels (ROCm ${{ matrix.rocm_version }})
     needs: prepare
     if: ${{ needs.prepare.outputs.should_run == 'true' }}
     strategy:
