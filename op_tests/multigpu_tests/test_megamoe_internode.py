@@ -1827,11 +1827,29 @@ class Runner:
         value = float(worst.item())
         return {"label": label, "rel_l2": value, "threshold": 0.0, "ok": value == 0.0}
 
+    def allclose_rows(self, label, expected, actual):
+        """Rank-max fraction of elements outside FP32 checkAllclose(rtol=atol=1e-2);
+        passes only at 0, so a single wrong (e.g. zeroed) valid row fails."""
+        from aiter.test_common import checkAllclose
+
+        torch = self.torch
+        frac = float(
+            checkAllclose(
+                expected.float(), actual.float(), rtol=1e-2, atol=1e-2, printLog=False
+            )
+        )
+        worst = torch.tensor(frac, dtype=torch.float64)
+        self.dist.all_reduce(worst, op=self.dist.ReduceOp.MAX)
+        value = float(worst.item())
+        return {"label": label, "rel_l2": value, "threshold": 0.0, "ok": value == 0.0}
+
     def full_output_checks(self, label, expected, actual, tokens, threshold=1e-2):
         """Checks of a slice_output=False output that was poisoned with NaN before
-        the call: valid rows vs expected, the whole capacity finite, pad rows 0."""
+        the call: valid rows vs expected (relL2 and element-wise allclose with no
+        mismatch allowed), the whole capacity finite, pad rows 0."""
         return [
             self.rel_l2(label, expected[:tokens], actual[:tokens], threshold),
+            self.allclose_rows(f"{label}_allclose", expected[:tokens], actual[:tokens]),
             self.all_finite(f"{label}_finite", actual),
             self.exact_zero(f"{label}_pad_zero", actual[tokens:]),
         ]
