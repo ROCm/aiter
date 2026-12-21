@@ -647,3 +647,17 @@ def test_on_an_architecture_without_a_tile_policy_the_warmup_runs_nothing(
 ):
     monkeypatch.setattr(op, "get_gfx_runtime", lambda: "gfx90a")
     assert _warmup_nothing_is_run() == ()
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError, KeyError], ids=["no_gpu_visible", "arch_not_in_gfx_map"]
+)
+def test_where_the_gpu_cannot_be_probed_the_warmup_runs_nothing(
+    platform, monkeypatch, error
+):
+    # As qsa_sparse_prefill_available(), which is False there.
+    def probe():
+        raise error("injected probe failure")
+
+    monkeypatch.setattr(op, "get_gfx_runtime", probe)
+    assert _warmup_nothing_is_run() == ()

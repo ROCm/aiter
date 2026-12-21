@@ -226,19 +226,21 @@ def qsa_select_paged_tokens(
 def qsa_sparse_prefill_widths() -> tuple[int, ...]:
     """Selection widths (4T + 3 int32 columns) ``qsa_sparse_prefill`` accepts, in
     increasing order; empty where it cannot run (no FlyDSL, or the GPU is neither
-    gfx942 nor gfx950)."""
+    gfx942 nor gfx950). With FlyDSL it asks the live GPU, and raises where the GPU
+    cannot be probed (no GPU visible, or an arch AITER does not know)."""
     available = _HAS_FLYDSL_PREFILL and flydsl_qsa_sparse_prefill_available()
     return SELECTION_WIDTHS if available else ()
 
 
 def qsa_sparse_prefill_supports_selection(rows: int, width: int) -> bool:
-    """Whether ``qsa_sparse_prefill`` takes an int32 [rows, width] selection: the
-    width is one of ``qsa_sparse_prefill_widths()`` and the selection spans fewer
-    than 2**31 bytes. Lets a caller pick its path before building the selection;
-    the remaining inputs are still checked by the call."""
-    return bool(
-        qsa_sparse_prefill_widths()
-    ) and flydsl_qsa_sparse_prefill_supports_selection(rows, width)
+    """Whether ``qsa_sparse_prefill`` takes an int32 [rows, width] selection: the op
+    is available (``qsa_sparse_prefill_available()``), the width is one of
+    ``qsa_sparse_prefill_widths()`` and the selection spans fewer than 2**31 bytes.
+    Lets a caller pick its path before building the selection; the remaining inputs
+    are still checked by the call."""
+    return qsa_sparse_prefill_available() and (
+        flydsl_qsa_sparse_prefill_supports_selection(rows, width)
+    )
 
 
 def qsa_sparse_prefill(
@@ -429,11 +431,18 @@ def qsa_sparse_prefill_problem(
 
 def qsa_sparse_prefill_available() -> bool:
     """Whether ``qsa_sparse_prefill`` can run in this process: its FlyDSL backend
-    imports and the live GPU is gfx942 or gfx950. Like ``qsa_sparse_prefill_widths()``,
-    it asks the live GPU when FlyDSL imports, and raises where the GPU cannot be probed
-    (no GPU visible, or an arch AITER does not know). Each call's operands are asked of
+    imports and the live GPU is gfx942 or gfx950. False also where the GPU cannot be
+    probed (no GPU visible, or an arch AITER does not know), where
+    ``qsa_sparse_prefill_widths()`` raises. Each call's operands are asked of
     ``qsa_sparse_prefill_problem``."""
-    return bool(qsa_sparse_prefill_widths())
+    if not _HAS_FLYDSL_PREFILL:
+        return False
+    try:
+        return flydsl_qsa_sparse_prefill_available()
+    except (RuntimeError, KeyError):
+        # get_gfx_runtime() raises RuntimeError with no GPU visible and KeyError for an
+        # arch outside GFX_MAP.
+        return False
 
 
 def qsa_sparse_prefill_warmup(
@@ -449,12 +458,12 @@ def qsa_sparse_prefill_warmup(
     ``run(q, indices, query_lens, prefix_lens)`` makes the call over K/V of each
     request's prefix and query tokens and returns whether it did. Returns the
     (query_lens, prefix_lens) that ran: none where ``qsa_sparse_prefill_available()``
-    is False (no FlyDSL, or a GPU other than gfx942 and gfx950), or for a
+    is False (no FlyDSL, or no gfx942 or gfx950 GPU visible), or for a
     ``selection_width`` the op does not take.
 
     See ``aiter.ops.flydsl.qsa_sparse_prefill.qsa_sparse_prefill_warmup``.
     """
-    if not _HAS_FLYDSL_PREFILL:
+    if not qsa_sparse_prefill_available():
         return ()
     return _flydsl_qsa_sparse_prefill_warmup(
         run,

@@ -791,6 +791,23 @@ def test_the_op_is_unavailable_on_other_gpus_although_flydsl_imports(monkeypatch
     assert not qsa.qsa_sparse_prefill_available()
 
 
+@pytest.mark.parametrize(
+    "error", [RuntimeError, KeyError], ids=["no_gpu_visible", "arch_not_in_gfx_map"]
+)
+def test_the_op_is_unavailable_where_the_gpu_cannot_be_probed(monkeypatch, error):
+    # get_gfx_runtime() raises RuntimeError with no GPU visible and KeyError for an arch
+    # outside GFX_MAP: the predicates answer False, the widths keep raising.
+    def probe():
+        raise error("injected probe failure")
+
+    monkeypatch.setattr(op, "get_gfx_runtime", probe)
+    assert qsa._HAS_FLYDSL_PREFILL
+    assert not qsa.qsa_sparse_prefill_available()
+    assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
+    with pytest.raises(error, match="injected probe failure"):
+        qsa.qsa_sparse_prefill_widths()
+
+
 def test_without_flydsl_nothing_is_supported(supported_gfx, monkeypatch):
     monkeypatch.setattr(qsa, "_HAS_FLYDSL_PREFILL", False)
     assert qsa.qsa_sparse_prefill_widths() == ()
