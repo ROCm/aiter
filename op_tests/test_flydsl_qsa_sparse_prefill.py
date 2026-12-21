@@ -34,12 +34,12 @@ token pool (past 4 GiB for the ``pool_4g`` cases) and read it in place through
 the slot table; the result must equal the packed call on the gathered rows bit
 for bit. The span limit cases must be rejected: one request whose K/V spans one
 token past 4 GiB - 1 MiB, or whose int32 slot table spans one entry past it.
-The paged cases store a layout's K/V in a paged cache [pages, page, HK, 256] on random
-pages (NaN elsewhere): the halves of one K|V record per token with pages further apart
-than they are long (1568-token pages 19,992 rows apart), or two
-dense buffers. qsa_paged_kv_pool and qsa_paged_kv_slots must give the packed K/V back
-row for row, and the op over them must equal the packed call bit for bit; on gfx942 the
-record cases must report the gfx950-only stride rule instead.
+The paged case stores a layout's K/V in a paged cache [pages, page, HK, 256] on random
+pages (NaN elsewhere). Its K and V are the halves of one K|V record per token, with
+pages further apart than they are long (1568-token pages 19,992 rows apart).
+qsa_paged_kv_pool and qsa_paged_kv_slots must give the packed K/V back row for row, and
+the op over them must equal the packed call bit for bit; on gfx942 the case must report
+the gfx950-only stride rule instead.
 On gfx950 the strided cases store the same layouts' K/V as interleaved K|V
 records (one per token, as vLLM's QSA cache does) or as padded rows and read them
 in place, packed and through kv_slots (past 4 GiB for the ``pool_4g`` cases); the
@@ -372,17 +372,11 @@ SLOT_CASES = {
         8_000_000 // PAGE,
     ),
 }
-# name -> (layout, page tokens, rows between pages, "record" (K|V halves of one record per
-# token) or "separate" (two dense buffers)).
+# name -> (layout, page tokens, rows between pages): K and V as the halves of one record
+# per token. tests/test_qsa_paged_kv.py checks the pools of other geometries (separate K
+# and V buffers, other page pitches) on the CPU.
 PAGED_CASES = {
-    "paged_ragged_4_pitched_pages": ("ragged_4", 1568, 19992, "record"),
-    "paged_hk2_ragged_pages_apart": ("hk2_ragged", 64, 96, "record"),
-    "paged_extend_64_ctx_70065_dense_pages": (
-        "extend_64_ctx_70065",
-        64,
-        64,
-        "separate",
-    ),
+    "paged_ragged_4_pitched_pages": ("ragged_4", 1568, 19992),
 }
 # name -> (K/V tokens of one request, read through kv_slots): one past the
 # 4 GiB - 1 MiB byte span of the request's K/V, or of the int32 slot table
@@ -1788,21 +1782,13 @@ def make_paged(k, v, query_lens, prefix_lens, case, generator):
     """K and V [pages, page, HK, 256] of a paged cache holding each request's packed K/V on
     random pages (every other element NaN), and the int32 block table [requests, pages].
     """
-    _, page, pitch, kind = PAGED_CASES[case]
+    _, page, pitch = PAGED_CASES[case]
     lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
     counts = [-(-n // page) for n in lengths]
     pages = 2 * sum(counts) + 1
     chosen = torch.randperm(pages, generator=generator, device="cuda")
-    if kind == "record":
-        record = torch.full(
-            (pages, pitch, 2, *k.shape[1:]), float("nan"), dtype=k.dtype
-        )
-        caches = (record[:, :page, 0], record[:, :page, 1])
-    else:
-        caches = tuple(
-            torch.full((pages, page, *k.shape[1:]), float("nan"), dtype=k.dtype)
-            for _ in range(2)
-        )
+    record = torch.full((pages, pitch, 2, *k.shape[1:]), float("nan"), dtype=k.dtype)
+    caches = (record[:, :page, 0], record[:, :page, 1])
     table = torch.zeros(len(lengths), max(counts), dtype=dtypes.i32)
     first = used = 0
     for r, (n, count) in enumerate(zip(lengths, counts)):
@@ -1822,7 +1808,7 @@ def test_qsa_paged_kv(case, heads):
     """K/V read in place from a paged cache through qsa_paged_kv_pool and
     qsa_paged_kv_slots: the pools hold the packed K/V at the slots, the op accepts them,
     and its output equals the packed call bit for bit."""
-    layout, page, pitch, kind = PAGED_CASES[case]
+    layout, page, pitch = PAGED_CASES[case]
     query_lens, prefix_lens, *_ = CASES[layout]
     generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
     q, k, v, indices = make_inputs(layout, heads, generator)
@@ -1857,7 +1843,7 @@ def test_qsa_paged_kv(case, heads):
         "kv_tokens": slots.numel(),
         "pages": k_cache.shape[0],
     }
-    if kind == "record" and get_gfx_runtime() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         # Interleaved rows are strided: the op reads them on gfx950 only.
         assert problem == "Strided K/V rows are supported on gfx950 only", problem
         return ret
@@ -3320,7 +3306,7 @@ def kv_bytes(case):
         tokens, _, k_strides, v_strides, *_ = STRIDE_REJECT_CASES[case]
         return tokens * (k_strides[0] + v_strides[0]) * 2
     if case in PAGED_CASES:
-        layout, page, pitch, _ = PAGED_CASES[case]
+        layout, page, pitch = PAGED_CASES[case]
         query_lens, prefix_lens, hk = CASES[layout][:3]
         pages = 2 * sum(-(-(n + p) // page) for n, p in zip(query_lens, prefix_lens))
         return (pages + 1) * pitch * 2 * hk * HEAD_DIM * 2

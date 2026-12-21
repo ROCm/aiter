@@ -188,8 +188,9 @@ def compiles(record):
 
 def check(group, wide, mode="warm"):
     warm = run_child(mode, group, wide)
-    layouts = 2 + (group in (6, 3))
-    assert len(warm["warmed"]) == layouts, f"{mode} g{group}: warmed {warm['warmed']}"
+    # How many layouts the warmup runs follows the tile policy; the CPU test
+    # (tests/test_qsa_sparse_prefill_warmup.py) checks them.
+    assert warm["warmed"], f"{mode} g{group}: the warmup ran no layout"
     assert warm["after_warmup"][0] > 0 and warm["after_warmup"][1] > 0, warm
     busy = {k: v for k, v in compiles(warm).items() if v != (0, 0)}
     assert not busy, f"{mode} g{group} wide={wide}: compiled after warmup: {busy}"
