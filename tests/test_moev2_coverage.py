@@ -70,9 +70,11 @@ def test_takes_rejects_the_keys_claims_rejects():
     takes = a8w8_pt.PATH.takes
     assert takes(_problem())
     assert not takes(_problem(has_stage1_bias=True))
-    assert not takes(_problem(hidden_pad=128))
+    assert takes(_problem(hidden_pad=128))
     assert not takes(_problem(has_stage2_scatter=True))
-    assert not takes(_problem(_exclude_mxmoe=True))
+    # Legacy reads the flag only on an MXMOE row and ignores a q_dtype_a2 here.
+    assert takes(_problem(_exclude_mxmoe=True))
+    assert takes(_problem(q_dtype_a2=dtypes.fp8))
     takes, fp4 = a4w4.PATH.takes, dtypes.fp4x2
     assert takes(_problem(QuantType.per_1x32, fp4, has_stage1_bias=True))
     assert takes(_problem(QuantType.per_1x32, fp4, _exclude_mxmoe=True))
@@ -114,14 +116,17 @@ def test_each_reach_is_checked():
 
 
 def test_the_registered_segments_hold_their_reach():
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import hibernating
+
     from aiter.moev2 import paths
 
     registered = paths.registered().values()
-    assert coverage.segment_errors(registered) == []
+    assert coverage.segment_errors(registered, tested=set(hibernating.TESTS)) == []
     ranked = coverage.ranked_segments()
     segments = {s.name: s for p in registered for s in p.segments}
-    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2"} <= ranked
-    assert {"asm.stage1_1x128", "impl.whole_graph", "sort.flat"} <= {
+    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2", "impl.whole_graph"} <= ranked
+    assert {"mxmoe.gemm1_unsorted", "sort.flat"} <= {
         name for name, s in segments.items() if s.reach == "tuned"
     }
 
@@ -138,6 +143,33 @@ def test_every_hibernating_segment_lists_its_test():
     }
 
 
+def test_known_unclaimed_lists_features_and_reasons_not_new_combinations():
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import known_unclaimed as ku
+
+    from aiter.moev2.migration import a8w8_pt
+
+    names = [u.name for u in ku.KNOWN]
+    assert len(set(names)) == len(names)
+    for u in ku.KNOWN:
+        assert u.why and u.triage in ("pending", "port", "legacy bug"), u.name
+    plain = _problem()
+    assert ku.family(plain) == "a8w8_pt" and ku.find(plain) is None
+    bias = _problem(has_stage1_bias=True)
+    assert ku.find(bias).name == "bias on a8w8_pt"
+    # Only the families listed for a feature: the MXFP4 paths take bias.
+    a4w4 = _problem(QuantType.per_1x32, dtypes.fp4x2, has_stage1_bias=True)
+    assert ku.family(a4w4) == "a4w4" and ku.find(a4w4) is None
+    relu2 = MoeProblem.from_legacy_key(
+        64, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_Tensor,
+        False, ActivationType.Relu2, False, 0, 0, arch="gfx950", cu_num=256,
+    )  # fmt: skip
+    assert ku.find(relu2) is None and a8w8_pt.PATH.takes(relu2)
+    assert not a8w8_pt.PATH.takes(replace(relu2, arch="gfx942"))
+    gfx1201 = replace(plain, arch="gfx1201")
+    assert ku.find(gfx1201).name == "gfx1201: no v2 path (1b.2)"
+
+
 def test_known_declines_match_path_reason_and_problem():
     sys.path.insert(0, str(_HERE))
     from moe_dispatch import known_declines
@@ -147,6 +179,7 @@ def test_known_declines_match_path_reason_and_problem():
     registered = set(paths.registered())
     for known in known_declines.KNOWN:
         assert known.paths <= registered and known.why, known.name
+        assert known.triage in ("pending", "port", "legacy bug"), known.name
     g1u0 = _problem(QuantType.No, dtypes.bf16, g1u1=False)
     reason = "ranking a16w16_g1u0[not fmoe_1stage]: CK 2-stage g1u0 is not ported"
     found = known_declines.find("a16w16", g1u0, reason)

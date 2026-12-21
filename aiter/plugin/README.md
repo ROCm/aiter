@@ -81,19 +81,27 @@ Then a framework — not you, and not the environment — turns it on:
 plugin.configure(source="vllm rocm defaults 2026.11", enable=["mylib"])
 ```
 
-`enable` is **preference order**. `source` is required provenance: every routing
-decision records who enabled it, which is why enablement cannot live in an
-environment variable.
+`enable` is authoritative preference order: the first provider that accepts the
+call serves. A framework may explicitly enable comparison of provider reports:
+
+```python
+plugin.configure(
+    source="vllm rocm defaults 2026.11",
+    enable=["mylib", "another_provider"],
+    selection_policy="reported_latency",
+)
+```
+
+`source` records who owns both decisions. Installing a provider never enables
+either one.
 
 ## What `select()` must honour
 
 - **Return, do not raise.** Raising is isolated and recorded, but it costs the
   call. `None` is the supported way to say no.
-- **Be pure, and expect to be asked even when somebody else serves.** `explain()`
-  calls `select()` without running anything, so a `select()` with side effects
-  makes the dry run a lie. With more than one provider enabled, every one of
-  them is asked on every call: selection compares what they report, and whether
-  a later provider offers a faster kernel cannot be known without asking it.
+- **Be pure.** `explain()` calls `select()` without running anything, so a
+  `select()` with side effects makes the dry run a lie. `reported_latency` asks
+  every eligible provider; the default stops after the first offer.
 - **`run` must not call the public name that routes to it.** A provider wrapping
   an AITER kernel reaches for the obvious spelling — `aiter.rms_norm` — and that
   is the spelling dispatch came through, so the call re-enters routing, reaches
@@ -131,11 +139,8 @@ For the measurement fields:
 assert plugin.check_report(candidate) == ()
 ```
 
-Empty means the four comparison fields are present and the candidate takes part
-in selection. Anything else is a list of what is missing, in a form you can read
-— assert on it in your own tests, because the alternative is finding out at
-runtime that your report was ignored, which looks like not being selected for
-any other reason.
+Empty means the report can participate in `reported_latency` selection. Under
+the default policy it remains provenance only.
 
 **What a passing report does not claim:** that `run` is correct, that `run`
 takes the contract (its arity is checked when a candidate is offered, since the
@@ -148,7 +153,7 @@ Four questions, four answers, none of which require running a kernel:
 
 ```python
 plugin.status()
-# {'enabled': (), 'providers': [...], 'skipped_providers': [...], 'routed_ops': [...]}
+# {'enabled': (), 'selection_policy': 'ordered', 'providers': [...], ...}
 ```
 
 - *Was I found?* → `providers`. If you are in `skipped_providers`, the reason is
@@ -260,9 +265,10 @@ Three rules, and the first is the one that is easy to get wrong:
 - **no number is better than an extrapolated one.** With nothing for the shape
   in front of you, omit the field. `0`, a negative, `inf` and `nan` are refused
   at construction: each looks like data and carries none.
-- **it never influences routing.** Preference is the enable list, which names
-  an owner for that decision. A number a provider picks for itself must not be
-  able to outrank it.
+- **it does not influence default routing.** Under `ordered`, preference is the
+  framework's enable list and a number a provider reports cannot outrank it.
+  It influences routing only when the framework explicitly opts into
+  `reported_latency` and the full comparison report passes `check_report()`.
 
 If what you have is offline validation timing — a ratio against a baseline, on
 shapes your own harness picked — that is not this field. Put a reference to the
