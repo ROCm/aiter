@@ -247,12 +247,15 @@ def unified_attention_deterministic_supported(
     use_alibi_slopes: bool = False,
     use_qq_bias: bool = False,
     head_size: int | None = None,
+    head_size_v: int | None = None,
 ) -> bool:
     """Whether unified_attention(deterministic=True) runs these calls on this device:
     decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
     Decode runs on gfx942 and gfx950. Prefill runs on gfx950, and on gfx942 with
     head_size <= 128 (head_size is the larger of the q/k and v head sizes; gfx942
     prefill requires it, and a missing head_size counts as unsupported there).
+    head_size_v is the head size of v. The limit applies to the larger of head_size
+    and head_size_v, whichever of the two are given.
     Prefill also requires bf16 and the Triton backend.
     The arguments that are given are checked as unified_attention checks them.
     use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
@@ -262,6 +265,7 @@ def unified_attention_deterministic_supported(
     row, also a one-token row, on the prefill schedule, so that row's bits equal its
     bits in other prefill batches, not in a decode-only batch.
     """
+    given = [h for h in (head_size, head_size_v) if h is not None]
     return not _deterministic_unsupported(
         prefill=prefill,
         q_dtype=q_dtype,
@@ -270,7 +274,7 @@ def unified_attention_deterministic_supported(
         backend=backend,
         bidirectional_query_block=bidirectional_query_block,
         position_biases=use_alibi_slopes or use_qq_bias,
-        head_size=head_size,
+        head_size=max(given) if given else None,
     )
 
 
@@ -875,10 +879,11 @@ def unified_attention(
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
     tokens), and about 0.9x with a 128-token sliding window. On gfx942 about
     0.90-1.01x of deterministic=False at head size 64 and 128 for prefills of 1024
-    tokens or more. Short extends (few new tokens over a long cached prefix) can be
-    over 10x slower than deterministic=False: deterministic mode runs the 2d kernel
-    with no KV split, so the grid has only num_seqs x num_kv_heads programs and each
-    reads the full KV range.
+    tokens or more. Short or low-program prefills over a long cached prefix can be
+    over 10x slower than deterministic=False. The default path uses the 3d split-KV
+    kernel when max_seqlen_k > 512 and the 2d grid has at most 4 x num_sms programs.
+    Deterministic mode never splits the KV range, so few programs each read the full
+    KV range.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:

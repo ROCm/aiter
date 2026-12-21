@@ -3868,12 +3868,17 @@ def test_triton_unified_attn_deterministic_supported_head_size(monkeypatch) -> N
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
     assert not supported(prefill=True, head_size=256)
     assert supported(prefill=True, head_size=128)
+    # the limit applies to max(head_size, head_size_v)
+    assert not supported(prefill=True, head_size=64, head_size_v=256)
+    assert supported(prefill=True, head_size=64, head_size_v=128)
+    assert supported(prefill=True, head_size_v=128)
     # gfx942 prefill is verified per head size: an unknown one is unsupported
     assert not supported(prefill=True)
     # the limit is for prefill only
     assert supported(head_size=256)
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
     assert supported(prefill=True, head_size=256)
+    assert supported(prefill=True, head_size=64, head_size_v=256)
     assert supported(prefill=True)  # no head size limit on gfx950
 
 
