@@ -2,7 +2,9 @@
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 #pragma once
 #include "ck/tensor_operation/gpu/device/impl/device_moe_gemm_blockscale.hpp"
+#include "ck/tensor_operation/gpu/element/moe_silu.hpp"
 #include "gemm_moe_ck2stages.h"
+#include <cmath>
 #include <iostream>
 
 template <typename A0DataType,
@@ -21,7 +23,8 @@ template <typename A0DataType,
           bool PerTensorQuant,
           bool MulRoutedWeight,
           int ActOP,
-          bool NT>
+          bool NT,
+          bool RuntimeSwigluLimit>
 void ck_moe_stage1_gemm(const hipStream_t& stream,
                         int tokens,
                         int sorted_size,
@@ -38,9 +41,18 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                         void*& out,                    // [max_num_tokens_padded, inter_dim]
                         std::optional<void*> w1_scale, // [e, 1, n], gate(up) scale
                         std::optional<void*> a1_scale, // [m, 1], token scale
-                        std::optional<int> splitk      // splitk
-)
+                        std::optional<int> splitk,     // splitk
+                        [[maybe_unused]] float swiglu_limit)
 {
+    const bool enabled = swiglu_limit > 0.0f && std::isfinite(swiglu_limit);
+    TORCH_CHECK(enabled == RuntimeSwigluLimit,
+                "Runtime SwiGLU limit module does not match the requested clamp state");
+    if constexpr(RuntimeSwigluLimit)
+    {
+        TORCH_CHECK(ck::MoeSilu::ValidRuntimeLimit(swiglu_limit),
+                    "Runtime SwiGLU limit must be positive and finite");
+    }
+
     // ~~~~~~~~~~~~~~~~~~~~~~~~following start with ck things
     using A1DataType       = F32;
     using B1DataType       = F32;
@@ -52,8 +64,22 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
     ck::index_t StrideB = K;
     ck::index_t SplitK  = splitk.has_value() ? splitk.value() : 1;
 
+    // CK reads KBatch (tiles per split) == 1 as "no split" and skips zeroing, so keep it >= 2.
     ck::index_t KBatch = SplitK > 1 ? K / (SplitK * KPerBlock) : 1;
-    if(KBatch > 1)
+    if(SplitK > 1 && KBatch < 2)
+    {
+        const ck::index_t KTiles = K / KPerBlock;
+        TORCH_CHECK(KTiles >= 2,
+                    "K(",
+                    K,
+                    ") must span at least two KPerBlock(",
+                    KPerBlock,
+                    ") tiles for split-K.\n");
+        KBatch = 2;
+        while(KTiles % KBatch != 0)
+            ++KBatch;
+    }
+    else if(KBatch > 1)
     {
         TORCH_CHECK((KBatch * KPerBlock * SplitK == K),
                     "K(",
@@ -121,7 +147,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                 S<K0_A, K0_M_A, 1>, S<1, 0, 2>, S<1, 0, 2>, 2, AK1, AK1, 0,
                 S<K0_B, K0_N_B, 1>, S<1, 0, 2>, S<1, 0, 2>, 2, BK1, BK1, 0,
                 MXDLPerWave,    NXDLPerWave,   S<1, CSHUFFLE_M_THREADS, 1, CSHUFFLE_N_THREADS>, S<2, 1, 1, 1>,
-                ck::BlockGemmPipelineScheduler::Intrawave, PipelineVer, ActOP, Nswizzle, true, IsSplitK, MulRoutedWeight, int32_t, A0DataType, A0DataType, A0DataType, A0DataType, NT>;
+                ck::BlockGemmPipelineScheduler::Intrawave, PipelineVer, ActOP, Nswizzle, true, IsSplitK, MulRoutedWeight, int32_t, A0DataType, A0DataType, A0DataType, A0DataType, NT, RuntimeSwigluLimit>;
 
     // clang-format on
 
@@ -156,7 +182,8 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
         KBatch,
         a_element_op,
         b_element_op,
-        cde_element_op);
+        cde_element_op,
+        swiglu_limit);
 
     if(!device_op.IsSupportedArgument(argument))
     {
@@ -183,7 +210,9 @@ template <typename A0DataType,
           bool Nswizzle,
           bool PerTensorQuant,
           bool MulRoutedWeight,
-          int ActOP>
+          int ActOP,
+          bool RuntimeSwigluLimit,
+          bool PadK>
 void ck_moe_stage1_gemm(const hipStream_t& stream,
                         int tokens,
                         int sorted_size,
@@ -201,8 +230,10 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                         std::optional<void*> w1_scale, // [e, 1, n], gate(up) scale
                         std::optional<void*> a1_scale, // [m, 1], token scale
                         std::optional<int> splitk,     // splitk
-                        std::optional<bool> nt)
+                        std::optional<bool> nt,
+                        [[maybe_unused]] float swiglu_limit)
 {
+    static_assert(!PadK, "This kernel does not implement K padding.");
     // std::cerr << __FILE__ << ":" << __LINE__ << " ck_moe_stage1 called!" << nt.value() <<
     // std::endl;
     if(nt.has_value() && nt.value())
@@ -223,23 +254,25 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                            PerTensorQuant,
                            MulRoutedWeight,
                            ActOP,
-                           true>(stream,
-                                 tokens,
-                                 sorted_size,
-                                 N,
-                                 K,
-                                 topk,
-                                 hidden_states,
-                                 w1,
-                                 w2,
-                                 sorted_token_ids,
-                                 sorted_expert_ids,
-                                 sorted_weights,
-                                 num_valid_ids,
-                                 out,
-                                 w1_scale,
-                                 a1_scale,
-                                 splitk);
+                           true,
+                           RuntimeSwigluLimit>(stream,
+                                               tokens,
+                                               sorted_size,
+                                               N,
+                                               K,
+                                               topk,
+                                               hidden_states,
+                                               w1,
+                                               w2,
+                                               sorted_token_ids,
+                                               sorted_expert_ids,
+                                               sorted_weights,
+                                               num_valid_ids,
+                                               out,
+                                               w1_scale,
+                                               a1_scale,
+                                               splitk,
+                                               swiglu_limit);
     }
     else
     {
@@ -259,23 +292,25 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                            PerTensorQuant,
                            MulRoutedWeight,
                            ActOP,
-                           false>(stream,
-                                  tokens,
-                                  sorted_size,
-                                  N,
-                                  K,
-                                  topk,
-                                  hidden_states,
-                                  w1,
-                                  w2,
-                                  sorted_token_ids,
-                                  sorted_expert_ids,
-                                  sorted_weights,
-                                  num_valid_ids,
-                                  out,
-                                  w1_scale,
-                                  a1_scale,
-                                  splitk);
+                           false,
+                           RuntimeSwigluLimit>(stream,
+                                               tokens,
+                                               sorted_size,
+                                               N,
+                                               K,
+                                               topk,
+                                               hidden_states,
+                                               w1,
+                                               w2,
+                                               sorted_token_ids,
+                                               sorted_expert_ids,
+                                               sorted_weights,
+                                               num_valid_ids,
+                                               out,
+                                               w1_scale,
+                                               a1_scale,
+                                               splitk,
+                                               swiglu_limit);
     }
 }
 
@@ -296,24 +331,27 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                                      Nswizzle,                                \
                                      PerTensorQuant,                          \
                                      MulRoutedWeight,                         \
-                                     ActOP>(const hipStream_t& stream,        \
-                                            int tokens,                       \
-                                            int sorted_size,                  \
-                                            int N,                            \
-                                            int K,                            \
-                                            int topk,                         \
-                                            void*& hidden_states,             \
-                                            void*& w1,                        \
-                                            void*& w2,                        \
-                                            void*& sorted_token_ids,          \
-                                            void*& sorted_expert_ids,         \
-                                            void*& sorted_weights,            \
-                                            void*& num_valid_ids,             \
-                                            void*& out,                       \
-                                            std::optional<void*> w1_scale,    \
-                                            std::optional<void*> a1_scale,    \
-                                            std::optional<int> splitk,        \
-                                            std::optional<bool> nt);
+                                     ActOP,                                   \
+                                     AITER_CK_MOE_RUNTIME_SWIGLU_LIMIT>(      \
+        const hipStream_t& stream,                                            \
+        int tokens,                                                           \
+        int sorted_size,                                                      \
+        int N,                                                                \
+        int K,                                                                \
+        int topk,                                                             \
+        void*& hidden_states,                                                 \
+        void*& w1,                                                            \
+        void*& w2,                                                            \
+        void*& sorted_token_ids,                                              \
+        void*& sorted_expert_ids,                                             \
+        void*& sorted_weights,                                                \
+        void*& num_valid_ids,                                                 \
+        void*& out,                                                           \
+        std::optional<void*> w1_scale,                                        \
+        std::optional<void*> a1_scale,                                        \
+        std::optional<int> splitk,                                            \
+        std::optional<bool> nt,                                               \
+        [[maybe_unused]] float swiglu_limit);
 
 template <typename A0DataType,
           typename B0DataType,
@@ -332,23 +370,23 @@ template <typename A0DataType,
           bool MulRoutedWeight,
           int ActOP = 0,
           bool NT   = false>
-void ck_moe_stage2_gemm(const hipStream_t& stream,
-                        int tokens,
-                        int sorted_size,
-                        int N,
-                        int K,
-                        int topk,
-                        void*& inter_states, // [max_num_tokens_padded, k], input token
-                        void*& w1,           // [e, n, k]/[e, 2*n, k], pre-shuffle([e, nr, kr, w])
-                        void*& w2, // [expert, dim, inter_dim], pre-shuffle([e, nr, kr, w])
-                        void*& sorted_token_ids,       // [max_num_tokens_padded]
-                        void*& sorted_expert_ids,      // [max_num_m_blocks]
-                        void*& sorted_weights,         // [max_num_tokens_padded]
-                        void*& num_valid_ids,          //[1]
-                        void*& out,                    // [m, out_dim]
-                        std::optional<void*> w2_scale, // [e, 1, n], gate(up) scale
-                        std::optional<void*> a2_scale, // [max_num_tokens_padded, 1], token scale
-                        std::optional<int> splitk      // splitk
+void ck_moe_stage2_gemm_nt(const hipStream_t& stream,
+                           int tokens,
+                           int sorted_size,
+                           int N,
+                           int K,
+                           int topk,
+                           void*& inter_states, // [max_num_tokens_padded, k], input token
+                           void*& w1, // [e, n, k]/[e, 2*n, k], pre-shuffle([e, nr, kr, w])
+                           void*& w2, // [expert, dim, inter_dim], pre-shuffle([e, nr, kr, w])
+                           void*& sorted_token_ids,       // [max_num_tokens_padded]
+                           void*& sorted_expert_ids,      // [max_num_m_blocks]
+                           void*& sorted_weights,         // [max_num_tokens_padded]
+                           void*& num_valid_ids,          //[1]
+                           void*& out,                    // [m, out_dim]
+                           std::optional<void*> w2_scale, // [e, 1, n], gate(up) scale
+                           std::optional<void*> a2_scale, // [max_num_tokens_padded, 1], token scale
+                           std::optional<int> splitk      // splitk
 )
 {
     // ~~~~~~~~~~~~~~~~~~~~~~~~following start with ck things
@@ -483,7 +521,9 @@ template <
     bool Nswizzle,
     bool PerTensorQuant,
     bool MulRoutedWeight,
-    int ActOP = 0>
+    int ActOP,
+    bool PadK,
+          bool KVec8>
 void ck_moe_stage2_gemm(const hipStream_t &stream, int tokens, int sorted_size, int N, int K,
                         int topk,
                         void *&inter_states,            // [max_num_tokens_padded, k], input token
@@ -497,11 +537,12 @@ void ck_moe_stage2_gemm(const hipStream_t &stream, int tokens, int sorted_size, 
                         std::optional<void *> w2_scale, // [e, 1, n], gate(up) scale
                         std::optional<void *> a2_scale, // [max_num_tokens_padded, 1], token scale
                         std::optional<int>   splitk,    // splitk
-                        std::optional<bool>   nt)
+                        std::optional<bool> nt, [[maybe_unused]] float swiglu_limit)
 {
+    static_assert(!PadK && !KVec8, "This kernel does not implement K padding.");
     // std::cerr << __FILE__ << ":" << __LINE__ << " ck_moe_stage1 called!" << nt.value() << std::endl;
     if (nt.has_value() && nt.value()) {
-        ck_moe_stage2_gemm<A0DataType, B0DataType, AccDataType, EDataType, CDEElementOp, PipelineVer, BLOCKSIZE, MPerBlock, NPerBlock, KPerBlock, MWaves, NWaves, Nswizzle, PerTensorQuant, MulRoutedWeight, ActOP, true>(
+        ck_moe_stage2_gemm_nt<A0DataType, B0DataType, AccDataType, EDataType, CDEElementOp, PipelineVer, BLOCKSIZE, MPerBlock, NPerBlock, KPerBlock, MWaves, NWaves, Nswizzle, PerTensorQuant, MulRoutedWeight, ActOP, true>(
             stream,
             tokens,
             sorted_size,
@@ -520,7 +561,7 @@ void ck_moe_stage2_gemm(const hipStream_t &stream, int tokens, int sorted_size, 
             a2_scale,
             splitk);
     } else {
-        ck_moe_stage2_gemm<A0DataType, B0DataType, AccDataType, EDataType, CDEElementOp, PipelineVer, BLOCKSIZE, MPerBlock, NPerBlock, KPerBlock, MWaves, NWaves, Nswizzle, PerTensorQuant, MulRoutedWeight, ActOP, false>(
+        ck_moe_stage2_gemm_nt<A0DataType, B0DataType, AccDataType, EDataType, CDEElementOp, PipelineVer, BLOCKSIZE, MPerBlock, NPerBlock, KPerBlock, MWaves, NWaves, Nswizzle, PerTensorQuant, MulRoutedWeight, ActOP, false>(
             stream,
             tokens,
             sorted_size,
@@ -558,4 +599,4 @@ void ck_moe_stage2_gemm(const hipStream_t &stream, int tokens, int sorted_size, 
         std::optional<void *> w2_scale,                                                                                                                              \
         std::optional<void *> a2_scale,                                                                                                                              \
         std::optional<int>   splitk,                                                                                                                                 \
-        std::optional<bool>   nt);
+        std::optional<bool> nt, [[maybe_unused]] float swiglu_limit);

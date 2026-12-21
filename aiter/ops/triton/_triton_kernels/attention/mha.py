@@ -7,13 +7,16 @@ import torch
 import triton
 import triton.language as tl
 
-from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils._triton.mha_kernel_utils import _compute_fp8_scaling_factors
-from aiter.ops.triton.utils._triton.pid_preprocessing import (
+from aiter.ops.triton._triton_kernels.common.mha_kernel_utils import (
+    _compute_fp8_scaling_factors,
+)
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     remap_workgroup_spatial,
     remap_xcd,
 )
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.types import get_fp8_dtypes
 
 
 @triton.jit
@@ -941,6 +944,10 @@ def _get_config(
     dtype: torch.dtype,
     has_pe: bool = False,
     head_dim_v: int | None = None,
+    causal: bool = False,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+    batch_heads: int | None = None,
 ):
     cfg_dir = resolve_config_dir("attention", "MHA", backend="triton")
     config = load_config_json(f"{cfg_dir}/DEFAULT.json")
@@ -953,11 +960,39 @@ def _get_config(
         return fwd_cfg["pe"]
     elif enable_dropout or dtype == torch.float32:
         return fwd_cfg["dropout_or_fp32"]
+    elif (
+        head_dim_v == 256 and dtype in get_fp8_dtypes() and "fp8_large_head" in fwd_cfg
+    ):
+        # matrix_instr_nonkdim=16 + num_warps=8 carry the gain; "default" spills VGPRs.
+        # Above d256 the head dim pads to 512, where num_stages=2 exceeds LDS.
+        return fwd_cfg["fp8_large_head"]
     elif head_dim_v is not None and 16 < head_dim_v <= 64 and "small_head" in fwd_cfg:
         # Mid-small V head dims (16 < d <= 64) hit a num_stages=1 software-pipelining
         # pathology on this backend (e.g. ~3x slower at d64). Using num_stages=3
         # recovers performance and is numerically verified for these dims, but
         # regresses d128 and miscompiles d<=16, so only 16 < d <= 64 uses this path.
         return fwd_cfg["small_head"]
+    elif (
+        head_dim_v is not None
+        and 64 < head_dim_v <= 128
+        and dtype in (torch.float16, torch.bfloat16)
+        and "mid_head" in fwd_cfg
+    ):
+        # 128x128 tiles run out of LDS above d128, so larger heads keep "default".
+        # "mid_head_skip" rules send short-KV, large-grid shapes back to
+        # "default"; a rule matches when every key it sets is satisfied.
+        if None not in (max_seqlen_q, max_seqlen_k, batch_heads):
+            programs = batch_heads * triton.cdiv(
+                max_seqlen_q, fwd_cfg["mid_head"]["BLOCK_M"]
+            )
+            for rule in fwd_cfg.get("mid_head_skip", []):
+                if (
+                    rule.get("causal", causal) == causal
+                    and head_dim_v >= rule.get("min_head_dim_v", 0)
+                    and max_seqlen_k <= rule.get("max_seqlen_k", max_seqlen_k)
+                    and programs >= rule.get("min_programs", 0)
+                ):
+                    return fwd_cfg["default"]
+        return fwd_cfg["mid_head"]
     else:
         return fwd_cfg["default"]

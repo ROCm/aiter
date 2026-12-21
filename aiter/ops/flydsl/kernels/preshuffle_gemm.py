@@ -21,6 +21,7 @@ from flydsl.expr.typing import (
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
+from .kernels_common import set_slp_vectorize_once_used
 from .mfma_preshuffle_pipeline import xcd_remap_bx_by
 from .splitk_epilogue import CPOL_COHERENT, splitk_reduce_epilogue
 
@@ -447,7 +448,7 @@ def compile_preshuffle_gemm(
                 prev = cur
             return out
 
-        def hot_loop_scheduler():
+        def hot_loop_scheduler(a_dma_fenced=False):
             mfma_group = num_acc_n
 
             if const_expr(is_gfx942):
@@ -498,9 +499,20 @@ def compile_preshuffle_gemm(
                 dstr_advance = 2
                 if const_expr(dswr_tail > mfma_total):
                     dswr_tail = mfma_total
+                # A fenced A DMA is issued before this region, so only the B loads
+                # are left to place here: budget them alone and take the DMA's share
+                # out of the VMEM preload. Counting the DMA would put every B load in
+                # the preload group, ahead of the first MFMA. When dvmem_preload >=
+                # num_a_loads this is the unfenced schedule; with a smaller preload
+                # the B loads start at the first MFMA.
+                region_gmem_loads = num_gmem_loads
+                region_vmem_preload = int(dvmem_preload)
+                if const_expr(a_dma_fenced):
+                    region_gmem_loads = num_b_loads
+                    region_vmem_preload = max(region_vmem_preload - num_a_loads, 0)
                 dsrd_preload_eff = min(int(dsrd_preload), num_ds_load)
-                dvmem_preload_eff = min(int(dvmem_preload), num_gmem_loads)
-                vmem_remaining = num_gmem_loads - dvmem_preload_eff
+                dvmem_preload_eff = min(region_vmem_preload, region_gmem_loads)
+                vmem_remaining = region_gmem_loads - dvmem_preload_eff
                 dsrd_remaining = num_ds_load - dsrd_preload_eff
                 if const_expr(vmem_remaining > 0 and vmem_remaining < mfma_total):
                     vmem_schedule = build_scheduler(vmem_remaining, vmem_remaining) + [
@@ -532,9 +544,9 @@ def compile_preshuffle_gemm(
                             rocdl.sched_dsrd(n_dsrd)
                             idx_ds_read += n_dsrd
                     n_vmem = vmem_schedule[mfma_idx]
-                    if const_expr(n_vmem and (idx_gmem_load < num_gmem_loads)):
-                        if const_expr(idx_gmem_load + n_vmem > num_gmem_loads):
-                            n_vmem = num_gmem_loads - idx_gmem_load
+                    if const_expr(n_vmem and (idx_gmem_load < region_gmem_loads)):
+                        if const_expr(idx_gmem_load + n_vmem > region_gmem_loads):
+                            n_vmem = region_gmem_loads - idx_gmem_load
                         if const_expr(n_vmem):
                             rocdl.sched_vmem(n_vmem)
                             idx_gmem_load += n_vmem
@@ -576,6 +588,10 @@ def compile_preshuffle_gemm(
             if const_expr(use_async_copy):
                 if const_expr(do_next):
                     dma_a_to_lds(next_k_val, a_write)
+                    # The s_waitcnt(num_b_loads) below relies on the A DMA issuing before
+                    # the B loads; without this fence the scheduler hoists B above the DMA
+                    # and the wait degrades to vmcnt(0). Ported from FlyDSL #1431.
+                    rocdl.sched_barrier(0)
                     fx.copy(
                         buf_copy,
                         pB_g[None, None, None, k_off + next_k_val],
@@ -583,7 +599,7 @@ def compile_preshuffle_gemm(
                     )
                 mma_kloop(a_read, cur_frag_B)
                 if const_expr(enable_scheduler):
-                    hot_loop_scheduler()
+                    hot_loop_scheduler(a_dma_fenced=do_next)
                 if const_expr(do_next):
                     rocdl.s_waitcnt(num_b_loads)
                 gpu.barrier()
@@ -606,9 +622,9 @@ def compile_preshuffle_gemm(
 
         # ── Prologue ──────────────────────────────────────────────
         acc_zero = (
-            Vec.filled(acc_size, 0, Int32)
+            fx.full(acc_size, 0, Int32)
             if const_expr(is_int8)
-            else Vec.filled(acc_size, 0.0, Float32)
+            else fx.full(acc_size, 0.0, Float32)
         )
         if const_expr(use_async_copy):
             dma_a_to_lds(fx.Int32(0), 0)
@@ -698,7 +714,7 @@ def compile_preshuffle_gemm(
         def _epi_read1(tiles, idx, elem_ty, atom):
             r = fx.make_rmem_tensor(fx.make_layout(1, 1), elem_ty)
             fx.copy(atom, fx.slice(tiles, (None, fx.Int32(idx))), r)
-            return fx.Vector(fx.memref_load_vec(r))[0]
+            return fx.memref_load_vec(r)[0]
 
         def load_epi_operands():
             s_a = s_b = bias = None
@@ -730,15 +746,15 @@ def compile_preshuffle_gemm(
                     arg_scale_a,
                     4,
                     max_size=False,
-                    num_records_bytes=fx.Int64(i32_m) * fx.Int64(4),
+                    num_records_bytes=fx.Int64(i32_m) * 4,
                 )
                 sa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), fx.Float32)
                 s_a = []
                 for mi in range_constexpr(m_repeat):
                     r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32)
-                    idx = fx.Int32(bx_m + mi * 16 + lane_div_16 * 4) // fx.Int32(4)
+                    idx = fx.Int32(bx_m + mi * 16 + lane_div_16 * 4) // 4
                     fx.copy(sa_atom, fx.slice(sa_tiles, (None, idx)), r)
-                    s_a.append(fx.Vector(fx.memref_load_vec(r)).bitcast(fx.Float32))
+                    s_a.append(fx.memref_load_vec(r).bitcast(fx.Float32))
             if const_expr(_has_bias):
                 # Per-column bias (out_dtype), one scalar per N-block, shared across rows.
                 bias_elem_ty = fx.BFloat16 if out_dtype == "bf16" else fx.Float16
@@ -851,7 +867,7 @@ def compile_preshuffle_gemm(
                 out_elem_cls,
             )
             final_values = Vec(frag_C_out.load())
-            oob = fx.Int32(i32_m * i32_n)
+            oob = i32_m * i32_n
             for p in range_constexpr(acc_size):
                 ni = p // (m_repeat * 4)
                 mi = (p // 4) % m_repeat
@@ -862,7 +878,7 @@ def compile_preshuffle_gemm(
                 in_bounds = (row < i32_m) & (col < i32_n)
                 safe_index = in_bounds.select(c_index, oob)
                 fx.memref_store_vec(
-                    Vec.filled(1, final_values[p], out_elem_cls), scalar_out
+                    fx.full(1, final_values[p], out_elem_cls), scalar_out
                 )
                 fx.copy(
                     scalar_atom,
@@ -1011,4 +1027,6 @@ def compile_preshuffle_gemm(
     if const_expr(is_f16_or_bf16 and num_acc_n <= 2):
         launch_gemm.compile_hints["llvm_options"] = {"enable-post-misched": False}
 
+    # After the f16 assignment above: that one replaces llvm_options outright.
+    set_slp_vectorize_once_used(launch_gemm, False)
     return launch_gemm

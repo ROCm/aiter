@@ -271,11 +271,12 @@ def test_biased_grouped_topk(
     num_iters=101,
     num_warmup=2,
     gating_output=None,
+    bias_dtype=None,
 ):
     ret = {}
     if gating_output is None:
         gating_output = torch.randn((token, expert), dtype=dtype)
-    correction_bias = torch.randn((expert,), dtype=dtype)
+    correction_bias = torch.randn((expert,), dtype=bias_dtype or dtype)
 
     (w_ref, id_ref, score_ref), us_ref = run_perftest(
         aiter.biased_grouped_topk_torch,
@@ -372,6 +373,350 @@ def test_biased_grouped_topk(
         )
         ret["err_sglang"] = err
     return ret
+
+
+@benchmark()
+def test_grouped_topk_stable(
+    token,
+    expert,
+    topk,
+    dtype,
+    mode,
+    need_renorm,
+    pattern,
+    strided_output,
+    num_expert_group=1,
+    topk_group=1,
+    bias_dtype=None,
+    strided_input=False,
+    unaligned_input=False,
+):
+    mode_id = {"biased": 0, "sigmoid": 1, "softmax": 2}[mode]
+    pattern_id = {
+        "random": 0,
+        "all_equal": 1,
+        "sixteen_way_tie": 2,
+        "one_finite": 3,
+        "all_nan": 4,
+        "masked_scores": 5,
+        "all_zero_sigmoid": 6,
+        "thirty_two_way_tie": 7,
+        "forty_way_tie": 8,
+    }[pattern]
+    torch.manual_seed(
+        5632 + token * 17 + expert * 3 + topk + mode_id * 1009 + pattern_id * 101
+    )
+    gating = torch.randn((token, expert), dtype=dtype)
+    bias = (torch.randn(expert) * 0.05).to(dtype)
+    if pattern == "all_equal":
+        gating.zero_()
+        bias.zero_()
+    elif pattern in ("sixteen_way_tie", "thirty_two_way_tie"):
+        gating.fill_(-4)
+        gating[:, -(16 if pattern == "sixteen_way_tie" else 32) :] = 0
+        bias.zero_()
+    elif pattern == "one_finite":
+        gating.zero_()
+        bias.fill_(-torch.inf)
+        bias[2] = 0
+    elif pattern == "all_nan":
+        gating.fill_(torch.nan)
+        bias.zero_()
+    elif pattern == "masked_scores":
+        if token != 2 or expert not in (128, 256) or mode != "biased":
+            raise AssertionError("masked_scores requires biased token=2, E=128 or 256")
+        gating.zero_()
+        bias.fill_(-torch.inf)
+        bias[:3] = 0
+        # Row 0 previously entered the candidate fast path with 64 staged
+        # values, while row 1 entered fallback with 65. Both must now emit the
+        # same three valid experts followed by inert fillers.
+        gating[0, 64:] = torch.nan
+        gating[1, 65:] = torch.nan
+    elif pattern == "all_zero_sigmoid":
+        if mode == "softmax":
+            raise AssertionError("all_zero_sigmoid is not a softmax pattern")
+        gating.fill_(-100)
+        bias.zero_()
+    elif pattern == "forty_way_tie":
+        # More tied candidates than a wave32 lane keeps in one register slot,
+        # fewer than the 64 the register paths stage.
+        gating.fill_(-4)
+        hot = torch.rand((token, expert)).argsort(dim=1)[:, :40]
+        gating.scatter_(1, hot, 0.0)
+        bias.zero_()
+
+    # The reference below reads gating and bias as they are here.
+    run_gating, run_bias = gating, bias
+    if strided_input:
+        # Rows of a wider buffer, as a fused projection leaves the logits.
+        backing = torch.empty((token, expert + 128), dtype=dtype)
+        run_gating = backing[:, 64 : 64 + expert]
+        run_gating.copy_(gating)
+    if bias_dtype is not None:
+        run_bias = bias.to(bias_dtype)
+    if unaligned_input:
+        # One element past an aligned base, with a pitch of whole quads.
+        flat = torch.empty(token * (expert + 4) + 1, dtype=dtype)
+        run_gating = flat[1:].view(token, expert + 4)[:, :expert]
+        run_gating.copy_(gating)
+        run_bias = torch.cat([run_bias.new_zeros(1), run_bias])[1:]
+
+    def make_output(dtype):
+        if strided_output:
+            return torch.empty_strided((token, topk), (topk + 10, 1), dtype=dtype)
+        return torch.empty((token, topk), dtype=dtype)
+
+    w = make_output(dtypes.fp32)
+    ids = make_output(dtypes.i32)
+    if mode == "biased":
+        _, us = run_perftest(
+            aiter.biased_grouped_topk_hip,
+            run_gating,
+            run_bias,
+            w,
+            ids,
+            num_expert_group,
+            topk_group,
+            need_renorm,
+            2.5,
+            num_iters=2,
+            num_warmup=1,
+        )
+    else:
+        _, us = run_perftest(
+            aiter.grouped_topk,
+            run_gating,
+            w,
+            ids,
+            num_expert_group,
+            topk_group,
+            need_renorm,
+            mode == "softmax",
+            2.5,
+            num_iters=2,
+            num_warmup=1,
+        )
+
+    degenerate_patterns = {
+        "one_finite",  # Only one selectable expert; remaining slots must be inert.
+        "all_nan",  # No selectable expert.
+        "masked_scores",  # Same row result across candidate fast path and fallback.
+        "all_zero_sigmoid",  # Zero renorm denominator must produce finite zero weights.
+    }
+    if pattern in degenerate_patterns:
+        invalid_ids = int(((ids < 0) | (ids >= expert)).sum().item())
+        sorted_ids = ids.sort(dim=-1).values
+        duplicate_ids = int((sorted_ids[:, 1:] == sorted_ids[:, :-1]).sum().item())
+        expected_w = torch.zeros_like(w)
+        if pattern == "one_finite":
+            if mode != "biased":
+                raise AssertionError("one_finite requires biased mode")
+            expected_w[:, 0] = 2.5
+            wrong_first_id = int((ids[:, 0] != 2).sum().item())
+        elif pattern == "masked_scores":
+            expected_w[:, :3] = 2.5 / 3 if need_renorm else 1.25
+            wrong_first_id = int(
+                (ids[:, :3] != torch.arange(3, dtype=ids.dtype)).sum().item()
+            )
+        else:
+            wrong_first_id = 0
+        weight_err = checkAllclose(
+            w,
+            expected_w,
+            rtol=0,
+            # The grouped wave64 path (opt_sort) renormalizes with rcp(sum).
+            atol=0 if num_expert_group == 1 else 1e-6,
+            tol_err_ratio=0,
+            msg=f"{mode}/{pattern}: degenerate weights",
+        )
+        err = invalid_ids + duplicate_ids + wrong_first_id + int(weight_err != 0)
+        if err:
+            raise AssertionError(
+                f"{mode}/{pattern}: invalid={invalid_ids}, duplicates={duplicate_ids}, "
+                f"winner={wrong_first_id}, weight_err={weight_err}"
+            )
+    else:
+        if num_expert_group != 1:
+            raise AssertionError("the padded legacy reference needs one expert group")
+        # Pad until ceil(E / 64) leaves AITER_TOPK_REG_LAUNCH_EPLS, so the reference is LDS;
+        # every E a wave32 EPL covers lies in one of those ranges.
+        padded = expert + 4
+        while -(-padded // 64) in (2, 3, 4, 6, 8, 14, 16, 32):
+            padded += 4
+        legacy_gating = torch.full((token, padded), -torch.inf, dtype=dtype)
+        legacy_gating[:, :expert] = gating
+        legacy_bias = torch.full((padded,), -torch.inf, dtype=dtype)
+        legacy_bias[:expert] = bias
+        legacy_w = make_output(dtypes.fp32)
+        legacy_ids = make_output(dtypes.i32)
+        if mode == "biased":
+            aiter.biased_grouped_topk_hip(
+                legacy_gating,
+                legacy_bias,
+                legacy_w,
+                legacy_ids,
+                1,
+                1,
+                need_renorm,
+                2.5,
+            )
+        else:
+            aiter.grouped_topk(
+                legacy_gating,
+                legacy_w,
+                legacy_ids,
+                1,
+                1,
+                need_renorm,
+                mode == "softmax",
+                2.5,
+            )
+        padding_ids = int(((legacy_ids < 0) | (legacy_ids >= expert)).sum().item())
+        id_err = checkAllclose(
+            ids,
+            legacy_ids,
+            rtol=0,
+            atol=0,
+            tol_err_ratio=0,
+            msg=f"{mode}/{pattern}: ordered ids",
+        )
+        weight_bit_errors = int(
+            (
+                w.contiguous().view(torch.int32)
+                != legacy_w.contiguous().view(torch.int32)
+            )
+            .sum()
+            .item()
+        )
+        err = padding_ids + int(id_err != 0) + weight_bit_errors
+        if err:
+            raise AssertionError(
+                f"{mode}/{pattern}: padding_ids={padding_ids}, id_err={id_err}, "
+                f"weight_bit_errors={weight_bit_errors}"
+            )
+
+    return {"err": err, "us": us}
+
+
+@benchmark()
+def test_grouped_topk_zero_renorm(path):
+    token, topk = 1, 8
+    expert = 260 if path == "lds" else 256
+    gating = torch.full((token, expert), -100, dtype=dtypes.bf16)
+    w = torch.empty((token, topk), dtype=dtypes.fp32)
+    ids = torch.empty((token, topk), dtype=dtypes.i32)
+
+    if path == "lds":
+        _, us = run_perftest(
+            aiter.grouped_topk,
+            gating,
+            w,
+            ids,
+            1,
+            1,
+            True,
+            False,
+            2.5,
+            num_iters=2,
+            num_warmup=1,
+        )
+    else:
+        bias = torch.zeros(expert, dtype=dtypes.bf16)
+        _, us = run_perftest(
+            aiter.biased_grouped_topk_hip,
+            gating,
+            bias,
+            w,
+            ids,
+            8,
+            4,
+            True,
+            2.5,
+            num_iters=2,
+            num_warmup=1,
+        )
+
+    err = checkAllclose(
+        w,
+        torch.zeros_like(w),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0,
+        msg=f"{path}: zero renorm",
+    )
+    if err or not torch.isfinite(w).all().item():
+        raise AssertionError(f"{path}: zero renorm produced {w}")
+    return {"err": err, "us": us}
+
+
+@benchmark()
+def test_grouped_topk_group_shapes(
+    token, expert, group, topk_group, topk, mode, finite_groups=None
+):
+    torch.manual_seed(7 + expert * 13 + group * 5 + topk)
+    gating = torch.randn((token, expert), dtype=dtypes.fp32)
+    bias = torch.zeros(expert, dtype=dtypes.fp32)
+    if mode == "biased":
+        bias = torch.randn(expert, dtype=dtypes.fp32) * 0.05
+    if finite_groups is not None:
+        # Only the first groups are selectable, so the group picks run out of
+        # finite scores before topk_group.
+        bias[finite_groups * (expert // group) :] = -torch.inf
+    w = torch.empty((token, topk), dtype=dtypes.fp32)
+    ids = torch.empty((token, topk), dtype=dtypes.i32)
+    if mode == "biased":
+        w_ref, id_ref, scores = aiter.biased_grouped_topk_torch(
+            gating, bias, topk, True, group, topk_group, True
+        )
+        _, us = run_perftest(
+            aiter.biased_grouped_topk_hip,
+            gating,
+            bias,
+            w,
+            ids,
+            group,
+            topk_group,
+            True,
+            1.0,
+            num_iters=2,
+            num_warmup=1,
+        )
+    else:
+        w_ref, id_ref = aiter.grouped_topk_torch(
+            gating, topk, True, group, topk_group, mode
+        )
+        scores = gating.softmax(-1) if mode == "softmax" else gating.sigmoid()
+        _, us = run_perftest(
+            aiter.grouped_topk,
+            gating,
+            w,
+            ids,
+            group,
+            topk_group,
+            True,
+            mode == "softmax",
+            1.0,
+            num_iters=2,
+            num_warmup=1,
+        )
+    err = check_topk_softmax_allclose(
+        w_ref,
+        id_ref,
+        w,
+        ids,
+        scores,
+        bias,
+        target_dim_len=expert,
+        tol_err_ratio=0,
+        msg=f"{mode} E={expert} G={group}: ",
+    )
+    if err or not torch.isfinite(w).all().item():
+        raise AssertionError(
+            f"{mode} E={expert} G={group} topk_group={topk_group} topk={topk}: "
+            f"err={err}, non-finite weights={int((~torch.isfinite(w)).sum().item())}"
+        )
+    return {"err": err, "us": us}
 
 
 @benchmark()
@@ -759,10 +1104,12 @@ aiter.logger.info("moeTopkSoftmax_grouped_topk summary (markdown):\n%s", df_md)
 reg_tokens = [1, 128]
 df = []
 for token in reg_tokens:
-    for expert, topk, dtype in (
-        (128, 4, dtypes.bf16),
-        (128, 32, dtypes.fp32),
-        (2048, 32, dtypes.bf16),
+    for expert, topk, dtype, bias_dtype in (
+        (128, 4, dtypes.bf16, None),
+        (128, 32, dtypes.fp32, None),
+        (2048, 32, dtypes.bf16, None),
+        # gfx1250 runs the multi-wave kernel (E = 128 * waves); Kimi-K3's FP32 bias.
+        (896, 17, dtypes.bf16, dtypes.fp32),
     ):
         ret = test_biased_grouped_topk(
             token,
@@ -774,12 +1121,142 @@ for token in reg_tokens:
             dtype,
             num_iters=args.iters,
             num_warmup=args.warmup,
+            bias_dtype=bias_dtype,
         )
         df.append(ret)
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info(
     "moeTopkSoftmax_reg_biased_grouped_topk summary (markdown):\n%s", df_md
+)
+
+# Compare regular register cases with the LDS path and cover degenerate rows
+# where the register fallback must produce unique, inert expert slots.
+stable_cases = [
+    (1, 128, 8, dtypes.bf16, "biased", True, "random", False),
+    (1, 256, 8, dtypes.bf16, "biased", True, "random", False),  # GLM-5.2 router
+    (1, 2048, 8, dtypes.bf16, "biased", True, "random", False),
+    (1, 256, 8, dtypes.bf16, "biased", True, "all_equal", False),
+    (1, 256, 8, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.bf16, "biased", False, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.fp32, "biased", True, "thirty_two_way_tie", True),
+    (1, 256, 8, dtypes.fp32, "biased", False, "thirty_two_way_tie", False),
+    # topk > 8 with n_cand == 16: the unrolled rank tier, serial renorm loop.
+    (1, 256, 16, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
+    # EPL == 8 (E=512), the BALLOT_SLOTS boundary, with a 32-way tie.
+    (1, 512, 8, dtypes.fp32, "biased", True, "thirty_two_way_tie", False),
+    # topk == AITER_TOPK_REG_MIN_TOPK, so n_cand < 8 leaves dead lanes in the rank and renorm.
+    (1, 256, 4, dtypes.bf16, "biased", True, "random", False),
+    # Odd EPL with a tail (E=192) and a masked last round (E=200).
+    (1, 192, 8, dtypes.bf16, "biased", True, "random", False),
+    (1, 200, 8, dtypes.bf16, "biased", True, "random", False),
+    (1, 256, 8, dtypes.bf16, "sigmoid", True, "random", False),
+    (1, 256, 8, dtypes.bf16, "sigmoid", True, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.bf16, "sigmoid", False, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.bf16, "softmax", True, "random", False),
+    (1, 256, 8, dtypes.bf16, "softmax", True, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.bf16, "softmax", False, "sixteen_way_tie", False),
+    (128, 256, 8, dtypes.bf16, "biased", True, "random", True),
+    (128, 256, 8, dtypes.bf16, "sigmoid", True, "random", True),
+    (128, 256, 8, dtypes.bf16, "softmax", False, "random", True),
+    (1, 256, 8, dtypes.bf16, "biased", True, "one_finite", False),
+    (1, 256, 32, dtypes.bf16, "biased", True, "one_finite", False),
+    (2, 128, 8, dtypes.bf16, "biased", True, "masked_scores", True),
+    (2, 128, 8, dtypes.bf16, "biased", False, "masked_scores", False),
+    # wave64 opt_sort path (DeepSeek-style routing).
+    (2, 256, 8, dtypes.bf16, "biased", True, "masked_scores", False, 8, 4),
+    (1, 256, 8, dtypes.bf16, "biased", True, "all_nan", False),
+    (1, 256, 8, dtypes.bf16, "sigmoid", False, "all_nan", False),
+    (1, 256, 8, dtypes.bf16, "softmax", True, "all_nan", False),
+    (1, 256, 8, dtypes.bf16, "biased", True, "all_zero_sigmoid", False),
+    (1, 256, 8, dtypes.bf16, "sigmoid", False, "all_zero_sigmoid", False),
+    # gfx1250 topk_reg_kernel at wave32 with 40 tied candidates, two slots a lane.
+    (64, 256, 8, dtypes.bf16, "softmax", True, "forty_way_tie", False),
+    (64, 128, 8, dtypes.bf16, "biased", True, "forty_way_tie", False),
+    # At E=252 topk_reg_kernel masks its last round.
+    (64, 252, 8, dtypes.bf16, "softmax", True, "random", False),
+    # gfx1250 multi-wave register path: E = 128 * waves, topk <= 17 (HERD's
+    # top-(K + 1) for K = 16).
+    (160, 896, 16, dtypes.bf16, "biased", True, "random", True),  # Kimi-K3 router
+    (64, 512, 8, dtypes.bf16, "biased", False, "random", True),
+    (64, 768, 4, dtypes.bf16, "biased", True, "random", False),
+    (64, 1024, 9, dtypes.bf16, "biased", True, "random", False),
+    (64, 896, 1, dtypes.bf16, "biased", True, "random", False),
+    (64, 896, 17, dtypes.bf16, "biased", True, "forty_way_tie", False),
+    (1, 896, 16, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
+    # The fallback takes one of 880 tied experts.
+    (1, 896, 17, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
+    (1, 896, 17, dtypes.bf16, "biased", True, "one_finite", False),
+    (1, 896, 16, dtypes.bf16, "biased", True, "all_nan", False),
+    (1, 896, 17, dtypes.bf16, "biased", True, "all_zero_sigmoid", False),
+]
+# Kimi-K3's FP32 bias, which the reference reads in the logits dtype, and logits
+# in rows of a wider buffer. At E=256 the FP32 bias keeps the row off
+# biased_grouped_topk_w32_kernel, so gfx1250 runs topk_reg_kernel's two-slot path.
+# Only the register paths take a bias of another dtype, so the FP16 rows check
+# that gfx1250 launches topk_reg_kernel at wave32 EPL 6, 16 and 32.
+fp32_bias_cases = [
+    (160, 896, 17, dtypes.bf16, "biased", True, "random", False),
+    (64, 256, 8, dtypes.bf16, "biased", True, "forty_way_tie", False),
+    (64, 192, 8, dtypes.fp16, "biased", True, "random", False),
+    (64, 512, 16, dtypes.fp16, "biased", False, "random", False),
+    (64, 1024, 4, dtypes.fp16, "biased", True, "forty_way_tie", False),
+]
+# On gfx1250, logits and bias one element past an aligned base still take the
+# multi-wave kernel, which reads them with unaligned vector loads; the last case
+# takes its fallback, which reloads the row.
+unaligned_cases = [
+    ((160, 896, 17, dtypes.bf16, "biased", True, "random", False), dtypes.fp32),
+    ((64, 512, 8, dtypes.bf16, "biased", True, "forty_way_tie", False), None),
+    ((1, 896, 17, dtypes.bf16, "biased", True, "sixteen_way_tie", False), None),
+]
+df = pd.DataFrame(
+    [test_grouped_topk_stable(*case) for case in stable_cases]
+    + [
+        test_grouped_topk_stable(*case, bias_dtype=dtypes.fp32, strided_input=True)
+        for case in fp32_bias_cases
+    ]
+    + [
+        test_grouped_topk_stable(*case, bias_dtype=bias_dtype, unaligned_input=True)
+        for case, bias_dtype in unaligned_cases
+    ]
+)
+aiter.logger.info(
+    "moeTopkSoftmax_reg_stable summary (markdown):\n%s",
+    df.to_markdown(index=False),
+)
+
+df = pd.DataFrame([test_grouped_topk_zero_renorm(path) for path in ("lds", "opt_sort")])
+aiter.logger.info(
+    "moeTopkSoftmax_zero_renorm summary (markdown):\n%s",
+    df.to_markdown(index=False),
+)
+
+# Group scores and the group mask must cover every expert of a group: groups
+# whose size is not a multiple of 4 (vLLM's reduced DeepSeek-V3 router has 2
+# experts a group), and groups spread over 16 or 32 lanes.
+group_shape_cases = [
+    # expert, group, topk_group, topk
+    (16, 8, 4, 2),
+    (8, 4, 2, 2),
+    (48, 8, 4, 4),
+    (72, 8, 4, 4),
+    (64, 4, 2, 4),
+    (128, 4, 2, 8),
+    (64, 2, 1, 4),
+    (32, 8, 4, 8),
+    (256, 8, 4, 8),
+]
+df = [
+    test_grouped_topk_group_shapes(128, *case, mode)
+    for case in group_shape_cases
+    for mode in ("biased", "sigmoid", "softmax")
+]
+df.append(test_grouped_topk_group_shapes(128, 64, 8, 4, 4, "biased", finite_groups=3))
+df = pd.DataFrame(df)
+aiter.logger.info(
+    "moeTopkSoftmax_group_shapes summary (markdown):\n%s",
+    df.to_markdown(index=False),
 )
 
 # Odd row stride: host launches rowVec2=false. token>1 is required — row 0 is
@@ -800,7 +1277,23 @@ ret = test_biased_grouped_topk(
     num_iters=args.iters,
     num_warmup=args.warmup,
 )
-df = pd.DataFrame([ret])
+df = [ret]
+# fp32 rows 16 B- but not 32 B-aligned: wave32 must skip its eight-float vector loads.
+backing = torch.randn((odd_token, 260), dtype=dtypes.fp32)
+ret = test_biased_grouped_topk(
+    odd_token,
+    256,
+    8,
+    8,
+    4,
+    True,
+    dtypes.fp32,
+    gating_output=backing[:, :256],
+    num_iters=args.iters,
+    num_warmup=args.warmup,
+)
+df.append(ret)
+df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info(
     "moeTopkSoftmax_reg_biased_grouped_topk_odd_stride summary (markdown):\n%s",

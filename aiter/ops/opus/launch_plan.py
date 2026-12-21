@@ -10,16 +10,19 @@ from functools import cache, lru_cache
 import torch
 
 from csrc.opus_gemm.opus_gemm_common import (
-    BIAS_AWARE_KIDS,
+    _A16W16_4WAVE_GFX950_TAGS,
     GFX942_BF16WS_EXACT_N,
     GFX942_EVEN_LOOP_SPLITK_TAGS,
     GFX942_MAX_AUTO_SPLIT_K,
     GFX942_MIN_ITERS_PER_SPLIT,
-    SPLITK_KIDS,
+    OPUS_KERNEL_TAGS_BY_ARCH_FAMILY,
     OpusGemmInstance,
     a8w8_mxscale_flatmm_prefetch_k_iter,
     a16w16_flatmm_prefetch_k_iter,
+    a16w16_requires_even_k_tiles,
+    a16w16_requires_k_aligned,
     get_kernel_instance,
+    group_kids,
 )
 
 from ._arch import GFX942, GFX950, GFX1250
@@ -31,6 +34,19 @@ _WORKSPACE_DTYPES = {
 _GFX1250_FUSED_SPLITK_TAG = "a16w16_clusterlaunch_tdm_splitk_fuse"
 _GFX1250_CO_TAGS = frozenset(
     {"a16w16_4wave_co", "a16w16_4wave_wl_co", "a16w16_4wave_wlr_co"}
+)
+# gfx950 a16w16 4-wave (pre-built .co): direct and fp32 split-K workspace kids.
+GFX950_4WAVE_TAGS = _A16W16_4WAVE_GFX950_TAGS
+_GFX950_4WAVE_B_K = 64
+# gfx950 a16w16 launchers that AITER_CHECK an even K in gen_instances_gfx950.py.
+_GFX950_EVEN_K_TAGS = frozenset(
+    {
+        "a16w16",
+        "a16w16_persistent",
+        "a16w16_mono_tile",
+        "a16w16_flatmm",
+        "a16w16_flatmm_splitk",
+    }
 )
 
 
@@ -75,8 +91,24 @@ def _supports_a16w16_shape(
             return False
         return split_k <= (K + instance.B_K - 1) // instance.B_K
 
+    # gfx950 pipelines without a K-tail mask require whole K tiles.
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        return False
+    # The split-barrier, persistent and mono_tile pipelines consume K tiles in
+    # pairs: ceil(K / B_K) must be even and at least 2.
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            return False
+    if instance.kernel_tag in _GFX950_EVEN_K_TAGS and K % 2 != 0:
+        return False
     if instance.kernel_tag == "a16w16_mono_tile":
-        return N % instance.B_N == 0 and K % instance.B_K == 0
+        return N % instance.B_N == 0
+
+    if instance.kernel_tag in GFX950_4WAVE_TAGS:
+        # Any M, N and K (the last K tile is cut at K); the size limits (32-bit byte
+        # offsets, split-K workspace) are a16w16_4wave_kid_runs'.
+        return K >= 1
 
     if not instance.has_oob:
         return M % instance.B_M == 0 and N % instance.B_N == 0
@@ -164,6 +196,17 @@ def _plan_gfx950_split_k(
     return abi_split_k
 
 
+def gfx950_4wave_k_tiles(K: int) -> int:
+    """K tiles of 64 a gfx950 4-wave kernel walks: ceil(K / 64), at least 2 (the
+    last one is cut at K)."""
+    return max(2, -(-K // _GFX950_4WAVE_B_K))
+
+
+def _plan_gfx950_4wave_split_k(*, K: int, requested: int) -> int:
+    """Mirror of the 4wave workspace launcher clamp: >= 2 K tiles per split."""
+    return min(max(1, requested), gfx950_4wave_k_tiles(K) // 2)
+
+
 def _plan_gfx1250_split_k(
     instance: OpusGemmInstance,
     *,
@@ -192,13 +235,7 @@ def _build_a16w16_workspace_spec(
     N: int,
 ) -> WorkspaceSpec | None:
     """Build workspace metadata from the already-resolved registry instance."""
-    needs_workspace = resolved_kid in SPLITK_KIDS
-    declares_workspace = instance.splitk_workspace_dtype is not None
-    if needs_workspace != declares_workspace:
-        raise RuntimeError(
-            "inconsistent OPUS a16w16 workspace registry for "
-            f"{registry_arch} kid {resolved_kid}"
-        )
+    needs_workspace = instance.splitk_workspace_dtype is not None
     if not needs_workspace:
         return None
 
@@ -305,9 +342,24 @@ def _build_a16w16_launch_plan(
             f"OPUS a16w16 requires bf16 XQ/WQ, got input dtype {input_dtype}"
         )
 
-    instance = get_kernel_instance(registry_arch, "a16w16", resolved_kid, output_dtype)
+    instance = get_kernel_instance(
+        registry_arch, "a16w16", resolved_kid, output_dtype, cu_num=cu_num
+    )
+    if instance is None and registry_arch == "gfx1250-strict":
+        # The OPUS CO kernels are pre-compiled gfx1250 images, and the CO
+        # loader does not distinguish the strict runtime id. Resolve only CO
+        # kids through the base family; every other kernel keeps the real id.
+        candidate = get_kernel_instance(
+            GFX1250, "a16w16", resolved_kid, output_dtype, cu_num=cu_num
+        )
+        if candidate is not None and candidate.kernel_tag in _GFX1250_CO_TAGS:
+            instance = candidate
+            registry_arch = GFX1250
     if instance is None:
-        if get_kernel_instance(registry_arch, "a16w16", resolved_kid) is None:
+        if (
+            get_kernel_instance(registry_arch, "a16w16", resolved_kid, cu_num=cu_num)
+            is None
+        ):
             raise ValueError(
                 f"OPUS kid {resolved_kid} is not an a16w16 kernel for "
                 f"runtime arch {registry_arch}"
@@ -316,12 +368,18 @@ def _build_a16w16_launch_plan(
             f"OPUS kid {resolved_kid} does not support output dtype " f"{output_dtype}"
         )
 
-    if instance.max_m is not None and M > instance.max_m:
-        raise ValueError(
-            f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
-        )
+    if instance.max_m is not None:
+        if instance.kernel_tag == "a16w16_4wave_ws" and batch * M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid}: split-K reduce requires "
+                f"batch * M <= {instance.max_m} (M={M}, batch={batch})"
+            )
+        if M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
+            )
 
-    needs_workspace = resolved_kid in SPLITK_KIDS
+    needs_workspace = instance.splitk_workspace_dtype is not None
     if instance.kernel_tag in _GFX1250_CO_TAGS and requested_split_k > 1:
         raise ValueError(
             f"gfx1250 CO kid {resolved_kid} does not support split-K; "
@@ -342,12 +400,27 @@ def _build_a16w16_launch_plan(
             "opus_gemm_a16w16_launch: gfx1250 workspace kids require "
             f"batch=1; got batch={batch}"
         )
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        raise ValueError(
+            f"OPUS kid {resolved_kid} ({instance.kernel_tag}) does not mask the "
+            f"K tail and requires K % {instance.B_K} == 0; got K={K}"
+        )
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} ({instance.kernel_tag}) consumes K "
+                f"tiles in pairs and requires an even ceil(K / {instance.B_K}) "
+                f">= 2; got K={K} ({k_tiles} tiles)"
+            )
     if not _supports_a16w16_shape(instance, M=M, N=N, K=K):
         raise ValueError(
             f"OPUS kid {resolved_kid} is incompatible with "
             f"shape (batch={batch}, M={M}, N={N}, K={K})"
         )
-    if has_bias and resolved_kid not in BIAS_AWARE_KIDS:
+    if has_bias and resolved_kid not in group_kids(
+        "BIAS_AWARE_KIDS", registry_arch, cu_num=cu_num
+    ):
         raise ValueError(f"OPUS kid {resolved_kid} does not support bias")
     if has_bias and instance.kernel_tag == _GFX1250_FUSED_SPLITK_TAG:
         raise ValueError(
@@ -374,6 +447,8 @@ def _build_a16w16_launch_plan(
                 cu_num=cu_num,
                 requested=requested_split_k,
             )
+        elif instance.kernel_tag == "a16w16_4wave_ws":
+            abi_split_k = _plan_gfx950_4wave_split_k(K=K, requested=requested_split_k)
         elif registry_arch == GFX950:
             abi_split_k = _plan_gfx950_split_k(
                 instance,
@@ -454,22 +529,30 @@ _A8W8_BLOCKSCALE_FAMILY = "a8w8_blockscale"
 _A8W8_BPRESHUFFLE_FAMILY = "a8w8_blockscale_bpreshuffle"
 _A8W8_MXSCALE_BMM_FAMILY = "a8w8_mxscale_bmm"
 
+# Derived, not restated. This used to be a second hand-kept copy of the tag list
+# in OPUS_KERNEL_TAGS_BY_ARCH_FAMILY, and the two drifted the moment the
+# preshuffled-B families were added: get_kernel_instance consults the catalog's
+# copy first and rejected every preshuffled kid as "no registered OPUS kernel",
+# so adding the tags here alone changed nothing and the failure pointed at a
+# missing kernel rather than a missing list entry.
+#
+# Union across arches: this set is only used to answer "is this kid an MXFP8
+# BMM kernel at all", and the arch check has already happened in
+# get_kernel_instance by the time it is consulted.
 _A8W8_MXSCALE_BMM_TAGS = frozenset(
-    {
-        "a8w8_mxscale_bmm_flatmm_splitk",
-        "a8w8_mxscale_bmm_fused",
-        "a8w8_mxscale_bmm_minterleave",
-        "a8w8_mxscale_bmm_mouter",
-        "a8w8_mxscale_bmm_mouter_tunable",
-        "a8w8_mxscale_bmm_pipeline",
-        "a8w8_mxscale_bmm_wave8n2",
-        "a8w8_mxscale_bmm_wave4m2_selfload",
-    }
+    tag
+    for arch_families in OPUS_KERNEL_TAGS_BY_ARCH_FAMILY.values()
+    for tag in arch_families.get(_A8W8_MXSCALE_BMM_FAMILY, ())
 )
+# The preshuffled-B bdirect/blds kids run the same flatmm split-K kernel and
+# launcher as flatmm_splitk, so they take its FP32 partials workspace too.
 _A8W8_MXSCALE_BMM_WORKSPACE_TAGS = frozenset(
     {
         "a8w8_mxscale_bmm_flatmm_splitk",
         "a8w8_mxscale_bmm_fused",
+        "a8w8_mxscale_bmm_bpreshuffle_bdirect",
+        "a8w8_mxscale_bmm_bpreshuffle_blds",
+        "a8w8_mxscale_bmm_bpreshuffle_wave1",
     }
 )
 _A8W8_MXSCALE_BMM_PREFETCH_TAGS = _A8W8_MXSCALE_BMM_WORKSPACE_TAGS | frozenset(
@@ -483,6 +566,7 @@ _A8W8_FAMILY_BY_TAG = {
     "a8w8": _A8W8_FAMILY,
     "a8w8_scale": _A8W8_BLOCKSCALE_FAMILY,
     "a8w8_blockscale_bpreshuffle_singlebuf": _A8W8_BPRESHUFFLE_FAMILY,
+    "a8w8_blockscale_mxscale_gemm_bpreshuffle": _A8W8_BPRESHUFFLE_FAMILY,
     **{tag: _A8W8_MXSCALE_BMM_FAMILY for tag in _A8W8_MXSCALE_BMM_TAGS},
 }
 _A8W8_FAMILY_LAYOUT = {
@@ -513,7 +597,7 @@ class A8W8MxscaleBMMPlan:
 
 def _validate_a8w8_public_contract(
     *,
-    kernel_tag: str,
+    instance: OpusGemmInstance,
     kid: int,
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
@@ -526,6 +610,7 @@ def _validate_a8w8_public_contract(
     split_k: int,
 ) -> str:
     """Validate immutable options for the public A8W8 operation routers."""
+    kernel_tag = instance.kernel_tag
     try:
         family = _A8W8_FAMILY_BY_TAG[kernel_tag]
     except KeyError as exc:
@@ -539,6 +624,14 @@ def _validate_a8w8_public_contract(
         )
     if input_dtype not in _FP8_DTYPES:
         raise ValueError(f"OPUS kid {kid} requires FP8 XQ/WQ; got {input_dtype}")
+    if (
+        kernel_tag == "a8w8_blockscale_mxscale_gemm_bpreshuffle"
+        and input_dtype != torch.float8_e4m3fn
+    ):
+        raise ValueError(
+            f"OPUS gfx950 MXFP8 bpreshuffle requires float8_e4m3fn XQ/WQ; "
+            f"got {input_dtype}"
+        )
 
     if family == _A8W8_MXSCALE_BMM_FAMILY:
         if output_dtype not in (torch.bfloat16, torch.float32):
@@ -573,7 +666,10 @@ def _validate_a8w8_public_contract(
             raise ValueError("OPUS a8w8_mxscale_bmm split_k=0 does not use workspace")
         return family
 
-    if has_workspace:
+    if has_workspace and not (
+        family == _A8W8_BPRESHUFFLE_FAMILY
+        and instance.splitk_workspace_dtype is not None
+    ):
         raise ValueError(f"OPUS family {family} does not use workspace")
     if split_k != 0:
         raise ValueError(f"OPUS family {family} does not accept split_k")
@@ -591,9 +687,13 @@ def _require_registered_kid_cached(
     family: str,
     resolved_kid: int,
     output_dtype: torch.dtype,
+    cu_num: int,
 ) -> int:
     """Validate one A8W8 registry entry and cache successful lookups."""
-    if get_kernel_instance(arch, family, resolved_kid, output_dtype) is None:
+    if (
+        get_kernel_instance(arch, family, resolved_kid, output_dtype, cu_num=cu_num)
+        is None
+    ):
         raise ValueError(
             "no registered OPUS kernel for "
             f"(arch={arch!r}, family={family!r}, kid={resolved_kid}, "
@@ -608,13 +708,16 @@ def _require_registered_kid(
     family: str,
     kid: object,
     output_dtype: torch.dtype,
+    cu_num: int,
 ) -> int:
     """Normalize a kid and require the matching A8W8 registry entry."""
     try:
         resolved_kid = int(kid)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"OPUS {family} kid must be an integer, got {kid!r}") from exc
-    return _require_registered_kid_cached(arch, family, resolved_kid, output_dtype)
+    return _require_registered_kid_cached(
+        arch, family, resolved_kid, output_dtype, cu_num
+    )
 
 
 def _build_a8w8_mxscale_bmm_plan(
@@ -627,6 +730,7 @@ def _build_a8w8_mxscale_bmm_plan(
     N: int,
     K: int,
     split_k: int,
+    cu_num: int,
 ) -> A8W8MxscaleBMMPlan:
     """Resolve one MXFP8 BMM kid, ABI split-K and FP32 workspace."""
     registry_arch = str(arch).lower().split(":", 1)[0]
@@ -639,6 +743,7 @@ def _build_a8w8_mxscale_bmm_plan(
         _A8W8_MXSCALE_BMM_FAMILY,
         resolved_kid,
         output_dtype,
+        cu_num=cu_num,
     )
     if instance is None:
         raise ValueError(
@@ -658,6 +763,25 @@ def _build_a8w8_mxscale_bmm_plan(
             f"got {requested_split_k}"
         )
     abi_split_k = max(1, requested_split_k)
+    if tag == "a8w8_mxscale_bmm_bpreshuffle_compact":
+        if not (
+            0 < M < 2048
+            and 0 < batch <= 16
+            and 0 < N <= (1 << 31) - 1
+            and 0 < K <= (1 << 31) - 1
+        ):
+            raise ValueError(
+                f"OPUS compact kid {resolved_kid} requires M in [1,2047], "
+                "batch in [1,16], positive int32 N and K"
+            )
+        if N % 128:
+            raise ValueError(f"OPUS compact kid {resolved_kid} requires N % 128 == 0")
+        output_bytes = 2 if output_dtype == torch.bfloat16 else 4
+        if max(M * batch * K, N * K, M * batch * N * output_bytes) > (1 << 31) - 1:
+            raise ValueError(
+                f"OPUS compact kid {resolved_kid} requires byte spans to fit signed int32"
+            )
+
     if min(M, batch, N, K) <= 0:
         raise ValueError(
             "OPUS BMM requires positive M, batch, N and K; "
@@ -678,8 +802,6 @@ def _build_a8w8_mxscale_bmm_plan(
         raise ValueError(
             f"OPUS BMM kid {resolved_kid} requires K % {k_align} == 0; got K={K}"
         )
-    if (instance.k1024_only or instance.k1024_lb1) and K != 1024:
-        raise ValueError(f"OPUS BMM kid {resolved_kid} requires K == 1024; got K={K}")
     if instance.direct_only and abi_split_k != 1:
         raise ValueError(f"OPUS BMM kid {resolved_kid} requires split_k <= 1")
 
@@ -748,10 +870,12 @@ def _get_cached_a8w8_mxscale_bmm_plan(
     N: int,
     K: int,
     split_k: int,
+    cu_num: int,
 ) -> A8W8MxscaleBMMPlan:
     """Return a scalar-only cached MXFP8 BMM launch plan."""
     return _build_a8w8_mxscale_bmm_plan(
         arch=arch,
+        cu_num=cu_num,
         kid=kid,
         output_dtype=output_dtype,
         M=M,
