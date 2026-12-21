@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import functools
 import glob
 import logging
@@ -7,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 # The siblings below are imported as top-level modules, which only resolves once
 # this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
@@ -410,6 +412,268 @@ def get_cu_num_device(device_index: int) -> int:
     return min(cu_num, physical) if cu_num > 0 else physical
 
 
+class PartitionInfo(NamedTuple):
+    """Compute partition and CU counts of one GPU.
+
+    The partition fields are None when the driver does not report them.
+    """
+
+    gfx: str
+    cu_num: int
+    full_chip_cu_num: int | None
+    compute_partition: str | None
+    num_partitions: int | None
+
+
+_SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
+_DEV_DRI = "/dev/dri"
+_PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
+
+
+def _rocr_gpus() -> list[dict[str, str]]:
+    """KFD properties of the GPUs that ROCr reports, in the order of ROCr.
+
+    As in libhsakmt, a GPU is a KFD node with SIMDs whose properties the
+    process can read and whose render node exists. KFD does not let a
+    container read the nodes of GPUs outside its device cgroup. As in ROCr,
+    ROCR_VISIBLE_DEVICES then selects GPUs by index or UUID prefix and stops
+    at the first invalid or repeated entry.
+    """
+    gpus = []
+    nodes = glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*"))
+    for node in sorted(nodes, key=lambda node: int(os.path.basename(node))):
+        try:
+            with open(os.path.join(node, "properties")) as f:
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+        except OSError:
+            continue
+        render = os.path.join(_DEV_DRI, f"renderD{props.get('drm_render_minor')}")
+        if int(props.get("simd_count", 0)) and os.path.exists(render):
+            gpus.append(props)
+    env = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if env is None:
+        return gpus
+    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016X}" for gpu in gpus]
+    visible: list[int] = []
+    for token in env.split(","):
+        token = token.strip().upper()
+        if token.startswith("G"):
+            hits = [i for i, uuid in enumerate(uuids) if uuid.startswith(token)]
+            if len(hits) != 1:
+                break
+            index = hits[0]
+        else:
+            try:
+                index = int(token, 0)
+            except ValueError:
+                break
+        if not 0 <= index < len(gpus) or index in visible:
+            break
+        visible.append(index)
+    return [gpus[i] for i in visible]
+
+
+def _hip_gpus() -> list[dict[str, str]]:
+    """KFD properties of the GPUs that HIP reports, in the order of HIP.
+
+    As in CLR, HIP_VISIBLE_DEVICES, or CUDA_VISIBLE_DEVICES when it is not
+    set, selects ROCr GPUs by index or UUID. It skips repeated GPUs and stops
+    at the first invalid entry, so a set but empty value hides all GPUs.
+    """
+    gpus = _rocr_gpus()
+    env = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if env is None:
+        return gpus
+    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016x}" for gpu in gpus]
+    selected: list[int] = []
+    for token in env.split(","):
+        if "GPU-" in token:
+            token = next(
+                (str(i) for i, uuid in enumerate(uuids) if token in uuid), token
+            )
+        if not token.isdigit() or str(int(token)) != token or int(token) >= len(gpus):
+            break
+        if int(token) not in selected:
+            selected.append(int(token))
+    return [gpus[i] for i in selected]
+
+
+def _current_device() -> int:
+    """HIP index of the current device. It is 0 until torch starts HIP."""
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        return torch.cuda.current_device()
+    return 0
+
+
+def get_partition_info(device: int | None = None) -> PartitionInfo:
+    """Compute partition and CU counts of a GPU, from KFD and amdgpu sysfs.
+
+    device is a HIP device index and defaults to the current device. This
+    function does not start HIP. cu_num is the CU count of the KFD node of the
+    GPU, which CU_NUM can lower. The mode is the current_compute_partition of
+    the PCI device of the GPU, which all its partitions share. Each partition
+    has an equal share of the CUs of the chip. In CPX, each active XCC is one
+    partition.
+    """
+    if device is None:
+        device = _current_device()
+    gpus = _hip_gpus()
+    if not 0 <= device < len(gpus):
+        raise RuntimeError(f"GPU {device} is not visible: KFD lists {len(gpus)} GPUs")
+    props = gpus[device]
+    physical = int(props["simd_count"]) // int(props["simd_per_cu"])
+    # location_id[15:0] is the PCI bus, device and function. A secondary
+    # partition has its index as the function, and function 0 is the GPU.
+    location = int(props["location_id"])
+    pci = os.path.join(
+        _SYSFS_PCI_DEVICES,
+        f"{int(props.get('domain', 0)):04x}:{location >> 8 & 0xFF:02x}:"
+        f"{location >> 3 & 0x1F:02x}.0",
+    )
+    try:
+        with open(os.path.join(pci, "current_compute_partition")) as f:
+            mode = f.read().strip() or None
+    except OSError:
+        mode = None
+    if mode == "CPX":
+        num_partitions = 0
+        for path in glob.glob(os.path.join(pci, "ip_discovery/die/*/GC/*/harvest")):
+            with open(path) as f:
+                num_partitions += int(f.read(), 16) == 0
+    else:
+        num_partitions = _PARTITION_COUNTS.get(mode)
+    version = int(props["gfx_target_version"])
+    gfx = f"gfx{version // 10000}{version // 100 % 100}{version % 100:x}"
+    # Some ROCr versions name an A0 gfx1250 (ASIC revision 0) gfx1250-strict.
+    if gfx == "gfx1250" and not int(props["capability"]) >> 22 & 0xF:
+        with contextlib.suppress(Exception):
+            if ("gfx1250-strict", 0) in _rocminfo_gpu_agents():
+                gfx += "-strict"
+    cu_num = int(os.getenv("CU_NUM", "0"))
+    return PartitionInfo(
+        gfx=gfx,
+        cu_num=min(cu_num, physical) if cu_num > 0 else physical,
+        full_chip_cu_num=physical * num_partitions if num_partitions else None,
+        compute_partition=mode,
+        num_partitions=num_partitions or None,
+    )
+
+
+@functools.cache
+def _tuned_cu_nums_of_device(device: int) -> tuple[int, ...]:
+    """get_tuned_cu_nums() of one device; empty without partition info."""
+    try:
+        info = get_partition_info(device)
+    except Exception as e:  # noqa: BLE001  no partition info: exact rows only
+        logger.debug("no partition info for GPU %d (%s)", device, e)
+        return ()
+    if (
+        (info.num_partitions or 0) > 1
+        and info.full_chip_cu_num == info.cu_num * info.num_partitions
+        and int(os.getenv("AITER_TUNED_CU_FALLBACK", "1")) != 0
+    ):
+        return (info.cu_num, info.full_chip_cu_num)
+    return (info.cu_num,)
+
+
+@functools.lru_cache(maxsize=1)
+@assume_constant_result
+def _shared_tuned_cu_nums() -> tuple[int, ...] | None:
+    """The tuned CU counts of every visible GPU, or None if they differ."""
+    try:
+        num_gpus = len(_hip_gpus())
+    except Exception:  # noqa: BLE001  no GPU info: exact rows only
+        return ()
+    cu_nums = {_tuned_cu_nums_of_device(device) for device in range(num_gpus)}
+    if len(cu_nums) > 1:
+        return None
+    return cu_nums.pop() if cu_nums else ()
+
+
+def get_tuned_cu_nums(
+    cu_num: int | None = None, device: int | None = None
+) -> tuple[int, ...]:
+    """CU counts whose tuned rows serve a lookup for cu_num, in lookup order.
+
+    A compute partition (DPX, QPX, CPX) has an equal share of the CUs of its
+    chip. Its lookups use its own CU count, then the CU count of the full
+    chip, which has the same gfx. Other GPUs, such as MI308X or MI300A, use
+    only their own CU count. A cu_num other than the CU count of the device
+    also uses only itself, and so does a CU_NUM other than the CU count of
+    the partition. AITER_TUNED_CU_FALLBACK=0 turns the full-chip
+    fallback off, so a partition uses only its own CU count. It is read at
+    the first lookup of each device.
+
+    device is a HIP device index and defaults to the current device. When
+    all visible GPUs have the same CU counts, a lookup does not query the
+    device.
+
+    The CU counts are the inner loop of a lookup. For each shape that a table
+    tries, in its own order (exact shape, then padded or nearest shapes), the
+    lookup tries these CU counts in turn. Thus an exact-shape row of the full
+    chip comes before a padded-shape row of the partition. Tables whose rows
+    set CU or CTA counts of cross-GPU kernels (MegaMoE, comm_fused_moe) keep
+    the exact CU count.
+    """
+    if device is not None:
+        cu_nums = _tuned_cu_nums_of_device(int(device))
+    else:
+        cu_nums = _shared_tuned_cu_nums()
+        if cu_nums is None:
+            cu_nums = _tuned_cu_nums_of_device(_current_device())
+    if cu_num is None:
+        return cu_nums or (get_cu_num(),)
+    if cu_nums and int(cu_num) == cu_nums[0]:
+        return cu_nums
+    return (int(cu_num),)
+
+
+def find_tuned_cu_row(
+    tuned, key, gfx: str, cu_num: int, source: str, device: int | None = None
+):
+    """tuned[key(cu)] for the first CU count of get_tuned_cu_nums() that has one.
+
+    For tables with one shape key. source names the table in the log line of
+    a fallback. None when no CU count has a row.
+    """
+    for tuned_cu in get_tuned_cu_nums(cu_num, device):
+        row = tuned.get(key(tuned_cu))
+        if row is not None:
+            if tuned_cu != cu_num:
+                log_tuned_cu_fallback(source, gfx, cu_num, tuned_cu)
+            return row
+    return None
+
+
+def get_tuned_cu_fallbacks() -> list[tuple[str, int, int]]:
+    """(gfx, cu_num, full_chip_cu_num) of each visible compute partition.
+
+    HIP does not report the partition, so aiter gives these to each module
+    with a tuned C++ dispatch (set_tuned_cu_fallback in
+    gemm_dispatch_utils.h) when it loads the module.
+    """
+    try:
+        num_gpus = len(_hip_gpus())
+    except Exception:  # noqa: BLE001  no GPU info: exact rows only
+        return []
+    fallbacks = set()
+    for device in range(num_gpus):
+        cu_nums = _tuned_cu_nums_of_device(device)
+        if len(cu_nums) == 2:
+            fallbacks.add((get_partition_info(device).gfx, *cu_nums))
+    return sorted(fallbacks)
+
+
+@functools.cache
+def log_tuned_cu_fallback(source: str, gfx: str, cu_num: int, tuned_cu: int):
+    """Log once that source serves a gfx partition of cu_num CUs with tuned_cu rows."""
+    logger.info(
+        f"{source}: no row for some shapes on the {cu_num}-CU {gfx} partition; "
+        f"using the rows tuned for the full chip ({tuned_cu} CUs)"
+    )
+
+
 def get_build_targets() -> list[tuple[str, int]]:
     """Return (gfx, cu_num) pairs to compile kernels for.
 
@@ -422,8 +686,9 @@ def get_build_targets() -> list[tuple[str, int]]:
          every CU count in GFX_CU_NUMS_MAP unless CU_NUM is set.
       2. GPU_ARCHS unset, empty/whitespace, or "native" -> call get_gfx()
          (GPU_ARCHS-aware; falls back to rocminfo/hipinfo when GPU_ARCHS is
-         unset) and get_cu_num(), which correctly reflect partition mode and
-         binned variants.
+         unset) and get_tuned_cu_nums(), which correctly reflect partition
+         mode and binned variants. A compute partition also gets the full
+         chip, whose rows its lookups fall back to.
       3. Neither -> raise RuntimeError with a clear message.
     """
     gpu_archs = os.getenv("GPU_ARCHS")
@@ -434,7 +699,8 @@ def get_build_targets() -> list[tuple[str, int]]:
     try:
         # get_gfx() is intentional here -- this is a build-time path; get_gfx_runtime()
         # would fail in CI environments without a live GPU.
-        return [(get_gfx(), get_cu_num())]
+        gfx = get_gfx()
+        return [(gfx, cu_num) for cu_num in get_tuned_cu_nums(get_cu_num())]
     except Exception as e:
         raise RuntimeError(
             "No GPU detected and GPU_ARCHS is not set to an explicit target. "
