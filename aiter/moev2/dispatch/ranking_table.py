@@ -72,6 +72,7 @@ FHMOE_2STAGE = "sort | quant.a1 | flydsl_fhmoe.gemm1 | quant.inter | flydsl_fhmo
 MXMOE_2STAGE = "sort.aux | quant.a1 | mxmoe.gemm1 | mxmoe.gemm2"
 CKTILE_2STAGE = "sort | quant.a1 | cktile.gemm1 | quant.inter | cktile.gemm2"
 ASM_1STAGE = "sort | asm.fmoe_1stage"
+WHOLE_GRAPH = "impl.whole_graph"
 # The legacy 2-stage branches of g1u0 weights: their stage 1 kernels read `w1` as gate
 # and up (todo 5.3).
 CK_G1U0 = "CK 2-stage g1u0"
@@ -84,10 +85,13 @@ CK_INTERLEAVED = "CK-Tile or CK 2-stage, interleaved gate/up"
 RANKING = (
     # get_2stage_cfgs without a tuned row: fused_moe_1stage_dict has no per-tensor
     # entry (run_1stage stays False), and fp8 weights with an empty kernelName1 take
-    # the CK branch (`not kernelName1 and q_dtype_w in [..., fp8]`).
+    # the CK branch (`not kernelName1 and q_dtype_w in [..., fp8]`). A Swiglu clamp
+    # other than 7.0, which CK and ASM do not apply (legacy runs them at 7.0), goes to
+    # the whole graph, which applies it on gfx942 (`flydsl_applies_swiglu`).
     Entry(
         "fp8_per_tensor",
         match(quant_type=QuantType.per_Tensor, w1_dtype=FP8),
+        regions=[Region(when(swiglu_other_clamp=True), prefer=[WHOLE_GRAPH])],
         otherwise=[CK_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row: bf16/fp16 weights with an empty kernelName1
@@ -110,17 +114,39 @@ RANKING = (
             Region(when(fmoe_1stage=False), legacy=CK_G1U0),
         ],
     ),
-    # get_2stage_cfgs without a tuned row, per-token fp8 weights: keys in
+    # get_2stage_cfgs without a tuned row, per-token fp8 weights: a gfx942 SiLU it
+    # clamps where CK's clamping stage 1 cannot runs the default FlyDSL whole graph
+    # (`clamped_silu and not ck_can_clamp_silu`, with that branch's conditions); keys in
     # fused_moe_1stage_dict run 1-stage ASM `fmoe` when `token > 16 or inter_dim % 128`;
     # everything else takes the CK branch (fp8 weights, empty kernelName1), as does a
-    # clamped SiLU, which the 1-stage kernels do not apply.
+    # clamped SiLU, which the 1-stage kernels do not apply. A Swiglu clamp other than
+    # 7.0 goes to the whole graph, as in fp8_per_tensor.
     Entry(
         "fp8_per_token",
         match(quant_type=QuantType.per_Token, w1_dtype=FP8),
         regions=[
-            Region(when(fmoe_1stage=True, m__gt=16), prefer=[ASM_1STAGE, CK_2STAGE]),
+            Region(when(flydsl_clamps_by_default=True), prefer=[WHOLE_GRAPH]),
             Region(
-                when(fmoe_1stage=True, m__le=16, inter_dim_128=False),
+                when(flydsl_clamps_by_default=False, swiglu_other_clamp=True),
+                prefer=[WHOLE_GRAPH],
+            ),
+            Region(
+                when(
+                    flydsl_clamps_by_default=False,
+                    fmoe_1stage=True,
+                    m__gt=16,
+                    swiglu_other_clamp=False,
+                ),
+                prefer=[ASM_1STAGE, CK_2STAGE],
+            ),
+            Region(
+                when(
+                    flydsl_clamps_by_default=False,
+                    fmoe_1stage=True,
+                    m__le=16,
+                    inter_dim_128=False,
+                    swiglu_other_clamp=False,
+                ),
                 prefer=[ASM_1STAGE, CK_2STAGE],
             ),
         ],
@@ -130,13 +156,16 @@ RANKING = (
     # 1-stage ASM `fmoe_fp8_blockscale_g1u1` when `token > 32`, `inter_dim % 128 == 0`
     # and the kernel library has a kernel for the shape; everything else takes the CK
     # branch, with the 1x128 block_m and split-K defaults, as does a clamped SiLU
-    # (without split-K, which has no clamped SiLU instance).
+    # (without split-K, which has no clamped SiLU instance). A Swiglu clamp other than
+    # 7.0 goes to the whole graph, as in fp8_per_tensor.
     Entry(
         "fp8_blockscale",
         match(quant_type=QuantType.per_1x128, w1_dtype=FP8),
         regions=[
+            Region(when(swiglu_other_clamp=True), prefer=[WHOLE_GRAPH]),
             Region(
                 when(
+                    swiglu_other_clamp=False,
                     fmoe_1stage=True,
                     m__gt=32,
                     inter_dim_128=True,
@@ -365,6 +394,7 @@ RANKING = (
     # The same with Swiglu: CK-Tile for gate/up interleaved; the FlyDSL fallback (gate
     # and up separated, w1 tagged `gate_up_interleave=False`); else CK-Tile split-K, or
     # CK-Tile with a split-K of 2 or more (`cktile_default_kernels` tells them apart).
+    # FlyDSL there only for the clamps CK-Tile does not apply (a limit other than 7.0).
     Entry(
         "a8w4_swiglu",
         match(
@@ -377,6 +407,14 @@ RANKING = (
             Region(when(cktile_interleaved_swiglu=True), prefer=[CKTILE_2STAGE]),
             Region(
                 when(cktile_interleaved_swiglu=False, flydsl_mxfp4=True),
+                prefer=[FLYDSL_2STAGE],
+            ),
+            Region(
+                when(
+                    cktile_interleaved_swiglu=False,
+                    flydsl_mxfp4=False,
+                    swiglu_other_clamp=True,
+                ),
                 prefer=[FLYDSL_2STAGE],
             ),
         ],
