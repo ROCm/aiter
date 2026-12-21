@@ -16,29 +16,104 @@ def contiguous_weights(weights):
 
 # Packed FP4 values and E8M0 scales: the kernels read the bytes, so these views are interchangeable.
 _RAW_BYTE_DTYPES = (torch.uint8, dtypes.fp4x2, dtypes.fp8_e8m0)
+_FP8_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.uint8)
+_FP8_SCALE_DTYPES = (torch.uint8, dtypes.fp8_e8m0)
 
 
-def _spec(tensor):
-    dtype = torch.uint8 if tensor.dtype in _RAW_BYTE_DTYPES else tensor.dtype
+def _spec(tensor, name="", *, w_dtype="fp4"):
+    if w_dtype == "fp8":
+        if name in ("w1", "w2") and tensor.dtype in _FP8_WEIGHT_DTYPES:
+            dtype = torch.float8_e4m3fn
+        elif name in ("w1_scale", "w2_scale") and tensor.dtype in _FP8_SCALE_DTYPES:
+            dtype = torch.uint8
+        else:
+            dtype = tensor.dtype
+    else:
+        dtype = torch.uint8 if tensor.dtype in _RAW_BYTE_DTYPES else tensor.dtype
     return tuple(tensor.shape), dtype, tensor.device
 
 
-def weight_spec(weights):
-    """(shape, dtype, device) of each weight tensor, with byte-view dtypes as uint8."""
-    return tuple(_spec(t) for t in weights)
+def validate_weight_tensor(
+    name, tensor, *, w_dtype="fp4", epr, model_dim, inter_dim, device
+):
+    """Validate one weight or scale tensor for ``w_dtype`` (used by __init__ and direct setters)."""
+    if w_dtype != "fp8":
+        return
+    rules = {
+        "w1": (_FP8_WEIGHT_DTYPES, epr * 2 * inter_dim * model_dim, True),
+        "w1_scale": (_FP8_SCALE_DTYPES, epr * 2 * inter_dim * (model_dim // 32), False),
+        "w2": (_FP8_WEIGHT_DTYPES, epr * model_dim * inter_dim, True),
+        "w2_scale": (_FP8_SCALE_DTYPES, epr * model_dim * (inter_dim // 32), False),
+    }
+    allowed, need, exact = rules[name]
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"quant='a8w8': {name} must be a torch.Tensor")
+    if not tensor.is_contiguous():
+        raise ValueError(f"quant='a8w8': {name} must be contiguous")
+    if tensor.dtype not in allowed:
+        raise ValueError(
+            f"quant='a8w8': {name} must have dtype in {allowed}, got {tensor.dtype}"
+        )
+    if tensor.device != device:
+        raise ValueError(
+            f"quant='a8w8': {name} is on {tensor.device}; expected {device}"
+        )
+    got = tensor.numel() * tensor.element_size()
+    if got != need if exact else got < need:
+        raise ValueError(
+            f"quant='a8w8': {name} has {got} bytes, expected "
+            f"{'' if exact else 'at least '}{need} (MXFP8)"
+        )
+    if tensor.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"quant='a8w8': {name} must be 16-byte aligned (data_ptr={tensor.data_ptr():#x})"
+        )
 
 
-def check_bindable(weights, spec):
+def validate_weights(weights, *, w_dtype="fp4", epr, model_dim, inter_dim, device):
+    """Validate construction weights for ``w_dtype`` before symmetric-memory setup.
+
+    For ``w_dtype == "fp8"`` (``quant="a8w8"``), validates tensor type, contiguity, OCP FP8 / E8M0
+    dtype, device placement, byte extents (exact for weights, minimum for possibly padded
+    scales), and 16-byte pointer alignment required by 128-bit weight loaders.
+    """
+    if w_dtype != "fp8":
+        return
+    for name, tensor in zip(WEIGHT_NAMES, weights):
+        validate_weight_tensor(
+            name,
+            tensor,
+            w_dtype=w_dtype,
+            epr=epr,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            device=device,
+        )
+
+
+def weight_spec(weights, *, w_dtype="fp4"):
+    """(shape, dtype, device) of each weight tensor, with compatible byte-view dtypes normalized."""
+    return tuple(
+        _spec(t, name, w_dtype=w_dtype) for name, t in zip(WEIGHT_NAMES, weights)
+    )
+
+
+def check_bindable(weights, spec, *, w_dtype="fp4"):
     """Raise unless ``weights`` can be bound to an instance built for ``spec``.
 
     Launches keep the bound pointers and read their bytes in the construction layout, so a
     weight must be contiguous (a copy made here would die while a captured graph still uses
-    it) and match the construction shape, dtype and device.
+    it), 16-byte aligned for ``w_dtype == "fp8"``, and match the construction shape, dtype
+    and device.
     """
     for name, tensor, expected in zip(WEIGHT_NAMES, weights, spec):
         if not isinstance(tensor, torch.Tensor) or not tensor.is_contiguous():
             raise ValueError(f"bind_weights: {name} must be a contiguous tensor")
-        got = _spec(tensor)
+        if w_dtype == "fp8" and tensor.data_ptr() % 16 != 0:
+            raise ValueError(
+                f"bind_weights: {name} must be 16-byte aligned (data_ptr={tensor.data_ptr():#x})"
+            )
+        got = _spec(tensor, name, w_dtype=w_dtype)
         if got != expected:
             raise ValueError(
                 f"bind_weights: {name} is {got[0]} {got[1]} on {got[2]}; "

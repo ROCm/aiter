@@ -95,6 +95,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    validate_weights,
     weight_spec,
 )
 
@@ -1343,7 +1344,7 @@ def compile_mega_moe_stage1(
     w_reuse: bool = False, half_trim: bool = False, tile16: bool = False, xcd_seam: bool = False,
     sh_shard: bool = False, sh_g1_map: int = 0, m31_rows: int = 0, m31_prepacked: bool = False,
     m31_rank_xor: tuple = (),
-    situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    situ_beta: float = 1.0, situ_linear_beta: float = 1.0, w_dtype: str = "fp4",
 ):
     # act "situv2" (Kimi-K3): SiTUv2 with compile-time situ_beta / situ_linear_beta (passed only then, so the
     # kernels of the other activations keep their cache keys).
@@ -1374,7 +1375,10 @@ def compile_mega_moe_stage1(
     assert launch_grid_x <= num_cu * 33 + 1
 
     assert a_dtype in ("fp8", "fp4")
+    assert w_dtype in ("fp4", "fp8")
     a_fp4 = a_dtype == "fp4"
+    w_fp8 = w_dtype == "fp8"
+    assert not (w_fp8 and a_fp4), "a4w8 is not supported"
     # m31_rows (FusedStage1Knobs; SmallMRuntime m31_full_a4w4): the EP8 MiniMax-M3.1 A4W4 kernel of exactly that many
     # rows a rank, on the A8W4 schedules. The producers send MXFP4 rows (quantized from the BF16 rows, or the caller's
     # with m31_prepacked), every routed GEMM1 body writes MXFP4 output (gemm_ring q_fp4) that every routed GEMM2 body
@@ -1417,7 +1421,9 @@ def compile_mega_moe_stage1(
                 fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: SwiGLU-OAI shared_in layouts"
         else:
             assert v41_shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: V4.1 layouts"
-    # g1_pair 2: the pair unit only in the kernel with the shared expert.
+    # g1_pair 2: the pair unit only in the kernel with the shared expert; 3: pair consecutive same-expert m-tiles
+    # under en_order (uniform routing) as well as n_major (skewed routing), starting from the first claim.
+    G1_PAIR_EN = int(g1_pair) == 3
     g1_pair = bool(v41_shared) if g1_pair == 2 else bool(g1_pair)
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in v41_shared_tile)
     # 128-row m-tiles: the GEMM1 ring one weight step ahead over three stages, which fits the CTA's LDS (the
@@ -1496,8 +1502,12 @@ def compile_mega_moe_stage1(
     assert fz_cap // fz_tile_m < 1 << 15, "the rows word keeps the m-tile count in its high half"
     # GEMM1 units and GEMM2 tiles run the gemm_ring cores: their weights pf 128-K steps ahead and their activation
     # rows through an nbuf-stage LDS DMA ring; each wave owns the m-tile's rows x 32 intermediate (GEMM1) or 64 hidden
-    # (GEMM2) columns. At V4-Pro's model dim the GEMM2 weights go one step ahead (two spill).
-    ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), 6
+    # (GEMM2) columns. With wave-uniform scalar weight offsets (w_soff), FP8 weights fit pf1=2 without spilling on
+    # 32/64-row tiles; at waves_per_eu_hint=1 (512 VGPRs/wave, 1 CTA/CU) FP8 GEMM2 and pair tiles also fit pf=2.
+    ring_pf1 = 2
+    ring_nb1 = 4
+    ring_pf2 = 1 if (model_dim > 5120 or (w_fp8 and waves_per_eu_hint > 1)) else 2
+    ring_nb2 = 6
     # The knobs below (FusedStage1Knobs) are those of the arrive kernels with FP8 payload rows and BF16 combine rows.
     ARRIVE = bool(arrive)
     ARRIVE_BF16 = ARRIVE and bf16_rows_always and A8_OPT and not tok_done and not g1_pair
@@ -1536,8 +1546,12 @@ def compile_mega_moe_stage1(
         ring_pfd, ring_nbd, ring_nbd2 = 1, 3, 4
         # The 64-row GEMM2 body continues the 128-row instance's start: both one weight step ahead.
         ring_pf2 = 1
-    # The FP8 pair unit's ring (twice the rows, twice the bytes a row) fits the pool with 3 stages, weights 1 step ahead.
-    ring_pfp, ring_nbp = (ring_pf1, ring_nb1) if a_fp4 else (1, 3)
+    # The FP8 pair unit's ring (twice the rows, twice the bytes a row) fits 2 CTAs/CU with 3 stages, pf=1;
+    # for FP8 weights at 1 CTA/CU (waves_per_eu_hint == 1) all 160 KiB LDS and 512 VGPRs belong to one CTA,
+    # fitting 4 stages, pf=2.
+    ring_pfp, ring_nbp = (
+        (ring_pf1, ring_nb1) if (a_fp4 or (w_fp8 and waves_per_eu_hint == 1)) else (1, 3)
+    )
     g1_a_bytes = gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=sort_block_m, nw=NUM_WAVES, nbuf=ring_nb1)
     if DUAL128:
         g1_a_bytes = max(
@@ -1611,7 +1625,7 @@ def compile_mega_moe_stage1(
     plan_chunks = (fz_epr + 63) // 64
     plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
     lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS else 0)
-    assert grid_mult <= 2 and 2 * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
+    assert grid_mult <= 2 and grid_mult * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
     # arrive: see the note above _HDR_COUNT_BITS. The headers and arrival words follow the launch-parity halves of
     # the expert counters and slots; one lane an expert sums the headers, and the owner counts its routes in the pool.
     assert not ARRIVE or (tok_counters and not LOCAL_COUNTS and plan_chunks == 1
@@ -1656,6 +1670,7 @@ def compile_mega_moe_stage1(
     # g2_steal finds another XCD's GEMM2 slice by the equal split, which sh_slice_w's weighted slices break.
     assert not (G2_STEAL and SH_SLICE_W), "g2_steal needs equal XCD slices (sh_slice_w 0)"
     assert not G1_PAIR or (N_MAJOR and G2_EARLY_K > 0 and sort_block_m == 64)
+    assert not G1_PAIR_EN or (G1_PAIR and (en_order & 1))
     assert G2_EARLY_K == 0 or (G2_EARLY_K >= 2 and 0 < G2_EARLY_P < 16)
     # en_order (FusedStage1Knobs.en_order): bit 1 runs the GEMM1 units, bit 2 the GEMM2 units, of the run of one
     # expert's m-tiles that lies wholly inside an XCD's slice in (expert, n)-major order, so the m-tiles of the run
@@ -1768,9 +1783,9 @@ def compile_mega_moe_stage1(
         f"{'_b16ra' if bf16_rows_always else ''}{f'_en{en_order}' if en_order else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
-        f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
+        f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gpe' if G1_PAIR_EN else ('_gp' if g1_pair else '')}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gst' if g2_steal else ''}"
-        f"{'_afp4' if a_fp4 else ''}{'_m31a4_srcw' if FA4 else ''}"
+        f"{'_afp4' if a_fp4 else ''}{'_wfp8' if w_fp8 else ''}{'_m31a4_srcw' if FA4 else ''}"
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
@@ -2091,22 +2106,22 @@ def compile_mega_moe_stage1(
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pfd if DUAL128 else ring_pf1,
             nbuf=ring_nbd if DUAL128 else ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, situ=situ, **_g1_cm(cm), **G1_MAP, **G1_Q4)
+            act=act, tight=G1_TIGHT, situ=situ, w_fp8=w_fp8, **_g1_cm(cm), **G1_MAP, **G1_Q4)
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ,
-            **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if half_rows else None
+            w_fp8=w_fp8, **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if half_rows else None
         # DUAL128: the quarter-height body of an m-tile of at most 32 rows.
         ring_g1_q = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows // 2, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ,
-            **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if DUAL128 else None
+            w_fp8=w_fp8, **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if DUAL128 else None
         # tile16: the 32-row body's unit with one active row tile, for each weight policy of the 32-row body.
         ring_g1_t16 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, act_rows=16, situ=situ, **_g1_cm(cm), **G1_MAP, **G1_Q4)
+            act=act, tight=G1_TIGHT, act_rows=16, situ=situ, w_fp8=w_fp8, **_g1_cm(cm), **G1_MAP, **G1_Q4)
             for cm in {b_cache_modifier, 0}} if TILE16 else None
         # M31_WIDE: the 96-row unit, for each weight policy of the 128-row body.
         ring_g1_b96 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
@@ -2115,17 +2130,17 @@ def compile_mega_moe_stage1(
             for cm in {b_cache_modifier, 0}} if M31_WIDE else None
         ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pfp, nbuf=ring_nbp, w_cm=0, swiglu_limit=swiglu_limit,
-            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ, **_g1_cm(0), **G1_Q4) if G1_PAIR else None
+            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ, w_fp8=w_fp8, **_g1_cm(0), **G1_Q4) if G1_PAIR else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
-            bn=g2_bn, nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_tall,
+            bn=g2_bn, nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_tall, w_fp8=w_fp8,
             **({"lean2": True} if DUAL128 else {}), **G2_A4)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, **G2_A4)[1] if half_rows else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, w_fp8=w_fp8, **G2_A4)[1] if half_rows else None
         ring_g2_run_q = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows // 2, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, **G2_A4)[1] if DUAL128 else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, w_fp8=w_fp8, **G2_A4)[1] if DUAL128 else None
         # tile16: continues the 32-row instance's start (the same weight lead), its ring and stages.
         ring_g2_run_t16 = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, act_rows=16, **G2_A4)[1] if TILE16 else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, act_rows=16, w_fp8=w_fp8, **G2_A4)[1] if TILE16 else None
         # M31_WIDE: the 96-row body continues the 128-row instance's start (the same weight lead) over its ring stages.
         ring_g2_run_b96 = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=96, bn=g2_bn, nw=NUM_WAVES,
             pf=g2_pf, nbuf=g2_nb_tall, tile_rows=sort_block_m, lean2=True, **G2_A4)[1] if M31_WIDE else None
@@ -2337,13 +2352,14 @@ def compile_mega_moe_stage1(
         if tid == fx.Int32(0):
             xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
             # The previous launch left the counters zeroed: the first work fetch overlaps the plan wait.
+            first_step = fx.Int32(2 if G1_PAIR_EN else 1)
             if const_expr(PAIR_GATE):
                 if pair_first:
                     first_local = fx.Int32(
-                        comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), fx.Int32(1)))
+                        comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), first_step))
             else:
                 first_local = fx.Int32(
-                    comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), fx.Int32(1)))
+                    comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), first_step))
         build_plan = tid < fx.Int32(64)
         pair_work = None
         if const_expr(PAIR_GATE):
@@ -2692,7 +2708,11 @@ def compile_mega_moe_stage1(
                         claim_units = fx.Int32(1)
                         if const_expr(G1_PAIR):
                             claim = claim & (carry < fx.Int32(0))
-                            claim_units = (skew != fx.Int32(0)).select(fx.Int32(2), fx.Int32(1))
+                            claim_units = (
+                                fx.Int32(2)
+                                if const_expr(G1_PAIR_EN)
+                                else (skew != fx.Int32(0)).select(fx.Int32(2), fx.Int32(1))
+                            )
                         if claim:
                             local_work = fx.Int32(comm_ops.atomic_add_agent(g1_head, claim_units))
                     else:
@@ -2723,13 +2743,17 @@ def compile_mega_moe_stage1(
                 if const_expr(G1_PAIR):
                     # The claim's second unit (a 2-unit claim past the first fetch), or the carried one alone.
                     second = fx.Int32(-1)
-                    pair_fetch = g1_fetch != fx.Int32(0)
+                    pair_fetch = fx.Boolean(True) if const_expr(G1_PAIR_EN) else (g1_fetch != fx.Int32(0))
                     if const_expr(G1_PAIR_FIRST):
                         pair_fetch = pair_fetch | (skew != fx.Int32(0))
-                    if (skew != fx.Int32(0)) & pair_fetch & (carry < fx.Int32(0)) & (
+                    pair_active = fx.Boolean(True) if const_expr(G1_PAIR_EN) else (skew != fx.Int32(0))
+                    if pair_active & pair_fetch & (carry < fx.Int32(0)) & (
                             local_work + fx.Int32(1) < shard_work):
-                        second = _n_major_unit(
-                            shard_base + local_work + fx.Int32(1), shard_base, shard_end, N_TILES)
+                        u2 = shard_base + local_work + fx.Int32(1)
+                        if const_expr(N_MAJOR):
+                            if skew != fx.Int32(0):
+                                u2 = _n_major_unit(u2, shard_base, shard_end, N_TILES)
+                        second = u2
                     work = (carry >= fx.Int32(0)).select(carry, work)
                     fx.ptr_store(second, work2_ptr)
                 # The shard's GEMM2 units follow its GEMM1 units on the same counter: the fetch that ends
@@ -2738,8 +2762,10 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(Vec.from_elements([work], fx.Int32), work_scratch)
             fx.barrier()
             work = Vec(work_scratch_view.load())[0]
+            work_raw = work
             has_work = (work < total_work).select(fx.Int32(1), fx.Int32(0))
             g1_cached = None
+            en_work = fx.Boolean(False)
             if const_expr(en_order & 1):
                 # (A CTA without work looks up a unit of its slice and keeps its own.)
                 work_r, g1_grp = en_remap((has_work != fx.Int32(0)).select(work, shard_base), shard_base,
@@ -2755,13 +2781,18 @@ def compile_mega_moe_stage1(
             # counts it and the last of the m-tile's N_TILES CTAs raises its ready epoch.
             if const_expr(G1_PAIR):
                 paired = fx.Int32(0)
-                work2 = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(work2_ptr).ir_value()))
+                work2_raw = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(work2_ptr).ir_value()))
+                work2 = work2_raw
+                if const_expr(G1_PAIR_EN):
+                    work2_r, _ = en_remap((work2_raw >= fx.Int32(0)).select(work2_raw, shard_base), shard_base,
+                        shard_end, N_TILES)
+                    work2 = (en_work & (work2_raw >= fx.Int32(0))).select(work2_r, work2_raw)
                 if has_work != fx.Int32(0):
-                    paired = _run_tile(work, work2 == work + fx.Int32(N_TILES), g1_cached)
+                    paired = _run_tile(work, (work2 >= fx.Int32(0)) & (work2 == work + fx.Int32(N_TILES)), g1_cached)
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     fx.barrier()
                 pend_m2 = (paired != fx.Int32(0)).select(work // fx.Int32(N_TILES) + fx.Int32(1), fx.Int32(-1))
-                carry = ((has_work != fx.Int32(0)) & (paired == fx.Int32(0))).select(work2, fx.Int32(-1))
+                carry = ((has_work != fx.Int32(0)) & (paired == fx.Int32(0))).select(work2_raw, fx.Int32(-1))
             else:
                 if has_work != fx.Int32(0):
                     _run_tile(work, use_cached=g1_cached)
@@ -2771,7 +2802,8 @@ def compile_mega_moe_stage1(
             consumer_active = has_work != fx.Int32(0)
             g1_fetch = fx.Int32(1)
             if const_expr(G2_EARLY_K > 0):
-                g1_leave = ((has_work != fx.Int32(0)) & (work - shard_base >= early_thr)).select(
+                g1_leave_work = work_raw if const_expr(G1_PAIR_EN) else work
+                g1_leave = ((has_work != fx.Int32(0)) & (g1_leave_work - shard_base >= early_thr)).select(
                     fx.Int32(1), fx.Int32(0))
 
         if const_expr(SH_G2_PRE):
@@ -2902,8 +2934,9 @@ def compile_mega_moe_stage1(
                     weight = fx.Float32(0.0)
                 else:
                     weight = ptr_buf_tensor(sweights_u, fx.Float32)[pos]
+            g2_half_cm = 0 if const_expr(w_fp8 and b_cache_modifier == 0) else 2
             ctx, w_ring = ring_g2_start(expert=expert, n_block=g2_n,
-                unit_zero=(g2_m < fx.Int32(0)).select(g2_m, fx.Int32(0)), w=bq_u, sw=bscale_u, w_cm=2)
+                unit_zero=(g2_m < fx.Int32(0)).select(g2_m, fx.Int32(0)), w=bq_u, sw=bscale_u, w_cm=g2_half_cm)
             # The wait's first compare (and so the wait for the first read) stays below the weight loads.
             rocdl.sched_barrier(0)
             if (tid == fx.Int32(0)) & (got != launch_epoch):
@@ -2954,7 +2987,7 @@ def compile_mega_moe_stage1(
                         run_full()
             elif const_expr(half_rows):
                 if rows <= fx.Int32(half_rows):
-                    _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, 2, half=True)
+                    _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, g2_half_cm, half=True)
                 else:
                     run_full()
             elif const_expr(TILE16):
@@ -3217,6 +3250,7 @@ class SmallMRuntime:
     # Group-major dispatch layout of the fused kernel: fixed slots of 64 rows (the kernel's m-tile).
     GM_UNIT_SIZE = 64
     GM_COMPACT = False
+    _w_dtype = "fp4"
 
     @classmethod
     def payload_capacity(
@@ -3229,6 +3263,7 @@ class SmallMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """group_major_capacity() of this runtime's dispatch, for a shared payload arena.
 
@@ -3259,6 +3294,7 @@ class SmallMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """Whether every launch ends only once every peer's grid finished (its combine waits for every peer's flag).
 
@@ -3274,7 +3310,7 @@ class SmallMRuntime:
                 experts_per_rank=experts // world_size,
                 model_dim=model_dim,
                 inter_dim=inter_dim,
-                quant=fused_quant(a_dtype),
+                quant=fused_quant(a_dtype, w_dtype),
             ).fused_stage1.tok_done
             for bucket in FUSED_TOKEN_BUCKETS
             if bucket <= max_tok_per_rank
@@ -3326,6 +3362,7 @@ class SmallMRuntime:
             {"situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)} if act == "situv2" else {}
         )
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
+        self._w_dtype = "fp8" if quant == "a8w8" else "fp4"
         self.dev = torch.device("cuda", rank if device is None else device)
         self._m31_full_a4w4 = bool(m31_full_a4w4)
         if m31_rank_xor and not self._m31_full_a4w4:
@@ -3338,6 +3375,14 @@ class SmallMRuntime:
             if not (quant == "a4w4" and self.mtpr in (256, 512)
                     and (self.world_size, self.epr, self.model_dim, self.inter_dim) == M31_EP8_LAYOUT):
                 raise ValueError("m31_full_a4w4 requires M3.1 EP8 A4W4 and capacity 256 or 512")
+        validate_weights(
+            (w1, w1_scale, w2, w2_scale),
+            w_dtype=self._w_dtype,
+            epr=self.epr,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            device=self.dev,
+        )
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
         # work over 8 XCDs and bakes in the FUSED_LAYOUTS shapes), instead of failing at compile.
         if not (
@@ -3376,15 +3421,21 @@ class SmallMRuntime:
         tok_done_block_n = {config.stage2.block_n for config in self._configs.values() if config.fused_stage1.tok_done}
         assert len(tok_done_block_n) <= 1, f"tok_done buckets disagree on the GEMM2 block_n: {tok_done_block_n}"
         self._protocol = self._configs[1].fused_stage1
-        # shared_in (V4.1-Flash main-model layouts; the SwiGLU-OAI shared_in layouts with FP8 payload rows): the
-        # kernel variants that compute the shared expert too.
+        # shared_in (V4.1-Flash main-model layouts; the SwiGLU-OAI shared_in layouts with FP8 payload rows;
+        # a8w8 falls back to shared_in.dense()): the kernel variants that compute the shared expert too.
         layout = (self.world_size, self.epr, self.model_dim, self.inter_dim)
         # (m31_full_a4w4: the shared expert stays MXFP8 next to the FP4 routed rows.)
         self._shared_oai = (
-            self.act == "swigluoai" and (self._a_dtype == "fp8" or self._m31_full_a4w4)
+            self._w_dtype != "fp8"
+            and self.act == "swigluoai"
+            and (self._a_dtype == "fp8" or self._m31_full_a4w4)
             and swigluoai_shared_in_layout(*layout)
         )
-        self._v41_shared = self.swiglu_limit > 0 and (v41_shared_in_layout(*layout) or self._shared_oai)
+        self._v41_shared = (
+            self._w_dtype != "fp8"
+            and self.swiglu_limit > 0
+            and (v41_shared_in_layout(*layout) or self._shared_oai)
+        )
         # The SH_SYNC area holds one GEMM1 count and ready word per 32-row m-tile of SMALL_M_MAX_MTPR rows.
         assert not self._v41_shared or self.mtpr <= SMALL_M_MAX_MTPR, "shared_in: SH_SYNC sized for SMALL_M_MAX_MTPR"
         if self._m31_full_a4w4:
@@ -3436,7 +3487,7 @@ class SmallMRuntime:
         # them keeps their pointers even after another bind_weights() call.
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
-        self._weight_spec = weight_spec(self._construction_weights)
+        self._weight_spec = weight_spec(self._construction_weights, w_dtype=self._w_dtype)
         self.w2 = w2
         self.w2_scale = w2_scale
         self._build(w1, w1_scale)
@@ -3619,7 +3670,7 @@ class SmallMRuntime:
         reused afterwards, including inside captured graphs. A refused binding
         leaves the previous one in place.
         """
-        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec)
+        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec, w_dtype=self._w_dtype)
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
         disp = self.w2_dispatch_table(w2, w2_scale)
         self._s1_w1 = w1_bytes
@@ -3668,6 +3719,7 @@ class SmallMRuntime:
                 (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
             a_dtype=self._a_dtype, act=self.act, **self._situ_kw, **_kernel_knobs(config),
+            **({"w_dtype": self._w_dtype} if self._w_dtype != "fp4" else {}),
             **(self._shared_knobs(config, v41_shared, tuple(v41_shared_tile)) if v41_shared else {}))
         # fmt: on
         self._launchers[key] = launch

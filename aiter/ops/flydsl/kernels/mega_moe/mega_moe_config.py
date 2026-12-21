@@ -153,8 +153,9 @@ FUSED_LAYOUTS = frozenset(
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
-# takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
-FUSED_QUANTS = ("a8w4", "a4w4")
+# takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large); A8W8 (MXFP8 x MXFP8) runs fused-only with the
+# FP8-activation tune.
+FUSED_QUANTS = ("a8w4", "a4w4", "a8w8")
 # M3.1 has no large-input kernel: a call it cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT, M31_EP8_LAYOUT})
 # Muse Spark has no small-input kernel.
@@ -294,14 +295,27 @@ SUPPORTED_P2P_QUANT_MODES = (P2P_QUANT_NONE, P2P_QUANT_FP8_BLOCKWISE)
 ACTIVATION_FP4 = "fp4"
 ACTIVATION_FP8 = "fp8"
 SUPPORTED_ACTIVATION_DTYPES = (ACTIVATION_FP4, ACTIVATION_FP8)
+WEIGHT_FP4 = "fp4"
+WEIGHT_FP8 = "fp8"
+SUPPORTED_WEIGHT_DTYPES = (WEIGHT_FP4, WEIGHT_FP8)
 
 
-def fused_quant(a_dtype: str) -> str:
-    """The FUSED_QUANTS quant of a fused route's activation dtype (packed FP4 rows: A4W4, FP8 rows: A8W4)."""
+def fused_quant(a_dtype: str, w_dtype: str = WEIGHT_FP4) -> str:
+    """The FUSED_QUANTS quant of a fused route's activation and weight dtypes."""
     if a_dtype not in SUPPORTED_ACTIVATION_DTYPES:
         raise ValueError(
             f"a_dtype={a_dtype!r} must be one of {SUPPORTED_ACTIVATION_DTYPES}"
         )
+    if w_dtype not in SUPPORTED_WEIGHT_DTYPES:
+        raise ValueError(
+            f"w_dtype={w_dtype!r} must be one of {SUPPORTED_WEIGHT_DTYPES}"
+        )
+    if w_dtype == WEIGHT_FP8:
+        if a_dtype != ACTIVATION_FP8:
+            raise ValueError(
+                f"unsupported fused quant combination a_dtype={a_dtype!r}, w_dtype={w_dtype!r}"
+            )
+        return "a8w8"
     return "a4w4" if a_dtype == ACTIVATION_FP4 else "a8w4"
 
 
@@ -1980,6 +1994,7 @@ def build_mega_moe_bundle_plan(
     mtpr: int,
     *,
     a_dtype: str = ACTIVATION_FP8,
+    w_dtype: str = WEIGHT_FP4,
     p2p_quant: str = P2P_QUANT_AUTO,
     experts_per_rank: int = REFERENCE_EXPERTS_PER_RANK,
     model_dim: int = 7168,
@@ -1993,6 +2008,14 @@ def build_mega_moe_bundle_plan(
     ``small_m_mtprs`` / ``large_m`` add the fused routes; the caller has checked
     the layout supports them (:func:`fused_layout_supported`).
     """
+    if w_dtype not in SUPPORTED_WEIGHT_DTYPES:
+        raise ValueError(
+            f"w_dtype={w_dtype!r} must be one of {SUPPORTED_WEIGHT_DTYPES}"
+        )
+    if w_dtype == WEIGHT_FP8 and a_dtype != ACTIVATION_FP8:
+        raise ValueError(
+            f"w_dtype='fp8' requires a_dtype='fp8', got a_dtype={a_dtype!r}"
+        )
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
     if large_m and mtpr not in LARGE_M_MTPRS:
@@ -2050,11 +2073,17 @@ def build_mega_moe_bundle_plan(
         if small_m_mtprs
         else ()
     )
-    fused_only = layout in FUSED_ONLY_LAYOUTS and bool(large_m or small)
+    w_fp8 = w_dtype == WEIGHT_FP8
+    fused_only = (layout in FUSED_ONLY_LAYOUTS or w_fp8) and bool(large_m or small)
+    if w_fp8 and not fused_only:
+        raise ValueError(
+            "quant='a8w8' is fused-only (no staged route): build with routed=True or small_m_mtprs on a fused layout"
+        )
     if fused_only and not large_m and small[-1] < mtpr:
         # Calls above the small-input capacities would have no route.
+        why = "quant='a8w8'" if w_fp8 else "FUSED_ONLY_LAYOUTS"
         raise ValueError(
-            f"an instance of capacity {mtpr} of this layout takes no staged route (FUSED_ONLY_LAYOUTS): it needs "
+            f"an instance of capacity {mtpr} of this layout takes no staged route ({why}): it needs "
             f"the large-input route (a capacity of {LARGE_M_MTPRS} above {small_m_max_mtpr(*layout)}, an FP8 "
             f"combine wire) or a small-input capacity of at least {mtpr}, not {small}"
         )
@@ -2814,7 +2843,7 @@ def _tune_v41_flash_ep8_small_512(
     )
     if bucket not in (256, 512):
         return config
-    if quant == "a8w4":
+    if quant != "a4w4":
         config = replace(
             config,
             fused_stage2=replace(
@@ -3610,6 +3639,164 @@ def _tune_kimi_k3_ep8_large(
     )
 
 
+# Last-level cache capacity (MI355X MALL = 256 MiB) used to detect when a rank's
+# FP8 expert weights outsize LLC so weight streaming vs XCD-L2 locality dominates.
+_A8W8_MALL_BYTES = 256 << 20
+_FUSED_LAYOUT_TOPK = {(w, e // w, d, i): k for w, d, i, e, k in FUSED_LAYOUTS}
+
+
+def _g2_fold_lds_fits(inter_dim: int, num_waves: int) -> bool:
+    """Whether a folded 64+16-row GEMM2 unit's three 32-row A-scale chunks fit in
+    the A-scale LDS DMA rounds allocated for BM=64."""
+    as_rounds = (2 * (inter_dim // 256) * 256 + num_waves * 1024 - 1) // (
+        num_waves * 1024
+    )
+    return 3 * (inter_dim // 256) * 256 <= as_rounds * num_waves * 1024
+
+
+def _tune_a8w8_large(
+    config: MegaMoEConfig,
+    *,
+    bucket: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> MegaMoEConfig:
+    """Physical large-input tuning for native MXFP8 x MXFP8 (w_bytes=1, 2x FP4 weight volume).
+
+    Driven by per-rank weight footprint (3 * D * I * epr vs MALL) and expected routed rows
+    per local expert (bucket * topk / epr vs sort_block_m):
+      - Enables single-buffered K-half-major GEMM1 (khalf_pipe) and per-tile accumulator
+        staging offsets (epi_lean bit 2) so 2x-wider FP8 B operands do not spill across the
+        persistent loop.
+      - When weights outsize MALL (>= 4x) and the layout uses XCD-grouped ordered dispatch:
+        caps producer CUs at 32 (leaving more CUs for 2x heavier FP8 GEMM1), raises early
+        GEMM2 handoff to 8/16, and activates XCD-local scheduling across the bucket's token range.
+      - Single-tile regime (avg_rows <= sort_block_m): streams W1 (b_nt=3) with
+        multi_tile_cached_w so read-once weights do not thrash L2/MALL.
+      - Multi-tile regime (avg_rows > sort_block_m): caches W1 (b_nt=0) so every expert's
+        tiles reuse its W1 slab from XCD L2.
+      - Tail-heavy regime (avg_rows <= 2 * sort_block_m): uses tail-aware GEMM2 (unit128=2,
+        64/80/128-row units + single-tile W2 streaming) whenever LDS fits; deep multi-tile
+        regime (avg_rows > 2 * sort_block_m) widens GEMM2 m_group to 32.
+    """
+    s1, k1, k2 = config.stage1, config.fused_stage1, config.fused_stage2
+    s1_kw: dict[str, object] = {}
+    f1_kw: dict[str, object] = {}
+    f2_kw: dict[str, object] = {}
+
+    if s1.pipe_weights and not k1.pair_k:
+        f1_kw["khalf_pipe"] = True
+    if k1.epi_evec == 8 and (k1.epi_lean & 1):
+        f1_kw["epi_lean"] = k1.epi_lean | 4
+
+    weight_bytes = 3 * model_dim * inter_dim * experts_per_rank
+    topk = _FUSED_LAYOUT_TOPK.get(
+        (world_size, experts_per_rank, model_dim, inter_dim), 8
+    )
+    sbm = s1.sort_block_m
+    avg_rows_num = bucket * topk
+    multi_tile = avg_rows_num > sbm * experts_per_rank
+    deep_multi_tile = avg_rows_num > 2 * sbm * experts_per_rank
+    exceeds_mall = weight_bytes >= 4 * _A8W8_MALL_BYTES
+
+    if (
+        exceeds_mall
+        and k1.xcd_n
+        and k1.ordered_rows
+        and k1.skew_gate
+        and k1.fold_tail
+        and not k1.early_counts
+    ):
+        if not k1.shared_fused and not k1.exact_chunks and s1.num_dispatch_cu > 32:
+            s1_kw["num_dispatch_cu"] = 32
+        f1_kw["big_tokens"] = min(k1.big_tokens, max(1, bucket // 2))
+        if multi_tile:
+            s1_kw["b_nt"] = 0
+            f1_kw["multi_tile_cached_w"] = False
+        else:
+            s1_kw["b_nt"] = 3
+            if k1.short_tail_rows:
+                f1_kw["multi_tile_cached_w"] = True
+        if k2.early_k == 2 and not k1.shared_fused:
+            if k2.early_p < 8:
+                f2_kw["early_p"] = 8
+            if 0 < k2.early_p_base < 8:
+                f2_kw["early_p_base"] = 8
+        if k2.m_group > 0:
+            f2_kw["m_group"] = max(k2.m_group, 32 if deep_multi_tile else 16)
+        can_tail_g2 = (
+            k2.unit128 > 0
+            and not k2.unit128_gate
+            and not k2.ret_merge
+            and k1.fold_tail == 16
+            and k2.ascale_lds
+            and k2.scale_stage
+            and k2.skip_pad
+            and k2.m_group > 0
+            and _g2_fold_lds_fits(inter_dim, s1.num_waves)
+        )
+        if can_tail_g2 and not deep_multi_tile:
+            f2_kw.update(
+                unit128=2,
+                unit128_pre=False,
+                fold_tail=16,
+                nt_single=True,
+            )
+
+    if not (s1_kw or f1_kw or f2_kw):
+        return config
+    return replace(
+        config,
+        stage1=replace(s1, **s1_kw) if s1_kw else s1,
+        fused_stage1=replace(k1, **f1_kw) if f1_kw else k1,
+        fused_stage2=replace(k2, **f2_kw) if f2_kw else k2,
+    )
+
+
+def _tune_a8w8_small(
+    config: MegaMoEConfig,
+    *,
+    bucket: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> MegaMoEConfig:
+    """Physical small-input tuning for native MXFP8 x MXFP8.
+
+    When per-rank FP8 weights outsize MALL and the typical expert spans more than
+    one small_m tile (avg_rows > sort_block_m), cache weights on half-height tail
+    tiles too (b_nt=0) and reduce producer CTAs so more CTAs execute FP8 GEMM1.
+    """
+    s1, k1, k2 = config.stage1, config.fused_stage1, config.fused_stage2
+    weight_bytes = 3 * model_dim * inter_dim * experts_per_rank
+    topk = _FUSED_LAYOUT_TOPK.get(
+        (world_size, experts_per_rank, model_dim, inter_dim), 8
+    )
+    multi_tile = bucket * topk > s1.sort_block_m * experts_per_rank
+    if not (weight_bytes >= 4 * _A8W8_MALL_BYTES and multi_tile):
+        return config
+    s1_kw: dict[str, object] = {"b_nt": 0}
+    f1_kw: dict[str, object] = {}
+    if s1.num_dispatch_cu > 64 and not k1.shared_dispatch_xcd:
+        s1_kw["num_dispatch_cu"] = 64
+    if (
+        k1.n_major
+        and k2.early_k > 0
+        and (k1.en_order & 1)
+        and s1.sort_block_m == 64
+        and not k1.shared_tile
+    ):
+        f1_kw["g1_pair"] = 3
+    return replace(
+        config,
+        stage1=replace(s1, **s1_kw),
+        fused_stage1=replace(k1, **f1_kw) if f1_kw else k1,
+    )
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3647,9 +3834,17 @@ def _fused_config(
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
-            return config
-        if layout == V41_FLASH_EP8_LAYOUT:
-            return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        elif layout == V41_FLASH_EP8_LAYOUT:
+            config = _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        if quant == "a8w8":
+            config = _tune_a8w8_large(
+                config,
+                bucket=bucket,
+                world_size=world_size,
+                experts_per_rank=experts_per_rank,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+            )
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
@@ -3659,20 +3854,20 @@ def _fused_config(
     )
     if layout == V41_FLASH_EP4_LAYOUT:
         config = _tune_v41_flash_ep4_small(config, bucket)
-        if quant == "a8w4":
+        if quant != "a4w4":
             config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT or (
-        quant == "a8w4" and layout == K26_EP8_LAYOUT
+        quant != "a4w4" and layout == K26_EP8_LAYOUT
     ):
         # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
-        if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
+        if quant != "a4w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
         elif layout == K26_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
-    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+    elif layout == V4_PRO_EP8_LAYOUT and quant != "a4w4":
         config = _with_bucket_knobs(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
@@ -3707,6 +3902,15 @@ def _fused_config(
         )
     if layout == V41_FLASH_EP8_LAYOUT and mtpr == 512:
         config = _tune_v41_flash_ep8_small_512(config, bucket, quant)
+    if quant == "a8w8":
+        config = _tune_a8w8_small(
+            config,
+            bucket=bucket,
+            world_size=world_size,
+            experts_per_rank=experts_per_rank,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        )
     return config
 
 

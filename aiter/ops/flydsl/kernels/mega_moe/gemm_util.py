@@ -9,6 +9,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..act import sigmoid_f32, situ_mul, swiglu_mul_batch, tanh_via_sigmoid_f32
+from ..communication_ops_utils import wave_uniform_i64
 from ..dpp_utils import dpp_xor_f32, quad_umax_f32
 from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
@@ -386,7 +387,7 @@ class AS2RLoader:
 
 
 class BWeightLoader:
-    """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
+    """Per-K-step fp4 (i32x4) or fp8 (i32x8) gate&up weights VMEM->reg (128b loads). (16, 16) preshuffle layout."""
 
     def __init__(
         self,
@@ -397,16 +398,58 @@ class BWeightLoader:
         cache_modifier=0,
         inter_dim=None,
         w1_gate_up_separated=False,
+        w_dtype="fp4",
+        w_base=None,
+        _expert_local=False,
     ):
+        assert w_dtype in ("fp4", "fp8")
         self._w_rsrc = w_rsrc
+        self._w_base = w_base
+        self._w_dtype = w_dtype
+        self._w_fp8 = w_dtype == "fp8"
         self._num_acc_n = num_acc_n
+        self._model_dim = model_dim
+        self._inter_dim = inter_dim
         self._cache_modifier = int(cache_modifier)
         self._lane = fx.thread_idx.x % 64
+        # Byte strides for the FP4 load_pack path (FP8 indexes 16-byte units directly on an
+        # expert-local buffer descriptor so >4 GiB W1 stays within 32-bit offsets).
         self._stride_nlane = 16
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
+        self._w1_gate_up_separated = bool(w1_gate_up_separated)
         self._separated_inter = inter_dim if w1_gate_up_separated else None
+        self._expert_local = bool(_expert_local)
+        self.expert_relative = self._w_fp8 and w_base is not None
+        assert (
+            not self._w_fp8 or self.expert_relative or self._expert_local
+        ), "FP8 BWeightLoader requires w_base (expert-relative) or _expert_local=True"
+        assert not self.expert_relative or inter_dim is not None
+        self.loads_per_pack = 2 if self._w_fp8 else 1
+
+    def for_expert(self, expert_i32):
+        """Return an expert-local loader whose buffer descriptor starts at ``expert_i32``'s W1 slab."""
+        assert self.expert_relative
+        e_u = fx.Int32(rocdl.readfirstlane(T.i32, expert_i32))
+        e_addr = fx.Int64(
+            wave_uniform_i64(
+                fx.Int64(self._w_base)
+                + fx.Int64(e_u) * fx.Int64(2 * self._inter_dim * self._model_dim)
+            )
+        )
+        e_rsrc = ptr_buf_tensor(e_addr, fx.Int32, unit_elems=4)
+        return BWeightLoader(
+            w_rsrc=e_rsrc,
+            num_acc_n=self._num_acc_n,
+            model_dim=self._model_dim,
+            cache_modifier=self._cache_modifier,
+            inter_dim=self._inter_dim,
+            w1_gate_up_separated=self._w1_gate_up_separated,
+            w_dtype=self._w_dtype,
+            w_base=None,
+            _expert_local=True,
+        )
 
     def _stripe(self, row_base_i32, ni):
         """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
@@ -419,6 +462,10 @@ class BWeightLoader:
         n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
         if const_expr(self._separated_inter is None):
             return n_blk
+        if const_expr(self._expert_local):
+            return (n_blk % fx.Int32(2)) * fx.Int32(
+                self._separated_inter // 16
+            ) + n_blk // fx.Int32(2)
         per_expert = 2 * self._separated_inter // 16
         expert = n_blk // fx.Int32(per_expert)
         local = n_blk - expert * fx.Int32(per_expert)
@@ -429,11 +476,36 @@ class BWeightLoader:
         )
 
     def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
-        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
+        """One N-group's fp4 (i32x4) or fp8 (i32x8) pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
         n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
+        if const_expr(self._w_fp8):
+            assert (
+                self._expert_local
+            ), "call for_expert() before load_pack() on an FP8 BWeightLoader"
+            # Wave-uniform block/K offset goes into the buffer instruction's SGPR soffset
+            # (dwords) so every B load shares one lane VGPR instead of pinning 4-8 address VGPRs.
+            n_blk_u = fx.Int32(rocdl.readfirstlane(T.i32, n_blk))
+            k0_u = fx.Int32(rocdl.readfirstlane(T.i32, k0))
+            soff_dw = (
+                n_blk_u * fx.Int32(self._model_dim) + k0_u * fx.Int32(128)
+            ) * fx.Int32(4)
+            lane_u = fx.Int32(self._lane)
+            atom = fx.make_copy_atom(
+                fx.rocdl.BufferCopy128b(self._cache_modifier), fx.Int32
+            )
+            src = fx.slice(self._w_rsrc, (lane_u, None))
+            frag_lo = fx.make_rmem_tensor(4, fx.Int32)
+            frag_hi = fx.make_rmem_tensor(4, fx.Int32)
+            fx.copy(atom, src, frag_lo, soffset=soff_dw)
+            fx.copy(atom, src, frag_hi, soffset=soff_dw + fx.Int32(256))
+            lo = Vec(frag_lo.load())
+            hi = Vec(frag_hi.load())
+            return Vec.from_elements(
+                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Int32
+            )
         byte = (
             n_blk * fx.Int32(self._stride_n0)
             + k0 * fx.Int32(self._stride_k0)
@@ -737,36 +809,37 @@ class AScaleLoader:
             out.append(srcmap_rsrc[tile_row_base_i32 + row])
         return out
 
-    def load_step(self, lds_ascale, kstep_i32):
-        """Read one packed i32 per scale group from LDS."""
-        lane_row = self._lane % 16
-        col0 = kstep_i32 * 8 + self._lane // 16
-        out = []
+    def load_group(self, lds_ascale, kstep_i32, g):
+        """Read one scale group's packed i32 from LDS."""
         if const_expr(self._packed):
             i32_ptr = fx.recast_iter(fx.Int32, lds_ascale.ptr)
             base = kstep_i32 * fx.Int32(self._n_groups * 64) + self._lane
-            for g in range_constexpr(self._n_groups):
-                v = fx.make_view(
-                    fx.add_offset(i32_ptr, base + fx.Int32(g * 64)),
-                    fx.make_layout(1, 1),
-                ).load()
-                out.append(Vec(v, dtype=fx.Int32)[0])
-            return out
-        for g in range_constexpr(self._n_groups):
-            r0 = fx.Int32(g * 32) + lane_row
-            r1 = r0 + fx.Int32(16)
-            b = []
-            for ksub in range_constexpr(_PACK):
-                for rr in (r0, r1):
-                    b.append(self._read_scale_lds(lds_ascale, rr, col0 + ksub * 4))
-            packed = (
-                b[0]
-                | (b[1] << fx.Int32(8))
-                | (b[2] << fx.Int32(16))
-                | (b[3] << fx.Int32(24))
-            )
-            out.append(packed)
-        return out
+            v = fx.make_view(
+                fx.add_offset(i32_ptr, base + fx.Int32(g * 64)),
+                fx.make_layout(1, 1),
+            ).load()
+            return Vec(v, dtype=fx.Int32)[0]
+        lane_row = self._lane % 16
+        col0 = kstep_i32 * 8 + self._lane // 16
+        r0 = fx.Int32(g * 32) + lane_row
+        r1 = r0 + fx.Int32(16)
+        b = []
+        for ksub in range_constexpr(_PACK):
+            for rr in (r0, r1):
+                b.append(self._read_scale_lds(lds_ascale, rr, col0 + ksub * 4))
+        return (
+            b[0]
+            | (b[1] << fx.Int32(8))
+            | (b[2] << fx.Int32(16))
+            | (b[3] << fx.Int32(24))
+        )
+
+    def load_step(self, lds_ascale, kstep_i32):
+        """Read one packed i32 per scale group from LDS."""
+        return [
+            self.load_group(lds_ascale, kstep_i32, g)
+            for g in range_constexpr(self._n_groups)
+        ]
 
     def _read_scale_lds(self, lds_ascale, row_i32, col_i32):
         off = row_i32 * fx.Int32(self._n_scale) + col_i32
@@ -778,9 +851,11 @@ class AScaleLoader:
 
 
 class MfmaScaleGU:
-    """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4 B."""
+    """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4/FP8 B."""
 
-    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8", a_look=False):
+    def __init__(
+        self, *, m_repeat, num_acc_n, a_dtype="fp8", w_dtype="fp4", a_look=False
+    ):
         # a_look: the A-major K-steps read each A operand one MFMA group ahead of its use (two operands live), so
         # its LDS latency passes under the previous group's MFMAs instead of in front of its own.
         self._a_look = bool(a_look)
@@ -788,11 +863,14 @@ class MfmaScaleGU:
         self._num_acc_n = num_acc_n
         self._is_fp4 = a_dtype == "fp4"
         assert self._is_fp4 or a_dtype == "fp8"
+        self._w_fp8 = w_dtype == "fp8"
+        assert self._w_fp8 or w_dtype == "fp4"
         elem_a = fx.Float4E2M1FN if self._is_fp4 else fx.Float8E4M3FN
+        elem_b = fx.Float8E4M3FN if self._w_fp8 else fx.Float4E2M1FN
         self._atoms = {
             (osa, osb): fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(
-                    16, 16, 128, elem_a, fx.Float4E2M1FN, opsel_a=osa, opsel_b=osb
+                    16, 16, 128, elem_a, elem_b, opsel_a=osa, opsel_b=osb
                 )
             )
             for osa in range(4)
@@ -807,7 +885,7 @@ class MfmaScaleGU:
         opsel_a = ksub * _PACK + ia
         opsel_b = ksub * _PACK + jb
         a_frag = fx.make_rmem_tensor(4 if self._is_fp4 else 8, fx.Int32)
-        b_frag = fx.make_rmem_tensor(4, fx.Int32)
+        b_frag = fx.make_rmem_tensor(8 if self._w_fp8 else 4, fx.Int32)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
         a_frag.store(Vec(a_op))
         b_frag.store(Vec(b_op))
@@ -914,24 +992,47 @@ class MfmaScaleGU:
             nb += 1
         return acc, b_next
 
-    def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
+    def call_pipe_km(
+        self,
+        a_load,
+        b_prev,
+        acc,
+        sa,
+        sb,
+        load_next_k,
+        groups=None,
+        a_look=True,
+    ):
         """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
 
         A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` loads its next step into the same
         registers there: no second B buffer (and no loop-carried copy waiting at every step's top) as in the A-major
         pipe. Every accumulator still adds K-half 0 before K-half 1: the results are call_pipe_am's bit for bit.
+        ``groups`` limits execution to the first ``groups`` 16-row groups (leaving padding accumulators unchanged).
+        ``sa`` may be a preloaded list or a callable ``sa(group)`` loaded on demand to shorten live ranges.
         """
         nn = self._num_acc_n
         b_next = [[None] * _PACK for _ in range(nn)]
-        order = [(ksub, mi) for ksub in range(_PACK) for mi in range(self._m_repeat)]
-        a_nxt = a_load(order[0][1], order[0][0])
+        m_rep = self._m_repeat if groups is None else int(groups)
+        order = [(ksub, mi) for ksub in range(_PACK) for mi in range(m_rep)]
+        lazy_sa = callable(sa)
+        a_nxt = a_load(order[0][1], order[0][0]) if const_expr(a_look) else None
+        sa_cur = None
         for oi in range_constexpr(len(order)):
             ksub, mi = order[oi]
             ia = mi % _PACK
-            sa_v = sa[mi // _PACK]
-            a_op = a_nxt
-            if const_expr(oi + 1 < len(order)):
-                a_nxt = a_load(order[oi + 1][1], order[oi + 1][0])
+            if const_expr(lazy_sa):
+                if const_expr(ia == 0):
+                    sa_cur = sa(mi // _PACK)
+                sa_v = sa_cur
+            else:
+                sa_v = sa[mi // _PACK]
+            if const_expr(a_look):
+                a_op = a_nxt
+                if const_expr(oi + 1 < len(order)):
+                    a_nxt = a_load(order[oi + 1][1], order[oi + 1][0])
+            else:
+                a_op = a_load(mi, ksub)
             for ni in range_constexpr(nn):
                 aidx = self.idx(mi, ni)
                 acc[aidx] = self._mfma(
@@ -944,7 +1045,7 @@ class MfmaScaleGU:
                     ia,
                     ni % _PACK,
                 )
-                if const_expr(mi == self._m_repeat - 1):
+                if const_expr(load_next_k is not None and mi == m_rep - 1):
                     b_next[ni][ksub] = load_next_k(ni, ksub)
         return acc, b_next
 
