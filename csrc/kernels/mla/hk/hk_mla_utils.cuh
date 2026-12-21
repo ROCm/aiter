@@ -473,7 +473,7 @@ __device__ __forceinline__ uint32_t float_2_bf16_pair(uint32_t src_0, uint32_t s
             "v_add3_u32 %1, v[%4], %1, %5\n\t"
             "v_cndmask_b32 %1, %1, %6, %0\n\t"
             "v_and_or_b32 %2, %1, %7, %2"
-            : "=s"(check_nan), "+v"(tmp), "=v"(result)
+            : "=&s"(check_nan), "+v"(tmp), "=&v"(result)
             : "i"(src_0), "i"(src_1), "v"(ROUND_BIAS_FOR_BF16), "v"(FP32_NAN), "v"(MERGE_MASK));
     }
     else if constexpr(kRoundMode == 1)
@@ -486,7 +486,7 @@ __device__ __forceinline__ uint32_t float_2_bf16_pair(uint32_t src_0, uint32_t s
                      "v_add3_u32 %1, v[%4], %5, 1\n\t"
                      "v_cndmask_b32 %1, %1, %6, %0\n\t"
                      "v_perm_b32 %2, %1, %2, %7"
-                     : "=s"(check_nan), "+v"(tmp), "=v"(result)
+                     : "=&s"(check_nan), "+v"(tmp), "=&v"(result)
                      : "i"(src_0), "i"(src_1), "v"(ROUND_BIAS_FOR_BF16), "v"(FP32_NAN), "s"(PERM));
     }
     else if constexpr(kRoundMode == 2)
