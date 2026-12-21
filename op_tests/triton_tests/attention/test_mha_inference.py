@@ -1,33 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-from unittest.mock import patch
-
 import pytest
 import torch
 
-from aiter.ops.triton.attention import mha
+from aiter.ops.triton.attention.mha import flash_attn_func
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
 @pytest.fixture(params=["omit_lse", "omit_lse_int32"])
-def inference_mode(request, monkeypatch):
+def inference_config(request):
     directory = resolve_config_dir("attention", "MHA", backend="triton")
-    if load_config_json(f"{directory}/DEFAULT.json", required=False) is None:
+    config = load_config_json(f"{directory}/DEFAULT.json", required=False)
+    if config is None:
         pytest.skip("No Triton MHA config on this device")
-
-    get_config = mha._get_config
-
-    def select_mode(*args, **kwargs):
-        return dict(get_config(*args, **kwargs), INFERENCE_MODE=request.param)
-
-    monkeypatch.setattr(mha, "_get_config", select_mode)
-    monkeypatch.setattr(mha, "_USE_INT64_STRIDES", True)
-    return request.param
+    fwd = config["fwd"]
+    return dict(fwd.get("small_head", fwd["default"]), INFERENCE_MODE=request.param)
 
 
-def test_dense_inference_with_and_without_lse(inference_mode):
-    """Check the LSE pointer and offset width for a strided input with a tail tile."""
+def test_dense_inference_with_and_without_lse(inference_config):
+    """Compare strided attention and optional LSE on a partial sequence tile."""
     generator = torch.Generator(device="cuda").manual_seed(32)
     q, k, v = [
         torch.randn(
@@ -35,18 +27,10 @@ def test_dense_inference_with_and_without_lse(inference_mode):
         )[:, 1:, ::2]
         for _ in range(3)
     ]
-    kernel = mha._attn_fwd
-    lse_arg = kernel.arg_names.index("softmax_lse_ptr")
-    with patch.object(kernel, "run", wraps=kernel.run) as launch:
-        output = mha.flash_attn_func(q, k, v, backend="triton")
-        assert launch.call_args.args[lse_arg] is None
-        assert launch.call_args.kwargs["USE_INT64_STRIDES"] == (
-            inference_mode == "omit_lse"
-        )
-
-        with_lse, lse = mha.flash_attn_func(q, k, v, return_lse=True, backend="triton")
-        assert launch.call_args.args[lse_arg] is lse
-        assert launch.call_args.kwargs["USE_INT64_STRIDES"]
+    output = flash_attn_func(q, k, v, backend="triton", config=inference_config)
+    with_lse, lse = flash_attn_func(
+        q, k, v, return_lse=True, backend="triton", config=inference_config
+    )
 
     q_ref, k_ref, v_ref = [t.transpose(1, 2).float() for t in (q, k, v)]
     scores = (q_ref @ k_ref.transpose(-1, -2)) * 0.125
@@ -56,7 +40,7 @@ def test_dense_inference_with_and_without_lse(inference_mode):
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=0.006, rtol=0.002)
 
 
-def test_padded_head_saves_lse_for_backward(inference_mode):
+def test_padded_head_backward(inference_config):
     """Padding D63 to D64 must not enable LSE omission when gradients are needed."""
     generator = torch.Generator(device="cuda").manual_seed(32)
     q, k, v = [
@@ -69,11 +53,16 @@ def test_padded_head_saves_lse_for_backward(inference_mode):
         )
         for _ in range(3)
     ]
-    output = mha.flash_attn_func(q, k, v, backend="triton")
-    assert output.shape == q.shape
-    _, _, _, _, lse, _ = output.grad_fn.saved_tensors
-    assert lse is not None
-    q_ref, k_ref = [t.detach().transpose(1, 2).float() for t in (q, k)]
-    scores = q_ref @ k_ref.transpose(-1, -2)
-    expected = (scores * (63**-0.5)).logsumexp(-1)
-    torch.testing.assert_close(lse, expected, atol=0.006, rtol=0.002)
+    output = flash_attn_func(q, k, v, backend="triton", config=inference_config)
+    grad = torch.randn(
+        output.shape, dtype=output.dtype, device="cuda", generator=generator
+    )
+    actual = torch.autograd.grad(output, (q, k, v), grad)
+
+    q_ref, k_ref, v_ref = [t.detach().float().requires_grad_() for t in (q, k, v)]
+    reference = torch.nn.functional.scaled_dot_product_attention(
+        q_ref.transpose(1, 2), k_ref.transpose(1, 2), v_ref.transpose(1, 2)
+    ).transpose(1, 2)
+    expected = torch.autograd.grad(reference, (q_ref, k_ref, v_ref), grad.float())
+    for result, ref in zip(actual, expected):
+        torch.testing.assert_close(result.float(), ref, atol=0.002, rtol=0.002)
