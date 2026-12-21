@@ -794,6 +794,16 @@ _FLYDSL_KV64_P640_TOKENS = frozenset((
     14848, 15232, 15360, 15488, 15616, 15744, 15872, 16000, 16128, 16256, 16384,
 ))
 
+@functools.cache
+def _prefill_io_launch_tools():
+    # Cache Python entry points only; tensor metadata and the device remain
+    # validated for each call, and tensor_shim owns compiled dispatch.
+    from .flydsl.kernels.sparse_mla_prefill_io import build_prefill_io_sparse_mla
+    from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    return build_prefill_io_sparse_mla, _run_compiled, current_stream_arg
+
+
 def _mla_sparse_prefill_native(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -815,9 +825,10 @@ def _mla_sparse_prefill_native(
     """
     # The accepted eager prefill scope keeps contiguous Q/O TDM and
     # one QK chain. CSR row lengths remain device-side runtime values.
+    q_shape = q.shape
     if (
         num_kv_splits is None
-        and q.shape == (1024, 64, 512)
+        and q_shape == (1024, 64, 512)
         and kv_indices_prefix.numel() == 1024 * 128
         and kv_indices_extend.numel() == 1024 * 128
         and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
@@ -839,7 +850,7 @@ def _mla_sparse_prefill_native(
             and unified_kv.dtype == torch.bfloat16
             and kv.dtype == torch.bfloat16
             and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= 1025
-            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
+            and (out is None or (out.shape == q_shape and out.dtype == q.dtype))
             and all(
                 tensor.ndim == 1 and tensor.dtype == torch.int32
                 for tensor in (
@@ -864,33 +875,33 @@ def _mla_sparse_prefill_native(
                 )
             )
         ):
-            from .flydsl.kernels.sparse_mla_prefill_io import (
-                build_prefill_io_sparse_mla,
+            builder, run, stream_arg = _prefill_io_launch_tools()
+            if out is None:
+                out = torch.empty_like(q)
+            launch_args = (
+                q,
+                unified_kv,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink,
+                out,
+                float(softmax_scale),
+                1024,
+                attn_sink,
+                prefix_shape[0],
+                extend_shape[0],
             )
-            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
-
-            with torch.cuda.device(device):
-                if out is None:
-                    out = torch.empty_like(q)
-                _run_compiled(
-                    build_prefill_io_sparse_mla(device.index, 512, 64),
-                    q,
-                    unified_kv,
-                    kv_indices_prefix,
-                    kv_indptr_prefix,
-                    kv,
-                    kv_indices_extend,
-                    kv_indptr_extend,
-                    attn_sink,
-                    out,
-                    float(softmax_scale),
-                    1024,
-                    attn_sink,
-                    prefix_shape[0],
-                    extend_shape[0],
-                    current_stream_arg(device),
-                )
-                return out
+            # Keep the device guard for calls from another current device,
+            # including a cold compile. Eager callers normally already match.
+            if torch.cuda.current_device() == device.index:
+                run(builder(device.index, 512, 64), *launch_args, stream_arg(device))
+            else:
+                with torch.cuda.device(device):
+                    run(builder(device.index, 512, 64), *launch_args, stream_arg(device))
+            return out
 
     # KV32 partitions and exact FP32 local partials are the accepted
     # default for these short decode capacities. Runtime CSR rows remain
