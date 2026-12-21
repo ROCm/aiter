@@ -2610,6 +2610,7 @@ def _flydsl_moe_stage2_impl(
                 model_dim,
                 expert_mask,
                 topk_ids,
+                streaming_loads=True,
                 skip_dropped=skip_dropped_routes,
             )
             if use_valid_token_count:
