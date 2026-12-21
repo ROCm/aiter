@@ -2868,7 +2868,7 @@ def _any_gqa_recipe_args(head_dim, recipe):
 _ANY_GQA_ROWS = [
     (128, r, False)
     for r in ("bf16", "bf16fp8", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")
-] + [(128, r, True) for r in ("fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")]
+] + [(128, r, True) for r in ("bf16", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")]
 _ANY_GQA_ROWS += [(256, r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
 _ANY_GQA_ROWS += [(256, r, True) for r in ("mxfp4", "mxfp6", "mxfp8")]
 
@@ -3003,10 +3003,9 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         assert error < 1e-2, (b, error.item())
 
 
-_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16")
 # (recipe, causal) of every hd128 row that adds its offsets in 64 bits.
 _HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)] + [
-    ("bf16", False),
     ("bf16fp8", False),
 ]
 
@@ -4324,7 +4323,7 @@ _CAUSAL_ROWS = [
     ),
     *(
         param(128, recipe, id=f"hd128-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16")
     ),
 ]
 
@@ -4332,6 +4331,8 @@ _CAUSAL_ROWS = [
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
@@ -4847,6 +4848,9 @@ def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
         _launch_bf16_dense(q, torch.empty_like(q), None, lse, 0, 2)
     with expect_raises(RuntimeError, match="no in-kernel KV split"):
         _launch_bf16_dense(q, sliced, None, lse, 0, 2)
+    # hd256 BF16 masks causally only in THD, so no dense row answers mask=1.
+    q = torch.randn((2, 256, 4, 256), device="cuda", dtype=torch.bfloat16)
+    sliced = torch.empty((4, 256, 4, 256), device="cuda", dtype=torch.bfloat16)
     with expect_raises(RuntimeError, match="mask=1"):
         _launch_bf16_dense(q, sliced, None, lse, 1, 2)
 
