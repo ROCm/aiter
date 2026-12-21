@@ -119,7 +119,9 @@ def plan(spec, shape, backend, arch, should_skip, space_out, cu_num=None):
     from aiter.ops.triton.utils.config_utils import get_config_cu_num
 
     try:
-        configs, report = build_space(spec, shape, backend, arch, should_skip, cu_num)
+        configs, report = build_space(
+            spec, shape, backend, arch, should_skip, cu_num, get_config_cu_num()
+        )
     except UnknownConfigKey as e:
         print(e, file=sys.stderr)
         return 2
