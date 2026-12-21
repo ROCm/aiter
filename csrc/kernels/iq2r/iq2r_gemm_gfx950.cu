@@ -2551,7 +2551,9 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     using gate_kernel = void (*)(const opus::fp8_t*, const uint8_t*, const uint8_t*, const uint8_t*,
                                  const int32_t*, const int32_t*, const int32_t*, opus::fp8_t*, uint8_t*,
                                  int, int, int);
-    // The kernels remap work over the dies at compile time; one instance per die count.
+    // The kernels remap work over the dies at compile time: one instance for 4 dies and one for 8.
+    // Other die counts deliberately reuse the 8-die instance, which still covers every tile but
+    // loses the L2 grouping.
     auto select = [&](auto xcd) -> gate_kernel {
         constexpr int XCD = decltype(xcd)::value;
         if(prefill)
@@ -2615,7 +2617,9 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
         static_cast<const int32_t*>(task_count.data_ptr()),                                 \
         static_cast<__hip_bfloat16*>(output.data_ptr()), routes, kGlm53Experts,             \
         static_cast<int>(data.size(1)), static_cast<int>(auxiliary.size(1))
-    // The kernels remap work over the dies at compile time; one instance per die count.
+    // The kernels remap work over the dies at compile time: one instance for 4 dies and one for 8.
+    // Other die counts deliberately reuse the 8-die instance, which still covers every tile but
+    // loses the L2 grouping.
     auto launch = [&](auto xcd) {
         constexpr int XCD = decltype(xcd)::value;
         // Single: one 16-row atom per pass for decode-sized tasks, three workgroups per CU.
