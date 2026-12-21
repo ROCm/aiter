@@ -7,6 +7,7 @@ Run with: python -m pytest -q op_tests/test_flydsl_pa_decode.py
 """
 
 import importlib.util
+import inspect
 import subprocess
 import sys
 from functools import partial
@@ -3972,6 +3973,165 @@ def _run_pa_decode_case(case, device, monkeypatch):
 
     # Reuse the validated inputs after restoring the test compilation spy.
     return case, launch, check, arguments, options, plan
+
+
+def _spy_tile_traits(pa, monkeypatch):
+    """Record the traits of every tile ``pa.pa_decode`` compiles."""
+    from aiter.ops.flydsl.kernels.pa_decode.traits import (
+        PaDecodeSchedule,
+        PaDecodeTraits,
+    )
+
+    params = inspect.signature(PaDecodeSchedule.select).parameters
+    compile_tile = pa.compile_pa_decode_tile
+    seen = []
+
+    def spy(**kwargs):
+        schedule = PaDecodeSchedule.select(
+            **{k: v for k, v in kwargs.items() if k in params}
+        )
+        seen.append(PaDecodeTraits.create(schedule))
+        return compile_tile(**kwargs)
+
+    monkeypatch.setattr(pa, "compile_pa_decode_tile", spy)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "query_length, kv_heads, group_size, head_dim, block_size, ilp, nt",
+    [
+        # One query split reads its K/V once: page-base loads, nontemporal.
+        pytest.param(1, 2, 8, 256, 64, False, True, id="q1-d256-page64"),
+        # Head-512 MTP rows split in two: ILP scheduling, cached loads.
+        pytest.param(4, 1, 16, 512, 128, True, False, id="q4-d512-page128"),
+    ],
+)
+def test_pa_decode_gfx950_wide_kv_page_base(
+    query_length,
+    kv_heads,
+    group_size,
+    head_dim,
+    block_size,
+    ilp,
+    nt,
+    device,
+    monkeypatch,
+):
+    """BF16 packed K/V pools past 2**31 bytes: a 64-bit page base per load
+    plus a 32-bit in-page offset (WIDE_KV_PAGE_BASE). Every live page sits
+    past 2**31 bytes, rows end mid-page, and the table is ATOM's padded
+    131072-token width without a bound."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("page-base K/V addressing is gfx950 only")
+    page_bytes = kv_heads * block_size * head_dim * 2
+    offset = -(-(2**31) // page_bytes)
+    lengths = (1, 63, 65, 1000, 4097)
+    pages = len(lengths) * -(-max(lengths) // block_size)
+    pool = offset + pages
+    if torch.cuda.mem_get_info(device)[0] < 2 * pool * page_bytes + 2**30:
+        pytest.skip(f"needs {2 * pool * page_bytes} B of free GPU memory")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    torch.manual_seed(0)
+    query, key, value, table, context = _make_inputs(
+        query_length,
+        kv_heads,
+        group_size,
+        head_dim,
+        block_size,
+        torch.bfloat16,
+        "random",
+        device,
+        lengths,
+        131072 // block_size,
+    )
+    vector = 8
+    key_cache = torch.empty(
+        (pool, kv_heads, head_dim // vector, block_size, vector),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    value_cache = torch.empty(
+        (pool, kv_heads, block_size // vector, head_dim, vector),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    key_cache[offset:] = key.reshape(
+        pages, kv_heads, block_size, head_dim // vector, vector
+    ).permute(0, 1, 3, 2, 4)
+    value_cache[offset:] = value.reshape(
+        pages, kv_heads, block_size // vector, vector, head_dim
+    ).permute(0, 1, 2, 4, 3)
+    seen = _spy_tile_traits(pa, monkeypatch)
+    plan = pa.plan_pa_decode(context, kv_heads, query_length=query_length)
+    output = torch.full_like(query, float("nan"))
+    pa.pa_decode(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        context,
+        table + offset,
+        head_dim**-0.5,
+        query_length,
+        compute_type=torch.bfloat16,
+        work_plan=plan,
+    )
+    reference = _reference(
+        query, key.float(), value.float(), table, context, query_length, 0, None
+    )
+    _check_output(output, reference)
+    traits = seen[-1]
+    assert traits.WIDE_KV_PAGE_BASE
+    assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
+    assert (traits.query_splits > 1) == ilp
+
+
+@pytest.mark.parametrize(
+    "overrides, page_base, ilp, nt",
+    [
+        pytest.param({}, True, False, True, id="q1-d256-page64"),
+        pytest.param(
+            {"query_length": 4, "query_group_size": 16, "head_dim": 512},
+            True,
+            True,
+            False,
+            id="q4-d512-page64",
+        ),
+        # Below 2 GiB, at page 16, and on the BF16 D128 page-128 tiles that
+        # stream (BF16_DECODE_NT_KV) or fuse (BF16_MTP_FUSED) K/V their own
+        # way, K/V keep 64-bit element offsets.
+        pytest.param({"wide_kv_addressing": False}, False, False, False, id="narrow"),
+        pytest.param({"block_size": 16}, False, False, False, id="page16"),
+        pytest.param(
+            {"head_dim": 128, "block_size": 128}, False, False, False, id="decode-nt"
+        ),
+        pytest.param(
+            {"head_dim": 128, "block_size": 128, "query_length": 4},
+            False,
+            False,
+            False,
+            id="mtp-fused",
+        ),
+    ],
+)
+def test_pa_decode_gfx950_wide_kv_select(monkeypatch, overrides, page_base, ilp, nt):
+    options = {
+        "kv_dtype": torch.bfloat16,
+        "head_dim": 256,
+        "block_size": 64,
+        "query_length": 1,
+        "query_group_size": 8,
+        "num_seqs": 64,
+        "num_kv_heads": 2,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "max_context_length": 32768,
+        "wide_kv_addressing": True,
+    }
+    options.update(overrides)
+    _, traits = _gfx950_select(monkeypatch, **options)
+    assert traits.WIDE_KV_PAGE_BASE == page_base
+    assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
 
 
 @pytest.mark.parametrize("variant", ["arch", "bf16", "mtp", "page16", "page128"])
