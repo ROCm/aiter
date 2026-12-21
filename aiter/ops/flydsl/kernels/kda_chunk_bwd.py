@@ -1512,9 +1512,7 @@ def _view3_bounded(tensor, base, n, rows, ld, cols):
     it = fx.get_iter(
         fx.rocdl.make_buffer_tensor(view, num_records_bytes=fx.Int64(n) * 2)
     )
-    return fx.Tensor(
-        fx.make_view(it, fx.make_layout((rows, cols // 8, 8), (ld, 8, 1)))
-    )
+    return fx.Tensor(fx.make_view(it, fx.make_layout((rows, cols // 8, 8), (ld, 8, 1))))
 
 
 def _lds_st_bf16(view, off, values):
