@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942/gfx950 TP∈{2,4,8} INT4 **mesh** all-reduce.
+"""gfx942/gfx950 TP∈{2,4,8} INT4 **mesh** all-reduce, plus its
+reduce-scatter and all-gather phases on their own (``mode``, below).
 
 Topology of each lap: every rank pushes directly to all ``N-1`` peers, twice.
 
@@ -23,6 +24,29 @@ A rank never round-trips through its own inbox: its reduce-scatter share is
 added from registers, and its reduced chunk is decoded from the same packet it
 sends. That needs the rank at trace time, which costs one binary per rank.
 
+``mode`` ``"rs"`` / ``"ag"`` run one phase on its own, for sequence
+parallelism (``super_tile=1``, INT4, no fusion, and ``divisor == 1``). Rank
+``d`` then owns a contiguous block of ``N / world_size`` bytes (rows
+``[d*T/W, (d+1)*T/W)`` of a ``[T, H]`` tensor), not a slice of every tile: the
+tile machinery is unchanged and only the HBM address of atom
+``a = d*rank_atoms + k`` of tile ``v`` moves from ``v*ATOMS + a`` to
+``d*A_s + v*rank_atoms + k`` with ``A_s = num_tiles * rank_atoms``. ``N`` must be
+a whole number of tiles. Unlike the all-reduce, these modes quantize this
+rank's own partial too, in registers, and accumulate it in rank order with the
+same dequant as a peer's packet, so a row's value does not depend on which rank
+owns it and every rank's all-gather output is bitwise equal.
+
+The all-reduce's second phase is the only guard against inbox reuse (a sender
+writes only after the receiver's previous release flag). A single phase has
+none, so both modes send their payload through the all-gather phase's slots
+and start every round with ``ready``: the reduce-scatter phase's release flag
+with no payload, published once this rank has finished reading the previous
+round (or launch), awaited by every sender before its first payload store. The
+exchange overlaps the round's load and quantize, and nothing is awaited after
+the reads, so a following all-reduce is safe too: it writes the reduce-scatter
+slots at once and waits for this rank's flag before it writes the all-gather
+ones. No other inbox word is used.
+
 ``divisor`` defaults to ``DEFAULT_DIVISOR``. Loaded fp16 is divided by it
 before the first pack; the gathered sum is multiplied by it once, through
 the all-gather dequant scale, before the bf16 store. The second pack is
@@ -43,6 +67,8 @@ from ...allreduce_policy import (
 )
 from .quick_allreduce_codec import (
     SCALE_CODEC_TAG,
+    _atom_bf16_to_f16,
+    _atom_f16_to_bf16,
     _clamp_fp16_overflow,
     _codec_dequant,
     _codec_load,
@@ -72,6 +98,7 @@ from .transport import (
     _buffer_load,
     _buffer_ptr,
     _color_io,
+    _global_ptr,
     _i32_to_bytes,
     _load_flag,
     _release_inbox,
@@ -86,6 +113,10 @@ DEFAULT_DIVISOR = 1.0
 # Re-exported for the host, which imports its tile math from this module.
 __all__ = [
     "DEFAULT_DIVISOR",
+    "MODES",
+    "MODE_AG",
+    "MODE_AR",
+    "MODE_RS",
     "TILE_BYTES",
     "WORLD",
     "clamp_grid_cap",
@@ -96,6 +127,12 @@ __all__ = [
 PHASES = 2
 PHASE_REDUCE_SCATTER = 0
 PHASE_ALL_GATHER = 1
+
+# The all-reduce, and its reduce-scatter / all-gather phase on its own.
+MODE_AR = "ar"
+MODE_RS = "rs"
+MODE_AG = "ag"
+MODES = (MODE_AR, MODE_RS, MODE_AG)
 
 # (world_size, super_tile) → VGPR-limited workgroups per CU, measured on the
 # mesh kernel. Super-tile widens the live atom list, so residency falls as it
@@ -195,6 +232,75 @@ def mesh_fanout_fits(block: int, world_size: int, codec: str) -> bool:
     return have >= need
 
 
+def _sp_payload_io(
+    inp_ptr, out_ptr, nbytes, num_tiles, mode, world_size, rank_atoms, block, tid
+):
+    """``(load, store)`` for this thread's 16 B of one atom of a ``mode="rs"`` /
+    ``"ag"`` payload.
+
+    ``"rs"`` reads the full ``[T, H]`` tensor and writes one rank's block,
+    ``"ag"`` reads a block and writes the full tensor. The full tensor is
+    ``(world_size, num_tiles, rank_atoms, block * 4)`` i32, rank ``d``'s block
+    being its ``d``-th slab; a block is ``(num_tiles, rank_atoms, block * 4)``.
+    ``load(*coord)`` and ``store(vec, *coord)`` take the coordinate of the input
+    or output side without its last mode: ``(d, tile, k)`` for the full tensor,
+    ``(tile, k)`` for a block. Thread *tid* owns i32 ``[4 * tid, 4 * tid + 4)``
+    of every row. *nbytes* is the full tensor's size in both modes, and bounds
+    both tensors, so a read past it returns 0 and a write past it is dropped.
+    """
+    row_i32 = block * 4
+    full_layout = fx.make_layout(
+        (world_size, num_tiles, rank_atoms, row_i32),
+        (num_tiles * fx.Int32(rank_atoms * row_i32), rank_atoms * row_i32, row_i32, 1),
+    )
+    shard_layout = fx.make_layout(
+        (num_tiles, rank_atoms, row_i32), (rank_atoms * row_i32, row_i32, 1)
+    )
+    row_layout = fx.make_layout((1, row_i32), (row_i32, 1))
+    copy_atom = fx.make_copy_atom(rocdl.BufferCopy128b(), fx.Int32)
+    thr_copy = fx.make_tiled_copy_tv(
+        copy_atom,
+        fx.make_layout((1, block), (1, 1)),
+        fx.make_layout((1, 4), (1, 1)),
+    ).get_slice(tid)
+    shard_bytes = nbytes // fx.Int64(world_size)
+
+    def _tensor(addr, layout, live_bytes):
+        view = fx.make_view(_global_ptr(addr, T.i32, 16), layout)
+        return rocdl.make_buffer_tensor(
+            view, max_size=False, num_records_bytes=live_bytes
+        )
+
+    full_in = mode == MODE_RS
+    inp = _tensor(
+        inp_ptr,
+        full_layout if full_in else shard_layout,
+        nbytes if full_in else shard_bytes,
+    )
+    out = _tensor(
+        out_ptr,
+        shard_layout if full_in else full_layout,
+        shard_bytes if full_in else nbytes,
+    )
+
+    def _row(buf, coord):
+        return fx.make_view(fx.get_iter(fx.slice(buf, (*coord, None))), row_layout)
+
+    def load(*coord):
+        src = thr_copy.partition_S(_row(inp, coord))
+        frag = fx.make_fragment_like(src)
+        fx.copy(copy_atom, src, frag)
+        return _atom_bf16_to_f16(fx.Vector(frag.load()))
+
+    def store(vec, *coord):
+        dst = thr_copy.partition_D(_row(out, coord))
+        frag = fx.make_fragment_like(dst)
+        frag.store(_atom_f16_to_bf16(vec))
+        fx.copy(copy_atom, frag, dst)
+
+    return load, store
+
+
 def make_quick_allreduce_mesh_kernel(
     *,
     world_size: int,
@@ -209,10 +315,21 @@ def make_quick_allreduce_mesh_kernel(
     mxfp4: bool = False,
     low_latency: bool = False,
     rank: int,
+    mode: str = MODE_AR,
 ):
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
+    # ``mode`` "rs" / "ag" builds one phase on its own (module docstring); it
+    # shares the plain build's inbox and colors.
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    SP_MODE = mode != MODE_AR
+    if SP_MODE and (fusion != "none" or super_tile != 1 or codec != "int4"):
+        raise ValueError(
+            f"mode={mode!r} needs fusion='none', super_tile=1 and codec='int4', "
+            f"got fusion={fusion!r}, super_tile={super_tile!r}, codec={codec!r}"
+        )
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
             f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
@@ -387,10 +504,11 @@ def make_quick_allreduce_mesh_kernel(
                 base = (j == fx.Int32(i)).select(peers[push_peers[i]], base)
             return base
 
-        # Everything that touches HBM goes through the epilogue: the plain one
-        # moves whole tiles through ``_payload_io``, a fused one reaches the
-        # same rows as raw bf16 atoms. Its LDS, if any, comes from this kernel's
-        # one allocator, after the pack staging.
+        # Everything that touches HBM goes through the epilogue, except the
+        # payload of ``mode="rs"`` / ``"ag"`` (``_sp_payload_io`` below): the
+        # plain one moves whole tiles through ``_payload_io``, a fused one
+        # reaches the same rows as raw bf16 atoms. Its LDS, if any, comes from
+        # this kernel's one allocator, after the pack staging.
         ep = epilogue.bind(
             tid=tid,
             nbytes=nbytes,
@@ -415,6 +533,20 @@ def make_quick_allreduce_mesh_kernel(
         _prefetch = ep.prefetch
         _finish_tile = ep.finish_tile
         _load_color, _store_color = _color_io(colors_ptr, bid)
+        if const_expr(SP_MODE):
+            # ``nbytes`` is the full tensor in both modes; the epilogue's
+            # ``_payload_io`` above is unused here.
+            _sp_load, _sp_store = _sp_payload_io(
+                inp_ptr,
+                out_ptr,
+                nbytes,
+                num_tiles,
+                mode,
+                world_size,
+                rank_atoms,
+                block,
+                tid,
+            )
 
         # One shared divisor. Every read of the input is scaled, so the group
         # max and E4M3 byte of the first pack see the scaled values, and so
@@ -697,6 +829,45 @@ def make_quick_allreduce_mesh_kernel(
                         gathered.append(_codec_dequant(c, words, _ag_scale(scale), tid))
             return gathered
 
+        def _own_packets(atoms):
+            """Our own share of *atoms*, quantized as a peer's packet of it is.
+
+            ``mode="rs"`` only. The all-reduce adds its own share exactly; here
+            it goes through the codec like every other partial, so a row's sum
+            does not depend on which rank owns it. The packet stays in
+            registers: our own inbox slots are never written.
+            """
+            own = []
+            for k in range_constexpr(rank_atoms):
+                words, scale, _ = _codec_quant(
+                    c, atoms[self_rank * rank_atoms + k], lane, tid
+                )
+                own.append((words, _scale_from_word(c, scale, pair_in_slot)))
+            return own
+
+        def _reduce_scattered_sp(own):
+            """Dequant-accumulate every rank's packet of this tile, in rank order.
+
+            A peer's packet arrives in the all-gather slots (``mode="rs"`` sends
+            through them, module docstring); ours is *own*, from
+            ``_own_packets``, accumulated by the same dequant so the arithmetic
+            does not depend on where a packet came from.
+            """
+            accs = [None] * rank_atoms
+            for src in range_constexpr(world_size):
+                for k in range_constexpr(rank_atoms):
+                    if const_expr(src == self_rank):
+                        words, scale = own[k]
+                    else:
+                        words, scale = _recv_quantized(
+                            PHASE_ALL_GATHER, fx.Int32(src), fx.Int32(0), k
+                        )
+                    if const_expr(accs[k] is None):
+                        accs[k] = _codec_dequant(c, words, scale, tid)
+                    else:
+                        accs[k] = _codec_dequant(c, words, scale, tid, accs[k])
+            return accs
+
         # ST>1 carries nothing in registers between the three super-tile
         # loops; these move our own share and reduced chunk instead.
         def _load_own_share(tile, k):
@@ -720,7 +891,43 @@ def make_quick_allreduce_mesh_kernel(
         # n_blocks <= grid always.
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
         color = _load_color()
-        if const_expr(super_tile == 1):
+        if const_expr(SP_MODE):
+            # One tile per round, ``ready`` first (module docstring). It is
+            # published after the tile's loads have landed, so the previous
+            # round's HBM stores do not delay it, and awaited only before the
+            # first payload store, so its flight overlaps the quantize.
+            for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                tile = bid + i * n_blocks
+                if const_expr(mode == MODE_RS):
+                    atoms = [
+                        _sp_load(a // rank_atoms, tile, a % rank_atoms)
+                        for a in range_constexpr(ATOMS)
+                    ]
+                else:
+                    atoms = [_sp_load(tile, k) for k in range_constexpr(rank_atoms)]
+                _publish(PHASE_REDUCE_SCATTER, rank, color)
+                if const_expr(mode == MODE_RS):
+                    _pack_reduce_scatter(atoms)
+                    own = _own_packets(atoms)
+                else:
+                    own = _pack_all_gather(atoms)
+                gpu.barrier()
+                _wait_release(PHASE_REDUCE_SCATTER, color)
+                _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                _publish(PHASE_ALL_GATHER, rank, color)
+
+                _wait_release(PHASE_ALL_GATHER, color)
+                if const_expr(mode == MODE_RS):
+                    for k, acc in enumerate(_reduce_scattered_sp(own)):
+                        _sp_store(acc, tile, k)
+                else:
+                    for a, atom in enumerate(_recv_all_gather(fx.Int32(0), own)):
+                        _sp_store(atom, a // rank_atoms, tile, a % rank_atoms)
+
+                color = color + fx.Int32(1)
+                if color == fx.Int32(0):  # 0 is unset sentinel
+                    color = fx.Int32(1)
+        elif const_expr(super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
@@ -808,6 +1015,12 @@ def make_quick_allreduce_mesh_kernel(
         gpu.barrier()
 
     flat_wg = f"{block},{block}"
+    plain_attrs = {"rocdl.flat_work_group_size": flat_wg}
+    if SP_MODE:
+        # The host sizes the persistent grid from the plain kernel's residency
+        # (``clamp_grid_cap``). One wave per SIMD per workgroup at BLOCK, so pin
+        # the single-phase builds to the same VGPR budget.
+        plain_attrs["rocdl.waves_per_eu"] = _RESIDENT_WGS_PER_CU[(world_size, 1)]
 
     # Two launchers over one kernel: the plain one keeps the eight-argument
     # signature the host builds today and passes zeros for the fused operands.
@@ -855,7 +1068,7 @@ def make_quick_allreduce_mesh_kernel(
             peer6,
             peer7,
             divisor,
-            value_attrs={"rocdl.flat_work_group_size": flat_wg},
+            value_attrs=plain_attrs,
         ).launch(
             grid=(grid_x, 1, 1),
             block=(block, 1, 1),
@@ -924,6 +1137,8 @@ def make_quick_allreduce_mesh_kernel(
     # in cache bits or wire format must not collide in the JIT cache.
     tag = f"{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_st{super_tile}_g{grid}"
     tag += f"_{inbox_memory}_{codec}_b{block}" + epilogue.tag
+    if SP_MODE:
+        tag += f"_{mode}"
     launcher = (
         launch_quick_allreduce_mesh_fused
         if epilogue.takes_operands
@@ -950,6 +1165,7 @@ def make_quick_allreduce_mesh_kernel(
         "wire_tile_bytes": wire_tile_bytes,
         "super_tile": super_tile,
         "world_size": world_size,
+        "mode": mode,
         "inbox_memory": inbox_memory,
         "codec": codec,
         "payload_policy": payload_policy,

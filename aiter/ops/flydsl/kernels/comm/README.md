@@ -10,7 +10,7 @@ node.
 |---|---|
 | `one_shot_allreduce.py` | The exact one-shot kernel, and its plain epilogue. |
 | `one_shot_allreduce_rmsnorm.py` | The one-shot's residual-add + RMSNorm epilogue, its row geometry (`fused_*`) and the split-row exchange. |
-| `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel. |
+| `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel, and its reduce-scatter and all-gather laps on their own. |
 | `quick_allreduce_ring.py` | The quantized two-shot **ring** kernel. |
 | `quick_allreduce_epilogue.py` | The plain epilogue of the mesh and the ring, and the hooks every mesh or ring epilogue implements. |
 | `quick_allreduce_rmsnorm.py` | The residual-add + RMSNorm epilogues of the mesh and the ring. |
@@ -61,6 +61,37 @@ lap. In each lap, each rank pushes to all `N-1` peers. Both laps use the same
 wire format. The default is INT4 with one E5M2 scale for each group of 16
 values. INT5 and INT6 use the same scale and add more bits for each value. FP16
 sends the values without quantization and is used in testing.
+
+The mesh also runs one lap on its own, for sequence parallelism:
+
+- `FlyQuickAllReduce.reduce_scatter(inp, out)` leaves each rank a contiguous
+  block of rows of the sum.
+- `all_gather(inp, out)` concatenates the ranks' blocks.
+
+Both use INT4, `super_tile=1`, the 32 KiB tile (the payload is a whole number
+of tiles) and the inbox and colors of the all-reduce's `super_tile=1` engine.
+The reduce-scatter quantizes a rank's own partial too, which the all-reduce
+does not, so a row's value does not depend on which rank owns it. They are
+validated on the `uncached` inbox only.
+
+`compile_sp(full, shard)` is a collective preflight. Every rank calls it, with
+the same sizes, before CUDA graph capture. It:
+
+- loads both builds;
+- checks that every block of their grids fits the device at once (the kernels
+  are persistent and spin on their peers' flags);
+- agrees the call and the sizes across the ranks.
+
+If a rank fails or differs, every rank raises, where a rank that went on would
+poll its peers' flags forever. No launch is accepted until the preflight has
+passed. The first eager call runs it, and it cannot run under graph capture.
+Later shapes must agree across ranks too.
+
+Launches and graph replays on one communicator must run in one serialized
+device order. The single-phase modes, and the all-reduce sizes that the ladder
+gives the same `super_tile=1` engine, share that engine's colors and inbox
+slots. Calls on independent streams therefore need an event dependency; one
+order for all launches holds for every ladder.
 
 ### Ring
 
@@ -461,8 +492,8 @@ If the `AITER_CUSTOM_AR_*` window and the one-shot window do not overlap,
 
 ## Tests and benchmarks
 
-Two multi-GPU tests check and time the kernels. The `--scenario` option selects
-what a test does:
+Two multi-GPU tests check and time the all-reduce kernels. The `--scenario`
+option selects what a test does:
 
 - `verify` is the default. It checks correctness and times the FlyDSL kernels.
 - `bench` compares the FlyDSL kernels with the stock kernels on the same
@@ -512,6 +543,13 @@ process. Each candidate is a CUDA graph of 10 back-to-back calls. The test
 times the replays in rounds and rotates the order of the candidates in each
 round. `op_tests/multigpu_tests/flydsl_allreduce_bench.py` describes the method
 and how it prevents bias in the comparison.
+
+`op_tests/multigpu_tests/test_flydsl_quick_reduce_scatter_all_gather.py` checks
+and times `reduce_scatter` and `all_gather`. It has no `--scenario` option. Its
+default run is one process group at TP2 that runs every check except the
+slow-reader test. `--full` runs every world size that fits, one process group
+each, and the slow-reader test. `--tp` names the world sizes, and `-s` adds the
+timed sweep.
 
 ## Notes
 
