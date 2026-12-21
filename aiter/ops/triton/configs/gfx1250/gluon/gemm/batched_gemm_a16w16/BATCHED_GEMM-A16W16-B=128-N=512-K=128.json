@@ -11,6 +11,7 @@
         128,
         256,
         512,
+        1023,
         1024,
         1536,
         2048
@@ -24,6 +25,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_2": {
@@ -35,6 +40,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_4": {
@@ -46,6 +55,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_8": {
@@ -57,6 +70,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_16": {
@@ -68,6 +85,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_32": {
@@ -79,6 +100,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_48": {
@@ -90,6 +115,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_64": {
@@ -101,6 +130,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_128": {
@@ -112,6 +145,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_256": {
@@ -123,6 +160,10 @@
         "waves_per_eu": 1,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_512": {
@@ -134,18 +175,41 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
+        "kernel_type": "bandwidth_bound"
+    },
+    "M_LEQ_1023": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "num_warps": 4,
+        "NUM_BUFFERS": 2,
+        "waves_per_eu": 2,
+        "NUM_KSPLIT": 1,
+        "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_1024": {
         "BLOCK_SIZE_M": 256,
         "BLOCK_SIZE_N": 256,
         "BLOCK_SIZE_K": 128,
-        "num_warps": 8,
+        "num_warps": 4,
         "NUM_BUFFERS": 2,
-        "waves_per_eu": 2,
+        "waves_per_eu": 1,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
-        "kernel_type": "bandwidth_bound"
+        "CTAS_M": 2,
+        "CTAS_N": 2,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
+        "kernel_type": "compute_bound"
     },
     "M_LEQ_1536": {
         "BLOCK_SIZE_M": 128,
@@ -156,6 +220,10 @@
         "waves_per_eu": 2,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_2048": {
@@ -167,7 +235,11 @@
         "waves_per_eu": 1,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
-        "kernel_type": "bandwidth_bound"
+        "CTAS_M": 2,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
+        "kernel_type": "compute_bound"
     },
     "any": {
         "BLOCK_SIZE_M": 256,
@@ -178,6 +250,10 @@
         "waves_per_eu": 1,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
-        "kernel_type": "bandwidth_bound"
+        "CTAS_M": 2,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
+        "kernel_type": "compute_bound"
     }
 }
