@@ -304,8 +304,12 @@ def qsa_paged_kv_pool(
 
     K and V share their shape and strides (they may be the two halves of one record per
     token), and strides are arbitrary otherwise: pages may sit further apart than they
-    are long. The cache must hold dense head vectors, and K and V must start 16-byte
-    aligned. The op reads four-token blocks at four consecutive pool rows starting at a
+    are long. Each of K and V holds a token's heads adjacent, as dense vectors (element
+    stride 1; with more than one head, head stride = head dimension). A record
+    [K0, K1, V0, V1] per token meets this; a cache that interleaves K and V per head
+    ([K0, V0, K1, V1]) does not when it holds more than one head, and has no pool. K and
+    V must start 16-byte aligned. The op reads four-token blocks at four consecutive
+    pool rows starting at a
     multiple of four: a block lies in one page and starts at a multiple of four tokens
     when the page holds a multiple of four tokens, and its row is a multiple of four
     when pages start a multiple of four rows apart. dtype, head dimension, row stride

@@ -725,6 +725,12 @@ def qsa_sparse_prefill_warmup(
     so any values do. Returns the (query_lens, prefix_lens) for which ``run`` returned
     true; none on an architecture other than gfx942 and gfx950 (which have no tile
     policy), or when `selection_width` is not a width the op takes.
+
+    QSA has this warmup of its own beside the FlyDSL call warm-up
+    (``aiter/aot/flydsl/call_warm_up.py``), which replays only the entries declared
+    with ``replayed_entry`` or ``replayed_instance``; QSA declares none. That replay
+    varies a call's token count M, while the kernels a QSA call takes follow from each
+    request's query and prefix lengths and the batch mode.
     """
     if get_gfx_runtime() not in ("gfx942", "gfx950"):
         return ()
