@@ -17,9 +17,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
-- Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
-  of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
-  with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
+- Per-batch key lengths via `seqlens_k`, on every dense GFX950 and GFX942 row. Entries clamp to the
+  padded key extent, and a null pointer lets one object serve calls with and without them. The
+  sorted-sparse path rejects it.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
   The value is the log-sum-exp of the *quantized* scores, so its error tracks the row max at each
