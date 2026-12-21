@@ -36,8 +36,11 @@ def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=N
             return False
         if index and torch._C._overlaps(output, tensor):
             return False
-    wide = mode == "post" and streams == 4 and rows <= 128 and width % 512 == 0
+    wide = ((mode == "post" and streams == 4 and rows <= 128 and width % 512 == 0)
+            or (mode == "weighted" and streams == 4 and width == 5120 and rows > 64))
     profile = bisect_left((896, 2047, 2304, 4608, 8191, 16384), rows) if mode == "post" and streams == 4 and width == 5120 else -1
+    if mode == "post" and streams == 4 and width == 5120 and rows == 256:
+        profile = 4
     _run_compiled(
         build_post(mode, device.index, width, streams, wide, profile),
         output,
