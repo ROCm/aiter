@@ -2866,9 +2866,10 @@ def _any_gqa_recipe_args(head_dim, recipe):
 
 
 _ANY_GQA_ROWS = [
-    (128, r, False)
+    (128, r, c)
     for r in ("bf16", "bf16fp8", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")
-] + [(128, r, True) for r in ("bf16", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")]
+    for c in (False, True)
+]
 _ANY_GQA_ROWS += [(256, r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
 _ANY_GQA_ROWS += [(256, r, True) for r in ("mxfp4", "mxfp6", "mxfp8")]
 
@@ -3003,11 +3004,9 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         assert error < 1e-2, (b, error.item())
 
 
-_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16")
+_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16", "bf16fp8")
 # (recipe, causal) of every hd128 row that adds its offsets in 64 bits.
-_HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)] + [
-    ("bf16fp8", False),
-]
+_HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)]
 
 
 def _hd128_recipe_args(recipe):
@@ -4323,7 +4322,7 @@ _CAUSAL_ROWS = [
     ),
     *(
         param(128, recipe, id=f"hd128-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16")
+        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16", "bf16fp8")
     ),
 ]
 
@@ -4333,6 +4332,8 @@ def _causal_recipe_args(recipe):
     fp8 = native_fp8_format()
     if recipe == "bf16":
         return (AttentionFormat.BF16,) * 3, {}
+    if recipe == "bf16fp8":
+        return (AttentionFormat.BF16, AttentionFormat.BF16, fp8), {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
