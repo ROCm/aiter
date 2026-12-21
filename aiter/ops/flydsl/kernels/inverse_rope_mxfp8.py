@@ -733,7 +733,7 @@ def build_inverse_rope(device, width, pairs, cache_rows, heads_static=0, rows_st
             cache_rows,
             elements=8,
             heads_per_block=4,
-            tier_run=1 if rows_static <= 32 else 4,
+            tier_run=1 if rows_static <= 32 else 2,
             buffer_io=True,
             heads_static=heads_static,
         )
@@ -745,7 +745,7 @@ def build_inverse_rope(device, width, pairs, cache_rows, heads_static=0, rows_st
             cache_rows,
             elements=16,
             heads_per_block=16,
-            tier_run=4,
+            tier_run=2 if rows_static <= 4 else 4,
             buffer_io=True,
             heads_static=heads_static,
         )
@@ -763,7 +763,7 @@ def build_inverse_rope(device, width, pairs, cache_rows, heads_static=0, rows_st
         passes=1 if medium else 2,
         split=2 if medium else 1,
         heads_static=heads_static,
-        bf16_adjacent=not medium,
-        bf16_integer_scale=not medium,
+        bf16_adjacent=True,
+        bf16_integer_scale=True,
         native_nan_before=native_nan_before,
     )

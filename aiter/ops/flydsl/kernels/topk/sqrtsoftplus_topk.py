@@ -32,7 +32,7 @@ from flydsl.expr import Float32, Int32, Int64, const_expr, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
-from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
 WAVE = 64
 # (experts, top-k) verified against topk_gating_kernel_opt
@@ -92,39 +92,72 @@ def _sqrt_normal_nonnegative(x):
     return result
 
 
-def _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts):
+def _score(xv):
+    xv = (xv > Float32(_FLT_MAX)).select(Float32(_FLT_MAX), xv)
+    sp = _hw(
+        Float32(1.0)
+        + _hw(xv * Float32(1.4426950408889634), "llvm.amdgcn.exp2.f32"),
+        "llvm.amdgcn.log.f32",
+    ) * Float32(0.6931471805599453)
+    sp = (xv > Float32(20.0)).select(xv, sp)
+    return _sqrt_normal_nonnegative(sp)
+
+
+def _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts, register_scores=False):
     """Sort one virtual lane's experts using the HIP compare network."""
     per_lane = experts // WAVE
-    vals, ids = [], []
+    vals, ids, original = [], [], []
     for j in range_constexpr(per_lane):
         e = lane + WAVE * j
         xv = x_buf[row * x_stride + e].to(Float32)
-        # only +Inf is clamped; a NaN stays one until the guards below
-        xv = (xv > Float32(_FLT_MAX)).select(Float32(_FLT_MAX), xv)
-        sp = _hw(
-            Float32(1.0)
-            + _hw(xv * Float32(1.4426950408889634), "llvm.amdgcn.exp2.f32"),
-            "llvm.amdgcn.log.f32",
-        ) * Float32(0.6931471805599453)
-        sp = (xv > Float32(20.0)).select(xv, sp)
-        score = _sqrt_normal_nonnegative(sp)
-        scores[e] = fx.isnan(score).select(Float32(0.0), score)
+        score = _score(xv)
+        unbiased = fx.isnan(score).select(Float32(0.0), score)
+        if register_scores:
+            original.append(unbiased)
+        else:
+            scores[e] = unbiased
         vals.append(fx.maxnumf(score + bias_buf[e], Float32(float("-inf"))))
         ids.append(e)
     for p, q in _SORT_NETWORKS[per_lane]:
         swap = vals[p] < vals[q]
         vals[p], vals[q] = swap.select(vals[q], vals[p]), swap.select(vals[p], vals[q])
         ids[p], ids[q] = swap.select(ids[q], ids[p]), swap.select(ids[p], ids[q])
-    return vals, ids
+        if register_scores:
+            original[p], original[q] = swap.select(original[q], original[p]), swap.select(original[p], original[q])
+    return vals, ids, original
 
 
-def _select_wave32(x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm):
+def _sorted_pair_lists(x_buf, bias_buf, row, x_stride, lane):
+    """Issue the six BF16/FP32 pairs before evaluating either virtual lane."""
+    logits, biases = [], []
+    for chunk in range_constexpr(6):
+        expert = lane * 2 + 64 * chunk
+        logits.append(buf_copy_load(x_buf, row * x_stride + expert, fx.BFloat16, unit_elems=2))
+        biases.append(buf_copy_load(bias_buf, expert, Float32, unit_elems=2))
+    lists = []
+    for group in range_constexpr(2):
+        values, indices, original = [], [], []
+        for chunk in range_constexpr(6):
+            score = _score(logits[chunk][group].to(Float32))
+            values.append(fx.maxnumf(score + biases[chunk][group], Float32(float("-inf"))))
+            indices.append(lane * 2 + group + 64 * chunk)
+            original.append(fx.isnan(score).select(Float32(0.0), score))
+        for p, q in _SORT6:
+            swap = values[p] < values[q]
+            values[p], values[q] = swap.select(values[q], values[p]), swap.select(values[p], values[q])
+            indices[p], indices[q] = swap.select(indices[q], indices[p]), swap.select(indices[p], indices[q])
+            original[p], original[q] = swap.select(original[q], original[p]), swap.select(original[p], original[q])
+        lists.append((values, indices, original))
+    return lists[0], lists[1]
+
+
+def _select_wave32(x_buf, bias_buf, row, x_stride, lane, scale, renorm):
     """Merge two adjacent virtual lanes per physical lane for 384 experts."""
-    left, left_ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane * 2, 384)
-    right, right_ids = _sorted_list(
-        x_buf, bias_buf, scores, row, x_stride, lane * 2 + 1, 384
-    )
+    left_data, right_data = _sorted_pair_lists(x_buf, bias_buf, row, x_stride, lane)
+    left, left_ids, left_original = left_data
+    right, right_ids, right_original = right_data
     selected = Int32(0)
+    weight = Float32(0.0)
     for rank in range_constexpr(6):
         use_right = right[0] > left[0]
         best = use_right.select(right[0], left[0])
@@ -136,18 +169,21 @@ def _select_wave32(x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm):
         first = Int32(fx.cttz(mask))
         winner = Int32(fx.rocdl.readlane(T.i32, winner.ir_value(), first.ir_value()))
         selected = (lane == rank).select(winner, selected)
-        for values, indices in ((left, left_ids), (right, right_ids)):
+        raw_weight = use_right.select(right_original[0], left_original[0])
+        raw_weight = Int32(fx.rocdl.readlane(T.i32, raw_weight.bitcast(Int32).ir_value(), first.ir_value())).bitcast(Float32)
+        weight = (lane == rank).select(raw_weight, weight)
+        for values, indices, originals in ((left, left_ids, left_original), (right, right_ids, right_original)):
             won = indices[0] == winner
             for slot in range_constexpr(5):
                 values[slot] = won.select(values[slot + 1], values[slot])
                 indices[slot] = won.select(indices[slot + 1], indices[slot])
-    weight = scores[selected]
+                originals[slot] = won.select(originals[slot + 1], originals[slot])
     return weight, selected, _factor(weight, 6, scale, renorm)
 
 
 def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm):
     per_lane = experts // WAVE
-    vals, ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts)
+    vals, ids, _ = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts)
     # A lane can run out only when it holds fewer experts than are selected (the draft:
     # 2 a lane, top-3). The HIP kernel then offers (-inf, id 0) for it, and a round such
     # an offer wins takes its weight from lane 0's head only if that head IS expert 0,
@@ -263,15 +299,16 @@ def build_sqrtsoftplus_topk_module(
         rows: Int32,
     ):
         _flush_fp32_denormals()
-        scores = (
-            fx.SharedAllocator()
-            .allocate(RawScores)
-            .scores.peek()
-            .view(fx.make_layout((waves_per_block, experts), (experts, 1)))
-        )
-        scores = fx.slice(scores, (fx.thread_idx.x // wave, None))
-        x_buf = ptr_buf_tensor(x, elem=fx.BFloat16)
-        bias_buf = ptr_buf_tensor(bias, elem=Float32)
+        if const_expr(not wave32):
+            scores = (
+                fx.SharedAllocator()
+                .allocate(RawScores)
+                .scores.peek()
+                .view(fx.make_layout((waves_per_block, experts), (experts, 1)))
+            )
+            scores = fx.slice(scores, (fx.thread_idx.x // wave, None))
+        x_buf = ptr_buf_tensor(x, elem=fx.BFloat16, unit_elems=2 if wave32 else 1, unit_stride=1)
+        bias_buf = ptr_buf_tensor(bias, elem=Float32, unit_elems=2 if wave32 else 1, unit_stride=1)
         w_buf = ptr_buf_tensor(out_w, elem=Float32)
         i_buf = ptr_buf_tensor(out_i, elem=Int32)
         lane = fx.thread_idx.x % wave
@@ -283,7 +320,7 @@ def build_sqrtsoftplus_topk_module(
         if live:
             if const_expr(wave32):
                 ow, oi, factor = _select_wave32(
-                    x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm
+                    x_buf, bias_buf, row, x_stride, lane, scale, renorm
                 )
             else:
                 ow, oi, factor = _select(

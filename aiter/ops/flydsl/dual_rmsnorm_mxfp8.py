@@ -38,7 +38,11 @@ def dual_norm(query, key, query_weight, key_weight, eps_q, eps_k, amax_floor):
             torch.empty(key.shape, device=query.device, dtype=torch.bfloat16),
         )
         _run_compiled(
-            build_dual_norm(query.device.index, query_width, key_width, query.stride(0), key.stride(0)),
+            build_dual_norm(
+                query.device.index, query_width, key_width, query.stride(0), key.stride(0),
+                # Two compile regimes, rather than one launcher per row count.
+                rows_static=(4096 if query_width == 1280 and key_width == 512 and rows >= 4096 else 0),
+            ),
             *operands, *outputs, float(eps_q), float(eps_k), float(amax_floor),
             rows, current_stream_arg(query.device),
         )
