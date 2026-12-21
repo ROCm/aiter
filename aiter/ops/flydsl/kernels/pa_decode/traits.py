@@ -947,7 +947,10 @@ class PaDecodeSchedule:
         # (two-way 1.06-1.12x). Below D512 they lose under a sliding window
         # too (FP8 q8 G8 windows of 2000-4097 tokens and 128-token windows
         # with sinks: 0.93-0.98x, most with cold KV), so those keep the
-        # launch order.
+        # launch order. So do two-way splits under a window of at most two
+        # 256-token tiles (128-token windows with sinks: 0.95-0.98x, cold
+        # and warm), and every windowed split from D512 (windows of
+        # 2048-4097 tokens: 1.00-1.08x warm, 0.90-0.97x with cold KV).
         xcd_query_remap = 0
         if (
             is_gfx950
@@ -959,6 +962,16 @@ class PaDecodeSchedule:
                 head_dim >= 512
                 or query_splits == 2
                 or (not trimmed_grid and sliding_window == 0)
+            )
+            and not (
+                sliding_window > 0
+                and (
+                    head_dim >= 512
+                    or (sliding_window + query_length - 2 + KV_COMPUTE_BLOCK - 1)
+                    // KV_COMPUTE_BLOCK
+                    + 1
+                    <= 2
+                )
             )
             and (
                 query_splits >= 3

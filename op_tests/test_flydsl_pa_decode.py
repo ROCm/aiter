@@ -3199,7 +3199,9 @@ def test_pa_decode_gfx950_xcd_query_remap_trimmed(
 
 
 def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
-    """Below D512, windowed three- and four-way splits keep the launch order."""
+    """Windowed three- and four-way splits below D512, every windowed split
+    from D512 and two-way splits under a window of at most two 256-token
+    tiles keep the launch order; a three-tile window keeps the remap."""
     options = {
         "query_length": 8,
         "query_group_size": 8,
@@ -3223,7 +3225,40 @@ def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
         },
     )
     assert wide_key.busy_grid and wide_traits.query_splits > 1
-    assert wide_key.xcd_query_remap == 8
+    assert wide_key.xcd_query_remap == 0
+    # ATOM-style BF16 q4 G8 D64 page-128 decode, 128 rows of a 131072-token
+    # table, plan slots for 256 tasks.
+    short = {
+        "head_dim": 64,
+        "query_group_size": 8,
+        "block_size": 128,
+        "num_seqs": 128,
+        "num_kv_heads": 1,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "query_length": 4,
+        "kv_dtype": torch.bfloat16,
+        "max_context_length": 131072,
+        "grid_slots": 256,
+        "bound_below_table_width": False,
+    }
+    for window, head_dim, group, seqs, capacity, remap in (
+        (128, 64, 8, 128, 512, 0),
+        (257, 128, 16, 64, 256, 8),
+    ):
+        key, traits = _gfx950_select(
+            monkeypatch,
+            **{
+                **short,
+                "sliding_window": window,
+                "head_dim": head_dim,
+                "query_group_size": group,
+                "num_seqs": seqs,
+                "work_capacity": capacity,
+            },
+        )
+        assert key.busy_grid and traits.query_splits == 2 and not key.split_major
+        assert key.xcd_query_remap == remap
 
 
 @pytest.mark.parametrize(
