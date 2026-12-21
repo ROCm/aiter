@@ -74,7 +74,7 @@ __global__ __launch_bounds__(64 * C.ksplit * C.waves)
     int mblk         = blockIdx.y;
     if constexpr(C.xcdremap)
     {
-        mblk = xcd_remap<1>(BM, nvalid);
+        mblk = xcd_remap<1>(BM, nvalid, p.num_xcds);
         if(mblk < 0)
             return;
     }
