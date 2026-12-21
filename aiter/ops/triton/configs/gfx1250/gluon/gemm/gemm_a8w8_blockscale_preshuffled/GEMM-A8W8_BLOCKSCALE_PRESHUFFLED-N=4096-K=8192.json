@@ -83,7 +83,7 @@
         "NUM_BUFFERS": 3,
         "waves_per_eu": 1,
         "cache_modifier": null,
-        "NUM_KSPLIT": 1,
+        "NUM_KSPLIT": 3,
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "REGISTER_STORE": 0,

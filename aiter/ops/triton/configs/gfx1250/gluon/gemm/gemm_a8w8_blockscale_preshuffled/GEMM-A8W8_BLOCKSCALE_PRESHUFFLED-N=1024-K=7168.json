@@ -27,7 +27,7 @@
         "NUM_KSPLIT": 14,
         "num_ctas": 1,
         "TDM_FUSION": 0,
-        "REGISTER_STORE": 0,
+        "REGISTER_STORE": 1,
         "B2B_WMMA": 0
     },
     "M_LEQ_8": {
@@ -43,7 +43,7 @@
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "REGISTER_STORE": 0,
-        "B2B_WMMA": 0
+        "B2B_WMMA": 1
     },
     "M_LEQ_16": {
         "BLOCK_SIZE_M": 16,
@@ -66,10 +66,10 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
-        "NUM_BUFFERS": 8,
+        "NUM_BUFFERS": 5,
         "waves_per_eu": 0,
         "cache_modifier": null,
-        "NUM_KSPLIT": 8,
+        "NUM_KSPLIT": 16,
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "REGISTER_STORE": 0,
@@ -97,7 +97,7 @@
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
         "NUM_BUFFERS": 7,
-        "waves_per_eu": 1,
+        "waves_per_eu": 0,
         "cache_modifier": ".cs",
         "NUM_KSPLIT": 8,
         "num_ctas": 1,
