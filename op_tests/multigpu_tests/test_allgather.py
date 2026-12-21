@@ -8,6 +8,8 @@ Arguments:
   -t/--tp_size {2,4,8}  world size (default 4)
   -d/--dtype bf16       dtype (default: every dtype of l_dtype, bf16)
   -s/--shape M,N        one shape instead of l_shape
+A CPU-only test of the use_custom fallback (test_all_gather_custom_fallback) runs first
+as a script, or alone under `pytest op_tests/multigpu_tests/test_allgather.py`.
 The run starts one process group of tp_size ranks; per dtype it runs the eager sweep
 (every case) and then the graph sweep (the NCCL cases) inside it. There is no --full:
 the default run is the whole test.
@@ -19,12 +21,14 @@ import argparse
 import logging
 import os
 from multiprocessing import Pool, freeze_support, set_start_method
+from types import SimpleNamespace
 
 import pandas as pd
 import torch
 import torch.distributed as dist
 
 from aiter import dtypes
+from aiter.dist import parallel_state as ps
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.dist.parallel_state import (
     destroy_distributed_environment,
@@ -380,6 +384,75 @@ def assert_nccl_path_on_pynccl(rows):
     assert not wrong, f"NCCL path not exact or not on PyNccl: {wrong}"
 
 
+class _FakeCa:
+    """Stands in for the custom communicator (ca_comm) of a group."""
+
+    def __init__(self, disabled, has_kernel=True):
+        self.disabled = disabled
+        self._has_kernel = has_kernel
+
+    def _has_gather_scatter_kernel(self):
+        return self._has_kernel
+
+
+class _FakeNccl:
+    """Stands in for the group's PyNccl: every rank's input is the input itself."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def all_gather(self, out, inp):
+        self.calls += 1
+        out.copy_(inp.repeat((out.shape[0] // inp.shape[0],) + (1,) * (inp.dim() - 1)))
+
+
+def _fake_group(monkeypatch, ca_comm):
+    """A 2-rank GroupCoordinator with no process group; returns it with the fake
+    PyNccl and the list of dims the custom op was called with."""
+    group = object.__new__(ps.GroupCoordinator)
+    group.world_size = 2
+    group.unique_name = "fake"
+    group.device_communicator = SimpleNamespace(ca_comm=ca_comm)
+    nccl = _FakeNccl()
+    group._pynccl_comm = lambda dtype: nccl
+    custom_calls = []
+
+    def _outplace(input_, group_name, dim=0):
+        custom_calls.append(dim)
+        return input_
+
+    monkeypatch.setattr(ps, "outplace_all_gather", _outplace, raising=False)
+    return group, nccl, custom_calls
+
+
+def test_all_gather_custom_fallback(monkeypatch):
+    """CPU only, no process group: all_gather(use_custom=True) takes the custom path
+    only when the custom communicator is present, enabled and has a kernel for the
+    group size; otherwise (a cross-node group) it uses the regular all-gather instead
+    of asserting. use_custom=False never looks at the custom communicator."""
+    x = torch.arange(32, dtype=torch.float32).view(4, 8)
+    unusable = {
+        "absent": None,
+        "disabled": _FakeCa(disabled=True),
+        "no_kernel": _FakeCa(disabled=False, has_kernel=False),
+    }
+    for name, ca_comm in unusable.items():
+        for dim in (0, -1):
+            group, nccl, custom_calls = _fake_group(monkeypatch, ca_comm)
+            out = group.all_gather(x, use_custom=True, dim=dim)
+            assert custom_calls == [], f"{name} dim={dim}: custom op called"
+            assert nccl.calls == 1, f"{name} dim={dim}: regular path not used"
+            assert torch.equal(out, torch.cat([x, x], dim=dim)), f"{name} dim={dim}"
+
+    group, nccl, custom_calls = _fake_group(monkeypatch, _FakeCa(disabled=False))
+    group.all_gather(x, use_custom=True, dim=0)
+    assert custom_calls == [0] and nccl.calls == 0, "usable communicator not used"
+
+    group, nccl, custom_calls = _fake_group(monkeypatch, _FakeCa(disabled=False))
+    group.all_gather(x, use_custom=False, dim=0)
+    assert custom_calls == [] and nccl.calls == 1, "use_custom=False not regular"
+
+
 l_dtype = ["bf16"]
 l_shape = [
     (1345,),
@@ -449,6 +522,11 @@ parser.add_argument(
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
+    # CI runs this file as a script, not under pytest: run the CPU fallback test first.
+    import pytest
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        test_all_gather_custom_fallback(monkeypatch)
     if args.dtype is None:
         l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
     else:
