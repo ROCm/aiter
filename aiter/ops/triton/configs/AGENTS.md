@@ -315,24 +315,13 @@ order.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
 
-Split-KV decode producers (Triton). `_select_triton_split_decode` picks the
-producer of a split-KV launch after the split is fixed and before its scratch
-is allocated. `kernel_unified_attention` (GRID_3D) takes every call that no
-specialised producer takes.
-
-- `attn_decode_2h` is the launch table of `kernel_unified_attention_decode_2h`
-  (two KV heads per program, GQA 8). Its schema axis is `DT`. gfx1250 ships one
-  `any` row: num_warps 1, num_stages 3, waves_per_eu 2, at every context length.
-- The section is the arch's opt-in. An arch whose triton `DEFAULT.json` has no
-  `attn_decode_2h` section never selects the producer
-  (`has_unified_attention_config`). Add the section only with measurements on
-  that arch.
-- The producer also needs what `decode_2h_supported` checks: all-decode with
-  more than one segment, GQA 8, head size 64, page = tile = 64, an even
-  KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q, and no sliding window,
-  softcap, ALiBi, qq_bias or output scale.
-  Its batch must fit grid axis 1 (at most 65535 slots); larger batches use 3D.
-- `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
+Triton `attn_decode_2h` supplies `BLOCK_M`, `num_warps`, `num_stages` and
+`waves_per_eu` for the `PACK_TWO_KV_HEADS` mode of `kernel_unified_attention`.
+Its schema is `DT`, and the section itself is the arch's opt-in. It requires
+all-decode with multiple segments, GQA 8, head size 64, page = tile = 64,
+even KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q and at most 65535 slots.
+Windows, softcap, ALiBi, qq_bias, bidirectional query blocks and output scale
+use the ordinary mode. gfx1250 opts in; gfx1250-strict intentionally stays off.
 
 ## Autotune
 

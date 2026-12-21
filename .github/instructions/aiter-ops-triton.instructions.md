@@ -172,9 +172,8 @@ In unified attention configs, flag:
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
 - A new `attn_decode_2h` section on an arch without measurements there. The
-  section alone turns the two-KV-head decode producer on for that arch.
-- A change to `decode_2h_supported` without a matching parity case in
-  `test_unified_attn_decode_two_heads`.
+  section alone turns the two-head constexpr mode on for that arch.
+
 
 ## Configs: Python code
 

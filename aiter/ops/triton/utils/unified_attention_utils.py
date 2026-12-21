@@ -381,11 +381,7 @@ def _load(op: str, backend, arch: str | None) -> tuple:
 def has_unified_attention_config(
     op: str, backend: str = "triton", arch: str | None = None
 ) -> bool:
-    """Return True if the arch's DEFAULT.json has a section for op.
-
-    A producer with its own table (attn_decode_2h) is taken only on an arch that
-    ships that table, so opting an arch in or out is a config change, not a code one.
-    """
+    """Return whether the arch opts into this mode through its config section."""
     if arch is None:
         arch = arch_info.get_arch()
     cfg_dir = resolve_config_dir(

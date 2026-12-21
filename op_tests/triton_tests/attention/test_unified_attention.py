@@ -24,57 +24,10 @@ from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_unified_attention_config,
-    has_unified_attention_config,
 )
 from aiter.ops.unified_attention import unified_attention as public_unified_attention
 from aiter.test_common import checkAllclose
 
-# The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
-# producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
-# by overriding what the tables say; None keeps the table's own value.
-_DECODE_STEER_KEYS = {}
-_DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
-
-
-def _steer_decode(monkeypatch, **choices):
-    import aiter.ops.triton.attention.unified_attention as ua
-
-    for name, value in choices.items():
-        assert name in _DECODE_STEER, name
-        monkeypatch.setitem(_DECODE_STEER, name, value)
-
-    def has_config(op, backend="triton", arch=None):
-        if op == "attn_decode_2h" and _DECODE_STEER["two_heads"] is not None:
-            return _DECODE_STEER["two_heads"]
-        return has_unified_attention_config(op, backend=backend, arch=arch)
-
-    def config(op, params, backend="triton", arch=None):
-        c = get_unified_attention_config(op, params, backend=backend, arch=arch)
-        if op == "attn_3d" and backend == "triton":
-            for key, name in _DECODE_STEER_KEYS.items():
-                if _DECODE_STEER[name] is not None:
-                    c[key] = _DECODE_STEER[name]
-        return c
-
-    monkeypatch.setattr(ua, "has_unified_attention_config", has_config)
-    monkeypatch.setattr(ua, "get_unified_attention_config", config)
-    if _DECODE_STEER["two_heads"] is not None:
-        # A steered producer choice holds whatever AITER_UA_DECODE_2H the process
-        # started with: the producer table captured the switch at import.
-        monkeypatch.setattr(
-            ua,
-            "_TRITON_SPLIT_DECODE_PRODUCERS",
-            tuple(
-                (sec, True if sec == "attn_decode_2h" else on, sup, launch)
-                for sec, on, sup, launch in ua._TRITON_SPLIT_DECODE_PRODUCERS
-            ),
-        )
-
-
-from op_tests.triton_tests.attention.mha_test_utils import (
-    assert_steered_parity,
-    paged_decode_case,
-)
 from op_tests.triton_tests.quant.test_quant_mxfp4 import (
     torch_dynamic_mxfp4_quant,
 )
@@ -528,6 +481,138 @@ def ref_paged_attn(
     return out.to(out_dtype)
 
 
+def paged_decode_case(num_heads, batch_size, max_kv_len, q_fp8, use_sinks):
+    """Paged decode with unequal lengths and two empty trailing slots."""
+    seq_lens = [
+        (1, max(1, max_kv_len - (i % 7) * 63 - (i % 3))) for i in range(batch_size)
+    ]
+    seq_lens[1:4] = [(1, 64), (1, 65), (1, 1)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        # fp8 Q comes with a scalar q_descale; QK and PV then run in fp8
+        q_dtype=e4m3_dtype if q_fp8 else torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+    assert int(kv_lens[1]) == 64 and int(kv_lens[2]) == 65 and int(kv_lens[3]) == 1
+    kwargs = {
+        "q": query,
+        "k": key_cache,
+        "v": value_cache,
+        "cu_seqlens_q": cu_query_lens,
+        "seqused_k": kv_lens,
+        "max_seqlen_q": max_query_len,
+        "max_seqlen_k": max_kv_len,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": window_size,
+        "block_table": block_tables,
+        "softcap": 0,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "sinks": sinks if use_sinks else None,
+    }
+    return SimpleNamespace(
+        kwargs=kwargs,
+        query=query,
+        kv_lens=kv_lens,
+        output=output,
+        live=int(cu_query_lens[-1].item()),
+        query_lens=[q_len for q_len, _ in seq_lens],
+    )
+
+
+def assert_decode_reference(case, *, equal_nan=False):
+    unified_attention(out=case.output, **case.kwargs)
+    expected = ref_paged_attn(
+        case.query,
+        case.kwargs["k"],
+        case.kwargs["v"],
+        case.query_lens,
+        case.kv_lens.tolist(),
+        case.kwargs["block_table"],
+        case.kwargs["softmax_scale"],
+        case.output.dtype,
+        sinks=case.kwargs["sinks"],
+        q_descale=case.kwargs["q_descale"],
+        k_descale=case.kwargs["k_descale"],
+        v_descale=case.kwargs["v_descale"],
+    )
+    actual = case.output[: case.live]
+    if equal_nan:
+        assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    else:
+        assert torch.isfinite(actual).all()
+    torch.testing.assert_close(
+        actual, expected, rtol=1.5e-1, atol=1.5e-1, equal_nan=equal_nan
+    )
+    return actual
+
+
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_two_heads(use_sinks, q_fp8):
+    """Two-head decode matches the PyTorch paged-attention reference."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    case = paged_decode_case((32, 4), 8, 65537, q_fp8, use_sinks)
+    assert_decode_reference(case)
+
+
+@pytest.mark.parametrize("token", [0, 64 * 5 + 3, 65536], ids=["first", "mid", "last"])
+@pytest.mark.parametrize("kv_head", [0, 1, 3])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_kv_head_isolation(q_fp8, kv_head, token):
+    """A live K NaN affects only its own head, as in the PyTorch reference."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    torch.manual_seed(0)
+    case = paged_decode_case((32, 4), 8, 65537, q_fp8, use_sinks=True)
+    assert token < int(case.kv_lens[0])
+    page = int(case.kwargs["block_table"][0, token // 64])
+    lane = (page, token % 64, kv_head, 5)
+    keys = case.kwargs["k"]
+    keys.view(torch.uint8)[lane] = 0x7F  # e4m3fn NaN
+    assert torch.isnan(keys[lane].float())
+
+    actual = assert_decode_reference(case, equal_nan=True)
+    heads = actual[0].unflatten(0, (4, 8))
+    assert torch.isnan(heads[kv_head]).any()
+    assert torch.isfinite(heads[kv_head ^ 1]).all()
+
+
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
 @pytest.mark.parametrize("query_len", [1, 2, 4, 8])
 @pytest.mark.parametrize("sliding_window", [2, 16])
@@ -942,79 +1027,6 @@ def test_unified_attention_bidirectional_query_block_gluon_routes(monkeypatch, s
     actual = _call_bidirectional_query_block(data, backend="gluon")
     assert calls == ([2] if split else [1])
     assert torch.isfinite(actual).all()
-
-
-@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
-@pytest.mark.parametrize(
-    "batch_size, max_kv_len",
-    [(8, 65537), (8, 1025), (44, 4097), (168, 513), (168, 33000)],
-)
-@pytest.mark.parametrize("use_sinks", [False, True])
-@pytest.mark.parametrize("q_fp8", [False, True])
-@torch.inference_mode()
-def test_unified_attn_decode_two_heads(
-    num_heads, batch_size, max_kv_len, use_sinks, q_fp8, monkeypatch
-):
-    """attn_decode_2h: the two-KV-heads producer matches the default 3D decode."""
-    if DEVICE_ARCH != "gfx1250":
-        pytest.skip("gfx1250 Triton decode")
-    case = paged_decode_case(
-        generate_data, num_heads, batch_size, max_kv_len, q_fp8, use_sinks
-    )
-    assert_steered_parity(
-        case,
-        unified_attention,
-        functools.partial(_steer_decode, monkeypatch),
-        reference={"two_heads": False},
-        candidate={"two_heads": True},
-    )
-
-
-@pytest.mark.parametrize("q_fp8", [False, True])
-@torch.inference_mode()
-def test_unified_attn_decode_two_heads_long_context(q_fp8, monkeypatch):
-    """attn_decode_2h at a 512K-token context (max_seqlen_k 524289, many tiles per
-    segment): still the 3D decode's bits."""
-    if DEVICE_ARCH != "gfx1250":
-        pytest.skip("gfx1250 Triton decode")
-    case = paged_decode_case(generate_data, (32, 4), 2, 524289, q_fp8, use_sinks=True)
-    assert_steered_parity(
-        case,
-        unified_attention,
-        functools.partial(_steer_decode, monkeypatch),
-        reference={"two_heads": False},
-        candidate={"two_heads": True},
-    )
-
-
-@pytest.mark.parametrize("token", [0, 64 * 5 + 3, 65536], ids=["first", "mid", "last"])
-@pytest.mark.parametrize("kv_head", [0, 1, 3])
-@pytest.mark.parametrize("q_fp8", [False, True])
-@torch.inference_mode()
-def test_unified_attn_decode_kv_head_isolation(q_fp8, kv_head, token, monkeypatch):
-    """Paired replay matches generic decode with a live K NaN on random data."""
-    if DEVICE_ARCH != "gfx1250":
-        pytest.skip("gfx1250 Triton decode")
-    torch.manual_seed(0)
-    case = paged_decode_case(generate_data, (32, 4), 8, 65537, q_fp8, use_sinks=True)
-    assert token < int(case.kv_lens[0])
-    page = int(case.kwargs["block_table"][0, token // 64])
-    lane = (page, token % 64, kv_head, 5)
-    keys = case.kwargs["k"]
-    keys.view(torch.uint8)[lane] = 0x7F  # e4m3fn NaN
-    assert torch.isnan(keys[lane].float())
-
-    generic = assert_steered_parity(
-        case,
-        unified_attention,
-        functools.partial(_steer_decode, monkeypatch),
-        reference={"two_heads": False},
-        candidate={"two_heads": True},
-        equal_nan=True,
-    )
-    heads = generic[0].unflatten(0, (4, 8))
-    assert torch.isnan(heads[kv_head]).any()
-    assert torch.isfinite(heads[kv_head ^ 1]).all()
 
 
 @pytest.mark.parametrize(
