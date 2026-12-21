@@ -408,9 +408,9 @@ _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.03
 _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME = 1.5
 _MHA_V4_CAUSAL_8BIT_Q_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
 _MHA_V4_CAUSAL_HD256_KEY_TIME = 1.25
-# A BF16 Q at head dimension 128 (the BF16 and BF16/FP8 rows), fit on MI350X and MI355X (graph
-# replay, both rows, 32 shapes of 8 to 1024 work-groups): the pick is 0.4-1.1% above the best
-# measured count on average, 8.8% at most.
+# A BF16 Q at head dimension 128 on gfx950 (the BF16 and BF16/FP8 rows), fit on MI350X and MI355X
+# (graph replay, both rows, 32 shapes of 8 to 1024 work-groups): the pick is 0.4-1.1% above the
+# best measured count on average, 8.8% at most.
 _MHA_V4_CAUSAL_HD128_BF16_Q_KEY_TIME = 2.1
 # A block holding every key masks nothing: a dense call's slices. Their own rule, in keys of
 # an MXFP4 hd256 walk, every query tile walking every key. With it the pick is never slower
@@ -2668,9 +2668,9 @@ def mha_v4_kv_splits(
     `causal` answers for a causal BSHD launch of `causal_block` at `head_dim` (both read only
     here), whose row slices each work-group's key walk itself: a count has nothing to divide and
     costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, or a BF16 one at
-    head dimension 128, whose slower keys (as hd256's) make the same rounds and merge cheaper
-    next to its walk. A grid that fits the CUs takes as long as its heaviest work-group, and n
-    slices cut that walk n times, down to the time the CUs need for all the work together.
+    head dimension 128 on gfx950, whose slower keys (as hd256's) make the same rounds and merge
+    cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest work-group,
+    and n slices cut that walk n times, down to the time the CUs need for all the work together.
     Slices past the CU count wait for a later round: a whole walk more when the walks are equal,
     as when a few queries see a long key cache or one causal block holds them all. The count
     with the least walk plus rounds plus merge wins (_causal_kv_splits), so a grid that already
@@ -2713,7 +2713,7 @@ def mha_v4_kv_splits(
             key_time *= _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME
         if head_dim == MHA_V4_HD256:
             key_time *= _MHA_V4_CAUSAL_HD256_KEY_TIME
-        elif q_format == AttentionFormat.BF16:
+        elif q_format == AttentionFormat.BF16 and get_gfx() == "gfx950":
             key_time *= _MHA_V4_CAUSAL_HD128_BF16_Q_KEY_TIME
         return _causal_kv_splits(
             batch, query_length, query_heads, key_length, causal_block, cus, key_time
