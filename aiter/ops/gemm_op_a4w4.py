@@ -363,8 +363,7 @@ def gemm_a4w4_fake(
     return torch.empty((*A.shape[:-1], n), dtype=dtype, device=A.device)
 
 
-# gfx950 OPUS MXFP4 kernels: tuned rows whose kernelName is an OPUS a4w4 instance
-# name launch through opus_gemm (its C++ launcher checks shapes and scales again).
+# gfx950 OPUS MXFP4 kernels: a tuned row named after an OPUS a4w4 kid runs opus_gemm.
 
 
 @functools.cache
@@ -375,11 +374,10 @@ def _opus_a4w4_kid(name, gfx, cu_num):
         get_registry,
     )
 
-    # gemm_a4w4 passes bpreshuffle operands: the layout="plain" kids of the same
-    # namespace are not valid tuned rows.
+    # gemm_a4w4 passes bpreshuffle operands: a layout="plain" kid is no tuned row.
     for kid, inst in get_registry("a4w4", gfx, cu_num).items():
         if inst.name == name and inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
-            return kid, inst
+            return kid
     # A declared .co kid without its image (the registry drops it) cannot launch.
     if any(i.name == name for i in a4w4_bpreshuffle_co_kernels_declared.values()):
         return None
@@ -388,9 +386,7 @@ def _opus_a4w4_kid(name, gfx, cu_num):
 
 def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     m, n, k = math.prod(A.shape[:-1]), B.shape[0], A.shape[-1] * 2
-    # Decline (-> CK/ASM fallback) what the OPUS launcher would reject, like the
-    # triton_/flydsl_ branch below: e8m0_shuffle scales are 2D, K/32 wide and
-    # padded to whole 32-row blocks.
+    # Decline (-> CK/ASM fallback) what the OPUS launcher would reject.
     if not (
         out.dtype == dtypes.bf16
         and m > 0
@@ -418,26 +414,21 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     from .opus._arch import _device_arch_and_cu
     from .opus.gemm_op_a4w4 import _a4w4_bpreshuffle_plan
 
-    # The row was looked up for (get_gfx(), get_cu_num()); decline when A lives
-    # on a device the row was not tuned for.
+    # Decline when A is on a device the row was not tuned for.
     gfx, cu_num = _device_arch_and_cu(A.device)
     if (gfx, cu_num) != (get_gfx(), get_cu_num()):
         return None
-    # A row tuned at a padded M also serves the smaller M that pad up to it. A kid
-    # without its .co image and a shape the planner rejects for the kid (int32
-    # dims, tile and scale ranges, launch grid, split-K) decline too.
-    found = _opus_a4w4_kid(name, gfx, cu_num)
-    if found is None:
+    # A kid without its .co image and a shape its planner rejects decline too.
+    kid = _opus_a4w4_kid(name, gfx, cu_num)
+    if kid is None:
         return None
-    kid, _ = found
     try:
         _a4w4_bpreshuffle_plan(gfx, cu_num, kid, m, n, k, 1, split_k)
     except ValueError:
         return None
     from .opus import opus_gemm
 
-    # out is padded to 32 rows; the kernel writes the first m. The scales go in as
-    # uint8 views (the launcher takes e8m0 / uint8 only), as for triton_ / flydsl_.
+    # out is padded to 32 rows, the kernel writes the first m; scales as uint8 views.
     opus_gemm(
         A.view(m, -1).view(dtypes.fp4x2),
         B.view(dtypes.fp4x2),

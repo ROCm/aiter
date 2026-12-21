@@ -170,23 +170,10 @@ def _opus_gemm_a4w4_launch_raw(
 ) -> Tensor: ...
 
 
-def _gen_opus_gemm_a4w4_bpreshuffle_launch_fake_tensors(
-    XQ: Tensor,
-    WQ: Tensor,
-    Y: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    workspace: Tensor | None,
-    kid: int,
-    split_k: int,
-) -> Tensor:
-    return Y
-
-
 @compile_ops(
     "module_deepgemm_opus",
     fc_name="opus_gemm_a4w4_bpreshuffle_launch",
-    gen_fake=_gen_opus_gemm_a4w4_bpreshuffle_launch_fake_tensors,
+    gen_fake=_gen_opus_gemm_a4w4_launch_fake_tensors,
     develop=True,
 )
 def _opus_gemm_a4w4_bpreshuffle_launch_raw(
@@ -489,6 +476,8 @@ def _launch_a4w4_bmm(
     split_k: int = 0,
     workspace: Tensor | None = None,
     route_arch: str | None = None,
+    route_cu_num: int | None = None,
+    layout: str = "plain",
 ) -> Tensor:
     """Launch batch-first ``[B,M,K/2] x [B,N,K/2] -> bf16 [B,M,N]``.
 
@@ -497,9 +486,15 @@ def _launch_a4w4_bmm(
     """
     batch, M, K2 = map(int, XQ.shape)
     device_arch, cu_num = _device_arch_and_cu(XQ.device)
-    abi_split_k, ws_numel = _a4w4_plan(
+    # Per layout: the planner and the raw entry.
+    plan, raw = (
+        (_a4w4_bpreshuffle_plan, _opus_gemm_a4w4_bpreshuffle_launch_raw)
+        if layout == "bpreshuffle"
+        else (_a4w4_plan, _opus_gemm_a4w4_launch_raw)
+    )
+    abi_split_k, ws_numel = plan(
         route_arch or device_arch,
-        cu_num,
+        route_cu_num or cu_num,
         int(kid),
         M,
         int(WQ.shape[1]),
@@ -509,9 +504,7 @@ def _launch_a4w4_bmm(
     )
     workspace, on_device = _prepare_a4w4_launch(kid, ws_numel, workspace, XQ.device)
     with on_device:
-        _opus_gemm_a4w4_launch_raw(
-            XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k
-        )
+        raw(XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k)
     return Y
 
 
@@ -525,63 +518,6 @@ def _launch_a4w4_gemm(
 ) -> Tensor:
     """Launch logical 2D ``[M,K/2] x [N,K/2] -> bf16 [M,N]``."""
     _launch_a4w4_bmm(
-        XQ.unsqueeze(0), WQ.unsqueeze(0), Y.unsqueeze(0), x_scale, w_scale, **kwargs
-    )
-    return Y
-
-
-def _launch_a4w4_bpreshuffle_bmm(
-    XQ: Tensor,
-    WQ: Tensor,
-    Y: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    *,
-    kid: int,
-    split_k: int = 0,
-    workspace: Tensor | None = None,
-    route_arch: str | None = None,
-    route_cu_num: int | None = None,
-) -> Tensor:
-    """Launch batch-first ``[B,M,K/2] x [B,N,K/2] -> bf16 [B,M,N]``, ``layout="bpreshuffle"``.
-
-    The checked C++ entry owns the tensor contract (dtypes, shapes, scale rows,
-    contiguity); Python only plans split-K and sizes the fp32 workspace.
-    """
-    batch, M, K2 = map(int, XQ.shape)
-    # The dispatcher passes the (arch, CU count) it resolved the kid with.
-    if route_arch is not None and route_cu_num is not None:
-        arch, cu_num = route_arch, route_cu_num
-    else:
-        arch, cu_num = _device_arch_and_cu(XQ.device)
-    abi_split_k, ws_numel = _a4w4_bpreshuffle_plan(
-        arch,
-        cu_num,
-        int(kid),
-        M,
-        int(WQ.shape[1]),
-        2 * K2,
-        batch,
-        int(split_k),
-    )
-    workspace, on_device = _prepare_a4w4_launch(kid, ws_numel, workspace, XQ.device)
-    with on_device:
-        _opus_gemm_a4w4_bpreshuffle_launch_raw(
-            XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k
-        )
-    return Y
-
-
-def _launch_a4w4_bpreshuffle_gemm(
-    XQ: Tensor,
-    WQ: Tensor,
-    Y: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    **kwargs,
-) -> Tensor:
-    """Launch logical 2D ``[M,K/2] x [N,K/2] -> bf16 [M,N]``."""
-    _launch_a4w4_bpreshuffle_bmm(
         XQ.unsqueeze(0), WQ.unsqueeze(0), Y.unsqueeze(0), x_scale, w_scale, **kwargs
     )
     return Y
@@ -623,34 +559,15 @@ def _validate_a4w4_public_contract(
     has_x_scale: bool,
     has_w_scale: bool,
     has_bias: bool,
+    kid_layout: str = "plain",
 ) -> None:
     """Immutable per-kid contract checked (and cached) by ``dispatch._resolve_contract``."""
     _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype)
-    if layout != "plain":
+    if layout != kid_layout:
+        name = "row-major" if kid_layout == "plain" else kid_layout
         raise ValueError(
-            f"OPUS kid {kid} is an a4w4 row-major kid and requires "
-            f"layout='plain'; got {layout!r}"
-        )
-    _check_a4w4_scales_and_bias(has_x_scale, has_w_scale, has_bias)
-
-
-def _validate_a4w4_bpreshuffle_public_contract(
-    *,
-    kid: int,
-    input_dtype: torch.dtype,
-    weight_dtype: torch.dtype,
-    output_dtype: torch.dtype,
-    layout: str,
-    has_x_scale: bool,
-    has_w_scale: bool,
-    has_bias: bool,
-) -> None:
-    """Immutable per-kid contract checked (and cached) by ``dispatch._resolve_contract``."""
-    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype)
-    if layout != "bpreshuffle":
-        raise ValueError(
-            f"OPUS kid {kid} is an a4w4 bpreshuffle kid and requires "
-            f"layout='bpreshuffle'; got {layout!r}"
+            f"OPUS kid {kid} is an a4w4 {name} kid and requires "
+            f"layout={kid_layout!r}; got {layout!r}"
         )
     _check_a4w4_scales_and_bias(has_x_scale, has_w_scale, has_bias)
 
