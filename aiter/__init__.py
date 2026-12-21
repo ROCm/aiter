@@ -188,6 +188,7 @@ else:
     from .ops.fused_indexed_gated_residual import *
     from .ops.gfx1201_sage_prepare import *
     from .ops.gfx1201_sage_attention import *
+    from .ops.gfx1201_sol_attention import *
     from .ops.fused_qk_rmsnorm_group_quant import *
     from .ops.inverse_rope_group_quant import *
     from .ops.groupnorm import *
