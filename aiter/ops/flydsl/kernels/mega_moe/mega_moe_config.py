@@ -2834,7 +2834,19 @@ def _tune_v41_flash_ep8_small_512(
 def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A8W4 EP8 DeepSeek-V4.1-Flash small-input kernel on top of _tune_v41_flash_ep8_small: the 512 bucket takes the
     A4W4 512 bucket's decode knobs (_tune_v41_flash_ep8_a4w4_small) except the pair unit, measured on gfx950 on
-    recorded decode routing and uniform routing at 384 rows a rank."""
+    recorded decode routing and uniform routing at 384 rows a rank. The 256 bucket takes its shared_in knobs: 128
+    producers on four XCDs leave the shared GEMM1 units 254 CTAs instead of 62 (2.5-3.3% at 192..256 rows a rank,
+    48 experts touched; bit for bit)."""
+    if bucket == 256:
+        return replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                shared_dispatch_cu=128,
+                shared_dispatch_xcd=True,
+                shared_tile=(128, 64, 128),
+            ),
+        )
     if bucket != 512:
         return config
     return replace(
