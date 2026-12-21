@@ -247,6 +247,16 @@ def _swz(row, col, row_len, g=4):
     return row * row_len + (((col // g) ^ (row & mask)) * g) + col % g
 
 
+def _wy_offset(row, col):
+    """BF16 [token, feature] tile: 8-element groups stay contiguous.
+
+    For a b128 write (4 rows x 4 segments) vary the low two group bits
+    by row. For a transpose read (8 rows x 16 columns) vary bits 1..3.
+    """
+    mask = (row % 8) * 2 + (row // 2) % 2
+    return row * K + ((col // 8) ^ mask) * 8 + col % 8
+
+
 def _lds4(arr, n):
     """LDS view addressed in aligned groups of 4 elements."""
     return arr.view(fx.make_layout((n // 4, 4), (4, 1)))
@@ -468,14 +478,27 @@ def compile_intra(
     GN = _num(g_dtype)
     BF = fx.BFloat16
     AQN = BF if compact else fx.Float32
+    # Packed TP8 training. Keep the compact and non-MFMA paths unchanged.
+    packed_wy = (
+        H == 12
+        and varlen
+        and diag_mfma
+        and store_qkb
+        and not compact
+        and QN is BF
+        and VN is BF
+    )
+    row_sum = _row_sum_dpp if packed_wy else _row_sum
+    extend_gate = packed_wy and use_gate and use_lower_bound
+    row_gate = extend_gate and GN is BF
 
     @fx.struct
     class Smem:
         # 80 KB, so two programs fit a gfx950 CU. q / k are MFMA operands and
         # bf16 anyway; g, L and X stay fp32. Once the tiles are built g is
-        # dead and holds X ([0, 4096)) and the solve scratch ([4096, 5120)).
-        q: fx.Array[fx.BFloat16, BT * K, 16]  # q, later (beta k exp2(g))^T
-        k: fx.Array[fx.BFloat16, BT * K, 16]  # k, later (beta v)^T
+        # dead and holds X ([0, 4096)) and, unless packed_wy, solve scratch.
+        q: fx.Array[fx.BFloat16, BT * K, 16]  # q, later beta k exp2(g)
+        k: fx.Array[fx.BFloat16, BT * K, 16]  # k, later beta v
         g: fx.Array[fx.Float32, BT * K, 16]  # g, later X and the scratch
         l: fx.Array[fx.Float32, BT * BT, 16]  # L; beta in its unused block (0, 3)
 
@@ -540,13 +563,38 @@ def compile_intra(
             cols = [c0 + e for e in range_constexpr(NE)]
             q_r = _row_ld(_vflat(q, hk, 128 // _bits(QN)), row, c0, rv, QN)
             k_r = _row_ld(_vflat(k, hk, 128 // _bits(QN)), row, c0, rv, QN)
-            g_r = _row_ld(_vflat(g, hk, 128 // _bits(GN)), row, c0, rv, GN)
-            if const_expr(use_gate):
+            # rc already clamps the load. With the bounded gate we need to
+            # mask only the activation, not both inputs and the activation.
+            if const_expr(row_gate):
+                # Four tokens at the same eight features per lane. The bias
+                # is common to all four, and 16 lanes read a complete row.
+                gt = (tid // 16) * 4
+                gc8 = (tid % 16) * 8
+                a = fx.exp(ldg(_flat(A_log, None), h, fx.Float32))
+                bias = [_zero()] * 8
+                if const_expr(has_bias):
+                    bias4 = _vflat(dt_bias, fx.Int64(0), 4)
+                    bias = ldg_n(bias4, h * K + gc8, 4, fx.Float32) + ldg_n(
+                        bias4, h * K + gc8 + 4, 4, fx.Float32
+                    )
+                g8 = _vflat(g, hk, 8)
+                g_r = []
+                for m in range_constexpr(4):
+                    t = gt + m
+                    ok = t < nvalid
+                    raw = ldg_n(g8, _sel(ok, t, 0) * (H * K) + gc8, 8, BF)
+                    for e in range_constexpr(8):
+                        x = lower_bound * _sigmoid(a * (raw[e] + bias[e]))
+                        g_r.append(_sel(ok, x, _zero()))
+            else:
+                gate_rv = None if const_expr(extend_gate) else rv
+                g_r = _row_ld(_vflat(g, hk, 128 // _bits(GN)), row, c0, gate_rv, GN)
+            if const_expr(use_gate and not row_gate):
                 a = fx.exp(ldg(_flat(A_log, None), h, fx.Float32))
                 bias = [_zero()] * NE
                 if const_expr(has_bias):
                     bias = _row_ld(
-                        _vflat(dt_bias, fx.Int64(0), 4), h * K, c0, rv, fx.Float32
+                        _vflat(dt_bias, fx.Int64(0), 4), h * K, c0, gate_rv, fx.Float32
                     )
                 act = []
                 for e in range_constexpr(NE):
@@ -561,8 +609,8 @@ def compile_intra(
                     act.append(_sel(rv, x, _zero()))
                 g_r = act
             if const_expr(l2norm_qk):
-                q_r = _l2norm(q_r)
-                k_r = _l2norm(k_r)
+                q_r = _l2norm(q_r, row_sum)
+                k_r = _l2norm(k_r, row_sum)
             beta_r = ldg(_flat(beta, hb), rc * H, BN)
             if const_expr(beta_sigmoid):
                 beta_r = _sigmoid(beta_r)
@@ -575,7 +623,12 @@ def compile_intra(
                 o4 = _swz(r, c0 + 4 * m, K)
                 lds_st_n(s_q4, o4, q_r[4 * m : 4 * m + 4], BF)
                 lds_st_n(s_k4, o4, k_r[4 * m : 4 * m + 4], BF)
-                lds_st4(s_g4, o4, g_r[4 * m : 4 * m + 4])
+                go = (
+                    _swz(gt + m // 2, gc8 + (m % 2) * 4, K)
+                    if const_expr(row_gate)
+                    else o4
+                )
+                lds_st4(s_g4, go, g_r[4 * m : 4 * m + 4])
             if seg == 0:
                 lds_st(s_b, bix(r), beta_r)
             if const_expr(store_qkb):  # noqa: SIM102 (compile-time vs runtime branch)
@@ -593,11 +646,12 @@ def compile_intra(
                 run = _zero()
                 for t in range_constexpr(BT):
                     run = run + gv[t]
-                    lds_st(
-                        s_g,
-                        _swz(t, tid, K),
-                        _sel(fx.Int32(t) < nvalid, run * _RCP_LN2, _zero()),
-                    )
+                    # The activated padding is zero. Keeping its prefix in
+                    # LDS extends the last valid row without changing gc.
+                    prefix = run * _RCP_LN2
+                    if const_expr(not extend_gate):
+                        prefix = _sel(fx.Int32(t) < nvalid, prefix, _zero())
+                    lds_st(s_g, _swz(t, tid, K), prefix)
             gpu.barrier()
             g_r = []
             for m in range_constexpr(NE // 4):
@@ -614,8 +668,9 @@ def compile_intra(
             # the backward reads those rows, and the gate gradient summed over a
             # long sequence drifts when kg and w round k differently.
             qg_r, kg_r, kb_r = [], [], []
+            last = BT - 1 if const_expr(extend_gate) else nvalid - 1
             for m in range_constexpr(NE // 4):
-                gl4 = lds_ld4(s_g4, _swz(nvalid - 1, c0 + 4 * m, K))
+                gl4 = lds_ld4(s_g4, _swz(last, c0 + 4 * m, K))
                 for vi in range_constexpr(4):
                     e = 4 * m + vi
                     eg = _exp2(g_r[e])
@@ -660,9 +715,19 @@ def compile_intra(
             # (3,0) on wave 2 and (3,2) on wave 3.
             ia = wave * 16 + lr  # A-operand row
 
+            def tile_exp(delta, cap):
+                # With the extended prefix, the entire tile is nonincreasing
+                # and each step is in [-5/ln(2), 0]. Off-diagonal exponents
+                # are <= 0 and diagonal ones <= 8*5/ln(2) < 64, even in tails.
+                if const_expr(extend_gate):
+                    return _exp2(delta)
+                return _exp2(_min(delta, cap))
+
             def _offdiag_tiles(tIs, tJ):
                 jb = tJ * 16 + lr  # B-operand row (column j of the tile)
-                gn_row = _min(tJ * 16 + 15, nvalid - 1)
+                gn_row = tJ * 16 + 15
+                if const_expr(not extend_gate):
+                    gn_row = _min(gn_row, nvalid - 1)
                 accs = [[_zero4(), _zero4()] for _ in tIs]
                 for kt in range_constexpr(K // 16):
                     kc = kt * 16 + lk
@@ -678,9 +743,9 @@ def compile_intra(
                         gi = lds_ld4(s_g4, _swz(ra, kc, K))
                         qi = lds_ld4(s_q4, _swz(ra, kc, K), BF)
                         ki = lds_ld4(s_k4, _swz(ra, kc, K), BF)
-                        # min(., 0) only bites on padded rows (g = 0), where it keeps inf * 0 out.
+                        # Zero-padded prefixes require the clamp to keep inf * 0 out.
                         di = [
-                            _exp2(_min(gi[vi] - gn[vi], _zero()))
+                            tile_exp(gi[vi] - gn[vi], _zero())
                             for vi in range_constexpr(4)
                         ]
                         accs[n][0] = _mfma(
@@ -736,7 +801,9 @@ def compile_intra(
                 # |g_i - g_ref| <= 8 tokens of bounded decay, so no bf16 overflow.
                 # min(., 64) only bites on padded rows (g = 0), which are dropped.
                 jb = wave * 16 + lr
-                ref = _min(wave * 16 + 7, nvalid - 1)
+                ref = wave * 16 + 7
+                if const_expr(not extend_gate):
+                    ref = _min(ref, nvalid - 1)
                 cap = fx.Float32(64.0)
                 acc_q = _zero4()
                 acc_k = _zero4()
@@ -748,11 +815,9 @@ def compile_intra(
                     ki = lds_ld4(s_k4, _swz(ia, kc, K), BF)
                     gj = lds_ld4(s_g4, _swz(jb, kc, K))
                     kj = lds_ld4(s_k4, _swz(jb, kc, K), BF)
-                    di = [
-                        _exp2(_min(gi[vi] - gr[vi], cap)) for vi in range_constexpr(4)
-                    ]
+                    di = [tile_exp(gi[vi] - gr[vi], cap) for vi in range_constexpr(4)]
                     bjf = [
-                        kj[vi] * _exp2(_min(gr[vi] - gj[vi], cap))
+                        kj[vi] * tile_exp(gr[vi] - gj[vi], cap)
                         for vi in range_constexpr(4)
                     ]
                     bj = _bf4(bjf)
@@ -832,10 +897,20 @@ def compile_intra(
                         )
             # Aqk above the diagonal tiles is zero (compact: output masks them).
             if rv and const_expr(not compact):
-                for e in range_constexpr(16):
-                    j = seg + 4 * e
-                    if j // 16 > r // 16:
-                        stg(aqk_v, r * (H * BT) + j, _zero(), fx.Float32)
+                if const_expr(packed_wy):
+                    for j in range_constexpr(1, BT // 16):
+                        if wave < j:
+                            stg_n(
+                                aqk_v4,
+                                r * (H * BT) + j * 16 + seg * 4,
+                                [_zero()] * 4,
+                                fx.Float32,
+                            )
+                else:
+                    for e in range_constexpr(16):
+                        j = seg + 4 * e
+                        if j // 16 > r // 16:
+                            stg(aqk_v, r * (H * BT) + j, _zero(), fx.Float32)
 
             if const_expr(not rsolve):
                 vb_r = [
@@ -844,17 +919,29 @@ def compile_intra(
                 ]
             gpu.barrier()
 
-            if const_expr(not rsolve):
+            if const_expr(packed_wy):
+                # Write rows as b128 and transpose on read. Zero only X's
+                # upper blocks: the diagonal solve writes disjoint addresses.
+                s_q8 = _lds_n(lds.q, BT * K, 8)
+                s_k8 = _lds_n(lds.k, BT * K, 8)
+                for m in range_constexpr(NE // 8):
+                    off = _wy_offset(r, c0 + m * 8)
+                    lds_st_n(s_q8, off, kb_r[m * 8 : m * 8 + 8], BF)
+                    lds_st_n(s_k8, off, vb_r[m * 8 : m * 8 + 8], BF)
+                for j in range_constexpr(1, BT // 16):
+                    if wave < j:
+                        lds_st4(s_x4, _swz(r, j * 16 + seg * 4, BT), [_zero()] * 4)
+            elif const_expr(not rsolve):
                 # Transposed ([col][token]) so each MFMA B operand is 4 contiguous tokens.
                 for e in range_constexpr(NE):
                     lds_st(s_q, _swz(cols[e], r, BT), kb_r[e], BF)
                     lds_st(s_k, _swz(cols[e], r, BT), vb_r[e], BF)
 
-            if const_expr(rsolve != 1):
-                # X = (I + L)^-1 blockwise. Each wave inverts its 16x16 diagonal block
-                # by forward substitution, then block row I is
-                # X_IJ = -X_II sum_{K < I} L_IK X_KJ on fp32 MFMA (X's upper blocks
-                # are zero, so the sum can start at K = 0).
+            # X = (I + L)^-1 blockwise. Each wave inverts its 16x16 diagonal block
+            # by forward substitution, then block row I is
+            # X_IJ = -X_II sum_{K < I} L_IK X_KJ on fp32 MFMA (X's upper blocks
+            # are zero, so the sum can start at K = 0).
+            if const_expr(rsolve != 1 and not packed_wy):
                 for e in range_constexpr(BT * BT // NUM_THREADS):
                     lds_st(s_x, tid + e * NUM_THREADS, _zero())
                 gpu.barrier()
@@ -876,7 +963,7 @@ def compile_intra(
                 part = _zero()
                 for m in range_constexpr(4):
                     part = part + _sel(dseg + 4 * m < i, l_d[i][m] * x_d[m], _zero())
-                part = _row_sum(part)
+                part = row_sum(part)
                 x_d[i // 4] = _sel(
                     dseg == i % 4, _sel(dc == i, fx.Float32(1.0), -part), x_d[i // 4]
                 )
@@ -899,36 +986,72 @@ def compile_intra(
                 s_l4 = _lds4(lds.l, BT * BT)
                 s_t = s_g
                 tbase = BT * BT + wave * 256
+                # Each wave owns a whole block column J. C is already in
+                # B layout, so retain X_KJ and the two products in registers.
+                # Only the diagonal and final X need cross-wave publication.
+                if const_expr(packed_wy):
+                    diag = [
+                        lds_ld(s_x, _swz(dbase + lk + p, dbase + lr, BT))
+                        for p in range_constexpr(4)
+                    ]
+                    xcol = [
+                        fx.Vector.from_elements(
+                            [_sel(wave == 0, x, _zero()) for x in diag],
+                            dtype=fx.Float32,
+                        )
+                    ]
                 for I in range_constexpr(1, BT // 16):
                     acc = _zero4()
                     for Kb in range_constexpr(I):
                         a = lds_ld4(s_l4, _swz(I * 16 + lr, Kb * 16 + lk, BT))
-                        bx = fx.Vector.from_elements(
+                        if const_expr(packed_wy):
+                            bx = xcol[Kb]
+                        else:
+                            bx = fx.Vector.from_elements(
+                                [
+                                    lds_ld(s_x, _swz(Kb * 16 + lk + p, dbase + lr, BT))
+                                    for p in range_constexpr(4)
+                                ],
+                                dtype=fx.Float32,
+                            )
+                        acc = _mfma_f32(a, bx, acc)
+                    if const_expr(not packed_wy):
+                        for vi in range_constexpr(4):
+                            lds_st(s_t, tbase + (lk + vi) * 16 + lr, acc[vi])
+                        gpu.barrier()
+                    a = lds_ld4(s_x4, _swz(I * 16 + lr, I * 16 + lk, BT))
+                    if const_expr(packed_wy):
+                        bt_ = acc
+                    else:
+                        bt_ = fx.Vector.from_elements(
                             [
-                                lds_ld(s_x, _swz(Kb * 16 + lk + p, dbase + lr, BT))
+                                lds_ld(s_t, tbase + (lk + p) * 16 + lr)
                                 for p in range_constexpr(4)
                             ],
                             dtype=fx.Float32,
                         )
-                        acc = _mfma_f32(a, bx, acc)
-                    for vi in range_constexpr(4):
-                        lds_st(s_t, tbase + (lk + vi) * 16 + lr, acc[vi])
-                    gpu.barrier()
-                    a = lds_ld4(s_x4, _swz(I * 16 + lr, I * 16 + lk, BT))
-                    bt_ = fx.Vector.from_elements(
-                        [
-                            lds_ld(s_t, tbase + (lk + p) * 16 + lr)
-                            for p in range_constexpr(4)
-                        ],
-                        dtype=fx.Float32,
-                    )
                     acc = _mfma_f32(a, bt_, _zero4())
+                    if const_expr(packed_wy and I < BT // 16 - 1):
+                        xcol.append(
+                            fx.Vector.from_elements(
+                                [
+                                    _sel(
+                                        wave < I,
+                                        -acc[p],
+                                        _sel(wave == I, diag[p], _zero()),
+                                    )
+                                    for p in range_constexpr(4)
+                                ],
+                                dtype=fx.Float32,
+                            )
+                        )
                     if wave < I:
                         for vi in range_constexpr(4):
                             lds_st(
                                 s_x, _swz(I * 16 + lk + vi, dbase + lr, BT), -acc[vi]
                             )
-                    gpu.barrier()
+                    if const_expr(not packed_wy or I == BT // 16 - 1):
+                        gpu.barrier()
 
                 if const_expr(rsolve == 2):
                     # The lower blocks of X as rows of 4 bf16, like the Aqk tiles.
@@ -946,7 +1069,7 @@ def compile_intra(
                     # Every column of a valid row is written, the upper triangle as +0 like
                     # Triton's Akk (the solve can leave -0 there); thread (r, seg) stores
                     # columns 16 seg .. 16 seg + 15 in 128-bit pieces.
-                    if rv and const_expr(not compact):
+                    if rv and const_expr(not compact and not packed_wy):
                         akk_v4 = _vflat(Akk, hb * BT, 4)
                         for m in range_constexpr(4):
                             ja = seg * 16 + 4 * m
@@ -963,53 +1086,103 @@ def compile_intra(
 
                     # w = X (beta k exp2(g)), u = X (beta v) on MFMA: wave I owns rows
                     # 16I..16I+15; X is lower triangular, so its upper tiles add zeros.
-                    xa = [
-                        _bf4(list(lds_ld4(s_x4, _swz(ia, jt * 16 + lk, BT))))
-                        for jt in range_constexpr(BT // 16)
-                    ]
+                    if const_expr(packed_wy):
+                        inverse = [
+                            lds_ld4(s_x4, _swz(ia, jt * 16 + lk, BT))
+                            for jt in range_constexpr(BT // 16)
+                        ]
+                        # Store the very same fp32 fragments WY consumes.
+                        # Four lane groups cover a contiguous 16-column tile.
+                        if ia < nvalid:
+                            akk_v4 = _vflat(Akk, hb * BT, 4)
+                            for jt in range_constexpr(BT // 16):
+                                ja = jt * 16 + lk
+                                stg_n(
+                                    akk_v4,
+                                    ia * (H * BT) + ja,
+                                    [
+                                        _sel(ja + vi <= ia, inverse[jt][vi], _zero())
+                                        for vi in range_constexpr(4)
+                                    ],
+                                    fx.Float32,
+                                )
+                        xa = [_bf4(list(x)) for x in inverse]
+                    else:
+                        xa = [
+                            _bf4(list(lds_ld4(s_x4, _swz(ia, jt * 16 + lk, BT))))
+                            for jt in range_constexpr(BT // 16)
+                        ]
+
+                    def wy_frag(view, nt, tj):
+                        if const_expr(packed_wy):
+                            # Lane lr receives column 16*nt + lr, rows tj..tj+3.
+                            # XOR only affects columns. Factor out the first
+                            # tile's offset: the mask repeats every 8 rows.
+                            base = _wy_offset(lk + lr // 4, (lr % 4) * 4)
+                            off = (base ^ (nt * 16)) + (tj - lk) * K
+                            frag = fx.make_rmem_tensor(4, BF)
+                            fx.copy(
+                                fx.make_copy_atom(
+                                    fx.rocdl.cdna4.LDSReadTrans16_64b(), BF
+                                ),
+                                fx.slice(view, (off // 4, None)),
+                                frag,
+                            )
+                            return fx.Vector(frag.load())
+                        return _bf4(list(lds_ld4(view, _swz(nt * 16 + lr, tj, BT), BF)))
+
                     accs_w, accs_u = [], []
                     for nt in range_constexpr(K // 16):
-                        c = nt * 16 + lr
                         acc_w = _zero4()
                         acc_u = _zero4()
                         # Operands swapped (w^T = kb^T X^T): lane (lr, lk) gets row
                         # 16 wave + lr, columns c .. c + 3, so the staging is 64-bit.
                         for jt in range_constexpr(BT // 16):
                             tj = jt * 16 + lk
-                            acc_w = _mfma(
-                                _bf4(list(lds_ld4(s_q4, _swz(c, tj, BT), BF))),
-                                xa[jt],
-                                acc_w,
-                            )
-                            acc_u = _mfma(
-                                _bf4(list(lds_ld4(s_k4, _swz(c, tj, BT), BF))),
-                                xa[jt],
-                                acc_u,
-                            )
+                            acc_w = _mfma(wy_frag(s_q4, nt, tj), xa[jt], acc_w)
+                            acc_u = _mfma(wy_frag(s_k4, nt, tj), xa[jt], acc_u)
                         accs_w.append(acc_w)
                         accs_u.append(acc_u)
                     # Stage w / u row-major in the (now dead) kb / vb tiles for 128-bit stores.
                     gpu.barrier()
                     for nt in range_constexpr(K // 16):
-                        o4 = _swz(wave * 16 + lr, nt * 16 + lk, K)
+                        o4 = _swz(ia, nt * 16 + lk, K, 8 if packed_wy else 4)
                         lds_st_n(
                             s_q4, o4, [accs_w[nt][vi] for vi in range_constexpr(4)], BF
                         )
                         lds_st_n(
                             s_k4, o4, [accs_u[nt][vi] for vi in range_constexpr(4)], BF
                         )
-                    gpu.barrier()
-                    if rv:
-                        w_v8 = _vflat(w, hk, 8)
-                        u_v8 = _vflat(u, hk, 8)
-                        for m in range_constexpr(NE // 8):
-                            xw, xu = [], []
-                            for hf in range_constexpr(2):
-                                o = _swz(r, c0 + 8 * m + 4 * hf, K)
-                                xw += lds_ld_n(s_q4, o, 4, BF)
-                                xu += lds_ld_n(s_k4, o, 4, BF)
-                            stg_n(w_v8, r * (H * K) + c0 + 8 * m, xw, BF)
-                            stg_n(u_v8, r * (H * V) + c0 + 8 * m, xu, BF)
+                    if const_expr(packed_wy):
+                        # A wave reads only its own 16 rows. Group the b64
+                        # fragments into b128 and write four full rows at once.
+                        tbase = wave * 16 + lane // 16
+                        c8 = lr * 8
+                        offs = [
+                            _swz(tbase + m * 4, c8, K, 8) for m in range_constexpr(4)
+                        ]
+                        wr = [lds_ld_n(s_q8, o, 8, BF) for o in offs]
+                        ur = [lds_ld_n(s_k8, o, 8, BF) for o in offs]
+                        packed_w8 = _vflat(w, hk, 8)
+                        packed_u8 = _vflat(u, hk, 8)
+                        for m in range_constexpr(4):
+                            t = tbase + m * 4
+                            if t < nvalid:
+                                stg_n(packed_w8, t * (H * K) + c8, wr[m], BF)
+                                stg_n(packed_u8, t * (H * V) + c8, ur[m], BF)
+                    else:
+                        gpu.barrier()
+                        if rv:
+                            w_v8 = _vflat(w, hk, 8)
+                            u_v8 = _vflat(u, hk, 8)
+                            for m in range_constexpr(NE // 8):
+                                xw, xu = [], []
+                                for hf in range_constexpr(2):
+                                    o = _swz(r, c0 + 8 * m + 4 * hf, K)
+                                    xw += lds_ld_n(s_q4, o, 4, BF)
+                                    xu += lds_ld_n(s_k4, o, 4, BF)
+                                stg_n(w_v8, r * (H * K) + c0 + 8 * m, xw, BF)
+                                stg_n(u_v8, r * (H * V) + c0 + 8 * m, xu, BF)
 
     @flyc.jit
     def launch(
