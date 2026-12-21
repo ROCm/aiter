@@ -57,6 +57,12 @@ def generate_gemm_a16w16_inputs(M, N, K, dtype, layout="TN", output=True, bias=F
     return x, weight, bias_tensor, out_dtype, y
 
 
+def _linear_reference(x, w):
+    # Contiguous copies: torch's GPU GEMM can fault on a transposed operand whose
+    # leading dim is not a multiple of 8 (M = 1795 in NN/NT, N = 4103 in NT/TT).
+    return F.linear(x.contiguous(), w.contiguous())
+
+
 # Test plain BF16 GEMMs - the most common types.
 @pytest.mark.parametrize("M, N, K", get_shapes())
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
@@ -161,7 +167,7 @@ def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend):
         M, N, K, torch.bfloat16, layout=layout, output=False
     )
 
-    torch_out = F.linear(x, w, bias=None)
+    torch_out = _linear_reference(x, w)
 
     triton_out = gemm_a16w16(x, w, None, out_dtype, y, backend=backend)
 
@@ -198,7 +204,7 @@ def test_gemm_a16_w16_atomic_layout(M: int, N: int, K: int, layout):
         M, N, K, torch.bfloat16, layout=layout, output=True
     )
 
-    torch_out = F.linear(x, w, bias=None)
+    torch_out = _linear_reference(x, w)
 
     y = y.to(torch.float32).zero_()
     triton_out = gemm_a16w16_atomic(x, w, torch.float32, y).to(torch.bfloat16)
@@ -244,7 +250,7 @@ def test_gemm_a16w16_persistent_output(M: int, N: int, K: int, layout, output, b
         M, N, K, torch.bfloat16, layout=layout, output=output
     )
 
-    torch_out = F.linear(x, w, bias=None)
+    torch_out = _linear_reference(x, w)
 
     if output:
         triton_out = gemm_a16w16(
@@ -417,7 +423,11 @@ def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
     config = dict(_gfx1250_base_config(), **keys)
     out = gemm_a16w16(x, w, config=config, backend="gluon")
     torch.testing.assert_close(
-        out, F.linear(x, w), atol=1e-1, rtol=1e-2, msg=lambda m: f"keys={keys}: {m}"
+        out,
+        _linear_reference(x, w),
+        atol=1e-1,
+        rtol=1e-2,
+        msg=lambda m: f"keys={keys}: {m}",
     )
 
 
