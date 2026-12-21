@@ -82,8 +82,10 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_compare_logic.py" \
                 "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
                 "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
+                "$TEST_DIR/tuning_tests/test_a16w16_tuned_config_lookup.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
+                "tests/test_mha_recipes.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
                 "tests/test_mori_sdma_bitcode.py" \
