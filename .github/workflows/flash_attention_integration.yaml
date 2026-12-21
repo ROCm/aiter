@@ -212,7 +212,9 @@ jobs:
       - name: Pull base image
         env:
           BASE_IMAGE: ${{ env.BASE_IMAGE }}
-        run: bash .github/scripts/docker_pull_with_retry.sh "${BASE_IMAGE}"
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
 
       # ===========================================
       # Flash Attention v2
@@ -755,7 +757,9 @@ jobs:
           exit 0
 
       - name: Pull base image
-        run: bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
 
       - name: Generate Dockerfile
         run: |
