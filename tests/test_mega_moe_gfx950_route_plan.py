@@ -3113,15 +3113,49 @@ def test_gate_ordered_spec():
         large_m_kernel_specs(bad_no_tag, **kw)
 
 
-def test_g2_a4_opt_in_specs_and_ready_first(dry):
-    """Opt-in MXFP4 intermediate H (g2_a4), ready-first G2 claiming, and average-rows W1 caching."""
+def test_g2_a4_opt_in_specs_and_small_m_route(dry):
+    """Opt-in MXFP4 intermediate H (g2_a4), average-rows W1 caching, and explicit forward_small_m routing."""
+    import types
+
+    import torch
+
     from aiter.aot.flydsl import mega_moe as aot
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import apply_g2_a4
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        ROUTE_SMALL_M,
+        SMALL_M_HIGH_TILE_CROSSOVER_TOKENS,
+        apply_g2_a4,
+    )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         compile_mega_moe_stage1,
         large_m_kernel_specs,
     )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    # 0. Explicit forward_small_m(max_tokens=512) stays on ROUTE_SMALL_M even when crossover is 464.
+    seen_route = []
+    stub = types.SimpleNamespace(
+        _small_m_runtimes=[object(), object()],
+        small_m_mtpr=512,
+        mtpr=8192,
+        _bundle_plan=types.SimpleNamespace(
+            small_m_max_tokens=SMALL_M_HIGH_TILE_CROSSOVER_TOKENS,
+            small_m_mtprs=(256, 512),
+        ),
+        _forward_route=lambda route, *a, **kw: seen_route.append(
+            (route, kw["slice_output"])
+        )
+        or "sm",
+        forward=lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("should not route to large_m")
+        ),
+    )
+    assert (
+        MegaMoEV2.forward_small_m(
+            stub, torch.empty(512, 8), None, None, max_tokens=512, slice_output=False
+        )
+        == "sm"
+    )
+    assert seen_route == [((ROUTE_SMALL_M, 512), False)]
 
     # 1. g2_a4 is strictly gated on quant="a4w4" in MegaMoEV2 and compiler.
     job = next(

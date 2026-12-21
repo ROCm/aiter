@@ -5610,15 +5610,8 @@ def compile_mega_moe_stage1(
         # fast_next: 1 once thread 0 left the next unit's claim word in the scratch line during a unit's close.
         g2_fast_word = g2_scratch + 7
 
-        def _g2_unit_m(u):
-            if const_expr(G2_M_GROUP > 0):
-                return _g2_group_decode(u, g2_total_m, g2_tile_order, g2_mix if G2_U128_GATE else None)[0]
-            if const_expr(G2_XCD_CHUNK > 0):
-                return u - (u // g2_total_m) * g2_total_m
-            return u // fx.Int32(g2_num_n_blocks)
-
-        def _g2_claim(nonblocking=False):
-            # Thread 0: the next unit of this CTA's claim order and whether it exists (-1: deferred when nonblocking).
+        def _g2_claim():
+            # Thread 0: the next unit of this CTA's claim order and whether it exists.
             g2_unit = fx.Int32(0)
             g2_has = fx.Int32(0)
             if const_expr(G2_XCDN):
@@ -5683,17 +5676,17 @@ def compile_mega_moe_stage1(
 
         def _g2_claim_ahead():
             if tid == fx.Int32(0):
-                g2_next = _g2_claim(nonblocking=True)
+                g2_next = _g2_claim()
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
 
         def _g2_ahead_issue():
             if tid == fx.Int32(0):
-                g2_next = _g2_claim(nonblocking=True)
+                g2_next = _g2_claim()
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
                 g2_desc = fx.Int32(-1)
-                if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] > fx.Int32(0):
+                if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] != fx.Int32(0):
                     g2_am = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)[0]
                     g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
@@ -5711,11 +5704,11 @@ def compile_mega_moe_stage1(
             # issues (-1: none, skipped, or its GEMM1 not complete yet), with its n-block, raw expert id and first
             # srcmap row in the route rows' flag words 1..3.
             if tid == fx.Int32(0):
-                g2_next = _g2_claim(nonblocking=True)
+                g2_next = _g2_claim()
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
                 g2_desc = fx.Int32(-1)
-                if g2_next[1] > fx.Int32(0):
+                if g2_next[1] != fx.Int32(0):
                     g2_amn = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)
                     g2_am = g2_amn[0]
                     g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
@@ -5745,14 +5738,14 @@ def compile_mega_moe_stage1(
             n_has = fx.ptr_load(g2_ahead_has)
             n_m = _g2_group_decode(n_unit, g2_total_m, g2_tile_order)[0]
             n_cls = fx.Int32(0)
-            if n_has > fx.Int32(0):
+            if n_has != fx.Int32(0):
                 n_cls = fx.ptr_load(g2_class + n_m).to(fx.Int32)
                 if (n_cls & fx.Int32(1)) != fx.Int32(0):
                     n_has = fx.Int32(2)
             n_go = n_has == fx.Int32(1)
             n_bits = ((n_cls & fx.Int32(2)) << fx.Int32(29)) | ((n_cls & fx.Int32(4)) << fx.Int32(27))
             n_word = n_go.select(n_unit | n_bits, (n_has == fx.Int32(2)).select(fx.Int32(-2), fx.Int32(-1)))
-            n_ok = (n_has >= fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+            n_ok = fx.Int32(1)
             if n_go:
                 n_ctr = fx.Int32(comm_ops.load_i32_acquire(
                     addr_mtile_ctr + fx.Int64(n_m * fx.Int32(S2_BM * G2_CM) // fx.Int32(S2_SBM)) * fx.Int64(4)))
