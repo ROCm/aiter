@@ -19,6 +19,22 @@ from .common import (
 _K_OUTER_MAX_TILES = 4
 
 
+def uses_k_outer(alg, block_m, weight_quant_type, K, N, down_n_split) -> bool:
+    """A 16-row block-scale Down with a long K whose workgroup owns at most
+    _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and holds
+    the activations and weights of one 128-wide K block at a time (otherwise every
+    weight of a 64-column tile is loaded ahead of its MFMAs and the activations of
+    the whole K stay in registers)."""
+    return (
+        alg == "prefill_1x4"
+        and block_m == 16
+        and weight_quant_type == "per_1x128"
+        and K > 512
+        and K % 512 == 0
+        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    )
+
+
 def compile_moe_gemm2(
     *,
     N,
@@ -112,7 +128,7 @@ def compile_moe_gemm2(
     assert (
         not weight_nt or alg == "prefill_1x4" or batch1_splitk_down
     ), "weight_nt is a prefill or split-K batch-1 Down option"
-    w_cache_modifier = 2 if weight_nt else 0
+    w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
 
     if alg == "splitk":
         assert (
@@ -164,18 +180,8 @@ def compile_moe_gemm2(
     elif weight_dtype == "fp8":
         weight_dtype = fx.Float8E4M3FNUZ
 
-    # A 16-row block-scale Down with a long K whose workgroup owns at most
-    # _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and
-    # holds the activations and weights of one 128-wide K block at a time
-    # (otherwise every weight of a 64-column tile is loaded ahead of its MFMAs
-    # and the activations of the whole K stay in registers).
-    k_outer = (
-        alg == "prefill_1x4"
-        and BLOCK_TILE_SIZE_M == 16
-        and weight_quant_type == "per_1x128"
-        and K > 512
-        and K % 512 == 0
-        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    k_outer = uses_k_outer(
+        alg, BLOCK_TILE_SIZE_M, weight_quant_type, K, N, down_n_split
     )
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
@@ -231,6 +237,17 @@ def compile_moe_gemm2(
                 ((16, N // 16), (element_num, K // element_num)),
                 ((element_num, 16 * K), (1, 16 * element_num)),
             ),
+        )
+
+    _route_expert = fxh.make_route_expert(has_num_local_tokens, E)
+
+    def _down_block_scale(a_lds, a_scale_lds, p_w_scale, expert_id, blk_n):
+        return fxh.BlockScale(
+            a_lds,
+            a_scale_lds,
+            fxh.expert_block_scales(p_w_scale, expert_id, N, K),
+            lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
+            // fxh.BLOCK_SCALE_K,
         )
 
     @flyc.kernel
@@ -394,14 +411,9 @@ def compile_moe_gemm2(
             p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         topk_weight = arg_p_topk_weights[route_idx]
         # Routing gives pad rows expert -1, which sorting would drop.
         if expert_id >= 0:
@@ -478,14 +490,9 @@ def compile_moe_gemm2(
         p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         # A pad route (expert -1) runs expert 0 and adds zeros: every wave
         # must reach the barriers.
         is_route = expert_id >= 0
@@ -498,14 +505,7 @@ def compile_moe_gemm2(
         a_lds = lds.a_lds.ptr + slot * a_lds_size
         # a2 takes its per-1x128 e4m3 rounding here, not in a quant launch.
         fxh.block_quant_to_lds(arg_p_input, K, a_scale_lds, a_lds, lane, 64)
-        block_scale = fxh.BlockScale(
-            a_lds,
-            a_scale_lds,
-            fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-            + expert_id * ((N // 128) * (K // 128)),
-            lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
-            // fxh.BLOCK_SCALE_K,
-        )
+        block_scale = _down_block_scale(a_lds, a_scale_lds, p_w_scale, expert_id, blk_n)
         c_frag = gemm_splitk(
             BLOCK_TILE_SIZE_M,
             BLOCK_TILE_SIZE_N,
@@ -590,14 +590,9 @@ def compile_moe_gemm2(
         p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         lds = fx.SharedAllocator().allocate(SplitKStorage)
         lds.c_reduce_lds = lds.c_reduce_lds.peek()
         lds.a = lds.a.peek()
@@ -609,13 +604,8 @@ def compile_moe_gemm2(
             fxh.block_quant_to_lds(
                 arg_p_input, K, lds.a.a_scale_lds.ptr, lds.a.a_lds.ptr, tid, 256
             )
-            block_scale = fxh.BlockScale(
-                lds.a.a_lds.ptr,
-                lds.a.a_scale_lds.ptr,
-                fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                + expert_id * ((N // 128) * (K // 128)),
-                lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
-                // fxh.BLOCK_SCALE_K,
+            block_scale = _down_block_scale(
+                lds.a.a_lds.ptr, lds.a.a_scale_lds.ptr, p_w_scale, expert_id, blk_n
             )
             c_frag = gemm_splitk(
                 BLOCK_TILE_SIZE_M,
@@ -1008,9 +998,7 @@ def compile_moe_gemm2(
                     ]
                     route_scales = [sc * route_weight for sc in route_scales]
                     token_scales.append(route_scales)
-                w_scale_ptr = fx.recast_iter(
-                    fx.Float32, fxh._as_ptr(p_w_scale)
-                ) + expert_id * ((N // 128) * k_blocks)
+                w_scale_ptr = fxh.expert_block_scales(p_w_scale, expert_id, N, K)
                 w_scale_layout = fx.make_layout(max(k_blocks, 2), 1)
                 frag_block_scales = [
                     fx.make_rmem_tensor(w_scale_layout, fx.Float32),
@@ -1029,6 +1017,29 @@ def compile_moe_gemm2(
                         items.append(items[0])
                     dst.store(Vec.from_elements(items, fx.Float32))
 
+                def fold_block(fragC, kb, scales, w_scales=None):
+                    # fragP, K block kb summed from zero, folded into fragC at
+                    # scales[n][kb] (times w_scales[kb]): one fma per value.
+                    for n in fx.range_constexpr(bs_n_reps):
+                        sc = scales[n][kb]
+                        if fx.const_expr(w_scales is not None):
+                            sc = sc * w_scales[kb]
+                        for m in fx.range_constexpr(bs_m_reps):
+                            part_v = fragP[None, m, n].load()
+                            if fx.const_expr(kb == 0):
+                                fragC[None, m, n].store(part_v * sc)
+                            else:
+                                acc_v = fragC[None, m, n].load()
+                                fragC[None, m, n].store(
+                                    Vec.from_elements(
+                                        [
+                                            fx.Float32(fx.fma(part_v[v], sc, acc_v[v]))
+                                            for v in fx.range_constexpr(4)
+                                        ],
+                                        fx.Float32,
+                                    )
+                                )
+
             def gemm_compute(fragW, fragPCS, fragC):
                 if fx.const_expr(block_scale):
                     w_scales = fragPCS.load()
@@ -1043,25 +1054,7 @@ def compile_moe_gemm2(
                                 frag_act[None, None, None, 0, k_tile],
                                 fragP,
                             )
-                        for n in fx.range_constexpr(bs_n_reps):
-                            sc = token_scales[n][kb] * w_scales[kb]
-                            for m in fx.range_constexpr(bs_m_reps):
-                                part_v = fragP[None, m, n].load()
-                                if fx.const_expr(kb == 0):
-                                    fragC[None, m, n].store(part_v * sc)
-                                else:
-                                    acc_v = fragC[None, m, n].load()
-                                    fragC[None, m, n].store(
-                                        Vec.from_elements(
-                                            [
-                                                fx.Float32(
-                                                    fx.fma(part_v[v], sc, acc_v[v])
-                                                )
-                                                for v in fx.range_constexpr(4)
-                                            ],
-                                            fx.Float32,
-                                        )
-                                    )
+                        fold_block(fragC, kb, token_scales, w_scales)
                     return
                 fragC.fill(0)
                 for k in fx.range_constexpr(nBK):
@@ -1289,25 +1282,7 @@ def compile_moe_gemm2(
                                 frag_act[None, None, None, 0, k],
                                 fragP,
                             )
-                        for n in fx.range_constexpr(bs_n_reps):
-                            sc = folded_scales[t // 2][n][kb]
-                            for m in fx.range_constexpr(bs_m_reps):
-                                part_v = fragP[None, m, n].load()
-                                if fx.const_expr(kb == 0):
-                                    fragC[t][None, m, n].store(part_v * sc)
-                                else:
-                                    acc_v = fragC[t][None, m, n].load()
-                                    fragC[t][None, m, n].store(
-                                        Vec.from_elements(
-                                            [
-                                                fx.Float32(
-                                                    fx.fma(part_v[v], sc, acc_v[v])
-                                                )
-                                                for v in fx.range_constexpr(4)
-                                            ],
-                                            fx.Float32,
-                                        )
-                                    )
+                        fold_block(fragC[t], kb, folded_scales[t // 2])
                     if fx.const_expr(kb + 1 < k_blocks):
                         publish_a_block(kb + 1)
                         fx.rocdl.sched_barrier(0)

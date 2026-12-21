@@ -70,6 +70,7 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -465,6 +466,19 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
 
 
 @flyc.jit
+def spin_until_reached_i32_agent(addr_i64, target):
+    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``, for a
+    counter that is never reset and wraps at 2**32 as ``target`` does: the wait compares
+    their difference, which stays within 2**31 of the target."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur - target < fx.Int32(0):
+        # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
+
+
+@flyc.jit
 def spin_until_eq_i32(addr_i64, val):
     """Spin until an i32 flag equals ``val``."""
     cur = fx.Int32(load_i32_acquire(addr_i64))
@@ -701,6 +715,23 @@ def atomic_add_agent_acq_rel_av_none(addr_i64, val):
         '#llvm.mmra_tag<"amdgcn-av":"none">'
     )
     return op.res
+
+
+def atomic_add_agent_acq_rel(addr_i64, val):
+    """Agent-scope acq_rel global fetch-and-add under the plain memory model.
+
+    For targets without the AV protocol (RDNA4): the release makes the caller's
+    earlier stores available at agent scope and the acquire makes later loads
+    see them. No stable ``fx`` atomic takes an ordering, hence the raw LLVM op.
+    """
+    return llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        _llvm_ptr_global(addr_i64),
+        arith.unwrap(val),
+        llvm.AtomicOrdering.acq_rel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
 
 
 def atomic_add_agent_one_as(addr_i64, val):
