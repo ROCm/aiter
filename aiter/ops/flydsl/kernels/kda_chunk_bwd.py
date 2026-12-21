@@ -2403,7 +2403,24 @@ def compile_dhu_mfma(
 
     @ASTRewriter.transform
     def body(
-        alloc, n_pid, pid, qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale, span
+        alloc,
+        n_pid,
+        pid,
+        qg,
+        kg,
+        w,
+        g,
+        do,
+        dv,
+        dht,
+        dh,
+        dh0,
+        dv2,
+        cu,
+        co,
+        T,
+        scale,
+        span,
     ):
         # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so each
         # XCD gets a contiguous range of (state, V block) programs.
@@ -2888,7 +2905,9 @@ def compile_dhu_mfma_skew(n: int):
         scale: fx.Float32,
     ):
         pid = fx.Int32(fx.block_idx.x)
-        limit, active, narrow_id, wide_id, span = _dhu_column_task(_flat(cu, None), n, pid)
+        limit, active, narrow_id, wide_id, span = _dhu_column_task(
+            _flat(cu, None), n, pid
+        )
         lds = fx.SharedAllocator().allocate(Smem)
         if pid < limit:
             walk16(
