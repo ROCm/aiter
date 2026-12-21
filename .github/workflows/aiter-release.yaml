@@ -158,6 +158,7 @@ jobs:
     uses: ./.github/workflows/ci-config.yaml
 
   build_whl_package:
+    name: py${{ matrix.python_version }}
     needs: ci_config
     runs-on: ${{ inputs.runner || github.event.inputs.runner }}
     permissions:
