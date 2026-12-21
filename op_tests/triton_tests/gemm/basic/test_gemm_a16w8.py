@@ -168,9 +168,7 @@ def test_gemm_a16w8_splitk_and_skip_reduce(group_size, with_bias):
     )
     assert out_pp.dim() == 3 and out_pp.shape[0] == 4
     assert out_pp.dtype == torch.float32
-    triton.testing.assert_close(
-        out_pp.sum(dim=0).to(dtype), ref, atol=5e-2, rtol=5e-2
-    )
+    triton.testing.assert_close(out_pp.sum(dim=0).to(dtype), ref, atol=5e-2, rtol=5e-2)
 
 
 def test_gemm_a16w8_unaligned_group_k():

@@ -105,8 +105,9 @@ def gemm_a16w8(
         ), f"bias must have shape ({N},), got {tuple(bias.shape)}"
 
     if y is not None:
-        assert (
-            y.ndim == 2 and y.shape == (M, N)
+        assert y.ndim == 2 and y.shape == (
+            M,
+            N,
         ), f"y must have shape ({M}, {N}), got {tuple(y.shape)}"
         assert (
             y.device == x.device
