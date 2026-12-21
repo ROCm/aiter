@@ -3779,9 +3779,10 @@ def test_fp8_activation_separated_layout_dispatch():
     Qwen3-30B-A3B's TP2 shapes, both weight formats). Without a FlyDSL kernel they go
     to CK2stages, as untagged weights do, also where a tuned row names a FlyDSL
     "_gui" kernel."""
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
-            "skip fp8-activation separated-layout dispatch test on %s", get_gfx()
+            "skip fp8-activation separated-layout dispatch test on %s",
+            get_gfx_runtime(),
         )
         return
     # Qwen3-30B-A3B's TP2 MoE has no tuned rows; Kimi-K2's (MXFP4) and GLM-5's (MXFP8)
