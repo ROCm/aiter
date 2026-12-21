@@ -41,6 +41,7 @@ On an arch outside FUSED_AR_SHORT_CONV_GFX (gfx942, gfx950) it skips.
 
 import argparse
 import itertools
+import time
 from multiprocessing import Pool, freeze_support, set_start_method
 
 import pandas as pd
@@ -389,40 +390,57 @@ def checkThrows(ca, tp, rank):
 def _worker(tp, rank, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
-    init_distributed_environment(
-        world_size=tp, rank=rank, distributed_init_method=init_method
-    )
-    ensure_model_parallel_initialized(tp, 1)
-    ca = get_tp_group().device_communicator.ca_comm
-    rows_out = [
-        {"case": "throws", "throws err": checkThrows(ca, tp, rank)},
-        {"case": "denormals", **checkDenormals(ca, tp, rank)},
-    ]
-    for mix in GRAPH_MIXES:
-        mix_name = "/".join(str(d).removeprefix("torch.") for d in mix)
-        rows_out.append(
-            {"case": f"bounds {mix_name}", **checkBounds(ca, tp, rank, mix)}
-        )
     graphs = []
-    cases = itertools.product(SHAPES, MIXES, (False, True), (False, True))
-    for seed, ((rows, dim), mix, partial, track) in enumerate(cases, start=1):
-        name = (
-            f"{rows}x{dim} w/state/io "
-            + "/".join(str(d).removeprefix("torch.") for d in mix)
-            + f" partial={partial} track={track}"
+    try:
+        init_distributed_environment(
+            world_size=tp, rank=rank, distributed_init_method=init_method
         )
-        args = (ca, tp, rank, seed, rows, dim, mix, partial, track)
-        rows_out.append({"case": f"eager {name}", **checkEager(*args)})
-        if mix in GRAPH_MIXES:
-            for path in CAPTURE_PATHS:
-                errs = checkGraph(*args, path, graphs)
-                rows_out.append({"case": f"graph {path} {name}", **errs})
-    torch.cuda.synchronize()
-    get_tp_group().barrier()
-    graphs.clear()
-    destroy_model_parallel()
-    destroy_distributed_environment()
-    return rows_out
+        ensure_model_parallel_initialized(tp, 1)
+        ca = get_tp_group().device_communicator.ca_comm
+        rows_out = [
+            {"case": "throws", "throws err": checkThrows(ca, tp, rank)},
+            {"case": "denormals", **checkDenormals(ca, tp, rank)},
+        ]
+        for mix in GRAPH_MIXES:
+            mix_name = "/".join(str(d).removeprefix("torch.") for d in mix)
+            rows_out.append(
+                {"case": f"bounds {mix_name}", **checkBounds(ca, tp, rank, mix)}
+            )
+        cases = itertools.product(SHAPES, MIXES, (False, True), (False, True))
+        for seed, ((rows, dim), mix, partial, track) in enumerate(cases, start=1):
+            name = (
+                f"{rows}x{dim} w/state/io "
+                + "/".join(str(d).removeprefix("torch.") for d in mix)
+                + f" partial={partial} track={track}"
+            )
+            args = (ca, tp, rank, seed, rows, dim, mix, partial, track)
+            rows_out.append({"case": f"eager {name}", **checkEager(*args)})
+            if mix in GRAPH_MIXES:
+                for path in CAPTURE_PATHS:
+                    errs = checkGraph(*args, path, graphs)
+                    rows_out.append({"case": f"graph {path} {name}", **errs})
+        torch.cuda.synchronize()
+        get_tp_group().barrier()
+        return rows_out
+    finally:
+        # after an exception too, as test_custom_allreduce.py's workers do
+        graphs.clear()
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def waitAll(jobs, timeout):
+    """Every job's result. The first job that fails raises at once: its peers
+    may wait for it inside a collective until the Pool terminates them."""
+    deadline = time.monotonic() + timeout
+    while not all(j.ready() for j in jobs):
+        for j in jobs:
+            if j.ready() and not j.successful():
+                j.get()
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the ranks did not finish within {timeout} s")
+        time.sleep(1)
+    return [j.get() for j in jobs]
 
 
 def run_tp(tp):
@@ -432,7 +450,7 @@ def run_tp(tp):
         jobs = [
             pool.apply_async(_worker, (tp, rank, init_method)) for rank in range(tp)
         ]
-        per_rank = [j.get(timeout=TIMEOUT_S) for j in jobs]
+        per_rank = waitAll(jobs, TIMEOUT_S)
     rows = []
     for case in zip(*per_rank):
         row = {"tp": tp, "case": case[0]["case"]}
