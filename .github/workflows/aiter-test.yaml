@@ -43,6 +43,7 @@ jobs:
       run_tests: ${{ steps.detect.outputs.run_tests }}
       run_multigpu_tests: ${{ steps.detect.outputs.run_multigpu_tests }}
       reason: ${{ steps.detect.outputs.reason }}
+      wheel_reuse_base: ${{ steps.detect.outputs.wheel_reuse_base }}
     steps:
       - name: Detect whether Aiter tests are required
         id: detect
@@ -55,6 +56,11 @@ jobs:
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           HAS_MULTIGPU_LABEL: ${{ github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'ci:multi-gpu') && 'true' || 'false' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The ci:full-build label, or the repository variable
+          # AITER_CI_DISABLE_WHEEL_REUSE=true, always builds the wheel from source.
+          FORCE_FULL_BUILD: ${{ (vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'ci:full-build'))) && 'true' || 'false' }}
         run: |
           set -euo pipefail
 
@@ -152,9 +158,46 @@ jobs:
             esac
           done
 
+          # A PR that changes no input of the compiled modules (aiter/jit/*.so)
+          # -- only FlyDSL Python, tests and docs -- reuses the modules of a main
+          # wheel instead of running the full prebuild. build_aiter_wheels picks
+          # the wheel from the merge base and checks the paths again against it.
+          wheel_reuse_base=""
+          wheel_reuse_note="not eligible"
+          if [ "${FORCE_FULL_BUILD}" = "true" ]; then
+            wheel_reuse_note="disabled (ci:full-build label or AITER_CI_DISABLE_WHEEL_REUSE)"
+          elif [ "${run_tests}" = "true" ] && [ "${#changed_files[@]}" -gt 0 ] && [ "${#changed_files[@]}" -lt 3000 ]; then
+            wheel_reuse_note="eligible"
+            for file in "${changed_files[@]}"; do
+              case "${file}" in
+                op_tests/cpp/*)
+                  wheel_reuse_note="not eligible: ${file} is a build input"
+                  break
+                  ;;
+                aiter/ops/flydsl/*|aiter/aot/flydsl/*|op_tests/*|tests/*|docs/*|*.md)
+                  ;;
+                *)
+                  wheel_reuse_note="not eligible: ${file} is a build input"
+                  break
+                  ;;
+              esac
+            done
+            if [ "${wheel_reuse_note}" = "eligible" ]; then
+              merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${PR_BASE_SHA}...${PR_HEAD_SHA}" \
+                --jq '.merge_base_commit.sha' || true)"
+              if [[ "${merge_base}" =~ ^[0-9a-f]{40}$ ]]; then
+                wheel_reuse_base="${merge_base}"
+                wheel_reuse_note="eligible, merge base ${merge_base}"
+              else
+                wheel_reuse_note="not eligible: merge base not found"
+              fi
+            fi
+          fi
+
           echo "run_tests=${run_tests}" >> "$GITHUB_OUTPUT"
           echo "run_multigpu_tests=${run_multigpu_tests}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          echo "wheel_reuse_base=${wheel_reuse_base}" >> "$GITHUB_OUTPUT"
 
           {
             echo "## Aiter Test Scope"
@@ -163,6 +206,7 @@ jobs:
             echo "- Aiter tests required: ${run_tests}"
             echo "- Aiter multi-GPU tests required: ${run_multigpu_tests}"
             echo "- Reason: ${reason}"
+            echo "- Reuse of main wheel kernels: ${wheel_reuse_note}"
             if [ "${run_tests}" = "true" ]; then
               echo "Aiter tests are required because at least one changed file matches the Aiter test scope."
             elif [ "${run_multigpu_tests}" = "true" ]; then
@@ -242,6 +286,10 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      # Set when the PR changes no input of aiter/jit/*.so; see detect_aiter_test_scope.
+      AITER_WHEEL_REUSE_BASE: ${{ needs.detect_aiter_test_scope.outputs.wheel_reuse_base }}
+      AITER_MAIN_WHEEL_INDEX: https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950
     strategy:
       fail-fast: false
       matrix:
@@ -260,7 +308,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}${{ needs.detect_aiter_test_scope.outputs.wheel_reuse_base && '-reuse' || '' }}
 
       - name: Validate restored Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit == 'true' }}
@@ -297,6 +345,120 @@ jobs:
           fi
           echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
 
+      # Main publishes a wheel only for the pushes whose run is not cancelled,
+      # so take the newest main commit at or before the merge base that has
+      # one, and only if no build input changed between it and the PR head.
+      # Any failure here falls back to the full prebuild below.
+      - name: Reuse compiled modules of a main wheel
+        id: reuse
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && env.AITER_WHEEL_REUSE_BASE != '' }}
+        continue-on-error: true
+        env:
+          PYTHON_VERSION: ${{ matrix.python_version }}
+        run: |
+          set -euo pipefail
+          reuse_dir="${RUNNER_TEMP}/aiter-wheel-reuse"
+          rm -rf "${reuse_dir}" .aiter-reused-kernels.txt
+          mkdir -p "${reuse_dir}/so"
+          trap 'rm -f aiter/jit/*.so .aiter-reused-kernels.txt' ERR
+
+          if compgen -G "aiter/jit/*.so" > /dev/null; then
+            echo "::warning::aiter/jit already holds compiled modules; not reusing"
+            exit 1
+          fi
+
+          git fetch --no-tags --depth=50 origin "${AITER_WHEEL_REUSE_BASE}"
+          wheel_commit=""
+          for sha in $(git rev-list --first-parent -n 50 "${AITER_WHEEL_REUSE_BASE}"); do
+            code="$(curl -sS -o "${reuse_dir}/latest.json" -w '%{http_code}' --retry 2 --max-time 60 \
+              "${AITER_MAIN_WHEEL_INDEX}/commits/${sha}/latest.json" || true)"
+            if [ "${code}" = "200" ]; then
+              wheel_commit="${sha}"
+              break
+            fi
+          done
+          if [ -z "${wheel_commit}" ]; then
+            echo "::notice::No main wheel within 50 commits of ${AITER_WHEEL_REUSE_BASE}; running the full prebuild"
+            exit 1
+          fi
+          echo "Main wheel commit: ${wheel_commit} (merge base ${AITER_WHEEL_REUSE_BASE})"
+
+          # The same rule as detect_aiter_test_scope, over the main commits in
+          # between as well: FlyDSL Python, tests and docs only.
+          blocked=""
+          while IFS= read -r file; do
+            case "${file}" in
+              op_tests/cpp/*) blocked="${file}"; break ;;
+              aiter/ops/flydsl/*|aiter/aot/flydsl/*|op_tests/*|tests/*|docs/*|*.md) ;;
+              *) blocked="${file}"; break ;;
+            esac
+          done < <(git diff --name-only "${wheel_commit}" HEAD)
+          if [ -n "${blocked}" ]; then
+            echo "::notice::${blocked} changed since main wheel commit ${wheel_commit}; running the full prebuild"
+            exit 1
+          fi
+
+          python3 - "${reuse_dir}" "${wheel_commit}" "cp${PYTHON_VERSION//./}" <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import time
+          import zipfile
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          reuse_dir, commit, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          index = os.environ["AITER_MAIN_WHEEL_INDEX"]
+          manifest = json.loads((reuse_dir / "latest.json").read_text())
+          if manifest.get("commit") != commit:
+              raise SystemExit(f"Manifest commit {manifest.get('commit')} != {commit}")
+          # "wheels" holds the ROCm 7.2 builds, the ROCm line the tests run on.
+          entry = manifest.get("wheels", {}).get(tag)
+          if not entry:
+              raise SystemExit(f"Main wheel {commit} has no {tag} build")
+          url, name = entry["wheel_url"], entry["wheel_name"]
+          if not url.startswith(index + "/") or "/" in name or not name.endswith(".whl"):
+              raise SystemExit(f"Unexpected wheel entry: {entry}")
+
+          wheel = reuse_dir / name
+          for attempt in range(3):
+              try:
+                  with urlopen(url, timeout=600) as r, open(wheel, "wb") as f:
+                      shutil.copyfileobj(r, f, 1 << 20)
+                  break
+              except OSError as e:
+                  print(f"Download attempt {attempt + 1} failed: {e}")
+                  if attempt == 2:
+                      raise
+                  time.sleep(10)
+
+          with zipfile.ZipFile(wheel) as zf:
+              if zf.testzip() is not None:
+                  raise SystemExit(f"{name} is corrupt")
+              kernels = [n for n in zf.namelist() if re.fullmatch(r"aiter/jit/[^/]+\.so", n)]
+              if len(kernels) < 10:
+                  raise SystemExit(f"{name} carries only {len(kernels)} compiled modules")
+              for n in kernels:
+                  with zf.open(n) as src, open(reuse_dir / "so" / Path(n).name, "wb") as dst:
+                      shutil.copyfileobj(src, dst, 1 << 20)
+          print(f"Extracted {len(kernels)} compiled modules from {name}")
+          PY
+
+          # Only the compiled modules: no FlyDSL cache or Python of the main wheel.
+          cp "${reuse_dir}"/so/*.so aiter/jit/
+          (cd "${reuse_dir}/so" && ls -1 -- *.so) > .aiter-reused-kernels.txt
+          rm -rf "${reuse_dir}"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Aiter wheel"
+            echo
+            echo "Reused $(wc -l < .aiter-reused-kernels.txt) compiled modules of the main wheel at ${wheel_commit}"
+            echo "(merge base ${AITER_WHEEL_REUSE_BASE}); the prebuild is skipped."
+            echo "Add the ci:full-build label to build from source."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Docker login
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         env:
@@ -328,11 +490,14 @@ jobs:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           WORKSPACE: ${{ github.workspace }}
+          # 0 when the compiled modules were taken from a main wheel: package only.
+          AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           docker run --rm --pull=never \
             --network=host \
             -e AITER_PREBUILD_MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -v "${WORKSPACE}:/workspace" \
@@ -350,8 +515,8 @@ jobs:
               pip install --upgrade "ninja>=1.11.1" &&
               pip install --upgrade setuptools_scm &&
               pip install tabulate &&
-              echo "Prebuilding kernels with GPU_ARCHS: ${GPU_ARCHS}, PREBUILD_KERNELS: 1, and MAX_JOBS: ${AITER_PREBUILD_MAX_JOBS}" &&
-              export PREBUILD_KERNELS=1 &&
+              echo "Prebuilding kernels with GPU_ARCHS: ${GPU_ARCHS}, PREBUILD_KERNELS: ${AITER_CI_PREBUILD_KERNELS}, and MAX_JOBS: ${AITER_PREBUILD_MAX_JOBS}" &&
+              export PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" &&
               export MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" &&
               export GPU_ARCHS="${GPU_ARCHS}" &&
               prebuild_start=$(date +%s) &&
@@ -376,6 +541,7 @@ jobs:
         env:
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           MAX_JOBS: ${{ env.AITER_PREBUILD_MAX_JOBS }}
+          AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           if [ ! -f .aiter-prebuild.env ]; then
@@ -385,7 +551,7 @@ jobs:
           . ./.aiter-prebuild.env
           AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
           GPU_ARCHS="${GPU_ARCHS}" \
-          PREBUILD_KERNELS=1 \
+          PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
           MAX_JOBS="${MAX_JOBS}" \
           python3 .github/scripts/aiter_prebuild_summary.py \
             --log .aiter-prebuild.log \
@@ -400,6 +566,7 @@ jobs:
           python3 - <<'PY'
           import glob
           import zipfile
+          from pathlib import Path
 
           wheels = glob.glob("dist/*.whl")
           if len(wheels) != 1:
@@ -437,6 +604,15 @@ jobs:
           for kernel in kernels:
               print(kernel)
 
+          # A wheel packaged around the modules of a main wheel must carry each.
+          reused = Path(".aiter-reused-kernels.txt")
+          if reused.exists():
+              expected = {f"aiter/jit/{n}" for n in reused.read_text().split()}
+              missing = sorted(expected - set(kernels))
+              if missing:
+                  raise SystemExit(f"The wheel is missing reused modules: {missing[:5]}")
+              print(f"All {len(expected)} reused compiled modules are in the wheel")
+
           if len(kernels) < 10:
               print(
                   f"::warning::Prebuild may have failed: expected at least 10 kernel .so files, found {len(kernels)}. "
@@ -461,7 +637,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}${{ needs.detect_aiter_test_scope.outputs.wheel_reuse_base && '-reuse' || '' }}
 
       - name: Upload wheel as artifact
         if: ${{ matrix.build_enabled }}
