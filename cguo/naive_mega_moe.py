@@ -20,8 +20,8 @@ combine -- in the phases of small_m::
     combine   ticket; the last workgroup flags every   same protocol (timed to match)
               rank; the last 256 sum the top-k rows
 
-GEMM1 and GEMM2 are the same function (naive_gemm.gemm, one K-tile loop); only
-the A rows and the weight rows differ.
+GEMM1 and GEMM2 share naive_gemm.gemm. Both select BM32 for up to 32 live
+rows in a tile and BM64 otherwise. The plan and a2 keep a 64-row tile stride.
 
 Input layouts at bind_weights:
 
@@ -216,7 +216,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             half = fx.Int32(0)  # one prefilled set of route counts, reused by every replay
 
         def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
-            """The expert of M tile m_tile; fill the LDS tables a_rows / route / route_wt for its 64 rows.
+            """Fill the LDS row tables and return the expert and half-height predicate.
             (The tables are parameters: an LDS store inside a runtime branch needs them local.)"""
             # Its expert = the number of experts whose tiles end at or before it (a lane per expert).
             hits = (incl[lane] <= m_tile).select(1, 0)
@@ -224,10 +224,13 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 hits = hits + hits.shuffle_xor(1 << s, WAVE)
             e = _uniform(hits)
             e_rows = _uniform(rows[e])
-            first = (m_tile - (_uniform(incl[e]) - (e_rows + TILE_M - 1) // TILE_M)) * TILE_M
-            n = e_rows - first
+            # Match small_m's round-robin distribution across this expert's tiles.
+            tiles = (e_rows + TILE_M - 1) // TILE_M
+            tile = m_tile - (_uniform(incl[e]) - tiles)
+            # BM32 fits when the tile's 33rd row is past the end of the expert.
+            half_height = tile + (TILE_M // 2) * tiles >= e_rows
             if tid < TILE_M:
-                i = first + tid  # the expert's row; source rank s = the last with before[e][s] <= i
+                i = tile + tid * tiles
                 src = fx.Int32(0)
                 start = fx.Int32(0)
                 for s in range_constexpr(1, npes):
@@ -235,7 +238,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     past = i >= b
                     src = past.select(s, src)
                     start = past.select(b, start)
-                ok = tid < n
+                ok = i < e_rows
                 slot = ok.select(e * CAP + src * mtpr + i - start, 0)
                 info = ok.select(srcmap_t[slot], -1)
                 route[tid] = info
@@ -245,7 +248,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 else:  # GEMM1: the received token row (row 0 for an empty row)
                     a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
             fx.barrier()
-            return e
+            return e, half_height
 
         def dispatch():
             # Wave 0 of workgroups 1..producers takes tokens bid - 1, bid - 1 + producers, ... For each:
@@ -360,40 +363,41 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             ktrace.mark("p2_plan")
             return num_tiles
 
-        def store_a2_mxfp8(acc, m_tile, n_tile, a2_t, a2s_t):
+        def store_a2_mxfp8(acc, bm, m_tile, n_tile, a2_t, a2s_t):
             # acc[0..1]: gate rows, acc[2..3]: the same up rows; lane value i = (row 16m + row16,
             # column 16j + 4g + i of the wave's 32)
             for s in range_constexpr(2):
-                for m in range_constexpr(TILE_M // 16):
+                for m in range_constexpr(bm // 16):
                     gate, up = Vec(acc[s][m].load()), Vec(acc[2 + s][m].load())
                     act = Vec.from_elements([_silu(gate[i], up[i], swiglu_limit) for i in range_constexpr(4)], fx.Float32)
                     r = m * 16 + row16
                     st128(stage, (r * C1_PITCH + wave * 32 + s * 16 + g * 4) * 4, act.bitcast(fx.Int32))
             fx.barrier()
-            # Thread t quantizes row t / 4, 32-column block t % 4.
-            r = tid // 4
-            blk = tid % 4
-            vals = []
-            for q in range_constexpr(8):
-                v = Vec(ld128(stage, (r * C1_PITCH + blk * 32 + q * 4) * 4)).bitcast(fx.Float32)
-                vals += [v[i] for i in range_constexpr(4)]
-            e8m0, words = _mx_quant(vals)
-            a2_row = m_tile * TILE_M + r
-            col = n_tile * G1_COLS + blk * 32
-            for h in range_constexpr(2):
-                buf_copy_store(a2_t, (a2_row * I + col) // 16 + h, Vec.from_elements(words[4 * h:4 * h + 4], fx.Int32),
-                               unit_elems=4)  # fmt: skip
-            a2s_t[a2_row * (I // 32) + col // 32] = e8m0.to(fx.Int8)
+            # Four threads quantize each computed row, one 32-column block each.
+            if tid < bm * 4:
+                r = tid // 4
+                blk = tid % 4
+                vals = []
+                for q in range_constexpr(8):
+                    v = Vec(ld128(stage, (r * C1_PITCH + blk * 32 + q * 4) * 4)).bitcast(fx.Float32)
+                    vals += [v[i] for i in range_constexpr(4)]
+                e8m0, words = _mx_quant(vals)
+                a2_row = m_tile * TILE_M + r
+                col = n_tile * G1_COLS + blk * 32
+                for h in range_constexpr(2):
+                    buf_copy_store(a2_t, (a2_row * I + col) // 16 + h, Vec.from_elements(words[4 * h:4 * h + 4], fx.Int32),
+                                   unit_elems=4)  # fmt: skip
+                a2s_t[a2_row * (I // 32) + col // 32] = e8m0.to(fx.Int8)
 
-        def scatter_bf16(acc, n_tile, route, route_wt, comb_inp):
+        def scatter_bf16(acc, bm, n_tile, route, route_wt, comb_inp):
             for j in range_constexpr(4):
-                for m in range_constexpr(TILE_M // 16):
+                for m in range_constexpr(bm // 16):
                     r = m * 16 + row16
                     val = Vec(acc[j][m].load()) * route_wt[r]
                     st128(stage, (r * C2_PITCH + wave * 64 + j * 16 + g * 4) * 4, val.bitcast(fx.Int32))
             fx.barrier()
-            # 64 rows x 256 columns = 2048 pieces of 8 bf16 (16 B); thread t sends t, t + 256, ...
-            for p in range_constexpr(TILE_M * G2_COLS // 8 // BLOCK):
+            # Thread t sends pieces t, t + BLOCK, ... of 8 BF16 values each.
+            for p in range_constexpr(bm * G2_COLS // 8 // BLOCK):
                 piece = p * BLOCK + tid
                 r = piece // (G2_COLS // 8)
                 q = piece % (G2_COLS // 8)
@@ -435,23 +439,33 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
 
                 m_tile = _uniform(unit // n_tiles)
                 n_tile = _uniform(unit % n_tiles)
-                e = fx.Int64(tile_rows(m_tile, use_a2, a_rows, route, route_wt))
+                expert, half_height = tile_rows(m_tile, use_a2, a_rows, route, route_wt)
+                e = fx.Int64(expert)
                 if const_expr(use_a2):
                     col0 = n_tile * G2_COLS + wave * 64
                     w_rows = [col0 + 16 * j for j in range_constexpr(4)]
                 else:
                     col0 = n_tile * G1_COLS + wave * 32
                     w_rows = [col0, col0 + 16]  # each block supplies both gate and up
-                acc = gemm(
-                    stage, a, a_scale, a_rows,
-                    weights + e * (weight_rows * k // 2),
-                    scales + e * (weight_rows * (k // 32)),
-                    w_rows, k=k, tile_k=TILE_K,
-                )  # fmt: skip
-                if const_expr(use_a2):
-                    scatter_bf16(acc, n_tile, route, route_wt, comb_inp)
+
+                def run_tile(bm):
+                    if const_expr(local_gemms):
+                        ktrace.mark("compute_m", bm)
+                    acc = gemm(
+                        stage, a, a_scale, a_rows,
+                        weights + e * (weight_rows * k // 2),
+                        scales + e * (weight_rows * (k // 32)),
+                        w_rows, k=k, tile_k=TILE_K, bm=bm,
+                    )  # fmt: skip
+                    if const_expr(use_a2):
+                        scatter_bf16(acc, bm, n_tile, route, route_wt, comb_inp)
+                    else:
+                        store_a2_mxfp8(acc, bm, m_tile, n_tile, a2_t, a2s_t)
+
+                if half_height:
+                    run_tile(TILE_M // 2)
                 else:
-                    store_a2_mxfp8(acc, m_tile, n_tile, a2_t, a2s_t)
+                    run_tile(TILE_M)
                 fx.barrier()
                 ktrace.range_pop()
 

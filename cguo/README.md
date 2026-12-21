@@ -3,7 +3,7 @@
 照 MegaMoEV2 small_m 单 kernel 的阶段划分重写的一个可读版本：
 
 - **dispatch 和 combine**：协议照搬原 kernel，目标是时间对齐。
-- **GEMM1 和 GEMM2** 共用 [K tile 循环](naive_gemm.py#L194)。当前版本用三阶段 LDS 预取 A，相邻两个 K 步共用 W scale。早期八卡测量数据保留在下文，当前单卡结果见 [GEMM 优化记录](gemm1_optimization.md)。
+- **GEMM1 和 GEMM2** 共用 [K tile 循环](naive_gemm.py#L196)。当前版本按有效行数自动选择 BM32 或 BM64，用三阶段 LDS 预取 A，相邻两个 K 步共用 W scale。早期八卡测量数据保留在下文，当前单卡结果见 [GEMM 优化记录](gemm1_optimization.md)。
 
 代码风格参照 `cguo/gfx1250` 分支的 `cguo/naive_grouped_gemm_mxfp4.py`，用的都是 FlyDSL 的高层接口：
 
@@ -33,7 +33,7 @@
 | 文件 | 内容 |
 |---|---|
 | `naive_mega_moe.py` | kernel 和 host 封装 `NaiveMegaMoE`，约 600 行。原 `mega_moe_small_m.py` 有 2684 行，另外还有共享的 GEMM 和通信模块 |
-| `naive_gemm.py` | `gemm()`：一个 64 行的 M tile 乘上本 wave 的若干组 16 行权重，跑完整个 K。GEMM1 和 GEMM2 都调用它，约 130 行 |
+| `naive_gemm.py` | 两段 GEMM 共用的 K 循环，每个 wave 对 32 或 64 行激活和四组 16 行权重计算 MFMA |
 | `test_naive_mega_moe.py` | 8 卡测试，包括正确性、端到端计时和 ktrace 打点。输入生成、权重量化、参考实现和计时都直接调用仓库的 `test_mega_moe_v2.py` |
 | `analyze_naive_ktrace.py` | 把 naive 的打点和原 kernel 的打点并排对比，输出本文第 4、5 节的表 |
 | `analyze_small_m_ktrace.py` | 原 small_m kernel 的打点解析脚本（对比文档第 5 节用的就是它），上面的对比脚本复用它的解析函数 |
@@ -51,17 +51,19 @@
 | GEMM2 | 960 个单元（48 × 20），尾声把 BF16 结果行写回源 rank | 960 个单元，静态轮转，同一个 `gemm`；尾声写回方式同原 kernel |
 | combine | 写回落地后取票；最后一张票的 workgroup 给 8 个 rank 写完成 flag；按票序最后 256 个 workgroup 当 reducer，等齐 8 个 flag 后求 top-k 行之和 | 同 |
 
+[tile_rows](naive_mega_moe.py#L218) 把同一专家的路由轮流分配给它的 M tile。每个 tile 最多 32 个有效行时计算 BM32，超过 32 行时计算 BM64。例如，一个专家的 65 行分到两个 tile，分别有 33 和 32 行。两段 GEMM 对同一 tile 选择相同的高度，plan 和 `a2` 仍按每 tile 64 行寻址。
+
 两段 GEMM 都要求 K 为 256 的正整数倍。每个 K tile 固定处理 256 个元素，包含两个 128-K 的 MFMA 步。
 
 1. 序言先发出两块 A 与 A scale 的 DMA。稳态每个 K tile 向释放的 LDS stage 补入下一块。
 2. 每个 wave 每步读四块 FP4 权重。偶数步另外读两个 W scale dword，奇数步继续用寄存器里的值。GEMM1 的每个 dword 对应 gate 和 up，GEMM2 的每个 dword 对应两个相邻的 16 行块。
-3. 每步做 16 次 MFMA。两个 slot 依次调用 `mma_step(slots[0], 0)` 和 `mma_step(slots[1], 1)`，对应 `opsel_a=0,1` 和 `opsel_a=2,3`。
+3. 每个 wave 每步做 8 次（BM32）或 16 次（BM64）MFMA。两个 slot 依次调用 `mma_step(slots[0], 0)` 和 `mma_step(slots[1], 1)`，对应 `opsel_a=0,1` 和 `opsel_a=2,3`。
 
 两个 GEMM 的差别只在参数上：
 
 | 参数 | GEMM1 | GEMM2 |
 |---|---|---|
-| A 行表 `a_rows` | 收到的 token 行 | `a2` 里本 m-tile 的 64 行 |
+| A 行表 `a_rows` | 收到的 token 行 | `a2` 里本 M tile 的前 32 或 64 行 |
 | 每个 wave 的权重行 `w_rows` | 32 行 gate 和对应的 32 行 up | 64 行 hidden |
 
 dispatch 里有三处和原 kernel 不同，都是为了简化：

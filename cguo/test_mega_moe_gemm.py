@@ -56,6 +56,9 @@ LIMIT = 10.0
 EPR = EXPERTS // WORLD
 CAP = WORLD * MTPR
 ROWS_PER_EXPERT = TOKENS * TOPK // EPR
+COMPUTE_M = TILE_M // 2 if ROWS_PER_EXPERT <= TILE_M // 2 else TILE_M
+G1_UNITS = EPR * (I // G1_COLS)
+G2_UNITS = EPR * (D // G2_COLS)
 GRID = 512
 CALLS = 6
 
@@ -195,7 +198,7 @@ class LocalGEMMs:
         return hidden, self.scatter[routes & 0xFFFFFF, routes >> 24].float()
 
 
-def trace_times(*, overlap):
+def trace_times(*, impl):
     buf = ktrace_emit.current_buffer()
     launches = defaultdict(lambda: defaultdict(list))
     names = {v: k for k, v in name_table().items()}
@@ -216,13 +219,17 @@ def trace_times(*, overlap):
         g2_start = min(go for cta in ctas.values() for _, go, _ in cta["g2"])
         g2_end = max(m["p5_g2_done"] for m in marks)
         assert g1_start < g1_end and g2_start < g2_end
-        if not overlap:
+        if impl != "small_m_overlap":
             assert g1_end <= min(m["p4_plan_nv"] for m in marks)
+        if impl == "naive":
+            heights = [payload for wave in waves.values() for _, _, name, payload in wave if name == "compute_m"]
+            assert len(heights) == G1_UNITS + G2_UNITS
+            assert set(heights) == {COMPUTE_M}, f"Expected BM{COMPUTE_M}, got {set(heights)}"
         samples["G1 us"].append((g1_end - g1_start) * TICK_US)
         samples["G2 us"].append((g2_end - g2_start) * TICK_US)
         samples["overlap us"].append(max(0, min(g1_end, g2_end) - g2_start) * TICK_US)
         samples["G1+G2 span us"].append((max(g1_end, g2_end) - g1_start) * TICK_US)
-        for key, count in (("g1", EPR * (I // G1_COLS)), ("g2", EPR * (D // G2_COLS))):
+        for key, count in (("g1", G1_UNITS), ("g2", G2_UNITS)):
             units = [unit for cta in ctas.values() for unit in cta[key]]
             assert len(units) == count, (key, len(units), count)
             samples[key.upper() + " unit us"].append(statistics.mean(u[-1] - u[-2] for u in units) * TICK_US)
@@ -248,7 +255,7 @@ def measure(op):
     op.scatter.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
-    return trace_times(overlap=op.impl == "small_m_overlap"), elapsed / CALLS
+    return trace_times(impl=op.impl), elapsed / CALLS
 
 
 def check_rows(name, ref, got):
@@ -281,14 +288,12 @@ def bench_gemms(impl):
         with override_env("FLYDSL_KTRACE_ENABLE", "1"), override_env("FLYDSL_KTRACE_BUFFER_BYTES", str(1 << 30)):
             times, kernel_us = measure(op)
         a2, scatter = op.outputs(routes)
-        # At 28 routes/expert small_m selects the 32-row half-height bodies.
-        height = 32 if name != "naive" and ROWS_PER_EXPERT <= 32 else TILE_M
-        flops = 2 * EPR * height * D * (2 * I + I)
+        flops = 2 * EPR * COMPUTE_M * D * (2 * I + I)
         # Useful bytes: weights and scales once, plus the live activations,
         # intermediate write/read and BF16 scatter. Excludes padding and metadata.
         nbytes = sum(t.nbytes for t in layout) + routes.numel() * ((D + 2 * I) * 33 // 32 + 2 * D)
         results[name] = {
-            "compute M": height,
+            "compute M": COMPUTE_M,
             **times,
             "kernel us": kernel_us,
             "TFLOPS": flops / kernel_us / 1e6,
@@ -307,7 +312,8 @@ def test_gemms(impl="both"):
         return
     print(
         f"BALANCE  EP{WORLD}  tokens/rank={TOKENS}  experts/rank={EPR}  topk={TOPK}  "
-        f"D={D}  I={I}  rows/expert={ROWS_PER_EXPERT}  local BF16 scatter  calls/graph={CALLS}",
+        f"D={D}  I={I}  rows/expert={ROWS_PER_EXPERT}  WG={GRID}  "
+        f"G1 units={G1_UNITS}  G2 units={G2_UNITS}  local BF16 scatter  calls/graph={CALLS}",
         flush=True,
     )
     rows = bench_gemms(impl)
