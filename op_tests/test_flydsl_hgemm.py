@@ -581,20 +581,33 @@ def check_small_m_rejects():
     a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
     w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
     rejected = []
-    for what, call in (
+    # each case names the reason it must be refused for, so a case that is refused for another reason fails
+    for what, reason, call in (
         # out is the first row of B
         (
             "out overlapping B",
+            "must not overlap",
             lambda: _small_m_call(name, a, w, out=w[0, :n].view(m, n)),
         ),
         (
             "smw tile not dividing N",
+            f"block_n=4 must divide N={n - 2}",
             lambda: _small_m_call(name.replace("t1x1x", "t1x4x"), a, w[: n - 2]),
         ),
-        ("M above 5", lambda: _small_m_call(name, a.expand(6, k), w)),
+        # a packed six-row A: an A from expand() has a zero row stride and is refused by the layout check first
+        (
+            "M above 5",
+            "exact M in [1, 5]",
+            lambda: _small_m_call(
+                name,
+                torch.empty((6, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1),
+                w,
+            ),
+        ),
         # True == 1 for the launcher cache: the valid block_m=1 call fills it first
         (
             "block_m=True after a valid block_m=1 call",
+            "block_m=True is not one of",
             lambda: (
                 _small_m_call(name, a, w),
                 _small_m_call(name, a, w, config_overrides={"block_m": True}),
@@ -603,7 +616,8 @@ def check_small_m_rejects():
     ):
         try:
             call()
-        except ValueError:
+        except ValueError as e:
+            assert reason in str(e), f"{what}: refused for another reason: {e}"
             rejected.append(what)
     assert len(rejected) == 4, f"small-M rejected only: {rejected}"
     aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
