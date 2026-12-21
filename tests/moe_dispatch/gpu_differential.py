@@ -102,6 +102,7 @@ _REPO = _HERE.parents[1]
 # torch reference, not legacy), "scale" (hidden states multiplied by it, so that a
 # Swiglu gate reaches its 7.0 clamp).
 _SWIGLU_0 = {"variant": "swiglu_limit_0"}
+_REF = {"reference": True}
 _REF_CLAMP = {"swiglu_limit": 0.5, "reference": True}
 _REF_SWIGLU_7 = {"swiglu_limit": 7.0, "reference": True, "scale": 10.0}
 _REF_SWIGLU_INF = {"swiglu_limit": float("inf"), "reference": True, "scale": 10.0}
@@ -377,17 +378,23 @@ _A4W4 = (
     *((m, 2048, 512, 64, 6, "Silu", False, "bf16", False, "fp4", {**_NO_FLYDSL, **_BIAS}) for m in (4,)),
     *((m, 3072, 384, 128, 8, "Silu", False, "bf16", True, "fp4") for m in (16, 512)),
     *((m, 5120, 640, 64, 3, "Silu", False, "bf16", True, "fp4") for m in (64,)),
-    # Not preshuffled: CK.
-    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u") for m in (16, 256)),
+    # Not preshuffled: CK, which launches for 256-multiple dims only (legacy raises
+    # elsewhere), also in place of the tuned FlyDSL row legacy runs (todo 5.158),
+    # against the torch reference. Legacy itself discards an MXMOE inline-sort row.
+    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u", {"declined": True})
+      for m in (16, 256)),
+    *((m, 4096, 2048, 37, 10, "Silu", False, "bf16", False, "fp4u", _REF) for m in (2,)),
+    *((m, 4096, 256, 288, 8, "Silu", False, "bf16", False, "fp4u") for m in (8,)),
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4u") for m in (5,)),
     # Bias on Silu: legacy and v2 ignore it.
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4", _BIAS) for m in (64,)),
-    # Silu with swiglu_limit: FlyDSL clamps, also a tuned FlyDSL row on unshuffled
-    # weights (compared with legacy only: its output is wrong, as legacy warns). CK and
-    # CK-Tile have no fp4 SiLU clamp (legacy raises): v2 runs the FlyDSL default
-    # on preshuffled weights, against the torch reference, and declines on unshuffled.
+    # Silu with swiglu_limit: FlyDSL clamps. CK and CK-Tile have no fp4 SiLU clamp
+    # (legacy raises): v2 runs the FlyDSL default on preshuffled weights, against the
+    # torch reference, and declines on unshuffled ones, also in place of the tuned
+    # FlyDSL row legacy runs there (todo 5.158).
     *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4", _LIMIT) for m in (64,)),
-    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u", _LIMIT) for m in (16,)),
+    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u",
+       {**_LIMIT, "declined": True}) for m in (16,)),
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4u", {"swiglu_limit": 0.5})
       for m in (5,)),
     *((m, 2048, 512, 64, 6, "Silu", False, "bf16", False, "fp4", {**_NO_FLYDSL, **_REF_CLAMP})
@@ -705,21 +712,21 @@ def _reference_bound(q_dtype_a):
 
 def _reference_mismatch(out, want, away, q_dtype_a, clamp, other):
     """Why `out` fails the torch reference `want` at clamp `clamp`, or None: its error
-    must be within `_reference_bound` and well below the distance to `away`, the
-    reference at the clamp `other` legacy's kernels would apply."""
+    must be within `_reference_bound` and, where legacy's kernels would apply another
+    clamp `other`, well below the distance to `away`, the reference at it."""
     norm = want.norm()
     error = ((out - want).norm() / norm).item()
-    apart = ((away - want).norm() / norm).item()
     bound = _reference_bound(q_dtype_a)
-    print(
-        f"     reference: error {error:.4f} (bound {bound} for {q_dtype_a}); "
-        f"clamp {other} is {apart:.4f} away"
-    )
+    print(f"     reference: error {error:.4f} (bound {bound} for {q_dtype_a})")
     if not error < bound:
         return (
             f"{error=:.4f} from the torch reference at clamp {clamp}, above "
             f"{bound} for {q_dtype_a} activations"
         )
+    if away is None:
+        return None
+    apart = ((away - want).norm() / norm).item()
+    print(f"     clamp {other} is {apart:.4f} away")
     if not error < apart / 4:
         return (
             f"{error=:.4f} from the torch reference at clamp {clamp}, "
@@ -762,7 +769,8 @@ def _reference_case(path_name, case, call):
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    want, away = _reference(call, clamp), _reference(call, other)
+    want = _reference(call, clamp)
+    away = None if other == clamp else _reference(call, other)
     mismatch = _reference_mismatch(out, want, away, q_dtype_a, clamp, other)
     return None if mismatch is None else f"{case}: {mismatch}"
 

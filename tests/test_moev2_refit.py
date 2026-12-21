@@ -33,6 +33,11 @@ CK = tuple(ranking_table.CK_2STAGE.split(" | "))
 ASM1 = tuple(ranking_table.ASM_1STAGE.split(" | "))
 ASM2 = ("sort", "quant.a1", "asm.stage1", "quant.inter", "ck.gemm2")
 FLAT = ("sort.flat", "asm.fmoe_1stage")
+WHOLE = (ranking_table.WHOLE_GRAPH,)
+ABOVE_16 = (
+    "fp8_per_token[not flydsl_clamps_by_default, fmoe_1stage, m>16, "
+    "not swiglu_other_clamp]"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -148,7 +153,7 @@ def test_a_task_without_candidates_measures_the_default_plan():
 
 def test_regret_is_the_pick_s_default_time_over_the_fastest_time():
     key = _key(32, {CK: 60.0, ASM1: 50.0, ASM2: 55.0}, tuned_us=40.0)
-    assert rr.pick(key) == ("fp8_per_token[fmoe_1stage, m>16]", ASM1, None)
+    assert rr.pick(key) == (ABOVE_16, ASM1, None)
     assert rr.regret(key, ASM1) == (50.0 / 40.0, None)
     fast_default = _key(32, {CK: 30.0, ASM1: 50.0}, tuned_us=40.0)
     assert rr.regret(fast_default, ASM1) == (50.0 / 30.0, None)
@@ -195,7 +200,9 @@ def test_cuts_and_moving_one():
     assert rr.cuts(entry) == [("m", 17)]
     table = rr.moved(ranking_table.RANKING, "fp8_per_token", "m", 17, 9)
     moved = next(e for e in table if e.name == "fp8_per_token")
-    assert [r.when.domains["m"] for r in moved.regions] == [
+    assert [r.when.domains.get("m") for r in moved.regions] == [
+        None,
+        None,
         ranking.Domain(lo=9),
         ranking.Domain(hi=9),
     ]
@@ -287,7 +294,7 @@ def test_region_hints_name_the_structure_to_list_first():
     assert other.before == pytest.approx(math.sqrt(2.0 * 20 / 12))
     assert other.after == pytest.approx(math.sqrt(1.0 * 1.0))
     assert other.fails == {FLAT: 2}
-    above = hints["fp8_per_token[fmoe_1stage, m>16]"]
+    above = hints[ABOVE_16]
     assert (above.current, above.best, above.after) == (ASM1, ASM1, 1.0)
 
 
@@ -388,7 +395,7 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
         return [
             (
                 Result(e2e=Timing(10.0 + i, 0.0, 1, "graph"))
-                if t.structure != FLAT
+                if t.structure not in (FLAT, WHOLE)
                 else Result("declined: no default")
             )
             for i, t in enumerate(tasks)
@@ -397,10 +404,13 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
     win = Outcome(ASM2, {}, Timing(7.0, 0.0, 1, "graph"), rank=1)
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [win, Outcome(CK, rank=2)])
     key = rr.measure_key("k", p, "a8w8_ptok", evaluate, rr.Settings(), None)
-    assert [t.structure for t in seen] == [CK, ASM2, ASM1, FLAT]
+    assert [t.structure for t in seen] == [CK, ASM2, ASM1, FLAT, WHOLE]
     assert all(t.candidates is None and t.path == "a8w8_ptok" for t in seen)
     assert key.default_us == {CK: 10.0, ASM2: 11.0, ASM1: 12.0}
-    assert key.default_why == {FLAT: "declined: no default"}
+    assert key.default_why == {
+        FLAT: "declined: no default",
+        WHOLE: "declined: no default",
+    }
     assert (key.tuned, key.tuned_us, key.fastest_us) == (ASM2, 7.0, 7.0)
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [Outcome((), reason="declined")])
     none = rr.measure_key("k", p, "a8w8_ptok", evaluate, rr.Settings(), None)
