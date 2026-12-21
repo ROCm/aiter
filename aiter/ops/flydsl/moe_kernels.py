@@ -845,10 +845,12 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ms = [16, 32, 64, 128]
     tile_ns = [16, 32, 64, 128]
 
-    def _emit(tm, tn, tk, *, kw=1, bnt=2):
+    def _emit(tm, tn, tk, *, kw=1, bnt=2, xcd=0):
         name = flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, tn, tk)
         if bnt != 2:
             name += f"_bnt{bnt}"
+        if xcd > 0:
+            name += f"_xcd{xcd}"
         if kw != 1:
             name += f"_kw{kw}"
         kernels[name] = {
@@ -861,6 +863,7 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
             "tile_k": tk,
             "MPerBlock": tm,
             "b_nt": bnt,
+            "xcd_swizzle": xcd,
             "k_wave": kw,
             "gate_mode": "separated",
         }
@@ -877,7 +880,8 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                     if _gemm1_lds_bytes(tm, tn, tk, kw) > _MAX_LDS_BYTES:
                         continue
                     for bnt in (0, 2):
-                        _emit(tm, tn, tk, kw=kw, bnt=bnt)
+                        for xcd in ((0, 1) if kw == 1 else (0,)):
+                            _emit(tm, tn, tk, kw=kw, bnt=bnt, xcd=xcd)
     return kernels
 
 

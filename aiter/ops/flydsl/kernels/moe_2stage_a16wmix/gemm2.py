@@ -402,19 +402,41 @@ def _gemm2_body_a16w4(
 
     _mma = functools.partial(_mma_bf16, mma_atom, _is_gfx942)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
-        base_k = fx.Int32(kt * TILE_K)
-        a_loader.store_tile(base_k)
+    def _load_b_tile(base_k):
         b_raw = [b_loader.load_raw(base_k, c) for c in cols]
         b_sc = [b_loader.load_scale(base_k, c) for c in cols]
-        gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
-            for ku in range_constexpr(k_unroll):
+        return b_raw, b_sc
+
+    def _compute_tile(b_raw, b_sc):
+        for ku in range_constexpr(k_unroll):
+            a_ku = [a_loader.load(mi, ku) for mi in range_constexpr(m_repeat)]
+            for ni in range_constexpr(num_acc_n):
                 bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
                 for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
-        gpu.barrier()
+                    _mma(accm[mi][ni], a_ku[mi], bb)
+
+    if const_expr(_is_gfx942 and K_TILES_TOTAL > 1):
+        a_loader.store_tile(fx.Int32(0))
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            b_raw, b_sc = _load_b_tile(base_k)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                a_nxt = a_loader.issue_tile(fx.Int32((kt + 1) * TILE_K))
+            _compute_tile(b_raw, b_sc)
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                gpu.barrier()
+                a_loader.commit_tile(a_nxt)
+    else:
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            a_loader.store_tile(base_k)
+            b_raw, b_sc = _load_b_tile(base_k)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            _compute_tile(b_raw, b_sc)
+            gpu.barrier()
 
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))

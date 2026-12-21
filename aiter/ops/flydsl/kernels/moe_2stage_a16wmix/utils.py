@@ -338,8 +338,47 @@ def make_a_loader(
     )
     tiles = fx.logical_divide(s_x_i32_flat, fx.make_layout(4, 1))  # 16 B A-LDS tiles
     lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)  # ds_write/ds_read
+    # CDNA3 (gfx942) executes ds_read_b128 as 16 lanes x 64b/cycle, so even with
+    # 16B XOR swizzle, rows 0..7 and 8..15 still collide 2-way on bank pairs.
+    # Swapping the two 64b halves on rows with (row & 8) != 0 and reading via two
+    # ds_read_b64 ops hits all 32 banks with zero conflicts and zero extra LDS.
+    _b64_swz = bool(dma_via_vgpr and swizzle and k_blocks16 >= 8)
+    tiles2 = fx.logical_divide(s_x_i32_flat, fx.make_layout(2, 1)) if _b64_swz else None
+    lds_atom64 = (
+        fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32) if _b64_swz else None
+    )
     row_a_lds = lane_mod_16
     col_base_bytes_L = lane_div_16 * fx.Int32(64)  # 32 bf16 * 2 B
+    _half_sw = (lane_mod_16 >> fx.Int32(3)) & fx.Int32(1) if _b64_swz else None
+    _x_swap_hi = (
+        [
+            ((x_row_local[i] & fx.Int32(8)) != fx.Int32(0))
+            for i in range_constexpr(num_x_loads)
+        ]
+        if _b64_swz
+        else None
+    )
+
+    def _write_lds_16b(r, lds_byte, i):
+        dst = fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
+        if const_expr(_b64_swz):
+            v = fx.memref_load_vec(r)
+            sw = _x_swap_hi[i]
+            out = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+            out.store(
+                fx.Vector.from_elements(
+                    [
+                        sw.select(v[2], v[0]),
+                        sw.select(v[3], v[1]),
+                        sw.select(v[0], v[2]),
+                        sw.select(v[1], v[3]),
+                    ],
+                    fx.Int32,
+                )
+            )
+            fx.copy(lds_atom, out, dst)
+        else:
+            fx.copy(lds_atom, r, dst)
 
     def store_a_tile(base_k, slot=0):
         base_k_div4 = (base_k * fx.Int32(elem_bytes)) // fx.Int32(4)
@@ -362,12 +401,12 @@ def make_a_loader(
                     slot_byte + x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
                 )
             src = fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(16)))
-            dst = fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
             if const_expr(dma_via_vgpr):
                 r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                 fx.copy(x_dma_atom, src, r)
-                fx.copy(lds_atom, r, dst)
+                _write_lds_16b(r, lds_byte, i)
             else:
+                dst = fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
                 fx.copy(x_dma_atom, src, dst)
 
     def lds_load_a(mi, ku, slot=0):
@@ -389,6 +428,21 @@ def make_a_loader(
                 + row * fx.Int32(KH_TILE_BYTES)
                 + col_swz_bytes
             )
+        if const_expr(_b64_swz):
+            idx8 = byte_off // fx.Int32(8)
+            r0 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+            r1 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+            fx.copy_atom_call(lds_atom64, fx.slice(tiles2, (None, idx8 + _half_sw)), r0)
+            fx.copy_atom_call(
+                lds_atom64,
+                fx.slice(tiles2, (None, idx8 + (fx.Int32(1) - _half_sw))),
+                r1,
+            )
+            v0 = fx.memref_load_vec(r0)
+            v1 = fx.memref_load_vec(r1)
+            return fx.Vector.from_elements(
+                [v0[0], v0[1], v1[0], v1[1]], fx.Int32
+            ).bitcast(fx.BFloat16)
         r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
         fx.copy_atom_call(
             lds_atom, fx.slice(tiles, (None, byte_off // fx.Int32(16))), r
@@ -428,9 +482,7 @@ def make_a_loader(
                 lds_byte = (
                     slot_byte + x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
                 )
-            fx.copy(
-                lds_atom, regs[i], fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
-            )
+            _write_lds_16b(regs[i], lds_byte, i)
 
     return _ALoader(
         load=lds_load_a,

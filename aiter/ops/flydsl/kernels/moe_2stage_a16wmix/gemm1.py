@@ -197,7 +197,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=False,
+        swizzle=(k_blocks16 & (k_blocks16 - 1)) == 0,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
@@ -294,14 +294,28 @@ def _gemm1_body_a16w4(
     def compute_tile(b_tile, a_frags):
         # Accumulators are the enclosing rmem tensors, mutated in place.
         g_raw, u_raw, g_sc, u_sc = b_tile
-        for ni in range_constexpr(num_acc_n):
-            for ku in range_constexpr(k_unroll):
+        for ku in range_constexpr(k_unroll):
+            for ni in range_constexpr(num_acc_n):
                 gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
                 ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
                 for mi in range_constexpr(m_repeat):
                     a8 = a_frags[mi][ku]
                     _mma(acc_gate[mi][ni], a8, gb)
                     _mma(acc_up[mi][ni], a8, ub)
+
+    def compute_tile_lds(b_tile, read_slot):
+        g_raw, u_raw, g_sc, u_sc = b_tile
+        for ku in range_constexpr(k_unroll):
+            a_ku = [
+                a_loader.load(mi, ku, slot=read_slot)
+                for mi in range_constexpr(m_repeat)
+            ]
+            for ni in range_constexpr(num_acc_n):
+                gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
+                ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                for mi in range_constexpr(m_repeat):
+                    _mma(acc_gate[mi][ni], a_ku[mi], gb)
+                    _mma(acc_up[mi][ni], a_ku[mi], ub)
 
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
@@ -327,14 +341,17 @@ def _gemm1_body_a16w4(
             gpu.barrier()  # single barrier: A(kt) visible before ds_read
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
             # so they overlap the MFMA cluster.
-            a_frags = preload_a(cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
-                a_loader.store_tile(
-                    k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
-                )
-                b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K))
-            compute_tile(b_cur, a_frags)
+                _k_nxt = k_base + fx.Int32((kt + 1) * TILE_K)
+                if const_expr(_is_gfx942):
+                    a_nxt = a_loader.issue_tile(_k_nxt)
+                else:
+                    a_loader.store_tile(_k_nxt, slot=(kt + 1) % A_LDS_STAGES)
+                b_nxt = load_b_tile(_k_nxt)
+            compute_tile_lds(b_cur, cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
+                if const_expr(_is_gfx942):
+                    a_loader.commit_tile(a_nxt, slot=(kt + 1) % A_LDS_STAGES)
                 b_cur = b_nxt
     else:
         # gfx942 MXFP4 deep pipeline (prefetch=P>1). store_tile's VGPR staging waits

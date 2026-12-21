@@ -3815,6 +3815,7 @@ def _deterministic_bf16_metadata(tokens, topk, experts, activation):
     kn1 = flydsl_kernel_name(1, "bf16", "bf16", "bf16", block_m, 128, 128)
     if block_m == 64:
         kn1 += "_bnt0"
+    kn1 += "_xcd1"
     kn2 = flydsl_kernel_name(2, "bf16", "bf16", "bf16", block_m, 128, 128, "reduce")
     for kn in (kn1, kn2):
         params = get_flydsl_kernel_params(kn)
