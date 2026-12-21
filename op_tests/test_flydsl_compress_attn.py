@@ -1050,6 +1050,117 @@ def test_flydsl_compress_attn_masked_nan(kind, k_split_num_waves=None):
     return {"gfx": get_gfx(), "err_pct": err}
 
 
+# gfx1250 FP4 cases: (label, rope_head_dim, state row step, last input row of seq 0).
+# state_history: decode rows that read real state-ring entries across the wrap.
+# strided_state: state rows every second backing row (general FP4 path).
+# rope32: a geometry outside the one-wave FP4 kernel (general FP4 path).
+# input_past_2gib: an input window that starts at byte 2**31 of kv_in.
+FP4_CASES = [
+    ("state_history", 64, 1, 0),
+    ("strided_state", 64, 2, 0),
+    ("rope32", 32, 1, 0),
+    ("input_past_2gib", 64, 1, 4_194_311),
+]
+
+
+def _build_fp4_case_inputs(rope_head_dim, state_step, last_row):
+    """Two decode rows with history: seq 0 plan [last_row, 0, 11, 7] reads 7 ring
+    entries (positions 4..10, ring 4..7 then 0..2) and one input row; seq 1 plan
+    [last_row + 3, 1, 13, 5] reads 5 ring entries and 3 input rows. Every other
+    input row is NaN, so a read outside the window shows up in the output."""
+    D, ratio, state_size, num_slots = 128, 4, 8, 6
+    dim_full = 2 * D
+    rows = [[last_row, 0, 11, 7], [last_row + 3, 1, 13, 5]]
+    num_tokens = last_row + 4 + CG_TOKEN_PAD
+    g = torch.Generator(device="cuda").manual_seed(SEED)
+    kv_in = torch.full((num_tokens, dim_full), float("nan"), dtype=torch.bfloat16)
+    score_in = torch.full_like(kv_in, float("nan"))
+    kv_in[last_row : last_row + 4] = (
+        torch.randn(4, dim_full, dtype=torch.bfloat16, generator=g) * 0.1
+    )
+    score_in[last_row : last_row + 4] = (
+        torch.randn(4, dim_full, dtype=torch.bfloat16, generator=g) * 0.5
+    )
+    backing = torch.randn(2, num_slots, state_size * state_step, dim_full, generator=g)
+    backing[0] *= 0.1
+    backing[1] *= 0.5
+    kv_state = backing[0, :, ::state_step]
+    score_state = backing[1, :, ::state_step]
+    plan = torch.full((len(rows) + SENTINEL_PAD, 4), -1, dtype=torch.int32)
+    plan[: len(rows)] = torch.tensor(rows, dtype=torch.int32)
+    cos_cache, sin_cache = _hca_cos_sin(64, rope_head_dim)
+    return {
+        "kv_in": kv_in,
+        "score_in": score_in,
+        "kv_state": kv_state,
+        "score_state": score_state,
+        "state_slot_mapping": torch.tensor([2, 4], dtype=torch.int32),
+        "plan_gpu": plan,
+        "ape": torch.randn(ratio, dim_full, generator=g) * 0.1,
+        "rms_weight": torch.rand(D, generator=g) * 0.5 + 0.5,
+        "rms_eps": RMS_EPS,
+        "cos_cache": cos_cache,
+        "sin_cache": sin_cache,
+        "kv_cache": torch.zeros(2, K_PER_BLOCK, D // 2, dtype=torch.uint8),
+        "block_tables": torch.tensor([[0], [1]], dtype=torch.int32),
+        "k_per_block": K_PER_BLOCK,
+        "ratio": ratio,
+        "head_dim": D,
+        "rope_head_dim": rope_head_dim,
+    }
+
+
+@benchmark()
+def test_flydsl_fp4_cases(case):
+    """gfx1250 FP4 cases outside the shape sweep (see FP4_CASES), vs the torch
+    reference. Also checks which kernel ran: the one-wave FP4 kernel for the CSA
+    indexer geometry and layouts it reads, the general FP4 path otherwise."""
+    import aiter.ops.flydsl.kernels.fused_compress_attn_gfx1250 as fca_gfx1250
+
+    _, rope_head_dim, state_step, last_row = next(c for c in FP4_CASES if c[0] == case)
+    inp = _build_fp4_case_inputs(rope_head_dim, state_step, last_row)
+    cache_scale = torch.zeros(2, K_PER_BLOCK, 4, dtype=torch.uint8)
+    ref_cache = inp["kv_cache"].clone()
+    ref_scale = cache_scale.clone()
+
+    launches = []
+    launch_fp4 = fca_gfx1250._launch_fp4
+
+    def counted_launch_fp4(**kw):
+        launches.append(case)
+        launch_fp4(**kw)
+
+    fca_gfx1250._launch_fp4 = counted_launch_fp4
+    try:
+        flydsl_fused_compress_attn(
+            **inp,
+            overlap=True,
+            quant=True,
+            quant_mode="fp4",
+            cache_scale=cache_scale,
+            use_ue8m0=True,
+            preshuffle=False,
+        )
+    finally:
+        fca_gfx1250._launch_fp4 = launch_fp4
+    fused_compress_attn_reference(
+        **{**inp, "kv_cache": ref_cache},
+        overlap=True,
+        quant=True,
+        quant_mode="fp4",
+        cache_scale=ref_scale,
+        use_ue8m0=True,
+        preshuffle=False,
+    )
+    one_wave = case in ("state_history", "input_past_2gib")
+    assert len(launches) == int(one_wave), f"{case}: wrong FP4 kernel ran"
+    assert (inp["kv_cache"][:, 2:4] != 0).any(), f"{case}: no cache row written"
+    err = _check_fp4_cache(
+        inp["kv_cache"], cache_scale, ref_cache, ref_scale, f"fp4/{case}"
+    )
+    return {"gfx": get_gfx(), "one_wave_fp4": one_wave, "err_pct": err}
+
+
 def main():
     # The wrappers dispatch wave64/wave32 by arch; skip cleanly on anything
     # outside the validated set.
@@ -1220,6 +1331,13 @@ def main():
             for nw in MASKED_NAN_NW[kind]
         ],
     )
+
+    # --- Table 6: gfx1250 FP4 cases (state history, fallbacks, input past 2 GiB) ---
+    if get_gfx() == "gfx1250" and "csa_indexer_fp4" in args.shapes:
+        summarize(
+            "flydsl_fp4_cases",
+            [test_flydsl_fp4_cases(case[0]) for case in FP4_CASES],
+        )
 
 
 if __name__ == "__main__":
