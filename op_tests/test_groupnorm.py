@@ -7,7 +7,6 @@ import sys
 
 import numpy as np
 import torch
-
 from aiter.ops.groupnorm import GroupNorm
 from aiter.test_common import checkAllclose, perftest
 
@@ -70,6 +69,27 @@ def test_autocast_matches_torch(spatial_size=64):
         msg=message,
     )
     assert mismatch_ratio == 0
+
+
+def test_constant_input_matches_torch():
+    device = torch.device("cuda")
+    num_groups = 1
+    num_channels = 1
+    norm = GroupNorm(
+        num_groups,
+        num_channels,
+        eps=1e-5,
+        affine=True,
+        device=device,
+        dtype=torch.float32,
+    )
+    x = torch.full((2, num_channels, 3), 10000.1, dtype=torch.float32, device=device)
+
+    expected = norm(x, use_torch=True)
+    actual = norm(x, use_torch=False)
+
+    assert torch.isfinite(actual).all(), "constant input produced non-finite output"
+    assert torch.allclose(actual, expected, rtol=0, atol=1e-5)
 
 
 def test_mixed_dtype_without_autocast_is_rejected():
@@ -301,6 +321,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     test_autocast_matches_torch(args.autocast_spatial_size)
+    test_constant_input_matches_torch()
     test_mixed_dtype_without_autocast_is_rejected()
 
     print("=== GroupNorm Performance Benchmark ===", flush=True)
