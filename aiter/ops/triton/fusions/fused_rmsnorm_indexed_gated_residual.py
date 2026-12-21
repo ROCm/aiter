@@ -4,12 +4,18 @@
 import torch
 import triton
 
-from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_indexed_gated_residual import (
-    _fused_rmsnorm_indexed_gated_residual_kernel,
+from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_indexed_adaln import (
+    _fused_rmsnorm_indexed_adaln_kernel,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+
+
+def _get_config() -> dict:
+    config_dir = resolve_config_dir("fusions", "FUSED_RMSNORM_INDEXED_GATED_RESIDUAL")
+    return dict(load_config_json(f"{config_dir}/DEFAULT.json", required=True)["any"])
 
 
 def fused_rmsnorm_indexed_gated_residual(
@@ -95,26 +101,32 @@ def fused_rmsnorm_indexed_gated_residual(
     if M == 0 or N == 0:
         return out
 
-    block_n = 1024 if N >= 1024 else triton.next_power_of_2(N)
-    block_m = 8 if M >= 8 else 1
-    _fused_rmsnorm_indexed_gated_residual_kernel[(triton.cdiv(M, block_m),)](
+    config = _get_config()
+    block_n = min(config.pop("BLOCK_N"), triton.next_power_of_2(N))
+    block_m = min(config.pop("BLOCK_M"), triton.next_power_of_2(M))
+    _fused_rmsnorm_indexed_adaln_kernel[(triton.cdiv(M, block_m),)](
         out,
-        residual,
         x,
         weight,
+        gate,
+        gate,
+        residual,
         gate,
         indices,
         M,
         N,
-        residual.stride(0),
         x.stride(0),
         out.stride(0),
+        0,
+        0,
+        residual.stride(0),
         gate.stride(0),
         eps,
+        GATED_RESIDUAL=True,
         ROUND_INTERMEDIATE=round_intermediate,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        num_warps=4,
+        **config,
         enable_fp_fusion=False,
     )
     return out
