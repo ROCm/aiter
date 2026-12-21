@@ -1886,6 +1886,7 @@ def pa_decode(
         num_kv_heads,
         compiled["query_splits"],
         compiled["split_major"],
+        sliding_window,
     ):
         grid_slots = trim_slots
 

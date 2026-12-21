@@ -3101,8 +3101,9 @@ def test_pa_decode_gfx950_split_major(
         pytest.param(2, 64, 2048, 0, False, id="full"),
         # One KV head and one split: the empty slots dispatch last.
         pytest.param(1, 64, 2048, 0, False, id="one-column"),
-        # Split-major windowed grids of more KV heads keep every slot.
+        # Split-major windowed grids of two or more KV heads keep every slot.
         pytest.param(8, 32, 0, 128, False, id="eight-heads-window"),
+        pytest.param(2, 32, 0, 1001, False, id="two-heads-window"),
     ],
 )
 def test_pa_decode_gfx950_trimmed_grid(
@@ -3130,6 +3131,7 @@ def test_pa_decode_gfx950_trimmed_grid(
             kv_heads,
             trimmed_traits.query_splits,
             trimmed_traits.SPLIT_MAJOR,
+            window,
         )
         == trimmed
     )

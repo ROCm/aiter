@@ -185,7 +185,12 @@ def max_tiles_per_task(num_seqs, work_capacity, num_partitions, max_context_leng
 
 
 def gfx950_trims_grid(
-    grid_slots, work_capacity, num_kv_heads, query_splits, split_major
+    grid_slots,
+    work_capacity,
+    num_kv_heads,
+    query_splits,
+    split_major,
+    sliding_window=0,
 ) -> bool:
     """Whether a gfx950 tile launch keeps only ``grid_slots`` of the plan slots.
 
@@ -194,15 +199,22 @@ def gfx950_trims_grid(
     keep the XCD of its slot, and no head or split queues behind empty slots.
     A grid of one KV head and one split keeps every slot: its empty slots
     dispatch last and cost nothing. Split-major grids of more than two KV
-    heads keep every slot too: their heads and splits already dispatch first,
-    and slot-major over a few slots packs them onto a few XCDs (windowed
-    single-sequence decode with 8 KV heads ran 3-8% slower trimmed: one
-    query split with warm KV, two with cold KV).
+    heads, and windowed split-major grids of two, keep every slot too: their
+    heads and splits already dispatch first, and slot-major over a few slots
+    packs them onto a few XCDs (windowed single-sequence decode with 8 KV
+    heads ran 3-8% slower trimmed: one query split with warm KV, two with
+    cold KV; windowed single-sequence MTP with 2 KV heads 4-9% slower with
+    cold KV). Windowed query splits of one KV head gain trimmed (1.01-1.13x
+    with cold KV).
     """
     return (
         grid_slots < work_capacity
         and num_kv_heads * query_splits > 1
-        and (not split_major or num_kv_heads <= 2)
+        and (
+            not split_major
+            or num_kv_heads == 1
+            or (num_kv_heads == 2 and sliding_window == 0)
+        )
     )
 
 
@@ -884,7 +896,12 @@ class PaDecodeSchedule:
             is_gfx950
             and grid_slots is not None
             and gfx950_trims_grid(
-                grid_slots, work_capacity, num_kv_heads, query_splits, split_major
+                grid_slots,
+                work_capacity,
+                num_kv_heads,
+                query_splits,
+                split_major,
+                sliding_window,
             )
         )
         if trimmed_grid:
