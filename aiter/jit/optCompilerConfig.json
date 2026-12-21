@@ -57,7 +57,8 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "'-ffast-math'",
-            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'"
+            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'",
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
