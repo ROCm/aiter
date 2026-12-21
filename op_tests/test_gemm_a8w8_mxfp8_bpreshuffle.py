@@ -1062,8 +1062,9 @@ def opus_raw_launch(family, a, b, y, x_scale, w_scale, workspace, kid, split_k):
     from aiter.ops.opus import gemm_op_a8w8 as opus_mod
 
     launch = getattr(opus_mod, OPUS_LAUNCHERS[family])
+    a, b, y = (t if t.dim() == 3 else t[None] for t in (a, b, y))  # 3D: a batch
     try:
-        launch(a[None], b[None], y[None], x_scale, w_scale, workspace, kid, split_k)
+        launch(a, b, y, x_scale, w_scale, workspace, kid, split_k)
         torch.cuda.synchronize()
     except RuntimeError as e:
         return str(e)
@@ -1175,6 +1176,50 @@ def check_opus_raw_split_k():
                 ),
             }
         )
+    return rows
+
+
+def check_opus_raw_entry():
+    """The entry points called directly on what the Python wrappers never pass,
+    an "np" kid of both families: an int8 scale (one byte, but not e8m0) is
+    refused, and so is a batch past the 65536 that grid.z holds
+    (hipDeviceProp_t::maxGridSize), which itself runs. A refused call launches
+    nothing: Y, NaN before it, is still NaN."""
+    rows = []
+    limit, m, n, k = 65536, 1, 16, 256
+    for family in (PLAIN, BPRESHUFFLE):
+        kid, inst = next(
+            (kid, inst)
+            for kid, inst in sorted(opus_registry(family).items())
+            if inst.co_variant == "np"
+        )
+        for case, batch, int8, refusal in (
+            ("int8 x_scale", 1, 0, "x_scale must be e8m0 or uint8"),
+            ("int8 w_scale", 1, 1, "w_scale must be e8m0 or uint8"),
+            (f"batch {limit}", limit, None, None),
+            (f"batch {limit + 1}", limit + 1, None, f"needs batch <= {limit}"),
+        ):
+            # A differs per batch; B is all ones (its own weight shuffle) and
+            # the scales are 2^0: every Y[b, 0, :] is the sum of A[b, 0, :].
+            a = (torch.randint(-4, 5, (batch, m, k)) / 4).to(dtypes.fp8)
+            b = torch.ones(1, 1, 1).to(dtypes.fp8).expand(batch, n, k).contiguous()
+            scales = [
+                torch.full((batch * r, k // 32), 127, dtype=torch.uint8) for r in (m, n)
+            ]
+            if int8 is not None:
+                scales[int8] = scales[int8].view(torch.int8)
+            y = torch.full((batch, m, n), float("nan"), dtype=dtypes.bf16)
+            got = opus_raw_launch(family, a, b, y, *scales, None, kid, 0)
+            what = f"{inst.name} called directly, {case}"
+            if refusal is None:
+                ref = a.float().sum(-1, keepdim=True).to(dtypes.bf16)
+                assert got is None and bool((y == ref).all()), f"{what}: {got}"
+            else:
+                assert got is not None and refusal in got, f"{what} not refused: {got}"
+                assert bool(y.isnan().all()), f"{what}: refused, but Y was written"
+            rows.append(
+                {"kernel": inst.name, "case": case, "refused": refusal is not None}
+            )
     return rows
 
 
@@ -2310,6 +2355,7 @@ def main():
     summarize(
         "OPUS MXFP8 1x32 split-K launchers called directly", check_opus_raw_split_k()
     )
+    summarize("OPUS MXFP8 1x32 entry points called directly", check_opus_raw_entry())
     summarize(
         "gemm_a8w8_mxfp8_opus",
         [

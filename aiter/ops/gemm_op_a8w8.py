@@ -3484,8 +3484,11 @@ _MXFP8_TUNED_KEYS = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
 def _opus_mxfp8_kid(M: int, N: int, K: int, kernel_name: str, split_k: int = 0):
     """Local kid serving a libtype "opus" row that names the OPUS
     a8w8_mxfp8_bpreshuffle instance ``kernel_name``, or None when it does not
-    run (M, N, K) with ``split_k``."""
-    from csrc.opus_gemm.opus_gemm_common import get_registry
+    run (M, N, K) with ``split_k`` or its .co image is not installed."""
+    from csrc.opus_gemm.opus_gemm_common import (
+        a8w8_mxfp8_bpreshuffle_co_kernels_declared,
+        get_registry,
+    )
 
     from .opus.gemm_op_a8w8 import a8w8_mxfp8_kid_runs
 
@@ -3493,6 +3496,12 @@ def _opus_mxfp8_kid(M: int, N: int, K: int, kernel_name: str, split_k: int = 0):
     for kid, inst in kids.items():
         if inst.name == kernel_name:
             return kid if a8w8_mxfp8_kid_runs(inst, M, N, K, split_k) else None
+    # A declared kid that is not in the registry has no .co image on this install.
+    if any(
+        inst.name == kernel_name
+        for inst in a8w8_mxfp8_bpreshuffle_co_kernels_declared.values()
+    ):
+        return None
     raise ValueError(f"Invalid tuned OPUS kernel {kernel_name}")
 
 

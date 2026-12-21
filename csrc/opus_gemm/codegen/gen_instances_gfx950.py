@@ -3935,7 +3935,9 @@ def gen_a8w8_mxfp8_co_instance(
     kargs.grid_blocks = tiles < cus ? tiles : cus;
     const dim3 grid(kargs.grid_blocks);"""
         else:  # one tile per block: (tiles per batch, 1, batch)
-            mode_code += """
+            mode_code += f"""
+    // grid.z holds the batch: within hipDeviceProp_t::maxGridSize.
+    AITER_CHECK(batch <= 65536, "{k.name}: launch grid needs batch <= 65536 (batch=", batch, ")");
     const dim3 grid(tiles / batch, 1, batch);"""
     if overlap:
         # Any M, N >= 8 (one 16-byte C store) and K: the kernel rewrites the 16-byte chunks its copies cannot load
@@ -4016,8 +4018,10 @@ void
     AITER_CHECK(operand_fits(b_t, N, {k.B_N}, w_scale.size(-1)), "{k.name}: B N=", N, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
     static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
-    if (!kKernels[layout])
+    static std::once_flag kLoaded[4];                // once per layout, whichever host thread launches it first
+    std::call_once(kLoaded[layout], [&] {{
         kKernels[layout] = &opus_gfx950_co::co_kernel(kImages[layout], std::string(kImages[layout]) + ".co", "gfx950/{co_dir}");
+    }});
 
     {kargs_name} kargs{{}};
     kargs.ptr_a = XQ.data_ptr();

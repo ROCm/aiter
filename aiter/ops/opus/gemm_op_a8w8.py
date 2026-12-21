@@ -967,9 +967,9 @@ def _a8w8_mxfp8_workspace_bytes(instance, M: int, N: int, split_k: int) -> int:
 def _a8w8_mxfp8_plan(instance, M: int, N: int, K: int, split_k: int, cu_num: int):
     """(ABI split_k, fp32 workspace elements; 0 = none) of one launch. Split-K
     kids with split_k = 0 take the largest S in {8, 4, 2} with tiles * S <= CUs,
-    K % (S * 256) == 0 and a workspace under 4 GiB. S > 1 needs fp32 partials
-    [S][padded_M][padded_N], summed into Y by splitk_reduce_kernel; the launcher
-    checks split_k / K / the workspace size."""
+    M <= 65535, K % (S * 256) == 0 and a workspace under 4 GiB. S > 1 needs fp32
+    partials [S][padded_M][padded_N], summed into Y by splitk_reduce_kernel; the
+    launcher checks split_k / M / K / the workspace size."""
     if instance.co_variant != "sk":
         return split_k, 0
     padded_m = -(-M // instance.B_M) * instance.B_M
@@ -980,6 +980,7 @@ def _a8w8_mxfp8_plan(instance, M: int, N: int, K: int, split_k: int, cu_num: int
             s
             for s in (8, 4, 2)
             if tiles * s <= cu_num
+            and M <= _MXFP8_SPLITK_MAX_M
             and K % (s * _MXFP8_K_ALIGN) == 0
             and _a8w8_mxfp8_workspace_bytes(instance, M, N, s) <= (1 << 32) - 1
         ),
@@ -1031,9 +1032,19 @@ def _launch_a8w8_mxfp8_gemm(
     m, k = XQ.shape
     n = WQ.shape[0]
     abi_split_k, ws_numel = _a8w8_mxfp8_plan(instance, m, n, k, int(split_k), cu_num)
-    if ws_numel and workspace is None:
-        workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
     direction = _mxfp8_direction(XQ, WQ)
+    if ws_numel and workspace is None:
+        # The kid's launcher refuses these too, but only after this allocation
+        # (up to 4 GiB of partials).
+        if direction is None or not a8w8_mxfp8_kid_runs(
+            instance, m, n, k, abi_split_k, direction
+        ):
+            raise ValueError(
+                f"OPUS {family} kid {resolved_kid} ({instance.name}) does not run "
+                f"M={m}, N={n}, K={k} with split_k={abi_split_k} on XQ strides "
+                f"{tuple(XQ.stride())} / WQ strides {tuple(WQ.stride())}"
+            )
+        workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
     prepend = direction is not None and _a8w8_mxfp8_k_prepend(
         instance, direction, m, n, k
     )

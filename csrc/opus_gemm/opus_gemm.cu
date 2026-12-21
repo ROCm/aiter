@@ -577,7 +577,8 @@ static void opus_gemm_a8w8_mxfp8_run(
   AITER_CHECK(K > 0, entry, ": K must be positive (got K=", K, ")");
   const int64_t groups_k = (K + 31) / 32;
   auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
-    AITER_CHECK(s.element_size() == 1, entry, ": ", name, " must be e8m0 (1 byte)");
+    AITER_CHECK(s.dtype() == AITER_DTYPE_fp8_e8m0 || s.dtype() == AITER_DTYPE_u8,
+                entry, ": ", name, " must be e8m0 or uint8, got ", AiterDtype_to_str(s.dtype()));
     AITER_CHECK((s.dim() == 2 && s.size(0) == batch * rows) ||
                     (s.dim() == 3 && s.size(0) == batch && s.size(1) == rows),
                 entry, ": ", name, " must be [batch * ", rows, ", K/32] or [batch, ",
