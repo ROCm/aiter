@@ -23,6 +23,7 @@ from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
     qblock_programs,
+    qq_bias_is_3d,
 )
 
 # gfx1250
@@ -349,6 +350,7 @@ def gfx950_gluon_supported(
     softcap: float = 0.0,
     use_alibi_slopes: bool = False,
     use_qq_bias: bool = False,
+    qq_bias_3d: bool = False,
     sliding_window: int = 0,
 ) -> bool:
     """Return True if `unified_attention` runs these arguments on the gfx950 Gluon kernel.
@@ -364,8 +366,10 @@ def gfx950_gluon_supported(
             shuffled_kv_cache is True.
         softcap (float): Softcap of the call. The Gluon kernel supports only 0.
         use_alibi_slopes (bool): True if the call gives alibi_slopes.
-        use_qq_bias (bool): True if the call gives qq_bias. Admitted for a bf16 q and KV
-            cache without a sliding window or shuffled KV cache.
+        use_qq_bias (bool): True if the call gives qq_bias.
+        qq_bias_3d (bool): True if qq_bias is a per-request [num_seqs, Q, Q] bias. Only
+            that form is admitted, for a bf16 q and KV cache without a sliding window
+            or shuffled KV cache.
         sliding_window (int): Keys a row can see, 1 + window_size[0]; 0 or less when off.
 
     Returns:
@@ -387,7 +391,8 @@ def gfx950_gluon_supported(
         and (
             not use_qq_bias
             or (
-                q_dtype == torch.bfloat16
+                qq_bias_3d
+                and q_dtype == torch.bfloat16
                 and kv_cache_dtype == q_dtype
                 and not shuffled_kv_cache
                 and sliding_window <= 0
@@ -476,6 +481,7 @@ def unified_attention_gluon_supported(
     softcap: float = 0.0,
     use_alibi_slopes: bool = False,
     use_qq_bias: bool = False,
+    qq_bias_3d: bool = False,
     v_cache_dtype: torch.dtype | None = None,
     all_decode: bool = False,
     sliding_window: bool = False,
@@ -494,6 +500,8 @@ def unified_attention_gluon_supported(
         softcap (float): Softcap of the call.
         use_alibi_slopes (bool): True if the call gives alibi_slopes.
         use_qq_bias (bool): True if the call gives qq_bias.
+        qq_bias_3d (bool): True if qq_bias is a per-request [num_seqs, Q, Q] bias. Read on
+            gfx950, which runs only that form on Gluon.
         v_cache_dtype (torch.dtype | None): Dtype of the V cache. Default: kv_cache_dtype.
         all_decode (bool): True if every sequence of the call has one query
             (max_seqlen_q == 1). Read on gfx1250 only.
@@ -555,6 +563,7 @@ def unified_attention_gluon_supported(
             softcap=softcap,
             use_alibi_slopes=use_alibi_slopes,
             use_qq_bias=use_qq_bias,
+            qq_bias_3d=qq_bias_3d,
             sliding_window=sliding_window,
         )
     return False
@@ -573,6 +582,7 @@ def _gfx950_gluon_supported(params: _UAParams):
         softcap=params.softcap,
         use_alibi_slopes=params.use_alibi_slopes,
         use_qq_bias=params.use_qq_bias,
+        qq_bias_3d=qq_bias_is_3d(params),
         sliding_window=params.sliding_window,
     )
 
@@ -764,18 +774,13 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
+    route = get_unified_attention_config("kv_split", params, backend=backend)
+    qq_bias_gate_div = route.get("USE_2D_QQB_PRGM_GATE_DIV")
     if (
-        params.use_qq_bias
-        and DEVICE_ARCH == "gfx950"
-        and params.head_size >= 128
-        and params.max_seqlen_q >= 2
-        and (params.max_seqlen_q >= 3 or params.head_size >= 256)
-        and params.max_seqlen_q <= 32
-        and qblock_programs(params) >= params.target_num_prgms // 2
+        qq_bias_gate_div
+        and qblock_programs(params) >= params.target_num_prgms // qq_bias_gate_div
     ):
         return True
-
-    route = get_unified_attention_config("kv_split", params, backend=backend)
     max_seqlen_k_2d = route.get("USE_2D_MAX_SEQLEN_K", 512)
     gate_div = route.get("USE_2D_PRGM_GATE_DIV", 1)
     gate = params.target_num_prgms // gate_div
@@ -1556,7 +1561,7 @@ def _unified_attention_3d_triton(
     config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
     assert config["BLOCK_Q"] >= 1
     if (
-        params.use_qq_bias
+        qq_bias_is_3d(params)
         and not (params.shuffled_kv_cache or params.sliding_window > 0)
         and split_min_tiles is not None
         and triton.cdiv(params.max_seqlen_k, NUM_SEGMENTS * TILE_SIZE)

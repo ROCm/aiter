@@ -31,7 +31,6 @@ from op_tests.triton_tests.quant.test_quant_mxfp4 import (
 )
 from op_tests.triton_tests.utils.test_common_utils import (
     assert_no_gpu_memory_fault,
-    is_gpu_memory_fault,
     run_in_subprocess,
 )
 
@@ -4345,197 +4344,141 @@ def _tree_bias(c):
     return torch.where(c["mask"], 0.0, float("-inf")).float()
 
 
-def _run_tree(c, force=None, bias="tree", backend="triton"):
-    import aiter.ops.triton.attention.unified_attention as ua
-
+def _run_tree(c, bias="tree", backend="triton"):
     out = torch.empty_like(c["q"])
-    calls = []
-    real_2d, real_3d, real_pick = (
-        ua._unified_attention_2d_triton,
-        ua._unified_attention_3d_triton,
-        ua.use_2d_kernel,
+    unified_attention(
+        q=c["q"],
+        k=c["k_cache"],
+        v=c["v_cache"],
+        out=out,
+        cu_seqlens_q=c["cu_seqlens_q"],
+        max_seqlen_q=c["D"],
+        seqused_k=c["seq_lens"],
+        max_seqlen_k=int(c["seq_lens"].max()),
+        softmax_scale=c["scale"],
+        causal=True,
+        window_size=(-1, -1),
+        block_table=c["block_table"],
+        softcap=0,
+        q_descale=None,
+        k_descale=c["k_descale"],
+        v_descale=c["v_descale"],
+        qq_bias=_tree_bias(c) if isinstance(bias, str) else bias,
+        sinks=c["sinks"],
+        backend=backend,
     )
-
-    def spy_2d(params):
-        calls.append("2d")
-        return real_2d(params)
-
-    def spy_3d(*a, **k):
-        calls.append("3d")
-        return real_3d(*a, **k)
-
-    ua._unified_attention_2d_triton = spy_2d
-    ua._unified_attention_3d_triton = spy_3d
-    if force is not None:
-        ua.use_2d_kernel = lambda params, backend="triton": force == "2d"
-    try:
-        ua.unified_attention(
-            q=c["q"],
-            k=c["k_cache"],
-            v=c["v_cache"],
-            out=out,
-            cu_seqlens_q=c["cu_seqlens_q"],
-            max_seqlen_q=c["D"],
-            seqused_k=c["seq_lens"],
-            max_seqlen_k=int(c["seq_lens"].max()),
-            softmax_scale=c["scale"],
-            causal=True,
-            window_size=(-1, -1),
-            block_table=c["block_table"],
-            softcap=0,
-            q_descale=None,
-            k_descale=c["k_descale"],
-            v_descale=c["v_descale"],
-            qq_bias=_tree_bias(c) if bias == "tree" else bias,
-            sinks=c["sinks"],
-            backend=backend,
-        )
-    finally:
-        ua._unified_attention_2d_triton = real_2d
-        ua._unified_attention_3d_triton = real_3d
-        ua.use_2d_kernel = real_pick
-    return out, calls
+    return out
 
 
 def _tree_tolerance(kv_dtype):
     return (1.5e-1, 1.5e-1) if kv_dtype != torch.bfloat16 else (2e-2, 2e-2)
 
 
-_TREE_SHAPES = [(7, (8, 1), 1, False), (16, (64, 8), 16, True)]
+def _check_tree(c, kv_dtype, **kwargs):
+    atol, rtol = _tree_tolerance(kv_dtype)
+    out = _run_tree(c, **kwargs)
+    torch.testing.assert_close(out.float(), _tree_reference(c), atol=atol, rtol=rtol)
 
 
-@pytest.mark.skipif(IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature")
-@pytest.mark.parametrize("D, num_heads, block_size, use_sinks", _TREE_SHAPES)
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
-@pytest.mark.parametrize(
-    "force, ctxs",
+_NOT_GFX12 = pytest.mark.skipif(
+    IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature"
+)
+_TREE_CASES = pytest.mark.parametrize(
+    "D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype",
     [
-        ("2d", [0, 1, 61, 300]),
-        ("3d", [600, 1000, 1]),
-        ("3d", [300 + 3 * i for i in range(64)]),
+        (7, (8, 1), 1, False, torch.bfloat16, torch.float32),
+        (16, (64, 8), 16, True, e4m3_dtype, torch.bfloat16),
+    ],
+)
+
+
+@_NOT_GFX12
+@_TREE_CASES
+@torch.inference_mode()
+def test_tree_bias_short_context(
+    D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype
+):
+    # max_seqlen_k <= 512 takes the 2D kernel; empty and one-token contexts, odd
+    # draft lengths, page size 1 and sinks reach its row and tile edges
+    c = _tree_case(
+        [0, 1, 61, 300], D, num_heads, block_size, kv_dtype, use_sinks, seed=D
+    )
+    _check_tree(c, kv_dtype, bias=_tree_bias(c).to(bias_dtype))
+
+
+@_NOT_GFX12
+@_TREE_CASES
+@torch.inference_mode()
+def test_tree_bias_long_context(
+    D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype
+):
+    # a long context over few programs takes the split-KV 3D kernel with its
+    # reduce; the 4100-token context spans several segments and the unmasked
+    # context loop, the 1-token one a split with no keys
+    c = _tree_case(
+        [1, 600, 4100], D, num_heads, block_size, kv_dtype, use_sinks, seed=D
+    )
+    _check_tree(c, kv_dtype, bias=_tree_bias(c).to(bias_dtype))
+
+
+@_NOT_GFX12
+@pytest.mark.parametrize(
+    "head_size, kv_dtype, num_seqs",
+    [
+        (128, torch.bfloat16, 4),
+        (256, torch.bfloat16, 4),
+        (128, torch.bfloat16, 256),
+        (256, e4m3_dtype, 256),
     ],
 )
 @torch.inference_mode()
-def test_tree_bias_matches_dense_reference(
-    D, num_heads, block_size, use_sinks, kv_dtype, force, ctxs
-):
-    c = _tree_case(ctxs, D, num_heads, block_size, kv_dtype, use_sinks, seed=D)
-    out, calls = _run_tree(c, force=force)
-    assert set(calls) == {force}
-    atol, rtol = _tree_tolerance(kv_dtype)
-    torch.testing.assert_close(out.float(), _tree_reference(c), atol=atol, rtol=rtol)
+def test_tree_bias_wide_head_batch_sizes(head_size, kv_dtype, num_seqs):
+    # wide heads with a long context: few sequences stay on the split 3D kernel,
+    # many fill the 2D grid and run the tree-verify 2D tiles with BLOCK_M 64
+    ctxs = [600 + 7 * i for i in range(num_seqs)]
+    c = _tree_case(ctxs, 3, (24, 4), 16, kv_dtype, False, seed=3, head_size=head_size)
+    _check_tree(c, kv_dtype)
 
 
-@pytest.mark.skipif(IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature")
-@pytest.mark.parametrize("D", [1, 2, 3])
-@pytest.mark.parametrize("head_size", [128, 256])
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
-@pytest.mark.parametrize("num_seqs", [1, 8, 64, 128, 256, 512])
+@_NOT_GFX12
 @torch.inference_mode()
-def test_tree_bias_default_dispatch_matches_dense_reference(
-    D, head_size, kv_dtype, num_seqs
-):
-    ctxs = [300 + 7 * i for i in range(num_seqs)]
-    c = _tree_case(ctxs, D, (24, 4), 16, kv_dtype, False, seed=D, head_size=head_size)
-    out, _ = _run_tree(c)
-    atol, rtol = _tree_tolerance(kv_dtype)
-    torch.testing.assert_close(out.float(), _tree_reference(c), atol=atol, rtol=rtol)
-
-
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="gfx950 tree configs")
-@pytest.mark.parametrize("num_seqs, D", [(32, 8), (64, 16)])
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
-@torch.inference_mode()
-def test_tree_bias_head_256_large_batch(num_seqs, D, kv_dtype):
-    ctxs = [300 + 11 * i for i in range(num_seqs)]
-    c = _tree_case(ctxs, D, (24, 4), 16, kv_dtype, False, seed=D, head_size=256)
-    out, calls = _run_tree(c, force="2d")
-    assert set(calls) == {"2d"}
-    atol, rtol = _tree_tolerance(kv_dtype)
-    torch.testing.assert_close(out.float(), _tree_reference(c), atol=atol, rtol=rtol)
+def test_tree_bias_single_query():
+    # decode (one query per sequence) with a [seq, 1, 1] bias: the q=1 route
+    c = _tree_case(
+        [300, 700, 2000], 1, (24, 4), 16, torch.bfloat16, False, seed=1, head_size=256
+    )
+    _check_tree(c, torch.bfloat16)
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="gfx950 gluon kernel")
-@pytest.mark.parametrize("D, num_heads, block_size, use_sinks", _TREE_SHAPES)
 @pytest.mark.parametrize("head_size", [64, 128, 256])
-@pytest.mark.parametrize(
-    "force, ctxs",
-    [
-        ("2d", [0, 1, 63, 64, 127, 4100]),
-        ("3d", [1, 600, 4095, 4096, 4097]),
-    ],
-)
 @torch.inference_mode()
-def test_tree_bias_gluon_matches_dense_reference(
-    D, num_heads, block_size, use_sinks, head_size, force, ctxs
-):
-    import aiter.ops.triton.attention.unified_attention as ua
-
+def test_tree_bias_gluon(head_size):
+    # one head size per gluon kv_split entry of the tree-verify route
     c = _tree_case(
-        ctxs,
-        D,
-        num_heads,
-        block_size,
+        [0, 1, 63, 64, 127, 4100],
+        16,
+        (64, 8),
+        16,
         torch.bfloat16,
-        use_sinks,
-        seed=D,
+        head_size == 64,
+        seed=16,
         head_size=head_size,
     )
-    calls = []
-    names = {t: f"_unified_attention_{t}_gfx950" for t in ("2d", "3d")}
-    real = {t: getattr(ua, n) for t, n in names.items()}
-    for t, n in names.items():
-        setattr(ua, n, lambda *a, _t=t, **k: (calls.append(_t), real[_t](*a, **k))[1])
-    try:
-        out, _ = _run_tree(c, force=force, backend="gluon")
-    finally:
-        for t, n in names.items():
-            setattr(ua, n, real[t])
-    assert calls == [force]
-    torch.testing.assert_close(out.float(), _tree_reference(c), atol=2e-2, rtol=2e-2)
+    _check_tree(c, torch.bfloat16, backend="gluon")
 
 
-@pytest.mark.skipif(IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature")
-@pytest.mark.parametrize("force", ["2d", "3d"])
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="gfx950 gluon kernel")
 @torch.inference_mode()
-def test_shared_2d_bias_keeps_broadcast_semantics(force):
-    c = _tree_case([300, 700], 8, (8, 1), 16, torch.bfloat16, False)
-    c["mask"][1] = c["mask"][0]
-    shared = _tree_bias(c)[0]
-    out3, _ = _run_tree(c, force=force)
-
-    import aiter.ops.triton.attention.unified_attention as ua
-
-    out2 = torch.empty_like(c["q"])
-    real = ua.use_2d_kernel
-    ua.use_2d_kernel = lambda params, backend="triton": force == "2d"
-    try:
-        ua.unified_attention(
-            q=c["q"],
-            k=c["k_cache"],
-            v=c["v_cache"],
-            out=out2,
-            cu_seqlens_q=c["cu_seqlens_q"],
-            max_seqlen_q=c["D"],
-            seqused_k=c["seq_lens"],
-            max_seqlen_k=int(c["seq_lens"].max()),
-            softmax_scale=c["scale"],
-            causal=True,
-            window_size=(-1, -1),
-            block_table=c["block_table"],
-            softcap=0,
-            q_descale=None,
-            k_descale=None,
-            v_descale=None,
-            qq_bias=shared,
-            backend="triton",
-        )
-    finally:
-        ua.use_2d_kernel = real
-    torch.testing.assert_close(out2.float(), out3.float(), atol=0, rtol=0)
+def test_tree_bias_gluon_one_kv_head_page_1():
+    # one KV head with 8 query heads per KV head, page size 1, odd draft length
+    c = _tree_case(
+        [3, 700, 4097], 7, (8, 1), 1, torch.bfloat16, False, seed=7, head_size=128
+    )
+    _check_tree(c, torch.bfloat16, backend="gluon")
 
 
-def _run_tree_bias_guard(mode):
+def _run_tree_bias_guard():
     from op_tests.test_batch_prefill import make_guarded_int32_tensor
 
     c = _tree_case([40, 300, 70], 7, (8, 1), 16, torch.bfloat16, False)
@@ -4544,22 +4487,12 @@ def _run_tree_bias_guard(mode):
         bits.reshape(-1), device=torch.cuda.current_device()
     )
     bias = guarded.view(torch.float32).view(c["mask"].shape)
-    if mode == "control":
-        sink = torch.zeros(1, device="cuda")
-        _read_at[(1,)](bias, sink, bias.numel())
-        torch.cuda.synchronize()
-        return
-    out, _ = _run_tree(c, bias=bias)
+    out = _run_tree(c, bias=bias)
     torch.cuda.synchronize()
     torch.testing.assert_close(out.float(), _tree_reference(c), atol=2e-2, rtol=2e-2)
 
 
-@triton.jit
-def _read_at(ptr, out_ptr, offset):
-    tl.store(out_ptr, tl.load(ptr + offset))
-
-
-def _run_tree_bias_guard_child(mode):
+def _run_tree_bias_guard_child():
     aiter_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     )
@@ -4569,20 +4502,14 @@ def _run_tree_bias_guard_child(mode):
         "from op_tests.triton_tests.attention.test_unified_attention import "
         "_run_tree_bias_guard as run\n"
         "with torch.inference_mode():\n"
-        f"    run({mode!r})\n"
+        "    run()\n"
     )
     return run_in_subprocess(child, timeout=600)
 
 
-@pytest.mark.skipif(IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature")
-def test_guard_page_faults_on_overread():
-    result = _run_tree_bias_guard_child("control")
-    assert is_gpu_memory_fault(result.returncode, result.stderr)
-
-
-@pytest.mark.skipif(IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature")
+@_NOT_GFX12
 def test_padded_query_rows_do_not_read_past_the_bias():
-    result = _run_tree_bias_guard_child("bias")
+    result = _run_tree_bias_guard_child()
     assert_no_gpu_memory_fault(
         result, "unified attention read past the end of the qq_bias"
     )

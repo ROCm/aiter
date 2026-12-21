@@ -799,7 +799,10 @@ class AttentionProgram:
                 other=0.0,
             )
         else:
-            qq_bias = tl.zeros([self.cfg.BLOCK_M, self.cfg.TILE_SIZE], dtype=tl.float32)
+            qq_bias = tl.zeros(
+                [self.cfg.BLOCK_M, self.cfg.TILE_SIZE],
+                dtype=self.qq_bias_row_ptrs.dtype.element_ty,
+            )
         return qq_bias
 
     @triton.jit
