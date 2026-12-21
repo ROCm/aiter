@@ -86,6 +86,25 @@ def _kcopy(dst, src):
     torch.mul(src, 1, out=dst)
 
 
+def _storage_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two tensors overlap in device storage bytes."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a0 = a.data_ptr()
+    a1 = (
+        a0
+        + (sum((s - 1) * st for s, st in zip(a.shape, a.stride()) if s > 0) + 1)
+        * a.element_size()
+    )
+    b0 = b.data_ptr()
+    b1 = (
+        b0
+        + (sum((s - 1) * st for s, st in zip(b.shape, b.stride()) if s > 0) + 1)
+        * b.element_size()
+    )
+    return a0 < b1 and b0 < a1
+
+
 @functools.cache
 def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
     """Graph-capturable collective bf16 row gather over hipIpc-mapped arena buffers."""
@@ -747,8 +766,18 @@ class MegaMoeTPBigM:
         if mp == m:
             if gather:
                 # full: (x, topk_weights, topk_ids) of the replicated batch [tp * m] (ar):
-                # every rank quantizes every row itself, no input / routing gather
-                if out is not None and (self.yg8 or (self.ydc and full is not None)):
+                # every rank quantizes every row itself, no input / routing gather.
+                # Direct write to out is only safe when out does not alias x / full[0]
+                # (multi-chunk launches write chunk 0 output before quantizing chunk 1 input).
+                aliases_x = out is not None and (
+                    _storage_overlaps(out, x)
+                    or (full is not None and _storage_overlaps(out, full[0]))
+                )
+                if (
+                    out is not None
+                    and not aliases_x
+                    and (self.yg8 or (self.ydc and full is not None))
+                ):
                     return self._moe(
                         x, topk_weights, topk_ids, out, None, local, gather, full
                     )
@@ -758,6 +787,10 @@ class MegaMoeTPBigM:
                 if out is not None:
                     _kcopy(out, ya)
                 return ya if out is None else out
+            if out is not None and tail is None and _storage_overlaps(out, x):
+                ya = self._moe(x, topk_weights, topk_ids, None, None, local)
+                _kcopy(out, ya)
+                return out
             return self._moe(x, topk_weights, topk_ids, out, tail, local)
         # one set of padded buffers (allocated at init, the largest padded size), sliced to mp:
         # rows m..mp of x / tw / ids / res must be zero / no route on every eager or captured launch

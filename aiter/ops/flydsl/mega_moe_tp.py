@@ -203,9 +203,6 @@ class MegaMoeTPConfig:
     # "auto": a16w4 for the batches below a16_max_tokens global tokens (as aiter fused_moe's
     # decode: bf16 activations), a4w4 for the rest (and the big-M path)
     act_dtype: str = "fp4"
-    # optional GEMM1->GEMM2 intermediate format for big-M (None: match act_dtype; "fp4" with
-    # act_dtype="fp8" quantizes the intermediate to MXFP4 for 16-cycle FP4xFP4 GEMM2)
-    h_dtype: str | None = None
     a16_max_tokens: int = 256
     lb_min: int | None = None
     lb_mt: int | str | None = None
@@ -222,6 +219,9 @@ class MegaMoeTPConfig:
     # max_local_tokens is an upper bound: without a big-M path, lowered to what the small
     # engine holds (MegaMoeTP.max_local_tokens) instead of raising
     fit_max_local: bool = False
+    # optional GEMM1->GEMM2 intermediate format for big-M ("auto"/None: match act_dtype;
+    # "fp4" with act_dtype="fp8" quantizes the intermediate to MXFP4 for 16-cycle GEMM2)
+    h_dtype: str = "auto"
 
 
 class MegaMoeTP:
@@ -254,7 +254,7 @@ class MegaMoeTP:
         act = cfg.activation.name.lower()
         if cfg.comm_mode not in COMM_MODES:
             raise ValueError(f"MegaMoeTP: unknown comm_mode {cfg.comm_mode!r}")
-        if cfg.h_dtype not in (None, "fp4", "fp8"):
+        if cfg.h_dtype not in ("auto", None, "fp4", "fp8"):
             raise ValueError(f"MegaMoeTP: unknown h_dtype {cfg.h_dtype!r}")
         if cfg.h_dtype == "fp8" and cfg.act_dtype != "fp8":
             raise ValueError(

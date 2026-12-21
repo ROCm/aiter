@@ -1259,11 +1259,37 @@ def test_bigm_prepare_tp1_ar(monkeypatch, rep_rows):
 
 
 def test_bigm_h_dtype_validation_and_lds(monkeypatch):
+    import dataclasses
+
     from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
     from aiter.ops.flydsl.kernels.mega_moe_tp.gemm import bigm_lds
 
     _patch_bigm_cpu(monkeypatch, world_size=4)
     w = torch.zeros(1, dtype=torch.uint8)
+    # h_dtype must sit at the end of MegaMoeTPConfig (default "auto") so positional callers
+    # passing a16_max_tokens keep working.
+    fields = [f.name for f in dataclasses.fields(legacy.MegaMoeTPConfig)]
+    assert fields[-1] == "h_dtype"
+    pos_cfg = legacy.MegaMoeTPConfig(
+        0,
+        4,
+        512,
+        512,
+        33,
+        5,
+        128,
+        ActivationType.Silu,
+        None,
+        None,
+        None,
+        "ag_rs",
+        "bf16",
+        "auto",
+        "dynamic",
+        "fp4",
+        512,
+    )
+    assert pos_cfg.a16_max_tokens == 512 and pos_cfg.h_dtype == "auto"
     for bad_h, act in (("fp16", "fp8"), ("fp8", "fp4")):
         cfg = legacy.MegaMoeTPConfig(
             rank=0,
@@ -1350,8 +1376,30 @@ def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
     )
     assert fn_h8 is not fn_h4
 
+    # Explicit AITER_BIGM_I8R=1 must fail fast when LA staging cannot fit the row scales.
+    with pytest.raises(ValueError, match="AITER_BIGM_I8R=1"):
+        compile_bigm_kernel(
+            4096,
+            256,
+            32,
+            4,
+            4,
+            1,
+            1e-6,
+            True,
+            float("inf"),
+            NAB=2,
+            opts=(("AITER_BIGM_I8R", "1"),),
+            tailq=0,
+            act="silu",
+            a8=True,
+            rg=64,
+            dev=0,
+        )
+
     # comm_dtype="fp8" + ar_gather="auto" enables YG8 without matching _int8 CSV rows
-    # and writes directly into caller out= (skipping _kcopy) on PAD-aligned ar batches.
+    # and writes directly into caller out= (skipping _kcopy) on PAD-aligned ar batches
+    # when out does not overlap x/full[0], falling back to internal YG8 + _kcopy when it does.
     _patch_bigm_cpu(monkeypatch, world_size=4)
     cfg = legacy.MegaMoeTPConfig(
         rank=0,
@@ -1371,20 +1419,36 @@ def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
     bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
     assert bigm.yg8 and not bigm.comm_int8
     seen_out, kcopy_called = [], []
-    monkeypatch.setattr(bc, "_kcopy", lambda dst, src: kcopy_called.append(True))
+    internal = torch.empty((256, 512), dtype=torch.bfloat16)
+    monkeypatch.setattr(bc, "_kcopy", lambda dst, src: kcopy_called.append((dst, src)))
     monkeypatch.setattr(
         bigm,
         "_moe",
         lambda x, tw, ids, out, tail, local, gather=False, full=None: (
-            seen_out.append(out) or out
+            seen_out.append(out) or (internal if out is None else out)
         ),
     )
     x = torch.zeros((64, 512), dtype=torch.bfloat16)
     tw = torch.zeros((64, 5), dtype=torch.float32)
     ids = torch.zeros((64, 5), dtype=torch.int32)
+    x_full = torch.zeros((256, 512), dtype=torch.bfloat16)
     out = torch.empty((256, 512), dtype=torch.bfloat16)
-    ret = bigm.moe(x, tw, ids, out=out, gather=True, full=(out, tw, ids))
+    ret = bigm.moe(x, tw, ids, out=out, gather=True, full=(x_full, tw, ids))
     assert ret is out and seen_out == [out] and not kcopy_called
+
+    # Overlapping storage (identical or shifted contiguous view of replicated x_full) must
+    # fall back to the internal YG8 output buffer + _kcopy.
+    buf = torch.zeros((260, 512), dtype=torch.bfloat16)
+    x_view, out_shift = buf[:256], buf[2:258]
+    for ov_x, ov_out in ((x_full, x_full), (x_view, out_shift)):
+        seen_out.clear()
+        kcopy_called.clear()
+        ret = bigm.moe(x, tw, ids, out=ov_out, gather=True, full=(ov_x, tw, ids))
+        assert (
+            ret is ov_out
+            and seen_out == [None]
+            and kcopy_called == [(ov_out, internal)]
+        )
 
 
 def test_compile_bigm_kernel_cached_per_device():

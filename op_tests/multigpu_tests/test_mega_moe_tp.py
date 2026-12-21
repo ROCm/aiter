@@ -681,13 +681,22 @@ def _bigm_graph_replay(
     bf16=False,
     tn_local=True,
     a16_ref=False,
+    h4=False,
     rtol=RTOL,
     replays=6,
 ):
     """Capture BigM immediately after prepare() and verify mutated replays vs eager."""
     cases = [
         make_case(
-            shape, wt, ctx, mode, tokens, "random", SEED + tokens + s, a16=a16_ref
+            shape,
+            wt,
+            ctx,
+            mode,
+            tokens,
+            "random",
+            SEED + tokens + s,
+            a16=a16_ref,
+            h4=h4,
         )
         for s in (3, 4, 5)
     ]
@@ -836,9 +845,35 @@ def case_bigm_graph(shape, wt, ctx, S, mode):
             worst,
             _bigm_graph_replay(layer, shape, wt, ctx, mode, pad * ctx.world, replays=3),
         )
-        return worst
     finally:
         layer.close()
+
+    if mode == "ar":
+        # Cover ar_gather="auto" (YG8 direct-out path) under mutated CUDAGraph replay.
+        layer_yg8 = new_layer(
+            shape,
+            wt,
+            ctx,
+            mode,
+            cap,
+            "fp8",
+            ar_gather="auto",
+            bigm_min_tokens=pad * ctx.world,
+        )
+        try:
+            if layer_yg8.bigm_m:
+                layer_yg8.prepare([pad], tail=False, tail_bf16=False)
+                if not layer_yg8.bigm().yg8:
+                    raise CaseFailure("ar_gather='auto' did not enable big-M YG8")
+                worst = max(
+                    worst,
+                    _bigm_graph_replay(
+                        layer_yg8, shape, wt, ctx, mode, pad * ctx.world, replays=4
+                    ),
+                )
+        finally:
+            layer_yg8.close()
+    return worst
 
 
 def case_bigm_a8w4(shape, wt, ctx, S, mode):
@@ -912,27 +947,28 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
     finally:
         layer.close()
 
-    # Opt-in MXFP4 intermediate H (h_dtype="fp4") with A8W4: verify CUDAGraph + accuracy
-    # against an independent a1=bf16, a2=MXFP4 torch oracle.
+    # Opt-in MXFP4 intermediate H (h_dtype="fp4") with A8W4: verify mutated CUDAGraph
+    # replay (NaN-filled out=), bit-exact eager parity, and accuracy against an independent
+    # a1=bf16, a2=MXFP4 torch oracle.
     layer_h4 = new_layer(
         shape, wt, ctx, mode, max_loc, "fp8", act_dtype="fp8", h_dtype="fp4"
     )
     try:
         layer_h4.prepare([m_lo], tail=False, tail_bf16=False)
-        c_h4 = make_case(
-            shape,
-            wt,
-            ctx,
-            mode,
-            m_lo * ctx.world,
-            "random",
-            SEED + 77,
-            a16=True,
-            h4=True,
-        )
-        y_h4 = call(layer_h4, c_h4)
         worst = max(
-            worst, _check_bigm(y_h4, c_h4, RTOL, f"a8w4 h4 M={m_lo * ctx.world}")
+            worst,
+            _bigm_graph_replay(
+                layer_h4,
+                shape,
+                wt,
+                ctx,
+                mode,
+                m_lo * ctx.world,
+                a16_ref=True,
+                h4=True,
+                rtol=RTOL,
+                replays=4,
+            ),
         )
     finally:
         layer_h4.close()
