@@ -81,7 +81,7 @@
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
         "NUM_BUFFERS": 7,
-        "waves_per_eu": 2,
+        "waves_per_eu": 8,
         "cache_modifier": null,
         "NUM_KSPLIT": 4,
         "num_ctas": 1,

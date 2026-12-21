@@ -54,7 +54,7 @@
         "NUM_BUFFERS": 3,
         "waves_per_eu": 6,
         "cache_modifier": null,
-        "NUM_KSPLIT": 8,
+        "NUM_KSPLIT": 14,
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "REGISTER_STORE": 0,
