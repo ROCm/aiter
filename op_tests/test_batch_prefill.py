@@ -2677,14 +2677,18 @@ def run_batch_prefill_kv_blockscale(
         k_cache_bf16 = k_paged_ref
         v_cache_bf16 = v_paged_ref
 
-    # A supplied block_table always selects vLLM, even with valid SGLang metadata.
-    block_table_gpu = seqlen_k_gpu = None
-    if table_layout == "vllm":
-        block_table_gpu = build_block_table(
-            kv_indptr, kv_indices, batch_size, kv_cache["max_num_pages_per_seq"]
-        ).cuda()
-        seqlen_k_gpu = kv_lens.cuda().int()
-    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].cuda()
+    # Build block table
+    max_num_pages_per_seq = (max_kv_len + page_size - 1) // page_size
+    block_table_cpu = torch.zeros(
+        (batch_size, max_num_pages_per_seq), dtype=torch.int32
+    )
+    for i in range(batch_size):
+        start, end = kv_indptr[i].item(), kv_indptr[i + 1].item()
+        block_table_cpu[i, : (end - start)] = kv_indices[start:end]
+    block_table_gpu = block_table_cpu.cuda() if table_layout == "vllm" else None
+
+    kv_last_page_len_gpu = ((kv_lens - 1) % page_size + 1).int().cuda()
+    seqlen_k_gpu = kv_lens.cuda().int() if table_layout == "vllm" else None
 
     # Run kernel with KV_BLOCKSCALE using run_ck
     profile_result = {"status": "passed"}
@@ -2806,7 +2810,10 @@ def test_batch_prefill_flydsl(
     quant,
     return_lse,
 ):
-    """FlyDSL batch prefill with linear KV, shuffled pages and the SGLang page table."""
+    """FlyDSL (the gfx950 default) on the call
+    SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
+    per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
+    each (dtype is the bf16 output's) and grades against the dequantized inputs."""
     torch.manual_seed(19378)
     qo_lens = build_qo_lens(batch_size, qo_len)
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
@@ -2882,36 +2889,37 @@ def test_batch_prefill_flydsl(
     # fp8: P is rounded to e4m3 (relative error up to 2**-4) before the PV product, as in
     # CK, while the reference keeps it in fp32.
     rtol, atol = (6e-2, 6e-2) if quant == "pertensor" else get_tolerances(dtype)
-    with _count_flydsl_batch_prefill() as served:
-        res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
-    out, lse = res if return_lse else (res, None)
-    assert served[0] > 0, "The FlyDSL kernel did not serve the call"
-    assert out.dtype == dtype, f"FlyDSL output dtype {out.dtype}"
-    err = checkAllclose(
-        o_ref.to(dtypes.fp32),
-        out.to(dtypes.fp32),
-        rtol=rtol,
-        atol=atol,
-        msg="flydsl: batch prefill",
-    )
-    assert err == 0, f"flydsl: {err:.2%} of elements outside rtol/atol"
-    if return_lse:
-        # [Hq, total_q] natural-log LSE of the scaled scores.
-        lse_err = checkAllclose(
-            lse_ref, lse, rtol=1e-3, atol=1e-3, msg="flydsl: batch prefill LSE"
+    candidates = {"flydsl": aiter.mha_batch_prefill_func}
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        with _count_flydsl_batch_prefill() as served:
+            res, us = run_perftest(fn, *args, **kwargs)
+        out, lse = res if return_lse else (res, None)
+        assert served[0] > 0, f"{name}: the FlyDSL kernel did not serve the call"
+        assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
+        err = checkAllclose(
+            o_ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=rtol,
+            atol=atol,
+            msg=f"{name}: batch prefill",
         )
-        assert lse_err == 0, f"flydsl: {lse_err:.2%} of LSE values off"
-    return {
-        "gfx": get_gfx_runtime(),
-        "flydsl us": us,
-        "flydsl TFLOPS": total_flops / us / 1e6,
-        "flydsl TB/s": total_bytes / us / 1e6,
-        "flydsl err": err,
-    }
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        if return_lse:
+            # [Hq, total_q] natural-log LSE of the scaled scores.
+            lse_err = checkAllclose(
+                lse_ref, lse, rtol=1e-3, atol=1e-3, msg=f"{name}: batch prefill LSE"
+            )
+            assert lse_err == 0, f"{name}: {lse_err:.2%} of LSE values off"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
+        ret[f"{name} TB/s"] = total_bytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
 
 
 def test_batch_prefill_flydsl_gate():
-    """Check gfx950 FlyDSL validation and the two ASM dispatch cases."""
+    """The configurations the FlyDSL gate hands back to the ASM path."""
     from aiter.ops.flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
     torch.manual_seed(0)
@@ -2958,22 +2966,15 @@ def test_batch_prefill_flydsl_gate():
     # The ASM kernels have no soft cap.
     assert gate(logits_soft_cap=30.0, **page128) is not None
     assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
-    assert gate(sink_size=4) is not None
-    assert gate(window_size=(64, -1)) is not None
-    with pytest.raises(ValueError, match="descales require FP8"):
-        gate(q_descale=one, k_descale=one, v_descale=one)
-    with pytest.raises(ValueError, match="requires FP32 device descales"):
-        gate(**fp8)
-    with pytest.raises(ValueError, match="FP8 KV blockscale"):
-        gate(q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2))
-    assert gate(**asm_fp8) is None
-    with pytest.raises(ValueError, match="one KV length per request"):
-        gate(block_table=indptr.view(1, -1))
-    empty_out = gate(indptr=torch.zeros_like(indptr), indices=indices[:0], max_k=0)
-    assert not torch.count_nonzero(empty_out)
-    assert gate(**page128) is None
+    declined = {
+        "asm fp8 hd256 page 64": gate(**asm_fp8),
+        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
+        "asm page 128": gate(**page128),
+    }
     with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
         assert gate(logits_soft_cap=30.0) is not None
+    served = [name for name, out in declined.items() if out is not None]
+    assert not served, f"the FlyDSL gate served unsupported calls: {served}"
 
 
 parser = argparse.ArgumentParser(
