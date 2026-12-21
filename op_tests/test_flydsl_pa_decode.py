@@ -4180,7 +4180,7 @@ _FP8_PT_MTP4 = {
 
 
 @pytest.mark.parametrize(
-    "case, field, expected",
+    "case, field, expected, xcds_divide",
     [
         # A busy four-way query split without a bound: a task's splits run
         # next to each other on one XCD (256 plan slots, a multiple of 8).
@@ -4193,20 +4193,24 @@ _FP8_PT_MTP4 = {
             },
             "XCD_QUERY_REMAP",
             8,
+            True,
             id="xcd-remap",
         ),
-        # 260 plan slots do not divide among the XCDs: the tile falls back to
-        # the launch order at run time.
+        # Two rows and a 260-slot budget: the plan has 260 slots (one row
+        # would cap it at max_partitions, 256), and without a bound or window
+        # all of them launch. The 8 XCDs do not divide them, so the tile,
+        # compiled with the remap, keeps the launch order at run time.
         pytest.param(
             {
                 **_FP8_PT_MTP4,
-                "lengths": (32700,),
+                "lengths": (32700, 32700),
                 "max_partitions": 256,
                 "budget": 260,
                 "max_context": None,
             },
             "XCD_QUERY_REMAP",
             8,
+            False,
             id="xcd-remap-fallback",
         ),
         # Tasks of 9+ KV tiles under a bound below the padded table's width:
@@ -4222,6 +4226,7 @@ _FP8_PT_MTP4 = {
             },
             "PAGES_EARLY",
             True,
+            None,
             id="pages-early-fp8",
         ),
         pytest.param(
@@ -4238,20 +4243,30 @@ _FP8_PT_MTP4 = {
             },
             "PAGES_EARLY",
             True,
+            None,
             id="pages-early-bf16",
         ),
     ],
 )
-def test_pa_decode_gfx950_schedule_paths(case, field, expected, device, monkeypatch):
-    """Run the gfx950 XCD query remap and early page ids end to end."""
+def test_pa_decode_gfx950_schedule_paths(
+    case, field, expected, xcds_divide, device, monkeypatch
+):
+    """Run the gfx950 XCD query remap (and its run-time fallback) and early
+    page ids end to end."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("gfx950 schedule paths")
     if torch.cuda.get_device_properties(device).multi_processor_count != 256:
         pytest.skip("cases sized for 256 CUs (8 XCDs)")
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
     seen = _spy_tile_traits(pa, monkeypatch)
-    _run_pa_decode_case(case, device, monkeypatch)
+    *_, plan = _run_pa_decode_case(case, device, monkeypatch)
     assert getattr(seen[-1], field) == expected
+    if xcds_divide is not None:
+        # The tile remaps only while the XCDs divide the launched slots times
+        # KV heads; without a bound or window every plan slot launches.
+        assert case.get("max_context", "lengths") is None and not case.get("window")
+        launched = plan.capacity * case.get("kv_heads", 1)
+        assert (launched % expected == 0) == xcds_divide
 
 
 @pytest.mark.parametrize(
