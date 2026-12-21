@@ -406,6 +406,8 @@ def ref_paged_attn(
     causal: int = 1,
     qq_bias: torch.Tensor | None = None,
     bidirectional_query_block: bool = False,
+    mm_prefix_ranges: list[list[tuple[int, int]]] | None = None,
+    mm_prefix_clamp_sliding_window: bool = False,
 ) -> torch.Tensor:
     num_seqs = len(query_lens)
     _, block_size, num_kv_heads, head_size = key_cache.shape
@@ -452,6 +454,19 @@ def ref_paged_attn(
             mask |= sliding_window_mask
         if bidirectional_query_block:
             mask[:, kv_len - query_len :] = False
+        if mm_prefix_ranges is not None:
+            # (causal AND window) OR span
+            q_pos = torch.arange(query_len, device=q.device) + kv_len - query_len
+            k_pos = torch.arange(kv_len, device=q.device)
+            for start, end in mm_prefix_ranges[i]:
+                if start >= end:
+                    continue
+                keep = ((q_pos >= start) & (q_pos <= end))[:, None] & (
+                    (k_pos >= start) & (k_pos <= end)
+                )[None, :]
+                if mm_prefix_clamp_sliding_window and sliding_window is not None:
+                    keep &= (q_pos[:, None] - k_pos[None, :]) < sliding_window
+                mask &= ~keep
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         if qq_bias is not None:
@@ -1384,6 +1399,204 @@ def test_triton_unified_attn(
             torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol),
             f"{torch.max(torch.abs(output - ref_output))}",
         )
+
+
+def _check_against_ref(
+    seq_lens,
+    sliding_window,
+    shuffled_kv_cache=False,
+    kv_dtype=torch.bfloat16,
+    mm_prefix_ranges=None,
+    mm_prefix_clamp_sliding_window=False,
+    **kwargs,
+):
+    """Causal unified_attention against ref_paged_attn."""
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=2048,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 1),
+        sliding_window=sliding_window,
+        kv_dtype=kv_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+        use_kv_descale=False,
+        device="cuda",
+    )
+    if mm_prefix_ranges is not None:
+        kwargs["mm_prefix_range"] = torch.tensor(
+            mm_prefix_ranges, dtype=torch.int32, device="cuda"
+        )
+        kwargs["mm_prefix_clamp_sliding_window"] = mm_prefix_clamp_sliding_window
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        shuffled_kv_cache=shuffled_kv_cache,
+        **kwargs,
+    )
+
+    ref_args = {
+        "query": query,
+        "key_cache": key_cache_orig,
+        "value_cache": value_cache_orig,
+        "query_lens": [x[0] for x in seq_lens],
+        "kv_lens": [x[1] for x in seq_lens],
+        "block_tables": block_tables,
+        "scale": scale,
+        "out_dtype": torch.bfloat16,
+        "sliding_window": sliding_window,
+        "sinks": sinks,
+    }
+    ref_output = ref_paged_attn(
+        **ref_args,
+        mm_prefix_ranges=mm_prefix_ranges,
+        mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
+    ).to(torch.float32)
+    if mm_prefix_ranges is not None:
+        # ensure the spans change the reference output
+        plain = ref_paged_attn(**ref_args).to(torch.float32)
+        assert not torch.allclose(plain, ref_output, atol=1.5e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        output.to(torch.float32), ref_output, atol=1.5e-2, rtol=1e-2
+    )
+
+
+MM_PREFIX_CASES = {
+    # one span inside the queries
+    "inside": ([(64, 256)], [[(200, 231)]]),
+    # spans that start in the cached context and overlap
+    "context_overlap": ([(40, 300)], [[(230, 290), (280, 299)]]),
+    # a span past the last key; three slots read as four, next to another sequence
+    "padded_slots": (
+        [(64, 256), (64, 256)],
+        [[(195, 200), (240, 300), (0, 0)], [(210, 225), (0, 0), (0, 0)]],
+    ),
+    # a sequence without spans, a decode row in a span, a span over a whole sequence
+    "mixed_batch": (
+        [(64, 256), (1, 2041), (33, 33)],
+        [[(0, 0)], [(2000, 2040)], [(0, 32)]],
+    ),
+    # short queries (window split route), spans longer than the window
+    "short_queries": ([(1, 1200), (8, 700)], [[(1100, 1199)], [(680, 699)]]),
+    # short sequences, one with more queries than keys, and two spans in one sequence
+    "ragged": (
+        [(9, 150), (23, 23), (20, 7), (40, 300)],
+        [
+            [(143, 148), (0, 0)],
+            [(2, 9), (12, 40)],
+            [(0, 6), (0, 0)],
+            [(230, 290), (0, 0)],
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case, sliding_window, clamp, kv_dtype, shuffled_kv_cache",
+    [
+        (case, window, clamp, torch.bfloat16, False)
+        for case in MM_PREFIX_CASES
+        for window, clamp in [(None, False), (16, False), (16, True)]
+    ]
+    + [
+        ("padded_slots", None, False, torch.bfloat16, True),
+        ("context_overlap", 16, True, torch.bfloat16, True),
+        ("mixed_batch", None, False, e4m3_dtype, False),
+        ("padded_slots", 16, True, e4m3_dtype, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_mm_prefix(
+    case: str,
+    sliding_window: int | None,
+    clamp: bool,
+    kv_dtype: torch.dtype,
+    shuffled_kv_cache: bool,
+) -> None:
+    seq_lens, ranges = MM_PREFIX_CASES[case]
+    _check_against_ref(
+        seq_lens,
+        sliding_window,
+        shuffled_kv_cache,
+        kv_dtype=kv_dtype,
+        mm_prefix_ranges=ranges,
+        mm_prefix_clamp_sliding_window=clamp,
+    )
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_mm_prefix_decode() -> None:
+    """Without a window, decode ignores the spans and runs the causal kernel."""
+    query, _, _, k, v, sinks, out, cu_q, kv_lens, max_q, max_k, scale, _, bt, *_ = (
+        generate_data([(1, 2048), (1, 997)], num_blocks=2048, device="cuda")
+    )
+    args = {
+        "q": query,
+        "k": k,
+        "v": v,
+        "cu_seqlens_q": cu_q,
+        "seqused_k": kv_lens,
+        "max_seqlen_q": max_q,
+        "max_seqlen_k": max_k,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": (-1, -1),
+        "block_table": bt,
+        "softcap": 0,
+        "q_descale": None,
+        "k_descale": None,
+        "v_descale": None,
+        "sinks": sinks,
+    }
+    ranges = torch.tensor(
+        [[[2000, 2047]], [[900, 996]]], dtype=torch.int32, device="cuda"
+    )
+    unified_attention(out=out, **args)
+    out_spans = torch.empty_like(out)
+    unified_attention(out=out_spans, mm_prefix_range=ranges, **args)
+    torch.testing.assert_close(out_spans, out, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_mm_prefix_decode_window() -> None:
+    """With a window and no clamp, a decode row in a span sees the span's keys."""
+    _check_against_ref(
+        [(1, 2048), (1, 997)],
+        16,
+        mm_prefix_ranges=[[(2000, 2047)], [(900, 996)]],
+    )
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),

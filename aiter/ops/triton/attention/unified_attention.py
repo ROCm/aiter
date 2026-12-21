@@ -334,6 +334,8 @@ class _UAParams(NamedTuple):
     deterministic: bool = (
         False  # batch-invariant decode and prefill, see unified_attention
     )
+    mm_prefix_range: torch.Tensor | None = None
+    mm_prefix_clamp_sliding_window: bool = False
 
 
 def gfx950_gluon_supported(
@@ -733,6 +735,14 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    # unclamped spans can extend beyond the split-KV window
+    if (
+        params.sliding_window > 0
+        and params.mm_prefix_range is not None
+        and not params.mm_prefix_clamp_sliding_window
+    ):
+        return True
+
     # A wide (latent) head over a window with a handful of 2D programs, e.g. the
     # Kimi DFlash2 draft's one 576-wide head at batch <= 8: each program walks
     # its whole window alone, so the split grid wins. Off unless the env sets
@@ -829,6 +839,8 @@ def unified_attention(
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
     bidirectional_query_block: bool = False,
+    mm_prefix_range: torch.Tensor | None = None,
+    mm_prefix_clamp_sliding_window: bool = False,
 ):
     """Paged attention over a ragged batch.
 
@@ -849,6 +861,15 @@ def unified_attention(
     Deterministic prefill does not split the KV range. On gfx950 its kernel time is
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
     tokens), and about 0.9x with a 128-token sliding window.
+
+    mm_prefix_range ([num_seqs, max_ranges, 2], int32, contiguous) holds inclusive
+    [start, end] key positions of bidirectional spans, for example image tokens. A
+    query at position p sees key k if it does under the causal mask and the window,
+    or if one span holds both p and k. With mm_prefix_clamp_sliding_window=True a
+    span key also needs p - k < window. Unused slots can hold (0, 0). The call runs
+    on the Triton kernels. Not supported with ALiBi or bidirectional_query_block.
+    Without a window, or with the clamp, decode ignores the spans: a decode query is
+    the last key, so a span adds no key to it.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
@@ -893,6 +914,32 @@ def unified_attention(
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
     SLIDING_WINDOW = 1 + window_size[0]
+
+    if mm_prefix_range is not None:
+        if use_alibi_slopes or bidirectional_query_block:
+            raise ValueError(
+                "mm_prefix_range does not support ALiBi or bidirectional_query_block"
+            )
+        # The kernel reads row seq_idx of a contiguous [num_seqs, max_ranges, 2] table.
+        if (
+            mm_prefix_range.dtype != torch.int32
+            or mm_prefix_range.dim() != 3
+            or mm_prefix_range.shape[0] != len(seqused_k)
+            or mm_prefix_range.shape[2] != 2
+            or not mm_prefix_range.is_contiguous()
+        ):
+            raise ValueError(
+                "mm_prefix_range must be a contiguous int32 tensor of shape "
+                f"[num_seqs, max_ranges, 2], got {mm_prefix_range.dtype} "
+                f"{tuple(mm_prefix_range.shape)}"
+            )
+        if mm_prefix_range.shape[1] == 0 or (
+            int(max_seqlen_q) == 1
+            and (SLIDING_WINDOW <= 0 or mm_prefix_clamp_sliding_window)
+        ):
+            mm_prefix_range = None
+        else:
+            backend = "triton"
 
     q_dtype = q.dtype
     kv_cache_dtype = k.dtype
@@ -1054,6 +1101,8 @@ def unified_attention(
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
         deterministic=deterministic,
+        mm_prefix_range=mm_prefix_range,
+        mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
     )
 
     if _is_fp4pt_v(params.v_cache_dtype):
@@ -1409,8 +1458,22 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
     if params.kv_cache_dtype == torch.uint8 or params.v_cache_dtype == torch.uint8:
         raise NotImplementedError(
             "an NVFP4 (uint8) KV cache runs only on the gfx1250 Gluon kernels, which do not support "
-            "softcap, ALiBi slopes or qq_bias; this call would fall back to the Triton kernels"
+            "softcap, ALiBi slopes, qq_bias or mm_prefix_range; this call would fall back "
+            "to the Triton kernels"
         )
+
+
+def _mm_prefix_args(params: _UAParams):
+    """Runtime span arguments. Empty without spans, so those kernels compile unchanged."""
+    if params.mm_prefix_range is None:
+        return {}
+    num_ranges = params.mm_prefix_range.shape[1]
+    return {
+        "mm_prefix_range_ptr": params.mm_prefix_range,
+        "num_mm_ranges": num_ranges,
+        "MAX_MM_RANGES": triton.next_power_of_2(num_ranges),
+        "MM_PREFIX_CLAMP_SW": params.mm_prefix_clamp_sliding_window,
+    }
 
 
 def _unified_attention_2d_triton(params: _UAParams):
@@ -1493,6 +1556,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        **_mm_prefix_args(params),
         **config,
         enable_fp_fusion=True,
     )
@@ -1574,6 +1638,7 @@ def _unified_attention_3d_triton(
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        **_mm_prefix_args(params),
         GRID_3D=True,
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
