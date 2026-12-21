@@ -3095,14 +3095,19 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         assert res.plan is None, separated
         assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), res.declined
     # Opus rows: the stage 2 launch from the row's sort block_m; legacy discards them for
-    # weights not both preshuffled or with expert_mask.
+    # weights not both preshuffled or with expert_mask, and, as their stage 1 reads
+    # interleaved gate/up only, for separated gate and up.
     opus = {
         "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
         "kernelName2": "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584",
         "block_m": 64,
         "ksplit": 0,
     }
-    res = resolve(_a8w4_problem(), opus)
+    for separated in ({}, {"gate_up_interleave": False}):
+        res = resolve(_a8w4_problem(**separated), opus)
+        assert res.plan is None, separated
+        assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), res.declined
+    res = resolve(_a8w4_problem(**interleaved), opus)
     assert res.plan.structure()[0][2:] == ("opus.gemm1", "opus.gemm2")
     assert res.metadata.stage1.keywords["block_m"] == 64
     assert res.metadata.stage2.keywords["launch"].sort_block_m == 64
@@ -3195,10 +3200,10 @@ def test_consistency_flags_come_from_the_boundaries(monkeypatch):
         **opus,
         "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_gui_fp8",
     }
-    # FlyDSL's "_gui" stage 1 reads interleaved gate/up only.
+    # FlyDSL's "_gui" and Opus's a8w4 stage 1 read interleaved gate/up only.
     interleaved = _a8w4_problem(**_interleaved())
     for row, gemm1 in ((opus, "opus.gemm1"), (flydsl, "flydsl.gemm1_q")):
-        p = interleaved if gemm1.startswith("flydsl") else _a8w4_problem()
+        p = interleaved
         res = resolve(p, row)
         assert res.plan.structure()[0][2:] == (gemm1, "opus.gemm2")
         inter = res.plan.boundaries[2]
@@ -3425,7 +3430,7 @@ def test_chosen_kernels_must_agree_on_boundaries(monkeypatch):
             "ksplit": 0,
         },
     )
-    p = _a8w4_problem()
+    p = _a8w4_problem(**_interleaved())
     plan = resolver.resolve(p, a8w4.SEGMENTS).plan
     assert resolver.plan_mismatch(p, plan) is None
     other = dataclasses.replace(plan, params=plan.params.replace(block_m=32))

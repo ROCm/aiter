@@ -26,6 +26,7 @@ from aiter.fused_moe import (
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
     _is_flydsl_stage2,
+    _opus_a8w4_stage1_wrapper,
     _stage2_runtime_uses_route_reduce,
     ck_moe_stage1,
     cktile_moe_stage1,
@@ -3778,7 +3779,8 @@ def test_fp8_activation_separated_layout_dispatch():
     only, and returned garbage for these weights (cosine 0.005 against the reference
     at Qwen3-30B-A3B's TP2 shapes, both weight formats), and CK has no instance for
     them. Dispatch raises ValueError for them, also where a tuned row names a FlyDSL
-    "_gui" kernel. Interleaved weights keep FlyDSL, and on a GPU match the reference."""
+    "_gui" or an Opus a8w4 stage 1, which read interleaved gate/up only too.
+    Interleaved weights keep those kernels, and on a GPU match the reference."""
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
             "skip fp8-activation separated-layout dispatch test on %s",
@@ -3786,10 +3788,12 @@ def test_fp8_activation_separated_layout_dispatch():
         )
         return
     # Qwen3-30B-A3B's TP2 MoE has no tuned rows; Kimi-K2's (MXFP4) and GLM-5's (MXFP8)
-    # have tuned "_gui" rows (model_configs/), which carry no gate_mode.
+    # have tuned "_gui" rows (model_configs/), which carry no gate_mode, and the
+    # (7168, 384, 384, 6) MXFP4 shape tuned Opus rows at 1024 tokens (256 CUs).
     cases = (
         (dtypes.fp4x2, (2048, 384, 128, 8)),
         (dtypes.fp4x2, (7168, 256, 384, 8)),
+        (dtypes.fp4x2, (7168, 384, 384, 6)),
         (dtypes.fp8, (2048, 384, 128, 8)),
         (dtypes.fp8, (6144, 512, 257, 9)),
     )
@@ -3818,9 +3822,10 @@ def test_fp8_activation_separated_layout_dispatch():
             *args, GateMode.INTERLEAVE.value, gate_up_interleave=True
         )
         stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
-        assert (
-            stage1_func is _flydsl_stage1_wrapper
-        ), f"{case}: interleaved gate/up must keep FlyDSL, got {metadata.stage1!r}"
+        assert stage1_func in (
+            _flydsl_stage1_wrapper,
+            _opus_a8w4_stage1_wrapper,
+        ), f"{case}: interleaved gate/up must keep its kernel, got {metadata.stage1!r}"
         try:
             get_2stage_cfgs(*args, GateMode.SEPARATED.value, gate_up_interleave=False)
             raise AssertionError(f"{case}: separated gate/up must raise ValueError")

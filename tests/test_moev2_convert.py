@@ -312,6 +312,11 @@ def _check_main_row(line, arch, cu_num, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(_ROWS))
 def test_a_converted_row_resolves_as_its_legacy_row(name, tmp_path, monkeypatch):
+    from aiter.moev2.segments import mxfp4
+
+    # `problem_of` keys fp8-activation rows as separated (the tables carry no
+    # gate_mode), while an Opus a8w4 row serves calls passing gate_mode="interleave".
+    monkeypatch.setattr(mxfp4, "_opus_a8w4_stage1_layout_mismatch", lambda *_: None)
     _check_main_row(_ROWS[name], "gfx950", 256, tmp_path, monkeypatch)
 
 

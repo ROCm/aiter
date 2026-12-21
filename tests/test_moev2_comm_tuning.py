@@ -55,12 +55,13 @@ def _problem(m=64, comm="rs", gpu_model="mi350x"):
 
 
 def _keep_gui_rows(monkeypatch):
-    """Keep the table's FlyDSL "_gui" rows for `_problem`'s separated problems: the
-    rows serve calls passing gate_mode="interleave", for which the tuner builds no
-    inputs (`search.unsupported`)."""
+    """Keep the table's FlyDSL "_gui" and Opus rows for `_problem`'s separated
+    problems: the rows serve calls passing gate_mode="interleave", for which the tuner
+    builds no inputs (`search.unsupported`)."""
     from aiter.moev2.segments import mxfp4
 
     monkeypatch.setattr(mxfp4, "_flydsl_stage1_layout_mismatch", lambda *_: None)
+    monkeypatch.setattr(mxfp4, "_opus_a8w4_stage1_layout_mismatch", lambda *_: None)
 
 
 # The rank group.

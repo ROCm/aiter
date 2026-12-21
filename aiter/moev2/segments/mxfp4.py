@@ -61,6 +61,7 @@ from .flydsl import (
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _opus_a8w4_stage1_layout_mismatch,
     _stage1_inter_dim_pad,
 )
 from .mxmoe import (
@@ -339,19 +340,21 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         )
     # The row key has no gate_mode: a row tuned for one gate/up layout would read the
     # other's w1 rows. fp8 activations only, as in legacy.
-    layout_mismatch = (
-        _flydsl_stage1_layout_mismatch(kn1, p.gate_mode, p.layout.gate_up_interleave)
-        if p.quant_type == QuantType.per_1x32
-        and p.act_in.dtype == dtypes.fp8
-        and kn1.startswith("flydsl_moe1_")
-        else None
-    )
+    layout_family, layout_mismatch = None, None
+    if p.quant_type == QuantType.per_1x32 and p.act_in.dtype == dtypes.fp8:
+        layout = (p.gate_mode, p.layout.gate_up_interleave)
+        if kn1.startswith("flydsl_moe1_"):
+            layout_family = "FlyDSL"
+            layout_mismatch = _flydsl_stage1_layout_mismatch(kn1, *layout)
+        elif kn1.startswith("opus_moe1_"):
+            layout_family = "Opus"
+            layout_mismatch = _opus_a8w4_stage1_layout_mismatch(*layout)
     # No kernel name: this table spells fused-quant rows with an "_fp8" suffix the
     # legacy table lacks, and both paths log alike.
     if layout_mismatch:
         return RowRejection(
-            f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: "
-            f"{layout_mismatch}; using default heuristics"
+            f"[fused_moe] discarding {layout_family} tuned config for "
+            f"{p.log_keys()}: {layout_mismatch}; using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")

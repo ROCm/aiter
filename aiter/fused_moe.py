@@ -125,6 +125,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _opus_a8w4_stage1_layout_mismatch,
     _opus_stage1_inter_dim_pad,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
@@ -4263,13 +4264,18 @@ def get_2stage_cfgs(
         has_opus = kn1.startswith("opus_") or kn2.startswith("opus_")
         # fp8 activations only: no kernel reads interleaved a4w4 weights (CK reads
         # them wrong too), and the a16w4 rows have their own layout check below.
-        layout_mismatch = (
-            _flydsl_stage1_layout_mismatch(kn1, gate_mode, gate_up_interleave)
-            if q_type == QuantType.per_1x32
-            and q_dtype_a == dtypes.fp8
-            and kn1.startswith("flydsl_moe1_")
-            else None
-        )
+        layout_family, layout_mismatch = None, None
+        if q_type == QuantType.per_1x32 and q_dtype_a == dtypes.fp8:
+            if kn1.startswith("flydsl_moe1_"):
+                layout_family = "FlyDSL"
+                layout_mismatch = _flydsl_stage1_layout_mismatch(
+                    kn1, gate_mode, gate_up_interleave
+                )
+            elif kn1.startswith("opus_moe1_"):
+                layout_family = "Opus"
+                layout_mismatch = _opus_a8w4_stage1_layout_mismatch(
+                    gate_mode, gate_up_interleave
+                )
         if opus_weights_shuffled is None:
             opus_weights_shuffled = is_shuffled
         if has_opus and not opus_weights_shuffled:
@@ -4356,7 +4362,7 @@ def get_2stage_cfgs(
             # The row key has no gate_mode: a row tuned for one gate/up layout
             # would read the other's w1 rows.
             logger.warning(
-                f"[fused_moe] discarding FlyDSL tuned config for {keys}: "
+                f"[fused_moe] discarding {layout_family} tuned config for {keys}: "
                 f"{layout_mismatch}; using default heuristics"
             )
             cfg = None

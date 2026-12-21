@@ -884,6 +884,18 @@ def _fp8_gate_up_unsupported(
     )
 
 
+def _opus_a8w4_stage1_layout_mismatch(gate_mode, gate_up_interleave=None):
+    """Why an Opus a8w4 stage 1 cannot read this call's w1, or None. It takes no
+    gate_mode and reads the gate/up-interleaved preshuffle only, and the tuned tables
+    have no gate_mode column, so a tuned row may name it for separated gate/up."""
+    if gate_mode == GateMode.INTERLEAVE and gate_up_interleave in (None, True):
+        return None
+    return (
+        f"it reads {GateMode.INTERLEAVE.value} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
 def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=None):
     """Why FlyDSL stage 1 `kernel_name` cannot read this call's w1, or None.
 
