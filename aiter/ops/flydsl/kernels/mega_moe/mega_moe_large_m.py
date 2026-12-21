@@ -7045,7 +7045,7 @@ class LargeMRuntime:
         scales = torch.empty((rows, self._s1_scale_dim), dtype=torch.uint8, device=self.dev)
         quant_blocks = (rows * self._s1_scale_dim + 63) // 64
         _preload_compiled(
-            _get_quant_launcher(self.model_dim, self._a_dtype), x_bf16, x_q, scales, rows, quant_blocks, stream
+            _get_quant_launcher(self.model_dim, self._a_dtype, x_bf16.device), x_bf16, x_q, scales, rows, quant_blocks, stream
         )
         wts = torch.empty((rows, self.topk), dtype=torch.float32, device=self.dev)
         topk_ids = torch.empty((rows, self.topk), dtype=torch.int32, device=self.dev)
@@ -7056,7 +7056,7 @@ class LargeMRuntime:
             mid_q = torch.empty((rows, self.inter_dim), dtype=torch.float8_e4m3fn, device=self.dev)
             mid_scales = torch.empty((rows, self.inter_dim // 32), dtype=torch.uint8, device=self.dev)
             _preload_compiled(
-                _get_quant_launcher(self.inter_dim, "fp8"), mid, mid_q, mid_scales, rows,
+                _get_quant_launcher(self.inter_dim, "fp8", mid.device), mid, mid_q, mid_scales, rows,
                 (rows * self.inter_dim // 32 + 63) // 64, stream,
             )
         for config in self._bucket_configs:

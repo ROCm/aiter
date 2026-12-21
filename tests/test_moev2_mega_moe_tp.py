@@ -224,6 +224,7 @@ class _Fake(legacy.MegaMoeTP):
         self.engine16, self.a16_local, self.shared = None, 0, None
         self._pads = {}
         self.bigm_m = bigm_m
+        self._bigm_max_local_tokens = max_local
         self._bigm = None
         self._stub = _BigM(self.log, tp)
         self._bigm_args = {**weights, "group": None, "device": None}
@@ -998,6 +999,52 @@ def test_bigm_need_matches_bigm_allocations(
     assert bigm_need(cfg) == MemoryNeed(
         device=_owned_device_bytes(bigm), symmetric=bigm.sd.storage.nbytes
     )
+
+
+def test_bigm_workspace_covers_intermediate_padded_batches(monkeypatch):
+    import aiter
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import (
+        bigm_sort_scratch_words,
+    )
+
+    def opus_workspace(tokens, experts, topk, policy, device):
+        assert (experts, topk, policy, device) == (385, 1, 0, 1)
+        assert tokens % (64 * 2 * 3) == 0 and 0 < tokens <= 4096 * 3
+        # 320 local rows at TP2 and three routes per row give 1920 Opus rows.
+        # The mesh workspace peaks here, just before chunked sorting at 2048.
+        return 740_864 if tokens == 1920 else 593_024
+
+    monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", opus_workspace)
+    words = bigm_sort_scratch_words(4096, 385, 3, torch.device("cuda", 1), tp=2)
+    assert words * torch.int32.itemsize == 740_864
+
+
+def test_bigm_p8_capacity_rebalances_before_clamping():
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import bigm_p8_plan
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import DROP_OFF
+
+    capacity, widths = bigm_p8_plan(3584, 8192 * 8, 16, 8)
+    assert capacity == 8192 * 8
+    assert widths == (1536, 1536, 512)
+
+    requested = 16384 * 8
+    capacity, widths = bigm_p8_plan(3584, requested, 16, 8)
+    step = 64 * 8
+    assert 8192 * 8 <= capacity < requested and capacity % step == 0
+    assert sum(widths) == 3584 and all(width % 512 == 0 for width in widths)
+    assert capacity * 16 * max(widths) < DROP_OFF
+    assert (capacity + step) * 16 * max(widths) >= DROP_OFF
+
+
+def test_bigm_capacity_also_limits_bf16_row_offsets():
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import bigm_p8_plan
+
+    hidden = 8192
+    step = 64 * 8
+    requested = 16384 * 8
+    capacity, _ = bigm_p8_plan(hidden, requested, 4, 8)
+    assert capacity == requested - step
+    assert capacity * hidden * 2 < 1 << 31
 
 
 def test_bigm_fits_lds_and_cu_guard(monkeypatch):

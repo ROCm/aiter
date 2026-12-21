@@ -213,14 +213,14 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
             comm_mode=cfg.comm_mode,
             comm_dtype=cfg.comm_dtype,
             threshold=self.mtp.bigm_m,
-            capacity=cfg.max_local_tokens,
+            capacity=self.mtp.max_local_tokens,
         )
 
     def workspace_bytes(self) -> MemoryNeed:
         mtp = self.mtp
         if not mtp._big(mtp.cfg.max_local_tokens):
             return MemoryNeed()
-        return bigm_need(mtp.cfg)
+        return bigm_need(mtp.cfg, device=getattr(mtp.engine, "device", None))
 
     def check(self, x, topk_weights, topk_ids, out, tail) -> None:
         """The small engine's input checks up to `max_local_tokens` (ar batches need
@@ -230,7 +230,7 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
             x,
             topk_weights,
             topk_ids,
-            limit=self.mtp.cfg.max_local_tokens,
+            limit=self.mtp.max_local_tokens,
             uneven=True,
         )
         engine._check_out(out, x.shape[0])
@@ -261,7 +261,7 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
         return res
 
 
-def bigm_need(cfg) -> MemoryNeed:
+def bigm_need(cfg, *, device=None) -> MemoryNeed:
     """The bytes `MegaMoeTPBigM(...)` allocates for this `MegaMoeTPConfig`, as
     `MegaMoeTP.bigm()` builds it: its `SdmaComm` arena (`symmetric`) and the device
     buffers of its constructor and `SdmaComm.commit`."""
@@ -272,7 +272,6 @@ def bigm_need(cfg) -> MemoryNeed:
         max_sorted_tiles,
     )
     from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import (
-        default_d_windows,
         hq_tile_bytes,
         hss_tile_bytes,
         s8_row_stride,
@@ -295,16 +294,13 @@ def bigm_need(cfg) -> MemoryNeed:
     h4 = a8 and cfg.h_dtype == "fp4"
     h_dtype = "fp4" if (not a8 or h4) else "fp8"
     rs_fmt, ar_fmt = bc._resolve_wire_fmts(cfg.comm_dtype, cfg.ar_gather, ar)
-    wins = (
-        default_d_windows(H, early_first=(ar and h_dtype == "fp8"))
-        if H >= 512 and H % 256 == 0
-        else (H,)
-    )
     if H >= 512 and H % 256 == 0:
+        T, wins = bc.bigm_p8_plan(H, T, K1, tp)
         regions = bc.bigm_region_sizes(
-            H, T, K1, tp, rs_fmt=rs_fmt, ar_fmt=ar_fmt, ygather=ar, a8=a8
+            H, T, K1, tp, rs_fmt=rs_fmt, ar_fmt=ar_fmt, ygather=ar, a8=a8, windows=wins
         ).values()
     else:
+        wins = (H,)
         from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import AG_FLAG_BYTES
 
         rs_rb = (
@@ -354,37 +350,26 @@ def bigm_need(cfg) -> MemoryNeed:
     m = T // tp
     n_tiles_max = max_sorted_tiles(T, NE, K1)
     ctrl_max_tiles = bc.bigm_ctrl_max_tiles(n_tiles_max)
-    # Match MegaMoeTPBigM.__init__'s grid = 2 * cu (fallback to NCTA_MAX on CPU-only hosts)
-    try:
-        cu = int(
-            torch.cuda.get_device_properties(
-                torch.cuda.current_device()
-            ).multi_processor_count
-        )
-    except Exception:  # noqa: BLE001
-        cu = c.NCTA_MAX
+    dev = torch.device(device) if device is not None else None
+    if dev is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    cu = (
+        int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        if dev is not None and dev.type == "cuda"
+        else c.NCTA_MAX
+    )
     ctrl_lay = BigMV2FusedCtrlLayout(
         num_windows=len(wins), max_tiles=ctrl_max_tiles, grid=2 * cu
     )
     n_wins = len(wins)
-    device = (
+    device_bytes = (
         tp * 8  # bases
         + 2 * tp * BIGM_V2_NQ * 4  # consumed
         + 8 * 8  # offs
         + 3 * m * H * 2  # normed, resout, ybuf
         + m * n_wins * 4  # ss_part
         + (2 * T * H * 2 if ar else 0)  # _ar_out, _ar_pad
-        + bc.bigm_sort_scratch_words(
-            T,
-            NE,
-            K1,
-            (
-                torch.device("cuda", torch.cuda.current_device())
-                if torch.cuda.is_available()
-                else torch.device("cpu")
-            ),
-        )
-        * 4  # sort_scratch
+        + bc.bigm_sort_scratch_words(T, NE, K1, dev, tp=tp) * 4  # sort_scratch
         + n_tiles_max * SORT_BLOCK_M * 4  # sorted_ids
         + n_tiles_max * SORT_BLOCK_M * 4  # sorted_weights
         + n_tiles_max * 4  # sorted_expert_ids
@@ -405,4 +390,4 @@ def bigm_need(cfg) -> MemoryNeed:
         + T * H
         + T * 4  # _pads
     )
-    return MemoryNeed(device=device, symmetric=-(-cursor // align) * align)
+    return MemoryNeed(device=device_bytes, symmetric=-(-cursor // align) * align)

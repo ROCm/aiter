@@ -156,7 +156,7 @@ def test_ctrl_layout_sector_isolated(num_windows: int) -> None:
     assert cl.total_words >= cl.hrdy_base + 4096
 
 
-# ---- 1-GPU gfx950 FP32-oracle & 512-CTA occ=2 residency tests ----
+# ---- 1-GPU gfx950 FP32 oracle ----
 
 
 def _dequant_mxfp4(q_fp4x2: torch.Tensor, scale_e8m0: torch.Tensor) -> torch.Tensor:
@@ -250,6 +250,7 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
     from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
     from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compiled
     from aiter.ops.shuffle import shuffle_weight
+    from aiter.test_common import checkAllclose
     from aiter.utility import fp4_utils
 
     device = torch.device("cuda", 0)
@@ -340,12 +341,13 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
         (n_tiles, hss_tile_bytes(inter_dim)), dtype=torch.uint8, device=device
     )
     p8_w = [
-        torch.zeros((tokens * topk, dw), dtype=torch.uint8, device=device)
+        # 0x7f decodes to NaN in E4M3FN. Each real route must overwrite it.
+        torch.full((tokens * topk, dw), 0x7F, dtype=torch.uint8, device=device)
         for dw in wins
     ]
     s8_w = [
-        torch.zeros(
-            (tokens * topk, s8_row_stride(dw)), dtype=torch.uint8, device=device
+        torch.full(
+            (tokens * topk, s8_row_stride(dw)), 0xFF, dtype=torch.uint8, device=device
         )
         for dw in wins
     ]
@@ -406,6 +408,10 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
     for p8, s8, dw in zip(p8_w, s8_w, wins):
         fp = p8.view(torch.float8_e4m3fn).float().view(tokens * topk, dw // 32, 32)
         e = s8[:, : dw // 32].view(torch.uint8).to(torch.int32)
+        assert torch.isfinite(
+            fp
+        ).all(), f"unwritten route payload in {dw}-column window"
+        assert (e != 0xFF).all(), f"unwritten route scale in {dw}-column window"
         sc = torch.ldexp(torch.ones_like(e, dtype=torch.float32), e - 127).unsqueeze(-1)
         parts.append((fp * sc).reshape(tokens, topk, dw))
     actual = torch.cat(parts, dim=-1).sum(dim=1)
@@ -440,3 +446,17 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
         else (0.18 if a_dtype == "fp8" else 0.25)
     )
     assert rel_l2 <= tol, f"rel_l2={rel_l2:.4f} > tol={tol}"
+    # Allow row-to-row variation in quantization error while detecting a missing
+    # or badly corrupted row even in a batch with many correct rows.
+    row_norm = ref.norm(dim=1).clamp_min(1e-6)
+    worst_row = float(((actual - ref).norm(dim=1) / row_norm).max())
+    assert worst_row <= 2 * tol, f"worst_row={worst_row:.4f} > {2 * tol}"
+    row_rms = row_norm[:, None] / math.sqrt(model_dim)
+    miss = checkAllclose(
+        ref / row_rms,
+        actual / row_rms,
+        rtol=tol,
+        atol=2 * tol,
+        printLog=False,
+    )
+    assert miss <= 0.05, f"{miss:.2%} of elements outside FP32 oracle tolerance"

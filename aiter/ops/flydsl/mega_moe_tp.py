@@ -116,7 +116,12 @@ from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import paths as moev2_paths
 
 from .kernels.mega_moe_tp import chain as _chain
-from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy, bigm_fits
+from .kernels.mega_moe_tp.bigm_compute import (
+    MegaMoeTPBigM,
+    _kcopy,
+    bigm_fits,
+    bigm_p8_plan,
+)
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
     COMM_MODES,
@@ -284,6 +289,13 @@ class MegaMoeTP:
                 comm_dtype=cfg.comm_dtype,
             )
         )
+        self._bigm_max_local_tokens = cfg.max_local_tokens
+        if big_ok and bmin != 0:
+            padded = -(-cfg.max_local_tokens // PAD) * PAD * cfg.world_size
+            capacity, _ = bigm_p8_plan(cfg.model_dim, padded, cfg.topk, cfg.world_size)
+            self._bigm_max_local_tokens = min(
+                cfg.max_local_tokens, capacity // cfg.world_size
+            )
         fp8_small_cap = DYN_MAX // cfg.world_size if cfg.act_dtype == "fp8" else 0
         min_bigm_m = min(PAD, fp8_small_cap + 1) if cfg.act_dtype == "fp8" else PAD
         # local tokens from which forward runs the big-M kernel (0: never; set below for
@@ -480,7 +492,7 @@ class MegaMoeTP:
                 x_local,
                 topk_weights,
                 topk_ids,
-                limit=self.cfg.max_local_tokens,
+                limit=self.max_local_tokens,
                 uneven=True,
             )
             self.engine._check_out(out, x_local.shape[0])
@@ -535,7 +547,7 @@ class MegaMoeTP:
 
     def _bigm_ar(self, x, topk_weights, topk_ids, out, tail):
         """ar on the big-M kernel: this rank's rows of the replicated batch (ag_rs), every
-        rank's y gathered inside the kernel -> y [M, H] (out, else a new tensor)"""
+        rank's y gathered inside the kernel -> y [M, H] (out, else a workspace view)"""
         if tail is not None:
             raise ValueError("MegaMoeTP: no fused tail in the ar mode's big-M path")
         M, H = x.shape
@@ -655,11 +667,14 @@ class MegaMoeTP:
         serving (a compile stalls every rank) or inside CUDA graph capture.
         """
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
-        bad = [t for t in ts if int(t) > self.cfg.max_local_tokens]
+        hi = self.cfg.max_local_tokens
+        if self._big(hi):
+            hi = self.max_local_tokens
+        bad = [t for t in ts if int(t) > hi]
         if bad:
             raise ValueError(
                 f"MegaMoeTP.prepare: local_tokens {bad} exceed "
-                f"max_local_tokens={self.cfg.max_local_tokens}"
+                f"max_local_tokens={hi}"
             )
         ar = self.cfg.comm_mode == "ar"
         btail = (tail or tail_bf16) and not ar  # (the ar big-M path has no tail)
@@ -668,7 +683,6 @@ class MegaMoeTP:
             mine = [t for t in small if self._eng(t) is eng]
             if mine:
                 eng.prepare(mine, tail, tail_bf16, warmup)
-        hi = self.cfg.max_local_tokens
         if not self._big(hi):
             return
         b = self.bigm()
@@ -729,7 +743,7 @@ class MegaMoeTP:
     @property
     def max_local_tokens(self) -> int:
         return (
-            self.cfg.max_local_tokens
+            self._bigm_max_local_tokens
             if self._big(self.cfg.max_local_tokens)
             else self.engine.mmax
         )

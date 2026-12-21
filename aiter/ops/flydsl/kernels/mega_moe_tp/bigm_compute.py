@@ -38,6 +38,7 @@ from .bigm_v2_frontend import (
     AG_FLAG_BYTES,
     SORT_BLOCK_M,
     compile_bigm_v2_ag_ids_sdma,
+    compile_bigm_v2_unpack_routes,
     max_sorted_tiles,
 )
 from .bigm_v2_gemm import (
@@ -80,6 +81,7 @@ __all__ = [
     "MegaMoeTPBigM",
     "bigm_ctrl_max_tiles",
     "bigm_fits",
+    "bigm_p8_plan",
     "bigm_region_sizes",
 ]
 
@@ -120,30 +122,31 @@ def _storage_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def bigm_sort_scratch_words(
-    T: int, NE: int, K1: int, dev: torch.device | None = None
+    T: int,
+    NE: int,
+    K1: int,
+    dev: torch.device | None = None,
+    *,
+    tp: int = 1,
 ) -> int:
-    """Int32 scratch words for ``moe_sorting_opus_fwd`` (with CPU sizing fallback)."""
+    """Int32 scratch words for the flat-route Opus sort."""
     base = 3 * ceildiv(int(NE), 64) * 64
-    if dev is not None and dev.type == "cuda":
-        try:
-            import aiter
+    if dev is None or dev.type != "cuda":
+        return base
+    import aiter
 
-            dev_i = (
-                int(dev.index)
-                if dev.index is not None
-                else int(torch.cuda.current_device())
-            )
-            probes = {
-                t_p for t_p in (64, 256, 512, 1024, 2048, 4096, 8192, T) if t_p <= T
-            }
-            ws_b = max(
-                int(aiter.moe_sorting_opus_get_workspace_size(t_p, NE, K1, 0, dev_i))
-                for t_p in probes
-            )
-            return max(base, ceildiv(ws_b, 4))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    return base
+    dev_i = dev.index if dev.index is not None else torch.cuda.current_device()
+    stride = PAD * tp
+    # Workspace drops at Opus's mesh-to-chunk transition. Size for every
+    # reachable padded global token count before preparing graphs.
+    ws_b = max(
+        (
+            aiter.moe_sorting_opus_get_workspace_size(t_p * K1, NE, 1, 0, dev_i)
+            for t_p in range(stride, T + 1, stride)
+        ),
+        default=0,
+    )
+    return max(base, ceildiv(ws_b, 4))
 
 
 def bigm_ctrl_max_tiles(n_tiles_max: int) -> int:
@@ -186,6 +189,36 @@ def bigm_fits(
         return False
 
 
+@functools.cache
+def bigm_p8_plan(H: int, T: int, K1: int, tp: int) -> tuple[int, tuple[int, ...]]:
+    """Bound full-row buffer offsets and keep P8 voffsets below DROP_OFF."""
+    windows = default_d_windows(H)
+    step = tp * PAD
+    # A BF16 row is wider than the quantized activation rows.
+    row_limit = ((1 << 31) - 1) // (2 * H) // step * step
+    if T > 0 and row_limit == 0:
+        raise ValueError("MegaMoeTP big-M: row offsets cannot address one padded batch")
+    T = min(T, row_limit)
+    if T * K1 * max(windows) < DROP_OFF:
+        return T, windows
+
+    align = 512 if H % 512 == 0 else 256
+    smallest_widest_window = ceildiv(H // align, len(windows)) * align
+    token_limit = (DROP_OFF - 1) // (K1 * smallest_widest_window)
+    T = min(T, token_limit // step * step)
+    if T == 0:
+        raise ValueError("MegaMoeTP big-M: P8 offsets cannot address one padded batch")
+
+    max_cols = (DROP_OFF - 1) // (T * K1) // align * align
+    widths = [min(w, max_cols) for w in windows]
+    remaining = H - sum(widths)
+    for i, width in enumerate(widths):
+        added = min(remaining, max_cols - width)
+        widths[i] += added
+        remaining -= added
+    return T, tuple(widths)
+
+
 def _resolve_wire_fmts(
     comm_dtype: str, ar_gather: str, ygather: bool
 ) -> tuple[str, str]:
@@ -215,9 +248,10 @@ def bigm_region_sizes(
     ar_fmt: str = "fp8",
     ygather: bool = False,
     a8: bool = False,
+    windows: tuple[int, ...] | None = None,
 ) -> dict[str, int]:
     """SdmaComm arena region byte sizes reserved by MegaMoeTPBigM.__init__."""
-    wins = default_d_windows(H, early_first=ygather)
+    wins = default_d_windows(H) if windows is None else windows
     rs_tot_rb = sum(wire_row_bytes(w, rs_fmt) for w in wins)
     ar_tot_rb = sum(wire_row_bytes(w, ar_fmt) for w in wins) if ygather else 0
     m = T // tp
@@ -452,13 +486,11 @@ class MegaMoeTPBigM:
         self.K1, self.NE = self.K + 1, self.E + 1
         self.tp = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
-        self.Tmax = int(max_tokens)
         self.act = str(act)
         self.situ = (float(situ[0]), float(situ[1]))
         self.cfg = (float(eps), bool(gemma), float(swiglu_limit))
         self.opts = tuple(sorted(dict(opts or {}).items()))
         self._plans: dict[int, tuple] = {}
-        self.windows = default_d_windows(self.H, early_first=False)
         if not bigm_fits(
             self.H, self.I, a8=self.a8, h4=self.h4, comm_dtype=self.rs_fmt
         ):
@@ -467,21 +499,9 @@ class MegaMoeTPBigM:
                 f"h4={self.h4}, comm_dtype={self.comm_dtype!r} does not fit"
             )
 
-        H, I, T, K1, tp = self.H, self.I, self.Tmax, self.K1, self.tp
-        max_win = max(self.windows)
-        if T * K1 * max_win >= DROP_OFF:
-            raise ValueError(
-                f"MegaMoeTP big-M: P8 window bytes ({T * K1 * max_win}) exceed 32-bit offset limit"
-            )
-        for what, n in (
-            ("X rows", T * (H if self.a8 else H // 2)),
-            ("y gather rows", T * H * 2),
-        ):
-            if n >= 1 << 31:
-                raise ValueError(
-                    f"MegaMoeTP big-M: {what} of {T} tokens exceed 32-bit offsets"
-                )
-
+        H, I, K1, tp = self.H, self.I, self.K1, self.tp
+        T, self.windows = bigm_p8_plan(H, int(max_tokens), K1, tp)
+        self.Tmax = T
         self.w = (
             w1.view(torch.uint8),
             w1_scale.view(torch.uint8),
@@ -499,6 +519,7 @@ class MegaMoeTPBigM:
             ar_fmt=self.ar_fmt,
             ygather=self.ygather,
             a8=self.a8,
+            windows=self.windows,
         )
         sd = self.sd = SdmaComm(group=group, num_queues=BIGM_V2_NQ, device=device)
         for r_, nbytes in sizes.items():
@@ -552,7 +573,7 @@ class MegaMoeTPBigM:
         self.n_tiles_max = max_sorted_tiles(T, self.NE, K1)
         self.ctrl_max_tiles = bigm_ctrl_max_tiles(self.n_tiles_max)
         self.sort_scratch = torch.zeros(
-            bigm_sort_scratch_words(T, self.NE, K1, dev),
+            bigm_sort_scratch_words(T, self.NE, K1, dev, tp=tp),
             dtype=torch.int32,
             device=dev,
         )
@@ -934,6 +955,30 @@ class MegaMoeTPBigM:
                 f"MegaMoeTP big-M: {m} local tokens (padded {mp}) exceed "
                 f"{self.Tmax // self.tp}"
             )
+        tail_y = out
+        if tail is not None:
+            res_in, res_out, norm_w = tail
+            if out is not None and _storage_overlaps(out, res_out):
+                raise ValueError(
+                    "MegaMoeTP big-M: out and tail res_out must be disjoint"
+                )
+            if _storage_overlaps(res_out, norm_w) or (
+                out is not None and _storage_overlaps(out, norm_w)
+            ):
+                raise ValueError(
+                    "MegaMoeTP big-M: outputs must be disjoint from norm_w"
+                )
+            if mp != m or out is None:
+                for scratch in (self.normed[:mp], self.resout[:mp]):
+                    if all(
+                        not _storage_overlaps(scratch, t)
+                        for t in (out, res_out, norm_w)
+                        if t is not None
+                    ):
+                        tail_y = scratch
+                        break
+                else:
+                    raise ValueError("MegaMoeTP big-M: overlapping tail buffers")
         if mp == m:
             if gather:
                 aliases_x = out is not None and (
@@ -952,7 +997,18 @@ class MegaMoeTPBigM:
                     _kcopy(out, ya)
                     return out
                 return ya
-            if out is not None and tail is None and _storage_overlaps(out, x):
+            if tail is not None:
+                # Each exact in-place update loads its own element first.
+                # Shifted views can cross lanes or CTAs.
+                if _storage_overlaps(tail_y, res_in) or (
+                    res_out.data_ptr() != res_in.data_ptr()
+                    and _storage_overlaps(res_out, res_in)
+                ):
+                    rp = self._pads[3][:m]
+                    _kcopy(rp, res_in)
+                    tail = (rp, res_out, norm_w)
+                return self._moe(x, topk_weights, topk_ids, tail_y, tail, local)
+            if out is not None and _storage_overlaps(out, x):
                 ya = self._moe(x, topk_weights, topk_ids, None, None, local)
                 _kcopy(out, ya)
                 return out
@@ -973,7 +1029,7 @@ class MegaMoeTPBigM:
         if tail is not None:
             res_in, res_out, norm_w = tail
             rp[:m].copy_(res_in)
-            y, q, qs = self._moe(xp, twp, idp, None, (rp, rp, norm_w), local)
+            y, q, qs = self._moe(xp, twp, idp, tail_y, (rp, rp, norm_w), local)
             res_out.copy_(rp[:m])
             src = [self.rank] if local else range(self.tp)
             for r in src:
@@ -1025,6 +1081,10 @@ class MegaMoeTPBigM:
 
             if xl:
                 x_src, tw_src, ids_src = full
+                if x_src.data_ptr() % 16:
+                    aligned = self._ar_pad[:T]
+                    _kcopy(aligned, x_src)
+                    x_src = aligned
                 per_1x32_mx_quant(
                     x_src,
                     self.a_dtype,
@@ -1035,6 +1095,10 @@ class MegaMoeTPBigM:
                 tw_t = tw_src
             else:
                 x_src, tw_src, ids_src = x, topk_weights, topk_ids
+                if x_src.data_ptr() % 16:
+                    aligned = self._pads[0][:m]
+                    _kcopy(aligned, x_src)
+                    x_src = aligned
                 lo, hi = self.rank * m, (self.rank + 1) * m
                 # 1a. Fast local 1x32 MX quantization into own arena slice
                 per_1x32_mx_quant(
@@ -1069,12 +1133,13 @@ class MegaMoeTPBigM:
                 ids_t = self.sd.view("ids", (T, self.K1), torch.int32)
                 tw_t = self.sd.view("tw", (T, self.K1), torch.float32)
 
-            # 2. Graph-safe BM=64 routing sort (runs in parallel with x_q SDMA in ag_rs!)
+            # Treat each route as a distinct token for Opus. Its per-token
+            # expert deduplication would otherwise discard repeated slots.
             import aiter
 
             aiter.moe_sorting_opus_fwd(
-                ids_t,
-                tw_t,
+                ids_t.view(-1, 1),
+                tw_t.view(-1, 1),
                 self.sorted_ids,
                 self.sorted_weights,
                 self.sorted_expert_ids,
@@ -1084,6 +1149,15 @@ class MegaMoeTPBigM:
                 SORT_BLOCK_M,
                 workspace=self.sort_scratch.view(torch.uint8),
             )
+            if self.K1 > 1:
+                self._run(
+                    compile_bigm_v2_unpack_routes(self.K1, self._dev_idx()),
+                    (
+                        self.sorted_ids.data_ptr(),
+                        self.num_valid_ids.data_ptr(),
+                        strm,
+                    ),
+                )
 
             # 3. Persistent 512x256 occ=2 asymmetric D-band compute + MORI SDMA comm
             self._run(

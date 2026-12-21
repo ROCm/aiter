@@ -155,14 +155,17 @@ def build_per_1x32_mx_quant_module(n: int, quant_mode: str):
 
 @aot_factory("mega_moe_mx_quant")
 @functools.cache
-def _quant_launcher(n: int, quant_mode: str):
+def _quant_launcher(n: int, quant_mode: str, device: torch.device):
+    # The in-process JIT launcher owns a device-bound handle. The AOT
+    # cache normalizes torch.device by type for the key on disk.
+    del device
     return build_per_1x32_mx_quant_module(n, quant_mode)
 
 
-def _get_launcher(n: int, quant_mode: str):
+def _get_launcher(n: int, quant_mode: str, device: torch.device):
     """The launch handle of the 1x32 MX quant launcher (``_quant_launcher.lazy``):
     pass it to ``_run_compiled`` or ``_preload_compiled``."""
-    return _quant_launcher.lazy(int(n), quant_mode)
+    return _quant_launcher.lazy(int(n), quant_mode, device)
 
 
 def per_1x32_mx_quant(x, quant_mode="fp4", stream=None, out=None):
@@ -194,12 +197,12 @@ def per_1x32_mx_quant(x, quant_mode="fp4", stream=None, out=None):
             and scale.is_contiguous()
         )
     grid_blocks = (m * scale_n + BLOCK - 1) // BLOCK
-    fx_stream = fx.Stream(
-        stream if stream is not None else torch.cuda.current_stream().cuda_stream
-    )
+    if stream is None:
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+    fx_stream = fx.Stream(stream)
     # Store FP4 as bytes and return the payload with aiter's packed FP4 dtype.
     _run_compiled(
-        _get_launcher(n, quant_mode),
+        _get_launcher(n, quant_mode, x.device),
         x,
         y,
         scale,
