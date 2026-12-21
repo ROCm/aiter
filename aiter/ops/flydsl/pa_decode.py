@@ -314,7 +314,9 @@ def launch_pa_decode_ps_reduce(
         # so those rows round differently from one group's partition-order
         # sum. Where fewer than four groups fit the budget, gfx950 keeps one:
         # two groups of 128 partitions still load after the barrier, and ran
-        # slower than one.
+        # slower than one. Multi-query rows stop at four: on padded tables
+        # whose live rows are all short (at most 32 partitions), eight
+        # groups' idle waves cost 2-4% of the call.
         group_waves = head_size // wave // (2 if pairs else 1)
         budget = max_cta_waves * props.multi_processor_count
         max_groups = max_cta_waves // group_waves
@@ -324,7 +326,7 @@ def launch_pa_decode_ps_reduce(
         if short_plan:
             max_groups = SPLIT_GROUPS if arch in ("gfx1250", "gfx1250-strict") else 1
             if arch == "gfx950":
-                max_groups = 2 * SPLIT_GROUPS
+                max_groups = (2 if query_seq_len == 1 else 1) * SPLIT_GROUPS
         while 2 * groups <= max_groups and 2 * groups * group_waves * ctas <= budget:
             groups *= 2
         if short_plan and arch == "gfx950" and groups < SPLIT_GROUPS:
