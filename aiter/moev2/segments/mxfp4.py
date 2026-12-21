@@ -60,6 +60,7 @@ from .flydsl import (
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _stage1_inter_dim_pad,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -1040,11 +1041,22 @@ class _FlydslStage1(Stage1):
         return {"tuned": True}
 
     def build(self, p, params):
+        # As in legacy: a tuned row gets the pad its stage 2 skips, the untuned
+        # fallbacks the full pad.
+        if params.get("tuned", False):
+            inter_dim_pad = _stage1_inter_dim_pad(
+                params.kernel2,
+                p.shape.inter_dim,
+                p.layout.intermediate_pad,
+                "bias2" in p.features,
+            )
+        else:
+            inter_dim_pad = p.layout.intermediate_pad
         return functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
-            inter_dim_pad=p.layout.intermediate_pad,
+            inter_dim_pad=inter_dim_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
 
