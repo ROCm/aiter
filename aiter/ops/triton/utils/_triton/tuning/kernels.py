@@ -478,12 +478,17 @@ def gemm_a16w16(shape, backend):
             return False
         from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
 
+        block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
         block_k, num_buffers = config["BLOCK_K"], config["NUM_BUFFERS"]
         k_tiles = cdiv(K, block_k)
         ctas_m, ctas_n = num_ctas_cta_split(config)
-        cta_m, cta_n = config["BLOCK_M"] // ctas_m, config["BLOCK_N"] // ctas_n
+        cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
         if block_k % 32:
             return True  # 16x16x32 instructions
+        if max(block_m * block_k, block_n * block_k, block_m * block_n) > 1 << 20:
+            return True  # Triton's largest tensor
+        if config["TDM_FUSION"] and config["num_warps"] < 2:
+            return True  # the fused TDM load gives each of its two copies half of the warps
         if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
             return True  # the coalesced store runs on one CTA
         if config["READ_AHEAD"]:
@@ -493,6 +498,8 @@ def gemm_a16w16(shape, backend):
                 return True  # the wrapper clamps it there anyway
         elif num_buffers > max(k_tiles, 2):
             return True  # the wrapper clamps it there anyway (to 1 buffer for 1 K tile)
+        # The buffers the wrapper launches with.
+        num_buffers = min(num_buffers, k_tiles - 2 if config["READ_AHEAD"] else k_tiles)
         # LDS of one CTA (TN layout): A and B rows of BLOCK_K, 8 elements of pad per 512.
         row = block_k + 8 * cdiv(block_k, 512)
         lds_bytes = num_buffers * (cta_m + cta_n) * row * 2
