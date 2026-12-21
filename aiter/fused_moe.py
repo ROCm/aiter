@@ -3,6 +3,7 @@
 
 import contextvars
 import functools
+import itertools
 import math
 import os
 import re
@@ -43,10 +44,13 @@ from aiter.fused_moe_registry import (  # noqa: F401
 )
 from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, bd_dir, mp_lock
 from aiter.jit.utils.chip_info import (  # noqa: F401
+    find_tuned_cu_row,
     get_cu_num,
     get_gfx,
     get_gfx_runtime,
+    get_tuned_cu_nums,
     gfx_from_cu_num,
+    log_tuned_cu_fallback,
 )
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
@@ -3736,15 +3740,22 @@ _staged_lookup = contextvars.ContextVar("aiter_moe_staged_lookup", default=False
 
 
 @functools.lru_cache(maxsize=256)
+def _staged_2stage_cfgs_per_cu(cu_nums, *args, **kwargs):
+    token = _staged_lookup.set(True)
+    try:
+        return _get_2stage_cfgs(*args, **kwargs)
+    finally:
+        _staged_lookup.reset(token)
+
+
 def _staged_2stage_cfgs(*args, **kwargs):
     """get_2stage_cfgs for a staged call. A whole-MoE implementation has no
     separate stage 2: a gfx942 per_1x128 row gives the call its CK block-scale
     pair, and every other such row resolves as in get_2stage_cfgs."""
-    token = _staged_lookup.set(True)
-    try:
-        return _get_2stage_cfgs_uncached(*args, **kwargs)
-    finally:
-        _staged_lookup.reset(token)
+    return _staged_2stage_cfgs_per_cu(get_tuned_cu_nums(get_cu_num()), *args, **kwargs)
+
+
+_staged_2stage_cfgs.cache_clear = _staged_2stage_cfgs_per_cu.cache_clear
 
 
 def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_stage1):
@@ -3785,8 +3796,7 @@ def _blockscale_fallback_name(ck_cfg):
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
 # branch in aiter/moev2/dispatch/ranking.py. Mirror changes there or coordinate with the
 # moev2 owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
-@functools.lru_cache(maxsize=2048)
-def get_2stage_cfgs(
+def _get_2stage_cfgs(
     token,
     model_dim,
     inter_dim,
@@ -3980,6 +3990,7 @@ def get_2stage_cfgs(
             cfg_2stages_by_file[tune_file] = active_cfg_2stages
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
+    tuned_cu_nums = get_tuned_cu_nums(cu_num)
     keys = (
         gfx,
         cu_num,
@@ -4039,33 +4050,30 @@ def get_2stage_cfgs(
         logger.info("\033[0m")
 
     def _lookup_cfg(c2s):
-        """Return the row for `keys` and the token tier of that row."""
+        """Return the row for `keys`, and the token tier and CU count of that row."""
         if not c2s:
-            return None, None
+            return None, None, None
         primary, fallback = c2s
         lookup_keys = keys[:7] + (str(activation),) + keys[8:]
-        tier = token
-        result = primary.get(lookup_keys, None)
-        if result is None and config_file is None:
-            result = fallback.get(keys_disabled, None)
+        tokens = [token]
         # Tier fallback: if current tier not found, try smaller tiers in descending order
-        if result is None and config_file is None and token > _PADDED_M_TIERS[0]:
+        if config_file is None and token > _PADDED_M_TIERS[0]:
             tier_idx = _PADDED_M_TIERS.index(token) if token in _PADDED_M_TIERS else -1
-            for fallback_tier in reversed(_PADDED_M_TIERS[:tier_idx]):
-                tier = fallback_tier
-                # keys layout: (gfx, cu_num, token, ...); replace token (idx 2).
-                keys_fb = lookup_keys[:2] + (fallback_tier,) + lookup_keys[3:]
-                keys_fb_disabled = (
-                    keys_disabled[:2] + (fallback_tier,) + keys_disabled[3:]
+            tokens += reversed(_PADDED_M_TIERS[:tier_idx])
+        for tier, tuned_cu in itertools.product(tokens, tuned_cu_nums):
+            # keys layout: (gfx, cu_num, token, ...); replace cu_num and token.
+            result = primary.get(lookup_keys[:1] + (tuned_cu, tier) + lookup_keys[3:])
+            if result is None and config_file is None:
+                result = fallback.get(
+                    keys_disabled[:1] + (tuned_cu, tier) + keys_disabled[3:]
                 )
-                result = primary.get(keys_fb, None)
-                if result is None:
-                    result = fallback.get(keys_fb_disabled, None)
-                if result is not None:
-                    break
-        return result, tier
+            if result is not None:
+                if tuned_cu != cu_num:
+                    log_tuned_cu_fallback("fused_moe", gfx, cu_num, tuned_cu)
+                return result, tier, tuned_cu
+        return None, None, None
 
-    cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    cfg, cfg_tier, cfg_cu = _lookup_cfg(active_cfg_2stages)
     # The table the row comes from: the swiglu_limit table when it has one.
     cfg_tables = active_cfg_2stages
     limit_tag = (
@@ -4082,7 +4090,7 @@ def get_2stage_cfgs(
         if limit_cfgs is None:
             limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
             cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
-        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
+        limit_cfg, limit_tier, limit_cu = _lookup_cfg(limit_cfgs)
         if limit_cfg is not None:
             if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
                 raise ValueError(
@@ -4091,7 +4099,8 @@ def get_2stage_cfgs(
                     "swiglu_limit; retune with non-split CK SiLU instances or a "
                     "gfx942 FlyDSL config whose pipeline clamps"
                 )
-            cfg, cfg_tier, cfg_tables = limit_cfg, limit_tier, limit_cfgs
+            cfg, cfg_tier, cfg_cu = limit_cfg, limit_tier, limit_cu
+            cfg_tables = limit_cfgs
         else:
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
@@ -4108,7 +4117,7 @@ def get_2stage_cfgs(
         if replaced_tables is None:
             replaced_tables = get_cfg_2stages(table_file, tag=tag)
             cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
-        row, tier = _lookup_cfg(replaced_tables)
+        row, tier, _ = _lookup_cfg(replaced_tables)
         if (
             row is None
             or tier != cfg_tier
@@ -4121,7 +4130,7 @@ def get_2stage_cfgs(
         """Whether ``tables`` hold the row under the call's own activation:
         a row found only through the act_type-agnostic table is not."""
         return bool(tables) and (
-            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            keys[:1] + (cfg_cu, cfg_tier) + keys[3:7] + (str(activation),) + keys[8:]
             in tables[0]
         )
 
@@ -4141,7 +4150,7 @@ def get_2stage_cfgs(
                 get_cfg_2stages(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)[0],
                 {},
             )
-        fp8_cfg, fp8_tier = _lookup_cfg(cfg_2stages_stage2_fp8)
+        fp8_cfg, fp8_tier, _ = _lookup_cfg(cfg_2stages_stage2_fp8)
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
@@ -4157,7 +4166,7 @@ def get_2stage_cfgs(
         lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
         mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
         cfg_2stages = get_cfg_2stages(tune_file)
-        cfg, _ = _lookup_cfg(cfg_2stages)
+        cfg, _, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
 
@@ -4182,7 +4191,13 @@ def get_2stage_cfgs(
             + (str(activation),)
             + keys[8:]
         )
-        logical_cfg = active_cfg_2stages[0].get(logical_keys)
+        logical_cfg = find_tuned_cu_row(
+            active_cfg_2stages[0],
+            lambda cu: logical_keys[:1] + (cu,) + logical_keys[2:],
+            gfx,
+            cu_num,
+            "fused_moe",
+        )
         if (
             logical_cfg is not None
             and logical_cfg.get("run_1stage") == 1
@@ -5703,8 +5718,18 @@ def get_2stage_cfgs(
     )
 
 
-_get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
-_get_2stage_cfgs_uncached = get_2stage_cfgs.__wrapped__
+@functools.lru_cache(maxsize=2048)
+def _get_2stage_cfgs_per_cu(cu_nums, *args, **kwargs):
+    return _get_2stage_cfgs(*args, **kwargs)
+
+
+def get_2stage_cfgs(*args, **kwargs):
+    """MOEMetadata of a call on the current GPU, cached per get_tuned_cu_nums()."""
+    return _get_2stage_cfgs_per_cu(get_tuned_cu_nums(get_cu_num()), *args, **kwargs)
+
+
+get_2stage_cfgs.__wrapped__ = _get_2stage_cfgs
+_get_2stage_cfgs_cache_clear = _get_2stage_cfgs_per_cu.cache_clear
 
 
 def _clear_dispatch_caches():

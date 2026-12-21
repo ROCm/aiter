@@ -30,9 +30,12 @@ def tunable(p) -> bool:
     return p.is_g1u1 and (p.quant_type != QuantType.per_1x32 or p.arch == "gfx950")
 
 
-@functools.lru_cache(maxsize=2048)
 def get_block_size_M(token, topk, expert, inter_dim):
-    cu_num = get_cu_num()
+    return _block_size_M(get_cu_num(), token, topk, expert, inter_dim)
+
+
+@functools.lru_cache(maxsize=2048)
+def _block_size_M(cu_num, token, topk, expert, inter_dim):
     tileN = 128
     tgN = (inter_dim + tileN - 1) // tileN
     support_list = [32, 64, 128]
@@ -45,6 +48,9 @@ def get_block_size_M(token, topk, expert, inter_dim):
         empty = cu_num - tg_num % cu_num
         tmp.append((rnd, empty, el))
     return min(tmp, key=lambda x: x[:2])[-1]
+
+
+get_block_size_M.cache_clear = _block_size_M.cache_clear
 
 
 @functools.lru_cache(maxsize=2048)
@@ -96,15 +102,18 @@ def default_stage1_params(p):
     )
 
 
-@functools.lru_cache(maxsize=2048)
 def get_ksplit(token, topk, expert, inter_dim, model_dim):
+    return _ksplit(get_cu_num(), token, topk, expert, inter_dim, model_dim)
+
+
+@functools.lru_cache(maxsize=2048)
+def _ksplit(cu_num, token, topk, expert, inter_dim, model_dim):
     aiter_ksplit = int(os.environ.get("AITER_KSPLIT", "0"))
     if aiter_ksplit != 0:
         return aiter_ksplit
     # only for moe_blk gemm1 a8w8 decode scenario
     if token * topk > expert:
         return 0
-    cu_num = get_cu_num()
     tileN = 128
 
     tgM = token * topk  # decode tile num
@@ -121,3 +130,6 @@ def get_ksplit(token, topk, expert, inter_dim, model_dim):
         if (model_dim % i == 0) and ((model_dim // i) % tilek == 0):
             return i
     return 0
+
+
+get_ksplit.cache_clear = _ksplit.cache_clear

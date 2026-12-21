@@ -32,7 +32,7 @@ from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.fhmoe_contract import (
     FHMOE_BUFFER_MAX_BYTES,
 )
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_tuned_cu_nums
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
@@ -157,7 +157,9 @@ def _supports_fhmoe_config(
 
 
 @functools.cache
-def _supports_dsv4_i384_fhmoe_config(max_tokens: int, config_file: str) -> bool:
+def _supports_dsv4_i384_fhmoe_config(
+    max_tokens: int, config_file: str, cu_nums: tuple[int, ...]
+) -> bool:
     return _supports_fhmoe_config(
         max_tokens,
         config_file,
@@ -177,9 +179,10 @@ def supports_dsv4_i384_fhmoe(max_tokens: int) -> bool:
         if int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0")) != 0:
             return False
         config_file = _dsv4_i384_fhmoe_config_file()
+        cu_nums = get_tuned_cu_nums(get_cu_num())
     except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
-    return _supports_dsv4_i384_fhmoe_config(max_tokens, config_file)
+    return _supports_dsv4_i384_fhmoe_config(max_tokens, config_file, cu_nums)
 
 
 @functools.cache
@@ -198,6 +201,7 @@ def _supports_mxfp8_fhmoe_config(
     doweight_stage1: bool,
     force_reduce: bool,
     stage2_fp8: bool,
+    cu_nums: tuple[int, ...],
 ) -> bool:
     try:
         from aiter.fused_moe import (
@@ -301,6 +305,7 @@ def supports_mxfp8_fhmoe_config(
         if int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0")) != 0:
             return False
         config_file = _fhmoe_config_file()
+        cu_nums = get_tuned_cu_nums(get_cu_num())
     except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
     return _supports_mxfp8_fhmoe_config(
@@ -317,6 +322,7 @@ def supports_mxfp8_fhmoe_config(
         doweight_stage1=doweight_stage1,
         force_reduce=os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1",
         stage2_fp8=os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1",
+        cu_nums=cu_nums,
     )
 
 
