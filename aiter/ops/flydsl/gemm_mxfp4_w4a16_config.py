@@ -1,18 +1,12 @@
 # SPDX-License-Identifier: MIT
 
-"""Measured shape configs and a validated fallback for RDNA MXFP4 GEMM."""
+"""Shape-based scheduling and validation for RDNA MXFP4 GEMM."""
 
-import json
-from bisect import bisect_left
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import lcm
-from pathlib import Path
 
 SUPPORTED_ARCHS = ("gfx1151",)
-_CONFIG_DIR = Path(__file__).with_name("configs")
-_CONFIG_NAME = "GEMM-MXFP4-W4A16"
-_TUNED_CU_COUNTS = {"gfx1151": 40}
 B_LDS_MODES = ("baseline", "padding", "padding_swizzle")
 MAX_LDS_BYTES = 64 * 1024
 
@@ -60,7 +54,7 @@ class MXFP4W4A16Config:
 
     @property
     def family(self):
-        """Derive the kernel from the schedule so existing tuning rows stay valid."""
+        """Derive the kernel from the schedule."""
         if self.b_decode_interleave or self.last_split_partial_bypass:
             return "general"
         if self.b_scale_reuse4:
@@ -180,7 +174,7 @@ def _smaller_m_tail(config, m):
 
 
 def validate_config(
-    config: MXFP4W4A16Config, shape: tuple[int, int, int], *, general_schedules=False
+    config: MXFP4W4A16Config, shape: tuple[int, int, int]
 ):
     if type(config.last_split_partial_bypass) is not bool:
         raise ValueError("last_split_partial_bypass must be a boolean")
@@ -190,10 +184,6 @@ def validate_config(
     if shift and (config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
                   or config.b_decode_interleave or config.b_channel_owner):
         raise ValueError("Column rotation requires the standard decoder")
-    if shift and not general_schedules and (shape, shift) not in (
-        ((4096, 5120, 6144), 20), ((2048, 5120, 6144), 20), ((512, 5120, 6144), 1),
-    ):
-        raise ValueError("Column shift requires a validated attention-output shape")
     bm, bn, bk = config.group_tile_m, config.group_tile_n, config.stage_k
     if any(value <= 0 for value in (bm, bn, bk)):
         raise ValueError("Group tile dimensions and stage_k must be positive")
@@ -201,8 +191,7 @@ def validate_config(
         raise ValueError("Shape must contain positive M,N,K")
     m, n, k = shape
     if config.last_split_partial_bypass and (
-        (not general_schedules and shape != (4096, 96, 5120))
-        or k % 32
+        k % 32
         or config.split_k != 4
         or config.b_decode_prefetch
         or config.b_decode_scale_reuse
@@ -214,23 +203,11 @@ def validate_config(
         or config.column_shift_per_row
     ):
         raise ValueError("Last-split bypass requires ordinary split-K4 on complete K groups")
-    allowed_splits = (1, 2, 4)
-    if (n, k) == (96, 5120):
-        # At small M the skinny GDN projection needs extra K parallelism.
-        # Off-grid launches use the generic partial reduction for M tails.
-        if m <= 32:
-            allowed_splits += (20,)
-        elif m <= 64:
-            allowed_splits += (8,)
-        elif m <= 128:
-            allowed_splits += (8, 10)
-    if general_schedules:
-        # The fused reduction is generated for a constexpr split count.
-        # Limit its unrolled epilogue and exclude counts exceeding the K stages.
-        allowed_splits = range(1, min(32, (k + bk - 1) // bk) + 1)
-    if config.split_k not in allowed_splits:
-        raise ValueError(f"split_k for {shape} must be one of {allowed_splits}")
-    allowed_threads = range(32, 257, 32) if general_schedules else (32, 64, 128, 256)
+    # The basic two- and four-way reductions also handle empty K tails.
+    allowed_splits = range(1, min(32, (k + bk - 1) // bk) + 1)
+    if config.split_k not in (2, 4) and config.split_k not in allowed_splits:
+        raise ValueError(f"split_k for {shape} exceeds the supported reduction range")
+    allowed_threads = range(32, 257, 32)
     if (
         config.waves_per_group_m < 1
         or config.waves_per_group_n < 1
@@ -251,7 +228,7 @@ def validate_config(
         raise ValueError("Each wave-group dimension must be 1, 2, or 4")
     if config.wave_groups > 1 and config.compute_threads != 32:
         raise ValueError("Independent groups each contain exactly one wave32")
-    if general_schedules and shift >= _ceildiv(n, bn * config.wave_groups_n):
+    if shift >= _ceildiv(n, bn * config.wave_groups_n):
         raise ValueError("Column rotation must be smaller than the output tile grid width")
     if config.k_unroll not in (1, 2, 4, 8, 16):
         raise ValueError("k_unroll must be 1, 2, 4, 8, or 16")
@@ -268,7 +245,7 @@ def validate_config(
     if type(config.split_k_in_workgroup) is not bool:
         raise ValueError("split_k_in_workgroup must be a boolean")
     if config.split_k_in_workgroup and (
-        not general_schedules or k % 32
+        k % 32
         or config.split_k < 2 or config.threads * config.split_k > 256
         or config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
         or config.b_decode_interleave or config.b_channel_owner or config.shared_b_scale_table
@@ -283,7 +260,7 @@ def validate_config(
     if config.fragment_major_lds not in ("", "a", "b", "both"):
         raise ValueError("Select A, B, or both operands for fragment-major LDS")
     if config.fragment_major_lds and (
-        not general_schedules or not config.b_decode_scale_reuse
+        not config.b_decode_scale_reuse
         or (config.fragment_major_lds in ("a", "both") and config.left_in_registers)
     ):
         raise ValueError("Fragment-major LDS needs staged operands in the general two-word B decoder")
@@ -291,7 +268,7 @@ def validate_config(
         raise ValueError("WMMA A chunks contain 1, 2, or 4 row fragments per wave")
     rows_per_wave = bm // (16 * config.waves_per_group_m)
     if config.wmma_a_chunk and (
-        not general_schedules or not config.b_decode_scale_reuse or config.left_in_registers
+        not config.b_decode_scale_reuse or config.left_in_registers
         or rows_per_wave % config.wmma_a_chunk
     ):
         raise ValueError("WMMA A chunks require staged A and whole row groups")
@@ -333,33 +310,17 @@ def validate_config(
         raise ValueError("Interleaved decode needs word-major, register-resident B")
     if config.b_decode_scale_reuse and not _can_reuse_two_scale_words(config, k):
         raise ValueError("B scale reuse requires two words from the same channel and scale")
-    # These schedules were measured only on exact rows. Off-grid transfers
-    # use the portable decoder unless the general tuner qualifies a plan.
-    if not general_schedules and (config.b_decode_interleave or config.b_decode_scale_reuse):
-        if config != _measured_rows("gfx1151", n, k).get(m):
-            raise ValueError("This decode schedule requires an exact measured configuration")
     if config.b_scale_reuse4 and (
         bk != 32
         or bn != config.compute_threads
         or k % 32
         or config.right_in_registers
-        or (
-            not general_schedules and (
-                shape != (1, 5120, 6144)
-                or bm != 16
-                or bn != 32
-                or (config.wave_groups_m, config.wave_groups_n) != (1, 4)
-                or config.split_k != 4
-                or config.b_decode_prefetch
-            )
-        )
     ):
         raise ValueError("Four-word B scale reuse requires one channel per lane and a K32 stage")
     if config.b_channel_owner not in ("", "lower", "upper"):
         raise ValueError("Unknown B channel ownership layout")
     if config.b_channel_owner and (
-        not general_schedules
-        or bk != 32
+        bk != 32
         or k % 32
         or config.compute_threads != 2 * bn
         or config.right_in_registers
@@ -369,7 +330,7 @@ def validate_config(
     ):
         raise ValueError("Channel ownership requires a K32 stage and two lanes per B channel")
     if config.hoist_b_scale_guard and not (config.b_channel_owner or config.b_scale_reuse4) and (
-        not general_schedules or k % 32 or config.right_in_registers or config.b_decode_prefetch
+        k % 32 or config.right_in_registers or config.b_decode_prefetch
         or config.b_decode_scale_reuse or config.b_decode_interleave or config.shared_b_scale_table
         or config.last_split_partial_bypass or config.column_shift_per_row
     ):
@@ -392,11 +353,10 @@ def validate_config(
         raise ValueError("LDS allocation exceeds the 64 KiB limit")
     if type(config.split_m_tail) is not bool:
         raise ValueError("split_m_tail must be a boolean")
-    if config.split_m_tail and (not general_schedules or _smaller_m_tail(config, m) is None):
+    if config.split_m_tail and _smaller_m_tail(config, m) is None:
         raise ValueError("The schedule has no smaller aligned M tail")
     if config.compact_m_partials and (
-        not general_schedules
-        or not 1 <= m <= 8
+        not 1 <= m <= 8
         or k % 32
         or bm != 16
         or config.compute_threads != 32
@@ -417,8 +377,7 @@ def validate_config(
     if type(config.fence_stage_loads) is not bool:
         raise ValueError("fence_stage_loads must be a boolean")
     if config.fence_stage_loads and (
-        not general_schedules
-        or (config.b_decode_prefetch and not config.b_scale_reuse4)
+        (config.b_decode_prefetch and not config.b_scale_reuse4)
         or config.b_decode_scale_reuse
         or config.b_decode_interleave
         or config.b_channel_owner
@@ -426,64 +385,6 @@ def validate_config(
     ):
         raise ValueError("The stage load fence requires the standard general decoder")
     return config
-
-
-_FIELD_TYPES = {field.name: field.type for field in fields(MXFP4W4A16Config)}
-# Keep tile dimensions explicit. Other fields are overrides of the same
-# defaults used when constructing an MXFP4W4A16Config directly.
-_REQUIRED_FIELDS = {"group_tile_m", "group_tile_n", "stage_k"}
-_DEFAULT_CONFIG = MXFP4W4A16Config()
-
-
-def _tuned_fields(config):
-    return {
-        name: getattr(config, name)
-        for name in _FIELD_TYPES
-        if name in _REQUIRED_FIELDS or getattr(config, name) != getattr(_DEFAULT_CONFIG, name)
-    }
-
-
-def _valid_tuned_fields(values):
-    return (
-        isinstance(values, dict)
-        and _REQUIRED_FIELDS <= values.keys() <= _FIELD_TYPES.keys()
-        and all(type(value) is _FIELD_TYPES[name] for name, value in values.items())
-    )
-
-
-@lru_cache(maxsize=128)
-def _measured_rows(arch: str, n: int, k: int):
-    path = (
-        _CONFIG_DIR
-        / arch
-        / "gemm"
-        / "gemm_mxfp4_w4a16"
-        / f"{_CONFIG_NAME}-N={n}-K={k}.json"
-    )
-    try:
-        with path.open(encoding="utf-8") as handle:
-            rows = json.load(handle)
-    except FileNotFoundError:
-        return {}
-
-    configs = {}
-    for key, values in rows.items():
-        prefix, sep, value = key.rpartition("_")
-        if prefix != "M_EQ" or not sep or not value.isdecimal() or int(value) < 1:
-            raise ValueError(f"{path}: invalid row key {key!r}")
-        if not _valid_tuned_fields(values):
-            raise ValueError(f"{path}: invalid config fields for {key}")
-        m = int(value)
-        configs[m] = MXFP4W4A16Config(**values)
-    return configs
-
-
-@lru_cache(maxsize=128)
-def _read_tuned_configs(arch: str, n: int, k: int):
-    configs = _measured_rows(arch, n, k)
-    for m, config in configs.items():
-        validate_config(config, (m, n, k))
-    return configs
 
 
 def _ceildiv(value: int, divisor: int) -> int:
@@ -539,63 +440,173 @@ def _heuristic_config(m: int, n: int, k: int, cu_count: int) -> MXFP4W4A16Config
     )
 
 
-def _transfer_config(config, shape):
-    """Use the measured schedule or its legal generic reduction and decoder."""
-    try:
-        return validate_config(config, shape)
-    except ValueError:
-        portable = replace(
-            config,
-            split_k=min(config.split_k, 4),
-            b_decode_interleave=False,
-            b_decode_scale_reuse=False,
-            b_scale_reuse4=False,
-            last_split_partial_bypass=False,
-            column_shift_per_row=0,
+def _narrow_config(m):
+    # Few output columns leave too little grid parallelism. Reduce K within
+    # the workgroup until there are enough rows for independent split tiles.
+    if m <= 512:
+        small = m <= 128
+        return MXFP4W4A16Config(
+            group_tile_m=16 if small else 32, group_tile_n=16,
+            waves_per_group_n=1, split_k=8 if small else 4, k_unroll=2,
+            right_cache_modifier=0, right_in_registers=m <= 256,
+            split_k_in_workgroup=True,
         )
-        try:
-            return validate_config(portable, shape)
-        except ValueError:
-            return None
+    if m <= 1024:
+        return MXFP4W4A16Config(
+            group_tile_m=48, group_tile_n=32, stage_k=32, traversal_group_m=10,
+            k_unroll=2, left_cache_modifier=2, b_lds_mode="padding_swizzle",
+            last_split_partial_bypass=True,
+        )
+    if m <= 2048:
+        return MXFP4W4A16Config(
+            group_tile_m=48, group_tile_n=96, k_unroll=1, left_cache_modifier=2,
+            left_in_registers=False, right_in_registers=True,
+        )
+    return MXFP4W4A16Config(
+        group_tile_m=32, group_tile_n=32, k_unroll=4, left_in_registers=False,
+        right_in_registers=True, split_k_in_workgroup=True,
+    )
 
 
-@lru_cache(maxsize=None)
-def _read_transfer_ranges(arch):
-    path = _CONFIG_DIR / arch / "gemm" / "gemm_mxfp4_w4a16" / "transfer_ranges.json"
-    try:
-        with path.open(encoding="utf-8") as handle:
-            records = json.load(handle)
-    except FileNotFoundError:
-        return {}
-    return {
-        tuple(map(int, key.split("x"))): tuple(zip(*intervals))
-        for key, intervals in records.items()
-    }
+def _decode_config(m, n, k, cu_count):
+    bm = 16 if m <= 16 else 32 if m <= 32 else 64
+    # With many independent output tiles, stream B in half-scale stages.
+    if n >= 512 * cu_count:
+        return MXFP4W4A16Config(
+            group_tile_m=bm, group_tile_n=128 if bm == 16 else 64, stage_k=16,
+            waves_per_group_n=4 if bm == 16 else 1, split_k=1,
+            wave_groups_n=4 if bm == 32 else 1, k_unroll=1 if bm == 32 else 2,
+            right_cache_modifier=4, shared_b_scale_table=bm == 64,
+            b_lds_mode="padding_swizzle" if bm == 16 else "padding",
+        )
+    if bm == 64 and n >= 256 * cu_count:
+        return MXFP4W4A16Config(
+            group_tile_m=bm, group_tile_n=128, stage_k=32, waves_per_group_m=2,
+            traversal_group_m=2, split_k=1, k_unroll=4, right_cache_modifier=4,
+            shared_b_scale_table=True,
+        )
+    # Four waves cover a 128-column stripe. Split long reductions when
+    # the number of stripes alone cannot fill multiple waves per CU.
+    few_stripes = n < 256 * cu_count
+    long_k = k >= 2 * n
+    splits = 1
+    if few_stripes:
+        splits = 4 if bm == 16 else 2 if long_k or bm == 32 else 1
+    if m <= 8 and splits > 1 and not long_k:
+        return MXFP4W4A16Config(
+            group_tile_n=32, stage_k=32, waves_per_group_n=1, wave_groups_n=4,
+            k_unroll=2, b_scale_reuse4=True, compact_m_partials=True,
+        )
+    short_phase = bm == 64 or (bm == 32 and few_stripes and not long_k)
+    return MXFP4W4A16Config(
+        group_tile_m=bm, group_tile_n=32, stage_k=32, waves_per_group_n=1,
+        wave_groups_n=2 if short_phase else 4, split_k=splits,
+        k_unroll=4 if short_phase else 8, right_cache_modifier=4,
+        shared_b_scale_table=True, compact_m_partials=m <= 2 and splits > 1,
+        right_cache_hot_stages=3 if few_stripes and not long_k and bm == 16 else 1,
+        right_cache_phase_length=4 if short_phase else 8,
+    )
+
+
+def _prefill_config(m, n, k, cu_count):
+    wide = n >= 256 * cu_count
+    long_k = k >= 2 * n
+    swizzle = "padding_swizzle"
+    if m <= 128:
+        if n >= 512 * cu_count:
+            return MXFP4W4A16Config(
+                group_tile_m=128, stage_k=16, waves_per_group_m=2,
+                waves_per_group_n=1, split_k=1, k_unroll=2,
+                right_cache_modifier=0, b_lds_mode=swizzle,
+            )
+        # Up to three 128-column tiles per CU, let each lane decode
+        # four words with one scale and double the workgroup width.
+        if wide and n < 3 * 128 * cu_count:
+            return MXFP4W4A16Config(
+                group_tile_m=128, group_tile_n=256, stage_k=32,
+                waves_per_group_m=2, waves_per_group_n=4, split_k=1,
+                k_unroll=2, right_cache_modifier=4, left_in_registers=False,
+                b_lds_mode=swizzle, b_decode_prefetch=True, b_scale_reuse4=True,
+            )
+        if wide:
+            return MXFP4W4A16Config(
+                group_tile_m=64, group_tile_n=128, stage_k=32, waves_per_group_m=2,
+                split_k=1, k_unroll=2, right_cache_modifier=4,
+                b_decode_prefetch=True, b_decode_scale_reuse=True,
+            )
+        return MXFP4W4A16Config(
+            group_tile_m=128, group_tile_n=128, stage_k=32, waves_per_group_m=2,
+            waves_per_group_n=2 if long_k else 4, split_k=2 if long_k else 1,
+            k_unroll=1, right_cache_modifier=6, left_in_registers=False,
+            b_lds_mode=swizzle, b_decode_prefetch=long_k, b_decode_scale_reuse=long_k,
+        )
+
+    # Rotate columns when the packed weight fits in the 32 MiB cache.
+    tile = MXFP4W4A16Config(
+        group_tile_m=256, group_tile_n=128, stage_k=32, waves_per_group_m=2,
+        waves_per_group_n=4, split_k=1, left_in_registers=False, b_lds_mode=swizzle,
+    )
+    if m > 256 and n * k // 2 <= 32 * 1024**2 and not wide and not long_k:
+        return replace(
+            tile, k_unroll=1, column_shift_per_row=min(cu_count // 2, n // 256),
+            right_cache_modifier=2 if 2048 <= m <= 4096 else 0,
+            left_cache_modifier=4 if m < 4096 else 0,
+        )
+    tile = replace(tile, b_decode_prefetch=True, b_decode_scale_reuse=True)
+    if m <= 256:
+        if 3 * 128 * cu_count <= n < 4 * 128 * cu_count:
+            return replace(
+                tile, group_tile_m=128, group_tile_n=64, waves_per_group_m=4,
+                waves_per_group_n=1, left_in_registers=True, k_unroll=2,
+                right_cache_modifier=0,
+            )
+        return replace(
+            tile, stage_k=32 if wide and n < 512 * cu_count else 64,
+            k_unroll=2, right_cache_modifier=0 if wide else 4 if long_k else 6,
+        )
+    # Avoid a nearly empty final tile by sharing its rows across the grid.
+    if m % 256 and m % 256 <= 32 and m <= 1024:
+        return replace(
+            tile, group_tile_m=288, group_tile_n=64, waves_per_group_n=2,
+            k_unroll=1, right_cache_modifier=0 if long_k else 4,
+            split_m_tail=0 < m % 288 <= 256,
+            fragment_major_lds="b" if long_k else "",
+            wmma_a_chunk=1 if long_k else 0, wmma_a_pipeline=long_k,
+        )
+    if long_k:
+        if m > 2048:
+            return replace(
+                tile, group_tile_m=320, k_unroll=1, right_cache_modifier=6,
+                split_m_tail=0 < m % 320 <= 256,
+            )
+        if m <= 512:
+            return replace(tile, k_unroll=1, right_cache_modifier=0)
+        if m <= 768:
+            return replace(tile, k_unroll=2, traversal_group_m=2, right_cache_modifier=4)
+        return replace(tile, stage_k=64, k_unroll=2, right_cache_modifier=6 if m > 1024 else 2)
+    if m <= 512 and n >= 512 * cu_count:
+        return replace(tile, k_unroll=1)
+    return replace(
+        tile, waves_per_group_m=4, waves_per_group_n=2,
+        serpentine_traversal=True, right_cache_modifier=0 if m < 1024 else 2,
+    )
 
 
 @lru_cache(maxsize=256)
 def select_mxfp4_w4a16_config(
     arch: str, m: int, n: int, k: int, cu_count: int
 ) -> MXFP4W4A16Config:
-    """Prefer exact rows, then legal same-projection transfers, then the device heuristic."""
+    """Choose a legal WMMA schedule using only problem and device geometry."""
     if arch not in SUPPORTED_ARCHS:
         raise ValueError(f"Unsupported MXFP4 W4A16 target {arch!r}")
     if min(m, n, k, cu_count) < 1:
         raise ValueError("M, N, K and the compute-unit count must be positive")
-    if cu_count == _TUNED_CU_COUNTS.get(arch):
-        rows = _read_tuned_configs(arch, n, k)
-        measured = rows.get(m)
-        if measured is not None:
-            return measured
-        if rows and m <= 8191:
-            ranges = _read_transfer_ranges(arch).get((n, k))
-            if ranges:
-                ends, anchors = ranges
-                anchor = anchors[bisect_left(ends, m)]
-                # Zero selects the device heuristic. Every other entry is
-                # the M of a measured config for this projection.
-                if anchor in rows:
-                    candidate = _transfer_config(rows[anchor], (m, n, k))
-                    if candidate is not None:
-                        return candidate
-    return _heuristic_config(m, n, k, cu_count)
+    if k % 32 or k < 1024 or n % 32 or (128 < n < 128 * cu_count):
+        return _heuristic_config(m, n, k, cu_count)
+    if n <= 128:
+        config = _narrow_config(m)
+    elif m <= 64:
+        config = _decode_config(m, n, k, cu_count)
+    else:
+        config = _prefill_config(m, n, k, cu_count)
+    return validate_config(config, (m, n, k))

@@ -15,19 +15,18 @@ from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_dev
 from .gemm_mxfp4_w4a16_config import (
     SUPPORTED_ARCHS,
     MXFP4W4A16Config,
-    _can_share_b_scale_table,
-    _read_tuned_configs,
+    _heuristic_config,
     _smaller_m_tail,
     select_mxfp4_w4a16_config,
     validate_config,
 )
+from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
 from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16 import (
     MX_BLOCK_K,
-    launch_mxfp4_w4a16,
     launch_compact,
+    launch_mxfp4_w4a16,
     launch_pipeline,
 )
-from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -152,9 +151,7 @@ def _launch_rows(m, n, k, config, mode):
     return RUNTIME_M if mode else m
 
 
-def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, stream, use_projection_specializations):
-    """Resolve the family and compile-time options for eager launches and offline builds."""
-    m, n, k = shape
+def _select_launch(config, legacy_packed, split_nibbles, grouped_words, stream):
     launch = launch_mxfp4_w4a16
     launch_tail = (
         legacy_packed,
@@ -166,23 +163,12 @@ def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, s
     if not split_nibbles and config.family != "general":
         # The compatibility kernel consumes the original checkpoint order.
         return launch, launch_tail
-    # Extra launch options belong to exact winners only. A transferred row
-    # may use the same tile geometry but require a different reduction.
-    measured = use_projection_specializations and config == _read_tuned_configs("gfx1151", n, k).get(m)
     if config.family == "pipeline":
         launch = launch_pipeline
         owner = config.b_channel_owner
-        if (
-            measured and config.b_decode_scale_reuse and config.stage_k == 32
-            and config.compute_threads == 2 * config.group_tile_n
-        ):
-            if (n, k) == (14336, 5120) and m in (2048, 4096):
-                owner = "upper" if m == 4096 else "lower"
-            elif (n, k) == (34816, 5120) and m in (1024, 2048, 4096):
-                owner = "lower" if m == 4096 else "upper"
         launch_tail += (
             config.b_decode_prefetch, config.b_decode_scale_reuse or bool(owner),
-            bool(owner), owner == "upper", config.hoist_b_scale_guard or (bool(owner) and not config.b_channel_owner),
+            bool(owner), owner == "upper", config.hoist_b_scale_guard,
             config.fragment_major_lds, config.wmma_a_chunk, config.wmma_a_pipeline,
         )
     elif config.family == "compact":
@@ -193,30 +179,12 @@ def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, s
         )
     else:
         compact_mode = 2 if config.vector_m_partials else (3 if config.compact_m_partials else 0)
-        if (
-            measured and m in (1, 2, 4, 8) and (n, k) == (96, 5120)
-            and config.group_tile_m == config.group_tile_n == 16
-            and config.threads == 32 and config.split_k == 20
-            and config.right_in_registers and config.two_accumulator_reduction
-        ):
-            compact_mode = 1 if m <= 2 else 2
-        shared_table = config.shared_b_scale_table or (measured and _can_share_b_scale_table(config, k) and (
-            (n == 5120 and k == 17408 and m in (16, 32))
-            or (n == 5120 and k == 6144 and m in (2, 4, 8))
-            or (n == 14336 and k == 5120 and m in (32, 64))
-            or (n in (16384, 34816) and k == 5120 and m == 64)
-        ))
-        cooperative = config.cooperative_direct_b or (
-            measured and config.b_decode_interleave and config.stage_k == 32
-            and config.waves_per_group_m == 1 and config.group_tile_n == 32 * config.waves_per_group_n
-            and shape in ((32, 16384, 5120), (64, 5120, 6144))
-        )
         launch_tail += (
-            config.column_shift_per_row, shared_table, compact_mode,
+            config.column_shift_per_row, config.shared_b_scale_table, compact_mode,
             config.fence_stage_loads, config.hoist_b_scale_guard,
             config.split_k_in_workgroup, config.right_cache_hot_stages,
             config.right_cache_phase_length, config.b_decode_interleave,
-            cooperative, config.last_split_partial_bypass,
+            config.cooperative_direct_b, config.last_split_partial_bypass,
         )
     return launch, launch_tail
 
@@ -228,16 +196,13 @@ def flydsl_gemm_mxfp4_w4a16(
     out: torch.Tensor | None = None,
     config: MXFP4W4A16Config | None = None,
     stream: torch.cuda.Stream | None = None,
-    general_schedules: bool = False,
-    runtime_m: bool | Literal["tiles"] = False,
+    runtime_m: bool | Literal["tiles"] | None = None,
 ) -> torch.Tensor:
     """Run dense BF16 × MXFP4 on gfx1151 with BF16 output and FP32 accumulation.
 
-    General schedules use geometry-based validation and dispatch. With no
-    explicit config, the first eager call qualifies a plan for the canonical
-    prepared layout. Later calls on the same device and shape reuse it.
-    The experimental runtime_m path reuses eligible general kernels across M.
-    Use "tiles" to specialize on the number of M tiles with runtime bounds.
+    The default schedule depends only on geometry and device properties.
+    Automatic schedules specialize on tile count with runtime row bounds.
+    Set runtime_m=True for dynamic rows or False for exact specialization.
     """
     if not isinstance(prepared, PreparedMXFP4Weight):
         raise TypeError("prepared must be a PreparedMXFP4Weight")
@@ -287,9 +252,6 @@ def flydsl_gemm_mxfp4_w4a16(
         raise RuntimeError(f"FlyDSL MXFP4 W4A16 requires gfx1151, got {arch}")
 
     shape = (m, n, k)
-    if runtime_m and not general_schedules:
-        raise ValueError("runtime_m requires general_schedules")
-    use_projection_specializations = split_nibbles and not general_schedules
     supplied_out = out is not None
     if supplied_out:
         _check_output(out, a, prepared, (m, n))
@@ -300,35 +262,20 @@ def flydsl_gemm_mxfp4_w4a16(
         if m == 0:
             return out
 
-        use_qkv_mixed_height = False
-        use_tuned_tail = False
-        if config is None and general_schedules:
-            if legacy_packed or grouped_words or split_nibbles != (k % MX_BLOCK_K == 0) or k % 2:
-                raise ValueError("Automatic general selection requires the canonical prepared weight layout")
-            from .gemm_mxfp4_w4a16_selector import select_general_mxfp4_w4a16_plan
-
-            config, runtime_m = select_general_mxfp4_w4a16_plan(shape, a.device)
         if config is None:
             cu_count = get_cu_num_device(a.device.index)
-            config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
-            if config.right_cache_hot_stages and not split_nibbles:
-                # Legacy packed inputs use the compatibility decoder without cache phasing.
-                config = replace(config, shared_b_scale_table=False, right_cache_hot_stages=0)
-            use_qkv_mixed_height = (
-                shape == (4096, 14336, 5120) and cu_count == 40 and split_nibbles
-                and config.b_decode_scale_reuse and config.group_tile_m == 256
-                and config.group_tile_n == 128 and config.stage_k == 32 and config.split_k == 1
-                and (config.waves_per_group_m, config.waves_per_group_n) == (2, 4)
-            )
-            use_tuned_tail = (
-                shape == (4096, 5120, 17408) and cu_count == 40 and split_nibbles
-            )
+            if split_nibbles:
+                config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
+                if runtime_m is None:
+                    runtime_m = "tiles"
+            else:
+                config = _heuristic_config(*shape, cu_count)
         elif isinstance(config, MXFP4W4A16Config):
-            validate_config(config, shape, general_schedules=general_schedules)
+            validate_config(config, shape)
         else:
             raise TypeError("config must be an MXFP4W4A16Config")
         if grouped_words and (
-            not general_schedules or not config.b_scale_reuse4 or config.b_decode_scale_reuse
+            not config.b_scale_reuse4 or config.b_decode_scale_reuse
             or config.b_channel_owner or config.last_split_partial_bypass
             or config.b_decode_interleave or config.column_shift_per_row
         ):
@@ -359,28 +306,10 @@ def flydsl_gemm_mxfp4_w4a16(
 
         # The validated tensors have fixed dtype, rank and layout for this key.
         launch, launch_tail = _select_launch(
-            shape, config, legacy_packed, split_nibbles, grouped_words,
-            current_stream_arg(a.device), use_projection_specializations,
+            config, legacy_packed, split_nibbles, grouped_words, current_stream_arg(a.device)
         )
-        tail_split = (
-            use_tuned_tail
-            and shape == (4096, 5120, 17408)
-            and config.group_tile_m == 320
-            and config.split_k == 1
-            and config.b_decode_scale_reuse
-        )
-        if use_qkv_mixed_height:
-            config = replace(config, group_tile_m=320)
         row_segments = ()
-        if tail_split or use_qkv_mixed_height:
-            # Keep twelve complete BM320 tiles and replace the padded final
-            # BM320 tile with one BM256 tile. The derived config keeps the
-            # already validated K/N schedule and is not selector-visible.
-            row_segments = (
-                (0, 3840, config, 'main-m320'),
-                (3840, 256, replace(config, group_tile_m=256), 'tail-m256'),
-            )
-        elif config.split_m_tail:
+        if config.split_m_tail:
             main_rows, remainder = _smaller_m_tail(config, m)
             row_segments = (
                 (0, main_rows, replace(config, split_m_tail=False), "main"),
@@ -426,7 +355,6 @@ def flydsl_gemm_mxfp4_w4a16(
                 *launch_tail,
                 specialization_key=(
                     a.device, launch_shape, config, legacy_packed, split_nibbles, grouped_words,
-                    use_projection_specializations,
                 ),
             )
     if supplied_out:

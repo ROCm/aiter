@@ -15,22 +15,19 @@ from aiter.ops.flydsl import (
     flydsl_gemm_mxfp4_w4a16,
     prepare_gemm_mxfp4_w4a16_weight,
 )
-from aiter.ops.flydsl.gemm_mxfp4_w4a16 import RUNTIME_M, _split_nibble_words, launch_mxfp4_w4a16
+from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
+    RUNTIME_M,
+    _split_nibble_words,
+    launch_mxfp4_w4a16,
+)
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     B_LDS_MODES,
     MXFP4W4A16Config,
     _heuristic_config,
-    _read_transfer_ranges,
-    _read_tuned_configs,
-    _transfer_config,
-    _tuned_fields,
-    _valid_tuned_fields,
     select_mxfp4_w4a16_config,
     validate_config,
 )
-from aiter.ops.flydsl.gemm_mxfp4_w4a16_policy import (
-    general_mxfp4_w4a16_candidates,
-)
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 _GFX1151 = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -39,7 +36,7 @@ _GFX1151 = pytest.mark.skipif(
     reason="Requires gfx1151",
 )
 
-_TUNED_M = {2**power for power in range(14)}
+_ROWS = [2**power for power in range(14)] + [3, 17, 33, 65, 129, 257, 513, 768, 2049]
 _QWEN_PROJECTIONS = (
     (34816, 5120),
     (5120, 17408),
@@ -50,65 +47,18 @@ _QWEN_PROJECTIONS = (
 )
 
 
-def test_narrow_shortlist_retains_vector_partial_stages():
-    shape = (8, 117, 4992)
-    candidates = general_mxfp4_w4a16_candidates(shape, 40, limit=8)
-    vector = [cfg for cfg in candidates if cfg.vector_m_partials]
-    assert {cfg.stage_k for cfg in vector} == {64, 128}
-    for cfg in vector:
-        validate_config(cfg, shape, general_schedules=True)
+@pytest.mark.parametrize("n,k", _QWEN_PROJECTIONS + ((8192, 4096), (12288, 8192)))
+def test_shape_selector(n, k):
+    for m in _ROWS:
+        config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
+        validate_config(config, (m, n, k))
+        select_mxfp4_w4a16_config.cache_clear()
+        assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == config
 
 
-
-@pytest.mark.parametrize("n,k", _QWEN_PROJECTIONS)
-def test_select_qwen_config(n, k):
-    rows = _read_tuned_configs("gfx1151", n, k)
-    assert _TUNED_M <= rows.keys()
-    if (n, k) in ((34816, 5120), (5120, 17408)):
-        assert {16, 64, 256, 513, 768, 1024, 2048} <= rows.keys()
-    if (n, k) == (34816, 5120):
-        assert {2, 4, 4096, 8192} <= rows.keys()
-    for m, config in rows.items():
-        assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) is config
-        assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 32) is not config
-
-    ends, anchors = _read_transfer_ranges("gfx1151")[n, k]
-    assert ends[-1] == 8191
-    assert all(start < end for start, end in zip(ends, ends[1:]))
-    for start, end, anchor in zip((1, *ends), ends, anchors):
-        assert anchor == 0 or anchor in rows
-        for m in (start + 1, end):
-            if m in rows or m > end:
-                continue
-            shape = (m, n, k)
-            selected = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
-            expected = (
-                _transfer_config(rows[anchor], shape)
-                if anchor else _heuristic_config(*shape, 40)
-            )
-            assert selected == expected
-            assert select_mxfp4_w4a16_config("gfx1151", *shape, 32) == _heuristic_config(*shape, 32)
-
-
-def test_tuned_rows_round_trip_without_unused_options():
-    for n, k in _QWEN_PROJECTIONS:
-        for config in _read_tuned_configs("gfx1151", n, k).values():
-            values = _tuned_fields(config)
-            assert _valid_tuned_fields(values)
-            assert MXFP4W4A16Config(**values) == config
-            assert not _valid_tuned_fields({**values, "obsolete_option": True})
-            assert not _valid_tuned_fields({**values, "stage_k": False})
-            assert not _valid_tuned_fields({k: v for k, v in values.items() if k != "stage_k"})
-
-
-def test_exact_decoders_do_not_leak_to_transferred_rows():
-    for n, k in _QWEN_PROJECTIONS:
-        for m, config in _read_tuned_configs("gfx1151", n, k).items():
-            if config.b_decode_interleave or config.b_decode_scale_reuse:
-                transferred = _transfer_config(config, (m + 1, n, k))
-                if transferred is not None:
-                    assert not transferred.b_decode_interleave
-                    assert not transferred.b_decode_scale_reuse
+@pytest.mark.parametrize("m,n,k", [(1, 5120, 1022), (257, 8193, 4096), (19, 96, 256)])
+def test_fallback_geometry(m, n, k):
+    assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == _heuristic_config(m, n, k, 40)
 
 
 def test_unknown_projection_uses_heuristic():
@@ -125,9 +75,9 @@ def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n,
         group_tile_n=tile_n, stage_k=stage_k, waves_per_group_n=1, wave_groups_n=groups_n,
         split_k=split, k_unroll=2, shared_b_scale_table=True,
     )
-    validate_config(config, shape, general_schedules=True)
+    validate_config(config, shape)
     with pytest.raises(ValueError, match="shared B scale table"):
-        validate_config(replace(config, k_unroll=1), shape, general_schedules=True)
+        validate_config(replace(config, k_unroll=1), shape)
 
 
 def test_prepare_odd_n():
@@ -175,7 +125,11 @@ def _inputs(m, n, k):
 
 @_GFX1151
 @pytest.mark.parametrize(
-    "m,n,k", [(1, 96, 5120), (3, 33, 38), (29, 127, 250), (5, 1, 2)]
+    "m,n,k", [
+        (1, 96, 5120), (23, 96, 1024), (769, 96, 1024),
+        (3, 5120, 1024), (33, 5120, 1024), (257, 5120, 1024), (513, 10240, 1024),
+        (105, 10240, 1024), (233, 15360, 1024),
+        (3, 33, 38), (29, 127, 250), (5, 1, 2)]
 )
 def test_dense_gemm(m, n, k):
     a, prepared, reference = _inputs(m, n, k)
@@ -190,20 +144,13 @@ def test_dense_gemm(m, n, k):
 
 
 @_GFX1151
-def test_auto_general_plan_graph_replay(monkeypatch):
-    from aiter.ops.flydsl import gemm_mxfp4_w4a16_config
-
-    def forbid_lookup(*args, **kwargs):
-        raise AssertionError("Automatic general selection consulted a tuned table")
-
-    monkeypatch.setattr(gemm_mxfp4_w4a16_config, "_read_tuned_configs", forbid_lookup)
-    monkeypatch.setattr(gemm_mxfp4_w4a16_config, "_read_transfer_ranges", forbid_lookup)
+def test_default_graph_replay():
     a, prepared, reference = _inputs(11, 137, 94)
-    out = flydsl_gemm_mxfp4_w4a16(a, prepared, general_schedules=True)
+    out = flydsl_gemm_mxfp4_w4a16(a, prepared)
     torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        flydsl_gemm_mxfp4_w4a16(a, prepared, out=out, general_schedules=True)
+        flydsl_gemm_mxfp4_w4a16(a, prepared, out=out)
     a.neg_()
     out.fill_(float("nan"))
     graph.replay()
@@ -225,12 +172,12 @@ def test_repacked_partial_k(shape, right_in_registers):
     config = replace(
         _heuristic_config(*shape, 40), right_in_registers=right_in_registers
     )
-    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config, general_schedules=True)
+    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
     torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         flydsl_gemm_mxfp4_w4a16(
-            a, prepared, out=out, config=config, general_schedules=True
+            a, prepared, out=out, config=config
         )
     for activation, expected in ((1, reference), (-1, -reference)):
         if activation < 0:
@@ -286,7 +233,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         traversal_group_m=3, split_k=3, k_unroll=2, left_in_registers=False,
         serpentine_traversal=prepared.split_nibbles,
     )
-    options = {"config": cfg, "general_schedules": True, "runtime_m": row_mode}
+    options = {"config": cfg, "runtime_m": row_mode}
     graphs = []
     compiled = {}
     for m in (1, 49, 97, 27, 14, 55):
@@ -295,7 +242,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         flydsl_gemm_mxfp4_w4a16(a[:m], prepared, out=out, **options)
         torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
         kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
-        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles, False, False)
+        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles, False)
         handle = launch_mxfp4_w4a16._cf_by_specialization[key]
         assert handle is compiled.setdefault(kernel_rows, handle)
         graph = torch.cuda.CUDAGraph()
@@ -434,7 +381,7 @@ def test_general_schedule_graph_replays(shape, schedule):
         k_unroll=2,
         **({"stage_k": 32, "group_tile_n": 32, "waves_per_group_n": 1, "split_k": 2} | schedule),
     )
-    options = {"config": config, "general_schedules": True}
+    options = {"config": config}
     actual = flydsl_gemm_mxfp4_w4a16(a, prepared, **options)
     torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
     graph = torch.cuda.CUDAGraph()
@@ -514,7 +461,7 @@ def test_legacy_prepared_layout(left_in_registers, right_in_registers):
         torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
 
 
-def test_tuned_kernel_families():
+def test_selected_kernel_families():
     from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch
     from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16
 
@@ -525,40 +472,12 @@ def test_tuned_kernel_families():
     }
     seen = set()
     for n, k in _QWEN_PROJECTIONS:
-        for m, config in _read_tuned_configs("gfx1151", n, k).items():
-            launch, _ = _select_launch((m, n, k), config, False, True, False, None, True)
+        for m in _ROWS:
+            config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
+            launch, _ = _select_launch(config, False, True, False, None)
             assert launch is launches[config.family]
             seen.add(config.family)
     assert seen == set(launches)
-
-
-def test_cache_search_covers_measured_phases():
-    from aiter.ops.flydsl.gemm_mxfp4_w4a16_search import cache_phase_candidates
-
-    for m in (16, 32):
-        shape = (m, 5120, 6144)
-        selected = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
-        seed = replace(selected, k_unroll=2, right_cache_hot_stages=0, right_cache_phase_length=4)
-        shortlist = set(cache_phase_candidates(shape, seed))
-        sweep = set(cache_phase_candidates(shape, seed, exhaustive=True))
-        assert selected in shortlist < sweep
-        assert len(sweep) == 10
-        for candidate in sweep:
-            validate_config(candidate, shape)
-        assert not list(cache_phase_candidates(shape, replace(seed, stage_k=64)))
-
-
-def test_resident_weight_traversal_search():
-    from aiter.ops.flydsl.gemm_mxfp4_w4a16_search import traversal_candidates
-
-    shape = (1024, 5120, 6144)
-    config = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
-    choices = set(traversal_candidates(shape, config, 40))
-    assert {c.traversal_group_m for c in choices} == {1, 2, 4}
-    assert config not in choices
-    assert not list(traversal_candidates((1024, 34816, 5120), config, 40))
-    for candidate in choices:
-        validate_config(candidate, shape)
 
 
 @_GFX1151
@@ -573,3 +492,42 @@ def test_phased_default_graph_replay(m):
     a.neg_()
     graph.replay()
     torch.testing.assert_close(result, -expected, rtol=0.016, atol=0.03125)
+
+
+@benchmark()
+def benchmark_default(m, n, k):
+    a, prepared, reference = _inputs(m, n, k)
+    out = torch.empty_like(reference)
+    nbytes = 2 * m * (k + n) + prepared.packed.numel() + prepared.scales.numel()
+    result = {"gfx": get_gfx_runtime_for_device()}
+    candidates = {"flydsl": lambda: flydsl_gemm_mxfp4_w4a16(a, prepared, out=out)}
+    for name, run in candidates.items():
+        actual, us = run_perftest(run, testGraph=True)
+        err = checkAllclose(reference.float(), actual.float(), rtol=0.016, atol=0.03125)
+        assert err == 0
+        result[f"{name} us"] = us
+        result[f"{name} TFLOPS"] = 2 * m * n * k / us / 1e6
+        result[f"{name} TB/s"] = nbytes / us / 1e6
+        result[f"{name} err"] = err
+    return result
+
+
+def main():
+    import argparse
+
+    import pandas as pd
+
+    import aiter
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-s", "--mnk", type=int, nargs=3, action="append")
+    args = parser.parse_args()
+    if not torch.cuda.is_available() or get_gfx_runtime_for_device() != "gfx1151":
+        return
+    shapes = args.mnk or [(1, 96, 5120), (4, 5120, 6144), (256, 14336, 5120)]
+    results = pd.DataFrame(benchmark_default(*shape) for shape in shapes)
+    aiter.logger.info("MXFP4 W4A16\n%s", results.to_markdown(index=False))
+
+
+if __name__ == "__main__":
+    main()
