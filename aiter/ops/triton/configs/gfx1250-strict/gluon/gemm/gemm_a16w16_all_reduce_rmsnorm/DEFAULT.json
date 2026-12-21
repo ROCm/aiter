@@ -1,10 +1,20 @@
 {
+    "M_LEQ_256": {
+        "ROWS": 32,
+        "BLOCK_N": 64,
+        "BLOCK_K": 128,
+        "NUM_BUFFERS": 2,
+        "N_FIRST": false,
+        "num_warps": 4,
+        "FUSED": true
+    },
     "any": {
         "ROWS": 32,
         "BLOCK_N": 64,
         "BLOCK_K": 128,
         "NUM_BUFFERS": 2,
         "N_FIRST": false,
-        "num_warps": 4
+        "num_warps": 4,
+        "FUSED": false
     }
 }

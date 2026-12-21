@@ -72,7 +72,7 @@ def benchmark(args, rank, device, tp, fused_state, ar_state):
 
         fns = {
             "fused": lambda x, w, res: gemm_a16w16_all_reduce_rmsnorm(
-                x, w, res, weight, EPS, True, group, *fused_state
+                x, w, res, weight, EPS, True, group, *fused_state, *ar_state
             ),
             "gemm_gluon_ar": lambda x, w, res: all_reduce_rmsnorm_quant(
                 gemm_a16w16(x, w), res, weight, EPS, True, False, group, *ar_state
@@ -100,8 +100,9 @@ def benchmark(args, rank, device, tp, fused_state, ar_state):
 def _inbox_bytes(args):
     """max_bytes of all_reduce_init for the fused op and for the Gluon all-reduce, for
     all token counts. A triple of rows takes 2 * hidden int32 words of inbox, and
-    max_bytes of 2 bytes a word holds them (as in all_reduce_init). The fused op pads
-    the triples to whole blocks of its config."""
+    max_bytes of 2 bytes a word holds them (as in all_reduce_init). The fused kernel
+    pads the triples to whole blocks of its config. The op's 2-kernel path (config
+    FUSED false) shares the inboxes of the Gluon all-reduce baseline."""
     fused, unfused = 0, 0
     for tokens in args.tokens:
         config, _ = get_gemm_config(
@@ -111,10 +112,11 @@ def _inbox_bytes(args):
             args.k,
             backend="gluon",
         )
-        rows = config["ROWS"]
-        fused = max(fused, triton.cdiv(tokens, 3 * rows) * rows)
+        if config["FUSED"]:
+            rows = config["ROWS"]
+            fused = max(fused, triton.cdiv(tokens, 3 * rows) * rows)
         unfused = max(unfused, triton.cdiv(tokens, 3))
-    return 4 * args.hidden * fused, 4 * args.hidden * unfused
+    return 4 * args.hidden * max(fused, 1), 4 * args.hidden * unfused
 
 
 def _worker(rank, init_method, args):

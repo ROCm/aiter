@@ -16,6 +16,8 @@ fused_fp8_bmm_rope_cat_and_cache_mla.
   - afp4wfp4 preshuffled also keeps the small-M entries, needed for M < 32.
   - Gluon quant also keeps one bucket key, because the loader reads the axis
     order from the bucket keys.
+  - gemm_a16w16_all_reduce_rmsnorm also keeps `M_LEQ_256`: its `FUSED` key
+    turns the fused kernel off above 256 tokens.
 - Triton MoE a8w4 is `{}`: the kernel uses its built-in defaults.
 - Tables keyed by kernel variant (attention, KDA, grouped GEMM,
   block_cat_fused) are exact copies, because the kernels look up every key by

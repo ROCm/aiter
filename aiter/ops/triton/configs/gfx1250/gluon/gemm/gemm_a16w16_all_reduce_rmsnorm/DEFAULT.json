@@ -5,7 +5,8 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 2,
         "N_FIRST": true,
-        "num_warps": 4
+        "num_warps": 4,
+        "FUSED": true
     },
     "M_LEQ_64": {
         "ROWS": 8,
@@ -13,7 +14,8 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 4,
         "N_FIRST": true,
-        "num_warps": 4
+        "num_warps": 4,
+        "FUSED": true
     },
     "M_LEQ_128": {
         "ROWS": 16,
@@ -21,7 +23,17 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 4,
         "N_FIRST": true,
-        "num_warps": 4
+        "num_warps": 4,
+        "FUSED": true
+    },
+    "M_LEQ_256": {
+        "ROWS": 32,
+        "BLOCK_N": 64,
+        "BLOCK_K": 128,
+        "NUM_BUFFERS": 2,
+        "N_FIRST": false,
+        "num_warps": 4,
+        "FUSED": true
     },
     "any": {
         "ROWS": 32,
@@ -29,6 +41,7 @@
         "BLOCK_K": 128,
         "NUM_BUFFERS": 2,
         "N_FIRST": false,
-        "num_warps": 4
+        "num_warps": 4,
+        "FUSED": false
     }
 }

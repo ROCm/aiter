@@ -23,7 +23,8 @@ WORLD_SIZE = 4
 HIDDEN = 2048
 K = 1024
 EPS = 1e-6
-TOKENS = [1, 2, 3, 4, 8, 16, 17, 32, 48, 49, 64, 100, 128, 256, 512, 1024, 2048]
+# Above 256 tokens the op runs gemm_a16w16 and all_reduce_rmsnorm_quant (config FUSED).
+TOKENS = [1, 2, 3, 4, 8, 16, 17, 32, 48, 49, 64, 100, 128, 256, 257, 512, 1024, 2048]
 
 SKIP = torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() != "gfx1250"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs 4 gfx1250 GPUs")
@@ -78,6 +79,8 @@ def _worker(rank, init_method):
     group = tp.cpu_group
     cases = [_inputs(tokens, rank, device) for tokens in TOKENS]
     inboxes, calls = all_reduce_init(group, max(TOKENS) * HIDDEN * 2)
+    ar_inboxes, ar_calls = all_reduce_init(group, max(TOKENS) * HIDDEN * 2)
+    state = (inboxes, calls, ar_inboxes, ar_calls)
     failures = []
     try:
         # First, while the inboxes are empty: the call numbers wrap from 2^30 to 1.
@@ -86,14 +89,14 @@ def _worker(rank, init_method):
         for i in range(4):
             x, w, residual, weight, *ref = _inputs(64 + i, rank, device)
             outs = gemm_a16w16_all_reduce_rmsnorm(
-                x, w, residual, weight, EPS, True, group, inboxes, calls
+                x, w, residual, weight, EPS, True, group, *state
             )
             name = f"rank {rank} call {i} at the counter wrap"
             failures += _compare(name, outs, *ref, tp.device_group)
 
         for tokens, (x, w, residual, weight, *ref) in zip(TOKENS, cases):
             outs = gemm_a16w16_all_reduce_rmsnorm(
-                x, w, residual, weight, EPS, True, group, inboxes, calls
+                x, w, residual, weight, EPS, True, group, *state
             )
             name = f"rank {rank} tokens {tokens}"
             failures += _compare(name, outs, *ref, tp.device_group)
@@ -105,7 +108,7 @@ def _worker(rank, init_method):
         x_off = x_flat[1:].view(x.shape).copy_(x)
         w_off = w_flat[1:].view(w.shape).copy_(w)
         outs = gemm_a16w16_all_reduce_rmsnorm(
-            x_off, w_off, residual, weight, EPS, True, group, inboxes, calls
+            x_off, w_off, residual, weight, EPS, True, group, *state
         )
         failures += _compare(f"rank {rank} unaligned", outs, *ref, tp.device_group)
 
@@ -113,9 +116,7 @@ def _worker(rank, init_method):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             outs = [
-                gemm_a16w16_all_reduce_rmsnorm(
-                    x, w, r, wt, EPS, True, group, inboxes, calls
-                )
+                gemm_a16w16_all_reduce_rmsnorm(x, w, r, wt, EPS, True, group, *state)
                 for x, w, r, wt, _, _ in cases
             ]
         for _ in range(10):
@@ -123,10 +124,12 @@ def _worker(rank, init_method):
         for tokens, o, (_, _, _, _, *ref) in zip(TOKENS, outs, cases):
             name = f"rank {rank} graph tokens {tokens}"
             failures += _compare(name, o, *ref, tp.device_group)
-        if calls[-1].item():
-            failures.append(f"rank {rank}: {calls[-1].item()} polls timed out")
+        timeouts = calls[-1].item() + ar_calls[-1].item()
+        if timeouts:
+            failures.append(f"rank {rank}: {timeouts} polls timed out")
     finally:
         all_reduce_free(group, inboxes)
+        all_reduce_free(group, ar_inboxes)
         aiter.destroy_dist_env()
     return failures
 

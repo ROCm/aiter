@@ -24,12 +24,15 @@ def gemm_a16w16_all_reduce_rmsnorm(
     group,
     inboxes,
     calls,
+    ar_inboxes,
+    ar_calls,
 ):
     """
     Returns out = RMSNorm(residual_out) and residual_out = all-reduce(x @ w.T) +
     residual over the 4 ranks of ``group`` on gfx1250, with one kernel launch. x @ w.T
     is the bf16 GEMM of ``gemm_a16w16``, and the all-reduce + RMSNorm is the one of
-    ``all_reduce_rmsnorm_quant``. All ranks get the same bits.
+    ``all_reduce_rmsnorm_quant``. All ranks get the same bits. Token counts whose
+    config has FUSED false run ``gemm_a16w16``, then ``all_reduce_rmsnorm_quant``.
 
     Args:
         x (torch.Tensor): bf16 (tokens, K), the input of this rank. K is a multiple
@@ -39,20 +42,13 @@ def gemm_a16w16_all_reduce_rmsnorm(
             is copied first.
         residual (torch.Tensor): bf16 (tokens, hidden), the same on all ranks.
         weight (torch.Tensor): bf16 (hidden,). With gemma, the norm uses 1 + weight.
-        inboxes, calls: The result of ``all_reduce_init``, for this op and one hidden
-            size only.
+        inboxes, calls: The result of ``all_reduce_init``, for the fused kernel of
+            this op and one hidden size only.
+        ar_inboxes, ar_calls: The result of another ``all_reduce_init``, for the
+            ``all_reduce_rmsnorm_quant`` of this op. The two kernels count their calls
+            in different ways, so they cannot share inboxes.
     """
     assert get_arch() in ("gfx1250", "gfx1250-strict")
-    # Gluon loads only here, on an arch that has the kernel.
-    from aiter.ops.triton._gluon_kernels.gfx1250.comms.fused.gemm_a16w16_all_reduce_rmsnorm import (
-        _gemm_a16w16_all_reduce_rmsnorm_kernel,
-    )
-    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
-        create_shared_layouts,
-        create_wmma_layouts,
-    )
-    from aiter.ops.triton.comms.all_reduce import _LINES, _MAXIT
-
     tokens, k = x.shape
     hidden = w.shape[0]
     assert x.dtype == w.dtype == residual.dtype == weight.dtype == torch.bfloat16
@@ -68,6 +64,30 @@ def gemm_a16w16_all_reduce_rmsnorm(
     config, _ = get_gemm_config(
         "GEMM-A16W16-ALL-REDUCE-RMSNORM", tokens, hidden, k, backend="gluon"
     )
+    # Gluon loads only here, on an arch that has the kernels.
+    if not config["FUSED"]:
+        from aiter.ops.triton.comms.fused.all_reduce_rmsnorm_quant import (
+            all_reduce_rmsnorm_quant,
+        )
+        from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+        _LOGGER.info(
+            "GEMM_A16W16_ALL_REDUCE_RMSNORM [2 kernels]: x=%s w=%s", x.shape, w.shape
+        )
+        y = gemm_a16w16(x, w)
+        return all_reduce_rmsnorm_quant(
+            y, residual, weight, eps, gemma, False, group, ar_inboxes, ar_calls
+        )
+
+    from aiter.ops.triton._gluon_kernels.gfx1250.comms.fused.gemm_a16w16_all_reduce_rmsnorm import (
+        _gemm_a16w16_all_reduce_rmsnorm_kernel,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+        create_shared_layouts,
+        create_wmma_layouts,
+    )
+    from aiter.ops.triton.comms.all_reduce import _LINES, _MAXIT
+
     rows, block_n, block_k = config["ROWS"], config["BLOCK_N"], config["BLOCK_K"]
     num_buffers, num_warps = config["NUM_BUFFERS"], config["num_warps"]
     # The K pipeline needs at least NUM_BUFFERS K tiles.
