@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _preload_compiled, _run_compiled
+from ...tensor_shim import _run_compiled, preload_launches
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -604,6 +604,24 @@ class _CompactDispatch(_Dispatch):
                     route_parallel=route_parallel,
                 )
             kernels[spec] = built[geom]
+        # The schedule picks a different dispatch for prefill. Its only
+        # runtime inputs are addresses, integers and a stream.
+        from aiter.aot.flydsl.call_warm_up import _enabled, try_preload
+
+        def preload():
+            with preload_launches():
+                for kernel in built.values():
+                    _run_compiled(
+                        kernel,
+                        arena.handle,
+                        *(0,) * 13,
+                        config.rank,
+                        1,
+                        fx.Stream(torch.cuda.current_stream()),
+                    )
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE dispatch", preload)
         return kernels
 
     def prepare_step(self, recv_token_bound: int | None) -> None:
@@ -825,52 +843,58 @@ class _CompactDispatch(_Dispatch):
         return self.step_geometry(recv_token_bound).align_m
 
     def _precompile_s1f_plans(self) -> None:
-        """Compile every stage-1 plan variant before serving.
+        """Cover both sides of the S1F cutoff, even at identical alignments.
 
-        With S1F on (the default) the plan is keyed by (align_m, slot, waves,
-        blocks, tok_map, fused quant), and waves/blocks follow the step's token
-        count, so eager steps (prefill, or any width the warmup never ran)
-        reached the JIT inside the serving loop (the first ~100 s of a c512
-        run had 250-470 ms prefill steps). This walks every recv bound a
-        fused step can have (<= the S1F max recv), takes the
-        alignments they map to, and one token count per distinct
-        (waves, blocks), and compiles all variants (compile only, no launch).
+        A plain plan uses (alignment, slot). Below the cutoff even a tile
+        ineligible for S1F has a width-dependent plan. Resolve widths with
+        the corresponding step installed, never the arena capacity step.
         """
-        if not self.fusion.enabled:
-            return
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
         from ..compact_plan import compact_plan_blocks
-        from ..s1f_ctl import _QUANT_FUSE_BLOCKS as _qfb
+        from ..warmup import recv_bounds
 
         config = self.config
-        limit = min(int(config.max_recv), self.fusion.max_recv())
         saved = self._step
-        bounds = sorted(set(range(16, limit + 1, 16)) | {1, limit})
+
+        warm = _enabled()
+        if not self.fusion.enabled and not warm:
+            return
         steps = {}
-        for b in bounds:
+        limit = self.fusion.max_recv() if self.fusion.enabled else 0
+        for b in recv_bounds(config):
+            if b > limit and not warm:
+                continue
             st = self._step_for(b)
-            steps.setdefault(int(st.align_m), st)
-            if not self.fusion.step_reasons(st):
+            steps.setdefault((b <= limit, st.align_m), st)
+            if b <= limit and not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
                     (int(st.align_m), int(st.quant_wmma_rep), int(st.g1_tdm_b_th))
                 )
-        max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}
-        for tok in range(1, max_tok + 1):
-            routes = tok * int(config.topk)
-            wb = (self._plan_waves_for(tok), compact_plan_blocks(routes))
-            widths.setdefault(wb, tok)
         try:
-            for align_m, st in sorted(steps.items()):
+            for (fused, align_m), st in steps.items():
                 self._step = st
-                if not self.fusion.plan_mode(align_m):
-                    continue
-                for tok in sorted(widths.values()):
+                if fused and not widths:
+                    for tok in range(1, int(config.max_tokens_per_rank) + 1):
+                        wb = (
+                            self._plan_waves_for(tok),
+                            compact_plan_blocks(tok * int(config.topk)),
+                        )
+                        widths.setdefault(wb, tok)
+                for tok in widths.values() if fused else (None,):
                     for slot in range(self._PLAN_SLOTS):
                         self._plan_for(align_m, slot, tok)
+                        if not fused or not self.fusion.plan_mode(align_m):
+                            continue
                         self._plan_for(align_m, slot, tok, tok_map=False)
-                        if _qfb:
+                        if _QUANT_FUSE_BLOCKS:
                             self._plan_for(
-                                align_m, slot, tok, tok_map=False, quant_blocks=_qfb
+                                align_m,
+                                slot,
+                                tok,
+                                tok_map=False,
+                                quant_blocks=_QUANT_FUSE_BLOCKS,
                             )
         finally:
             self._step = saved
@@ -996,12 +1020,13 @@ class _CompactDispatch(_Dispatch):
                 **extra,
             )
             # Compiled now, without a launch, so a graph capture never has to.
-            _preload_compiled(
-                launch,
-                *self._plan_args(
-                    0, 0, slot, plan_s1f=plan_s1f, quant_src_ptr=0, wire_ptr=0
-                ),
-            )
+            with preload_launches():
+                _run_compiled(
+                    launch,
+                    *self._plan_args(
+                        0, 0, slot, plan_s1f=plan_s1f, quant_src_ptr=0, wire_ptr=0
+                    ),
+                )
             self._plan_launches[key] = launch
         return launch
 

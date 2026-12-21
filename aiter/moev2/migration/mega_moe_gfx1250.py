@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 import torch
 
 from aiter import ActivationType, dtypes, presorted_moe
+from aiter.aot.flydsl.call_warm_up import local_frame
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .. import api, paths
@@ -185,44 +186,46 @@ def forward(
         raise NotImplementedError(
             f"{NAME}: grouped_gfx1250 does not serve this call ({reason})"
         )
-    step = dispatch.begin(call)
-    batch = dispatch.dispatch(call, step)
-    target = combine.target(batch, bits, step.hook)
-    op = _grouped_call(
-        mega,
-        call,
-        batch.x,
-        batch.topk_weights,
-        batch.topk_ids,
-        batch.scales,
-        batch.num_local_tokens,
-        target,
-    )
-    # Legacy's nested fused_moe consumes a registered presort (its grouped branch
-    # reads none); left registered, the next fused_moe of this thread could match it.
-    presorted_moe.pop_presorted_moe()
-    c = executor.prologue(op, quant_remap)
-    out = GROUPED_P2P.launch(
-        c,
-        local.activation_dtype(op),
-        stage2_scatter=_nested_scatter(op),
-        dispatch_context=target.dispatch_context,
-    )
-    if out is None:
-        raise RuntimeError(f"{NAME}: grouped_gfx1250 declined after the dispatch")
-    expert_out = _return_output(out, c["output"])
-    dispatch.finish(step)
-    if call["shared_ready"] is not None:
-        torch.cuda.current_stream().wait_event(call["shared_ready"])
-    weight = call["post_gemm2_rms_weight"]
-    post_norm = (
-        None
-        if weight is None
-        else (weight, call["post_gemm2_rms_eps"], call["topk_weights"])
-    )
-    return combine.combine(
-        batch.routing, bits, expert_out, call["shared_add"], post_norm
-    )
+    # The frame of MegaMoEGfx1250.forward: see its in-process warm-up.
+    with local_frame(mega._warm_up(call["bias1"], call["bias2"])):
+        step = dispatch.begin(call)
+        batch = dispatch.dispatch(call, step)
+        target = combine.target(batch, bits, step.hook)
+        op = _grouped_call(
+            mega,
+            call,
+            batch.x,
+            batch.topk_weights,
+            batch.topk_ids,
+            batch.scales,
+            batch.num_local_tokens,
+            target,
+        )
+        # Legacy's nested fused_moe consumes a registered presort (its grouped branch
+        # reads none); left registered, the next fused_moe of this thread could match it.
+        presorted_moe.pop_presorted_moe()
+        c = executor.prologue(op, quant_remap)
+        out = GROUPED_P2P.launch(
+            c,
+            local.activation_dtype(op),
+            stage2_scatter=_nested_scatter(op),
+            dispatch_context=target.dispatch_context,
+        )
+        if out is None:
+            raise RuntimeError(f"{NAME}: grouped_gfx1250 declined after the dispatch")
+        expert_out = _return_output(out, c["output"])
+        dispatch.finish(step)
+        if call["shared_ready"] is not None:
+            torch.cuda.current_stream().wait_event(call["shared_ready"])
+        weight = call["post_gemm2_rms_weight"]
+        post_norm = (
+            None
+            if weight is None
+            else (weight, call["post_gemm2_rms_eps"], call["topk_weights"])
+        )
+        return combine.combine(
+            batch.routing, bits, expert_out, call["shared_add"], post_norm
+        )
 
 
 def run(call):

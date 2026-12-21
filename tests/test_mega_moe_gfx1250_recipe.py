@@ -1156,3 +1156,181 @@ def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2, dtypes.fp8]
     assert (native.tdm_kw["a_preshuffle"], strict.tdm_kw["a_preshuffle"]) == (1, 0)
     assert native.align_m == strict.align_m == 32
+
+
+@pytest.mark.parametrize("fusion", [True, False])
+def test_precompile_plan_over_cutoff_and_short_csv_interval(monkeypatch, fusion):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+        _CompactDispatch,
+    )
+
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
+    monkeypatch.setenv("AITER_S1F_MAX_RECV", "3072")
+    monkeypatch.setattr(warmup.call_warm_up, "_enabled", lambda: True)
+    monkeypatch.setattr(
+        warmup.grouped,
+        "_load_grouped_config_rows",
+        lambda: [{"token": "3501.0"}, {"token": "3502"}],
+    )
+    d = object.__new__(_CompactDispatch)
+    d.config = config
+    d._step = saved = object()
+    d.fusion = types.SimpleNamespace(
+        enabled=fusion,
+        max_recv=lambda: 3072,
+        step_reasons=lambda st: [],
+        plan_mode=lambda align: True,
+        launch_keys=set(),
+    )
+
+    def step(b):
+        return types.SimpleNamespace(
+            recv_bound=b,
+            align_m=32 if b == 3502 else 64,
+            quant_wmma_rep=1,
+            g1_tdm_b_th=0,
+        )
+
+    d._step_for = step
+    d._plan_waves_for = lambda tok: 16 if tok < 2000 else 32
+    hits = set()
+
+    def plan(align, slot, tok, **kw):
+        hits.add((align, slot, None if tok is None else d._plan_waves_for(tok)))
+
+    d._plan_for = plan
+    d._precompile_s1f_plans()
+    assert d._step is saved
+    for slot in (0, 1):
+        assert {(32, slot, None), (64, slot, None)} <= hits
+        if fusion:
+            assert {(64, slot, 16), (64, slot, 32)} <= hits
+
+
+def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypatch):
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels import tensor_shim as ts
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import stages, warmup
+
+    config = _config(
+        D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16", "fp8"), 4, 7168, 8, 4096, 8
+    )
+    monkeypatch.setenv("AITER_MEGA_S1F", "0")
+    monkeypatch.setattr(warmup.grouped, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(
+        warmup.grouped,
+        "_load_grouped_config_rows",
+        lambda: [{"token": "3501"}, {"token": "3502"}],
+    )
+
+    def choose(**kw):
+        m = 32 if kw["split_m"] == 3502 else 64
+        return {"tile_m": str(m), "tile_m2": str(m)}
+
+    monkeypatch.setattr(warmup.grouped, "_find_grouped_config", choose)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: fx.Stream(0))
+    monkeypatch.setattr(ts, "current_raw_stream", lambda *a: 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    disp = stages._CompactDispatch(config)
+    combine = stages._FusedScatterCombine(config)
+    combine.res = types.SimpleNamespace(
+        arena=types.SimpleNamespace(handle=73, offset=lambda _: 16)
+    )
+    mega = object.__new__(MM.MegaMoEGfx1250)
+    mega.recipe, mega.geometry, mega._config = config.recipe, config.geometry, config
+    mega._ep = types.SimpleNamespace(_dispatch=disp, prepare=combine.prepare)
+    seen = set()
+
+    def collect(exe, *args, specialization_key=None):
+        assert ts._preload_scope.get()
+        if specialization_key is not None:
+            gemm, _, _, _, ep, _, _ = specialization_key
+            if ep[0]:
+                seen.add((gemm[1], ep[1], ep[-1]))
+
+    from aiter.ops.flydsl import grouped_gemm_mxfp4
+
+    monkeypatch.setattr(grouped_gemm_mxfp4, "_run_compiled", collect)
+    monkeypatch.setattr(warmup.grouped, "_run_compiled", collect)
+    warmup._preload(mega, (None, None))
+    assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
+
+
+def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels import tensor_shim as ts
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
+
+    cfg = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 8, 7168, 6, 4096, 48)
+    dispatch = NS(
+        config=cfg,
+        recv_scales=torch.empty(2, 16, dtype=torch.uint8),
+        recv_x=torch.empty(2, 16, dtype=torch.uint8),
+        res=NS(arena=NS(handle=77)),
+    )
+    fusion = s1f_ctl._Stage1Fusion(dispatch)
+    fusion.enabled = True
+    fusion.ctl = torch.empty(1, dtype=torch.int32)
+    fusion.launch_keys = {(64, 2, 0), (128, 4, 1)}
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fx.Stream(0))
+    monkeypatch.setattr(fusion, "_variant", lambda n: (4, 8 if n == 3502 else 2))
+    monkeypatch.setattr(s1f_ctl, "gemm1_requant_disabled", lambda: False)
+    handles = {}
+
+    def launcher(**kw):
+        key = (kw["tile_m"], kw["block_runs"])
+        return handles.setdefault(key, NS())
+
+    built = []
+    ran = []
+
+    def compile_only(launch, *args):
+        built.append(args)
+        return lambda *args: ran.append(args)
+
+    monkeypatch.setattr(ts, "_compile_only", compile_only)
+    monkeypatch.setattr(fusion, "_launcher", launcher)
+    fusion.preload()
+    fusion.preload()
+    assert len(built) == 4 and not ran and not fusion.precompiled
+    assert set(handles) == {(64, 2), (64, 8), (128, 2), (128, 8)}
+    fusion._run(handles[64, 2], built[0])
+    assert len(ran) == 1
+
+
+def test_grouped_warm_up_is_settled_once_per_bias_dtypes(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
+
+    mega = object.__new__(MM.MegaMoEGfx1250)
+    mega._warm_states = {}
+    mega._config = NS(stage1_fused=False)
+    mega.geometry = _geometry(4, 7168, 8, 4096, 8)
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    seen = []
+
+    def build(mega, biases):
+        seen.append(tuple(None if b is None else b.dtype for b in biases))
+        if len(seen) == 1:
+            raise RuntimeError("a build failure")
+
+    monkeypatch.setattr(warmup, "_preload", build)
+    # A failure is settled too: the launches build what they miss, once.
+    assert mega._warm_up(None, None) is call_warm_up._FAILED
+    assert mega._warm_up(None, None) is call_warm_up._FAILED
+    bias = torch.empty(4, dtype=torch.float32)
+    state = mega._warm_up(bias, None)
+    assert type(state) is call_warm_up.Local and "float32" in state.what
+    assert mega._warm_up(bias, torch.empty(0)) is state
+    assert seen == [(None, None), (torch.float32, None)]
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", False)
+    assert mega._warm_up(None, torch.empty(1, dtype=torch.bfloat16)) is None
+    assert len(seen) == 2

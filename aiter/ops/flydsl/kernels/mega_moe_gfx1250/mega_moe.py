@@ -15,6 +15,7 @@ import warnings
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.aot.flydsl.call_warm_up import local_frame
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
@@ -280,6 +281,8 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
+    _warm_states = None  # bias dtypes -> in-process warm-up (``_warm_up``)
+
     def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
@@ -295,6 +298,10 @@ class MegaMoEGfx1250:
         self.expert_mask[first_expert : first_expert + geometry.experts_per_rank] = 1
         self._config = config
         self._ep = _EpDispatcher(config, communicator)
+        self._warm_states = {}
+        # The arena and wire modes are now fixed. A biased call adds its
+        # warm-up when its bias dtypes become known.
+        self._warm_up(None, None)
 
     @property
     def compute(self) -> ExpertComputeConfig:
@@ -378,72 +385,94 @@ class MegaMoEGfx1250:
             hidden_states, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, a1_scale
         )
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
-        ep = self._ep
-        step_kw = {}
-        s1f = False
-        hook = None
-        disp = ep._dispatch
-        if isinstance(disp, _CompactDispatch):
-            # The tile is fixed before the stage-1 verdict, which is per tile.
-            disp.prepare_step(recv_token_bound)
-            s1f = disp.fusion.eligible(bias1, bias2)
-            if s1f:
-                # No in-forward plan prefetch under S1F: without the dispatch
-                # tail, the next layer's plan must come after this rank's
-                # reduce. The next forward launches its plan in stream order.
-                next_topk_ids = None
-                hook = disp.fusion.gemm1
-            step_kw = {"begin_step": False, "s1f": s1f}
-        batch = ep.dispatch(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            recv_token_bound=recv_token_bound,
-            next_topk_ids=next_topk_ids,
-            next_recv_token_bound=next_recv_token_bound,
-            **step_kw,
-        )
-        target = ep.prepare(batch, quant_bits)
-        if hook is not None and target.scatter is not None:
-            # The grouped GEMM reads the hook off dispatch_context (the same
-            # scatter object on the compact path), so swap both: replacing
-            # target.scatter alone leaves the probe / stage-1 hook unreachable.
-            hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
-            if target.dispatch_context is target.scatter:
-                target.dispatch_context = hooked
-            target.scatter = hooked
-        expert_out = self._compute(
-            batch,
-            target,
-            w1=w1,
-            w2=w2,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            bias1=bias1,
-            bias2=bias2,
-            a1_scale=a1_scale,
-            a2_scale=a2_scale,
-            post_gemm2_rms_weight=post_gemm2_rms_weight,
-            post_gemm2_rms_eps=post_gemm2_rms_eps,
-        )
-        if isinstance(disp, _CompactDispatch):
-            disp.fusion.finish(s1f)
-        if shared_ready is not None:
-            torch.cuda.current_stream().wait_event(shared_ready)
-        post_norm = (
-            None
-            if post_gemm2_rms_weight is None
-            else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
-        )
-        return ep.combine(
-            batch.routing,
-            quant_bits,
-            expert_out,
-            shared_add=shared_add,
-            post_norm=post_norm,
-        )
+        # Inside the warm-up's frame, a kernel built at a launch is logged
+        # (raises under AITER_FLYDSL_AOT_STRICT=1), as in an entry call.
+        with local_frame(self._warm_up(bias1, bias2)):
+            ep = self._ep
+            step_kw = {}
+            s1f = False
+            hook = None
+            disp = ep._dispatch
+            if isinstance(disp, _CompactDispatch):
+                # The tile is fixed before the stage-1 verdict, which is per tile.
+                disp.prepare_step(recv_token_bound)
+                s1f = disp.fusion.eligible(bias1, bias2)
+                if s1f:
+                    # No in-forward plan prefetch under S1F: without the dispatch
+                    # tail, the next layer's plan must come after this rank's
+                    # reduce. The next forward launches its plan in stream order.
+                    next_topk_ids = None
+                    hook = disp.fusion.gemm1
+                step_kw = {"begin_step": False, "s1f": s1f}
+            batch = ep.dispatch(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                recv_token_bound=recv_token_bound,
+                next_topk_ids=next_topk_ids,
+                next_recv_token_bound=next_recv_token_bound,
+                **step_kw,
+            )
+            target = ep.prepare(batch, quant_bits)
+            if hook is not None and target.scatter is not None:
+                # The grouped GEMM reads the hook off dispatch_context (the same
+                # scatter object on the compact path), so swap both: replacing
+                # target.scatter alone leaves the probe / stage-1 hook unreachable.
+                hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+                if target.dispatch_context is target.scatter:
+                    target.dispatch_context = hooked
+                target.scatter = hooked
+            expert_out = self._compute(
+                batch,
+                target,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                bias1=bias1,
+                bias2=bias2,
+                a1_scale=a1_scale,
+                a2_scale=a2_scale,
+                post_gemm2_rms_weight=post_gemm2_rms_weight,
+                post_gemm2_rms_eps=post_gemm2_rms_eps,
+            )
+            if isinstance(disp, _CompactDispatch):
+                disp.fusion.finish(s1f)
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
+            post_norm = (
+                None
+                if post_gemm2_rms_weight is None
+                else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
+            )
+            return ep.combine(
+                batch.routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                post_norm=post_norm,
+            )
 
     __call__ = forward
+
+    def _warm_up(self, bias1, bias2):
+        """The state of this instance's in-process warm-up for a call with
+        these biases, for ``call_warm_up.local_frame`` (None: no frame).
+        Settled at the first eager call of each bias dtype pair; afterwards
+        a dict lookup."""
+        states = self._warm_states
+        if states is None:
+            return None
+        key = (
+            bias1.dtype if bias1 is not None and bias1.numel() else None,
+            bias2.dtype if bias2 is not None and bias2.numel() else None,
+        )
+        state = states.get(key)
+        if state is None:
+            from .warmup import warm_up
+
+            state = warm_up(self, key)
+        return state
 
     def _moev2(self, args):
         """The output of the moev2 path that claims this forward (`args`: its

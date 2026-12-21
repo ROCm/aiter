@@ -202,6 +202,10 @@ class _Requested(set):
     def __init__(self):
         super().__init__()
         self.absent = set()
+        self.artifacts = set()
+
+    def record(self, stem):
+        self.artifacts.add(str(stem.relative_to(stem.parent.parent)))
 
 
 @contextlib.contextmanager
@@ -227,7 +231,7 @@ export_failures: list = []
 
 # Under ``build_only``: the entries to build, and those then on disk.
 _only: frozenset | None = None
-_on_disk: set = set()
+_on_disk = _Requested()
 
 
 @contextlib.contextmanager
@@ -240,6 +244,7 @@ def build_only(entries):
         raise RuntimeError("build_only() does not nest")
     _only = frozenset(entries)
     _on_disk.clear()
+    _on_disk.artifacts.clear()
     try:
         yield _on_disk
     finally:
@@ -1281,8 +1286,10 @@ class FlyDSLAotCache:
                         found = self._find(self.directory(), entry, args)
                     except Exception:  # noqa: BLE001  then build it
                         found = None
-                if found is None:
+                if found is None or not _is_object(found.with_suffix(".o")):
                     _requested.absent.add((self.name, entry))
+                else:
+                    _requested.record(found)
                 return
             if (self.name, entry) not in _only:
                 return
@@ -1396,6 +1403,8 @@ class FlyDSLAotCache:
 
             with not_a_launch():  # its trace builds nothing
                 self._verify(make_exe(), args, sym, found)
+        if _only is not None:
+            _on_disk.record(found)
         if fly_env.compile.compile_only:
             return None
         obj = found.with_suffix(".o")

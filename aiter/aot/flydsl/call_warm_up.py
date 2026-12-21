@@ -4,7 +4,7 @@
 """Warm a FlyDSL op up by replaying the call its caller really makes.
 
 Entries are declared with :func:`replayed_entry` / :func:`replayed_instance`;
-the first launch inside one that misses the AOT cache replays the call's
+MoE replays on entry, other ops on the first miss. A replay uses the call's
 signature (``call_replay.py``) and waits for it. See "Warming a call up" in
 ``docs/flydsl_aot_cache.md``.
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import functools
 import importlib
 import importlib.util
@@ -31,7 +32,10 @@ except ImportError:  # an older torch
     from torch.compiler import is_compiling as _compiling
 
 from .call_signature import (
+    ALIGN,
+    TENSOR_ATTRS,
     CallSignature,
+    Unreplayable,
     bind,
     capture,
     replayable,
@@ -79,7 +83,11 @@ class Entry:
     ``scaled`` (param, index of a tuple item that is a multiple of M),
     ``stand_ins`` (param, ``module:fn`` for a caller's hook),
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
-    every tile edge; ``archs``: archs with a replay (empty: all);
+    every tile edge. ``warm_on_entry``: settle before dispatch, even if every
+    launch hits memory, on the current device's arch in ``entry_archs``
+    (empty: all; elsewhere the first miss settles, as without it).
+    ``edges``: optional replay point hook. ``archs``: archs with a replay
+    (empty: all);
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -95,6 +103,9 @@ class Entry:
     scaled: tuple = ()
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
+    warm_on_entry: bool = False
+    entry_archs: tuple = ()
+    edges: str | None = None
     tiles: bool = False
     archs: tuple = ()
     prepare: str | None = None
@@ -129,6 +140,11 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
 HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
+    "warm_on_entry": True,
+    # Where the grouped/tuned MoE paths pick kernels by M inside a hit. On
+    # other archs (gfx942: CK/ASM MoE) the first miss settles, as before.
+    "entry_archs": ("gfx950", "gfx1250"),
+    "edges": "aiter.aot.flydsl.moe:call_edges",
     "prepare": "aiter.aot.flydsl.moe:_prepare_call",
     "context": HOST_CONTEXT,
     "probes": "aiter.aot.flydsl.call_replay:moe_probe_answers",
@@ -156,6 +172,7 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
     ):
         raise ValueError(f"the entry name {name!r} is taken")
     ENTRIES[name] = entry
+    _on_entry_by.pop(name, None)
     return entry
 
 
@@ -239,6 +256,14 @@ def warm_up_launch(settle: bool = True):
             entry = pending.entry if pending is not None else frame[1][0]
             _local.busy = True
             try:
+                if _on_entry(entry):
+                    import torch
+
+                    if (
+                        torch.cuda.is_initialized()
+                        and torch.cuda.is_current_stream_capturing()
+                    ):
+                        return None
                 if pending is None:
                     state = _settle_call(*frame[1:4])
                 else:
@@ -286,6 +311,24 @@ def _first(kind: str, key) -> bool:
     if (kind, key) in _logged:
         return False
     _logged.add((kind, key))
+    return True
+
+
+def try_preload(what: str, fn, *args) -> bool:
+    """Run an optional, local (no collective) preload of ``what``. A failure
+    is logged once and leaves its launchers to compile at first use, as
+    without the preload; under strict it raises."""
+    try:
+        fn(*args)
+    except Exception:
+        if strict():
+            raise
+        if _first("preload", what):
+            logger.warning(
+                f"FlyDSL preload of {what} failed; its kernels compile at " "first use",
+                exc_info=True,
+            )
+        return False
     return True
 
 
@@ -696,12 +739,14 @@ def _may_replay(signature: CallSignature) -> bool:
     return False
 
 
-def _capture(site: tuple, args: tuple, kwargs: dict):
+def _capture(site: tuple, args: tuple, kwargs: dict, keep: bool = False):
     """The signature of the entry call, or ``_NOT_WARMED_UP``. (The wrappers
-    push no frame under torch.compile.)"""
+    push no frame under torch.compile.) ``keep``: None instead where that is
+    not a function of the arguments (the warm-up off, an error other than
+    Unreplayable)."""
     entry, parameters = site
     if not _enabled():
-        return _NOT_WARMED_UP
+        return None if keep else _NOT_WARMED_UP
     try:
         bound = bind(parameters, args, kwargs)
         device = _device_info(_call_device(entry, bound))
@@ -710,6 +755,8 @@ def _capture(site: tuple, args: tuple, kwargs: dict):
         logger.debug(
             f"FlyDSL AOT warm-up: no signature of a {entry.name} call: {error}"
         )
+        if keep and not isinstance(error, Unreplayable):
+            return None
         return _NOT_WARMED_UP
 
 
@@ -729,15 +776,249 @@ def _settle_signature(signature: CallSignature):
     return None if settled is None else _as_state(settled)
 
 
+def _eager_device():
+    """Do not start replays from a CPU-only dispatch or device simulation."""
+    import torch
+
+    return torch.cuda.is_initialized() or torch.cuda.is_available()
+
+
+# Entry name -> whether its calls settle on entry in this process: resolved
+# once, at the first eager call (an entry's process serves one arch).
+_on_entry_by: dict = {}
+
+
+def _on_entry(entry: Entry) -> bool:
+    """Whether ``entry`` settles at its call (warm_on_entry on this arch),
+    rather than at its first miss."""
+    on = _on_entry_by.get(entry.name)
+    if on is None:
+        on = entry.warm_on_entry
+        if on and entry.entry_archs:
+            from aiter.jit.utils.build_targets import base_gfx_arch
+
+            arch = dict(_device_info()).get("arch")
+            on = bool(arch) and base_gfx_arch(str(arch)) in entry.entry_archs
+        _on_entry_by[entry.name] = on
+    return on
+
+
 def _framed(fn, site, signature, args, kwargs):
     """Run ``fn`` with a frame of this thread pushed."""
     local = _local
     outer = local.call
     local.call = [outer, site, args, kwargs, signature]
     try:
+        if (
+            outer is None
+            and signature.entry.warm_on_entry
+            and _state(local.call) is None
+            and _eager_device()
+            and _on_entry(signature.entry)
+        ):
+            warm_up_launch()
         return fn(*args, **kwargs)
     finally:
         local.call = outer
+
+
+# --- The signature of a warm_on_entry call, per call ------------------------
+# An entry that settles on entry needs its call's signature at every eager
+# call, and capture() costs some 100-200 us. The signature is a function of
+# what capture() reads: each argument's type and value, or for a tensor its
+# shape, strides, dtype, device, address alignment and TENSOR_ATTRS, plus the
+# current device when no token tensor is on a GPU. _fast_key() collects those
+# (finer, never coarser: the M itself, the address mod ALIGN), so the calls
+# of one key have one signature. What that signature settled to is still read
+# from _settled at every call. An argument it cannot key (a dict, a numpy
+# value, a tensor attribute of another type) falls back to capture().
+
+
+class _NoKey(Exception):
+    pass
+
+
+_Tensor = None  # torch.Tensor, once a key is made
+_PLAIN = frozenset((type(None), bool, int, str))
+
+
+def _attrs(extra: dict) -> tuple:
+    attrs = []
+    for name in TENSOR_ATTRS:
+        if name in extra:
+            item = extra[name]
+            if item.__class__ not in _PLAIN:
+                raise _NoKey(name)
+            attrs += (name, item.__class__, item)
+    return tuple(attrs)
+
+
+def _tensor_key(value) -> tuple:
+    try:
+        address = value.data_ptr() & (ALIGN - 1)
+    except Exception:  # noqa: BLE001  meta, no storage: capture() takes 0
+        address = None
+    extra = value.__dict__
+    return (
+        value.__class__,
+        value.shape,
+        value.stride(),
+        value.dtype,
+        value.device,
+        address,
+        _attrs(extra) if extra else (),
+    )
+
+
+def _put(value, add) -> None:
+    """Append what capture() reads of the non-tensor ``value``."""
+    cls = value.__class__
+    add(cls)
+    if cls in _PLAIN:
+        add(value)
+    elif isinstance(value, _Tensor):
+        add(_tensor_key(value))
+    elif cls is tuple or cls is list:
+        add(len(value))
+        for item in value:
+            _put(item, add)
+    elif isinstance(value, enum.Enum):
+        add(value.name)
+    elif isinstance(value, int):
+        add(int(value))
+    elif isinstance(value, float):
+        add(repr(float(value)))  # as FloatSpec: tells -0.0 from 0.0
+    elif cls.__module__ == "torch" and cls.__name__ in ("dtype", "device"):
+        add(str(value))
+    elif hasattr(cls, "__members__") and hasattr(value, "value"):
+        add(int(value.value))  # a pybind11 enum
+    elif cls is dict or cls.__module__ == "numpy":
+        raise _NoKey(cls.__name__)
+    # Anything else is Opaque by its class alone.
+
+
+def _fast_key(args: tuple, kwargs: dict, tokens: tuple) -> tuple:
+    out = [len(args), *kwargs]
+    add = out.append
+    tensor, plain = _Tensor, _PLAIN
+    for values in (args, kwargs.values()):
+        for value in values:
+            # Inlined for the common cases: tensors, None, ints, bools.
+            cls = value.__class__
+            if cls is tensor:  # _tensor_key(), inlined
+                try:
+                    address = value.data_ptr() & (ALIGN - 1)
+                except Exception:  # noqa: BLE001  meta, no storage
+                    address = None
+                extra = value.__dict__
+                add(
+                    (
+                        cls,
+                        value.shape,
+                        value.stride(),
+                        value.dtype,
+                        value.device,
+                        address,
+                        _attrs(extra) if extra else (),
+                    )
+                )
+            elif cls in plain:
+                add(cls)
+                add(value)
+            else:
+                _put(value, add)
+    for index, name in tokens:
+        value = args[index] if index < len(args) else kwargs.get(name)
+        if isinstance(value, tensor) and value.device.type == "cuda":
+            break
+    else:
+        # capture() takes the current device's arch and CUs: key on it too.
+        import torch
+
+        try:
+            add(torch.cuda.current_device())
+        except Exception:  # noqa: BLE001  no device
+            add(None)
+    return tuple(out)
+
+
+class _Captured:
+    """The signatures of an entry's calls by fast key: a CallSignature, or
+    ``_NOT_WARMED_UP`` for a call no replay can remake (``Unreplayable``,
+    e.g. M=0). Bounded: cleared when full."""
+
+    MAX = 4096
+
+    def __init__(self, site):
+        self.site = site
+        positional = []
+        for name, parameter in site[1].parameters.items():
+            if parameter.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                break
+            positional.append(name)
+        # (position, name) of each token parameter; past the positional ones
+        # (keyword-only, in **kwargs) it is passed by name alone.
+        never = 1 << 30
+        self.tokens = tuple(
+            (positional.index(t) if t in positional else never, t)
+            for t in site[0].tokens
+        )
+        self.known: dict = {}
+
+    def __call__(self, args: tuple, kwargs: dict):
+        global _Tensor
+        if _Tensor is None:
+            import torch
+
+            _Tensor = torch.Tensor
+        try:
+            key = _fast_key(args, kwargs, self.tokens)
+            known = self.known.get(key)
+        except (_NoKey, TypeError):  # TypeError: an unhashable value
+            return _capture(self.site, args, kwargs)
+        if known is not None:
+            return known
+        known = _capture(self.site, args, kwargs, keep=True)
+        if known is None:  # not a function of the key: not kept
+            return _NOT_WARMED_UP
+        if len(self.known) >= self.MAX:
+            self.known.clear()
+        self.known[key] = known
+        return known
+
+
+def _enter(frame, captured) -> None:
+    """At an outermost warm_on_entry call: what warm_up_launch() does for
+    its frame, with the signature from ``captured``."""
+    if _local.busy:
+        return
+    import torch
+
+    if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        return
+    _local.busy = True
+    try:
+        signature = captured(frame[2], frame[3])
+        if signature is _NOT_WARMED_UP:
+            state = signature
+        else:
+            known = _settled.get(signature.digest())
+            if known is None:
+                state = _settle_signature(signature)
+            else:
+                state = _as_state(known)
+    except Exception as error:  # noqa: BLE001  the call goes on without it
+        logger.warning(
+            f"FlyDSL AOT warm-up of a {frame[1][0].name} call failed: "
+            f"{type(error).__name__}: {error}"
+        )
+        state = _NOT_WARMED_UP
+    finally:
+        _local.busy = False
+    frame[4] = state
 
 
 def replayed_entry(name: str, *, outermost: bool = False, **declared):
@@ -752,6 +1033,7 @@ def replayed_entry(name: str, *, outermost: bool = False, **declared):
     def wrap(fn):
         entry = _declare(name, fn, "call", declared)
         site = (entry, inspect.signature(fn))
+        captured = _Captured(site) if entry.warm_on_entry else None
 
         @functools.wraps(fn)
         def call(*args, **kwargs):
@@ -769,8 +1051,15 @@ def replayed_entry(name: str, *, outermost: bool = False, **declared):
             outer = local.call
             if outermost and outer is not None:
                 return fn(*args, **kwargs)
-            local.call = [outer, site, args, kwargs, None]
+            frame = local.call = [outer, site, args, kwargs, None]
             try:
+                if (
+                    entry.warm_on_entry
+                    and outer is None
+                    and _eager_device()
+                    and _on_entry(entry)
+                ):
+                    _enter(frame, captured)
                 return fn(*args, **kwargs)
             finally:
                 local.call = outer
@@ -785,9 +1074,8 @@ def replayed_instance(name: str, **declared):
     """Declare the class below as the instance entry ``name``: its
     constructor's signature is captured when an instance is made, and its
     constructor and public methods (and ``__call__``) run inside it. The
-    first launch inside them that misses warms the signature up, as at a
-    function entry: an instance whose entries are all on disk (a prebuilt
-    image) starts no replay."""
+    first miss warms the signature unless warm_on_entry settles it at
+    construction. An unsettled constructor is retried at the next method."""
 
     def wrap(cls):
         init = cls.__init__
@@ -832,6 +1120,98 @@ def replayed_instance(name: str, **declared):
         return cls
 
     return wrap
+
+
+# --- In-process warm-ups -----------------------------------------------------
+# A launcher bound to state of this process (the gfx1250 MegaMoE's arena) is
+# not remade by a replay process. Its owner warms it up in process, settled
+# once per key as a signature is, and runs its calls inside a frame of that
+# warm-up, so a build at a later launch is logged or, under strict mode,
+# raises as inside a warmed-up entry call.
+
+
+def warms_up() -> bool:
+    """Whether this process warms up (as at an entry call; decided once)."""
+    return _ACTIVE if _ACTIVE is not None else _activate()
+
+
+class Local:
+    """The settled in-process warm-up of ``what``: a frame's state."""
+
+    __slots__ = ("what",)
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def describe(self) -> str:
+        return f"{self.what} (in process)"
+
+
+def warm_up_locally(settled: dict, key, what: str, build):
+    """``settled[key]``: ``build()`` run once (a thread waits for one under
+    way) under :func:`not_a_launch`, as a :class:`Local`, or ``_FAILED`` if it
+    raised (logged; its launches build what they miss). None, asked again
+    later, while this process does not warm up, under graph capture or
+    ``COMPILE_ONLY``. The state is for :class:`local_frame`."""
+    from . import aot_warm_up
+
+    value = settled.get(key)
+    if value is not None:
+        return value
+    if not warms_up():
+        return None
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    def warm_up():
+        from flydsl.utils import env as fly_env
+
+        if fly_env.compile.compile_only:
+            return None
+        started = time.time()
+
+        def run():
+            with not_a_launch():
+                build()
+            return aot_warm_up.WARMED_UP
+
+        if aot_warm_up.guarded(what, run) != aot_warm_up.WARMED_UP:
+            return _FAILED
+        logger.info(
+            f"FlyDSL in-process warm-up of {what} in {time.time() - started:.1f} s"
+        )
+        return Local(what)
+
+    with aot_warm_up.key_lock(("local", id(settled), key)):
+        value = settled.get(key)
+        if value is None:
+            value = warm_up()
+            if value is not None:
+                settled[key] = value
+    return value
+
+
+class local_frame:
+    """``with local_frame(state)``: the block runs inside a frame of the
+    in-process warm-up ``state`` (from :func:`warm_up_locally`; None: no
+    frame). An entry called inside it is nested, as in an instance method."""
+
+    __slots__ = ("outer", "state")
+
+    def __init__(self, state):
+        self.state = state
+
+    def __enter__(self):
+        if self.state is not None:
+            local = _local
+            self.outer = local.call
+            local.call = [self.outer, None, (), {}, self.state]
+
+    def __exit__(self, *exc):
+        if self.state is not None:
+            _local.call = self.outer
 
 
 def target_of(name: str):

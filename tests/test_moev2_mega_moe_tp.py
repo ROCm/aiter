@@ -836,3 +836,74 @@ def test_path_registration():
     assert registered is path.PATH and registered.entry == "mega_tp"
     assert not registered.graduated
     assert registered.dispatch_record is None and not registered.segments
+
+
+def _arm_all_on_rank(monkeypatch, fails, peer_failed):
+    """``_arm_all`` on one rank of two: its compile fails for ``fails``; the
+    other rank reports ``peer_failed`` (indices) at the collective."""
+    from aiter.aot.flydsl import call_warm_up
+
+    engine = legacy_engine.MegaMoeTPEngine.__new__(legacy_engine.MegaMoeTPEngine)
+    cfgs = {1: "A", 2: "B", 3: "C", 4: "B"}
+    engine._warm_counts = range(1, 5)
+    engine.config = cfgs.__getitem__
+    engine.tail_ok = lambda m: False
+    engine._key = lambda cfg: cfg
+    engine._armed = set()
+    engine.device, engine.tp = "cpu", 2
+    collectives = []
+    engine.arena = types.SimpleNamespace(
+        group=None, barrier=lambda: collectives.append("barrier")
+    )
+    compiled = []
+
+    def compile_(cfg, m):
+        compiled.append((cfg, m))
+        if cfg in fails:
+            raise RuntimeError(f"cannot compile {cfg}")
+
+    engine._compile = compile_
+
+    def gather(out, obj, group=None):
+        collectives.append("gather")
+        out[0], out[1] = obj, peer_failed
+
+    monkeypatch.setattr(legacy_engine.dist, "all_gather_object", gather)
+    monkeypatch.setattr(legacy_engine.torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(call_warm_up, "_logged", set())
+    return engine, compiled, collectives
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_tp_arm_all_failures_keep_ranks_symmetric(monkeypatch, strict):
+    """A config that fails on one rank: both ranks reach one collective, arm
+    the same configs (not the failed one, left to first use), and under
+    strict both raise."""
+    from aiter.aot.flydsl import call_warm_up
+
+    if strict:
+        monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
+    else:
+        monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
+    # Representatives in order: A (m=1), B (m=2), C (m=3); B is index 1.
+    for fails, peer_failed in (({"B"}, []), (set(), [1])):
+        engine, compiled, collectives = _arm_all_on_rank(
+            monkeypatch, fails, peer_failed
+        )
+        if strict:
+            with pytest.raises(RuntimeError, match="failed to preload"):
+                engine._arm_all(False, False)
+        else:
+            engine._arm_all(False, False)
+            assert engine._armed == {"A", "C"}
+        assert compiled == [("A", 1), ("B", 2), ("C", 3)]
+        assert collectives == ["gather"]
+
+
+def test_tp_arm_all_collects_even_with_nothing_to_arm(monkeypatch):
+    engine, compiled, collectives = _arm_all_on_rank(
+        monkeypatch, fails=set(), peer_failed=[]
+    )
+    engine._armed = {"A", "B", "C"}
+    engine._arm_all(False, False)
+    assert compiled == [] and collectives == ["gather"]
