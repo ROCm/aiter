@@ -27,7 +27,7 @@ Input layouts at bind_weights:
 
 * weights: w1 [epr, 2I, D/2] FP4, rows [0, I) gate and [I, 2I) up; w2
   [epr, D, I/2]; scales [.., .., K/32] E8M0 bytes (the reference layout of
-  test_mega_moe_v2._quantize_weights). Only W1 and its scale are shuffled at bind time.
+  test_mega_moe_v2._quantize_weights). Both weights and their scales are shuffled at bind time.
 * activations: MXFP8, [rows, K] bytes and [rows, K/32] E8M0 bytes
 
 Cross-rank: every symmetric tensor comes from the mori heap at the same offset
@@ -66,7 +66,7 @@ from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, stage_bytes  # noqa: E402
+from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, packed_scale_cols, stage_bytes  # noqa: E402
 
 TILE_K = 128  # K of one GEMM K tile
 G1_COLS = 128  # activated columns of one GEMM1 unit (its 128 gate and 128 up weight rows)
@@ -444,7 +444,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 acc = gemm(
                     stage, a, a_scale, a_rows,
                     weights + e * (weight_rows * k // 2),
-                    scales + e * (weight_rows * k // 32),
+                    scales + e * (weight_rows * packed_scale_cols(k)),
                     w_rows, k=k, tile_k=TILE_K,
                 )  # fmt: skip
                 if const_expr(use_a2):
@@ -620,6 +620,8 @@ class NaiveMegaMoE:
         """Unshuffled MXFP4 weights: w1 [epr, 2I, D/2], w2 [epr, D, I/2], E8M0 scales [.., .., K/32]."""
         w1 = shuffle_weight_a16w4(w1.contiguous(), 16, True)
         w1_scale = shuffle_scale_a16w4(w1_scale.reshape(-1, self.model_dim // 32), self.epr, True)
+        w2 = shuffle_weight_a16w4(w2.contiguous(), 16, False)
+        w2_scale = shuffle_scale_a16w4(w2_scale.reshape(-1, self.inter_dim // 32), self.epr, False)
         self.weights = tuple(t.contiguous() for t in (w1, w1_scale, w2, w2_scale))
 
     def forward(self, x, wts, ids):

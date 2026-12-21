@@ -2,7 +2,7 @@
 
 在单卡 BALANCE 测试中，优化版 GEMM1 从 **282.24 µs 降到 145.26 µs**，加速 **1.94 倍**。同批线上 `small_m` barrier 版为 **139.39 µs**。主要收益来自预排 FP4 权重 W1 和 E8M0 scale，建议先改这两处，保留现有工作分配。
 
-基线为 `cguo/mega355` 的 `91121019a`。当前 [naive_gemm.py](naive_gemm.py) 对应 `wson64`，保留 BM64。`pair32asc` 是后续实验副本。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
+基线为 `cguo/mega355` 的 `91121019a`。当前 [naive_gemm.py](naive_gemm.py) 保留 BM64，GEMM1 对应 `ws64nt`，GEMM2 也已预排权重和 scale。`pair32asc` 是后续实验副本。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
 
 ## 单卡实测
 
@@ -42,7 +42,7 @@
 
 ### FP4 W1 读取次数不变，地址更连续
 
-[naive 的 load_step](naive_gemm.py#L132) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
+[naive 的 load_step](naive_gemm.py#L140) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
 
 ```python
 row16, g = lane % 16, lane // 16
@@ -73,6 +73,12 @@ GEMM1 共 40 个 K 步。原始版本每个 wave 读 160 次 W1 scale。预排�
 | BM32 序言预载 A scale，`pair32 → pair32asc` | 148.34 → 145.26 | 每个 wave 平均从 10 条 scale DMA 降至 2 条，A 数据预取保持不变 |
 
 前四行来自 `verify`，最后一行来自 12 轮 `repeat`。BM32 需要配合访存与 K 步调度评估。单独应用 [BM32/BM64 patch](gemm_bm32_bm64.patch) 时，原始版本只从 278.435 降到 273.465 µs。
+
+### 在已预排的 BM64 上复测 `sc0 nt`
+
+以 `c6dea5297` 为基线，仅对 [W1 和 scale 的两处加载](naive_gemm.py#L147) 设置 `cache_modifier=3`。按 [AMD CDNA4 ISA 表 49](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf#page=93)，`sc0` 在 `sc1=0` 时选择工作组作用域，`nt` 提示数据短期复用少。这组读取绕过向量 L1，L2 按流式策略处理，仍可命中。地址、读取宽度和指令数均不变。
+
+GPU 4 上用相同权重和激活做 20 轮配对，两种执行顺序各 10 轮。GEMM1 中位数从 169.33 降至 160.68 µs，节省 8.65 µs（5.11%），20 轮均更快。两段有效输出逐位一致。GPU 2 上的独立 GEMM1 计数器实验显示，L2 命中率从 31.27% 降至 29.47%，等待 L2 返回数据的累计 stall 降低 24.4%。该计数器跨硬件单元累加，不能直接换算成阶段耗时。
 
 ## ATT 与 occupancy
 
@@ -111,13 +117,37 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 
 ## 建议实施顺序
 
-1. [bind_weights](naive_mega_moe.py#L619) 在绑定时预排 W1 和 scale。下一步可单独验证预排路径的 cache hint。
+1. [bind_weights](naive_mega_moe.py#L619) 在绑定时预排 W1 和 scale。GEMM1 已对这两类读取启用 `sc0 nt`。
 2. 两步复用 scale，验证奇数 K 步收尾。再接入 BM32/BM64 选择和 A scale 预载，检查逻辑行距、寄存器用量与驻留数。保留默认工作分配。
-3. 要继续缩短两段总时长，优先测 W2。单独预排 W2 和 scale 并调整 cache hint，GEMM2 从 95.655 降到 68.420 µs。下一步在组合版本和八卡跨 rank 写回下复核。
+3. GEMM2 已接入 W2 和 scale 预排。单卡结果见下节，八卡跨 rank 写回仍需单独复核。
+
+## GEMM2 预排与 NT
+
+固定 GEMM1 为 `ws64nt`。GEMM2 的 W2 按 16 行块顺序存放，两个相邻块共享一个 scale dword，其中四个字节依次对应偶数 K 步的两个块和奇数 K 步的两个块。首批对照沿用 small_m 的策略，W2 使用 `cache_modifier=2`（`nt`），W2 scale 使用默认策略。
+
+| GPU 4 单卡 BALANCE，20 轮交替测量 | GEMM1 µs | GEMM2 µs | 两段总跨度 µs |
+|---|---:|---:|---:|
+| W2 和 scale 行主序 | 160.325 | 92.920 | 259.05 |
+| W2 和 scale 预排 | 160.015 | 71.215 | 236.93 |
+| 预排后仅给 W2 加 `nt` | 159.635 | 66.610 | 231.82 |
+
+与行主序相比，GEMM2 中位数减少 26.31 µs（28.3%）。三版有效输出逐位一致。预排在计时外进行。完整 EP8 编译产物用了 247 个 VGPR，未出现 VGPR spill，HIP 查询的驻留上限为每 CU 两个工作组。
+
+### W2 和 scale 的缓存策略
+
+预排后单独比较缓存策略。下表来自另一批测试，GEMM2 和两段跨度为 GPU 4 上 20 轮交替打点的中位数，整个单卡内核为 GPU 2 上 36 轮关闭 ktrace 后用 GPU 事件测得的中位数。两种口径分列比较。
+
+| W2 | W2 scale | GEMM2 µs | 两段跨度 µs | 整个单卡内核 µs |
+|---|---|---:|---:|---:|
+| `nt` | 默认 | 66.220 | 231.280 | 227.342 |
+| `sc0 nt` | 默认 | 66.275 | 230.600 | 227.471 |
+| `sc0 nt` | `sc0 nt` | 69.625 | 236.075 | 231.132 |
+
+只调整 W2 时，GEMM2 中位数变化 0.08%，因此让 W1 和 W2 共用 `sc0 nt`。继续给 W2 scale 加相同标记后，GEMM2 比首行慢 5.14%，20 轮都慢。当前 [load_step](naive_gemm.py#L147) 在相邻两个 K 步读取同一份 scale dword，保留默认缓存策略有利于复用。三版有效输出逐位一致。
 
 ## 复现和原始数据
 
-从仓库根目录开始。`test_mega_moe_gemm.py --impl both` 可直接对照当前 `wson64` 和线上 barrier 版。复测实验副本需要挂载归档目录。示例使用 GPU 4，可换成空闲卡。
+从仓库根目录开始。`test_mega_moe_gemm.py --impl both` 可直接对照当前实现和线上 barrier 版。复测实验副本需要挂载归档目录。示例使用 GPU 4，可换成空闲卡。
 
 ```bash
 set -eo pipefail
@@ -139,6 +169,9 @@ python3 static_xcd.py |& tee static.log
 
 归档目录下可按以下路径核对数据。
 
+- `w2-sc0nt-AwAsJVME/timings.csv` 和同目录的 `events.csv` 保存 W2 缓存策略对照。
+- `w2nt-EB7JFgzE/timings.csv` 保存 GEMM2 三组对照的逐轮时间。
+- `ws64nt-XgIM3r0i/timings.csv` 保存 20 轮配对数据，同目录的 `pmc/` 保存独立 GEMM1 的计数器结果。
 - `results/mi355x-gemm-ablation.csv` 按批次保存计时。XCD 对照见同目录的 `mi355x-xcd-timing.csv` 和 `mi355x-static-timing.csv`。
 - `results/mi355x-b-preshuffle-steady.csv` 和 `results/mi355x-b-preshuffle-opcodes.csv` 保存稳态指令统计。
 - 在 `replay/analysis/` 运行 `bsteady.py` 和 `btraffic.py` 可从 ATT 重新汇总数据。`occupancy.log` 保存 HIP 查询结果。

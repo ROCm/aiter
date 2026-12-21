@@ -5,8 +5,8 @@ GEMM2 both call gemm(): one 64-row M tile of MXFP8 activations times a few
 
     acc[j][m] = W[block j, :] @ A[a_rows[16m .. 16m + 15], :]^T     (fp32)
 
-Each wave computes four 16-row weight blocks. GEMM1 supplies two gate/up
-pairs in small_m's a16w4 layout. GEMM2 supplies four row-major blocks.
+Each wave computes four 16-row blocks in small_m's a16w4 layout. GEMM1
+pairs gate with up. GEMM2 pairs adjacent blocks of hidden columns.
 
 Three LDS stages hold activation tiles and E8M0 scales. The prologue issues
 two tiles, the main loop refills the released stage, and the epilogue drains
@@ -38,6 +38,12 @@ TILE_M = 64  # rows of one M tile
 MFMA_K = 128  # K of one MFMA = 4 E8M0 blocks of 32
 LDS_STAGES = 3
 WAVE_COPY_BYTES = WAVE * 16
+W_CACHE = 3  # gfx950 sc0 nt for W1, W2 and the W1 scales
+
+
+def packed_scale_cols(k):
+    """shuffle_scale_a16w4 pads E8M0 rows to pairs of 128-K steps."""
+    return (k + 255) // 256 * 8
 
 
 def stage_bytes(tile_k):
@@ -69,6 +75,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     M_BLOCKS = TILE_M // 16
     gate_up = len(w_rows) == 2  # two paired blocks in GEMM1, four independent blocks in GEMM2
     N_BLOCKS = 2 * len(w_rows) if gate_up else len(w_rows)
+    ws_cache = W_CACHE if gate_up else 0  # keep W2 scales cacheable across adjacent K steps
+    pair_dwords = 32 * packed_scale_cols(k) // 4
     STEP_BYTES = TILE_M * (MFMA_K + 4)
     STAGE_BYTES = K_STEPS * STEP_BYTES
     SCALE_OFFSET = TILE_M * MFMA_K
@@ -133,22 +141,17 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
         """Load one MFMA step into VGPRs from GMEM (W) and the LDS ring (A)."""
         a_frag, a_scales, w_frag, w_scales = slot
         step = kt * K_STEPS + ks
-        for j in range_constexpr(len(w_rows)):
-            if const_expr(gate_up):
-                block = w_rows[j] // 16
-                # A lane's four E8M0 bytes are [gate even, up even, gate odd, up odd].
-                dword = buf_copy_load(ws_t, block * (k // 4) + (step // 2) * WAVE + lane)
-                for gu in range_constexpr(2):
-                    idx = j + gu * len(w_rows)
-                    w_idx = (block * 2 + gu) * (k // 2) + step * WAVE + lane
-                    w_frag[idx].store(buf_copy_load(w_t, w_idx, unit_elems=4))
-                    scale = (dword >> (((step % 2) * 2 + gu) * 8)) & 0xFF
-                    w_scales[idx].store(fx.Vector.from_elements([scale], fx.Int32))
-            else:
-                row = w_rows[j] + row16
-                w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
-                dword = ws_t[row * (k // MFMA_K) + step]
-                w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
+        for j in range_constexpr(N_BLOCKS // 2):
+            # A dword packs the two blocks' scales for the even then odd K step.
+            pair = w_rows[j] // 16 if const_expr(gate_up) else w_rows[2 * j] // 32
+            dword = buf_copy_load(ws_t, pair * pair_dwords + (step // 2) * WAVE + lane, cache_modifier=ws_cache)
+            for side in range_constexpr(2):
+                # Keep gate blocks first in GEMM1 and natural column order in GEMM2.
+                idx = j + side * len(w_rows) if const_expr(gate_up) else 2 * j + side
+                w_idx = (pair * 2 + side) * (k // 2) + step * WAVE + lane
+                w_frag[idx].store(buf_copy_load(w_t, w_idx, unit_elems=4, cache_modifier=W_CACHE))
+                scale = (dword >> (((step % 2) * 2 + side) * 8)) & 0xFF
+                w_scales[idx].store(fx.Vector.from_elements([scale], fx.Int32))
 
         # Issue the independent GMEM weight loads before waiting on the tile's A DMA.
         if const_expr(newer_tiles is not None):
@@ -167,7 +170,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
         a_frag, a_scales, w_frag, w_scales = slot
         for m in range_constexpr(M_BLOCKS):
             for j in range_constexpr(N_BLOCKS):
-                sw = fx.Vector(w_scales[j].load())[0] if const_expr(gate_up) else scale_of(w_scales[j])
+                sw = fx.Vector(w_scales[j].load())[0]
                 fx.gemm(
                     mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
                     scale_a=sw, scale_b=scale_of(a_scales[m]),

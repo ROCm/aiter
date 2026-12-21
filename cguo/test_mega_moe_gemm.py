@@ -273,14 +273,10 @@ def bench_gemms(impl):
     xq, scales = per_1x32_mx_quant(x, quant_mode="fp8")
     weights = repo._quantize_weights(D, I, EPR, 0, 7, device)
     reference = run_torch(x, routes, weights[4:])
-    # Share the exact same packed W1 and scale. Naive GEMM2 still reads row-major W2.
-    candidates = {"naive": weights[:2] + weights[6:], "small_m": weights[:4]}
-    if impl == "small_m_overlap":
-        candidates = {impl: weights[:4]}
+    # Both kernels consume the same preshuffled W1, W2 and E8M0 scales.
+    layout = weights[:4]
     results = {}
-    for name, layout in candidates.items():
-        if impl != "both" and name != impl:
-            continue
+    for name in (("naive", "small_m") if impl == "both" else (impl,)):
         op = LocalGEMMs(name, xq, scales, routes, layout)
         with override_env("FLYDSL_KTRACE_ENABLE", "1"), override_env("FLYDSL_KTRACE_BUFFER_BYTES", str(1 << 30)):
             times, kernel_us = measure(op)

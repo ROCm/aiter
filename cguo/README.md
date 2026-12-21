@@ -147,7 +147,7 @@ producer 两行是摊到全部 512 个 workgroup 的平均值，224 个 producer
   - FP4 操作数：lane l 提供第 l%16 行的字节 [16g, +16)。
   - scale：第 g 个 32 元素块的 E8M0。
   - naive 把权重放 A、激活放 B，结果 lane l 的 4 个值是激活第 l%16 行、权重第 4g..4g+3 行。
-- `bind_weights` 接收行主序权重，在绑定时按 small_m 的布局预排 W1 和对应的 E8M0 scale。GEMM2 的 W2 和 scale 保持行主序。
+- `bind_weights` 接收行主序权重，在绑定时按 small_m 的布局预排 W1、W2 和各自的 E8M0 scale。W1 按 gate/up 配对，W2 按相邻的 16 行块配对。W1、W1 scale 和 W2 都用 `sc0 nt`，W2 scale 保持默认缓存策略。
 - **跨 rank 地址**：所有对称张量都用 mori 对称堆分配，每个 rank 上的偏移相同，所以 peer 地址 = 本地地址 + `peer_delta[peer]`。构造时对每个张量都断言过这一点。
 - **计数器不清零**：除 epoch 外，状态字都是单调递增的，每次 launch 用 epoch 推算目标值。路由计数分两半，按 epoch 奇偶轮换使用，由拿到最后一张 combine 票的 workgroup 清掉本次用过的那一半。
 - **FlyDSL 改写规则**：在运行时 `if` 里给 LDS 或 buffer 下标写值时，被写的对象必须是当前函数的局部变量。所以 `tile_rows` 把三张 LDS 表作为参数传进来，远端 scale 写之前也先把 buffer view 存进局部变量。
