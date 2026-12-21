@@ -513,8 +513,10 @@ def make_one_shot_allreduce_kernel(
         # first tile, and its input is read before the colour: the two loads are
         # then in flight together rather than one after the other.
         first_atoms = _load_tile(bid)
-        first_x = _prefetch(bid)
+        # the colour before the epilogue's prefetch: the push waits on it, and loads retire in order, so behind the
+        # prefetch it would hold the push until every prefetched load landed (EXPERIMENT, attn_res epilogue branch)
         color = _load_color()
+        first_x = _prefetch(bid)
         state = ep.init_state(color)
         first = _round(bid, color, first_atoms, first_x, state)
         color = first[0]
