@@ -4217,8 +4217,10 @@ def _flash_attn_varlen_forward(
         assert sink_ptr.shape[0] == nhead_q, "sink_ptr has incorrect shape"
         if sink_ptr.dtype != torch.float32:
             sink_ptr = sink_ptr.to(torch.float32)
-    # Decide before batch-wide window normalization can make ASM eligible.
-    fixed_d128 = (
+    # A short batch can normalize a local window to full attention. Keep the
+    # original mask so only genuinely full/causal requests can use ASM.
+    windowed = window_size_left != -1 or window_size_right not in (-1, 0)
+    deterministic_d128 = (
         deterministic
         and _FMHA_ARCH == "gfx942"
         and not is_grad
@@ -4558,7 +4560,7 @@ def _flash_attn_varlen_forward(
             softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif not fixed_d128 and can_impl_fmha_v3_fwd():
+    elif not (deterministic_d128 and windowed) and can_impl_fmha_v3_fwd():
         out, softmax_lse, S_dmask, rng_state = fmha_v3_varlen_fwd(
             q,
             k,
@@ -4611,7 +4613,7 @@ def _flash_attn_varlen_forward(
             if _FMHA_ARCH == "gfx950" and not is_grad
             else mha_varlen_fwd
         )
-        if fixed_d128:
+        if deterministic_d128:
             fallback = mha_varlen_fwd_fixed_d128
         if (
             fallback is _gfx950_varlen_fwd
@@ -5342,7 +5344,8 @@ def flash_attn_varlen_func(
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
             which is slightly slower and uses more memory. On gfx942, plain BF16 D128
-            inference also uses a fixed CK tile for batch-invariant varlen prefill.
+            inference keeps eligible full attention on ASM and uses a fixed CK
+            tile for sliding windows and other CK fallbacks to keep prefill batch-invariant.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
