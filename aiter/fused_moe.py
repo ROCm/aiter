@@ -355,10 +355,10 @@ def _is_fused_decode_sort_quant_fp8_enabled(
 ) -> bool:
     """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
     sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
-    call) once `fused_decode_fp8_route` (quant type, route, arch: scalars only) holds
-    for the call. Selected automatically where every condition matches; the call falls
-    back to the generic sort + quant otherwise. The plan part is checked before the
-    call's tensors are read."""
+    call) once the call is `per_1x128` and `fused_decode_fp8_route` (route, arch:
+    scalars only) holds for it. Selected automatically where every condition matches;
+    the call falls back to the generic sort + quant otherwise. The plan part is checked
+    before the call's tensors are read."""
     if _fused_decode_sort_quant_disabled:
         return False
     return fused_decode_fp8_config(
@@ -1925,10 +1925,12 @@ def _fused_moe_impl(
         ksplit=metadata.ksplit,
     )
     fused_sort_quant = fused_sort_quant and not herd_topk
-    # Quant type, route and arch first, positionally: a call of another format,
-    # shape or arch builds no kwargs and reads no tensor for this gate.
+    # Quant type inline, then route and arch, positionally: a call of another format
+    # pays one comparison; one of another shape or arch builds no kwargs and reads no
+    # tensor for this gate.
     fused_sort_quant_fp8 = (
-        fused_decode_fp8_route(quant_type, global_E, topk, model_dim, block_size_M)
+        quant_type == QuantType.per_1x128
+        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M)
         and not fused_sort_quant
         and not herd_topk
         and not metadata.output_aux

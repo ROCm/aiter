@@ -1146,13 +1146,16 @@ def _with_fused_decode_fp8(problem, plan, metadata):
     ):
         return plan
     block_m = problem.extras.get("block_size_M", metadata.block_m)
-    if block_m is None or not fused_decode_fp8_route(
-        problem.quant_type,
-        problem.shape.experts,
-        problem.shape.topk,
-        problem.shape.model_dim,
-        int(block_m),
-        problem.arch,
+    if (
+        block_m is None
+        or problem.quant_type != QuantType.per_1x128
+        or not fused_decode_fp8_route(
+            problem.shape.experts,
+            problem.shape.topk,
+            problem.shape.model_dim,
+            int(block_m),
+            problem.arch,
+        )
     ):
         return plan
     if not fused_decode_fp8_config(

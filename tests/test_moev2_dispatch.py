@@ -3804,7 +3804,6 @@ def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
     monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
     call = _fp8_decode_call()
     route = {
-        "quant_type": QuantType.per_1x128,
         "global_experts": 512,
         "topk": 10,
         "model_dim": 2560,
@@ -3822,15 +3821,20 @@ def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
         "ksplit": 0,
     }
 
-    def gate(hidden_states=call["hidden_states"], **changes):
+    def gate(
+        hidden_states=call["hidden_states"], quant_type=QuantType.per_1x128, **changes
+    ):
+        # The call site's order: the quant type inline, then the route helper.
         scalars = {**route, **{k: v for k, v in changes.items() if k in route}}
-        return legacy.fused_decode_fp8_route(
-            *scalars.values()
-        ) and legacy._is_fused_decode_sort_quant_fp8_enabled(
-            hidden_states,
-            call["topk_ids"],
-            call["topk_weight"],
-            **{**base, **{k: v for k, v in changes.items() if k not in route}},
+        return (
+            quant_type == QuantType.per_1x128
+            and legacy.fused_decode_fp8_route(*scalars.values())
+            and legacy._is_fused_decode_sort_quant_fp8_enabled(
+                hidden_states,
+                call["topk_ids"],
+                call["topk_weight"],
+                **{**base, **{k: v for k, v in changes.items() if k not in route}},
+            )
         )
 
     # Views into one flat buffer: 16 bytes in stays aligned, 8 bytes in does not (the

@@ -122,7 +122,6 @@ def call_facts(call) -> CallFacts:
         # to), on the kernel's route and arch only, before any tensor is read
         call["quant_type"] in FUSED_DECODE_FP8_QUANT_TYPES
         and fused_decode_fp8_route(
-            QuantType.per_1x128,
             global_experts,
             topk_ids.shape[1] if topk_ids.ndim == 2 else 0,
             model_dim,

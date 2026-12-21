@@ -250,9 +250,9 @@ def _weights(seed):
     return w1, w2, s1, s2
 
 
-# The M whose tuned plan for this shape (gfx950 table) is the CK 2-stage, block_m 16,
-# no split-K plan the fused path needs: M <= 4 runs split-K and M = 320 the asm
-# 1-stage kernel, so fused_moe keeps the generic path there. The launch count below
+# The M whose plan for this shape (current gfx950 dispatch) is the CK 2-stage, block_m
+# 16, no split-K plan the fused path needs: M <= 4 runs split-K and M = 257-320 the
+# asm 1-stage kernel, so fused_moe keeps the generic path there. The launch count below
 # fails if a tuning change takes one of these M off that plan.
 @pytest.mark.parametrize("m", [8, 16, 32, 64, 136, 256])
 def test_fused_moe_matches_generic(m, monkeypatch):

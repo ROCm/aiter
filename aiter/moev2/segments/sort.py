@@ -19,8 +19,9 @@ parts here: what the call's tensors decide (`fused_decode_inputs` /
 `fused_decode_fp8_inputs`, one predicate `_decode_inputs`, which
 `hooks.disable_fused_decode_sort_quant` turns off) and what the problem and its plan
 decide (`fused_decode_config` / `fused_decode_fp8_config`). The fp8 gate starts with
-`fused_decode_fp8_route` (quant type, route and arch, scalars only), so a per_1x128
-call of another shape or arch builds no kwargs and reads no tensor.
+an inline `per_1x128` test, then `fused_decode_fp8_route` (route and arch, scalars
+only), so a call of another format pays one comparison and a per_1x128 call of
+another shape or arch builds no kwargs and reads no tensor.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 `moe_sorting` and the helpers aiter.fused_moe imports from here are shared with the
@@ -203,24 +204,21 @@ def fused_decode_config(
 
 
 def fused_decode_fp8_route(
-    quant_type, global_experts, topk, model_dim, block_m=None, arch=None
+    global_experts, topk, model_dim, block_m=None, arch=None
 ) -> bool:
     """The first part of the gate of the fp8 per-1x128 decode sort+quant kernel, scalars
-    only, tested before any kwargs are built or tensor is read: a `per_1x128` call (the
-    quant type after `quant_remap`) of an instantiated (num_experts, topk, model_dim,
-    block_m) route on gfx950. `block_m=None` (the moev2 call facts, read before a plan
-    sets it) matches the route's other three values; `arch=None` reads the runtime
-    arch, the resolver passes the problem's."""
+    only, tested before any kwargs are built or tensor is read: an instantiated
+    (num_experts, topk, model_dim, block_m) route on gfx950. Callers test the quant
+    type first, inline (`per_1x128` after `quant_remap`), so a call of another format
+    pays one comparison and no call. `block_m=None` (the moev2 call facts, read before
+    a plan sets it) matches the route's other three values; `arch=None` reads the
+    runtime arch, the resolver passes the problem's."""
     return (
-        quant_type == QuantType.per_1x128
-        and (
-            (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
-            if block_m is None
-            else (global_experts, topk, model_dim, block_m)
-            in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
-        )
-        and (_on_gfx950() if arch is None else arch == "gfx950")
-    )
+        (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
+        if block_m is None
+        else (global_experts, topk, model_dim, block_m)
+        in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+    ) and (_on_gfx950() if arch is None else arch == "gfx950")
 
 
 def fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights) -> bool:
