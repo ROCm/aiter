@@ -1420,6 +1420,8 @@ def cmdGenFunc_mha_varlen_fwd(
     cu_seqlens_q_padded: torch.Tensor | None = None,
     cu_seqlens_k_padded: torch.Tensor | None = None,
     sink_ptr: torch.Tensor | None = None,
+    *,
+    fixed_d128: bool = False,
 ):
     # causal=true is the same as causal=false in this case
     causal = is_causal
@@ -1460,6 +1462,8 @@ def cmdGenFunc_mha_varlen_fwd(
             has_qscale=has_qscale,
         )
         md_name = f"mha_varlen_fwd{suffix}"
+        if fixed_d128:
+            md_name += "_fixed_d128"
         variants = get_mha_varlen_prebuild_variants_by_names([md_name], CK_DIR)
         blob_gen_cmd = variants[0]["blob_gen_cmd"]
     else:
@@ -1585,6 +1589,45 @@ def gen_mha_varlen_fwd_fake_tensor(
     gen_fake=gen_mha_varlen_fwd_fake_tensor,
 )
 def mha_varlen_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor | None,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    min_seqlen_q: int,
+    dropout_p: float,
+    softmax_scale: float,
+    logits_soft_cap: float,
+    zero_tensors: bool,
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    sink_size: int,
+    return_softmax_lse: bool,
+    return_dropout_randval: bool,
+    out: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+    q_descale: torch.Tensor | None = None,
+    k_descale: torch.Tensor | None = None,
+    v_descale: torch.Tensor | None = None,
+    gen: torch.Generator | None = None,
+    cu_seqlens_q_padded: torch.Tensor | None = None,
+    cu_seqlens_k_padded: torch.Tensor | None = None,
+    sink_ptr: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
+
+
+@compile_ops(
+    "module_mha_varlen_fwd",
+    fc_name="mha_varlen_fwd",
+    gen_func=functools.partial(cmdGenFunc_mha_varlen_fwd, fixed_d128=True),
+    gen_fake=gen_mha_varlen_fwd_fake_tensor,
+)
+def mha_varlen_fwd_fixed_d128(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -4162,6 +4205,7 @@ def _flash_attn_varlen_forward(
     zero_tensors: bool = False,
     sink_ptr: Tensor | None = None,
     is_grad: bool = False,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _, nhead_q, hdim_q = q.shape
     batch_size = cu_seqlens_q.numel() - 1
@@ -4173,6 +4217,22 @@ def _flash_attn_varlen_forward(
         assert sink_ptr.shape[0] == nhead_q, "sink_ptr has incorrect shape"
         if sink_ptr.dtype != torch.float32:
             sink_ptr = sink_ptr.to(torch.float32)
+    # Decide before batch-wide window normalization can make ASM eligible.
+    fixed_d128 = (
+        deterministic
+        and _FMHA_ARCH == "gfx942"
+        and not is_grad
+        and q.dtype == k.dtype == v.dtype == dtypes.bf16
+        and hdim_q == hdim_v == 128
+        and dropout_p == logits_soft_cap == sink_size == 0
+        and bias is None
+        and alibi_slopes is None
+        and sink_ptr is None
+        and block_table is None
+        and q_descale is None
+        and k_descale is None
+        and v_descale is None
+    )
     # mask
     window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
     window_size_right = -1 if window_size_right >= max_seqlen_k else window_size_right
@@ -4498,7 +4558,7 @@ def _flash_attn_varlen_forward(
             softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_v3_fwd():
+    elif not fixed_d128 and can_impl_fmha_v3_fwd():
         out, softmax_lse, S_dmask, rng_state = fmha_v3_varlen_fwd(
             q,
             k,
@@ -4551,6 +4611,8 @@ def _flash_attn_varlen_forward(
             if _FMHA_ARCH == "gfx950" and not is_grad
             else mha_varlen_fwd
         )
+        if fixed_d128:
+            fallback = mha_varlen_fwd_fixed_d128
         if (
             fallback is _gfx950_varlen_fwd
             and type(q) is torch.Tensor
@@ -4986,6 +5048,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             out=out,
             sink_ptr=sink_ptr,
             is_grad=is_grad,
+            deterministic=deterministic,
         )
         if is_grad:
             assert return_lse
@@ -5278,7 +5341,8 @@ def flash_attn_varlen_func(
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
+            which is slightly slower and uses more memory. On gfx942, plain BF16 D128
+            inference also uses a fixed CK tile for batch-invariant varlen prefill.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).

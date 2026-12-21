@@ -85,6 +85,7 @@ MANUAL_SCHEMA_OPS = [
     "mha_fwd",
     "fmha_v3_fwd",
     "mha_varlen_fwd",
+    "mha_varlen_fwd_fixed_d128",
     "mha_bwd",
     "fmha_v3_bwd",
     "mha_varlen_bwd",

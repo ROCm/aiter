@@ -141,6 +141,12 @@ def get_mha_varlen_prebuild_variants_by_names(
             skip_zero=skip_zero,
             has_qscale=has_qscale,
         )
+        if md_name.endswith("_fixed_d128"):
+            # Exclude the 64-row specialization selected by batch-dependent occupancy.
+            suffix += "_fixed_d128"
+            filter_pattern = filter_pattern.replace(
+                "*bf16*", "fmha_fwd_d128_bf16_group_b128x128*", 1
+            )
         blob_gen_cmd = [
             f"{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd --receipt {receipt} --filter {filter_pattern} --output_dir {{}}{_ck_targets_flag()}",
             f'{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt {receipt} --filter " @ " --output_dir {{}}{_ck_targets_flag()}',
