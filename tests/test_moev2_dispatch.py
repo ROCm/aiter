@@ -3585,6 +3585,7 @@ def _decode_call(tokens=8, **changes):
         "w1": torch.empty(512, 1024, 2048, dtype=dtypes.fp4x2, device="meta"),
         "w2": torch.empty(512, 4096, 256, dtype=dtypes.fp4x2, device="meta"),
         "expert_mask": None,
+        "quant_type": QuantType.per_1x32,
     }
     return {**call, **changes}
 
@@ -3648,6 +3649,195 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
         {"topk_ids": torch.empty(8, 10, dtype=torch.int64, device="meta")},
     ):
         assert not local.call_facts(_decode_call(**changes)).unsorted_routes, changes
+
+
+def _fp8_decode_call(tokens=8, hidden=2560, **changes):
+    return _decode_call(
+        tokens,
+        **{
+            "hidden_states": torch.empty(
+                tokens, hidden, dtype=dtypes.bf16, device="meta"
+            ),
+            "w1": torch.empty(512, 1280, 2560, dtype=dtypes.fp8, device="meta"),
+            "w2": torch.empty(512, 2560, 640, dtype=dtypes.fp8, device="meta"),
+            "quant_type": QuantType.per_1x128,
+            **changes,
+        },
+    )
+
+
+def test_fp8_decode_call_fact_is_what_legacy_reads(monkeypatch):
+    """`decode_inputs_fp8`: what `_is_fused_decode_sort_quant_fp8_enabled` reads from
+    the call's tensors (bf16 activations of 1 to 320 rows of 2560 values, contiguous
+    int32 ids and fp32 weights, gfx950, the kernel not turned off), for a per_1x128
+    call only."""
+    from aiter.moev2 import hooks
+    from aiter.moev2.migration import local
+    from aiter.moev2.segments import sort
+
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+    call_cache.clear()
+    facts = local.call_facts(_fp8_decode_call())
+    assert facts.decode_inputs_fp8 and not facts.decode_inputs
+    assert not local.call_facts(_decode_call()).decode_inputs_fp8
+    # Read for the calls legacy runs as per_1x128 only (the enum or its value).
+    for quant_type, expected in (
+        (QuantType.per_128x128, True),
+        (int(QuantType.per_1x128), True),
+        (QuantType.per_1x32, False),
+        (QuantType.per_Token, False),
+    ):
+        call = _fp8_decode_call(quant_type=quant_type)
+        assert local.call_facts(call).decode_inputs_fp8 == expected, quant_type
+    for tokens, expected in ((1, True), (320, True), (321, False)):
+        assert local.call_facts(_fp8_decode_call(tokens)).decode_inputs_fp8 == expected
+    # Strided activations: legacy makes them contiguous before its gate, so the fact
+    # holds for them, as for the MXFP4 fused sort.
+    hidden = torch.empty(8, 5120, dtype=dtypes.bf16, device="meta")[:, ::2]
+    assert local.call_facts(_fp8_decode_call(hidden_states=hidden)).decode_inputs_fp8
+    strided = torch.empty(8, 20, dtype=dtypes.i32, device="meta")[:, ::2]
+    for changes in (
+        {"topk_weight": torch.empty(8, 10, dtype=dtypes.bf16, device="meta")},
+        {"topk_ids": strided},
+        {"topk_ids": torch.empty(8, 10, dtype=torch.int64, device="meta")},
+        {"topk_ids": torch.empty(4, 10, dtype=dtypes.i32, device="meta")},
+    ):
+        assert not local.call_facts(_fp8_decode_call(**changes)).decode_inputs_fp8
+    assert not local.call_facts(_fp8_decode_call(hidden=2048)).decode_inputs_fp8
+    with hooks.disable_fused_decode_sort_quant():
+        assert not local.call_facts(_fp8_decode_call()).decode_inputs_fp8
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
+    assert not local.call_facts(_fp8_decode_call()).decode_inputs_fp8
+    call_cache.clear()
+
+
+# The gfx950 Qwen3.8-Flash-Next-FP8 decode row: CK 2-stage, block_m 16, no split-K.
+_FP8_DECODE_ROW = {
+    "block_m": 16,
+    "ksplit": 0,
+    "run_1stage": 0,
+    "kernelName1": "moe_ck2stages_gemm1_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight0_silu_F8_F8_B16",
+    "kernelName2": "moe_ck2stages_gemm2_128x16x128x128_1x2_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16",
+}
+
+
+def _fp8_decode_problem(token=8, hidden_pad=0, **kwargs):
+    args = (token, 2560, 640, 512, 10, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+    args += (QuantType.per_1x128, True, ActivationType.Silu, False, hidden_pad, 0)
+    return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+
+
+def test_the_fp8_call_plan_fuses_the_decode_sort_where_legacy_does(monkeypatch):
+    """`resolver.for_call` puts `sort.quant_a1_fp8` in place of `sort` and `quant.a1`
+    on a `per_1x128` CK 2-stage plan where legacy's
+    `_is_fused_decode_sort_quant_fp8_enabled` passes, and keeps the plan elsewhere."""
+    from aiter.moev2.migration import a8w8_blockscale
+
+    def resolve(problem, row=_FP8_DECODE_ROW):
+        _patch_lookup(monkeypatch, lambda p: row)
+        return resolver.resolve(problem, a8w8_blockscale.SEGMENTS)
+
+    def call_plan(problem, res, **facts):
+        return resolver.for_call(
+            dataclasses.replace(problem, call=CallFacts(**facts)), res
+        )
+
+    def fused(plan):
+        return "sort.quant_a1_fp8" in tuple(c.segment.name for c in plan.segments)
+
+    p = _fp8_decode_problem()
+    res = resolve(p)
+    names = tuple(c.segment.name for c in res.plan.segments)
+    assert names[:3] == ("sort", "quant.a1", "ck.gemm1"), names
+    # Without the call's tensor facts (or with the MXFP4 ones): unchanged.
+    assert call_plan(p, res) is res.plan
+    assert call_plan(p, res, decode_inputs=True) is res.plan
+    plan = call_plan(p, res, decode_inputs_fp8=True)
+    assert tuple(c.segment.name for c in plan.segments) == (
+        "sort.quant_a1_fp8",
+        *names[2:],
+    )
+    assert plan.boundaries == res.plan.boundaries[1:]
+    first = plan.segments[0]
+    assert first.segment.produces(p, first.params).kind == "tokens"
+    # Not where legacy's gate fails on the problem or on its plan: a caller block
+    # size, EP, split-K, a 1-stage row, a stage 1 other than CK (the asm one reads
+    # transposed scales), hidden padding, a caller's a1_scale, another expert count.
+    asm_stage1_row = {
+        **_FP8_DECODE_ROW,
+        "kernelName1": "_ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E",
+    }
+    for other, row in (
+        (_fp8_decode_problem(block_size_M=32), _FP8_DECODE_ROW),
+        (_fp8_decode_problem(is_ep=True), _FP8_DECODE_ROW),
+        (p, {**_FP8_DECODE_ROW, "ksplit": 2}),
+        (p, {**_ROW_1STAGE, "block_m": 16}),
+        (p, asm_stage1_row),
+        (_fp8_decode_problem(hidden_pad=128), _FP8_DECODE_ROW),
+        (_fp8_decode_problem(_has_input_activation_scales=True), _FP8_DECODE_ROW),
+    ):
+        other_res = resolve(other, row)
+        assert not fused(call_plan(other, other_res, decode_inputs_fp8=True)), (
+            other,
+            row,
+        )
+    args = (8, 2560, 640, 256, 10, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+    args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
+    e256 = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
+    assert not fused(call_plan(e256, resolve(e256), decode_inputs_fp8=True))
+
+
+def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
+    """Legacy's `_is_fused_decode_sort_quant_fp8_enabled` passes for the Qwen3.8 decode
+    call on its CK 2-stage plan and fails when any one clause fails; v2 shares its
+    plan part (`fused_decode_fp8_config`) and its tensor part."""
+    from aiter import fused_moe as legacy
+    from aiter.moev2.segments import sort
+
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+    call = _fp8_decode_call()
+    base = {
+        "global_experts": 512,
+        "model_dim": 2560,
+        "block_m": 16,
+        "quant_type": QuantType.per_1x128,
+        "q_dtype_a": dtypes.fp8,
+        "q_dtype_w": dtypes.fp8,
+        "a1_scale": None,
+        "expert_mask": None,
+        "run_1stage": False,
+        "stage1_is_ck": True,
+        "hidden_pad": 0,
+        "ksplit": 0,
+    }
+
+    def gate(**changes):
+        return legacy._is_fused_decode_sort_quant_fp8_enabled(
+            call["hidden_states"],
+            call["topk_ids"],
+            call["topk_weight"],
+            **{**base, **changes},
+        )
+
+    assert gate()
+    assert gate(ksplit=1)
+    for changes in (
+        {"global_experts": 256},
+        {"model_dim": 4096},
+        {"block_m": 32},
+        {"quant_type": QuantType.per_Token},
+        {"q_dtype_a": dtypes.bf16},
+        {"q_dtype_w": dtypes.bf16},
+        {"a1_scale": torch.empty(1, dtype=dtypes.fp32, device="meta")},
+        {"expert_mask": torch.empty(512, dtype=dtypes.i32, device="meta")},
+        {"run_1stage": True},
+        {"stage1_is_ck": False},
+        {"hidden_pad": 128},
+        {"ksplit": 2},
+    ):
+        assert not gate(**changes), changes
+    monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", True)
+    assert not gate()
 
 
 def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):

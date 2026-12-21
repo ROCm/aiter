@@ -48,6 +48,26 @@ void mxfp4_moe_sort_quant_fwd(aiter_tensor_t& hidden_states,
                               int num_experts,
                               std::optional<aiter_tensor_t> num_local_tokens = std::nullopt);
 
+// Narrow gfx950 decode helper for fp8 per-1x128 block-scale MoE. One launch sorts the
+// routes, zeroes the local rows of moe_buf and quantizes the BF16 activations to fp8
+// with per-row 1x128 fp32 scales ([M, H/128], row-major). Its outputs are
+// bit-identical to moe_sorting_opus_fwd + get_hip_quant(per_1x128) (for a token that
+// names one expert in several slots, which of those slots is kept is not fixed).
+// (num_experts, topk, hidden, block_m) must be (512, 10, 2560, 16); M in [1, 320].
+void fp8_1x128_moe_sort_quant_fwd(aiter_tensor_t& hidden_states,
+                                  aiter_tensor_t& topk_ids,
+                                  aiter_tensor_t& topk_weights,
+                                  aiter_tensor_t& sorted_token_ids,
+                                  aiter_tensor_t& sorted_weights,
+                                  aiter_tensor_t& sorted_expert_ids,
+                                  aiter_tensor_t& num_valid_ids,
+                                  aiter_tensor_t& moe_buf,
+                                  aiter_tensor_t& activation_quant,
+                                  aiter_tensor_t& activation_scale,
+                                  int num_experts,
+                                  int block_m,
+                                  std::optional<aiter_tensor_t> num_local_tokens = std::nullopt);
+
 #ifdef MOE_SORTING_OPUS_IMPL
 // ============================================================================
 // Implementation section - only compiled in the .cu translation unit

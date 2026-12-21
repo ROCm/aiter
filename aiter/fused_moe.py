@@ -165,9 +165,12 @@ from aiter.moev2.segments.sort import (  # noqa: F401
     _flydsl_moe_sorting,
     _flydsl_moe_sorting_onewg,
     _fused_decode_sort_quant,
+    _fused_decode_sort_quant_fp8,
     _moe_prepare_unsorted_input,
     _moe_sorting_impl,
     _mxfp4_aux_instance_supported,
+    fused_decode_fp8_config,
+    fused_decode_fp8_inputs,
 )
 from aiter.moev2.shapes import (  # noqa: F401
     _PADDED_M_TIERS,
@@ -333,6 +336,48 @@ def _is_fused_decode_sort_quant_enabled(
         # would feed the wrong dtype.
         and ksplit <= 1
     )
+
+
+def _is_fused_decode_sort_quant_fp8_enabled(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    global_experts: int,
+    model_dim: int,
+    block_m: int,
+    quant_type: QuantType,
+    q_dtype_a: torch.dtype,
+    q_dtype_w: torch.dtype,
+    a1_scale: torch.Tensor | None,
+    expert_mask: torch.Tensor | None,
+    run_1stage: bool,
+    stage1_is_ck: bool,
+    hidden_pad: int,
+    ksplit: int,
+) -> bool:
+    """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
+    sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
+    call). Selected automatically where every condition matches; the call falls back
+    to the generic sort + quant otherwise. The scalar part (quant type and route
+    first) is checked before the call's tensors are read."""
+    if _fused_decode_sort_quant_disabled:
+        return False
+    return fused_decode_fp8_config(
+        quant_type=quant_type,
+        global_experts=global_experts,
+        topk=topk_ids.shape[1] if topk_ids.ndim == 2 else 0,
+        model_dim=model_dim,
+        block_m=block_m,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        has_a1_scale=a1_scale is not None,
+        is_ep=expert_mask is not None,
+        run_1stage=run_1stage,
+        stage1_is_ck=stage1_is_ck,
+        hidden_pad=hidden_pad,
+        ksplit=ksplit,
+    ) and fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights)
 
 
 # Optional hook for collecting per-stage benchmark callables.
@@ -1887,6 +1932,30 @@ def _fused_moe_impl(
         ksplit=metadata.ksplit,
     )
     fused_sort_quant = fused_sort_quant and not herd_topk
+    # The quant type first: every other call pays one comparison for this gate.
+    fused_sort_quant_fp8 = (
+        quant_type == QuantType.per_1x128
+        and not fused_sort_quant
+        and not herd_topk
+        and not metadata.output_aux
+        and _is_fused_decode_sort_quant_fp8_enabled(
+            hidden_states,
+            topk_ids,
+            topk_weight,
+            global_experts=global_E,
+            model_dim=model_dim,
+            block_m=block_size_M,
+            quant_type=quant_type,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=q_dtype_w,
+            a1_scale=a1_scale,
+            expert_mask=expert_mask,
+            run_1stage=metadata.run_1stage,
+            stage1_is_ck=stage1_func is ck_moe_stage1,
+            hidden_pad=hidden_pad,
+            ksplit=metadata.ksplit,
+        )
+    )
     # compact-scale variant not ported (its stage-1 change targets the
     # refactored mixed_moe_gemm_2stage_common); keep the fused sort+quant on
     # the expanded-scale path only.
@@ -2051,6 +2120,28 @@ def _fused_moe_impl(
             accumulate=not runtime_stage2_reduce,
             compact_scale=fused_compact_scale,
             num_local_tokens=num_local_tokens,
+        )
+        local_topk_ids = None
+    elif fused_sort_quant_fp8:
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            prequantized_a1,
+            prequantized_a1_scale,
+        ) = _fused_decode_sort_quant_fp8(
+            hidden_states,
+            topk_ids,
+            topk_weight,
+            model_dim=model_dim,
+            global_experts=global_E,
+            block_m=block_size_M,
+            moebuf_dtype=dtype,
+            accumulate=not runtime_stage2_reduce,
+            num_local_tokens=num_local_tokens,
+            output=output,
         )
         local_topk_ids = None
     else:
@@ -5902,10 +5993,16 @@ def fused_moe_2stages(
         ),
     )
     if prequantized_a1 is not None:
-        if quant_type != QuantType.per_1x32:
+        # per_1x128: fp8 with plain row-major scales, which the CK stage 1 reads (the
+        # asm one reads transposed scales); the only stage 1 the fused gate admits.
+        if quant_type not in (QuantType.per_1x32, QuantType.per_1x128) or (
+            quant_type == QuantType.per_1x128
+            and getattr(metadata.stage1, "func", metadata.stage1) is not ck_moe_stage1
+        ):
             raise ValueError(
-                "prequantized_a1 is only supported for QuantType.per_1x32, "
-                f"got {quant_type}"
+                "prequantized_a1 is only supported for QuantType.per_1x32 and for "
+                f"QuantType.per_1x128 with the CK stage 1, got {quant_type} with "
+                f"{getattr(metadata.stage1, 'func', metadata.stage1)}"
             )
         if prequantized_a1_scale is None:
             raise ValueError(
