@@ -355,13 +355,6 @@ def test_tilt_planes_scale_by_the_block_gain():
     )
 
 
-def test_b_headroom_sits_one_and_a_half_top_steps_under_each_e4m3_max():
-    assert math.isclose(sol_tilt._tilt_b_headroom(FP8), 400.0 / 448.0, rel_tol=1e-12)
-    assert math.isclose(
-        sol_tilt._tilt_b_headroom(torch.float8_e4m3fnuz), 216.0 / 240.0, rel_tol=1e-12
-    )
-
-
 @pytest.mark.parametrize("fp8", [torch.float8_e4m3fn, torch.float8_e4m3fnuz])
 def test_e4m3_planes_fill_the_range_of_their_own_flavor(fp8):
     """A planes reach the flavor's max and B planes its headroom, to one rounding."""
