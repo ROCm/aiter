@@ -5,8 +5,9 @@
 // bf16 in, head_dim 512 with a 64-wide GPT-J RoPE tail, fp8 e4m3 Q and K NoPE
 // with a 1x64 e8m0 scale written inline (twice), bf16 RoPE outputs, and the
 // optional SWA copy of the K row. Its outputs are bit-identical to the coarse
-// kernel in fused_qk_norm_rope_cache_quant.cu: same row-sum order, same e8m0
-// rounding, same RoPE fma shape.
+// kernel in fused_qk_norm_rope_cache_quant.cu (same row-sum order, same e8m0
+// rounding, same RoPE fma shape), except for subnormal RoPE values: the coarse
+// kernel flushes them to zero, this kernel keeps them.
 //
 // Why a separate kernel. The coarse kernel gives each wave one token and walks
 // its heads one row at a time, so every row pays a full load -> 32-lane reduce

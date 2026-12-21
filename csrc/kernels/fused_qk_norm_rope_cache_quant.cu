@@ -6579,7 +6579,8 @@ void fused_qk_norm_rope_group_quant(
   // the 1x64 e8m0 scale, weightless Q, GPT-J RoPE -- with packed Q/output rows
   // and the alignment its vector stores and TDM copies need. Anything else
   // falls through to the coarse kernel below. Its outputs are bit-identical to
-  // the coarse kernel's.
+  // the coarse kernel's, except for subnormal RoPE values, which the coarse
+  // kernel flushes to zero.
   // ---------------------------------------------------------------------------
   {
     // Per device: a process may drive GPUs of different archs, and on any other
