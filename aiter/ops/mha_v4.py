@@ -408,9 +408,9 @@ _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.03
 _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME = 1.5
 _MHA_V4_CAUSAL_8BIT_Q_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
 _MHA_V4_CAUSAL_HD256_KEY_TIME = 1.25
-# A BF16 Q at head dimension 128 (the BF16 and BF16/FP8 rows), fit on MI350X (graph replay, both
-# rows, 32 shapes of 8 to 1024 work-groups): the pick is 0.9% (BF16) and 1.1% (BF16/FP8) above the
-# best measured count on average, 8.8% at most.
+# A BF16 Q at head dimension 128 (the BF16 and BF16/FP8 rows), fit on MI350X and MI355X (graph
+# replay, both rows, 32 shapes of 8 to 1024 work-groups): the pick is 0.4-1.1% above the best
+# measured count on average, 8.8% at most.
 _MHA_V4_CAUSAL_HD128_BF16_Q_KEY_TIME = 2.1
 # A block holding every key masks nothing: a dense call's slices. Their own rule, in keys of
 # an MXFP4 hd256 walk, every query tile walking every key. With it the pick is never slower

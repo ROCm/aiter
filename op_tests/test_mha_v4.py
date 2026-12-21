@@ -4560,8 +4560,8 @@ def test_mha_v4_causal_kv_splits_auto_bf16_at_head_dim_128(
     batch, query_length, heads, key_length, mxfp4, bf16
 ):
     """A BF16 Q walks its hd128 keys about twice as slowly as an MXFP4 one, so its merge pays
-    for itself on smaller grids. The counts measured best for both the BF16 and the BF16/FP8
-    rows on a 256-CU GPU."""
+    for itself on smaller grids. The counts measured best, or within 3% of it, for both the BF16
+    and the BF16/FP8 rows on a 256-CU GPU."""
     shape = (batch, query_length, heads, key_length)
     with _patched_cu_count(256):
         picked = [
