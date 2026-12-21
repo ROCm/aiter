@@ -125,14 +125,13 @@ def _tree(values, maximum=False):
 
 
 @cache
-def build_aligned(width, heads, splits, groups=None):
-    per_head = 128
+def build_aligned(width, heads, splits, groups=None, per_head=128):
     if groups is None:
         groups = 2 if splits == 4 else 1
     assert groups in (1, 2)
     assert width == 512 and heads % groups == 0 and splits in (4, 8)
     threads = per_head * groups
-    vector = 4
+    vector = width // per_head
     copies = width // (per_head * vector)
     assert copies in (1, 2)
 
@@ -193,5 +192,31 @@ def build_aligned(width, heads, splits, groups=None):
 def build_sparse_mla_merge(width, heads, splits):
     assert width == 512 and heads == 64 and splits in (4, 8, 16, 32)
     if splits >= 16:
-        return build_parallel(width, heads, splits, 256, 1, 2)
-    return build_aligned(width, heads, splits)
+        default = build_parallel(width, heads, splits, 256, 1, 2)
+        if splits != 16:
+            return default
+        small = build_parallel(width, heads, splits, 256, 1, 8)
+
+        @flyc.jit
+        def launch(partials: fx.Tensor, output: fx.Tensor, tokens: fx.Int32, stream: fx.Stream):
+            if tokens == 8:
+                small(partials, output, tokens, stream)
+            else:
+                default(partials, output, tokens, stream)
+
+        return launch
+    default = build_aligned(width, heads, splits)
+    if splits != 8:
+        return default
+    # N16/S8 benefits from two values per lane and one head per workgroup.
+    # Larger token counts retain their existing merge geometry.
+    small = build_aligned(width, heads, splits, groups=1, per_head=256)
+
+    @flyc.jit
+    def launch(partials: fx.Tensor, output: fx.Tensor, tokens: fx.Int32, stream: fx.Stream):
+        if tokens == 16:
+            small(partials, output, tokens, stream)
+        else:
+            default(partials, output, tokens, stream)
+
+    return launch
