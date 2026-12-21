@@ -415,32 +415,31 @@ def flydsl_hgemm(
                 b = b.contiguous()
             elif b.data_ptr() % 16:
                 b = b.clone()
-        result = gemm_a16w16_band(
-            a,
-            b,
-            kernel_out,
-            bias,
-            out_dtype,
-            launch_stream,
-            {
-                "block_m": block_m,
-                "block_n": block_n,
-                "block_k": block_k,
-                "stages": stages,
-                "split_k": split_k,
-                "m_waves": m_waves,
-                "n_waves": n_waves,
-                "k_waves": k_waves,
-                "group_m": group_m,
-                "k_stagger": k_stagger,
-                "b_non_temporal": b_non_temporal,
-            },
-        )
-        if caller_out is not None:
-            with torch.cuda.stream(launch_stream):
+            result = gemm_a16w16_band(
+                a,
+                b,
+                kernel_out,
+                bias,
+                out_dtype,
+                launch_stream,
+                {
+                    "block_m": block_m,
+                    "block_n": block_n,
+                    "block_k": block_k,
+                    "stages": stages,
+                    "split_k": split_k,
+                    "m_waves": m_waves,
+                    "n_waves": n_waves,
+                    "k_waves": k_waves,
+                    "group_m": group_m,
+                    "k_stagger": k_stagger,
+                    "b_non_temporal": b_non_temporal,
+                },
+            )
+            if caller_out is not None:
                 caller_out.copy_(result)
-            return caller_out
-        return result
+                return caller_out
+            return result
     if policy == RING_POLICY:
         if gfx != "gfx950":
             raise RuntimeError("The FlyDSL ring HGEMM policy supports gfx950 only")
