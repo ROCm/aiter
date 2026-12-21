@@ -460,9 +460,7 @@ class MegaMoeTPBigM:
         self.cfg = (float(eps), bool(gemma), float(swiglu_limit))
         self.opts = tuple(sorted(dict(opts or {}).items()))
         self._plans: dict[int, tuple] = {}
-        self.windows = default_d_windows(
-            self.H, early_first=(self.ygather and self.h_dtype == "fp8")
-        )
+        self.windows = default_d_windows(self.H, early_first=False)
         if not bigm_fits(
             self.H, self.I, a8=self.a8, h4=self.h4, comm_dtype=self.rs_fmt
         ):
@@ -540,6 +538,7 @@ class MegaMoeTPBigM:
         # Output / partial buffers (pre-allocate _ar_out so AR graph capture with out=x never cold-allocs!)
         self.normed = torch.empty((m, H), dtype=bf, device=dev)
         self.resout = torch.empty((m, H), dtype=bf, device=dev)
+        self._sort_dummy = torch.empty((0, 0), dtype=bf, device=dev)
         self.ybuf = torch.empty((m, H), dtype=bf, device=dev)
         self.ss_part = torch.empty(
             (m * len(self.windows),), dtype=torch.float32, device=dev
@@ -776,6 +775,9 @@ class MegaMoeTPBigM:
                 )
                 if tu is not None:
                     break
+            env_ps = os.environ.get("AITER_BIGM_PSLOTS")
+            if env_ps and "AITER_BIGM_PSLOTS" not in o:
+                o["AITER_BIGM_PSLOTS"] = str(int(env_ps))
             if tu is not None:
                 for kv in tu.get("opts", "").split(";"):
                     if kv and "=" in kv:
@@ -783,8 +785,7 @@ class MegaMoeTPBigM:
                         if k_ == "AITER_BIGM_PSLOTS" and k_ not in o:
                             o[k_] = v_
             if "AITER_BIGM_PSLOTS" not in o:
-                env_ps = os.environ.get("AITER_BIGM_PSLOTS")
-                o["AITER_BIGM_PSLOTS"] = str(int(env_ps) if env_ps else default_ps)
+                o["AITER_BIGM_PSLOTS"] = str(default_ps)
             p = self._plans[T] = (self.windows, tuple(sorted(o.items())))
         return p
 
@@ -1094,7 +1095,7 @@ class MegaMoeTPBigM:
                     self.sorted_weights,
                     self.sorted_expert_ids,
                     self.num_valid_ids,
-                    self.resout[:1, :1],
+                    self._sort_dummy,
                     self.NE,
                     SORT_BLOCK_M,
                     workspace=self.sort_scratch.view(torch.uint8),

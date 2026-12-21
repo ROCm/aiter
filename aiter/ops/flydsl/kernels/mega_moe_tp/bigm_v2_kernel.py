@@ -55,6 +55,7 @@ from .bigm_v2_gemm import (
     build_bigm_v2_producers,
     default_d_windows,
     g_ld_agent_acq,
+    g_ld_agent_mono,
     g_st_agent_rel,
     hw_xcc_id,
     opaque_tid,
@@ -63,7 +64,11 @@ from .bigm_v2_gemm import (
 from .bigm_v2_wire import (
     VALID_WIRE_FMTS,
     decode_wire_blk,
+    decode_wire_pair,
     encode_wire_blk,
+    encode_wire_pair,
+    ld_wire_pair,
+    unpack_wire_pair,
     wire_row_bytes,
 )
 from .common import (
@@ -332,7 +337,7 @@ def compile_bigm_v2_kernel(
         raise ValueError(f"ar_fmt={ar_fmt!r} not in {VALID_WIRE_FMTS}")
 
     wins = (
-        default_d_windows(model_dim, early_first=(tailq == 3 and h_dtype == "fp8"))
+        default_d_windows(model_dim, early_first=False)
         if windows is None
         else tuple(int(w) for w in windows)
     )
@@ -344,6 +349,13 @@ def compile_bigm_v2_kernel(
     if grid % XCD_COUNT != 0 or slots_per_xcd < 2:
         raise ValueError(f"grid={grid} must be a multiple of {XCD_COUNT} (>= 16)")
     p_slots = max(1, min(int(producer_slots), slots_per_xcd - 1))
+    r_slots = min(16, max(1, slots_per_xcd // 4))
+    split_slot = slots_per_xcd - r_slots
+    r_last_n = (
+        min(16, max(1, split_slot // 2))
+        if (n_wins > 1 and tailq == 3 and tp > 1)
+        else split_slot
+    )
 
     lds_layout = BigMV2LdsLayout(
         model_dim=model_dim,
@@ -642,16 +654,19 @@ def compile_bigm_v2_kernel(
             rocdl.sched_barrier(0)
 
         @flyc.jit
-        def claim_word(word_idx_i32: fx.Int32) -> fx.Int32:
+        def claim_word_peek(word_idx_i32: fx.Int32, limit_i32: fx.Int32) -> fx.Int32:
+            """Coherent non-atomic peek before atomic claim (0 failed atomics when done)."""
             t_c = opaque_tid()
             rocdl.sched_barrier(0)
             gpu.barrier()
             rocdl.sched_barrier(0)
             if uni(t_c.shrui(i32(6))) == i32(0):
                 if (t_c & i32(63)) == i32(0):
-                    v = g_add_agent(
-                        arg_p64(13) + fx.Int64(word_idx_i32 * i32(4)), i32(1)
-                    )
+                    addr = arg_p64(13) + fx.Int64(word_idx_i32 * i32(4))
+                    peek = g_ld_agent_mono(addr)
+                    v = limit_i32
+                    if peek < limit_i32:
+                        v = g_add_agent(addr, i32(1))
                     lds_st(L, OFF_CLAIM, v)
                 wait_lgkm0()
             rocdl.sched_barrier(0)
@@ -699,16 +714,24 @@ def compile_bigm_v2_kernel(
 
         # ---- E(w): weighted ksum from P8+S8(w) + wire encode + per-peer MORI SDMA RS put ----
 
-        def make_e_win(w_idx: int):
+        def make_e_win(
+            w_idx: int, slot_lo: int, n_slots: int, *, dynamic: bool = False
+        ):
             d_win = wins[w_idx]
             col_off = win_col_offs[w_idx]
             s8_str = s8_row_stride(d_win)
             rb_w = rs_rbs[w_idx]
             pref_rb = rs_prefix[w_idx]
+            n_pair = d_win // 1024
+            has_rem512 = (d_win % 1024) >= 512
+            rem512_blk = n_pair * 2
             n_blk = d_win // 512
             has_half = (d_win % 512) == 256
             pipe = min(4, topk)
             q_rs_w = Q_RS[w_idx]
+            band_wgs = n_slots * XCD_COUNT
+            n_s8_b1024 = ceildiv(topk, 8)
+            n_s8_b512 = ceildiv(topk, 16)
 
             @flyc.jit
             def run_e_win():
@@ -727,397 +750,706 @@ def compile_bigm_v2_kernel(
                 rs_recv_off = (cpar == i32(0)).select(region_off(1), region_off(2))
                 win_rs_base = fx.Int64(m_loc) * fx.Int64(tp * pref_rb)
                 peer_slice_b = fx.Int64(m_loc) * fx.Int64(rb_w)
-
-                # CTA-level claiming (4 waves x 4 rows = 16 rows/chunk for m>=512, else 4 rows)
-                use16 = m_loc >= i32(512)
-                rpc = uni(use16.select(i32(16), i32(4)))
-                n_chunks = uni(
-                    use16.select(
-                        (m_loc + i32(15)).shrui(i32(4)),
-                        (m_loc + i32(3)).shrui(i32(2)),
-                    )
-                )
-
                 rybuf = rsrc(ybuf_ptr, fx.Int64(m_loc) * fx.Int64(model_dim * 2))
 
-                # Peer-rotated order: remote peers FIRST (zero incast, launches RS early!), own LAST
-                for p_step in range_constexpr(tp):
-                    p = (rk + i32(1 + p_step)) % i32(tp)
-                    is_own = p == rk
-                    claim_w = i32(ctrl_layout.enc_claim(w_idx, 0)) + p * i32(
-                        CTRL_CUR_STRIDE
+                def _exec_e_row(r, is_own, rp8_p, rs8_p, rids_p, r_rs_p):
+                    l_k = fx.min(lane, i32(topk - 1))
+                    eid_k = i32(
+                        bld(
+                            rids_p,
+                            (r * i32(topk) + l_k) * i32(4),
+                            0,
+                            T.i32,
+                            AUX_SC1,
+                        )
                     )
-                    done_w = i32(ctrl_layout.enc_done(w_idx, 0)) + p * i32(
-                        CTRL_CUR_STRIDE
+                    vmask = fx.Int64(
+                        rocdl.ballot(
+                            T.i64,
+                            (lane < i32(topk)) & (eid_k >= i32(0)) & (eid_k < i32(ne)),
+                        )
                     )
 
-                    p_tok_base = p * m_loc
-                    p8_p_ptr = p8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * d_win)
-                    s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * s8_str)
-                    rp8_p = rsrc(p8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * d_win))
-                    rs8_p = rsrc(s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str))
-                    rids_p = rsrc(
-                        ids_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * 4),
-                        fx.Int64(m_loc) * fx.Int64(topk * 4),
-                    )
-                    src_p_ptr = (
-                        own_b + rs_send_off + win_rs_base + fx.Int64(p) * peer_slice_b
-                    )
-                    r_rs_p = rsrc(src_p_ptr, peer_slice_b)
+                    def _ksum_encode_pair(
+                        pair_i: int,
+                        _r=r,
+                        _vmask=vmask,
+                        _rp8=rp8_p,
+                        _rs8=rs8_p,
+                        _is_own=is_own,
+                        _r_rs=r_rs_p,
+                    ):
+                        # Batched S8 scale loads: 8 routes/load (8 lanes/route x 4 B = 32 B = 1024 cols),
+                        # SC1 without NT so scale rows stay L2-resident (1-2 loads vs 14-32!).
+                        s8_batches = []
+                        dw_idx = lane & i32(7)
+                        r_in_grp = lane.shrui(i32(3))
+                        for b_i in range_constexpr(n_s8_b1024):
+                            s_idx = i32(b_i * 8) + r_in_grp
+                            v_s8 = (s_idx < i32(topk)) & (
+                                ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
+                                != fx.Int64(0)
+                            )
+                            so = v_s8.select(
+                                (_r * i32(topk) + s_idx) * i32(s8_str)
+                                + i32(pair_i * 32)
+                                + dw_idx * i32(4),
+                                i32(DROP_OFF),
+                            )
+                            s8_batches.append(i32(bld(_rs8, so, 0, T.i32, AUX_SC1)))
 
-                    c_done = i32(0)
-                    e_act = i32(1)
-                    while e_act != i32(0):
-                        ch = claim_word(claim_w)
-                        if ch >= n_chunks:
-                            e_act = i32(0)
+                        def _ld_p8_pair(s_i: int):
+                            v_s = ((_vmask >> fx.Int64(s_i)) & fx.Int64(1)) != fx.Int64(
+                                0
+                            )
+                            rt_i = _r * i32(topk) + i32(s_i)
+                            po = v_s.select(
+                                rt_i * i32(d_win) + i32(pair_i * 1024) + lane * i32(16),
+                                i32(DROP_OFF),
+                            )
+                            return bld(_rp8, po, 0, V4I, AUX_SC1_NT)
+
+                        p_ring = [_ld_p8_pair(s_i) for s_i in range(pipe)]
+                        acc = [fx.Float32(0.0)] * 16
+                        b_sh = ((lane.shrui(i32(1))) & i32(3)) * i32(8)
+                        lane_dw = lane.shrui(i32(3))
+                        for s_i in range_constexpr(topk):
+                            if const_expr(s_i + pipe < topk):
+                                p_ring.append(_ld_p8_pair(s_i + pipe))
+                            sw = i32(
+                                rocdl.ds_bpermute(
+                                    T.i32,
+                                    (i32((s_i % 8) * 8) + lane_dw) * i32(4),
+                                    s8_batches[s_i // 8],
+                                )
+                            )
+                            sc = e8_scale(sw.shrui(b_sh))
+                            dv_v = fx.Vector(p_ring[s_i])
+                            f16 = (
+                                fp8x4_unpack(i32(dv_v[0]), sc)
+                                + fp8x4_unpack(i32(dv_v[1]), sc)
+                                + fp8x4_unpack(i32(dv_v[2]), sc)
+                                + fp8x4_unpack(i32(dv_v[3]), sc)
+                            )
+                            # OOB-dropped invalid routes return 0 data + 0 scale -> +0.0 (no v_cndmask!)
+                            if const_expr(s_i == 0):
+                                acc = f16
+                            else:
+                                acc = [acc[u] + f16[u] for u in range_constexpr(16)]
+
+                        if _is_own:
+                            yb0 = pack_bf16x8(acc[0:8])
+                            yb1 = pack_bf16x8(acc[8:16])
+                            y_off = (
+                                _r * i32(model_dim) + i32(col_off + pair_i * 1024)
+                            ) * i32(2) + lane * i32(32)
+                            bst(yb0, rybuf, y_off, 0, AUX_SC1)
+                            bst(yb1, rybuf, y_off + i32(16), 0, AUX_SC1)
                         else:
+                            encode_wire_pair(
+                                acc,
+                                lane,
+                                _r_rs,
+                                _r * i32(rb_w),
+                                pair_i,
+                                d_win,
+                                rs_fmt,
+                                AUX_SYS,
+                            )
+
+                    def _ksum_encode_blk(
+                        blk_i: int,
+                        half_256: bool,
+                        _r=r,
+                        _vmask=vmask,
+                        _rp8=rp8_p,
+                        _rs8=rs8_p,
+                        _is_own=is_own,
+                        _r_rs=r_rs_p,
+                    ):
+                        lane_c = (lane & i32(31)) if const_expr(half_256) else lane
+
+                        if const_expr(not half_256):
+                            # 512-col remainder: 16 routes/load (4 lanes/route x 4 B = 16 B)
+                            s8_b512 = []
+                            dw4 = lane & i32(3)
+                            r_in16 = lane.shrui(i32(2))
+                            for b_i in range_constexpr(n_s8_b512):
+                                s_idx = i32(b_i * 16) + r_in16
+                                v_s8 = (s_idx < i32(topk)) & (
+                                    ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
+                                    != fx.Int64(0)
+                                )
+                                so = v_s8.select(
+                                    (_r * i32(topk) + s_idx) * i32(s8_str)
+                                    + i32(blk_i * 16)
+                                    + dw4 * i32(4),
+                                    i32(DROP_OFF),
+                                )
+                                s8_b512.append(i32(bld(_rs8, so, 0, T.i32, AUX_SC1)))
+
+                        def _ld_slot(s_i: int):
+                            v_s = ((_vmask >> fx.Int64(s_i)) & fx.Int64(1)) != fx.Int64(
+                                0
+                            )
+                            rt_i = _r * i32(topk) + i32(s_i)
+                            po = v_s.select(
+                                rt_i * i32(d_win) + i32(blk_i * 512) + lane_c * i32(8),
+                                i32(DROP_OFF),
+                            )
+                            if const_expr(not half_256):
+                                return bld(_rp8, po, 0, V2I, AUX_SC1_NT), i32(0)
+                            so = v_s.select(
+                                rt_i * i32(s8_str)
+                                + i32(blk_i * 16)
+                                + lane_c.shrui(i32(4)) * i32(4),
+                                i32(DROP_OFF),
+                            )
+                            return (
+                                bld(_rp8, po, 0, V2I, AUX_SC1_NT),
+                                i32(bld(_rs8, so, 0, T.i32, AUX_SC1)),
+                            )
+
+                        ring = [_ld_slot(s_i) for s_i in range(pipe)]
+                        acc = [fx.Float32(0.0)] * 8
+                        b_sh = ((lane_c.shrui(i32(2))) & i32(3)) * i32(8)
+                        lane_dw4 = lane_c.shrui(i32(4))
+                        for s_i in range_constexpr(topk):
+                            if const_expr(s_i + pipe < topk):
+                                ring.append(_ld_slot(s_i + pipe))
+                            dv, sw = ring[s_i]
+                            if const_expr(not half_256):
+                                sw = i32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        (i32((s_i % 16) * 4) + lane_dw4) * i32(4),
+                                        s8_b512[s_i // 16],
+                                    )
+                                )
+                            sc = e8_scale(sw.shrui(b_sh))
+                            dv_v = fx.Vector(dv)
+                            f8 = fp8x4_unpack(i32(dv_v[0]), sc) + fp8x4_unpack(
+                                i32(dv_v[1]), sc
+                            )
+                            if const_expr(s_i == 0):
+                                acc = f8
+                            else:
+                                acc = [acc[u] + f8[u] for u in range_constexpr(8)]
+
+                        if _is_own:
+                            yb = pack_bf16x8(acc)
+                            y_off = (
+                                _r * i32(model_dim) + i32(col_off + blk_i * 512)
+                            ) * i32(2) + lane_c * i32(16)
+                            if const_expr(half_256):
+                                if lane < i32(32):
+                                    bst(yb, rybuf, y_off, 0, AUX_SC1)
+                            else:
+                                bst(yb, rybuf, y_off, 0, AUX_SC1)
+                        else:
+                            encode_wire_blk(
+                                acc,
+                                lane,
+                                _r_rs,
+                                _r * i32(rb_w),
+                                blk_i,
+                                d_win,
+                                rs_fmt,
+                                AUX_SYS,
+                                half_256=half_256,
+                            )
+
+                    for pair_i in range_constexpr(n_pair):
+                        _ksum_encode_pair(pair_i)
+                    if const_expr(has_rem512):
+                        _ksum_encode_blk(rem512_blk, False)
+                    if const_expr(has_half):
+                        _ksum_encode_blk(n_blk, True)
+
+                def _flush_e_peer(fp, fcnt, n_ch):
+                    done_w = i32(ctrl_layout.enc_done(w_idx, 0)) + fp * i32(
+                        CTRL_CUR_STRIDE
+                    )
+                    wait_vm(0)
+                    gpu.barrier()
+                    if w_id == i32(0):  # noqa: SIM102
+                        if lane == i32(0):
+                            prev = g_add_agent(
+                                arg_p64(13) + fx.Int64(done_w * i32(4)), fcnt
+                            )
+                            if prev + fcnt == n_ch:
+                                if fp == rk:
+                                    g_st_agent_rel(
+                                        arg_p64(13)
+                                        + fx.Int64(
+                                            (ctrl_layout.own_y_ready_base + w_idx) * 4
+                                        ),
+                                        i32(1),
+                                    )
+                                elif const_expr(tp > 1):
+                                    src_p_ptr = (
+                                        own_b
+                                        + rs_send_off
+                                        + win_rs_base
+                                        + fx.Int64(fp) * peer_slice_b
+                                    )
+                                    dst_p = (
+                                        peer_base(fp)
+                                        + rs_recv_off
+                                        + win_rs_base
+                                        + fx.Int64(rk) * peer_slice_b
+                                    )
+                                    put_ptr(
+                                        arg_p64(22),
+                                        fp,
+                                        dst_p,
+                                        src_p_ptr,
+                                        peer_slice_b,
+                                        i32(q_rs_w),
+                                    )
+
+                if const_expr(dynamic):
+                    # Flattened peer-major dynamic ticket (1 cursor, non-atomic peek):
+                    # Producers automatically help E(0)/E(1) if still active at 16K, and
+                    # exit in 0 atomics when Consumers already finished at 4K/8K!
+                    use16 = m_loc >= i32(1024)
+                    use8 = m_loc >= i32(512)
+                    rpc = uni(use16.select(i32(16), use8.select(i32(8), i32(4))))
+                    n_chunks = uni(
+                        use16.select(
+                            (m_loc + i32(15)).shrui(i32(4)),
+                            use8.select(
+                                (m_loc + i32(7)).shrui(i32(3)),
+                                (m_loc + i32(3)).shrui(i32(2)),
+                            ),
+                        )
+                    )
+                    total_e = uni(n_chunks * i32(tp))
+                    claim_w = i32(ctrl_layout.enc_claim(w_idx, 0))
+                    tkt = claim_word_peek(claim_w, total_e)
+                    prev_p = i32(-1)
+                    c_done = i32(0)
+                    e_run = (tkt < total_e).select(i32(1), i32(0))
+                    while e_run != i32(0):
+                        has_work = tkt < total_e
+                        p = i32(-1)
+                        ch = i32(0)
+                        if has_work:
+                            p_step = uni(tkt // n_chunks)
+                            ch = uni(tkt - p_step * n_chunks)
+                            p_raw = rk + i32(1) + p_step
+                            p = uni((p_raw >= i32(tp)).select(p_raw - i32(tp), p_raw))
+                        if (c_done > i32(0)) & (p != prev_p):
+                            _flush_e_peer(prev_p, c_done, n_chunks)
+                            c_done = i32(0)
+                        if has_work:
+                            is_own = p == rk
+                            p_tok_base = p * m_loc
+                            p8_p_ptr = p8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                topk * d_win
+                            )
+                            s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                topk * s8_str
+                            )
+                            rp8_p = rsrc(
+                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * d_win)
+                            )
+                            rs8_p = rsrc(
+                                s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
+                            )
+                            rids_p = rsrc(
+                                ids_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * 4),
+                                fx.Int64(m_loc) * fx.Int64(topk * 4),
+                            )
+                            src_p_ptr = (
+                                own_b
+                                + rs_send_off
+                                + win_rs_base
+                                + fx.Int64(p) * peer_slice_b
+                            )
+                            r_rs_p = rsrc(src_p_ptr, peer_slice_b)
                             r_base = ch * rpc
                             for r_off_ in range(i32(0), rpc, i32(4)):
                                 r = r_base + i32(r_off_) + w_id
                                 if r < m_loc:
-                                    l_k = fx.min(lane, i32(topk - 1))
-                                    eid_k = i32(
-                                        bld(
-                                            rids_p,
-                                            (r * i32(topk) + l_k) * i32(4),
-                                            0,
-                                            T.i32,
-                                            AUX_SC1,
-                                        )
-                                    )
-                                    vmask = fx.Int64(
-                                        rocdl.ballot(
-                                            T.i64,
-                                            (lane < i32(topk))
-                                            & (eid_k >= i32(0))
-                                            & (eid_k < i32(ne)),
-                                        )
-                                    )
-
-                                    def _ksum_encode_blk(
-                                        blk_i: int,
-                                        half_256: bool,
-                                        _r=r,
-                                        _vmask=vmask,
-                                        _rp8=rp8_p,
-                                        _rs8=rs8_p,
-                                        _is_own=is_own,
-                                        _r_rs=r_rs_p,
-                                    ):
-                                        lane_c = (
-                                            (lane & i32(31))
-                                            if const_expr(half_256)
-                                            else lane
-                                        )
-
-                                        def _ld_slot(s_i: int):
-                                            v_s = (
-                                                (_vmask >> fx.Int64(s_i)) & fx.Int64(1)
-                                            ) != fx.Int64(0)
-                                            rt_i = _r * i32(topk) + i32(s_i)
-                                            po = v_s.select(
-                                                rt_i * i32(d_win)
-                                                + i32(blk_i * 512)
-                                                + lane_c * i32(8),
-                                                i32(DROP_OFF),
-                                            )
-                                            so = v_s.select(
-                                                rt_i * i32(s8_str)
-                                                + i32(blk_i * 16)
-                                                + lane_c.shrui(i32(4)) * i32(4),
-                                                i32(DROP_OFF),
-                                            )
-                                            return (
-                                                v_s,
-                                                bld(_rp8, po, 0, V2I, AUX_SC1_NT),
-                                                i32(
-                                                    bld(_rs8, so, 0, T.i32, AUX_SC1_NT)
-                                                ),
-                                            )
-
-                                        ring = [_ld_slot(s_i) for s_i in range(pipe)]
-                                        acc = [fx.Float32(0.0)] * 8
-                                        b_sh = ((lane_c.shrui(i32(2))) & i32(3)) * i32(
-                                            8
-                                        )
-                                        for s_i in range_constexpr(topk):
-                                            if const_expr(s_i + pipe < topk):
-                                                ring.append(_ld_slot(s_i + pipe))
-                                            v_s, dv, sw = ring[s_i]
-                                            sc = e8_scale(sw.shrui(b_sh))
-                                            dv_v = fx.Vector(dv)
-                                            f8 = fp8x4_unpack(
-                                                i32(dv_v[0]), sc
-                                            ) + fp8x4_unpack(i32(dv_v[1]), sc)
-                                            acc = [
-                                                v_s.select(acc[u] + f8[u], acc[u])
-                                                for u in range_constexpr(8)
-                                            ]
-
-                                        if _is_own:
-                                            yb = pack_bf16x8(acc)
-                                            y_off = (
-                                                _r * i32(model_dim)
-                                                + i32(col_off + blk_i * 512)
-                                            ) * i32(2) + lane_c * i32(16)
-                                            if const_expr(half_256):
-                                                if lane < i32(32):
-                                                    bst(yb, rybuf, y_off, 0, AUX_SC1)
-                                            else:
-                                                bst(yb, rybuf, y_off, 0, AUX_SC1)
-                                        else:
-                                            encode_wire_blk(
-                                                acc,
-                                                lane,
-                                                _r_rs,
-                                                _r * i32(rb_w),
-                                                blk_i,
-                                                d_win,
-                                                rs_fmt,
-                                                AUX_SYS,
-                                                half_256=half_256,
-                                            )
-
-                                    for blk_i in range_constexpr(n_blk):
-                                        _ksum_encode_blk(blk_i, False)
-                                    if const_expr(has_half):
-                                        _ksum_encode_blk(n_blk, True)
-
+                                    _exec_e_row(r, is_own, rp8_p, rs8_p, rids_p, r_rs_p)
+                            prev_p = p
                             c_done = c_done + i32(1)
+                            tkt = claim_word_peek(claim_w, total_e)
+                        else:
+                            e_run = i32(0)
+                else:
+                    # Static strided 4-row chunks (1 row/wave) with rotated peer permutation:
+                    # 0 atomic work claims, 0 claim barriers, +/-1 chunk balance across peers.
+                    band_id = uni(i32(gpu.block_id("x")) - i32(slot_lo * XCD_COUNT))
+                    n_chunks = uni((m_loc + i32(3)).shrui(i32(2)))
+                    n_full = uni(n_chunks // i32(band_wgs))
+                    rem = uni(n_chunks - n_full * i32(band_wgs))
 
-                    if c_done > i32(0):
-                        wait_vm(0)
-                        gpu.barrier()
-                        if w_id == i32(0):  # noqa: SIM102
-                            if lane == i32(0):
-                                prev = g_add_agent(
-                                    arg_p64(13) + fx.Int64(done_w * i32(4)), c_done
-                                )
-                                if prev + c_done == n_chunks:
-                                    if is_own:
-                                        g_st_agent_rel(
-                                            arg_p64(13)
-                                            + fx.Int64(
-                                                (ctrl_layout.own_y_ready_base + w_idx)
-                                                * 4
-                                            ),
-                                            i32(1),
-                                        )
-                                    elif const_expr(tp > 1):
-                                        dst_p = (
-                                            peer_base(p)
-                                            + rs_recv_off
-                                            + win_rs_base
-                                            + fx.Int64(rk) * peer_slice_b
-                                        )
-                                        put_ptr(
-                                            arg_p64(22),
-                                            p,
-                                            dst_p,
-                                            src_p_ptr,
-                                            peer_slice_b,
-                                            i32(q_rs_w),
-                                        )
+                    p_step = i32(0)
+                    cur_id = band_id
+                    while p_step < i32(tp):
+                        p_raw = rk + i32(1) + p_step
+                        p = uni((p_raw >= i32(tp)).select(p_raw - i32(tp), p_raw))
+                        is_own = p == rk
+
+                        if cur_id < n_chunks:
+                            p_tok_base = p * m_loc
+                            p8_p_ptr = p8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                topk * d_win
+                            )
+                            s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                topk * s8_str
+                            )
+                            rp8_p = rsrc(
+                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * d_win)
+                            )
+                            rs8_p = rsrc(
+                                s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
+                            )
+                            rids_p = rsrc(
+                                ids_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * 4),
+                                fx.Int64(m_loc) * fx.Int64(topk * 4),
+                            )
+                            src_p_ptr = (
+                                own_b
+                                + rs_send_off
+                                + win_rs_base
+                                + fx.Int64(p) * peer_slice_b
+                            )
+                            r_rs_p = rsrc(src_p_ptr, peer_slice_b)
+
+                            for ch_ in range(cur_id, n_chunks, i32(band_wgs)):
+                                r = i32(ch_) * i32(4) + w_id
+                                if r < m_loc:
+                                    _exec_e_row(r, is_own, rp8_p, rs8_p, rids_p, r_rs_p)
+
+                            _flush_e_peer(
+                                p,
+                                n_full + (cur_id < rem).select(i32(1), i32(0)),
+                                n_chunks,
+                            )
+
+                        nxt_id = cur_id - rem
+                        cur_id = uni(
+                            (nxt_id < i32(0)).select(nxt_id + i32(band_wgs), nxt_id)
+                        )
+                        p_step = p_step + i32(1)
 
             return run_e_win
 
-        # ---- R(w): RS reduce -> yout (+ direct CU P2P AR fanout, or tail res_out + ss_part) ----
+        # ---- R(w): RS reduce -> yout (+ MORI SDMA AR fanout, or tail res_out + ss_part) ----
 
-        def make_r_win(w_idx: int):
+        def make_r_win(w_idx: int, slot_lo: int, n_slots: int):
             d_win = wins[w_idx]
             col_off = win_col_offs[w_idx]
             rb_w = rs_rbs[w_idx]
             pref_rb = rs_prefix[w_idx]
             ar_rb_w = ar_rbs[w_idx]
             ar_pref_rb = ar_prefix[w_idx]
+            n_pair = d_win // 1024
+            has_rem512 = (d_win % 1024) >= 512
+            rem512_blk = n_pair * 2
             n_blk = d_win // 512
             has_half = (d_win % 512) == 256
             q_rs_w = Q_RS[w_idx]
             q_ar_w = Q_AR[w_idx]
+            band_wgs = n_slots * XCD_COUNT
 
             @flyc.jit
             def run_r_win():
-                wait_ctrl_ge(ctrl_layout.own_y_ready_base + w_idx, i32(1))
-                wait_sdma_q(q_rs_w)
-
-                tid = opaque_tid()
-                lane = tid & i32(63)
-                w_id = uni(tid.shrui(i32(6)))
                 m_loc = arg_m()
-                rk = arg_rank()
-                cpar = arg_cpar()
-                own_b = arg_p64(24)
+                band_id = uni(i32(gpu.block_id("x")) - i32(slot_lo * XCD_COUNT))
+                n_chunks = uni((m_loc + i32(3)).shrui(i32(2)))
 
-                rs_recv_off = (cpar == i32(0)).select(region_off(1), region_off(2))
-                win_rs_base = (
-                    own_b + rs_recv_off + fx.Int64(m_loc) * fx.Int64(tp * pref_rb)
-                )
-                peer_slice_b = fx.Int64(m_loc) * fx.Int64(rb_w)
-                r_rs_srcs = [
-                    rsrc(
-                        win_rs_base + fx.Int64(src) * peer_slice_b,
-                        peer_slice_b,
+                if band_id < n_chunks:
+                    wait_ctrl_ge(ctrl_layout.own_y_ready_base + w_idx, i32(1))
+                    wait_sdma_q(q_rs_w)
+
+                    tid = opaque_tid()
+                    lane = tid & i32(63)
+                    w_id = uni(tid.shrui(i32(6)))
+                    rk = arg_rank()
+                    cpar = arg_cpar()
+                    own_b = arg_p64(24)
+
+                    rs_recv_off = (cpar == i32(0)).select(region_off(1), region_off(2))
+                    win_rs_base = (
+                        own_b + rs_recv_off + fx.Int64(m_loc) * fx.Int64(tp * pref_rb)
                     )
-                    for src in range(tp)
-                ]
-                rybuf = rsrc(arg_p64(19), fx.Int64(m_loc) * fx.Int64(model_dim * 2))
-                ryout = rsrc(
-                    arg_p64(20),
-                    fx.Int64(m_loc * (tp if is_ar else 1)) * fx.Int64(model_dim * 2),
-                )
-
-                if const_expr(is_ar and tp > 1):
-                    ar_send_off = region_off(3)
-                    ar_recv_off = (cpar == i32(0)).select(region_off(4), region_off(5))
-                    ar_slice_b = fx.Int64(m_loc) * fx.Int64(ar_rb_w)
-                    ar_src_ptr = (
-                        own_b + ar_send_off + fx.Int64(m_loc) * fx.Int64(ar_pref_rb)
+                    peer_slice_b = fx.Int64(m_loc) * fx.Int64(rb_w)
+                    rybuf = rsrc(arg_p64(19), fx.Int64(m_loc) * fx.Int64(model_dim * 2))
+                    ryout = rsrc(
+                        arg_p64(20),
+                        fx.Int64(m_loc * (tp if is_ar else 1))
+                        * fx.Int64(model_dim * 2),
                     )
-                    r_ar_send = rsrc(ar_src_ptr, ar_slice_b)
-                if const_expr(has_tail):
-                    r_rin = rsrc(arg_p64(29), fx.Int64(m_loc) * fx.Int64(model_dim * 2))
-                    r_rout = rsrc(
-                        arg_p64(30), fx.Int64(m_loc) * fx.Int64(model_dim * 2)
-                    )
-                    r_ss = rsrc(arg_p64(32), fx.Int64(m_loc * n_wins) * fx.Int64(4))
 
-                use16 = m_loc >= i32(512)
-                rpc = uni(use16.select(i32(16), i32(4)))
-                n_chunks = uni(
-                    use16.select(
-                        (m_loc + i32(15)).shrui(i32(4)),
-                        (m_loc + i32(3)).shrui(i32(2)),
-                    )
-                )
-                c_done = i32(0)
+                    if const_expr(is_ar and tp > 1):
+                        ar_send_off = region_off(3)
+                        ar_recv_off = (cpar == i32(0)).select(
+                            region_off(4), region_off(5)
+                        )
+                        ar_slice_b = fx.Int64(m_loc) * fx.Int64(ar_rb_w)
+                        ar_src_ptr = (
+                            own_b + ar_send_off + fx.Int64(m_loc) * fx.Int64(ar_pref_rb)
+                        )
+                        r_ar_send = rsrc(ar_src_ptr, ar_slice_b)
+                    if const_expr(has_tail):
+                        r_rin = rsrc(
+                            arg_p64(29), fx.Int64(m_loc) * fx.Int64(model_dim * 2)
+                        )
+                        r_rout = rsrc(
+                            arg_p64(30), fx.Int64(m_loc) * fx.Int64(model_dim * 2)
+                        )
+                        r_ss = rsrc(arg_p64(32), fx.Int64(m_loc * n_wins) * fx.Int64(4))
 
-                r_act = i32(1)
-                while r_act != i32(0):
-                    ch = claim_word(i32(ctrl_layout.red_claim(w_idx)))
-                    if ch >= n_chunks:
-                        r_act = i32(0)
-                    else:
-                        r_base = ch * rpc
-                        for r_off_ in range(i32(0), rpc, i32(4)):
-                            r = r_base + i32(r_off_) + w_id
-                            if r < m_loc:
-                                row_ss = fx.Float32(0.0)
+                    for ch_ in range(band_id, n_chunks, i32(band_wgs)):
+                        r = i32(ch_) * i32(4) + w_id
+                        if r < m_loc:
+                            row_ss = fx.Float32(0.0)
 
-                                def _reduce_blk(
-                                    blk_i: int, half_256: bool, cur_ss, _r=r
-                                ):
-                                    lane_c = (
-                                        (lane & i32(31))
-                                        if const_expr(half_256)
-                                        else lane
+                            def _reduce_pair(pair_i: int, cur_ss, _r=r):
+                                col_b_off = i32(col_off + pair_i * 1024) * i32(
+                                    2
+                                ) + lane * i32(32)
+                                own_off = _r * i32(model_dim * 2) + col_b_off
+                                own0 = bld(rybuf, own_off, 0, V4I, AUX_SC1)
+                                own1 = bld(rybuf, own_off + i32(16), 0, V4I, AUX_SC1)
+
+                                def _ld_peer(p_s):
+                                    src_i = uni(
+                                        p_s + (p_s >= rk).select(i32(1), i32(0))
                                     )
-                                    col_b_off = i32(col_off + blk_i * 512) * i32(
-                                        2
-                                    ) + lane_c * i32(16)
-                                    own_off = _r * i32(model_dim * 2) + col_b_off
-                                    acc = bf16x8_to_f32(
-                                        bld(rybuf, own_off, 0, V4I, AUX_SC1)
+                                    r_src_i = rsrc(
+                                        win_rs_base + fx.Int64(src_i) * peer_slice_b,
+                                        peer_slice_b,
                                     )
-                                    for src_i in range_constexpr(tp):
-                                        if i32(src_i) != rk:
-                                            pv = decode_wire_blk(
-                                                lane,
-                                                r_rs_srcs[src_i],
-                                                _r * i32(rb_w),
-                                                blk_i,
-                                                d_win,
-                                                rs_fmt,
-                                                AUX_SYS | 2,
-                                                half_256=half_256,
-                                            )
-                                            acc = [
-                                                acc[u] + pv[u]
-                                                for u in range_constexpr(8)
-                                            ]
+                                    return ld_wire_pair(
+                                        lane,
+                                        r_src_i,
+                                        _r * i32(rb_w),
+                                        pair_i,
+                                        d_win,
+                                        rs_fmt,
+                                        AUX_SYS | 2,
+                                    )
 
-                                    if const_expr(is_ar):
-                                        if const_expr(tp > 1):
-                                            rt_v = encode_wire_blk(
-                                                acc,
-                                                lane,
-                                                r_ar_send,
-                                                _r * i32(ar_rb_w),
-                                                blk_i,
-                                                d_win,
-                                                ar_fmt,
-                                                AUX_SYS,
-                                                half_256=half_256,
-                                                return_rt=True,
-                                            )
-                                            yb = pack_bf16x8(rt_v)
-                                        else:
-                                            yb = pack_bf16x8(acc)
-                                        out_off = (rk * m_loc + _r) * i32(
-                                            model_dim * 2
-                                        ) + col_b_off
-                                        if const_expr(half_256):
-                                            if lane < i32(32):
-                                                bst(yb, ryout, out_off, 0, AUX_NONE)
-                                        else:
-                                            bst(yb, ryout, out_off, 0, AUX_NONE)
-                                        return cur_ss
-
-                                    yb = pack_bf16x8(acc)
-                                    if const_expr(half_256):
-                                        if lane < i32(32):
-                                            bst(yb, ryout, own_off, 0, AUX_NONE)
+                                # 2-peer software pipeline: overlap remote peer VMEM loads with decode/sum!
+                                if const_expr(tp > 1):
+                                    raw0 = _ld_peer(i32(0))
+                                    acc = bf16x8_to_f32(own0) + bf16x8_to_f32(own1)
+                                    if const_expr(tp == 2):
+                                        pv = unpack_wire_pair(raw0, lane, rs_fmt)
+                                        acc = [
+                                            acc[u] + pv[u] for u in range_constexpr(16)
+                                        ]
                                     else:
-                                        bst(yb, ryout, own_off, 0, AUX_NONE)
-
-                                    if const_expr(has_tail):
-                                        y_bf = bf16x8_to_f32(yb)
-                                        res_v = bf16x8_to_f32(
-                                            bld(r_rin, own_off, 0, V4I, AUX_SC1)
-                                        )
-                                        rb = pack_bf16x8(
-                                            [
-                                                y_bf[u] + res_v[u]
-                                                for u in range_constexpr(8)
-                                            ]
-                                        )
-                                        if const_expr(half_256):
-                                            if lane < i32(32):
-                                                bst(rb, r_rout, own_off, 0, AUX_SC1)
-                                        else:
-                                            bst(rb, r_rout, own_off, 0, AUX_SC1)
-                                        r_bf = bf16x8_to_f32(rb)
-                                        b_ss = fx.Float32(0.0)
-                                        for u in range_constexpr(8):
-                                            b_ss = fmath.fma(r_bf[u], r_bf[u], b_ss)
-                                        if const_expr(half_256):
-                                            b_ss = (lane < i32(32)).select(
-                                                b_ss, fx.Float32(0.0)
+                                        n_raw = len(raw0)
+                                        init_r = list(acc) + list(raw0)
+                                        for p_s_, r_st in range(
+                                            i32(0), i32(tp - 2), i32(1), init=init_r
+                                        ):
+                                            nxt_raw = _ld_peer(i32(p_s_) + i32(1))
+                                            pv = unpack_wire_pair(
+                                                list(r_st[16 : 16 + n_raw]),
+                                                lane,
+                                                rs_fmt,
                                             )
-                                        return cur_ss + b_ss
+                                            nxt_acc = [
+                                                fx.Float32(r_st[u]) + pv[u]
+                                                for u in range_constexpr(16)
+                                            ]
+                                            res_r = yield (nxt_acc + list(nxt_raw))
+                                        pv_last = unpack_wire_pair(
+                                            list(res_r[16 : 16 + n_raw]), lane, rs_fmt
+                                        )
+                                        acc = [
+                                            fx.Float32(res_r[u]) + pv_last[u]
+                                            for u in range_constexpr(16)
+                                        ]
+                                else:
+                                    acc = bf16x8_to_f32(own0) + bf16x8_to_f32(own1)
+
+                                if const_expr(is_ar):
+                                    if const_expr(tp > 1):
+                                        rt_v = encode_wire_pair(
+                                            acc,
+                                            lane,
+                                            r_ar_send,
+                                            _r * i32(ar_rb_w),
+                                            pair_i,
+                                            d_win,
+                                            ar_fmt,
+                                            AUX_SYS,
+                                            return_rt=True,
+                                        )
+                                        yb0 = pack_bf16x8(rt_v[0:8])
+                                        yb1 = pack_bf16x8(rt_v[8:16])
+                                    else:
+                                        yb0 = pack_bf16x8(acc[0:8])
+                                        yb1 = pack_bf16x8(acc[8:16])
+                                    out_off = (rk * m_loc + _r) * i32(
+                                        model_dim * 2
+                                    ) + col_b_off
+                                    bst(yb0, ryout, out_off, 0, AUX_NONE)
+                                    bst(yb1, ryout, out_off + i32(16), 0, AUX_NONE)
                                     return cur_ss
 
-                                for blk_i in range_constexpr(n_blk):
-                                    row_ss = _reduce_blk(blk_i, False, row_ss)
-                                if const_expr(has_half):
-                                    row_ss = _reduce_blk(n_blk, True, row_ss)
+                                yb0 = pack_bf16x8(acc[0:8])
+                                yb1 = pack_bf16x8(acc[8:16])
+                                bst(yb0, ryout, own_off, 0, AUX_NONE)
+                                bst(yb1, ryout, own_off + i32(16), 0, AUX_NONE)
 
                                 if const_expr(has_tail):
-                                    ss_tot = wave_red(
-                                        row_ss.bitcast(fx.Int32), lane, f32_bits_add
+                                    y_bf = bf16x8_to_f32(yb0) + bf16x8_to_f32(yb1)
+                                    res_v = bf16x8_to_f32(
+                                        bld(r_rin, own_off, 0, V4I, AUX_SC1)
+                                    ) + bf16x8_to_f32(
+                                        bld(r_rin, own_off + i32(16), 0, V4I, AUX_SC1)
                                     )
-                                    if lane == i32(0):
-                                        bst(
-                                            ss_tot,
-                                            r_ss,
-                                            (r * i32(n_wins) + i32(w_idx)) * i32(4),
-                                            0,
-                                            AUX_SC1,
+                                    rb0 = pack_bf16x8(
+                                        [y_bf[u] + res_v[u] for u in range_constexpr(8)]
+                                    )
+                                    rb1 = pack_bf16x8(
+                                        [
+                                            y_bf[8 + u] + res_v[8 + u]
+                                            for u in range_constexpr(8)
+                                        ]
+                                    )
+                                    bst(rb0, r_rout, own_off, 0, AUX_SC1)
+                                    bst(rb1, r_rout, own_off + i32(16), 0, AUX_SC1)
+                                    r_bf = bf16x8_to_f32(rb0) + bf16x8_to_f32(rb1)
+                                    b_ss = fx.Float32(0.0)
+                                    for u in range_constexpr(16):
+                                        b_ss = fmath.fma(r_bf[u], r_bf[u], b_ss)
+                                    return cur_ss + b_ss
+                                return cur_ss
+
+                            def _reduce_blk(blk_i: int, half_256: bool, cur_ss, _r=r):
+                                lane_c = (
+                                    (lane & i32(31)) if const_expr(half_256) else lane
+                                )
+                                col_b_off = i32(col_off + blk_i * 512) * i32(
+                                    2
+                                ) + lane_c * i32(16)
+                                own_off = _r * i32(model_dim * 2) + col_b_off
+                                acc = bf16x8_to_f32(
+                                    bld(rybuf, own_off, 0, V4I, AUX_SC1)
+                                )
+                                if const_expr(tp > 1):
+                                    for p_step_, acc_st in range(
+                                        i32(0), i32(tp - 1), i32(1), init=acc
+                                    ):
+                                        p_s = i32(p_step_)
+                                        src_i = uni(
+                                            p_s + (p_s >= rk).select(i32(1), i32(0))
                                         )
+                                        r_src_i = rsrc(
+                                            win_rs_base
+                                            + fx.Int64(src_i) * peer_slice_b,
+                                            peer_slice_b,
+                                        )
+                                        pv = decode_wire_blk(
+                                            lane,
+                                            r_src_i,
+                                            _r * i32(rb_w),
+                                            blk_i,
+                                            d_win,
+                                            rs_fmt,
+                                            AUX_SYS | 2,
+                                            half_256=half_256,
+                                        )
+                                        res_acc = yield [
+                                            fx.Float32(acc_st[u]) + pv[u]
+                                            for u in range_constexpr(8)
+                                        ]
+                                    acc = [
+                                        fx.Float32(res_acc[u])
+                                        for u in range_constexpr(8)
+                                    ]
 
-                        c_done = c_done + i32(1)
+                                if const_expr(is_ar):
+                                    if const_expr(tp > 1):
+                                        rt_v = encode_wire_blk(
+                                            acc,
+                                            lane,
+                                            r_ar_send,
+                                            _r * i32(ar_rb_w),
+                                            blk_i,
+                                            d_win,
+                                            ar_fmt,
+                                            AUX_SYS,
+                                            half_256=half_256,
+                                            return_rt=True,
+                                        )
+                                        yb = pack_bf16x8(rt_v)
+                                    else:
+                                        yb = pack_bf16x8(acc)
+                                    out_off = (rk * m_loc + _r) * i32(
+                                        model_dim * 2
+                                    ) + col_b_off
+                                    if const_expr(half_256):
+                                        if lane < i32(32):
+                                            bst(yb, ryout, out_off, 0, AUX_NONE)
+                                    else:
+                                        bst(yb, ryout, out_off, 0, AUX_NONE)
+                                    return cur_ss
 
-                if c_done > i32(0):
+                                yb = pack_bf16x8(acc)
+                                if const_expr(half_256):
+                                    if lane < i32(32):
+                                        bst(yb, ryout, own_off, 0, AUX_NONE)
+                                else:
+                                    bst(yb, ryout, own_off, 0, AUX_NONE)
+
+                                if const_expr(has_tail):
+                                    y_bf = bf16x8_to_f32(yb)
+                                    res_v = bf16x8_to_f32(
+                                        bld(r_rin, own_off, 0, V4I, AUX_SC1)
+                                    )
+                                    rb = pack_bf16x8(
+                                        [y_bf[u] + res_v[u] for u in range_constexpr(8)]
+                                    )
+                                    if const_expr(half_256):
+                                        if lane < i32(32):
+                                            bst(rb, r_rout, own_off, 0, AUX_SC1)
+                                    else:
+                                        bst(rb, r_rout, own_off, 0, AUX_SC1)
+                                    r_bf = bf16x8_to_f32(rb)
+                                    b_ss = fx.Float32(0.0)
+                                    for u in range_constexpr(8):
+                                        b_ss = fmath.fma(r_bf[u], r_bf[u], b_ss)
+                                    if const_expr(half_256):
+                                        b_ss = (lane < i32(32)).select(
+                                            b_ss, fx.Float32(0.0)
+                                        )
+                                    return cur_ss + b_ss
+                                return cur_ss
+
+                            for pair_i in range_constexpr(n_pair):
+                                row_ss = _reduce_pair(pair_i, row_ss)
+                            if const_expr(has_rem512):
+                                row_ss = _reduce_blk(rem512_blk, False, row_ss)
+                            if const_expr(has_half):
+                                row_ss = _reduce_blk(n_blk, True, row_ss)
+
+                            if const_expr(has_tail):
+                                ss_tot = wave_red(
+                                    row_ss.bitcast(fx.Int32), lane, f32_bits_add
+                                )
+                                if lane == i32(0):
+                                    bst(
+                                        ss_tot,
+                                        r_ss,
+                                        (r * i32(n_wins) + i32(w_idx)) * i32(4),
+                                        0,
+                                        AUX_SC1,
+                                    )
+
+                    c_done = uni(
+                        ((n_chunks - i32(1) - band_id) // i32(band_wgs)) + i32(1)
+                    )
                     wait_vm(0)
                     gpu.barrier()
                     if const_expr((is_ar and tp > 1) or has_tail):
@@ -1165,82 +1497,128 @@ def compile_bigm_v2_kernel(
 
             return run_r_win
 
-        # ---- G_raw(w): AR 2nd-hop unpack ar_recv[cpar, w, peer != rank] -> yout ----
+        # ---- G_raw(w): static-strided AR 2nd-hop unpack ar_recv[cpar, w, peer != rank] -> yout ----
 
-        def make_graw_win(w_idx: int):
+        def make_graw_win(w_idx: int, slot_lo: int, n_slots: int):
             d_win = wins[w_idx]
             col_off = win_col_offs[w_idx]
             ar_rb_w = ar_rbs[w_idx]
             ar_pref_rb = ar_prefix[w_idx]
+            n_pair = d_win // 1024
+            has_rem512 = (d_win % 1024) >= 512
+            rem512_blk = n_pair * 2
             n_blk = d_win // 512
             has_half = (d_win % 512) == 256
             q_ar_w = Q_AR[w_idx]
+            band_wgs = n_slots * XCD_COUNT
 
             @flyc.jit
             def run_graw_win():
                 if const_expr(is_ar and tp > 1):
-                    wait_sdma_q(q_ar_w)
-                    tid = opaque_tid()
-                    lane = tid & i32(63)
-                    w_id = uni(tid.shrui(i32(6)))
                     m_loc = arg_m()
-                    rk = arg_rank()
-                    cpar = arg_cpar()
-                    own_b = arg_p64(24)
-
-                    ar_recv_off = (cpar == i32(0)).select(region_off(4), region_off(5))
-                    win_ar_base = (
-                        own_b
-                        + ar_recv_off
-                        + fx.Int64(m_loc) * fx.Int64(tp * ar_pref_rb)
-                    )
-                    ar_slice_b = fx.Int64(m_loc) * fx.Int64(ar_rb_w)
-                    ryout = rsrc(
-                        arg_p64(20),
-                        fx.Int64(m_loc * tp) * fx.Int64(model_dim * 2),
-                    )
-
-                    use16 = m_loc >= i32(512)
-                    rpc = uni(use16.select(i32(16), i32(4)))
-                    chunks_per_peer = uni(
-                        use16.select(
-                            (m_loc + i32(15)).shrui(i32(4)),
-                            (m_loc + i32(3)).shrui(i32(2)),
-                        )
-                    )
+                    band_id = uni(i32(gpu.block_id("x")) - i32(slot_lo * XCD_COUNT))
+                    chunks_per_peer = uni((m_loc + i32(3)).shrui(i32(2)))
                     total_chunks = chunks_per_peer * i32(tp - 1)
 
-                    g_act = i32(1)
-                    while g_act != i32(0):
-                        ch = claim_word(i32(ctrl_layout.graw_claim(w_idx)))
-                        if ch >= total_chunks:
-                            g_act = i32(0)
-                        else:
+                    if band_id < total_chunks:
+                        wait_sdma_q(q_ar_w)
+                        tid = opaque_tid()
+                        lane = tid & i32(63)
+                        w_id = uni(tid.shrui(i32(6)))
+                        rk = arg_rank()
+                        cpar = arg_cpar()
+                        own_b = arg_p64(24)
+
+                        ar_recv_off = (cpar == i32(0)).select(
+                            region_off(4), region_off(5)
+                        )
+                        win_ar_base = (
+                            own_b
+                            + ar_recv_off
+                            + fx.Int64(m_loc) * fx.Int64(tp * ar_pref_rb)
+                        )
+                        ar_slice_b = fx.Int64(m_loc) * fx.Int64(ar_rb_w)
+                        ryout = rsrc(
+                            arg_p64(20),
+                            fx.Int64(m_loc * tp) * fx.Int64(model_dim * 2),
+                        )
+
+                        for ch_ in range(band_id, total_chunks, i32(band_wgs)):
+                            ch = i32(ch_)
                             p_idx = uni(ch // chunks_per_peer)
                             c_in_p = ch - p_idx * chunks_per_peer
-                            src_p = p_idx + (p_idx >= rk).select(i32(1), i32(0))
+                            src_p = uni(p_idx + (p_idx >= rk).select(i32(1), i32(0)))
                             r_src = rsrc(
                                 win_ar_base + fx.Int64(src_p) * ar_slice_b, ar_slice_b
                             )
-                            r_base = c_in_p * rpc
-                            for r_off_ in range(i32(0), rpc, i32(4)):
-                                r = r_base + i32(r_off_) + w_id
-                                if r < m_loc:
-                                    g_row = src_p * m_loc + r
-                                    for blk_i in range_constexpr(n_blk):
-                                        vals = decode_wire_blk(
-                                            lane,
-                                            r_src,
-                                            r * i32(ar_rb_w),
-                                            blk_i,
-                                            d_win,
-                                            ar_fmt,
-                                            AUX_SYS | 2,
-                                            half_256=False,
-                                        )
+                            r = c_in_p * i32(4) + w_id
+                            if r < m_loc:
+                                g_row = src_p * m_loc + r
+                                for pair_i in range_constexpr(n_pair):
+                                    vals16 = decode_wire_pair(
+                                        lane,
+                                        r_src,
+                                        r * i32(ar_rb_w),
+                                        pair_i,
+                                        d_win,
+                                        ar_fmt,
+                                        AUX_SYS | 2,
+                                    )
+                                    out_off = (
+                                        g_row * i32(model_dim)
+                                        + i32(col_off + pair_i * 1024)
+                                    ) * i32(2) + lane * i32(32)
+                                    bst(
+                                        pack_bf16x8(vals16[0:8]),
+                                        ryout,
+                                        out_off,
+                                        0,
+                                        AUX_NONE,
+                                    )
+                                    bst(
+                                        pack_bf16x8(vals16[8:16]),
+                                        ryout,
+                                        out_off + i32(16),
+                                        0,
+                                        AUX_NONE,
+                                    )
+                                if const_expr(has_rem512):
+                                    vals = decode_wire_blk(
+                                        lane,
+                                        r_src,
+                                        r * i32(ar_rb_w),
+                                        rem512_blk,
+                                        d_win,
+                                        ar_fmt,
+                                        AUX_SYS | 2,
+                                        half_256=False,
+                                    )
+                                    out_off = (
+                                        g_row * i32(model_dim)
+                                        + i32(col_off + rem512_blk * 512)
+                                    ) * i32(2) + lane * i32(16)
+                                    bst(
+                                        pack_bf16x8(vals),
+                                        ryout,
+                                        out_off,
+                                        0,
+                                        AUX_NONE,
+                                    )
+                                if const_expr(has_half):
+                                    vals = decode_wire_blk(
+                                        lane,
+                                        r_src,
+                                        r * i32(ar_rb_w),
+                                        n_blk,
+                                        d_win,
+                                        ar_fmt,
+                                        AUX_SYS | 2,
+                                        half_256=True,
+                                    )
+                                    if lane < i32(32):
                                         out_off = (
                                             g_row * i32(model_dim)
-                                            + i32(col_off + blk_i * 512)
+                                            + i32(col_off + n_blk * 512)
                                         ) * i32(2) + lane * i32(16)
                                         bst(
                                             pack_bf16x8(vals),
@@ -1249,29 +1627,6 @@ def compile_bigm_v2_kernel(
                                             0,
                                             AUX_NONE,
                                         )
-                                    if const_expr(has_half):
-                                        vals = decode_wire_blk(
-                                            lane,
-                                            r_src,
-                                            r * i32(ar_rb_w),
-                                            n_blk,
-                                            d_win,
-                                            ar_fmt,
-                                            AUX_SYS | 2,
-                                            half_256=True,
-                                        )
-                                        if lane < i32(32):
-                                            out_off = (
-                                                g_row * i32(model_dim)
-                                                + i32(col_off + n_blk * 512)
-                                            ) * i32(2) + lane * i32(16)
-                                            bst(
-                                                pack_bf16x8(vals),
-                                                ryout,
-                                                out_off,
-                                                0,
-                                                AUX_NONE,
-                                            )
 
             return run_graw_win
 
@@ -1302,196 +1657,179 @@ def compile_bigm_v2_kernel(
                 inv_d_f = fx.Float32(1.0 / float(model_dim))
                 eps_f = fx.Float32(float(eps))
 
-                use16 = m_loc >= i32(512)
-                rpc = uni(use16.select(i32(16), i32(4)))
-                n_chunks = uni(
-                    use16.select(
-                        (m_loc + i32(15)).shrui(i32(4)),
-                        (m_loc + i32(3)).shrui(i32(2)),
-                    )
-                )
-                c_done = i32(0)
+                band_id = uni(i32(gpu.block_id("x")))
+                n_chunks = uni((m_loc + i32(3)).shrui(i32(2)))
 
-                t_act = i32(1)
-                while t_act != i32(0):
-                    ch = claim_word(i32(ctrl_layout.tail_claim))
-                    if ch >= n_chunks:
-                        t_act = i32(0)
-                    else:
-                        r_base = ch * rpc
-                        for r_off_ in range(i32(0), rpc, i32(4)):
-                            r = r_base + i32(r_off_) + w_id
-                            if r < m_loc:
-                                ss = fx.Float32(0.0)
-                                for w_i in range_constexpr(n_wins):
-                                    ss = ss + i32(
-                                        bld(
-                                            r_ss,
-                                            (r * i32(n_wins) + i32(w_i)) * i32(4),
-                                            0,
-                                            T.i32,
-                                            AUX_SC1,
-                                        )
-                                    ).bitcast(fx.Float32)
-                                rcp = fx.Float32(fmath.rsqrt(ss * inv_d_f + eps_f))
-
-                                # Pass 1: row absmax of BF16-rounded norm(res_out)
-                                row_am = fx.Float32(0.0)
-                                for blk_i in range_constexpr(n_blk_d):
-                                    c_off = i32(blk_i * 512) * i32(2) + lane * i32(16)
-                                    rv = bf16x8_to_f32(
-                                        bld(
-                                            r_rout,
-                                            r * i32(model_dim * 2) + c_off,
-                                            0,
-                                            V4I,
-                                            AUX_SC1,
-                                        )
+                if band_id < n_chunks:
+                    for ch_ in range(band_id, n_chunks, i32(grid)):
+                        r = i32(ch_) * i32(4) + w_id
+                        if r < m_loc:
+                            ss = fx.Float32(0.0)
+                            for w_i in range_constexpr(n_wins):
+                                ss = ss + i32(
+                                    bld(
+                                        r_ss,
+                                        (r * i32(n_wins) + i32(w_i)) * i32(4),
+                                        0,
+                                        T.i32,
+                                        AUX_SC1,
                                     )
-                                    nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
-                                    xk = bf16x8_to_f32(
-                                        pack_bf16x8(
-                                            [
-                                                rv[u]
-                                                * rcp
-                                                * ((nw[u] + one) if gemma else nw[u])
-                                                for u in range_constexpr(8)
-                                            ]
-                                        )
-                                    )
-                                    row_am = row_am.maximumf(amax(xk))
-                                if const_expr(has_half_d):
-                                    lc = lane & i32(31)
-                                    c_off = i32(n_blk_d * 512) * i32(2) + lc * i32(16)
-                                    rv = bf16x8_to_f32(
-                                        bld(
-                                            r_rout,
-                                            r * i32(model_dim * 2) + c_off,
-                                            0,
-                                            V4I,
-                                            AUX_SC1,
-                                        )
-                                    )
-                                    nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
-                                    xk = bf16x8_to_f32(
-                                        pack_bf16x8(
-                                            [
-                                                rv[u]
-                                                * rcp
-                                                * ((nw[u] + one) if gemma else nw[u])
-                                                for u in range_constexpr(8)
-                                            ]
-                                        )
-                                    )
-                                    row_am = row_am.maximumf(
-                                        (lane < i32(32)).select(
-                                            amax(xk), fx.Float32(0.0)
-                                        )
-                                    )
-
-                                am_w = wave_red(
-                                    row_am.bitcast(fx.Int32), lane, f32_bits_max
                                 ).bitcast(fx.Float32)
-                                scl = am_w.maximumf(fx.Float32(1e-10)) / fx.Float32(
-                                    448.0
-                                )
-                                inv_s = one / scl
-                                g_row = rk * m_loc + r
+                            rcp = fx.Float32(fmath.rsqrt(ss * inv_d_f + eps_f))
 
-                                # Pass 2: quantize L2-hot res_out -> FP8 q + f32 scale qs
-                                for blk_i in range_constexpr(n_blk_d):
-                                    c_off = i32(blk_i * 512) * i32(2) + lane * i32(16)
-                                    rv = bf16x8_to_f32(
-                                        bld(
-                                            r_rout,
-                                            r * i32(model_dim * 2) + c_off,
-                                            0,
-                                            V4I,
-                                            AUX_SC1,
-                                        )
+                            # Pass 1: row absmax of BF16-rounded norm(res_out)
+                            row_am = fx.Float32(0.0)
+                            for blk_i in range_constexpr(n_blk_d):
+                                c_off = i32(blk_i * 512) * i32(2) + lane * i32(16)
+                                rv = bf16x8_to_f32(
+                                    bld(
+                                        r_rout,
+                                        r * i32(model_dim * 2) + c_off,
+                                        0,
+                                        V4I,
+                                        AUX_SC1,
                                     )
-                                    nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
-                                    xk = bf16x8_to_f32(
-                                        pack_bf16x8(
-                                            [
-                                                rv[u]
-                                                * rcp
-                                                * ((nw[u] + one) if gemma else nw[u])
-                                                for u in range_constexpr(8)
-                                            ]
-                                        )
-                                    )
-                                    qv = [xk[u] * inv_s for u in range_constexpr(8)]
-                                    dv = fx.Vector.from_elements(
+                                )
+                                nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
+                                xk = bf16x8_to_f32(
+                                    pack_bf16x8(
                                         [
-                                            fp8x4_pack(qv[0:4], one),
-                                            fp8x4_pack(qv[4:8], one),
-                                        ],
-                                        fx.Int32,
+                                            rv[u]
+                                            * rcp
+                                            * ((nw[u] + one) if gemma else nw[u])
+                                            for u in range_constexpr(8)
+                                        ]
                                     )
+                                )
+                                row_am = row_am.maximumf(amax(xk))
+                            if const_expr(has_half_d):
+                                lc = lane & i32(31)
+                                c_off = i32(n_blk_d * 512) * i32(2) + lc * i32(16)
+                                rv = bf16x8_to_f32(
+                                    bld(
+                                        r_rout,
+                                        r * i32(model_dim * 2) + c_off,
+                                        0,
+                                        V4I,
+                                        AUX_SC1,
+                                    )
+                                )
+                                nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
+                                xk = bf16x8_to_f32(
+                                    pack_bf16x8(
+                                        [
+                                            rv[u]
+                                            * rcp
+                                            * ((nw[u] + one) if gemma else nw[u])
+                                            for u in range_constexpr(8)
+                                        ]
+                                    )
+                                )
+                                row_am = row_am.maximumf(
+                                    (lane < i32(32)).select(amax(xk), fx.Float32(0.0))
+                                )
+
+                            am_w = wave_red(
+                                row_am.bitcast(fx.Int32), lane, f32_bits_max
+                            ).bitcast(fx.Float32)
+                            scl = am_w.maximumf(fx.Float32(1e-10)) / fx.Float32(448.0)
+                            inv_s = one / scl
+                            g_row = rk * m_loc + r
+
+                            # Pass 2: quantize L2-hot res_out -> FP8 q + f32 scale qs
+                            for blk_i in range_constexpr(n_blk_d):
+                                c_off = i32(blk_i * 512) * i32(2) + lane * i32(16)
+                                rv = bf16x8_to_f32(
+                                    bld(
+                                        r_rout,
+                                        r * i32(model_dim * 2) + c_off,
+                                        0,
+                                        V4I,
+                                        AUX_SC1,
+                                    )
+                                )
+                                nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
+                                xk = bf16x8_to_f32(
+                                    pack_bf16x8(
+                                        [
+                                            rv[u]
+                                            * rcp
+                                            * ((nw[u] + one) if gemma else nw[u])
+                                            for u in range_constexpr(8)
+                                        ]
+                                    )
+                                )
+                                qv = [xk[u] * inv_s for u in range_constexpr(8)]
+                                dv = fx.Vector.from_elements(
+                                    [
+                                        fp8x4_pack(qv[0:4], one),
+                                        fp8x4_pack(qv[4:8], one),
+                                    ],
+                                    fx.Int32,
+                                )
+                                bst(
+                                    dv,
+                                    r_q,
+                                    g_row * i32(model_dim)
+                                    + i32(blk_i * 512)
+                                    + lane * i32(8),
+                                    0,
+                                    q_aux,
+                                )
+                            if const_expr(has_half_d):
+                                lc = lane & i32(31)
+                                c_off = i32(n_blk_d * 512) * i32(2) + lc * i32(16)
+                                rv = bf16x8_to_f32(
+                                    bld(
+                                        r_rout,
+                                        r * i32(model_dim * 2) + c_off,
+                                        0,
+                                        V4I,
+                                        AUX_SC1,
+                                    )
+                                )
+                                nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
+                                xk = bf16x8_to_f32(
+                                    pack_bf16x8(
+                                        [
+                                            rv[u]
+                                            * rcp
+                                            * ((nw[u] + one) if gemma else nw[u])
+                                            for u in range_constexpr(8)
+                                        ]
+                                    )
+                                )
+                                qv = [xk[u] * inv_s for u in range_constexpr(8)]
+                                dv = fx.Vector.from_elements(
+                                    [
+                                        fp8x4_pack(qv[0:4], one),
+                                        fp8x4_pack(qv[4:8], one),
+                                    ],
+                                    fx.Int32,
+                                )
+                                if lane < i32(32):
                                     bst(
                                         dv,
                                         r_q,
                                         g_row * i32(model_dim)
-                                        + i32(blk_i * 512)
-                                        + lane * i32(8),
+                                        + i32(n_blk_d * 512)
+                                        + lc * i32(8),
                                         0,
                                         q_aux,
                                     )
-                                if const_expr(has_half_d):
-                                    lc = lane & i32(31)
-                                    c_off = i32(n_blk_d * 512) * i32(2) + lc * i32(16)
-                                    rv = bf16x8_to_f32(
-                                        bld(
-                                            r_rout,
-                                            r * i32(model_dim * 2) + c_off,
-                                            0,
-                                            V4I,
-                                            AUX_SC1,
-                                        )
-                                    )
-                                    nw = bf16x8_to_f32(bld(r_nw, c_off, 0, V4I))
-                                    xk = bf16x8_to_f32(
-                                        pack_bf16x8(
-                                            [
-                                                rv[u]
-                                                * rcp
-                                                * ((nw[u] + one) if gemma else nw[u])
-                                                for u in range_constexpr(8)
-                                            ]
-                                        )
-                                    )
-                                    qv = [xk[u] * inv_s for u in range_constexpr(8)]
-                                    dv = fx.Vector.from_elements(
-                                        [
-                                            fp8x4_pack(qv[0:4], one),
-                                            fp8x4_pack(qv[4:8], one),
-                                        ],
-                                        fx.Int32,
-                                    )
-                                    if lane < i32(32):
-                                        bst(
-                                            dv,
-                                            r_q,
-                                            g_row * i32(model_dim)
-                                            + i32(n_blk_d * 512)
-                                            + lc * i32(8),
-                                            0,
-                                            q_aux,
-                                        )
-                                if lane == i32(0):
-                                    bst(
-                                        scl.bitcast(fx.Int32),
-                                        r_qs,
-                                        g_row * i32(4),
-                                        0,
-                                        q_aux,
-                                    )
+                            if lane == i32(0):
+                                bst(
+                                    scl.bitcast(fx.Int32),
+                                    r_qs,
+                                    g_row * i32(4),
+                                    0,
+                                    q_aux,
+                                )
 
-                        c_done = c_done + i32(1)
-
-                if const_expr(tail_gather and tp > 1):
-                    if c_done > i32(0):
+                    if const_expr(tail_gather and tp > 1):
+                        c_done = uni(
+                            ((n_chunks - i32(1) - band_id) // i32(grid)) + i32(1)
+                        )
                         wait_vm(0)
                         gpu.barrier()
                         if w_id == i32(0):
@@ -1532,12 +1870,48 @@ def compile_bigm_v2_kernel(
                                         qs_bytes,
                                         i32(Q_TQS),
                                     )
+
+                if const_expr(tail_gather and tp > 1):
                     wait_sdma_q(Q_TQ)
                     wait_sdma_q(Q_TQS)
 
-        e_wins = tuple(make_e_win(w_i) for w_i in range(n_wins))
-        r_wins = tuple(make_r_win(w_i) for w_i in range(n_wins))
-        graw_wins = tuple(make_graw_win(w_i) for w_i in range(n_wins))
+        if const_expr(n_wins == 1):
+            e_wins = (make_e_win(0, 0, slots_per_xcd, dynamic=False),)
+            r_wins = (make_r_win(0, 0, slots_per_xcd),)
+            graw_wins = (make_graw_win(0, 0, slots_per_xcd),)
+        else:
+            # E(0..W-2): flattened dynamic ticket (1 cursor, non-atomic peek) so Consumers
+            # run E(0..W-2) overlapped with G2(1..W-1), and Producers automatically help
+            # finish any remaining E(0..W-2) work at 16K or skip in 0 atomics at 4K/8K!
+            # E(W-1): full lower [0, split_slot) (384 WGs) while upper [split_slot, 64) runs R(0..W-2).
+            # R(W-1): dedicated [0, r_last_n) (128 WGs) independent of AR(0)/G_raw(0).
+            # G_raw(0..W-2): [r_last_n, 64) (384 WGs) overlapped with RS(W-1)+R(W-1)+AR(W-1).
+            # G_raw(W-1): all [0, 64) (512 WGs).
+            e_wins = tuple(
+                make_e_win(
+                    w_i,
+                    0,
+                    split_slot if w_i == n_wins - 1 else slots_per_xcd,
+                    dynamic=(w_i < n_wins - 1),
+                )
+                for w_i in range(n_wins)
+            )
+            r_wins = tuple(
+                make_r_win(
+                    w_i,
+                    0 if w_i == n_wins - 1 else split_slot,
+                    r_last_n if w_i == n_wins - 1 else r_slots,
+                )
+                for w_i in range(n_wins)
+            )
+            graw_wins = tuple(
+                make_graw_win(
+                    w_i,
+                    0 if w_i == n_wins - 1 else r_last_n,
+                    slots_per_xcd if w_i == n_wins - 1 else (slots_per_xcd - r_last_n),
+                )
+                for w_i in range(n_wins)
+            )
 
         # ---- Dispatch helpers for routed (MXFP4) vs shared (MXFP8 when sh8=True) ----
 
@@ -1756,15 +2130,26 @@ def compile_bigm_v2_kernel(
                 run_tail_norm()
         else:
             slot = uni(i32(gpu.block_id("x")).shrui(i32(3)))
-            if slot < i32(p_slots):
-                # --- PRODUCER BAND (barrier-free): stream G2(1..W-1) via per-tile HRDY ---
-                for w_idx in range_constexpr(1, n_wins):
+            # Early Consumer WGs (finished >= 1 full Phase-1 tile early) opportunistically
+            # steal up to 3 tiles of G2(1) during their idle WIN_READY[0] wait.
+            # Single call site for G2(1) -> zero ISA growth, 100% WG-uniform bound!
+            steal_w1 = (
+                (p1_done * i32(grid) < arg_ntiles()) & (arg_ntiles() >= i32(2 * grid))
+            ).select(i32(2), i32(0))
+            for w_idx in range_constexpr(1, n_wins):
+                if const_expr(w_idx == 1):
+                    max_tw = uni(
+                        (slot < i32(p_slots)).select(i32(0x7FFFFFFF), steal_w1)
+                    )
+                else:
+                    max_tw = uni((slot < i32(p_slots)).select(i32(0x7FFFFFFF), i32(0)))
+                if max_tw > i32(0):
                     cache_win_ptrs(w_idx)
                     cur_xcd = arg_xcd()
                     xcd_left = i32(XCD_COUNT)
                     w_done = i32(0)
                     w_active = i32(1)
-                    while w_active != i32(0):
+                    while (w_active != i32(0)) & (w_done < max_tw):
                         tile, cur_xcd, xcd_left = claim_xcd_tile(
                             L,
                             opaque_tid(),
@@ -1798,50 +2183,47 @@ def compile_bigm_v2_kernel(
                                 )
                     tr_mark(1 + w_idx)
 
-                # --- TAIL REALLOCATION: strict forward order E(0)->E(1)->E(last) prevents
-                # reverse-order SDMA head-of-line blocking on the single per-peer engine! ---
-                for w_i in range_constexpr(0, n_wins):
-                    wait_ctrl_ge(ctrl_layout.win_ready_base + w_i, arg_ntiles())
-                    if const_expr(w_i == n_wins - 1):
-                        tr_mark(4)
-                    e_wins[w_i]()
-                    if const_expr(w_i == n_wins - 1):
-                        tr_mark(5)
+            # --- PHASE 2b (unified single call site): Consumers arrive after P1,
+            # Producers arrive after G2(W-1) and help any unfinished E(0..W-2) or
+            # skip in 0 atomics via non-atomic peek! ---
+            for w_i in range_constexpr(0, n_wins - 1):
+                wait_ctrl_ge(ctrl_layout.win_ready_base + w_i, arg_ntiles())
+                tr_mark(8 + 2 * w_i)
+                e_wins[w_i]()
+                tr_mark(9 + 2 * w_i)
+
+            # --- PHASE 3 (disjoint role bands, single call site per stage):
+            # - Upper [split_slot, 64): R(0..W-2) -> launches AR(0..W-2)
+            # - Lower [0, split_slot):  E(W-1) on full 384 WGs -> launches RS(W-1) fast!
+            # - Dedicated [0, r_last_n): R(W-1) -> launches AR(W-1) independent of AR(0)/G_raw(0)
+            # - [r_last_n, 64) (AR):    G_raw(0..W-2) overlapped with RS(W-1)+R(W-1)+AR(W-1)
+            # - All [0, 64):            G_raw(W-1) (AR) or run_tail_norm (tail) ---
+            tr_mark(14)
+            if slot >= i32(split_slot):
                 for w_i in range_constexpr(0, n_wins - 1):
-                    r_wins[w_i]()
-                tr_mark(6)
-            else:
-                # --- CONSUMER / COMM BAND: pipelined E(w)->R(w) per window so RS(0)+AR(0)
-                # both complete inside G2(1) instead of idling between E(0) and WIN_READY[1]! ---
-                for w_i in range_constexpr(0, n_wins - 1):
-                    wait_ctrl_ge(ctrl_layout.win_ready_base + w_i, arg_ntiles())
-                    tr_mark(8 + 2 * w_i)
-                    e_wins[w_i]()
-                    tr_mark(9 + 2 * w_i)
                     r_wins[w_i]()
                 tr_mark(12)
+            else:
                 wait_ctrl_ge(ctrl_layout.win_ready_base + (n_wins - 1), arg_ntiles())
+                tr_mark(4)
                 e_wins[n_wins - 1]()
-                tr_mark(13)
-
-            # --- PHASE 3 (ALL 512 WGs): hide RS(last) behind G_raw(0), fire AR(last) in R(last),
-            # then hide AR(last) behind G_raw(1..W-2) before final G_raw(last)! ---
-            tr_mark(14)
+                tr_mark(5)
             if const_expr(is_ar and tp > 1):
-                graw_wins[0]()
-                tr_mark(15)
-                r_wins[n_wins - 1]()
-                tr_mark(16)
-                for w_i in range_constexpr(1, n_wins - 1):
-                    graw_wins[w_i]()
-                tr_mark(17)
+                if slot < i32(r_last_n):
+                    r_wins[n_wins - 1]()
+                    tr_mark(16)
+                else:
+                    for w_i in range_constexpr(0, n_wins - 1):
+                        graw_wins[w_i]()
+                    tr_mark(17)
                 graw_wins[n_wins - 1]()
                 tr_mark(18)
             else:
-                r_wins[n_wins - 1]()
-                tr_mark(16)
-            if const_expr(has_tail):
-                run_tail_norm()
+                if slot < i32(split_slot):
+                    r_wins[n_wins - 1]()
+                    tr_mark(16)
+                if const_expr(has_tail):
+                    run_tail_norm()
         tr_mark(19)
 
         # ==================== EXIT: CLEAR NEXT CTRL PAGE + ADVANCE EPOCH & SDMA BASES ====================
