@@ -1,28 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""MXFP8 Flash Attention forward kernel for AMD gfx1250 (CDNA5 / WMMA3) in Gluon.
+"""MXFP8 Flash Attention forward kernel for AMD gfx1250 in Gluon.
 
-Execution model & pipeline structure
-------------------------------------
-The kernel targets **1 wave/SIMD** (``num_warps=4``, 1,024 VGPRs/wave) with
-``WAVE_SCHED_MODE=2`` and LLVM ``coexec`` scheduling so matrix, VALU, TRANS,
-and LDS operations overlap intra-wave without spilling.
-
-Each query tile is subtiled 2x along N (``QK0``, ``QK1``) and 2x along D
-(``PV0``, ``PV1``) into four 16-WMMA stages executed through one composable
-``_run_pipeline_step`` template:
-
-.. code-block:: text
-
-    Stage 0: QK0(t)   | LRK1(t)   | exp2(p1, t-1) + alpha | [prepare_p] | [rescale] | TDM V(t)
-    Stage 1: QK1(t)   | LRV0(t-1) | [mask(t)] | [prepare_p]       (after tdm.async_wait)
-    Stage 2: PV0(t-1) | LRV1(t-1) | [mask(t)] | [acc0*=a] | rowmax(t) | [TDM K(t+2)]
-    Stage 3: PV1(t-1) | LRK0(t+1) | [acc1*=a] | m_ij + shift + exp2(p0, t) (after wait)
-
-Compile-time ``_TileConfig`` and ``_StepPolicy`` aggregates specialize the step
-for the unified long causal loop, the non-causal steady loop, and the ``ep0`` /
-``ep1`` drain iterations without duplicating the stage bodies.
+Subtiles each query block into four 16-WMMA stages (``QK0``, ``QK1``, ``PV0``,
+``PV1``) executed through one ``_run_pipeline_step`` template. Compile-time
+``_TileConfig`` and ``_StepPolicy`` aggregates specialize the step for causal,
+non-causal, and drain iterations.
 """
 
 import inspect
@@ -148,16 +132,10 @@ class _TileConfig:
 
 @gluon.aggregate
 class _StepPolicy:
-    """Compile-time schedule policy differentiating the four pipeline roles.
+    """Compile-time schedule policy for ``_run_pipeline_step``.
 
-    - **Unified causal** (``MASK_MODE=1``): single loop for long causal shapes;
-      hoists ``tdm.async_wait(4)`` ahead of ``sched_barrier`` and masks trailing
-      diagonal tiles inline.
-    - **Steady non-causal** (``MASK_MODE=0``): unmasked steady-state loop with
-      ``sched_barrier`` ahead of ``tdm.async_wait(4)``.
-    - **Drain ``ep0`` / ``ep1``** (``MASK_MODE=2``): last two iterations for
-      non-causal and short-seq paths, draining the TDM queue 4 -> 2 -> 0 while
-      keeping ``ep1`` Stage 3 outside ``warp_pipeline_stage``.
+    Configures masking, barriers, and TDM prefetch/wait behavior across the
+    unified causal, steady non-causal, and ``ep0``/``ep1`` drain paths.
     """
 
     USE_SCHED_BARRIER: gl.constexpr
@@ -252,18 +230,11 @@ def fast_maximum(a, b):
 
 @gluon.constexpr_function
 def _scale_split(sm_scale):
-    """Decompose ``sm_scale`` into ``(q_sign, qk_scale, split_log2)``.
+    """Split ``sm_scale`` into ``(q_sign, qk_scale, split_log2)``.
 
-    - Sign/zero folds into Q once in the prologue so ``-inf`` masks keep a
-      non-negative score multiplier (magnitude <= 2**-150 rounds to 0 in FP32).
-    - Magnitude stays in FP32 because FP8 E4M3 has only 3 mantissa bits.
-    - When ``|sm_scale| > 1.0``, set ``split_log2=True`` so the running maximum
-      is tracked in unscaled score space and ``qk_scale`` + ``log2(e)`` are
-      applied after subtracting the row maximum. This avoids both ``|sm_scale| *
-      log2(e)`` overflow above ``FLT_MAX`` and FP32 FMA rounding residuals on
-      large scaled maxima (e.g. ``sm_scale=1e38`` with constant ``0.75``
-      scores), while keeping standard scales (``<= 1.0``) on the single-FMA
-      fast path.
+    Folds the sign or zero into Q and keeps magnitude in FP32. Sets
+    ``split_log2=True`` for ``|sm_scale| > 1.0`` so row-max subtraction runs on
+    unscaled scores, avoiding ``exp2`` overflow and large-scale FMA rounding.
     """
     mag = abs(sm_scale)
     if mag <= 2.0**-150:
@@ -332,17 +303,11 @@ def apply_mask(
     cfg: _TileConfig,
     MASK_END: gl.constexpr,
 ):
-    """Apply bottom-right causal and/or OOB key-length mask to one QK subtile.
+    """Apply bottom-right causal and OOB key-length masks to one QK subtile.
 
-    Query row ``i`` attends to keys ``j <= i + CAUSAL_OFFSET`` where
-    ``CAUSAL_OFFSET = SEQLEN_K - SEQLEN_Q``. When ``CAUSAL`` and ``not MASK_END``,
-    the branchless ``FLT_MAX`` bound avoids ``tl.where`` SGPR lane-mask spills:
-    ``diff = min(8*(row-col)+4, 1.0)`` overflows ``fma(diff, FLT_MAX, FLT_MAX)``
-    to exact ``+inf`` (visible) or ``-inf`` (future). Adding ``0.0`` lets LLVM
-    prove ``qk`` is non-sNaN (avoiding scalar canonicalization) while IEEE
-    ``minNum`` replaces masked future-key NaNs with ``-inf``. Because
-    ``r < SEQLEN_Q => r + CAUSAL_OFFSET < SEQLEN_K``, OOB keys ``j >= SEQLEN_K``
-    are also masked automatically.
+    Row ``i`` attends to keys ``j <= i + CAUSAL_OFFSET`` and ``j < SEQLEN_K``.
+    The branchless causal path uses IEEE ``minNum`` so masked future-key NaNs
+    become ``-inf`` without ``tl.where`` spills.
     """
     BLOCK_M: gl.constexpr = cfg.BLOCK_M
     BLOCK_N: gl.constexpr = cfg.BLOCK_N

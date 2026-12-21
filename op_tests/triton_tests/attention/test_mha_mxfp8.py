@@ -280,15 +280,19 @@ def test_mha_mxfp8_causal_masked_nan(b, hq, hk, seqlen):
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("Only supported on gfx1250")
     torch.manual_seed(0)
-    _, q, qs = init_qkv((b, hq, seqlen, 128), -1)
-    _, k, ks = init_qkv((b, hk, seqlen, 128), -1)
-    _, v, vs = init_qkv((b, hk, seqlen, 128), -2)
-    out_clean = mha_fwd(q, k, v, qs, ks, vs, causal=True)
+    d = 128
+    q_ref, q, qs = init_qkv((b, hq, seqlen, d), -1)
+    k_ref, k, ks = init_qkv((b, hk, seqlen, d), -1)
+    v_ref, v, vs = init_qkv((b, hk, seqlen, d), -2)
+    sm_scale = 1.0 / (d**0.5)
 
-    k_nan = k.clone()
-    k_nan[:, :, 1, :] = float("nan")
-    out_nan = mha_fwd(q, k_nan, v, qs, ks, vs, causal=True)
+    k[:, :, 1, :] = float("nan")
+    out_nan = mha_fwd(q, k, v, qs, ks, vs, sm_scale=sm_scale, causal=True)
+    # Row 0 attends only to key 0, so a NaN in key 1 must not affect it.
+    ref_row0 = mha_torch(
+        q_ref[:, :, :1], k_ref[:, :, :1], v_ref[:, :, :1], sm_scale, causal=True
+    )[:, :, 0]
 
     assert torch.isfinite(out_nan[:, :, 0]).all()
-    assert torch.equal(out_nan[:, :, 0], out_clean[:, :, 0])
+    torch.testing.assert_close(out_nan[:, :, 0].float(), ref_row0, atol=0.02, rtol=0.02)
     assert torch.isnan(out_nan[:, :, 1]).any()

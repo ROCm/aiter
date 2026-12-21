@@ -70,14 +70,10 @@ def get_mha_fwd_config(
     num_k_heads=None,
     head_dim=None,
 ) -> dict:
-    """Select the tile geometry, WMMA schedule, and causal batch-chunk factor.
+    """Select tile geometry, WMMA schedule, and causal batch-chunk factor for MHA.
 
-    Merge order:
-    1. Copy the mode default (``default``, ``causal``, or ``causal_unequal_seqs``).
-    2. Merge the first matching rule from ``dispatch`` (if any).
-    3. Resolve ``CAUSAL_BATCH_CHUNK`` from ``causal_batch_chunk`` when present.
-    4. Apply ``n_first_schedule`` geometry rules when ``_HAS_SCHED_BARRIER`` is
-       true, ``seqlen_k % BLOCK_N == 0``, and ``USE_N_FIRST_SCHEDULE`` is unset.
+    Starts from the mode default, then applies the first matching ``dispatch``
+    rule, ``causal_batch_chunk``, and ``n_first_schedule`` rules in order.
     """
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
