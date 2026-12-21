@@ -225,11 +225,11 @@ def _normalize_fallback_columns(df):
 
 
 def carry_fallback(resultdf, prior, keys):
-    """Give each new winner the CK/ASM choice its shape had in ``prior``.
+    """Give each new OPUS winner the CK choice its shape had in ``prior``.
 
-    A preshuffle-backend winner keeps the shape's previous CK/ASM kernelName and
-    splitK: the previous row's own choice, or the fallback that row already
-    carried. A CK/ASM winner needs none. Shapes absent from ``prior`` get no
+    An OPUS winner keeps the shape's previous CK kernelName and splitK (FP16
+    output): the previous row's own choice, or the fallback that row already
+    carried. Any other winner needs none. Shapes absent from ``prior`` get no
     fallback, which selects the default ASM kernel.
     """
     from aiter.ops.gemm_op_a4w4 import _A4W4_PRESHUFFLE_PREFIXES
@@ -259,11 +259,16 @@ def carry_fallback(resultdf, prior, keys):
     choices = [
         (
             previous.get(key_of(row), ("", 0))
-            if str(row["kernelName"]).startswith(_A4W4_PRESHUFFLE_PREFIXES)
+            if str(row["kernelName"]).startswith("opus_")
             else ("", 0)
         )
         for _, row in resultdf.iterrows()
     ]
+    # ASM writes BF16 only, like OPUS: of the previous choices only a CK kernel
+    # (FP16 output) is kept.
+    for i, (name, _) in enumerate(choices):
+        if name.startswith("_ZN"):
+            choices[i] = ("", 0)
     resultdf["fallbackKernelName"] = [name for name, _ in choices]
     resultdf["fallbackSplitK"] = [split for _, split in choices]
     return resultdf
