@@ -76,6 +76,151 @@ def test_whole_graph_launches_are_compared_without_a_stage1_record(monkeypatch):
     assert not problems
 
 
+def test_whole_graph_recording_matches_legacy(monkeypatch):
+    """v2 runs and records its whole-graph launch under `hooks.run_on_v2`; legacy records
+    `partial(full_impl, request)`. The comparison sees through the marker, and the
+    recorded launch keeps it when a benchmark replays it."""
+    import dataclasses
+
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    import aiter.fused_moe_registry as registry
+    from aiter.moev2 import hooks
+    from aiter.moev2.segments.whole_graph import WholeGraph
+
+    on_v2 = []
+
+    def whole_graph(request, config):
+        on_v2.append(hooks.on_v2())
+        return request.hidden_states
+
+    monkeypatch.setitem(registry._IMPLEMENTATIONS, "differential_test", whole_graph)
+    impl = registry.resolve_fused_moe_impl(
+        registry.make_fused_moe_impl_kernel_name("differential_test", "unit_config")
+    )
+
+    class Call(dict):
+        activation = quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=torch.ones(1, 2),
+        w1=torch.ones(1, 2, 2),
+        w2=torch.ones(1, 2, 2),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(full_impl=impl, ksplit=0)
+    run = SimpleNamespace(
+        c=call,
+        metadata=metadata,
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
+    )
+    with hooks.set_kernel_bench_callable() as v2:
+        WholeGraph().execute(run, None)
+    (_, launch), request = v2[0], v2[0][1].args[1]
+    launch()
+    assert on_v2 == [True, True] and not hooks.on_v2()
+    legacy_request = dataclasses.replace(
+        request,
+        **{
+            f.name: getattr(request, f.name).clone()
+            for f in dataclasses.fields(request)
+            if isinstance(getattr(request, f.name), torch.Tensor)
+        },
+    )
+    legacy = [("whole_graph", partial(impl, legacy_request))]
+    out = torch.empty(1, 2)
+    assert not compare_launches(legacy, v2, call, out, out)
+
+
+@pytest.mark.parametrize(
+    "activation, limit",
+    [("Swiglu", limit) for limit in (None, 0.0, 7.0, 5.0, float("inf"))]
+    + [("Silu", limit) for limit in (None, 0.0, 5.0, float("inf"))],
+)
+def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
+    monkeypatch, activation, limit
+):
+    """v2 hands its kernels a Swiglu's 7.0 for the caller's None, but the gfx942 whole
+    graph keys its compiles on the value and AOT prebuilds None: the request carries
+    the caller's compile key (None for an explicit 7.0, the same clamp), and the
+    launch comparison reads its limit as the clamp."""
+    import dataclasses
+
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    import aiter.fused_moe_registry as registry
+    from aiter import ActivationType
+    from aiter.moev2 import hooks
+    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.ops.flydsl.fused_moe_gfx942 import _kernel_swiglu_limit
+    from aiter.ops.moe_limits import kernel_swiglu_limit
+
+    activation = getattr(ActivationType, activation)
+    monkeypatch.setitem(
+        registry._IMPLEMENTATIONS,
+        "differential_test",
+        lambda request, config: request.hidden_states,
+    )
+    impl = registry.resolve_fused_moe_impl(
+        registry.make_fused_moe_impl_kernel_name("differential_test", "unit_config")
+    )
+
+    class Call(dict):
+        quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=torch.ones(1, 2),
+        w1=torch.ones(1, 4, 2),
+        w2=torch.ones(1, 2, 2),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+        swiglu_limit=kernel_swiglu_limit(activation, limit),
+    )
+    call.activation = activation
+    run = SimpleNamespace(
+        c=call,
+        metadata=SimpleNamespace(full_impl=impl, ksplit=0),
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
+    )
+    with hooks.set_kernel_bench_callable() as v2:
+        WholeGraph().execute(run, None)
+    request = v2[0][1].args[1]
+    act = activation.name.lower()
+    want = None if activation == ActivationType.Swiglu and limit == 7.0 else limit
+    assert _kernel_swiglu_limit(act, request.swiglu_limit) == _kernel_swiglu_limit(
+        act, want
+    )
+    legacy_request = dataclasses.replace(
+        request,
+        swiglu_limit=limit,
+        **{
+            f.name: getattr(request, f.name).clone()
+            for f in dataclasses.fields(request)
+            if isinstance(getattr(request, f.name), torch.Tensor)
+        },
+    )
+    legacy = [("whole_graph", partial(impl, legacy_request))]
+    out = torch.empty(1, 2)
+    assert not compare_launches(legacy, v2, call, out, out)
+
+
 def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     from moe_dispatch import gpu_differential
 
@@ -306,6 +451,8 @@ def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
     pd.DataFrame([row]).to_csv(table, index=False)
     columns = tuned.index_columns(False)
     monkeypatch.setattr(fm, "cfg_2stages", tuned.read_table(str(table), columns, False))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(table))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
     fm.get_2stage_cfgs.cache_clear()
     tuned.clear_cache()
     with moev2_mode("off"), captured_logs() as logs:
@@ -825,6 +972,269 @@ def test_dispatch_plans_match_legacy():
         proc.stdout[-6000:]
         + proc.stderr[-3000:]
         + "\nv2 must make the same choice as legacy for every key it claims."
+    )
+
+
+# Prints `{"gfx950": compare("gfx950", shard=...)}` for some gfx950 keys, each fifth
+# repeated as a row repeated in the tuned table is, with one known_declines.py entry
+# left out so that problems arise. Arguments: the tests directory, the repository
+# root, "serial" or the shard "I/N", and the name of the entry left out.
+_SOME_KEYS = """
+import json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from moe_dispatch import differential, known_declines
+
+every_key, find = snapshot.dispatch_keys, known_declines.find
+
+
+def some_keys(gfx, cu_num):
+    keys = every_key(gfx, cu_num)[::250]
+    return keys + keys[::5]
+
+
+def find_but_one(path_name, problem, reason):
+    entry = find(path_name, problem, reason)
+    return None if entry is not None and entry.name == sys.argv[4] else entry
+
+
+snapshot.dispatch_keys, known_declines.find = some_keys, find_but_one
+shard = None if sys.argv[3] == "serial" else tuple(map(int, sys.argv[3].split("/")))
+print(json.dumps({"gfx950": differential.compare("gfx950", shard=shard)}))
+"""
+
+
+# Prints `compare("gfx950")` for some gfx950 keys with an intended difference, every
+# path's dispatch raising where it would claim the key. Arguments: the tests directory
+# and the repository root.
+_RAISING_DISPATCH = """
+import dataclasses, json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from aiter.moev2 import api, paths
+from moe_dispatch import differential, intended_differences
+
+every_key, every_path = snapshot.dispatch_keys, paths.registered
+
+
+def intended_keys(gfx, cu_num):
+    keys = []
+    for key in every_key(gfx, cu_num):
+        kwargs = key.call_kwargs()
+        if kwargs.get("swiglu_limit") is None:
+            continue
+        try:
+            problem = api.problem_from_key(key.args, kwargs)
+        except Exception:
+            continue
+        if intended_differences.find(problem, kwargs.get("swiglu_limit")):
+            keys.append(key)
+    return keys[::max(1, len(keys) // 8)]
+
+
+def raising(dispatch_record):
+    def dispatch(args, kwargs):
+        plan = dispatch_record(args, kwargs)
+        if plan is not None:
+            raise RuntimeError("broken dispatcher")
+        return plan
+
+    return dispatch
+
+
+def raising_paths():
+    return {
+        name: dataclasses.replace(p, dispatch_record=raising(p.dispatch_record))
+        if p.dispatch_record is not None and p.entry != "fhmoe"
+        else p
+        for name, p in every_path().items()
+    }
+
+
+snapshot.dispatch_keys, paths.registered = intended_keys, raising_paths
+print(json.dumps(differential.compare("gfx950")))
+"""
+
+
+def test_a_reference_case_rejects_an_output_its_quantization_does_not_explain():
+    """A clamped output must be within its activations' quantization error of the torch
+    reference, besides much closer to it than to the other clamp's: a zero output is
+    1.0 away, however far apart the clamps are."""
+    import torch
+    from moe_dispatch.gpu_differential import _reference_mismatch
+
+    from aiter import dtypes
+
+    torch.manual_seed(0)
+    want = torch.randn(64, 256)
+    away = want * 9
+    noise = torch.randn(64, 256)
+    noise *= want.norm() / noise.norm()
+
+    def mismatch(out, q_dtype_a):
+        return _reference_mismatch(out, want, away, q_dtype_a, 0.5, None)
+
+    for q_dtype_a in (dtypes.bf16, dtypes.fp8, dtypes.fp4x2):
+        assert "above" in mismatch(torch.zeros_like(want), q_dtype_a), q_dtype_a
+        assert mismatch(want + 0.01 * noise, q_dtype_a) is None, q_dtype_a
+    assert mismatch(want + 0.3 * noise, dtypes.fp4x2) is None
+    assert "above 0.02 for" in mismatch(want + 0.3 * noise, dtypes.bf16)
+    assert "from the one at clamp" in _reference_mismatch(
+        want + 0.3 * noise, want, want * 2, dtypes.fp4x2, 0.5, None
+    )
+
+
+def test_only_legacys_reroute_waives_a_swiglu_limit_of_7():
+    """v2 dispatches a Swiglu limit of 7.0 as None: a difference from legacy is
+    intended only where legacy reads the value, its bf16 a16wmix reroute."""
+    from moe_dispatch import arch_sim, intended_differences
+
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.moev2.problem import MoeProblem
+
+    def find(q_dtype, quant_type, gfx, cu_num):
+        args = (64, 2048, 256, 8, 2, dtypes.bf16, q_dtype, q_dtype, quant_type, True)
+        args += (ActivationType.Swiglu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(
+            *args, is_shuffled=True, swiglu_limit=7.0, arch=gfx, cu_num=cu_num
+        )
+        entry = intended_differences.find(p, 7.0)
+        return entry and entry.name
+
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        assert find(dtypes.bf16, QuantType.No, gfx, cu_num) == (
+            "a Swiglu limit legacy reroutes bf16 for (5.157)"
+        )
+        assert find(dtypes.fp8, QuantType.per_Token, gfx, cu_num) is None
+
+
+def test_a_v2_exception_is_no_intended_difference():
+    """An intended difference waives a claimed key's plan and log changes, not a v2
+    exception where legacy builds a plan."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _RAISING_DISPATCH, str(_HERE), str(_HERE.parent)],
+        cwd=_HERE.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    outcomes, problems, _, intended = json.loads(proc.stdout.splitlines()[-1])
+    claimed = [label for label in outcomes["claimed"] if not label.endswith("|fhmoe")]
+    assert claimed
+    raised = [p for p in problems if "RuntimeError: broken dispatcher" in p]
+    assert len(raised) == len(claimed), problems
+    assert not intended
+
+
+def test_the_shards_together_check_what_the_serial_run_checks():
+    """`differential.py --check --jobs N` merges the results of N worker processes,
+    each checking one shard of the keys: the merged results must equal the serial
+    run's, outcome, problem, known-decline and intended-difference count alike."""
+    from moe_dispatch import differential
+
+    left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
+    runs = {
+        run: subprocess.Popen(
+            [sys.executable, "-c", _SOME_KEYS, str(_HERE), str(_HERE.parent)]
+            + [run, left_out],
+            cwd=_HERE.parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for run in ("serial", "0/3", "1/3", "2/3")
+    }
+    results = {}
+    for run, proc in runs.items():
+        stdout, stderr = proc.communicate()
+        assert proc.returncode == 0, stderr[-3000:]
+        results[run] = json.loads(stdout.splitlines()[-1])
+    serial = results.pop("serial")["gfx950"]
+    shards = list(results.values())
+    outcomes, problems, known, intended = differential._merge(shards)["gfx950"]
+    assert outcomes == serial[0]
+    assert sorted(problems) == sorted(serial[1])
+    assert known == serial[2]
+    assert intended == serial[3]
+    labels = [
+        {label for by_label in shard["gfx950"][0].values() for label in by_label}
+        for shard in shards
+    ]
+    assert sum(map(len, labels)) == len(set().union(*labels))
+    # The keys cover claims, the |fhmoe variants, known and unlisted declines.
+    assert serial[0]["claimed"] and serial[2]
+    assert any(label.endswith("|fhmoe") for label in serial[0]["claimed"])
+    assert any("known_declines.py does not list it" in p for p in serial[1])
+
+
+def _shard(claimed, problems=(), known=None, intended=None):
+    from moe_dispatch.differential import OUTCOMES
+
+    outcomes = {name: {} for name in OUTCOMES}
+    outcomes["claimed"] = claimed
+    return {"gfx942": [outcomes, list(problems), known or {}, intended or {}]}
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    """`differential.main` with fake `--jobs` workers: the test appends the results
+    of each shard as a worker writes them, or None for a worker that fails."""
+    from moe_dispatch import differential, snapshot
+
+    shards = []
+
+    class Worker:
+        def __init__(self, command, stdout, **_):
+            index = int(command[command.index("--shard") + 1].split("/")[0])
+            self.code = 1 if shards[index] is None else 0
+            if self.code:
+                stdout.write("Traceback: the worker failed\n")
+            else:
+                out = pathlib.Path(command[command.index("--out") + 1])
+                out.write_text(json.dumps(shards[index]))
+
+        def wait(self):
+            return self.code
+
+    monkeypatch.setattr(differential.subprocess, "Popen", Worker)
+    monkeypatch.setattr(snapshot, "_setup", lambda env=(): None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return shards
+
+
+def test_main_reports_the_merged_results_of_its_workers(workers, capsys):
+    from moe_dispatch import differential
+
+    argv = ["--check", "--arch", "gfx942", "--jobs", "2"]
+    workers += [
+        _shard({"a": "a8w8_pt"}, known={"an entry": 1}, intended={"a design": 4}),
+        _shard({"b": "a16w16"}, known={"an entry": 2}, intended={"a design": 1}),
+    ]
+    assert differential.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "gfx942: 2 claimed by v2 (a16w16=1, a8w8_pt=1)" in out
+    assert ", 0 problems\n" in out and "     3 an entry\n" in out
+    assert "  5 claimed differing from legacy by design:\n         5 a design\n" in out
+    workers[1] = _shard({"b": "a16w16"}, ["b [a16w16] log lines differ"])
+    assert differential.main(argv) == 1
+    out = capsys.readouterr().out
+    assert ", 1 problems\n" in out and "\n  b [a16w16] log lines differ\n" in out
+
+
+def test_main_fails_when_a_worker_fails(workers, capsys):
+    from moe_dispatch import differential
+
+    workers += [_shard({"a": "a8w8_pt"}), None]
+    assert differential.main(["--check", "--arch", "gfx942", "--jobs", "2"]) == 1
+    assert "worker 1 of 2 failed:\nTraceback: the worker failed\n" in (
+        capsys.readouterr().out
     )
 
 
