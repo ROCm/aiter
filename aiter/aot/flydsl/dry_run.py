@@ -358,6 +358,8 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        chip_info._tuned_cu_nums_of_device,
+        chip_info._shared_tuned_cu_nums,
     )
     env = {
         "COMPILE_ONLY": "1",
@@ -386,6 +388,8 @@ def dry_run(
             (torch.cuda, "current_device", lambda: 0),
             (torch.cuda, "device", _Device),
             (torch.cuda, "get_device_properties", lambda *_a, **_k: properties),
+            # The GPU of the dry run is none of this node's: no compute partition.
+            (chip_info, "_hip_gpus", list),
             (torch.cuda, "synchronize", lambda *_a, **_k: None),
             # Scratch buffers that outlive a graph capture come from a MemPool
             # of their own; a FakeTensor needs none.
