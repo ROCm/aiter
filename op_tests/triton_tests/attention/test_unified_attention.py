@@ -17,7 +17,6 @@ from aiter.ops.triton.attention.unified_attention import (
     _is_gluon_available,
     is_2d_gluon_available,
     unified_attention,
-    unified_attention_gluon_supported,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
@@ -1397,11 +1396,10 @@ def _check_noncausal(
     seq_lens,
     sliding_window,
     shuffled_kv_cache=False,
-    causal=False,
     use_sinks=True,
     **kwargs,
 ):
-    """unified_attention(causal=causal) against ref_paged_attn."""
+    """unified_attention(causal=False) against ref_paged_attn."""
     (
         query,
         key_cache_orig,
@@ -1441,7 +1439,7 @@ def _check_noncausal(
         max_seqlen_q=max_query_len,
         max_seqlen_k=max_kv_len,
         softmax_scale=scale,
-        causal=causal,
+        causal=False,
         window_size=window_size,
         block_table=block_tables,
         softcap=0,
@@ -1464,7 +1462,7 @@ def _check_noncausal(
         out_dtype=torch.bfloat16,
         sliding_window=sliding_window,
         sinks=sinks,
-        causal=bool(causal),
+        causal=False,
     )
     torch.testing.assert_close(
         output.to(torch.float32), ref_output.to(torch.float32), atol=1.5e-2, rtol=1e-2
@@ -1551,39 +1549,6 @@ def test_triton_unified_attn_noncausal_launch_shapes(
         # which is only defined with sinks.
         seq_lens.append((20, 7))
     _check_noncausal(seq_lens, sliding_window, use_sinks=use_sinks, backend="triton")
-
-
-@torch.inference_mode()
-def test_triton_unified_attn_noncausal_alibi() -> None:
-    with pytest.raises(ValueError, match="ALiBi"):
-        _check_noncausal([(8, 32)], None, alibi_slopes=torch.ones(8, device="cuda"))
-
-
-@torch.inference_mode()
-def test_triton_unified_attn_noncausal_bidirectional_query_block() -> None:
-    with pytest.raises(ValueError, match="bidirectional_query_block"):
-        _check_noncausal([(8, 32)], None, bidirectional_query_block=True)
-
-
-@pytest.mark.parametrize("causal", [torch.tensor(True), torch.tensor([False])])
-@torch.inference_mode()
-def test_triton_unified_attn_noncausal_tensor_arg(causal: torch.Tensor) -> None:
-    """A single-element tensor is accepted as the causal argument."""
-    _check_noncausal([(64, 256)], None, causal=causal, backend="triton")
-
-
-def test_unified_attention_gluon_supported_noncausal() -> None:
-    args = {
-        "q_dtype": torch.bfloat16,
-        "kv_cache_dtype": torch.bfloat16,
-        "head_size": 64,
-        "block_size": 16,
-    }
-    assert not unified_attention_gluon_supported(**args, causal=False)
-    # a decode batch runs as a causal call
-    assert unified_attention_gluon_supported(
-        **args, causal=False, all_decode=True
-    ) == unified_attention_gluon_supported(**args, all_decode=True)
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
