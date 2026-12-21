@@ -282,10 +282,14 @@ class _BoundAttnRes:
         for k in range(1, n):
             den = den + ex[k]
         w = [ex[k] / den for k in range(n)]
+        # w^T G w with G symmetric: the diagonal once, each pair twice (45 terms at nvb 8, not 81)
         msq = fx.Float32(0.0)
         for i in range(n):
-            for j in range(n):
-                msq = msq + w[i] * w[j] * gram[(i, j)]
+            wi = w[i]
+            acc = wi * gram[(i, i)]
+            for j in range(i + 1, n):
+                acc = acc + fx.Float32(2.0) * w[j] * gram[(i, j)]
+            msq = msq + wi * acc
         scale = fmath.rsqrt(msq * inv_h + self.eps)
         mix = cand[0] * fx.Vector.filled((ATOM_ELEMS,), w[0], fx.Float32)
         for k in range_constexpr(1, n):
