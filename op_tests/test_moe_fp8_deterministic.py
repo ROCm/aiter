@@ -412,11 +412,6 @@ def _stress_rows(p):
     and the routing sum round differently if anything does: zero, one nonzero
     element, tiny and large magnitudes, constants, alternating signs, an
     outlier, half a row of zeros, and routes with zero weight or no expert.
-
-    The large values stay moderate. The default's block-scale path reads device
-    memory it did not write, and values of 1e9 left behind by these rows raised
-    the row error of later default calls, which other tests grade, from 2% to
-    as much as 9%; the deterministic path is not affected by what memory holds.
     """
     x, weights, ids = p["x"], p["weights"], p["ids"]
     model_dim, topk = x.shape[1], ids.shape[1]
