@@ -228,7 +228,7 @@ rules`). The rule ids this checklist names are a reading aid, not the derived se
 - [ ] **New constexpr / dispatch value / routing flag** → B4 (do ALL dispatch branches handle the new value, or assert on it?); a new arch string literal? (C4)
 - [ ] **Dispatch logic change** (`aiter/ops/*.py`, `tuned_gemm.py`, `fused_moe.py`) → B1 (gated-off parameter), B3 (string alias), B4 (new value unhandled?), A3 (scope too broad), K9 (wrong backend or silent fallback)
 - [ ] **Arch / dtype gate** → C1 (fnuz by dtype), C3 (dtype hardcoded), C4 (arch string literal), C5 (chip_info helpers are the gate)
-- [ ] **Tuned config / CSV change** (`aiter/configs/`, `hsa/*/*.csv`) → A2 (other GPU archs), A3 (scope too broad), K10 (the key it is looked up by)
+- [ ] **Tuned config / CSV change** (`aiter/configs/`, `hsa/**/*.csv`, `aiter/ops/triton/configs/`) → A2 (other GPU archs), A3 (scope too broad), K10 (the key it is looked up by)
 - [ ] **Bug fix** → A1 (sibling variant), a regression test; root cause explained?
 - [ ] **FP8 / quantization** → C1 (fnuz by dtype), C2 (scale bound hardcoded), C3 (dtype hardcoded)
 - [ ] **Kernel source** (`csrc/`, `hsa/`, CK, a Triton or FlyDSL kernel) → D1 (atomic on uninitialized buffer), D9 (int32 offset overflow at production scale), K11 (bounds, strides, alignment, tail tiles)
@@ -296,7 +296,7 @@ import block is never wrapped in `try/except`, and a new import is checked for a
 `ImportError` path that would silently truncate the namespace below it.
 
 **Why `aiter/ops/*.py` is Tier 3**: `__init__.py` star-imports every wrapper, so breaking
-one breaks `import aiter`; but there are 200+ of them, and a tier holding every wrapper
+one breaks `import aiter`; but there are about 90 of them, and a tier holding every wrapper
 beside `jit/core.py` would be asked of most PRs and stop being assessed. A wrapper's blast
 radius is its own op; the import-chain risk it shares with Tier 1 is B6's export check.
 `csrc/include/rocm_ops.hpp`, the pybind11 op registry, is included everywhere but changes

@@ -51,7 +51,12 @@ import _panel
 PROSE_TYPES = (".md", ".rst")
 DOC_TEXT_TYPE = ".txt"
 DOC_DIRS = ("docs", "doc")
-TEST_PATH = re.compile(r"(^|/)(tests?|op_tests)/|(^|/)test_|_test\.(py|cpp|cu)$")
+# aiter/test_common.py and aiter/test_mha_common.py are not tests: they are modules the
+# package ships (the tuner and the multi-GPU helpers import them), so a `test_` file right
+# under aiter/ is product code.
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|op_tests)/|^(?!aiter/test_[^/]*$)(.*/)?test_|_test\.(py|cpp|cu)$"
+)
 # A requirements file, by pip's names for one: the environment every user installs.
 REQUIREMENTS = (
     "requirements.txt",
@@ -62,7 +67,7 @@ REQUIREMENTS = (
 # Build and CI files run, so a change to one is code: the image every CI job and
 # user runs, the build (CMake, the packaging), source applied at build time (.patch).
 BUILD_NAMES = frozenset(
-    ("Dockerfile", "CMakeLists.txt", "pyproject.toml", "setup.cfg", "MANIFEST.in")
+    ("Dockerfile", "CMakeLists.txt", "pyproject.toml", "setup.cfg", "setup.py", "MANIFEST.in")
 )
 BUILD_PATTERNS = (*REQUIREMENTS, "Dockerfile.*", "*.dockerfile", "*.cmake", "*.patch")
 CI_DIR = ".github/"
@@ -115,17 +120,19 @@ AREAS = (
     ("aiter", ("aiter/*",)),
     ("tier1", TIER1),
     ("tier2", TIER2),
-    # Compiled kernel source: HIP/C++ under csrc/, assembly kernels and their tables under
-    # hsa/, the CK and opus kernel trees. The Python kernel languages are found by import
-    # (DEEP_FACTS), wherever their file lives.
-    ("kernel", ("csrc/*", "hsa/*")),
+    # Compiled kernel source: HIP/C++ under csrc/ (the CK and opus trees included), the
+    # prebuilt assembly objects under hsa/ and the script that generates their dispatch,
+    # and gradlib's hipBLASLt GEMM. hsa/'s CSV tables are `configs`, not kernels. The Python
+    # kernel languages are found by import (DEEP_FACTS), wherever their file lives.
+    ("kernel", ("csrc/*", "hsa/*.co", "hsa/*.py", "gradlib/csrc/*", "gradlib/include/*")),
     # A header: a struct's layout or a launch contract many translation units include.
     ("header", ("*.h", "*.hpp", "*.cuh", "*.inc")),
     ("triton", ("aiter/ops/triton/*", "*/_triton_kernels/*", "*/_gluon_kernels/*", "*/gluon/*")),
-    ("flydsl", ("aiter/ops/flydsl/*", "csrc/flydsl_*", "op_tests/flydsl_tests/*")),
+    ("flydsl", ("aiter/ops/flydsl/*", "csrc/flydsl_*")),
     ("jit", ("aiter/jit/*",)),
-    # The tuned-config tables a dispatch looks a shape up in.
-    ("configs", ("aiter/configs/*", "hsa/*.csv")),
+    # The tuned-config tables a dispatch looks a shape up in: aiter's own, the asm kernel
+    # tables, and Triton's per-arch launch configs.
+    ("configs", ("aiter/configs/*", "hsa/*.csv", "aiter/ops/triton/configs/*")),
     ("submodule", ("3rdparty/*",)),
     ("python", ("*.py",)),
     # The validation target's tree (aiter's op tests live under op_tests/), and benchmarks.
@@ -258,7 +265,10 @@ def deep_reasons(files, facts):
         for k in change_kinds(path, files[path]):
             if k.type != "product":
                 continue
-            reasons += [a for a in DEEP_AREAS if a in k.areas]
+            # A file .gitattributes declares data is no deeper for the area it sits in:
+            # aiter/ops/triton/ holds more tuned-config JSON than kernels.
+            if not is_data(files[path]):
+                reasons += [a for a in DEEP_AREAS if a in k.areas]
             if "python" in k.areas:
                 if got is None:
                     reasons.append("unparsed Python")

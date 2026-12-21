@@ -277,7 +277,8 @@ FAMILIES = (
         "D3 HK4",
         "configs",
         PRODUCT,
-        why="D3 and HK4 are about the tuned-config tables under aiter/configs/ and hsa/",
+        why="D3 and HK4 are about the tuned-config tables under aiter/configs/, hsa/ and "
+        "aiter/ops/triton/configs/",
     ),
     # A header many translation units include: a struct layout another side pins.
     Family(

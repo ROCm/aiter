@@ -897,3 +897,24 @@ def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):
     assert "`from aiter import sub`: in the submodule aiter/sub" in symbols
     assert "`from aiter.sub.y import z`: in the submodule aiter/sub" in symbols
     assert "  not checked: aiter/sub2.py: a submodule" in symbols
+
+
+@pytest.mark.parametrize(
+    "path, family, want",
+    [
+        # Triton's per-arch launch configs are tuned-config tables (HK4's kpack among them).
+        ("aiter/ops/triton/configs/gemm/gfx950-GEMM-A8W8.json", "tuning-configs", True),
+        ("aiter/configs/tuned_fmoe.csv", "tuning-configs", True),
+        ("hsa/gfx950/fmoe/x.csv", "tuning-configs", True),
+        ("aiter/ops/triton/gemm.py", "tuning-configs", False),
+        # gradlib's hipBLASLt GEMM is kernel source; an hsa/ table is not.
+        ("gradlib/csrc/hipbsolgemm.cu", "kernel-source", True),
+        ("hsa/gfx950/fmoe/x.co", "kernel-source", True),
+        ("csrc/kernels/k.cu", "kernel-source", True),
+        ("hsa/gfx950/fmoe/x.csv", "kernel-source", False),
+        ("aiter/ops/x.py", "kernel-source", False),
+    ],
+)
+def test_the_kernel_and_config_rows_are_their_trees(path, family, want):
+    """kernel-source and tuning-configs by path, and not on the neighbouring paths."""
+    assert (family in families_of(path)) is want

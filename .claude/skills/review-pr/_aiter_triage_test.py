@@ -46,10 +46,16 @@ KINDS = [
     ("pyproject.toml", "build"),
     ("setup.cfg", "build"),
     ("MANIFEST.in", "build"),
+    ("setup.py", "build"),
+    ("gradlib/setup.py", "build"),
     (".github/workflows/pre-checks.yaml", "build"),
     (".github/CODEOWNERS", "build"),
     ("tests/test_x.py", "test"),
     ("aiter/foo_test.py", "test"),
+    ("csrc/cpp_itfs/moe/test_asm_moe.py", "test"),
+    # Shipped helpers the tuner and the multi-GPU tests import: product, not tests.
+    ("aiter/test_common.py", "product"),
+    ("aiter/test_mha_common.py", "product"),
     ("op_tests/x.py", "test"),
     ("aiter/requirements_gate.py", "product"),
     ("aiter/Dockerfile_utils.py", "product"),
@@ -96,7 +102,14 @@ AREAS = [
     ("csrc/kernels/k.cu", {"kernel"}),
     ("csrc/include/k.h", {"kernel", "header"}),
     ("hsa/gfx950/fmoe/x.co", {"kernel"}),
-    ("hsa/gfx950/x.csv", {"kernel", "configs"}),
+    ("hsa/gfx950/x.csv", {"configs"}),
+    ("hsa/codegen.py", {"kernel", "python"}),
+    ("gradlib/csrc/hipbsolgemm.cu", {"kernel"}),
+    ("gradlib/include/g.h", {"kernel", "header"}),
+    (
+        "aiter/ops/triton/configs/gemm/gfx950-GEMM-A8W8.json",
+        {"aiter", "triton", "configs"},
+    ),
     ("3rdparty/composable_kernel", {"submodule"}),
     (".claude/skills/review-pr/triage.py", {"python"}),
     (".claude/skills/review-pr/fetch.sh", set()),
@@ -203,6 +216,10 @@ DATA_DEPTH = [
     # Declared data in .gitattributes: a one-line change is no code to read deep.
     ("LICENSE", "b\n", "Standard"),
     ("aiter/configs/tuned_fmoe.csv", "b\n", "Standard"),
+    # Declared data inside a Deep area (triton, kernel): the area does not make it code.
+    ("aiter/ops/triton/configs/gemm/gfx950-GEMM-A8W8.json", "b\n", "Standard"),
+    ("hsa/gfx950/fmoe/x.csv", "b\n", "Standard"),
+    ("gradlib/csrc/g.cu", "b\n", "Deep"),
     # git reads it as binary (numstat's `-`) but nothing declares it data: unread, Deep.
     ("aiter/data/frame.dat", "\0b\n", "Deep"),
     # Neither: code `ast` cannot read, so unknown, so Deep.

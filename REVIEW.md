@@ -52,7 +52,9 @@ selected, and states the test configuration and results it read.
   at a different precision than it; a tolerance loosened with no reason; a test that logs
   its verdict instead of asserting it. (K4; whether it ran at this head is K5)
 - **Test placement**: a test sits where CI does not run it. CI runs `op_tests/test_*.py`
-  at the top level and `op_tests/triton_tests/**`; `op_tests/multigpu_tests/` runs only
+  and `tests/test_*.py` at the top level, `op_tests/triton_tests/**`, and the files
+  `.github/scripts/split_tests.sh` lists from other subdirectories (`op_tests/flydsl_tests/`
+  among them); `op_tests/multigpu_tests/` runs only
   with the `ci:multi-gpu` label (the labeler adds it to a PR that changes a file there),
   and a test pytest collects nothing from (a `main()` script
   with no `test_` function) runs nowhere. A test does not skip because a GPU or an arch

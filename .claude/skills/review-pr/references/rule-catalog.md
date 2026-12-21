@@ -149,7 +149,6 @@ comments, names swapped) is D5.
 - **E1** [should fix] A new aiter symbol or kwarg a consumer needs, with no linked
   consumer PR.
 - **E2** [note] A new parameter with a backward-compatible default that nothing passes.
-- **E3** [should fix] A consumer's bridge not updated for the change.
 - **E4** [blocker] Downstream CI (`ci:atom`, `ci:sglang`, `ci:vllm`, `ci:all`) skipped on
   a change a downstream consumes.
 - **E5** [blocker] A stable core-API change merged on CI and one approve, without its
