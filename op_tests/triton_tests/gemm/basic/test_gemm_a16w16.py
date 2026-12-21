@@ -373,9 +373,10 @@ def _gfx1250_base_config():
 
 
 # One key changed at a time from a base config that uses every path's default. K = 2880 is
-# not a multiple of BLOCK_K (a partial last tile); K = 64 has one K tile, fewer than the
-# NUM_BUFFERS - 1 tiles of the pipeline. The keys that change the LDS tiles, the
-# descriptors or the cluster layouts run in every layout; the others only in TN.
+# 45 full K tiles; K = 2912 is not a multiple of BLOCK_K (a partial last tile); K = 64 has
+# one K tile, fewer than the NUM_BUFFERS - 1 tiles of the pipeline. The keys that change
+# the LDS tiles, the descriptors or the cluster layouts run in every layout; the others
+# only in TN.
 _GFX1250_LAYOUT_KEY_CASES = [
     {},
     {"TDM_FUSION": 1},
@@ -403,7 +404,9 @@ _GFX1250_KEY_CASES = [
 ] + [("TN", keys) for keys in _GFX1250_TN_KEY_CASES]
 
 
-@pytest.mark.parametrize("M, N, K", [(1, 1024, 2880), (300, 640, 2880), (257, 512, 64)])
+@pytest.mark.parametrize(
+    "M, N, K", [(1, 1024, 2880), (300, 640, 2880), (300, 640, 2912), (257, 512, 64)]
+)
 @pytest.mark.parametrize("layout, keys", _GFX1250_KEY_CASES, ids=str)
 def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
     if not is_gluon_supported():
@@ -416,3 +419,14 @@ def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
     torch.testing.assert_close(
         out, F.linear(x, w), atol=1e-1, rtol=1e-2, msg=lambda m: f"keys={keys}: {m}"
     )
+
+
+def test_gemm_a16w16_gfx1250_tdm_fusion_one_warp_raises():
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    x, w, _, _, _ = generate_gemm_a16w16_inputs(
+        16, 128, 256, torch.bfloat16, layout="TN", output=False
+    )
+    config = dict(_gfx1250_base_config(), num_warps=1, TDM_FUSION=1)
+    with pytest.raises(AssertionError, match="TDM_FUSION 1 needs num_warps >= 2"):
+        gemm_a16w16(x, w, config=config, backend="gluon")

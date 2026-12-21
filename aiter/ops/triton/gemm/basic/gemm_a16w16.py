@@ -489,6 +489,10 @@ def _gemm_a16w16_native(
         assert (
             config["REGISTER_STORE"] != 2 or num_ctas == 1
         ), "REGISTER_STORE 2 needs num_ctas=1"
+        # The fused TDM load gives each of its two copies half of the warps.
+        assert (
+            config["TDM_FUSION"] == 0 or num_warps >= 2
+        ), "TDM_FUSION 1 needs num_warps >= 2"
 
         # READ_AHEAD 1 needs K tiles >= NUM_BUFFERS + 2 and 2 buffers: with fewer K tiles
         # it runs as READ_AHEAD 0, which needs K tiles >= NUM_BUFFERS.
