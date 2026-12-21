@@ -56,7 +56,7 @@ def _mxfp4_quant_op(
     scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
 
     # blockscale_e8m0
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127  # in fp32, we have 2&(e - 127)
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)  # in fp32, we have 2&(e - 127)
 
     quant_scale = tl.exp2(-scale_e8m0_unbiased)
 
@@ -1152,7 +1152,7 @@ def _gluon_fused_dynamic_mxfp4_quant_moe_sort_kernel(
     scale_e8m0_unbiased = gl.log2(amax).floor() - 2
     scale_e8m0_unbiased = gl.maximum(gl.minimum(scale_e8m0_unbiased, 127), -127)
     # blockscale_e8m0
-    bs_e8m0 = scale_e8m0_unbiased.to(gl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(gl.uint8)
     bs_e8m0 = (
         bs_e8m0.reshape(2, BLOCK_SIZE_M, 2, BLOCK_SIZE_N)
         .permute(1, 3, 2, 0)

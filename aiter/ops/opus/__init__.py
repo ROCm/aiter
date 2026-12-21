@@ -129,9 +129,46 @@ def gemm_a16w16_layout_opus(
     return _impl(XQ, WQ, bias, dtype, kernelId=kernelId, out=out, accumulate=accumulate)
 
 
+def gemm_a8w8_blockscale_opus(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    kernelId: int | None = None,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Run the gfx950 MXFP8 NT / NN / TT / TN plain-B blockscale GEMM (kid picked by shape)."""
+    from .gemm_op_a8w8 import gemm_a8w8_blockscale_opus as _impl
+
+    return _impl(XQ, WQ, x_scale, w_scale, dtype, kernelId=kernelId, out=out)
+
+
+def gemm_afp4wfp4_opus(
+    x: Tensor,
+    w: Tensor,
+    x_scales: Tensor,
+    w_scales: Tensor,
+    dtype: torch.dtype | None = torch.bfloat16,
+    y: Tensor | None = None,
+    kernelId: int | None = None,
+    splitK: int | None = None,
+) -> Tensor:
+    """Run the gfx950 A4W4 plain (row-major MXFP4) OPUS GEMM: one more backend
+    next to Triton ``gemm_afp4wfp4`` (same operands, bf16 output only, no
+    ``config`` / ``skip_reduce`` / ``backend``), not a replacement of it.
+    Opt-in: no aiter op selects it by default."""
+    from .gemm_op_a4w4 import gemm_afp4wfp4_opus as _impl
+
+    return _impl(x, w, x_scales, w_scales, dtype, y, kernelId, splitK)
+
+
 __all__ = [
+    "gemm_a8w8_blockscale_opus",
     "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
+    "gemm_afp4wfp4_opus",
     "grouped_fp8_blockscale_gemm_nn",
     "grouped_fp8_blockscale_gemm_nt",
     "grouped_fp8_blockscale_gemm_tn",

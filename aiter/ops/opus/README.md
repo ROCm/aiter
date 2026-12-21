@@ -117,8 +117,9 @@ to the same `_execute_a16w16` planner/executor used by A16W16 GEMM.
 | `a16w16` | gfx942, gfx950, gfx1250 | GEMM or BMM; BF16 `XQ/WQ`, normally BF16 or FP32 `Y`, plain WQ, optional bias/split-K/Torch workspace; gfx942 BF16-workspace exact kids require BF16 `Y` |
 | `a8w8` | gfx950 kid 2 | GEMM only; FP8 `XQ/WQ`, FP32 `Y`, plain WQ, no scales |
 | `a8w8_blockscale` | gfx950 kid 1 | GEMM only; FP8 `XQ/WQ`, FP32 `Y`, plain WQ, two FP32 scales |
-| `a8w8_blockscale_bpreshuffle` | gfx942 kid 11000 | GEMM only; FP8 `XQ/WQ`, BF16 `Y`, pre-shuffled WQ, two FP32 scales |
+| `a8w8_blockscale_bpreshuffle` | gfx942 kid 11000; gfx950 MXFP8 kids (pre-built CO and JIT) | GEMM only; FP8 `XQ/WQ`, BF16 `Y`, pre-shuffled WQ; two FP32 scales on gfx942, one-byte E8M0 1x128 / 128x128 scales on gfx950 |
 | `a8w8_mxscale_bmm` | gfx950 global kids 8000--8653 (45 registered ids) | BMM only; batch-first FP8 inputs, E8M0 scales, BF16 or FP32 output, optional split-K Torch workspace |
+| `a4w4` | gfx950 CU256 kids 100--130 (pre-compiled) and 500--504 (JIT) | GEMM or BMM; row-major FP4x2 `XQ/WQ`, row-major 1x32 E8M0 scales, BF16 `Y`, plain WQ, split-K on kids 500--504 (`batch * M <= 65535` when splitting); `gemm_afp4wfp4_opus` is one more backend next to Triton `gemm_afp4wfp4`, not a replacement: same operands (`x, w, x_scales, w_scales, dtype, y`), BF16 output only, no `config` / `skip_reduce` / `backend`; it picks the kid by heuristic (`kernelId` / `splitK` override). Opt-in: no aiter op routes to it. Enabled on a 256-CU device only (`A4W4_PLAIN_CUS`; the heuristic is calibrated on CU256 only), so every call on another CU count (a 128-CU chip, a compute partition) raises |
 
 Empty family tables on another architecture are valid capability states. A
 kid registered for another architecture is rejected before family launch.
@@ -237,9 +238,27 @@ shape or strides can prove. Kid 11000 requires batch one, exact 128-wide N/K
 tiles, BF16 output, and its registered scale storage contracts. The high-level
 `gemm_a8w8_blockscale_bpreshuffle` dispatcher enters this OPUS route only when
 the tuned row has `libtype=opus`; CK, CKTile, ASM and Triton rows remain on
-their respective backends. gfx950 currently registers zero OPUS kids for this
-family, so a gfx950 OPUS validation must report it unavailable rather than run
-a non-OPUS fallback as coverage.
+their respective backends.
+
+On gfx950 the family holds the MXFP8 kids that a tuned
+`gemm_a8w8_blockscale_bpreshuffle` row with `libtype=opus` names. What a kid
+runs and what it declines are separate:
+
+| Input | OPUS kid | Public GEMM |
+|---|---|---|
+| Any M >= 1, including an M off the tile, off the 16-row scale vector or odd | runs | the row's kid |
+| BF16 `Y` past 2 GiB (each tile takes a 64-bit `Y` base) | runs | the row's kid |
+| N off the kid's `B_N`, or K off `split_k * B_K` | launcher error | FlyDSL BMM |
+| K past the kid's `max_k`, or M past its `max_m` (direct_b and staged_b: 1024) | launcher error | FlyDSL BMM |
+| A (`M * K` bytes) or B (`N * K` bytes) past `INT32_MAX` | launcher error | FlyDSL BMM |
+| Split-K kid whose FP32 workspace (`4 * split_k * M * N` bytes) passes `UINT32_MAX` | launch error | FlyDSL BMM |
+
+`a8w8_mxscale_bpreshuffle_supports_shape` is that contract; the dispatcher
+declines the row when it is false. A public GEMM result on a declined row is
+the fallback's and is not OPUS coverage of that input: validate a kid by
+naming it to `opus_gemm`, or by checking that the public call reached it.
+`op_tests/test_opus_co_integration.py` does the first for the M tail and a `Y`
+past 2 GiB, and asserts the fallback and its result on each declined bound.
 
 ### gfx950 FP8 blockscale grouped GEMMs
 
