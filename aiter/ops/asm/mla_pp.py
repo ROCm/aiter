@@ -291,8 +291,17 @@ def try_mla_pp(
     )
     if compiling:
         _compiled_op(
-            q, kv, indptr, indices, q_scale, kv_scale, out, lse,
-            float(scale), num_splits, decode,
+            q,
+            kv,
+            indptr,
+            indices,
+            q_scale,
+            kv_scale,
+            out,
+            lse,
+            float(scale),
+            num_splits,
+            decode,
         )
         return out, lse
     _run(q, kv, indptr, indices, q_scale, kv_scale, out, lse, scale, num_splits, decode)
@@ -313,7 +322,9 @@ def _check_overlap(out, *inputs):
             raise ValueError("PP output must not overlap an input")
 
 
-def _run(q, kv, indptr, indices, q_scale, kv_scale, out, lse, scale, num_splits, decode):
+def _run(
+    q, kv, indptr, indices, q_scale, kv_scale, out, lse, scale, num_splits, decode
+):
     n = q.shape[0]
     dst, stats = out, lse
     if num_splits > 1:
