@@ -61,6 +61,7 @@ def _opus_gemm_a16w16_launch_raw(
     "module_deepgemm_opus",
     fc_name="opus_gemm_a16w16_launch",
     develop=True,
+    direct_eager=True,
 )
 def _opus_gemm_a16w16_launch_direct(
     XQ: torch.Tensor,

@@ -2478,7 +2478,7 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
-            cacheable = gen_func is None
+            cacheable = direct_eager and gen_func is None
             bound = None
 
             @functools.wraps(func)

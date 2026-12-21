@@ -1358,7 +1358,7 @@ def test_compile_ops_bound_cache_invalidation(monkeypatch):
         torch_guard, "NONE_WRAPPED_OP", [*torch_guard.NONE_WRAPPED_OP, "_test_dev_op"]
     )
 
-    @jit_core.compile_ops(md_name, fc_name="op", develop=True)
+    @jit_core.compile_ops(md_name, fc_name="op", develop=True, direct_eager=True)
     def _test_dev_op(x: torch.Tensor, k: int) -> int: ...
 
     t = torch.empty((2, 4), dtype=torch.bfloat16)
@@ -1394,7 +1394,7 @@ def test_compile_ops_bound_cache_invalidation(monkeypatch):
         [*torch_guard.NONE_WRAPPED_OP, "_test_abi_split_op"],
     )
 
-    @jit_core.compile_ops(md_name, fc_name="op", develop=True)
+    @jit_core.compile_ops(md_name, fc_name="op", develop=True, direct_eager=True)
     def _test_abi_split_op(x: torch.Tensor | None, k: int) -> int: ...
 
     assert _test_abi_split_op(None, 1) == (None, 1)
