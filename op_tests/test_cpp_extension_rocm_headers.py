@@ -173,6 +173,30 @@ class RocmHeaderDiagnosticsTest(RocmHeaderTestCase):
         self.compiler.assert_not_called()
         self.metadata.assert_not_called()
 
+    def test_torch_exclude_build_gets_rocm_include_paths(self):
+        (self.runtime / "hipccl").mkdir()
+        with patch.object(
+            self.cpp_extension, "_write_ninja_file"
+        ) as write, patch.object(
+            self.cpp_extension, "_get_rocm_arch_flags", return_value=[]
+        ):
+            self.cpp_extension._write_ninja_file_to_build_library(
+                path=str(self.root / "build.ninja"),
+                name="module_test",
+                sources=["kernel.cu"],
+                extra_cflags=[],
+                extra_cuda_cflags=[],
+                extra_ldflags=[],
+                extra_include_paths=[],
+                with_cuda=True,
+                is_python_module=False,
+                is_standalone=False,
+                torch_exclude=True,
+            )
+        cuda_cflags = write.call_args.kwargs["cuda_cflags"]
+        for include in (self.runtime, self.runtime / "hipccl"):
+            self.assertIn(f"-isystem {include}", cuda_cflags)
+
     def test_sdk_hint_pins_full_installed_version_for_selected_trampoline(self):
         for version in ("7.2.1", "7.15.0a20261013", "7.15.0a20261013+build.42"):
             with self.subTest(version=version):

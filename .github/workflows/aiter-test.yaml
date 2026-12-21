@@ -607,6 +607,35 @@ jobs:
           S3_PUBLIC: "https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
           CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AITER_WHEEL_CLOUDFRONT_DISTRIBUTION_ID }}
 
+  # Compile-only: the tests run on ROCm 7.2.4, and this catches what breaks the
+  # build on the ROCm 10.3 pip SDK (the release's manylinux path).
+  build_aiter_rocm10_3:
+    name: Build Aiter wheel (ROCm 10.3.0rc0)
+    if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.detect_aiter_test_scope.outputs.run_tests == 'true'
+    needs: [detect_aiter_test_scope, ci-gate, check-signal]
+    uses: ./.github/workflows/aiter-release.yaml
+    with:
+      release_type: none
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.2
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.2
+      build_py310: false
+      build_py312: true
+      gpu_archs: gfx950
+      runner: build-only-aiter
+      add_date_stamp: false
+      use_manylinux: true
+      docker_login: false
+      commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      artifact_suffix: rocm10.3-ci
+      torch_index_url: https://rc.repo.amd.com/rocm/whl-next/
+      torch_pin: 2.14.0+rocm10.3.0rc0
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+
   split_aiter_tests:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
