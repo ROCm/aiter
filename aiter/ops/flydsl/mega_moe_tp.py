@@ -124,7 +124,7 @@ from .kernels.mega_moe_tp.mega_moe_tp import (
     MegaMoeTPEngine,
     MegaMoeTPLDSError,
 )
-from .kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX, PAD, ZQ
+from .kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX, PAD
 
 # MegaMoeTP.error_flag(): a big-M wait timed out (the small engine's bits are below it)
 ERR_BIGM = 32
@@ -266,16 +266,23 @@ class MegaMoeTP:
         bmin = cfg.bigm_min_tokens
         if bmin is not None and bmin < 0:
             raise ValueError(f"MegaMoeTP: bigm_min_tokens {bmin} < 0")
-        # the shapes the big-M kernel takes: H % 256, < 1024 routed experts (+ the last one,
-        # counted apart), ZQ * topk <= 64 (topk <= 16: one wave ballot per topk-sum item),
-        # inter % 128 (else the small engine)
+        # the shapes the big-M kernel takes: H >= 512 & H % 256 == 0 (H % 512 for int4),
+        # < 2048 experts, topk <= 64, inter % 128 == 0
         big_ok = (
             cfg.act_dtype in ("fp4", "fp8", "auto")
+            and cfg.model_dim >= 512
             and cfg.model_dim % 256 == 0
-            and 0 < cfg.experts - 1 < 1024
-            and ZQ * cfg.topk <= 64
+            and 0 < cfg.experts <= 2048
+            and 1 <= cfg.topk <= 64
+            and cfg.inter_dim >= 128
             and cfg.inter_dim % 128 == 0
-            and bigm_fits(cfg.model_dim, cfg.inter_dim, cfg.act_dtype == "fp8", h4=h4)
+            and bigm_fits(
+                cfg.model_dim,
+                cfg.inter_dim,
+                cfg.act_dtype == "fp8",
+                h4=h4,
+                comm_dtype=cfg.comm_dtype,
+            )
         )
         fp8_small_cap = DYN_MAX // cfg.world_size if cfg.act_dtype == "fp8" else 0
         min_bigm_m = min(PAD, fp8_small_cap + 1) if cfg.act_dtype == "fp8" else PAD
@@ -344,9 +351,10 @@ class MegaMoeTP:
             ),
             "swiglu_limit": cfg.swiglu_limit,
             "comm_mode": cfg.comm_mode,
-            # ("int8": the big-M kernel's; the small engine runs its 8-bit (FP8) path, the
-            # small-M schedule)
-            "comm_dtype": "fp8" if cfg.comm_dtype == "int8" else cfg.comm_dtype,
+            # ("int8" / "int4": big-M wire formats; small engine runs its 8-bit FP8 wire)
+            "comm_dtype": (
+                "fp8" if cfg.comm_dtype in ("int8", "int4") else cfg.comm_dtype
+            ),
             "ar_gather": cfg.ar_gather,
             "schedule": cfg.schedule,
             "act_dtype": "fp4" if cfg.act_dtype == "auto" else cfg.act_dtype,
@@ -540,15 +548,14 @@ class MegaMoeTP:
             xs = torch.cat([xs, x.new_zeros((m - n, H))])
             tw = torch.cat([tw, tw.new_zeros((m - n, tw.shape[1]))])
             ids = torch.cat([ids, ids.new_full((m - n, ids.shape[1]), -1)])
-        if out is None:
-            out = torch.empty_like(x)
         xs, tw, ids = xs.contiguous(), tw.contiguous(), ids.contiguous()
-        if M == tp * m:  # (moe copies every rank's rows into out)
+        if M == tp * m:
             full = (x.contiguous(), topk_weights.contiguous(), topk_ids.contiguous())
-            self.bigm().moe(xs, tw, ids, out=out, gather=True, full=full)
-        else:
-            # (a shader copy: copy_ of the arena may run on an SDMA engine)
-            _kcopy(out, self.bigm().moe(xs, tw, ids, gather=True)[:M])
+            return self.bigm().moe(xs, tw, ids, out=out, gather=True, full=full)
+        ya = self.bigm().moe(xs, tw, ids, gather=True)[:M]
+        if out is None:
+            return ya
+        _kcopy(out, ya)
         return out
 
     def _bigm_rows(self, res_out, norm_w, local):
@@ -598,37 +605,12 @@ class MegaMoeTP:
                 shared=self.shared,
                 a8=cfg.act_dtype == "fp8",
                 h4=cfg.act_dtype == "fp8" and cfg.h_dtype == "fp4",
+                comm_dtype=cfg.comm_dtype,
+                ar_gather=cfg.ar_gather,
                 comm_int8=cfg.comm_dtype == "int8",
                 situ=(
                     cfg.beta if cfg.beta is not None else 1.0,
                     cfg.linear_beta if cfg.linear_beta is not None else 1.0,
-                ),
-                # comm_dtype "bf16" (the accurate mode): bf16 route rows (MXFP8 / int8
-                # otherwise: a tuned row's I8R is not for the bf16 reduce-scatter) and a bf16
-                # reduce-scatter (int8 / int4 otherwise).
-                # comm_dtype "int8", or "fp8" with ar_gather in ("auto", "fp8") (matching the
-                # small engine's quantized ar second hop): 8-bit y gather (YG8) in ar mode.
-                opts=(
-                    {
-                        "AITER_BIGM_R8": "0",
-                        "AITER_BIGM_I8R": "0",
-                        "AITER_BIGM_EB": "1",
-                        "AITER_BIGM_E4": "0",
-                    }
-                    if cfg.comm_dtype == "bf16"
-                    else (
-                        {
-                            "AITER_BIGM_EB": "0",
-                            "AITER_BIGM_YG8": "1",
-                        }
-                        if cfg.comm_dtype == "int8"
-                        or (
-                            cfg.comm_mode == "ar"
-                            and cfg.comm_dtype == "fp8"
-                            and cfg.ar_gather in ("auto", "fp8")
-                        )
-                        else None
-                    )
                 ),
             )
         return self._bigm

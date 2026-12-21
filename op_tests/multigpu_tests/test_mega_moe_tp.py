@@ -30,7 +30,7 @@ from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import bigm_fits
-from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX, ZQ
+from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX
 from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
     MegaMoeTP,
@@ -620,9 +620,10 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
     return worst
 
 
-def _check_bigm(y, c: Case, rtol=RTOL, what="fused vs torch"):
+def _check_bigm(y, c: Case, rtol=RTOL, what="fused vs torch", miss_lim=None):
     e, miss = rel_l2(y, c.ref), _rank_miss(y, c)
-    miss_lim = 0.025 if rtol == A8W4_RTOL else CLOSE_MISS
+    if miss_lim is None:
+        miss_lim = 0.025 if rtol == A8W4_RTOL else CLOSE_MISS
     rn = c.ref.float().norm(dim=1)
     dn = (y.float() - c.ref.float()).norm(dim=1)
     row_e = _rank_max(float(torch.where(rn > 1e-6, dn / rn.clamp_min(1e-6), dn).max()))
@@ -683,6 +684,7 @@ def _bigm_graph_replay(
     a16_ref=False,
     h4=False,
     rtol=RTOL,
+    miss_lim=None,
     replays=6,
 ):
     """Capture BigM immediately after prepare() and verify mutated replays vs eager."""
@@ -758,7 +760,10 @@ def _bigm_graph_replay(
                 f"M={tokens} replay={i}: err={layer.poll_errors()} invalid graph output"
             )
         worst = max(
-            worst, _check_bigm(gtup[0], cases[k], rtol, f"M={tokens} replay={i}")
+            worst,
+            _check_bigm(
+                gtup[0], cases[k], rtol, f"M={tokens} replay={i}", miss_lim=miss_lim
+            ),
         )
         replayed.append(tuple(t.clone() for t in gtup))
 
@@ -871,6 +876,24 @@ def case_bigm_graph(shape, wt, ctx, S, mode):
                         layer_yg8, shape, wt, ctx, mode, pad * ctx.world, replays=4
                     ),
                 )
+                # Regression: out=x (aliasing replicated input) under AR CUDA graph capture
+                # immediately after prepare() must not cold-allocate or corrupt x.
+                c_al = make_case(
+                    shape, wt, ctx, mode, pad * ctx.world, "random", SEED + 41
+                )
+                ax = c_al.x.clone()
+                g_al = torch.cuda.CUDAGraph()
+                dist.barrier()
+                with torch.cuda.graph(g_al):
+                    ay = layer_yg8(ax, c_al.w, c_al.ids, out=ax)
+                ax.copy_(c_al.x)
+                g_al.replay()
+                torch.cuda.synchronize()
+                if not ctx.all_ok(
+                    not layer_yg8.poll_errors() and ay.data_ptr() == ax.data_ptr()
+                ):
+                    raise CaseFailure("ar out=x graph capture failed")
+                worst = max(worst, _check_bigm(ay, c_al, RTOL, "ar out=x graph"))
         finally:
             layer_yg8.close()
     return worst
@@ -881,7 +904,7 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
     big_ok = (
         shape.model_dim % 256 == 0
         and 0 < shape.experts - 1 < 1024
-        and ZQ * shape.topk <= 64
+        and shape.topk <= 64
         and wt.inter % 128 == 0
         and bigm_fits(shape.model_dim, wt.inter, True)
     )
@@ -925,27 +948,68 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
             worst = max(worst, _check_bigm(y, c, A8W4_RTOL, f"a8w4 M={t}"))
             if not ag_rs and not identical_across_ranks(y):
                 raise CaseFailure(f"a8w4 ar M={t}: output differs across ranks")
-        # Exercise HU=1 (64-row partial units) across repeated calls when A-ring depth >= 4
-        # (non-zero WAIT1_ in part_g1 prologue; catches stale-LDS E8M0=0xFF NaNs on rep >= 1).
-        b = layer.bigm()
-        if ag_rs and b.nab >= 4:
-            t_hu = m_lo * ctx.world
-            t_hu_pad = -(-m_lo // 64) * 64 * ctx.world
-            w_, opts_ = b._plan(t_hu_pad)
-            if dict(opts_).get("AITER_BIGM_HU", "0") != "1":
-                b._plans[t_hu_pad] = (
-                    w_,
-                    tuple(sorted({**dict(opts_), "AITER_BIGM_HU": "1"}.items())),
-                )
-            c_hu = make_case(shape, wt, ctx, mode, t_hu, "random", SEED + 55, a16=True)
-            for rep in range(3):
-                y_hu = call(layer, c_hu)
-                worst = max(
-                    worst,
-                    _check_bigm(y_hu, c_hu, A8W4_RTOL, f"a8w4 hu=1 M={t_hu} rep={rep}"),
-                )
+        # Exercise repeated calls on BigM to verify zero stale-ctrl/stale-LDS NaNs.
+        c_rep = make_case(
+            shape, wt, ctx, mode, m_lo * ctx.world, "random", SEED + 55, a16=True
+        )
+        for rep in range(3):
+            y_rep = call(layer, c_rep)
+            worst = max(
+                worst,
+                _check_bigm(
+                    y_rep, c_rep, A8W4_RTOL, f"a8w4 M={m_lo * ctx.world} rep={rep}"
+                ),
+            )
     finally:
         layer.close()
+
+    # Opt-in group-16 INT4 wire (comm_dtype="int4") on BigM when D % 512 == 0.
+    if shape.model_dim % 512 == 0:
+        layer_i4 = new_layer(
+            shape,
+            wt,
+            ctx,
+            mode,
+            max_loc,
+            comm_dtype="int4",
+            ar_gather="auto",
+            act_dtype="fp8",
+            h_dtype="fp4",
+        )
+        try:
+            layer_i4.prepare([m_lo], tail=False, tail_bf16=False)
+            worst = max(
+                worst,
+                _bigm_graph_replay(
+                    layer_i4,
+                    shape,
+                    wt,
+                    ctx,
+                    mode,
+                    m_lo * ctx.world,
+                    a16_ref=True,
+                    h4=True,
+                    rtol=0.10 if ag_rs else 0.13,
+                    miss_lim=0.10 if ag_rs else 0.20,
+                    replays=4,
+                ),
+            )
+            c_i4 = make_case(
+                shape,
+                wt,
+                ctx,
+                mode,
+                m_lo * ctx.world,
+                "random",
+                SEED + 61,
+                a16=True,
+                h4=True,
+            )
+            y_i4 = call(layer_i4, c_i4)
+            if not ag_rs and not identical_across_ranks(y_i4):
+                raise CaseFailure("a8w4 int4 ar: output differs across ranks")
+        finally:
+            layer_i4.close()
 
     # Opt-in MXFP4 intermediate H (h_dtype="fp4") with A8W4: verify mutated CUDAGraph
     # replay (NaN-filled out=), bit-exact eager parity, and accuracy against an independent

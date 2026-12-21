@@ -526,65 +526,6 @@ def kernel_config(
     return KernelCtx(**locals())
 
 
-# ---- big-M kernel (compile_bigm_kernel) ----
-# SDMA queues per peer (MORI spreads a peer's queues over its two engines by parity; queues 0
-# and 7 carry no puts)
-QE, QX, QQ, QXS, QS, QID = 1, 2, 3, 4, 5, 6
-NQ = 8
-QUEUES = (QE, QX, QQ, QXS, QS, QID)
-
-# phase kinds (per chunk), in item order within a chunk (their done-counter slots; 0 and 2
-# unused)
-P_RB, P_S1, P_S2, P_S3, P_U, P_RQ, P_RF, P_UB = 1, 3, 4, 5, 6, 7, 8, 9
-# (ar, YG8) the y gather's int8 rows of every rank -> the bf16 output
-P_YD = 10
-NKIND = 16  # done-counter slots per chunk
-ZQ = 4  # rows per RQ / RF item
-SRT = 32  # tokens per sort item
-# experts with more units than this (in a chunk) go round-robin over the XCD queues, right after
-# the shared expert's units; the others whole to the least-loaded queue. A queue then holds at
-# most ceil(units / 8) + UQ (see unit_cap) for any routing (hot experts included)
-UQ = 16
-
-# ctrl ints (zeroed by the host before every launch)
-C_TK = 0  # per-XCD tickets, 32 apart
-C_TURN = 256  # per-queue post turns, 32 apart
-C_PH = 512  # [chunk][NKIND] done counters, 32 apart
-C_ECNT = 4096  # [chunk][NE] routes per expert (256 apart)
-C_OFF = 6144  # [chunk][NE] route-list offset of each expert
-C_FILL = 8192  # [chunk][NE] routes listed so far
-C_UN = 10240  # [chunk][8] units of each XCD (32 apart)
-C_SB = 13312  # [chunk][RQ, RF][sub-block] done items, 8 apart
-C_SBH = 18432  # [chunk][-, RB][head sub-block] done items, 8 apart
-# NE > 256: C_ECNT / C_OFF / C_FILL here instead, [chunk][NE] 512 apart (NE > 512: 1024 apart)
-C_XW = 28928
-BIGM_CTRL_INTS = C_XW + 3 * 8 * 1024
-C_ERR = BIGM_CTRL_INTS  # sticky watchdog word after the per-launch ctrl block (not zeroed per launch)
-# persistent device-resident state (not zeroed per launch; zeroed at init and reset())
-C_BIGM_GR_ENT = BIGM_CTRL_INTS + LRDY_STRIDE
-C_BIGM_GR_GO = BIGM_CTRL_INTS + 2 * LRDY_STRIDE
-C_BIGM_GR_EXT = BIGM_CTRL_INTS + 3 * LRDY_STRIDE
-C_BIGM_GR_RDY = BIGM_CTRL_INTS + 4 * LRDY_STRIDE
-C_BIGM_EPB = (
-    BIGM_CTRL_INTS + 5 * LRDY_STRIDE
-)  # [NCTA_MAX] per-CTA monotonic epoch (big-M kernel)
-C_BIGM_GR_EPB = (
-    C_BIGM_EPB + NCTA_MAX
-)  # [NCTA_MAX] per-CTA monotonic epoch (gather_rows)
-BIGM_CTRL_TOTAL = C_BIGM_GR_EPB + NCTA_MAX
-
-CMAX = 7  # chunks per launch (ctrl layout)
-PAD = 64  # the kernel's local rows (and chunk rows) are multiples of this (moe() pads)
-# rows per unit, one CTA (NW waves) per CU: the validated geometry (64-row
-# units: 16% slower at 16384 tokens and failing with two CTAs per CU / three chunks)
-UNIT_ROWS = 128
-
-
-def i8_row_bytes(H):
-    return H + H // 8
-
-
-def unit_cap(tp, s, K1, NE, RG):
-    """Upper bound of the units one XCD gets for a chunk of s rows per rank."""
-    ubound = -(-tp * s * K1 // RG) + NE
-    return -(-ubound // 8) + UQ + 1
+# ---- big-M kernel constants ----
+# The big-M path pads local token counts up to a multiple of PAD (64, matching BM64 tiles).
+PAD = 64

@@ -59,8 +59,10 @@ def test_default_d_windows(model_dim: int, expected: tuple[int, int, int]) -> No
 
 
 def test_default_d_windows_invalid() -> None:
+    assert default_d_windows(512) == (512,)
+    assert default_d_windows(1024) == (1024,)
     with pytest.raises(ValueError):
-        default_d_windows(512)
+        default_d_windows(256)
     with pytest.raises(ValueError):
         default_d_windows(3000)
 

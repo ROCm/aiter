@@ -49,6 +49,7 @@ def _engine_module():
 
 
 _LOSSY = FrozenMap({"comm_dtype": frozenset({"fp8"})})
+_LOSSY_ALL = FrozenMap({"comm_dtype": frozenset({"fp8", "int4"})})
 
 
 def _group_ranks(group) -> list:
@@ -64,7 +65,7 @@ class _MegaMoeTPSegment(Segment):
     covers = (Op.COMM_IN, Op.COMM_OUT)
     stateful = True
     output_lifetime = "until_next_forward"
-    lossy_values = _LOSSY
+    lossy_values = _LOSSY_ALL
     default_lossy = _LOSSY
 
     def __init__(self, mtp):
@@ -266,6 +267,20 @@ def bigm_need(cfg) -> MemoryNeed:
     buffers of its constructor and `SdmaComm.commit`."""
     from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
     from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp_config as c
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import (
+        SORT_BLOCK_M,
+        max_sorted_tiles,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import (
+        default_d_windows,
+        hq_tile_bytes,
+        hss_tile_bytes,
+        s8_row_stride,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_kernel import (
+        BIGM_V2_NQ,
+        BigMV2FusedCtrlLayout,
+    )
 
     tp, H, I, K1, NE = (
         cfg.world_size,
@@ -275,47 +290,119 @@ def bigm_need(cfg) -> MemoryNeed:
         cfg.experts,
     )
     T = -(-cfg.max_local_tokens // c.PAD) * c.PAD * tp
-    # the reduce-scatter rows: bf16 with comm_dtype "bf16" (AITER_BIGM_EB), else int8
-    RB = 2 * H if cfg.comm_dtype == "bf16" else c.i8_row_bytes(H)
     ar = cfg.comm_mode == "ar"
     a8 = cfg.act_dtype == "fp8"
     h4 = a8 and cfg.h_dtype == "fp4"
-    regions = bc.bigm_region_sizes(H, T, K1, tp, rb=RB, ygather=ar, a8=a8).values()
+    h_dtype = "fp4" if (not a8 or h4) else "fp8"
+    rs_fmt, ar_fmt = bc._resolve_wire_fmts(cfg.comm_dtype, cfg.ar_gather, ar)
+    wins = (
+        default_d_windows(H, early_first=(ar and h_dtype == "fp8"))
+        if H >= 512 and H % 256 == 0
+        else (H,)
+    )
+    if H >= 512 and H % 256 == 0:
+        regions = bc.bigm_region_sizes(
+            H, T, K1, tp, rs_fmt=rs_fmt, ar_fmt=ar_fmt, ygather=ar, a8=a8
+        ).values()
+    else:
+        from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import AG_FLAG_BYTES
+
+        rs_rb = (
+            H * 2
+            if rs_fmt == "bf16"
+            else (
+                H // 2 + max(H // 16, 1) + max(H // 512, 1)
+                if rs_fmt == "int4"
+                else H + max(H // 32, 1)
+            )
+        )
+        ar_rb = (
+            0
+            if not ar
+            else (
+                H * 2
+                if ar_fmt == "bf16"
+                else (
+                    H // 2 + max(H // 16, 1) + max(H // 512, 1)
+                    if ar_fmt == "int4"
+                    else H + max(H // 32, 1)
+                )
+            )
+        )
+        m_s = T // tp
+        regions = (
+            T * (H if a8 else H // 2),
+            T * max(H // 32, 1),
+            T * K1 * 4,
+            T * K1 * 4,
+            AG_FLAG_BYTES,
+            T * rs_rb,
+            T * rs_rb,
+            T * rs_rb,
+            m_s * ar_rb if ar else 1,
+            T * ar_rb if ar else 1,
+            T * ar_rb if ar else 1,
+            T * H if not ar else 1,
+            T * 4 if not ar else 1,
+            T * H * 2 if not ar else 1,
+            2 * tp * 64,
+        )
     align = _engine_module()._ALIGN
     cursor = 0
     for n in regions:
         cursor = -(-cursor // align) * align + max(n, 1)
     m = T // tp
-    nab = bc.bigm_nab(H, I, a8=a8, h4=h4)
-    if nab is None:
-        raise ValueError(
-            f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}"
+    n_tiles_max = max_sorted_tiles(T, NE, K1)
+    ctrl_max_tiles = bc.bigm_ctrl_max_tiles(n_tiles_max)
+    # Match MegaMoeTPBigM.__init__'s grid = 2 * cu (fallback to NCTA_MAX on CPU-only hosts)
+    try:
+        cu = int(
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
         )
-    rg, _ = nab
-    uslots = bc.bigm_uslots(tp, m, K1, NE, rg)
+    except Exception:  # noqa: BLE001
+        cu = c.NCTA_MAX
+    ctrl_lay = BigMV2FusedCtrlLayout(
+        num_windows=len(wins), max_tiles=ctrl_max_tiles, grid=2 * cu
+    )
+    n_wins = len(wins)
     device = (
         tp * 8  # bases
-        + 2 * tp * c.NQ * 4  # consumed
+        + 2 * tp * BIGM_V2_NQ * 4  # consumed
         + 8 * 8  # offs
         + 3 * m * H * 2  # normed, resout, ybuf
-        + T * K1 * (H * 2 + 4 + 4)  # routes, lrix, lwt
-        + 8 * uslots * 4 * 4  # utab
-        + c.BIGM_CTRL_TOTAL * 4  # ctrl
+        + m * n_wins * 4  # ss_part
+        + (2 * T * H * 2 if ar else 0)  # _ar_out, _ar_pad
+        + bc.bigm_sort_scratch_words(
+            T,
+            NE,
+            K1,
+            (
+                torch.device("cuda", torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else torch.device("cpu")
+            ),
+        )
+        * 4  # sort_scratch
+        + n_tiles_max * SORT_BLOCK_M * 4  # sorted_ids
+        + n_tiles_max * SORT_BLOCK_M * 4  # sorted_weights
+        + n_tiles_max * 4  # sorted_expert_ids
+        + 2 * 4  # num_valid_ids
+        + n_tiles_max * hq_tile_bytes(I, h_dtype)  # h_q
+        + n_tiles_max * hss_tile_bytes(I)  # h_ss
+        + sum(T * K1 * d_w for d_w in wins)  # p8_wins
+        + sum(
+            T * K1 * (s8_row_stride(d_w) if d_w >= 256 and d_w % 256 == 0 else 16)
+            for d_w in wins
+        )  # s8_wins
+        + 2 * n_wins * 8  # p8_ptrs, s8_ptrs
+        + ctrl_lay.total_words * 4  # ctrl
         + m * H * 2
         + m * K1 * 4
         + m * K1 * 4
         + m * H * 2
         + T * H
-        + T * 4  # pads
-        # (ar, 8-bit y gather: AITER_BIGM_YG8) the dequantized gathered y rows
-        + (
-            T * H * 2
-            if ar
-            and (
-                cfg.comm_dtype == "int8"
-                or (cfg.comm_dtype == "fp8" and cfg.ar_gather in ("auto", "fp8"))
-            )
-            else 0
-        )
+        + T * 4  # _pads
     )
     return MemoryNeed(device=device, symmetric=-(-cursor // align) * align)

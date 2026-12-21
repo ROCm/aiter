@@ -116,15 +116,31 @@ VALID_DTYPES = ("fp4", "fp8")
 VALID_ACTS = ("silu", "swiglu", "situv2")
 
 
-def default_d_windows(model_dim: int) -> tuple[int, int, int]:
-    """Asymmetric 3-window D split aligned to 256 cols (approx. 50% / 30% / 20%)."""
+def default_d_windows(model_dim: int, *, early_first: bool = False) -> tuple[int, ...]:
+    """Asymmetric D-window split aligned to 256 cols (512-aligned when ``D % 512 == 0``).
+
+    - ``D <= 1024``: 1 window ``(D,)``
+    - ``1024 < D <= 2048``: 2 windows ``(w0, D - w0)``
+    - ``D > 2048``: 3 asymmetric windows ``(~50% / 30% / 20%)`` so final tail <= 20%.
+      With ``early_first=True`` (2-hop AR), swaps the first two windows to
+      ``(~30% / 50% / 20%)`` so ``RS(0)`` launches earlier and ``RS(0)+AR(0)``
+      completes inside the large middle ``G2(1)`` compute window.
+    """
     d = int(model_dim)
-    if d % 256 != 0 or d < 768:
-        raise ValueError(f"model_dim must be a multiple of 256 (>= 768), got {d}")
+    if d % 256 != 0 or d < 512:
+        raise ValueError(f"model_dim must be a multiple of 256 (>= 512), got {d}")
+    if d <= 1024:
+        return (d,)
+    if d <= 2048:
+        gran = 512 if (d % 512 == 0) else 256
+        w0 = min(d - gran, ceildiv(d // 2, gran) * gran)
+        return (w0, d - w0)
     w0 = min(d - 512, ceildiv(d // 2, 512) * 512)
     rem = d - w0
     w2 = max(256, min(1024, ((rem // 2) // 512) * 512))
     w1 = rem - w2
+    if early_first and w0 > w1:
+        return (w1, w0, w2)
     return (w0, w1, w2)
 
 
@@ -241,7 +257,7 @@ class BigMV2LdsLayout:
             + full_h
             + self.hss_bytes
             + max(self.xs_bytes, self.max_s8_bytes)
-            + 64
+            + 352
         )
         return ceildiv(needed, 256) * 256 <= MAX_LDS_OCC2
 
@@ -276,7 +292,7 @@ class BigMV2LdsLayout:
 
     @property
     def total_bytes(self) -> int:
-        total = ceildiv(self.off_args + 160, 256) * 256
+        total = ceildiv(self.off_args + 320, 256) * 256
         if total > MAX_LDS_OCC2:
             raise ValueError(
                 f"BigMV2LdsLayout exceeds occ=2 cap: {total} B > {MAX_LDS_OCC2} B "
@@ -533,6 +549,7 @@ def build_bigm_v2_producers(
     ctrl_layout: BigMV2CtrlLayout,
     lds_layout: BigMV2LdsLayout,
     p8_last_win_nt: bool = False,
+    sh8: bool = False,
 ):
     """Return composable ``@flyc.jit`` device functions for Phase-1 G1 and windowed G2."""
     if model_dim % STEP_K != 0 or model_dim < 2 * STEP_K:
@@ -570,12 +587,10 @@ def build_bigm_v2_producers(
     xs_steps_per_chunk = xs_chunk_bytes // 8
     xs_chunks_per_row = scale_row_bytes // xs_chunk_bytes
 
-    w1_expert_bytes = 2 * inter_dim * (model_dim // 2)
     w1s_expert_bytes = (2 * inter_dim // MX_SCALE_GROUP) * ch1 * 256
 
     w2_expert_bytes = model_dim * (inter_dim // 2)
     w2s_expert_bytes = (model_dim // MX_SCALE_GROUP) * sn8_d * 256
-    w2_row16_bytes = 16 * (inter_dim // 2)
 
     hq_tbytes = hq_tile_bytes(inter_dim, h_dtype)
     hss_tbytes = hss_tile_bytes(inter_dim)
@@ -690,607 +705,679 @@ def build_bigm_v2_producers(
 
     # ---- GEMM1 + Activation + 1x32 MX Requant + MALL H Flush ----
 
-    @flyc.jit
-    def g1_tile(
-        L,
-        tile,
-        expert,
-        tokens,
-        x_ptr,
-        xs_ptr,
-        w1_ptr,
-        w1s_ptr,
-        ids_ptr,
-        hq_ptr,
-        hss_ptr,
-        ctrl_ptr,
-        publish_hrdy: bool = True,
-    ):
-        """Run all wide GEMM1 slices for one 64-row sorted tile."""
-        tid = opaque_tid()
-        lane = tid & i32(63)
-        w = uni(tid.shrui(i32(6)))
-        l16 = lane & i32(15)
-        kgrp = lane.shrui(i32(4))
-        v_l16b = lane * i32(16)
-        v_l4b = lane * i32(4)
+    def make_g1_tile(w8: bool = False):
+        g1_slices = tuple((c, 2) for c in range(0, inter_dim, 128)) if w8 else slices
+        w1_k_row_b = model_dim if w8 else (model_dim // 2)
+        w1_step_b = 16 * (STEP_K if w8 else (STEP_K // 2))
+        w1_exp_b = 2 * inter_dim * w1_k_row_b
+        w1_mm_b = 2048 if w8 else 1024
+        vm_per_w = 2 if w8 else 1
 
-        rx = rsrc(x_ptr, fx.Int64(tokens) * fx.Int64(x_row_bytes))
-        rxs = rsrc(xs_ptr, fx.Int64(tokens) * fx.Int64(scale_row_bytes))
-        rids = rsrc(ids_ptr)
-        rw1 = rsrc(
-            fx.Int64(w1_ptr) + fx.Int64(expert) * fx.Int64(w1_expert_bytes),
-            w1_expert_bytes,
-        )
-        rws1 = rsrc(
-            fx.Int64(w1s_ptr) + fx.Int64(expert) * fx.Int64(w1s_expert_bytes),
-            w1s_expert_bytes,
-        )
-        rhq_tile = rsrc(
-            fx.Int64(hq_ptr) + fx.Int64(tile) * fx.Int64(hq_tbytes),
-            hq_tbytes,
-        )
-        rhss_tile = rsrc(
-            fx.Int64(hss_ptr) + fx.Int64(tile) * fx.Int64(hss_tbytes),
-            hss_tbytes,
-        )
+        @flyc.jit
+        def g1_tile(
+            L,
+            tile,
+            expert,
+            tokens,
+            x_ptr,
+            xs_ptr,
+            w1_ptr,
+            w1s_ptr,
+            ids_ptr,
+            hq_ptr,
+            hss_ptr,
+            ctrl_ptr,
+            publish_hrdy: bool = True,
+        ):
+            """Run all wide GEMM1 slices for one 64-row sorted tile."""
+            tid = opaque_tid()
+            lane = tid & i32(63)
+            w = uni(tid.shrui(i32(6)))
+            l16 = lane & i32(15)
+            kgrp = lane.shrui(i32(4))
+            v_l16b = lane * i32(16)
+            v_l4b = lane * i32(4)
 
-        # ---- Tile prologue: sorted_ids -> X DMA voffsets & resident packed X_scale ----
-        tile_id_base = tile * i32(TILE_M * 4)
-        v_x_dma = []
-        if const_expr(is_fp8_a):
-            c_base = l16 ^ kgrp
-            for b_idx in range_constexpr(4):
-                row_b = w * i32(16) + i32(b_idx * 4) + kgrp
-                sid = i32(bld(rids, tile_id_base + row_b * i32(4), 0, T.i32))
-                tok = sid & i32(0xFFFFFF)
-                ok = fx.Uint32(tok) < fx.Uint32(tokens)
-                c_log = c_base ^ i32(4 * b_idx)
-                v_x_dma.append(
-                    ok.select(tok * i32(x_row_bytes) + c_log * i32(16), i32(DROP_OFF))
+            rx = rsrc(x_ptr, fx.Int64(tokens) * fx.Int64(x_row_bytes))
+            rxs = rsrc(xs_ptr, fx.Int64(tokens) * fx.Int64(scale_row_bytes))
+            rids = rsrc(ids_ptr)
+            if const_expr(w8):
+                rw1 = rsrc(fx.Int64(w1_ptr), w1_exp_b)
+                rws1 = rsrc(fx.Int64(w1s_ptr), w1s_expert_bytes)
+            else:
+                rw1 = rsrc(
+                    fx.Int64(w1_ptr) + fx.Int64(expert) * fx.Int64(w1_exp_b),
+                    w1_exp_b,
                 )
-        else:
-            row_in_b = lane.shrui(i32(3))
-            c_log = (lane & i32(7)) ^ row_in_b
-            for b_idx in range_constexpr(2):
-                row_b = w * i32(16) + i32(b_idx * 8) + row_in_b
-                sid = i32(bld(rids, tile_id_base + row_b * i32(4), 0, T.i32))
-                tok = sid & i32(0xFFFFFF)
-                ok = fx.Uint32(tok) < fx.Uint32(tokens)
-                v_x_dma.append(
-                    ok.select(tok * i32(x_row_bytes) + c_log * i32(16), i32(DROP_OFF))
+                rws1 = rsrc(
+                    fx.Int64(w1s_ptr) + fx.Int64(expert) * fx.Int64(w1s_expert_bytes),
+                    w1s_expert_bytes,
                 )
-
-        # Stage resident packed X_scale [n_steps][64 lanes][2 rg] u32 into OFF_XS
-        n_xs_pairs = 32 * xs_chunks_per_row
-        xs_loads = []
-        xs_ty = V4I if const_expr(xs_chunk_bytes == 16) else V2I
-        for c0 in range_constexpr(0, n_xs_pairs, THREADS_PER_CTA):
-            lin = tid + i32(c0)
-            lin_c = (lin < i32(n_xs_pairs)).select(lin, i32(n_xs_pairs - 1))
-            q_pair = lin_c // i32(xs_chunks_per_row)
-            ch = lin_c - q_pair * i32(xs_chunks_per_row)
-            rg = q_pair.shrui(i32(4))
-            r16 = q_pair & i32(15)
-            row0 = rg * i32(32) + r16
-            row1 = row0 + i32(16)
-            sid0 = i32(bld(rids, tile_id_base + row0 * i32(4), 0, T.i32))
-            sid1 = i32(bld(rids, tile_id_base + row1 * i32(4), 0, T.i32))
-            tok0 = sid0 & i32(0xFFFFFF)
-            tok1 = sid1 & i32(0xFFFFFF)
-            ok0 = fx.Uint32(tok0) < fx.Uint32(tokens)
-            ok1 = fx.Uint32(tok1) < fx.Uint32(tokens)
-            off0 = ok0.select(
-                tok0 * i32(scale_row_bytes) + ch * i32(xs_chunk_bytes), i32(DROP_OFF)
+            rhq_tile = rsrc(
+                fx.Int64(hq_ptr) + fx.Int64(tile) * fx.Int64(hq_tbytes),
+                hq_tbytes,
             )
-            off1 = ok1.select(
-                tok1 * i32(scale_row_bytes) + ch * i32(xs_chunk_bytes), i32(DROP_OFF)
+            rhss_tile = rsrc(
+                fx.Int64(hss_ptr) + fx.Int64(tile) * fx.Int64(hss_tbytes),
+                hss_tbytes,
             )
-            v0 = fx.Vector(bld(rxs, off0, 0, xs_ty))
-            v1 = fx.Vector(bld(rxs, off1, 0, xs_ty))
-            xs_loads.append((lin, ch, rg, r16, v0, v1))
 
-        # Ensure prior tile's G2 relay/S8 LDS reads completed before writing OFF_X / OFF_XS
-        gpu.barrier()
-
-        def issue_x_dma(step_i32, slot_i32):
-            soff_x = uni(step_i32) * i32(step_x_bytes)
-            slot_base = (
-                L + i32(OFF_X) + uni(slot_i32) * i32(panel_b) + w * i32(n_x_dma * 1024)
-            )
-            for b_idx in range_constexpr(n_x_dma):
-                dma16(slot_base + i32(b_idx * 1024), rx, v_x_dma[b_idx], soff_x)
-
-        w_up_delta = i32(inter_dim * (model_dim // 2))
-        ws_up_delta = i32((inter_dim // 32) * ch1 * 256)
-
-        def _slice_bases(col_base: int, n_j: int):
-            n_p = n_j // 2
-            wcb = [
-                uni(
-                    (i32(col_base) + w * i32(32) + i32((8 * (j // 2) + (j % 2)) * 16))
-                    * i32(model_dim // 2)
-                )
-                for j in range(n_j)
-            ]
-            wsb = [
-                uni((i32(col_base // 32) + w + i32(p * 4)) * i32(ch1 * 256))
-                for p in range(n_p)
-            ]
-            return wcb, wsb
-
-        def _preload_slice_step0(col_base: int, n_j: int):
-            n_p = n_j // 2
-            wcb, wsb = _slice_bases(col_base, n_j)
-            issue_x_dma(i32(0), i32(0))
-            rocdl.sched_barrier(0)
-            wg0 = [
-                fx.Vector(bld(rw1, v_l16b, wcb[j], V4I, AUX_NONE)) for j in range(n_j)
-            ]
-            wsg0 = [i32(bld(rws1, v_l4b, wsb[p], T.i32, AUX_NONE)) for p in range(n_p)]
-            rocdl.sched_barrier(0)
-            wg1 = [
-                fx.Vector(bld(rw1, v_l16b, uni(wcb[j] + i32(1024)), V4I, AUX_NONE))
-                for j in range(n_j)
-            ]
-            wsu0 = [
-                i32(bld(rws1, v_l4b, uni(wsb[p] + ws_up_delta), T.i32, AUX_NONE))
-                for p in range(n_p)
-            ]
-            return wcb, wsb, wg0, wsg0, wg1, wsu0
-
-        # Launch Slice-0 Step-0 X DMA + W1 prologue BEFORE packing X_scale so all 3 fly in parallel!
-        cur_wcb, cur_wsb, cur_wg0, cur_wsg0, cur_wg1, cur_wsu0 = _preload_slice_step0(
-            slices[0][0], slices[0][1]
-        )
-
-        # Pack loaded X_scale vectors into OFF_XS while Slice-0 X DMA + W1 prologue fly
-        for xs_i in range_constexpr(len(xs_loads)):
-            lin, ch, rg, r16, v0, v1 = xs_loads[xs_i]
-            if lin < i32(n_xs_pairs):
-                for h in range_constexpr(xs_steps_per_chunk):
-                    a_lo = i32(v0[2 * h])
-                    a_hi = i32(v0[2 * h + 1])
-                    b_lo = i32(v1[2 * h])
-                    b_hi = i32(v1[2 * h + 1])
-                    s_idx = ch * i32(xs_steps_per_chunk) + i32(h)
-                    for k in range_constexpr(4):
-                        sel_k = i32(((4 + k) << 8) | k)
-                        p0 = i32(rocdl.perm_b32(b_lo, a_lo, sel_k))
-                        p1 = i32(rocdl.perm_b32(b_hi, a_hi, sel_k))
-                        word = i32(rocdl.perm_b32(p1, p0, i32(0x05040100)))
-                        lds_off = (
-                            i32(OFF_XS)
-                            + s_idx * i32(512)
-                            + (i32(k * 16) + r16) * i32(8)
-                            + rg * i32(4)
-                        )
-                        lds_st(L, lds_off, word)
-
-        # Initialize OFF_HSS to 0x7F7F7F7F for odd n_kb so unused upper scale bytes are deterministic
-        if const_expr(n_kb % 2 == 1):
-            hss_dw = hss_tbytes // 4
-            for r_i in range_constexpr(0, hss_dw, THREADS_PER_CTA):
-                idx = tid + i32(r_i)
-                if idx < i32(hss_dw):
-                    lds_st(L, i32(OFF_HSS) + idx * i32(4), i32(0x7F7F7F7F))
-
-        # Precompute bank-conflict-free swizzled LDS X-read base offsets
-        if const_expr(is_fp8_a):
-            x_lrd = [
-                L
-                + i32(OFF_X)
-                + l16 * i32(256)
-                + ((i32(8 * mm + 4 * part) ^ (kgrp ^ l16)) * i32(16))
-                for mm in range(2)
-                for part in range(2)
-            ]
-        else:
-            l16_m7 = l16 & i32(7)
-            x_lrd = [
-                L
-                + i32(OFF_X)
-                + l16 * i32(128)
-                + (((i32(4 * mm) + kgrp) ^ l16_m7) * i32(16))
-                for mm in range(2)
-            ]
-
-        def rd_x_frag(slot_byte_off, gi, mm):
+            # ---- Tile prologue: sorted_ids -> X DMA voffsets & resident packed X_scale ----
+            tile_id_base = tile * i32(TILE_M * 4)
+            v_x_dma = []
             if const_expr(is_fp8_a):
-                off = slot_byte_off + i32(gi * 4096)
-                lo = lds_ld(x_lrd[2 * mm], off, V4I, 16)
-                hi = lds_ld(x_lrd[2 * mm + 1], off, V4I, 16)
-                return cat8(lo, hi)
-            off = slot_byte_off + i32(gi * 2048)
-            return lds_ld(x_lrd[mm], off, V4I, 16)
+                c_base = l16 ^ kgrp
+                for b_idx in range_constexpr(4):
+                    row_b = w * i32(16) + i32(b_idx * 4) + kgrp
+                    sid = i32(bld(rids, tile_id_base + row_b * i32(4), 0, T.i32))
+                    tok = sid & i32(0xFFFFFF)
+                    ok = fx.Uint32(tok) < fx.Uint32(tokens)
+                    c_log = c_base ^ i32(4 * b_idx)
+                    v_x_dma.append(
+                        ok.select(
+                            tok * i32(x_row_bytes) + c_log * i32(16), i32(DROP_OFF)
+                        )
+                    )
+            else:
+                row_in_b = lane.shrui(i32(3))
+                c_log = (lane & i32(7)) ^ row_in_b
+                for b_idx in range_constexpr(2):
+                    row_b = w * i32(16) + i32(b_idx * 8) + row_in_b
+                    sid = i32(bld(rids, tile_id_base + row_b * i32(4), 0, T.i32))
+                    tok = sid & i32(0xFFFFFF)
+                    ok = fx.Uint32(tok) < fx.Uint32(tokens)
+                    v_x_dma.append(
+                        ok.select(
+                            tok * i32(x_row_bytes) + c_log * i32(16), i32(DROP_OFF)
+                        )
+                    )
 
-        # ---- Wide G1 slice loop (BN=256 main passes + 128 remainder pass) ----
-        zero = fx.full(4, 0.0, fx.Float32)
+            # Stage resident packed X_scale [n_steps][64 lanes][2 rg] u32 into OFF_XS
+            n_xs_pairs = 32 * xs_chunks_per_row
+            xs_loads = []
+            xs_ty = V4I if const_expr(xs_chunk_bytes == 16) else V2I
+            for c0 in range_constexpr(0, n_xs_pairs, THREADS_PER_CTA):
+                lin = tid + i32(c0)
+                lin_c = (lin < i32(n_xs_pairs)).select(lin, i32(n_xs_pairs - 1))
+                q_pair = lin_c // i32(xs_chunks_per_row)
+                ch = lin_c - q_pair * i32(xs_chunks_per_row)
+                rg = q_pair.shrui(i32(4))
+                r16 = q_pair & i32(15)
+                row0 = rg * i32(32) + r16
+                row1 = row0 + i32(16)
+                sid0 = i32(bld(rids, tile_id_base + row0 * i32(4), 0, T.i32))
+                sid1 = i32(bld(rids, tile_id_base + row1 * i32(4), 0, T.i32))
+                tok0 = sid0 & i32(0xFFFFFF)
+                tok1 = sid1 & i32(0xFFFFFF)
+                ok0 = fx.Uint32(tok0) < fx.Uint32(tokens)
+                ok1 = fx.Uint32(tok1) < fx.Uint32(tokens)
+                off0 = ok0.select(
+                    tok0 * i32(scale_row_bytes) + ch * i32(xs_chunk_bytes),
+                    i32(DROP_OFF),
+                )
+                off1 = ok1.select(
+                    tok1 * i32(scale_row_bytes) + ch * i32(xs_chunk_bytes),
+                    i32(DROP_OFF),
+                )
+                v0 = fx.Vector(bld(rxs, off0, 0, xs_ty))
+                v1 = fx.Vector(bld(rxs, off1, 0, xs_ty))
+                xs_loads.append((lin, ch, rg, r16, v0, v1))
 
-        for sl_idx in range_constexpr(len(slices)):
-            col_base, n_j = slices[sl_idx]
-            n_p = n_j // 2
-            kb_base = col_base // 128
-            n_acc = n_j * N_M_GROUPS
+            # Ensure prior tile's G2 relay/S8 LDS reads completed before writing OFF_X / OFF_XS
+            gpu.barrier()
 
-            w_col_bases = cur_wcb
-            ws_rb_bases = cur_wsb
-            w0_g0, ws0_g, w0_g1, ws0_u = cur_wg0, cur_wsg0, cur_wg1, cur_wsu0
+            def issue_x_dma(step_i32, slot_i32):
+                soff_x = uni(step_i32) * i32(step_x_bytes)
+                slot_base = (
+                    L
+                    + i32(OFF_X)
+                    + uni(slot_i32) * i32(panel_b)
+                    + w * i32(n_x_dma * 1024)
+                )
+                for b_idx in range_constexpr(n_x_dma):
+                    dma16(slot_base + i32(b_idx * 1024), rx, v_x_dma[b_idx], soff_x)
 
-            def ld_w1_one(j, up_flag, step_i32, mm, _wcb=w_col_bases):
-                base = _wcb[j] + (w_up_delta if up_flag else i32(0))
-                soff = uni(base + step_i32 * i32(STEP_W1_BYTES) + i32(mm * 1024))
+            w_up_delta = i32(inter_dim * w1_k_row_b)
+            ws_up_delta = i32((inter_dim // 32) * ch1 * 256)
+
+            def _slice_bases(col_base: int, n_j: int):
+                n_p = n_j // 2
+                wcb = [
+                    uni(
+                        (
+                            i32(col_base)
+                            + w * i32(32)
+                            + i32((8 * (j // 2) + (j % 2)) * 16)
+                        )
+                        * i32(w1_k_row_b)
+                    )
+                    for j in range(n_j)
+                ]
+                wsb = [
+                    uni((i32(col_base // 32) + w + i32(p * 4)) * i32(ch1 * 256))
+                    for p in range(n_p)
+                ]
+                return wcb, wsb
+
+            def _ld_w1_frag(soff):
+                if const_expr(w8):
+                    lo = bld(rw1, v_l16b, soff, V4I, AUX_NONE)
+                    hi = bld(rw1, v_l16b, uni(soff + i32(1024)), V4I, AUX_NONE)
+                    return cat8(lo, hi)
                 return fx.Vector(bld(rw1, v_l16b, soff, V4I, AUX_NONE))
 
-            def ld_ws1_one(p, up_flag, step_i32, _wsb=ws_rb_bases):
-                base = _wsb[p] + (ws_up_delta if up_flag else i32(0))
-                soff = uni(base + step_i32 * i32(256))
-                return i32(bld(rws1, v_l4b, soff, T.i32, AUX_NONE))
-
-            # Wait for Step-0 X DMA + W_g(0,0) + ws_g(0), leaving W_g(0,1) + ws_u(0) in flight!
-            # When h_res_lds=False and sl_idx>0, previous slice's H flush stores are also in flight
-            # (newest in FIFO after next-slice preload was issued before epilogue).
-            rocdl.sched_barrier(0)
-            wait_vm(
-                n_j
-                + n_p
-                + (
-                    0
-                    if (h_res_lds or sl_idx == 0)
-                    else ((2 if is_fp8_h else 1) * (slices[sl_idx - 1][1] // 2))
-                )
-            )
-            wait_lgkm0()
-            gpu.barrier()
-            rocdl.sched_barrier(0)
-
-            def run_k_step(
-                step_i32,
-                ag,
-                au,
-                wr0,
-                wr1,
-                wsg,
-                wsu,
-                has_next: bool,
-                _nj=n_j,
-                _np=n_p,
-                _ld_w=ld_w1_one,
-                _ld_ws=ld_ws1_one,
-            ):
-                """Execute one BK=256 step (G0 -> G1 -> U1 -> U0) with paced VMEM."""
-                parity = uni(step_i32 & i32(1))
-                slot_off = parity * i32(panel_b)
-                nxt_step = step_i32 + i32(1)
-                nxt_parity = i32(1) - parity
-
-                xs_pair = fx.Vector(
-                    lds_ld(L, i32(OFF_XS) + step_i32 * i32(512) + lane * i32(8), V2I, 8)
-                )
-                xs = (i32(xs_pair[0]), i32(xs_pair[1]))
-
-                # Helper to pace a list of VMEM thunks evenly across MFMAs
-                def _run_phase(
-                    cur_acc,
-                    cur_w,
-                    cur_ws,
-                    mm,
-                    reuse_xh,
-                    xh_in,
-                    vmem_thunks,
-                    keep_xh,
-                ):
-                    n_v = len(vmem_thunks)
-                    total_m = N_M_GROUPS * _nj
-                    out_v = [None] * n_v
-                    xh_out = list(xh_in) if keep_xh else [None] * N_M_GROUPS
-
-                    if const_expr(keep_xh and not reuse_xh):
-                        # G1 (mm=1): issue all 4 groups' LDS reads up front, keep for U1!
-                        for g_i in range_constexpr(N_M_GROUPS):
-                            xh_out[g_i] = rd_x_frag(slot_off, g_i, mm)
-                    elif const_expr(not reuse_xh):
-                        # G0 / U0 (mm=0): 2-slot ping-pong x_cur / x_nxt hides ds_read under MFMAs
-                        x_nxt = rd_x_frag(slot_off, 0, mm)
-
-                    m_idx = 0
-                    for g_i in range_constexpr(N_M_GROUPS):
-                        if const_expr(reuse_xh):
-                            x_cur = xh_in[g_i]
-                        elif const_expr(keep_xh):
-                            x_cur = xh_out[g_i]
-                        else:
-                            x_cur = x_nxt
-                            if const_expr(g_i + 1 < N_M_GROUPS):
-                                x_nxt = rd_x_frag(slot_off, g_i + 1, mm)
-                                rocdl.sched_dsrd(2 if is_fp8_a else 1)
-
-                        osb = 2 * mm + (g_i & 1)
-                        xs_g = xs[g_i // 2]
-                        for j in range_constexpr(_nj):
-                            idx = j * N_M_GROUPS + g_i
-                            osa = 2 * mm + (j & 1)
-                            cur_acc[idx] = mfma(
-                                cur_w[j],
-                                x_cur,
-                                cur_acc[idx],
-                                cur_ws[j // 2],
-                                xs_g,
-                                b8=is_fp8_a,
-                                opa=osa,
-                                opb=osb,
-                            )
-                            s_lo = (m_idx * n_v) // total_m
-                            s_hi = ((m_idx + 1) * n_v) // total_m
-                            if const_expr(n_v > 0):
-                                rocdl.sched_mfma(1)
-                                if const_expr(s_hi > s_lo):
-                                    for s_i in range_constexpr(s_lo, s_hi):
-                                        out_v[s_i] = vmem_thunks[s_i]()
-                                        rocdl.sched_vmem(1)
-                            m_idx += 1
-                    return cur_acc, xh_out, out_v
-
-                # --- Phase 0: G0 (mm=0) -> issues X_dma(s+1) + W_u(s, 1) ---
-                th_p0 = []
-                if const_expr(has_next):
-                    soff_xn = nxt_step * i32(step_x_bytes)
-                    sbase_xn = (
-                        L
-                        + i32(OFF_X)
-                        + nxt_parity * i32(panel_b)
-                        + w * i32(n_x_dma * 1024)
-                    )
-                    for b_idx in range_constexpr(n_x_dma):
-                        th_p0.append(
-                            lambda b=b_idx, sb=sbase_xn, sx=soff_xn: dma16(
-                                sb + i32(b * 1024), rx, v_x_dma[b], sx
-                            )
-                        )
-                for j in range_constexpr(_nj):
-                    th_p0.append(lambda j_=j: _ld_w(j_, 1, step_i32, 1))
-                ag, _, out_p0 = _run_phase(
-                    ag, wr0, wsg, 0, False, [None] * N_M_GROUPS, th_p0, False
-                )
-                wr2 = out_p0[n_x_dma if has_next else 0 :]
+            def _preload_slice_step0(col_base: int, n_j: int):
+                n_p = n_j // 2
+                wcb, wsb = _slice_bases(col_base, n_j)
+                issue_x_dma(i32(0), i32(0))
                 rocdl.sched_barrier(0)
-                wait_vm(len(th_p0))
-
-                # --- Phase 1: G1 (mm=1) -> issues W_u(s, 0) + ws_g(s+1) ---
-                # Keep all 4 x_half groups in VGPRs across G1->U1 when FP4 (16 VGPRs);
-                # for FP8 (32 VGPRs), 2-slot ping-pong x_cur/x_nxt saves 16 VGPRs at peak
-                # while hiding ds_read_b128 completely under the 512-cycle MFMA phases.
-                reuse_mm1 = not is_fp8_a
-                th_p1 = [(lambda j_=j: _ld_w(j_, 1, step_i32, 0)) for j in range(_nj)]
-                if const_expr(has_next):
-                    for p_i in range_constexpr(_np):
-                        th_p1.append(lambda p_=p_i: _ld_ws(p_, 0, nxt_step))
-                ag, xh_saved, out_p1 = _run_phase(
-                    ag, wr1, wsg, 1, False, [None] * N_M_GROUPS, th_p1, reuse_mm1
-                )
-                wr0_new = out_p1[:_nj]
-                wsg_next = out_p1[_nj:] if has_next else wsg
+                wg0 = [_ld_w1_frag(wcb[j]) for j in range(n_j)]
+                wsg0 = [
+                    i32(bld(rws1, v_l4b, wsb[p], T.i32, AUX_NONE)) for p in range(n_p)
+                ]
                 rocdl.sched_barrier(0)
-                wait_vm(len(th_p1))
+                wg1 = [_ld_w1_frag(uni(wcb[j] + i32(w1_mm_b))) for j in range(n_j)]
+                wsu0 = [
+                    i32(bld(rws1, v_l4b, uni(wsb[p] + ws_up_delta), T.i32, AUX_NONE))
+                    for p in range(n_p)
+                ]
+                return wcb, wsb, wg0, wsg0, wg1, wsu0
 
-                # --- Phase 2: U1 (mm=1) -> issues W_g(s+1, 0) ---
-                th_p2 = (
-                    [(lambda j_=j: _ld_w(j_, 0, nxt_step, 0)) for j in range(_nj)]
-                    if has_next
-                    else []
-                )
-                au, _, out_p2 = _run_phase(
-                    au, wr2, wsu, 1, reuse_mm1, xh_saved, th_p2, False
-                )
-                wr1_new = out_p2 if has_next else wr1
-                rocdl.sched_barrier(0)
-                wait_vm(len(th_p2))
-
-                # --- Phase 3: U0 (mm=0) -> issues W_g(s+1, 1) + ws_u(s+1) ---
-                th_p3 = []
-                if const_expr(has_next):
-                    for j in range_constexpr(_nj):
-                        th_p3.append(lambda j_=j: _ld_w(j_, 0, nxt_step, 1))
-                    for p_i in range_constexpr(_np):
-                        th_p3.append(lambda p_=p_i: _ld_ws(p_, 1, nxt_step))
-                au, _, out_p3 = _run_phase(
-                    au, wr0_new, wsu, 0, False, [None] * N_M_GROUPS, th_p3, False
-                )
-                wr2_new = out_p3[:_nj] if has_next else wr2
-                wsu_next = out_p3[_nj:] if has_next else wsu
-                rocdl.sched_barrier(0)
-                if const_expr(has_next):
-                    wait_vm(len(th_p3))
-                    wait_lgkm0()
-                    gpu.barrier()
-                    rocdl.sched_barrier(0)
-                return ag, au, wr1_new, wr2_new, wsg_next, wsu_next
-
-            # Rolled K-loop for steps 0 .. n_steps - 2 (all have has_next=True)
-            init_st = [zero] * (2 * n_acc) + w0_g0 + w0_g1 + ws0_g + ws0_u
-            for step_, st in range(i32(0), i32(n_steps - 1), i32(1), init=init_st):
-                step = i32(step_)
-                ag = list(st[0:n_acc])
-                au = list(st[n_acc : 2 * n_acc])
-                o0 = 2 * n_acc
-                wr0 = list(st[o0 : o0 + n_j])
-                wr1 = list(st[o0 + n_j : o0 + 2 * n_j])
-                wsg = list(st[o0 + 2 * n_j : o0 + 2 * n_j + n_p])
-                wsu = list(st[o0 + 2 * n_j + n_p : o0 + 2 * n_j + 2 * n_p])
-                ag, au, wr0, wr1, wsg, wsu = run_k_step(
-                    step, ag, au, wr0, wr1, wsg, wsu, True
-                )
-                res_k = yield (ag + au + wr0 + wr1 + wsg + wsu)
-
-            # Peeled final step (n_steps - 1, has_next=False -> 0 wasted prefetches)
-            o0 = 2 * n_acc
-            ag = list(res_k[0:n_acc])
-            au = list(res_k[n_acc : 2 * n_acc])
-            wr0 = list(res_k[o0 : o0 + n_j])
-            wr1 = list(res_k[o0 + n_j : o0 + 2 * n_j])
-            wsg = list(res_k[o0 + 2 * n_j : o0 + 2 * n_j + n_p])
-            wsu = list(res_k[o0 + 2 * n_j + n_p : o0 + 2 * n_j + 2 * n_p])
-            ag, au, _, _, _, _ = run_k_step(
-                i32(n_steps - 1), ag, au, wr0, wr1, wsg, wsu, False
+            # Launch Slice-0 Step-0 X DMA + W1 prologue BEFORE packing X_scale so all 3 fly in parallel!
+            cur_wcb, cur_wsb, cur_wg0, cur_wsg0, cur_wg1, cur_wsu0 = (
+                _preload_slice_step0(g1_slices[0][0], g1_slices[0][1])
             )
 
-            # Prefetch NEXT slice's Step-0 X DMA + W1 prologue BEFORE this slice's activation
-            # epilogue (~1000-cycle shadow hides cold HBM latency for free!)
-            if const_expr(sl_idx + 1 < len(slices)):
-                wait_lgkm0()
-                gpu.barrier()
-                cur_wcb, cur_wsb, cur_wg0, cur_wsg0, cur_wg1, cur_wsu0 = (
-                    _preload_slice_step0(slices[sl_idx + 1][0], slices[sl_idx + 1][1])
-                )
+            # Pack loaded X_scale vectors into OFF_XS while Slice-0 X DMA + W1 prologue fly
+            for xs_i in range_constexpr(len(xs_loads)):
+                lin, ch, rg, r16, v0, v1 = xs_loads[xs_i]
+                if lin < i32(n_xs_pairs):
+                    for h in range_constexpr(xs_steps_per_chunk):
+                        a_lo = i32(v0[2 * h])
+                        a_hi = i32(v0[2 * h + 1])
+                        b_lo = i32(v1[2 * h])
+                        b_hi = i32(v1[2 * h + 1])
+                        s_idx = ch * i32(xs_steps_per_chunk) + i32(h)
+                        for k in range_constexpr(4):
+                            sel_k = i32(((4 + k) << 8) | k)
+                            p0 = i32(rocdl.perm_b32(b_lo, a_lo, sel_k))
+                            p1 = i32(rocdl.perm_b32(b_hi, a_hi, sel_k))
+                            word = i32(rocdl.perm_b32(p1, p0, i32(0x05040100)))
+                            lds_off = (
+                                i32(OFF_XS)
+                                + s_idx * i32(512)
+                                + (i32(k * 16) + r16) * i32(8)
+                                + rg * i32(4)
+                            )
+                            lds_st(L, lds_off, word)
 
-            # ---- Slice epilogue: activation + 1x32 MXFP4/MXFP8 requant -> OFF_H & OFF_HSS ----
-            hss_wr_lane = (w * i32(16) + l16) * i32(4)
-            if const_expr(is_fp8_h):
-                l16_m7 = l16 & i32(7)
-                hq_wr_base = [
-                    l16 * i32(128)
-                    + (((w * i32(2) + i32(jj)) ^ l16_m7) * i32(16))
-                    + kgrp * i32(4)
-                    for jj in range(2)
+            # Initialize OFF_HSS to 0x7F7F7F7F for odd n_kb so unused upper scale bytes are deterministic
+            if const_expr(n_kb % 2 == 1):
+                hss_dw = hss_tbytes // 4
+                for r_i in range_constexpr(0, hss_dw, THREADS_PER_CTA):
+                    idx = tid + i32(r_i)
+                    if idx < i32(hss_dw):
+                        lds_st(L, i32(OFF_HSS) + idx * i32(4), i32(0x7F7F7F7F))
+
+            # Precompute bank-conflict-free swizzled LDS X-read base offsets
+            if const_expr(is_fp8_a):
+                x_lrd = [
+                    L
+                    + i32(OFF_X)
+                    + l16 * i32(256)
+                    + ((i32(8 * mm + 4 * part) ^ (kgrp ^ l16)) * i32(16))
+                    for mm in range(2)
+                    for part in range(2)
                 ]
             else:
-                hq_wr_base = (
-                    l16 * i32(64)
-                    + ((w ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
-                    + kgrp * i32(2)
+                l16_m7 = l16 & i32(7)
+                x_lrd = [
+                    L
+                    + i32(OFF_X)
+                    + l16 * i32(128)
+                    + (((i32(4 * mm) + kgrp) ^ l16_m7) * i32(16))
+                    for mm in range(2)
+                ]
+
+            def rd_x_frag(slot_byte_off, gi, mm):
+                if const_expr(is_fp8_a):
+                    off = slot_byte_off + i32(gi * 4096)
+                    lo = lds_ld(x_lrd[2 * mm], off, V4I, 16)
+                    hi = lds_ld(x_lrd[2 * mm + 1], off, V4I, 16)
+                    return cat8(lo, hi)
+                off = slot_byte_off + i32(gi * 2048)
+                return lds_ld(x_lrd[mm], off, V4I, 16)
+
+            # ---- Wide G1 slice loop (BN=256 main passes + 128 remainder pass) ----
+            zero = fx.full(4, 0.0, fx.Float32)
+
+            for sl_idx in range_constexpr(len(g1_slices)):
+                col_base, n_j = g1_slices[sl_idx]
+                n_p = n_j // 2
+                kb_base = col_base // 128
+                n_acc = n_j * N_M_GROUPS
+
+                w_col_bases = cur_wcb
+                ws_rb_bases = cur_wsb
+                w0_g0, ws0_g, w0_g1, ws0_u = cur_wg0, cur_wsg0, cur_wg1, cur_wsu0
+
+                def ld_w1_part(j, up_flag, step_i32, mm, part, _wcb=w_col_bases):
+                    base = _wcb[j] + (w_up_delta if up_flag else i32(0))
+                    soff = uni(
+                        base
+                        + step_i32 * i32(w1_step_b)
+                        + i32(mm * w1_mm_b + part * 1024)
+                    )
+                    return fx.Vector(bld(rw1, v_l16b, soff, V4I, AUX_NONE))
+
+                def ld_ws1_one(p, up_flag, step_i32, _wsb=ws_rb_bases):
+                    base = _wsb[p] + (ws_up_delta if up_flag else i32(0))
+                    soff = uni(base + step_i32 * i32(256))
+                    return i32(bld(rws1, v_l4b, soff, T.i32, AUX_NONE))
+
+                def _append_w_thunks(
+                    th_list, up_flag, step_i32, mm, _ldp=ld_w1_part, _nj=n_j
+                ):
+                    for j in range_constexpr(_nj):
+                        if const_expr(w8):
+                            th_list.append(
+                                lambda j_=j, u_=up_flag, s_=step_i32, m_=mm: _ldp(
+                                    j_, u_, s_, m_, 0
+                                )
+                            )
+                            th_list.append(
+                                lambda j_=j, u_=up_flag, s_=step_i32, m_=mm: _ldp(
+                                    j_, u_, s_, m_, 1
+                                )
+                            )
+                        else:
+                            th_list.append(
+                                lambda j_=j, u_=up_flag, s_=step_i32, m_=mm: _ldp(
+                                    j_, u_, s_, m_, 0
+                                )
+                            )
+
+                def _pack_w_out(out_slice, _nj=n_j):
+                    if const_expr(w8):
+                        return [
+                            cat8(out_slice[2 * j], out_slice[2 * j + 1])
+                            for j in range(_nj)
+                        ]
+                    return list(out_slice)
+
+                # Wait for Step-0 X DMA + W_g(0,0) + ws_g(0), leaving W_g(0,1) + ws_u(0) in flight!
+                rocdl.sched_barrier(0)
+                wait_vm(
+                    vm_per_w * n_j
+                    + n_p
+                    + (
+                        0
+                        if (h_res_lds or sl_idx == 0)
+                        else ((2 if is_fp8_h else 1) * (g1_slices[sl_idx - 1][1] // 2))
+                    )
                 )
-
-            for p in range_constexpr(n_p):
-                kb = kb_base + p
-                act_vals = []
-                ams = []
-                for g_i in range_constexpr(N_M_GROUPS):
-                    g0_v = fx.Vector(ag[(2 * p) * N_M_GROUPS + g_i])
-                    g1_v = fx.Vector(ag[(2 * p + 1) * N_M_GROUPS + g_i])
-                    u0_v = fx.Vector(au[(2 * p) * N_M_GROUPS + g_i])
-                    u1_v = fx.Vector(au[(2 * p + 1) * N_M_GROUPS + g_i])
-                    gs_8 = [fx.Float32(g0_v[i_]) for i_ in range(4)] + [
-                        fx.Float32(g1_v[i_]) for i_ in range(4)
-                    ]
-                    us_8 = [fx.Float32(u0_v[i_]) for i_ in range(4)] + [
-                        fx.Float32(u1_v[i_]) for i_ in range(4)
-                    ]
-                    hv = _act_batch_fast(
-                        gs_8,
-                        us_8,
-                        act=act,
-                        swiglu_limit=swiglu_limit,
-                        situ_beta=situ_beta,
-                        situ_linear_beta=situ_linear_beta,
-                    )
-                    act_vals.append(hv)
-                    ams.append(amax(hv))
-
-                ams = _group32_amax_4(ams)
-
-                for g_i in range_constexpr(N_M_GROUPS):
-                    e8, qscale = _safe_e8m0_from_amax(
-                        ams[g_i], max_norm=448.0 if is_fp8_h else 6.0
-                    )
-                    if kgrp == i32(0):
-                        hss_off = (
-                            OFF_HSS
-                            + ((g_i // 2) * sn8_d + (kb // 2)) * 256
-                            + 2 * (kb % 2)
-                            + (g_i % 2)
-                        )
-                        lds_st(L, i32(hss_off) + hss_wr_lane, fx.Int8(e8), align=1)
-
-                    hv = act_vals[g_i]
-                    if const_expr(is_fp8_h):
-                        for jj in range_constexpr(2):
-                            pk32 = fp8x4_pack(hv[4 * jj : 4 * jj + 4], qscale)
-                            lds_st(
-                                L,
-                                i32(OFF_H + p * 8192 + g_i * 2048) + hq_wr_base[jj],
-                                pk32,
-                                align=4,
-                            )
-                    else:
-                        h_kb_off = (kb if h_res_lds else p) * 4096
-                        for jj in range_constexpr(2):
-                            pk16 = fx.Int16(
-                                fp4_pack(hv[4 * jj : 4 * jj + 4], qscale) & i32(0xFFFF)
-                            )
-                            lds_st(
-                                L,
-                                i32(OFF_H + h_kb_off + g_i * 1024 + jj * 8)
-                                + hq_wr_base,
-                                pk16,
-                                align=2,
-                            )
-
-            # Flush per-slice OFF_H when H is not resident across all slices (fp8 or huge I)
-            if const_expr(not h_res_lds):
                 wait_lgkm0()
                 gpu.barrier()
+                rocdl.sched_barrier(0)
+
+                def run_k_step(
+                    step_i32,
+                    ag,
+                    au,
+                    wr0,
+                    wr1,
+                    wsg,
+                    wsu,
+                    has_next: bool,
+                    _nj=n_j,
+                    _np=n_p,
+                    _app_w=_append_w_thunks,
+                    _pck_w=_pack_w_out,
+                    _ld_ws=ld_ws1_one,
+                ):
+                    """Execute one BK=256 step (G0 -> G1 -> U1 -> U0) with paced VMEM."""
+                    parity = uni(step_i32 & i32(1))
+                    slot_off = parity * i32(panel_b)
+                    nxt_step = step_i32 + i32(1)
+                    nxt_parity = i32(1) - parity
+
+                    xs_pair = fx.Vector(
+                        lds_ld(
+                            L, i32(OFF_XS) + step_i32 * i32(512) + lane * i32(8), V2I, 8
+                        )
+                    )
+                    xs = (i32(xs_pair[0]), i32(xs_pair[1]))
+
+                    def _run_phase(
+                        cur_acc,
+                        cur_w,
+                        cur_ws,
+                        mm,
+                        reuse_xh,
+                        xh_in,
+                        vmem_thunks,
+                        keep_xh,
+                    ):
+                        n_v = len(vmem_thunks)
+                        total_m = N_M_GROUPS * _nj
+                        out_v = [None] * n_v
+                        xh_out = list(xh_in) if keep_xh else [None] * N_M_GROUPS
+
+                        if const_expr(keep_xh and not reuse_xh):
+                            for g_i in range_constexpr(N_M_GROUPS):
+                                xh_out[g_i] = rd_x_frag(slot_off, g_i, mm)
+                        elif const_expr(not reuse_xh):
+                            x_nxt = rd_x_frag(slot_off, 0, mm)
+
+                        m_idx = 0
+                        for g_i in range_constexpr(N_M_GROUPS):
+                            if const_expr(reuse_xh):
+                                x_cur = xh_in[g_i]
+                            elif const_expr(keep_xh):
+                                x_cur = xh_out[g_i]
+                            else:
+                                x_cur = x_nxt
+                                if const_expr(g_i + 1 < N_M_GROUPS):
+                                    x_nxt = rd_x_frag(slot_off, g_i + 1, mm)
+                                    rocdl.sched_dsrd(2 if is_fp8_a else 1)
+
+                            osb = 2 * mm + (g_i & 1)
+                            xs_g = xs[g_i // 2]
+                            for j in range_constexpr(_nj):
+                                idx = j * N_M_GROUPS + g_i
+                                osa = 2 * mm + (j & 1)
+                                cur_acc[idx] = mfma(
+                                    cur_w[j],
+                                    x_cur,
+                                    cur_acc[idx],
+                                    cur_ws[j // 2],
+                                    xs_g,
+                                    b8=is_fp8_a,
+                                    opa=osa,
+                                    opb=osb,
+                                    a8=w8,
+                                )
+                                s_lo = (m_idx * n_v) // total_m
+                                s_hi = ((m_idx + 1) * n_v) // total_m
+                                if const_expr(n_v > 0):
+                                    rocdl.sched_mfma(1)
+                                    if const_expr(s_hi > s_lo):
+                                        for s_i in range_constexpr(s_lo, s_hi):
+                                            out_v[s_i] = vmem_thunks[s_i]()
+                                            rocdl.sched_vmem(1)
+                                m_idx += 1
+                        return cur_acc, xh_out, out_v
+
+                    # --- Phase 0: G0 (mm=0) -> issues X_dma(s+1) + W_u(s, 1) ---
+                    th_p0 = []
+                    if const_expr(has_next):
+                        soff_xn = nxt_step * i32(step_x_bytes)
+                        sbase_xn = (
+                            L
+                            + i32(OFF_X)
+                            + nxt_parity * i32(panel_b)
+                            + w * i32(n_x_dma * 1024)
+                        )
+                        for b_idx in range_constexpr(n_x_dma):
+                            th_p0.append(
+                                lambda b=b_idx, sb=sbase_xn, sx=soff_xn: dma16(
+                                    sb + i32(b * 1024), rx, v_x_dma[b], sx
+                                )
+                            )
+                    _app_w(th_p0, 1, step_i32, 1)
+                    ag, _, out_p0 = _run_phase(
+                        ag, wr0, wsg, 0, False, [None] * N_M_GROUPS, th_p0, False
+                    )
+                    wr2 = _pck_w(out_p0[n_x_dma if has_next else 0 :])
+                    rocdl.sched_barrier(0)
+                    wait_vm(len(th_p0))
+
+                    # --- Phase 1: G1 (mm=1) -> issues W_u(s, 0) + ws_g(s+1) ---
+                    reuse_mm1 = not is_fp8_a
+                    th_p1 = []
+                    _app_w(th_p1, 1, step_i32, 0)
+                    if const_expr(has_next):
+                        for p_i in range_constexpr(_np):
+                            th_p1.append(lambda p_=p_i: _ld_ws(p_, 0, nxt_step))
+                    ag, xh_saved, out_p1 = _run_phase(
+                        ag, wr1, wsg, 1, False, [None] * N_M_GROUPS, th_p1, reuse_mm1
+                    )
+                    nw_v = vm_per_w * _nj
+                    wr0_new = _pck_w(out_p1[:nw_v])
+                    wsg_next = out_p1[nw_v:] if has_next else wsg
+                    rocdl.sched_barrier(0)
+                    wait_vm(len(th_p1))
+
+                    # --- Phase 2: U1 (mm=1) -> issues W_g(s+1, 0) ---
+                    th_p2 = []
+                    if const_expr(has_next):
+                        _app_w(th_p2, 0, nxt_step, 0)
+                    au, _, out_p2 = _run_phase(
+                        au, wr2, wsu, 1, reuse_mm1, xh_saved, th_p2, False
+                    )
+                    wr1_new = _pck_w(out_p2) if has_next else wr1
+                    rocdl.sched_barrier(0)
+                    wait_vm(len(th_p2))
+
+                    # --- Phase 3: U0 (mm=0) -> issues W_g(s+1, 1) + ws_u(s+1) ---
+                    th_p3 = []
+                    if const_expr(has_next):
+                        _app_w(th_p3, 0, nxt_step, 1)
+                        for p_i in range_constexpr(_np):
+                            th_p3.append(lambda p_=p_i: _ld_ws(p_, 1, nxt_step))
+                    au, _, out_p3 = _run_phase(
+                        au, wr0_new, wsu, 0, False, [None] * N_M_GROUPS, th_p3, False
+                    )
+                    wr2_new = _pck_w(out_p3[:nw_v]) if has_next else wr2
+                    wsu_next = out_p3[nw_v:] if has_next else wsu
+                    rocdl.sched_barrier(0)
+                    if const_expr(has_next):
+                        wait_vm(len(th_p3))
+                        wait_lgkm0()
+                        gpu.barrier()
+                        rocdl.sched_barrier(0)
+                    return ag, au, wr1_new, wr2_new, wsg_next, wsu_next
+
+                # Rolled K-loop for steps 0 .. n_steps - 2 (all have has_next=True)
+                init_st = [zero] * (2 * n_acc) + w0_g0 + w0_g1 + ws0_g + ws0_u
+                for step_, st in range(i32(0), i32(n_steps - 1), i32(1), init=init_st):
+                    step = i32(step_)
+                    ag = list(st[0:n_acc])
+                    au = list(st[n_acc : 2 * n_acc])
+                    o0 = 2 * n_acc
+                    wr0 = list(st[o0 : o0 + n_j])
+                    wr1 = list(st[o0 + n_j : o0 + 2 * n_j])
+                    wsg = list(st[o0 + 2 * n_j : o0 + 2 * n_j + n_p])
+                    wsu = list(st[o0 + 2 * n_j + n_p : o0 + 2 * n_j + 2 * n_p])
+                    ag, au, wr0, wr1, wsg, wsu = run_k_step(
+                        step, ag, au, wr0, wr1, wsg, wsu, True
+                    )
+                    res_k = yield (ag + au + wr0 + wr1 + wsg + wsu)
+
+                # Peeled final step (n_steps - 1, has_next=False -> 0 wasted prefetches)
+                o0 = 2 * n_acc
+                ag = list(res_k[0:n_acc])
+                au = list(res_k[n_acc : 2 * n_acc])
+                wr0 = list(res_k[o0 : o0 + n_j])
+                wr1 = list(res_k[o0 + n_j : o0 + 2 * n_j])
+                wsg = list(res_k[o0 + 2 * n_j : o0 + 2 * n_j + n_p])
+                wsu = list(res_k[o0 + 2 * n_j + n_p : o0 + 2 * n_j + 2 * n_p])
+                ag, au, _, _, _, _ = run_k_step(
+                    i32(n_steps - 1), ag, au, wr0, wr1, wsg, wsu, False
+                )
+
+                # Prefetch NEXT slice's Step-0 X DMA + W1 prologue BEFORE epilogue
+                if const_expr(sl_idx + 1 < len(g1_slices)):
+                    wait_lgkm0()
+                    gpu.barrier()
+                    cur_wcb, cur_wsb, cur_wg0, cur_wsg0, cur_wg1, cur_wsu0 = (
+                        _preload_slice_step0(
+                            g1_slices[sl_idx + 1][0], g1_slices[sl_idx + 1][1]
+                        )
+                    )
+
+                # ---- Slice epilogue: activation + 1x32 MXFP4/MXFP8 requant -> OFF_H & OFF_HSS ----
+                hss_wr_lane = (w * i32(16) + l16) * i32(4)
                 if const_expr(is_fp8_h):
                     l16_m7 = l16 & i32(7)
-                    rd_lo = w * i32(2048) + l16 * i32(128) + ((kgrp ^ l16_m7) * i32(16))
-                    rd_hi = (
-                        w * i32(2048)
-                        + l16 * i32(128)
-                        + (((i32(4) + kgrp) ^ l16_m7) * i32(16))
-                    )
-                    for p in range_constexpr(n_p):
-                        kb = kb_base + p
-                        v_lo = lds_ld(L, i32(OFF_H + p * 8192) + rd_lo, V4I, 16)
-                        v_hi = lds_ld(L, i32(OFF_H + p * 8192) + rd_hi, V4I, 16)
-                        soff_hq = uni(i32(kb * 8192) + w * i32(2048))
-                        bst(v_lo, rhq_tile, v_l16b, soff_hq, AUX_SC1)
-                        bst(v_hi, rhq_tile, v_l16b, soff_hq + i32(1024), AUX_SC1)
+                    hq_wr_base = [
+                        l16 * i32(128)
+                        + (((w * i32(2) + i32(jj)) ^ l16_m7) * i32(16))
+                        + kgrp * i32(4)
+                        for jj in range(2)
+                    ]
                 else:
-                    rd_fp4 = (
-                        w * i32(1024)
-                        + l16 * i32(64)
-                        + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
+                    hq_wr_base = (
+                        l16 * i32(64)
+                        + ((w ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
+                        + kgrp * i32(2)
                     )
-                    for p in range_constexpr(n_p):
-                        kb = kb_base + p
-                        v_f4 = lds_ld(L, i32(OFF_H + p * 4096) + rd_fp4, V4I, 16)
-                        soff_hq = uni(i32(kb * 4096) + w * i32(1024))
-                        bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
 
-        # Publish OFF_H and OFF_HSS across all 4 waves, then flush global H / H_ss
-        wait_lgkm0()
-        gpu.barrier()
-
-        if const_expr(h_res_lds):
-            rd_fp4 = (
-                w * i32(1024)
-                + l16 * i32(64)
-                + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
-            )
-            for kb in range_constexpr(n_kb):
-                v_f4 = lds_ld(L, i32(OFF_H + kb * 4096) + rd_fp4, V4I, 16)
-                soff_hq = uni(i32(kb * 4096) + w * i32(1024))
-                bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
-
-        hss_v4_cnt = hss_tbytes // 16
-        for r_i in range_constexpr(0, hss_v4_cnt, THREADS_PER_CTA):
-            idx = tid + i32(r_i)
-            if idx < i32(hss_v4_cnt):
-                vhss = lds_ld(L, i32(OFF_HSS) + idx * i32(16), V4I, 16)
-                bst(vhss, rhss_tile, idx * i32(16), 0, AUX_SC1)
-
-        # When h_res_lds=True (FP4 H), leave H+H_ss MALL stores in flight into g2_wins[0] so
-        # g2_wins[0]'s OFF_H/OFF_HSS LDS reads and Turn-0 W2 loads overlap the store drain!
-        if const_expr(not h_res_lds):
-            wait_vm(0)
-            gpu.barrier()
-            if const_expr(publish_hrdy):  # noqa: SIM102
-                if uni(tid.shrui(i32(6))) == i32(0):  # noqa: SIM102
-                    if (tid & i32(63)) == i32(0):
-                        g_st_agent_rel(
-                            ctrl_ptr
-                            + fx.Int64((i32(ctrl_layout.hrdy_base) + tile) * i32(4)),
-                            i32(1),
+                for p in range_constexpr(n_p):
+                    kb = kb_base + p
+                    act_vals = []
+                    ams = []
+                    for g_i in range_constexpr(N_M_GROUPS):
+                        g0_v = fx.Vector(ag[(2 * p) * N_M_GROUPS + g_i])
+                        g1_v = fx.Vector(ag[(2 * p + 1) * N_M_GROUPS + g_i])
+                        u0_v = fx.Vector(au[(2 * p) * N_M_GROUPS + g_i])
+                        u1_v = fx.Vector(au[(2 * p + 1) * N_M_GROUPS + g_i])
+                        gs_8 = [fx.Float32(g0_v[i_]) for i_ in range(4)] + [
+                            fx.Float32(g1_v[i_]) for i_ in range(4)
+                        ]
+                        us_8 = [fx.Float32(u0_v[i_]) for i_ in range(4)] + [
+                            fx.Float32(u1_v[i_]) for i_ in range(4)
+                        ]
+                        hv = _act_batch_fast(
+                            gs_8,
+                            us_8,
+                            act=act,
+                            swiglu_limit=swiglu_limit,
+                            situ_beta=situ_beta,
+                            situ_linear_beta=situ_linear_beta,
                         )
+                        if const_expr(not is_fp8_h):
+                            # Match two-stage bf16 intermediate rounding (critical for
+                            # clamped SwiGLU values sitting at 55.9996 vs 56.0 = 3.5*16).
+                            hv = [
+                                fx.Float32(v).to(fx.BFloat16).to(fx.Float32) for v in hv
+                            ]
+                        act_vals.append(hv)
+                        ams.append(amax(hv))
+
+                    ams = _group32_amax_4(ams)
+
+                    for g_i in range_constexpr(N_M_GROUPS):
+                        e8, qscale = _safe_e8m0_from_amax(
+                            ams[g_i], max_norm=448.0 if is_fp8_h else 6.0
+                        )
+                        if kgrp == i32(0):
+                            hss_off = (
+                                OFF_HSS
+                                + ((g_i // 2) * sn8_d + (kb // 2)) * 256
+                                + 2 * (kb % 2)
+                                + (g_i % 2)
+                            )
+                            lds_st(L, i32(hss_off) + hss_wr_lane, fx.Int8(e8), align=1)
+
+                        hv = act_vals[g_i]
+                        if const_expr(is_fp8_h):
+                            for jj in range_constexpr(2):
+                                pk32 = fp8x4_pack(hv[4 * jj : 4 * jj + 4], qscale)
+                                lds_st(
+                                    L,
+                                    i32(OFF_H + p * 8192 + g_i * 2048) + hq_wr_base[jj],
+                                    pk32,
+                                    align=4,
+                                )
+                        else:
+                            h_kb_off = (kb if h_res_lds else p) * 4096
+                            for jj in range_constexpr(2):
+                                pk16 = fx.Int16(
+                                    fp4_pack(hv[4 * jj : 4 * jj + 4], qscale)
+                                    & i32(0xFFFF)
+                                )
+                                lds_st(
+                                    L,
+                                    i32(OFF_H + h_kb_off + g_i * 1024 + jj * 8)
+                                    + hq_wr_base,
+                                    pk16,
+                                    align=2,
+                                )
+
+                # Flush per-slice OFF_H when H is not resident across all slices
+                if const_expr(not h_res_lds):
+                    wait_lgkm0()
+                    gpu.barrier()
+                    if const_expr(is_fp8_h):
+                        l16_m7 = l16 & i32(7)
+                        rd_lo = (
+                            w * i32(2048) + l16 * i32(128) + ((kgrp ^ l16_m7) * i32(16))
+                        )
+                        rd_hi = (
+                            w * i32(2048)
+                            + l16 * i32(128)
+                            + (((i32(4) + kgrp) ^ l16_m7) * i32(16))
+                        )
+                        for p in range_constexpr(n_p):
+                            kb = kb_base + p
+                            v_lo = lds_ld(L, i32(OFF_H + p * 8192) + rd_lo, V4I, 16)
+                            v_hi = lds_ld(L, i32(OFF_H + p * 8192) + rd_hi, V4I, 16)
+                            soff_hq = uni(i32(kb * 8192) + w * i32(2048))
+                            bst(v_lo, rhq_tile, v_l16b, soff_hq, AUX_SC1)
+                            bst(v_hi, rhq_tile, v_l16b, soff_hq + i32(1024), AUX_SC1)
+                    else:
+                        rd_fp4 = (
+                            w * i32(1024)
+                            + l16 * i32(64)
+                            + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
+                        )
+                        for p in range_constexpr(n_p):
+                            kb = kb_base + p
+                            v_f4 = lds_ld(L, i32(OFF_H + p * 4096) + rd_fp4, V4I, 16)
+                            soff_hq = uni(i32(kb * 4096) + w * i32(1024))
+                            bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
+
+            # Publish OFF_H and OFF_HSS across all 4 waves, then flush global H / H_ss
+            wait_lgkm0()
+            gpu.barrier()
+
+            if const_expr(h_res_lds):
+                rd_fp4 = (
+                    w * i32(1024)
+                    + l16 * i32(64)
+                    + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
+                )
+                for kb in range_constexpr(n_kb):
+                    v_f4 = lds_ld(L, i32(OFF_H + kb * 4096) + rd_fp4, V4I, 16)
+                    soff_hq = uni(i32(kb * 4096) + w * i32(1024))
+                    bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
+
+            hss_v4_cnt = hss_tbytes // 16
+            for r_i in range_constexpr(0, hss_v4_cnt, THREADS_PER_CTA):
+                idx = tid + i32(r_i)
+                if idx < i32(hss_v4_cnt):
+                    vhss = lds_ld(L, i32(OFF_HSS) + idx * i32(16), V4I, 16)
+                    bst(vhss, rhss_tile, idx * i32(16), 0, AUX_SC1)
+
+            if const_expr(not h_res_lds):
+                wait_vm(0)
+                gpu.barrier()
+                if const_expr(publish_hrdy):  # noqa: SIM102
+                    if uni(tid.shrui(i32(6))) == i32(0):  # noqa: SIM102
+                        if (tid & i32(63)) == i32(0):
+                            g_st_agent_rel(
+                                ctrl_ptr
+                                + fx.Int64(
+                                    (i32(ctrl_layout.hrdy_base) + tile) * i32(4)
+                                ),
+                                i32(1),
+                            )
+
+        return g1_tile
+
+    g1_tile = make_g1_tile(w8=False)
+    g1_tile_w8 = make_g1_tile(w8=True) if sh8 else None
 
     # ---- GEMM2 Window (BN=256/turn) + Coalesced P8 Relay + Tile-Batched 128-bit S8 ----
 
@@ -1300,6 +1387,7 @@ def build_bigm_v2_producers(
         d_win: int,
         h_from_lds: bool,
         publish_hrdy_deferred: bool = False,
+        w8: bool = False,
     ):
         n_turns = d_win // G2_TURN_N
         n_t = 4  # 64 cols / wave
@@ -1311,12 +1399,15 @@ def build_bigm_v2_producers(
         s8_pitch = lds_layout.s8_lds_pitch(d_win)
         use_lds_h = h_from_lds and h_res_lds
         # Full-turn double-buffered W2 for n_kb <= 3 FP4 (768-cy prefetch shadow across 48 MFMAs)
-        full_turn_w2 = (not is_fp8_h) and (n_kb <= 3)
-        w2_col_off_bytes = col_off * (inter_dim // 2)
+        full_turn_w2 = (not w8) and (not is_fp8_h) and (n_kb <= 3)
+        w2_k_row_b = inter_dim if w8 else (inter_dim // 2)
+        w2_row16_b = 16 * w2_k_row_b
+        w2_kb_b = 2048 if w8 else 1024
+        w2_col_off_bytes = col_off * w2_k_row_b
         w2s_col_off_bytes = (col_off // MX_SCALE_GROUP) * sn8_d * 256
-        w2_win_bytes = d_win * (inter_dim // 2)
+        w2_win_bytes = d_win * w2_k_row_b
         w2s_win_bytes = (d_win // MX_SCALE_GROUP) * sn8_d * 256
-        w2_turn_bytes = G2_TURN_N * (inter_dim // 2)
+        w2_turn_bytes = G2_TURN_N * w2_k_row_b
         w2s_turn_bytes = (G2_TURN_N // MX_SCALE_GROUP) * sn8_d * 256
 
         @flyc.jit
@@ -1351,18 +1442,28 @@ def build_bigm_v2_producers(
 
             rids = rsrc(ids_ptr)
             rrw = rsrc(rw_ptr)
-            rw2 = rsrc(
-                fx.Int64(w2_ptr)
-                + fx.Int64(expert) * fx.Int64(w2_expert_bytes)
-                + fx.Int64(w2_col_off_bytes),
-                w2_win_bytes,
-            )
-            rws2 = rsrc(
-                fx.Int64(w2s_ptr)
-                + fx.Int64(expert) * fx.Int64(w2s_expert_bytes)
-                + fx.Int64(w2s_col_off_bytes),
-                w2s_win_bytes,
-            )
+            if const_expr(w8):
+                rw2 = rsrc(
+                    fx.Int64(w2_ptr) + fx.Int64(w2_col_off_bytes),
+                    w2_win_bytes,
+                )
+                rws2 = rsrc(
+                    fx.Int64(w2s_ptr) + fx.Int64(w2s_col_off_bytes),
+                    w2s_win_bytes,
+                )
+            else:
+                rw2 = rsrc(
+                    fx.Int64(w2_ptr)
+                    + fx.Int64(expert) * fx.Int64(w2_expert_bytes)
+                    + fx.Int64(w2_col_off_bytes),
+                    w2_win_bytes,
+                )
+                rws2 = rsrc(
+                    fx.Int64(w2s_ptr)
+                    + fx.Int64(expert) * fx.Int64(w2s_expert_bytes)
+                    + fx.Int64(w2s_col_off_bytes),
+                    w2s_win_bytes,
+                )
             rhq_tile = rsrc(
                 fx.Int64(hq_ptr) + fx.Int64(tile) * fx.Int64(hq_tbytes),
                 hq_tbytes,
@@ -1436,16 +1537,24 @@ def build_bigm_v2_producers(
             )
 
             # W2 / W2_scale wave base offsets
-            w2_wave_base = uni(w * i32(n_t * w2_row16_bytes))
+            w2_wave_base = uni(w * i32(n_t * w2_row16_b))
             w2s_wave_base = uni(w * i32(n_q * sn8_d * 256))
 
-            def ld_w2_one(turn_i32, kb_idx, tt):
+            def ld_w2_part(turn_i32, kb_idx, tt, part=0):
                 soff = uni(
                     w2_wave_base
                     + turn_i32 * i32(w2_turn_bytes)
-                    + i32(tt * w2_row16_bytes + kb_idx * 1024)
+                    + i32(tt * w2_row16_b + kb_idx * w2_kb_b + part * 1024)
                 )
                 return fx.Vector(bld(rw2, v_l16b, soff, V4I, AUX_NONE))
+
+            def ld_w2_one(turn_i32, kb_idx, tt):
+                if const_expr(w8):
+                    return cat8(
+                        ld_w2_part(turn_i32, kb_idx, tt, 0),
+                        ld_w2_part(turn_i32, kb_idx, tt, 1),
+                    )
+                return ld_w2_part(turn_i32, kb_idx, tt, 0)
 
             def ld_ws2_one(turn_i32, c_idx, q_idx):
                 soff = uni(
@@ -1484,7 +1593,7 @@ def build_bigm_v2_producers(
             else:
                 w2_cur = [ld_w2_one(i32(0), 0, tt) for tt in range(n_t)]
                 ws2_cur = [ld_ws2_one(i32(0), 0, q_i) for q_i in range(n_q)]
-                n_w2_pro = n_t + n_q
+                n_w2_pro = (2 if w8 else 1) * n_t + n_q
             h_cur = None if const_expr(pin_h_regs) else ld_h_kb(0)
 
             if const_expr(publish_hrdy_deferred):
@@ -1646,11 +1755,23 @@ def build_bigm_v2_producers(
                                         )
                                     )
                             for tt in range_constexpr(n_t):
-                                th_v.append(
-                                    lambda tt_=tt, nt=nxt_t, nkb=nxt_kb: ld_w2_one(
-                                        nt, nkb, tt_
+                                if const_expr(w8):
+                                    th_v.append(
+                                        lambda tt_=tt, nt=nxt_t, nkb=nxt_kb: ld_w2_part(
+                                            nt, nkb, tt_, 0
+                                        )
                                     )
-                                )
+                                    th_v.append(
+                                        lambda tt_=tt, nt=nxt_t, nkb=nxt_kb: ld_w2_part(
+                                            nt, nkb, tt_, 1
+                                        )
+                                    )
+                                else:
+                                    th_v.append(
+                                        lambda tt_=tt, nt=nxt_t, nkb=nxt_kb: ld_w2_part(
+                                            nt, nkb, tt_, 0
+                                        )
+                                    )
                             if const_expr(not pin_h_regs and not use_lds_h):
                                 if const_expr(is_fp8_h):
                                     for gi in range_constexpr(N_M_GROUPS):
@@ -1716,6 +1837,7 @@ def build_bigm_v2_producers(
                                     b8=is_fp8_h,
                                     opa=osa,
                                     opb=osb,
+                                    a8=w8,
                                 )
                                 if const_expr(n_v > 0):
                                     rocdl.sched_mfma(1)
@@ -1743,8 +1865,15 @@ def build_bigm_v2_producers(
                             if const_expr(nxt_loads_ws):
                                 ws2_c = out_v[0:n_q]
                                 o_v = n_q
-                            w2_c = out_v[o_v : o_v + n_t]
-                            o_v += n_t
+                            if const_expr(w8):
+                                w2_c = [
+                                    cat8(out_v[o_v + 2 * tt], out_v[o_v + 2 * tt + 1])
+                                    for tt in range(n_t)
+                                ]
+                                o_v += 2 * n_t
+                            else:
+                                w2_c = out_v[o_v : o_v + n_t]
+                                o_v += n_t
                             if const_expr(not pin_h_regs):
                                 if const_expr(use_lds_h):
                                     h_c = ld_h_kb(nxt_kb)
@@ -1913,6 +2042,7 @@ def build_bigm_v2_producers(
 
     # Build one specialized G2 window emitter per window (win 0 consumes LDS H when resident)
     g2_wins = []
+    g2_wins_w8 = [] if sh8 else None
     col_cursor = 0
     for w_idx, w_width in enumerate(windows):
         g2_wins.append(
@@ -1922,8 +2052,22 @@ def build_bigm_v2_producers(
                 w_width,
                 h_from_lds=(w_idx == 0),
                 publish_hrdy_deferred=(w_idx == 0 and h_res_lds and len(windows) > 1),
+                w8=False,
             )
         )
+        if sh8:
+            g2_wins_w8.append(
+                make_g2_tile_win(
+                    w_idx,
+                    col_cursor,
+                    w_width,
+                    h_from_lds=(w_idx == 0),
+                    publish_hrdy_deferred=(
+                        w_idx == 0 and h_res_lds and len(windows) > 1
+                    ),
+                    w8=True,
+                )
+            )
         col_cursor += w_width
 
     return {
@@ -1931,6 +2075,8 @@ def build_bigm_v2_producers(
         "wait_tile_hrdy": wait_tile_hrdy,
         "g1_tile": g1_tile,
         "g2_wins": tuple(g2_wins),
+        "g1_tile_w8": g1_tile_w8,
+        "g2_wins_w8": tuple(g2_wins_w8) if sh8 else None,
     }
 
 
