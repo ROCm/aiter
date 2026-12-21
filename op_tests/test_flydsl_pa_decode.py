@@ -3226,6 +3226,41 @@ def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "kv_dtype, query_length, group, block_size, context, hint, early",
+    [
+        # Four FP8 M-tiles with 9+ tiles a task: next page ids ahead of V.
+        pytest.param(torch.float8_e4m3fn, 4, 16, 128, 131072, True, True, id="fp8"),
+        # The same bound when it is only a padded table's width: off (short
+        # live rows ran 2-4% slower with early page ids).
+        pytest.param(
+            torch.float8_e4m3fn, 4, 16, 128, 131072, False, False, id="fp8-table"
+        ),
+        # At most five tiles a task: off.
+        pytest.param(torch.float8_e4m3fn, 4, 16, 128, 16384, True, False, id="fp8-5"),
+        # BF16 keeps it on padded tables.
+        pytest.param(torch.bfloat16, 8, 8, 64, 131072, False, True, id="bf16-table"),
+    ],
+)
+def test_pa_decode_gfx950_pages_early(
+    monkeypatch, kv_dtype, query_length, group, block_size, context, hint, early
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        kv_dtype=kv_dtype,
+        query_length=query_length,
+        query_group_size=group,
+        block_size=block_size,
+        num_seqs=32,
+        work_capacity=512,
+        num_partitions=256,
+        max_context_length=context,
+        context_hint=hint,
+    )
+    assert traits.M_TILES >= 3 and key.pages_early == early
+    assert traits.PAGES_EARLY == early
+
+
+@pytest.mark.parametrize(
     "head_dim, kv_dtype, block_size, stream",
     [
         # Busy grids stream single M-tiles from 512 B K rows; BF16 D192's

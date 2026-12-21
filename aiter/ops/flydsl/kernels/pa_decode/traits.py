@@ -374,6 +374,7 @@ class PaDecodeSchedule:
         causal: bool = True,
         direct_output: bool = False,
         grid_slots: int | None = None,
+        context_hint: bool = True,
     ) -> PaDecodeSchedule:
         """Choose the existing policy from host-known grid and query bounds.
 
@@ -381,6 +382,10 @@ class PaDecodeSchedule:
         ``compile_pa_decode_tile``; this is their one conversion to FlyDSL types.
         ``grid_slots`` (gfx950) is the plan slots a bounded call may launch; see
         ``gfx950_trims_grid``. It changes only the launch order.
+        ``context_hint=False`` (gfx950) says ``max_context_length`` is only the
+        block table's width, which bounds every row of a padded table whatever
+        its live length; rules that need short tasks to stay short then do
+        not apply (``pages_early``).
         """
         if isinstance(work_capacity, bool) or not isinstance(work_capacity, int):
             raise TypeError("work_capacity must be a positive int")
@@ -987,7 +992,10 @@ class PaDecodeSchedule:
         # gfx950 per-tensor FP8 and BF16 tiles of three or more M-tiles load V
         # at the tile start; once a task can own many KV tiles they issue the
         # next tile's page ids ahead of that V (PaDecodeTraits.PAGES_EARLY).
-        # BF16 head-128 page-128 rows run the fused MTP tile instead.
+        # BF16 head-128 page-128 rows run the fused MTP tile instead. A bound
+        # that is only the table's width says nothing about the live rows:
+        # FP8 tasks of a few tiles ran 2-4% slower with early page ids
+        # (padded 131072-token tables, 8-32 rows of 256-4096 tokens).
         pages_early = False
         if (
             is_gfx950
@@ -999,6 +1007,7 @@ class PaDecodeSchedule:
             and not D256_PIPE
             and not single_tile_plan
             and max_context_length is not None
+            and (context_hint or kv_dtype == fx.BFloat16)
         ):
             task_context = (
                 min(max_context_length, window_tiles * KV_COMPUTE_BLOCK)

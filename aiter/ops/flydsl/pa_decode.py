@@ -1610,6 +1610,9 @@ def pa_decode(
             )
 
     schedule_context_length = int(max_blocks_per_seq) * int(block_size)
+    # Without a caller bound below the table's width (ATOM passes none, or the
+    # width itself), the schedule only knows the padded table: see select().
+    context_hint = False
     if max_context_length is not None:
         if (
             isinstance(max_context_length, bool)
@@ -1620,6 +1623,9 @@ def pa_decode(
                 "max_context_length must be a nonnegative host integer within "
                 "block-table capacity"
             )
+        context_hint = (
+            max_context_length + block_size - 1
+        ) // block_size < max_blocks_per_seq
         schedule_context_length = (
             (max_context_length + block_size - 1) // block_size * block_size
         )
@@ -1870,6 +1876,7 @@ def pa_decode(
             cluster_steps=cluster_steps,
             cluster_runs=cluster_runs,
             grid_slots=trim_slots,
+            context_hint=context_hint,
             **(
                 {
                     "quant_dtype": "mxfp8" if quant_mx else "fp8",
