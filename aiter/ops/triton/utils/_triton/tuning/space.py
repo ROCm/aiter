@@ -72,9 +72,10 @@ PEAKS = {
 }
 # CUs of a full device, when the planner cannot read them from the device
 DEFAULT_CU_NUM = {"gfx1250": 256, "gfx950": 256, "gfx942": 304}
-# A compute-bound shape sweeps large tiles, 2, 4 or 8 warps, low waves_per_eu and no split-K. The
-# M/N tile floor is halved while it leaves fewer tiles than the device has CUs. A shape below
-# RIDGE_MARGIN x the ridge is near compute bound: it keeps every BLOCK_SIZE_M and waves_per_eu.
+# A compute-bound shape sweeps large tiles, 2, 4 or 8 warps, low waves_per_eu, and split-K only
+# when the unsplit configs leave CUs idle. The M/N tile floor is halved while it leaves fewer
+# tiles than the device has CUs. A shape below RIDGE_MARGIN x the ridge is near compute bound:
+# it keeps every BLOCK_SIZE_M and waves_per_eu.
 RIDGE_MARGIN = 1.5
 COMPUTE_BOUND_MIN_BLOCK_MN = 128
 COMPUTE_BOUND_MIN_BLOCK_K = 32
@@ -209,18 +210,16 @@ def filter_by_shape(
     Block sizes above the next power of two of their dimension are dropped unless
     allow_oversized_tiles. K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
     elements. NUM_KSPLIT values that do not divide K are always dropped. bound is bound_class:
-    a compute-bound shape keeps only large tiles, 2, 4 or 8 warps, low waves_per_eu and no
-    split-K (min_block_mn is its M/N tile floor); a near compute-bound shape keeps every
-    BLOCK_SIZE_M and waves_per_eu; a memory-bound shape keeps at most
-    MEMORY_BOUND_MAX_NUM_WARPS warps.
+    a compute-bound shape keeps only large tiles, 2, 4 or 8 warps and low waves_per_eu
+    (min_block_mn is its M/N tile floor; drop_split_k decides split-K later); a near
+    compute-bound shape keeps every BLOCK_SIZE_M and waves_per_eu; a memory-bound shape keeps
+    at most MEMORY_BOUND_MAX_NUM_WARPS warps.
     """
     name = ALIASES.get(key, key)
     compute_rules = bound in ("compute", "near compute")
     kept = values
     if name == "NUM_KSPLIT":
         kept = [v for v in values if shape["K"] % v == 0]
-        if compute_rules:
-            kept = [v for v in kept if v == 1]
     elif name in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"):
         if name == "BLOCK_SIZE_M" and backend == "gluon":
             # gluon tiles start at 16 rows
@@ -382,6 +381,17 @@ def drop_few_tiles(shape, configs, spec, backend):
     return [config for config, n in zip(configs, tiles) if n >= need]
 
 
+def drop_split_k(shape, configs, spec, backend, device_cu_num):
+    """Compute-bound rule: drop the split-K configs when an unsplit config has a workgroup for
+    every CU. A shape whose legal unsplit tiles cannot fill the device keeps its split-K configs.
+    """
+    unsplit = [config for config in configs if config.get("NUM_KSPLIT", 1) == 1]
+    if not unsplit:
+        return configs
+    most_tiles = max(num_tiles(shape, config, spec, backend) for config in unsplit)
+    return unsplit if most_tiles >= device_cu_num else configs
+
+
 def compute_bound_min_block_mn(shape, device_cu_num):
     """COMPUTE_BOUND_MIN_BLOCK_MN, halved while the tiles at that size cannot fill the CUs."""
     floor = COMPUTE_BOUND_MIN_BLOCK_MN
@@ -393,7 +403,16 @@ def compute_bound_min_block_mn(shape, device_cu_num):
     return floor
 
 
-def prune(shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound):
+def prune(
+    shape,
+    candidate_lists,
+    spec,
+    arch,
+    backend,
+    kernel_should_skip,
+    bound,
+    device_cu_num,
+):
     """The configs of all candidate combinations that no rule rejects, and the count per rule."""
     keys = list(candidate_lists)
     configs = []
@@ -402,6 +421,7 @@ def prune(shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound
         "LDS": 0,
         "registers": 0,
         "kernel rules": 0,
+        "split-K": 0,
         "shallow NUM_BUFFERS": 0,
         "too few tiles": 0,
     }
@@ -421,7 +441,11 @@ def prune(shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound
             continue
         configs.append(config)
 
-    # the memory-bound rules compare configs with each other, so they run last
+    # the bound rules below compare configs with each other, so they run last
+    if bound in ("compute", "near compute"):
+        kept = drop_split_k(shape, configs, spec, backend, device_cu_num)
+        skipped["split-K"] = len(configs) - len(kept)
+        configs = kept
     if bound == "memory":
         kept = drop_shallow_buffers(shape, configs, spec, backend)
         skipped["shallow NUM_BUFFERS"] = len(configs) - len(kept)
@@ -462,7 +486,7 @@ def build_space(
                 )
             candidate_lists[key] = key_values
         configs, skipped = prune(
-            shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound
+            shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound, cus
         )
         if configs or not skipped["kernel rules"]:
             break
