@@ -31,7 +31,6 @@ from flydsl.expr.typing import T
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
 from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
     _any_missing,
-    _dpp_sum,
     _load_tagged,
     _store_tagged,
     _tag,
@@ -86,13 +85,16 @@ class OneShotAttnResEpilogue:
         # one epoch-tagged NV-word slot per (row, part); rows up to the grid's token count
         self.max_rows = self.grid // self.split
         self.xchg_bytes = self.max_rows * self.split * self.nv * 8
-        self.lds_bytes = (self.n_waves * WAVE + WAVE) * 4
+        self.ncol = self.n_cand + 2  # the candidates, then cw as two bf16 columns (hi, lo)
+        assert self.ncol <= 16
+        self.lds_bytes = (self.n_waves * 256 + WAVE) * 4 + self.n_waves * WAVE * self.ncol * 16
         self.tag = f"_ar{self.nvb}"
 
         @fx.struct
         class _Shared:
-            part: fx.Array[fx.Float32, self.n_waves * WAVE, 16]
+            part: fx.Array[fx.Float32, self.n_waves * 256, 16]
             tot: fx.Array[fx.Float32, WAVE, 16]
+            xpose: fx.Array[fx.Int32, self.n_waves * WAVE * self.ncol * ATOM_I32, 16]
 
         self._shared = _Shared
 
@@ -130,6 +132,10 @@ class _BoundAttnRes:
         sh = fx.SharedAllocator().allocate(epi._shared).peek()
         self.part = sh.part.ptr
         self.tot = sh.tot.ptr
+        self.xp = sh.xpose.ptr
+        self.g_mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.BFloat16))
+        self.g_ab = fx.make_rmem_tensor(8, fx.BFloat16)
+        self.g_c = fx.make_rmem_tensor(4, fx.Float32)
         self.wave = tid // fx.Int32(WAVE)
         self.lane = tid % fx.Int32(WAVE)
 
@@ -184,23 +190,55 @@ class _BoundAttnRes:
         cw = self._load_f32x8(self.cw_ptr, e0)
         ow = self._load_f32x8(self.ow_ptr, e0)
 
-        def _hsum(v):
-            acc = v[0]
-            for e in range_constexpr(1, ATOM_ELEMS):
-                acc = acc + v[e]
-            return acc
-
-        vals = [_hsum(c * cw) for c in cand] + [_hsum(cand[i] * cand[j]) for i, j in epi.pairs]
-        # per value: sum over the wave, then over the workgroup's waves through LDS; value v ends in lane v
-        mine = fx.Float32(0.0)
-        for v in range_constexpr(epi.nv):
-            s = _dpp_sum(vals[v])
-            mine = (self.lane == fx.Int32(v)).select(s, mine)
-        self.part[self.wave * fx.Int32(WAVE) + self.lane] = mine
+        # Gram and dots on the matrix core, as the decode kernel builds them: X = [B_0 .. B_{N-1}, cw_hi, cw_lo] as
+        # bf16 columns staged through this wave's LDS so lane l feeds column l % 16 of 4 atoms; C += X^T X over the
+        # wave's 64 x 8 elements, 16 steps of a 16x16x32 bf16 MFMA
+        ncol = epi.ncol
+        xrow = ncol * ATOM_I32
+        xbase = (self.wave * fx.Int32(WAVE * ncol) + self.lane * fx.Int32(ncol)) * fx.Int32(ATOM_I32)
+        mcol = (self.lane % fx.Int32(16)) % fx.Int32(ncol)
+        rbase = (
+            self.wave * fx.Int32(WAVE * ncol) + (self.lane // fx.Int32(16)) * fx.Int32(ncol) + mcol
+        ) * fx.Int32(ATOM_I32)
+        raws = [fx.Vector(atom_f32_to_bf16(c)) for c in bank] + [fx.Vector(pre_i32)]
+        cwh = fx.Vector(atom_f32_to_bf16(cw))
+        cwl = fx.Vector(atom_f32_to_bf16(cw - atom_bf16_to_f32(cwh)))
+        for c_, r_ in enumerate(raws + [cwh, cwl]):
+            fx.ptr_store(r_, self.xp + fx.Int64(xbase + fx.Int32(c_ * ATOM_I32)))
+        gacc = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
+        for t_ in range_constexpr(WAVE // 4):
+            xa = fx.Vector(
+                fx.ptr_load(self.xp + fx.Int64(rbase + fx.Int32(t_ * 4 * xrow)), T.vec(4, T.i32))
+            ).bitcast(fx.BFloat16)
+            self.g_ab.store(xa)
+            self.g_c.store(fx.Vector(gacc))
+            fx.mma_atom_call(self.g_mma, self.g_c, self.g_ab, self.g_ab, self.g_c)
+            gacc = self.g_c.load()
+        gvec = fx.Vector(gacc)
+        for r_ in range_constexpr(4):
+            gi = (fx.Int32(4) * (self.lane // fx.Int32(16)) + fx.Int32(r_)) * fx.Int32(16) + self.lane % fx.Int32(16)
+            fx.ptr_store(fx.Float32(gvec[r_]), self.part + fx.Int64(self.wave * fx.Int32(256) + gi))
         fgpu.barrier()
-        wg = fx.Float32(self.part[self.lane])
-        for w in range_constexpr(1, epi.n_waves):
-            wg = wg + fx.Float32(self.part[fx.Int32(w * WAVE) + self.lane])
+        # lane v takes value v: a dot (C[v][N] + C[v][N + 1]) or a Gram entry C[i][j]
+        n = epi.n_cand
+        i1 = fx.Int32(0)
+        i2 = fx.Int32(0)
+        for v in range_constexpr(epi.nv):
+            if v < n:
+                a1, a2 = v * 16 + n, v * 16 + n + 1
+            else:
+                i, j = epi.pairs[v - n]
+                a1, a2 = i * 16 + j, -1
+            hit = self.lane == fx.Int32(v)
+            i1 = hit.select(fx.Int32(a1), i1)
+            i2 = hit.select(fx.Int32(a2), i2)
+        has2 = i2 >= fx.Int32(0)
+        i2c = has2.select(i2, fx.Int32(0))
+        wg = fx.Float32(0.0)
+        for w in range_constexpr(epi.n_waves):
+            wg = wg + fx.Float32(self.part[fx.Int32(w * 256) + i1]) + has2.select(
+                fx.Float32(self.part[fx.Int32(w * 256) + i2c]), fx.Float32(0.0)
+            )
         # exchange with the row's other workgroups: slot (row, part) holds NV tagged words
         lane_c = (self.lane < fx.Int32(epi.nv)).select(self.lane, fx.Int32(0))
         row_base = self.xchg_ptr + fx.Int64(row) * fx.Int64(epi.split * epi.nv * 8)
