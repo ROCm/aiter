@@ -34,7 +34,12 @@ from aiter.ops.mega_mhc import (
     prepare_mega_mhc,
 )
 from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
-from aiter.test_common import benchmark, device_memory_profiling, run_perftest
+from aiter.test_common import (
+    benchmark,
+    device_memory_profiling,
+    get_test_iters,
+    run_perftest,
+)
 
 # rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sinkhorn_repeat
 ARGS = (1e-6, 1e-6, 1e-6, 2.0, 20)
@@ -688,6 +693,7 @@ def main():
         parser.error("tokens must be nonnegative")
     if any(not 0 < h <= 65536 or h % 32 for h in args.hidden):
         parser.error("hidden size must be a multiple of 32 in [32, 65536]")
+    args.check_only = args.check_only or get_test_iters() == 1
     if not args.check_only and args.iters < 2:
         parser.error("iters must be at least 2 (the first sample is warmup)")
     if not torch.cuda.is_available():

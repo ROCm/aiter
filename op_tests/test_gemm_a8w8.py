@@ -19,7 +19,13 @@ from aiter.jit.core import AITER_CONFIGS, get_module
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
-from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
+from aiter.test_common import (
+    assertAllclose,
+    benchmark,
+    checkAllclose,
+    get_test_iters,
+    run_perftest,
+)
 from aiter.utility.fp4_utils import e8m0_to_f32
 
 try:
@@ -34,24 +40,17 @@ from unittest import mock
 
 import pandas as pd
 
+
 # pd.set_option('display.max_rows', 200)
 # pd.set_option('display.max_columns', 100)
 # pd.set_option('display.width', 1000)
-# Direct performance runs keep the original repetition count. Standard CI
-# overrides this for correctness sweeps in .github/scripts/aiter_test.sh.
-TEST_NUM_ITERS = int(os.environ.get("AITER_GEMM_TEST_ITERS", "100"))
-if TEST_NUM_ITERS < 1:
-    raise ValueError("AITER_GEMM_TEST_ITERS must be at least 1")
-aiter.logger.info("gemm_a8w8 benchmark iterations: %d", TEST_NUM_ITERS)
-
-
 def gemm_perftest(func):
     """One iteration checks correctness; larger budgets retain profiler timing."""
 
     @wraps(func)
     def wrapper(*args, benchmark_iters=None, **kwargs):
-        num_iters = TEST_NUM_ITERS if benchmark_iters is None else benchmark_iters
-        if num_iters == 1:
+        num_iters = benchmark_iters or (1 if args.ci else 100)
+        if num_iters == 1 and get_test_iters() is None:
             return func(*args, **kwargs), None
         return run_perftest(func, *args, num_iters=num_iters, **kwargs)
 
@@ -1189,8 +1188,8 @@ def _iter_flydsl_csv_cases(compare_hipblaslt=False):
     for _, row in rows.iterrows():
         q_dtype = dtypes.fp8 if "float8" in str(row["q_dtype_w"]) else dtypes.i8
         kernel = (str(row["kernelName"]), str(row["q_dtype_w"]))
-        bpreshuffle_iters = TEST_NUM_ITERS
-        if TEST_NUM_ITERS == 1 and kernel not in profiled_kernels:
+        bpreshuffle_iters = None
+        if args.ci and get_test_iters() is None and kernel not in profiled_kernels:
             # Preserve a latency sample for every configuration while checking
             # all remaining shapes once, without profiler/rotating-buffer work.
             bpreshuffle_iters = 10
@@ -1358,6 +1357,11 @@ parser.add_argument(
 )
 
 
+parser.add_argument(
+    "--ci",
+    action="store_true",
+    help="In timed CI runs, sample one shape per tuned kernel configuration.",
+)
 args = parser.parse_args()
 
 run_int8_4wave_ci_correctness()

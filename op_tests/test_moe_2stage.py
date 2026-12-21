@@ -56,7 +56,12 @@ from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import benchmark, checkAllclose, full_test_matrix, run_perftest
+
+if __package__:
+    from op_tests._ref.moe import quantize_blockscale_weight
+else:
+    from _ref.moe import quantize_blockscale_weight
 from aiter.utility import fp4_utils
 
 try:
@@ -96,16 +101,12 @@ _STANDARD_MOE_2STAGE_TOKENS = [1, 16, 32, 64, 128, 256, 1024, 4096]
 # The default script behavior must keep the historical full sweep. CI can opt
 # into the reduced representative-token standard profile, while the explicit
 # "full" profile preserves the parsed CLI arguments unchanged.
-AITER_MOE_2STAGE_CI_PROFILE = os.environ.get(
-    "AITER_MOE_2STAGE_CI_PROFILE", "default"
-).lower()
-
-if AITER_MOE_2STAGE_CI_PROFILE == "standard":
-    logger.info("moe_2stage active CI profile: standard")
-elif AITER_MOE_2STAGE_CI_PROFILE == "full":
-    logger.info("moe_2stage active CI profile: full")
-else:
-    logger.info("moe_2stage active CI profile: default")
+ci_profile = (
+    "full"
+    if full_test_matrix()
+    else os.environ.get("AITER_MOE_2STAGE_CI_PROFILE", "default").lower()
+)
+aiter.logger.info("moe_2stage active CI profile: %s", ci_profile)
 
 torch.int4 = getattr(torch, "int4", torch.uint32)
 torch.set_default_device("cuda")
@@ -1062,7 +1063,6 @@ parser.add_argument(
 
 args = parser.parse_args()
 
-ci_profile = os.environ.get("AITER_MOE_2STAGE_CI_PROFILE", "default").lower()
 if ci_profile == "standard":
     # Standard CI keeps the representative-token sweep but must not disable the
     # FlyDSL/Opus CSV validation path; that would silently weaken the check. It
@@ -1425,7 +1425,7 @@ def _iter_kernel_cover_cases(cases):
     _csv_case_kernels) is still validated, but once instead of at every
     token/shape row that selects it. The case loop pulls one case at a time and
     records the kernels of each case that ran before pulling the next. The full
-    per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full (the nightly /
+    per-row validation runs with AITER_FULL_MATRIX=1 (the nightly /
     workflow_dispatch MI35X job), so the filter is only used on gfx950.
     """
     validated = unvalidated = dropped = 0
@@ -3753,30 +3753,15 @@ def test_swiglu_mxfp4_untagged_layout_dispatch():
     )
 
 
-def _quant_blockscale_weight(w):
-    e, n, k = w.shape
-    blocks = w.view(e, n // 128, 128, k // 128, 128).permute(0, 1, 3, 2, 4).contiguous()
-    q, scale = aiter.pertoken_quant(
-        blocks.view(e, -1, 128 * 128), quant_dtype=dtypes.fp8
-    )
-    q = (
-        q.view(e, n // 128, k // 128, 128, 128)
-        .permute(0, 1, 3, 2, 4)
-        .contiguous()
-        .view_as(w)
-    )
-    return q, scale.view(e, n // 128, k // 128)
-
-
 @benchmark()
 def test_blockscale_swiglu_limit(token, swiglu_limit):
     model_dim, inter_dim, experts, topk = 256, 256, 8, 2
     torch.manual_seed(token)
     x = torch.randn(token, model_dim, dtype=dtypes.bf16)
-    w1, s1 = _quant_blockscale_weight(
+    w1, s1 = quantize_blockscale_weight(
         torch.randn(experts, 2 * inter_dim, model_dim, dtype=dtypes.bf16) * 0.5
     )
-    w2, s2 = _quant_blockscale_weight(
+    w2, s2 = quantize_blockscale_weight(
         torch.randn(experts, model_dim, inter_dim, dtype=dtypes.bf16) / inter_dim**0.5
     )
     router = torch.randn(token, experts, dtype=dtypes.bf16)

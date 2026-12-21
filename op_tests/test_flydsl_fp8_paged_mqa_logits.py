@@ -39,6 +39,11 @@ from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
+if __package__:
+    from op_tests._ref.metrics import calc_diff
+else:
+    from _ref.metrics import calc_diff
+
 torch.set_default_device("cuda")
 
 SUPPORTED_GFX = ["gfx950", "gfx1250"]
@@ -65,12 +70,6 @@ try:
     )
 except ImportError:
     deepgemm_fp8_paged_mqa_logits = None
-
-
-def calc_diff(x, y):
-    x, y = x.double(), y.double()
-    denominator = (x * x + y * y).sum()
-    return 1 - 2 * (x * y).sum() / denominator
 
 
 def kv_cache_cast_to_fp8(x, fp8_dtype):

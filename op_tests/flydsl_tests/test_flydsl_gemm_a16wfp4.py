@@ -19,7 +19,7 @@ from aiter.ops.flydsl.gemm_a16wfp4 import (
     flydsl_gemm_a16wfp4,
     prepare_gemm_a16wfp4_weight,
 )
-from aiter.test_common import run_perftest
+from aiter.test_common import get_test_iters, run_perftest
 from aiter.utility import fp4_utils
 
 _SKIP = pytest.mark.skipif(
@@ -135,7 +135,7 @@ def test_kimi_k3_microbench(m: int, n: int, k: int):
         f"k_wave={cfg.k_wave} wpe={cfg.waves_per_eu}: "
         f"{us:.2f} us, {tflops:.2f} TFLOPS, {tb_s:.2f} TB/s"
     )
-    assert us > 0
+    assert get_test_iters() == 1 or us > 0
 
 
 @_SKIP

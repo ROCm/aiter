@@ -5,15 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiter.dist.device_communicators import communicator_cuda
 from aiter.dist.device_communicators.communicator_cuda import CudaCommunicator
 
 
 @pytest.fixture(autouse=True)
 def avoid_distributed_rank_lookup(monkeypatch):
-    monkeypatch.setattr(
-        "aiter.dist.device_communicators.communicator_cuda.is_global_first_rank",
-        lambda: False,
-    )
+    monkeypatch.setattr(communicator_cuda, "is_global_first_rank", lambda: False)
 
 
 def make_communicator(*, use_all2all: bool = True) -> CudaCommunicator:

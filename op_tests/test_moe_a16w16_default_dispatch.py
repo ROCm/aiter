@@ -36,8 +36,12 @@ from aiter.fused_moe import (
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.moe_op import ck_moe_stage2_fwd
-from aiter.ops.quant import pertoken_quant
 from aiter.ops.shuffle import shuffle_weight
+
+if __package__:
+    from op_tests._ref.moe import quantize_moe_weight
+else:
+    from _ref.moe import quantize_moe_weight
 
 _ROCM = torch.cuda.is_available() and bool(torch.version.hip)
 _ARCH = torch.cuda.get_device_properties(0).gcnArchName if _ROCM else ""
@@ -119,17 +123,6 @@ def test_qwen_mtp_tp2_ep1_default_dispatch(tokens):
     _check_moe(tokens, 2560, 320, 512, 10, None, torch.bfloat16)
 
 
-def _quantized_weight(weight, quant_type, quant_dtype):
-    # per_Tensor is one scale per expert. per_Token is one scale per row.
-    source = (
-        weight.view(weight.shape[0], -1)
-        if quant_type == QuantType.per_Tensor
-        else weight
-    )
-    quantized, scale = pertoken_quant(source, quant_dtype=quant_dtype)
-    return quantized.view(weight.shape), scale
-
-
 def _rows(scale, rows):
     # torch_moe applies one scale per weight row.
     if scale.ndim == 2:
@@ -157,8 +150,8 @@ def _gfx950_fp8_inputs(inter_dim, quant_type, quant_dtype=aiter_dtypes.fp8):
         torch.randn(tokens, experts, device="cuda"), dim=-1
     ).topk(topk, dim=-1)
     ids = ids.to(torch.int32)
-    w1q, w1_scale = _quantized_weight(w1, quant_type, quant_dtype)
-    w2q, w2_scale = _quantized_weight(w2, quant_type, quant_dtype)
+    w1q, w1_scale = quantize_moe_weight(w1, quant_type, quant_dtype)
+    w2q, w2_scale = quantize_moe_weight(w2, quant_type, quant_dtype)
     return hidden, w1q, w2q, w1_scale, w2_scale, weights, ids
 
 

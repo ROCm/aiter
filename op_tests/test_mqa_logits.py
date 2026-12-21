@@ -25,6 +25,11 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
+if __package__:
+    from op_tests._ref.metrics import calc_diff
+else:
+    from _ref.metrics import calc_diff
+
 torch.set_default_device("cuda")
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
@@ -71,11 +76,6 @@ def run_torch(inp):
         )
         out[s:e] = logits.masked_fill(~inside, float("-inf"))
     return out
-
-
-def calc_diff(x, y):
-    x, y = x.double(), y.double()
-    return float(1 - 2 * (x * y).sum() / (x * x + y * y).sum())
 
 
 def launch_args(inp):

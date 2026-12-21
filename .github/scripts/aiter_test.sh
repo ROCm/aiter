@@ -123,6 +123,7 @@ fi
 echo "Running ${sharded_files[@]} in shard $SHARD_IDX of $SHARD_TOTAL."
 echo "Using CLANG_TOOLCHAIN_PROGRAM_TIMEOUT=${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT}" | tee -a latest_test.log
 echo "Using GPU_ARCHS=${GPU_ARCHS:-native}" | tee -a latest_test.log
+echo "Using AITER_TEST_ITERS=${AITER_TEST_ITERS:-default} AITER_FULL_MATRIX=${AITER_FULL_MATRIX:-0}" | tee -a latest_test.log
 
 for file in "${sharded_files[@]}"; do
     # Print a clear separator and test file name for readability
@@ -145,14 +146,12 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
+            # The script entry points are benchmarks. Run the correctness cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
-            # This suite checks correctness across thousands of tuned shapes.
-            # Check every shape once; the suite also times one shape per CSV
-            # kernel configuration. Dedicated runs can retain 100 iterations.
-            test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
+            test_cmd=(timeout 60m python3 "$file" --ci)
             ;;
         op_tests/test_gemm_group32_interface.py)
             # pytest-style with no __main__, so direct execution would only
@@ -180,18 +179,6 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        tests/test_*.py)
-            # The focused regression suite is pytest-style with no runnable
-            # __main__, so `python3 "$file"` would exit 0 without executing a
-            # case. Dispatch it through pytest, which exits non-zero (5) when
-            # no tests are collected, so an empty run cannot report success.
-            test_cmd=(timeout 60m python3 -m pytest -q "$file")
-            ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
-            # These files contain pytest-style test functions and intentionally
-            # have no script entry point; direct execution would only import them.
-            test_cmd=(timeout 60m python3 -m pytest -q "$file")
-            ;;
         op_tests/cpp/test_pa_decode_gluon_aot.py)
             # Compile the Gluon PA AOT path (D256 and padded D192) and check its
             # width guards; the 144-case accuracy sweep stays a manual run.
@@ -207,9 +194,8 @@ for file in "${sharded_files[@]}"; do
             # opt-in perf sweep that exits 0 without running anything by default.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_mla_nvfp4.py|op_tests/test_mla_nvfp4_decode_prep.py)
-            # The test cases are pytest functions; test_mla_nvfp4.py has no script
-            # entry point and the decode prep's is a benchmark. Both skip off gfx1250.
+        op_tests/test_mla_nvfp4_decode_prep.py)
+            # The script entry point is a benchmark. Run the correctness cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/multigpu_tests/bench_mega_moe.py)
@@ -369,11 +355,11 @@ for file in "${sharded_files[@]}"; do
             test_cmd=(timeout 60m python3 "$file")
             ;;
         op_tests/test_moe_2stage.py)
-            if [[ "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+            if [[ "${AITER_FULL_MATRIX:-0}" == "1" ]]; then
                 {
                     echo "Running $file with the FULL MoE CI profile (nightly/on-demand): entire dtype/quant/token/activation sweep"
                 } | tee -a latest_test.log
-                test_cmd=(timeout 75m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
+                test_cmd=(timeout 75m python3 "$file")
             else
                 {
                     echo "Running $file with the standard MoE CI profile: representative token sweep, every tuned CSV kernel validated once"
@@ -381,9 +367,24 @@ for file in "${sharded_files[@]}"; do
                 test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
             fi
             ;;
+        op_tests/multigpu_tests/*)
+            # Preserve the existing launch mode for the separate multi-GPU suite.
+            ;;
+        *)
+            if runner=$(python3 .github/scripts/op_test_runner.py "$file"); then
+                if [[ "$runner" == "pytest" ]]; then
+                    echo "Running $file with pytest" | tee -a latest_test.log
+                    test_cmd=(timeout 60m python3 -m pytest -q -rs "$file")
+                fi
+            else
+                testFailed=true
+                failedFiles+=("$file (no test entry point)")
+                continue
+            fi
+            ;;
     esac
     tee_targets=("latest_test.log")
-    if [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+    if [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_FULL_MATRIX:-0}" == "1" ]]; then
         : > full_matrix.log
         tee_targets+=("full_matrix.log")
     fi
@@ -393,7 +394,7 @@ for file in "${sharded_files[@]}"; do
         status="❌ Test failed"
         testFailed=true
         failedFiles+=("$file")
-    elif [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]] \
+    elif [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_FULL_MATRIX:-0}" == "1" ]] \
          && ! python3 .github/scripts/check_moe_2stage_nonstrict_gate.py \
              --log full_matrix.log \
              --allowlist .github/scripts/moe_2stage_known_nonstrict_failures.csv; then

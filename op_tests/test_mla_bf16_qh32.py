@@ -19,7 +19,6 @@ import argparse
 import hashlib
 import itertools
 import json
-import statistics
 import time
 from contextlib import nullcontext
 from functools import partial
@@ -30,6 +29,7 @@ import torch
 import aiter
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.mla import get_meta_param, mla_decode_fwd
+from aiter.test_common import cuda_graph_time
 
 if __package__:
     from .test_mla import torch_mla_extend
@@ -155,36 +155,6 @@ def diff_metrics(reference, output):
         "max_abs_error": float(delta.abs().max()),
         "rmse": float(delta.square().mean().sqrt()),
         "cosine_difference": cos_diff,
-    }
-
-
-def graph_time(call, graph_calls=64, samples=21):
-    for _ in range(10):
-        call()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(graph_calls):
-            call()
-    # Warm GPU and graph; allocation, compilation and capture are excluded from timing.
-    for _ in range(20):
-        graph.replay()
-    torch.cuda.synchronize()
-    timings = []
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    for _ in range(samples):
-        start.record()
-        graph.replay()
-        end.record()
-        end.synchronize()
-        timings.append(start.elapsed_time(end) * 1000 / graph_calls)
-    del graph
-    return {
-        "median_us": statistics.median(timings),
-        "samples_us": timings,
-        "graph_calls": graph_calls,
-        "samples": samples,
     }
 
 
@@ -335,7 +305,7 @@ def main():
                 )
                 assert record["target_kernel_seen"], names
             if args.suite == "performance":
-                record["latency"] = graph_time(call)
+                record["latency"] = cuda_graph_time(call)
             tested += 1
             if (
                 not record["correctness"]["passed"]
