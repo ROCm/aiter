@@ -114,24 +114,51 @@ class Stage2ScatterContext:
     # signature of ``flydsl_grouped_gemm_a8w4_masked``; it runs the fused
     # dispatch + GEMM1 stage-1 kernel instead. None keeps the default GEMM1.
     stage1_gemm1: object = None
+    # Actual source tokens in this step; unlike max_tokens_per_rank this is not
+    # arena capacity. The live compact context restores it across the custom op.
+    source_token_count: int = 0
+    # Explicit BF16 physical storage ABI; origin route slots are unchanged.
+    # Zero selects slot-major storage. Nonzero selects N-panel-major.
+    combine_panel_elems: int = 0
 
     def __post_init__(self):
         if self.combine_quant_bits not in (0, 8, 4):
             raise ValueError(
                 f"combine_quant_bits must be 0, 8 or 4, got {self.combine_quant_bits}"
             )
+        if self.combine_panel_elems and (
+            self.combine_panel_elems != 256
+            or self.combine_quant_bits != 0
+            or self.slot_stride_bytes % (2 * self.combine_panel_elems)
+        ):
+            raise ValueError("BF16 combine panels must divide the logical slot pitch")
         if self.compact_row_gather and not self.compact_layout:
             raise ValueError("compact_row_gather requires compact_layout")
         if self.arena_handle < 0:
             raise ValueError("arena_handle must be non-negative")
         if self.combine_input_offset < 0:
             raise ValueError("combine_input_offset must be non-negative")
+        # fused_moe_'s custom-op schema rebuilds only the scalar scatter
+        # fields before the grouped helper restores the live compact context.
+        # Validate the dense pitch by its wire/arena geometry; compact_layout
+        # is not available at that intermediate construction boundary.
+        dense_ep4_bf16 = (
+            self.combine_quant_bits == 0
+            and self.world_size == 4
+            and self.max_tokens_per_rank >= 4096
+            and self.slot_stride_bytes == 14336
+        )
         if self.slot_stride_bytes <= 0 or (
-            self.slot_stride_bytes & (self.slot_stride_bytes - 1)
+            self.slot_stride_bytes & (self.slot_stride_bytes - 1) and not dense_ep4_bf16
         ):
-            raise ValueError("slot_stride_bytes must be a positive power of two")
+            raise ValueError(
+                "slot_stride_bytes must be a positive power of two or the "
+                "dense DSR1 EP4 BF16 pitch"
+            )
         if self.max_tokens_per_rank <= 0:
             raise ValueError("max_tokens_per_rank must be positive")
+        if not 0 <= self.source_token_count <= self.max_tokens_per_rank:
+            raise ValueError("source_token_count must fit max_tokens_per_rank")
         if self.world_size <= 0:
             raise ValueError("world_size must be positive")
         if (

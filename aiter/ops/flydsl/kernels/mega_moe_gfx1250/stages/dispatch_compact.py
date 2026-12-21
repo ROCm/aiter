@@ -97,6 +97,8 @@ def _compact_gemm_tiles(
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import _select_tdm_b_th
     from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_tdm_tiles
 
+    from ..s1f_ctl import s1f_prefill_config
+
     tile_m, m_warp, tile_m2, m_warp2, b_th = 64, 1, None, None, 0
     if config.dispatch_wire in ("fp4", "fp8"):
         csv_m = config.max_recv if recv_bound is None else int(recv_bound)
@@ -114,6 +116,19 @@ def _compact_gemm_tiles(
             quant_type=config.recipe.compute.quant_type,
             ep_fused=True,
         )
+        tuned = s1f_prefill_config(
+            hidden_dim=config.hidden_dim,
+            inter_dim=config.geometry.inter_dim,
+            experts_per_rank=config.experts_per_rank,
+            topk=config.topk,
+            world_size=config.world_size,
+            recv_bound=csv_m,
+            dispatch_wire=config.dispatch_wire,
+            stage1_fused=config.stage1_fused,
+            activation=config.recipe.compute.activation,
+        )
+        if tuned is not None:
+            tdm_kw.update(tuned)
         tile_m = tdm_kw.get("tile_m", tile_m)
         m_warp = tdm_kw.get("m_warp", m_warp)
         tile_m2 = tdm_kw.get("tile_m2", tile_m)
