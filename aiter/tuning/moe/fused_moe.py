@@ -104,6 +104,8 @@ from aiter.tuning.moe.inputs import (
     _ep_route,
     _ep_route_stats,
     _is_a8w4_g942,
+    _routed_experts,
+    _sparse_working_set,
     generate_asm_stage1,
     generate_data,
     generate_data_1stage,
@@ -480,6 +482,31 @@ class FmoeTuner(TunerCommon):
         # Not an alias: every call has to use this tuner's swiglu_limit.
         return gen_2stages_task(key, blockMs, self.swiglu_limit)
 
+    def working_set_bytes(self, info, stage, used=None, rows=None):
+        """Expected bytes one call reads: the routed experts, `used` when known, else estimated from `token`."""
+        token, model_dim, inter_dim, expert, topk = info[2:7]
+        dtype, q_dtype_w, use_g1u1 = info[8], info[10], info[12]
+        if used is None:
+            used = expert * (1 - (1 - topk / expert) ** token)
+        if rows is not None:
+            token = rows
+        # get_bpe() says 1 for fp4x2 but 0.5 for i4x2 (it is torch.int4), so name both.
+        packed_4bit = q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
+        w_bpe = 0.5 if packed_4bit else self.get_bpe(q_dtype_w)
+        w1 = (2 if use_g1u1 else 1) * inter_dim * model_dim * w_bpe
+        w2 = model_dim * inter_dim * w_bpe
+        per_expert = {"stage1": w1, "stage2": w2}.get(stage, w1 + w2)
+        activations = token * (model_dim + topk * inter_dim) * self.get_bpe(dtype)
+        return int(used * per_expert + activations)
+
+    def with_working_set(self, task, used=None, rows=None):
+        """`task` with its perftest kwargs sized by `working_set_bytes`, not by every expert passed in."""
+        tag, kwargs = task[0], task[5]
+        assert isinstance(kwargs, dict), tag
+        ws = self.working_set_bytes(tag[0], tag[1], used, rows)
+        kwargs = {**kwargs, "working_set_bytes": ws}
+        return (*task[:5], kwargs, *task[6:])
+
     def calculate(self, results, bpes=(1, 1, 2)):
         """TFLOPS and bandwidth (GB/s) of one timed result.
 
@@ -567,8 +594,9 @@ class FmoeTuner(TunerCommon):
         ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
         results = []
-        for i in range(len(untunedf)):
-            row = untunedf.iloc[i]
+
+        def run_row(row):
+            """Drop all row-local tensors before clearing the cache for the next shape."""
             token = int(row["token"])
             model_dim = int(row["model_dim"])
             inter_dim = int(row["inter_dim"])
@@ -606,6 +634,7 @@ class FmoeTuner(TunerCommon):
             allowed_err_ratio, allowed_err_ratio_desc = (
                 self._get_run_config_err_ratio_limit(row, args)
             )
+            us = -1
             kernel_us = None
             if "us" in row and pd.notna(row["us"]):
                 try:
@@ -808,6 +837,17 @@ class FmoeTuner(TunerCommon):
                     torch_quant = aiter.get_torch_quant(q_type)
                     a1_qt, a1_scale = torch_quant(hidden, quant_dtype=eff_q_dtype_a)
 
+                weights = [
+                    w
+                    for w in (w1_qt_fmoe, w2_qt_fmoe, w1_scale_fmoe, w2_scale_fmoe)
+                    if isinstance(w, torch.Tensor)
+                ]
+                working_set = _sparse_working_set(
+                    [hidden, topk_weights, topk_ids, *weights],
+                    weights,
+                    _routed_experts(topk_ids, expert),
+                    expert,
+                )
                 out, us = run_perftest(
                     target_fused_moe,
                     hidden,
@@ -839,6 +879,7 @@ class FmoeTuner(TunerCommon):
                     **ep_kwargs,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
+                    working_set_bytes=working_set,
                 )
                 # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
                 # The torch reference detects int4 weights by the i4x2 dtype, so
@@ -928,7 +969,7 @@ class FmoeTuner(TunerCommon):
                         results.append(
                             {
                                 "shape": shape_str,
-                                "e2e_us": us if "us" in locals() else -1,
+                                "e2e_us": us,
                                 "kernel_us": kernel_us,
                                 "status": (
                                     f"mismatch:catastrophic err_ratio={err_ratio:.6g}"
@@ -963,6 +1004,10 @@ class FmoeTuner(TunerCommon):
                         "status": f"error:{e}",
                     }
                 )
+
+        for i in range(len(untunedf)):
+            try:
+                run_row(untunedf.iloc[i])
             finally:
                 torch.cuda.empty_cache()
         return results
@@ -1052,7 +1097,9 @@ class FmoeTuner(TunerCommon):
                     f"[ep] ep_size={ep}: {len(ep_tasks)} flydslv2 tasks, "
                     f"TUNE_ONLY/OPUS_ONLY ignored"
                 )
-                tasks_ck.extend(ep_tasks)
+                tasks_ck.extend(
+                    self.with_working_set(t, used=active, rows=recv) for t in ep_tasks
+                )
                 continue
             _opus_only = os.environ.get("OPUS_ONLY", "0") == "1"
             # TUNE_ONLY: comma-list subset gate to isolate sources, e.g.
@@ -1149,6 +1196,9 @@ class FmoeTuner(TunerCommon):
             pattern = re.compile(kernel_regex)
             all_tasks = [task for task in all_tasks if pattern.search(task[0][2])]
             print(f"filtered tuning tasks with {kernel_regex!r}: {len(all_tasks)}")
+        # EP tasks already carry the exact count from _ep_route_stats.
+        if not args.ep_size:
+            all_tasks = [self.with_working_set(task) for task in all_tasks]
         # Record dispatched cases
         dispatched = {}
         for i, task in enumerate(all_tasks):

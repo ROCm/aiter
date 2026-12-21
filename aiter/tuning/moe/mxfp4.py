@@ -62,7 +62,12 @@ from aiter.tuning.moe.fused_moe import (
     _frame_keeping_watts,
     _mxfp4_search_mode,
 )
-from aiter.tuning.moe.inputs import _ep_route, _ep_route_stats
+from aiter.tuning.moe.inputs import (
+    _ep_route,
+    _ep_route_stats,
+    _routed_experts,
+    _sparse_working_set,
+)
 from aiter.tuning.moe.mxfp4_staged_search import (
     DEFAULT_SCREEN_TOPK,
     AccumulationMode,
@@ -872,6 +877,13 @@ class Mxfp4FlydslTuner(FmoeTuner):
         return data
 
     @staticmethod
+    def _working_set(data, tensors, weights, ne):
+        """Bytes one timed call reads of `tensors`, counting `weights` for the routed experts only."""
+        return _sparse_working_set(
+            tensors, weights, _routed_experts(data["topk_ids"], ne), ne
+        )
+
+    @staticmethod
     def _sort(data, ne, h, dtype, block_m, atomic):
         """moe_sorting as fused_moe runs it, including EP's global expert count,
         expert_mask and num_local_tokens."""
@@ -1151,6 +1163,13 @@ class Mxfp4FlydslTuner(FmoeTuner):
         # positional tensors; anything a closure captures is never copied.
         # The small EP routing fields (expert_mask, ...) stay shared.
         inputs = self._PORT_E2E_INPUTS
+        timed_inputs = tuple(data[key] for key in inputs)
+        working_set = None
+        if not fast_scan:
+            weights = ("w1_a16", "w2_a16", "w1s_a16", "w2s_a16")
+            working_set = self._working_set(
+                data, timed_inputs, [data[key] for key in weights], ne
+            )
 
         def timed_pipeline(*tensors):
             return self._port_e2e(
@@ -1166,7 +1185,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
 
         timed_out, us = run_perftest(
             timed_pipeline,
-            *(data[key] for key in inputs),
+            *timed_inputs,
             num_warmup=timed_warmup,
             num_iters=measured_iters,
             # The fast-scan funnel owns warm-up explicitly: count every requested
@@ -1174,6 +1193,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             # Other modes rotate the inputs so each iteration reads cold data.
             profile_warm_iters=0 if fast_scan else 1,
             num_rotate_args=1 if fast_scan else 0,
+            working_set_bytes=working_set,
         )
         if reference is not None:
             # run_perftest synchronizes before returning. Validate its last
@@ -1408,8 +1428,15 @@ class Mxfp4FlydslTuner(FmoeTuner):
         launch, tensors, _inter_q, _inter_s = self._prepare_gemm1_screening(
             data, sorting, kn1, int(row["topk"]), self._screening_limit()
         )
+        weights = [data["w1_a16"], data["w1s_a16"]]
         _, us = run_perftest(
-            launch, *tensors, num_warmup=int(args.warmup), num_iters=int(args.iters)
+            launch,
+            *tensors,
+            num_warmup=int(args.warmup),
+            num_iters=int(args.iters),
+            working_set_bytes=self._working_set(
+                data, tensors, weights, int(row["expert"])
+            ),
         )
         return float(us)
 
@@ -1496,8 +1523,15 @@ class Mxfp4FlydslTuner(FmoeTuner):
         launch, tensors = self._gemm2_screening_call(
             data, sorting, inter_q, inter_s, kn2, int(row["topk"])
         )
+        weights = [data["w2_a16"], data["w2s_a16"]]
         _, us = run_perftest(
-            launch, *tensors, num_warmup=int(args.warmup), num_iters=int(args.iters)
+            launch,
+            *tensors,
+            num_warmup=int(args.warmup),
+            num_iters=int(args.iters),
+            working_set_bytes=self._working_set(
+                data, tensors, weights, int(row["expert"])
+            ),
         )
         return float(us)
 

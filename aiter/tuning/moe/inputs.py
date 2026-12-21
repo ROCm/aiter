@@ -155,6 +155,23 @@ def _ep_route_stats(token, expert, topk, ep, seed):
     )
 
 
+def _routed_experts(topk_ids, expert):
+    """Distinct experts in [0, expert) that `topk_ids` routes to: rank 0's local ones under EP."""
+    if not isinstance(topk_ids, torch.Tensor):
+        return expert
+    return int(torch.unique(topk_ids[(topk_ids >= 0) & (topk_ids < expert)]).numel())
+
+
+def _sparse_working_set(tensors, routed, used, expert):
+    """Bytes one MoE call reads of `tensors`: all, less the unrouted experts' share of each `routed` one.
+
+    Non-tensors count zero, as in run_perftest's own sizing.
+    """
+    read = sum(t.nbytes for t in tensors if isinstance(t, torch.Tensor))
+    weights = sum(t.nbytes for t in routed if isinstance(t, torch.Tensor))
+    return read - weights * (expert - used) // expert
+
+
 def weight_quant(
     weight,
     qType,
