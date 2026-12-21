@@ -871,9 +871,9 @@ def chunk_kda_fwd_flydsl(
     ``return_state=True`` (with ``return_intermediates``, no initial state)
     appends ``fwd_state``: the recurrence's ``(h, v_new)`` (``h`` ``[B, NT, H,
     V, K]`` bf16, ``v_new`` ``[B, H, T, V]``), the backward's ``fwd_state``, so
-    it skips its own recurrence. The register and affine recurrences then
-    write h / v_new and run the output pass on their own instead of fusing it;
-    varlen calls may then take the affine route too (``affine_varlen_slots``).
+    it skips its own recurrence. Varlen calls may then take the affine route
+    too (``affine_varlen_slots``). Its H12 replay with out_bv=128 produces
+    o while saving h / v_new; other training routes run a separate output pass.
 
     ``config`` (``{"k5_bv": ..., "diag_mfma": ...}``, see ``TUNABLES``)
     overrides the tuned-CSV lookup, which falls back to ``default_config``.
@@ -1065,6 +1065,10 @@ def chunk_kda_fwd_flydsl(
             return o, fs, inter
         return o, fs
     elif rec == "affine" and chunks.varlen:
+        # Only training with keep_state takes the varlen affine route.
+        # Replay can produce o from the very fragments we save for backward.
+        fuse = keep_state and H == 12 and config.get("out_bv", 128) == 128
+        o = torch.empty(v.shape, device=v.device, dtype=v.dtype) if fuse else None
         h, v_new, fs = _affine_varlen_state(
             kg,
             w,
@@ -1078,7 +1082,13 @@ def chunk_kda_fwd_flydsl(
             state_v_first,
             chunks,
             seg,
+            o=o,
         )
+        if fuse:
+            timer.mark("affine+output")
+            timer.report(f"B={B} T={T} H={H} N={chunks.N}")
+            inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+            return o, fs, inter, (h, v_new)
     elif rec == "affine":
         h, v_new, fs = kda_fwd_h_affine(
             kg,
@@ -1220,6 +1230,7 @@ def _affine_varlen_state(
     chunks,
     slots,
     bv=64,
+    o=None,
 ):
     """``(h, v_new, final_state)`` of a varlen call on the affine route, the
     same outputs as ``kda_fwd_h_flydsl``. ``compile_affine_seg_tables`` cuts
@@ -1227,8 +1238,9 @@ def _affine_varlen_state(
     lengths following the sequences' chunk counts) from the device tables;
     ``compile_seg_rec("ab", varlen=True)`` builds their maps,
     ``compile_affine_scan(varlen=True)`` their entry states, and the
-    unfused ``compile_recurrence`` replays the segments as varlen sequences,
-    writing h / v_new at the packing's chunk and token positions."""
+    ``compile_recurrence`` replays the segments as varlen sequences,
+    writing h / v_new at the packing's chunk and token positions. With an
+    output buffer the replay also writes o, skipping the output kernel."""
     from .kernels.kda_fwd_affine import (
         compile_affine_scan,
         compile_affine_seg_tables,
@@ -1309,7 +1321,16 @@ def _affine_varlen_state(
     h = kg.new_empty(B, chunks.NT, H, V, K)
     v_new = kg.new_empty(B, H, T, V)
     _run_compiled(
-        compile_recurrence(H, True, False, True, bv, False, a_dtype=Aqk.dtype),
+        compile_recurrence(
+            H,
+            True,
+            False,
+            True,
+            bv,
+            fuse_output=o is not None,
+            a_dtype=Aqk.dtype,
+            save_state=o is not None,
+        ),
         kg,
         w,
         u,
@@ -1319,7 +1340,7 @@ def _affine_varlen_state(
         b,
         h,
         v_new,
-        dummy,
+        o if o is not None else dummy,
         dummy,
         dummy,
         dummy,

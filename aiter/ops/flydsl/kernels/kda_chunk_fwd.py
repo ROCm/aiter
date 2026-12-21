@@ -1800,24 +1800,28 @@ def compile_recurrence(
     num_xcds: int = 8,
     a_dtype: torch.dtype = torch.float32,
     rsolve: int = 0,
+    save_state: bool = False,
 ):
     """KDA's chunk recurrence with the state in MFMA registers.
 
     Per chunk, with ``h`` the state entering it: ``v_new = u - w @ h`` and
     ``h <- h * exp2(gk_last) + kg^T @ v_new``. ``fuse_output`` also computes
     ``o = scale * qg @ h + Aqk @ v_new`` in the same pass (``h`` and ``v_new``
-    from registers), so no ``h`` snapshot / ``v_new`` goes through HBM; else it
-    writes them for ``compile_output`` (``h`` ``[B, NT, H, V, K]``, ``v_new``
-    ``[B, H, T, V]``, as the K5 kernel).
+    from registers). The unfused path writes ``h`` ``[B, NT, H, V, K]`` and
+    ``v_new`` ``[B, H, T, V]`` for ``compile_output``. With ``save_state``
+    the fused path also writes both tensors, for the training backward.
 
     Each wave owns 16 V columns of the ``[K, bv]`` state over all 128 K: the
     state's accumulator layout (bf16) is the B operand of ``w @ h`` and
     ``qg @ h``, and ``w @ h``'s accumulator is the B operand of
-    ``kg^T @ v_new`` and ``Aqk @ v_new``. The per-chunk input tiles are loaded
+    ``kg^T @ v_new`` and ``Aqk @ v_new``. Normally the input tiles are loaded
     two chunks ahead and written into one of two LDS buffers one chunk ahead
-    (one barrier per chunk); outputs are staged in LDS and stored a chunk later
+    (one barrier per chunk, two with ``save_state``); outputs are stored a chunk later
     in b128 rows. Products, bf16 operand roundings and accumulation orders are
     those of K5 + ``compile_output``, so the outputs match them bit for bit.
+
+    Packed H12 fused replay stages one chunk, reuses w/u for h/v_new
+    after their last read, and drains all three outputs within the chunk.
 
     Launch: ``(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, cu, co, T, scale,
     NBH, stream)``; token-major ``[B, T, H, *]`` inputs, gk fp32 log2 (only
@@ -1847,6 +1851,7 @@ def compile_recurrence(
     A_BF = a_dtype == torch.bfloat16
     assert A_BF or a_dtype == torch.float32, a_dtype
     assert A_BF or not rsolve
+    single = save_state and H == 12 and varlen and use_h0 and not store_fs
     MT = BT // 16  # token tiles
     NU = 0 if rsolve else 2  # b128 u loads per thread (rsolve: v_regs)
     NS = K // 16  # state tiles (K rows) per wave
@@ -1865,11 +1870,19 @@ def compile_recurrence(
         A_OFF = QG_OFF + BT * LQ * 2
         OS_OFF = A_OFF + BT * LT * 2
         BUF = OS_OFF + BT * LV * 2
+        if save_state:
+            # With bv=BT, h and v_new exactly fit the dead w and u tiles.
+            assert bv == BT and not rsolve and not A_BF
+            HS_OFF, VS_OFF = W_OFF, U_OFF
+            assert HS_OFF + bv * LH * 2 == KT_OFF
+            assert VS_OFF + BT * LV * 2 == G_OFF
     else:
+        assert not save_state
         HS_OFF = END_IN
         VS_OFF = HS_OFF + bv * LH * 2
         BUF = VS_OFF + BT * LV * 2
-    assert 2 * BUF <= 160 * 1024, BUF
+    LDS_BYTES = BUF if single else 2 * BUF
+    assert LDS_BYTES <= 160 * 1024, LDS_BYTES
     NHV = bv * K // 8 // NTH  # b128 snapshot stores per thread
     NVV = BT * bv // 8 // NTH  # b128 v_new / o stores per thread
     BF = fx.BFloat16
@@ -1877,7 +1890,7 @@ def compile_recurrence(
 
     @fx.struct
     class Smem:
-        buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
+        buf: fx.Array[fx.Int32, LDS_BYTES // 4, 16]
 
     @flyc.kernel(name="kda_fwd_recurrence_flydsl")
     def kernel(
@@ -2213,7 +2226,7 @@ def compile_recurrence(
             if pred:
                 if const_expr(fuse_output):
                     store_rows(o3, chunk, sbuf, OS_OFF)
-                else:
+                if const_expr(not fuse_output or save_state):
                     hbase = (fx.Int64(boh + chunk) * H + fx.Int64(h)) * (
                         V * K
                     ) + fx.Int64(i_v * bv * K)
@@ -2231,11 +2244,14 @@ def compile_recurrence(
                     store_rows(vn3, chunk, sbuf, VS_OFF)
 
         tr0 = tile_regs(fx.Int32(0))
-        tile_store(tr0, 0, fx.Int32(0))
-        gpu.barrier()
+        if const_expr(single):
+            init = st0 + tr0
+        else:
+            tile_store(tr0, 0, fx.Int32(0))
+            gpu.barrier()
+            init = st0 + tile_regs(fx.Int32(1))
         # rsolve: v stays in registers, one chunk behind the staged tiles.
         NVR = MT if rsolve else 0
-        init = st0 + tile_regs(fx.Int32(1))
         if const_expr(rsolve):
             init = init + tr0[NTR - 1 - MT : NTR - 1]
             # B operand of v @ I: the C layout of v from its A layout.
@@ -2258,10 +2274,15 @@ def compile_recurrence(
 
         for i, s in range(0, NT, 1, init=init):
             it = fx.Int32(i)
-            buf = (it % 2) * BUF
-            nbuf = BUF - buf
             st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
             tr = list(s[NS : NS + NTR])
+            if const_expr(single):
+                buf = 0
+                tile_store(tr, buf, it)
+                gpu.barrier()
+            else:
+                buf = (it % 2) * BUF
+                nbuf = BUF - buf
             uf = []
             if const_expr(rsolve):
                 for mt in range_constexpr(MT):
@@ -2297,9 +2318,11 @@ def compile_recurrence(
                         sb[mt],
                         lptr(buf + HS_OFF + (cl * LH + mt * 16 + l4 * 4) * 2, BF),
                     )
-            flush(it - 1, nbuf, it > 0)
-            tile_store(tr, nbuf, it + 1)
-            nxt = tile_regs(it + 2)
+            if const_expr(not single):
+                flush(it - 1, nbuf, it > 0)
+            if const_expr(not save_state):
+                tile_store(tr, nbuf, it + 1)
+                nxt = tile_regs(it + 2)
             if const_expr(rsolve):
                 nxt = nxt + tr[NTR - 1 - MT : NTR - 1]
 
@@ -2459,6 +2482,30 @@ def compile_recurrence(
                     fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
                 )
 
+            if const_expr(save_state):
+                # Finish w/u reads before publishing h/v_new there.
+                gpu.barrier()
+                if const_expr(single):
+                    nxt = tile_regs(it + 1)
+                else:
+                    tile_store(tr, nbuf, it + 1)
+                    nxt = tile_regs(it + 2)
+                for mt in range_constexpr(NS):
+                    fx.ptr_store(
+                        sb[mt],
+                        lptr(buf + HS_OFF + (cl * LH + mt * 16 + l4 * 4) * 2, BF),
+                    )
+                for mt in range_constexpr(MT):
+                    v4 = gated[mt].bitcast(BF)
+                    for p in range_constexpr(4):
+                        fx.ptr_store(
+                            v4[p],
+                            lptr(
+                                buf + VS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                BF,
+                            ),
+                        )
+
             # out_part is traced within this iteration of the loop body, so
             # binding loop variables late is intended (B023).
             def out_part():
@@ -2522,9 +2569,15 @@ def compile_recurrence(
             if const_expr(fuse_output):
                 out_part()
             gpu.barrier()
+            if const_expr(single):
+                flush(it, buf, True)
+                # All waves must retire the snapshot reads before w/u
+                # overwrite those addresses in the next iteration.
+                gpu.barrier()
             res = yield acc2 + nxt
-        last_c = NT - 1
-        flush(last_c, (last_c % 2) * BUF, NT > 0)
+        if const_expr(not single):
+            last_c = NT - 1
+            flush(last_c, (last_c % 2) * BUF, NT > 0)
         if const_expr(store_fs):
             fin = _results(res, NS + NTR + NVR)[:NS]
             fs3 = _bview(fs, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))

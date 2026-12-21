@@ -125,6 +125,10 @@ def compile_seg_rec(
     assert bv in (16, 32, 64), bv
     assert mode == "ab" or not varlen
     AB = mode == "ab"
+    # The packed H12 producer typically launches ~2 workgroups per CU.
+    # One LDS stage leaves space for both. The next tile waits in registers,
+    # so we trade a second barrier for a shorter prefetch and more occupancy.
+    single = AB and varlen and H == 12 and bv == 64
     NV = V // bv
     NW = bv // 16  # waves; each owns 16 V columns
     NTH = 64 * NW
@@ -132,7 +136,7 @@ def compile_seg_rec(
     MT = BT // 16
     NS = K // 16
     LQ = K + 8
-    LT = BT + 8
+    LT = BT + (4 if single else 8)
     W_BYTES = BT * LQ * 2
     U_OFF = W_BYTES + K * LT * 2
     G_OFF = U_OFF + bv * LT * 2
@@ -141,6 +145,7 @@ def compile_seg_rec(
     HS_OFF = G_OFF + K * 4
     VS_OFF = HS_OFF + bv * LH * 2
     BUF = VS_OFF + BT * LV * 2 if not AB else HS_OFF
+    LDS_BYTES = BUF if single else 2 * BUF
     NHV = bv * K // 8 // NTH
     NVV = BT * bv // 8 // NTH
     NUV = BT * bv // 8 // NTH // 2
@@ -150,7 +155,7 @@ def compile_seg_rec(
 
     @fx.struct
     class Smem:
-        buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
+        buf: fx.Array[fx.Int32, LDS_BYTES // 4, 16]
 
     @flyc.kernel(name="kda_fwd_seg_ab_flydsl" if AB else "kda_fwd_seg_rec_flydsl")
     def kernel(
@@ -252,6 +257,13 @@ def compile_seg_rec(
         w_r0 = (tid // (K // 8)) * NVT
 
         def k_pos(q, r):
+            if const_expr(single):
+                # Each wave reads 8 rows x 128 B of kg. With LT=68 the
+                # half-wave's four groups of transposed b64 writes start
+                # 8*LT bf16 (=16 banks mod 64) apart; each uses 8 pairs.
+                rg = (lane // 4) % 8 + 8 * (wid // 2)
+                cg = lane % 4 + 4 * (lane // 32) + 8 * (wid % 2)
+                return rg * 4 + r, cg
             v = q * NTH + tid
             return (v % 16) * 4 + r, v // 16
 
@@ -383,9 +395,12 @@ def compile_seg_rec(
                             cp8, fx.Vector(val), 8, BF, fx.slice(vn3, (row, cq, None))
                         )
 
-        tile_store(tile_regs(c_lo), 0)
-        gpu.barrier()
-        init = st0 + sa0 + tile_regs(c_lo + 1)
+        if const_expr(single):
+            init = st0 + sa0 + tile_regs(c_lo)
+        else:
+            tile_store(tile_regs(c_lo), 0)
+            gpu.barrier()
+            init = st0 + sa0 + tile_regs(c_lo + 1)
         NST = len(st0) + len(sa0)
         a_w = (l16 * LQ + l4 * 4) * 2
         a_k = W_BYTES + (l16 * LT + l4 * 4) * 2
@@ -440,14 +455,23 @@ def compile_seg_rec(
         for i, s in range(0, n_loc, 1, init=init):
             it = fx.Int32(i)
             chunk = c_lo + it
-            buf = (it % 2) * BUF
-            nbuf = BUF - buf
+            if const_expr(single):
+                buf = 0
+            else:
+                buf = (it % 2) * BUF
+                nbuf = BUF - buf
             st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
             sa = [
                 fx.Vector(s[NS + j], (4,), fx.Float32)
                 for j in range_constexpr(NST - NS)
             ]
             tr = list(s[NST : NST + NTR])
+            if const_expr(single):
+                # The loop-end barrier retires both A and B reads before we
+                # overwrite their tile. Publish all four waves' stores here.
+                tile_store(tr, buf)
+                gpu.barrier()
+                nxt = tile_regs(chunk + 1)
             a_u = buf + U_OFF + (col % bv * LT + l4 * 4) * 2
             uf = []
             for mt in range_constexpr(MT):
@@ -476,8 +500,9 @@ def compile_seg_rec(
                         ),
                     )
                 flush(chunk - 1, nbuf, it > 0)
-            tile_store(tr, nbuf)
-            nxt = tile_regs(chunk + 2)
+            if const_expr(not single):
+                tile_store(tr, nbuf)
+                nxt = tile_regs(chunk + 2)
             t0 = chunk * BT
             new = step(st, sb, uf, gke, buf, t0, not AB)
             if const_expr(AB):
