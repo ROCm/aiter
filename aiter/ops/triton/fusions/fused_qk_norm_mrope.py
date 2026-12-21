@@ -59,7 +59,7 @@ def fused_qk_norm_mrope(
     of several tokens as tiles. It needs head counts that are powers of 2 and row strides
     that are multiples of 16 bytes.
     """
-    assert arch_info.get_arch() == "gfx1250"
+    assert arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
     num_tokens = q.shape[0]
     q_heads = q.shape[1] // HEAD_DIM.value
     k_heads = k.shape[1] // HEAD_DIM.value

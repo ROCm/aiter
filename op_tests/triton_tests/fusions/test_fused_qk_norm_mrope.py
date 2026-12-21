@@ -8,7 +8,8 @@ from aiter.ops.triton.fusions.fused_qk_norm_mrope import fused_qk_norm_mrope
 from aiter.ops.triton.utils._triton import arch_info
 
 pytestmark = pytest.mark.skipif(
-    arch_info.get_arch() != "gfx1250", reason="gfx1250 Gluon kernel"
+    arch_info.get_arch() not in ("gfx1250", "gfx1250-strict"),
+    reason="gfx1250 Gluon kernel",
 )
 
 HEAD_DIM = 256
@@ -74,3 +75,12 @@ def test_fused_qk_norm_mrope(num_tokens, q_heads, k_heads):
     # One bf16 rounding of each output value.
     torch.testing.assert_close(q_out.float(), ref_q, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out.float(), ref_k, atol=1e-2, rtol=1e-2)
+
+
+def test_fused_qk_norm_mrope_strided_weight():
+    inputs = make_inputs(4, 4, 1)
+    # The kernels read the weights with unit stride.
+    weights = torch.randn(2 * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    inputs["k_weight"] = weights[::2]
+    with pytest.raises(AssertionError):
+        fused_qk_norm_mrope(**inputs)

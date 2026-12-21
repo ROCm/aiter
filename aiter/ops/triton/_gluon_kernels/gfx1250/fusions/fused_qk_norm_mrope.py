@@ -44,6 +44,59 @@ def _tdm_tile(ptr, num_tokens, stride, BLOCK_M: gl.constexpr, COLS: gl.constexpr
     return desc, smem
 
 
+@gluon.jit
+def _mrope_cos_sin(
+    pos_t,
+    pos_h,
+    pos_w,
+    cos_ptr,
+    sin_ptr,
+    stride_cos,
+    mask_r,
+    SECTION_H: gl.constexpr,
+    SECTION_W: gl.constexpr,
+    rope_layout: gl.constexpr,
+):
+    # cos and sin [rows, 32] of each row. Frequency i uses the H position, the W position or the
+    # T position (interleaved sections).
+    offs_r = gl.arange(0, ROPE_HALF, layout=gl.SliceLayout(0, rope_layout))
+    use_h = (offs_r % 3 == 1) & (offs_r < 3 * SECTION_H)
+    use_w = (offs_r % 3 == 2) & (offs_r < 3 * SECTION_W)
+    pos = gl.where(
+        use_h[None, :],
+        pos_h[:, None],
+        gl.where(use_w[None, :], pos_w[:, None], pos_t[:, None]),
+    )
+    # The mask keeps these loads before the norm: the compiler moves an unmasked load next to its use.
+    cos = gl.load(
+        cos_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
+    )
+    sin = gl.load(
+        sin_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
+    )
+    return cos, sin
+
+
+@gluon.jit
+def _gemma_norm(x, w, EPS: gl.constexpr):
+    # Gemma RMSNorm x / rms(x) * (1 + w) of each row in fp32, in the dtype of x, and 1 / rms(x).
+    xf = x.to(gl.float32)
+    rstd = gl.rsqrt(gl.sum(xf * xf, axis=1) / HEAD_DIM + EPS)
+    y = xf * rstd[:, None] * (w.to(gl.float32) + 1.0)
+    return y.to(x.dtype), rstd
+
+
+@gluon.jit
+def _neox_rope(x_lo, x_hi, w_lo, w_hi, rstd, cos, sin, rope_layout: gl.constexpr):
+    # Neox RoPE of columns [0, 32) and [32, 64) of x, from the same normalized values as the norm.
+    rstd_r = gl.convert_layout(rstd, gl.SliceLayout(1, rope_layout))[:, None]
+    y_lo = x_lo.to(gl.float32) * rstd_r * (w_lo.to(gl.float32) + 1.0)
+    y_hi = x_hi.to(gl.float32) * rstd_r * (w_hi.to(gl.float32) + 1.0)
+    rope_lo = (y_lo * cos - y_hi * sin).to(x_lo.dtype)
+    rope_hi = (y_hi * cos + y_lo * sin).to(x_lo.dtype)
+    return rope_lo, rope_hi
+
+
 @gluon.jit(repr=_fused_qk_norm_mrope_repr)
 def fused_qk_norm_mrope_gfx1250(
     q_ptr,
@@ -128,26 +181,21 @@ def fused_qk_norm_mrope_gfx1250(
         gl.load(k_weight_ptr + ROPE_HALF + offs_r)[None, :],
     )
 
-    # Frequency i uses the H position, the W position or the T position (interleaved sections).
-    use_h = (offs_r % 3 == 1) & (offs_r < 3 * SECTION_H)
-    use_w = (offs_r % 3 == 2) & (offs_r < 3 * SECTION_W)
-    pos = gl.where(
-        use_h[None, :],
-        pos_h[:, None],
-        gl.where(use_w[None, :], pos_w[:, None], pos_t[:, None]),
-    )
-    # The mask keeps these loads before the norm: the compiler moves an unmasked load next to its use.
-    cos = gl.load(
-        cos_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
-    )
-    sin = gl.load(
-        sin_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
+    cos, sin = _mrope_cos_sin(
+        pos_t,
+        pos_h,
+        pos_w,
+        cos_ptr,
+        sin_ptr,
+        stride_cos,
+        mask_r,
+        SECTION_H,
+        SECTION_W,
+        rope_layout,
     )
 
-    # Gemma RMSNorm: x / rms(x) * (1 + w). Columns [64, 256) are done.
-    x = x.to(gl.float32)
-    rstd = gl.rsqrt(gl.sum(x * x, axis=1) / HEAD_DIM + EPS)
-    y = (x * rstd[:, None] * (w.to(gl.float32) + 1.0)).to(q_out_ptr.dtype.element_ty)
+    # The norm: columns [64, 256) are done.
+    y, rstd = _gemma_norm(x, w, EPS)
     out_row = gl.where(is_q, q_out_ptr, k_out_ptr) + offs_out
     gl.store(
         out_row[:, None] + offs_n[None, :],
@@ -155,12 +203,7 @@ def fused_qk_norm_mrope_gfx1250(
         mask=mask_m[:, None] & (offs_n >= 2 * ROPE_HALF)[None, :],
     )
 
-    # Neox RoPE of columns [0, 64), from the same normalized values.
-    rstd_r = gl.convert_layout(rstd, gl.SliceLayout(1, rope_layout))[:, None]
-    y_lo = x_lo.to(gl.float32) * rstd_r * (w_lo.to(gl.float32) + 1.0)
-    y_hi = x_hi.to(gl.float32) * rstd_r * (w_hi.to(gl.float32) + 1.0)
-    rope_lo = (y_lo * cos - y_hi * sin).to(q_out_ptr.dtype.element_ty)
-    rope_hi = (y_hi * cos + y_lo * sin).to(q_out_ptr.dtype.element_ty)
+    rope_lo, rope_hi = _neox_rope(x_lo, x_hi, w_lo, w_hi, rstd, cos, sin, rope_layout)
     out_row_r = gl.convert_layout(out_row, gl.SliceLayout(1, rope_layout))
     gl.store(out_row_r[:, None] + offs_r[None, :], rope_lo, mask=mask_r[:, None])
     gl.store(
@@ -202,41 +245,35 @@ def _norm_rope_tile(
     pos_w = gl.load(
         positions_ptr + 2 * stride_positions + token_r, mask=mask_r, other=0
     )
-    use_h = (offs_r % 3 == 1) & (offs_r < 3 * SECTION_H)
-    use_w = (offs_r % 3 == 2) & (offs_r < 3 * SECTION_W)
-    pos = gl.where(
-        use_h[None, :],
-        pos_h[:, None],
-        gl.where(use_w[None, :], pos_w[:, None], pos_t[:, None]),
+    cos, sin = _mrope_cos_sin(
+        pos_t,
+        pos_h,
+        pos_w,
+        cos_ptr,
+        sin_ptr,
+        stride_cos,
+        mask_r,
+        SECTION_H,
+        SECTION_W,
+        rope_layout,
     )
-    cos = gl.load(
-        cos_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
-    )
-    sin = gl.load(
-        sin_ptr + pos * stride_cos + offs_r[None, :], mask=mask_r[:, None], other=0.0
-    )
-    w = gl.load(w_ptr + offs_n)[None, :].to(gl.float32)
-    w_lo = gl.load(w_ptr + offs_r)[None, :].to(gl.float32)
-    w_hi = gl.load(w_ptr + ROPE_HALF + offs_r)[None, :].to(gl.float32)
+    w = gl.load(w_ptr + offs_n)[None, :]
+    w_lo = gl.load(w_ptr + offs_r)[None, :]
+    w_hi = gl.load(w_ptr + ROPE_HALF + offs_r)[None, :]
 
     # Gemma RMSNorm: x / rms(x) * (1 + w). All columns go to LDS, then the RoPE values
     # replace columns [0, 64) after the barrier.
     gl.amd.gfx1250.tdm.async_wait(WAIT)
-    x = x_s.load(row_layout).to(gl.float32)
-    rstd = gl.rsqrt(gl.sum(x * x, axis=1) / HEAD_DIM + EPS)
-    out_s.store((x * rstd[:, None] * (w + 1.0)).to(out_s.dtype))
+    y, rstd = _gemma_norm(x_s.load(row_layout), w, EPS)
+    out_s.store(y)
     gl.barrier()
 
     # Neox RoPE of columns [0, 64), from the same normalized values.
-    x_lo = x_s.slice(0, ROPE_HALF, dim=1).load(rope_layout).to(gl.float32)
-    x_hi = x_s.slice(ROPE_HALF, ROPE_HALF, dim=1).load(rope_layout).to(gl.float32)
-    rstd_r = gl.convert_layout(rstd, gl.SliceLayout(1, rope_layout))[:, None]
-    y_lo = x_lo * rstd_r * (w_lo + 1.0)
-    y_hi = x_hi * rstd_r * (w_hi + 1.0)
-    out_s.slice(0, ROPE_HALF, dim=1).store((y_lo * cos - y_hi * sin).to(out_s.dtype))
-    out_s.slice(ROPE_HALF, ROPE_HALF, dim=1).store(
-        (y_hi * cos + y_lo * sin).to(out_s.dtype)
-    )
+    x_lo = x_s.slice(0, ROPE_HALF, dim=1).load(rope_layout)
+    x_hi = x_s.slice(ROPE_HALF, ROPE_HALF, dim=1).load(rope_layout)
+    rope_lo, rope_hi = _neox_rope(x_lo, x_hi, w_lo, w_hi, rstd, cos, sin, rope_layout)
+    out_s.slice(0, ROPE_HALF, dim=1).store(rope_lo)
+    out_s.slice(ROPE_HALF, ROPE_HALF, dim=1).store(rope_hi)
 
 
 @gluon.jit(repr=_fused_qk_norm_mrope_tdm_repr)
