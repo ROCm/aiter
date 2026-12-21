@@ -1,0 +1,12 @@
+{
+    "mxfp4": {
+        "Q_ROWS": 16,
+        "KV_ROWS": 8,
+        "num_warps": 1
+    },
+    "mxfp6": {
+        "Q_ROWS": 16,
+        "KV_ROWS": 16,
+        "num_warps": 1
+    }
+}

@@ -16,6 +16,8 @@ before its last tile record does, and a CUDA-graph tree copies only a graph inpu
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 
@@ -28,6 +30,7 @@ from aiter.ops.triton._triton_kernels.attention.sol_attn_pool_mx import (
     MXFP6_V_TILE_BYTES,
     _sol_attn_pool_mx_qkv_kernel,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 __all__ = ["packed_kv_records", "sol_attn_pool_mx_qkv"]
 
@@ -46,13 +49,18 @@ _RECORD_BYTES = {
 }
 _VIEW_WIDTH = {("k", 4): 64, ("k", 6): 96, ("v", 4): _HEAD_DIM, ("v", 6): _HEAD_DIM}
 _V_SCALE_TILE_BYTES = {4: MXFP4_V_SCALE_TILE_BYTES, 6: MXFP6_V_SCALE_TILE_BYTES}
-# Tokens per step of the walk through a block, and warps per program; measured on gfx950 at Wan2.2
-# I2V's shard (75k tokens, 5 heads).
-_LAUNCH = {
-    "qkv": {"Q_ROWS": 16, "KV_ROWS": 8, "num_warps": 1},
-    # The one launch when it pools an MXFP6 operand (f6f4: 37 against 57 us with KV_ROWS 8).
-    "qkv_mxfp6": {"Q_ROWS": 16, "KV_ROWS": 16, "num_warps": 1},
-}
+
+
+@functools.cache
+def _launch(mxfp6: bool) -> tuple[int, int, int]:
+    """(Q_ROWS, KV_ROWS, num_warps) of the launch, from this device's SOL_ATTN_POOL_MX file: its
+    "mxfp6" entry when the launch pools an MXFP6 operand, its "mxfp4" entry otherwise. Q_ROWS and
+    KV_ROWS are the tokens per step of a program's walk through its block. The gfx950 values were
+    measured on MI355X at Wan2.2 I2V's shard (75k tokens, 5 heads); with an MXFP6 operand, 16 KV
+    rows took f6f4's pooling from 57 to 37 us against 8."""
+    path = f"{resolve_config_dir('attention', 'SOL_ATTN_POOL_MX')}/DEFAULT.json"
+    entry = load_config_json(path)["mxfp6" if mxfp6 else "mxfp4"]
+    return entry["Q_ROWS"], entry["KV_ROWS"], entry["num_warps"]
 
 
 def _name(operand: str, code: int) -> str:
@@ -398,7 +406,7 @@ def _pool_qkv(
     k_mean = mean(k_format, kv_blocks, heads_kv)
     v_mean = mean(v_format, kv_blocks, heads_kv)
     present = q_mean if q_format else k_mean if k_format else v_mean
-    launch = _LAUNCH["qkv_mxfp6" if 6 in (q_format, k_format, v_format) else "qkv"]
+    q_rows, kv_rows, num_warps = _launch(6 in (q_format, k_format, v_format))
     _sol_attn_pool_mx_qkv_kernel[(q_programs + k_programs + v_programs,)](
         q,
         q_scale,
@@ -426,8 +434,8 @@ def _pool_qkv(
         V_FORMAT=v_format,
         Q_BLOCK=q_block,
         KV_BLOCK=kv_block,
-        Q_ROWS=min(q_block, launch["Q_ROWS"]) if q_format else 1,
-        KV_ROWS=launch["KV_ROWS"],
-        num_warps=launch["num_warps"],
+        Q_ROWS=min(q_block, q_rows) if q_format else 1,
+        KV_ROWS=kv_rows,
+        num_warps=num_warps,
     )
     return q_mean, k_mean, v_mean

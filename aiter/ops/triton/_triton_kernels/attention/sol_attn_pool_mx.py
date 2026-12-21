@@ -72,81 +72,95 @@ def _e8m0_factor(scale):
 
 
 @triton.jit
-def _e2m1_byte(words, factor, BYTE: tl.constexpr):
-    """Codes 2 * BYTE (lo) and 2 * BYTE + 1 (hi) of each int32 word, times factor (_e8m0_factor),
-    as two fp32 tensors: one v_cvt_scalef32_pk_f32_fp4, whose op_sel:[a, b] picks byte a + 2b.
-    """
-    if BYTE == 0:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[0,0]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
-        )
-    elif BYTE == 1:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[1,0]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
-        )
-    elif BYTE == 2:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[0,1]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
-        )
-    else:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[1,1]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
-        )
+def _cvt_pair(ASM: tl.constexpr, words, factor):
+    """The two fp32 results (lo, hi) of the v_cvt_scalef32_pk_f32_* instruction ASM on each word,
+    scaled by factor."""
+    pair = tl.inline_asm_elementwise(
+        ASM, "=&v,v,v", args=[words, factor], dtype=tl.uint64, is_pure=True, pack=1
+    )
     lo = (pair & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
     hi = (pair >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
     return lo, hi
 
 
 @triton.jit
-def _add_codes(words, factor, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7):
-    """acc_n += code n of each word times factor."""
-    lo, hi = _e2m1_byte(words, factor, 0)
-    acc0 += lo
-    acc1 += hi
-    lo, hi = _e2m1_byte(words, factor, 1)
-    acc2 += lo
-    acc3 += hi
-    lo, hi = _e2m1_byte(words, factor, 2)
-    acc4 += lo
-    acc5 += hi
-    lo, hi = _e2m1_byte(words, factor, 3)
-    acc6 += lo
-    acc7 += hi
-    return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
+def _e2m1_byte(words, factor, BYTE: tl.constexpr):
+    """Codes 2 * BYTE (lo) and 2 * BYTE + 1 (hi) of each int32 word, times factor (_e8m0_factor),
+    as two fp32 tensors: one v_cvt_scalef32_pk_f32_fp4, whose op_sel:[a, b] picks byte a + 2b.
+    """
+    if BYTE == 0:
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[0,0]", words, factor
+        )
+    elif BYTE == 1:
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[1,0]", words, factor
+        )
+    elif BYTE == 2:
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[0,1]", words, factor
+        )
+    else:
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp4 $0, $1, $2 op_sel:[1,1]", words, factor
+        )
+    return lo, hi
 
 
 @triton.jit
-def _store_means(out, count, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7):
+def _e2m1_zeros(ROWS: tl.constexpr):
+    """Eight [ROWS, 4 runs, 4 words] fp32 accumulators, one per code of a word."""
+    z = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
+    return z, z, z, z, z, z, z, z
+
+
+@triton.jit
+def _add_codes(words, factor, acc):
+    """acc[n] + code n of each word times factor."""
+    lo, hi = _e2m1_byte(words, factor, 0)
+    a0 = acc[0] + lo
+    a1 = acc[1] + hi
+    lo, hi = _e2m1_byte(words, factor, 1)
+    a2 = acc[2] + lo
+    a3 = acc[3] + hi
+    lo, hi = _e2m1_byte(words, factor, 2)
+    a4 = acc[4] + lo
+    a5 = acc[5] + hi
+    lo, hi = _e2m1_byte(words, factor, 3)
+    a6 = acc[6] + lo
+    a7 = acc[7] + hi
+    return a0, a1, a2, a3, a4, a5, a6, a7
+
+
+@triton.jit
+def _add_codes_scaled(words, factors, acc):
+    """acc[n] + code n of each word times factors[n]: the two codes of a byte are different
+    channels, so each byte decodes once per code, under that code's scale."""
+    lo, _ = _e2m1_byte(words, factors[0], 0)
+    _, hi = _e2m1_byte(words, factors[1], 0)
+    a0 = acc[0] + lo
+    a1 = acc[1] + hi
+    lo, _ = _e2m1_byte(words, factors[2], 1)
+    _, hi = _e2m1_byte(words, factors[3], 1)
+    a2 = acc[2] + lo
+    a3 = acc[3] + hi
+    lo, _ = _e2m1_byte(words, factors[4], 2)
+    _, hi = _e2m1_byte(words, factors[5], 2)
+    a4 = acc[4] + lo
+    a5 = acc[5] + hi
+    lo, _ = _e2m1_byte(words, factors[6], 3)
+    _, hi = _e2m1_byte(words, factors[7], 3)
+    a6 = acc[6] + lo
+    a7 = acc[7] + hi
+    return a0, a1, a2, a3, a4, a5, a6, a7
+
+
+@triton.jit
+def _store_means(out, count, acc):
     """Sums [ROWS, 4 runs, 4 words] of code n into out[32 * run + 8 * word + n], divided by count."""
     channels = out + tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 4)[None, :] * 8
-    tl.store(channels + 0, tl.sum(acc0, axis=0) / count)
-    tl.store(channels + 1, tl.sum(acc1, axis=0) / count)
-    tl.store(channels + 2, tl.sum(acc2, axis=0) / count)
-    tl.store(channels + 3, tl.sum(acc3, axis=0) / count)
-    tl.store(channels + 4, tl.sum(acc4, axis=0) / count)
-    tl.store(channels + 5, tl.sum(acc5, axis=0) / count)
-    tl.store(channels + 6, tl.sum(acc6, axis=0) / count)
-    tl.store(channels + 7, tl.sum(acc7, axis=0) / count)
+    for n in tl.static_range(8):
+        tl.store(channels + n, tl.sum(acc[n], axis=0) / count)
 
 
 @triton.jit
@@ -158,7 +172,8 @@ def _group_factor(slots, ROWS: tl.constexpr):
 # The FP6-P token order is also in csrc/kernels/mha_v4_quant.cu (mxfp4_v_token with its FP6_P swap,
 # and fp6_p_v_token), in _fp6_p_v_mxfp6_token below, and in the references of
 # op_tests/triton_tests/attention/test_sol_attn_pool_mx.py and op_tests/test_mha_v4.py. A change
-# to one has to reach all of them; the dequantizer-against-packer tests catch a mismatch.
+# to one has to reach all of them: a block's mean does not see the order, but its last block's
+# tokens past seqlen do, which the tail tests check, and test_mha_v4.py pins the producers' order.
 @triton.jit
 def _fp6_p_v_token(column):
     """The token, within its 64-token half, that column (0-63) of an FP6-P V record holds."""
@@ -172,259 +187,18 @@ def _fp6_p_v_token(column):
 
 
 @triton.jit
-def _pool_rows(
-    x_ptr,
-    scale_ptr,
-    mean_ptr,
-    pid,
-    seqlen,
-    nheads,
-    num_blocks,
-    stride_x_b,
-    stride_x_s,
-    stride_x_h,
-    stride_scale_b,
-    stride_scale_s,
-    stride_scale_h,
-    stride_scale_d,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """Program pid: one block of BLOCK tokens of one head of a row-major MXFP4 operand (Q). Rows
-    past seqlen read the last token, in bounds and without a mask, so that the compiler can issue
-    every step's loads up front, and are zeroed before the decode."""
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
-    run = tl.arange(0, 4)
-    word = tl.arange(0, 4)
-    words_base = (
-        x_ptr + b.to(tl.int64) * stride_x_b + head.to(tl.int64) * stride_x_h
-    ).to(tl.pointer_type(tl.int32))
-    scale_base = (
-        scale_ptr + b.to(tl.int64) * stride_scale_b + head.to(tl.int64) * stride_scale_h
-    )
-    stride_words = stride_x_s // 4
-    acc0 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc1 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc2 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc3 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc4 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc5 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc6 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc7 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    for r0 in tl.static_range(0, BLOCK, ROWS):
-        tokens = token0 + r0 + tl.arange(0, ROWS)
-        ok = tokens < seqlen
-        rows = tl.minimum(tokens, seqlen - 1)
-        words = tl.load(
-            words_base
-            + rows[:, None, None] * stride_words
-            + run[None, :, None] * 4
-            + word[None, None, :]
-        )
-        words = tl.where(ok[:, None, None], words, 0)
-        scales = tl.load(
-            scale_base + rows[:, None] * stride_scale_s + run[None, :] * stride_scale_d
-        )
-        factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 4))
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _add_codes(
-            words, factor, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
-        )
-
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    _store_means(out, count, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
-
-
-@triton.jit
-def _pool_k(
-    k_ptr,
-    scale_ptr,
-    mean_ptr,
-    pid,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    stride_scale_b,
-    stride_scale_s,
-    stride_scale_h,
-    stride_scale_d,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """Program pid: one block of BLOCK (64 or 128) tokens of one head of a coalesced MXFP4 K; a
-    run's 4 words of a token are contiguous. Tokens at or past seqlen, whose bytes the producer
-    does not write, are zeroed before the decode, and their scales read the last token's.
-    """
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
-    tile = token0 // 128
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
-    record = (k_ptr + ((b.to(tl.int64) * nheads + head) * tiles + tile) * 8192).to(
-        tl.pointer_type(tl.int32)
-    )
-    scale_base = (
-        scale_ptr + b.to(tl.int64) * stride_scale_b + head.to(tl.int64) * stride_scale_h
-    )
-    run = tl.arange(0, 4)
-    word = tl.arange(0, 4)
-    acc0 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc1 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc2 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc3 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc4 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc5 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc6 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc7 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    for r0 in tl.static_range(0, BLOCK, ROWS):
-        tile_tokens = token0 % 128 + r0 + tl.arange(0, ROWS)
-        tokens = tile * 128 + tile_tokens
-        ok = tokens < seqlen
-        words = tl.load(
-            record
-            + run[None, :, None] * 512
-            + tile_tokens[:, None, None] * 4
-            + word[None, None, :]
-        )
-        words = tl.where(ok[:, None, None], words, 0)
-        scales = tl.load(
-            scale_base
-            + tl.minimum(tokens, seqlen - 1)[:, None] * stride_scale_s
-            + run[None, :] * stride_scale_d
-        )
-        factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 4))
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _add_codes(
-            words, factor, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
-        )
-
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    _store_means(out, count, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
-
-
-@triton.jit
-def _pool_fp6_p_v(
-    v_ptr,
-    scale_ptr,
-    mean_ptr,
-    pid,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """Program pid: one block of BLOCK (64 or 128) tokens of one head of an FP6-P MXFP4 V. The
-    block's records are BLOCK rows, a 32-token group per 32 rows, walked ROWS (at most 32) rows at
-    a time. A group shares one scale per channel, at slot group * 128 + channel pair * 8 +
-    4 * nibble + run of the tile's scale record; the two codes of a byte are different channels,
-    so each byte decodes once per code, under that code's scale. Rows of tokens at or past seqlen,
-    found through the FP6-P order, are zeroed before the decode."""
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
-    tile = token0 // 128
-    first_row = token0 % 128
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
-    group = (b.to(tl.int64) * nheads + head) * tiles + tile
-    record = (v_ptr + group * 8192).to(tl.pointer_type(tl.int32))
-    scales = scale_ptr + group * 512
-    run = tl.arange(0, 4)
-    word = tl.arange(0, 4)
-    acc0 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc1 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc2 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc3 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc4 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc5 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc6 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    acc7 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
-    for g0 in tl.static_range(0, BLOCK, 32):
-        # A group with no token before seqlen reads the tile's first group's scales, as its own
-        # bytes are not part of the layout and 255 would make its zeroed codes NaN. A group's
-        # first token is its half's, or 4 past it for the half's second group.
-        row0 = first_row + g0
-        live = tile * 128 + (row0 // 64) * 64 + 4 * ((row0 % 64) // 32) < seqlen
-        # The group's scale of code n of each word: pair 4 * word + n // 2, nibble n % 2.
-        slots = (
-            scales
-            + tl.where(live, row0 // 32 * 128, 0)
-            + word[None, :] * 32
-            + run[:, None]
-        )
-        f0 = _group_factor(slots + 0, ROWS)
-        f1 = _group_factor(slots + 4, ROWS)
-        f2 = _group_factor(slots + 8, ROWS)
-        f3 = _group_factor(slots + 12, ROWS)
-        f4 = _group_factor(slots + 16, ROWS)
-        f5 = _group_factor(slots + 20, ROWS)
-        f6 = _group_factor(slots + 24, ROWS)
-        f7 = _group_factor(slots + 28, ROWS)
-        for r0 in tl.static_range(0, 32, ROWS):
-            # A record row is (64-token half, 32-token group, column); its token follows the
-            # FP6-P order.
-            rows = first_row + g0 + r0 + tl.arange(0, ROWS)
-            tokens = tile * 128 + (rows // 64) * 64 + _fp6_p_v_token(rows % 64)
-            ok = tokens < seqlen
-            words = tl.load(
-                record
-                + run[None, :, None] * 512
-                + rows[:, None, None] * 4
-                + word[None, None, :]
-            )
-            words = tl.where(ok[:, None, None], words, 0)
-            lo, _ = _e2m1_byte(words, f0, 0)
-            _, hi = _e2m1_byte(words, f1, 0)
-            acc0 += lo
-            acc1 += hi
-            lo, _ = _e2m1_byte(words, f2, 1)
-            _, hi = _e2m1_byte(words, f3, 1)
-            acc2 += lo
-            acc3 += hi
-            lo, _ = _e2m1_byte(words, f4, 2)
-            _, hi = _e2m1_byte(words, f5, 2)
-            acc4 += lo
-            acc5 += hi
-            lo, _ = _e2m1_byte(words, f6, 3)
-            _, hi = _e2m1_byte(words, f7, 3)
-            acc6 += lo
-            acc7 += hi
-
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    _store_means(out, count, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
-
-
-@triton.jit
 def _e4m3_pair(words, factor, HALF: tl.constexpr):
     """Bytes 2 * HALF (lo) and 2 * HALF + 1 (hi) of each 32-bit word as FP8 E4M3, times factor
     (_e8m0_factor), as two fp32 tensors: one v_cvt_scalef32_pk_f32_fp8, whose op_sel:[a, 0] picks
     bytes 2a and 2a + 1."""
     if HALF == 0:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp8 $0, $1, $2 op_sel:[0,0]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp8 $0, $1, $2 op_sel:[0,0]", words, factor
         )
     else:
-        pair = tl.inline_asm_elementwise(
-            "v_cvt_scalef32_pk_f32_fp8 $0, $1, $2 op_sel:[1,0]",
-            "=&v,v,v",
-            args=[words, factor],
-            dtype=tl.uint64,
-            is_pure=True,
-            pack=1,
+        lo, hi = _cvt_pair(
+            "v_cvt_scalef32_pk_f32_fp8 $0, $1, $2 op_sel:[1,0]", words, factor
         )
-    lo = (pair & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-    hi = (pair >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
     return lo, hi
 
 
@@ -456,8 +230,15 @@ def _e2m3_as_e4m3(group):
 
 
 @triton.jit
+def _e2m3_zeros(ROWS: tl.constexpr):
+    """Sixteen [ROWS, 4 runs, 2 parts] fp32 accumulators, code j of 3-byte group g at 4g + j."""
+    z = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
+    return z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z
+
+
+@triton.jit
 def _add_fp6_group(group, factor, acc0, acc1, acc2, acc3):
-    """acc_j += 2^-6 times code j of each 3-byte group (_fp6_groups), times factor."""
+    """acc_j + 2^-6 times code j of each 3-byte group (_fp6_groups), times factor."""
     fp8 = _e2m3_as_e4m3(group)
     lo, hi = _e4m3_pair(fp8, factor, 0)
     acc0 += lo
@@ -469,56 +250,36 @@ def _add_fp6_group(group, factor, acc0, acc1, acc2, acc3):
 
 
 @triton.jit
+def _add_fp6_words(w0, w1, w2, factor, acc):
+    """acc[4g + j] + 2^-6 times code j of 3-byte group g of the 12 bytes w0-w2, times factor."""
+    g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
+    a0, a1, a2, a3 = _add_fp6_group(g0, factor, acc[0], acc[1], acc[2], acc[3])
+    a4, a5, a6, a7 = _add_fp6_group(g1, factor, acc[4], acc[5], acc[6], acc[7])
+    a8, a9, a10, a11 = _add_fp6_group(g2, factor, acc[8], acc[9], acc[10], acc[11])
+    a12, a13, a14, a15 = _add_fp6_group(g3, factor, acc[12], acc[13], acc[14], acc[15])
+    return a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15
+
+
+@triton.jit
+def _store_fp6_means(out, count, acc):
+    """Sums [ROWS, 4 runs, 2 parts] of 2^-6 times code j of 3-byte group g of each 12-byte part of
+    a 32-channel run (acc[4g + j]) into out[32 * run + 8 * part + 2g + j // 2 + 16 * (j % 2)],
+    divided by count: code 2i of a run is channel i, code 2i + 1 channel 16 + i."""
+    base = out + tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 2)[None, :] * 8
+    scale = 64.0 / count
+    for g in tl.static_range(4):
+        for j in tl.static_range(4):
+            channel = base + 2 * g + j // 2 + 16 * (j % 2)
+            tl.store(channel, tl.sum(acc[4 * g + j], axis=0) * scale)
+
+
+@triton.jit
 def _fp6_group_sum(group, factor):
     """2^-6 times the sum of each 3-byte group's four codes, times factor."""
     fp8 = _e2m3_as_e4m3(group)
     lo0, hi0 = _e4m3_pair(fp8, factor, 0)
     lo1, hi1 = _e4m3_pair(fp8, factor, 1)
     return lo0 + hi0 + lo1 + hi1
-
-
-@triton.jit
-def _store_fp6_means(
-    out,
-    count,
-    a00,
-    a01,
-    a02,
-    a03,
-    a10,
-    a11,
-    a12,
-    a13,
-    a20,
-    a21,
-    a22,
-    a23,
-    a30,
-    a31,
-    a32,
-    a33,
-):
-    """Sums [ROWS, 4 runs, 2 parts] of 2^-6 times code j of 3-byte group g of each 12-byte part of
-    a 32-channel run (a_gj) into out[32 * run + 8 * part + 2g + j // 2 + 16 * (j % 2)], divided by
-    count: code 2i of a run is channel i, code 2i + 1 channel 16 + i."""
-    base = out + tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 2)[None, :] * 8
-    scale = 64.0 / count
-    tl.store(base + 0, tl.sum(a00, axis=0) * scale)
-    tl.store(base + 16, tl.sum(a01, axis=0) * scale)
-    tl.store(base + 1, tl.sum(a02, axis=0) * scale)
-    tl.store(base + 17, tl.sum(a03, axis=0) * scale)
-    tl.store(base + 2, tl.sum(a10, axis=0) * scale)
-    tl.store(base + 18, tl.sum(a11, axis=0) * scale)
-    tl.store(base + 3, tl.sum(a12, axis=0) * scale)
-    tl.store(base + 19, tl.sum(a13, axis=0) * scale)
-    tl.store(base + 4, tl.sum(a20, axis=0) * scale)
-    tl.store(base + 20, tl.sum(a21, axis=0) * scale)
-    tl.store(base + 5, tl.sum(a22, axis=0) * scale)
-    tl.store(base + 21, tl.sum(a23, axis=0) * scale)
-    tl.store(base + 6, tl.sum(a30, axis=0) * scale)
-    tl.store(base + 22, tl.sum(a31, axis=0) * scale)
-    tl.store(base + 7, tl.sum(a32, axis=0) * scale)
-    tl.store(base + 23, tl.sum(a33, axis=0) * scale)
 
 
 @triton.jit
@@ -548,7 +309,21 @@ def _fp6_group_sum_masked(group, factor, row, field, limit):
 
 
 @triton.jit
-def _pool_rows_fp6(
+def _program(pid, mean_ptr, seqlen, nheads, num_blocks, BLOCK: tl.constexpr):
+    """(batch, head, first token, real token count, output row) of program pid, which pools one
+    block of BLOCK tokens of one head into mean_ptr's contiguous (batch, num_blocks, nheads, 128).
+    """
+    head = pid % nheads
+    block = (pid // nheads) % num_blocks
+    b = pid // (nheads * num_blocks)
+    token0 = block * BLOCK
+    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
+    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
+    return b, head, token0, count, out
+
+
+@triton.jit
+def _pool_rows(
     x_ptr,
     scale_ptr,
     mean_ptr,
@@ -563,20 +338,19 @@ def _pool_rows_fp6(
     stride_scale_s,
     stride_scale_h,
     stride_scale_d,
+    FORMAT: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    """Program pid: one block of BLOCK tokens of one head of a row-major MXFP6 operand (Q), 96
-    bytes per token: per 32-channel run, two 12-byte parts read as three uint32 words each. Rows
-    past seqlen read the last token and are zeroed before the decode, as in _pool_rows.
-    """
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
+    """Program pid: one block of BLOCK tokens of one head of a row-major MX operand (Q), FORMAT 4
+    (MXFP4, 64 bytes per token: a run's 4 int32 words of 8 codes) or 6 (MXFP6, 96 bytes per token:
+    a run's two 12-byte parts, three uint32 words each). Rows past seqlen read the last token, in
+    bounds and without a mask, so that the compiler can issue every step's loads up front, and are
+    zeroed before the decode."""
+    b, head, token0, count, out = _program(
+        pid, mean_ptr, seqlen, nheads, num_blocks, BLOCK
+    )
     run = tl.arange(0, 4)
-    part = tl.arange(0, 2)
     words_base = (
         x_ptr + b.to(tl.int64) * stride_x_b + head.to(tl.int64) * stride_x_h
     ).to(tl.pointer_type(tl.int32))
@@ -584,238 +358,279 @@ def _pool_rows_fp6(
         scale_ptr + b.to(tl.int64) * stride_scale_b + head.to(tl.int64) * stride_scale_h
     )
     stride_words = stride_x_s // 4
-    a00 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a01 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a02 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a03 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a10 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a11 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a12 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a13 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a20 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a21 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a22 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a23 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a30 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a31 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a32 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a33 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    for r0 in tl.static_range(0, BLOCK, ROWS):
-        tokens = token0 + r0 + tl.arange(0, ROWS)
-        ok = (tokens < seqlen)[:, None, None]
-        rows = tl.minimum(tokens, seqlen - 1)
-        word = (
-            words_base
-            + rows[:, None, None] * stride_words
-            + run[None, :, None] * 6
-            + part[None, None, :] * 3
-        )
-        w0 = tl.where(ok, tl.load(word + 0), 0).to(tl.uint32, bitcast=True)
-        w1 = tl.where(ok, tl.load(word + 1), 0).to(tl.uint32, bitcast=True)
-        w2 = tl.where(ok, tl.load(word + 2), 0).to(tl.uint32, bitcast=True)
-        scales = tl.load(
-            scale_base + rows[:, None] * stride_scale_s + run[None, :] * stride_scale_d
-        )
-        factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 2))
-        g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
-        a00, a01, a02, a03 = _add_fp6_group(g0, factor, a00, a01, a02, a03)
-        a10, a11, a12, a13 = _add_fp6_group(g1, factor, a10, a11, a12, a13)
-        a20, a21, a22, a23 = _add_fp6_group(g2, factor, a20, a21, a22, a23)
-        a30, a31, a32, a33 = _add_fp6_group(g3, factor, a30, a31, a32, a33)
-
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    _store_fp6_means(
-        out,
-        count,
-        a00,
-        a01,
-        a02,
-        a03,
-        a10,
-        a11,
-        a12,
-        a13,
-        a20,
-        a21,
-        a22,
-        a23,
-        a30,
-        a31,
-        a32,
-        a33,
-    )
+    if FORMAT == 4:
+        word = tl.arange(0, 4)
+        acc = _e2m1_zeros(ROWS)
+        for r0 in tl.static_range(0, BLOCK, ROWS):
+            tokens = token0 + r0 + tl.arange(0, ROWS)
+            ok = tokens < seqlen
+            rows = tl.minimum(tokens, seqlen - 1)
+            words = tl.load(
+                words_base
+                + rows[:, None, None] * stride_words
+                + run[None, :, None] * 4
+                + word[None, None, :]
+            )
+            words = tl.where(ok[:, None, None], words, 0)
+            scales = tl.load(
+                scale_base
+                + rows[:, None] * stride_scale_s
+                + run[None, :] * stride_scale_d
+            )
+            factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 4))
+            acc = _add_codes(words, factor, acc)
+        _store_means(out, count, acc)
+    elif FORMAT == 6:
+        part = tl.arange(0, 2)
+        acc = _e2m3_zeros(ROWS)
+        for r0 in tl.static_range(0, BLOCK, ROWS):
+            tokens = token0 + r0 + tl.arange(0, ROWS)
+            ok = (tokens < seqlen)[:, None, None]
+            rows = tl.minimum(tokens, seqlen - 1)
+            word = (
+                words_base
+                + rows[:, None, None] * stride_words
+                + run[None, :, None] * 6
+                + part[None, None, :] * 3
+            )
+            w0 = tl.where(ok, tl.load(word + 0), 0).to(tl.uint32, bitcast=True)
+            w1 = tl.where(ok, tl.load(word + 1), 0).to(tl.uint32, bitcast=True)
+            w2 = tl.where(ok, tl.load(word + 2), 0).to(tl.uint32, bitcast=True)
+            scales = tl.load(
+                scale_base
+                + rows[:, None] * stride_scale_s
+                + run[None, :] * stride_scale_d
+            )
+            factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 2))
+            acc = _add_fp6_words(w0, w1, w2, factor, acc)
+        _store_fp6_means(out, count, acc)
 
 
 @triton.jit
-def _pool_k_fp6(
+def _pool_k(
     k_ptr,
+    scale_ptr,
     mean_ptr,
     pid,
     seqlen,
     nheads,
-    tiles,
     num_blocks,
+    stride_scale_b,
+    stride_scale_s,
+    stride_scale_h,
+    stride_scale_d,
+    tiles,
+    FORMAT: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    """Program pid: one block of BLOCK (64 or 128) tokens of one head of an MXFP6 K in its LDS-order
-    tile records. Of a token's 24 bytes of a 32-channel group, 16 sit in the record's first 8192
-    bytes and 8 in the next 4096; its E8M0 scales are in the record's scale tail, which is what the
-    attention kernel reads. Tokens at or past seqlen are zeroed before the decode."""
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
-    tile = token0 // 128
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
-    record = k_ptr + ((b.to(tl.int64) * nheads + head) * tiles + tile) * 17408
-    words = record.to(tl.pointer_type(tl.int32))
-    group = tl.arange(0, 4)[None, :]
-    upper = (tl.arange(0, 2) == 1)[None, None, :]
-    a00 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a01 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a02 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a03 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a10 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a11 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a12 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a13 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a20 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a21 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a22 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a23 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a30 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a31 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a32 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    a33 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
-    for r0 in tl.static_range(0, BLOCK, ROWS):
-        local = token0 % 128 + r0 + tl.arange(0, ROWS)
-        valid = (tile * 128 + local) < seqlen
-        ok = valid[:, None, None]
-        quarter = (local // 32)[:, None]
-        lane = (local % 32)[:, None]
-        # The 16-byte chunk: chunk index lane + 32 * (group % 2) + 64 * (2 * (quarter % 2) +
-        # group // 2 + 4 * (quarter // 2)); the 8-byte one: [2 * quarter + group // 2]
-        # [group % 2][lane] after the first 8192 bytes. Both in int32 words. A run's first
-        # 12-byte part is the 16-byte chunk's words 0-2, its second the chunk's word 3 and the
-        # 8-byte chunk.
-        first = 4 * (
-            lane
-            + 32 * (group % 2)
-            + 64 * (2 * (quarter % 2) + group // 2 + 4 * (quarter // 2))
-        )
-        second = 2048 + (2 * quarter + group // 2) * 128 + (group % 2) * 64 + lane * 2
-        first = first[:, :, None]
-        second = second[:, :, None]
-        word0 = tl.where(upper, first + 3, first)
-        word1 = tl.where(upper, second, first + 1)
-        word2 = tl.where(upper, second + 1, first + 2)
-        w0 = tl.where(ok, tl.load(words + word0), 0).to(tl.uint32, bitcast=True)
-        w1 = tl.where(ok, tl.load(words + word1), 0).to(tl.uint32, bitcast=True)
-        w2 = tl.where(ok, tl.load(words + word2), 0).to(tl.uint32, bitcast=True)
-        # The tail's first 512 bytes: [lane // 16][4 * (lane % 16) + quarter][group]. A pad
-        # token's byte is not part of the layout, and 255 would make its zeroed codes NaN.
-        scales = tl.load(
-            record
-            + 16384
-            + (lane // 16) * 256
-            + (4 * (lane % 16) + quarter) * 4
-            + group
-        )
-        scales = tl.where(valid[:, None], scales, 0)
-        factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 2))
-        g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
-        a00, a01, a02, a03 = _add_fp6_group(g0, factor, a00, a01, a02, a03)
-        a10, a11, a12, a13 = _add_fp6_group(g1, factor, a10, a11, a12, a13)
-        a20, a21, a22, a23 = _add_fp6_group(g2, factor, a20, a21, a22, a23)
-        a30, a31, a32, a33 = _add_fp6_group(g3, factor, a30, a31, a32, a33)
+    """Program pid: one block of BLOCK (64 or 128) tokens of one head of a packed K in its tile
+    records, FORMAT 4 or 6. Tokens at or past seqlen, whose bytes the producer does not write, are
+    zeroed before the decode.
 
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    _store_fp6_means(
-        out,
-        count,
-        a00,
-        a01,
-        a02,
-        a03,
-        a10,
-        a11,
-        a12,
-        a13,
-        a20,
-        a21,
-        a22,
-        a23,
-        a30,
-        a31,
-        a32,
-        a33,
+    - 4: coalesced MXFP4 records, a run's 4 words of a token contiguous; the scales token-major in
+      scale_ptr, a pad token's those of the last token.
+    - 6: LDS-order MXFP6 records. Of a token's 24 bytes of a 32-channel group, 16 sit in the
+      record's first 8192 bytes and 8 in the next 4096; its E8M0 scales are in the record's scale
+      tail, which is what the attention kernel reads, and scale_ptr is not read. A pad token's
+      scale byte is not part of the layout, and 255 would make its zeroed codes NaN, so it is 0.
+    """
+    b, head, token0, count, out = _program(
+        pid, mean_ptr, seqlen, nheads, num_blocks, BLOCK
     )
+    tile = token0 // 128
+    cell = (b.to(tl.int64) * nheads + head) * tiles + tile
+    if FORMAT == 4:
+        record = (k_ptr + cell * 8192).to(tl.pointer_type(tl.int32))
+        scale_base = (
+            scale_ptr
+            + b.to(tl.int64) * stride_scale_b
+            + head.to(tl.int64) * stride_scale_h
+        )
+        run = tl.arange(0, 4)
+        word = tl.arange(0, 4)
+        acc = _e2m1_zeros(ROWS)
+        for r0 in tl.static_range(0, BLOCK, ROWS):
+            tile_tokens = token0 % 128 + r0 + tl.arange(0, ROWS)
+            tokens = tile * 128 + tile_tokens
+            ok = tokens < seqlen
+            words = tl.load(
+                record
+                + run[None, :, None] * 512
+                + tile_tokens[:, None, None] * 4
+                + word[None, None, :]
+            )
+            words = tl.where(ok[:, None, None], words, 0)
+            scales = tl.load(
+                scale_base
+                + tl.minimum(tokens, seqlen - 1)[:, None] * stride_scale_s
+                + run[None, :] * stride_scale_d
+            )
+            factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 4))
+            acc = _add_codes(words, factor, acc)
+        _store_means(out, count, acc)
+    elif FORMAT == 6:
+        record = k_ptr + cell * 17408
+        words = record.to(tl.pointer_type(tl.int32))
+        group = tl.arange(0, 4)[None, :]
+        upper = (tl.arange(0, 2) == 1)[None, None, :]
+        acc = _e2m3_zeros(ROWS)
+        for r0 in tl.static_range(0, BLOCK, ROWS):
+            local = token0 % 128 + r0 + tl.arange(0, ROWS)
+            valid = (tile * 128 + local) < seqlen
+            ok = valid[:, None, None]
+            quarter = (local // 32)[:, None]
+            lane = (local % 32)[:, None]
+            # The 16-byte chunk: chunk index lane + 32 * (group % 2) + 64 * (2 * (quarter % 2) +
+            # group // 2 + 4 * (quarter // 2)); the 8-byte one: [2 * quarter + group // 2]
+            # [group % 2][lane] after the first 8192 bytes. Both in int32 words. A run's first
+            # 12-byte part is the 16-byte chunk's words 0-2, its second the chunk's word 3 and the
+            # 8-byte chunk.
+            first = 4 * (
+                lane
+                + 32 * (group % 2)
+                + 64 * (2 * (quarter % 2) + group // 2 + 4 * (quarter // 2))
+            )
+            second = (
+                2048 + (2 * quarter + group // 2) * 128 + (group % 2) * 64 + lane * 2
+            )
+            first = first[:, :, None]
+            second = second[:, :, None]
+            word0 = tl.where(upper, first + 3, first)
+            word1 = tl.where(upper, second, first + 1)
+            word2 = tl.where(upper, second + 1, first + 2)
+            w0 = tl.where(ok, tl.load(words + word0), 0).to(tl.uint32, bitcast=True)
+            w1 = tl.where(ok, tl.load(words + word1), 0).to(tl.uint32, bitcast=True)
+            w2 = tl.where(ok, tl.load(words + word2), 0).to(tl.uint32, bitcast=True)
+            # The tail's first 512 bytes: [lane // 16][4 * (lane % 16) + quarter][group].
+            scales = tl.load(
+                record
+                + 16384
+                + (lane // 16) * 256
+                + (4 * (lane % 16) + quarter) * 4
+                + group
+            )
+            scales = tl.where(valid[:, None], scales, 0)
+            factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 2))
+            acc = _add_fp6_words(w0, w1, w2, factor, acc)
+        _store_fp6_means(out, count, acc)
 
 
 @triton.jit
-def _pool_fp6_p_v_fp6(
+def _pool_fp6_p_v(
     v_ptr,
     scale_ptr,
     mean_ptr,
     pid,
     seqlen,
     nheads,
-    tiles,
     num_blocks,
+    tiles,
+    FORMAT: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
-    """Program pid: one block of BLOCK (64 or 128) tokens of one head of an FP6-P MXFP6 V. A tile
-    record holds, per 32-channel group n and 64-token half k, 64 rows of 24 bytes: row L is channel
-    32n + L % 32 over 32 tokens of the half in the FP6-P order, under one E8M0 scale at
-    k * 256 + 4L + n of the tile's scale record, so a row's codes add up under its scale. Only a
-    half that runs past seqlen finds each code's token, to leave out those at or past it.
+    """Program pid: one block of BLOCK (64 or 128) tokens of one head of an FP6-P V, FORMAT 4 or 6.
+
+    - 4: MXFP4. The block's records are BLOCK rows, a 32-token group per 32 rows, walked ROWS (at
+      most 32) rows at a time. A group shares one scale per channel, at slot group * 128 + channel
+      pair * 8 + 4 * nibble + run of the tile's scale record. Rows of tokens at or past seqlen,
+      found through the FP6-P order, are zeroed before the decode.
+    - 6: MXFP6. A tile record holds, per 32-channel group n and 64-token half k, 64 rows of 24
+      bytes: row L is channel 32n + L % 32 over 32 tokens of the half in the FP6-P order, under
+      one E8M0 scale at k * 256 + 4L + n of the tile's scale record, so a row's codes add up under
+      its scale. Only a half that runs past seqlen finds each code's token, to leave out those at
+      or past it.
     """
-    head = pid % nheads
-    block = (pid // nheads) % num_blocks
-    b = pid // (nheads * num_blocks)
-    token0 = block * BLOCK
+    b, head, token0, count, out = _program(
+        pid, mean_ptr, seqlen, nheads, num_blocks, BLOCK
+    )
     tile = token0 // 128
-    count = tl.minimum(seqlen - token0, BLOCK).to(tl.float32)
-    group = (b.to(tl.int64) * nheads + head) * tiles + tile
-    words = (v_ptr + group * 12288).to(tl.pointer_type(tl.int32))
-    scales = scale_ptr + group * 512
-    row = tl.arange(0, 64)
-    part = tl.arange(0, 2)
-    first_half = (token0 % 128) // 64
-    out = mean_ptr + ((b.to(tl.int64) * num_blocks + block) * nheads + head) * 128
-    for n in tl.static_range(4):
-        total = tl.zeros([32], dtype=tl.float32)
-        for h in tl.static_range(BLOCK // 64):
-            half = first_half + h
-            # A row's two 12-byte parts, three uint32 words each.
-            word = words + (2 * n + half) * 384 + row[:, None] * 6 + part[None, :] * 3
-            w0 = tl.load(word + 0).to(tl.uint32, bitcast=True)
-            w1 = tl.load(word + 1).to(tl.uint32, bitcast=True)
-            w2 = tl.load(word + 2).to(tl.uint32, bitcast=True)
-            factor = _e8m0_factor(tl.load(scales + half * 256 + row * 4 + n))
-            factor = tl.broadcast_to(factor[:, None], (64, 2))
-            g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
-            limit = seqlen - (tile * 128 + half * 64)
-            if limit >= 64:
-                sums = (
-                    _fp6_group_sum(g0, factor)
-                    + _fp6_group_sum(g1, factor)
-                    + _fp6_group_sum(g2, factor)
-                    + _fp6_group_sum(g3, factor)
+    cell = (b.to(tl.int64) * nheads + head) * tiles + tile
+    scales = scale_ptr + cell * 512
+    if FORMAT == 4:
+        first_row = token0 % 128
+        record = (v_ptr + cell * 8192).to(tl.pointer_type(tl.int32))
+        run = tl.arange(0, 4)
+        word = tl.arange(0, 4)
+        acc = _e2m1_zeros(ROWS)
+        for g0 in tl.static_range(0, BLOCK, 32):
+            # A group with no token before seqlen reads the tile's first group's scales, as its
+            # own bytes are not part of the layout and 255 would make its zeroed codes NaN. A
+            # group's first token is its half's, or 4 past it for the half's second group.
+            row0 = first_row + g0
+            live = tile * 128 + (row0 // 64) * 64 + 4 * ((row0 % 64) // 32) < seqlen
+            # The group's scale of code n of each word: pair 4 * word + n // 2, nibble n % 2.
+            slots = (
+                scales
+                + tl.where(live, row0 // 32 * 128, 0)
+                + word[None, :] * 32
+                + run[:, None]
+            )
+            factors = (
+                _group_factor(slots + 0, ROWS),
+                _group_factor(slots + 4, ROWS),
+                _group_factor(slots + 8, ROWS),
+                _group_factor(slots + 12, ROWS),
+                _group_factor(slots + 16, ROWS),
+                _group_factor(slots + 20, ROWS),
+                _group_factor(slots + 24, ROWS),
+                _group_factor(slots + 28, ROWS),
+            )
+            for r0 in tl.static_range(0, 32, ROWS):
+                # A record row is (64-token half, 32-token group, column); its token follows the
+                # FP6-P order.
+                rows = first_row + g0 + r0 + tl.arange(0, ROWS)
+                tokens = tile * 128 + (rows // 64) * 64 + _fp6_p_v_token(rows % 64)
+                ok = tokens < seqlen
+                words = tl.load(
+                    record
+                    + run[None, :, None] * 512
+                    + rows[:, None, None] * 4
+                    + word[None, None, :]
                 )
-            else:
-                rows = row[:, None]
-                field = 16 * part[None, :]
-                sums = (
-                    _fp6_group_sum_masked(g0, factor, rows, field, limit)
-                    + _fp6_group_sum_masked(g1, factor, rows, field + 4, limit)
-                    + _fp6_group_sum_masked(g2, factor, rows, field + 8, limit)
-                    + _fp6_group_sum_masked(g3, factor, rows, field + 12, limit)
+                words = tl.where(ok[:, None, None], words, 0)
+                acc = _add_codes_scaled(words, factors, acc)
+        _store_means(out, count, acc)
+    elif FORMAT == 6:
+        words = (v_ptr + cell * 12288).to(tl.pointer_type(tl.int32))
+        row = tl.arange(0, 64)
+        part = tl.arange(0, 2)
+        first_half = (token0 % 128) // 64
+        for n in tl.static_range(4):
+            total = tl.zeros([32], dtype=tl.float32)
+            for h in tl.static_range(BLOCK // 64):
+                half = first_half + h
+                # A row's two 12-byte parts, three uint32 words each.
+                word = (
+                    words + (2 * n + half) * 384 + row[:, None] * 6 + part[None, :] * 3
                 )
-            # Rows L and L + 32 are the same channel.
-            total += tl.sum(tl.reshape(tl.sum(sums, axis=1), (2, 32)), axis=0)
-        tl.store(out + n * 32 + tl.arange(0, 32), total * (64.0 / count))
+                w0 = tl.load(word + 0).to(tl.uint32, bitcast=True)
+                w1 = tl.load(word + 1).to(tl.uint32, bitcast=True)
+                w2 = tl.load(word + 2).to(tl.uint32, bitcast=True)
+                factor = _e8m0_factor(tl.load(scales + half * 256 + row * 4 + n))
+                factor = tl.broadcast_to(factor[:, None], (64, 2))
+                g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
+                limit = seqlen - (tile * 128 + half * 64)
+                if limit >= 64:
+                    sums = (
+                        _fp6_group_sum(g0, factor)
+                        + _fp6_group_sum(g1, factor)
+                        + _fp6_group_sum(g2, factor)
+                        + _fp6_group_sum(g3, factor)
+                    )
+                else:
+                    rows = row[:, None]
+                    field = 16 * part[None, :]
+                    sums = (
+                        _fp6_group_sum_masked(g0, factor, rows, field, limit)
+                        + _fp6_group_sum_masked(g1, factor, rows, field + 4, limit)
+                        + _fp6_group_sum_masked(g2, factor, rows, field + 8, limit)
+                        + _fp6_group_sum_masked(g3, factor, rows, field + 12, limit)
+                    )
+                # Rows L and L + 32 are the same channel.
+                total += tl.sum(tl.reshape(tl.sum(sums, axis=1), (2, 32)), axis=0)
+            tl.store(out + n * 32 + tl.arange(0, 32), total * (64.0 / count))
 
 
 _qkv_kernel_repr = make_kernel_repr(
@@ -869,97 +684,54 @@ def _sol_attn_pool_mx_qkv_kernel(
     """
     pid = tl.program_id(0)
     if pid < q_programs:
-        if Q_FORMAT == 4:
-            _pool_rows(
-                q_ptr,
-                q_scale_ptr,
-                q_mean_ptr,
-                pid,
-                seqlen_q,
-                nheads_q,
-                q_blocks,
-                stride_q_b,
-                stride_q_s,
-                stride_q_h,
-                stride_q_scale_b,
-                stride_q_scale_s,
-                stride_q_scale_h,
-                stride_q_scale_d,
-                Q_BLOCK,
-                Q_ROWS,
-            )
-        elif Q_FORMAT == 6:
-            _pool_rows_fp6(
-                q_ptr,
-                q_scale_ptr,
-                q_mean_ptr,
-                pid,
-                seqlen_q,
-                nheads_q,
-                q_blocks,
-                stride_q_b,
-                stride_q_s,
-                stride_q_h,
-                stride_q_scale_b,
-                stride_q_scale_s,
-                stride_q_scale_h,
-                stride_q_scale_d,
-                Q_BLOCK,
-                Q_ROWS,
-            )
+        _pool_rows(
+            q_ptr,
+            q_scale_ptr,
+            q_mean_ptr,
+            pid,
+            seqlen_q,
+            nheads_q,
+            q_blocks,
+            stride_q_b,
+            stride_q_s,
+            stride_q_h,
+            stride_q_scale_b,
+            stride_q_scale_s,
+            stride_q_scale_h,
+            stride_q_scale_d,
+            Q_FORMAT,
+            Q_BLOCK,
+            Q_ROWS,
+        )
     elif pid < q_programs + k_programs:
-        if K_FORMAT == 4:
-            _pool_k(
-                k_ptr,
-                k_scale_ptr,
-                k_mean_ptr,
-                pid - q_programs,
-                seqlen_kv,
-                nheads_kv,
-                kv_tiles,
-                kv_blocks,
-                stride_k_scale_b,
-                stride_k_scale_s,
-                stride_k_scale_h,
-                stride_k_scale_d,
-                KV_BLOCK,
-                KV_ROWS,
-            )
-        elif K_FORMAT == 6:
-            _pool_k_fp6(
-                k_ptr,
-                k_mean_ptr,
-                pid - q_programs,
-                seqlen_kv,
-                nheads_kv,
-                kv_tiles,
-                kv_blocks,
-                KV_BLOCK,
-                KV_ROWS,
-            )
+        _pool_k(
+            k_ptr,
+            k_scale_ptr,
+            k_mean_ptr,
+            pid - q_programs,
+            seqlen_kv,
+            nheads_kv,
+            kv_blocks,
+            stride_k_scale_b,
+            stride_k_scale_s,
+            stride_k_scale_h,
+            stride_k_scale_d,
+            kv_tiles,
+            K_FORMAT,
+            KV_BLOCK,
+            KV_ROWS,
+        )
     else:
-        if V_FORMAT == 4:
-            _pool_fp6_p_v(
-                v_ptr,
-                v_scale_ptr,
-                v_mean_ptr,
-                pid - q_programs - k_programs,
-                seqlen_kv,
-                nheads_kv,
-                kv_tiles,
-                kv_blocks,
-                KV_BLOCK,
-                KV_ROWS,
-            )
-        elif V_FORMAT == 6:
-            _pool_fp6_p_v_fp6(
-                v_ptr,
-                v_scale_ptr,
-                v_mean_ptr,
-                pid - q_programs - k_programs,
-                seqlen_kv,
-                nheads_kv,
-                kv_tiles,
-                kv_blocks,
-                KV_BLOCK,
-            )
+        _pool_fp6_p_v(
+            v_ptr,
+            v_scale_ptr,
+            v_mean_ptr,
+            pid - q_programs - k_programs,
+            seqlen_kv,
+            nheads_kv,
+            kv_blocks,
+            kv_tiles,
+            V_FORMAT,
+            KV_BLOCK,
+            KV_ROWS,
+        )

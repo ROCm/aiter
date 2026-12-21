@@ -50,6 +50,7 @@ from aiter.ops.mha_v4 import (
     mha_v4_sparse_work_table,
     native_fp8_format,
     scale_modes_for_formats,
+    sol_prepare_pooled,
 )
 from aiter.ops.mha_v4_quant import (
     MHA_V4_LOG2E,
@@ -83,7 +84,6 @@ from aiter.ops.triton.attention.utils import (
     _sol_attn_pool_reuse_descale,
     block_attn_mask_to_ragged_lut,
     sol_prepare,
-    sol_prepare_pooled,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
