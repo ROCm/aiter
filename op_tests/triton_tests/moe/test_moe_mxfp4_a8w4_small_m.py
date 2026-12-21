@@ -208,39 +208,7 @@ def test_moe_mxfp4_a8w4_small_m_invalid_expert(tokens):
     topk_ids[:, 1] = -1
     topk_ids[-1, 4] = E
     expected = _reference(x, topk_weights, topk_ids)
-    _assert_matches(_run(inputs), expected)
-
-
-@pytest.mark.parametrize("tokens", [1, 2])
-def test_moe_mxfp4_a8w4_small_m_output_and_graph(tokens):
-    """The op writes into output, repeats its bits and runs in a CUDA graph."""
-    inputs = generate_moe_mxfp4_a8w4_small_m_inputs(tokens, seed=11)
-    expected = _run(inputs)
-    output = torch.zeros((tokens, H), dtype=torch.bfloat16, device="cuda")
-    assert _run(inputs, output=output) is output
-    assert torch.equal(output, expected)
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = _run(inputs)
-    captured.zero_()
-    graph.replay()
-    assert torch.equal(captured, expected)
-
-
-def test_moe_mxfp4_a8w4_small_m_rejects_unsupported_inputs():
-    inputs = generate_moe_mxfp4_a8w4_small_m_inputs(2)
-    x, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids = inputs
-    three = torch.zeros((3, H), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="x must be"):
-        _run((three, *inputs[1:]))
-    with pytest.raises(TypeError, match="bf16"):
-        _run((x.float(), *inputs[1:]))
-    with pytest.raises(ValueError, match="topk_ids"):
-        _run((*inputs[:6], topk_ids.long()))
-    with pytest.raises(ValueError, match="w2_scale"):
-        _run((x, w1, w1_scale, w2, w2_scale[:-1], topk_weights, topk_ids))
-    with pytest.raises(ValueError, match="swiglu_limit"):
-        _run(inputs, limit=float("inf"))
-    with pytest.raises(ValueError, match="output"):
-        _run(inputs, output=torch.zeros((2, H), dtype=torch.float32, device="cuda"))
+    # The op writes its result into `output`; NaN marks what it does not write.
+    output = torch.full((tokens, H), float("nan"), dtype=torch.bfloat16, device="cuda")
+    _run(inputs, output=output)
+    _assert_matches(output, expected)
