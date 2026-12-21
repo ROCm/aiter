@@ -4035,13 +4035,43 @@ def _spy_tile_traits(pa, monkeypatch):
     return seen
 
 
+# ATOM's head-256 plan arguments (flydsl_plan_shape).
+_ATOM_D256_PLAN = {"max_partitions": 64, "workgroup_budget": 256}
+
+
 @pytest.mark.parametrize(
-    "query_length, kv_heads, group_size, head_dim, block_size, ilp, nt",
+    "query_length, kv_heads, group_size, head_dim, block_size, rows, plan_args, "
+    "page_base, stream, m_tiles, ilp, nt",
     [
         # One query split reads its K/V once: page-base loads, nontemporal.
-        pytest.param(1, 2, 8, 256, 64, False, True, id="q1-d256-page64"),
+        pytest.param(
+            1, 2, 8, 256, 64, 1, {}, True, True, 1, False, True, id="q1-d256-page64"
+        ),
         # Head-512 MTP rows split in two: ILP scheduling, cached loads.
-        pytest.param(4, 1, 16, 512, 128, True, False, id="q4-d512-page128"),
+        pytest.param(
+            4, 1, 16, 512, 128, 1, {}, True, True, 2, True, False, id="q4-d512-page128"
+        ),
+        # ATOM's head-256 call on a busy grid (160 rows x 2 KV heads = 320
+        # tasks > 256 slots): two M-tiles stream K/V and keep 64-bit element
+        # offsets, no page base.
+        *(
+            pytest.param(
+                4,
+                2,
+                8,
+                256,
+                block_size,
+                32,
+                _ATOM_D256_PLAN,
+                False,
+                True,
+                2,
+                False,
+                False,
+                id=f"q4-d256-two-mtiles-streamed-page{block_size}",
+            )
+            for block_size in (64, 128)
+        ),
     ],
 )
 def test_pa_decode_gfx950_wide_kv_page_base(
@@ -4050,20 +4080,26 @@ def test_pa_decode_gfx950_wide_kv_page_base(
     group_size,
     head_dim,
     block_size,
+    rows,
+    plan_args,
+    page_base,
+    stream,
+    m_tiles,
     ilp,
     nt,
     device,
     monkeypatch,
 ):
     """BF16 packed K/V pools past 2**31 bytes: a 64-bit page base per load
-    plus a 32-bit in-page offset (WIDE_KV_PAGE_BASE). Every live page sits
-    past 2**31 bytes, rows end mid-page, and the table is ATOM's padded
-    131072-token width without a bound."""
+    plus a 32-bit in-page offset (WIDE_KV_PAGE_BASE), or, on the tiles that
+    go without it, 64-bit element offsets. Every live page sits past 2**31
+    bytes, rows end mid-page, and the table is ATOM's padded 131072-token
+    width without a bound."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("page-base K/V addressing is gfx950 only")
     page_bytes = kv_heads * block_size * head_dim * 2
     offset = -(-(2**31) // page_bytes)
-    lengths = (1, 63, 65, 1000, 4097)
+    lengths = (1, 63, 65, 1000, 4097) * rows
     pages = len(lengths) * -(-max(lengths) // block_size)
     pool = offset + pages
     if torch.cuda.mem_get_info(device)[0] < 2 * pool * page_bytes + 2**30:
@@ -4100,7 +4136,7 @@ def test_pa_decode_gfx950_wide_kv_page_base(
         pages, kv_heads, block_size // vector, vector, head_dim
     ).permute(0, 1, 2, 4, 3)
     seen = _spy_tile_traits(pa, monkeypatch)
-    plan = pa.plan_pa_decode(context, kv_heads, query_length=query_length)
+    plan = pa.plan_pa_decode(context, kv_heads, query_length=query_length, **plan_args)
     output = torch.full_like(query, float("nan"))
     pa.pa_decode(
         output,
@@ -4119,9 +4155,12 @@ def test_pa_decode_gfx950_wide_kv_page_base(
     )
     _check_output(output, reference)
     traits = seen[-1]
-    assert traits.WIDE_KV_PAGE_BASE
+    assert traits.wide_kv_addressing
+    assert traits.WIDE_KV_PAGE_BASE == page_base
+    assert traits.STREAM_KV == stream and traits.M_TILES == m_tiles
     assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
-    assert (traits.query_splits > 1) == ilp
+    if page_base:
+        assert (traits.query_splits > 1) == ilp
 
 
 @pytest.mark.parametrize(
