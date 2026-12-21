@@ -2788,3 +2788,545 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
     assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
+
+
+# MegaMoEV2 post-combine RMSNorm / Add+RMSNorm (+ residual & MXFP8 output).
+
+
+def test_post_combine_norm_constructor_and_launchers(dry):
+    """Constructor guards, F16 buffer sizing, F23 skip-staged, and launcher signatures."""
+    import inspect
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = next(
+        j
+        for j in aot.production_jobs(quants=("a8w4",))
+        if j["world_size"] == 4 and j["experts_per_rank"] == 96 and j["mtpr"] == 8192
+    )
+    kw4, w4 = aot._moe_kwargs(job), aot._weights(job, dry)
+    bad = (
+        ({"post_combine_rms_zero_centered": True}, "require post_combine_rmsnorm=True"),
+        ({"post_combine_add_residual": True}, "require post_combine_rmsnorm=True"),
+        ({"post_combine_quant_fp8": True}, "require post_combine_rmsnorm=True"),
+        (
+            {"post_gemm2_rmsnorm": True, "post_combine_rmsnorm": True},
+            "cannot be combined",
+        ),
+        (
+            {"routed": False, "small_m_mtprs": None, "post_combine_rmsnorm": True},
+            "fused-only",
+        ),
+        (
+            {"m31_full_a4w4": True, "post_combine_rmsnorm": True},
+            "cannot be combined with m31_full_a4w4",
+        ),
+    )
+    for patch, msg in bad:
+        with pytest.raises(ValueError, match=msg):
+            MegaMoEV2(**{**kw4, **patch}, **w4)
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    m31_job = next(
+        j
+        for j in aot.production_jobs(quants=("a4w4",))
+        if j["world_size"] == 8 and j["model_dim"] == 6144 and j["mtpr"] == 512
+    )
+    m31_kw = aot._moe_kwargs(m31_job)
+    m31_w = aot._weights(m31_job, dry)
+    with pytest.raises(ValueError, match="cannot be combined with m31_full_a4w4"):
+        SmallMRuntime(
+            rank=m31_kw["rank"],
+            world_size=m31_kw["world_size"],
+            model_dim=m31_kw["model_dim"],
+            inter_dim=m31_kw["inter_dim"],
+            experts=m31_kw["experts"],
+            topk=m31_kw["topk"],
+            quant=m31_kw["quant"],
+            max_tok_per_rank=512,
+            swiglu_limit=m31_kw["swiglu_limit"],
+            act=m31_kw["act"],
+            m31_full_a4w4=True,
+            post_combine_rmsnorm=True,
+            **m31_w,
+        )
+
+    pc = {
+        "post_combine_rmsnorm": True,
+        "post_combine_add_residual": True,
+        "post_combine_rms_zero_centered": True,
+        "post_combine_quant_fp8": True,
+    }
+    moe0, moe4 = MegaMoEV2(**kw4, **w4), MegaMoEV2(**kw4, **w4, **pc)
+    assert moe4._bundle_plan.small_m_mtprs == (256, 512) and moe4._large_m is not None
+    assert moe4.comb_op is None and moe4._s1_op is None and moe4._skip_staged
+    kw128 = {**kw4, "max_tok_per_rank": 128, "small_m_mtprs": (256,)}
+    m128 = MegaMoEV2(
+        **kw128, **w4, post_combine_rmsnorm=True, post_combine_quant_fp8=True
+    )
+    assert m128._post_combine_buffers[0].shape == (256, 5120)
+    assert m128._post_combine_buffers[1].shape == (256, 160)
+
+    def _info(h):
+        fn = h._aiter_aot.make_exe().func
+        kn = next(
+            c.cell_contents._name
+            for c in fn.__closure__
+            if hasattr(c.cell_contents, "_name")
+        )
+        return fn.__name__, kn, list(inspect.signature(fn).parameters)
+
+    cs = moe0._small_m_runtimes[0].launch_config(128)
+    sn, sk, sp = _info(moe0._small_m_runtimes[0]._launcher(cs))
+    pn, pk, pp = _info(moe4._small_m_runtimes[0]._launcher(cs))
+    qn, qk, qp = _info(moe4._small_m_runtimes[0]._launcher(cs, 1, (32, 64, 128)))
+    pc_p = [
+        "pc_gain",
+        "pc_eps",
+        "pc_res_in",
+        "pc_res_out",
+        "pc_out_fp8",
+        "pc_out_scale",
+        "stream",
+    ]
+    assert sn == "launch" and "_pcn" not in sk and sp[-2:] == ["i32_rank", "stream"]
+    assert pn == "launch_pc" and pk.endswith("_pcn_pczc_pca_pcq") and pp[-7:] == pc_p
+    assert qn == "launch_sh_pc" and "_pcn" in qk and qp[-7:] == pc_p
+
+    cl = moe0._large_m.launch_config(8192)
+    ln0, _, lp0 = _info(moe0._large_m._bind_fused_launch(cl)[0])
+    ln1, _, lp1 = _info(moe4._large_m._bind_fused_launch(cl)[0])
+    assert ln0 == "launch" and lp0[-3:] == ["c_norm_gain", "c_norm_eps", "stream"]
+    assert ln1 == "launch_pc"
+    assert lp1[-5:] == ["c_res_in", "c_res_out", "c_out_fp8", "c_out_scale", "stream"]
+
+
+def test_post_combine_norm_large_m_specs():
+    """Post-combine norm preserves comb_split/s2_spec and rejects post_norm."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    fl = {
+        "post_combine_norm": True,
+        "post_combine_zero_centered": True,
+        "post_combine_add_residual": True,
+        "post_combine_quant_fp8": True,
+    }
+    cases = (
+        (8, V41_FLASH_EP8_SHAPE, "a4w4", 1024, 1024, 4),
+        (8, V41_FLASH_EP8_SHAPE, "a4w4", 8192, 1024, 2),
+        (4, V41_FLASH_EP4_SHAPE, "a8w4", 8192, 8192, 1),
+        (2, V41_FLASH_EP2_SHAPE, "a8w4", 8192, 8192, 1),
+    )
+    for w, sh, q, mtpr, bkt, exp_sp in cases:
+        cfg = select_fused_config(bkt, mtpr, quant=q, **sh)
+        m, iv, epr = sh["model_dim"], sh["inter_dim"], sh["experts_per_rank"]
+        dt = "fp4" if q == "a4w4" else "fp8"
+        nvm = LargeMRuntime.payload_capacity(
+            world_size=w,
+            model_dim=m,
+            inter_dim=iv,
+            experts=w * epr,
+            topk=6,
+            max_tok_per_rank=mtpr,
+            a_dtype=dt,
+        )[0]
+        b = {
+            "model_dim": m,
+            "inter_dim": iv,
+            "topk": 6,
+            "npes": w,
+            "mtpr": mtpr,
+            "experts_per_rank": epr,
+            "num_valid_max": nvm,
+        }
+        s2_off, c_off = large_m_kernel_specs(cfg, **b)
+        assert not any(k.startswith("post_combine") for k, _ in c_off)
+        s2_on, c_on = large_m_kernel_specs(cfg, **b, **fl)
+        cd = dict(c_on)
+        assert s2_on == s2_off and cd.get("split", 1) == exp_sp
+        assert all(cd[k] is True for k in fl)
+
+    v4p = {
+        "world_size": 8,
+        "experts_per_rank": 48,
+        "model_dim": 7168,
+        "inter_dim": 3072,
+    }
+    cv4 = select_fused_config(8192, 8192, quant="a8w4", **v4p)
+    v4b = {**b, "model_dim": 7168, "inter_dim": 3072, "npes": 8, "experts_per_rank": 48}
+    with pytest.raises(ValueError, match="post_norm excludes post_combine_norm"):
+        large_m_kernel_specs(cv4, **v4b, post_norm=True, post_combine_norm=True)
+
+
+def _pc_stub(*, mtpr=2048, model_dim=512, add_residual=False, quant_fp8=False):
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe._m31_full_a4w4 = False
+    moe.post_gemm2_rmsnorm = moe.post_gemm2_rms_zero_centered = False
+    moe.post_combine_rmsnorm, moe.post_combine_rms_zero_centered = True, False
+    moe.post_combine_add_residual, moe.post_combine_quant_fp8 = add_residual, quant_fp8
+    moe.mtpr, moe.topk, moe.model_dim, moe.dev = mtpr, 6, model_dim, torch.device("cpu")
+    moe._bundle_plan = build_mega_moe_bundle_plan(
+        mtpr,
+        small_m_mtprs=(256, 512),
+        large_m=mtpr in LARGE_M_MTPRS,
+        experts_per_rank=96,
+        model_dim=5120,
+        inter_dim=2304,
+        world_size=4,
+    )
+    cap = max((mtpr, *moe._bundle_plan.small_m_mtprs))
+    bfp8 = torch.empty(cap, model_dim, dtype=torch.float8_e4m3fn)
+    bsc = torch.empty(cap, model_dim // 32, dtype=torch.uint8)
+    moe._post_combine_buffers = (bfp8, bsc) if quant_fp8 else None
+    return moe
+
+
+def test_post_combine_norm_validation_aliasing_and_routing(monkeypatch):
+    """Validation (weight/eps/aliasing F15/F25), F16/F17/F22 defaults, routing, F14 shared_in."""
+    import contextlib
+    import types
+
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+    from aiter.ops.flydsl.kernels.mega_moe.weights import (
+        SharedExpertInput,
+        _ValidatedPostCombineNorm,
+        resolve_post_combine_norm,
+        shared_read_tensors,
+    )
+
+    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+
+    r, d = 8, 512
+    moe = _pc_stub(model_dim=d, add_residual=True, quant_fp8=True)
+    x, res, ro = (torch.zeros(r, d, dtype=torch.bfloat16) for _ in range(3))
+    w, wts = torch.ones(d, dtype=torch.bfloat16), torch.rand(r, 6)
+    ids = torch.zeros(r, 6, dtype=torch.int32)
+    fp8 = torch.empty(r, d, dtype=torch.float8_e4m3fn)
+    sc = torch.empty(r, 16, dtype=torch.uint8)
+    bk = torch.zeros(r + 2, d, dtype=torch.bfloat16)
+    sb = torch.zeros(r * d * 2, dtype=torch.uint8)
+    z16 = [torch.zeros(16, dtype=torch.uint8) for _ in range(4)]
+    sh = SharedExpertInput(sb[: r * d].view(r, d), sc, *z16, lambda: None)
+
+    def _v(t, dt, cols):
+        return t.view(dt).reshape(-1)[: r * cols].view(r, cols)
+
+    err_cases = (
+        ({0: None}, "required"),
+        ({0: w.float()}, "contiguous bfloat16"),
+        ({1: float("inf")}, "finite"),
+        ({1: 0.0}, "finite"),
+        ({1: True}, "finite"),
+        ({1: 1e-40}, "finite"),
+        ({1: 1e39}, "finite"),
+        ({2: None, 3: None}, "residual is required"),
+        ({2: bk[:r], 3: bk[1 : r + 1]}, "overlaps"),
+        ({3: x}, "overlaps"),
+        ({3: bk[:r], 7: (("topk_ids", _v(bk, torch.int32, 6)),)}, "overlaps"),
+        ({3: bk[:r], 7: (("wts", _v(bk, torch.float32, 6)),)}, "overlaps"),
+        ({3: bk[:r], 7: (("scales", _v(bk, torch.uint8, 16)),)}, "overlaps"),
+        (
+            {3: sb.view(torch.bfloat16).view(r, d), 7: shared_read_tensors(sh)},
+            "overlaps",
+        ),
+        ({5: None}, "both be provided"),
+        ({6: False}, r"\(256, 512\)"),
+        ({4: _v(ro, torch.float8_e4m3fn, d)}, "overlap"),
+        ({7: (("topk_ids", _v(fp8, torch.int32, 6)),)}, "overlaps"),
+    )
+    for ov, msg in err_cases:
+        a = [w, 1e-6, res, ro, fp8, sc, True, ()]
+        for idx, val in ov.items():
+            a[idx] = val
+        with pytest.raises(ValueError, match=msg):
+            moe._post_combine_norm(*a[:6], r, 256, a[6], x, read_tensors=a[7])
+
+    # In-place residual, F17 defaulting & strict None reject, F22 fast path, F16 mtpr=128.
+    p = moe._post_combine_norm(w, 1e-6, res, res, fp8, sc, r, 256, True, x)
+    assert isinstance(p, _ValidatedPostCombineNorm) and p[2] is res and p[3] is res
+    ck = {"run_tokens": r, "capacity": 256, "model_dim": d, "device": moe.dev}
+    fl = (True, True, True)
+    raw = (w, 1e-6, res, ro, None, None)
+    df = resolve_post_combine_norm(
+        fl, raw, default_buffers=moe._post_combine_buffers, inp=x, **ck
+    )
+    assert df[4].shape == (r, d) and df[5].shape == (r, 16)
+    assert resolve_post_combine_norm(fl, df, **ck) is df
+    with pytest.raises(ValueError, match="out_fp8 and out_scale are required"):
+        resolve_post_combine_norm(fl, raw, **ck)
+    m128 = _pc_stub(mtpr=128, model_dim=d, quant_fp8=True)
+    p128 = m128._post_combine_norm(w, 1e-6, None, None, None, None, r, 256, False, x)
+    assert p128[4].shape == (256, d) and p128[5].shape == (256, 16)
+
+    # Routing: staged rejected, _moev2 bypassed, small_m & large_m pass validated tuple.
+    assert moe._moev2(False, x, None, wts, ids, None, True, None, 256, None) is None
+    moe._forward_route = rec = _Recorder()
+    fkw = {"post_combine_rms_weight": w, "residual": res, "residual_out": ro}
+    with pytest.raises(ValueError, match="fused-only"):
+        moe.forward(x, wts, ids, max_tokens=None, **fkw)
+    for mt, exp in ((16, (ROUTE_SMALL_M, 256)), (1024, (ROUTE_LARGE_M, 2048))):
+        rec.calls.clear()
+        moe.forward(x, wts, ids, max_tokens=mt, **fkw)
+        assert rec.calls[0][0][0] == exp
+        assert isinstance(
+            rec.calls[0][1]["post_combine_norm"], _ValidatedPostCombineNorm
+        )
+
+    # F14: _forward_shared handles empty rank & unready small_m/large_m shards without raising.
+    class _Rt:
+        def __init__(self):
+            self.calls = []
+
+        def shared_in_ready(self, n, s):
+            return 0
+
+        def forward(self, *a, **kw):
+            self.calls.append(kw)
+            return "ok"
+
+    sh_d = torch.ones(r, d, dtype=torch.bfloat16)
+    moe._small_m_runtimes, moe._large_m = [_Rt(), _Rt()], _Rt()
+    rec.calls.clear()
+
+    def _fsh(rt, x0, w0, i0, sh_arg, mt):
+        return moe._forward_shared(
+            rt,
+            x0,
+            w0,
+            i0,
+            sh_arg,
+            stream=None,
+            slice_output=True,
+            mask_invalid_slots=None,
+            max_tokens=mt,
+            post_combine_norm=p,
+        )
+
+    sh0 = types.SimpleNamespace(dense=lambda: pytest.fail("no dense on 0 rows"))
+    _fsh((ROUTE_SMALL_M, 256), x[:0], wts[:0], ids[:0], sh0, 16)
+    assert len(rec.calls) == 1 and rec.calls[0][1]["post_combine_norm"] is p
+    sh_o = types.SimpleNamespace(dense=lambda: sh_d)
+    assert _fsh((ROUTE_SMALL_M, 256), x, wts, ids, sh_o, 16) == "ok"
+    assert moe._small_m_runtimes[0].calls[0]["shared_dense"] is sh_d
+    assert _fsh((ROUTE_LARGE_M, 2048), x, wts, ids, sh_o, 1024) == "ok"
+    assert moe._large_m.calls[0]["shared_dense"] is sh_d
+
+    moe.post_combine_rmsnorm = False
+    moe.post_combine_add_residual = moe.post_combine_quant_fp8 = False
+    for bad in ({"post_combine_rms_weight": w}, {"residual": res}, {"out_fp8": fp8}):
+        with pytest.raises(ValueError, match="post_combine_rmsnorm=True"):
+            moe.forward(x, wts, ids, max_tokens=16, **bad)
+
+
+def test_post_combine_norm_weight_alias_shared_out_and_stream(monkeypatch):
+    """Verify weight aliasing rejection, large_m shared_in out_bf16=None, and SmallM fx.Stream."""
+    import contextlib
+    import types
+
+    import flydsl.expr as fx
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe import (
+        mega_moe_large_m,
+        mega_moe_small_m,
+        mega_moe_v2,
+        v41_shared_expert,
+    )
+
+    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+
+    r, d = 8, 512
+    moe = _pc_stub(model_dim=d, add_residual=True, quant_fp8=True)
+    x, res, ro = (torch.zeros(r, d, dtype=torch.bfloat16) for _ in range(3))
+    w, wts = torch.ones(d, dtype=torch.bfloat16), torch.rand(r, 6)
+    ids = torch.zeros(r, 6, dtype=torch.int32)
+    fp8 = torch.empty(r, d, dtype=torch.float8_e4m3fn)
+    sc = torch.empty(r, 16, dtype=torch.uint8)
+    moe._forward_route = _Recorder()
+
+    # Thread 2: outputs aliasing bound w1 / w1_scale / w2 / w2_scale are rejected everywhere.
+    wt_bufs = [torch.zeros(r * d * 2, dtype=torch.uint8) for _ in range(4)]
+    moe._bound_w1, moe._bound_w1_scale, moe._bound_w2, moe._bound_w2_scale = wt_bufs
+    for idx, name in enumerate(("w1", "w1_scale", "w2", "w2_scale")):
+        ro_alias = wt_bufs[idx].view(torch.bfloat16).view(r, d)
+        with pytest.raises(ValueError, match=f"residual_out overlaps {name}"):
+            moe.forward(
+                x,
+                wts,
+                ids,
+                max_tokens=16,
+                post_combine_rms_weight=w,
+                residual=res,
+                residual_out=ro_alias,
+            )
+    # Direct SmallMRuntime.forward and LargeMRuntime.forward reject weight aliasing too.
+    for cls, extra in (
+        (mega_moe_small_m.SmallMRuntime, {}),
+        (mega_moe_large_m.LargeMRuntime, {"max_tokens": 1024}),
+    ):
+        rt = object.__new__(cls)
+        rt.post_combine_rmsnorm = rt.post_combine_add_residual = True
+        rt.post_combine_quant_fp8 = False
+        rt.mtpr, rt.model_dim, rt.topk, rt.dev = 2048, d, 6, torch.device("cpu")
+        rt._s1_w1, rt._s1_w1_scale, rt.w2, rt.w2_scale = wt_bufs
+        rt.comb_op = types.SimpleNamespace(
+            combine_output=lambda m: torch.zeros(m, d, dtype=torch.bfloat16)
+        )
+        with pytest.raises(ValueError, match="residual_out overlaps w2"):
+            rt.forward(
+                x,
+                wts,
+                ids,
+                **extra,
+                post_combine_rms_weight=w,
+                residual=res,
+                residual_out=wt_bufs[2].view(torch.bfloat16).view(r, d),
+            )
+
+    # Thread 5: ready large_m shared_in allocates a fresh output, so x aliasing combine_output is allowed.
+    comb_buf = torch.zeros(2048, d, dtype=torch.bfloat16)
+
+    class _LargeStub:
+        def __init__(self, ready):
+            self.ready, self.calls = ready, []
+            self.comb_op = types.SimpleNamespace(combine_output=lambda m: comb_buf)
+
+        def shared_in_ready(self, n, s):
+            return self.ready
+
+        def forward(self, *a, **kw):
+            self.calls.append(kw)
+            return "ok"
+
+    sh_obj = types.SimpleNamespace(
+        dense=lambda: torch.zeros(r, d, dtype=torch.bfloat16),
+        **{
+            a: torch.zeros(16, dtype=torch.uint8)
+            for a in (
+                "x_fp8",
+                "x_scale",
+                "gate_up",
+                "gate_up_scale",
+                "down",
+                "down_scale",
+            )
+        },
+    )
+    monkeypatch.delenv(v41_shared_expert.V41_SHARED_ENV, raising=False)
+    moe._large_m = _LargeStub(True)
+    assert (
+        moe.forward(
+            comb_buf[:r],
+            wts,
+            ids,
+            max_tokens=1024,
+            shared_in=sh_obj,
+            post_combine_rms_weight=w,
+            residual=res,
+            residual_out=ro,
+            out_fp8=fp8,
+            out_scale=sc,
+        )
+        == "ok"
+    )
+    # When shared_in is unready (falls back to shared_dense writing combine_output), aliasing is rejected.
+    moe._large_m = _LargeStub(False)
+    with pytest.raises(ValueError, match="out overlaps inp"):
+        moe.forward(
+            comb_buf[:r],
+            wts,
+            ids,
+            max_tokens=1024,
+            shared_in=sh_obj,
+            post_combine_rms_weight=w,
+            residual=res,
+            residual_out=ro,
+            out_fp8=fp8,
+            out_scale=sc,
+        )
+
+    # Thread 1: SmallMRuntime.forward resolves non-current fx.Stream via torch_stream for copy & launch.
+    seen_streams = []
+    rt_s = object.__new__(mega_moe_small_m.SmallMRuntime)
+    rt_s._m31_full_a4w4 = False
+    rt_s.post_combine_rmsnorm = rt_s.post_combine_add_residual = False
+    rt_s.post_combine_quant_fp8 = False
+    rt_s.mtpr, rt_s.model_dim, rt_s.topk, rt_s.dev = 256, d, 6, torch.device("cpu")
+    rt_s._s1_w1 = rt_s._s1_w1_scale = rt_s.w2 = rt_s.w2_scale = None
+    rt_s.comb_op = types.SimpleNamespace(
+        combine_output=lambda m: torch.zeros(m, d, dtype=torch.bfloat16)
+    )
+    rt_s.w2_dispatch_table = lambda w2, w2s: None
+    rt_s._select_config = lambda n: "cfg"
+    rt_s._launch = lambda cfg, n, x0, i0, w0, fx_s, **kw: seen_streams.append(
+        ("launch", fx_s.value, kw.get("shared_add"))
+    )
+    fake_s = types.SimpleNamespace(cuda_stream=4242)
+    monkeypatch.setattr(
+        mega_moe_small_m,
+        "torch_stream",
+        lambda s: (
+            fake_s
+            if isinstance(s, fx.Stream) and s.value == 4242
+            else pytest.fail("bad stream")
+        ),
+    )
+
+    @contextlib.contextmanager
+    def _rec_stream(s):
+        seen_streams.append(("copy", s.cuda_stream))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", _rec_stream)
+    rt_s.forward(
+        x,
+        wts,
+        ids,
+        stream=fx.Stream(4242),
+        shared_dense=torch.ones(r, d, dtype=torch.bfloat16),
+    )
+    assert seen_streams == [("copy", 4242), ("launch", 4242, True)]
+
+
+def test_post_combine_norm_preload_shared_add_non_v41(dry, monkeypatch):
+    """Thread 4: non-V4.1 post_combine_rmsnorm instances preload dense shared_add=True variants."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = next(
+        j
+        for j in aot.production_jobs(quants=("a8w4",))
+        if j["world_size"] == 8 and j["model_dim"] == 7168 and j["mtpr"] == 8192
+    )
+    moe = MegaMoEV2(
+        **aot._moe_kwargs(job), **aot._weights(job, dry), post_combine_rmsnorm=True
+    )
+    sm_rt, lm_rt = moe._small_m_runtimes[0], moe._large_m
+    assert not sm_rt._v41_shared and not lm_rt._v41_shared
+
+    sm_calls, lm_calls = [], []
+    monkeypatch.setattr(sm_rt, "_launch", lambda *a, **kw: sm_calls.append(kw))
+    monkeypatch.setattr(
+        lm_rt, "_run_fused_stage1", lambda *a, **kw: lm_calls.append(kw)
+    )
+    monkeypatch.setattr(mega_moe_large_m, "_preload_compiled", lambda *a, **kw: None)
+    sm_rt.preload_aot_bundle()
+    lm_rt.preload_aot_bundle()
+    assert any(c.get("shared_add") for c in sm_calls) and any(
+        not c.get("shared_add") for c in sm_calls
+    )
+    assert any(c.get("comb_out") is not None for c in lm_calls) and any(
+        c.get("comb_out") is None for c in lm_calls
+    )

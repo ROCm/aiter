@@ -49,6 +49,12 @@ from ..tensor_shim import (
     ptr_buf_tensor,
     torch_stream,
 )
+from .combine_norm import (
+    add_residual_and_sq,
+    inv_rms_from_total_sq,
+    store_normed_chunk,
+    wave_uniform_row_addr,
+)
 from .dispatch import _increment_i32, _wave_inclusive_scan_i32, _wave_reduce_max_i32
 from .gemm1 import _LdsF32View, build_fused_gemm1
 from .gemm2 import (
@@ -112,6 +118,10 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    resolve_post_combine_norm,
+    shared_read_tensors,
+    validate_post_combine_flags,
+    weight_read_tensors,
     weight_spec,
 )
 
@@ -3157,7 +3167,8 @@ LARGE_M_G2_CHUNK_DEFAULT = 3
 
 def large_m_kernel_specs(
     config, *, model_dim, inter_dim, topk, npes, mtpr, experts_per_rank, num_valid_max, post_norm=False,
-    post_norm_zero_centered=False,
+    post_norm_zero_centered=False, post_combine_norm=False, post_combine_zero_centered=False,
+    post_combine_add_residual=False, post_combine_quant_fp8=False,
 ):
     """The fused Stage2 and Combine specs of the large-input kernel (part of its compile key).
 
@@ -3171,6 +3182,8 @@ def large_m_kernel_specs(
     if post_norm and not post_norm_supported(config):
         # Backstop: MegaMoEV2 refuses these at construction.
         raise ValueError("post_norm excludes comb_split > 1 and ret_merge")
+    if post_norm and post_combine_norm:
+        raise ValueError("post_norm excludes post_combine_norm")
     nw = int(s1.num_waves)
     if nw not in (4, 8):
         raise ValueError(f"fused path needs 4 or 8 Stage1 waves, got {nw}")
@@ -3438,12 +3451,21 @@ def large_m_kernel_specs(
         c_spec += (("tok_wait", True),)
     if k2.route_i8:
         c_spec += (("route_i8", True),)
-    if k2.comb_split > 1:
-        c_spec += (("split", int(k2.comb_split)),)
+    c_split = int(k2.comb_split)
+    if c_split > 1:
+        c_spec += (("split", c_split),)
     if post_norm:
         c_spec += (("post_norm", True),)
         if post_norm_zero_centered:
             c_spec += (("post_norm_zero_centered", True),)
+    if post_combine_norm:
+        c_spec += (("post_combine_norm", True),)
+        if post_combine_zero_centered:
+            c_spec += (("post_combine_zero_centered", True),)
+        if post_combine_add_residual:
+            c_spec += (("post_combine_add_residual", True),)
+        if post_combine_quant_fp8:
+            c_spec += (("post_combine_quant_fp8", True),)
     # fmt: on
     return s2_spec, c_spec
 
@@ -3844,8 +3866,11 @@ def compile_mega_moe_stage1(
     C_OUT_BYTES = int(_c["combine_token_bytes"])
     if int(_c["model_dim"]) != model_dim or model_dim % 256:
         raise ValueError("fused Combine model_dim must match Stage1 and tile by 256")
-    # One i32 (4 FP8 values) per lane step.
-    C_N_I32 = model_dim // 4
+    # One i32 (4 FP8 values, 2 BF16 words) per lane step; C_VEC_WORDS parameterizes the
+    # post-combine norm chunk width (2 for FP8/i8 wire, 4 for 8-elem/lane wire codecs).
+    C_VEC_WORDS = 2
+    C_ELEMS_PER_LANE = C_VEC_WORDS * 2
+    C_N_I32 = model_dim // C_ELEMS_PER_LANE
     C_LOAD_CACHE = 19
     C_STORE_CACHE = 2
     # Reduce unroll: 4 i32 sub-steps per lane step when the row tiles by 256 i32.
@@ -3872,8 +3897,17 @@ def compile_mega_moe_stage1(
     # post_norm: out = sum_k w_k * rms_norm(g * y_k); GEMM2 rows y_k arrive unweighted.
     C_NORM = bool(_c.get("post_norm", False))
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
+    # post_combine_norm: out = rms_norm(sum_k w_k * y_k [+ shared] [+ residual]) * gain.
+    C_COMBINE_NORM = bool(_c.get("post_combine_norm", False))
+    C_COMBINE_ZERO_CENTERED = bool(_c.get("post_combine_zero_centered", False))
+    C_COMBINE_ADD_RESIDUAL = bool(_c.get("post_combine_add_residual", False))
+    C_COMBINE_QUANT_FP8 = bool(_c.get("post_combine_quant_fp8", False))
     if C_NORM and shared_add:
         raise ValueError("post_norm excludes shared_add")
+    if C_NORM and C_COMBINE_NORM:
+        raise ValueError("post_norm excludes post_combine_norm")
+    if C_COMBINE_NORM and model_dim % 512:
+        raise ValueError("post_combine_norm requires model_dim divisible by 512")
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -4016,7 +4050,7 @@ def compile_mega_moe_stage1(
             coefs.append(c_valid[c_k].select(coef, fx.Float32(0.0)))
         return coefs
 
-    def _c_accum_step(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
+    def _c_accum_vals(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, *, c_coefs=None, c_gain_rsrc=None):
         vals = [[] for _ in range(U)]
         sc_raw = [[] for _ in range(U)]
         for c_k in range_constexpr(C_TOPK):
@@ -4037,15 +4071,14 @@ def compile_mega_moe_stage1(
             for u in range_constexpr(U):
                 c_shared.append(buffer_load(c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32,
                     cache_modifier=_SC0_SC1_CACHE, **({"soffset_bytes": u * 512} if u > 0 else {})))
+        out_vecs = []
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
                     c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * c_coefs[c_k]
                 c_acc = c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64))
-                skw = {"soffset_bytes": u * 512} if u > 0 else {}
-                buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
-                    cache_modifier=C_STORE_CACHE, **skw)
+                out_vecs.append(c_acc.to(fx.BFloat16))
                 continue
             if const_expr(C_ROUTE_I8):
                 c_sc_sum = fx.Float32(0.0)
@@ -4075,13 +4108,30 @@ def compile_mega_moe_stage1(
                 c_off = fx.Float32(128.0) * c_sc_sum
                 c_acc = Vec.from_elements([fx.Float32(c_acc[e]) - c_off for e in range_constexpr(4)], fx.Float32)
             skw = {"soffset_bytes": u * 512} if u > 0 else {}
-            c_res = c_acc.to(fx.BFloat16)
-            if const_expr(shared_add):
-                c_mine = c_shared[u] if SH else buffer_load(
-                    c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
-                c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
-            buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
+            if const_expr(C_COMBINE_NORM):
+                if const_expr(shared_add):
+                    c_mine = c_shared[u] if SH else buffer_load(
+                        c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
+                    c_acc = c_acc + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)
+                out_vecs.append(c_acc)
+            else:
+                c_res = c_acc.to(fx.BFloat16)
+                if const_expr(shared_add):
+                    c_mine = c_shared[u] if SH else buffer_load(
+                        c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
+                    c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+                out_vecs.append(c_res)
+        return out_vecs
+
+    def _c_accum_step(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
+        res_vecs = _c_accum_vals(
+            c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=c_coefs, c_gain_rsrc=c_gain_rsrc
+        )
+        for u in range_constexpr(U):
+            skw = {"soffset_bytes": u * 512} if u > 0 else {}
+            buffer_store(res_vecs[u].bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
                 cache_modifier=C_STORE_CACHE, **skw)
+
     @flyc.jit
     def stage1_body(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
@@ -4094,8 +4144,11 @@ def compile_mega_moe_stage1(
         s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
         s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, sh_args,
-        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32,
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, pc_args=None,
     ):
+        c_res_in, c_res_out, c_out_fp8, c_out_scale = (
+            pc_args if pc_args is not None else (fx.Int64(0), fx.Int64(0), fx.Int64(0), fx.Int64(0))
+        )
         # The kernel body; sh_args: v41_shared's nine addresses (x's MXFP8 pair, gate_up and its scales, down and
         # its scales, the sync words, the activation and its scales) and the rows it computes (the first ones of the
         # call; the dense launches wrote the others), None without it.
@@ -6010,6 +6063,94 @@ def compile_mega_moe_stage1(
         c_col0 = fx.Int32(0)
         if const_expr(C_SPLIT > 1):
             c_col0 = (c_wave % fx.Int32(C_SPLIT)) * fx.Int32(C_SPAN)
+        c_lds_sq = fx.recast_iter(fx.Float32, lds.pool.ptr) if const_expr(C_COMBINE_NORM and C_SPLIT > 1) else None
+
+        def _c_load_token_setup(tok):
+            row0 = c_comb_inp + fx.Int64(tok * fx.Int32(C_TOPK)) * fx.Int64(c_row_nbytes)
+            rsrcs = []
+            srsrcs = []
+            valid = []
+            eids = []
+            for c_k in range_constexpr(C_TOPK):
+                base_k = _wave_uniform_i64(row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
+                rsrcs.append(create_buffer_resource_from_addr(base_k))
+                srsrcs.append(create_buffer_resource_from_addr(
+                    base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
+                eid = load_at(AddrBuffer(addr_in_idx), tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
+                eids.append(eid)
+                valid.append((eid >= fx.Int32(0)) & (eid < fx.Int32(fz_total_experts)))
+            out_rsrc = create_buffer_resource_from_addr(
+                _wave_uniform_i64(c_comb_out + fx.Int64(tok) * fx.Int64(C_OUT_BYTES))
+            )
+            if const_expr(C_TOK_WAIT):
+                nvalid = fx.Int32(0)
+                for c_k in range_constexpr(C_TOPK):
+                    nvalid = nvalid + valid[c_k].select(fx.Int32(1), fx.Int32(0))
+                if c_lane == fx.Int32(0):
+                    comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(tok) * fx.Int64(4), nvalid)
+                    if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
+                        if tok < sh_rows:
+                            comm_ops.wait_i32_until_equals(
+                                _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + tok // fx.Int32(SH_BM)), fx.Int32(1))
+            if const_expr(RET_MERGE > 0):
+                dest = [eids[c_k] // fx.Int32(fz_epr) for c_k in range_constexpr(C_TOPK)]
+                first = []
+                for c_k in range_constexpr(C_TOPK):
+                    before = fx.Int32(0)
+                    for c_j in range_constexpr(c_k):
+                        before = before + (valid[c_j] & (dest[c_j] == dest[c_k])).select(
+                            fx.Int32(1), fx.Int32(0))
+                    first.append(valid[c_k] & ~((before > fx.Int32(0)) & (before < fx.Int32(RET_MERGE))
+                        & (dest[c_k] != i32_rank)))
+                valid = first
+            return rsrcs, srsrcs, valid, out_rsrc
+
+        def _c_norm_accum(tok):
+            c_rsrcs, c_srsrcs, c_valid, c_out_rsrc = _c_load_token_setup(tok)
+            has_res_out = c_res_out != fx.Int64(0)
+            res_in_row = wave_uniform_row_addr(c_res_in, tok, C_OUT_BYTES) if const_expr(C_COMBINE_ADD_RESIDUAL) else fx.Int64(0)
+            res_out_row = wave_uniform_row_addr(c_res_out, tok, C_OUT_BYTES) if const_expr(C_COMBINE_ADD_RESIDUAL) else fx.Int64(0)
+            h_vecs, sq_sum = [], fx.Float32(0.0)
+            # Cap sub-step batch under C_SPLIT > 1 so live loads + FP32 h_pack stay within VGPR budget.
+            norm_u = min(C_U, 2) if C_SPLIT > 1 else C_U
+            for step_base in range_constexpr(0, C_SPAN, 64 * norm_u):
+                batch_u = min(norm_u, (C_SPAN - step_base) // 64)
+                res_ws = (
+                    [load_at(AddrBuffer(res_in_row), (c_col0 + c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(C_VEC_WORDS),
+                             fx.Int32, C_VEC_WORDS, cache_modifier=0) for u in range_constexpr(batch_u)]
+                    if const_expr(C_COMBINE_ADD_RESIDUAL) else [None] * batch_u
+                )
+                accs = _c_accum_vals(c_col0 + c_lane + fx.Int32(step_base), batch_u, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
+                for u in range_constexpr(batch_u):
+                    col_i32 = (c_col0 + c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(C_VEC_WORDS)
+                    h_u, sq_sum = add_residual_and_sq(
+                        accs[u], col_i32, sq_sum, res_in_row, res_out_row, has_res_out,
+                        vec_words=C_VEC_WORDS, add_residual=C_COMBINE_ADD_RESIDUAL, res_words=res_ws[u],
+                    )
+                    h_vecs.append(h_u)
+            return h_vecs, fx.Float32(fx.coop.warp_sum(fx.Float32(sq_sum)))
+
+        def _c_norm_store(tok, h_vecs, inv_rms):
+            c_gain_u = fx.Int64(comm_ops.wave_uniform_i64(c_norm_gain))
+            out_row = wave_uniform_row_addr(c_comb_out, tok, C_OUT_BYTES)
+            out_fp8_row = wave_uniform_row_addr(c_out_fp8, tok, model_dim) if const_expr(C_COMBINE_QUANT_FP8) else fx.Int64(0)
+            out_scale_row = wave_uniform_row_addr(c_out_scale, tok, model_dim // 32) if const_expr(C_COMBINE_QUANT_FP8) else fx.Int64(0)
+            for step_idx in range_constexpr(0, len(h_vecs), C_U):
+                batch_n = min(C_U, len(h_vecs) - step_idx)
+                gains = [
+                    load_at(AddrBuffer(c_gain_u), (c_col0 + c_lane + fx.Int32((step_idx + u) * 64)) * fx.Int32(C_VEC_WORDS),
+                            fx.Int32, C_VEC_WORDS, cache_modifier=0)
+                    for u in range_constexpr(batch_n)
+                ]
+                for u in range_constexpr(batch_n):
+                    idx = step_idx + u
+                    col_i32 = (c_col0 + c_lane + fx.Int32(idx * 64)) * fx.Int32(C_VEC_WORDS)
+                    store_normed_chunk(
+                        h_vecs[idx], inv_rms, col_i32, c_lane, c_gain_u, out_row, out_fp8_row, out_scale_row,
+                        vec_words=C_VEC_WORDS, zero_centered=C_COMBINE_ZERO_CENTERED,
+                        quant_fp8=C_COMBINE_QUANT_FP8, out_store_cm=C_STORE_CACHE, gain_words=gains[u],
+                    )
+
         c_active = fx.Int32(1) == fx.Int32(1)
         while c_active:
             fx.barrier()
@@ -6021,47 +6162,44 @@ def compile_mega_moe_stage1(
             c_tok = c_claim_b * fx.Int32(NUM_WAVES) + c_wave
             if const_expr(C_SPLIT > 1):
                 c_tok = c_claim_b * fx.Int32(C_TOK_PER_BLOCK) + c_wave // fx.Int32(C_SPLIT)
-            if (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
-                c_row0 = c_comb_inp + fx.Int64(c_tok * fx.Int32(C_TOPK)) * fx.Int64(c_row_nbytes)
-                c_rsrcs = []
-                c_srsrcs = []
-                c_valid = []
-                c_eids = []
-                for c_k in range_constexpr(C_TOPK):
-                    c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
-                    c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
-                    # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
-                    c_srsrcs.append(create_buffer_resource_from_addr(
-                        c_base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
-                    c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
-                    c_eids.append(c_eid)
-                    c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
-                c_out_rsrc = create_buffer_resource_from_addr(
-                    _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
-                )
-                if const_expr(C_TOK_WAIT):
-                    c_nvalid = fx.Int32(0)
-                    for c_k in range_constexpr(C_TOPK):
-                        c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
-                    if c_lane == fx.Int32(0):
-                        comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
-                        if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
-                            if c_tok < sh_rows:
-                                comm_ops.wait_i32_until_equals(
-                                    _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)), fx.Int32(1))
-                if const_expr(RET_MERGE > 0):
-                    # The first RET_MERGE routes of a token to one remote rank came back as one row, in the lowest of
-                    # their slots.
-                    c_dest = [c_eids[c_k] // fx.Int32(fz_epr) for c_k in range_constexpr(C_TOPK)]
-                    c_first = []
-                    for c_k in range_constexpr(C_TOPK):
-                        c_before = fx.Int32(0)
-                        for c_j in range_constexpr(c_k):
-                            c_before = c_before + (c_valid[c_j] & (c_dest[c_j] == c_dest[c_k])).select(
-                                fx.Int32(1), fx.Int32(0))
-                        c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
-                            & (c_dest[c_k] != i32_rank)))
-                    c_valid = c_first
+            if const_expr(C_COMBINE_NORM):
+                steps_per_wave = C_SPAN // 64
+                if const_expr(C_SPLIT > 1):
+                    if c_claim_b < c_blocks:
+                        h_pack = Vec.filled(steps_per_wave * C_ELEMS_PER_LANE, 0.0, fx.Float32)
+                        my_sq = fx.Float32(0.0)
+                        if c_tok < c_cur_tok:
+                            h_vecs, my_sq = _c_norm_accum(c_tok)
+                            h_pack = Vec.from_elements(
+                                [fx.Float32(h_vecs[s][e]) for s in range_constexpr(steps_per_wave)
+                                 for e in range_constexpr(C_ELEMS_PER_LANE)],
+                                fx.Float32,
+                            )
+                            if c_lane == fx.Int32(0):
+                                fx.ptr_store(my_sq, c_lds_sq + c_wave)
+                        fx.barrier()
+                        if c_tok < c_cur_tok:
+                            if const_expr(C_SPLIT == 2):
+                                total_sq = my_sq + fx.Float32(fx.ptr_load(c_lds_sq + (c_wave ^ fx.Int32(1))))
+                            else:
+                                group_base = (c_wave // fx.Int32(C_SPLIT)) * fx.Int32(C_SPLIT)
+                                total_sq = fx.Float32(0.0)
+                                for s in range_constexpr(C_SPLIT):
+                                    total_sq = total_sq + fx.Float32(fx.ptr_load(c_lds_sq + group_base + fx.Int32(s)))
+                            h_unpacked = [
+                                Vec.from_elements(
+                                    [fx.Float32(h_pack[s * C_ELEMS_PER_LANE + e])
+                                     for e in range_constexpr(C_ELEMS_PER_LANE)],
+                                    fx.Float32,
+                                )
+                                for s in range_constexpr(steps_per_wave)
+                            ]
+                            _c_norm_store(c_tok, h_unpacked, inv_rms_from_total_sq(total_sq, model_dim, c_norm_eps))
+                elif (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
+                    h_vecs, my_sq = _c_norm_accum(c_tok)
+                    _c_norm_store(c_tok, h_vecs, inv_rms_from_total_sq(my_sq, model_dim, c_norm_eps))
+            elif (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
+                c_rsrcs, c_srsrcs, c_valid, c_out_rsrc = _c_load_token_setup(c_tok)
                 c_coefs = None
                 c_gain_rsrc = None
                 if const_expr(C_NORM):
@@ -6069,10 +6207,6 @@ def compile_mega_moe_stage1(
                     c_coefs = _c_norm_coefs(
                         c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
                     )
-                # U-way unrolled reducer: each lane step issues U*topk independent i32
-                # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
-                # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
-                # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
                 if const_expr(C_SPLIT > 1):
                     for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
                         _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
@@ -6107,6 +6241,67 @@ def compile_mega_moe_stage1(
         "rocdl.waves_per_eu": waves_per_eu_hint,
         "rocdl.flat_work_group_size": f"{TOTAL_THREADS},{TOTAL_THREADS}",
     }
+    if SH and C_COMBINE_NORM:
+        value_attrs["llvm.passthrough"] = [["amdgpu-agpr-alloc", "0"]]
+
+        @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
+        def kernel_sh_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
+            tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, addr_sh_x: fx.Int64,
+            addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64,
+            addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64, addr_sh_act_scale: fx.Int64,
+            sh_rows: fx.Int32, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64,
+            c_res_out: fx.Int64, c_out_fp8: fx.Int64, c_out_scale: fx.Int64,
+        ):
+            stage1_body(
+                out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
+                addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
+                addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
+                (addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
+                 addr_sh_act_scale, sh_rows),
+                c_norm_gain, c_norm_eps, (c_res_in, c_res_out, c_out_fp8, c_out_scale),
+            )
+
+        @flyc.jit
+        def launch_sh_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
+            tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, addr_sh_x: fx.Int64,
+            addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64,
+            addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64, addr_sh_act_scale: fx.Int64,
+            sh_rows: fx.Int32, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64,
+            c_res_out: fx.Int64, c_out_fp8: fx.Int64, c_out_scale: fx.Int64, stream: fx.Stream,
+        ):
+            kernel_sh_pc(
+                out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
+                addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
+                addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank, addr_sh_x,
+                addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
+                addr_sh_act_scale, sh_rows, c_norm_gain, c_norm_eps, c_res_in, c_res_out, c_out_fp8, c_out_scale,
+                value_attrs=value_attrs,
+            ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
+
+        return launch_sh_pc
+
     if SH:
         value_attrs["llvm.passthrough"] = [["amdgpu-agpr-alloc", "0"]]
 
@@ -6166,6 +6361,58 @@ def compile_mega_moe_stage1(
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 
         return launch_sh
+
+    if C_COMBINE_NORM:
+
+        @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
+        def kernel_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
+            tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, c_norm_gain: fx.Int64,
+            c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64, c_out_fp8: fx.Int64,
+            c_out_scale: fx.Int64,
+        ):
+            stage1_body(
+                out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
+                addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
+                addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
+                None, c_norm_gain, c_norm_eps, (c_res_in, c_res_out, c_out_fp8, c_out_scale),
+            )
+
+        @flyc.jit
+        def launch_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
+            tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, c_norm_gain: fx.Int64,
+            c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64, c_out_fp8: fx.Int64,
+            c_out_scale: fx.Int64, stream: fx.Stream,
+        ):
+            kernel_pc(
+                out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
+                addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
+                addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank, c_norm_gain,
+                c_norm_eps, c_res_in, c_res_out, c_out_fp8, c_out_scale, value_attrs=value_attrs,
+            ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
+
+        return launch_pc
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
     def kernel(
@@ -6261,7 +6508,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
 
 def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
     tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
-    addr_parity, addr_expected, stream, *, rank, preload=False, sh_args=(), **config):
+    addr_parity, addr_expected, stream, *, rank, preload=False, sh_args=(), pc_args=(), **config):
     """Compile (cached) and launch the persistent kernel; ``config`` is bind_mega_moe_stage1's (``sh_args``: the
     v41_shared kernel's nine addresses and its row count)."""
     launch, fused, c_cur_tok, c_row_nbytes, norm = bind_mega_moe_stage1(**config)
@@ -6270,7 +6517,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
         launch, out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
         tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
         addr_parity, addr_expected, *fused, fx.Int32(c_cur_tok), c_row_nbytes, fx.Int32(rank), *sh_args, *norm,
-        stream,
+        *pc_args, stream,
     )
 # fmt: on
 
@@ -6387,7 +6634,9 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, post_combine_rmsnorm: bool = False,
+        post_combine_rms_zero_centered: bool = False, post_combine_add_residual: bool = False,
+        post_combine_quant_fp8: bool = False, post_combine_buffers=None):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6399,6 +6648,11 @@ class LargeMRuntime:
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
 
         ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
+        (self.post_combine_rmsnorm, self.post_combine_rms_zero_centered, self.post_combine_add_residual,
+         self.post_combine_quant_fp8) = validate_post_combine_flags(
+            post_combine_rmsnorm, post_combine_rms_zero_centered, post_combine_add_residual,
+            post_combine_quant_fp8, model_dim=model_dim, post_gemm2_rmsnorm=post_gemm2_rmsnorm,
+        )
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6513,6 +6767,18 @@ class LargeMRuntime:
         self._quant_x, self._quant_scale = quant_buffers
         # per_1x32_mx_quant writes FP4 rows as bytes.
         self._quant_x = self._quant_x.view(self._quant_dtype)
+        self._post_combine_fp8, self._post_combine_scale = (
+            (
+                post_combine_buffers
+                if post_combine_buffers is not None
+                else (
+                    torch.empty((self.mtpr, self.model_dim), dtype=torch.float8_e4m3fn, device=self.dev),
+                    torch.empty((self.mtpr, self.model_dim // 32), dtype=torch.uint8, device=self.dev),
+                )
+            )
+            if self.post_combine_quant_fp8
+            else (None, None)
+        )
         self._build_stage2_invariants()
         self._allocate_fused_counters()
         self.select_layer_state(0)
@@ -6808,17 +7074,26 @@ class LargeMRuntime:
             # The kernel reads a full row of scales per token.
             raise ValueError(f"scales must have shape ({cur_tok}, {self._s1_scale_dim})")
         norm_args = (0, 0.0)
+        pc_args = ()
         if self.post_gemm2_rmsnorm and not preload:
             # Checked by MegaMoEV2._post_norm before the first launch.
             weight, eps = post_norm
             norm_args = (weight.data_ptr(), float(eps))
+        elif self.post_combine_rmsnorm:
+            if preload:
+                pc_args = (fx.Int64(0),) * 4
+            else:
+                wt, eps, *ptrs = post_norm
+                norm_args = (wt.data_ptr(), float(eps))
+                pc_args = tuple(fx.Int64(t.data_ptr() if (t is not None and cur_tok) else 0) for t in ptrs)
         if not preload and self._s1_mega is run_mega_moe_stage1:
             # Launch fast path: the launcher and every argument but the inputs and the token count are fixed
             # for a (config, layer slot, weight pointers). Weights may have been reassigned since the last call
             # (see MegaMoEV2's weight attributes), so the pointers are part of the key.
+            cache_norm = (0, 0.0) if self.post_combine_rmsnorm else norm_args
             key = (
                 config, self._active_layer_slot, self._s1_w1.data_ptr(), self._s1_w1_scale.data_ptr(),
-                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split, norm_args,
+                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split, cache_norm,
             )
             bound = self._launch_cache.get(key)
             if bound is None:
@@ -6826,14 +7101,18 @@ class LargeMRuntime:
                     # Cached launches hold their W1 tensors; drop the old bindings.
                     self._launch_cache.clear()
                 bound = self._launch_cache[key] = self._bind_fused_launch(
-                    config, shared_add=comb_out is not None, norm_args=norm_args, **sh_kw)
+                    config, shared_add=comb_out is not None, norm_args=cache_norm, **sh_kw)
             launch, head, tail, c_row_nbytes, norm, tile_m = bound
             if comb_out is not None:
                 tail = (*tail[:_TAIL_COMB_OUT], fx.Int64(comb_out.data_ptr()), *tail[_TAIL_COMB_OUT + 1:])
+            if self.post_combine_rmsnorm:
+                norm_launch = (fx.Int64(norm_args[0]), fx.Float32(norm_args[1]), *pc_args)
+            else:
+                norm_launch = norm
             _run_compiled(
                 launch, *head, fx.Int32(cur_tok), fx.Int64(x.data_ptr()), fx.Int64(topk_ids.data_ptr()),
                 fx.Int64(wts.data_ptr()), fx.Int64(scales.data_ptr()), *tail, fx.Int32(cur_tok), c_row_nbytes,
-                fx.Int32(self.rank), *sh_args, *norm, stream,
+                fx.Int32(self.rank), *sh_args, *norm_launch, stream,
             )
             self._s1_active_tile_m = tile_m
             return
@@ -6845,6 +7124,8 @@ class LargeMRuntime:
             fused_kw.update(shared_add=True, fused_combine_args=tuple(c_args), **sh_kw)
             if sh_split:
                 fused_kw["sh_args"] = sh_args
+        if pc_args:
+            fused_kw["pc_args"] = pc_args
         # fmt: off
         self._s1_mega(
             self._s1_out, self._s1_rx, self._s1_w1, self._s1_scale_i32, self._s1_w1_scale,
@@ -6932,10 +7213,11 @@ class LargeMRuntime:
         self._run_fused_stage1(
             x, wts, scales, topk_ids, stream, config, comb_out=comb_out, shared=shared, post_norm=post_norm
         )
-        if comb_out is not None:
-            return comb_out
-        out_tok = self.comb_op.combine_output(self.mtpr)
-        return out_tok[:run_tokens] if slice_output else out_tok
+        raw_out = comb_out if comb_out is not None else self.comb_op.combine_output(self.mtpr)
+        out_tok = raw_out[:run_tokens] if slice_output else raw_out
+        if self.post_combine_quant_fp8:
+            return out_tok, post_norm[4], post_norm[5]
+        return out_tok
 
     def _allocate_fused_counters(self):
         """Rank-local and symmetric counters used only by the fused single-kernel path."""
@@ -7002,6 +7284,10 @@ class LargeMRuntime:
             config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
             npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=int(self._s1_nvm),
             post_norm=self.post_gemm2_rmsnorm, post_norm_zero_centered=self.post_gemm2_rms_zero_centered,
+            post_combine_norm=self.post_combine_rmsnorm,
+            post_combine_zero_centered=self.post_combine_rms_zero_centered,
+            post_combine_add_residual=self.post_combine_add_residual,
+            post_combine_quant_fp8=self.post_combine_quant_fp8,
         )
         if dict(s2_spec)["max_g2_m_blocks"] > self._fused_max_blocks:
             raise ValueError("fused counter arena is smaller than the Stage2 m-block count")
@@ -7061,16 +7347,17 @@ class LargeMRuntime:
             )
         for config in self._bucket_configs:
             self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True)
-            if shared:
-                # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
+            if shared or self.post_combine_rmsnorm:
+                # The shared_in / dense shared_dense calls' kernel (shared_add).
                 self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
-                if config.fused_stage1.shared_fused:
-                    for sh_split in _SH_KSPLITS:
-                        self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
-                            comb_out=x_bf16, shared=(sh_split, None, 0))
+            if shared and config.fused_stage1.shared_fused:
+                for sh_split in _SH_KSPLITS:
+                    self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
+                        comb_out=x_bf16, shared=(sh_split, None, 0))
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None,
-        post_norm=None):
+        shared_dense=None, post_norm=None, post_combine_norm=None, post_combine_rms_weight=None,
+        post_combine_rms_eps=1e-6, residual=None, residual_out=None, out_fp8=None, out_scale=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
         launch config (None: the capacity's). ``post_norm``: the post-GEMM2 RMSNorm's (bf16 weight, eps).
 
@@ -7080,9 +7367,26 @@ class LargeMRuntime:
         FusedStage1Knobs.shared_fused the persistent kernel computes them itself (_shared_fused_split), and its
         combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8 rows of x (the same
         bits as its own quant) instead of quantizing x again."""
+        if shared_in is not None and shared_dense is not None:
+            raise ValueError("shared_in and shared_dense are mutually exclusive")
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
+        out_buf = self.comb_op.combine_output(self.mtpr)
+        pc_norm = resolve_post_combine_norm(
+            (self.post_combine_rmsnorm, self.post_combine_add_residual, self.post_combine_quant_fp8),
+            post_combine_norm, weight=post_combine_rms_weight, eps=post_combine_rms_eps, residual=residual,
+            residual_out=residual_out, out_fp8=out_fp8, out_scale=out_scale,
+            default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
+            run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
+            slice_output=True if shared_in is not None else slice_output, inp=x_bf16,
+            out_bf16=None if shared_in is not None else out_buf[:run_tokens],
+            read_tensors=(
+                ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self),
+                *shared_read_tensors(shared_in),
+            ),
+        )
+        active_norm = pc_norm if self.post_combine_rmsnorm else post_norm
         if shared_in is not None:
             if not self.shared_in_ready(run_tokens, shared_in):
                 raise ValueError("shared_in: this call cannot take the shared expert (see shared_in_ready)")
@@ -7091,10 +7395,20 @@ class LargeMRuntime:
                     x_q = shared_in.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
                     scales = shared_in.x_scale.view(torch.uint8).view(run_tokens, self._s1_scale_dim)
                 else:
-                    x_q = self._quant_x[:run_tokens]
-                    scales = self._quant_scale[:run_tokens]
+                    x_q, scales = self._quant_x[:run_tokens], self._quant_scale[:run_tokens]
                     per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
-            return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, True, max_tokens, shared=shared_in)
+            return self._run_joint(
+                x_q, scales, wts, topk_ids, run_tokens, stream, True, max_tokens, shared=shared_in,
+                post_norm=active_norm,
+            )
+        comb_out = None
+        if shared_dense is not None and run_tokens:
+            if not (isinstance(shared_dense, torch.Tensor) and shared_dense.dtype == torch.bfloat16
+                    and tuple(shared_dense.shape) == (run_tokens, self.model_dim) and shared_dense.device == self.dev):
+                raise ValueError(f"shared_dense must be bfloat16 ({run_tokens}, {self.model_dim}) on {self.dev}")
+            with torch.cuda.stream(torch_stream(stream)):
+                out_buf[:run_tokens].copy_(shared_dense)
+            comb_out = out_buf
         # The quant kernel runs on the launch stream, ahead of the persistent kernel
         # that reads its output, into the runtime's own buffers (no allocation).
         x_q = self._quant_x[:run_tokens]
@@ -7103,7 +7417,7 @@ class LargeMRuntime:
             with torch.cuda.stream(torch_stream(stream)):
                 per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-            post_norm=post_norm)
+            comb_out=comb_out, post_norm=active_norm)
 
     def shared_in_ready(self, tokens: int, shared) -> bool:
         """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
@@ -7171,12 +7485,23 @@ class LargeMRuntime:
             dtype=torch.bfloat16, isBpreshuffled=True)
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None,
-        post_norm=None):
+        post_norm=None, post_combine_norm=None, post_combine_rms_weight=None, post_combine_rms_eps=1e-6,
+        residual=None, residual_out=None, out_fp8=None, out_scale=None):
         run_tokens = int(x_q.shape[0])
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
+        out_buf = self.comb_op.combine_output(self.mtpr)
+        pc_norm = resolve_post_combine_norm(
+            (self.post_combine_rmsnorm, self.post_combine_add_residual, self.post_combine_quant_fp8),
+            post_combine_norm, weight=post_combine_rms_weight, eps=post_combine_rms_eps, residual=residual,
+            residual_out=residual_out, out_fp8=out_fp8, out_scale=out_scale,
+            default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
+            run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
+            slice_output=slice_output, inp=x_q, out_bf16=out_buf[:run_tokens],
+            read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self)),
+        )
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-            post_norm=post_norm)
+            post_norm=pc_norm if self.post_combine_rmsnorm else post_norm)
 
     __call__ = forward
 

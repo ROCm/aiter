@@ -2,6 +2,8 @@
 # Copyright (c) 2026 FlyDSL Project Contributors
 """Weight-binding and forward-input contracts shared by MegaMoEV2 and its small- and large-input runtimes."""
 
+import math
+
 import torch
 
 from aiter.utility import dtypes
@@ -195,3 +197,169 @@ class SharedExpertInput:
                 device,
             )
         )
+
+
+_F32_TINY = float(torch.finfo(torch.float32).tiny)
+_F32_MAX = float(torch.finfo(torch.float32).max)
+_SH_ATTRS = (
+    "x_fp8",
+    "x_scale",
+    "gate_up",
+    "gate_up_scale",
+    "down",
+    "down_scale",
+    "routed_fp4",
+)
+_WT_ATTRS = (
+    ("w1", "_s1_w1"),
+    ("w1_scale", "_s1_w1_scale"),
+    ("w2", "w2"),
+    ("w2_scale", "w2_scale"),
+)
+
+
+class _ValidatedPostCombineNorm(tuple):
+    """Pre-validated 6-tuple returned by ``resolve_post_combine_norm``."""
+
+
+def validate_post_combine_flags(
+    enabled, zc, add_res, quant_fp8, *, model_dim, post_gemm2_rmsnorm=False
+):
+    f = (bool(enabled), bool(zc), bool(add_res), bool(quant_fp8))
+    if not f[0] and any(f[1:]):
+        raise ValueError(
+            "secondary post_combine flags require post_combine_rmsnorm=True"
+        )
+    if post_gemm2_rmsnorm and f[0]:
+        raise ValueError(
+            "post_combine_rmsnorm cannot be combined with post_gemm2_rmsnorm"
+        )
+    if f[0] and int(model_dim) % 512:
+        raise ValueError(
+            f"post_combine_rmsnorm requires model_dim % 512 == 0, got {model_dim}"
+        )
+    return f
+
+
+def shared_read_tensors(shared_in):
+    if shared_in is None:
+        return ()
+    return tuple((f"shared_in.{a}", getattr(shared_in, a, None)) for a in _SH_ATTRS)
+
+
+def weight_read_tensors(obj):
+    return tuple((nm, getattr(obj, attr, None)) for nm, attr in _WT_ATTRS)
+
+
+def _check_tensor(name, t, dtypes_ok, shape, device, align16=True):
+    ok = isinstance(t, torch.Tensor) and t.dtype in dtypes_ok and t.is_contiguous()
+    if not ok:
+        fmt = " or ".join(str(d).removeprefix("torch.") for d in dtypes_ok)
+        raise ValueError(f"{name} must be a contiguous {fmt} tensor")
+    if tuple(t.shape) != shape or t.device != device:
+        raise ValueError(f"{name} must have shape {shape} on {device}")
+    if align16 and t.numel() > 0 and int(t.data_ptr()) % 16:
+        raise ValueError(f"{name} must be 16-byte aligned")
+
+
+def resolve_post_combine_norm(
+    flags,
+    post_combine_norm=None,
+    *,
+    weight=None,
+    eps=1e-6,
+    residual=None,
+    residual_out=None,
+    out_fp8=None,
+    out_scale=None,
+    default_buffers=None,
+    run_tokens,
+    capacity,
+    model_dim,
+    device,
+    slice_output=True,
+    inp=None,
+    out_bf16=None,
+    read_tensors=(),
+):
+    """Unpack/default ``out_fp8``/``out_scale`` and validate post-combine norm once."""
+    enabled, add_res, q_fp8 = flags
+    if enabled and isinstance(post_combine_norm, _ValidatedPostCombineNorm):
+        return post_combine_norm
+    if post_combine_norm is not None:
+        weight, eps, residual, residual_out, out_fp8, out_scale = post_combine_norm
+    if not enabled:
+        if weight is not None:
+            raise ValueError("post_combine_rms_weight needs post_combine_rmsnorm=True")
+        if residual is not None or residual_out is not None:
+            raise ValueError("residual needs post_combine_rmsnorm=True")
+        if out_fp8 is not None or out_scale is not None:
+            raise ValueError("out_fp8 and out_scale need post_combine_rmsnorm=True")
+        return None
+    if q_fp8 and out_fp8 is None and out_scale is None and default_buffers is not None:
+        r = run_tokens if slice_output else capacity
+        out_fp8, out_scale = default_buffers[0][:r], default_buffers[1][:r]
+    bf16, rshape = (torch.bfloat16,), (run_tokens, model_dim)
+    if weight is None:
+        raise ValueError(
+            "post_combine_rms_weight is required: post_combine_rmsnorm=True"
+        )
+    _check_tensor("post_combine_rms_weight", weight, bf16, (model_dim,), device)
+    eps_v = float("nan") if isinstance(eps, bool) else float(eps)
+    if not (math.isfinite(eps_v) and _F32_TINY <= eps_v <= _F32_MAX):
+        raise ValueError("post_combine_rms_eps must be finite and positive in float32")
+    if not add_res:
+        if residual is not None or residual_out is not None:
+            raise ValueError("residual requires post_combine_add_residual=True")
+    else:
+        if residual is None:
+            raise ValueError("residual is required: post_combine_add_residual=True")
+        _check_tensor("residual", residual, bf16, rshape, device)
+        if residual_out is not None:
+            _check_tensor("residual_out", residual_out, bf16, rshape, device)
+    if not q_fp8:
+        if out_fp8 is not None or out_scale is not None:
+            raise ValueError(
+                "out_fp8 and out_scale require post_combine_quant_fp8=True"
+            )
+    else:
+        if (out_fp8 is None) != (out_scale is None):
+            raise ValueError("out_fp8 and out_scale must both be provided or omitted")
+        if out_fp8 is None:
+            raise ValueError("out_fp8 and out_scale are required for quant_fp8=True")
+        er = run_tokens if slice_output else capacity
+        _check_tensor(
+            "out_fp8", out_fp8, (torch.float8_e4m3fn,), (er, model_dim), device
+        )
+        sc_dt = (torch.uint8, dtypes.fp8_e8m0)
+        _check_tensor(
+            "out_scale", out_scale, sc_dt, (er, model_dim // 32), device, False
+        )
+    if run_tokens > 0:
+        lb = run_tokens * model_dim * 2
+        reads = [("post_combine_rms_weight", int(weight.data_ptr()), model_dim * 2)]
+        for nm, t in (("residual", residual), ("inp", inp), *read_tensors):
+            if isinstance(t, torch.Tensor) and t.numel() > 0:
+                reads.append((nm, int(t.data_ptr()), int(t.numel() * t.element_size())))
+        wspecs = (
+            ("out", out_bf16, lb),
+            ("residual_out", residual_out, lb),
+            ("out_fp8", out_fp8, run_tokens * model_dim),
+            ("out_scale", out_scale, run_tokens * (model_dim // 32)),
+        )
+        writes = [(n, int(t.data_ptr()), nb) for n, t, nb in wspecs if t is not None]
+        ip = residual is not None and residual_out is not None
+        ip = ip and int(residual_out.data_ptr()) == int(residual.data_ptr())
+        for wn, wp, wnb in writes:
+            for rn, rp, rnb in reads:
+                if ip and wn == "residual_out" and rn == "residual":
+                    continue
+                if max(wp, rp) < min(wp + wnb, rp + rnb):
+                    raise ValueError(f"{wn} overlaps {rn}")
+        for i, (w1, p1, n1) in enumerate(writes):
+            for w2, p2, n2 in writes[i + 1 :]:
+                if max(p1, p2) < min(p1 + n1, p2 + n2):
+                    raise ValueError(f"{w1} and {w2} overlap")
+    return _ValidatedPostCombineNorm(
+        (weight, eps_v, residual, residual_out, out_fp8, out_scale)
+    )
