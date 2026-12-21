@@ -3519,6 +3519,15 @@ def build_mhc(
         raise ValueError("Unsupported mHC decode specialization")
     if scope not in ("full", "fused") or prefill:
         raise ValueError("The decode path is a single fused launch")
+    # The compact eight-token tile and 32-word partial stride were accepted
+    # for this complete captured call; keep the existing paths elsewhere.
+    if shape_rows == 128 and quantize and not fuse_post:
+        from .mhc_pre_compact import build_mhc_compact128
+
+        return build_mhc_compact128(
+            device, width, repeats, quantize, fuse_post, 16,
+            False, scope=scope, large=False
+        )
     if shape_rows == 1:
         factory = _build_one
     elif fuse_post and not quantize and shape_rows == 2:

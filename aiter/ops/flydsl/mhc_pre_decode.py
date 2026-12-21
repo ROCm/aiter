@@ -33,12 +33,13 @@ def run_pre_decode(
     rows, _, width = residual.shape
     device = residual.device
     sums = hc_base.new_empty((rows, 25))
-    parts = hc_base.new_empty((rows, 16, 36))
+    compact = rows == 128 and quantize and not fuse_post
+    parts = hc_base.new_empty((rows, 16, 32 if compact else 36))
     gates = hc_base.new_empty((rows, 4))
     matrix = hc_base.new_empty((rows, 16))
     next_pre = hc_base.new_empty((rows, 4))
     norm = residual.new_empty((rows, width))
-    collapsed = residual.new_empty((rows, width))
+    collapsed = norm if compact else residual.new_empty((rows, width))
     quant = (
         norm.new_empty((rows, width), dtype=torch.float8_e4m3fn) if quantize else norm
     )
