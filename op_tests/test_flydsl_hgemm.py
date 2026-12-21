@@ -31,6 +31,7 @@ from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
 from aiter.ops.flydsl.gemm_kernels import (
     SMALL_M_POLICIES,
     flydsl_hgemm_kernel_name,
+    flydsl_hgemm_policy_runs_on,
     get_flydsl_hgemm_kernel_params,
     small_m_hgemm_kwargs,
 )
@@ -597,7 +598,14 @@ def check_small_m_rejects():
             rejected.append(what)
     assert len(rejected) == 3, f"small-M rejected only: {rejected}"
     aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
-    # the small-M options are refused, not ignored, by every other policy
+    # the small-M options are refused, not ignored, by every other policy; ft does not run on every small-M arch
+    # (not on gfx942), where its architecture check raises before the option check
+    if not flydsl_hgemm_policy_runs_on("ft", get_gfx_runtime()):
+        aiter.logger.warning(
+            "small-M option rejection by policy ft skipped: ft does not run on %s",
+            get_gfx_runtime(),
+        )
+        return
     for option in ({"waves_per_eu": 2}, {"a_lds": True}, {"persistent_n": True}):
         try:
             flydsl_hgemm(a, w, policy="ft", **option)
