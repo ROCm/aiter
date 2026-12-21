@@ -11,7 +11,8 @@
         "block_k": 512,
         "num_buffers": 2,
         "num_warps": 4,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm_min_m": 0
     },
     "bm64_any": {
         "block_n": 512,

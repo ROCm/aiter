@@ -213,8 +213,7 @@ def get_kernel_config_gluon(m, n, k, routing_data):
         "num_buffers": num_buffers,
         "waves_per_eu": 0,
         "num_ctas": 1,
-        # gathered x scales by TDM from this many rows up, also where the rule in
-        # moe_gemm_a4w4 does not pick it
+        # gathered x scales by TDM from this many rows up (no key: never)
         "x_scales_tdm_min_m": cfg.get("x_scales_tdm_min_m"),
     }
     return ret
@@ -373,18 +372,14 @@ def moe_gemm_a4w4(
     if use_gluon:
         mx_scale_block_k = config["block_k"] // MXFP4_QUANT_BLOCK_SIZE
         ASYNC_COPY_MIN_SCALE_WIDTH = 4
-        # gathered x scales by TDM: the async-copy wait lowers to asynccnt 0 and stalls every K step
+        # gathered x scales by TDM from the config's x_scales_tdm_min_m rows up, when
+        # K has more than one block_k step
         x_scales_tdm = (
             (
                 config["x_scales_tdm_min_m"] is not None
                 and gather_indx is not None
                 and M >= config["x_scales_tdm_min_m"]
-            )
-            or (
-                gather_indx is not None
-                and block_m > 16
-                and config["block_k"] >= 512
-                and config["num_buffers"] > 1
+                and K > config["block_k"]
             )
             or mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH
             or K % config["block_k"] != 0

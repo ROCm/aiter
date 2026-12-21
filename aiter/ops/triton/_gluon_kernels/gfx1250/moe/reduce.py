@@ -147,14 +147,6 @@ def reduce_grouped_valid_gluon(
     )
 
 
-def reduce_grouped_valid_gluon_config(n: int, elem_bytes: int):
-    """(BLOCK_N, VEC, NUM_WARPS) of reduce_grouped_valid_gluon: 16-byte loads, at most 2048 columns a program."""
-    vec = 16 // elem_bytes
-    block_n = max(vec * 32, min(1 << (n - 1).bit_length(), 2048))
-    num_warps = max(1, min(4, block_n // (vec * 32 * 2)))
-    return block_n, vec, num_warps
-
-
 def reduce_grouped_gluon_num_warps(npad: int) -> int:
     """Pick the largest wave count W in {8,4,2,1} with ``npad % (W*32) == 0``."""
     for w in (8, 4, 2, 1):

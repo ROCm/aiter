@@ -1,3 +1,4 @@
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -7,7 +8,8 @@ from aiter.ops.triton._triton_kernels.moe.reduce import (
     _reduce_grouped,
     _scatter_grouped,
 )
-from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 try:
     from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
@@ -19,14 +21,23 @@ try:
     from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
         reduce_grouped_valid_gluon as _reduce_grouped_valid_gluon,
     )
-    from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
-        reduce_grouped_valid_gluon_config as _reduce_grouped_valid_gluon_config,
-    )
 except (ImportError, ModuleNotFoundError):
     _reduce_grouped_gluon = None
     _reduce_grouped_gluon_num_warps = None
     _reduce_grouped_valid_gluon = None
-    _reduce_grouped_valid_gluon_config = None
+
+
+@functools.lru_cache(maxsize=1024)
+def _reduce_valid_launch(arch, n, elem_bytes):
+    """(BLOCK_N, VEC, NUM_WARPS, max loads per lane) of the Gluon valid-gate reduce."""
+    cfg = get_moe_dispatch("REDUCE-GROUPED-VALID", arch, "gluon")
+    # 16-byte loads; BLOCK_N columns a program, loads_per_thread per lane and row
+    vec = 16 // elem_bytes
+    block_n = max(vec * 32, min(triton.next_power_of_2(n), cfg["max_block_n"]))
+    nw = max(
+        1, min(cfg["max_num_warps"], block_n // (vec * 32 * cfg["loads_per_thread"]))
+    )
+    return block_n, vec, nw, cfg["max_loads_per_lane"]
 
 
 @dataclass(frozen=True)
@@ -229,9 +240,11 @@ def reduce_grouped(
     )
     if use_gluon_valid:
         B, M, N = x.shape
-        block_n, vec, nw = _reduce_grouped_valid_gluon_config(N, x.element_size())
-        # all loads of a lane stay in flight: at most 32 (K=8, B=1, N=2048: 16 or 32); more -> _reduce_grouped
-        use_gluon_valid = K * B * (block_n // (vec * 32 * nw)) <= 32
+        block_n, vec, nw, max_loads = _reduce_valid_launch(
+            get_arch(), N, x.element_size()
+        )
+        # all K * B row loads of a lane stay in flight; above the limit -> _reduce_grouped
+        use_gluon_valid = K * B * (block_n // (vec * 32 * nw)) <= max_loads
     if use_gluon_valid:
         has_ext_residual = residual is not None
         if has_ext_residual:
