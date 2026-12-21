@@ -35,13 +35,13 @@ from ...fmha_kernels import (
     _storage_overlaps,
     _torch_dtype_to_str,
 )
-from .flash_attn_varlen_func_gfx11 import (
-    build_flash_attn_varlen_func_module_gfx11,
-)
 from .flash_attn_func_gfx11 import (
     LDS_LIMIT_BYTES,
     build_flash_attn_func_module_gfx11,
     lds_bytes,
+)
+from .flash_attn_varlen_func_gfx11 import (
+    build_flash_attn_varlen_func_module_gfx11,
 )
 
 __all__ = [

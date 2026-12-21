@@ -43,13 +43,6 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .. import buffer_ops
-from .flash_attn_func_gfx11 import (
-    LDS_LIMIT_BYTES,
-    LDS_PAD,
-    WAVE_SIZE,
-    WMMA_MNK,
-    lds_bytes,
-)
 from ..kernels_common import LOG2E as _LOG2E
 from ..tensor_shim import (
     _run_compiled,
@@ -58,6 +51,13 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_arg,
     ptr_buf_tensor,
+)
+from .flash_attn_func_gfx11 import (
+    LDS_LIMIT_BYTES,
+    LDS_PAD,
+    WAVE_SIZE,
+    WMMA_MNK,
+    lds_bytes,
 )
 
 KERNEL_NAME = "flash_attn_varlen_func_gfx11_kernel"
