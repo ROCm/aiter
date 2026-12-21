@@ -281,82 +281,199 @@ _sparse_attn_prefill_kernel_repr = make_kernel_repr(
         "USE_EXP2",
         "EVEN_H",
         "EVEN_D",
+        "HAS_EXTEND",
+        "HAS_INVALID",
+        "SPLIT_TAIL",
     ],
 )
 
 
-@triton.autotune(
-    configs=autotune_configs("SPARSE_ATTENTION_DSV4", _get_prefill_autotune_configs()),
-    key=["num_heads", "head_dim", "HAS_ATTN_SINK"],
-    prune_configs_by={"early_config_prune": _prefill_prune_configs},
-)
-@triton.jit(repr=_sparse_attn_prefill_kernel_repr)
-def _sparse_attn_prefill_kernel(
-    q_ptr,  # [num_queries, num_heads, head_dim]
-    kv_ptr,  # [num_kv, head_dim]
-    kv_indices_ptr,  # [nnz]
-    kv_indptr_ptr,  # [num_queries + 1]
-    attn_sink_ptr,  # [num_heads]
-    out_ptr,  # [num_queries, num_heads, head_dim]
-    q_stride_t,
-    q_stride_h,
-    q_stride_d,
+@triton.jit
+def _sparse_attn_prefill_tile(
+    q,
+    m_i,
+    l_i,
+    acc,
+    kv_ptr,
+    slots_ptr,
+    tile_len,
     kv_stride_n,
     kv_stride_d,
-    out_stride_t,
-    out_stride_h,
-    out_stride_d,
-    num_heads,
-    head_dim,
     num_kv,
     scale,
-    HAS_ATTN_SINK: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    dim_offsets,
+    dim_mask,
     BLOCK_K: tl.constexpr,
-    USE_EXP2: tl.constexpr = False,
-    # num_heads % BLOCK_H == 0: no head mask.
-    EVEN_H: tl.constexpr = False,
-    # head_dim == BLOCK_D: no dim mask; the KV gather is masked by row only.
-    EVEN_D: tl.constexpr = False,
+    USE_EXP2: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    HAS_INVALID: tl.constexpr,
+    FULL_TILE: tl.constexpr,
 ):
-    # 64-bit before the multiply, same reasoning as `slot_off` below: the
-    # program id fits 32 bits, but `query_idx * q_stride_t` does not once
-    # num_queries passes 32K, because q_stride_t is num_heads * head_dim
-    # (128 * 512 = 65536) in the V4 layout. Unlike the pool read, the wrapped
-    # offset lands outside the q/out allocations, so it page-faults.
-    query_idx = tl.program_id(0).to(tl.int64)
-    pid_h = tl.program_id(1)
-
-    head_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    dim_offsets = tl.arange(0, BLOCK_D)
-    head_mask = head_offsets < num_heads
-    dim_mask = dim_offsets < head_dim
-
-    # Constant all-true masks fold away in the loads and the out store.
-    if EVEN_H:
-        head_mask = tl.full((BLOCK_H,), True, tl.int1)
-    if EVEN_D:
-        dim_mask = tl.full((BLOCK_D,), True, tl.int1)
-    q = tl.load(
-        q_ptr
-        + query_idx * q_stride_t
-        + head_offsets[:, None] * q_stride_h
-        + dim_offsets[None, :] * q_stride_d,
-        mask=head_mask[:, None] & dim_mask[None, :],
-        other=0.0,
+    """One SPLIT_TAIL tile: the first ``tile_len`` of the BLOCK_K slots at
+    ``slots_ptr``. A full tile loads its slots unmasked, and its KV rows too
+    without HAS_INVALID. Masked scores get a finite floor instead of -inf."""
+    k_offsets = tl.arange(0, BLOCK_K)
+    if FULL_TILE:
+        slot = tl.load(slots_ptr + k_offsets)
+    else:
+        slot = tl.load(slots_ptr + k_offsets, mask=k_offsets < tile_len, other=-1)
+    # 64-bit before the multiply, as in `_sparse_attn_prefill_source`.
+    kv_ptrs = (
+        kv_ptr
+        + slot.to(tl.int64)[:, None] * kv_stride_n
+        + dim_offsets[None, :] * kv_stride_d
     )
+    if FULL_TILE and not HAS_INVALID:
+        if EVEN_D:
+            kv = tl.load(kv_ptrs)
+        else:
+            kv = tl.load(kv_ptrs, mask=dim_mask[None, :], other=0.0)
+        scores = tl.dot(q, tl.trans(kv)) * scale
+    else:
+        valid = k_offsets < tile_len
+        if HAS_INVALID:
+            valid = valid & (slot >= 0) & (slot < num_kv)
+        if EVEN_D:
+            kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0)
+        else:
+            kv = tl.load(kv_ptrs, mask=valid[:, None] & dim_mask[None, :], other=0.0)
+        scores = tl.where(
+            valid[None, :], tl.dot(q, tl.trans(kv)) * scale, -3.4028234663852886e38
+        )
+    m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+    alpha = _exp(m_i - m_new, USE_EXP2)
+    p = _exp(scores - m_new[:, None], USE_EXP2)
+    if HAS_INVALID or not FULL_TILE:
+        # While m_new is still the floor, a masked lane would get exp(0) = 1.
+        p = tl.where(valid[None, :], p, 0.0)
+    l_i = l_i * alpha + tl.sum(p, axis=1)
+    acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
+    return m_new, l_i, acc
 
-    if USE_EXP2:
-        scale = scale * 1.4426950408889634  # log2(e): softmax runs in base 2
-    m_i = tl.full((BLOCK_H,), float("-inf"), dtype=tl.float32)
-    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    acc = tl.zeros((BLOCK_H, BLOCK_D), dtype=tl.float32)
 
+@triton.jit
+def _sparse_attn_prefill_source(
+    q,
+    m_i,
+    l_i,
+    acc,
+    kv_ptr,
+    kv_indices_ptr,
+    kv_indptr_ptr,
+    query_idx,
+    kv_stride_n,
+    kv_stride_d,
+    num_kv,
+    scale,
+    head_mask,
+    dim_offsets,
+    dim_mask,
+    BLOCK_K: tl.constexpr,
+    USE_EXP2: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    HAS_INVALID: tl.constexpr,
+    SPLIT_TAIL: tl.constexpr,
+):
+    """Online-softmax update of (m_i, l_i, acc) over one query's slot list in
+    one KV source."""
     kv_start = tl.load(kv_indptr_ptr + query_idx)
     kv_end = tl.load(kv_indptr_ptr + query_idx + 1)
     kv_len = kv_end - kv_start
 
+    if SPLIT_TAIL:
+        # Full tiles, then one masked tail tile.
+        full_len = (kv_len // BLOCK_K) * BLOCK_K
+        for k_start in tl.range(0, full_len, BLOCK_K):
+            m_i, l_i, acc = _sparse_attn_prefill_tile(
+                q,
+                m_i,
+                l_i,
+                acc,
+                kv_ptr,
+                kv_indices_ptr + kv_start + k_start,
+                BLOCK_K,
+                kv_stride_n,
+                kv_stride_d,
+                num_kv,
+                scale,
+                dim_offsets,
+                dim_mask,
+                BLOCK_K,
+                USE_EXP2,
+                EVEN_D,
+                HAS_INVALID,
+                True,
+            )
+        if kv_len != full_len:
+            m_i, l_i, acc = _sparse_attn_prefill_tile(
+                q,
+                m_i,
+                l_i,
+                acc,
+                kv_ptr,
+                kv_indices_ptr + kv_start + full_len,
+                kv_len - full_len,
+                kv_stride_n,
+                kv_stride_d,
+                num_kv,
+                scale,
+                dim_offsets,
+                dim_mask,
+                BLOCK_K,
+                USE_EXP2,
+                EVEN_D,
+                HAS_INVALID,
+                False,
+            )
+    else:
+        m_i, l_i, acc = _sparse_attn_prefill_loop(
+            q,
+            m_i,
+            l_i,
+            acc,
+            kv_ptr,
+            kv_indices_ptr,
+            kv_start,
+            kv_len,
+            kv_stride_n,
+            kv_stride_d,
+            num_kv,
+            scale,
+            head_mask,
+            dim_offsets,
+            dim_mask,
+            BLOCK_K,
+            USE_EXP2,
+            EVEN_D,
+            HAS_INVALID,
+        )
+    return m_i, l_i, acc
+
+
+@triton.jit
+def _sparse_attn_prefill_loop(
+    q,
+    m_i,
+    l_i,
+    acc,
+    kv_ptr,
+    kv_indices_ptr,
+    kv_start,
+    kv_len,
+    kv_stride_n,
+    kv_stride_d,
+    num_kv,
+    scale,
+    head_mask,
+    dim_offsets,
+    dim_mask,
+    BLOCK_K: tl.constexpr,
+    USE_EXP2: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    HAS_INVALID: tl.constexpr,
+):
+    """Every tile masked by the list length, with the next tile's slots loaded
+    ahead."""
     k_offsets = tl.arange(0, BLOCK_K)
     # Prefetch first tile's slot indices so the indirect int32 load can overlap
     # the next iteration's QK MFMA latency.
@@ -365,8 +482,9 @@ def _sparse_attn_prefill_kernel(
     )
     for k_start in tl.range(0, kv_len, BLOCK_K):
         k_pos = k_start + k_offsets
-        in_range = k_pos < kv_len
-        valid = in_range & (slot >= 0) & (slot < num_kv)
+        valid = k_pos < kv_len
+        if HAS_INVALID:
+            valid = valid & (slot >= 0) & (slot < num_kv)
 
         # 64-bit before the multiply, same as the decode kernel: an int32
         # slot index fits 32 bits but `slot *
@@ -412,10 +530,142 @@ def _sparse_attn_prefill_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
         m_i = m_new
         l_i = l_new
+    return m_i, l_i, acc
+
+
+@triton.autotune(
+    configs=autotune_configs("SPARSE_ATTENTION_DSV4", _get_prefill_autotune_configs()),
+    key=["num_heads", "head_dim", "HAS_ATTN_SINK", "HAS_EXTEND"],
+    prune_configs_by={"early_config_prune": _prefill_prune_configs},
+)
+@triton.jit(repr=_sparse_attn_prefill_kernel_repr)
+def _sparse_attn_prefill_kernel(
+    q_ptr,  # [num_queries, num_heads, head_dim]
+    kv_ptr,  # [num_kv, head_dim]
+    kv_indices_ptr,  # [nnz]
+    kv_indptr_ptr,  # [num_queries + 1]
+    attn_sink_ptr,  # [num_heads]
+    out_ptr,  # [num_queries, num_heads, head_dim]
+    q_stride_t,
+    q_stride_h,
+    q_stride_d,
+    kv_stride_n,
+    kv_stride_d,
+    out_stride_t,
+    out_stride_h,
+    out_stride_d,
+    num_heads,
+    head_dim,
+    num_kv,
+    scale,
+    HAS_ATTN_SINK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_EXP2: tl.constexpr = False,
+    # num_heads % BLOCK_H == 0: no head mask.
+    EVEN_H: tl.constexpr = False,
+    # head_dim == BLOCK_D: no dim mask; the KV gather is masked by row only.
+    EVEN_D: tl.constexpr = False,
+    attn_sink_stride=1,
+    # Optional second KV source (this forward's K), read after the first.
+    extend_kv_ptr=None,  # [num_extend_kv, head_dim]
+    extend_indices_ptr=None,  # [nnz_extend]
+    extend_indptr_ptr=None,  # [num_queries + 1]
+    extend_kv_stride_n=0,
+    extend_kv_stride_d=1,
+    num_extend_kv=0,
+    HAS_EXTEND: tl.constexpr = False,
+    # False: every slot is in its pool, so only the list length masks a tile.
+    HAS_INVALID: tl.constexpr = True,
+    # Full BLOCK_K tiles with unmasked slot loads, then one masked tail tile.
+    SPLIT_TAIL: tl.constexpr = False,
+):
+    # 64-bit before the multiply, same reasoning as `slot_off` in
+    # `_sparse_attn_prefill_source`: the
+    # program id fits 32 bits, but `query_idx * q_stride_t` does not once
+    # num_queries passes 32K, because q_stride_t is num_heads * head_dim
+    # (128 * 512 = 65536) in the V4 layout. Unlike the pool read, the wrapped
+    # offset lands outside the q/out allocations, so it page-faults.
+    query_idx = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1)
+
+    head_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    dim_offsets = tl.arange(0, BLOCK_D)
+    head_mask = head_offsets < num_heads
+    dim_mask = dim_offsets < head_dim
+
+    # Constant all-true masks fold away in the loads and the out store.
+    if EVEN_H:
+        head_mask = tl.full((BLOCK_H,), True, tl.int1)
+    if EVEN_D:
+        dim_mask = tl.full((BLOCK_D,), True, tl.int1)
+    q = tl.load(
+        q_ptr
+        + query_idx * q_stride_t
+        + head_offsets[:, None] * q_stride_h
+        + dim_offsets[None, :] * q_stride_d,
+        mask=head_mask[:, None] & dim_mask[None, :],
+        other=0.0,
+    )
+
+    if USE_EXP2:
+        scale = scale * 1.4426950408889634  # log2(e): softmax runs in base 2
+    m_i = tl.full((BLOCK_H,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_H, BLOCK_D), dtype=tl.float32)
+
+    m_i, l_i, acc = _sparse_attn_prefill_source(
+        q,
+        m_i,
+        l_i,
+        acc,
+        kv_ptr,
+        kv_indices_ptr,
+        kv_indptr_ptr,
+        query_idx,
+        kv_stride_n,
+        kv_stride_d,
+        num_kv,
+        scale,
+        head_mask,
+        dim_offsets,
+        dim_mask,
+        BLOCK_K,
+        USE_EXP2,
+        EVEN_D,
+        HAS_INVALID,
+        SPLIT_TAIL,
+    )
+    if HAS_EXTEND:
+        m_i, l_i, acc = _sparse_attn_prefill_source(
+            q,
+            m_i,
+            l_i,
+            acc,
+            extend_kv_ptr,
+            extend_indices_ptr,
+            extend_indptr_ptr,
+            query_idx,
+            extend_kv_stride_n,
+            extend_kv_stride_d,
+            num_extend_kv,
+            scale,
+            head_mask,
+            dim_offsets,
+            dim_mask,
+            BLOCK_K,
+            USE_EXP2,
+            EVEN_D,
+            HAS_INVALID,
+            SPLIT_TAIL,
+        )
 
     if HAS_ATTN_SINK:
         sink = tl.load(
-            attn_sink_ptr + head_offsets, mask=head_mask, other=float("-inf")
+            attn_sink_ptr + head_offsets * attn_sink_stride,
+            mask=head_mask,
+            other=float("-inf"),
         ).to(tl.float32)
         if USE_EXP2:
             sink = sink * 1.4426950408889634
@@ -441,192 +691,3 @@ def _sparse_attn_prefill_kernel(
         out,
         mask=head_mask[:, None] & dim_mask[None, :],
     )
-
-
-# ---------------------------------------------------------------------------
-# Two-source sparse prefill kernel (gfx942, 16 heads of 512)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _two_source_prefill_tile(
-    q,
-    kv_ptr,
-    kv_indices_ptr,
-    tile_start,
-    tile_len,
-    num_kv,
-    m_i,
-    l_i,
-    acc,
-    KV_STRIDE: tl.constexpr,
-    QK_SCALE: tl.constexpr,
-    HAS_INVALID: tl.constexpr,
-    FULL_TILE: tl.constexpr,
-):
-    """Online-softmax update over the 16 slots at ``kv_indices[tile_start:]``.
-
-    A full tile without ``HAS_INVALID`` loads its 16 rows unmasked. Otherwise
-    lanes at or past ``tile_len`` and, with ``HAS_INVALID``, slots outside
-    ``[0, num_kv)`` are never loaded and get zero weight.
-    """
-    k_offsets = tl.arange(0, 16)
-    if FULL_TILE:
-        slot = tl.load(kv_indices_ptr + tile_start + k_offsets)
-    else:
-        slot = tl.load(
-            kv_indices_ptr + tile_start + k_offsets, mask=k_offsets < tile_len, other=-1
-        )
-    # 64-bit before the multiply: slot * KV_STRIDE passes 2^31 in a large pool.
-    kv_ptrs = (
-        kv_ptr + slot.to(tl.int64)[:, None] * KV_STRIDE + tl.arange(0, 512)[None, :]
-    )
-    if FULL_TILE and not HAS_INVALID:
-        kv = tl.load(kv_ptrs)
-        scores = tl.dot(q, tl.trans(kv)) * QK_SCALE
-    else:
-        valid = k_offsets < tile_len
-        if HAS_INVALID:
-            valid = valid & (slot >= 0) & (slot < num_kv)
-        # Invalid rows are never loaded: 0 * NaN would still be NaN in the PV dot.
-        kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0)
-        scores = tl.where(
-            valid[None, :],
-            tl.dot(q, tl.trans(kv)) * QK_SCALE,
-            -3.4028234663852886e38,
-        )
-    m_new = tl.maximum(m_i, tl.max(scores, axis=1))
-    alpha = tl.exp2(m_i - m_new)
-    p = tl.exp2(scores - m_new[:, None])
-    if HAS_INVALID or not FULL_TILE:
-        # Before the first valid slot m_new is still the finite floor, where
-        # masked lanes would otherwise get exp2(0) = 1.
-        p = tl.where(valid[None, :], p, 0.0)
-    l_i = l_i * alpha + tl.sum(p, axis=1)
-    acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
-    return m_new, l_i, acc
-
-
-@triton.jit
-def _two_source_prefill_segment(
-    q,
-    kv_ptr,
-    kv_indices_ptr,
-    kv_indptr_ptr,
-    query_idx,
-    num_kv,
-    m_i,
-    l_i,
-    acc,
-    KV_STRIDE: tl.constexpr,
-    QK_SCALE: tl.constexpr,
-    HAS_INVALID: tl.constexpr,
-):
-    """Fold one query's slots from one source: full 16-slot tiles, then the
-    partial tail."""
-    start = tl.load(kv_indptr_ptr + query_idx)
-    length = tl.load(kv_indptr_ptr + query_idx + 1) - start
-    full_len = (length // 16) * 16
-    for offset in tl.range(0, full_len, 16):
-        m_i, l_i, acc = _two_source_prefill_tile(
-            q,
-            kv_ptr,
-            kv_indices_ptr,
-            start + offset,
-            16,
-            num_kv,
-            m_i,
-            l_i,
-            acc,
-            KV_STRIDE,
-            QK_SCALE,
-            HAS_INVALID,
-            True,
-        )
-    if length != full_len:
-        m_i, l_i, acc = _two_source_prefill_tile(
-            q,
-            kv_ptr,
-            kv_indices_ptr,
-            start + full_len,
-            length - full_len,
-            num_kv,
-            m_i,
-            l_i,
-            acc,
-            KV_STRIDE,
-            QK_SCALE,
-            HAS_INVALID,
-            False,
-        )
-    return m_i, l_i, acc
-
-
-@triton.jit
-def _sparse_attn_prefill_two_source_kernel(
-    q_ptr,  # [num_queries, 16, 512], contiguous
-    prefix_kv_ptr,  # [num_prefix_kv, 512], unit feature stride
-    prefix_indices_ptr,  # [nnz_prefix] int32
-    prefix_indptr_ptr,  # [num_queries + 1] int32
-    extend_kv_ptr,  # [num_extend_kv, 512], unit feature stride
-    extend_indices_ptr,  # [nnz_extend] int32
-    extend_indptr_ptr,  # [num_queries + 1] int32
-    attn_sink_ptr,  # [16]
-    out_ptr,  # [num_queries, 16, 512], contiguous; may alias q_ptr
-    num_prefix_kv,
-    num_extend_kv,
-    PREFIX_STRIDE: tl.constexpr,
-    EXTEND_STRIDE: tl.constexpr,
-    QK_SCALE: tl.constexpr,  # softmax scale * log2(e)
-    HAS_INVALID: tl.constexpr,
-):
-    """Sparse prefill attention over a prefix and an extend KV source with a
-    per-head sink, for 16 heads of 512 (DSv4.1-Flash at TP4).
-
-    One program per query folds both slot lists through one online softmax in
-    16-slot tiles. Each program reads its query rows before writing the same
-    rows of ``out``, so ``out`` may be ``q``.
-    """
-    query_idx = tl.program_id(0)
-    # 64-bit before the multiply: query_idx * 16 * 512 passes 2^31 at 256K queries.
-    row = query_idx.to(tl.int64) * 8192
-    tile = tl.arange(0, 16)[:, None] * 512 + tl.arange(0, 512)[None, :]
-    q = tl.load(q_ptr + row + tile)
-    m_i = tl.full((16,), -3.4028234663852886e38, tl.float32)
-    l_i = tl.zeros((16,), tl.float32)
-    acc = tl.zeros((16, 512), tl.float32)
-    m_i, l_i, acc = _two_source_prefill_segment(
-        q,
-        prefix_kv_ptr,
-        prefix_indices_ptr,
-        prefix_indptr_ptr,
-        query_idx,
-        num_prefix_kv,
-        m_i,
-        l_i,
-        acc,
-        PREFIX_STRIDE,
-        QK_SCALE,
-        HAS_INVALID,
-    )
-    m_i, l_i, acc = _two_source_prefill_segment(
-        q,
-        extend_kv_ptr,
-        extend_indices_ptr,
-        extend_indptr_ptr,
-        query_idx,
-        num_extend_kv,
-        m_i,
-        l_i,
-        acc,
-        EXTEND_STRIDE,
-        QK_SCALE,
-        HAS_INVALID,
-    )
-    sink = tl.load(attn_sink_ptr + tl.arange(0, 16)).to(tl.float32)
-    sink = sink * 1.4426950408889634
-    m_final = tl.maximum(m_i, sink)
-    alpha = tl.exp2(m_i - m_final)
-    l_final = l_i * alpha + tl.exp2(sink - m_final)
-    out = acc * alpha[:, None] / tl.maximum(l_final[:, None], 1.0e-30)
-    tl.store(out_ptr + row + tile, out)

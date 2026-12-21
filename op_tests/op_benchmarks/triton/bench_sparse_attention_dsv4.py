@@ -353,6 +353,89 @@ def run_prefill_bench(args, device: str):
     _print_table("PREFILL", headers, rows)
 
 
+def _window_csr(num_queries: int, window: int, device: str):
+    """Each query's sliding window over this forward's K: rows
+    ``max(0, t - window + 1) .. t`` of a [num_queries, D] extend pool."""
+    t = torch.arange(num_queries, device=device)
+    lens = torch.clamp(t + 1, max=window).to(torch.int32)
+    ptr = torch.zeros(num_queries + 1, dtype=torch.int32, device=device)
+    ptr[1:] = lens.cumsum(0)
+    offsets = torch.arange(window, device=device)
+    rows = t[:, None] - lens[:, None] + 1 + offsets[None, :]
+    return rows[offsets[None, :] < lens[:, None]].to(torch.int32), ptr
+
+
+def run_two_source_bench(args, device: str):
+    """`pa_prefill_sparse` with a nonempty extend source (top-k slots from a
+    paged pool plus a sliding window of this forward's K), against the same
+    keys merged into one pool and read as a single source."""
+    print("\n========== PREFILL, TWO KV SOURCES ==========")
+    rows = []
+    for num_queries, num_heads, num_kv, topk, window in args.two_source_cfgs:
+        torch.manual_seed(0)
+        q = torch.randn(
+            num_queries, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=device
+        )
+        pool = _alloc_kv(num_kv, device)
+        p_idx, p_ptr, _ = _build_csr(num_queries, num_kv, topk, device)
+        extend = torch.randn(num_queries, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        e_idx, e_ptr = _window_csr(num_queries, window, device)
+        sink = torch.randn(num_heads, dtype=torch.float32, device=device)
+        scale = 1.0 / (HEAD_DIM**0.5)
+        out = torch.empty_like(q)
+        call = (q, pool, p_idx, p_ptr, extend, e_idx, e_ptr, sink, scale)
+        try:
+            pa_prefill_sparse(*call, out=out)
+        except NotImplementedError as error:
+            print(f"  skipped Q={num_queries} H={num_heads}: {error}")
+            continue
+
+        merged = _alloc_kv(num_kv + num_queries, device)
+        merged[:num_kv] = pool
+        merged[num_kv:] = extend
+        lens = p_ptr.diff() + e_ptr.diff()
+        m_ptr = torch.zeros_like(p_ptr)
+        m_ptr[1:] = lens.cumsum(0)
+        owner = torch.repeat_interleave(torch.arange(num_queries, device=device), lens)
+        rank = torch.arange(owner.numel(), device=device) - m_ptr[owner]
+        p_len = p_ptr.diff()[owner]
+        m_idx = torch.where(
+            rank < p_len,
+            p_idx[(p_ptr[owner] + rank).clamp(max=max(p_idx.numel() - 1, 0))],
+            num_kv + e_idx[(e_ptr[owner] + rank - p_len).clamp(min=0)],
+        ).to(torch.int32)
+        single = (q, merged, m_idx, m_ptr, None, None, None, sink, scale)
+        two_ms = _bench(lambda call=call, out=out: pa_prefill_sparse(*call, out=out))
+        one_ms = _bench(
+            lambda single=single, out=out: pa_prefill_sparse(*single, out=out)
+        )
+        nnz = int(lens.sum().item())
+        tflops = 4.0 * num_heads * HEAD_DIM * nnz / (two_ms * 1e-3) / 1e12
+        rows.append(
+            (
+                num_queries,
+                num_heads,
+                topk,
+                window,
+                two_ms,
+                tflops,
+                one_ms,
+                f"{one_ms / two_ms:.2f}x",
+            )
+        )
+    headers = [
+        "Q",
+        "H",
+        "topk",
+        "window",
+        "two sources ms",
+        "TFLOPS",
+        "merged pool ms",
+        "vs merged",
+    ]
+    _print_table("PREFILL, TWO KV SOURCES", headers, rows)
+
+
 def _print_table(title, headers, rows):
     def _fmt(x):
         if isinstance(x, float):
@@ -424,7 +507,7 @@ def _parse_args():
     p = get_parser(kernel_name="Sparse Attention DSV4")
     p.add_argument(
         "--shapes",
-        choices=["all", "prefill"],
+        choices=["all", "prefill", "two_source"],
         default="all",
     )
     p.add_argument(
@@ -442,8 +525,23 @@ def _parse_args():
             "16384,8,65536,640",
         ],
     )
+    p.add_argument(
+        "--two_source_cfgs",
+        nargs="+",
+        type=str,
+        default=[
+            # (num_queries, num_heads, num_kv, topk, window): DSv4.1-Flash TP4
+            # CSA prefill, top-512 from the paged pool + 128 SWA rows of this
+            # forward's K.
+            "8192,16,65536,512,128",
+            "16384,16,65536,512,128",
+        ],
+    )
     args = p.parse_args()
     args.prefill_cfgs = [tuple(int(x) for x in s.split(",")) for s in args.prefill_cfgs]
+    args.two_source_cfgs = [
+        tuple(int(x) for x in s.split(",")) for s in args.two_source_cfgs
+    ]
     return args
 
 
@@ -463,6 +561,8 @@ def main():
     if args.shapes in ("all", "prefill"):
         check_correctness(device)
         run_prefill_bench(args, device)
+    if args.shapes in ("all", "two_source"):
+        run_two_source_bench(args, device)
 
 
 if __name__ == "__main__":
