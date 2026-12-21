@@ -891,6 +891,26 @@ def _mla_sparse_prefill_native(
                 q.size(0) > 8 and q.size(2) % 256 == 0 and num_kv_splits is None
             )
             if use_tile and q.size(1) % 64 == 0:
+                if (
+                    num_kv_splits is None and q.size(0) in (16, 32, 48)
+                    and q.shape[1:] == (64, 512)
+                    and kv_indices_prefix.numel() == q.size(0) * 512
+                    and kv_indices_extend.numel() == q.size(0) * 128
+                ):
+                    # Fixed KV128 splits and continuous Q/O TDM transactions
+                    # are faster at these accepted decode sizes. CSR contents
+                    # stay on device; the kernel covers uneven/oversized rows.
+                    from .flydsl.kernels.sparse_mla_tile_oneshot import build_oneshot_sparse_mla
+
+                    partials = attn_sink.new_empty((q.size(0), 64, 5, 520), dtype=torch.bfloat16)
+                    _run_compiled(
+                        build_oneshot_sparse_mla(q.device.index, 512, 64),
+                        q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                        kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                        float(softmax_scale), q.size(0), partials,
+                        unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
+                    )
+                    return out
                 from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
 
                 splits = 1
