@@ -22,7 +22,7 @@ from mori_stand_in import install_mori_stand_in
 install_mori_stand_in()
 
 from moe_dispatch.arch_sim import simulated_arch
-from moe_dispatch.differential import captured_logs, moev2_mode
+from moe_dispatch.differential import captured_logs, grouped_entry_kwargs, moev2_mode
 
 import aiter.fused_moe as fm
 from aiter import ActivationType, dtypes
@@ -531,7 +531,7 @@ def h(monkeypatch):
     rec = {"tdm": [], "served": [], "launches": 0, "stream": None}
 
     def tdm(*args, **kwargs):
-        rec["tdm"].append((args, kwargs))
+        rec["tdm"].append((args, grouped_entry_kwargs(kwargs)))
         out = kwargs.get("output")
         if out is None:
             return torch.full(
