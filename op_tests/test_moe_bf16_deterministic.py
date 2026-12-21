@@ -345,6 +345,35 @@ def test_deterministic_across_16384_tokens():
 
 
 @_SKIP
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_sorted_intermediate_past_4gib(deterministic):
+    """Stage 1 stores past 4 GiB of sorted intermediate (66,000 tokens at
+    intermediate 4,096: 1.01 * 2**32 bytes), where a 32-bit store offset wraps.
+    The default path shares the stage-1 kernel, so it is checked too (its bf16
+    atomic adds are not staged, so against a loose fp32 bound)."""
+    M, model_dim = 66000, 2048
+    p = _problem(M, model_dim, 4096, 128, 8)
+    kw = {"swiglu_limit": 7.0}
+    out = _run(p, slice(None), deterministic, **kw)
+    for rows in (slice(0, 64), slice(M // 2, M // 2 + 64), slice(M - 64, M)):
+        sub = {
+            k: v[rows] if k in ("inp", "topk_ids", "topk_weights") else v
+            for k, v in p.items()
+        }
+        oracle = _oracle(sub, ActivationType.Silu, 7.0)
+        if deterministic:
+            _assert_within_rounding(out[rows], oracle, f"rows {rows}: ")
+            alone = _bits(_run(p, rows, True, **kw), 64, model_dim)
+            assert torch.equal(alone, _bits(out[rows], 64, model_dim)), f"{rows}"
+        else:
+            err = (out[rows].float() - oracle["ref"]).abs()
+            n = int((~(err <= 0.02 + 0.02 * oracle["ref"].abs())).sum())
+            assert n == 0, f"rows {rows}: {n} elements off the fp32 reference"
+    del out
+    torch.cuda.empty_cache()
+
+
+@_SKIP
 @pytest.mark.parametrize("M", [1, 8, 64, 300])
 def test_deterministic_zero_and_dropped_routes(M):
     """Routes with zero weight must not change a token's result: half the tokens
@@ -564,8 +593,8 @@ def test_deterministic_rejects_unsupported(monkeypatch):
 
 def test_deterministic_bf16_guard_limits(monkeypatch):
     """The guard's bounds, without a GPU: top-k at most 255 (the sorted ids keep
-    the slot in 8 bits), the input and the sorted intermediate under 2**31
-    bytes and the per-route output under 2**32 (32-bit offsets), and weights in
+    the slot in 8 bits), the input under 2**31 bytes and the per-route output
+    under 2**32 (32-bit offsets), and weights in
     the (16, 16) layout unpadded."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
     check = fused_moe_module._check_deterministic_bf16_supported
@@ -613,13 +642,8 @@ def test_deterministic_bf16_guard_limits(monkeypatch):
     # Per-route output: tokens * 8 * 2048 * 2 bytes reaches 2**32 at 131,072.
     check(**{**base, "tokens": 131071})
     rejects(r"per-route output 4294967296 bytes", tokens=131072)
-    # Sorted intermediate: 64-row tiles, ceil((tokens*8 + 128*64 - 8) / 64) * 64
-    # rows of 4,096 bf16; 31,737 tokens fill 262,080 rows, 31,738 need 262,144
-    # (2**31 bytes).
-    big = {"model_dim": 128, "inter_dim": 4096}
-    assert fused_moe_module._deterministic_bf16_block_m(31737, 8, 128) == 64
-    check(**{**base, **big, "tokens": 31737})
-    rejects(r"sorted intermediate 2147483648 bytes", **big, tokens=31738)
+    # The sorted intermediate has no limit (stage 1 stores it per m-block).
+    check(**{**base, "model_dim": 128, "inter_dim": 4096, "tokens": 66000})
     # Input: tokens * 8192 * 2 bytes reaches 2**31 at 131,072 (binding at top-k 1).
     wide = {"model_dim": 8192, "topk": 1}
     check(**{**base, **wide, "tokens": 131071})

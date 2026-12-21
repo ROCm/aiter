@@ -439,8 +439,7 @@ def fused_moe(
     * bf16 weights (``QuantType.No``, preshuffled with ``shuffle_weight``'s
       default ``(16, 16)`` layout and K not padded, separated gate/up, no
       bias or padding, hidden and intermediate sizes multiples of 128, top-k at
-      most 255, the input and the sorted intermediate under 2 GiB and the
-      per-route output under 4 GiB) on
+      most 255, the input under 2 GiB and the per-route output under 4 GiB) on
       gfx942. The activations stay bf16 at every token count, so
       ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
       the rows past the local count are zero.
@@ -3682,15 +3681,10 @@ def _check_deterministic_bf16_supported(
     """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
     run with unquantized (QuantType.No) weights."""
     block_m = _deterministic_bf16_block_m(tokens, topk, experts)
-    # The moe_sorting capacity: every route plus one partial tile per expert.
-    sorted_rows = -(-(tokens * topk + experts * block_m - topk) // block_m) * block_m
     # Byte limits of the buffers the kernels address with 32-bit offsets.
-    # Stage 1's masked stores to the sorted intermediate go to byte 0x7FFFFFFF,
-    # inside it once it reaches 2**31 bytes; stage 1 offsets input rows in Int32
-    # bytes (see moe_2stage_a16wmix/gemm1.py); the per-route output is indexed in
-    # Int32 bf16 elements through a 4 GiB buffer.
+    # Stage 1 offsets input rows in Int32 bytes (see moe_2stage_a16wmix/gemm1.py);
+    # the per-route output is indexed in Int32 bf16 elements through a 4 GiB buffer.
     buffer_limits = (
-        ("sorted intermediate", sorted_rows * inter_dim * 2, (1 << 31) - 1),
         ("input", tokens * model_dim * 2, (1 << 31) - 1),
         ("per-route output", tokens * topk * model_dim * 2, (1 << 32) - 1),
     )

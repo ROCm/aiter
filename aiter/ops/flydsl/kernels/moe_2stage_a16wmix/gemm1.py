@@ -146,17 +146,23 @@ def _gemm1_body_a16w4(
         b_cache_mod=b_cache_mod,
         rocm_arch=rocm_arch,
     )
-    # Intermediate [sorted_size, inter] bf16: num_records = cumsum0*inter*2, so masked
-    # (clamped) stores land OOB. KEPT RAW: the output resource + masked buffer_store need a
-    # dynamic (runtime cumsum0) num_records and per-store predication; the fx.copy layout
-    # API does not express the masked scalar scatter this epilogue relies on.
+    # Intermediate [sorted_size, inter] bf16. The resource starts at this m-block's first
+    # row (64-bit base) and covers its rows below cumsum0, so store offsets stay below
+    # BM*inter*2 bytes and masked stores (offset 0x7FFFFFFF) land OOB. A resource at the
+    # buffer start overflows the 32-bit offset and truncates num_records past 4 GiB.
+    # KEPT RAW: the output resource + masked buffer_store need a dynamic (runtime
+    # cumsum0) num_records and per-store predication; the fx.copy layout API does not
+    # express the masked scalar scatter this epilogue relies on.
     if const_expr(dense):
         _out_rows = i32_ntok
     else:
         _out_rows = _global_i32_at(arg_cumsum, fx.Int32(0))
+    _tile_rows = _out_rows - bx_m
+    _tile_rows = (_tile_rows < fx.Int32(BM)).select(_tile_rows, fx.Int32(BM))
+    _tile_rows = (_tile_rows < fx.Int32(0)).select(fx.Int32(0), _tile_rows)
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-        _raw(fx.Int64(arg_out)),
-        num_records_bytes=_raw(fx.Int64(_out_rows) * fx.Int64(INTER * 2)),
+        _raw(fx.Int64(arg_out) + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
+        num_records_bytes=_raw(fx.Int64(_tile_rows) * fx.Int64(INTER * 2)),
     )
 
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
@@ -453,7 +459,7 @@ def _gemm1_body_a16w4(
                 else:
                     y = gate_up_act(act, [g], [u], situ)[0]
                 yb = y.to(fx.BFloat16)
-                out_idx = sorted_row * inter_i32 + col_g_list[ni]
+                out_idx = row_in_tile * inter_i32 + col_g_list[ni]
                 buffer_ops.buffer_store(yb, _raw(out_rsrc), _raw(out_idx), mask=valid)
 
 
