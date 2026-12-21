@@ -583,18 +583,18 @@ def _stack_planes(
     stacked = shape[0] * shape[1]
     # The kernel writes the whole allocation, tail included: handed a view of it, torch.compile
     # gives the kernel a buffer of the view's size and drops the tail.
-    flat = plane0.new_empty(stacked + tail_rows * row)
-    if pad:
-        flat[:stacked].view(shape)[:, size:].zero_()
-    if tail_rows:
-        flat[stacked:].zero_()
+    tail = tail_rows * row
+    flat = plane0.new_empty(stacked + tail)
     block = 1024
-    _sol_tilt_stack_kernel[(triton.cdiv(size, block), shape[0])](
+    grid = (triton.cdiv(max(shape[1], tail), block), shape[0] + (tail > 0))
+    _sol_tilt_stack_kernel[grid](
         plane0,
         planes.to(plane0.dtype).contiguous(),
         flat,
         size,
         shape[1],
+        shape[0],
+        tail,
         BLOCK=block,
     )
     return (
