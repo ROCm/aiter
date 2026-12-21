@@ -1186,6 +1186,51 @@ def test_gfx1250_group32_matches_dequant(m, n, k):
     _assert_matches(*_mxscale_gemm_vs_dequant(m, n, k, 32))
 
 
+@pytest.mark.parametrize("n", [32, 96, 160, 224, 576, 1824])
+def test_gfx1250_group32_candidates_cover_n_not_multiple_of_128(n):
+    """The gfx1250 batched candidates for 32-column weight-scale blocks include
+    a 32- or 64-wide tile that divides an N which 128 does not divide; the
+    128-column (mxfp8_128) rule still has none."""
+    bmm = pytest.importorskip("aiter.ops.flydsl.batched_gemm_a8w8_gfx1250")
+    cands = bmm.bmm_candidates(1, 16, n, 512, n_block=32)
+    assert cands and all(n % c["tile_n"] == 0 for c in cands)
+    assert {c["tile_n"] for c in cands} <= {32, 64}
+    assert bmm.bmm_candidates(1, 16, n, 512) == []
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx1250",
+    reason="gfx1250's group32 route",
+)
+@pytest.mark.parametrize("m", [1, 16, 37, 512])
+@pytest.mark.parametrize(
+    "n",
+    [
+        32,  # one 32-wide tile
+        96,  # 32 * 3: only a 32-wide tile divides it
+        160,  # 32 * 5
+        224,  # 32 * 7
+        576,  # 64 * 9: a 64-wide tile
+        1824,  # 32 * 57, a wide projection
+    ],
+)
+@pytest.mark.parametrize("k", [512, 576])
+def test_gfx1250_group32_n_not_multiple_of_128(m, n, k):
+    """A preshuffled group32 weight whose N is a multiple of 32 but not of 128
+    runs a 32- or 64-wide tile, and matches the dequantized reference (a tile
+    that read past the weight would show as wrong or non-finite columns)."""
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+        parse_bmm_mx32_kernel_name,
+        pick_bmm_mx32_kernel_name,
+    )
+
+    cfg = parse_bmm_mx32_kernel_name(pick_bmm_mx32_kernel_name(1, m, n, k, True))
+    assert n % cfg["tile_n"] == 0 and cfg["tile_n"] in (32, 64)
+    out, ref = _mxscale_gemm_vs_dequant(m, n, k, 32)
+    assert out.shape == (m, n) and torch.isfinite(out).all()
+    _assert_matches(out, ref)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx1250",
     reason="gfx1250's batched mxfp8_32 GEMM",
