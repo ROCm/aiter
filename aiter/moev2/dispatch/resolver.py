@@ -1135,7 +1135,7 @@ def _resolve(
 def _with_fused_decode_fp8(problem, plan, metadata):
     """`plan` with `sort.quant_a1_fp8` in place of `sort` and `quant.a1`, as legacy's
     `fused_decode_fp8_route` and `_is_fused_decode_sort_quant_fp8_enabled` decide for a
-    `per_1x128` call; `plan`
+    `per_1x128` call (its one caller, `for_call`, tests the quant type); `plan`
     unchanged where that gate fails."""
     if (
         plan is None
@@ -1146,16 +1146,12 @@ def _with_fused_decode_fp8(problem, plan, metadata):
     ):
         return plan
     block_m = problem.extras.get("block_size_M", metadata.block_m)
-    if (
-        block_m is None
-        or problem.quant_type != QuantType.per_1x128
-        or not fused_decode_fp8_route(
-            problem.shape.experts,
-            problem.shape.topk,
-            problem.shape.model_dim,
-            int(block_m),
-            problem.arch,
-        )
+    if block_m is None or not fused_decode_fp8_route(
+        problem.shape.experts,
+        problem.shape.topk,
+        problem.shape.model_dim,
+        int(block_m),
+        problem.arch,
     ):
         return plan
     if not fused_decode_fp8_config(

@@ -3824,7 +3824,9 @@ def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
     def gate(
         hidden_states=call["hidden_states"], quant_type=QuantType.per_1x128, **changes
     ):
-        # The call site's order: the quant type inline, then the route helper.
+        # The quant type rows mirror the call-site contract (the quant type inline,
+        # then the route helper); they do not test `_fused_moe_impl`'s own comparison,
+        # which op_tests/test_moe_sort_quant_fp8_1x128.py pins with a real call.
         scalars = {**route, **{k: v for k, v in changes.items() if k in route}}
         return (
             quant_type == QuantType.per_1x128

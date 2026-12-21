@@ -12,8 +12,9 @@
    differ by no more than the run-to-run spread of either path or two bf16 steps at
    the output's peak (stage 2 adds atomically). A caller `output` is the fused path's
    moe_buf; one the kernel cannot zero in place is copied into.
-3. The kernel's input checks (`num_local_tokens`, buffer alignment and overlap) and
-   `fused_moe_2stages`' refusal of per-1x128 `prequantized_a1` off the CK stage 1.
+3. The kernel's input checks (`num_local_tokens`, buffer alignment and overlap),
+   `fused_moe_2stages`' refusal of per-1x128 `prequantized_a1` off the CK stage 1, and
+   an fp8 per_Token call of this shape on the same plan keeping the generic path.
 4. Latency of the fused launch against `moe_sorting` + quant (`--perf`), outputs
    allocated outside the timed call, and of the whole `fused_moe` (`--perf-moe`).
 """
@@ -325,6 +326,68 @@ def test_fused_moe_matches_generic(m, monkeypatch):
     peak = a.abs().max().item()
     for f in fused:
         assert (f - a).abs().max().item() <= max(noise, peak * 2**-6)
+
+
+def test_another_fp8_format_keeps_the_generic_path(monkeypatch):
+    """`_fused_moe_impl` tests `quant_type == QuantType.per_1x128` inline; the route,
+    plan and tensor parts of the gate do not read the quant type. So an fp8 per_Token
+    call of this shape on the same CK 2-stage, block_m 16, no split-K plan must not
+    launch the fused op (it would get per-1x128 activation scales). block_m is pinned
+    to the route's 16; gfx950 fp8 per_Token CK reads shuffled weights. The call stops
+    at the generic sort: the decision is made by then, and the per_Token CK stage 1
+    has no block_m 16 instance to run after it."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    m = 8
+    g = torch.Generator(device="cuda").manual_seed(7)
+    w1, w2 = (shuffle_weight(t, (16, 16)) for t in _weights(7)[:2])
+    s1 = torch.rand(E, 2 * INTER, 1, device="cuda", generator=g) * 2e-3 + 1e-3
+    s2 = torch.rand(E, HIDDEN, 1, device="cuda", generator=g) * 2e-3 + 1e-3
+    x, ids, w = _routes(m, seed=m)
+    nloc = torch.tensor([m], dtype=dtypes.i32, device="cuda")
+
+    def refuse(*a, **k):
+        raise AssertionError("an fp8 per_Token call took the per-1x128 fused path")
+
+    monkeypatch.setattr(aiter, "fp8_1x128_moe_sort_quant_fwd", refuse)
+    plans = []
+    get_cfgs = fused_moe_mod.get_2stage_cfgs
+
+    def spy(*a, **k):
+        plans.append(get_cfgs(*a, **k))
+        return plans[-1]
+
+    monkeypatch.setattr(fused_moe_mod, "get_2stage_cfgs", spy)
+
+    class GenericSort(Exception):
+        pass
+
+    def generic_sort(*a, **k):
+        raise GenericSort
+
+    monkeypatch.setattr(fused_moe_mod, "moe_sorting", generic_sort)
+    with pytest.raises(GenericSort):
+        fused_moe(
+            x,
+            w1,
+            w2,
+            w,
+            ids,
+            None,
+            ActivationType.Silu,
+            QuantType.per_Token,
+            False,
+            s1,
+            s2,
+            None,
+            None,
+            block_size_M=BLOCK_M,
+            num_local_tokens=nloc,
+        )
+    # Only meaningful if the call is on the plan the rest of the gate admits.
+    md = plans[-1]
+    assert getattr(md.stage1, "func", md.stage1) is fused_moe_mod.ck_moe_stage1
+    assert not md.run_1stage and md.full_impl is None and md.ksplit <= 1
 
 
 def test_output_the_kernel_cannot_zero_is_copied_into(monkeypatch):
