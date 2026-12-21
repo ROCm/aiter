@@ -37,26 +37,44 @@ void opus_gemm_a8w8_blockscale_bpreshuffle_launch(
     std::optional<aiter_tensor_t> workspace = std::nullopt);
 
 // FP8 blockscale grouped GEMMs (gfx950, DeepGEMM interfaces), E8M0 scales, nothing shuffled.
+//
+// Status of the two launchers. An invalid request (dtypes, shapes that do not match, an output that overlaps
+// itself) throws. A valid one the kernels do not take launches nothing and returns why, for the caller to run its
+// backup (aiter/ops/opus/gemm_op_a8w8_blockscale_grouped.py mirrors the values); with strict it throws the reason
+// instead, for a caller that has no backup (a forced OPUS call, a traced launch).
+enum OpusA8W8BsGroupedStatus : int
+{
+  OPUS_A8W8_BS_GROUPED_LAUNCHED = 0,
+  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_DEVICE = 1,   // not gfx950, or built without it
+  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_SHAPE = 2,    // M-grouped: K is not a positive multiple of 128
+  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT = 3,   // storage order or strides of an operand, a scale, C or the layout
+  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_BOUNDS = 4,   // past the kernels' 32-bit offsets, plan or grid limits
+};
+
 // M-grouped (fwd NT / dgrad NN): group = grouped_layout [M] (contiguous, workspace int32 [2 G]) or masked_m [G].
-void opus_gemm_a8w8_blockscale_grouped_launch(aiter_tensor_t& XQ,
-                                              aiter_tensor_t& WQ,
-                                              aiter_tensor_t& Y,
-                                              aiter_tensor_t& x_scale,
-                                              aiter_tensor_t& w_scale,
-                                              aiter_tensor_t& group,
-                                              aiter_tensor_t& workspace,
-                                              int kid,
-                                              bool masked);
+// x_scale [M, ceil(K/128)], w_scale [G, ceil(N/128), ceil(K/128)]. Returns an OpusA8W8BsGroupedStatus.
+int opus_gemm_a8w8_blockscale_grouped_launch(aiter_tensor_t& XQ,
+                                             aiter_tensor_t& WQ,
+                                             aiter_tensor_t& Y,
+                                             aiter_tensor_t& x_scale,
+                                             aiter_tensor_t& w_scale,
+                                             aiter_tensor_t& group,
+                                             aiter_tensor_t& workspace,
+                                             int kid,
+                                             bool masked,
+                                             bool strict = false);
 
 // K-grouped (wgrad TN): Y[g] (+)= XQ[rows of g]^T WQ[rows of g], grouped_layout int32 [G] rows per group.
-void opus_gemm_a8w8_blockscale_k_grouped_launch(aiter_tensor_t& XQ,
-                                                aiter_tensor_t& WQ,
-                                                aiter_tensor_t& Y,
-                                                aiter_tensor_t& x_scale,
-                                                aiter_tensor_t& w_scale,
-                                                aiter_tensor_t& grouped_layout,
-                                                std::optional<aiter_tensor_t> C,
-                                                aiter_tensor_t& workspace,
-                                                int kid,
-                                                int seg_len,
-                                                bool pad = true);
+// Returns an OpusA8W8BsGroupedStatus.
+int opus_gemm_a8w8_blockscale_k_grouped_launch(aiter_tensor_t& XQ,
+                                               aiter_tensor_t& WQ,
+                                               aiter_tensor_t& Y,
+                                               aiter_tensor_t& x_scale,
+                                               aiter_tensor_t& w_scale,
+                                               aiter_tensor_t& grouped_layout,
+                                               std::optional<aiter_tensor_t> C,
+                                               aiter_tensor_t& workspace,
+                                               int kid,
+                                               int seg_len,
+                                               bool pad = true,
+                                               bool strict = false);

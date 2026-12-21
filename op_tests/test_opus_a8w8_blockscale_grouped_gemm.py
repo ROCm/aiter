@@ -3,15 +3,24 @@
 """Regression + perf sweep for the gfx950 opus FP8 blockscale grouped GEMMs.
 
 The four DeepGEMM-interface entry points of ``aiter.ops.opus`` (the three GEMMs of a MoE
-grouped linear in training):
+grouped linear in training) and the per-group views of the same GEMMs:
 
     m_grouped_fp8_blockscale_gemm_nt_contiguous   fwd    Y  = X W^T
     m_grouped_fp8_blockscale_gemm_nn_contiguous   dgrad  dX = dY W
     m_grouped_fp8_blockscale_gemm_nt_masked       fwd, [G, max_m, K] activations
     k_grouped_fp8_blockscale_gemm_tn_contiguous   wgrad  dW (+)= dY^T X
+    grouped_fp8_blockscale_gemm_nt / nn / tn      one 2-D view per group, each its own shape
+
+Every entry point computes every valid request: on the OPUS kernels where they take it, else
+on its backup, one torch GEMM per group. The two paths are tested separately. ``backend="opus"``
+pins a call to the kernels (it raises for a request they do not take) and
+``backend="per_group"`` to the backup; without a pin, ``last_dispatch`` tells which one ran
+and why. On a GPU other than gfx950 every request runs on the backup, so ``main()`` runs the
+backup's cases there and the kernels' on gfx950 only.
 
 The reference dequantizes the FP8 operands with their E8M0 block scales and multiplies group
-by group in torch; it shares nothing with the kernels' tile / plan logic.
+by group in torch; it shares nothing with the kernels' tile / plan logic. The backup is held to
+the rounding of d alone (it accumulates in float64, as the reference does).
 
 Tolerance. Every element is checked against ``rtol * |ref| + DOT_EPS * sum_i |a_i b_i|``.
 The second term is the dot product's own magnitude. The scaled FP8 MFMA does not add its 128
@@ -27,13 +36,29 @@ margin; the tables still report the mismatch fraction at the usual rtol = atol =
 ``err`` and the worst accumulation error as ``acc err``. A misplaced row, scale block or
 segment is off by whole terms of a tile, far above DOT_EPS at the sizes checked here.
 
-``main()`` first runs the correctness cases the sweep does not reach (empty groups, row counts
-that are not a multiple of the 256-row tile, in-place accumulation, an explicit split, a group
-of 32768 segments, the plan kernels launched back to back, the host layout checks with
-check_layout=True, the plan kernels' traps on an illegal layout without it (child processes),
-the launcher's shape limits, a broadcast weight scale, FakeTensor / meta tracing) and then the
-perf sweep, one
-markdown table per pass. A weight ``W [N, K]`` gives the three GEMMs of a layer:
+``main()`` first runs the correctness cases the sweep does not reach and then the perf sweep,
+one markdown table per pass.
+
+On either path, pinned (the kernels on gfx950, the backup on any GPU): group sizes around the
+tile boundaries with odd N / max_m / M, packed and padded rows, packed tokens, fp32 d with a
+source and in place, layout entries out of range. Every group is compared with its reference;
+padding rows and the guard row and columns around d keep their contents.
+
+The dispatch, without a pin: K tails with the scale of their partial block, K = 0, scale,
+operand, output and layout-tensor strides, more groups than the plan keeps, segment and offset
+bounds, CPU tensors and the other fp8 encoding run on the backup for the reason the wrapper
+reports, next to the closest request the kernels take; pinned to the kernels such a request
+raises and writes nothing. An invalid request is a ValueError on either path. The per-group
+views: mixed (M_g, N_g) such as (1, 129), (127, 257), (257, 17) with their own K_g and R_g,
+and groups of one shape as views of packed tensors.
+
+On the kernels only (gfx950): empty groups, row counts that are not a multiple of the 256-row
+tile, in-place accumulation, an explicit split, a group of 32768 segments, the plan kernels
+launched back to back, no device-to-host synchronization without check_layout, the host layout
+checks with check_layout=True, the plan kernels' traps on an illegal layout without it (child
+processes), a broadcast weight scale, FakeTensor / meta tracing.
+
+A weight ``W [N, K]`` gives the three GEMMs of a layer:
 
     fwd    M_e x N x K     a [G M_e, K], b [G, N, K]
     dgrad  M_e x K x N     a [G M_e, N], b [G, N, K] as stored
@@ -46,19 +71,25 @@ Usage:
 """
 
 import argparse
+import functools
 import itertools
 import os
 import resource
 import subprocess
 import sys
+import warnings
 
 import pandas as pd
 import torch
 
 import aiter
+import aiter.ops.opus.gemm_op_a8w8_blockscale_grouped as grouped_mod
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.opus import (
+    grouped_fp8_blockscale_gemm_nn,
+    grouped_fp8_blockscale_gemm_nt,
+    grouped_fp8_blockscale_gemm_tn,
     k_grouped_fp8_blockscale_gemm_tn_contiguous,
     m_grouped_fp8_blockscale_gemm_nn_contiguous,
     m_grouped_fp8_blockscale_gemm_nt_contiguous,
@@ -75,26 +106,40 @@ ALIGN = 128  # rows a group is aligned to; also the scale block
 _DT = {"fp32": dtypes.fp32, "bf16": dtypes.bf16}
 DEV = "cuda"
 DOT_EPS = 2.0**-11  # accumulation error allowed, of sum |a_i b_i| (see Tolerance)
+# The backup accumulates in float64 as the reference does: only the order of the sum differs.
+BACKUP_EPS = 2.0**-40
 _RTOL = {dtypes.bf16: 1e-2, dtypes.fp32: 1e-6}  # rounding of d itself
+OPUS, PER_GROUP = grouped_mod.PATH_OPUS, grouped_mod.PATH_PER_GROUP
+SENTINEL = -512.0  # what a test fills d with: exact in bf16 and fp32, not a result
+# the e4m3 encoding the kernels of this GPU do not implement
+OTHER_FP8 = (
+    torch.float8_e4m3fnuz if dtypes.fp8 == torch.float8_e4m3fn else torch.float8_e4m3fn
+)
+_KINDS = ("nt", "nn", "masked")
 
 
 # ---------------------------------------------------------------------------
 # Inputs
 # ---------------------------------------------------------------------------
-def rand_fp8(*shape):
-    return torch.randn(*shape, device=DEV).to(dtypes.fp8)
+def rand_fp8(*shape, device=DEV, dtype=None):
+    return torch.randn(*shape, device=device).to(dtype or dtypes.fp8)
 
 
-def rand_e8m0(*shape):
+def rand_e8m0(*shape, device=DEV):
     """E8M0 scales 2^-6 .. 2^4 (one byte, bias 127)."""
-    return torch.randint(121, 132, shape, dtype=torch.uint8, device=DEV)
+    return torch.randint(121, 132, shape, dtype=torch.uint8, device=device)
+
+
+def blocks(n):
+    """E8M0 scales of n elements: one per 128, the last block can be partial."""
+    return -(-n // ALIGN)
 
 
 def e8m0_value(scale, dtype):
     return torch.exp2(scale.view(torch.uint8).to(dtype) - 127)
 
 
-def m_layout(rows, *, padded=True):
+def m_layout(rows, *, padded=True, device=DEV):
     """M-grouped row ids and group starts for packed or 128-row padded storage."""
     layout, first = [], []
     for g, r in enumerate(rows):
@@ -102,7 +147,7 @@ def m_layout(rows, *, padded=True):
         layout += [g] * r
         if padded:
             layout += [-1] * (-r % ALIGN)
-    return torch.tensor(layout, dtype=torch.int32, device=DEV), first
+    return torch.tensor(layout, dtype=torch.int32, device=device), first
 
 
 def k_first_rows(rows):
@@ -114,24 +159,66 @@ def k_first_rows(rows):
     return first, off
 
 
-def m_grouped_inputs(kind, rows, n, k, max_m=None, *, padded=True):
+def m_grouped_inputs(
+    kind, rows, n, k, max_m=None, *, padded=True, device=DEV, fp8=None
+):
     """Operands as the model stores them. a_scale is the transposed per_1x128 scale (storage
-    [K/128, M]); the NN weight and its scale are the NT ones as stored, [G, N_w, K_w].
+    [ceil(K/128), M]); the NN weight and its scale are the NT ones as stored, [G, N_w, K_w].
+    A K that is not a multiple of 128 has one more scale, of its last partial block.
     """
     g = len(rows)
-    n128 = (n + ALIGN - 1) // ALIGN
+    n128, k128 = blocks(n), blocks(k)
     if kind == "masked":
-        a = rand_fp8(g, max_m, k)
-        a_scale = rand_e8m0(g, k // ALIGN, max_m).transpose(1, 2)
+        a = rand_fp8(g, max_m, k, device=device, dtype=fp8)
+        a_scale = rand_e8m0(g, k128, max_m, device=device).transpose(1, 2)
     else:
         m = sum(r + (-r % ALIGN) for r in rows) if padded else sum(rows)
-        a = rand_fp8(m, k)
-        a_scale = rand_e8m0(k // ALIGN, m).t()
+        a = rand_fp8(m, k, device=device, dtype=fp8)
+        a_scale = rand_e8m0(k128, m, device=device).t()
     if kind == "nn":
-        b, b_scale = rand_fp8(g, k, n), rand_e8m0(g, k // ALIGN, n128)
+        b = rand_fp8(g, k, n, device=device, dtype=fp8)
+        b_scale = rand_e8m0(g, k128, n128, device=device)
     else:
-        b, b_scale = rand_fp8(g, n, k), rand_e8m0(g, n128, k // ALIGN)
+        b = rand_fp8(g, n, k, device=device, dtype=fp8)
+        b_scale = rand_e8m0(g, n128, k128, device=device)
     return a, a_scale, b, b_scale
+
+
+def k_grouped_inputs(rows, m, n, *, device=DEV, fp8=None):
+    """a [R, m], a_scale [R / 128, m], b [R, n], b_scale [R / 128, n] and the layout [G] of a
+    K-grouped GEMM, every group in whole blocks of 128 rows (pad=True)."""
+    _, r_total = k_first_rows(rows)
+    a = rand_fp8(r_total, m, device=device, dtype=fp8)
+    b = rand_fp8(r_total, n, device=device, dtype=fp8)
+    a_scale = rand_e8m0(r_total // ALIGN, m, device=device)
+    b_scale = rand_e8m0(r_total // ALIGN, n, device=device)
+    layout = torch.tensor(rows, dtype=torch.int32, device=device)
+    return a, a_scale, b, b_scale, layout
+
+
+def by_rows(t):
+    """t stored row-major (the same values)."""
+    return t.contiguous()
+
+
+def by_columns(t):
+    """t with its last two dimensions stored the other way round (the same values)."""
+    return t.transpose(-1, -2).contiguous().transpose(-1, -2)
+
+
+def every_other(t):
+    """A 1-D t as every other element of a tensor twice as long (stride 2)."""
+    wide = t.new_full((2 * t.numel(),), 7)
+    wide[::2] = t
+    return wide[::2]
+
+
+def pitched(t, pitch):
+    """t [rows, cols] with its rows pitch elements apart (the same values)."""
+    wide = torch.empty(t.size(0) * pitch, dtype=t.dtype, device=t.device)
+    rows = wide.as_strided(t.shape, (pitch, 1))
+    rows.view(torch.uint8).copy_(t.view(torch.uint8))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +237,8 @@ def run_torch_m_grouped(
             ag, sg = a[g, :r], a_scale[g, :r]
         else:
             ag, sg = a[r0 : r0 + r], a_scale[r0 : r0 + r]
-        af = ag.to(dtype) * e8m0_value(sg, dtype).repeat_interleave(ALIGN, 1)
+        sa = e8m0_value(sg, dtype).repeat_interleave(ALIGN, 1)
+        af = ag.to(dtype) * sa[:, : ag.size(1)]  # the last block of K can be partial
         sb = e8m0_value(b_scale[g], dtype)
         sb = sb.repeat_interleave(ALIGN, 0).repeat_interleave(ALIGN, 1)
         bf = b[g].to(dtype) * sb[: b.size(1), : b.size(2)]
@@ -166,29 +254,93 @@ def run_torch_k_grouped(
     if magnitude:
         a, b = a.to(dtype).abs(), b.to(dtype).abs()
     first, _ = k_first_rows(rows)
-    af = a.to(dtype) * e8m0_value(a_scale, dtype).repeat_interleave(ALIGN, 0)
-    bf = b.to(dtype) * e8m0_value(b_scale, dtype).repeat_interleave(ALIGN, 0)
+    r_total = a.size(
+        0
+    )  # the last scale block can be partial (one group given by its rows)
+    sa = e8m0_value(a_scale, dtype).repeat_interleave(ALIGN, 0)[:r_total]
+    sb = e8m0_value(b_scale, dtype).repeat_interleave(ALIGN, 0)[:r_total]
+    af, bf = a.to(dtype) * sa, b.to(dtype) * sb
     out = torch.stack(
         [af[r0 : r0 + r].t() @ bf[r0 : r0 + r] for r, r0 in zip(rows, first)]
     )
     return out if c is None else out + c.to(dtype)
 
 
-def check(ref, mag, out, msg):
-    """Assert every element of out within rtol |ref| + DOT_EPS mag of ref. Returns the mismatch
-    fraction at the usual rtol = atol = 1e-2 (reported, not asserted: see Tolerance) and the
-    worst accumulation error relative to mag."""
+def dot_eps():
+    """The accumulation error allowed for the result of the last call: DOT_EPS on the kernels,
+    BACKUP_EPS on the backup (float64, as the reference)."""
+    return DOT_EPS if grouped_mod.last_dispatch[0] == OPUS else BACKUP_EPS
+
+
+def check(ref, mag, out, msg, eps=None):
+    """Assert every element of out within rtol |ref| + eps mag of ref (eps: that of the path
+    the last call ran on). Returns the mismatch fraction at the usual rtol = atol = 1e-2
+    (reported, not asserted: see Tolerance) and the worst accumulation error relative to mag.
+    """
+    eps = dot_eps() if eps is None else eps
     ref, mag = ref.to(torch.float64), mag.to(torch.float64)
     delta = (out.to(torch.float64) - ref).abs()
     rounding = _RTOL[out.dtype] * ref.abs()
-    bad = ~torch.isfinite(out) | (delta > rounding + DOT_EPS * mag)
+    bad = ~torch.isfinite(out) | (delta > rounding + eps * mag)
+    if bad.numel() == 0:
+        return 0, 0.0
     worst = float(((delta - rounding).clamp(min=0) / mag.clamp(min=1e-30)).max())
     assert not bool(bad.any()), (
         f"{msg}: {int(bad.sum())} of {bad.numel()} elements outside "
-        f"rtol |ref| + DOT_EPS sum|a_i b_i| (worst {worst:.2e} of the magnitude)"
+        f"rtol |ref| + {eps:.1e} sum|a_i b_i| (worst {worst:.2e} of the magnitude)"
     )
     err = checkAllclose(ref.to(dtypes.fp32), out.to(dtypes.fp32), msg=msg)
     return err, worst
+
+
+def native():
+    """The OPUS kernels run on this GPU."""
+    return get_gfx_runtime() in SUPPORTED_GFX
+
+
+def backends():
+    """The paths this GPU has, each one pinned: the kernels (gfx950) and the backup."""
+    return (OPUS, PER_GROUP) if native() else (PER_GROUP,)
+
+
+def expect_dispatch(msg, backend=None, reason=None):
+    """Assert the path the last call ran on. A pinned call ran on its backend. An automatic one
+    ran on the kernels when they take the request on this GPU (reason None), else on the backup
+    for reason (off gfx950: for the device, whatever the request)."""
+    if backend == PER_GROUP:
+        want = (PER_GROUP, "forced")
+    elif backend == OPUS or (reason is None and native()):
+        want = (OPUS, None)
+    else:
+        want = (PER_GROUP, reason if native() else "device")
+    assert (
+        grouped_mod.last_dispatch == want
+    ), f"{msg}: ran on {grouped_mod.last_dispatch}, expected {want}"
+
+
+def guarded(shape, dtype, col_pad=3, offset=0, col_step=1, device=DEV):
+    """((buffer, guard mask), view): a view of shape in a SENTINEL buffer, with a guard row
+    after its rows, col_pad guard columns after every row, offset guard elements before it and
+    col_step - 1 guard elements after every element (a column stride of col_step).
+    """
+    *lead, rows, cols = shape
+    full = (*lead, rows + 1, cols * col_step + col_pad)
+    numel = 1
+    for n in full:
+        numel *= n
+    flat = torch.full((offset + numel,), SENTINEL, dtype=dtype, device=device)
+    guard = torch.ones_like(flat, dtype=torch.bool)
+
+    def view(t):
+        return t[offset:].view(full)[..., :rows, : cols * col_step : col_step]
+
+    view(guard).fill_(False)
+    return (flat, guard), view(flat)
+
+
+def guards_intact(buf):
+    flat, guard = buf
+    return bool((flat[guard] == SENTINEL).all())
 
 
 def m_grouped_valid(kind, d, rows, first):
@@ -196,6 +348,13 @@ def m_grouped_valid(kind, d, rows, first):
     if kind == "masked":
         return torch.cat([d[g, :r] for g, r in enumerate(rows)])
     return torch.cat([d[r0 : r0 + r] for r, r0 in zip(rows, first)])
+
+
+def m_grouped_untouched(kind, d, group, rows):
+    """The rows of d outside every group still hold SENTINEL."""
+    if kind == "masked":
+        return all(bool((d[g, r:] == SENTINEL).all()) for g, r in enumerate(rows))
+    return bool((d[group < 0] == SENTINEL).all())
 
 
 def m_grouped_expect(kind, a, a_scale, b, b_scale, rows, first, dtype=dtypes.fp32):
@@ -222,6 +381,16 @@ _M_GROUPED = {
     "nt": m_grouped_fp8_blockscale_gemm_nt_contiguous,
     "nn": m_grouped_fp8_blockscale_gemm_nn_contiguous,
 }
+
+
+def run_m_grouped(kind, a, a_scale, b, b_scale, d, group, **kwargs):
+    """One call of the M-grouped interface of kind; group: grouped_layout, or masked_m."""
+    if kind == "masked":
+        m_grouped_fp8_blockscale_gemm_nt_masked(
+            a, a_scale, b, b_scale, d, group, d.shape[1], **kwargs
+        )
+    else:
+        _M_GROUPED[kind](a, a_scale, b, b_scale, d, group, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -297,49 +466,46 @@ def check_m_grouped_masked():
 _BOUNDARY_ROWS = (0, 1, 3, 15, 17, 63, 65, 127, 128, 129, 255, 256, 257, 513, 0)
 
 
-def check_m_grouped_compact():
-    """One launch mixes group boundaries and an odd N, for each M-grouped interface."""
+def check_m_grouped_compact(backend=None):
+    """One call mixes group boundaries and an odd N, for each M-grouped interface, on the path
+    backend pins. Every group is compared; padding rows, the rows past masked_m and the guard
+    row and columns around d keep their contents."""
     rows, k = _BOUNDARY_ROWS, 640
-    sentinel = -512.0
     for kind, n, padded in itertools.product(
         ("nt", "nn"), (1, 129, 257), (False, True)
     ):
+        tag = f"m_grouped {kind} n={n} padded={padded} backend={backend}"
         a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, padded=padded)
         layout, first = m_layout(rows, padded=padded)
-        buf = torch.full((a.size(0) + 1, n), sentinel, dtype=dtypes.bf16, device=DEV)
-        d = buf[:-1]
-        _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout, check_layout=True)
+        buf, d = guarded((a.size(0), n), dtypes.bf16)
+        _M_GROUPED[kind](
+            a, a_scale, b, b_scale, d, layout, check_layout=True, backend=backend
+        )
+        expect_dispatch(tag, backend)
         ref, mag = m_grouped_expect(
             kind, a, a_scale, b, b_scale, rows, first, torch.float64
         )
-        check(
-            ref,
-            mag,
-            m_grouped_valid(kind, d, rows, first),
-            f"{kind} n={n} padded={padded}",
-        )
-        assert bool((d[layout < 0] == sentinel).all()) and bool(
-            (buf[-1] == sentinel).all()
-        )
+        check(ref, mag, m_grouped_valid(kind, d, rows, first), tag)
+        assert bool((d[layout < 0] == SENTINEL).all()) and guards_intact(buf), tag
 
     for n, max_m in ((3, 17), (129, 257), (257, 513)):
+        tag = f"m_grouped masked n={n} max_m={max_m} backend={backend}"
         sizes = [min(r, max_m) for r in rows]
         g = len(sizes)
         a, a_scale, b, b_scale = m_grouped_inputs("masked", sizes, n, k, max_m)
         mask = torch.tensor(sizes, dtype=torch.int32, device=DEV)
-        d = torch.full((g, max_m, n), sentinel, dtype=dtypes.bf16, device=DEV)
-        m_grouped_fp8_blockscale_gemm_nt_masked(a, a_scale, b, b_scale, d, mask, max_m)
+        buf, d = guarded((g, max_m, n), dtypes.bf16)
+        m_grouped_fp8_blockscale_gemm_nt_masked(
+            a, a_scale, b, b_scale, d, mask, max_m, backend=backend
+        )
+        expect_dispatch(tag, backend)
         ref, mag = m_grouped_expect(
             "masked", a, a_scale, b, b_scale, sizes, [0] * g, torch.float64
         )
-        check(
-            ref,
-            mag,
-            m_grouped_valid("masked", d, sizes, None),
-            f"masked n={n} max_m={max_m}",
-        )
+        check(ref, mag, m_grouped_valid("masked", d, sizes, None), tag)
         for group, size in enumerate(sizes):
-            assert bool((d[group, size:] == sentinel).all())
+            assert bool((d[group, size:] == SENTINEL).all()), tag
+        assert guards_intact(buf), tag
 
 
 def check_broadcast_b_scale():
@@ -436,9 +602,11 @@ def check_k_grouped_edges():
         assert torch.equal(d, again), tag + ": not reproducible"
 
 
-def check_k_grouped_compact():
-    """Odd pitches in both operands and scales, including partial source and output vectors."""
-    rows, sentinel = _BOUNDARY_ROWS, -512.0
+def check_k_grouped_compact(backend=None):
+    """Odd pitches in both operands and scales, including partial source and output vectors, on
+    the path backend pins. Every group is compared; the guard row and columns around d keep
+    their contents."""
+    rows = _BOUNDARY_ROWS
     _, r_total = k_first_rows(rows)
     layout = torch.tensor(rows, dtype=torch.int32, device=DEV)
     launch = k_grouped_fp8_blockscale_gemm_tn_contiguous
@@ -447,29 +615,33 @@ def check_k_grouped_compact():
         a_scale = rand_e8m0(r_total // ALIGN, m)
         b_scale = rand_e8m0(r_total // ALIGN, n)
         ref, mag = k_grouped_expect(a, a_scale, b, b_scale, rows, torch.float64)
-        d = torch.full((len(rows), m, n), sentinel, dtype=dtypes.bf16, device=DEV)
-        launch(a, a_scale, b, b_scale, d, layout)
-        check(ref, mag, d, f"compact TN bf16 m={m} n={n}")
+        tag = f"compact TN bf16 m={m} n={n} backend={backend}"
+        buf, d = guarded((len(rows), m, n), dtypes.bf16)
+        launch(a, a_scale, b, b_scale, d, layout, backend=backend)
+        expect_dispatch(tag, backend)
+        check(ref, mag, d, tag)
+        assert guards_intact(buf), tag
 
         # Exercise both compact FP32 output and a view with guard columns. The latter
         # catches stores crossing N on rows other than the last one in each tile.
-        for seg, pitch in ((128, n), (256, n + 2)):
-            buf = torch.full(
-                (len(rows), m, pitch), sentinel, dtype=dtypes.fp32, device=DEV
-            )
-            d = buf[..., :n]
-            c = torch.randn_like(buf)[..., :n]
-            tag = f"compact TN fp32 m={m} n={n} seg_len={seg}"
-            launch(a, a_scale, b, b_scale, d, layout, c=c, seg_len=seg)
+        for seg, col_pad in ((128, 0), (256, 2)):
+            tag = f"compact TN fp32 m={m} n={n} seg_len={seg} backend={backend}"
+            buf, d = guarded((len(rows), m, n), dtypes.fp32, col_pad=col_pad)
+            # a source in a buffer of its own with the strides of d, as the kernels take it
+            c = torch.randn_like(buf[0]).as_strided(d.shape, d.stride())
+            launch(a, a_scale, b, b_scale, d, layout, c=c, seg_len=seg, backend=backend)
+            expect_dispatch(tag, backend)
             check(ref + c, mag + c.abs(), d, tag)
             d.copy_(c)
-            launch(a, a_scale, b, b_scale, d, layout, c=d, seg_len=seg)
+            launch(a, a_scale, b, b_scale, d, layout, c=d, seg_len=seg, backend=backend)
+            expect_dispatch(tag + " in place", backend)
             check(ref + c, mag + c.abs(), d, tag + " in place")
-            assert bool((buf[..., n:] == sentinel).all())
+            assert guards_intact(buf), tag
 
 
-def check_k_grouped_packed_tokens():
-    """Mixed K_g with separate operand and scale starts, including split-K."""
+def check_k_grouped_packed_tokens(backend=None):
+    """Mixed K_g with separate operand and scale starts, including split-K, on the path backend
+    pins; a layout past the scale or the operand rows is a ValueError on either."""
     rows, m, n = _BOUNDARY_ROWS, 129, 257
     first, r_total = k_first_rows(rows)
     a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
@@ -485,34 +657,44 @@ def check_k_grouped_packed_tokens():
     layout = torch.tensor(rows, dtype=torch.int32, device=DEV)
     launch = k_grouped_fp8_blockscale_gemm_tn_contiguous
     for dtype, seg_len in ((dtypes.bf16, 0), (dtypes.fp32, 128), (dtypes.fp32, 256)):
-        d = torch.full((len(rows), m, n), -512.0, dtype=dtype, device=DEV)
-        launch(a, a_scale, b, b_scale, d, layout, pad=False, seg_len=seg_len)
-        check(ref, mag, d, f"packed-token TN {dtype} seg_len={seg_len}")
+        tag = f"packed-token TN {dtype} seg_len={seg_len} backend={backend}"
+        buf, d = guarded((len(rows), m, n), dtype)
+        launch(
+            a,
+            a_scale,
+            b,
+            b_scale,
+            d,
+            layout,
+            pad=False,
+            seg_len=seg_len,
+            backend=backend,
+        )
+        expect_dispatch(tag, backend)
+        check(ref, mag, d, tag)
+        assert guards_intact(buf), tag
 
-    _raises(
-        "scale rows",
-        launch,
-        a,
-        a_scale[:-1],
-        b,
-        b_scale[:-1],
-        d,
-        layout,
-        pad=False,
-        check_layout=True,
-    )
-    _raises(
-        "a / b have R",
-        launch,
-        a[:-1],
-        a_scale,
-        b[:-1],
-        b_scale,
-        d,
-        layout,
-        pad=False,
-        check_layout=True,
-    )
+    # one scale row or one operand row short of the layout: rejected, d keeps its contents
+    d.fill_(SENTINEL)
+    for match, short_rows, short_scales in (
+        ("scale rows", 0, 1),
+        ("a / b have R", 1, 0),
+    ):
+        _raises(
+            match,
+            launch,
+            a[: a.size(0) - short_rows],
+            a_scale[: a_scale.size(0) - short_scales],
+            b[: b.size(0) - short_rows],
+            b_scale[: b_scale.size(0) - short_scales],
+            d,
+            layout,
+            pad=False,
+            check_layout=True,
+            backend=backend,
+        )
+    torch.cuda.synchronize()
+    assert bool((d == SENTINEL).all()), f"a rejected layout wrote d, backend={backend}"
 
 
 def check_repeated_launches(iters=24):
@@ -593,65 +775,800 @@ def check_k_grouped_many_segments(segs=32768):
     check(ref, mag, d, f"k_grouped fp32 {segs} segments")
 
 
-def check_launcher_limits():
-    """Shapes the kernels cannot run are a RuntimeError of the launcher, nothing is launched."""
-    # M-grouped K == 0 (0 is a multiple of 128): no K tile to compute
-    layout, _ = m_layout([128, 64])
-    m = layout.numel()
-    a = torch.empty(m, 0, dtype=dtypes.fp8, device=DEV)
-    a_scale = torch.empty(0, m, dtype=torch.uint8, device=DEV).t()
-    b = torch.empty(2, 256, 0, dtype=dtypes.fp8, device=DEV)
-    b_scale = torch.empty(2, 2, 0, dtype=torch.uint8, device=DEV)
-    d = torch.full((m, 256), 777.0, dtype=dtypes.bf16, device=DEV)
+def check_layout_clamps(backend=None):
+    """What a layout entry out of range counts as, the same on either path: a masked_m below 0
+    is 0 rows and one above max_m is max_m; a negative K-grouped size is 0 rows; any negative
+    M-grouped id is a padding row."""
+    n, k, max_m = 129, 256, 77
+    counts, sizes = [-3, max_m + 5, 7], [0, max_m, 7]
+    g = len(sizes)
+    tag = f"masked_m {counts} backend={backend}"
+    a, a_scale, b, b_scale = m_grouped_inputs("masked", sizes, n, k, max_m)
+    buf, d = guarded((g, max_m, n), dtypes.bf16)
+    masked_m = torch.tensor(counts, dtype=torch.int32, device=DEV)
+    m_grouped_fp8_blockscale_gemm_nt_masked(
+        a, a_scale, b, b_scale, d, masked_m, max_m, backend=backend
+    )
+    expect_dispatch(tag, backend)
+    ref, mag = m_grouped_expect(
+        "masked", a, a_scale, b, b_scale, sizes, [0] * g, torch.float64
+    )
+    check(ref, mag, m_grouped_valid("masked", d, sizes, None), tag)
+    assert m_grouped_untouched("masked", d, masked_m, sizes) and guards_intact(buf), tag
+
+    rows, first = [100, 30], [0, 105]
+    ids = [0] * 100 + [-7] * 5 + [1] * 30 + [-(2**31)] * 9
+    layout = torch.tensor(ids, dtype=torch.int32, device=DEV)
+    for kind in ("nt", "nn"):
+        tag = f"m_grouped {kind} negative ids backend={backend}"
+        a, a_scale, _, _ = m_grouped_inputs(kind, [len(ids)], n, k, padded=False)
+        _, _, b, b_scale = m_grouped_inputs(kind, [0, 0], n, k, padded=False)
+        buf, d = guarded((len(ids), n), dtypes.bf16)
+        _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout, backend=backend)
+        expect_dispatch(tag, backend)
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, b, b_scale, rows, first, torch.float64
+        )
+        check(ref, mag, m_grouped_valid(kind, d, rows, first), tag)
+        assert m_grouped_untouched(kind, d, layout, rows) and guards_intact(buf), tag
+
+    sizes, m = [300, 0, 128], 17
+    tag = f"k_grouped a negative size backend={backend}"
+    a, a_scale, b, b_scale, layout = k_grouped_inputs(sizes, m, n)
+    layout[1] = -5
+    buf, d = guarded((len(sizes), m, n), dtypes.bf16)
+    k_grouped_fp8_blockscale_gemm_tn_contiguous(
+        a, a_scale, b, b_scale, d, layout, backend=backend
+    )
+    expect_dispatch(tag, backend)
+    ref, mag = k_grouped_expect(a, a_scale, b, b_scale, sizes, torch.float64)
+    check(ref, mag, d, tag)
+    assert bool((d[1] == 0).all()) and guards_intact(buf), tag
+
+
+def m_dispatch_case(
+    tag,
+    kind,
+    reason,
+    why,
+    n,
+    k,
+    *,
+    rows=(1, 0, 127, 129, 257),
+    padded=False,
+    device=DEV,
+    fp8=None,
+    col_step=1,
+    **relaid,
+):
+    """One valid M-grouped request, no backend pinned. reason None: the kernels take it on
+    gfx950. Else it runs on the backup for reason, and pinned to the kernels it raises a
+    RuntimeError naming why and writes nothing. Either way every group equals its reference and
+    the rest of d and the guards around it keep their contents. relaid: operand -> a function
+    that stores it another way; col_step: the column stride of d."""
+    tag = f"m_grouped {kind} {tag}"
+    g, max_m = len(rows), max(rows)
+    a, a_scale, b, b_scale = m_grouped_inputs(
+        kind, rows, n, k, max_m, padded=padded, device=device, fp8=fp8
+    )
+    if kind == "masked":
+        group, first = torch.tensor(rows, dtype=torch.int32, device=device), [0] * g
+        shape = (g, max_m, n)
+    else:
+        group, first = m_layout(rows, padded=padded, device=device)
+        shape = (a.size(0), n)
+    t = {"a": a, "a_scale": a_scale, "b": b, "b_scale": b_scale, "group": group}
+    for name, relay in relaid.items():
+        t[name] = relay(t[name])
+    buf, d = guarded(shape, dtypes.bf16, col_step=col_step, device=device)
+    args = (kind, t["a"], t["a_scale"], t["b"], t["b_scale"], d, t["group"])
+    run_m_grouped(*args)
+    expect_dispatch(tag, reason=reason)
+    ref, mag = m_grouped_expect(
+        kind, t["a"], t["a_scale"], t["b"], t["b_scale"], rows, first, torch.float64
+    )
+    check(ref, mag, m_grouped_valid(kind, d, rows, first), tag)
+    assert m_grouped_untouched(kind, d, t["group"], rows) and guards_intact(buf), tag
+    if reason is None:
+        return
+    d.fill_(SENTINEL)
     _raises(
-        "positive multiple of 128",
+        why if native() else "(device)",
+        run_m_grouped,
+        *args,
+        backend=OPUS,
+        error=RuntimeError,
+    )
+    assert bool((d == SENTINEL).all()) and guards_intact(
+        buf
+    ), f"{tag}: refused, wrote d"
+
+
+def k_dispatch_case(
+    tag,
+    reason,
+    why,
+    m,
+    n,
+    rows,
+    *,
+    dtype=dtypes.bf16,
+    source=None,
+    seg_len=None,
+    device=DEV,
+    fp8=None,
+    **relaid,
+):
+    """As m_dispatch_case, for the K-grouped interface. source: what an fp32 d adds: None, a
+    c of its own "strided as d" or "contiguous", or "d" itself (in place)."""
+    tag = f"k_grouped {tag}"
+    a, a_scale, b, b_scale, layout = k_grouped_inputs(
+        rows, m, n, device=device, fp8=fp8
+    )
+    t = {"a": a, "a_scale": a_scale, "b": b, "b_scale": b_scale, "layout": layout}
+    for name, relay in relaid.items():
+        t[name] = relay(t[name])
+    buf, d = guarded((len(rows), m, n), dtype, device=device)
+    c0 = None  # the values of the source, strided as d in a buffer of its own
+    if source is not None:
+        c0 = torch.randn_like(buf[0]).as_strided(d.shape, d.stride())
+    c = {None: None, "strided as d": c0, "d": d}.get(source)
+    if source == "contiguous":
+        c = c0.contiguous()
+    before = torch.full_like(d, SENTINEL) if source != "d" else c0
+
+    def launch(**kwargs):
+        d.copy_(before)
+        k_grouped_fp8_blockscale_gemm_tn_contiguous(
+            t["a"],
+            t["a_scale"],
+            t["b"],
+            t["b_scale"],
+            d,
+            t["layout"],
+            c=c,
+            seg_len=seg_len,
+            **kwargs,
+        )
+
+    launch()
+    expect_dispatch(tag, reason=reason)
+    ref, mag = k_grouped_expect(
+        t["a"], t["a_scale"], t["b"], t["b_scale"], rows, torch.float64
+    )
+    if c0 is not None:
+        ref, mag = ref + c0, mag + c0.abs()
+    check(ref, mag, d, tag)
+    assert guards_intact(buf), tag
+    if reason is None:
+        return
+    _raises(why if native() else "(device)", launch, backend=OPUS, error=RuntimeError)
+    assert torch.equal(d, before) and guards_intact(buf), f"{tag}: refused, wrote d"
+
+
+def check_backup_dispatch():
+    """Valid requests at the edges of what the kernels take, no backend pinned: each runs where
+    the dispatch notes say, for the reason they give (off gfx950: all on the backup, for the
+    device), and is compared group by group. Next to a request the kernels do not take, the
+    closest one they do."""
+    # shape: a K that is not whole blocks of 128, with the scale of its last, partial block
+    for kind, n, k in itertools.product(_KINDS, (17, 129, 257), (1, 100, 129, 200)):
+        for padded in (False,) if kind == "masked" else (False, True):
+            m_dispatch_case(
+                f"K tail n={n} k={k} padded={padded}",
+                kind,
+                "shape",
+                "multiple of 128",
+                n,
+                k,
+                padded=padded,
+            )
+    for kind in _KINDS:
+        # shape: no K at all, every row of a group is zeros
+        m_dispatch_case("K = 0", kind, "shape", "multiple of 128", 129, 0)
+        # layout: an operand, a scale, d or the group tensor stored another way
+        m_dispatch_case(
+            "row-major a_scale",
+            kind,
+            "layout",
+            "x_scale must be M-contiguous",
+            257,
+            384,
+            a_scale=by_rows,
+        )
+        m_dispatch_case(
+            "column-major a",
+            kind,
+            "layout",
+            "rows must be contiguous",
+            257,
+            384,
+            a=by_columns,
+        )
+        m_dispatch_case(
+            "b_scale stored unlike b",
+            kind,
+            "layout",
+            "w_scale must have the layout of WQ",
+            257,
+            384,
+            b_scale=by_columns,
+        )
+        m_dispatch_case(
+            "d with a column stride",
+            kind,
+            "layout",
+            "rows must be contiguous",
+            257,
+            384,
+            col_step=2,
+        )
+        m_dispatch_case(
+            "strided group tensor",
+            kind,
+            "layout",
+            "group tensor must be contiguous",
+            257,
+            384,
+            group=every_other,
+        )
+        # the weight and its scale both stored the other way round are the other kernel's
+        m_dispatch_case(
+            "b and b_scale stored the other way",
+            kind,
+            None,
+            None,
+            257,
+            384,
+            b=by_columns,
+            b_scale=by_columns,
+        )
+        # device
+        m_dispatch_case(
+            "CPU tensors", kind, "device", "(device)", 129, 200, device="cpu"
+        )
+        m_dispatch_case(
+            "the other e4m3 encoding",
+            kind,
+            "device",
+            "(device)",
+            129,
+            256,
+            fp8=OTHER_FP8,
+        )
+    # bounds: one group more than the contiguous plan kernel keeps, one row per group (masked
+    # has no plan); a row pitch past the kernel's 32-bit offsets
+    for kind, groups in itertools.product(_KINDS, (4096, 4097)):
+        over = kind != "masked" and groups > 4096
+        m_dispatch_case(
+            f"{groups} groups",
+            kind,
+            "bounds" if over else None,
+            "(bounds)" if over else None,
+            17,
+            128,
+            rows=[1] * groups,
+        )
+    for kind, pitch in itertools.product(("nt", "nn"), (1 << 22, 1 << 23)):
+        over = pitch > (2**31 - 1) // 256
+        m_dispatch_case(
+            f"a row pitch of {pitch}",
+            kind,
+            "bounds" if over else None,
+            "32-bit offsets" if over else None,
+            17,
+            128,
+            rows=(1, 0, 3),
+            a=functools.partial(pitched, pitch=pitch),
+        )
+
+    rows, m, n = (300, 0, 1, 129), 129, 257
+    fp32 = dtypes.fp32
+    # layout: an operand, the scales, the source or grouped_layout stored another way
+    k_dispatch_case(
+        "column-major a", "layout", "must be row-major", m, n, rows, a=by_columns
+    )
+    k_dispatch_case(
+        "column-major b, d += d",
+        "layout",
+        "must be row-major",
+        m,
+        n,
+        rows,
+        dtype=fp32,
+        source="d",
+        b=by_columns,
+    )
+    k_dispatch_case(
+        "column-major scales",
+        "layout",
+        "must be row-major",
+        m,
+        n,
+        rows,
+        a_scale=by_columns,
+        b_scale=by_columns,
+    )
+    k_dispatch_case(
+        "a source strided unlike d",
+        "layout",
+        "C must have the strides of Y",
+        m,
+        n,
+        rows,
+        dtype=fp32,
+        source="contiguous",
+    )
+    k_dispatch_case(
+        "a source strided as d",
+        None,
+        None,
+        m,
+        n,
+        rows,
+        dtype=fp32,
+        source="strided as d",
+    )
+    k_dispatch_case(
+        "strided grouped_layout",
+        "layout",
+        "grouped_layout must be contiguous",
+        m,
+        n,
+        rows,
+        layout=every_other,
+    )
+    # bounds: the segments of one group fill their 16-bit count; an unsplit group (bf16 d) of
+    # more rows than 32-bit offsets reach at a row pitch of 4 MiB (383)
+    for segs in (65534, 65535):
+        over = segs > 65534
+        k_dispatch_case(
+            f"{segs} segments",
+            "bounds" if over else None,
+            "at most 65534" if over else None,
+            1,
+            1,
+            [segs * ALIGN],
+            dtype=fp32,
+            source="d",
+            seg_len=ALIGN,
+        )
+    for sizes in ([256, 256], [384, 128]):
+        over = max(sizes) > 383
+        k_dispatch_case(
+            f"groups of {sizes} rows 4 MiB apart",
+            "bounds" if over else None,
+            "(bounds)" if over else None,
+            17,
+            n,
+            sizes,
+            a=functools.partial(pitched, pitch=1 << 22),
+        )
+    # device
+    k_dispatch_case(
+        "CPU tensors",
+        "device",
+        "(device)",
+        m,
+        n,
+        rows,
+        dtype=fp32,
+        source="strided as d",
+        device="cpu",
+    )
+    k_dispatch_case(
+        "the other e4m3 encoding", "device", "(device)", m, n, rows, fp8=OTHER_FP8
+    )
+
+
+def check_invalid_requests():
+    """An invalid request is a ValueError that names it on either path, pinned or not, and
+    writes nothing; so is a layout outside the contract wherever the host reads it (the backup,
+    check_layout=True)."""
+
+    def sentinel(*shape, dtype=dtypes.bf16):
+        return torch.full(shape, SENTINEL, dtype=dtype, device=DEV)
+
+    def refused(
+        tag,
+        match,
+        call,
+        d,
+        paths=({"backend": None}, {"backend": OPUS}, {"backend": PER_GROUP}),
+    ):
+        for kwargs in paths:
+            _raises(match, call, **kwargs)
+        torch.cuda.synchronize()
+        assert bool((d == SENTINEL).all()), f"{tag}: a refused request wrote d"
+
+    bf16, fp32 = dtypes.bf16, dtypes.fp32
+    # the host reads the layout: on the backup, and before a launch with check_layout=True
+    reads_layout = ({"backend": PER_GROUP}, {"backend": None, "check_layout": True})
+    rows, n = (64, 0, 100), 129
+    g, max_m = len(rows), max(rows)
+    # K = 256 is a request of the kernels, K = 200 of the backup
+    for kind, k in itertools.product(_KINDS, (256, 200)):
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, max_m)
+        if kind == "masked":
+            group, shape = torch.tensor(rows, dtype=torch.int32, device=DEV), (
+                g,
+                max_m,
+                n,
+            )
+        else:
+            group, shape = m_layout(rows)[0], (a.size(0), n)
+        good = {"a": a, "a_scale": a_scale, "b": b, "b_scale": b_scale, "group": group}
+        cases = {
+            "d of another width": ("needs", {"d": sentinel(*shape[:-1], n + 1)}),
+            "d of another dtype": ("d must be", {"d": sentinel(*shape, dtype=fp32)}),
+            "a of another dtype": (
+                "must be fp8",
+                {"a": torch.zeros(a.shape, dtype=bf16, device=DEV)},
+            ),
+            "float scales": ("must be E8M0", {"a_scale": a_scale.to(fp32)}),
+            "a_scale without the last block of K": (
+                "KB = ceil(K / 128)",
+                {"a_scale": a_scale[..., :1]},
+            ),
+            "b_scale of fewer groups": ("needs", {"b_scale": b_scale[:1]}),
+            "a group tensor one entry short": ("must be int32", {"group": group[:-1]}),
+            "an int64 group tensor": ("must be int32", {"group": group.long()}),
+            "an expanded d": (
+                "overlap",
+                {"d": sentinel(1, *shape[1:]).expand(shape)},
+            ),
+            "b on another device": ("one device", {"b": b.cpu()}),
+        }
+        for tag, (match, change) in cases.items():
+            r = {"d": sentinel(*shape), **good, **change}
+
+            def call(r=r, kind=kind, **kwargs):
+                run_m_grouped(
+                    kind,
+                    r["a"],
+                    r["a_scale"],
+                    r["b"],
+                    r["b_scale"],
+                    r["d"],
+                    r["group"],
+                    **kwargs,
+                )
+
+            refused(f"m_grouped {kind} k={k} {tag}", match, call, r["d"])
+        if kind == "masked":
+            continue
+        # a layout outside the contract: an id >= G, a group in two runs
+        d = sentinel(*shape)
+        for match, row, group_id in (("must be < G", 5, g), ("not consecutive", -1, 0)):
+            bad = group.clone()
+            bad[row] = group_id
+
+            def call(bad=bad, kind=kind, d=d, good=good, **kwargs):
+                _M_GROUPED[kind](
+                    good["a"],
+                    good["a_scale"],
+                    good["b"],
+                    good["b_scale"],
+                    d,
+                    bad,
+                    **kwargs,
+                )
+
+            refused(f"m_grouped {kind} k={k} layout", match, call, d, reads_layout)
+
+    rows, m = (300, 0, 129), 17
+    a, a_scale, b, b_scale, layout = k_grouped_inputs(rows, m, n)
+    shape = (len(rows), m, n)
+    good = {"a": a, "a_scale": a_scale, "b": b, "b_scale": b_scale}
+    good["grouped_layout"] = layout
+    cases = {
+        "a source for bf16 d": (
+            "c needs fp32 d",
+            {"d": sentinel(*shape), "c": torch.zeros(shape, device=DEV)},
+        ),
+        "a source of another width": (
+            "c needs fp32 d",
+            {"c": torch.zeros(len(rows), m, n + 1, device=DEV)},
+        ),
+        "a split that is not whole blocks": ("seg_len = 100", {"seg_len": 100}),
+        "a split of bf16 d": ("seg_len = 128", {"d": sentinel(*shape), "seg_len": 128}),
+        "pad=True without whole blocks of rows": (
+            "pad=True needs R",
+            {"a": a[:-1], "b": b[:-1]},
+        ),
+        "d of another width": (
+            "needs",
+            {"d": sentinel(len(rows), m, n + 1, dtype=fp32)},
+        ),
+        "d of another dtype": ("d must be", {"d": sentinel(*shape, dtype=dtypes.fp16)}),
+        "a of another dtype": (
+            "must be fp8",
+            {"a": torch.zeros(a.shape, dtype=bf16, device=DEV)},
+        ),
+        "a layout one entry short": ("must be int32", {"grouped_layout": layout[:-1]}),
+        "an int64 layout": ("must be int32", {"grouped_layout": layout.long()}),
+        "an expanded d": (
+            "overlap",
+            {"d": sentinel(1, m, n, dtype=fp32).expand(shape)},
+        ),
+        "b on another device": ("one device", {"b": b.cpu()}),
+    }
+    launch = k_grouped_fp8_blockscale_gemm_tn_contiguous
+    for tag, (match, change) in cases.items():
+        r = {"d": sentinel(*shape, dtype=fp32), **good, **change}
+        refused(f"k_grouped {tag}", match, functools.partial(launch, **r), r["d"])
+    # a layout past the rows of a / b
+    r = {"d": sentinel(*shape, dtype=fp32), **good}
+    r["grouped_layout"] = torch.tensor([300, 0, 300], dtype=torch.int32, device=DEV)
+    refused(
+        "k_grouped layout",
+        "a / b have R",
+        functools.partial(launch, **r),
+        r["d"],
+        reads_layout,
+    )
+
+    # a backend these entry points do not have
+    a, a_scale, b, b_scale = m_grouped_inputs("nt", rows, n, 128)
+    d = sentinel(a.size(0), n)
+    _raises(
+        "backend must be",
         m_grouped_fp8_blockscale_gemm_nt_contiguous,
         a,
         a_scale,
         b,
         b_scale,
         d,
-        layout,
-        error=RuntimeError,
+        m_layout(rows)[0],
+        backend="native",
     )
-    # K-grouped: 65535 full segments do not fit the 16-bit segment fields
-    segs, m, n = 65535, 256, 256
-    a = torch.empty(segs * ALIGN, m, dtype=dtypes.fp8, device=DEV)
-    b = torch.empty(segs * ALIGN, n, dtype=dtypes.fp8, device=DEV)
-    a_scale = torch.empty(segs, m, dtype=torch.uint8, device=DEV)
-    b_scale = torch.empty(segs, n, dtype=torch.uint8, device=DEV)
-    d32 = torch.full((1, m, n), 777.0, dtype=dtypes.fp32, device=DEV)
-    _raises(
-        "at most 65534",
-        k_grouped_fp8_blockscale_gemm_tn_contiguous,
-        a,
-        a_scale,
-        b,
-        b_scale,
-        d32,
-        torch.tensor([segs * ALIGN], dtype=torch.int32, device=DEV),
-        seg_len=ALIGN,
-        error=RuntimeError,
+    r = {"d": sentinel(*shape, dtype=fp32), **good}
+    _raises("backend must be", launch, **r, backend="native")
+    torch.cuda.synchronize()
+    assert bool((d == SENTINEL).all()) and bool((r["d"] == SENTINEL).all())
+
+
+def check_grouped_views():
+    """The per-group views: groups with their own (M_g, N_g), K_g (tails with their scale) and
+    R_g are one call. Every group is compared with its reference and the guards around every
+    d[g] keep their contents; groups of one shape given as views of packed tensors give what the
+    shared-width interfaces give; views that do not match are a ValueError that writes nothing.
+    """
+    bf16, fp32 = dtypes.bf16, dtypes.fp32
+    mixed = (PER_GROUP, "shape")
+    shapes = ((1, 129), (127, 257), (257, 17), (0, 33))  # (M_g, N_g)
+    for kind, ks in itertools.product(
+        ("nt", "nn"), ((128,) * len(shapes), (100, 384, 129, 1))
+    ):
+        tag = f"views {kind} K_g={ks}"
+        # one group each: a [M_g, K_g], b [1, N_g, K_g] (nn: [1, K_g, N_g]) and their scales
+        a, a_scale, b, b_scale = zip(
+            *(
+                m_grouped_inputs(kind, [m], n, k, padded=False)
+                for (m, n), k in zip(shapes, ks)
+            )
+        )
+        bufs, d = zip(*(guarded(shape, bf16) for shape in shapes))
+        views = (
+            grouped_fp8_blockscale_gemm_nn
+            if kind == "nn"
+            else grouped_fp8_blockscale_gemm_nt
+        )
+        views(a, a_scale, [w[0] for w in b], [s[0] for s in b_scale], d)
+        assert grouped_mod.last_dispatch == mixed, (tag, grouped_mod.last_dispatch)
+        for i, (rows, _) in enumerate(shapes):
+            ref, mag = m_grouped_expect(
+                kind, a[i], a_scale[i], b[i], b_scale[i], [rows], [0], torch.float64
+            )
+            check(ref, mag, d[i], f"{tag} group {i}")
+            assert guards_intact(bufs[i]), f"{tag} group {i}"
+
+    # weight gradient: a[g] [R_g, M_g], b[g] [R_g, N_g], the scales [ceil(R_g / 128), ...]
+    shapes = ((1, 129), (127, 257), (257, 17), (3, 5))  # (M_g, N_g)
+    k_rows = (5, 0, 300, 128)  # R_g
+    a, a_scale, b, b_scale = [], [], [], []
+    for r, (m, n) in zip(k_rows, shapes):
+        x, sx, w, sw, _ = k_grouped_inputs(
+            [r], m, n
+        )  # whole blocks of rows: cut to R_g
+        a, a_scale, b, b_scale = (
+            [*a, x[:r]],
+            [*a_scale, sx],
+            [*b, w[:r]],
+            [*b_scale, sw],
+        )
+    expect = [
+        tuple(
+            x[0]
+            for x in k_grouped_expect(
+                a[i], a_scale[i], b[i], b_scale[i], [r], torch.float64
+            )
+        )
+        for i, r in enumerate(k_rows)
+    ]
+    for dtype, source in ((bf16, None), (fp32, None), (fp32, "c"), (fp32, "d")):
+        tag = f"views tn {dtype} source={source}"
+        bufs, d = zip(*(guarded(shape, dtype) for shape in shapes))
+        c0 = [torch.randn(shape, device=DEV) for shape in shapes]
+        if source == "d":
+            for y, src in zip(d, c0):
+                y.copy_(src)
+        c = {None: None, "c": c0, "d": d}[source]
+        grouped_fp8_blockscale_gemm_tn(a, a_scale, b, b_scale, d, c)
+        assert grouped_mod.last_dispatch == mixed, (tag, grouped_mod.last_dispatch)
+        for i, (ref, mag) in enumerate(expect):
+            if source is not None:
+                ref, mag = ref + c0[i], mag + c0[i].abs()
+            check(ref, mag, d[i], f"{tag} group {i}")
+            assert guards_intact(bufs[i]), f"{tag} group {i}"
+
+    # Groups of one shape, as views of the packed tensors of the shared-width interfaces: one
+    # GEMM per group as well, with their result.
+    packed = (PER_GROUP, "layout")
+    rows, n, k = (1, 127, 0, 257, 129), 129, 384
+    for kind in ("nt", "nn"):
+        tag = f"views {kind} of packed rows"
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, padded=False)
+        layout, first = m_layout(rows, padded=False)
+        runs = [slice(r0, r0 + r) for r, r0 in zip(rows, first)]
+        buf, d = guarded((a.size(0), n), bf16)
+        views = (
+            grouped_fp8_blockscale_gemm_nn
+            if kind == "nn"
+            else grouped_fp8_blockscale_gemm_nt
+        )
+        views(
+            [a[run] for run in runs],
+            [a_scale[run] for run in runs],
+            list(b),
+            list(b_scale),
+            [d[run] for run in runs],
+        )
+        assert grouped_mod.last_dispatch == packed, (tag, grouped_mod.last_dispatch)
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, b, b_scale, rows, first, torch.float64
+        )
+        check(ref, mag, d, tag)
+        assert guards_intact(buf), tag
+        shared = torch.empty_like(d)
+        _M_GROUPED[kind](a, a_scale, b, b_scale, shared, layout, backend=PER_GROUP)
+        assert torch.equal(d, shared), f"{tag}: not the result of the shared-width call"
+
+    # packed tokens: the rows of a group follow the ones before it, the scale blocks likewise
+    m = 17
+    a, a_scale, b, b_scale, layout = k_grouped_inputs(rows, m, n)
+    first, _ = k_first_rows(rows)
+    ref, mag = k_grouped_expect(a, a_scale, b, b_scale, rows, torch.float64)
+    a, b = (
+        torch.cat(
+            [x[r0 : r0 + r].view(torch.uint8) for r, r0 in zip(rows, first)]
+        ).view(x.dtype)
+        for x in (a, b)
     )
-    # masked: an expanded d (stride(0) == 0) would have every group write d[0]
-    rows, max_m = [128, 64], 128
-    a, a_scale, b, b_scale = m_grouped_inputs("masked", rows, 256, 128, max_m)
-    one = torch.full((1, max_m, 256), 777.0, dtype=dtypes.bf16, device=DEV)
+    runs, scale_runs, row0, scale0 = [], [], 0, 0
+    for r in rows:
+        runs.append(slice(row0, row0 + r))
+        scale_runs.append(slice(scale0, scale0 + blocks(r)))
+        row0, scale0 = row0 + r, scale0 + blocks(r)
+    buf, d = guarded((len(rows), m, n), fp32)
+    grouped_fp8_blockscale_gemm_tn(
+        [a[run] for run in runs],
+        [a_scale[run] for run in scale_runs],
+        [b[run] for run in runs],
+        [b_scale[run] for run in scale_runs],
+        list(d),
+    )
+    assert grouped_mod.last_dispatch == packed, grouped_mod.last_dispatch
+    check(ref, mag, d, "views tn of packed tokens")
+    assert guards_intact(buf)
+    shared = torch.empty_like(d)
+    k_grouped_fp8_blockscale_gemm_tn_contiguous(
+        a, a_scale, b, b_scale, shared, layout, pad=False, backend=PER_GROUP
+    )
+    assert torch.equal(d, shared), "views tn: not the result of the shared-shape call"
+
+    # views that do not match: nothing is written, the groups before the bad one included
+    a, a_scale, b, b_scale = m_grouped_inputs("nt", rows, n, k, padded=False)
+    first = m_layout(rows, padded=False)[1]
+    runs = [slice(r0, r0 + r) for r, r0 in zip(rows, first)]
+    d = torch.full((a.size(0), n), SENTINEL, dtype=bf16, device=DEV)
+    good = {
+        "a": [a[run] for run in runs],
+        "a_scale": [a_scale[run] for run in runs],
+        "b": list(b),
+        "b_scale": list(b_scale),
+        "d": [d[run] for run in runs],
+    }
+    last = len(rows) - 1
+    for match, change in (
+        ("one view per group", {"b": good["b"][:-1]}),
+        (
+            "must be 2-D",
+            {"a": [a], "a_scale": [a_scale], "b": [b], "b_scale": [b_scale], "d": [d]},
+        ),
+        (f"group {last} needs", {"d": [*good["d"][:-1], d[runs[-1], :-1]]}),
+        (
+            f"group {last} needs",
+            {"a_scale": [*good["a_scale"][:-1], a_scale[runs[-1], :1]]},
+        ),
+        ("d must be", {"d": [y.to(fp32) for y in good["d"]]}),
+        ("overlap", {"d": [*good["d"][:-1], d[:1].expand(rows[-1], n)]}),
+    ):
+        _raises(match, grouped_fp8_blockscale_gemm_nt, **{**good, **change})
+    x, sx, w, sw, _ = k_grouped_inputs([ALIGN], 3, 4)
     _raises(
-        "overlap",
-        m_grouped_fp8_blockscale_gemm_nt_masked,
-        a,
-        a_scale,
-        b,
-        b_scale,
-        one.expand(len(rows), -1, -1),
-        torch.tensor(rows, dtype=torch.int32, device=DEV),
-        max_m,
-        error=RuntimeError,
+        "c needs fp32 d",
+        grouped_fp8_blockscale_gemm_tn,
+        [x],
+        [sx],
+        [w],
+        [sw],
+        [d[:3, :4]],
+        [torch.zeros(3, 4, device=DEV)],
     )
     torch.cuda.synchronize()
-    assert bool((d == 777.0).all()) and bool((d32 == 777.0).all())
-    assert bool((one == 777.0).all())
+    assert bool((d == SENTINEL).all()), "views that do not match wrote d"
+
+
+def check_no_host_sync():
+    """The kernels' path is chosen and launched from host facts alone. With torch's sync debug
+    mode on (a device-to-host copy or .item() raises) every interface launches without
+    check_layout; check_layout=True, which reads the layout back, raises."""
+    rows, n, k, m = (100, 0, 300), 129, 256, 17
+    max_m = max(rows)
+    calls = {}
+    for kind in _KINDS:
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, max_m)
+        if kind == "masked":
+            group, first = torch.tensor(rows, dtype=torch.int32, device=DEV), None
+            d = torch.full(
+                (len(rows), max_m, n), SENTINEL, dtype=dtypes.bf16, device=DEV
+            )
+        else:
+            group, first = m_layout(rows)
+            d = torch.full((a.size(0), n), SENTINEL, dtype=dtypes.bf16, device=DEV)
+        args = (kind, a, a_scale, b, b_scale, d, group)
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, b, b_scale, rows, first or [0] * len(rows), torch.float64
+        )
+        calls[kind] = (functools.partial(run_m_grouped, *args), ref, mag, d, first)
+    a, a_scale, b, b_scale, layout = k_grouped_inputs(rows, m, n)
+    c = torch.randn(len(rows), m, n, device=DEV)
+    d = torch.full_like(c, SENTINEL)
+    ref, mag = k_grouped_expect(a, a_scale, b, b_scale, rows, torch.float64)
+    calls["tn"] = (
+        functools.partial(
+            k_grouped_fp8_blockscale_gemm_tn_contiguous,
+            a,
+            a_scale,
+            b,
+            b_scale,
+            d,
+            layout,
+            c=c,
+        ),
+        ref + c,
+        mag + c.abs(),
+        d,
+        None,
+    )
+    torch.cuda.synchronize()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "a prototype feature"
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        for kind, (launch, *_) in calls.items():
+            launch()
+            expect_dispatch(f"{kind} without a host sync")
+        for kind in ("nt", "nn", "tn"):
+            _raises(
+                "synchronizing", calls[kind][0], check_layout=True, error=RuntimeError
+            )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    for kind, (_, ref, mag, d, first) in calls.items():
+        out = d if kind == "tn" else m_grouped_valid(kind, d, rows, first)
+        check(ref, mag, out, f"{kind} without a host sync", eps=DOT_EPS)
 
 
 def check_traced():
@@ -705,7 +1622,7 @@ def check_traced():
                         pad=pad,
                         check_layout=check_layout,
                     )
-        m_grouped_fp8_blockscale_gemm_nt_masked(
+        masked = (
             fp8(g, m, k),
             u8(g, k // ALIGN, m).transpose(1, 2),
             fp8(g, n, k),
@@ -714,6 +1631,39 @@ def check_traced():
             i32(g),
             m,
         )
+        m_grouped_fp8_blockscale_gemm_nt_masked(*masked)
+        # the backup reads the layout on the host: a trace cannot hold it
+        _raises(
+            "cannot be traced",
+            m_grouped_fp8_blockscale_gemm_nt_masked,
+            *masked,
+            backend=PER_GROUP,
+            error=RuntimeError,
+        )
+        # the per-group views are torch operations: groups of their own shapes, a K tail
+        shapes = ((3, 129, 100), (0, 17, 128))  # (M_g, N_g, K_g)
+        grouped_fp8_blockscale_gemm_nt(
+            [fp8(mg, kg) for mg, _, kg in shapes],
+            [u8(blocks(kg), mg).t() for mg, _, kg in shapes],
+            [fp8(ng, kg) for _, ng, kg in shapes],
+            [u8(blocks(ng), blocks(kg)) for _, ng, kg in shapes],
+            [out(mg, ng) for mg, ng, _ in shapes],
+        )
+        grouped_fp8_blockscale_gemm_nn(
+            [fp8(mg, kg) for mg, _, kg in shapes],
+            [u8(blocks(kg), mg).t() for mg, _, kg in shapes],
+            [fp8(kg, ng) for _, ng, kg in shapes],
+            [u8(blocks(kg), blocks(ng)) for _, ng, kg in shapes],
+            [out(mg, ng) for mg, ng, _ in shapes],
+        )
+        for dtype in (dtypes.bf16, dtypes.fp32):
+            grouped_fp8_blockscale_gemm_tn(
+                [fp8(rg, mg) for mg, _, rg in shapes],
+                [u8(blocks(rg), mg) for mg, _, rg in shapes],
+                [fp8(rg, ng) for _, ng, rg in shapes],
+                [u8(blocks(rg), ng) for _, ng, rg in shapes],
+                [out(mg, ng, dtype=dtype) for mg, ng, _ in shapes],
+            )
 
     with FakeTensorMode():
         call_all(DEV)
@@ -767,38 +1717,20 @@ def check_layout_validation():
         assert bool((d == 777.0).all())
 
     # K-grouped: the rows of the groups, each rounded up to 128, must fit R
-    _check_k_grouped_layout(layout([1024, 0, 100, 28]), 1280, 10, 10**9, True)
-    _check_k_grouped_layout(layout([1024, -5]), 1024, 8, 10**9, True)
+    _check_k_grouped_layout(layout([1024, 0, 100, 28]), 1280, 10)
+    _check_k_grouped_layout(layout([1024, -5]), 1024, 8)
     _raises(
-        "a / b have R = 1024",
-        _check_k_grouped_layout,
-        layout([1024, 640]),
-        1024,
-        8,
-        10**9,
-        True,
+        "a / b have R = 1024", _check_k_grouped_layout, layout([1024, 640]), 1024, 8
     )
     _raises(
-        "a / b have R = 256",
-        _check_k_grouped_layout,
-        layout([100, 100, 100]),
-        256,
-        2,
-        10**9,
-        True,
+        "a / b have R = 256", _check_k_grouped_layout, layout([100, 100, 100]), 256, 2
     )
-    # no split: a group past the 32-bit offsets (split: its segments are bounded by seg_len)
-    _check_k_grouped_layout(layout([383, 384]), 1024, 8, 383, True)
-    _check_k_grouped_layout(layout([383, 383]), 1024, 8, 383, False)
+    # packed tokens (pad=False): the rows as they are, the scale rows in whole blocks
+    _check_k_grouped_layout(layout([3, 257]), 260, 4, False)
     _raises(
-        "32-bit offsets",
-        _check_k_grouped_layout,
-        layout([383, 384]),
-        1024,
-        8,
-        383,
-        False,
+        "a / b have R = 259", _check_k_grouped_layout, layout([3, 257]), 259, 4, False
     )
+    _raises("scale rows", _check_k_grouped_layout, layout([3, 257]), 260, 3, False)
 
     # an out-of-place fp32 split whose layout overruns R (unchecked: check_layout_traps)
     r_total, m, n = 1024, 256, 256
@@ -817,25 +1749,8 @@ def check_layout_validation():
         seg_len=512,
         check_layout=True,
     )
-    # bf16 d cannot split: a row pitch of 4 MiB leaves 383 rows per group
-    pitch, rows = 1 << 22, 512
-    wide = torch.empty(rows * pitch, dtype=dtypes.fp8, device=DEV)
-    a_wide = wide.as_strided((rows, m), (pitch, 1))
-    b, a_scale, b_scale = rand_fp8(rows, n), rand_e8m0(4, m), rand_e8m0(4, n)
-    d16 = torch.full((2, m, n), 777.0, dtype=dtypes.bf16, device=DEV)
-    _raises(
-        "32-bit offsets",
-        k_grouped_fp8_blockscale_gemm_tn_contiguous,
-        a_wide,
-        a_scale,
-        b,
-        b_scale,
-        d16,
-        layout([384, 128]),
-        check_layout=True,
-    )
     torch.cuda.synchronize()
-    assert bool((d == 777.0).all()) and bool((d16 == 777.0).all())
+    assert bool((d == 777.0).all())
 
 
 # A layout outside the contract traps in the plan kernel, which fails the process: every case runs
@@ -964,6 +1879,7 @@ def test_m_grouped_gemm(kind, g, m_e, n, k):
     for name, fn in candidates.items():
         d.fill_(777.0)
         out, us = run_perftest(fn)
+        expect_dispatch(f"{name}: m_grouped {kind}")
         err, worst = check(
             ref,
             mag,
@@ -1014,6 +1930,7 @@ def test_k_grouped_gemm(dtype, g, m_e, m, n):
     for name, fn in candidates.items():
         d.fill_(777.0)
         out, us = run_perftest(fn)
+        expect_dispatch(f"{name}: k_grouped {dtype}")
         err, worst = check(ref, mag, out, f"{name}: k_grouped {dtype}")
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
@@ -1024,13 +1941,6 @@ def test_k_grouped_gemm(dtype, g, m_e, m, n):
 
 
 def main():
-    if get_gfx_runtime() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "opus FP8 blockscale grouped GEMMs unsupported on %s; skipping",
-            get_gfx_runtime(),
-        )
-        return
-
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="opus FP8 blockscale grouped GEMM test",
@@ -1084,18 +1994,40 @@ def main():
         run_trap_case(args.trap_case)
         return
 
+    # Either path, pinned: the kernels where this GPU has them, and the backup.
+    for backend in backends():
+        check_m_grouped_compact(backend)
+        check_k_grouped_compact(backend)
+        check_k_grouped_packed_tokens(backend)
+        check_layout_clamps(backend)
+        aiter.logger.info(
+            "opus FP8 blockscale grouped GEMM: backend=%s passed", backend
+        )
+    # The dispatch between them without a pin, the requests neither takes, the views.
+    check_backup_dispatch()
+    check_invalid_requests()
+    check_grouped_views()
+    aiter.logger.info(
+        "opus FP8 blockscale grouped GEMM: dispatch, invalid requests and views passed"
+    )
+    if not native():
+        # arch gate: the kernels (their cases and the perf sweep) are gfx950 only
+        aiter.logger.warning(
+            "the opus FP8 blockscale grouped kernels are gfx950 only: on %s every request "
+            "runs on the per-group backup, which passed; the kernels' cases are skipped",
+            get_gfx_runtime(),
+        )
+        return
+
     check_m_grouped_edges()
     check_m_grouped_masked()
-    check_m_grouped_compact()
     check_broadcast_b_scale()
     check_k_grouped_edges()
-    check_k_grouped_compact()
-    check_k_grouped_packed_tokens()
     check_k_grouped_many_segments()
     check_repeated_launches()
+    check_no_host_sync()
     check_layout_validation()
     check_layout_traps()
-    check_launcher_limits()
     check_traced()
     aiter.logger.info("opus FP8 blockscale grouped GEMM: correctness cases passed")
 

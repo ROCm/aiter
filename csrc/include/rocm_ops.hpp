@@ -331,7 +331,8 @@ namespace py = pybind11;
           py::arg("group"),                             \
           py::arg("workspace"),                         \
           py::arg("kid"),                               \
-          py::arg("masked"));
+          py::arg("masked"),                            \
+          py::arg("strict") = false);
 
 #define OPUS_GEMM_A8W8_BLOCKSCALE_K_GROUPED_LAUNCH_PYBIND \
     m.def("opus_gemm_a8w8_blockscale_k_grouped_launch",   \
@@ -347,7 +348,8 @@ namespace py = pybind11;
           py::arg("workspace"),                           \
           py::arg("kid"),                                 \
           py::arg("seg_len"),                             \
-          py::arg("pad") = true);
+          py::arg("pad") = true,                          \
+          py::arg("strict") = false);
 
 #define OPUS_GEMM_A8W8_LAUNCH_PYBIND     \
     m.def("opus_gemm_a8w8_launch",       \

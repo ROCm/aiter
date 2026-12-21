@@ -254,21 +254,92 @@ from aiter.ops.opus import (
     m_grouped_fp8_blockscale_gemm_nt_masked,
 )
 
-# fwd: a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, ceil(N/128), K/128], d [M, N]
+# fwd: a [M, K], a_scale [M, KB], b [G, N, K], b_scale [G, NB, KB], d [M, N]
 m_grouped_fp8_blockscale_gemm_nt_contiguous(a, a_scale, b, b_scale, d, grouped_layout)
 ```
 
+`KB = ceil(K / 128)` and `NB = ceil(N / 128)`: one E8M0 scale per 128
+elements, and the last, partial block of a dimension has its own scale.
 Shapes, dtypes and scale storage are in the docstring of
 `gemm_op_a8w8_blockscale_grouped.py`.
 
-All groups in a launch share `N`. M-grouped NT, NN and masked GEMMs accept
-different valid row counts `M_g`. K-grouped TN accepts different reduction
-lengths `K_g`, with every result shaped `[M, N]`. An interface with independent
-`N_g` per group would need per-group shape and storage metadata.
+All groups in one call of these DeepGEMM-style interfaces share `N` (K-grouped:
+`M` and `N`). M-grouped NT, NN and masked GEMMs accept different valid row
+counts `M_g`. K-grouped TN accepts different reduction lengths `K_g`, with
+every result shaped `[M, N]`. Shared `N`, masked `max_m`, and the `M` of a TN
+output can be odd. The input, scale and output tensors can use tight row
+pitches in their required storage orders.
 
-Shared `N`, masked `max_m`, and the `M` of a TN output can be odd. The input,
-scale and output tensors can use tight row pitches in their required storage
-orders. A partial 128-column block of M-grouped weights has its own E8M0 scale.
+A distinct `(M_g, N_g)` for each group goes through the per-group views,
+sequences with one 2-D view per group (the shapes come from the views, nothing
+is read back from the device):
+
+```python
+from aiter.ops.opus import (
+    grouped_fp8_blockscale_gemm_nn,
+    grouped_fp8_blockscale_gemm_nt,
+    grouped_fp8_blockscale_gemm_tn,
+)
+
+# d[g] = (a[g] * a_scale[g]) @ (b[g] * b_scale[g]).T, bf16 d[g] [M_g, N_g]:
+# a[g] [M_g, K_g], a_scale[g] [M_g, KB_g], b[g] [N_g, K_g], b_scale[g] [NB_g, KB_g]
+grouped_fp8_blockscale_gemm_nt(a, a_scale, b, b_scale, d)
+# d[g] = (a[g] * a_scale[g]) @ (b[g] * b_scale[g]): b[g] [K_g, N_g], b_scale[g] [KB_g, NB_g]
+grouped_fp8_blockscale_gemm_nn(a, a_scale, b, b_scale, d)
+# d[g] = (c[g] +) (a[g] * a_scale[g]).T @ (b[g] * b_scale[g]), fp32 or bf16 d[g] [M_g, N_g]:
+# a[g] [R_g, M_g], b[g] [R_g, N_g], a_scale[g] / b_scale[g] [ceil(R_g / 128), M_g / N_g]
+grouped_fp8_blockscale_gemm_tn(a, a_scale, b, b_scale, d, c=None)
+```
+
+The per-group views always run one dense GEMM per group (the backup below).
+Groups of one `N` in one packed tensor run on the OPUS kernels through the
+shared-width interfaces above.
+
+#### Native path and backup
+
+Every entry point computes every valid request. The OPUS kernels take:
+
+- a gfx950 device with the grouped images built, and `a` / `b` in its e4m3
+  encoding (`float8_e4m3fn`);
+- M-grouped: `K` a positive multiple of 128; the rows of `a` / `d` contiguous,
+  at any row pitch; `b` K-contiguous `[G, N, K]` or N-contiguous `[G, K, N]`
+  with `b_scale` stored the same way; `a_scale` M-contiguous (storage
+  `[KB, M]`, e.g. per_1x128 quant with `transpose_scale`); at most 4096 groups
+  (contiguous);
+- K-grouped: `a`, `b`, the scales and the matrices of `d` row-major, of any
+  widths and row pitches; `c` with the strides of `d`, or `d` itself;
+- a contiguous layout tensor, and shapes inside the kernels' 32-bit byte
+  offsets and plan / grid limits.
+
+A valid request outside that (a K tail, `K = 0`, another scale or operand
+layout, a CPU tensor or another GPU, the other e4m3 encoding, a bound) is
+selected before any launch, from host facts only (shapes, strides, dtypes, the
+device and the launcher's checked bounds: the launcher returns a status instead
+of launching), and runs one dense GEMM per group in torch. The backup keeps
+what the kernels compute: the operands are dequantized with their E8M0 block
+scales (the byte `e` scales by `2^(e - 127)`, 255 is NaN) and accumulated in
+float64, the result is rounded to the dtype of `d`, an fp32 `d` adds `c`
+(which may be `d`: in-place `+=`), a group without rows gives `c[g]` or 0, and
+the rows of no group are neither read nor written. It reads the layout on the
+host and raises `ValueError` for an invalid one. It is the path of what the
+kernels do not take, not a fast one: measured on a gfx950 GPU at the shapes of the
+test's sweep (32 groups of 64 - 2048 rows, a 4096 x 6144 weight), a call takes
+11 - 61 ms where the kernels take 0.2 - 2.2 ms.
+
+Invalid requests (dtypes, shapes that do not match, a `d` whose elements
+overlap, tensors on two devices) raise `ValueError` on either path, before
+anything is written; a device trap is never used to pick the backup. The one
+layout-dependent bound, an unsplit K-grouped group past the 32-bit offsets,
+can only occur when `R` itself is past that bound: only then is the layout
+read back to choose.
+
+`backend=` pins the path of a shared-width call: `None` (default) chooses as
+above, `"per_group"` forces the backup, and `"opus"` forces the kernels and
+raises `RuntimeError` for a request they do not take.
+`aiter.ops.opus.gemm_op_a8w8_blockscale_grouped.last_dispatch` holds the
+`(path, reason)` of the last call: `("opus", None)` or `("per_group", "forced"
+| "device" | "shape" | "layout" | "bounds")`. An entry point logs a warning
+the first time it leaves the kernels for a reason.
 
 #### `grouped_layout` contract
 
@@ -277,20 +348,24 @@ to the host, so the host cannot validate its contents:
 
 - M-grouped contiguous (`int32 [M]`) gives each row's group ID. IDs are `< G`
   and each group occupies one consecutive run starting at any row. Both
-  packed groups and groups separated by `-1` padding are accepted. The kernel
-  leaves padding rows untouched.
-- K-grouped (`int32 [G]`) stores each group's valid token count `K_g`. With
-  `pad=True` (default), round each group's operand rows up to 128 and use
-  `R / 128` scale rows. With `pad=False`, consecutive groups use `K_g` operand
-  rows each, with no gaps. In both modes the scales of each group occupy
-  `ceil(K_g / 128)` consecutive rows in each scale tensor. Without a split
-  (bf16 `d` or `seg_len=0`), a group has at most
-  `INT_MAX / max(row pitch of a, b) - 128` rows.
+  packed groups and groups separated by padding (`-1`, or any negative ID) are
+  accepted. Padding rows are neither read nor written.
+- Masked (`masked_m`, `int32 [G]`) gives the rows of each group; a count below
+  0 is read as 0 and one above `max_m` as `max_m`.
+- K-grouped (`int32 [G]`) stores each group's valid token count `K_g` (a
+  negative count is read as 0). With `pad=True` (default), round each group's
+  operand rows up to 128 and use `R / 128` scale rows. With `pad=False`,
+  consecutive groups use `K_g` operand rows each, with no gaps. In both modes
+  the scales of each group occupy `ceil(K_g / 128)` consecutive rows in each
+  scale tensor. Without a split (bf16 `d` or `seg_len=0`), the kernels take
+  groups of at most `INT_MAX / max(row pitch of a, b) - 128` rows; a longer
+  one runs on the backup.
 
-A layout outside the contract never computes wrong rows silently: the plan
-kernel traps and **the process fails**. The failure does not name the row or
-the group, and because launches are asynchronous it can surface at a later
-launch or synchronization rather than at the offending call.
+On the OPUS path a layout outside the contract never computes wrong rows
+silently: the plan kernel traps and **the process fails**. The failure does
+not name the row or the group, and because launches are asynchronous it can
+surface at a later launch or synchronization rather than at the offending
+call. The backup has the layout on the host and raises a `ValueError` instead.
 
 #### Debugging a layout failure
 
@@ -312,11 +387,8 @@ It verifies `grouped_layout` on the host before any launch and raises a
 back (one device-to-host synchronization per call: it waits for the GPU work
 queued before it, then spends 20 - 150 us on the host), so it is off by
 default; enable it while debugging, or permanently where the layout comes from
-untrusted code. The masked entry point takes no layout and has no such check.
-
-Errors the host can see without reading the layout (shapes, dtypes, strides,
-alignment, 32-bit limits, a masked `d` whose groups overlap) are always a
-`RuntimeError` from the launcher, before anything is launched.
+untrusted code. It is skipped under FakeTensor / meta tracing. The masked entry
+point takes no layout and has no such check.
 
 ## Tuning compatibility
 
@@ -548,7 +620,7 @@ skip on another architecture is not a pass for that target.
 | `launch_plan.py` | shared `WorkspaceSpec`, A16 exact-kid/split-K planning, and A8 family contract/MXFP8 BMM planning |
 | `gemm_op_a8w8.py` | three non-MX A8 GEMM adapters, the legacy bpreshuffle tuner compatibility entry, MXFP8 BMM workspace materialization, and the unified `_launch_a8w8_backend` over four pybind raw bindings |
 | `csrc/opus_gemm/opus_gemm_a8w8_tune.py` | plain A8W8 no-scale/blockscale tuner and saved-kid CSV replay |
-| `gemm_op_a8w8_blockscale_grouped.py` | gfx950 FP8 blockscale grouped GEMM entry points (M-grouped NT / NN / masked, K-grouped TN), host layout checks and their raw launch bindings |
+| `gemm_op_a8w8_blockscale_grouped.py` | gfx950 FP8 blockscale grouped GEMM entry points (M-grouped NT / NN / masked, K-grouped TN, per-group views), the dispatch between the OPUS kernels and the per-group torch backup, host layout checks and the raw launch bindings |
 | `moe_stage1_a8w4.py` | A8W4 MoE stage-1 runtime binding and launcher |
 | `moe_stage2_a8w4.py` | A8W4 MoE stage-2 runtime bindings and launchers |
 | `../gemm_op_a8w8.py` | general scaled CK/CKTile/ASM/Triton A8 dispatchers plus the tuned-row OPUS bpreshuffle route |
