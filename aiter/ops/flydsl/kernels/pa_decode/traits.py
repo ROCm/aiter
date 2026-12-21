@@ -469,6 +469,20 @@ class PaDecodeSchedule:
                 and _bf16_q_lds_bytes(head_dim, rows, block_size) <= LDS_BYTES_PER_CU
             )
 
+        # A gfx950 BF16 head-128 CTA of eight M-tiles (e.g. MTP8 G16) fills
+        # the 512-entry VGPR+AGPR pool and spills 11-23 VGPRs to scratch (whose
+        # reloads wait behind the K/V loads on vmcnt); four fit (page 64: 356
+        # VGPRs; page 128 runs the fused MTP tile, 240). Page-16 rows lost
+        # split (0.90x at batch 64 x 8K).
+        bf16_d128_split = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and head_dim == 128
+            and block_size >= 64
+            and sliding_window == 0
+            and query_length % 2 == 0
+            and query_length * query_group_size == 8 * MFMA_MNK
+        )
         if query_splits is None:
             # Single-tile page128 MTP4 tolerates more split-query CTAs per CU.
             split_weight = (
@@ -591,6 +605,13 @@ class PaDecodeSchedule:
                     query_splits = 4
                 elif query_length % 2 == 0 and split_workgroups <= num_compute_units:
                     query_splits = 2
+            # Split those rows in two on every grid; with the XCD remap below
+            # both halves read K/V through one L2 (page 128 1.47-1.80x, page
+            # 64 1.03-1.07x; busy grids included). D192 does not spill, D512
+            # two-M-tile rows spill little: their split lost to the second K/V
+            # read (0.53-0.94x).
+            if bf16_d128_split and query_splits == 1:
+                query_splits = 2
             if kv_dtype == fx.BFloat16:
                 # Native BF16 doubles Q's LDS footprint. Select the smallest
                 # split that fits, keeping the packed reducer rows unchanged.
@@ -872,9 +893,11 @@ class PaDecodeSchedule:
         # task and vectorized V (1.04-1.14x). Shorter tasks ran 0.94-1.00x,
         # longer BF16 ones 0.99x, page 16 0.95-1.00x, plain-V FP8 0.98-0.99x
         # with cold KV, and per-token FP8 0.95-0.97x with cold KV (0.98x warm
-        # with empty slots). A trimmed grid already keeps a task's splits on
-        # the XCD of its slot: below D512, three- and four-way splits ran
-        # 0.91-0.98x remapped there (two-way 1.06-1.12x).
+        # with empty slots). The BF16 head-128 rows split to stop spilling
+        # always remap (page-64 rows ran 0.96-1.00x split alone). A
+        # trimmed grid already keeps a task's splits on the XCD of its slot:
+        # below D512, three- and four-way splits ran 0.91-0.98x remapped there
+        # (two-way 1.06-1.12x).
         xcd_query_remap = 0
         if (
             is_gfx950
@@ -886,6 +909,7 @@ class PaDecodeSchedule:
             and (
                 query_splits >= 3
                 or head_dim >= 512
+                or (bf16_d128_split and query_splits == 2)
                 or (
                     block_size == 128
                     and not per_token_kv
