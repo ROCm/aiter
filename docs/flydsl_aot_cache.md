@@ -796,6 +796,7 @@ launches through this cache:
 |---|---|---|
 | `gemm_a16w16_gfx950` | the default HGEMM, one module-level launcher for every config | `bind_aot`; the `specialization_key` is the config items its constexpr param struct is made from, and the device |
 | `gemm_a16w16_band_gfx950`, `gemm_a16w16_skinny_gfx950` | band and skinny HGEMM | `aot_factory` |
+| `gemm_a16w16_small_m_wave`, `gemm_a16w16_small_m_block_mfma` | small-M HGEMM, policies `smw` / `smbm` (gfx942 and gfx950); a row of M > 1 has a second entry for an A whose row stride is not K (kernel name `..._sA`), replayed as a job with `strided_a=True` | `aot_factory` |
 | `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave` | per-token-per-channel a8w8 | `aot_factory` |
 | `mixed_moe_gemm1`, `mixed_moe_gemm2`, `mixed_fhmoe_gemm1`, `mixed_fhmoe_gemm2` | MX 2-stage MoE and FHMoE | `aot_factory` |
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |

@@ -735,8 +735,10 @@ def describe(job: dict) -> str:
             "outdtype",
             "bias",
             "bpreshuffle",
+            # a small-M row of M > 1 replays a second job for an A whose row stride is not K: another kernel
+            "strided_a",
         )
-        if job.get(name) not in (None, "", "False")
+        if job.get(name) not in (None, "", "False", False)
     ]
     return f"{job['table']} {job['kernel_name']}  {shape} {' '.join(extra)}".rstrip()
 
