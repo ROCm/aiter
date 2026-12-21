@@ -307,3 +307,60 @@ def test_gemm_a8w8_blockscale_gfx1250_cluster_large_grid(keys: dict):
     torch.testing.assert_close(
         out, run_torch(x, weight, x_scale, w_scale, dtype), atol=0.01, rtol=1e-2
     )
+
+
+# CTA clusters, each case on the base config with the keys changed. A 64x256 or
+# 256x256 cluster tile splits N over the CTAs, so each CTA keeps its share of the B scales
+# (BLOCK_SIZE_N > GROUP_N = 128). Fused TDM copies run with uneven splits (K = 4096 in 5
+# splits of 7, 7, 7, 7 and 4 tiles, NUM_BUFFERS 8) and on a large grid (M = 4096).
+# M = 200 and N = 2000 leave a partial last M and N tile.
+_GFX1250_CLUSTER_CASES = [
+    (256, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "num_ctas": 2}),
+    (256, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "num_ctas": 4}),
+    (512, 2048, {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 256, "num_ctas": 4}),
+    (4096, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 2, "TDM_FUSION": 1}),
+    (4096, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "num_ctas": 4, "TDM_FUSION": 1}),
+    (4096, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 2, "TDM_FUSION": 1, "NUM_KSPLIT": 5, "NUM_BUFFERS": 8}),
+    (256, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 4, "TDM_FUSION": 1, "NUM_KSPLIT": 5, "NUM_BUFFERS": 8}),
+    (200, 2048, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 2}),
+    (256, 2000, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 4}),
+    (200, 2000, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "num_ctas": 2, "TDM_FUSION": 1}),
+    (200, 2000, {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "num_ctas": 4, "REGISTER_STORE": 1}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("M, N, keys", _GFX1250_CLUSTER_CASES, ids=str)
+def test_gemm_a8w8_blockscale_gfx1250_cluster(
+    shuffle: bool, M: int, N: int, keys: dict
+):
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The gfx1250 Gluon blockscale kernel requires gfx1250")
+    K, dtype = 4096, torch.bfloat16
+    config = dict(_gfx1250_base_config(M), **keys)
+    x, weight, weight_shuffled, x_scale, x_scale_shuffled, w_scale, _ = (
+        generate_gemm_a8w8_blockscale_inputs(
+            M, N, K, *block_shape, dtype=dtype, shuffle=shuffle
+        )
+    )
+    if shuffle:
+        out = gemm_a8w8_blockscale_preshuffle(
+            x,
+            weight_shuffled,
+            x_scale_shuffled,
+            w_scale,
+            dtype,
+            config=config,
+            backend="gluon",
+        )
+    else:
+        out = gemm_a8w8_blockscale(
+            x, weight, x_scale, w_scale, dtype, config=config, backend="gluon"
+        )
+    torch.testing.assert_close(
+        out,
+        run_torch(x, weight, x_scale, w_scale, dtype),
+        atol=0.01,
+        rtol=1e-2,
+        msg=lambda m: f"keys={keys}: {m}",
+    )

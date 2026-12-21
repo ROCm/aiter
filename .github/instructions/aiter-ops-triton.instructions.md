@@ -37,8 +37,9 @@ breaks and how to fix it. The author can be new to these rules.
 - Flag new code that duplicates existing code, also in part. The fix is to
   extend or import the existing code. Look in `utils/`,
   `_triton_kernels/common/` (activations, program ID remapping, split-K
-  reduce, ragged-batch tile lookup), the existing kernels and the test
-  helpers.
+  reduce, ragged-batch tile lookup), `_gluon_kernels/gfx1250/gemm/common.py`
+  (gfx1250 Gluon GEMM helpers: fused TDM loads, C tile store, CTA-cluster
+  layouts `cga_*`), the existing kernels and the test helpers.
 - Flag a function with a second home: a re-export, a wrapper that only
   forwards the call, or a copy of a core helper in a family loader.
 

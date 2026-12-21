@@ -828,6 +828,7 @@ def gemm_a8w8_blockscale(shape, backend):
         "gfx1250",
         "gfx1250-strict",
     ),
+    gluon_ignored_keys=("kernel_type",),  # gfx1250 has one blockscale kernel
 )
 def gemm_a8w8_blockscale_preshuffle(shape, backend):
     import torch

@@ -37,6 +37,7 @@ _gemm_a8w8_blockscale_repr = make_kernel_repr(
         "num_warps",
         "cache_modifier",
         "NUM_BUFFERS",
+        "waves_per_eu",
         "num_ctas",
         "TDM_FUSION",
         "REGISTER_STORE",
@@ -424,6 +425,7 @@ def gemm_a8w8_blockscale_gfx1250(
     warp_bases: gl.constexpr,
     cache_modifier: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    waves_per_eu: gl.constexpr,
     num_ctas: gl.constexpr,
     TDM_FUSION: gl.constexpr,
     REGISTER_STORE: gl.constexpr,
@@ -442,7 +444,8 @@ def gemm_a8w8_blockscale_gfx1250(
     BLOCK_SIZE_M x BLOCK_SIZE_N is the tile of a cluster of num_ctas CTAs. TDM streams
     the K tiles NUM_BUFFERS - 1 deep. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N)
     slab of the partial tiles. EVEN_SPLITS: every split has SPLITK_BLOCK_SIZE elements of K
-    (the host knows K); else the last split is shorter.
+    (the host knows K); else the last split is shorter. The body does not read
+    waves_per_eu: Triton gives it to the compiler as the amdgpu-waves-per-eu hint.
     """
     CTAS_M: gl.constexpr = cluster_shape(num_ctas, BLOCK_SIZE_M, BLOCK_SIZE_N)[0]
     CTAS_N: gl.constexpr = num_ctas // CTAS_M

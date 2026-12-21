@@ -283,9 +283,7 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
     from triton._C.libtriton.gluon_ir import make_cga_layout
 
     from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
-    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp8 import (
-        cga_bases,
-    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import cga_bases
 
     # The kernel cannot call make_cga_layout (nanobind, rejected by gluon's
     # dependency walker), so it reimplements it -- pin the two together.
