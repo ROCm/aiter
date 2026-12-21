@@ -101,6 +101,8 @@ if AITER_TRITON_ONLY:
     if utils_dir not in sys.path:
         sys.path.append(utils_dir)
     logger.info("CK and HIP ops (and their JIT build) are skipped.")
+    # aiter.ops.triton modules read aiter.dtypes at import time.
+    from .utility import dtypes as dtypes
 elif AITER_AOT_IMPORT:
     from .jit import core as core
 else:

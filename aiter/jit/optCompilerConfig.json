@@ -57,7 +57,8 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "'-ffast-math'",
-            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'"
+            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'",
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -472,6 +473,7 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/opus_gemm_pybind.cu'",
             "f'{AITER_CSRC_DIR}/opus_gemm/opus_gemm.cu'",
+            "f'{AITER_CSRC_DIR}/opus_gemm/opus_gemm_grouped.cu'",
             "f'{AITER_CSRC_DIR}/opus_gemm/opus_bmm.cu'"
         ],
         "flags_extra_cc": [],
