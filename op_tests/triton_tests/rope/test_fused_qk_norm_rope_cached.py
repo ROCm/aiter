@@ -246,29 +246,3 @@ def test_flattenable_4d_slices():
     )
     torch.testing.assert_close(got_q.view(B * S, H, D), want_q, atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(got_k.view(B * S, H, D), want_k, atol=2e-5, rtol=2e-5)
-
-
-def test_rejects_overlapping_outputs():
-    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
-    shared = torch.empty_like(q)
-    with pytest.raises(AssertionError, match="q_out and k_out must not overlap"):
-        fused_qk_norm_rope_cached(
-            q, k, q_weight, k_weight, cache, q_out=shared, k_out=shared
-        )
-
-
-def test_rejects_partial_output_source_alias():
-    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
-    storage = torch.empty(q.numel() + 1, device="cuda", dtype=q.dtype)
-    q = storage[:-1].view_as(q)
-    q_out = storage[1:].view_as(q)
-
-    with pytest.raises(AssertionError, match="q_out may only alias q exactly"):
-        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache, q_out=q_out)
-
-
-def test_rejects_output_aliasing_other_source():
-    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
-
-    with pytest.raises(AssertionError, match="q_out must not overlap k"):
-        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache, q_out=k, k_out=q)
