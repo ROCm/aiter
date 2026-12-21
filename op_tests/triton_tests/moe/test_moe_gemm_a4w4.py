@@ -295,6 +295,40 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
+# Qwen3.5-35B-A3B (256 experts, top-8): GEMM1 n1024_k2048 (gather, swiglu), GEMM2
+# n2048_k512 (scatter). m picks block_m 16, 64 under and at below_m (16384 rows), and 128
+# above 65536 rows (xxlarge falls back to xlarge).
+@pytest.mark.parametrize(
+    "m, n, k, do_gather, do_scatter, apply_swiglu",
+    [
+        (16, 1024, 2048, True, False, True),
+        (1536, 1024, 2048, True, False, True),
+        (2048, 1024, 2048, True, False, True),
+        (8200, 1024, 2048, True, False, True),
+        (16, 2048, 512, False, True, False),
+        (2048, 2048, 512, False, True, False),
+        (8200, 2048, 512, False, True, False),
+    ],
+)
+def test_op_qwen35(m, n, k, do_gather, do_scatter, apply_swiglu):
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The Qwen3.5 configs are gfx1250 Gluon configs.")
+    test_op(
+        m,
+        n,
+        k,
+        do_gather,
+        do_scatter,
+        False,
+        apply_swiglu,
+        256,
+        8,
+        True,
+        True,
+        "gluon",
+    )
+
+
 # ---------------------------------------------
 # GEMM1 with the MXFP4 output fused (gfx1250)
 # ---------------------------------------------

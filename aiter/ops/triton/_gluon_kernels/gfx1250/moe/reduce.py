@@ -122,7 +122,7 @@ def reduce_grouped_valid_gluon(
         ok = oks[i]
         row = gl.where(ok, idxs[i], 0)
         for b in gl.static_range(B):
-            base = X + b * stride_xb + row.to(gl.int64) * stride_xm
+            base = X + stride_xb.to(gl.int64) * b + row.to(gl.int64) * stride_xm
             v = gl.amd.gfx1250.buffer_load(
                 base, offs_n, mask=col_ok & ok, other=0.0, cache=".cs"
             )

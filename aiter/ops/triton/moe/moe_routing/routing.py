@@ -1,3 +1,4 @@
+import functools
 import os
 from dataclasses import dataclass, field
 
@@ -12,7 +13,9 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _ep_sort_fused_kernel,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
-from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
+from aiter.ops.triton.utils.config_utils import select_leq_config
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -543,15 +546,18 @@ class EpScatterGeometry:
 # below is paid once per process rather than once per layer per step.
 _EP_SORT_SCRATCH = {}
 
-# Up to this many gates one CTA does the whole sort in one launch.
-_EP_SORT_ONE_CTA_MAX = 512
-# Two-kernel sort: (largest n_gates, gates per CTA, num_warps), measured on
-# gfx1250. A CTA sorts its gates, so smaller blocks are faster, but each CTA also
-# sums the histograms of the CTAs in front of it.
-_EP_SORT_TILES = ((4096, 256, 4), (32768, 512, 4), (65536, 1024, 8), (None, 2048, 16))
-# Up to this many CTAs each CTA of kernel B sums all per-CTA histograms itself:
-# kernel A then needs no grid-wide join (no atomics, no ticket).
-_EP_SORT_NO_JOIN_MAX_CTAS = 1024
+# Sort launch of an arch without an EP-SORT table: the two kernels with the
+# grid-wide join, which is correct for any number of gates.
+_EP_SORT_UNTUNED = {"path": "two_kernel_join", "block_gates": 256, "num_warps": 4}
+
+
+@functools.lru_cache(maxsize=4096)
+def _ep_sort_launch(arch, n_gates):
+    """Sort path, gates per CTA and num_warps for n_gates (shared dict, read only)."""
+    table = get_moe_dispatch("EP-SORT", arch, "triton")
+    if not table:
+        return _EP_SORT_UNTUNED
+    return select_leq_config(table, n_gates, prefix="GATES_LEQ_")
 
 
 def _ep_sort_scratch(device, n_bins):
@@ -586,16 +592,16 @@ def ep_sort_routing(
     belong to this rank. Non-local entries go to a sentinel bin that the caller
     slices off the histogram, so the matmul schedules no block for them.
 
-    Up to ``_EP_SORT_ONE_CTA_MAX`` gates one CTA does all of it in one launch.
-    Above, 2 kernels and no memset:
+    The arch's EP-SORT table picks the path by ``n_gates``. ``one_cta``: one CTA
+    does all of it in one launch. Else 2 kernels and no memset:
 
     A  : gating + per-CTA histogram                       (grid: n_ctas)
     B  : sorted scatter + ExptData | ExptData stage2      (grid: E + n_ctas)
 
-    Each CTA of B sums the per-CTA histograms itself. Above
-    ``_EP_SORT_NO_JOIN_MAX_CTAS`` CTAs, A joins the histograms with atomics and
-    a ticket instead (last CTA: scan + ExptData stage1). Each expert's rows are
-    in ascending gate order, so the outputs do not depend on the CTA schedule.
+    ``two_kernel``: each CTA of B sums the per-CTA histograms itself.
+    ``two_kernel_join``: A joins the histograms with atomics and a ticket
+    instead (last CTA: scan + ExptData stage1). Each expert's rows are in
+    ascending gate order, so the outputs do not depend on the path.
 
     ``expt_data_bufs`` is what ``_compute_expt_data_internal`` returns; the caller
     allocates it so the sort can fill it in the same launches. Returns ``(hist,
@@ -612,7 +618,7 @@ def ep_sort_routing(
     gains a sixth entry, ``dst_row``: where each sorted row must be delivered for
     a scatter-fused combine (-1 past the live rows). It is None otherwise.
 
-    SINGLE STREAM ONLY above ``_EP_SORT_NO_JOIN_MAX_CTAS`` CTAs. The histogram
+    SINGLE STREAM ONLY on the ``two_kernel_join`` path. The histogram
     and join counter are process-persistent and re-armed by the kernel that
     drains them, so two concurrent calls sharing a device would interleave into
     the same counters. Cheap escape hatch if that is ever needed: key
@@ -647,7 +653,8 @@ def ep_sort_routing(
         max_tok = ep_scatter_geometry.max_tokens_per_rank
         peer_rows = ep_scatter_geometry.peer_rows
 
-    if n_gates <= _EP_SORT_ONE_CTA_MAX:
+    launch = _ep_sort_launch(get_arch(), n_gates)
+    if launch["path"] == "one_cta":
         block = triton.next_power_of_2(max(n_gates, 16))
         _ep_sort_fused_kernel[(1,)](
             dispatch_ids,
@@ -679,15 +686,13 @@ def ep_sort_routing(
             HAS_DST_ROW=dst_row is not None,
             MAX_TOK=max_tok,
             PEER_ROWS=peer_rows,
-            num_warps=1 if block <= 128 else 4,
+            num_warps=launch["num_warps"],
         )
         return hist, topk_indx, gate_indx, gate_scal, gate_valid, dst_row
 
-    block, num_warps = next(
-        (b, w) for top, b, w in _EP_SORT_TILES if top is None or n_gates <= top
-    )
+    block, num_warps = launch["block_gates"], launch["num_warps"]
     n_ctas = triton.cdiv(n_gates, block)
-    join = n_ctas > _EP_SORT_NO_JOIN_MAX_CTAS
+    join = launch["path"] == "two_kernel_join"
     hist_atomic, ticket = _ep_sort_scratch(device, n_bins)
     cursor = torch.empty(n_bins, dtype=torch.int32, device=device)
     cta_hist = torch.empty((n_ctas, n_bins), dtype=torch.int32, device=device)
