@@ -1,26 +1,32 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Bit-exact torch reference for the decode short convolution that follows an
-all-reduce in Inkling-2 (SGLang ``inkling2_sconv._sconv_kernel``, ``DECODE``).
+"""Bit-exact torch reference for the short convolution that follows an
+all-reduce in Inkling-2 (SGLang ``inkling2_sconv._sconv_kernel``).
 
 Two call shapes, one per fusion site:
 
 * attention (``attention is None``): ``short_convolution(x, decode=True)``,
   ``out = bf16((conv(x) + x) * scale)``;
-* MoE (``attention`` given): ``routed_sconv_epilogue`` with ``top_k=1`` --
-  ``out = bf16((0 + partial) + attention + y)``, or ``bf16(attention + y)``
-  without *partial* (a block boundary), where ``y = (conv(x) + x) * scale``,
-  rounded to bf16 only when *x* is bf16.
+* MoE (``attention`` given): ``routed_sconv_epilogue`` on the all-reduced rows
+  with ``top_k=0``, as the AITER MoE path calls it (``RoutedOutput(rows, None,
+  0)``) -- ``out = bf16((0 + partial) + attention + y)``, or
+  ``bf16(attention + y)`` without *partial* (a block boundary), where
+  ``y = (conv(x) + x) * scale`` rounded to *x*'s dtype. With ``top_k=0`` the
+  kernel reads *x* as it is: an fp32 sum unrounded (decode, and verify up to
+  32 rows), or the sum rounded once to bf16 (combined verify rows).
 
-Both shift the conv state of every row with a cache (``cache_mask[r]`` and
-``safe_idx[r] > 0``) by one row, append the row's input, and copy the shifted
-state to ``track_indices[r]`` where ``track_mask[r]``.
+Decode (``short_conv_decode_ref``) shifts the conv state of every row with a
+cache (``cache_mask[r]`` and ``safe_idx[r] > 0``) by one row, appends the row's
+input, and copies the shifted state to ``track_indices[r]`` where
+``track_mask[r]``. Verify (``short_conv_verify_ref``, MoE only) takes requests
+of ``V`` consecutive rows, reads each row's earlier taps from the request's
+own rows before the cache, leaves the cache alone, and saves every row's conv
+window.
 
-The arithmetic follows the Triton kernel operation by operation: the routed
-gather's ``0 + x``, the bf16 round of the input, the taps oldest first through
-``fma``, the residual add, the ``(W + 1) ** -0.5`` scale as an fp32 constant,
-and the residual sum's order. ``fma`` is computed in float64 and rounded once:
+The arithmetic follows the Triton kernel operation by operation: the taps
+oldest first through ``fma``, the residual add, the ``(W + 1) ** -0.5`` scale
+as an fp32 constant, and the residual sum's order. ``fma`` is computed in float64 and rounded once:
 a bf16 x bf16 product is exact there, and the sum is either exact or far from
 an fp32 rounding midpoint, so this is the fp32 fma bit for bit, subnormal
 products included.
@@ -54,8 +60,8 @@ def short_conv_decode_ref(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(out, cache_after)`` for one decode step; nothing is modified in place.
 
-    *x* is the reduced input ``[T, H]``: bf16 at the attention site, the fp32
-    expert sums at the MoE site. *weight* is ``[H, W]`` bf16, *cache*
+    *x* is the reduced input ``[T, H]``: bf16 at the attention site; fp32 (the
+    unrounded sum) or bf16 (the sum rounded once) at the MoE site. *weight* is ``[H, W]`` bf16, *cache*
     ``[slots, W - 1, H]`` bf16, *safe_idx* ``[T]`` int64, *cache_mask* ``[T]``
     bool (any shape with ``T`` elements). Runs on the CPU.
     """
@@ -76,13 +82,9 @@ def short_conv_decode_ref(
     mask = cache_mask.cpu().reshape(-1).to(torch.bool)
     has = mask & (slots > 0)
 
+    if not routed and x.dtype != torch.bfloat16:
+        raise ValueError("the attention site convolves bf16")
     current = x.float()
-    if routed:
-        # The routed gather: ``zeros + X[dst] * 1.0``, then ``.to(X.dtype)``.
-        current = torch.zeros_like(current) + current * 1.0
-        current = current.to(x.dtype).float()
-        # ROUND_BF16 (the caller sets it for fp32 sums).
-        current = current.to(torch.bfloat16).float()
 
     acc = torch.zeros_like(current)
     w = weight.to(x.dtype).float()
@@ -100,18 +102,7 @@ def short_conv_decode_ref(
     if not routed:
         out = acc.to(x.dtype).to(torch.bfloat16)
     else:
-        y = acc.to(x.dtype).float()
-        att = attention.cpu().float()
-        if partial is None:
-            total = att + y
-            out_dtype = attention.dtype
-        else:
-            total = torch.zeros_like(y)
-            total = total + partial.cpu().float()
-            total = total + att
-            total = total + y
-            out_dtype = partial.dtype
-        out = total.to(out_dtype)
+        out = _residual(acc, x.dtype, attention, partial)
 
     # The state update, row by row in row order, as the kernel's programs
     # would leave it when no two rows share a slot.
@@ -139,4 +130,96 @@ def short_conv_decode_ref(
     return out, cache_after
 
 
-__all__ = ["sconv_scale", "short_conv_decode_ref"]
+def _residual(acc, x_dtype, attention, partial):
+    """The routed epilogue's output from the scaled conv *acc* (fp32)."""
+    y = acc.to(x_dtype).float()
+    att = attention.cpu().float()
+    if partial is None:
+        return (att + y).to(attention.dtype)
+    total = torch.zeros_like(y)
+    total = total + partial.cpu().float()
+    total = total + att
+    total = total + y
+    return total.to(partial.dtype)
+
+
+def short_conv_verify_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cache: torch.Tensor,
+    safe_idx: torch.Tensor,
+    cache_mask: torch.Tensor,
+    window: torch.Tensor,
+    *,
+    verify_width: int,
+    attention: torch.Tensor,
+    partial: torch.Tensor | None = None,
+    window_rows: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(out, window_after)`` for one MTP verify step of the routed epilogue
+    (``_sconv_kernel`` with ``DECODE`` off and ``WINDOW`` on); nothing is
+    modified in place, and the cache is only read.
+
+    Request ``s`` is rows ``V s .. V s + V - 1`` of *x* ``[B V, H]``; its slot
+    metadata is ``safe_idx[s]`` / ``cache_mask[s]``. Row ``r = V s + p`` takes
+    tap ``lag`` from ``x[r - lag]`` when ``p >= lag``, else from the cache
+    prefix ``cache[slot, p - lag + W - 1]`` (zero without a cache). Its window,
+    ``window[window_rows[s] (or s), p, W - 2 - lag]`` for ``lag < W - 1``, gets
+    the same inputs, but the cache prefix there is read for every pooled
+    request (``cache_mask``), padding slot 0 included. *window* is
+    ``[>= B, >= V, W - 1, H]``.
+    """
+    if weight.dtype != torch.bfloat16 or cache.dtype != torch.bfloat16:
+        raise ValueError("weight and cache must be bf16")
+    x = x.cpu()
+    weight = weight.cpu()
+    old = cache.cpu()
+    window_after = window.cpu().clone()
+    rows, hidden = x.shape
+    width = weight.shape[1]
+    v = int(verify_width)
+    if rows % v:
+        raise ValueError(f"{rows} rows are not whole requests of {v}")
+    batch = rows // v
+    slots = safe_idx.cpu().reshape(-1)[:batch].to(torch.int64)
+    pooled = cache_mask.cpu().reshape(-1)[:batch].to(torch.bool)
+    has = pooled & (slots > 0)
+    wrows = (
+        torch.arange(batch)
+        if window_rows is None
+        else window_rows.cpu().reshape(-1)[:batch].to(torch.int64)
+    )
+    current = x.float().view(batch, v, hidden)
+    raw = old[slots.clamp(min=0)].float()  # [B, W - 1, H]
+    w = weight.to(x.dtype).float()
+    acc = torch.zeros_like(current)
+    zero = torch.zeros(hidden)
+    for tap in range(width):
+        lag = width - 1 - tap
+        values = []
+        for p in range(v):
+            if p >= lag:
+                values.append(current[:, p - lag])
+            else:
+                prefix = raw[:, p - lag + width - 1]
+                values.append(torch.where(has[:, None], prefix, zero))
+        value = torch.stack(values, 1)
+        acc = _fma(value, w[:, tap][None, None, :], acc)
+        if lag < width - 1:
+            for s in range(batch):
+                if not bool(pooled[s]):
+                    continue
+                for p in range(v):
+                    src = (
+                        current[s, p - lag] if p >= lag else raw[s, p - lag + width - 1]
+                    )
+                    window_after[int(wrows[s]), p, width - 2 - lag] = src.to(
+                        window.dtype
+                    )
+    acc = acc + current
+    acc = acc * torch.tensor(sconv_scale(width), dtype=torch.float32)
+    out = _residual(acc.view(rows, hidden), x.dtype, attention, partial)
+    return out, window_after
+
+
+__all__ = ["sconv_scale", "short_conv_decode_ref", "short_conv_verify_ref"]

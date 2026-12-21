@@ -10,7 +10,7 @@ node.
 |---|---|
 | `one_shot_allreduce.py` | The exact one-shot kernel, and its plain epilogue. |
 | `one_shot_allreduce_rmsnorm.py` | The one-shot's residual-add + RMSNorm epilogue, its row geometry (`fused_*`) and the split-row exchange. |
-| `one_shot_allreduce_sconv.py` | The one-shot's decode short-convolution epilogue (Inkling-2), which the exact two-shot also builds with. |
+| `one_shot_allreduce_sconv.py` | The short-convolution epilogue (Inkling-2) of the one-shot and the exact two-shot: decode, and MTP verify (requests of 8 rows, conv windows), on the fp32 sum or its bf16 rounding. |
 | `two_shot_exact_allreduce.py` | The exact Lamport **two-shot** kernel: the one-shot's epilogues on a reduce-scatter + all-gather schedule. |
 | `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel. |
 | `quick_allreduce_ring.py` | The quantized two-shot **ring** kernel. |
@@ -29,7 +29,7 @@ The host classes are in `aiter/ops/flydsl/`:
 |---|---|
 | `one_shot_allreduce.py` | `OneShotAllReduce` and `OneShotAllReduceRMSNorm`, the host classes for the one-shot kernel. |
 | `two_shot_exact_allreduce.py` | `TwoShotExactAllReduce`, the host class for the plain exact two-shot, and the two-shot's tuning ladder. |
-| `allreduce_sconv.py` | `OneShotAllReduceSconv`, `TwoShotAllReduceSconv` and `AllReduceSconv`, the all-reduce fused with the short convolution. |
+| `allreduce_sconv.py` | `OneShotAllReduceSconv`, `TwoShotAllReduceSconv` and `AllReduceSconv`, the all-reduce fused with the short convolution, decode and MTP verify. |
 | `quick_allreduce.py` | `FlyQuickAllReduce` and `FlyQuickAllReduceRMSNorm`, the host classes for the mesh and the ring (and, fused only, the pull). |
 | `pull_allreduce_rmsnorm.py` | `PullAllReduceRMSNorm`, the engine behind `FlyQuickAllReduceRMSNorm(algorithm="pull")`. |
 | `allreduce_policy.py` | The limits and the values each kernel can build, the policy records, and the tables: the payload-size boundaries between the three kernels and the tuning ladders, for the plain and the fused all-reduce. |
@@ -68,11 +68,11 @@ A reduce-scatter, then an all-gather, both Lamport-handshaked like the
 one-shot, with no LDS staging and no workgroup barrier in the loop. Each
 wave of a workgroup belongs to one owner rank. A non-owner wave pushes its
 16 B atoms to the owner. The owner wave sums all `N` contributions in rank
-order in fp32, rounds the sum to bf16 once and pushes that to every peer. The
-result is the one-shot's bits on every rank. The reduce-scatter carries the
-input dtype (bf16, or fp32 for the fused short convolution's MoE site), the
-all-gather bf16. It runs the one-shot's epilogues: the plain store or the
-short convolution.
+order in fp32 and pushes the sum to every peer: rounded once to bf16, or in
+fp32 where the short convolution reads the unrounded sum. The result is the
+one-shot's bits on every rank. The reduce-scatter carries the input dtype
+(bf16, or fp32 at the short convolution's MoE site). It runs the one-shot's
+epilogues: the plain store or the short convolution.
 
 ### Mesh
 

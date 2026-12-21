@@ -13,24 +13,24 @@ The one-shot (``one_shot_allreduce``) pushes the whole payload to every peer,
    their atoms on rank ``r``. A non-owner wave pushes its atoms to the owner;
    the owner's wave polls the ``N - 1`` contributions and sums all ``N`` in
    rank order in fp32.
-2. **All-gather.** The owner rounds the sum to bf16 once and pushes that to
-   every peer; a non-owner wave polls the owner's push.
-3. **Epilogue.** Every wave hands its atoms, now the bf16-rounded sum on every
-   rank, to a one-shot epilogue: the plain one (``fusion="none"``), which
-   stores them, or the decode short convolution (``fusion="sconv"``,
-   ``OneShotSconvEpilogue``).
+2. **All-gather.** The owner pushes the sum to every peer -- rounded once to
+   bf16, or, for a sconv build whose call 2 reads the fp32 sum
+   (``x_dtype="f32"``), the fp32 sum itself; a non-owner wave polls it.
+3. **Epilogue.** Every wave hands its atoms, now the same sum on every rank,
+   to a one-shot epilogue: the plain one (``fusion="none"``), which stores
+   them, or the short convolution (``fusion="sconv"``,
+   ``OneShotSconvEpilogue``), decode or verify.
 
 Exactness: only the owner sums a column, in rank order, and every rank receives
-its rounded bits, so the result is the one-shot's (and ``cross_device_reduce``'s)
-bf16 bit for bit, and identical on every rank by construction. The epilogue
-sees ``float(bf16(sum))`` instead of the fp32 sum; every epilogue built on this
-schedule rounds the sum to bf16 first, so it computes the same bits.
+its bits, so the result is the one-shot's (and ``cross_device_reduce``'s) bit
+for bit, and identical on every rank by construction. On a bf16 all-gather the
+epilogue sees ``float(bf16(sum))`` instead of the fp32 sum; every epilogue
+built that way rounds the sum to bf16 first, so it computes the same bits.
 
 The reduce-scatter carries the input dtype (``wire`` ``"bf16"``, or ``"f32"``
-for the sconv build's MoE site); the all-gather always carries bf16, 16 B per
-atom on a bf16 wire and 8 B on an fp32 one. Per rank that is ``(N-1)/N * S``
-out on each lap, against the one-shot's ``(N-1) * S``, for a second fabric
-traversal.
+for the sconv build's MoE site). The all-gather carries 2 B a value (bf16) or
+4 B (fp32), in 16 B chunks. Per rank that is ``(N-1)/N * S`` out on each lap,
+against the one-shot's ``(N-1) * S``, for a second fabric traversal.
 
 Roles are per wave, never per lane: every wave is wholly an owner or wholly a
 non-owner, so no wave serializes the two roles' spins. Wave ``w`` of a block
@@ -65,7 +65,7 @@ from .one_shot_allreduce import (
     _has_sentinel,
     _PlainEpilogue,
 )
-from .one_shot_allreduce_sconv import WIRES, OneShotSconvEpilogue
+from .one_shot_allreduce_sconv import WIRE_BYTES, WIRES, OneShotSconvEpilogue
 from .quick_allreduce_fusions import make_row_io
 from .transport import (
     _CM_SC0,
@@ -85,7 +85,7 @@ from .transport import (
     atom_bf16_to_f32,
 )
 
-assert N_AUX == 7
+assert N_AUX == 10
 
 # Epilogues this schedule builds with.
 FUSIONS = ("none", "sconv")
@@ -128,12 +128,16 @@ def make_two_shot_exact_allreduce_kernel(
     hidden: int | None = None,
     width: int | None = None,
     residual: bool = False,
+    x_dtype: str | None = None,
+    verify_width: int | None = None,
 ):
     """Build the exact two-shot all-reduce, plain (``fusion="none"``) or fused
-    with the decode short convolution (``fusion="sconv"``, see
+    with the short convolution (``fusion="sconv"``, see
     ``one_shot_allreduce_sconv``). ``wire="f32"`` (sconv with ``residual``
-    only) reduces fp32 inputs; ``hidden``, ``width`` and ``residual`` are the
-    sconv build's. The kernel signature is the one-shot's."""
+    only) reduces fp32 inputs; ``hidden``, ``width``, ``residual``,
+    ``x_dtype`` and ``verify_width`` are the sconv build's. With
+    ``x_dtype="f32"`` the all-gather carries the fp32 sum instead of its bf16
+    rounding. The kernel signature is the one-shot's."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
             f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
@@ -160,8 +164,12 @@ def make_two_shot_exact_allreduce_kernel(
     if fusion not in FUSIONS:
         raise ValueError(f"fusion must be one of {FUSIONS}, got {fusion!r}")
     if fusion == "none":
-        if hidden is not None or width is not None or residual:
-            raise ValueError("hidden, width and residual are only meaningful for sconv")
+        if hidden is not None or width is not None or residual or x_dtype:
+            raise ValueError(
+                "hidden, width, residual and x_dtype are only meaningful for sconv"
+            )
+        if verify_width is not None:
+            raise ValueError("verify_width is only meaningful for sconv")
         if wire != "bf16":
             raise ValueError("fusion='none' takes a bf16 wire only")
         epilogue = _PlainEpilogue(block=block, atoms=atoms)
@@ -175,6 +183,8 @@ def make_two_shot_exact_allreduce_kernel(
             residual=residual,
             block=block,
             atoms=atoms,
+            x_dtype=x_dtype,
+            verify_width=verify_width,
         )
 
     policy = _INBOX_POLICY[inbox_memory]
@@ -187,8 +197,15 @@ def make_two_shot_exact_allreduce_kernel(
     # One owner's share of a tile: its waves' atoms.
     share_threads = waves_per_owner * WAVE
     rs_atom_i32 = ATOM_I32
-    # The all-gather carries bf16: a 16 B atom of an fp32 wire is 4 values, 8 B.
-    ag_atom_i32 = ATOM_I32 if wire == "bf16" else ATOM_I32 // 2
+    # The all-gather carries the bf16 sum (a 16 B atom of an fp32 wire is 4
+    # values, 8 B), or the fp32 sum when call 2 reads it unrounded (32 B a bf16
+    # atom). It moves in chunks of at most 16 B, as the reduce-scatter does.
+    ag_f32 = fusion == "sconv" and epilogue.x_dtype == "f32"
+    ag_wire = "f32" if ag_f32 else "bf16"
+    atom_values = ATOM_BYTES // WIRE_BYTES[wire]
+    ag_atom_i32 = atom_values if ag_f32 else atom_values // 2
+    ag_chunk_i32 = min(ATOM_I32, ag_atom_i32)
+    ag_chunks = ag_atom_i32 // ag_chunk_i32
     rs_slot_i32 = share_threads * atoms * rs_atom_i32
     ag_slot_i32 = share_threads * atoms * ag_atom_i32
     # Per buffer and block: N reduce-scatter slots (one per source, for this
@@ -220,6 +237,9 @@ def make_two_shot_exact_allreduce_kernel(
         aux4: fx.Int64,
         aux5: fx.Int64,
         aux6: fx.Int64,
+        aux7: fx.Int64,
+        aux8: fx.Int64,
+        aux9: fx.Int64,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         bid = fx.Int32(gpu.block_id("x"))
@@ -265,7 +285,8 @@ def make_two_shot_exact_allreduce_kernel(
             xchg_ptr=xchg_ptr,
             nbytes=nbytes,
             out_ptr=out_ptr,
-            aux=(aux0, aux1, aux2, aux3, aux4, aux5, aux6),
+            inp_ptr=inp_ptr,
+            aux=(aux0, aux1, aux2, aux3, aux4, aux5, aux6, aux7, aux8, aux9),
         )
         # Bare names, not ``ep.<hook>(...)`` / ``io.load_tile(...)``: the
         # rewriter takes a method call inside a runtime loop or branch as a
@@ -274,7 +295,13 @@ def make_two_shot_exact_allreduce_kernel(
         _finish = ep.finish
         _persist = ep.persist
 
+        # An epilogue with its own input layout (the sconv verify build) loads
+        # the input itself.
+        _ep_load_tile = getattr(ep, "load_tile", None)
+
         def _load_tile(tile):
+            if const_expr(_ep_load_tile is not None):
+                return _ep_load_tile(tile)
             return io.load_tile(in_buf, tile)
 
         def _rs_i32(buf, src, atom):
@@ -288,17 +315,29 @@ def make_two_shot_exact_allreduce_kernel(
                 + share_tid * fx.Int32(rs_atom_i32)
             )
 
-        def _ag_i32(buf, own, atom):
-            """i32 offset of this thread's *atom* in the all-gather slot of owner
-            *own*, block ``bid``, buffer *buf*, in the receiver's inbox."""
+        def _ag_i32(buf, own, piece):
+            """i32 offset of this thread's all-gather chunk *piece* (``atom *
+            ag_chunks + k``) in the slot of owner *own*, block ``bid``, buffer
+            *buf*, in the receiver's inbox. Chunk-major: one chunk of every
+            thread of the share is contiguous, so each store and poll
+            instruction of a wave covers whole 64 B sectors."""
             return (
                 buf * fx.Int32(buffer_i32)
                 + bid * fx.Int32(block_i32)
                 + fx.Int32(rs_region_i32)
                 + own * fx.Int32(ag_slot_i32)
-                + fx.Int32(atom * share_threads * ag_atom_i32)
-                + share_tid * fx.Int32(ag_atom_i32)
+                + fx.Int32(piece * share_threads * ag_chunk_i32)
+                + share_tid * fx.Int32(ag_chunk_i32)
             )
+
+        def _ag_offsets(buf, own):
+            """i32 offsets of this thread's all-gather chunks (atom-major) in
+            the slot of owner *own*."""
+            return [
+                _ag_i32(buf, own, atom * ag_chunks + k)
+                for atom in range_constexpr(atoms)
+                for k in range_constexpr(ag_chunks)
+            ]
 
         def _poll(offsets, n_i32, sentinel_wire):
             """The words at *offsets* of this rank's inbox once none of them is
@@ -343,16 +382,24 @@ def make_two_shot_exact_allreduce_kernel(
                 return fx.Vector(raw).bitcast(fx.Float32)
             return atom_bf16_to_f32(raw)
 
-        def _pack_words(vecs):
-            """One i32 vector of all atoms' all-gather words: a runtime ``if``
-            yields single values, not lists."""
+        def _pack_words(vecs, n_i32):
+            """One i32 vector of all atoms' all-gather words, from vectors of
+            *n_i32* words each: a runtime ``if`` yields single values, not
+            lists."""
             return fx.Vector.from_elements(
-                [v[e] for v in vecs for e in range_constexpr(ag_atom_i32)], fx.Int32
+                [v[e] for v in vecs for e in range_constexpr(n_i32)], fx.Int32
+            )
+
+        def _chunk(words, i):
+            """Chunk *i* of the all-gather words *words*."""
+            return fx.Vector.from_elements(
+                [words[i * ag_chunk_i32 + e] for e in range_constexpr(ag_chunk_i32)],
+                fx.Int32,
             )
 
         def _owner_round(buf, my_atoms):
-            """Owner: reduce the share, push its bf16 rounding to every peer,
-            and return that rounding's words (``_pack_words``)."""
+            """Owner: reduce the share, push the sum (fp32, or its bf16
+            rounding) to every peer, and return its words (``_pack_words``)."""
             keys = [(src, atom) for src in peers_of for atom in range_constexpr(atoms)]
             got = _poll(
                 [_rs_i32(buf, fx.Int32(s), a) for s, a in keys], rs_atom_i32, wire
@@ -365,21 +412,25 @@ def make_two_shot_exact_allreduce_kernel(
                     raw = my_atoms[atom] if src == self_rank else polled[(src, atom)]
                     v = _unpack(raw)
                     acc = v if acc is None else acc + v
-                # The rounded sum, canonicalized so that the owner keeps the
-                # same bits it sends (a 0xFFFF NaN would go out as 0x7FFF).
-                xs.append(_canonicalize(_to_bf16_words(acc), "bf16"))
+                # The sum, canonicalized so that the owner keeps the same bits
+                # it sends (a 0xFFFF NaN would go out as 0x7FFF).
+                if const_expr(ag_f32):
+                    xs.append(_canonicalize(acc.bitcast(fx.Int32), "f32"))
+                else:
+                    xs.append(_canonicalize(_to_bf16_words(acc), "bf16"))
+            words = _pack_words(xs, ag_atom_i32)
+            offsets = _ag_offsets(buf, fx.Int32(self_rank))
             for peer in peers_of:
-                for atom in range_constexpr(atoms):
+                for i, off in enumerate(offsets):
                     _store_peer(
-                        peer_vec[peer]
-                        + _i32_to_bytes(_ag_i32(buf, fx.Int32(self_rank), atom)),
-                        xs[atom],
+                        peer_vec[peer] + _i32_to_bytes(off),
+                        _chunk(words, i),
                         payload_policy,
-                        4 * ag_atom_i32,
+                        4 * ag_chunk_i32,
                     )
             if const_expr(release_scope is not None):
                 _release_inbox(release_scope)
-            return _pack_words(xs)
+            return words
 
         def _member_round(buf, my_atoms):
             """Non-owner: push the share to its owner, poll the owner's sum."""
@@ -393,12 +444,14 @@ def make_two_shot_exact_allreduce_kernel(
                 )
             if const_expr(release_scope is not None):
                 _release_inbox(release_scope)
-            got = _poll(
-                [_ag_i32(buf, owner, a) for a in range_constexpr(atoms)],
-                ag_atom_i32,
-                "bf16",
-            )
-            return _pack_words(got)
+            got = _poll(_ag_offsets(buf, owner), ag_chunk_i32, ag_wire)
+            return _pack_words(got, ag_chunk_i32)
+
+        def _ag_values(raw):
+            """An atom's all-gather words as the f32 values the epilogue takes."""
+            if const_expr(ag_f32):
+                return fx.Vector(raw).bitcast(fx.Float32)
+            return atom_bf16_to_f32(raw)
 
         def _round(tile, color, raw_atoms, prefetched, state):
             my_atoms = [_canonicalize(v, wire) for v in raw_atoms]
@@ -410,7 +463,7 @@ def make_two_shot_exact_allreduce_kernel(
             else:
                 words = _member_round(color, my_atoms)
             xs = [
-                atom_bf16_to_f32(
+                _ag_values(
                     fx.Vector.from_elements(
                         [
                             words[a * ag_atom_i32 + e]
@@ -433,10 +486,7 @@ def make_two_shot_exact_allreduce_kernel(
                     rs_atom_i32,
                 )
             else:
-                _rearm(
-                    [_ag_i32(nxt, owner, a) for a in range_constexpr(atoms)],
-                    ag_atom_i32,
-                )
+                _rearm(_ag_offsets(nxt, owner), ag_chunk_i32)
             return _wrap(color + fx.Int32(1)), state
 
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
@@ -485,6 +535,9 @@ def make_two_shot_exact_allreduce_kernel(
         aux4: fx.Int64,
         aux5: fx.Int64,
         aux6: fx.Int64,
+        aux7: fx.Int64,
+        aux8: fx.Int64,
+        aux9: fx.Int64,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         two_shot_exact_allreduce(
@@ -508,6 +561,9 @@ def make_two_shot_exact_allreduce_kernel(
             aux4,
             aux5,
             aux6,
+            aux7,
+            aux8,
+            aux9,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(grid=(grid_x, 1, 1), block=(block, 1, 1), stream=stream)
 

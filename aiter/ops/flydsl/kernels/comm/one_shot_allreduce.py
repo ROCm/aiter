@@ -87,7 +87,7 @@ _HALF_SIGN_BITS = -0x7FFF8000  # 0x80008000
 # test cannot be used there: ``0xFFFF`` is a legal low half of an fp32.
 _SIGN_BIT = -0x80000000  # 0x80000000
 # Generic epilogue operands after the named ones (see the kernel signature).
-N_AUX = 7
+N_AUX = 10
 
 
 def _sentinel_mask_f32(atom_i32):
@@ -213,15 +213,18 @@ def make_one_shot_allreduce_kernel(
     wire: str = "bf16",
     width: int | None = None,
     residual: bool = False,
+    x_dtype: str | None = None,
+    verify_width: int | None = None,
 ):
     """Build the one-shot all-reduce, plain or fused with residual-add + RMSNorm
-    (``fusion="rmsnorm"``) or with a decode short convolution
-    (``fusion="sconv"``, see ``one_shot_allreduce_sconv``).
+    (``fusion="rmsnorm"``) or with a short convolution (``fusion="sconv"``,
+    see ``one_shot_allreduce_sconv``).
 
     ``split`` (RMSNorm only) spreads each token row over that many workgroups;
     see ``one_shot_allreduce_rmsnorm``. ``wire="f32"`` (sconv with
-    ``residual`` only) reduces fp32 inputs. ``width`` and ``residual`` are the
-    sconv build's conv width and site.
+    ``residual`` only) reduces fp32 inputs. ``width``, ``residual``,
+    ``x_dtype`` and ``verify_width`` are the sconv build's conv width, site,
+    call-2 input dtype and verify request width.
     """
     if wire not in WIRES:
         raise ValueError(f"wire must be one of {WIRES}, got {wire!r}")
@@ -232,8 +235,11 @@ def make_one_shot_allreduce_kernel(
             raise ValueError("a sconv build is never padded")
     else:
         check_fusion_args(fusion, hidden, h_pad)
-        if width is not None or residual:
-            raise ValueError("width and residual are only meaningful for sconv")
+        if width is not None or residual or x_dtype or verify_width:
+            raise ValueError(
+                "width, residual, x_dtype and verify_width are only meaningful "
+                "for sconv"
+            )
         if wire != "bf16":
             raise ValueError(f"fusion={fusion!r} takes a bf16 wire only")
     split = int(split)
@@ -272,6 +278,8 @@ def make_one_shot_allreduce_kernel(
             residual=residual,
             block=block,
             atoms=atoms,
+            x_dtype=x_dtype,
+            verify_width=verify_width,
         )
     else:
         epilogue = OneShotRMSNormEpilogue(
@@ -337,6 +345,9 @@ def make_one_shot_allreduce_kernel(
         aux4: fx.Int64,
         aux5: fx.Int64,
         aux6: fx.Int64,
+        aux7: fx.Int64,
+        aux8: fx.Int64,
+        aux9: fx.Int64,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         bid = fx.Int32(gpu.block_id("x"))
@@ -386,7 +397,8 @@ def make_one_shot_allreduce_kernel(
             xchg_ptr=xchg_ptr,
             nbytes=nbytes,
             out_ptr=out_ptr,
-            aux=(aux0, aux1, aux2, aux3, aux4, aux5, aux6),
+            inp_ptr=inp_ptr,
+            aux=(aux0, aux1, aux2, aux3, aux4, aux5, aux6, aux7, aux8, aux9),
         )
         # Bare names, not ``ep.<hook>(...)``: the rewriter takes a method call
         # inside a runtime loop or branch as a possible mutation of its base
@@ -409,7 +421,13 @@ def make_one_shot_allreduce_kernel(
                 + src * fx.Int32(tile_i32)
             )
 
+        # An epilogue with its own input layout (the sconv verify build) loads
+        # the input itself.
+        _ep_load_tile = getattr(ep, "load_tile", None)
+
         def _load_tile(tile):
+            if const_expr(_ep_load_tile is not None):
+                return _ep_load_tile(tile)
             return io.load_tile(in_buf, tile)
 
         def _fanout(buf, my_atoms):
@@ -616,6 +634,9 @@ def make_one_shot_allreduce_kernel(
         aux4: fx.Int64,
         aux5: fx.Int64,
         aux6: fx.Int64,
+        aux7: fx.Int64,
+        aux8: fx.Int64,
+        aux9: fx.Int64,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         one_shot_allreduce(
@@ -639,6 +660,9 @@ def make_one_shot_allreduce_kernel(
             aux4,
             aux5,
             aux6,
+            aux7,
+            aux8,
+            aux9,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(grid=(grid_x, 1, 1), block=(block, 1, 1), stream=stream)
 

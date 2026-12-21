@@ -1,39 +1,45 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Correctness and timing of the all-reduce fused with Inkling-2's decode short
+"""Correctness and timing of the all-reduce fused with Inkling-2's short
 convolution (and, at the MoE site, its residual update): ``OneShotAllReduceSconv``
 and ``TwoShotAllReduceSconv`` from ``aiter.ops.flydsl.allreduce_sconv``.
 
 ``--scenario verify`` (the default) runs, per world size, schedule, hidden size,
-site and token count, a sequence of ``STEPS`` decode steps with fresh inputs, so the conv
-state each step reads is the one the previous step wrote, and checks after
-every step:
+site, input dtype, call-2 dtype (``x_dtype``) and token count, a sequence of
+``STEPS`` steps with fresh inputs, so the state each step reads is the one the
+previous step wrote, and checks after every step:
 
-1. ``out`` and the whole conv-state tensor are **bit-exact** against
-   ``short_conv_reference`` applied to the fp32 rank-order sum (``NaN`` equal to
-   any ``NaN``). That is the arithmetic of SGLang's Triton kernel after
-   production's all-reduce, whose sums are rank-ordered too.
-2. Every rank holds the **same** ``out`` and conv-state bits. The state is
+1. ``out`` and the state -- the whole conv cache (decode), or the whole window
+   tensor and the untouched cache (MTP verify, ``verify_width=8``) -- are
+   **bit-exact** against ``short_conv_reference`` applied to the fp32
+   rank-order sum, unrounded or rounded once as ``x_dtype`` says (``NaN``
+   equal to any ``NaN``). That is the arithmetic of SGLang's Triton kernel
+   after production's all-reduce, whose sums are rank-ordered too.
+2. Every rank holds the **same** ``out`` and state bits. The state is
    replicated, so a rank-dependent sum would make the ranks diverge silently.
 
 Each case also replays a CUDA graph of the same steps and checks the result
-again. The cases include CUDA-graph padding rows (slot 0), rows without a
-cache, the track copy, a block boundary (no ``partial``), ``-0.0`` sums, NaN
-and Inf inputs, and inputs equal to the inbox sentinel.
+again. The cases include CUDA-graph padding rows / requests (slot 0), rows
+without a cache (or unpooled requests), the track copy, ``window_rows``, a
+block boundary (no ``partial``), ``-0.0`` sums, NaN and Inf inputs, and inputs
+equal to the inbox sentinel.
 
 ``--scenario stress`` makes ``STRESS_CALLS`` back-to-back calls per schedule
-and site, each with fresh inputs, on a grid capped at ``STRESS_GRID`` so every
-workgroup runs several rounds per call, and with a random device-side delay
-before each call on random ranks. The inbox rotates through three buffers per
-round, and both schedules rely on no peer getting more than one round ahead
-of a slow one; skew is what tests that. Every call's output and the final
-conv state are checked bit for bit and across ranks.
+and mode (attention decode, MoE decode, MoE verify), each with fresh inputs, on
+a grid capped at ``STRESS_GRID`` so every workgroup runs several rounds per
+call, and with a random device-side delay before each call on random ranks.
+The inbox rotates through three buffers per round, and both schedules rely on
+no peer getting more than one round ahead of a slow one; skew is what tests
+that. Every call's output and the final state are checked bit for bit and
+across ranks.
 
-``--scenario bench`` times both fused schedules against the all-reduces they
-replace (the FlyDSL plain one-shot and production's ``cross_device_reduce``) on
-a CUDA graph, slowest rank, with ``flydsl_allreduce_bench``'s method. The
-unfused SGLang chain (all-reduce + Triton sconv) is measured out of tree.
+``--scenario bench`` times both fused schedules at the MoE site -- decode
+(bf16 in, the fp32 sum to call 2) and verify (both call-2 dtypes) -- against
+the all-reduces they replace (``cross_device_reduce`` on bf16, and the upcast
+copy + ``cross_device_reduce`` on fp32, the AITER MoE path's EP combine) on a
+CUDA graph, slowest rank, with ``flydsl_allreduce_bench``'s method. The
+unfused chains (all-reduce + Triton sconv) are measured out of tree.
 """
 
 import argparse
@@ -50,12 +56,14 @@ for _path in (_REPO_ROOT, _HERE):
 
 import pandas as pd
 import torch
-from short_conv_reference import short_conv_decode_ref
+from short_conv_reference import short_conv_decode_ref, short_conv_verify_ref
 
 import aiter
 
 WIDTH = 4
 STEPS = 3
+# Rows per MTP verify request (DSpark).
+VERIFY_WIDTH = 8
 SPAWN_TIMEOUT_S = float(os.environ.get("FLYDSL_QR_TIMEOUT", "900"))
 
 
@@ -68,31 +76,56 @@ def same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def make_case(
-    site, rows, hidden, tp, *, boundary, track, special, seed, dtype=None, n_steps=STEPS
+    site,
+    rows,
+    hidden,
+    tp,
+    *,
+    boundary,
+    track,
+    special,
+    seed,
+    dtype=torch.bfloat16,
+    x_dtype=None,
+    verify_width=None,
+    window_rows=False,
+    n_steps=STEPS,
 ):
     """Everything one case needs, on the CPU, the same on every rank: per-rank
     inputs for each step, and the shared state and metadata. *dtype* is the
-    all-reduce's input: bf16 at the attention site; fp32 (NVFP4 experts) or
-    bf16 (MXFP8 experts) at the MoE site."""
+    all-reduce's input (each rank's MoE output, bf16 on the AITER MoE path);
+    *x_dtype* what call 2 reads of the sum (``"f32"`` unrounded, ``"bf16"``
+    rounded once). *verify_width* makes it an MTP verify case: requests of
+    that many rows, metadata per request, a window tensor."""
     g = torch.Generator().manual_seed(seed)
-    if dtype is None:
-        dtype = torch.bfloat16 if site == "attn" else torch.float32
-    slots = 2 * rows + 3
+    if x_dtype is None:
+        x_dtype = "bf16" if site == "attn" else "f32"
+    meta_rows = rows if verify_width is None else rows // verify_width
+    slots = 2 * meta_rows + 3
     weight = (torch.randn(hidden, WIDTH, generator=g) * 0.5).to(torch.bfloat16)
     cache = torch.randn(slots, WIDTH - 1, hidden, generator=g).to(torch.bfloat16)
-    safe_idx = (torch.randperm(slots - 1, generator=g)[:rows] + 1).to(torch.int64)
-    if rows > 2:
-        safe_idx[rows // 2] = 0  # a CUDA-graph padding row
-    cache_mask = torch.rand(rows, generator=g) > 0.2
-    if rows == 1:
+    safe_idx = (torch.randperm(slots - 1, generator=g)[:meta_rows] + 1).to(torch.int64)
+    if meta_rows > 2:
+        safe_idx[meta_rows // 2] = 0  # a CUDA-graph padding row / request
+    cache_mask = torch.rand(meta_rows, generator=g) > 0.2
+    if meta_rows == 1:
         cache_mask[0] = True
-    trk = None
+    trk = window = wrows = None
     if track:
         dests = torch.arange(rows, dtype=torch.int64) + slots
         cache = torch.cat(
             [cache, torch.zeros(rows, WIDTH - 1, hidden, dtype=cache.dtype)]
         )
         trk = (torch.rand(rows, generator=g) > 0.5, dests)
+    if verify_width is not None:
+        if meta_rows > 2:
+            cache_mask[-1] = False  # a request out of the pool
+        n_win = meta_rows + 3
+        window = torch.randn(n_win, verify_width, WIDTH - 1, hidden, generator=g).to(
+            torch.bfloat16
+        )
+        if window_rows:
+            wrows = torch.randperm(n_win, generator=g)[:meta_rows].to(torch.int32)
     steps = []
     for _ in range(n_steps):
         parts = [torch.randn(rows, hidden, generator=g) * 2 for _ in range(tp)]
@@ -103,6 +136,9 @@ def make_case(
             parts[-1][0, 5] = float("inf")
             parts[0][0, 6] = 3e38
             parts[1][0, 6] = 3e38  # overflows to inf in the sum
+            if rows > 1:
+                for p in parts:
+                    p[1, :2] = -0.0  # read back by row 0's successors in verify
         parts = [p.to(dtype) for p in parts]
         if special:
             # The inbox sentinel itself: a bf16 0xFFFF half-word, an fp32 0xFFFFFFFF.
@@ -121,11 +157,15 @@ def make_case(
         steps.append((parts, attention, partial))
     return {
         "dtype": dtype,
+        "x_dtype": x_dtype,
+        "verify_width": verify_width,
         "weight": weight,
         "cache": cache,
         "safe_idx": safe_idx,
         "cache_mask": cache_mask,
         "track": trk,
+        "window": window,
+        "window_rows": wrows,
         "steps": steps,
     }
 
@@ -137,30 +177,47 @@ def rank_order_sum(parts):
     return acc
 
 
-def reference_steps(case, site):
-    """``(outs, caches)`` after each step, from the rank-order sum."""
+def reference_steps(case):
+    """``(outs, states)`` after each step, from the rank-order sum: the conv
+    cache (decode) or the window tensor (verify)."""
     cache = case["cache"]
+    window = case["window"]
     trk = case["track"]
-    outs, caches = [], []
+    outs, states = [], []
     for parts, attention, partial in case["steps"]:
         s = rank_order_sum(parts)
-        # What the unfused path hands the conv: the fp32 sum itself (fp32 expert
-        # sums) or the all-reduce's bf16 output.
-        x = s if case["dtype"] == torch.float32 else s.to(torch.bfloat16)
-        out, cache = short_conv_decode_ref(
-            x,
-            case["weight"],
-            cache,
-            case["safe_idx"],
-            case["cache_mask"],
-            track_mask=None if trk is None else trk[0],
-            track_indices=None if trk is None else trk[1],
-            attention=attention,
-            partial=partial,
-        )
+        # What the unfused path hands the conv: the fp32 sum itself (the upcast
+        # all-reduce's output) or the sum rounded once to bf16.
+        x = s if case["x_dtype"] == "f32" else s.to(torch.bfloat16)
+        if case["verify_width"] is None:
+            out, cache = short_conv_decode_ref(
+                x,
+                case["weight"],
+                cache,
+                case["safe_idx"],
+                case["cache_mask"],
+                track_mask=None if trk is None else trk[0],
+                track_indices=None if trk is None else trk[1],
+                attention=attention,
+                partial=partial,
+            )
+            states.append(cache)
+        else:
+            out, window = short_conv_verify_ref(
+                x,
+                case["weight"],
+                case["cache"],
+                case["safe_idx"],
+                case["cache_mask"],
+                window,
+                verify_width=case["verify_width"],
+                attention=attention,
+                partial=partial,
+                window_rows=case["window_rows"],
+            )
+            states.append(window)
         outs.append(out)
-        caches.append(cache)
-    return outs, caches
+    return outs, states
 
 
 def _init(rank, tp, init_method, stock):
@@ -214,6 +271,8 @@ def _agree(t: torch.Tensor, group) -> bool:
 
 
 SCHEDULES = ("oneshot", "twoshot")
+# The engine-defining fields of a case.
+ENGINE_KEYS = ("schedule", "site", "hidden", "dtype", "x_dtype", "verify_width")
 
 
 def _engine(schedule, **kw):
@@ -229,8 +288,8 @@ def _engine(schedule, **kw):
 
 
 def _verify_case(eng, c, rank, tp, dev, group):
-    """One case of ``_verify_rank``: ``STEPS`` decode steps eager, checked after
-    each, then all of them replayed from a CUDA graph. Returns the failures."""
+    """One case of ``_verify_rank``: ``STEPS`` steps eager, checked after each,
+    then all of them replayed from a CUDA graph. Returns the failures."""
     import torch.distributed as dist
 
     site, hidden, rows = c["site"], c["hidden"], c["rows"]
@@ -244,8 +303,12 @@ def _verify_case(eng, c, rank, tp, dev, group):
         special=c["special"],
         seed=c["seed"],
         dtype=getattr(torch, c["dtype"]),
+        x_dtype=c["x_dtype"],
+        verify_width=c["verify_width"],
+        window_rows=c["window_rows"],
     )
-    ref_outs, ref_caches = reference_steps(case, site)
+    ref_outs, ref_states = reference_steps(case)
+    verify = case["verify_width"] is not None
 
     def gpu(t):
         return None if t is None else t.to(dev)
@@ -257,6 +320,7 @@ def _verify_case(eng, c, rank, tp, dev, group):
         "cache_mask": gpu(case["cache_mask"]),
         "track_mask": None if trk is None else gpu(trk[0]),
         "track_indices": None if trk is None else gpu(trk[1]),
+        "window_rows": gpu(case["window_rows"]),
     }
     bufs = [
         (
@@ -268,7 +332,7 @@ def _verify_case(eng, c, rank, tp, dev, group):
         for parts, att, par in case["steps"]
     ]
 
-    def step(cache, inp, att, par, out):
+    def step(cache, window, inp, att, par, out):
         eng.allreduce_sconv(
             inp,
             shared["weight"],
@@ -280,45 +344,57 @@ def _verify_case(eng, c, rank, tp, dev, group):
             attention=att,
             partial=par,
             out=out,
+            window=window,
+            window_rows=shared["window_rows"] if verify else None,
         )
+
+    def check(tag, out, ref_out, cache, window, ref_state):
+        fails = []
+        if not same_bits(out.cpu(), ref_out):
+            bad = (out.cpu().float() != ref_out.float()).sum().item()
+            fails.append(f"{tag}: out differs ({bad} elems)")
+        if verify:
+            if not same_bits(window.cpu(), ref_state):
+                fails.append(f"{tag}: window differs")
+            if not same_bits(cache.cpu(), case["cache"]):
+                fails.append(f"{tag}: verify wrote the cache")
+        elif not same_bits(cache.cpu(), ref_state):
+            fails.append(f"{tag}: cache differs")
+        state = window if verify else cache
+        if not (_agree(out, group) and _agree(state, group)):
+            fails.append(f"{tag}: ranks disagree")
+        return fails
 
     fails = []
     # Eager: one step at a time, checked after each.
-    cache = gpu(case["cache"])
+    cache, window = gpu(case["cache"]), gpu(case["window"])
     for k, buf in enumerate(bufs):
-        step(cache, *buf)
+        step(cache, window, *buf)
         torch.cuda.synchronize()
-        out = buf[3]
-        if not same_bits(out.cpu(), ref_outs[k]):
-            bad = (out.cpu().float() != ref_outs[k].float()).sum().item()
-            fails.append(f"eager step {k}: out differs ({bad} elems)")
-        if not same_bits(cache.cpu(), ref_caches[k]):
-            fails.append(f"eager step {k}: cache differs")
-        if not (_agree(out, group) and _agree(cache, group)):
-            fails.append(f"eager step {k}: ranks disagree")
+        fails += check(
+            f"eager step {k}", buf[3], ref_outs[k], cache, window, ref_states[k]
+        )
     # Graph: every step in one capture, replayed from the initial state.
-    cache = gpu(case["cache"])
+    cache, window = gpu(case["cache"]), gpu(case["window"])
     for buf in bufs:  # warm-up outside the capture
-        step(cache, *buf)
+        step(cache, window, *buf)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for buf in bufs:
-            step(cache, *buf)
+            step(cache, window, *buf)
     cache.copy_(gpu(case["cache"]))
+    if verify:
+        window.copy_(gpu(case["window"]))
     for buf in bufs:
         buf[3].fill_(float("nan"))
     torch.cuda.synchronize()
     dist.barrier(group=group)
     graph.replay()
     torch.cuda.synchronize()
-    last = bufs[-1][3]
-    if not same_bits(last.cpu(), ref_outs[-1]) or not same_bits(
-        cache.cpu(), ref_caches[-1]
-    ):
-        fails.append("graph replay differs")
-    if not (_agree(last, group) and _agree(cache, group)):
-        fails.append("graph replay: ranks disagree")
+    fails += check(
+        "graph replay", bufs[-1][3], ref_outs[-1], cache, window, ref_states[-1]
+    )
     del graph
     return fails
 
@@ -327,40 +403,28 @@ def _verify_rank(rank, tp, init_method, cases):
     group = _init(rank, tp, init_method, stock=False).cpu_group
     dev = torch.device(f"cuda:{rank}")
     engines = {}
-    for schedule, site, hidden, dtype in sorted(
-        {(c["schedule"], c["site"], c["hidden"], c["dtype"]) for c in cases}
+    for key in sorted(
+        {tuple(c[k] for k in ENGINE_KEYS) for c in cases},
+        key=lambda k: tuple(str(v) for v in k),
     ):
-        engines[schedule, site, hidden, dtype] = _engine(
-            schedule,
+        kw = dict(zip(ENGINE_KEYS, key))
+        engines[key] = _engine(
+            kw.pop("schedule"),
             group=group,
             device=dev,
             rank=rank,
             world_size=tp,
-            hidden=hidden,
-            site=site,
             width=WIDTH,
-            dtype=getattr(torch, dtype),
+            **{**kw, "dtype": getattr(torch, kw["dtype"])},
         )
     rows_out = []
     try:
         for c in cases:
-            eng = engines[c["schedule"], c["site"], c["hidden"], c["dtype"]]
+            eng = engines[tuple(c[k] for k in ENGINE_KEYS)]
             esz = torch.tensor([], dtype=getattr(torch, c["dtype"])).element_size()
             rows_out.append(
                 {
-                    **{
-                        k: c[k]
-                        for k in (
-                            "schedule",
-                            "site",
-                            "dtype",
-                            "hidden",
-                            "rows",
-                            "boundary",
-                            "track",
-                            "special",
-                        )
-                    },
+                    **{k: c[k] for k in CASE_COLUMNS},
                     "variant": eng.variant(c["rows"] * c["hidden"] * esz),
                     "fails": _verify_case(eng, c, rank, tp, dev, group),
                 }
@@ -370,32 +434,50 @@ def _verify_rank(rank, tp, init_method, cases):
     return rows_out
 
 
-def _bench_rank(rank, tp, init_method, hidden, tokens, reps, rounds):
-    import flydsl_allreduce_bench as fab
+CASE_COLUMNS = (
+    "schedule",
+    "site",
+    "dtype",
+    "x_dtype",
+    "verify_width",
+    "hidden",
+    "rows",
+    "boundary",
+    "track",
+    "window_rows",
+    "special",
+)
 
-    from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
+
+def _bench_rank(rank, tp, init_method, hidden, tokens, reps, rounds):
+    """Decode at the MoE site (bf16 in, the fp32 sum to call 2), and verify at
+    ``VERIFY_WIDTH`` (bf16 in, both call-2 dtypes), against the all-reduces
+    they replace; the unfused chains are timed out of tree."""
+    import flydsl_allreduce_bench as fab
 
     tp_group = _init(rank, tp, init_method, stock=True)
     group = tp_group.cpu_group
     ca = tp_group.device_communicator.ca_comm
     dev = torch.device(f"cuda:{rank}")
+    modes = {
+        "decode": {"x_dtype": "f32", "verify_width": None},
+        "verify": {"x_dtype": "f32", "verify_width": VERIFY_WIDTH},
+        "verify_bf16": {"x_dtype": "bf16", "verify_width": VERIFY_WIDTH},
+    }
     fused = {
-        (schedule, site): _engine(
+        (schedule, mode): _engine(
             schedule,
             group=group,
             device=dev,
             rank=rank,
             world_size=tp,
             hidden=hidden,
-            site=site,
+            site="moe",
+            **kw,
         )
         for schedule in SCHEDULES
-        for site in ("attn", "moe")
+        for mode, kw in modes.items()
     }
-    plain = OneShotAllReduce(
-        group=group, device=dev, rank=rank, world_size=tp, max_bytes=1 << 30
-    )
-    plain.preload()
     tmax = max(tokens)
     case = make_case(
         "moe", tmax, hidden, 1, boundary=False, track=False, special=False, seed=5
@@ -404,65 +486,61 @@ def _bench_rank(rank, tp, init_method, hidden, tokens, reps, rounds):
     cache = case["cache"].to(dev)
     safe_idx, cache_mask = case["safe_idx"].to(dev), case["cache_mask"].to(dev)
     attention, partial = case["steps"][0][1].to(dev), case["steps"][0][2].to(dev)
-    bufs = {
-        n: torch.empty(tmax * hidden * 4, dtype=torch.uint8, device=dev)
-        for n in ("inp", "out", "ar", "fly")
-    }
+    window = torch.zeros(
+        tmax // VERIFY_WIDTH + 1,
+        VERIFY_WIDTH,
+        WIDTH - 1,
+        hidden,
+        dtype=torch.bfloat16,
+        device=dev,
+    )
+    x = torch.empty(tmax, hidden, dtype=torch.bfloat16, device=dev)
+    x.copy_((torch.randn(tmax, hidden) * 2).to(torch.bfloat16))
+    x32 = torch.empty(tmax, hidden, dtype=torch.float32, device=dev)
+    out = torch.empty(tmax, hidden, dtype=torch.bfloat16, device=dev)
+    ar16 = torch.empty_like(out)
+    ar32 = torch.empty_like(x32)
     rows = []
     try:
-        for site, t in itertools.product(("attn", "moe"), tokens):
-            dt = torch.bfloat16 if site == "attn" else torch.float32
-            esz = torch.tensor([], dtype=dt).element_size()
+        for t in tokens:
 
-            def view(n, d=dt, t=t):
-                return (
-                    bufs[n][: t * hidden * torch.tensor([], dtype=d).element_size()]
-                    .view(d)
-                    .view(t, hidden)
+            def fused_call(schedule, mode, t=t):
+                fused[schedule, mode].allreduce_sconv(
+                    x[:t],
+                    weight,
+                    cache,
+                    safe_idx,
+                    cache_mask,
+                    attention=attention[:t],
+                    partial=partial[:t],
+                    out=out[:t],
+                    window=None if mode == "decode" else window,
                 )
 
-            x = view("inp")
-            x.copy_((torch.randn(t, hidden) * 2).to(dt))
-            out = view("out", torch.bfloat16)
-            kw = (
-                {"attention": attention[:t], "partial": partial[:t]}
-                if site == "moe"
-                else {}
-            )
-
-            def fused_call(schedule, site=site, x=x, out=out, t=t, kw=kw):
-                fused[schedule, site].allreduce_sconv(
-                    x, weight, cache, safe_idx[:t], cache_mask[:t], out=out, **kw
-                )
-
-            def cdr(x=x):
+            def cdr(src, dst):
                 reg = (
                     ca.enable_register_for_capturing
                     and torch.cuda.is_current_stream_capturing()
                 )
-                ca.all_reduce(x, out=view("ar"), use_new=True, registered_input=reg)
+                ca.all_reduce(src, out=dst, use_new=True, registered_input=reg)
 
             thunks = {
-                "oneshot": lambda: fused_call("oneshot"),
-                "twoshot": lambda: fused_call("twoshot"),
-                "cdr_ar": cdr,
+                f"{s} {m}": (lambda s=s, m=m: fused_call(s, m))
+                for s in SCHEDULES
+                for m in modes
+                if m == "decode" or t % VERIFY_WIDTH == 0
             }
-            if site == "attn":
-                thunks["fly_ar"] = lambda x=x: plain.allreduce(x, view("fly"))
+            thunks["cdr bf16"] = lambda t=t: cdr(x[:t], ar16[:t])
+            thunks["upcast + cdr fp32"] = lambda t=t: (
+                x32[:t].copy_(x[:t]),
+                cdr(x32[:t], ar32[:t]),
+            )
             graphs = {n: fab.capture(th) for n, th in thunks.items()}
             times = fab.time_graphs(graphs, group, reps=reps, rounds=rounds)
-            rows.append(
-                {
-                    "site": site,
-                    "T": t,
-                    "bytes": t * hidden * esz,
-                    "us": times,
-                    "variant": fused["twoshot", site].variant(t * hidden * esz),
-                }
-            )
+            rows.append({"T": t, "bytes": t * hidden * 2, "us": times})
             del graphs
     finally:
-        _teardown([*fused.values(), plain], group)
+        _teardown(fused.values(), group)
     return rows
 
 
@@ -484,45 +562,67 @@ def _spawn(target, tp, **kw):
     return res
 
 
-def verify_cases(schedules, hiddens, tokens):
+# (site, dtype, x_dtype, boundary) of the decode cases: the attention site; the
+# MoE site as the AITER MoE path runs it (bf16 in, the fp32 sum to call 2),
+# with and without partial; the combined contract (the sum rounded once); and
+# fp32 inputs.
+DECODE_SITES = (
+    ("attn", "bfloat16", "bf16", False),
+    ("moe", "bfloat16", "f32", False),
+    ("moe", "bfloat16", "f32", True),
+    ("moe", "bfloat16", "bf16", False),
+    ("moe", "float32", "f32", False),
+)
+# (dtype, x_dtype, boundary) of the verify cases (MoE site).
+VERIFY_SITES = (
+    ("bfloat16", "f32", False),
+    ("bfloat16", "f32", True),
+    ("bfloat16", "bf16", False),
+    ("float32", "f32", False),
+)
+
+
+def verify_cases(schedules, hiddens, tokens, requests):
     cases = []
-    sites = (
-        ("attn", "bfloat16", False),
-        ("moe", "float32", False),
-        ("moe", "float32", True),
-        ("moe", "bfloat16", False),
-    )
-    for seed, (
-        schedule,
-        hidden,
-        rows,
-        (site, dtype, boundary),
-        track,
-        special,
-    ) in enumerate(
-        itertools.product(
-            schedules,
-            hiddens,
-            tokens,
-            sites,
-            (False, True),
-            (False, True),
-        ),
-        start=1,
-    ):
-        cases.append(
-            {
-                "schedule": schedule,
-                "site": site,
-                "dtype": dtype,
-                "hidden": hidden,
-                "rows": rows,
-                "boundary": boundary,
-                "track": track,
-                "special": special,
-                "seed": seed,
-            }
-        )
+    for schedule, hidden in itertools.product(schedules, hiddens):
+        for rows, (site, dtype, x_dtype, boundary), track, special in itertools.product(
+            tokens, DECODE_SITES, (False, True), (False, True)
+        ):
+            cases.append(
+                {
+                    "schedule": schedule,
+                    "site": site,
+                    "dtype": dtype,
+                    "x_dtype": x_dtype,
+                    "verify_width": None,
+                    "hidden": hidden,
+                    "rows": rows,
+                    "boundary": boundary,
+                    "track": track,
+                    "window_rows": False,
+                    "special": special,
+                }
+            )
+        for batch, (dtype, x_dtype, boundary), wrows, special in itertools.product(
+            requests, VERIFY_SITES, (False, True), (False, True)
+        ):
+            cases.append(
+                {
+                    "schedule": schedule,
+                    "site": "moe",
+                    "dtype": dtype,
+                    "x_dtype": x_dtype,
+                    "verify_width": VERIFY_WIDTH,
+                    "hidden": hidden,
+                    "rows": batch * VERIFY_WIDTH,
+                    "boundary": boundary,
+                    "track": False,
+                    "window_rows": wrows,
+                    "special": special,
+                }
+            )
+    for seed, c in enumerate(cases, start=1):
+        c["seed"] = seed
     return cases
 
 
@@ -530,7 +630,7 @@ STRESS_CALLS = 200
 STRESS_GRID = 4
 
 
-def _stress_rank(rank, tp, init_method, schedule, site, dtype, hidden, rows):
+def _stress_rank(rank, tp, init_method, schedule, site, verify_width, hidden, rows):
     """One rank of a stress run (see the module docstring). Returns failures."""
     import numpy as np
     import torch.distributed as dist
@@ -557,27 +657,35 @@ def _stress_rank(rank, tp, init_method, schedule, site, dtype, hidden, rows):
         hidden=hidden,
         site=site,
         width=WIDTH,
-        dtype=getattr(torch, dtype),
+        verify_width=verify_width,
         ladder=ladder,
     )
+    verify = verify_width is not None
+    if verify:
+        rows -= rows % verify_width
     case = make_case(
         site,
         rows,
         hidden,
         tp,
         boundary=False,
-        track=True,
+        track=not verify,
         special=False,
         seed=17,
-        dtype=getattr(torch, dtype),
+        verify_width=verify_width,
+        window_rows=verify,
         n_steps=STRESS_CALLS,
     )
-    ref_outs, ref_caches = reference_steps(case, site)
+    ref_outs, ref_states = reference_steps(case)
     trk = case["track"]
     weight, safe_idx, cache_mask = (
         case[k].to(dev) for k in ("weight", "safe_idx", "cache_mask")
     )
-    tmask, tidx = trk[0].to(dev), trk[1].to(dev)
+    kw = (
+        {"window_rows": case["window_rows"].to(dev)}
+        if verify
+        else {"track_mask": trk[0].to(dev), "track_indices": trk[1].to(dev)}
+    )
     inputs = [
         (
             parts[rank].to(dev),
@@ -588,6 +696,7 @@ def _stress_rank(rank, tp, init_method, schedule, site, dtype, hidden, rows):
     ]
     outs = torch.empty(STRESS_CALLS, rows, hidden, dtype=torch.bfloat16, device=dev)
     cache = case["cache"].to(dev)
+    window = None if not verify else case["window"].to(dev)
     rng = np.random.default_rng(1000 + rank)
     torch.cuda.synchronize()
     dist.barrier(group=group)
@@ -600,20 +709,21 @@ def _stress_rank(rank, tp, init_method, schedule, site, dtype, hidden, rows):
             cache,
             safe_idx,
             cache_mask,
-            track_mask=tmask,
-            track_indices=tidx,
             attention=att,
             partial=par,
             out=outs[k],
+            window=window,
+            **kw,
         )
     torch.cuda.synchronize()
     fails = []
     bad = [k for k in range(STRESS_CALLS) if not same_bits(outs[k].cpu(), ref_outs[k])]
     if bad:
         fails.append(f"{len(bad)} calls differ, first {bad[0]}")
-    if not same_bits(cache.cpu(), ref_caches[-1]):
-        fails.append("final cache differs")
-    if not (_agree(outs, group) and _agree(cache, group)):
+    state = window if verify else cache
+    if not same_bits(state.cpu(), ref_states[-1]):
+        fails.append("final state differs")
+    if not (_agree(outs, group) and _agree(state, group)):
         fails.append("ranks disagree")
     _teardown([eng], group)
     return fails
@@ -621,15 +731,15 @@ def _stress_rank(rank, tp, init_method, schedule, site, dtype, hidden, rows):
 
 def stress_allreduce_sconv(tp, schedules, hidden, rows):
     df = []
-    for schedule, (site, dtype) in itertools.product(
-        schedules, (("attn", "bfloat16"), ("moe", "float32"))
+    for schedule, (site, verify_width) in itertools.product(
+        schedules, (("attn", None), ("moe", None), ("moe", VERIFY_WIDTH))
     ):
         per_rank = _spawn(
             _stress_rank,
             tp,
             schedule=schedule,
             site=site,
-            dtype=dtype,
+            verify_width=verify_width,
             hidden=hidden,
             rows=rows,
         )
@@ -639,6 +749,7 @@ def stress_allreduce_sconv(tp, schedules, hidden, rows):
                 "tp": tp,
                 "schedule": schedule,
                 "site": site,
+                "verify_width": verify_width,
                 "hidden": hidden,
                 "rows": rows,
                 "calls": STRESS_CALLS,
@@ -648,8 +759,10 @@ def stress_allreduce_sconv(tp, schedules, hidden, rows):
     return pd.DataFrame(df)
 
 
-def test_allreduce_sconv(tp, schedules, hiddens, tokens):
-    per_rank = _spawn(_verify_rank, tp, cases=verify_cases(schedules, hiddens, tokens))
+def test_allreduce_sconv(tp, schedules, hiddens, tokens, requests):
+    per_rank = _spawn(
+        _verify_rank, tp, cases=verify_cases(schedules, hiddens, tokens, requests)
+    )
     df = []
     for i, row in enumerate(per_rank[0]):
         fails = sorted({f for pr in per_rank for f in pr[i]["fails"]})
@@ -671,15 +784,7 @@ def bench_allreduce_sconv(tp, hidden, tokens, reps=20, rounds=5):
     for i, row in enumerate(per_rank[0]):
         us = {f"{n} us": max(pr[i]["us"][n] for pr in per_rank) for n in row["us"]}
         df.append(
-            {
-                "tp": tp,
-                "hidden": hidden,
-                "site": row["site"],
-                "T": row["T"],
-                "bytes": row["bytes"],
-                **us,
-                "variant": row["variant"],
-            }
+            {"tp": tp, "hidden": hidden, "T": row["T"], "bytes": row["bytes"], **us}
         )
     return pd.DataFrame(df)
 
@@ -710,6 +815,13 @@ def main():
     )
     parser.add_argument("--hidden", type=int, nargs="*", default=[2304, 4608])
     parser.add_argument("-m", "--tokens", type=int, nargs="*", default=None)
+    parser.add_argument(
+        "--requests",
+        type=int,
+        nargs="*",
+        default=[1, 3, 9],
+        help=f"verify requests of {VERIFY_WIDTH} rows (verify scenario)",
+    )
     args = parser.parse_args()
     set_start_method("spawn", force=True)
     tps = args.tp or [w for w in (2, 4, 8) if w <= torch.cuda.device_count()]
@@ -717,7 +829,11 @@ def main():
     for tp in tps:
         if args.scenario == "verify":
             df = test_allreduce_sconv(
-                tp, args.schedule, args.hidden, args.tokens or [1, 3, 8, 17]
+                tp,
+                args.schedule,
+                args.hidden,
+                args.tokens or [1, 3, 8, 17],
+                args.requests,
             )
             failed |= bool((df["result"] != "ok").any())
             aiter.logger.info(
@@ -725,7 +841,7 @@ def main():
             )
         elif args.scenario == "stress":
             for hidden in args.hidden:
-                for rows in args.tokens or [17]:
+                for rows in args.tokens or [24]:
                     df = stress_allreduce_sconv(tp, args.schedule, hidden, rows)
                     failed |= bool((df["result"] != "ok").any())
                     aiter.logger.info(
@@ -736,7 +852,7 @@ def main():
         else:
             for hidden in args.hidden:
                 df = bench_allreduce_sconv(
-                    tp, hidden, args.tokens or [1, 2, 4, 8, 16, 32, 64]
+                    tp, hidden, args.tokens or [1, 8, 16, 32, 40, 64, 128, 256, 512]
                 )
                 aiter.logger.info(
                     "allreduce_sconv bench TP%d H=%d:\n%s",
