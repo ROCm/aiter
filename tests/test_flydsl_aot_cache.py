@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL AOT cache (``aiter/ops/flydsl/aot_cache.py``) on the preshuffle GEMM.
+"""FlyDSL AOT cache (``aiter/aot/flydsl/aot_cache.py``) on the preshuffle GEMM.
 
 Each mode runs in a fresh process, because trace cost only shows there:
 
@@ -85,11 +85,11 @@ def run_flydsl(x, w_shuffled, xs, ws, out, tm, tn, tk, sk):
 def child(cases):
     """Run every case once from a cold process; print one JSON line per case,
     then one with the path the cache took."""
+    from aiter.aot.flydsl.aot_cache import _JitKernel
     from aiter.ops.flydsl import (
         flydsl_preshuffle_gemm_a8,  # noqa: F401
         gemm_kernels,
     )
-    from aiter.ops.flydsl.aot_cache import _JitKernel
 
     # Every trace, exported or JIT, goes through flyc.compile: count those.
     traces = 0
