@@ -5282,6 +5282,25 @@ def test_the_default_whole_graph_runs_fnuz_fp8_activations_only():
             assert (WholeGraph().default_params(p) is not None) is runs, q_dtype_a
 
 
+def test_the_default_whole_graph_takes_hip_at_the_v41_shape_as_legacy_does():
+    """Legacy passes the MoE shape to `fused_moe_gfx942.default_config`, which picks
+    hip for 3 to 16 tokens of DeepSeek-V4.1-Flash TP4's shape; v2's default too."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.segments.whole_graph import WholeGraph, flydsl_clamps_by_default
+
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        for token, hip in ((1, False), (4, True), (16, True), (17, False)):
+            args = (token, 5120, 576, 385, 7, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+            args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
+            p = MoeProblem.from_legacy_key(
+                *args, is_shuffled=True, swiglu_limit=10.0, arch=gfx, cu_num=cu_num
+            )
+            assert flydsl_clamps_by_default(p)
+            kernel = WholeGraph().default_params(p).kernel
+            assert kernel.endswith(":hip") is hip, (token, kernel)
+
+
 def test_shape_helpers_moved_verbatim():
     from aiter.moev2 import shapes
     from aiter.moev2.segments import ck
