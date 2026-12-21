@@ -1196,7 +1196,7 @@ const_expr = fx.const_expr
 KCK = 2  # GEMM1 k-steps (of 128) per chunk
 
 
-def bigm_lds(RG, NAB, I, a8=False, h4=False):
+def bigm_lds(RG, NAB, I, a8=False, h4=False, H_as=0):
     """LDS layout (bytes) of one CTA."""
     c = {}
     o = 0
@@ -1213,7 +1213,8 @@ def bigm_lds(RG, NAB, I, a8=False, h4=False):
     rba = (128 if a8 else 64) * kck
     # A codes: [buf][row][rba B], 16 B columns swizzled
     c["LA"] = take(NAB * RG * rba)
-    c["LAS"] = take(NAB * NW * 64 * 4)  # A scales: [buf][wave][lane] words (dma4 order)
+    # A scales: full [RG][H/32] resident in LDS (when H_as > 0) or [buf][wave][lane] dma4 ring
+    c["LAS"] = take(RG * (H_as // 32) if H_as else NAB * NW * 64 * 4)
     c["LRIX"] = take(RG * 4)
     c["LWT"] = take(RG * 4)
     c["SIS"] = (I if h8 else I // 2) + 16
@@ -1254,6 +1255,7 @@ def build_bigm_unit(
     sh8=False,
     a8=False,
     h4=False,
+    as_full=False,
 ):
     """The fused unit device function: unit_body(L, tid, e, r0, rows, rr, rwt, rx, rxs, w1,
     w2, rws1, rws2, r_routes, oob): rows rr / rwt[r0 : r0 + rows] (route index, weight) of expert
@@ -1284,14 +1286,17 @@ def build_bigm_unit(
     assert I % (NW * 32) == 0
     CH1, CH2 = ceildiv(H // 32, 8), ceildiv(I // 32, 8)
     assert KCH % NAB == 0 and KCH % BST == 0 and 1 <= BS2 <= KS2
-    lay = bigm_lds(RG, NAB, I, a8=a8, h4=h4)
+    as_full = bool(as_full) and H % 512 == 0
+    lay = bigm_lds(RG, NAB, I, a8=a8, h4=h4, H_as=H if as_full else 0)
     ISS = lay["ISS"]
     LA, LAS, LRIX, LWT = lay["LA"], lay["LAS"], lay["LRIX"], lay["LWT"]
     SIS, LINT, LINTS = lay["SIS"], lay["LINT"], lay["LINTS"]
     AR = RG // NW  # A rows per wave (DMA)
     assert AR in (16, 32) and 64 % (AR * KCK_U) == 0
     NAJ = AR // RPJ  # dma16 per wave per chunk (RPJ rows x RBA B each)
-    NA = NAJ + 1  # A ops per wave per chunk: dma16s + 1 x dma4 (scales)
+    NA = (
+        NAJ if as_full else NAJ + 1
+    )  # A ops per wave per chunk: dma16s (+ 1 x dma4 if ring)
     # sched barrier mask after the GEMM2 B issue groups (only VMEM is held)
     SCM = 0x38F
     NB2 = 6  # GEMM2 B ops per k-step: 4 tiles + 2 scale words per 64 columns
@@ -1372,9 +1377,10 @@ def build_bigm_unit(
                 tok = lds_ld_i32(L, i32(LRIX) + row * i32(4)) // i32(TOPK)
                 arow.append(tok * i32(KHA) + col * i32(16))
             # scales: lane -> (row w * AR + lane % AR, k-step (lane // AR) % KCK_U)
-            srow = w * i32(AR) + lane % i32(AR)
-            stok = lds_ld_i32(L, i32(LRIX) + srow * i32(4)) // i32(TOPK)
-            soff = stok * i32(H // 32) + ((lane // i32(AR)) % i32(KCK_U)) * i32(4)
+            if const_expr(not as_full):
+                srow = w * i32(AR) + lane % i32(AR)
+                stok = lds_ld_i32(L, i32(LRIX) + srow * i32(4)) // i32(TOPK)
+                soff = stok * i32(H // 32) + ((lane // i32(AR)) % i32(KCK_U)) * i32(4)
 
             def issue_a(c, buf):
                 base = L + i32(LA + buf * RG * RBA)
@@ -1385,12 +1391,13 @@ def build_bigm_unit(
                         arow[j],
                         c * i32(RBA),
                     )
-                dma4(
-                    L + i32(LAS + buf * NW * 256) + w * i32(256),
-                    rxs,
-                    soff,
-                    c * i32(4 * KCK_U),
-                )
+                if const_expr(not as_full):
+                    dma4(
+                        L + i32(LAS + buf * NW * 256) + w * i32(256),
+                        rxs,
+                        soff,
+                        c * i32(4 * KCK_U),
+                    )
 
             # one per-lane base + compile-time offsets (row tile m, k-step, ring buffer) for the A
             # fragment / scale reads (one wave's rows are every row: the swizzle depends on the lane
@@ -1401,7 +1408,10 @@ def build_bigm_unit(
                 L + i32(LA) + l16 * i32(RBA) + ((i32(k * 4) + q4) ^ swz) * i32(16)
                 for k in range(2 if a8 else KCK_U)
             ]
-            sbase = L + i32(LAS) + l16 * i32(4) + q4
+            if const_expr(as_full):
+                sbase = L + i32(LAS) + l16 * i32(H // 32) + q4
+            else:
+                sbase = L + i32(LAS) + l16 * i32(4) + q4
 
             def a_frag_m(buf, m, k):
                 off = buf * RG * RBA + m * 16 * RBA
@@ -1412,7 +1422,10 @@ def build_bigm_unit(
                     )
                 return lds_ld(abase[k], off, V4I, 16)
 
-            def a_scale_m(buf, m, k):
+            def a_scale_m(buf, m, c, k):
+                if const_expr(as_full):
+                    off = m * 16 * (H // 32) + (c * KCK_U + k) * 4
+                    return fx.Int32(lds_ld(sbase, off, T.i8, 1)) & i32(0xFF)
                 wd0 = (m * 16) // AR * 64 + k * AR + (m * 16) % AR
                 return fx.Int32(lds_ld(sbase, buf * NW * 256 + wd0 * 4, T.i8, 1)) & i32(
                     0xFF
@@ -1470,10 +1483,10 @@ def build_bigm_unit(
                 b.append(fx.Int32(bld(rws1, vso, su, T.i32)))
                 return b
 
-            def g1_step(acc, bq, c, k, cur, nbuf, nk):
+            def g1_step(acc, bq, c, k, cur, nbuf, nc, nk):
                 # k-step k of chunk c (compile time) from the fragments cur = (A tiles, scales)
-                # read during the previous step; the next step's (buffer nbuf, k-step nk) read
-                # here, one tile's after each tile's MFMAs (the LDS reads under the MFMAs)
+                # read during the previous step; the next step's (buffer nbuf, chunk nc, k-step nk)
+                # read here, one tile's after each tile's MFMAs (the LDS reads under the MFMAs)
                 sgw, suw = bq[4 * KCK_U], bq[4 * KCK_U + 1]
                 kp = (c * KCK_U + k) % 2  # the global k-step's half of the scale word
                 # (the scale byte picked by the MFMA's opsel: no shift / mask)
@@ -1494,7 +1507,7 @@ def build_bigm_unit(
                             a8=W8,
                         )
                     nafs.append(a_frag_m(nbuf, m, nk))
-                    nsas.append(a_scale_m(nbuf, m, nk))
+                    nsas.append(a_scale_m(nbuf, m, nc, nk))
                     rocdl.sched_mfma(4)
                     rocdl.sched_dsrd(3 if a8 else 2)
                 return acc, (nafs, nsas)
@@ -1544,19 +1557,35 @@ def build_bigm_unit(
                         )
 
             # ---- GEMM1: PASSES x KCH chunks, A ring NAB, B ring BST_ (carried over passes) ----
+            # Resident A-scales (as_full): coalesce-load all RG x (H/32) scale bytes once per
+            # unit before the pass loop instead of scattered 4 B dma4s per chunk and pass.
+            if const_expr(as_full):
+                W_AS = (H // 32) // 16
+                va_s = []
+                for it in range_constexpr(ceildiv(RG * W_AS, NW * 64)):
+                    idx = tid + i32(it * NW * 64)
+                    r_ = fx.min(idx // i32(W_AS), i32(RG - 1))
+                    c_ = idx - (idx // i32(W_AS)) * i32(W_AS)
+                    tok_ = lds_ld_i32(L, i32(LRIX) + r_ * i32(4)) // i32(TOPK)
+                    va_s.append(bld(rxs, tok_ * i32(H // 32) + c_ * i32(16), 0, V4I))
             # Prologue preloads BST_ B chunks and (NAB - 1) A chunks. Drain with wait_vm(0)
             # before the initial gpu.barrier(): LLVM can CSE/hoist B loads ahead of A(0)'s
             # direct-to-LDS dma4, leaving fewer than WAIT1_ newer ops after A(0).
             bpre = [issue_b(i32(0), i32(i)) for i in range_constexpr(BST_)]
             for i in range_constexpr(NAB - 1):
                 issue_a(i32(i), i % NAB)
+            if const_expr(as_full):
+                for it in range_constexpr(ceildiv(RG * W_AS, NW * 64)):
+                    idx = tid + i32(it * NW * 64)
+                    if idx < i32(RG * W_AS):
+                        lds_st(L, i32(LAS) + idx * i32(16), va_s[it], align=16)
             rocdl.sched_barrier(0)
             wait_vm(0)
             gpu.barrier()
             rocdl.sched_barrier(0)
             f0 = (
                 [a_frag_m(0, m, 0) for m in range(MTE)],
-                [a_scale_m(0, m, 0) for m in range(MTE)],
+                [a_scale_m(0, m, 0, 0) for m in range(MTE)],
             )
             NFR = 2 * MTE
             init = [zero] * (4 * MTE) + [v for b in bpre for v in b] + f0[0] + f0[1]
@@ -1587,10 +1616,10 @@ def build_bigm_unit(
                             wait_vm(WAIT1_)
                             gpu.barrier()
                             rocdl.sched_barrier(0)
-                            nbuf, nk = (c + 1) % NAB, 0
+                            nbuf, nc, nk = (c + 1) % NAB, (c + 1) % KCH, 0
                         else:
-                            nbuf, nk = c % NAB, k + 1
-                        acc, cur = g1_step(acc, bq, c, k, cur, nbuf, nk)
+                            nbuf, nc, nk = c % NAB, c, k + 1
+                        acc, cur = g1_step(acc, bq, c, k, cur, nbuf, nc, nk)
                 act_store(acc, p)
                 # (the yield's value binding is FlyDSL's loop-carried form)
                 res = yield (  # noqa: F841

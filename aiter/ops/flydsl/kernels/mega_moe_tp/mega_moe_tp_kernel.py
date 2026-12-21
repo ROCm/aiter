@@ -63,7 +63,7 @@ from .common import (
     wave_red,
 )
 from .communication import build_communication
-from .gemm import build_bigm_unit, build_gemm
+from .gemm import bigm_lds, build_bigm_unit, build_gemm
 from .mega_moe_tp_config import (
     C_BIGM_EPB,
     C_ECNT,
@@ -687,7 +687,6 @@ def compile_bigm_kernel(
     RG = rg  # (one CTA of NW waves per CU)
     K1, NE = K + 1, E + 1
     HV = H // 8  # 16 B (8 bf16) columns of a row
-    P16 = ceildiv(H // 16, NT)  # (YD) 16-column iterations of a row
     # row iterations per thread (the last one partial unless NT | HV)
     PIT = ceildiv(HV, NT)
     # per-expert ctrl / LDS entries (one thread per expert, NEB rounds of NT)
@@ -804,12 +803,23 @@ def compile_bigm_kernel(
     # ~half the bytes over P16 = ceil((H / 16) / NT) column iterations using a compact
     # 16- or 32-row staging tile per wave in LA
     RG_MIN = RG // 2 if HU else RG
-    I8R = (
-        int(_opt("AITER_BIGM_I8R", "0"))
-        and not R8
-        and (NW * 16 * 64 + RG_MIN * (H // 16) <= NAB * RG_MIN * 128)
-    )
+    I8R_REQ = int(_opt("AITER_BIGM_I8R", "0"))
+    I8R_FITS = NW * 16 * 64 + RG_MIN * (H // 16) <= NAB * RG_MIN * 128
+    if I8R_REQ and not R8 and not I8R_FITS:
+        raise ValueError(
+            f"AITER_BIGM_I8R=1 requires LA staging "
+            f"{NW * 16 * 64 + RG_MIN * (H // 16)} B <= {NAB * RG_MIN * 128} B "
+            f"(H={H}, RG_MIN={RG_MIN}, NAB={NAB})"
+        )
+    I8R = bool(I8R_REQ) and not R8 and I8R_FITS
     assert not I8R or not EB
+    # resident A-scales in LDS (coalesced load once per unit vs scattered 4 B dma4 per chunk)
+    AS_FULL = (
+        int(_opt("AITER_BIGM_ASF", "1")) != 0
+        and H % 512 == 0
+        and bigm_lds(RG, NAB, I, a8=a8, h4=H4, H_as=H)["BYTES"] + 128 + 4 * NT
+        <= 160 * 1024
+    )
     lay, unit_body = build_bigm_unit(
         H,
         I,
@@ -827,16 +837,40 @@ def compile_bigm_kernel(
         sh8=sh8,
         a8=a8,
         h4=H4,
+        as_full=AS_FULL,
     )
     if HU:
         bu = (BST, BS2, act, swiglu_limit, R8, (situ_beta, situ_linear_beta))
         rx_ = AUX_SYS if RWT else 0
         lay_h, unit_body_h = build_bigm_unit(
-            H, I, K1, RG // 2, NAB, *bu, rx_, i8r=I8R, sh8=sh8, a8=a8, h4=H4
+            H,
+            I,
+            K1,
+            RG // 2,
+            NAB,
+            *bu,
+            rx_,
+            i8r=I8R,
+            sh8=sh8,
+            a8=a8,
+            h4=H4,
+            as_full=AS_FULL,
         )
         assert lay_h["BYTES"] <= lay["BYTES"]
         _, unit_body_q = build_bigm_unit(
-            H, I, K1, RG, NAB, *bu, rx_, mtc=6, i8r=I8R, sh8=sh8, a8=a8, h4=H4
+            H,
+            I,
+            K1,
+            RG,
+            NAB,
+            *bu,
+            rx_,
+            mtc=6,
+            i8r=I8R,
+            sh8=sh8,
+            a8=a8,
+            h4=H4,
+            as_full=AS_FULL,
         )
     # row-phase / plan scratch after the unit's LDS (also reused ranges)
     LBASE = lay["BYTES"]
@@ -1509,18 +1543,8 @@ def compile_bigm_kernel(
             else:
                 xs0 = o + i0
                 ws0 = B + rank * s + i0
-            ld = [
-                [
-                    bld(
-                        r_xin,
-                        ((xs0 + i32(ii)) * i32(H) + col(tid, kk) * i32(8)) * i32(2),
-                        0,
-                        T.vec(4, T.i32),
-                    )
-                    for kk in range(PIT)
-                ]
-                for ii in range(ZX)
-            ]
+            # process ZX=16 rows in 4-row groups (cuts peak VGPR live range vs preloading
+            # all 16*PIT*4 dwords at once) and skip inactive threads on partial tail kk
             if tid < i32(ZX * K1):
                 rr_ = tid // i32(K1)
                 src = (xs0 + rr_) * i32(K1) + (tid - rr_ * i32(K1))
@@ -1539,40 +1563,73 @@ def compile_bigm_kernel(
                     0,
                     AUX_SYS,
                 )
-            for ii in range_constexpr(ZX):
-                row0 = ws0 + i32(ii)
+
+            def rx_quant_row(row0, raw, p):
+                y = bf16x8_to_f32(raw)
+                if const_expr(a8):
+                    d0, d1, e8 = mxfp8x8(y)
+                    bst(
+                        fx.Vector.from_elements([d0, d1], fx.Int32),
+                        rq,
+                        row0 * i32(H) + p * i32(8),
+                        0,
+                        AUX_SYS,
+                    )
+                else:
+                    am = amax(y)
+                    am = am.maximumf(am.shuffle_xor(i32(1), i32(64)))
+                    am = am.maximumf(am.shuffle_xor(i32(2), i32(64)))
+                    e8, qs = _e8m0_from_amax(am, max_norm=6.0)
+                    bst(
+                        fp4_pack(y, qs),
+                        rq,
+                        row0 * i32(H // 2) + p * i32(4),
+                        0,
+                        AUX_SYS,
+                    )
+                if (lane & i32(3)) == i32(0):
+                    bst(
+                        fx.Int8(e8),
+                        rqs,
+                        row0 * i32(H // 32) + p // i32(4),
+                        0,
+                        AUX_SYS,
+                    )
+
+            RB_G = 4
+            for ig in range_constexpr(ZX // RB_G):
+                i_base = ig * RB_G
                 for kk in range_constexpr(PIT):
-                    p = col(tid, kk)
-                    y = bf16x8_to_f32(ld[ii][kk])
-                    if const_expr(a8):
-                        d0, d1, e8 = mxfp8x8(y)
-                        bst(
-                            fx.Vector.from_elements([d0, d1], fx.Int32),
-                            rq,
-                            row0 * i32(H) + p * i32(8),
-                            0,
-                            AUX_SYS,
-                        )
+                    if const_expr(cpart(kk)):
+                        rem = HV - kk * NT
+                        if tid < i32(rem):
+                            p = tid + i32(kk * NT)
+                            ld = [
+                                bld(
+                                    r_xin,
+                                    ((xs0 + i32(i_base + di)) * i32(H) + p * i32(8))
+                                    * i32(2),
+                                    0,
+                                    T.vec(4, T.i32),
+                                )
+                                for di in range(RB_G)
+                            ]
+                            for di in range_constexpr(RB_G):
+                                rx_quant_row(ws0 + i32(i_base + di), ld[di], p)
                     else:
-                        am = amax(y)
-                        am = am.maximumf(am.shuffle_xor(i32(1), i32(64)))
-                        am = am.maximumf(am.shuffle_xor(i32(2), i32(64)))
-                        e8, qs = _e8m0_from_amax(am, max_norm=6.0)
-                        bst(
-                            fp4_pack(y, qs),
-                            rq,
-                            row0 * i32(H // 2) + p * i32(4),
-                            0,
-                            AUX_SYS,
-                        )
-                    if (lane & i32(3)) == i32(0):
-                        bst(
-                            fx.Int8(e8),
-                            rqs,
-                            row0 * i32(H // 32) + p // i32(4),
-                            0,
-                            AUX_SYS,
-                        )
+                        p = tid + i32(kk * NT)
+                        ld = [
+                            bld(
+                                r_xin,
+                                ((xs0 + i32(i_base + di)) * i32(H) + p * i32(8))
+                                * i32(2),
+                                0,
+                                T.vec(4, T.i32),
+                            )
+                            for di in range(RB_G)
+                        ]
+                        for di in range_constexpr(RB_G):
+                            rx_quant_row(ws0 + i32(i_base + di), ld[di], p)
             done_last(k, P_RB, cnt(P_RB, s))
             if const_expr(not XL):  # (XL: no input gather)
                 sa = s // i32(NSBA)
@@ -2041,7 +2098,9 @@ def compile_bigm_kernel(
             )
 
             def rvalid(ii, t):  # (token ii of the item, slot t) routes to an expert
-                return (vmask >> fx.Int64(ii * K1 + t)) & fx.Int64(1) != fx.Int64(0)
+                return (vmask >> fx.Int64(i32(ii) * i32(K1) + i32(t))) & fx.Int64(
+                    1
+                ) != fx.Int64(0)
 
             nrt_ = i32(tp) * s * i32(K1)
 
@@ -2120,80 +2179,76 @@ def compile_bigm_kernel(
                     else:
                         e_store(bf16x8_to_f32(yb), rd, B + wrow, p, lane)
 
-            # (I8R) int8 route rows: a thread's 16 columns per P16 iteration, one 16 B code
-            # load + one f32 scale (per 64 columns) per route; outer kk loop skips inactive
-            # waves on partial tail iterations and halves register pressure vs bundling all P16
-            def rq_load8_k(ii, c16):
-                rb = (w0 + i32(ii)) * i32(K1)
-                return [
-                    (
-                        bld(rx, (rb + i32(t)) * i32(H) + c16 * i32(16), 0, V4I, CAUX),
-                        bld(
-                            rx,
-                            nrt_ * i32(H)
-                            + ((rb + i32(t)) * i32(H // 64) + c16 // i32(4)) * i32(4),
-                            0,
-                            T.i32,
-                            CAUX,
-                        ),
-                    )
-                    for t in range(K1)
-                ]
+            # (I8R) int8 route rows: flatten (row in 0..ZQ-1, col in 0..C16-1) across all NT
+            # threads (C16 % 16 == 0 keeps 2-lane e_store16 pairs aligned inside one row) with
+            # a sliding route window (RW <= 8) and per-route scale masking.
+            C16 = H // 16
+            RQ_TOT = ZQ * C16
+            RQ_IT = ceildiv(RQ_TOT, NT)
+            RW = min(8, K1)
 
-            def rq_store8_k(ii, ld, c16, live):
-                wrow = w0 + i32(ii)
+            def rq_ld8_one(rb, c16, t):
+                return (
+                    bld(rx, (rb + i32(t)) * i32(H) + c16 * i32(16), 0, V4I, CAUX),
+                    bld(
+                        rx,
+                        nrt_ * i32(H)
+                        + ((rb + i32(t)) * i32(H // 64) + c16 // i32(4)) * i32(4),
+                        0,
+                        T.i32,
+                        CAUX,
+                    ),
+                )
+
+            def rq_run8_one(idx):
+                ii = idx // i32(C16)
+                c16 = idx - ii * i32(C16)
+                wrow = w0 + ii
+                rb = wrow * i32(K1)
+                win = [rq_ld8_one(rb, c16, t) for t in range(RW)]
                 acc = [fx.Float32(0.0)] * 16
                 for t in range_constexpr(K1):
-                    d, sc = ld[t]
+                    if const_expr(t + RW < K1):
+                        win.append(rq_ld8_one(rb, c16, t + RW))
+                    d, sc = win[t]
                     d = fx.Vector(d)
-                    v = []
+                    scf = rvalid(ii, t).select(
+                        fx.Int32(sc).bitcast(fx.Float32), fx.Float32(0.0)
+                    )
                     for q in range_constexpr(4):
-                        v += i8x4_unpack(
-                            fx.Int32(d[q]), fx.Int32(sc).bitcast(fx.Float32)
+                        v = i8x4_unpack(fx.Int32(d[q]), scf)
+                        for u in range_constexpr(4):
+                            acc[4 * q + u] = acc[4 * q + u] + v[u]
+                if own:
+                    for h in range_constexpr(2):
+                        yb = pack_bf16x8(acc[8 * h : 8 * h + 8])
+                        p = c16 * i32(2) + i32(h)
+                        bst(
+                            yb,
+                            r_y,
+                            ((o + wrow - rank * s) * i32(H) + p * i32(8)) * i32(2),
+                            0,
+                            AUX_SYS,
                         )
-                    vt = rvalid(ii, t)
-                    acc = [vt.select(a_ + b_, a_) for a_, b_ in zip(acc, v)]
-                for h in range_constexpr(2):
-                    f8 = acc[8 * h : 8 * h + 8]
-                    yb = pack_bf16x8(f8)
-                    p = c16 * i32(2) + i32(h)
-                    if live:  # noqa: SIM102 - preserve FlyDSL branches
-                        if own:
-                            bst(
-                                yb,
-                                r_y,
-                                ((o + wrow - rank * s) * i32(H) + p * i32(8)) * i32(2),
-                                0,
-                                AUX_SYS,
-                            )
-                if pd != rank:
+                else:
                     fsv = [
                         bf16x8_to_f32(pack_bf16x8(acc[0:8])),
                         bf16x8_to_f32(pack_bf16x8(acc[8:16])),
                     ]
-                    e_store16(fsv, rd, B + wrow, c16, live)
+                    e_store16(fsv, rd, B + wrow, c16, i32(1) == i32(1))
 
             # token pipeline: the next D tokens' loads in flight while one is summed (D = ZQ:
             # every load of the item first)
             D = RQD or ZQ
             if const_expr(I8R):
-                for kk in range_constexpr(P16):
-                    part = H // 16 % NT != 0 and kk == P16 - 1
-                    c16 = tid + i32(kk * NT)
+                for it in range_constexpr(RQ_IT):
+                    part = RQ_TOT % NT != 0 and it == RQ_IT - 1
                     if const_expr(part):
-                        rem = H // 16 - kk * NT
+                        rem = RQ_TOT - it * NT
                         if tid < i32(rem):
-                            rqp = [rq_load8_k(ii, c16) for ii in range(min(D, ZQ))]
-                            for ii in range_constexpr(ZQ):
-                                if const_expr(ii + D < ZQ):
-                                    rqp.append(rq_load8_k(ii + D, c16))
-                                rq_store8_k(ii, rqp[ii], c16, tid < i32(rem))
+                            rq_run8_one(tid + i32(it * NT))
                     else:
-                        rqp = [rq_load8_k(ii, c16) for ii in range(min(D, ZQ))]
-                        for ii in range_constexpr(ZQ):
-                            if const_expr(ii + D < ZQ):
-                                rqp.append(rq_load8_k(ii + D, c16))
-                            rq_store8_k(ii, rqp[ii], c16, i32(1) == i32(1))
+                        rq_run8_one(tid + i32(it * NT))
             else:
                 rqp = [rq_load(ii) for ii in range(min(D, ZQ))]
                 for ii in range_constexpr(ZQ):
@@ -2387,49 +2442,65 @@ def compile_bigm_kernel(
             # put to every peer
             tid, o, s, B, sb, i0, b, rv = rf_head(k, j)
             ryg = rsrc(wp("q"))
+
+            def _uni64(x):
+                lo = uni(fx.Int32(x & fx.Int64(0xFFFFFFFF)))
+                hi = uni(fx.Int32(x >> fx.Int64(32)))
+                return (fx.Int64(hi) << fx.Int64(32)) | (
+                    fx.Int64(lo) & fx.Int64(0xFFFFFFFF)
+                )
+
             if const_expr(YDS):
                 rpeer = [
-                    rsrc(fx.Int64(bld(rpb, i32(p_ * 8), 0, T.i64)) + a["off_q"])
+                    rsrc(_uni64(fx.Int64(bld(rpb, i32(p_ * 8), 0, T.i64)) + a["off_q"]))
                     for p_ in range(tp)
                 ]
-            for ii in range_constexpr(ZQ):
-                i = i0 + i32(ii)
-                lo = ((o + i) * i32(H)) * i32(2)
-                for kk in range_constexpr(PIT):
-                    off = lo + col(tid, kk) * i32(16)
-                    f = y_sum(
-                        bld(r_y, off, 0, T.vec(4, T.i32), CAUX),
-                        lambda src_, i=i, kk=kk: e_ld(
-                            rv, B + i32(src_) * s + i, col(tid, kk)
-                        ),
+
+            # Flatten (row in 0..ZQ-1, col in 0..HV-1) across NT threads (HV % 32 == 0 keeps
+            # 4-lane i8_row_store scale groups within one row) and skip inactive tail waves so
+            # redundant xGMI AUX_SYS peer stores are never emitted.
+            RF_TOT = ZQ * HV
+            RF_IT = ceildiv(RF_TOT, NT)
+
+            def rf_one(idx):
+                ii = idx // i32(HV)
+                p = idx - ii * i32(HV)
+                i = i0 + ii
+                off = ((o + i) * i32(H)) * i32(2) + p * i32(16)
+                f = y_sum(
+                    bld(r_y, off, 0, T.vec(4, T.i32), CAUX),
+                    lambda src_, i=i, p=p: e_ld(rv, B + i32(src_) * s + i, p),
+                )
+                if const_expr(YDS and YG8):
+                    # every rank's q rows (this one's included: rpeer[rank] is ours)
+                    i8_row_store_multi(f, rpeer, rank * m + o + i, p, tid % i32(64))
+                elif const_expr(YDS):
+                    # direct peer bf16 stores into peers' q + own rows straight to yout
+                    v = pack_bf16x8(f)
+                    doff = (rank * m + o + i) * i32(H * 2) + p * i32(16)
+                    bst(v, r_yout, doff, 0)
+                    for p_ in range_constexpr(tp):
+                        if i32(p_) != rank:
+                            bst(v, rpeer[p_], doff, 0, AUX_SYS)
+                elif const_expr(tailq == 3 and YG8):
+                    i8_row_store(f, ryg, rank * m + o + i, p, tid % i32(64))
+                elif const_expr(tailq == 3):
+                    bst(
+                        pack_bf16x8(f),
+                        ryg,
+                        (rank * m + o + i) * i32(H * 2) + p * i32(16),
+                        0,
+                        AUX_SYS,
                     )
-                    if const_expr(YDS and YG8):
-                        # every rank's q rows (this one's included: rpeer[rank] is ours)
-                        i8_row_store_multi(
-                            f, rpeer, rank * m + o + i, col(tid, kk), tid % i32(64)
-                        )
-                    elif const_expr(YDS):
-                        # direct peer bf16 stores into peers' q + own rows straight to yout
-                        v = pack_bf16x8(f)
-                        doff = (rank * m + o + i) * i32(H * 2) + col(tid, kk) * i32(16)
-                        bst(v, r_yout, doff, 0)
-                        for p_ in range_constexpr(tp):
-                            if i32(p_) != rank:
-                                bst(v, rpeer[p_], doff, 0, AUX_SYS)
-                    elif const_expr(tailq == 3 and YG8):
-                        i8_row_store(
-                            f, ryg, rank * m + o + i, col(tid, kk), tid % i32(64)
-                        )
-                    elif const_expr(tailq == 3):
-                        bst(
-                            pack_bf16x8(f),
-                            ryg,
-                            (rank * m + o + i) * i32(H * 2) + col(tid, kk) * i32(16),
-                            0,
-                            AUX_SYS,
-                        )
-                    else:
-                        bst(pack_bf16x8(f), r_yout, off, 0)
+                else:
+                    bst(pack_bf16x8(f), r_yout, off, 0)
+
+            for it in range_constexpr(RF_IT):
+                if const_expr(RF_TOT % NT != 0 and it == RF_IT - 1):
+                    if tid < i32(RF_TOT - it * NT):
+                        rf_one(tid + i32(it * NT))
+                else:
+                    rf_one(tid + i32(it * NT))
             done_last(k, P_RF, cnt(P_RF, s))
             if const_expr(YDS):
                 if done_at(sbc(k, 1, b), sb // i32(ZQ)):  # noqa: SIM102
@@ -2475,54 +2546,9 @@ def compile_bigm_kernel(
             p = r0 // s
             i0 = r0 - p * s
             b = i0 // sb
-            if const_expr(YDS and YDC and not YG8):
-                # own rows were already stored straight to yout in item_rf_y
-                if p != rank:
-                    if tid == i32(0):
-                        fo = ((p * i32(C) + k) * i32(NSB) + b) * i32(4)
-                        fa = wp("qs") + fx.Int64(fo)
-                        want = yflag_v()
-                        t0 = now()
-                        cur = g_ld_sys(fa)
-                        while (cur != want) & alive(t0):
-                            rocdl.s_sleep(2)
-                            cur = g_ld_sys(fa)
-                        if cur != want:
-                            g_st_sys(ca(i32(C_ERR)), i32(1))
-                    gpu.barrier()
-                    rq = rsrc(wp("q"))
-                    lds = []
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                            for h in range_constexpr(2):
-                                lds.append(
-                                    bld(
-                                        rq,
-                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
-                                        * i32(2),
-                                        0,
-                                        V4I,
-                                        CAUX,
-                                    )
-                                )
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                            if tid + i32(kk * NT) < i32(H // 16):
-                                for h in range_constexpr(2):
-                                    bst(
-                                        lds[(ii * P16 + kk) * 2 + h],
-                                        r_yout,
-                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
-                                        * i32(2),
-                                        0,
-                                        0,
-                                    )
-            else:
-                if p == rank:
+
+            def _yd_body(remote_only):
+                if const_expr(not remote_only) and p == rank:
                     wait_at(sbc(k, 1, b), sb // i32(ZQ))
                 elif const_expr(YDS):
                     if tid == i32(0):
@@ -2539,91 +2565,101 @@ def compile_bigm_kernel(
                     gpu.barrier()
                 else:
                     wait_puts_n(QY, k * i32(NSB) + b + i32(1))
+                rq = rsrc(wp("q"))
+                C16 = H // 16
+                YD_TOT = ZQ * C16
+                YD_IT = ceildiv(YD_TOT, NT)
                 if const_expr(YDC):
                     # (YDC) the bf16 rows of rank p's sub-block from q to yout, 16 columns a thread
-                    rq = rsrc(wp("q"))
                     lds = []
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                    for it in range_constexpr(YD_IT):
+                        idx = fx.min(tid + i32(it * NT), i32(YD_TOT - 1))
+                        ii = idx // i32(C16)
+                        c16 = idx - ii * i32(C16)
+                        g = p * m + o + i0 + ii
+                        for h in range_constexpr(2):
+                            lds.append(
+                                bld(
+                                    rq,
+                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
+                                    0,
+                                    V4I,
+                                    CAUX,
+                                )
+                            )
+                    for it in range_constexpr(YD_IT):
+                        idx = tid + i32(it * NT)
+                        if idx < i32(YD_TOT):
+                            ii = idx // i32(C16)
+                            c16 = idx - ii * i32(C16)
+                            g = p * m + o + i0 + ii
                             for h in range_constexpr(2):
-                                lds.append(
+                                bst(
+                                    lds[it * 2 + h],
+                                    r_yout,
+                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
+                                    0,
+                                    0,
+                                )
+                else:
+                    # 16 columns a thread: one 16 B code load + one scale load (the 8-column int8 row
+                    # loads -- 8 B codes + a scale -- were issue-bound, 2 small loads per 8 columns)
+                    lds = []
+                    for it in range_constexpr(YD_IT):
+                        idx = fx.min(tid + i32(it * NT), i32(YD_TOT - 1))
+                        ii = idx // i32(C16)
+                        c16 = idx - ii * i32(C16)
+                        g = p * m + o + i0 + ii
+                        lds.append(
+                            (
+                                fx.Vector(
                                     bld(
                                         rq,
-                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
-                                        * i32(2),
+                                        g * i32(RB) + c16 * i32(16),
                                         0,
                                         V4I,
                                         CAUX,
                                     )
-                                )
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                            if tid + i32(kk * NT) < i32(H // 16):
-                                for h in range_constexpr(2):
-                                    bst(
-                                        lds[(ii * P16 + kk) * 2 + h],
-                                        r_yout,
-                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
-                                        * i32(2),
+                                ),
+                                fx.Int32(
+                                    bld(
+                                        rq,
+                                        g * i32(RB)
+                                        + i32(SCO)
+                                        + (c16 // i32(2)) * i32(4),
                                         0,
-                                        0,
+                                        T.i32,
+                                        CAUX,
                                     )
-                else:
-                    # 16 columns a thread: one 16 B code load + one scale load (the 8-column int8 row
-                    # loads -- 8 B codes + a scale -- were issue-bound, 2 small loads per 8 columns)
-                    rq = rsrc(wp("q"))
-                    lds = []
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                            lds.append(
-                                (
-                                    fx.Vector(
-                                        bld(
-                                            rq,
-                                            g * i32(RB) + c16 * i32(16),
-                                            0,
-                                            V4I,
-                                            CAUX,
-                                        )
-                                    ),
-                                    fx.Int32(
-                                        bld(
-                                            rq,
-                                            g * i32(RB)
-                                            + i32(SCO)
-                                            + (c16 // i32(2)) * i32(4),
-                                            0,
-                                            T.i32,
-                                            CAUX,
-                                        )
-                                    ),
-                                )
+                                ),
                             )
-                    for ii in range_constexpr(ZQ):
-                        g = p * m + o + i0 + i32(ii)
-                        for kk in range_constexpr(P16):
-                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                            d, sc = lds[ii * P16 + kk]
+                        )
+                    for it in range_constexpr(YD_IT):
+                        idx = tid + i32(it * NT)
+                        if idx < i32(YD_TOT):
+                            ii = idx // i32(C16)
+                            c16 = idx - ii * i32(C16)
+                            g = p * m + o + i0 + ii
+                            d, sc = lds[it]
                             scf = sc.bitcast(fx.Float32)
                             v = []
                             for q in range_constexpr(4):
                                 v += i8x4_unpack(fx.Int32(d[q]), scf)
-                            if tid + i32(kk * NT) < i32(H // 16):
-                                for h in range_constexpr(2):
-                                    bst(
-                                        pack_bf16x8(v[8 * h : 8 * h + 8]),
-                                        r_yout,
-                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
-                                        * i32(2),
-                                        0,
-                                        0,
-                                    )
+                            for h in range_constexpr(2):
+                                bst(
+                                    pack_bf16x8(v[8 * h : 8 * h + 8]),
+                                    r_yout,
+                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
+                                    0,
+                                    0,
+                                )
+
+            if const_expr(YDS and YDC and not YG8):
+                # own rows were already stored straight to yout in item_rf_y
+                if p != rank:
+                    _yd_body(True)
+            else:
+                _yd_body(False)
 
         @flyc.jit
         def item_gw():
