@@ -366,6 +366,7 @@ _gemm_mxfp4_preshuffle_gfx1250_repr = make_kernel_repr(
         "TDM_FUSION",
         "REGISTER_STORE",
         "SCALE_MODE",
+        "A_SCALE_SHUFFLED",
         "B2B_WMMA",
     ],
 )
