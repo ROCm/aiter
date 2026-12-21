@@ -35,7 +35,7 @@ from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
 from aiter.ops.flydsl.kernels.fmha_gfx1100 import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.quant import per_tensor_quant
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import benchmark, checkAllclose, get_test_iters, run_perftest
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_REL_ERR = {dtypes.bf16: 8e-2, dtypes.fp16: 7.6e-2}
@@ -108,7 +108,7 @@ def bench_fmha_rdna(dtype, causal, batch, seq_len, num_heads, head_dim):
             # Padded zero keys must not move the output: the production-shape gate.
             assert cos.min().item() > 0.9999, f"{name}: min_cos={cos.min().item():.6f}"
         _, us = run_perftest(fn, num_rotate_args=1)
-        assert us > 0, f"{name}: empty timing"
+        assert get_test_iters() == 1 or us > 0, f"{name}: empty timing"
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
@@ -724,7 +724,7 @@ def bench_fmha_fp8(name, causal):
             assert got_lse.shape == want_shape and got_lse.dtype == torch.float32
             _assert_lse_matches(got_lse, ref_lse)
         _, us = run_perftest(fn, num_rotate_args=1)
-        assert us > 0, f"{tag}: empty timing"
+        assert get_test_iters() == 1 or us > 0, f"{tag}: empty timing"
         ret[f"{tag} us"] = us
         ret[f"{tag} TFLOPS"] = flops / us / 1e6
         ret[f"{tag} TB/s"] = nbytes / us / 1e6
@@ -3544,7 +3544,7 @@ def main():
         ]
     df = pd.DataFrame(rows)
     aiter.logger.info("%s summary (markdown):\n%s", label, df.to_markdown(index=False))
-    aiter.logger.info("PASS: all %s cases; all candidate timings non-zero", label)
+    aiter.logger.info("PASS: all %s cases", label)
 
 
 # Native gfx1201 FMHA op-test.  This intentionally lives in the canonical

@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import copy
+import json
 import multiprocessing as mp
 import os
+import statistics
+import sys
+from contextvars import ContextVar
 from functools import wraps
 
 import numpy as np
@@ -167,6 +171,79 @@ def resolve_multigpu_args(args, gfx: str | None = None, n_gpu: int | None = None
     return [tp for tp in tps if tp >= 2], [aiter_dtypes.d_dtypes[n] for n in names]
 
 
+_benchmark_case = ContextVar("benchmark_case", default=None)
+
+
+def get_test_iters():
+    """Return the CI iteration override, or None for the caller's timing settings."""
+    value = os.environ.get("AITER_TEST_ITERS")
+    if not value:
+        return None
+    try:
+        iters = int(value)
+    except ValueError as exc:
+        raise ValueError("AITER_TEST_ITERS must be a positive integer") from exc
+    if iters < 1:
+        raise ValueError("AITER_TEST_ITERS must be a positive integer")
+    return iters
+
+
+def full_test_matrix():
+    """Whether the run includes the full nightly case matrix."""
+    return os.environ.get("AITER_FULL_MATRIX") == "1"
+
+
+def _log_test_kernels():
+    return os.environ.get("AITER_TEST_LOG_KERNELS") == "1" and get_test_iters() == 1
+
+
+def _kernel_log_arg(value):
+    if isinstance(value, torch.Tensor):
+        return {"shape": list(value.shape), "dtype": str(value.dtype)}
+    if isinstance(value, dict):
+        return {str(key): _kernel_log_arg(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_kernel_log_arg(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _run_correctness_call(func, args, kwargs):
+    if not _log_test_kernels() or not torch.cuda.is_available():
+        return func(*args, **kwargs)
+
+    # Trace only the optional measurement run, around the actual launch.
+    with tpf.profile(
+        activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA]
+    ) as trace:
+        result = func(*args, **kwargs)
+
+    kernels = list(
+        dict.fromkeys(
+            event.name
+            for event in trace.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+        )
+    )
+    pytest_case = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
+    logger.info(
+        "AITER_TEST_KERNEL_HIT %s",
+        json.dumps(
+            {
+                "file": pytest_case.split("::", 1)[0] if pytest_case else sys.argv[0],
+                "case": _benchmark_case.get(),
+                "pytest_case": pytest_case or None,
+                "call": getattr(func, "__qualname__", type(func).__name__),
+                "args": _kernel_log_arg(args),
+                "kwargs": _kernel_log_arg(kwargs),
+                "kernels": kernels,
+            }
+        ),
+    )
+    return result
+
+
 def perftest(
     num_iters=101,
     num_warmup=2,
@@ -177,8 +254,20 @@ def perftest(
     profile_warm_iters=1,
 ):
     def decorator(func):
+        @wraps(func)
         def wrapper(*args, **kwargs):
+            override = get_test_iters()
+            if override == 1:
+                # Retain the result and numeric table schema. NaN means that
+                # latency is unavailable for throughput calculations.
+                return _run_correctness_call(func, args, kwargs), float("nan")
+
+            iters = num_iters if override is None else override
+            warmup = num_warmup if override is None else 0
+            profile_warmup = profile_warm_iters if override is None else 0
             num = num_rotate_args
+            if override is not None and num < 1:
+                num = 1
             if num < 1:
                 gpu_id = torch.cuda.current_device()
                 iter_used_memory, inputSize, _, _ = device_memory_profiling(
@@ -193,18 +282,18 @@ def perftest(
                 )
                 cache_size = max(cache_size, 0)
                 num = int((cache_size + inputSize - 1) // inputSize)
-            num = min(num, num_iters)
+            num = min(num, iters)
 
             rotate_args = [
                 (copy.deepcopy(args), copy.deepcopy(kwargs)) for _ in range(num - 1)
             ] + [(args, kwargs)]
-            run_iters(num_warmup, func, *args, **kwargs)
+            run_iters(warmup, func, *args, **kwargs)
             torch.cuda.synchronize()
             if int(os.environ.get("AITER_LOG_MORE", "0")) or use_cuda_event:
                 latencies = []
                 start_event = torch.cuda.Event(enable_timing=True)
                 end_event = torch.cuda.Event(enable_timing=True)
-                for _ in range(num_iters):
+                for _ in range(iters):
                     start_event.record()
                     data = func(*args, **kwargs)
                     end_event.record()
@@ -222,20 +311,22 @@ def perftest(
                 with_modules=True,
                 # record_shapes=True,
                 on_trace_ready=(
-                    tpf.tensorboard_trace_handler(f"./aiter_logs/gpu_id_{gpu_id}")
+                    tpf.tensorboard_trace_handler(
+                        f"./aiter_logs/gpu_id_{torch.cuda.current_device()}"
+                    )
                     if needTrace
                     else None
                 ),
             ) as prof:
-                data = run_iters_rotate(num_iters, func, rotate_args)
+                data = run_iters_rotate(iters, func, rotate_args)
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-            avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
+            avg = get_trace_perf(prof, iters, warm_iter=profile_warmup)
 
             if testGraph:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    data = run_iters_rotate(num_iters, func, rotate_args)
+                    data = run_iters_rotate(iters, func, rotate_args)
                 with tpf.profile(
                     activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA],
                     profile_memory=True,
@@ -243,7 +334,7 @@ def perftest(
                     with_modules=True,
                 ) as prof:
                     run_iters(1, graph.replay)
-                avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
+                avg = get_trace_perf(prof, iters, warm_iter=profile_warmup)
                 logger.info(f"avg: {avg} us/iter with hipgraph")
 
             if os.environ.get("AITER_SMI_MONITOR", "0") == "1":
@@ -252,8 +343,8 @@ def perftest(
 
                 if testGraph:
                     replay = graph.replay
-                    # One replay contains num_iters calls captured above.
-                    replay_us = avg * num_iters
+                    # One replay contains iters calls captured above.
+                    replay_us = avg * iters
                 else:
                     replay_index = 0
 
@@ -287,7 +378,15 @@ def benchmark():
     def decorator(func):
         def wrapper(*args, **kwargs):
             callargs = log_args(func, *args, **kwargs)
-            if os.environ.get("AITER_SMI_MONITOR", "0") == "1":
+            if _log_test_kernels():
+                token = _benchmark_case.set(
+                    {"name": func.__name__, "args": _kernel_log_arg(callargs)}
+                )
+                try:
+                    ret = func(*args, **kwargs)
+                finally:
+                    _benchmark_case.reset(token)
+            elif get_test_iters() != 1 and os.environ.get("AITER_SMI_MONITOR") == "1":
                 from aiter.smi_monitor import benchmark_call_context
 
                 with benchmark_call_context(func, callargs):
@@ -387,6 +486,48 @@ def run_perftest(
         return func(*args, **kwargs)
 
     return worker(*args, **kwargs)
+
+
+def cuda_graph_time(call, graph_calls=64, samples=21):
+    """Measure steady-state graph replays, returning per-call microseconds."""
+    override = get_test_iters()
+    if override == 1:
+        _run_correctness_call(call, (), {})
+        return {
+            "median_us": float("nan"),
+            "samples_us": [],
+            "graph_calls": 0,
+            "samples": 0,
+        }
+    if override is not None:
+        graph_calls = override
+    for _ in range(10 if override is None else 0):
+        call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(graph_calls):
+            call()
+    # Warm GPU and graph; allocation, compilation and capture are excluded from timing.
+    for _ in range(20 if override is None else 0):
+        graph.replay()
+    torch.cuda.synchronize()
+    timings = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(samples):
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        timings.append(start.elapsed_time(end) * 1000 / graph_calls)
+    del graph
+    return {
+        "median_us": statistics.median(timings),
+        "samples_us": timings,
+        "graph_calls": graph_calls,
+        "samples": samples,
+    }
 
 
 def log_args(func, *args, **kwargs):

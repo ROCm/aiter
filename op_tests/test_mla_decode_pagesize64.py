@@ -42,7 +42,7 @@ import aiter.mla
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.mla import mla_decode_fwd_qh128_asm
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import benchmark, checkAllclose, get_test_iters, run_perftest
 
 torch.set_printoptions(sci_mode=False)
 
@@ -652,32 +652,36 @@ def _page64_decode_calls(case):
 
 def _time_page64_decode(calls):
     """Graph32, 30 samples per format, AB/BA order and a same-format warm graph."""
+    check_only = get_test_iters() == 1
     graphs, outputs, expected = {}, {}, {}
     for name, call in calls.items():
-        for _ in range(8):
+        for _ in range(1 if check_only else 8):
             out, lse = call()
         expected[name] = (out.clone(), lse.clone() if lse is not None else None)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            for _ in range(32):
+            for _ in range(1 if check_only else 32):
                 outputs[name] = call()
         graphs[name] = graph
-        for _ in range(5):
+        for _ in range(1 if check_only else 5):
             graph.replay()
     torch.cuda.synchronize()
-    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    names = list(calls)
-    samples = {name: [] for name in names}
-    for round_id in range(30):
-        for name in names if round_id % 2 == 0 else names[::-1]:
-            graph = graphs[name]
-            graph.replay()
-            start.record()
-            graph.replay()
-            end.record()
-            end.synchronize()
-            samples[name].append(start.elapsed_time(end) * 1000 / 32)
-    for name in names:
+    times = {name: float("nan") for name in calls}
+    if not check_only:
+        names = list(calls)
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        samples = {name: [] for name in names}
+        for round_id in range(30):
+            for name in names if round_id % 2 == 0 else names[::-1]:
+                graph = graphs[name]
+                graph.replay()
+                start.record()
+                graph.replay()
+                end.record()
+                end.synchronize()
+                samples[name].append(start.elapsed_time(end) * 1000 / 32)
+        times = {name: sum(values) / len(values) for name, values in samples.items()}
+    for name in calls:
         for actual, eager in zip(outputs[name], expected[name]):
             if eager is None:
                 assert actual is None
@@ -685,8 +689,9 @@ def _time_page64_decode(calls):
                 assert torch.equal(
                     actual, eager
                 ), f"{name} graph replay differs from eager"
-        aiter.logger.info("%s decode samples (us): %s", name, samples[name])
-    return {name: sum(values) / len(values) for name, values in samples.items()}
+        if not check_only:
+            aiter.logger.info("%s decode samples (us): %s", name, samples[name])
+    return times
 
 
 @benchmark()
@@ -732,7 +737,8 @@ class TestMlaNvfp4Page64:
             call()
         _check_nvfp4_page64_case(case)
         times = _time_page64_decode(calls)
-        assert all(math.isfinite(us) and us > 0 for us in times.values())
+        if get_test_iters() != 1:
+            assert all(math.isfinite(us) and us > 0 for us in times.values())
         _check_nvfp4_page64_case(case)
 
     @pytest.mark.parametrize("init", ["randn", "const0.25"])

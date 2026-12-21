@@ -24,6 +24,7 @@ from aiter.test_common import (
     assertAllclose,
     benchmark,
     checkAllclose,
+    get_test_iters,
     perftest,
     run_perftest,
 )
@@ -509,7 +510,7 @@ def test_compute_switch_penalty(
     _, us_a = run_perftest(fns[0])
     _, us_b = run_perftest(fns[1])
     _, us_ab = run_perftest(alternate)
-    assert us_ab <= SWITCH_RATIO_MAX * (us_a + us_b), (
+    assert get_test_iters() == 1 or us_ab <= SWITCH_RATIO_MAX * (us_a + us_b), (
         f"{kernel_name} then {other_kernel_name}: {us_ab:.1f} us alternating vs "
         f"{us_a:.1f} + {us_b:.1f} us back to back"
     )

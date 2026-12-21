@@ -150,11 +150,14 @@ find csrc/ -name "*.cu" -o -name "*.h" -o -name "*.cpp" | xargs clang-format-18 
 
 ### Running Tests
 
-AITER tests are standalone Python scripts in the `op_tests/` directory:
+The standard runner executes operator tests in `op_tests/` as scripts or under pytest.
 
 ```bash
-# Run all tests using the CI script
-bash .github/scripts/aiter_test.sh
+# Run a standard test with the PR iteration setting
+AITER_TEST_ITERS=1 AITER_TEST=op_tests/test_rmsnorm2d.py bash .github/scripts/aiter_test.sh
+
+# Run a pytest module
+python -m pytest op_tests/test_batched_gemm_zero_m.py
 
 # Run a specific test file directly
 python op_tests/test_rmsnorm2d.py
@@ -169,16 +172,28 @@ python op_tests/triton_tests/normalization/test_rmsnorm.py
 MULTIGPU=TRUE bash .github/scripts/aiter_test.sh
 ```
 
+Standard PR runs set `AITER_TEST_ITERS=1`. Shared timing helpers call the
+operator once and return `NaN` for latency. Leave the variable unset to collect
+timings. Add `AITER_TEST_LOG_KERNELS=1` to a separate correctness run to record
+the GPU kernel names launched inside those helpers.
+
 ### Adding Tests
 
-When adding new features or fixing bugs, include tests. AITER tests are standalone Python scripts:
+Put representative correctness cases for every dispatch path and important
+boundary, fallback, and regression cases in the PR suite. Use
+`aiter.test_common.full_test_matrix()` to extend that suite with supplementary
+shapes, seeds, and other sweeps when `AITER_FULL_MATRIX=1`. When moving coverage,
+record the PR cases that remain and verify that the nightly job runs the moved
+cases. Reuse reference functions in `op_tests/_ref/`.
+
+A standalone operator test can use the following pattern.
 
 ```python
 # op_tests/test_new_operator.py
 import torch
 import argparse
 from aiter.ops import new_operator
-from aiter.test_common import checkAllclose, perftest
+from aiter.test_common import assertAllclose, perftest
 from aiter import dtypes
 
 @perftest()
@@ -192,16 +207,16 @@ def run_aiter(input, param):
     """AITER optimized implementation."""
     return new_operator(input, param)
 
-def test_new_operator(dtype, m, n):
+def test_new_operator(dtype, m, n, param=None):
     """Test operator correctness and performance."""
     input_tensor = torch.randn(m, n, dtype=dtype, device='cuda')
     
     # Run both implementations
-    expected = run_reference(input_tensor, param)
-    output = run_aiter(input_tensor, param)
+    expected, _ = run_reference(input_tensor, param)
+    output, _ = run_aiter(input_tensor, param)
     
     # Check correctness
-    checkAllclose(output, expected, rtol=1e-3, atol=1e-3)
+    assertAllclose(output, expected, rtol=1e-3, atol=1e-3)
     print(f"✓ Test passed for dtype={dtype}, m={m}, n={n}")
 
 if __name__ == "__main__":
@@ -234,7 +249,7 @@ if __name__ == "__main__":
 
 **Key Features:**
 - Use `@perftest()` decorator for performance timing
-- Use `checkAllclose()` for numerical comparison
+- Use `assertAllclose()` or assert on the mismatch ratio returned by `checkAllclose()`
 - Support command-line arguments for flexible testing
 - Print clear pass/fail messages
 

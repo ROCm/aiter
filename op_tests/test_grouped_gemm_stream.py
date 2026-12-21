@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -55,15 +56,18 @@ def test_raw_handle_is_queried_each_time(monkeypatch):
 
 
 def test_missing_private_api_uses_public_fallback(monkeypatch):
-    sentinel = object()
+    seen = []
+
+    def current_stream(device):
+        seen.append(device)
+        return SimpleNamespace(cuda_stream=101 + device)
+
     monkeypatch.setattr(shim, "_get_current_raw_stream", None)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: sentinel)
-    monkeypatch.setattr(
-        torch.cuda,
-        "current_device",
-        lambda: pytest.fail("fallback must delegate device selection to torch"),
-    )
-    assert shim.current_stream_arg() is sentinel
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert _handle(shim.current_stream_arg()) == 102
+    assert _handle(shim.current_stream_arg("cuda:0")) == 101
+    assert seen == [1, 0]
 
 
 def _gpu():

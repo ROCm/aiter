@@ -1174,15 +1174,22 @@ jobs:
       - name: Tests
         timeout-minutes: 120
         env:
-          AITER_MOE_2STAGE_FULL_MATRIX: >-
+          AITER_TEST_ITERS: ${{ github.event_name == 'pull_request' && '1' || '' }}
+          # MI35X runs the existing full MoE matrix on scheduled and manual jobs.
+          AITER_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
-              && 'true' || 'false' }}
+              && '1' || '0' }}
         run: |
           set -ex
+          iteration_env=()
+          if [[ -n "$AITER_TEST_ITERS" ]]; then
+              iteration_env=(-e AITER_TEST_ITERS)
+          fi
           docker exec \
           -w /workspace \
-          -e AITER_MOE_2STAGE_FULL_MATRIX \
+          "${iteration_env[@]}" \
+          -e AITER_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
 
@@ -1621,7 +1628,7 @@ jobs:
 
   tuned_op_bench:
     # Tuned operator perf regression check.
-    # - PR: pull last main baseline CSV, compare current shard's CSV, warn-only
+    # - PR: correctness-only runs normally omit the CSV
     # - push to main / workflow_dispatch: publish current CSV as next baseline
     # Only consumes csv from linux-aiter-mi35x-1 runner to avoid cross-arch noise.
     name: Tuned Op Bench
@@ -1653,7 +1660,11 @@ jobs:
           shopt -s nullglob
           csv_files=(/tmp/logs/*/tuned_op_bench.csv)
           if [[ ${#csv_files[@]} -eq 0 ]]; then
-              echo "::warning::No tuned op benchmark CSV found in any mi35x shard; skipping tuned_op_bench"
+              if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+                  echo "Correctness runs omit tuned operator latency samples."
+              else
+                  echo "::warning::No tuned op benchmark CSV found in any mi35x shard; skipping tuned_op_bench"
+              fi
               echo "found=false" >> "$GITHUB_OUTPUT"
               exit 0
           fi

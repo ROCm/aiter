@@ -27,7 +27,7 @@ import aiter.ops.unified_attention as ua
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.quant import per_tensor_quant
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import benchmark, checkAllclose, get_test_iters, run_perftest
 
 PAGE, H, HKV, D = 64, 64, 4, 128
 FP8_REL_ERR = {dtypes.bf16: 7.7e-2, dtypes.fp16: 7.7e-2}
@@ -300,7 +300,7 @@ def measure(candidates, case, want, query_lens, kv_lens, atol=None):
         got = fn()
         err = compare(want, got, atol, name)
         _, us = run_perftest(fn, num_rotate_args=1)
-        assert us > 0, f"{name}: empty timing"
+        assert get_test_iters() == 1 or us > 0, f"{name}: empty timing"
         compare(want, got, atol, f"{name} after timing")
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6

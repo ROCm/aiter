@@ -68,6 +68,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Set up Python environment
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -80,6 +81,11 @@ jobs:
           python3 -m pytest -q tests/test_heavy_ci_gate.py
           python3 .github/scripts/aiter_test_workflow_selftest.py
           python3 .github/scripts/aiter_heavy_ci_status_selftest.py
+          python3 .github/scripts/op_test_checks_selftest.py
+
+      - name: Check changed operator tests
+        if: github.event_name == 'pull_request'
+        run: python3 .github/scripts/check_op_tests.py HEAD^1
 
   black:
     name: Check Code Style with Black
