@@ -38,6 +38,7 @@ def override_parser_action(
     choices: Iterable[_T] | None = None,
     default: _T | None = None,
     help: str | None = None,
+    metavar: str | None = None,
 ):
     act = parser._option_string_actions[action]
     if default is not None:
@@ -46,6 +47,8 @@ def override_parser_action(
         act.choices = choices
     if help is not None:
         act.help = help
+    if metavar is not None:
+        act.metavar = metavar
 
 
 def get_parser(kernel_name: str) -> argparse.ArgumentParser:
