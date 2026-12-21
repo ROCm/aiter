@@ -23,8 +23,9 @@ DSV4 = (384, 7168, 384, 6)
 OTHER = (32, 2048, 256, 5)
 E, H, N, TOP_K = DSV4
 LIMIT = 10.0
-# Against the reference below, the relative L2 error on gfx950 was at most 1.4e-3 in
-# 40 cases: the FP32 sums have another order, which moves some MXFP8 roundings.
+# Against the reference below, the relative L2 error on gfx950 was at most 2.6e-3 in
+# 120 cases (both shapes, 1 and 2 tokens, three routings, five seeds, two clamps): the
+# FP32 sums have another order, which moves some MXFP8 roundings.
 REL_L2_TOL = 5e-3
 _E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
