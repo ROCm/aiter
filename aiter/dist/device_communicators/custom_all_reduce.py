@@ -3072,11 +3072,14 @@ class CustomAllreduce:
             out = torch.empty_like(inp)
         elif (
             registered_input
+            and out.dtype == inp.dtype
             and not self._is_gfx1250
             and torch.cuda.is_current_stream_capturing()
         ):
             # The old-arch registered path records the output for export at
-            # flush too. gfx1250 reads only its peers' inputs.
+            # flush too. gfx1250 reads only its peers' inputs, and the kernels
+            # into fp32 (an fp32 out of an fp16 / bf16 inp) read no peer's
+            # output.
             self._capture_registered(out)
         assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
         reg_inp = 0 if registered_input else self._pool["input"].data_ptr

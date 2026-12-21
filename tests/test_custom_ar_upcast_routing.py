@@ -4,8 +4,9 @@
 + short convolution. They cover which kernels
 custom_all_reduce(x, out_dtype=fp32) takes above the Lamport one-shot's cap,
 and the copy that a captured input they cannot load in place gets. They also
-cover the archs launch_fused_allreduce_short_conv runs on. No GPU or process
-group is needed: the communicator is a stub and the ops are mocks.
+cover which captured outs are checked for export, and the archs
+launch_fused_allreduce_short_conv runs on. No GPU or process group is needed:
+the communicator is a stub and the ops are mocks.
 """
 
 import re
@@ -222,3 +223,24 @@ def test_upcast_load_bytes_match_the_kernels():
     load = re.search(r"constexpr int kUpcastLoadBytes = kUpcastPack \* (\d+);", src)
     assert pack and load
     assert car._UPCAST_LOAD_BYTES == int(pack[1]) * int(load[1])
+
+
+@pytest.mark.parametrize("out_dtype,checked", [(torch.bfloat16, 1), (torch.float32, 0)])
+def test_registered_capture_checks_out_only_where_peers_read_it(
+    monkeypatch, out_dtype, checked
+):
+    """The registered path exports a same-dtype out at flush (write mode), so
+    it is checked; the kernels into fp32 read no peer's output, so an fp32 out
+    is not."""
+    ca = CustomAllreduce.__new__(CustomAllreduce)
+    ca.disabled = False
+    ca._ptr = 0
+    ca._is_gfx1250 = False
+    outs = []
+    ca._capture_registered = lambda t: outs.append(t) or True
+    ca._ops_all_reduce = lambda *args: None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    inp = torch.zeros(4, 8, dtype=torch.bfloat16)
+    out = torch.empty(4, 8, dtype=out_dtype)
+    ca.all_reduce(inp, out=out, registered_input=True)
+    assert len(outs) == checked and all(t is out for t in outs)
