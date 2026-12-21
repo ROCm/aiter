@@ -469,6 +469,56 @@ def test_decode_rejects_malformed_inputs(name, device):
         assert torch.equal(source.inputs[key], before)
 
 
+def test_decode_rejects_cpu_metadata_before_state_writes(device):
+    source = helpers.decode_case((7, 9), device, context=64)
+    before = helpers.clone_state(source.state)
+    inputs = dict(source.inputs)
+    inputs["group_locs"] = torch.zeros(
+        (source.rows, 4), dtype=torch.int32, device="cpu"
+    )
+    with pytest.raises(ValueError, match="same GPU"):
+        helpers.run_decode(**inputs)
+    for name in helpers.STATE_NAMES:
+        assert torch.equal(source.inputs[name], before[name])
+
+
+@pytest.mark.parametrize("window", helpers.PENDING_RING_WINDOWS)
+def test_prefill_to_decode_unused_ring_graph(window, device):
+    prefill, source = helpers.make_poisoned_ring_transition(window, device)
+    helpers.run_prefill(**prefill.inputs)
+    assert bool((source.inputs["rope_state"][helpers.RING :] == 128).all())
+    source.inputs["compressed"][0].fill_(7)
+    source.state = helpers.clone_state(
+        {name: source.inputs[name] for name in helpers.STATE_NAMES}
+    )
+    q = torch.empty((window, 4, 128), dtype=torch.bfloat16, device=device)
+    helpers.run_decode(**source.inputs, verify=window > 1, q_out=q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = helpers.run_decode(**source.inputs, verify=window > 1, q_out=q)
+    helpers.reset_state(source)
+    oracle_state = source.state
+    # Replay the same graph as zero destinations become valid and the ring wraps.
+    for length in range(5, 13, window):
+        if length != 5:
+            helpers.decode_step(source, (length,))
+        q.fill_(float("nan"))
+        expected = helpers.reference_prep(source.inputs, oracle_state, decode=True)
+        graph.replay()
+        helpers.assert_exact(q, expected.q, "prefill-to-decode graph Q")
+        for name in helpers.STATE_NAMES:
+            assert torch.equal(
+                source.inputs[name].view(torch.uint8),
+                expected.state[name].view(torch.uint8),
+            ), name
+        helpers._check_selection(
+            source, out, q=expected.q, compressed=expected.state["compressed"]
+        )
+        oracle_state = expected.state
+    torch.cuda.synchronize(device)
+    graph.reset()
+
+
 def test_decode_graph_replay(device):
     lengths = (4003, 6, 1023, 2)
     source = helpers.decode_case(lengths, device, padding=2, context=8192)
@@ -1273,6 +1323,7 @@ def main():
         test_topk_output_over_int32_elements,
         test_prefill_rejects_alias,
         test_decode_logits_padding_and_alias,
+        test_decode_rejects_cpu_metadata_before_state_writes,
     ):
         test(device)
     for name in MALFORMED_DECODE:
@@ -1289,6 +1340,8 @@ def main():
         test_prefill_graph_shapes(seq, ext, yarn, device)
     for lengths, window, context in DECODE_WIDE_GRAPH_CASES:
         test_decode_wide_graph(lengths, window, context, device)
+    for window in helpers.PENDING_RING_WINDOWS:
+        test_prefill_to_decode_unused_ring_graph(window, device)
     for window, yarn, graph in itertools.product(
         (1, 2, 3, 4), (False, True), (False, True)
     ):

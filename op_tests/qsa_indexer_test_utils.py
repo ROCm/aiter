@@ -39,6 +39,7 @@ HEADS, DIM, ROTARY, PAGE = 4, 128, 64, 64
 RATIO, TOPK, WIDTH = 4, 512, 2051
 # SGLang's pending ring: slots req * RING + position % RING (a verify window plus the members before it).
 RING = 2 * RATIO
+PENDING_RING_WINDOWS = (1, 2, 3, 4)
 STATE_NAMES = ("key_state", "rope_state", "compressed")
 _SHARED = (
     "qk",
@@ -793,6 +794,30 @@ def make_prep_inputs(mode, rows, context, device=None):
     if mode != "prefill":
         inputs["verify"] = mode == "verify"
     return source, inputs
+
+
+def make_poisoned_ring_transition(window, device):
+    """Four-token prefill and decode inputs sharing an unwritten request ring."""
+    prefill = synthetic((4,), (4,), device)
+    cache = prefill.inputs["cos_sin_cache"]
+    # Poison beyond the declared RoPE view stays within allocated backing storage.
+    guarded = torch.full((256, 64), float("nan"), dtype=cache.dtype, device=device)
+    guarded[: cache.shape[0]].copy_(cache)
+    prefill.inputs["cos_sin_cache"] = guarded[: cache.shape[0]]
+    prefill.inputs["key_state"][RING:].fill_(float("nan"))
+    prefill.inputs["rope_state"][RING:].fill_(128)
+    source = decode_case((5,), device, window=window, context=64)
+    for name in (
+        *STATE_NAMES,
+        "cos_sin_cache",
+        "axis_map",
+        "q_weight",
+        "k_weight",
+        "q_eps",
+        "k_eps",
+    ):
+        source.inputs[name] = prefill.inputs[name]
+    return prefill, source
 
 
 def make_prep_pool_generators(mode, rows, context, capacity, device=None):

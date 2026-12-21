@@ -78,6 +78,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
+                "tests/test_qsa_indexer_host.py" \
                 "tests/test_ar_rmsnorm_routing.py" \
                 "tests/test_flydsl_pull_mxfp8_ready.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
