@@ -1025,6 +1025,9 @@ def include_paths(cuda: bool = False) -> list[str]:
     return paths
 
 
+_DEFAULT_SYSTEM_INCLUDES = frozenset(["/usr/include", "/usr/local/include"])
+
+
 def _rocm_include_paths() -> list[str]:
     rocm_include = _join_rocm_home("include")
     roots = [rocm_include]
@@ -1887,6 +1890,12 @@ def _write_ninja_file_to_build_library(
     common_cflags.append(f"-DTORCH_EXTENSION_NAME={name}")
 
     common_cflags += [f"-I{shlex.quote(include)}" for include in user_includes]
+    # A compiler default such as /usr/include must not be passed with -isystem.
+    # Doing so moves it ahead of the C++ header directory, and libstdc++'s
+    # "#include_next <math.h>" from <cmath> then finds nothing. ROCM_HOME is
+    # /usr on a distribution ROCm install, so every build would fail there.
+    system_includes = [p for p in system_includes if p not in _DEFAULT_SYSTEM_INCLUDES]
+
     common_cflags += [f"-isystem {shlex.quote(include)}" for include in system_includes]
 
     base_cflags = ["-std=c++20"] if IS_WINDOWS else ["-fPIC", "-std=c++20"]
