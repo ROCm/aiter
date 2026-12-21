@@ -3195,6 +3195,34 @@ def test_pa_decode_gfx950_xcd_query_remap_trimmed(
     assert bool(trimmed_key.xcd_query_remap) == remap_trimmed
 
 
+def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
+    """Below D512, windowed three- and four-way splits keep the launch order."""
+    options = {
+        "query_length": 8,
+        "query_group_size": 8,
+        "num_seqs": 16,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "max_context_length": 8192,
+        "sliding_window": 4097,
+    }
+    key, traits = _gfx950_select(monkeypatch, **options)
+    assert key.busy_grid and traits.query_splits == 4 and not key.split_major
+    assert key.xcd_query_remap == 0
+    wide_key, wide_traits = _gfx950_select(
+        monkeypatch,
+        **{
+            **options,
+            "head_dim": 512,
+            "kv_dtype": torch.bfloat16,
+            "query_length": 4,
+            "query_group_size": 16,
+        },
+    )
+    assert wide_key.busy_grid and wide_traits.query_splits > 1
+    assert wide_key.xcd_query_remap == 8
+
+
 @pytest.mark.parametrize(
     "head_dim, kv_dtype, block_size, stream",
     [

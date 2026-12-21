@@ -918,7 +918,10 @@ class PaDecodeSchedule:
         # always remap (page-64 rows ran 0.96-1.00x split alone). A
         # trimmed grid already keeps a task's splits on the XCD of its slot:
         # below D512, three- and four-way splits ran 0.91-0.98x remapped there
-        # (two-way 1.06-1.12x).
+        # (two-way 1.06-1.12x). Below D512 they lose under a sliding window
+        # too (FP8 q8 G8 windows of 2000-4097 tokens and 128-token windows
+        # with sinks: 0.93-0.98x, most with cold KV), so those keep the
+        # launch order.
         xcd_query_remap = 0
         if (
             is_gfx950
@@ -926,7 +929,11 @@ class PaDecodeSchedule:
             and query_splits > 1
             and not split_major
             and not direct_output
-            and (head_dim >= 512 or query_splits == 2 or not trimmed_grid)
+            and (
+                head_dim >= 512
+                or query_splits == 2
+                or (not trimmed_grid and sliding_window == 0)
+            )
             and (
                 query_splits >= 3
                 or head_dim >= 512
