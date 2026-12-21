@@ -641,7 +641,11 @@ def build_batch_prefill(
                             sv = fx.Float32(visible.select(sv, neg_inf))
                         x.append(fx.Float32(sv))
 
-                # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
+                # At FP8 D256 the scheduler can place s_barrier before the
+                # final ds_read_b128 waits. Finish reading K(t) before any
+                # wave overwrites it. gpu.barrier() would also drain the V DMA.
+                if const_expr(kv_dma):
+                    rocdl.s_waitcnt(lgkmcnt=0)
                 wave_barrier()
                 issue_kv(
                     k_lds,
