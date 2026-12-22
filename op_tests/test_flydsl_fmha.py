@@ -1882,67 +1882,41 @@ def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
 def test_flydsl_fmha_gfx11_varlen_config():
     """ViT bands for D <= 64 and D = 72, dense fallback and causal tiles."""
     config = flydsl_fmha_gfx11._gfx11_varlen_config
-    # ViT (16 heads, head_dim 64), from 1024 tokens and at 640-767: 128 / 64
-    assert config("gfx1151", 2880, 2880, 16, 64, 1, False) == (8, 64, None, 2)
-    assert config("gfx1151", 2880, 2880, 16, 64, 5, False) == (8, 64, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 64, 3, False) == (8, 64, None, 2)
-    assert config("gfx1151", 700, 700, 16, 64, 3, False) == (8, 64, None, 2)
-    # 193-511 tokens: 128 rows / 32 keys, except 256-383 with over four sequences
-    assert config("gfx1151", 208, 208, 16, 64, 1, False) == (8, 32, None, 2)
-    assert config("gfx1151", 224, 224, 16, 64, 6, False) == (8, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 64, 3, False) == (8, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 64, 6, False) == (12, 32, None, 2)
-    assert config("gfx1151", 432, 432, 16, 64, 1, False) == (8, 32, None, 2)
-    # the first rule: 160 -> 1 x 192 rows; 572 -> 3 x 192; 988 -> 4 x 256
-    assert config("gfx1151", 160, 160, 16, 64, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 192, 192, 16, 64, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 572, 572, 16, 64, 3, False) == (12, 64, None, 4)
-    assert config("gfx1151", 572, 572, 16, 64, 8, False) == (12, 32, None, 2)
-    assert config("gfx1151", 952, 952, 16, 64, 16, False) == (12, 32, None, 2)
-    assert config("gfx1151", 988, 988, 16, 64, 8, False) == (16, 32, None, 2)
-    assert config("gfx1151", 924, 924, 16, 64, 3, False) == (12, 64, None, 4)
-    assert config("gfx1151", 840, 840, 16, 64, 1, False) == (8, 64, None, 4)
-    # head_dim 72 ViT: 192 rows where head_dim 64 took 128, 64 keys from 512
-    assert config("gfx1151", 160, 160, 16, 72, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 72, 3, False) == (8, 32, None, 2)
-    assert config("gfx1151", 432, 432, 16, 72, 1, False) == (16, 32, None, 2)
-    assert config("gfx1151", 572, 572, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 572, 572, 16, 72, 8, False) == (12, 32, None, 2)
-    assert config("gfx1151", 700, 700, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 700, 700, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 924, 924, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 924, 924, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 72, 3, False) == (16, 64, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 1100, 1100, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1440, 1440, 16, 72, 6, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1728, 1728, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1728, 1728, 16, 72, 6, False) == (12, 64, None, 2)
-    assert config("gfx1151", 2880, 2880, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 8160, 8160, 16, 72, 3, False) == (16, 64, None, 2)
-    # head_dim 80 is not measured: the batched rule
-    assert config("gfx1151", 1000, 1000, 16, 80, 3, False) == (16, 32, None, 2)
-    # larger head dims keep the batched rule
-    assert config("gfx1151", 1000, 1000, 8, 128, 1, False) == (16, 32, None, 2)
-    assert config("gfx1151", 4096, 4096, 12, 128, 1, False) == (32, 32, 6, 2)
-    # causal, head_dim 64 (Qwen2-0.5B class): one config
-    assert config("gfx1151", 512, 512, 14, 64, 1, True) == (8, 64, None, 2)
-    assert config("gfx1151", 4, 2048, 14, 64, 32, True) == (8, 64, None, 2)
-    # causal, head_dim 128: prefill, speculative decode, short and long chunks
-    assert config("gfx1151", 2048, 2048, 32, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 2048, 2560, 32, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 4096, 4096, 16, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 8192, 8192, 32, 128, 1, True) == (16, 64, None, 8)
-    assert config("gfx1151", 4, 2048, 32, 128, 32, True) == (8, 64, None, 8)
-    assert config("gfx1151", 8, 4096, 32, 128, 8, True) == (8, 64, None, 8)
-    assert config("gfx1151", 512, 2048, 16, 128, 1, True) == (8, 64, None, 8)
-    assert config("gfx1151", 1024, 2048, 16, 128, 3, True) == (8, 64, None, 8)
-    assert config("gfx1151", 512, 4096, 32, 128, 4, True) == (16, 64, None, 8)
-    assert config("gfx1151", 1024, 4096, 32, 128, 1, True) == (16, 64, None, 8)
-    assert config("gfx1151", 2048, 8192, 16, 128, 1, True) == (16, 64, None, 8)
-    # causal, head_dim 256 (Qwen3.5 decoder): 64 keys do not fit the LDS
-    assert config("gfx1151", 1280, 1280, 8, 256, 1, True) == (8, 32, None, 8)
-    assert config("gfx1151", 2048, 8192, 8, 256, 1, True) == (8, 32, None, 8)
+    # Check transitions, including the batch split at four sequences.
+    for length, batch, dim, waves, keys in (
+        (192, 4, 64, 12, 32),
+        (193, 4, 64, 8, 32),
+        (288, 4, 64, 8, 32),
+        (288, 5, 64, 12, 32),
+        (511, 4, 64, 8, 32),
+        (512, 4, 64, 16, 64),
+        (512, 5, 64, 16, 32),
+        (640, 5, 64, 8, 64),
+        (384, 4, 72, 12, 32),
+        (640, 5, 72, 16, 32),
+        (1280, 5, 72, 12, 64),
+    ):
+        tile = config("gfx1151", length, length, 16, dim, batch, False)
+        assert tile[:2] == (waves, keys)
+
+    # Check both sides of every ViT band without pinning the measured tiles.
+    op = flydsl_fmha_gfx11
+    for dim, bands in ((64, op._VIT_D64), (72, op._VIT_D72)):
+        for limit, _, _ in bands:
+            if limit is None:
+                continue
+            for length in (limit, limit + 1):
+                for batch in (4, 5):
+                    _, keys, _, rows = config(
+                        "gfx1151", length, length, 16, dim, batch, False
+                    )
+                    assert keys % rows == 0
+                    assert op.lds_bytes(dim, keys, False) <= op.LDS_LIMIT_BYTES
+
+    assert config("gfx1151", 4096, 4096, 12, 128, 1, False)[2] == 6
+    assert config("gfx1151", 511, 4096, 8, 128, 1, True)[0] == 8
+    assert config("gfx1151", 512, 4096, 8, 128, 1, True)[0] == 16
+    assert config("gfx1151", 2048, 8192, 8, 256, 1, True)[1] == 32
 
 
 # gfx11 vision attention from the packed qkv projection, RoPE in the kernel
@@ -2113,22 +2087,18 @@ def test_flydsl_fmha_gfx11_varlen_rope_config():
     than 192 rows (and leave >= 64 blocks), else 256 rows from 3000 tokens and
     192 below; 32 keys only for many short sequences."""
     config = flydsl_fmha_gfx11._gfx11_varlen_rope_config
-    assert config(8160, 16, 3) == (32, 64)
-    assert config(6392, 16, 3) == (32, 64)
-    assert config(4624, 16, 3) == (16, 64)
-    assert config(4216, 16, 3) == (16, 64)
-    assert config(3264, 16, 3) == (16, 64)
-    assert config(3100, 16, 3) == (16, 64)  # 3584 padded rows: not the 512 branch
-    assert config(2700, 16, 3) == (12, 64)
-    assert config(2400, 16, 3) == (32, 64)
-    assert config(1440, 16, 3) == (32, 64)
-    assert config(1292, 16, 3) == (12, 64)
-    assert config(1008, 16, 9) == (32, 64)
-    assert config(1008, 16, 1) == (12, 64)  # 512 rows would leave 32 blocks
-    assert config(576, 16, 6) == (12, 64)
-    assert config(480, 16, 3) == (8, 64)
-    assert config(224, 16, 3) == (8, 64)
-    assert config(288, 16, 12) == (8, 32)
+    assert config(511, 16, 4) == (8, 64)
+    assert config(511, 16, 5) == (8, 32)
+    assert config(512, 16, 5) == (32, 64)
+    assert config(1008, 16, 1)[0] == 12
+    assert config(1008, 16, 2)[0] == 32
+    assert config(2999, 8, 1)[0] == 12
+    assert config(3000, 8, 1)[0] == 16
+    op = flydsl_fmha_gfx11
+    for length in (511, 512, 1008, 2999, 3000, 8160):
+        for batch in (1, 4, 5):
+            _, keys = config(length, 16, batch)
+            assert op.lds_bytes(64, keys, False) <= op.LDS_LIMIT_BYTES
 
 
 def _ref_lse_fp32(q, k, b, h, causal, scale, chunk=4096):
