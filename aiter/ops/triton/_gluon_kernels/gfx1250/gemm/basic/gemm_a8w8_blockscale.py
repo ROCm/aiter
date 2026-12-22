@@ -11,6 +11,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     cga_drop_k,
     cga_slice,
     cga_swap,
+    create_tdm_store_layout,
     depreshuffle_b,
     enable_b2b_wmma,
     make_wmma_layout,
@@ -577,8 +578,8 @@ def gemm_a8w8_blockscale_gfx1250(
         )
         acc = _k_loop_plain(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_a_scale, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, B_PRESHUFFLED, B_K_ELEMS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, EVEN_SPLITS, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
 
-    # The padding interval of the TDM store is the row of the per-CTA tile.
-    tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N // CTAS_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0], cga_c
+    c_elem_bits: gl.constexpr = c_ptr.type.element_ty.primitive_bitwidth
+    tdm_shared_c: gl.constexpr = create_tdm_store_layout(
+        BLOCK_SIZE_M, BLOCK_SIZE_N, CTAS_N, cga_c, c_elem_bits
     )
     store_c_tile(acc, c_ptr + pid_k * stride_ck, M, N, stride_cm, stride_cn, pid_m, pid_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, tdm_shared_c, coalesced_store_layout)  # fmt: skip

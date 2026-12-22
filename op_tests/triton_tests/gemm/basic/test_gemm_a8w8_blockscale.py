@@ -210,18 +210,22 @@ def _gfx1250_base_config(M):
 
 # One key changed at a time from a base config that uses every path's default. With
 # K = 4096, NUM_KSPLIT 5 splits K into 7, 7, 7, 7 and 4 tiles: NUM_BUFFERS 8 runs 7 tiles
-# in every split, 3 more than the last split has. skip_reduce changes the output only
-# with split-K.
+# in every split, 3 more than the last split has. K = 4160 leaves a partial last K tile
+# (the last split is 4.5 tiles). skip_reduce changes the output only with split-K.
 _GFX1250_KEY_CASES = [
     {},
     {"NUM_KSPLIT": 4},
     {"NUM_KSPLIT": 4, "skip_reduce": True},
+    {"NUM_KSPLIT": 4, "BLOCK_SIZE_N": 512},
     {"NUM_KSPLIT": 4, "TDM_FUSION": 1},
     {"NUM_KSPLIT": 4, "TDM_FUSION": 1, "skip_reduce": True},
     {"NUM_KSPLIT": 5, "NUM_BUFFERS": 8},
     {"NUM_KSPLIT": 5, "NUM_BUFFERS": 8, "skip_reduce": True},
     {"NUM_KSPLIT": 5, "NUM_BUFFERS": 8, "TDM_FUSION": 1},
     {"NUM_KSPLIT": 5, "NUM_BUFFERS": 8, "TDM_FUSION": 1, "skip_reduce": True},
+    {"K": 4160},
+    {"K": 4160, "NUM_KSPLIT": 5, "NUM_BUFFERS": 8},
+    {"K": 4160, "NUM_KSPLIT": 5, "NUM_BUFFERS": 8, "TDM_FUSION": 1},
     {"GROUP_SIZE_M": 4},
     {"REGISTER_STORE": 1},
     {"REGISTER_STORE": 2},
@@ -240,8 +244,9 @@ _GFX1250_KEY_CASES = [
 def test_gemm_a8w8_blockscale_gfx1250_keys(shuffle: bool, M: int, keys: dict):
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("The gfx1250 Gluon blockscale kernel requires gfx1250")
-    N, K, dtype = 2048, 4096, torch.bfloat16
+    N, dtype = 2048, torch.bfloat16
     config = dict(_gfx1250_base_config(M), **keys)
+    K = config.pop("K", 4096)
     skip_reduce = config.pop("skip_reduce", False)
     x, weight, weight_shuffled, x_scale, x_scale_shuffled, w_scale, _ = (
         generate_gemm_a8w8_blockscale_inputs(
