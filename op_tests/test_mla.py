@@ -1275,6 +1275,7 @@ def check_opus_flat_supports():
 
 def check_opus_flat_decode():
     """Host planner, opus fp8 32mx4 stage 1 and bf16-partial merge. gfx950 only."""
+    from aiter.ops.opus.mla_flat import NUM_XCD, OpusMlaFlatDecode
 
     def run_case(dec, case, balance):
         case.plan(dec)
@@ -1298,12 +1299,41 @@ def check_opus_flat_decode():
                 not cp_rr,
             )
 
-    for cp_rr in (True, False):
-        nhead, q_len, bs = (96, 5, 16) if cp_rr else (16, 6, 16)
+    # A short CP column shares its KV reads within one XCD. Distribute the
+    # columns across XCDs and balance whole 64-key stage-1 tiles, including tails.
+    dec = OpusMlaFlatDecode(max_batch=8, num_workers=256)
+    for q_len, lens in ((5, [1057]), (8, [1088, 1153] * 4), (8, [1088] * 8)):
+        ctxs = [n * _OF_CP_WORLD for n in lens]
+        run_case(dec, _OfCase(128, q_len, ctxs, True), False)
+        work = np.diff(dec.work_indptr.cpu().numpy())
+        assert work.max() == 1
+        workers = np.flatnonzero(work)
+        assert len(np.unique(workers % NUM_XCD)) == NUM_XCD
+        items = dec.work_info.view(-1, 8)[: len(workers)].cpu().numpy()
+        first = items[items[:, 2] == 0]
+        assert np.ptp((first[:, 5] - first[:, 4] + 63) // 64) <= 1
+
+    # An explicit cap that fits the original plan must still work.
+    small = OpusMlaFlatDecode(max_batch=1, num_workers=256, item_cap=32)
+    run_case(small, _OfCase(128, 8, [1056 * _OF_CP_WORLD], True), False)
+
+    for nhead, q_len, bs, cp_rr in (
+        (96, 5, 16, True),
+        (16, 6, 16, False),
+        (128, 6, 1, True),
+    ):
         dec = _of_decoder()
+        if nhead == 128:
+            # Replay one graph with short, long and generic plans.
+            contexts = [[n * _OF_CP_WORLD] for n in (1057, 12500, 511)]
+        else:
+            contexts = [
+                _of_ctxs(kind, seed=s, bs=bs)
+                for s, kind in ((1, "mixed"), (2, "tail"), (3, "short"))
+            ]
         cases = [
-            _OfCase(nhead, q_len, _of_ctxs(kind, seed=s, bs=bs), cp_rr, seed=s)
-            for s, kind in ((1, "mixed"), (2, "tail"), (3, "short"))
+            _OfCase(nhead, q_len, ctxs, cp_rr, seed=s)
+            for s, ctxs in enumerate(contexts, 1)
         ]
         rows = max(c.cache.shape[0] for c in cases)
         g = _OfCase(nhead, q_len, cases[0].ctxs, cp_rr, seed=1)

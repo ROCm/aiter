@@ -191,10 +191,10 @@ def item_cap_for(
 class OpusMlaFlatDecode:
     """Persistent plan, partial buffers and planner state of the flat-row decode on one device.
 
-    The plan spreads the work over every workgroup. With round-robin CP (``cp_world_size > 1``)
-    the merge loads 4 partials per round trip; without CP the planner lets only an XCD's last
-    workgroup absorb a remainder, and the merge loads 16 partials per round trip, for the few rows
-    and many splits per chunk of a small batch at 12 or 16 heads.
+    With round-robin CP the merge normally loads 4 partials per round trip. On MI355X, up to
+    8 short 128-head requests with 5-8 query tokens share KV tiles within an XCD and spread
+    the pieces across XCDs. A single such request with 8-way CP uses the 16-deep merge, as
+    does non-CP decode. The general planner still handles ragged steps and smaller buffers.
     """
 
     def __init__(
@@ -396,6 +396,14 @@ class OpusMlaFlatDecode:
             lse = torch.empty(
                 q.shape[0], q.shape[1], dtype=torch.float32, device=q.device
             )
+        # Only captured tensor shapes may select the merge: plan() can change KV lengths on replay.
+        deep_reduce = cp_world_size == 1 or (
+            self.num_workers == 256
+            and cp_world_size == 8
+            and qo_indptr.numel() == 2
+            and q.shape[1] == SLOT_ROWS
+            and 5 <= q.shape[0] <= 8
+        )
         opus_mla_decode_flat_fwd(
             q,
             kv.view(-1, kv.shape[-1]),
@@ -416,6 +424,6 @@ class OpusMlaFlatDecode:
             g_kv_indptr,
             cp_world_size,
             cp_rank,
-            cp_world_size == 1,
+            deep_reduce,
         )
         return lse

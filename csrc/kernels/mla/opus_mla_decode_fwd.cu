@@ -338,6 +338,32 @@ struct UnitRange
     int end   = -1;
 };
 
+// MI355X, 128 heads: one worker per query token in a column. Keep at most
+// four columns per XCD (32 workers) and balance the 64-key stage-1 tiles.
+// The cutoffs below are measured in rank-local tokens, not global CP lengths.
+int cp_mtp_columns(const int* kv_indptr, const std::vector<int>& chunks)
+{
+    const int bs = static_cast<int>(chunks.size());
+    if(bs < 1 || bs > 8 || chunks[0] < 5 || chunks[0] > 8)
+        return 0;
+    int longest = 0;
+    for(int b = 0; b < bs; ++b)
+    {
+        const int len = kv_indptr[b + 1] - kv_indptr[b];
+        if(chunks[b] != chunks[0] || len < 768)
+            return 0;
+        longest = std::max(longest, len);
+    }
+    if(longest > (bs == 1 ? 16384 : 1536))
+        return 0;
+    if(bs == 1)
+        return longest <= 1536 ? 8 : 16; // one trip through the deep merge
+    // At one request per XCD the extra partial traffic dominates for short KV.
+    if(bs == 8 && longest <= 1152)
+        return chunks[0] >= 7 ? 1 : 2;
+    return 4;
+}
+
 // balance: only the last worker of an XCD may absorb a remainder of up to one item's cost (see
 // column_end), and every piece is checked to give each of its rows a key.
 //
@@ -407,18 +433,39 @@ int build_plan_default_impl(const int* kv_indptr,
         tiles[b] = (len + kv_tile - 1) / kv_tile;
     }
 
-    std::vector<int> request_order(bs);
-    std::iota(request_order.begin(), request_order.end(), 0);
-    std::stable_sort(request_order.begin(), request_order.end(), [&](int a, int b) {
-        return tiles[a] > tiles[b];
-    });
-
     // per XCD: the requests (or request tile ranges) it owns with all chunks, as tile segments in
     // request order
     std::vector<std::vector<Segment>> xseg(nxcd);
     std::vector<int> xtiles(nxcd, 0);
     std::vector<std::vector<std::array<int, 3>>> owners(nxcd); // {request, first tile, end tile}
+    const int cp_columns =
+        !balance && h == kSlot && nxcd == 8 && nwg == 256 ? cp_mtp_columns(kv_indptr, nch_v) : 0;
+    const bool single_pass = cp_columns > 0 && cp_columns * coff[bs] <= item_cap;
+    if(single_pass)
     {
+        // Cut on stage-1's 64-key boundaries, not the planner's half tiles.
+        // Rounding down leaves the (possibly partial) last tile a full share.
+        constexpr int step = 64 / kKvTile;
+        for(int b = 0; b < bs; ++b)
+        {
+            const int steps = (tiles[b] + step - 1) / step;
+            int begin       = 0;
+            for(int c = 0; c < cp_columns; ++c)
+            {
+                const int end = std::min(tiles[b], (steps * (c + 1) / cp_columns) * step);
+                owners[(c * bs + b) % nxcd].push_back({b, begin, end});
+                begin = end;
+            }
+        }
+    }
+    else
+    {
+        std::vector<int> request_order(bs);
+        std::iota(request_order.begin(), request_order.end(), 0);
+        std::stable_sort(request_order.begin(), request_order.end(), [&](int a, int b) {
+            return tiles[a] > tiles[b];
+        });
+
         std::vector<long long> xcd_load(nxcd, 0);
         for(const int b : request_order)
         {
@@ -480,17 +527,6 @@ int build_plan_default_impl(const int* kv_indptr,
         const int total_tiles                = xtiles[x];
         if(total_tiles == 0)
             continue;
-        // always the most columns the merge can afford: their nch workers read the same KV tiles
-        // together (L2 hits), tail workers do not (fewer columns can price lower here but cost
-        // ~10 points of L2 hit rate). An XCD whose columns are capped leaves its other workers
-        // idle: as tail workers they would cut the same chunks again.
-        int longest = 0;
-        for(const Segment& segment : segments)
-            longest = std::max(longest, tiles[segment.request]);
-        const int most_columns = std::min(wg_per_xcd / nch, total_tiles);
-        const int full_columns = std::min(most_columns, column_cap(total_tiles, longest, balance));
-        const int xcd_workers  = full_columns < most_columns ? full_columns * nch : wg_per_xcd;
-
         auto emit = [&](int worker, int b, int chunk, int tile_begin, int tile_end) {
             const int kv_len      = kv_indptr[b + 1] - kv_indptr[b];
             const int valid_rows  = std::min(slot, nrows_v[b] - chunk * slot);
@@ -506,6 +542,26 @@ int build_plan_default_impl(const int* kv_indptr,
                                       chunk,
                                       tile_begin});
         };
+        if(single_pass)
+        {
+            int worker = x;
+            for(const Segment& s : segments)
+                for(int chunk = 0; chunk < nch; ++chunk, worker += nxcd)
+                    emit(worker, s.request, chunk, s.tile0, s.tile0 + s.end - s.begin);
+            continue;
+        }
+
+        // always the most columns the merge can afford: their nch workers read the same KV tiles
+        // together (L2 hits), tail workers do not (fewer columns can price lower here but cost
+        // ~10 points of L2 hit rate). An XCD whose columns are capped leaves its other workers
+        // idle: as tail workers they would cut the same chunks again.
+        int longest = 0;
+        for(const Segment& segment : segments)
+            longest = std::max(longest, tiles[segment.request]);
+        const int most_columns = std::min(wg_per_xcd / nch, total_tiles);
+        const int full_columns = std::min(most_columns, column_cap(total_tiles, longest, balance));
+        const int xcd_workers  = full_columns < most_columns ? full_columns * nch : wg_per_xcd;
+
         auto add = [&](int worker, int chunk, int lo, int hi) {
             for(const Segment& segment : segments)
             {
@@ -1189,6 +1245,15 @@ int build_plan_ragged(const int* kv_indptr,
                       int* out_items,
                       int* out_units)
 {
+    // Keep the uniform-width schedule identical for scalar and indptr callers.
+    if(bucketed && !balance && h == kSlot && q_indptr && bs > 0 && bs <= 8)
+    {
+        const int width = q_indptr[1] - q_indptr[0];
+        bool uniform    = true;
+        for(int b = 1; b < bs; ++b)
+            uniform = uniform && q_indptr[b + 1] - q_indptr[b] == width;
+        bucketed = !uniform;
+    }
     if(bucketed)
     {
         const int rc = build_plan_bucketed_impl(kv_indptr,
