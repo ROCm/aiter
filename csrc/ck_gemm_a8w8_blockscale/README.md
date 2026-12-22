@@ -26,14 +26,7 @@ Test the performance, modify the test instance in `op_tests/test_gemm_a8w8_block
 `python3 op_tests/test_gemm_a8w8_blockscale.py`
 If you have built gemm_a8w8 kernels before tuning new GEMM shapes, please add `AITER_REBUILD=1` before your test cmd, such as `AITER_REBUILD=1 python3 op_tests/test_gemm_a8w8_blockscale.py`. It will rebuild kernels from `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE`, the default one will be results merged from `aiter/configs/a8w8_blockscale_tuned_gemm.csv` and tuned fmoe csv under `aiter/configs/model_configs/xx_a8w8_blockscale_tuned_gemm_xx.csv`, the merged result is store in `/tmp/aiter_configs/a8w8_blockscale_tuned_gemm.csv`.
 
-## Repeatability and batch invariance
-
-For tuned `splitK=2` or `3` (four or eight K partitions), gfx942 and gfx950
-reduce FP32 partials in partition order and round once. CK fuses the reduction
-into the last workgroup for each tile; CK-Tile launches a separate reduction.
-The ordered paths require a workspace of `4 * (1 << splitK) * M * N` bytes
-that fits in `INT32_MAX`. Unsupported CK launches and oversized workspaces
-retain the original atomic path.
+## Opt-in batch invariance on gfx942
 
 Repeatability at a fixed M does not guarantee the same bits across M: the
 tuner may change both the number of partitions and the MFMA instruction shape.
@@ -43,16 +36,18 @@ For batch-invariant execution on gfx942, pass the flag on the call itself:
 y = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, deterministic=True)
 ```
 
-For plain weights, FP32 128x128 scales and BF16 output, this bypasses
-providers and uses unsplit CK. It starts with the M=1 kernel (the built-in
-default if that lookup misses or selects another backend). On MI300X, the
-validated 16x64x256 tile switches to 32x64x256 above M=144 for (N,K)=(2048,3072)
-and above M=64 for (5120,2048). Both use 16x16 MFMA and the same K order.
-If the tuning table does not contain the expected pair, the decode tile
-stays fixed. The default `deterministic=False` keeps normal M-dependent
-dispatch regardless of PyTorch's global deterministic setting.
+For plain FP8 weights, FP32 128x128 weight scales and BF16 output, this
+bypasses providers and uses CK with `splitK=0`. Two projections select
+their kernels independently of the tuning tables: the 16x64x256 tile switches
+to 32x64x256 above M=144 for (N,K)=(2048,3072) and above M=64 for
+(5120,2048). Both use 16x16 MFMA and the same K order. Other projections
+use the M=1 CK kernel at every M, or the built-in CK default if the M=1
+lookup misses or selects another backend.
 
-Run the split-K and batch-invariance checks without the benchmark sweep:
+The default `deterministic=False` keeps normal M-dependent dispatch
+regardless of PyTorch's global deterministic setting.
+
+Run the batch-invariance checks without the benchmark sweep:
 `python3 op_tests/test_gemm_a8w8_blockscale.py -m`.
 
 ## More Options

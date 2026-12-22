@@ -203,25 +203,32 @@ def test_blockscale_batch_invariant_dispatch(
     assert tuple(calls) == expected
 
 
-@pytest.mark.parametrize(
-    "n,k,threshold,anchor", [(2048, 3072, 144, 192), (5120, 2048, 64, 80)]
-)
-def test_batch_invariant_ck_tiles(monkeypatch, n, k, threshold, anchor):
-    small = gemm_op_a8w8._BLOCKSCALE_CK16
-    large = gemm_op_a8w8._BLOCKSCALE_CK32
-    rows = {
-        1: {"libtype": "ck", "kernelName": small},
-        anchor: {"libtype": "ck", "kernelName": large},
-    }
-    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", lambda m, *args: rows.get(m))
-    select = gemm_op_a8w8._batch_invariant_ck_kernel
-    assert select(threshold, n, k, None) == small
-    assert select(threshold + 1, n, k, None) == large
-    # A custom table must not silently substitute different arithmetic.
-    rows[anchor]["kernelName"] = "other"
-    assert select(2048, n, k, None) == small
-    del rows[anchor]
-    assert select(2048, n, k, None) == small
+@pytest.mark.parametrize("n,k,threshold", [(2048, 3072, 144), (5120, 2048, 64)])
+def test_batch_invariant_ck_tiles(monkeypatch, n, k, threshold):
+    def no_lookup(*args, **kwargs):
+        pytest.fail("batch-invariant tile pair must not depend on tuning rows")
+
+    calls = []
+
+    def ck(x, w, xs, ws, out, *, kernelName, splitK):
+        calls.append((kernelName, splitK))
+        return out
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fnuz)
+    ws = torch.empty(n // 128, k // 128)
+    for m in (1, threshold, threshold + 1):
+        x = torch.empty((m, k), dtype=w.dtype)
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(m, k // 128), ws, deterministic=True
+        )
+    assert calls == [
+        (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK32, 0),
+    ]
 
 
 @pytest.fixture

@@ -160,7 +160,7 @@ using DeviceLegacyGemmHelperF8BlockScale =
 
 // The fused split-K kernels store their FP32 partials through CK's float global
 // buffer stores, the only float global stores in the modules that include this
-// header. On gfx942 and gfx950, where the fused kernel is compiled, use device-scope
+// header. On gfx950, where the fused kernel is compiled, make them device-scope
 // stores (sc1: write-through, coherent across XCDs), so that the workgroup that
 // reduces a tile can read the partials of the others without a release fence
 // (buffer_wbl2, which writes back the whole L2).
@@ -170,7 +170,7 @@ constexpr bool splitk_coherent_store_width(ck::index_t n)
 {
     return n == 1 || n == 2 || n == 4 || n == 8;
 }
-#if defined(__gfx942__) || defined(__gfx950__)
+#if defined(__gfx950__)
 namespace ck {
 constexpr auto kSplitKStoreCoherence =
     AmdBufferCoherenceEnum::DEVICE_NT0 != AmdBufferCoherenceEnum::DefaultCoherence
@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(Gridwise::MaxBlockSize, MinimumOccupancy)
     static_assert(
         splitk_coherent_store_width(Gridwise::CShuffleBlockTransferScalarPerVector_NPerBlock),
         "the FP32 partial stores need a device-scope amd_buffer_store of this width");
-#if defined(__gfx942__) || defined(__gfx950__)
+#if defined(__gfx950__)
     constexpr auto Set = ck::InMemoryDataOperationEnum::Set;
     if constexpr(Gridwise::template IsValidCompilationParameter<Set>())
     {
@@ -383,7 +383,7 @@ auto make_blockscale_argument(torch::Tensor& XQ,
     return std::make_pair(device_gemm, argument);
 }
 
-// On gfx942/gfx950 with KBatch 4, 8 or 16, each batch stores an FP32 partial and the
+// On gfx950 with KBatch 4, 8 or 16, each batch stores an FP32 partial and the
 // last batch to finish a tile adds the partials in batch order
 // (bitwise-reproducible output). Otherwise, and when the fused path has no
 // kernel for this shape (wave32, or pipelines other than v1/v3), GemmInstance

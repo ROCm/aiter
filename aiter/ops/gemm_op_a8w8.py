@@ -1965,31 +1965,26 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
-# MI300X: (N, K) -> (last M using the decode tile, tuned M naming the
-# larger tile). Only this pair was validated with identical FP8 arithmetic:
-# 16x16 MFMA, BK=256, intrawave v1. Never infer compatibility from BM alone.
-_BLOCKSCALE_BM32 = {(2048, 3072): (144, 192), (5120, 2048): (64, 80)}
+# MI300X: (N, K) -> last M using the smaller tile. CK instances 8 and 13
+# share 16x16 MFMA, BK=256 and the intrawave v1 pipeline. Both are built
+# independently of the normal tuning table by ck_gemm_a8w8_blockscale.
+_BLOCKSCALE_BM16_MAX_M = {(2048, 3072): 144, (5120, 2048): 64}
 _BLOCKSCALE_CK16 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
 _BLOCKSCALE_CK32 = "a8w8_blockscale_1x128x128_256x32x64x256_16x16_16x16_2x1_16x16x1_16x16x1_1x32x1x8_8_2x1_intrawave_v1"
 
 
-def _batch_invariant_ck_kernel(m, n, k, tuned_file):
-    decode = get_CKGEMM_config(1, n, k, tuned_file)
+def _batch_invariant_ck_kernel(m: int, n: int, k: int) -> str:
+    threshold = _BLOCKSCALE_BM16_MAX_M.get((n, k))
+    if threshold is not None:
+        return _BLOCKSCALE_CK16 if m <= threshold else _BLOCKSCALE_CK32
+
+    # For other projections use a single CK kernel across all batch sizes.
+    decode = get_CKGEMM_config(
+        1, n, k, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
+    )
     if not decode or decode["libtype"] != "ck":
         return ""  # Built-in CK default at every M.
-    name = decode["kernelName"]
-    rule = _BLOCKSCALE_BM32.get((n, k))
-    if rule and m > rule[0] and name == _BLOCKSCALE_CK16:
-        # Custom tuning tables may not build the larger tile, or may replace
-        # it with a different MFMA/pipeline. Fall back to the decode tile.
-        prefill = get_CKGEMM_config(rule[1], n, k, tuned_file)
-        if (
-            prefill
-            and prefill["libtype"] == "ck"
-            and prefill["kernelName"] == _BLOCKSCALE_CK32
-        ):
-            return _BLOCKSCALE_CK32
-    return name
+    return decode["kernelName"]
 
 
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
@@ -2054,19 +2049,13 @@ def _gemm_a8w8_blockscale_native(
         else:
             assert 0, "asm kernel only support B preshuffle and m >= 16"
 
-    tuned_file = (
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
-        if is_group32
-        else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
-    )
     if (
         deterministic
         and not is_group32
         and dtype == dtypes.bf16
         and get_gfx() == "gfx942"
     ):
-        # Ordered split-K makes a fixed launch repeatable, but changing either
-        # the K partition or the MFMA shape with M can still change a row's bits.
+        # Changing the K partition or MFMA shape with M can change a row's bits.
         return gemm_a8w8_blockscale_ck(
             XQ,
             WQ,
@@ -2074,8 +2063,13 @@ def _gemm_a8w8_blockscale_native(
             w_scale,
             torch.empty((m, n), dtype=dtype, device=XQ.device),
             splitK=0,
-            kernelName=_batch_invariant_ck_kernel(m, n, k, tuned_file),
+            kernelName=_batch_invariant_ck_kernel(m, n, k),
         )
+    tuned_file = (
+        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
+        if is_group32
+        else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
+    )
     config = get_CKGEMM_config(m, n, k, tuned_file)
     if config is not None:
         libtype = config["libtype"]
