@@ -109,6 +109,15 @@ _LAZY_IMPORTS = {
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
+    "Mxfp6MoeConfig": (".mxfp6_moe.policy", "Mxfp6MoeConfig"),
+    "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
+    "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
+    "flydsl_mxfp6_moe": (".mxfp6_moe.op", "flydsl_mxfp6_moe"),
+    "prepare_mxfp6_moe_packed_weights": (
+        ".mxfp6_moe.op",
+        "prepare_mxfp6_moe_packed_weights",
+    ),
+    "prepare_mxfp6_moe_weights": (".mxfp6_moe.op", "prepare_mxfp6_moe_weights"),
     "flydsl_pa_mqa_logits_fp4": (
         ".kernels.mqa_logits.pa_mqa_logits_fp4",
         "flydsl_pa_mqa_logits_fp4",
@@ -311,6 +320,9 @@ __all__ = [
     "Fp4MqaPlan",
     "GateMode",
     "GatherWorkspace",
+    "Mxfp6MoeConfig",
+    "Mxfp6MoeWeights",
+    "Mxfp6StageConfig",
     "OneShotAllReduce",
     "PADecodePlan",
     "PreshuffledA16WFP4Weight",
@@ -341,6 +353,7 @@ __all__ = [
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
+    "flydsl_mxfp6_moe",
     "flydsl_pa_mqa_logits_fp4",
     "flydsl_pa_mqa_logits_fp4_prefill",
     "flydsl_pa_mqa_logits_fp4_rowgroup",
@@ -379,14 +392,22 @@ __all__ = [
     "pa_decode_nhd_max_query_length",
     "plan_pa_decode",
     "prepare_gemm_a16wfp4_weight",
+    "prepare_mxfp6_moe_packed_weights",
+    "prepare_mxfp6_moe_weights",
     "prepare_pa_decode_plan",
     "sparse_pa_nvfp4_decode",
     "sparse_pa_nvfp4_decode_alloc",
     "sparse_pa_nvfp4_prefill",
 ]
 
-_fused_moe_impl_path = "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl"
-register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
+register_fused_moe_impl(
+    "flydsl_gfx942",
+    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+)
+register_fused_moe_impl(
+    "flydsl_gfx942_fp8_blockscale",
+    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
+)
 
 
 def __getattr__(name: str):
