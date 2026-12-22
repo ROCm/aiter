@@ -4069,13 +4069,22 @@ def compile_mega_moe_large_m(
             coefs.append(c_valid[c_k].select(w * rs, fx.Float32(0.0)))
         return coefs
 
-    def _c_store_pe(c_ec, u, c_route, c_coefs, c_gain_rsrc, c_eids, c_valid, c_shared, c_out_rsrc):
-        # The per-expert norm of lane step c_ec + 64 u: c_route(c_k) is route c_k's decoded values.
+    def _c_pe_gains(c_ec, U, c_gain_rsrc, c_eids, c_valid):
+        # Every route's gain columns, issued with its row loads: one gain load at a time in the reduce kept the
+        # wave waiting on each in turn (the token's reduce is one wave's serial chain).
+        return [
+            [_c_expert_gain(c_gain_rsrc, c_valid[c_k].select(c_eids[c_k], fx.Int32(0)), c_ec + fx.Int32(u * 64))
+             for c_k in range_constexpr(C_TOPK)]
+            for u in range_constexpr(U)
+        ]
+
+    def _c_store_pe(c_ec, u, c_route, c_coefs, c_gains, c_shared, c_out_rsrc):
+        # The per-expert norm of lane step c_ec + 64 u: c_route(c_k) is route c_k's decoded values, c_gains its
+        # gain columns.
         c_acc = Vec.filled(4, 0.0, fx.Float32)
         for c_k in range_constexpr(C_TOPK):
             rs, w = c_coefs[c_k]
-            eid = c_valid[c_k].select(c_eids[c_k], fx.Int32(0))
-            y = c_route(c_k) * rs * _c_expert_gain(c_gain_rsrc, eid, c_ec + fx.Int32(u * 64))
+            y = c_route(c_k) * rs * c_gains[c_k]
             c_acc = c_acc + y.to(fx.BFloat16).to(fx.Float32) * w
         _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc)
 
@@ -4094,12 +4103,13 @@ def compile_mega_moe_large_m(
                 sc_b = buffer_load(c_srsrcs[c_k], (c_ec + fx.Int32(u * 64)) // fx.Int32(8), vec_width=1,
                     dtype=T.i8, mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
                 sc_raw[u].append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
+        c_gains = _c_pe_gains(c_ec, U, c_gain_rsrc, c_eids, c_valid) if C_NORM_PE else None
         c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
             if const_expr(C_NORM_PE):
                 _c_store_pe(c_ec, u, lambda c_k: _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]),
-                    c_coefs, c_gain_rsrc, c_eids, c_valid, c_shared, c_out_rsrc)
+                    c_coefs, c_gains[u], c_shared, c_out_rsrc)
                 continue
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
@@ -4161,12 +4171,13 @@ def compile_mega_moe_large_m(
         vals = [[buffer_load(c_rsrcs[c_k], c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, cache_modifier=C_LOAD_CACHE,
             **({"soffset_bytes": u * 512} if u > 0 else {})) for c_k in range_constexpr(C_TOPK)]
             for u in range_constexpr(U)]
+        c_gains = _c_pe_gains(c_ec, U, c_gain_rsrc, c_eids, c_valid) if C_NORM_PE else None
         c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
             if const_expr(C_NORM_PE):
-                _c_store_pe(c_ec, u, lambda c_k: _c_bf16(vals[u][c_k], c_valid[c_k]), c_coefs, c_gain_rsrc, c_eids,
-                    c_valid, c_shared, c_out_rsrc)
+                _c_store_pe(c_ec, u, lambda c_k: _c_bf16(vals[u][c_k], c_valid[c_k]), c_coefs, c_gains[u], c_shared,
+                    c_out_rsrc)
                 continue
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
