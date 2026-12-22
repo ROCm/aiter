@@ -1117,18 +1117,23 @@ def _matmul_mxfp4_repacked(
             lds_barrier()
         publish_stage(_lds_slot(slot_tile, LDS_BUFFERS), decoded_next_b)
 
+    # With an odd wave count the B owner boundary splits a wave. On
+    # gfx1151 with FlyDSL 0.6.0 the single-step loop can publish invalid
+    # values from that wave. Pair the steps and peel any remaining stage.
+    half_wave_owner = B_CHANNEL_OWNER and GROUP_TILE_N % 32 != 0
+    loop_unroll = 2 if half_wave_owner and K_UNROLL == 1 else K_UNROLL
     last_tile = tiles_per_split - 1
-    full_groups, tail_stages = divmod(last_tile, K_UNROLL)
+    full_groups, tail_stages = divmod(last_tile, loop_unroll)
     for group_k in range(full_groups):
-        for step in fx.range_constexpr(K_UNROLL):
-            relative_tile = group_k * K_UNROLL + step + 1
-            if fx.const_expr(K_UNROLL % LDS_BUFFERS == 0):
+        for step in fx.range_constexpr(loop_unroll):
+            relative_tile = group_k * loop_unroll + step + 1
+            if fx.const_expr(loop_unroll % LDS_BUFFERS == 0):
                 # Each group repeats the same slot cycle with constant offsets.
                 advance(relative_tile, step + 1)
             else:
                 advance(relative_tile, relative_tile)
     for tail in fx.range_constexpr(tail_stages):
-        relative_tile = full_groups * K_UNROLL + tail + 1
+        relative_tile = full_groups * loop_unroll + tail + 1
         advance(relative_tile, relative_tile)
     compute_stage(_lds_slot(last_tile, LDS_BUFFERS))
     lds_barrier()

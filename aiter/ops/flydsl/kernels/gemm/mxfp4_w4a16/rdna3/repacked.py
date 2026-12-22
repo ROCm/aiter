@@ -30,6 +30,18 @@ from .common import (
 from .compact_partials import reduce_tiny_m_partials
 
 
+def _checked_bf16_tables(scale, select_bias):
+    # Merge just four table words across the branch. The lane can then
+    # unpack every word for this channel with the same byte permutations.
+    normal = (scale >= 2) & (scale <= 252)
+    lookup = scf.IfOp(normal.ir_value(), [fx.Uint32.ir_type] * 4, has_else=True)
+    with ir.InsertionPoint(lookup.then_block):
+        scf.yield_([v.ir_value() for v in _bf16_tables(scale, select_bias)])
+    with ir.InsertionPoint(lookup.else_block):
+        scf.yield_([v.ir_value() for v in _register_bf16_tables(scale)])
+    return tuple(fx.Uint32(v) for v in lookup.results)
+
+
 @flyc.kernel
 def _matmul_mxfp4_repacked(
     a: fx.Tensor,
@@ -134,6 +146,12 @@ def _matmul_mxfp4_repacked(
         )
     REAL_K_STAGES = fx.ceildiv(k, STAGE_K).value
     HAS_EMPTY_K_STAGES = REAL_K_STAGES % SPLIT_K != 0
+    # For full K32 stages, issue each half of the next A load after its
+    # current WMMA fragment is consumed. Empty stages still need load_stage.
+    STAGGER_A = (
+        FENCE_STAGE_LOADS and LEFT_IN_REGISTERS and SHARED_LDS_SCALE_TABLE
+        and STAGE_K == 32 and not HAS_EMPTY_K_STAGES
+    )
     HAS_K_TAIL = k % STAGE_K != 0
     HAS_N_TAIL = n % BLOCK_N != 0
     if fx.const_expr(FIXED_STAGING):
@@ -700,14 +718,11 @@ def _matmul_mxfp4_repacked(
                 local_channel, word_in_row = _word_coordinates(word, GROUP_TILE_N)
                 first_k = stage_first_k + word_in_row * 8
                 b_packed_staging_fragment[slot] = load_b_packed_word(local_channel, first_k, hot_b)
-                if fx.const_expr(SHARED_LDS_SCALE_TABLE and STAGE_K == 16 and GROUP_TILE_N == 2 * THREADS_PER_GROUP):
-                    if fx.const_expr(slot < 2):
-                        b_scale_staging_fragment[slot] = load_b_scale(local_channel, first_k, hot_b)
-                elif fx.const_expr(SHARED_LDS_SCALE_TABLE):
-                    if fx.const_expr(slot == 0):
-                        b_scale_staging_fragment[0] = load_b_scale(local_channel, first_k, hot_b)
-                else:
+                # With shared scales the first word of each channel supplies
+                # the scale for all its remaining words in the stage.
+                if fx.const_expr(not SHARED_LDS_SCALE_TABLE or slot < GROUP_TILE_N // THREADS_PER_GROUP):
                     b_scale_staging_fragment[slot] = load_b_scale(local_channel, first_k, hot_b)
+
         def load_nonempty_stage(tile_k, hot_b):
             a_block_view = fx.slice(a_block_tiles, (None, None, block_row, tile_k))
             a_group_tiles = fx.flat_divide(a_block_view, (GROUP_TILE_M, STAGE_K))
@@ -856,6 +871,25 @@ def _matmul_mxfp4_repacked(
                             b_compute_fragment[
                                 (local_k % MMA_K, column_slot, local_k // MMA_K)
                             ] = values[value_id]
+
+    if fx.const_expr(SHARED_LDS_SCALE_TABLE):
+        CHANNELS_PER_LANE = GROUP_TILE_N // THREADS_PER_GROUP
+
+        def publish_channel(buffer_slot, channel, scale, tables):
+            for kword in fx.range_constexpr(STAGE_K // 8):
+                slot = channel + CHANNELS_PER_LANE * kword
+                word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
+                packed = fx.Uint32(b_packed_staging_fragment[slot])
+                fragment = fx.make_rmem_tensor(8, fx.BFloat16)
+                if fx.const_expr(tables is None):
+                    values = _decode_edge_word(packed, scale)
+                    for value_id in fx.range_constexpr(8):
+                        fragment[value_id] = values[value_id]
+                else:
+                    fragment.store(_decode_bf16_word(packed, tables))
+                destination = _slot_view(b_stage_word_view(word), buffer_slot, B_SLOT_STRIDE)
+                fx.copy(copy_128b, fragment, destination)
+
     def publish_b_to_lds(buffer_slot):
         if fx.const_expr(FIXED_STAGING):
             for slot in fx.range_constexpr(WORDS_PER_THREAD):
@@ -869,53 +903,21 @@ def _matmul_mxfp4_repacked(
                 )
                 fx.copy(copy_128b, b_decoded_fragment, b_lds_destination)
         else:
-            if fx.const_expr(SHARED_LDS_SCALE_TABLE and STAGE_K == 16 and GROUP_TILE_N == 2 * THREADS_PER_GROUP):
-                assert WORDS_PER_THREAD == 4 and GROUP_TILE_N == 2 * THREADS_PER_GROUP and STAGE_K == 16
-                for channel_half in fx.range_constexpr(2):
-                    scale = fx.Uint8(b_scale_staging_fragment[channel_half]).to(fx.Int32)
-                    normal_scale = (scale >= 2) & (scale <= 252)
-                    decode = scf.IfOp(normal_scale.ir_value(), [], has_else=True)
-                    with ir.InsertionPoint(decode.then_block):
-                        tables = _bf16_tables(scale)
-                        for kword in fx.range_constexpr(2):
-                            slot = channel_half + 2 * kword
-                            word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
-                            fragment = fx.make_rmem_tensor(8, fx.BFloat16)
-                            fragment.store(_decode_bf16_word(fx.Uint32(b_packed_staging_fragment[slot]), tables))
-                            fx.copy(copy_128b, fragment, _slot_view(b_stage_word_view(word), buffer_slot, B_SLOT_STRIDE))
-                        scf.yield_([])
-                    with ir.InsertionPoint(decode.else_block):
-                        for kword in fx.range_constexpr(2):
-                            slot = channel_half + 2 * kword
-                            word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
-                            fragment = fx.make_rmem_tensor(8, fx.BFloat16)
-                            values = _decode_edge_word(fx.Uint32(b_packed_staging_fragment[slot]), scale)
-                            for value_id in fx.range_constexpr(8):
-                                fragment[value_id] = values[value_id]
-                            fx.copy(copy_128b, fragment, _slot_view(b_stage_word_view(word), buffer_slot, B_SLOT_STRIDE))
-                        scf.yield_([])
-            elif fx.const_expr(SHARED_LDS_SCALE_TABLE):
-                assert WORDS_PER_THREAD == 4 and GROUP_TILE_N == THREADS_PER_GROUP and STAGE_K == 32
-                scale = fx.Uint8(b_scale_staging_fragment[0]).to(fx.Int32)
-                normal_scale = (scale >= 2) & (scale <= 252)
-                decode = scf.IfOp(normal_scale.ir_value(), [], has_else=True)
-                with ir.InsertionPoint(decode.then_block):
-                    tables = _bf16_tables(scale)
-                    for slot in fx.range_constexpr(4):
-                        word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
-                        fragment = fx.make_rmem_tensor(8, fx.BFloat16)
-                        fragment.store(_decode_bf16_word(fx.Uint32(b_packed_staging_fragment[slot]), tables))
-                        fx.copy(copy_128b, fragment, _slot_view(b_stage_word_view(word), buffer_slot, B_SLOT_STRIDE))
-                    scf.yield_([])
-                with ir.InsertionPoint(decode.else_block):
-                    for slot in fx.range_constexpr(4):
-                        word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
-                        fragment = fx.make_rmem_tensor(8, fx.BFloat16)
-                        values = _decode_edge_word(fx.Uint32(b_packed_staging_fragment[slot]), scale)
-                        for value_id in fx.range_constexpr(8):
-                            fragment[value_id] = values[value_id]
-                        fx.copy(copy_128b, fragment, _slot_view(b_stage_word_view(word), buffer_slot, B_SLOT_STRIDE))
-                    scf.yield_([])
+            if fx.const_expr(SHARED_LDS_SCALE_TABLE):
+                for channel in fx.range_constexpr(CHANNELS_PER_LANE):
+                    scale = fx.Uint8(b_scale_staging_fragment[channel]).to(fx.Int32)
+                    if fx.const_expr(HOIST_B_SCALE_GUARD):
+                        tables = _checked_bf16_tables(scale, SPLIT_K == 2 and STAGE_K == 32)
+                        publish_channel(buffer_slot, channel, scale, tables)
+                    else:
+                        normal = (scale >= 2) & (scale <= 252)
+                        decode = scf.IfOp(normal.ir_value(), [], has_else=True)
+                        with ir.InsertionPoint(decode.then_block):
+                            publish_channel(buffer_slot, channel, scale, _bf16_tables(scale))
+                            scf.yield_([])
+                        with ir.InsertionPoint(decode.else_block):
+                            publish_channel(buffer_slot, channel, scale, None)
+                            scf.yield_([])
             else:
                 for slot in fx.range_constexpr(WORDS_PER_THREAD):
                     word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
@@ -979,7 +981,23 @@ def _matmul_mxfp4_repacked(
                 fx.copy(copy_16b, a_source, a_r_destination)
                 fx.copy(copy_16b, b_source, b_r_destination)
                 fx.gemm(mma_atom, c_accum, a_r_tile, b_r_tile, c_accum)
-    def compute_stage(buffer_slot):
+    if fx.const_expr(STAGGER_A):
+        a_next = fx.flat_divide(
+            a_staging_fragment, (MMA_K, GROUP_TILE_M // (MMA_M * WAVES_M), 1)
+        )
+
+        def load_next_a(tile_k, inner_k):
+            block = fx.slice(a_block_tiles, (None, None, block_row, tile_k))
+            chunks = fx.flat_divide(block, (GROUP_TILE_M, MMA_K))
+            chunk = fx.slice(chunks, (None, None, group_row, inner_k))
+            destination = fx.slice(a_next, (None, None, None, 0, 0, inner_k))
+            fx.copy(
+                a_gmem_load,
+                a_global_thread_copy.partition_S(chunk),
+                a_global_thread_copy.retile(destination),
+            )
+
+    def compute_stage(buffer_slot, next_tile=None):
         if fx.const_expr(FIXED_STAGING):
             if fx.const_expr(LAST_SPLIT_PARTIAL_BYPASS):
                 if fx.const_expr(not RIGHT_IN_REGISTERS):
@@ -1026,8 +1044,14 @@ def _matmul_mxfp4_repacked(
                     b_mma_view = fx.slice(b_slot_tiled, (None, None, 0, inner_k))
                     b_source = b_lds2reg_thread_copy.partition_S(b_mma_view)
                 fx.copy(copy_16b, a_source, a_r_destination)
+                if fx.const_expr(STAGGER_A and next_tile is not None):
+                    load_next_a(next_tile, inner_k)
                 fx.copy(copy_16b, b_source, b_r_destination)
                 fx.gemm(mma_atom, c_accum, a_r_tile, b_r_tile, c_accum)
+                if fx.const_expr(STAGGER_A):
+                    # fx.copy has no scheduling fence. Keep the two K16
+                    # loads apart so the entire next tile is never live here.
+                    fx.rocdl.sched_barrier(0)
 
     tiles_per_split = fx.ceildiv(k, STAGE_K * SPLIT_K).value
     initial_tile_k = split_id * tiles_per_split
@@ -1071,11 +1095,16 @@ def _matmul_mxfp4_repacked(
     else:
         def advance(relative_tile, slot_tile, phase):
             # The unroll contains a whole cache-hint period, so no runtime branch is needed.
-            load_stage(initial_tile_k + relative_tile, phase % RIGHT_CACHE_PHASE_LENGTH < RIGHT_CACHE_HOT_STAGES)
+            next_tile = initial_tile_k + relative_tile
+            hot_b = phase % RIGHT_CACHE_PHASE_LENGTH < RIGHT_CACHE_HOT_STAGES
+            if fx.const_expr(STAGGER_A):
+                prefetch_b_for_lds(next_tile * STAGE_K, hot_b)
+            else:
+                load_stage(next_tile, hot_b)
             if fx.const_expr(FENCE_STAGE_LOADS):
                 # Bound the overlap of prefetched values and the live WMMA fragments.
                 fx.rocdl.sched_barrier(0)
-            compute_stage(_lds_slot(slot_tile - 1, LDS_BUFFERS))
+            compute_stage(_lds_slot(slot_tile - 1, LDS_BUFFERS), next_tile)
             if fx.const_expr(LDS_BUFFERS == 1):
                 # Every wave must finish reading before publication reuses this slot.
                 lds_barrier()
@@ -1426,7 +1455,7 @@ def _matmul_mxfp4_repacked(
                     for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
                         c_accum[slot] = c_accum[slot] + partial_registers[slot]
                 store_output()
-        elif SPLIT_K == 1:
+        elif fx.const_expr(SPLIT_K == 1):
             store_output()
         elif fx.const_expr(COMPACT_MODE == 3):
             reduce_tiny_m_partials(
@@ -1471,9 +1500,9 @@ def _matmul_mxfp4_repacked(
             finalizer = scf.IfOp(last_arrival.ir_value(), [], has_else=False)
             with ir.InsertionPoint(finalizer.then_block):
                 # No polling: only the last thread for these output slots reduces.
-                c_accum.fill(0)
                 partial_registers = fx.make_fragment_like(c_accum)
                 if fx.const_expr(TWO_ACCUMULATOR_REDUCTION):
+                    c_accum.fill(0)
                     alternate_accum = fx.make_fragment_like(c_accum)
                     alternate_accum.fill(0)
                     for part in fx.range_constexpr(SPLIT_K):
@@ -1492,7 +1521,24 @@ def _matmul_mxfp4_repacked(
                                 alternate_accum[slot] = alternate_accum[slot] + partial_registers[slot]
                     for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
                         c_accum[slot] = c_accum[slot] + alternate_accum[slot]
+                elif fx.const_expr(STAGGER_A and SPLIT_K == 2 and ACCUMULATOR_VALUES == 128):
+                    # The last arrival still owns its contribution. Read its
+                    # peer in physical register order, just as partial_view
+                    # stored it. WMMA's logical M and N axes are transposed.
+                    flat_c = fx.make_view(fx.get_iter(c_accum), fx.make_layout(128, 1))
+                    peer = (flat_group_id * 2 + (1 - split_id)) * tile_values + thread_offset
+                    for half in fx.range_constexpr(2):
+                        first = half * 64
+                        src = fx.make_view(fx.get_iter(partials) + peer + first, fx.make_layout(64, 1))
+                        other = fx.make_rmem_tensor(64, fx.Float32)
+                        fx.copy(copy_128b_f32, src, other)
+                        for slot in fx.range_constexpr(64):
+                            flat_c[first + slot] = flat_c[first + slot] + other[slot]
+                        # Without an instruction fence LLVM hoists both loads
+                        # and spills 16 bytes per lane on gfx1151.
+                        fx.rocdl.sched_barrier(0)
                 else:
+                    c_accum.fill(0)
                     for part in fx.range_constexpr(SPLIT_K):
                         source_offset = (
                             flat_group_id * SPLIT_K + part

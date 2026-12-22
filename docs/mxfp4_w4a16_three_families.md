@@ -38,6 +38,15 @@ Dot2 specializes on the exact row count in every `runtime_m` mode. The
 three WMMA families handle the remaining shapes. Grouped weights keep
 their compact WMMA schedule where supported.
 
+At M=64–128, the selector uses the output grid and K length to choose the
+number of waves per tile and whether to split K. Selected schedules check
+the E8M0 scale once per channel in each stage and reuse the resulting BF16
+lookup tables across packed words. For 128-row tiles with A in registers,
+the kernel can fetch the next 32 values in two 16-value WMMA fragments.
+When that schedule splits K in two, the last thread to arrive for each
+output fragment keeps its own partial sum and reads its peer's FP32 values
+in two chunks to avoid register spills.
+
 For narrow outputs, workgroup split-K keeps reductions local. For short
 inputs, the number of output tiles per CU determines how much additional
 K parallelism to expose. Larger inputs use staged tiles and can split off a

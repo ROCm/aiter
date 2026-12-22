@@ -75,17 +75,51 @@ def test_prefill_row_coverage(m, rows):
 
 @pytest.mark.parametrize("n", [14336, 16384])
 def test_attention_short_row_unroll(n):
-    for m, unroll in [(48, 2), (49, 4), (64, 4), (65, 2)]:
+    for m, unroll in [(48, 2), (49, 4), (63, 4), (64, 2), (65, 2)]:
         config = select_mxfp4_w4a16_config("gfx1151", m, n, 5120, 40)
         assert config.k_unroll == unroll
 
 
-@pytest.mark.parametrize("n,k", [(5120, 6144), (34816, 5120), (5120, 17408), (14336, 5120)])
-def test_seven_fragment_prefill(n, k):
-    use_short_tile = (n, k) in ((5120, 6144), (34816, 5120))
+@pytest.mark.parametrize(
+    "n,k,use_short_tile",
+    [(5120, 6144, True), (34816, 5120, True), (5120, 17408, True),
+     (14336, 5120, True), (6144, 17408, False), (16384, 5120, True)],
+)
+def test_seven_fragment_prefill(n, k, use_short_tile):
     for m in (96, 97, 112, 113):
         cfg = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
         assert (cfg.group_tile_m == 112) == (use_short_tile and 96 < m <= 112)
+
+
+def test_short_prefill_grid_boundaries():
+    for n, compact in [(30720, False), (30784, True), (35808, False), (35840, True), (35904, False)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 64, n, 5120, 40)
+        assert (cfg.family == "compact") == compact
+    for n, half in [(15360, False), (15392, True), (17920, True), (17952, False)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 80, n, 5120, 40)
+        assert cfg.shared_b_scale_table and (cfg.stage_k == 16) == half
+        assert cfg.hoist_b_scale_guard == half
+    for n, splits in [(5760, 2), (5792, 1)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 112, n, 6144, 40)
+        assert cfg.split_k == splits
+    for n, waves in [(16352, 4), (16384, 7), (17888, 7), (17920, 4)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 112, n, 5120, 40)
+        assert cfg.waves_per_group_m == waves
+    grouped = select_mxfp4_w4a16_config("gfx1151", 112, 14336, 5120, 40, grouped_words=True)
+    assert grouped.family == "compact"
+
+
+def test_prefill_k_partitions():
+    for m in (64, 80, 96, 112, 128):
+        cfg = select_mxfp4_w4a16_config("gfx1151", m, 5120, 17408, 40)
+        assert cfg.split_k == 2
+    for k, hot_stages in [(17408, 0), (17440, 1)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 64, 5120, k, 40)
+        assert cfg.right_cache_hot_stages == hot_stages
+    for k, stagger in [(6144, True), (17408, True), (17440, False)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", 128, 5120, k, 40)
+        assert cfg.fence_stage_loads == stagger
+    assert select_mxfp4_w4a16_config("gfx1151", 80, 5120, 16384, 40).split_k == 1
 
 
 def test_prefill_tail_selection():
@@ -144,11 +178,13 @@ def test_narrow_workgroup_split_limits():
 
 
 def test_narrow_register_tiles():
-    for m, rows in [(48, 16), (49, 32), (128, 32), (129, 48), (145, 32),
+    for m, rows in [(48, 16), (49, 32), (96, 32), (97, 48), (128, 48), (129, 48), (145, 32),
                     (192, 32), (193, 48), (288, 48), (289, 32)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", m, 96, 5120, 40)
         assert cfg.split_k_in_workgroup and cfg.group_tile_m == rows
         assert cfg.right_in_registers == (m <= 288)
+    for k in (4096, 5152):
+        assert select_mxfp4_w4a16_config("gfx1151", 128, 96, k, 40).group_tile_m == 32
 
 
 def test_deep_k_split_depends_on_grid_coverage():
@@ -184,7 +220,8 @@ def test_unknown_projection_uses_heuristic():
 
 @pytest.mark.parametrize(
     "shape,tile_n,stage_k,groups_n,split",
-    [((13, 7680, 6016), 32, 32, 4, 2), ((64, 34816, 5120), 64, 16, 1, 1)],
+    [((13, 7680, 6016), 32, 32, 4, 2), ((64, 34816, 5120), 64, 16, 1, 1),
+     ((80, 16384, 5120), 32, 16, 1, 1)],
 )
 def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n, split):
     config = MXFP4W4A16Config(
@@ -245,6 +282,8 @@ def _inputs(m, n, k):
         (1, 96, 5120), (23, 96, 1024), (769, 96, 1024),
         (3, 5120, 1024), (33, 5120, 1024), (257, 5120, 1024), (513, 10240, 1024),
         (47, 10240, 1024), (77, 5120, 1024), (95, 5120, 1024),
+        (64, 34816, 1024), (67, 16384, 1024), (89, 14336, 1024), (99, 16384, 1024),
+        (119, 5120, 1024), (127, 96, 5120),
         (151, 5120, 1024), (183, 5120, 1024), (297, 5120, 1024),
         (363, 5120, 1024), (627, 5120, 1024),
         (53, 96, 5120), (261, 96, 5120), (109, 5120, 1024), (211, 16384, 1024),
@@ -265,19 +304,28 @@ def test_dense_gemm(m, n, k):
 
 
 @_GFX1151
-def test_dot2_scale_bytes():
+@pytest.mark.parametrize(
+    "m,n,k,index",
+    [
+        (1, 5120, 1024, 0),
+        (64, 5120, 10240, 23),
+        (64, 34816, 1024, 15),
+        (65, 16384, 1024, 31),
+        (81, 10240, 1024, 8),
+    ],
+)
+def test_scale_bytes(m, n, k, index):
     # One nonzero activation isolates every E2M1 code at every E8M0 scale.
-    n, k = 5120, 1024
     channels = torch.arange(n)
     codes = channels % 16
     exponents = (channels // 16) % 256
     packed = torch.zeros((n, k // 2), dtype=torch.uint8)
     scales = torch.full((n, k // 32), 127, dtype=torch.uint8)
-    packed[:, 0] = codes
+    packed[:, index // 2] = codes << (4 * (index % 2))
     scales[:, 0] = exponents
     prepared = prepare_gemm_mxfp4_w4a16_weight(packed.cuda(), scales.cuda())
-    a = torch.zeros((1, k), dtype=torch.bfloat16, device=prepared.packed.device)
-    a[:, 0] = 1
+    a = torch.zeros((m, k), dtype=torch.bfloat16, device=prepared.packed.device)
+    a[:, index] = 1
     values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])[codes & 7]
     signed = torch.where(codes & 8 != 0, -values, values)
     expected = (signed * (exponents.float() - 127).exp2()).bfloat16()
@@ -285,7 +333,7 @@ def test_dot2_scale_bytes():
     expected[expected.abs() < torch.finfo(torch.bfloat16).tiny] = 0
     expected[exponents == 255] = float("nan")
     actual = flydsl_gemm_mxfp4_w4a16(a, prepared)
-    torch.testing.assert_close(actual[0].cpu(), expected, atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(actual.cpu(), expected.expand(m, n), atol=0, rtol=0, equal_nan=True)
 
 
 @_GFX1151
@@ -562,6 +610,16 @@ def test_runtime_m_graph_replays(k, row_mode):
             {"group_tile_m": 112, "group_tile_n": 112, "waves_per_group_m": 7,
              "left_in_registers": False, "split_k": 3},
         ),
+        (
+            (121, 157, 320),
+            {"group_tile_m": 128, "group_tile_n": 64, "waves_per_group_m": 2,
+             "shared_b_scale_table": True, "hoist_b_scale_guard": True, "fence_stage_loads": True},
+        ),
+        (
+            (109, 151, 352),
+            {"group_tile_m": 112, "group_tile_n": 64, "waves_per_group_n": 2,
+             "left_in_registers": False, "b_decode_prefetch": True, "b_scale_reuse4": True},
+        ),
         ((17, 67, 96), {"b_decode_prefetch": True, "b_decode_scale_reuse": True}),
         ((19, 77, 160), {"right_in_registers": True, "b_decode_interleave": True}),
         ((13, 273, 128), {"wave_groups_n": 2, "b_scale_reuse4": True}),
@@ -603,6 +661,19 @@ def test_general_schedule_graph_replays(shape, schedule):
         torch.testing.assert_close(actual, sign * reference, rtol=0.016, atol=0.03125)
         if sign == -1:
             prepared.packed.bitwise_xor_(0x88)
+
+
+@_GFX1151
+@pytest.mark.parametrize("owner", ["lower", "upper"])
+def test_half_wave_channel_owner(owner):
+    a, prepared, reference = _inputs(112, 157, 320)
+    cfg = MXFP4W4A16Config(
+        group_tile_m=112, group_tile_n=112, stage_k=32, waves_per_group_m=7,
+        waves_per_group_n=1, split_k=1, k_unroll=1, b_channel_owner=owner,
+        b_decode_prefetch=True, b_lds_mode="padding_swizzle", right_cache_modifier=4,
+    )
+    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=cfg)
+    torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
 
 
 @_GFX1151

@@ -608,7 +608,7 @@ def _matmul_mxfp4_repacked(
                 for slot in fx.range_constexpr(WORDS_PER_THREAD):
                     decoded_words.append(_decode_bf16_word(fx.Uint32(b_packed_staging_fragment[slot]), tables))
                 return tuple(decoded_words)
-            tables = _bf16_tables(scale_byte)
+            tables = _bf16_tables(scale_byte, LEFT_IN_REGISTERS and SPLIT_K == 1)
             for slot in fx.range_constexpr(WORDS_PER_THREAD):
                 packed_word = fx.Uint32(b_packed_staging_fragment[slot])
                 decoded_word = fx.make_rmem_tensor(8, fx.BFloat16)

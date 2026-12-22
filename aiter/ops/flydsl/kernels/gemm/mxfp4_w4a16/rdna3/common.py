@@ -180,7 +180,7 @@ def _slot_view(first_view, slot, slot_stride):
     return fx.make_view(fx.get_iter(first_view) + slot * slot_stride, first_view.layout)
 
 
-def _bf16_tables(scale_byte):
+def _bf16_tables(scale_byte, select_bias=False):
     # The BF16 exponent field for codes 1..7 is scale plus [-1, 0, 0, 1, 1, 2, 2].
     # Code zero has zero in both byte tables. Codes 3, 5 and 7 set fraction bit 6.
     scale = scale_byte.to(fx.Uint32)
@@ -189,8 +189,14 @@ def _bf16_tables(scale_byte):
     odd = parity != 0
     low_first = odd.select(fx.Uint32(0xC0800000), fx.Uint32(0x40008000))
     low_last = odd.select(fx.Uint32(0xC0804000), fx.Uint32(0x4000C080))
-    high_first = high_base * 0x01010100 - ((1 - parity) << 8)
-    high_last = (high_base + 1) * 0x01010101 - (1 - parity) * 0x00000101
+    if select_bias:
+        # Reuse the parity predicate to select both packed exponent offsets.
+        # This saves VALU instructions in the selected K32 schedules.
+        high_first = high_base * 0x01010100 - odd.select(fx.Uint32(0), fx.Uint32(0x100))
+        high_last = high_base * 0x01010101 + odd.select(fx.Uint32(0x01010101), fx.Uint32(0x01010000))
+    else:
+        high_first = high_base * 0x01010100 - ((1 - parity) << 8)
+        high_last = (high_base + 1) * 0x01010101 - (1 - parity) * 0x00000101
     return low_first, low_last, high_first, high_last
 
 
