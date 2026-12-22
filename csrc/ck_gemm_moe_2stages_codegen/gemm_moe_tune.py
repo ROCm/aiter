@@ -202,9 +202,9 @@ STAGE2_ROW_REL_L2_CAP = 3e-2
 DEQUANT_BLOCK_FLOOR = 2.0**-12
 # Largest ratio of a scale's largest code to its block's largest reference
 # magnitude. The kernels' scale rules keep it below 2.4 (448 / 192 for the fused
-# fp8 epilogue, 2 for RoundUp and the fp4 epilogue); at 4 the scale is two
-# exponents above the smallest that holds the block.
-MAX_SCALE_HEADROOM = 4.0
+# fp8 epilogue, 2 for RoundUp and the fp4 epilogue), and a rule one exponent
+# higher puts it between 2 and 4.7.
+MAX_SCALE_HEADROOM = 2.5
 
 
 _TUNE_EXCLUDE_KERNEL_PATTERNS = [
@@ -1097,7 +1097,7 @@ def dequantized_output_compare(ref, res, msg="", printLog=True, split_k=False):
         )
     if mismatch > 0 or not (abs(slope - 1) <= SLOPE_BIAS_CAP):
         return 1.0
-    return mismatch
+    return 0.0
 
 
 def relative_l2_compare(ref, res, msg="", printLog=True):
@@ -3134,9 +3134,7 @@ class FmoeTuner(TunerCommon):
                 a2_scale_mxfp4_sort = torch.ones(
                     [M, scaleN_pad], dtype=dtypes.fp8_e8m0, device=a2_qt.device
                 )
-                a2_qt_scale = torch.ones(
-                    [token * topk, N // 32], dtype=dtypes.fp8_e8m0, device=a2_qt.device
-                )
+                a2_qt_scale = _unit_e8m0_scales((token * topk, N // 32), a2_qt.device)
 
                 if use_real_mxfp8:
                     a2_opus_bytes, a2_opus_scale = torch_dynamic_mxfp8_quant(ref1)
@@ -3335,7 +3333,6 @@ class FmoeTuner(TunerCommon):
         situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
         swiglu_limit=None,
         output_sorted=False,
-        scale_positions=False,
     ):
         # a16wi4: convert int8 weights to i4x2 so reference function detects the right path
         if (
@@ -3356,7 +3353,7 @@ class FmoeTuner(TunerCommon):
             activation=activation,
             quant_type=quant_type,
             # The fused kernel quantizes its fp32 result, not a bf16 rounding of it.
-            dtype=dtypes.fp32 if fused and scale_positions else dtype,
+            dtype=dtypes.fp32 if fused else dtype,
             a1_scale=a1_scale,
             w1_scale=w1_scale,
             w1_bias=w1_bias,
@@ -3366,7 +3363,7 @@ class FmoeTuner(TunerCommon):
             swiglu_limit=swiglu_limit,
         )
         token_num = a1_qt.shape[0]
-        if fused and scale_positions:
+        if fused:
             # dequantized_output_compare's reference.
             ref = ref1.view(token_num, topk, -1), _route_scale_positions(
                 sorted_ids, num_valid_ids, token_num, topk, ref1.shape[-1] // 32
@@ -3377,22 +3374,6 @@ class FmoeTuner(TunerCommon):
                     dtypes.fp4x2 if fuse_fp4 else torch.float8_e4m3fn,
                 )
             return ref
-        if fuse_fp4:
-            from aiter.ops.quant import per_1x32_f4_quant
-
-            a2, _a2_scale = per_1x32_f4_quant(ref1, quant_dtype=dtypes.fp4x2)
-            return a2.view(token_num, topk, -1)
-        elif fuse_fp8:
-            inter_dim = ref1.shape[-1]
-            a2_fp8_bytes, _a2_scale_e8m0 = torch_dynamic_mxfp8_quant(
-                ref1.reshape(-1, inter_dim)
-            )
-            a2 = a2_fp8_bytes.view(dtypes.fp8).view(token_num, topk, inter_dim)
-            if output_sorted:
-                a2 = _token_major_to_sorted_routes(
-                    a2, sorted_ids, num_valid_ids, token_num, mark_padding=True
-                )
-            return a2
         if quant_type == QuantType.per_1x128:
             ref1, _ref_scale = aiter.pertoken_quant(
                 ref1.view(ref1.shape[0], -1, 128), quant_dtype=a1_qt.dtype
@@ -3646,6 +3627,7 @@ class FmoeTuner(TunerCommon):
         swiglu_limit=None,
         quantize_fp32=False,
         fp8_scale_fn=None,
+        quantize_intermediate=True,
     ):
         ref1 = torch_moe_stage1(
             hidden_states,
@@ -3680,6 +3662,8 @@ class FmoeTuner(TunerCommon):
             # get_torch_quant(per_1x32) is fp4-only, so dispatch explicitly.
             if AQDType in (dtypes.bf16, dtypes.fp16):
                 a2_qt, a2_scale = ref1.to(AQDType), None
+            elif not quantize_intermediate:
+                a2_qt, a2_scale = ref1.to(dtype), None
             elif AQDType == dtypes.fp8:
                 # fp8_scale_fn: the e8m0 rule of whatever quantizes the
                 # stage-1 result in the kernel pair (default RoundUp).
@@ -4938,8 +4922,7 @@ class FmoeTuner(TunerCommon):
                     if _is_tune_excluded_kernel(s1_name):
                         continue
                     s1_compare_fn = None
-                    s1_ref_kwargs = {}
-                    if (is_splitk or is_fp4 or is_fp8) and not g942:
+                    if is_fp4 or is_fp8:
                         # Judge the dequantized values: split-K quantizes a bf16
                         # sum of partials that no reference quantizer reproduces
                         # byte for byte, and a byte count cannot tell a rounding
@@ -4947,7 +4930,6 @@ class FmoeTuner(TunerCommon):
                         s1_compare_fn = functools.partial(
                             dequantized_output_compare, split_k=is_splitk
                         )
-                        s1_ref_kwargs = {"scale_positions": True}
                     # fp8-activation kernels read a1_qt cast to fp8; the reference
                     # reads the same.
                     a1_ref, a1_ref_scale = (
@@ -5059,7 +5041,7 @@ class FmoeTuner(TunerCommon):
                             {},
                             s1_ref_func,
                             s1_ref_args,
-                            s1_ref_kwargs,
+                            {},
                             s1_ref,
                             0.01,
                             0.01,
@@ -5469,7 +5451,6 @@ class FmoeTuner(TunerCommon):
             False,
             True,
         )
-        s1_ref_kwargs = {"scale_positions": True}
 
         # fp8-activation stage2 ref (shape-level, shared by all opus kids): torch
         # stage2 on the mxfp8 intermediate the kernels read.
@@ -5553,7 +5534,7 @@ class FmoeTuner(TunerCommon):
                             {},
                             FmoeTuner.run_torch_moe_stage1,
                             s1_ref_args[:-3] + (blockM, False, True),
-                            s1_ref_kwargs,
+                            {},
                             None,
                             0.01,
                             0.01,
@@ -5602,7 +5583,7 @@ class FmoeTuner(TunerCommon):
                             {},
                             FmoeTuner.run_torch_moe_stage1,
                             s1_ref_args[:-3] + (blockM, False, True),
-                            {**s1_ref_kwargs, "output_sorted": True},
+                            {"output_sorted": True},
                             None,
                             0.01,
                             0.01,
@@ -6299,6 +6280,8 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                     fp8_scale_fn=fp8_scale_fn,
+                    # gfx942's a8w4 stage 1 hands stage 2 its bf16 result as is.
+                    quantize_intermediate=not is_a8w4_gfx942_kernel(kernel1),
                 )
                 out, ref = out[:valid_rows], reference()[:valid_rows]
                 logits_diff = float("nan")

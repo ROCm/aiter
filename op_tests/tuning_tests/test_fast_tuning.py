@@ -1663,15 +1663,15 @@ class TestFusedStage1DequantizedCompare(unittest.TestCase):
 
     def test_scale_that_rounds_a_block_away_fails(self):
         """An oversized scale turns a block into zeros, and the reference rounded
-        on that grid is zero too. Two exponents above the smallest scale that
-        holds the block fails even where every value is still exact."""
+        on that grid is zero too. One exponent above the kernel's rule fails
+        even where every value is still exact."""
         import torch
 
         x = torch.ones(64)
         for fmt, exponent in (("fp4", 125), ("fp8", 119)):
             for name, compare in self._compare_modes():
                 with self.subTest(fmt=fmt, mode=name):
-                    for offset, expected in ((0, 0.0), (1, 0.0), (2, 1.0), (8, 1.0)):
+                    for offset, expected in ((0, 0.0), (1, 1.0), (8, 1.0)):
                         ref, res = self._block_output(
                             fmt, x, [exponent, exponent + offset]
                         )
@@ -1963,6 +1963,19 @@ class TestRunConfigRouting(unittest.TestCase):
             )
         )
         self.assertIsNone(refs[0]["fp8_scale_fn"])
+
+    def test_gfx942_a8w4_pair_keeps_the_intermediate_unquantized(self):
+        row = self._row(
+            256,
+            "torch.float8_e4m3fn",
+            "torch.float4_e2m1fn_x2",
+            kernel1="flydsl_moe1_afp8_wfp4_bf16_t16x32x256_g942_kw2_qi",
+        )
+        _, refs = self._run(row)
+        self.assertFalse(refs[0]["quantize_intermediate"])
+        row["kernelName1"] = "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_fp8"
+        _, refs = self._run(row)
+        self.assertTrue(refs[0]["quantize_intermediate"])
 
     def test_a8w4_below_the_bound_warns_and_runs_bf16(self):
         from aiter import dtypes

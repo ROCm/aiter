@@ -297,16 +297,6 @@ def gen(
         situ_linear_beta=situ_linear_beta,
     )  # [token, topk, inter]
     ref1 = ref1_fp32.to(dtypes.bf16)
-    ref2 = torch_moe_stage2(
-        ref1,
-        w1_deq,
-        w2_deq,
-        topk_weights,
-        topk_ids,
-        dtype=dtypes.bf16,
-        quant_type=QuantType.No,
-        doweight=True,
-    )  # [token, hidden]
     # Stage 2 reads the quantized intermediate (populate_v2_intermediate_from_ref).
     a2_ref_q, a2_ref_scale = quant_a(
         ref1.contiguous().view(token * topk, inter_dim), adtype
@@ -379,7 +369,6 @@ def gen(
     return {
         "ref1": ref1,
         "ref1_fp32": ref1_fp32,
-        "ref2": ref2,
         "ref2_quantized": ref2_quantized,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
