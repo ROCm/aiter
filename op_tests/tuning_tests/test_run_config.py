@@ -20,7 +20,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,59 +87,38 @@ def _merge_config_paths(csv_list):
     return os.pathsep.join(csv_list)
 
 
-def _count_rows_for_live_device(config_csv):
-    """Count tuned rows that --run_config will benchmark on the live device.
+def _rows_for_device(config_csv):
+    """Count the tuned rows run_config benchmarks on the live device.
 
-    Mirrors the tuner's filter: gfx must match when the CSV has a gfx column,
-    and cu_num must match when it has a cu_num column. Returns
-    ``(matched, summary)`` where summary names the device and the targets the
-    CSVs do cover, so an empty run says why it was empty.
+    Loads each CSV the way the tuner does and applies the tuner's own device
+    filter. Returns ``(count, per_target)``, per_target counting the rows for
+    every target present.
     """
-    import torch
+    import pandas as pd
 
-    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.utility.base_tuner import TunerCommon, _read_csv
 
-    gfx = get_gfx_runtime()
-    cu_num = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
-
-    targets = {}
-    total = 0
-    matched = 0
-    for path in config_csv.split(os.pathsep):
-        if not os.path.exists(path):
-            continue
-        with open(path, newline="") as f:
-            for row in csv.DictReader(f):
-                total += 1
-                row_gfx = row.get("gfx")
-                row_cu = row.get("cu_num")
-                target = f"{row_gfx or '?'}/cu{row_cu or '?'}"
-                targets[target] = targets.get(target, 0) + 1
-                if row_gfx is not None and row_gfx != gfx:
-                    continue
-                if row_cu is not None and row_cu != str(cu_num):
-                    continue
-                matched += 1
-
-    present = ", ".join(
-        f"{t} ({n})" for t, n in sorted(targets.items(), key=lambda kv: -kv[1])
+    tuner = TunerCommon("run_config_rows", ["gfx", "cu_num"], [])
+    paths = [p for p in config_csv.split(os.pathsep) if os.path.exists(p)]
+    tunedf = pd.concat(
+        [tuner._normalize_tuned_identity(_read_csv(p)) for p in paths],
+        ignore_index=True,
     )
-    summary = (
-        f"{matched} of {total} tuned rows match {gfx}/cu{cu_num}"
-        f" (rows present: {present or 'none'})"
-    )
-    return matched, summary
+    return len(tuner._rows_for_device(tunedf)), tuner._count_tuned_target_rows(tunedf)
 
 
 def _skip_or_fail_when_nothing_ran(testcase, name, config_csv, all_results):
-    matched, summary = _count_rows_for_live_device(config_csv)
-    if not all_results:
-        if matched == 0:
-            testcase.skipTest(f"{name}: nothing to verify on this device; {summary}")
-        testcase.fail(f"{name}: run_config reported no results; {summary}")
-    return summary
+    if all_results:
+        return
+    count, per_target = _rows_for_device(config_csv)
+    if count == 0:
+        testcase.skipTest(
+            f"{name}: no tuned rows for this device; rows per target: {per_target}"
+        )
+    testcase.fail(
+        f"{name}: run_config reported no results for {count} tuned rows "
+        f"for this device"
+    )
 
 
 def _run_config(script, config_csv, timeout=600, extra_args=None):
@@ -419,6 +400,48 @@ TUNER_FAMILIES = {
 }
 
 
+class TestNothingRan(unittest.TestCase):
+    """When run_config reports no results, the test skips if the tuner had no
+    rows for this device and fails otherwise."""
+
+    # Stands in for the live device.
+    device_gfx = "gfx950"
+    device_cu_num = 256
+
+    def _check(self, csv_text, all_results=()):
+        from aiter.utility.base_tuner import TunerCommon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned.csv")
+            with open(path, "w") as f:
+                f.write(csv_text)
+            with mock.patch.object(
+                TunerCommon, "get_gfx", return_value=self.device_gfx
+            ), mock.patch.object(
+                TunerCommon, "get_cu_num", return_value=self.device_cu_num
+            ):
+                _skip_or_fail_when_nothing_ran(self, "fam", path, list(all_results))
+
+    def test_skips_without_rows_for_the_device(self):
+        with self.assertRaises(unittest.SkipTest):
+            self._check("gfx,cu_num,M\ngfx950,128,1\ngfx942,304,1\n")
+
+    def test_fails_with_normalized_rows_for_the_device(self):
+        # A legacy row without gfx (gfx950 from cu_num 256) and a cu_num
+        # written as a float are this device's rows.
+        for csv_text in (
+            "gfx,cu_num,M\n,256,1\ngfx942,304,1\n",
+            "gfx,cu_num,M\ngfx950,256.0,1\n",
+        ):
+            with self.subTest(csv_text=csv_text), self.assertRaises(
+                self.failureException
+            ):
+                self._check(csv_text)
+
+    def test_passes_with_results(self):
+        self._check("gfx,cu_num,M\ngfx950,128,1\n", [{"us": 1.0}])
+
+
 @unittest.skipUnless(_gpu_available(), "No GPU available")
 class TestRunConfig(unittest.TestCase):
     """Run --run_config on all existing tuned CSVs to verify production ops."""
@@ -466,11 +489,10 @@ class TestRunConfig(unittest.TestCase):
         )
 
         all_results = _parse_all_benchmark_results(lines)
-        coverage = _skip_or_fail_when_nothing_ran(self, name, merged, all_results)
-        print(f"\n  {name}: {coverage}")
+        _skip_or_fail_when_nothing_ran(self, name, merged, all_results)
         csv_file = _save_results_csv(name, all_results)
         if csv_file:
-            print(f"  Results CSV: {csv_file} ({len(all_results)} shapes)")
+            print(f"\n  Results CSV: {csv_file} ({len(all_results)} shapes)")
 
         failures = _format_failures(
             name, error_shapes, mismatch_shapes, skip_count, lines
@@ -479,8 +501,8 @@ class TestRunConfig(unittest.TestCase):
             len(failures),
             0,
             f"{name} run_config: {ok_count} OK, {skip_count} SKIP, "
-            f"{len(error_shapes)} ERROR, {len(mismatch_shapes)} MISMATCH; "
-            f"{coverage}\n" + "\n".join(failures),
+            f"{len(error_shapes)} ERROR, {len(mismatch_shapes)} MISMATCH\n"
+            + "\n".join(failures),
         )
 
     def test_a8w8(self):
@@ -611,11 +633,10 @@ class TestRunConfigCustom(unittest.TestCase):
         )
 
         all_results = _parse_all_benchmark_results(lines)
-        coverage = _skip_or_fail_when_nothing_ran(self, family, merged, all_results)
-        print(f"\n  {family}: {coverage}")
+        _skip_or_fail_when_nothing_ran(self, family, merged, all_results)
         csv_file = _save_results_csv(family, all_results)
         if csv_file:
-            print(f"  Results CSV: {csv_file} ({len(all_results)} shapes)")
+            print(f"\n  Results CSV: {csv_file} ({len(all_results)} shapes)")
 
         failures = _format_failures(
             family, error_shapes, mismatch_shapes, skip_count, lines
@@ -624,8 +645,8 @@ class TestRunConfigCustom(unittest.TestCase):
             len(failures),
             0,
             f"{family} run_config: {ok_count} OK, {skip_count} SKIP, "
-            f"{len(error_shapes)} ERROR, {len(mismatch_shapes)} MISMATCH; "
-            f"{coverage}\n" + "\n".join(failures),
+            f"{len(error_shapes)} ERROR, {len(mismatch_shapes)} MISMATCH\n"
+            + "\n".join(failures),
         )
 
 
