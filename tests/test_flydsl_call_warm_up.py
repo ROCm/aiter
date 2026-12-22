@@ -149,6 +149,31 @@ def test_a_gemm_entry_replays_every_tile_edge_on_host_queries():
     assert entry.tiles and entry.context == call_warm_up.HOST_CONTEXT
 
 
+@pytest.mark.parametrize(
+    "arch, grouped, preload",
+    [
+        ("gfx1250", True, False),
+        ("gfx1250-strict", True, False),
+        ("gfx1250", False, True),
+        ("gfx950", True, True),
+        ("gfx942", False, True),
+    ],
+)
+def test_moe_call_skips_the_sort_helper_only_for_grouped_gfx1250(
+    monkeypatch, arch, grouped, preload
+):
+    from aiter.aot.flydsl import call_warm_up, moe
+    from aiter.aot.flydsl.call_signature import resolve
+    from aiter.moev2.segments import grouped_gfx1250
+
+    calls = []
+    monkeypatch.setattr(moe, "_load_host_helpers", lambda *args: calls.append(args))
+    monkeypatch.setattr(grouped_gfx1250, "enabled", lambda: grouped)
+    cu = 304 if arch == "gfx942" else 256
+    resolve(call_warm_up.MOE_REPLAY["prepare"])(arch, cu)
+    assert calls == ([(arch, cu)] if preload else [])
+
+
 def _moe_signature(quant_type):
     from aiter import ActivationType
     from aiter.aot.flydsl.call_signature import CallSignature, IntSpec, TensorSpec
@@ -1282,3 +1307,123 @@ def test_a_replay_s_job_count_is_capped_like_its_default(monkeypatch):
     assert aot_warm_up._workers() == aot_warm_up._MAX_WORKERS
     monkeypatch.setenv(aot_warm_up._JOBS_ENV, "3")
     assert aot_warm_up._workers() == 3
+
+
+def test_preload_compiles_without_launching_and_keeps_the_function(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch
+
+    from aiter.ops.flydsl.kernels import tensor_shim as ts
+
+    built, launched = [], []
+
+    def compile_only(exe, *args):
+        built.append(args)
+        return lambda *a: launched.append(a)
+
+    monkeypatch.setattr(ts, "_compile_only", compile_only)
+    monkeypatch.setattr(
+        ts, "_compile_and_run", lambda *a: pytest.fail("a launch while preloading")
+    )
+
+    def fn():
+        pass
+
+    with ts.preload_launches():
+        for key in (16, 64, 16):
+            ts._run_compiled(fn, 0, key, specialization_key=key)
+        with pytest.raises(TypeError):
+            ts._run_compiled(fn, torch.empty(1))
+        assert launched == []
+        # Another thread's launch is not preloaded: it runs.
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(ts._run_compiled, fn, 3, 64, specialization_key=64).result()
+    ts._run_compiled(fn, 7, 16, specialization_key=16)
+    assert built == [(0, 16), (0, 64)]
+    assert launched == [(3, 64), (7, 16)]
+    assert ts._preload_scopes == 0
+
+
+def test_grouped_replay_sees_both_sides_of_a_non_power_of_two_quant_threshold(
+    monkeypatch,
+):
+    from aiter.aot.flydsl.call_replay import token_points
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_token_edges
+
+    monkeypatch.setenv("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS", "3501")
+    points = token_points(32, 8192, extra_edges=grouped_token_edges(6))
+    assert {3500, 3501, 3502} <= set(points)
+    # Without extra edges, the points are those of every other arch.
+    assert 3501 not in token_points(32, 8192)
+
+
+def test_moe_replays_the_grouped_edges_on_gfx1250_only():
+    import torch
+
+    from aiter.aot.flydsl import call_signature as cs
+    from aiter.aot.flydsl import call_warm_up as wu
+    from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_token_edges
+
+    entry = wu.Entry(
+        "moe",
+        "m",
+        "f",
+        tokens=("hidden_states", "topk_ids", "topk_weight"),
+        **wu.MOE_REPLAY,
+    )
+    hidden = torch.empty(2, 6144)
+    sig = cs.capture(
+        "moe",
+        entry,
+        {
+            "hidden_states": hidden,
+            "topk_ids": torch.empty(2, 1, dtype=torch.int32),
+            "topk_weight": torch.empty(2, 1),
+        },
+        (),
+        32768,
+    )
+    assert moe.call_edges(sig, "gfx1250", 192) == grouped_token_edges(1, 6144, 192)
+    router = cs.capture(
+        "moe",
+        entry,
+        {"hidden_states": hidden, "topk": 5, "num_fused_shared_experts": 1},
+        (),
+        32768,
+    )
+    edges = moe.call_edges(router, "gfx1250-strict", 192)
+    assert edges == grouped_token_edges(5, 6144, 192) | grouped_token_edges(
+        6, 6144, 192
+    )
+    assert 86 in edges
+    assert not moe.call_edges(router, "gfx950", 256)
+
+
+def test_moe_call_edges_take_model_dim_from_w2(monkeypatch):
+    """A packed fp4x2 hidden_states is half model_dim wide: the gather edge
+    follows w2 [E, model_dim, inter], as the call does."""
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    dims = []
+
+    def edges(topk, model_dim=None, cu_num=None):
+        dims.append(model_dim)
+        return {1}
+
+    monkeypatch.setattr(grouped, "grouped_token_edges", edges)
+    w2 = torch.empty((8, 7168, 1024), device="meta", dtype=torch.uint8)
+    x = torch.empty((16, 3584), device="meta", dtype=torch.uint8)
+    ids = torch.empty((16, 8), device="meta", dtype=torch.int32)
+    sig = NS(args=(("hidden_states", x), ("w2", w2), ("topk_ids", ids)))
+    assert moe.call_edges(sig, "gfx1250", 256) == {1}
+    assert dims == [7168]
+    sig = NS(args=(("hidden_states", x), ("topk_ids", ids)))
+    moe.call_edges(sig, "gfx1250", 256)
+    assert dims[-1] == 3584

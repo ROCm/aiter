@@ -79,7 +79,9 @@ class Entry:
     ``scaled`` (param, index of a tuple item that is a multiple of M),
     ``stand_ins`` (param, ``module:fn`` for a caller's hook),
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
-    every tile edge; ``archs``: archs with a replay (empty: all);
+    every tile edge; ``edges``: ``module:fn`` of extra replay points
+    (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
+    (empty: all);
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -95,6 +97,7 @@ class Entry:
     scaled: tuple = ()
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
+    edges: str | None = None
     tiles: bool = False
     archs: tuple = ()
     prepare: str | None = None
@@ -129,7 +132,8 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
 HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
-    "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
+    "edges": "aiter.aot.flydsl.moe:call_edges",
+    "prepare": "aiter.aot.flydsl.moe:_prepare_call",
     "context": HOST_CONTEXT,
     "probes": "aiter.aot.flydsl.call_replay:moe_probe_answers",
 }

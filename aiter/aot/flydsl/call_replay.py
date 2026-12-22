@@ -175,6 +175,7 @@ def token_points(
     tiles: bool = False,
     sizes=None,
     factors=(),
+    extra_edges=(),
 ) -> list:
     """The M a call is replayed at first: 0..16, powers of two and their
     neighbours, tuned-table/padding/policy edges (also divided by
@@ -187,7 +188,7 @@ def token_points(
     from aiter.moev2.policy import activation_dtype_bounds
     from aiter.moev2.shapes import _PADDED_M_TIERS
 
-    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS]
+    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS, *extra_edges]
     edges += activation_dtype_bounds()
     edges += [edge // factor for edge in edges for factor in factors]
     if tiles:
@@ -600,6 +601,9 @@ def _replay(signature, entry) -> bool:
     _note_deps()
     capped = False
     if entry.kind != "instance":
+        from .call_signature import resolve
+
+        extra_edges = resolve(entry.edges)(signature, _ARCH, _CU) if entry.edges else ()
         tables: set = set()
         while True:
             _note_deps()
@@ -614,6 +618,7 @@ def _replay(signature, entry) -> bool:
                 tiles=entry.tiles,
                 sizes=_sizes(signature),
                 factors=_factors(signature),
+                extra_edges=extra_edges,
             )
             new = [m for m in points if m not in named]
             # A GEMM (tiles) names every tile edge up to max_m: some 4,400
