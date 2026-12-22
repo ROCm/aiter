@@ -1961,27 +1961,29 @@ def _rope_inputs(lens, num_heads, head_dim, dtype, cs_dtype, layout):
     return x, qkv, cos, sin
 
 
-def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
-    """fp32 NeoX RoPE on q and k, then fp32 attention per sequence: [T, H, D]."""
-    total = x.shape[0]
-    q, k, v = x.float().view(total, 3, num_heads, head_dim).unbind(1)
+def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
+    """Round the FP32 NeoX rotation once, then compare every output element."""
+    q, k, v = x.view(x.shape[0], 3, num_heads, head_dim).unbind(1)
     c, s = cos.float()[:, None], sin.float()[:, None]
-    half = head_dim // 2
 
-    def rot(t):
-        t1, t2 = t[..., :half], t[..., half:]
-        return torch.cat((t1 * c - t2 * s, t2 * c + t1 * s), dim=-1)
+    def rotate(t):
+        lo, hi = t.float().chunk(2, dim=-1)
+        return torch.cat((lo * c - hi * s, hi * c + lo * s), dim=-1).to(t.dtype)
 
-    q, k = rot(q), rot(k)
-    outs, t0 = [], 0
+    q, k = rotate(q), rotate(k)
+    start = 0
     for n in lens:
-        qi, ki, vi = (t[t0 : t0 + n].transpose(0, 1) for t in (q, k, v))
-        t0 += n
-        if n == 0:
-            continue
-        p = torch.softmax((qi @ ki.transpose(1, 2)) / math.sqrt(head_dim), dim=-1)
-        outs.append((p @ vi).transpose(0, 1))
-    return torch.cat(outs)
+        if n:
+            end = start + n
+            _check_gfx11(
+                out[start:end][None],
+                q[start:end][None],
+                k[start:end][None],
+                v[start:end][None],
+                False,
+                scale,
+            )
+            start = end
 
 
 @_gfx11_only
@@ -2010,11 +2012,9 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope(
     )
     assert out is not None, "gfx11 rope path did not take the call"
     assert out.shape == (sum(lens), num_heads, head_dim) and out.dtype == dtype
-    assert not torch.isnan(out).any()
-    ref = _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim)
-    rel = ((out.float() - ref).norm() / ref.norm()).item()
-    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
-    assert rel < tol, f"rel_err={rel:.3e} >= {tol}"
+    _check_rope_gfx11(
+        out, x, cos, sin, lens, num_heads, head_dim, 1 / math.sqrt(head_dim)
+    )
 
 
 @_gfx11_only
@@ -2052,8 +2052,7 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_out():
         qkv, 4, cos, sin, cu, 300, out=out
     )
     assert res is out
-    ref = _rope_ref_fp32(x, cos, sin, lens, 4, 64)
-    assert ((out.float() - ref).norm() / ref.norm()).item() < 1e-2
+    _check_rope_gfx11(out, x, cos, sin, lens, 4, 64, 1 / 8)
 
 
 @_gfx11_only
