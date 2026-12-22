@@ -33,6 +33,18 @@ torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
 SCALE_GROUP_SIZE = 32
 SUPPORTED_GFX = ["gfx950", "gfx1250"]
+# gfx942: one shape per way gemm_a16w4_mxfp4 cuts the work, and an uneven last band of each
+A16W4_SHAPES = (
+    (1, 4608, 7168),
+    (7, 576, 7168),
+    (16, 7168, 2048),
+    (130, 7168, 2304),
+    (511, 2048, 4096),
+    (1024, 3072, 1536),
+    (4096, 6144, 6144),
+    (9000, 512, 16384),
+    (17000, 1024, 384),
+)
 # gfx1250 M the tuned table lacks, with whether the kernel each must reach is the compute
 # one (every tuned compute row fills whole M tiles). 1 is below the smallest row; 17 and 257
 # leave a partial M tile of a general kernel, 2049 one of the compute kernel. 129 and 255 are
@@ -1286,6 +1298,44 @@ PLAIN_SPLITK_HEURISTIC_CASES = [
 ]
 
 
+def check_a16w4_mxfp4():
+    """gfx942: gemm_a16w4_mxfp4 against FP64 on the quantized operands. Its largest error
+    stays within 1% of that of F.linear on them, and the same call gives the same bits.
+    """
+    from aiter.ops.asm.gemm_a16w4_mxfp4 import gemm_a16w4_mxfp4, gemm_a16w4_mxfp4_pack
+
+    mag = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
+    cut = (mag[1:] + mag[:-1]) / 2
+    rows = []
+    for m, n, k in A16W4_SHAPES:
+        torch.manual_seed(m + n + k)
+        code = torch.randint(0, 16, (n, k), dtype=torch.uint8)
+        exp = torch.randint(110, 125, (n, 1)) - torch.randint(0, 4, (n, k // 32))
+        w = mag[(code & 7).long()] * torch.where(code > 7, -1.0, 1.0)
+        w *= torch.exp2(exp.double() - 127).repeat_interleave(32, 1)
+        packed = gemm_a16w4_mxfp4_pack(
+            code[:, ::2] | code[:, 1::2] << 4, exp.to(torch.uint8)
+        )
+        x = torch.randn(m, k, dtype=dtypes.bf16)
+        g = x.double().view(m, -1, 32)
+        bits = g.abs().amax(-1).float().view(torch.int32) >> 16
+        unit = torch.exp2(((bits + 0x20) >> 7).double() - 129)[..., None]
+        v = g.abs() / unit
+        i = torch.bucketize(v, cut)
+        i += ((v == cut[i.clamp_max(6)]) & (i < 7) & (i % 2 == 1)).long()
+        xq = (g.sign() * mag[i] * unit).view(m, k)
+        ref = xq @ w.T
+        plain = torch.nn.functional.linear(xq.to(dtypes.bf16), w.to(dtypes.bf16))
+        y = gemm_a16w4_mxfp4(x, packed, n)
+        err, limit = ((t.double() - ref).abs().max().item() for t in (y, plain))
+        assert err <= 1.01 * limit, (m, n, k, err, limit)
+        assert torch.equal(y, gemm_a16w4_mxfp4(x, packed, n)), (m, n, k)
+        rows.append({"M": m, "N": n, "K": k, "max err": err, "F.linear": limit})
+    _raises("unsupported x", gemm_a16w4_mxfp4, x.float(), packed, n)
+    _raises("unsupported x", gemm_a16w4_mxfp4, x[:, : k // 2], packed, n)
+    return pd.DataFrame(rows)
+
+
 def tuned_shapes():
     """CSV-selected preshuffle shapes on gfx950; all tuned shapes on gfx1250."""
     gfx950 = get_gfx() == "gfx950"
@@ -1310,6 +1360,12 @@ def tuned_shapes():
 def main():
     # Whole-op arch gate: gate here, not inside the @benchmark fn (that would emit an
     # args-only row).
+    if get_gfx() == "gfx942" and get_cu_num() == 304:
+        aiter.logger.info(
+            "gemm_a16w4_mxfp4 (markdown):\n%s",
+            check_a16w4_mxfp4().to_markdown(index=False),
+        )
+        return
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("a4w4 GEMM unsupported on %s; skipping", get_gfx())
         return
