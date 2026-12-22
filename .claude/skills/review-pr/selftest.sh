@@ -74,9 +74,8 @@ budget_guard() {
 }
 t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "124"
 
-# Out-of-budget and ran-out-of-clock both return 124 so neither gets retried, but they have
-# opposite fixes. Telling someone to raise AITER_AGENT_TIMEOUT for a budget refusal makes the
-# refusal fire sooner -- the message must name the knob that actually helps.
+# Both cases return 124. Tell the owner whether the budget blocked a launch or a running
+# agent hit its time limit. Only the latter has an agent transcript to inspect.
 fail_message() {  # <DEADLINE> <AITER_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
   { echo 'set -uo pipefail'
     echo 'say() { :; }'; echo 'PROJ=/tmp'
@@ -93,10 +92,14 @@ budget_msg=$(fail_message 0 2400 true)
 clock_msg=$(fail_message "$(( $(date +%s) + 3600 ))" 1 sh -c '"sleep 5"')
 t "a budget refusal names the run budget" \
   "$(printf '%s' "$budget_msg" | grep -c AITER_RUN_BUDGET)" "1"
-t "a budget refusal does not blame the agent timeout" \
-  "$(printf '%s' "$budget_msg" | grep -c 'raise it in the runner .env')" "0"
-t "a real timeout still names the agent timeout" \
+t "a budget refusal does not point to an agent transcript" \
+  "$(printf '%s' "$budget_msg" | grep -c 'agent transcript')" "0"
+t "a real timeout names the agent timeout" \
   "$(printf '%s' "$clock_msg" | grep -c AITER_AGENT_TIMEOUT)" "1"
+t "a real timeout points to the agent transcript" \
+  "$(printf '%s' "$clock_msg" | grep -c 'agent transcript')" "1"
+t "a real timeout leaves backend health and timeout tuning to diagnosis" \
+  "$(printf '%s' "$clock_msg" | grep -Ec 'backend answered normally|raise it')" "0"
 
 echo "[gates call site]"
 # Same bug as the refuter had: `python3 _gates.py ...` bare under `set -euo pipefail` exits the
@@ -171,7 +174,7 @@ t "a refuter fault reaches the triage" "$(refuter_site 1)" "agent_fail refuter 1
 
 echo "[refuter-timeout downgrade]"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-printf 'NONE AVAILABLE -- the refuter did not finish within 2400s on this box\n' > "$tmp/independent.txt"
+printf 'NONE AVAILABLE -- the refuter did not finish within 3300s on this box\n' > "$tmp/independent.txt"
 
 # The downgrade applies exactly the sed run_one.sh uses.
 printf 'Review (advisory): \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
@@ -250,6 +253,16 @@ Size: 25 lines / 1 files
 Design (advisory): route the expert through the per-expert gate rather than the shared one
 Human: recommend alice review whether the per-expert gate in fused_moe.py holds at TP=8' \
     "$dg_roster" "$dg_meta_small")" "SELF-ROUTED"
+dg_author_meta='{"title":"fix the moe gate","author":{"login":"alice","name":"Alice Smith"},"files":[{"path":"aiter/fused_moe.py","additions":20,"deletions":5}]}'
+dg_no_reviewer='N/A -- nobody independent has worked on these paths'
+t "the author by Git display name does not make a roster routable" \
+  "$(design_gate "${dg_design%HUMAN:*}HUMAN: $dg_no_reviewer" \
+    "${dg_card%Human:*}Human: $dg_no_reviewer" 'Alice Smith (git-log, fused_moe.py)' \
+    "$dg_author_meta")" "routed"
+dg_self_route='recommend ALICE SMITH review whether the per-expert gate in fused_moe.py holds at TP=8'
+t "routing to the author by display name is rejected" \
+  "$(design_gate "${dg_design%HUMAN:*}HUMAN: $dg_self_route" \
+    "${dg_card%Human:*}Human: $dg_self_route" 'Alice Smith' "$dg_author_meta")" "SELF-ROUTED"
 t "a question about nothing in the PR is rejected" \
   "$(design_gate 'DESIGN: route the expert through the per-expert gate rather than the shared one
 HUMAN: recommend bob review whether this overall approach makes sense at all' \
@@ -289,9 +302,7 @@ echo "[reviewer roster]"
 # authors, so it routed nowhere exactly when it was newest. Drive the shipping roster
 # block against a fake PR and a fake worktree.
 roster_of() {  # <pr_meta.json> <worktree> -> the roster fetch.sh would write
-  { sed -n '/^  python3 - "\$WORK\/pr_meta.json" "\$TARGET_WT" <<.PYEOF./,/^PYEOF$/p' "$S/fetch.sh" \
-      | sed "1s|.*|python3 - \"$1\" \"$2\" <<'PYEOF'|"
-  } | bash
+  python3 "$S/triage.py" reviewers "$1" "$2"
 }
 rr=$(mktemp -d)
 git -C "$rr" init -q . && git -C "$rr" config user.email carol@amd.com && git -C "$rr" config user.name Carol
@@ -306,6 +317,11 @@ t "the human reviewer and the path authors do" \
 printf '%s' '{"author":{"login":"alice"},"reviews":[],"files":[{"path":"sub/brand_new.py","additions":900,"deletions":0}]}' > "$rr/meta2.json"
 t "an all-new-file PR falls back to the parent dir's authors" \
   "$(roster_of "$rr/meta2.json" "$rr" | grep -cE '^(Carol|dave)$')" "2"
+git -C "$rr" config user.email alice@amd.com && git -C "$rr" config user.name "Alice Smith"
+echo z > "$rr/sub/author_only.py" && git -C "$rr" add . && git -C "$rr" commit -qm three
+printf '%s' '{"author":{"login":"alice","name":"Alice Smith"},"reviews":[{"author":{"login":"alice"}}],"files":[{"path":"sub/author_only.py"}]}' > "$rr/meta3.json"
+t "an author-only path falls back to independent parent contributors" \
+  "$(roster_of "$rr/meta3.json" "$rr" | tr -d '\r' | paste -sd, -)" "dave,Carol"
 rm -rf "$rr"
 
 echo "[derive]"
@@ -427,6 +443,86 @@ echo "[mapping]"
 t "MAPPING.md matches \`triage.py mapping\`" \
   "$(python3 "$S/triage.py" mapping | diff -q - "$S/MAPPING.md" >/dev/null && echo same || echo drift)" "same"
 
+echo "[multigpu tests]"
+# M1 / M2. The 8-GPU CI job timed out on every run of 2026-12-07/08 because tests started a
+# process group per world size, dtype or scenario (#5799: 29, #5461: 27). The collector must
+# see a launch that sits in a loop of main while the Pool is two functions down, must not count
+# the per-rank Process loop or a sweep under `if args.full:`, and must read a loop over the
+# names resolve_multigpu_args binds as one item.
+mg=$(mktemp -d); mkdir -p "$mg/head/op_tests/multigpu_tests"
+cat > "$mg/head/op_tests/multigpu_tests/test_good.py" <<'EOF'
+from multiprocessing import Pool, Process
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
+def worker(tp, rank, cases):
+    init_dist_env(tp, rank)
+def run_tp(tp, cases):
+    with Pool(tp) as pool:
+        jobs = [pool.apply_async(worker, (tp, r, cases)) for r in range(tp)]
+if __name__ == "__main__":
+    args = parse()
+    tps, dts = resolve_multigpu_args(args)
+    for tp in tps:
+        run_tp(tp, CASES)
+    if args.full:
+        for scenario in SCENARIOS:
+            run_tp(tps[0], scenario)
+EOF
+cat > "$mg/head/op_tests/multigpu_tests/test_bad.py" <<'EOF'
+from multiprocessing import Pool
+def worker(tp, rank, case):
+    init_distributed_environment(world_size=tp, rank=rank)
+def run_case(tp, case):
+    pool = Pool(processes=tp)
+if __name__ == "__main__":
+    for tp in (2, 4, 8):
+        run_case(tp, CASES)
+EOF
+cat > "$mg/head/op_tests/multigpu_tests/test_ranks.py" <<'EOF'
+from multiprocessing import Process
+def worker(tp, rank):
+    init_dist_env(tp, rank)
+def run_ranks(tp):
+    for rank in range(tp):
+        Process(target=worker, args=(tp, rank)).start()
+if __name__ == "__main__":
+    run_ranks(8)
+EOF
+mg_diff() {  # <file>... -> a diff adding each file whole
+  for f in "$@"; do
+    n=$(wc -l < "$mg/head/op_tests/multigpu_tests/$f")
+    printf 'diff --git a/op_tests/multigpu_tests/%s b/op_tests/multigpu_tests/%s\nnew file mode 100644\n--- /dev/null\n+++ b/op_tests/multigpu_tests/%s\n@@ -0,0 +1,%s @@\n' "$f" "$f" "$f" "$n"
+    sed 's/^/+/' "$mg/head/op_tests/multigpu_tests/$f"
+  done
+}
+mg_diff test_good.py > "$mg/good.diff"; mg_diff test_bad.py > "$mg/bad.diff"
+mg_diff test_ranks.py > "$mg/ranks.diff"
+printf 'diff --git a/aiter/x.py b/aiter/x.py\n--- a/aiter/x.py\n+++ b/aiter/x.py\n@@ -1 +1 @@\n-a\n+b\n' \
+  > "$mg/x.diff"
+echo '{"body":"python3 op_tests/multigpu_tests/test_good.py --full on MI355X x8: 12/12 pass"}' > "$mg/full.json"
+echo '{"body":"tested locally"}' > "$mg/none.json"
+mgev() { python3 "$S/triage.py" mgputest "$mg/$1" "$mg/head" "$mg/$2"; }
+t "a changed multi-GPU test selects M1 M2" "$(rules_of "$(cat "$mg/good.diff")" multigpu-test)" "M1 M2"
+t "an op_tests/ test outside multigpu_tests does not" \
+  "$(rules_of "$(sed 's#multigpu_tests/##g' "$mg/good.diff")" multigpu-test)" ""
+t "a helper-driven test with a --full-only sweep starts one group" \
+  "$(mgev good.diff full.json | grep -c 'the default run starts one process group')" "1"
+t "the --full sweep is reported, not counted" \
+  "$(mgev good.diff full.json | grep -c 'under --full only')" "1"
+t "a launch in a loop of main, two functions down, is caught" \
+  "$(mgev bad.diff none.json | grep -c 'inside a loop over more than one item')" "1"
+t "a test without the helper is reported" "$(mgev bad.diff none.json | grep -c 'NOT USED')" "1"
+t "a description without --full is reported" \
+  "$(mgev good.diff none.json | grep -c 'never mentions `--full`')" "1"
+t "a legacy test with no --full mode is not asked for a --full result" \
+  "$(mgev bad.diff none.json | grep -c 'M2 does not apply')" "2"
+t "a description with the --full result is quoted" \
+  "$(mgev good.diff full.json | grep -c '12/12 pass')" "1"
+t "one Process per rank in a loop is one group, not one per rank" \
+  "$(mgev ranks.diff none.json | grep -c 'the default run starts one process group')" "1"
+t "no multi-GPU test in the diff: M1 / M2 do not apply" \
+  "$(mgev x.diff none.json | grep -c 'do not apply')" "1"
+rm -rf "$mg"
+
 # Rejected validation evidence must degrade the review, not delete it. The regression this
 # pins happened for real on ATOM's first live auto-validation run: the consumer ran under
 # errexit, so one missing optional import aborted fetch.sh and produced no card at all --
@@ -484,6 +580,24 @@ _budget_pair() {  # <agent> <budget> -> rc of run_one's precondition
   ( AITER_AGENT_TIMEOUT=$1 AITER_RUN_BUDGET=$2 \
     timeout 20 bash "$S/run_one.sh" 0 x/y >/dev/null 2>&1; echo $? )
 }
+# A shared runner label is a nuisance, not an outage. run_one.sh treats any non-zero from
+# check_prompts.py as fatal, so making this one refuse stopped every review in the repo for
+# a day (2026-11-18, after a scheduled job adopted box308) while the thing it guards is one
+# notification that may be wrong. Pinned so it does not quietly become fatal again.
+_shared_label_rc() {  # -> check_prompts' exit code with another workflow on the same label
+  r=$(mktemp -d); d="$r/.claude/skills/review-pr"
+  mkdir -p "$d" "$r/.github/workflows"; cp -r "$S"/. "$d/" 2>/dev/null
+  cp "$S/../../../.github/workflows/"*.y*ml "$r/.github/workflows/" 2>/dev/null
+  printf 'name: squatter\njobs:\n  x:\n    runs-on: [self-hosted, box308]\n' \
+    > "$r/.github/workflows/zz-squatter.yml"
+  python3 "$d/check_prompts.py" >/dev/null 2>&1
+  rc=$?
+  rm -rf "$r"
+  echo $rc
+}
+t "another workflow on the review label warns, it does not stop the review" \
+  "$(_shared_label_rc)" "0"
+
 t "a per-agent timeout that starves the refuter is refused" "$(_budget_pair 5400 7200)" "2"
 
 echo "[watchdog]"
