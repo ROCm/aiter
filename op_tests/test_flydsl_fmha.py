@@ -1655,24 +1655,18 @@ def _check_varlen_gfx11(out, lse, q, k, v, lens_q, lens_k, causal, scale):
     assert out.shape == q.shape and out.dtype == q.dtype
     assert not torch.isnan(out).any()
     ref_out, ref_lse = _varlen_ref_fp32(q, k, v, lens_q, lens_k, causal, scale)
-    tol = 1e-2 if q.dtype == torch.bfloat16 else 2e-3
-    q0 = 0
-    for b, lq in enumerate(lens_q):
-        if lq == 0:
-            continue
-        for h in (0, q.shape[1] - 1):
-            got = out[q0 : q0 + lq, h].float()
-            ref = ref_out[q0 : q0 + lq, h]
-            if ref.norm() == 0:
-                assert got.abs().max().item() == 0, f"(b={b}, h={h}) out not 0"
-            else:
-                rel = ((got - ref).norm() / ref.norm()).item()
-                assert rel < tol, f"(b={b}, h={h}) rel_err={rel:.3e} >= {tol}"
-        q0 += lq
+    tol = 1e-2 if q.dtype == torch.bfloat16 else 5e-3
+    err = checkAllclose(
+        ref_out, out.float(), rtol=tol, atol=tol, tol_err_ratio=0, msg="gfx11 varlen"
+    )
+    assert err == 0, f"{err:.2%} of elements outside {tol}"
+    # No key is visible in the leading rows of some causal chunks.
+    masked = torch.isneginf(ref_lse)
+    assert torch.count_nonzero(out.transpose(0, 1)[masked]) == 0
     if lse is not None:
         assert lse.shape == (q.shape[1], q.shape[0]) and lse.dtype == torch.float32
         finite = torch.isfinite(ref_lse)
-        assert torch.equal(torch.isinf(lse), ~finite)
+        assert torch.equal(torch.isneginf(lse), masked)
         err = (lse[finite] - ref_lse[finite]).abs().max().item() if finite.any() else 0
         assert err < 1e-3, f"max |lse - ref| = {err:.2e}"
 
@@ -1723,8 +1717,12 @@ def test_flydsl_fmha_gfx11_varlen(
     scale = 1.0 / math.sqrt(head_dim)
     _check_varlen_gfx11(out, lse, q, k, v, lens_q, lens_k, causal, scale)
     # The LSE build writes the same output as the plain one.
-    plain = flydsl_flash_attn_varlen_func(
-        q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal
+    plain = torch.full_like(q, float("nan"))
+    assert (
+        flydsl_flash_attn_varlen_func(
+            q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal, out=plain
+        )
+        is plain
     )
     assert torch.equal(out, plain)
 
@@ -1783,14 +1781,16 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
     lens = [100, 300]
     q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
-    out = torch.empty(sum(lens), 4, 64, dtype=torch.bfloat16, device="cuda")
+    storage = q.new_full((sum(lens) + 128, 4, 64), float("nan"))
+    out = storage[: sum(lens)]
     if not contiguous:
-        out = torch.empty(
-            4, sum(lens), 64, dtype=torch.bfloat16, device="cuda"
-        ).transpose(0, 1)
-    res = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, 300, 300, out=out)
+        out = out.view(4, sum(lens), 64).transpose(0, 1)
+    res = flydsl_flash_attn_varlen_func(
+        q, k, v, cu, cu, 300, 300, out=out, softmax_scale=0.05
+    )
     assert res is out
-    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 1.0 / 8.0)
+    assert torch.isnan(storage[sum(lens) :]).all()
+    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 0.05)
 
 
 @_gfx11_only
@@ -1841,27 +1841,21 @@ def test_flydsl_fmha_gfx11_varlen_rejects():
 @_gfx11_only
 @pytest.mark.parametrize("causal", [False, True])
 def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
-    """The varlen kernel masks causal / tail keys at -1e30 in raw score units
-    too: at the smallest accepted scale they still get no probability (q = k =
-    0 and one constant v per sequence: every row is its sequence's constant),
-    and a smaller scale is rejected."""
+    """With zero scores, the output is the mean of the visible token indices."""
     floor = flydsl_fmha_gfx11._MIN_SOFTMAX_SCALE
     lens = [5, 33, 100]
     q = torch.zeros(sum(lens), 1, 64, dtype=torch.bfloat16, device="cuda")
-    v = torch.cat(
-        [
-            torch.full((n, 1, 64), 1.0 + i, dtype=torch.bfloat16, device="cuda")
-            for i, n in enumerate(lens)
-        ]
+    positions = [torch.arange(n, device=q.device, dtype=q.dtype) for n in lens]
+    v = torch.cat(positions)[:, None, None].expand_as(q).contiguous()
+    expected = torch.cat(
+        [p / 2 if causal else p.mean().expand_as(p) for p in positions]
     )
     cu = _cu_seqlens(lens)
     for scale in (1e-3, floor):
         out = flydsl_flash_attn_varlen_func(
             q, q, v, cu, cu.clone(), 100, 100, softmax_scale=scale, causal=causal
         )
-        assert torch.allclose(
-            out, v, rtol=0, atol=1e-2
-        ), f"scale {scale}: max abs err {(out.float() - v.float()).abs().max().item()}"
+        assert torch.equal(out, expected[:, None, None].expand_as(out))
     with pytest.raises(ValueError, match="softmax_scale must be at least"):
         flydsl_flash_attn_varlen_func(
             q, q, v, cu, cu.clone(), 100, 100, softmax_scale=floor / 100, causal=causal
@@ -2047,12 +2041,14 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_out():
     lens = [100, 300]
     x, qkv, cos, sin = _rope_inputs(lens, 4, 64, torch.bfloat16, torch.bfloat16, "s_w")
     cu = _cu_seqlens(lens)
-    out = torch.empty(sum(lens), 4, 64, dtype=torch.bfloat16, device="cuda")
+    storage = x.new_full((sum(lens) + 128, 4, 64), float("nan"))
+    out = storage[: sum(lens)]
     res = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
-        qkv, 4, cos, sin, cu, 300, out=out
+        qkv, 4, cos, sin, cu, 300, softmax_scale=0.05, out=out
     )
     assert res is out
-    _check_rope_gfx11(out, x, cos, sin, lens, 4, 64, 1 / 8)
+    assert torch.isnan(storage[sum(lens) :]).all()
+    _check_rope_gfx11(out, x, cos, sin, lens, 4, 64, 0.05)
 
 
 @_gfx11_only
