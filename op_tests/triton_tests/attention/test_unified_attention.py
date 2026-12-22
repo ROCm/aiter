@@ -4374,6 +4374,11 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.bfloat16),
         ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.float16),
         ([(8, 8200), (8, 517), (1, 8193), (8, 64)], None, torch.bfloat16),
+        # verify at both ends of the Q_RANGE_2_16 entries, split and (4 * 2049 KV
+        # rows) padded
+        ([(2, 8200), (2, 517), (1, 8193), (2, 64)], 128, torch.bfloat16),
+        ([(16, 8200), (3, 517), (1, 8193), (16, 64)], 128, torch.bfloat16),
+        ([(16, 2049), (3, 517), (1, 1025), (16, 64)], 128, torch.bfloat16),
         # a long prefill chunk, 2D
         ([(2048, 2048)], 128, torch.bfloat16),
     ],
