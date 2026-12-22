@@ -202,6 +202,31 @@ class _FusedScatterCombine:
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
 
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE combine", self._preload)
+
+    def _preload(self):
+        """Compile the combine launchers locally: no barrier or peer writes."""
+        from .....tensor_shim import preload_launches
+
+        config, res = self.config, self.res
+        if self._post_norm:
+            from .....rmsnorm_gfx1250 import preload_rmsnorm_gfx1250
+
+            preload_rmsnorm_gfx1250(config.hidden_dim)
+        with preload_launches():
+            stream = fx.Stream(torch.cuda.current_stream())
+            _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
+            reduces = self._norm_reduces if self._post_norm else self._reduces
+            for launch in reduces.values():
+                # Both the direct and MX launchers take five scalar
+                # arguments plus the stream.
+                _run_compiled(launch, 0, 0, 0, 0, 0, stream)
+
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         config, arena = self.config, self.res.arena
         grouped = batch.layout is BatchLayout.EXPERT_GROUPED

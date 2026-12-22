@@ -133,6 +133,8 @@ def _dispatch_context_or_thread(dispatch_context):
 
 def _grouped_weight_uint8(w: torch.Tensor) -> torch.Tensor:
     """Contiguous uint8 view of a static MoE weight, cached by data_ptr."""
+    if w.is_meta:
+        return w.view(torch.uint8).contiguous()
     key = (w.data_ptr(), tuple(w.shape), tuple(w.stride()), str(w.dtype))
     cached = _GROUPED_WEIGHT_CACHE.get(key)
     if cached is not None:
@@ -591,6 +593,42 @@ def _compact_scale_min_tokens(wmma_rep: int) -> int:
             default,
         )
         return default
+
+
+def _row_major_min_tokens():
+    return int(os.environ.get("AITER_TDM_ROW_MAJOR_A1_MIN_TOKENS", "1024"))
+
+
+def grouped_token_edges(topk, model_dim=None, cu_num=None):
+    """Transitions inside a padded-M bucket, for both call and EP replay."""
+    from .kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
+        _TOKEN_MULTIDEST_BLOCKS_PER_CU,
+        _TOKEN_MULTIDEST_MAX_KSPLIT,
+        BLOCK_THREADS,
+    )
+    from .moe_kernels import (
+        _ROUTEKS_KSPLIT_GRID_THRESHOLD,
+        _TOKEN_MULTIDEST_MIN_TOKENS,
+    )
+
+    warps = BLOCK_THREADS // 32  # gfx1250 wave32
+    edges = {
+        _FUSED_ROUTE_PSUM_MAX_NUMEL // topk,
+        (_ROUTEKS_KSPLIT_GRID_THRESHOLD - 1) * warps // topk,
+        _TOKEN_MULTIDEST_MIN_TOKENS,
+        _compact_scale_min_tokens(1),
+        _compact_scale_min_tokens(2),
+        _row_major_min_tokens(),
+    }
+    if model_dim:
+        edges.add(_gather_vec_min_tokens(model_dim))
+    # token_multidest_ksplit selects a divisor up to ceil(target / grid).
+    # Include each possible change in that ceiling, independent of the row.
+    target = (cu_num or 256) * _TOKEN_MULTIDEST_BLOCKS_PER_CU
+    edges.update(
+        (target - 1) // k * warps for k in range(1, _TOKEN_MULTIDEST_MAX_KSPLIT)
+    )
+    return edges
 
 
 def _use_fused_quant_preshuffle(
@@ -1409,7 +1447,7 @@ def _grouped_a8w4_tdm_moe(
     # (measured: gemm1 +18%, net +9us/layer at 4k tokens), and on tiny decode
     # batches (<~1k tokens) the small-M gemm1 regresses too. Gate on both so
     # prefill and ramp steps keep the original interleaved store untouched.
-    _rm_min_tokens = int(os.environ.get("AITER_TDM_ROW_MAJOR_A1_MIN_TOKENS", "1024"))
+    _rm_min_tokens = _row_major_min_tokens()
     _row_major_a1 = (
         _prequantized
         and not a_preshuffled
@@ -2468,7 +2506,7 @@ def grouped_gemm_gfx1250_a8w4(
         _grouped_dbg(lambda: f"eligible data_format={data_format}")
         if cfg_row is not None:
             _grouped_dbg(lambda: f"using grouped CSV config: {cfg_row}")
-        else:
+        elif not hidden_states.is_meta:
             logger.info(
                 "no grouped CSV config matched (token=%d model_dim=%d inter_dim=%d "
                 "experts=%d topk=%d ep_fused=%s act=%s dtype=%s q_dtype_a=%s "
@@ -2527,9 +2565,6 @@ def grouped_gemm_gfx1250_a8w4(
     # GEMM (gemm_mxscale_gfx1250 / moe_grouped_gemm_mxscale_gfx1250) was
     # removed. Anything the TDM path cannot serve falls back to the caller's
     # generic MoE via None.
-    # TODO(aot): AOT has no coverage for the TDM batched GEMM
-    # (batched_gemm_mxfp4); grouped kernels are JIT-compiled at first use
-    # until that is added back.
     return None
 
 
@@ -2555,11 +2590,15 @@ def _get_compiled_gather_reduce(
     )
 
 
+def _gather_vec_min_tokens(model_dim: int) -> int:
+    out_dwords = int(model_dim) // 2
+    n_iters_v4 = max(1, (out_dwords + 256 * 4 - 1) // (256 * 4))
+    return -(-256 // n_iters_v4)
+
+
 def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
     """Prefer CTA parallelism first; use wider vec only once CTA count is ample."""
-    out_dwords = int(model_dim) // 2
-    n_iters_v4 = (out_dwords + 256 * 4 - 1) // (256 * 4)
-    return 4 if int(token_num) * n_iters_v4 >= 256 else 2
+    return 4 if int(token_num) >= _gather_vec_min_tokens(model_dim) else 2
 
 
 @functools.cache

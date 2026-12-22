@@ -297,7 +297,9 @@ GEMM entries beneath their routed custom ops.
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,
-  padded-M tiers; GEMMs also every tile edge), bisects between M that
+  padded-M tiers; GEMMs also every tile edge; on gfx1250 a grouped MoE
+  call also its route, gather and quantization transitions for its top-k,
+  hidden dimension and CU count, `MOE_REPLAY["edges"]`), bisects between M that
   request different kernels, and builds each missing entry once. The
   default bound is eight times the last padded-M tier (1,048,576), for MoE
   and GEMM alike: some 65 points for a MoE call, some 4,400 for a GEMM,
@@ -1086,7 +1088,23 @@ constexprs one type (`int`).
 An EP-scatter launch of the grouped GEMM bakes its arena handle, a value of
 the process, as a constexpr, so no prebuild can write its entry: it launches
 through `launch_gemm_a8w4_tdm_ep()`, an unbound copy of the launcher that stays
-on the JIT path. The activation builders of `moe_kernels.py`
+on the JIT path. With call warm-up enabled, gfx1250 MegaMoE compiles those
+handles at construction, in its process, with the live arena and meta tensors
+(`kernels/moe/mega_moe/gfx1250/warmup.py`, `tensor_shim.preload_launches`: compile-only,
+no launch, no peer memory or collective): the compact plan alignments and
+widths, the dispatch schedule, the configured combine wires, the grouped GEMMs
+at receive-bucket boundaries (CSV splits and the capacity included) and the
+eligible fused stage-1 launchers. Its first eager collective still runs in the
+original order on all ranks. Bias dtypes are known only at a forward, so a
+biased call compiles its GEMMs at its first eager launch, as before. Nothing
+runs per forward. A failed preload is logged once and its kernels compile at
+first use; it raises under strict mode, which is a check for one process: the
+other EP ranks of a rank that raises wait in their next collective. The S1F
+stage-1 plans stay required, as before the warm-up: they must exist before a
+graph capture. These launchers, the EP-scatter
+grouped GEMMs included, are not AOT entries: each process traces them again
+(FlyDSL's disk cache spares their compile).
+The activation builders of `moe_kernels.py`
 (`silu_and_mul_fq`, `swiglu_and_mul`: split-K stage 1 and the CK-Tile stage 1
 of an interleaved a8w4 call reach them) go through the caches
 `moe_silu_and_mul_fq` and `moe_swiglu_and_mul`.
