@@ -434,7 +434,7 @@ def get_triton_quant(qType):
     return tmp.get(qType, raise_NotImplementedError)
 
 
-@torch_compile_guard()
+@torch_compile_guard(direct_eager=True)
 def per_token_quant_hip(
     x: Tensor,
     scale: Tensor | None = None,
@@ -442,6 +442,13 @@ def per_token_quant_hip(
     num_rows: Tensor | None = None,
     num_rows_factor: int = 1,
 ) -> tuple[Tensor, Tensor]:
+    """Dynamic per-token quantization of ``x`` to ``quant_dtype``: returns the
+    quantized tensor and its fp32 scales, one per row (``[..., 1]``).
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
+    """
     shape = x.shape
     device = x.device
     if scale is None:
@@ -830,7 +837,8 @@ def per_tensor_quant_hip(
     num_rows: torch.Tensor | None = None,
     num_rows_factor=1,
 ):
-    assert num_rows is None, "num_rows is not supported for per_tensor_quant_hip"
+    if num_rows is not None:
+        raise NotImplementedError("num_rows is not supported for per_tensor_quant_hip")
     y = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     if quant_dtype in [dtypes.fp8, dtypes.i8]:
         if scale is None:
@@ -951,7 +959,7 @@ def static_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: 
 def dynamic_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 
-@compile_ops("module_quant", develop=True)
+@compile_ops("module_quant", develop=True, direct_eager=True)
 def dynamic_per_token_scaled_quant(
     out: torch.Tensor,
     input: torch.Tensor,
@@ -960,7 +968,10 @@ def dynamic_per_token_scaled_quant(
     shuffle_scale: bool = False,
     num_rows: torch.Tensor | None = None,
     num_rows_factor: int = 1,
-) -> None: ...
+) -> None:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 @compile_ops("module_quant", develop=True)
