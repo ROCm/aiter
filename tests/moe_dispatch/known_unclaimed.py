@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Keys the legacy code runs that no v2 path takes, with reasons.
+
+The coverage report (`coverage_checks.py`) fails on any other such key and prints the
+count per entry. Each entry is either ported (a path takes its keys, and the entry
+goes) or, where legacy is wrong, kept as a legacy bug: from step 6.2 v2 raises
+`NoImplementation` for its keys with the reason (todos 5.140, 5.141). Legacy is deleted
+only once every entry left is a legacy bug. `triage`: "pending" until that is decided,
+then "port" or "legacy bug".
+
+"Legacy runs" is the snapshot's: `get_2stage_cfgs` (or `aiter.fhmoe`) picks kernels
+without raising. A kernel may still refuse the call when it is launched, or ignore one
+of its arguments; the snapshot does not tell.
+
+An entry names one structural reason (an arch, a shared expert, a call no path's
+formats cover), or one feature and the quant families no path takes it for. A family
+is the path whose weight and activation formats the key has (`family`); a feature
+variant of a key comes from its `base` key, so a new quant combination shows up there
+as an unlisted key.
+
+NOTE: part of the aiter.moev2 migration (under active development, not graduated).
+Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
+
+Golden snapshots: after an intended change to legacy MoE dispatch, run
+`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
+the PR.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+_EIGHT_BIT = frozenset({"a16w16", "a8w8_pt", "a8w8_ptok", "a8w8_blockscale"})
+_PER_1X32 = frozenset({"a4w4", "a16w4", "a16wi4", "a8w4", "mxfp8"})
+_ALL = _EIGHT_BIT | _PER_1X32
+
+
+@dataclass(frozen=True)
+class Unclaimed:
+    name: str
+    holds: Callable  # (problem) -> bool
+    why: str
+    triage: str = "pending"
+
+
+def family(problem) -> str:
+    """The path whose weight and activation formats `problem` has."""
+    from aiter import QuantType, dtypes
+
+    q, act, w = problem.quant_type, problem.act_in.dtype, problem.w1.dtype
+    named = {
+        QuantType.No: "a16w16",
+        QuantType.per_Tensor: "a8w8_pt",
+        QuantType.per_Token: "a8w8_ptok",
+        QuantType.per_1x128: "a8w8_blockscale",
+    }
+    if q in named:
+        return named[q]
+    if q != QuantType.per_1x32:
+        return str(q)
+    if w == dtypes.fp8:
+        return "mxfp8"
+    if w != dtypes.fp4x2:
+        return "a16wi4"
+    return {dtypes.fp4x2: "a4w4", dtypes.fp8: "a8w4"}.get(act, "a16w4")
+
+
+def _int8_doweight(problem):
+    from aiter import dtypes
+
+    return problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
+
+
+# (feature, predicate, the families no path takes it for, why, triage); first match
+# wins.
+FEATURES = (
+    (
+        "stage-2 scatter",
+        lambda p: "scatter" in p.features,
+        _ALL,
+        (
+            "legacy ignores stage2_scatter outside gfx1250 and deterministic=True: "
+            "stage 2 writes the local output, not the peers' combine buffers"
+        ),
+        "legacy bug",
+    ),
+    (
+        "bias",
+        lambda p: bool(p.features & {"bias1", "bias2"}),
+        _EIGHT_BIT,
+        (
+            "legacy drops the bias: fused_moe_2stages passes it to the kernels only "
+            "for per_1x32 (_needs_swiglu_bias_support), the 1-stage launch never"
+        ),
+        "legacy bug",
+    ),
+    (
+        "interleaved gate/up",
+        lambda p: p.gate_mode.value == "interleave",
+        _EIGHT_BIT | {"a16wi4", "a16w4"},
+        (
+            "legacy reads interleaved w1 as separated: CK, ASM and the separated "
+            "FlyDSL kernels take no gate mode, CK-Tile faults off its interleaved "
+            "Swiglu branch (a GPU probe; 5.8)"
+        ),
+        "legacy bug",
+    ),
+    (
+        "g1u0 with a gated activation",
+        lambda p: not p.layout.g1u1 and p.activation.kind != "relu2",
+        _ALL - {"a16w16"},
+        (
+            "legacy reads a gate-only w1 as gate and up halves: CK and FlyDSL take "
+            "N = w1.size(1) / 2, the ASM stage 1 is g1u1 only, CK-Tile is gate-only "
+            "for Relu2 alone (5.3)"
+        ),
+        "legacy bug",
+    ),
+    (
+        "GELU",
+        lambda p: p.activation.kind == "gelu",
+        {"a16wi4"},
+        "legacy's FlyDSL stage 1 raises for it at launch (Silu, Swiglu, SiTUv2 only)",
+        "legacy bug",
+    ),
+    (
+        "GELU",
+        lambda p: p.activation.kind == "gelu",
+        {"a8w4", "mxfp8"},
+        (
+            "legacy's kernels raise at launch (a GPU probe): CK finds no a8w4 "
+            "heuristic kernel and its mxfp8 module fails to build, CK-Tile has no "
+            "GELU instance"
+        ),
+        "legacy bug",
+    ),
+    (
+        "GELU",
+        lambda p: p.activation.kind == "gelu",
+        {"a16w4"},
+        (
+            "CK runs it (a GPU probe: as close to a GELU reference as its SiLU to a "
+            "SiLU one), with the CK 2-stage a16w4 port (1f.2); legacy's ASM Swiglu "
+            "and 1-stage rows run the wrong activation, CK-Tile raises"
+        ),
+        "port",
+    ),
+    (
+        "int8 with doweight_stage1",
+        _int8_doweight,
+        {"a8w8_pt", "a8w8_ptok"},
+        (
+            "legacy's ASM stage 1 has no int8 kernel that applies the routing "
+            "weights: get_cfg raises at launch"
+        ),
+        "legacy bug",
+    ),
+    (
+        "a dedicated tuned table without the shared expert",
+        lambda p: p.extras.get("tuned_table") is not None and p.shared is None,
+        {"a8w4", "mxfp8"},
+        "a config_file= table comes only with fhmoe_",
+        "port",
+    ),
+)
+
+KNOWN = (
+    Unclaimed(
+        "gfx1201: no v2 path (1b.2)",
+        lambda p: p.arch == "gfx1201",
+        "no path lists gfx1201; porting it needs a gfx1201 GPU gate",
+        "port",
+    ),
+    Unclaimed(
+        "per_1x32 MXFP4/MXFP8 activations on gfx942",
+        lambda p: p.arch == "gfx942" and family(p) in {"a4w4", "a8w4", "mxfp8"},
+        "the a4w4, a8w4 and mxfp8 paths are gfx950 only; legacy's dispatch picks "
+        "kernels for these keys on gfx942",
+        "port",
+    ),
+    Unclaimed(
+        "the shared expert (fhmoe_) outside path fhmoe (5.28)",
+        lambda p: p.shared is not None,
+        "path fhmoe takes MXFP4 weights with MXFP4 (or interleaved MXFP8) activations "
+        "on gfx950, without the features it refuses",
+        "port",
+    ),
+    *(
+        Unclaimed(
+            f"{feature} on {name}",
+            lambda p, holds=holds, name=name: family(p) == name and holds(p),
+            why,
+            triage,
+        )
+        for feature, holds, names, why, triage in FEATURES
+        for name in sorted(names)
+    ),
+)
+
+
+def find(problem):
+    """The entry covering `problem`, a key no path takes, or None."""
+    return next((u for u in KNOWN if u.holds(problem)), None)

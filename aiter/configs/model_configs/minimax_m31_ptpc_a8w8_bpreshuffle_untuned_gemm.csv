@@ -26,3 +26,10 @@ M,N,K,q_dtype_w
 2,12288,6144,torch.float8_e4m3fn
 4,12288,6144,torch.float8_e4m3fn
 128,12288,6144,torch.float8_e4m3fn
+80,3072,6144,torch.float8_e4m3fn
+96,3072,6144,torch.float8_e4m3fn
+8,12288,6144,torch.float8_e4m3fn
+16,12288,6144,torch.float8_e4m3fn
+32,12288,6144,torch.float8_e4m3fn
+48,12288,6144,torch.float8_e4m3fn
+64,12288,6144,torch.float8_e4m3fn
