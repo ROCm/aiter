@@ -4379,6 +4379,8 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         ([(2, 8200), (2, 517), (1, 8193), (2, 64)], 128, torch.bfloat16),
         ([(16, 8200), (3, 517), (1, 8193), (16, 64)], 128, torch.bfloat16),
         ([(16, 2049), (3, 517), (1, 1025), (16, 64)], 128, torch.bfloat16),
+        # a verify batch over 4 2D programs per CU, 3D split-KV
+        ([(8, 600 + 7 * i) for i in range(128)], 128, torch.bfloat16),
         # a long prefill chunk, 2D
         ([(2048, 2048)], 128, torch.bfloat16),
     ],

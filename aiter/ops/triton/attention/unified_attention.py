@@ -781,7 +781,10 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     route = get_unified_attention_config("kv_split", params, backend=backend)
     max_seqlen_k_2d = route.get("USE_2D_MAX_SEQLEN_K", 512)
     gate_div = route.get("USE_2D_PRGM_GATE_DIV", 1)
-    gate = params.target_num_prgms // gate_div
+    # USE_2D_PRGM_GATE_MUL raises the gate where 3D stays faster on a full 2D grid:
+    # a verify whose 2D blocks hold one query each reads its context once per query.
+    gate_mul = route.get("USE_2D_PRGM_GATE_MUL", 1)
+    gate = params.target_num_prgms * gate_mul // gate_div
     if DEVICE_ARCH == "gfx1100" and "USE_2D_PRGM_GATE_DIV" not in route:
         # On gfx1100 the 3D split-KV kernel only pays off while the 2D launch
         # is too small to fill the machine; past that the extra segment traffic
