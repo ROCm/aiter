@@ -83,6 +83,9 @@ _MID_BF16 = os.environ.get("AITER_KDA_BWD_MID_BF16", "1") == "1"
 # AITER_KDA_BWD_INTRA_OPT=1 balances the backward intra MFMA kernel's waves
 # (same outputs bit for bit); 0 keeps the one-sub-chunk-per-wave split.
 _INTRA_OPT = os.environ.get("AITER_KDA_BWD_INTRA_OPT", "1") == "1"
+# AITER_KDA_BWD_INTRA_PERSIST=1 runs it persistent (one workgroup per CU, the
+# next tile's loads under the current one; same outputs).
+_INTRA_PERSIST = os.environ.get("AITER_KDA_BWD_INTRA_PERSIST", "1") == "1"
 # AITER_KDA_FLYDSL_PROFILE=1 times every stage with CUDA events and logs it.
 _PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
 
@@ -1430,6 +1433,7 @@ def chunk_kda_bwd_flydsl_full(
                 bnd,
                 mid_dtype=dq.dtype,
                 balance=_INTRA_OPT,
+                persist=_INTRA_PERSIST,
             )
             if _MFMA
             else compile_intra(*intra_args)

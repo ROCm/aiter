@@ -3956,6 +3956,7 @@ def compile_intra_mfma(
     bounded: bool = False,
     mid_dtype: torch.dtype = torch.float32,
     balance: bool = False,
+    persist: bool = False,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -3969,6 +3970,11 @@ def compile_intra_mfma(
     ``balance`` gives each wave two sub-chunks (0 + 3 or 1 + 2) on half as many
     K tiles, so the waves do equal MFMA work before each barrier; every
     output is computed by the same operations as without it.
+
+    ``persist`` runs one workgroup per CU over the (chunk, head) tiles with
+    a stride of the grid, the next tile's loads in flight under the current
+    tile's products (also across what were workgroup boundaries); same
+    per-tile operations.
     """
     KN = _num(k_dtype)
     BN = _num(beta_dtype)
@@ -4036,13 +4042,10 @@ def compile_intra_mfma(
         ci: fx.Tensor,
         T: fx.Int32,
         NT: fx.Int32,
+        NBH: fx.Int32,
     ):
         i_bh = fx.block_idx.y
-        b = i_bh // H
-        h = i_bh % H
-        tid = fx.thread_idx.x
-        r = tid // RL
-        seg = tid % RL
+        tid0 = fx.thread_idx.x
 
         lds = fx.SharedAllocator().allocate(Smem).peek()
         s_q = _lds(lds.q, BT * LDQ)
@@ -4065,15 +4068,20 @@ def compile_intra_mfma(
             t0, nv = _chunk_pos(_min(i_t, NT_w - 1), T, cu, ci, varlen)
             return t0, _sel(live, nv, 0), live
 
-        def bases(t0):
-            tok = fx.Int64(b * T + t0)
-            return (tok * H + fx.Int64(h)) * K, tok * H + fx.Int64(h)
+        def bases(t0, bh=None):
+            """Element offsets of tile row 0 (K-wide rows, scalar rows) for head
+            row ``bh`` (default: this workgroup's ``block_idx.y``)."""
+            if const_expr(bh is None):
+                bh = i_bh
+            tok = fx.Int64((bh // H) * T + t0)
+            hh = fx.Int64(bh % H)
+            return (tok * H + hh) * K, tok * H + hh
 
         # Staging in two halves: tile_load issues the 16-byte global loads
         # (12 per thread), tile_store writes them to LDS. Splitting them lets
         # the next tile's loads fly under this tile's products.
-        def tile_load(t0, nvalid):
-            hk, hb = bases(t0)
+        def tile_load(t0, nvalid, bh=None, tid=tid0):
+            hk, hb = bases(t0, bh)
             out = []
             for src, num, vec, cols, base, ld in (
                 (q, KN, 8, K, hk, H * K),
@@ -4099,7 +4107,7 @@ def compile_intra_mfma(
             bb = ldg(_flat(beta, hb), _sel(tid < nvalid, tid, 0) * H, BN)
             return out, bb
 
-        def tile_store(loaded, nvalid):
+        def tile_store(loaded, nvalid, tid=tid0):
             vals, bb = loaded
             n = 0
             for dst, num, vec, cols, ld, dnum in (
@@ -4131,10 +4139,12 @@ def compile_intra_mfma(
             if tid < BT:
                 lds_st(s_b, tid, _sel(tid < nvalid, bb, _zero()))
 
-        def compute_tile(t0, nvalid):
+        def compute_tile(t0, nvalid, bh=None, tid=tid0):
+            r = tid // RL
+            seg = tid % RL
             rv = r < nvalid
             rc = _sel(rv, r, 0)
-            hk, hb = bases(t0)
+            hk, hb = bases(t0, bh)
 
             # Each thread owns the CPT contiguous columns from c0: 16-byte row I/O.
             c0 = seg * CPT
@@ -4516,13 +4526,54 @@ def compile_intra_mfma(
                     loaded = tile_load(pos_n[0], pos_n[1])
                 compute_tile(t0_u, nv_u)
 
-        if const_expr(bounded):
+        def run_persistent():
+            # Work item wi = (head row, chunk), chunk fastest; workgroup pid
+            # takes pid, pid + NP, ...
+            NP = fx.Int32(fx.grid_dim.x)
+            pid = fx.Int32(fx.block_idx.x)
+            total = NT_w * NBH
+            n_iter = (total - pid + (NP - 1)) // NP
+
+            def item(wi):
+                wi = _min(wi, total - 1)
+                bh = wi // NT_w
+                t0, nv = _chunk_pos(wi % NT_w, T, cu, ci, varlen)
+                return t0, nv, bh
+
+            def fetch(wi, tid=tid0):
+                t0, nv, bh = item(wi)
+                vals, bb = tile_load(t0, nv, bh, tid)
+                return vals + [bb, t0, nv, bh]
+
+            for i_w, st in range(0, n_iter, 1, init=fetch(pid)):
+                st = list(st)
+                t0, nv, bh = st[-3], st[-2], st[-1]
+                # tid made opaque per iteration (always + 0): keeps the
+                # tid-derived addresses inside the loop instead of hoisted
+                # and live (spilled) across the whole body.
+                tid = tid0 + (fx.Int32(i_w) >= n_iter).select(fx.Int32(1), fx.Int32(0))
+                # The previous tile's last LDS reads finish before the overwrite.
+                gpu.barrier()
+                tile_store((st[:-4], st[-4]), nv, tid)
+                gpu.barrier()
+                nxt = fetch(pid + (fx.Int32(i_w) + 1) * NP, tid)
+                compute_tile(t0, nv, bh, tid)
+                res = yield nxt  # noqa: F841
+
+        if const_expr(persist):
+            run_persistent()
+        elif const_expr(bounded):
             # Bounded (captured) schedule: a workgroup whose first tile is past
             # the real chunks only has padding tiles.
             if fx.block_idx.x * TPW < NT_w:
                 run_tiles()
         else:
             run_tiles()
+
+    # Persistent grid: one 512-thread workgroup per CU (LDS allows one).
+    NP = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
 
     @flyc.jit
     def launch(
@@ -4550,6 +4601,9 @@ def compile_intra_mfma(
         NBH: fx.Int32,
         stream: fx.Stream,
     ):
+        grid = ((NT + TPW - 1) // TPW, NBH, 1)
+        if const_expr(persist):
+            grid = (NP, 1, 1)
         kernel(
             q,
             k,
@@ -4572,7 +4626,8 @@ def compile_intra_mfma(
             ci,
             T,
             NT,
-        ).launch(grid=((NT + TPW - 1) // TPW, NBH, 1), block=(NTH, 1, 1), stream=stream)
+            NBH,
+        ).launch(grid=grid, block=(NTH, 1, 1), stream=stream)
 
     return launch
 
