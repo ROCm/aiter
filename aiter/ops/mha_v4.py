@@ -7,6 +7,9 @@ Raw BF16 BSHD operands are delegated to producers in :mod:`mha_v4_quant`.
 Format and scale-mode IDs are part of the launcher ABI. Optional block-sparse
 execution uses a boolean tile mask on the raw API and a ragged LUT triple on
 the packed API; the work table is built inside the sparse custom op.
+
+The quantized kernels implement Fused-Softmax Attention (arXiv 2611.09225,
+https://arxiv.org/abs/2611.09225); see ``mha_v4.md``.
 """
 
 import csv
@@ -1804,7 +1807,10 @@ def _dense_slices(
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
-    kv_tile = _mha_v4_dense_kv_tile(operands, head_dim, 1)
+    # hd128 causal rows slice too, but dense slicing and its auto count are measured at hd256 only.
+    kv_tile = (
+        _mha_v4_dense_kv_tile(operands, head_dim, 1) if head_dim == MHA_V4_HD256 else 0
+    )
     reason = None
     if kv_tile == 0:
         reason = (
@@ -2021,10 +2027,10 @@ def mha_v4_packed(
     causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
     operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
     inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
-    mha_v4_kv_splits(causal=True). Without causal, kv_splits does the same for operands that
-    have such a row, on it and under a block holding every key, which masks nothing: for at
-    least as many keys as queries, without seqlens_k or a block LUT. "auto" stays whole where
-    that does not hold.
+    mha_v4_kv_splits(causal=True). Without causal, kv_splits does the same at head dimension
+    256 for operands that have such a row, on it and under a block holding every key, which
+    masks nothing: for at least as many keys as queries, without seqlens_k or a block LUT.
+    "auto" stays whole where that does not hold.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -3355,7 +3361,8 @@ def mha_v4(
     [0, (p // causal_block + 1) * causal_block): a query sees all of its own block, as
     block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For BF16,
-    MXFP4, MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
+    MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and
+    INT8/FP8 at head dimension 128, on gfx950, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
@@ -3446,7 +3453,12 @@ def mha_v4(
         )
         slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
         kv_splits = 1
-    elif kv_splits != 1 and not sparse and not _kv_splits_fold(recipe, v_format):
+    elif (
+        kv_splits != 1
+        and not sparse
+        and q.shape[-1] == MHA_V4_HD256
+        and not _kv_splits_fold(recipe, v_format)
+    ):
         # Operands with a causal row slice a dense call's keys on it instead of folding ranges
         # into the batch, which their packed K and V do not allow.
         operands = mha_v4_operands(
