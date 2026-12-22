@@ -12,6 +12,23 @@ def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
     return gl.BlockedLayout([1, vec], [tpw_m, tpw_n], [num_warps, 1], [1, 0])
 
 
+@gluon.constexpr_function
+def create_tdm_store_layout(BLOCK_M, BLOCK_N, CTAS_N, cga_layout, elem_bits):
+    """LDS layout of a (BLOCK_M, BLOCK_N) tile for the TDM store, padded after each row.
+
+    The TDM store pads at the row of the per-CTA tile only, and the TDM encodes a padding
+    interval of 1 KB at most: longer rows have no padding.
+    """
+    row = BLOCK_N // CTAS_N
+    if row * elem_bits > 1024 * 8:
+        return gl.SwizzledSharedLayout(
+            vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_layout
+        )
+    return gl.PaddedSharedLayout.with_identity_for(
+        [[row, 8]], [BLOCK_M, BLOCK_N], [1, 0], cga_layout
+    )
+
+
 @gluon.jit
 def depreshuffle_b(
     smem_b_raw,

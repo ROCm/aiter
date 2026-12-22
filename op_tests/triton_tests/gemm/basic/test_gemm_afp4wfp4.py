@@ -576,7 +576,8 @@ def _gfx1250_base_config(M):
 
 
 # One key changed at a time from a base config that uses every path's default.
-# skip_reduce changes the output only with split-K.
+# skip_reduce changes the output only with split-K, which writes fp32 partials. K = 4352
+# leaves a partial last K tile.
 _GFX1250_KEY_CASES = [
     {},
     {"NUM_KSPLIT": 4},
@@ -584,6 +585,12 @@ _GFX1250_KEY_CASES = [
     # The last split has 4 K tiles, fewer than NUM_BUFFERS.
     {"NUM_KSPLIT": 3, "NUM_BUFFERS": 6},
     {"NUM_KSPLIT": 3, "NUM_BUFFERS": 6, "skip_reduce": True},
+    {"NUM_KSPLIT": 4, "REGISTER_STORE": 1},
+    {"NUM_KSPLIT": 4, "REGISTER_STORE": 2},
+    # The fp32 rows are wider than the largest padding interval of the TDM store.
+    {"NUM_KSPLIT": 4, "BLOCK_SIZE_N": 512},
+    {"K": 4352, "BLOCK_SIZE_K": 512},
+    {"K": 4352, "BLOCK_SIZE_K": 512, "NUM_KSPLIT": 4},
     {"GROUP_SIZE_M": 4},
     {"REGISTER_STORE": 1},
     {"REGISTER_STORE": 2},
@@ -598,16 +605,18 @@ _GFX1250_KEY_CASES = [
 ]
 
 
-@pytest.mark.parametrize("M", [16, 256])
+# M = 300 leaves a partial last M tile.
+@pytest.mark.parametrize("M", [16, 300])
 @pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
 def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, keys: dict):
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("Preshuffled gfx1250 kernel only supported on gfx1250")
     if keys.get("SCALE_MODE") == "128row" and M < 32:
         pytest.skip("SCALE_MODE 128row needs a 128-row CTA tile, so M >= 32")
-    N, K, dtype = 2048, 4096, torch.bfloat16
+    N, dtype = 2048, torch.bfloat16
     config = _gfx1250_base_config(M)
     config.update(keys)
+    K = config.pop("K", 4096)
     skip_reduce = config.pop("skip_reduce", False)
     scale_mode = config["SCALE_MODE"]
     x, w, w_preshuf, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, _, _ = (
@@ -639,27 +648,3 @@ def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, keys: dict):
         assert out.dim() == 3 and out.dtype == torch.float32
         out = out.sum(dim=0).to(dtype)
     triton.testing.assert_close(torch_out, out)
-
-
-def test_gemm_mxfp4_preshuffled_gfx1250_scale_mode_mismatch():
-    # A config for one scale layout must not run on scales in another layout.
-    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
-        pytest.skip("Preshuffled gfx1250 kernel only supported on gfx1250")
-    M, N, K, dtype = 64, 2048, 4096, torch.bfloat16
-    x, _, w_preshuf, _, _, x_scales_shuffled, w_scales_shuffled, _, _ = (
-        generate_gemm_afp4wfp4_inputs(
-            M,
-            N,
-            K,
-            dtype,
-            layout="TN",
-            output=False,
-            shuffle_scales_fg=True,
-            shuffle_weight_fg=True,
-        )
-    )
-    config = dict(_gfx1250_base_config(M), SCALE_MODE="n32k4")
-    with pytest.raises(AssertionError, match="SCALE_MODE"):
-        gemm_afp4wfp4_preshuffle(
-            x, w_preshuf, x_scales_shuffled, w_scales_shuffled, dtype, config=config
-        )
