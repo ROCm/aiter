@@ -7,9 +7,10 @@ One row per (world_size, rows, heads_local, out_features). Every row runs --roun
 four calls back to back, with no synchronization between them (both receive parities, twice
 a round): a plain projection, a gated residual, a residual with a gate of ones and a plain
 one again, each on a stand-in attention output that differs per rank and call. Afterwards
-every call's result must match, bit for bit and on every rank, the A6W6 host ops on the
-output all-to-all's result (RCCL's) with the same epilogue; the plain projection must also
-be within MXFP6 error of the BF16 one. A flag that landed before its data, or a stale line
+every call's result must match, bit for bit and on every rank, the host's ops (A6W6, or
+A4W4 with --gemms a4w4) on the output all-to-all's result (RCCL's), quantized as the host's
+linear quantizes it, with the same epilogue; the plain projection must also be within MX
+error of the BF16 one. A flag that landed before its data, or a stale line
 of a receive buffer, shows as a mismatch. A call on another stream must then be refused, and
 one call is timed. With --wrap the calls take the flags across their 32-bit wrap. Before the
 worlds run, MORI_ENABLE_SDMA off, a cached MORI window (CCO_UNCACHED_WINDOW=0) and an A the
@@ -37,6 +38,12 @@ from aiter.test_common import benchmark, run_perftest
 
 HEAD_DIM = 128
 EPILOGUES = ("plain", "gated", "ones", "plain")
+# Relative error of the plain projection against the BF16 one, per host: MX rounding.
+MX_ERROR = {"a6w6": 0.05, "a4w4": 0.25}
+
+
+def _mxfp4(t):
+    return aiter.get_hip_quant(aiter.QuantType.per_1x32)(t, shuffle=True)
 
 
 def _attention(call, rows, heads_local):
@@ -71,9 +78,10 @@ def _exact(got, want, label):
         raise AssertionError(f"{label}: {wrong} of {got.numel()} differ")
 
 
-def _build(rows, heads_local, n, rounds):
+def _build(rows, heads_local, n, rounds, gemm):
     from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
     from aiter.ops.flydsl.post_attention_monokernel import PostAttentionMonokernel
+    from aiter.ops.shuffle import shuffle_weight
 
     world, device = CTX.world_size, CTX.device
     k = world * heads_local * HEAD_DIM
@@ -81,7 +89,12 @@ def _build(rows, heads_local, n, rounds):
     weight = (torch.randn(n, k, device=device, generator=g) * k**-0.5).to(
         torch.bfloat16
     )
-    packed, scale = aiter.quant_mxfp6_gemm(weight[host_weight_order(n).to(device)])
+    hosted = weight[host_weight_order(n).to(device)]
+    if gemm == "a4w4":
+        packed, scale = _mxfp4(hosted)
+        packed = shuffle_weight(packed, layout=(16, 16))
+    else:
+        packed, scale = aiter.quant_mxfp6_gemm(hosted)
     bias = torch.randn(n, device=device, generator=g) * 0.1
     g.manual_seed(1000 + CTX.rank)
     residuals = [
@@ -97,6 +110,7 @@ def _build(rows, heads_local, n, rounds):
         heads_local=heads_local,
         out_features=n,
         group=dist.group.WORLD,
+        gemm=gemm,
     )
     CTX.bootstrapping[CTX.rank] = 0
     calls = len(EPILOGUES) * rounds
@@ -113,15 +127,21 @@ def _build(rows, heads_local, n, rounds):
         return mono(attentions[i], packed, scale, bias, **epilogue(i))
 
     def check():
+        from aiter.ops.flydsl.a4w4_host_ops import a4w4_host_linear
         from aiter.ops.flydsl.a6w6_host_ops import a6w6_host_linear
 
+        linear, quantize = (
+            (a4w4_host_linear, _mxfp4)
+            if gemm == "a4w4"
+            else (a6w6_host_linear, aiter.quant_mxfp6_gemm)
+        )
         torch.cuda.synchronize()
         results = [call(i) for i in range(calls)]
         torch.cuda.synchronize()
         for i, got in enumerate(results):
             x = _exchanged(attentions[i], rows)
-            a, a_scale = aiter.quant_mxfp6_gemm(x.contiguous())
-            want = a6w6_host_linear(
+            a, a_scale = quantize(x.contiguous())
+            want = linear(
                 a, a_scale, packed, scale, bias, rows=rows, in_features=k, **epilogue(i)
             )
             kind = EPILOGUES[i % len(EPILOGUES)]
@@ -130,7 +150,7 @@ def _build(rows, heads_local, n, rounds):
             if kind == "plain":
                 exact = x.float() @ weight.float().t() + bias
                 rel = float((got.float() - exact).norm() / exact.norm())
-                if rel > 0.05:
+                if rel > MX_ERROR[gemm]:
                     raise AssertionError(f"{label}: relative error {rel:.4f}")
 
     return mono, call, check
@@ -151,15 +171,15 @@ def _skip_calls(mono, calls):
 
 
 @benchmark()
-def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds):
+def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds, gemm):
     label = (
         f"rows={rows} heads_local={heads_local} out={out_features} wrap={wrap} "
-        f"rounds={rounds}"
+        f"rounds={rounds} gemm={gemm}"
     )
     mono = None
     failure = None
     try:
-        mono, call, check = _build(rows, heads_local, out_features, rounds)
+        mono, call, check = _build(rows, heads_local, out_features, rounds, gemm)
         if wrap:
             # The checked calls take the flags from 2**31 - 2 on, across 2**31.
             _skip_calls(mono, 2**31 - 3)
@@ -257,6 +277,14 @@ def main():
         help="rounds of four checked calls back to back (every result is kept: use "
         "several only at small shapes)",
     )
+    parser.add_argument(
+        "--gemms",
+        type=str,
+        nargs="*",
+        choices=("a6w6", "a4w4"),
+        default=["a6w6"],
+        help="host GEMM: a6w6 (MXFP6) or a4w4 (MXFP4)",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the post-attention monokernel needs gfx950; skipping")
@@ -265,17 +293,24 @@ def main():
     worlds = []
     for world_size in args.world_sizes:
         cases = []
-        for m, heads_local, n in shapes:
+        for (m, heads_local, n), gemm in (
+            (shape, gemm) for shape in shapes for gemm in args.gemms
+        ):
             reason = post_attention_monokernel_unsupported(
-                world_size=world_size, rows=m, heads_local=heads_local, out_features=n
+                world_size=world_size,
+                rows=m,
+                heads_local=heads_local,
+                out_features=n,
+                gemm=gemm,
             )
             if reason is None:
-                cases.append((m, heads_local, n, args.wrap, args.rounds))
+                cases.append((m, heads_local, n, args.wrap, args.rounds, gemm))
             else:
                 aiter.logger.warning(
-                    "skipping world %d, shape %s: %s",
+                    "skipping world %d, shape %s, %s: %s",
                     world_size,
                     (m, heads_local, n),
+                    gemm,
                     reason,
                 )
         if cases:

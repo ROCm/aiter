@@ -52,6 +52,8 @@ per workgroup; or ``roles`` column blocks of one fused weight (Q/K/V), persisten
 another.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
@@ -68,6 +70,8 @@ from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import _lds_load, _readfirstlane
 
 # The host layout is the shared epilogue's, the same for every host.
 from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import (  # noqa: F401
+    _slot_args,
+    _wait_all_slices,
     host_weight_order,
 )
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import _xcd_swizzle_any
@@ -84,6 +88,7 @@ from aiter.ops.flydsl.kernels.kernels_common import (
     per_device_cache,
     set_slp_vectorize_once_used,
 )
+from aiter.ops.flydsl.kernels.mxfp4_a_store import StoreAMxfp4
 from aiter.ops.flydsl.kernels.qk_prep import PrepSpec
 from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
     Fp32Source,
@@ -100,6 +105,7 @@ TILE = 16
 WAVE_TILES = WAVE_ROWS // TILE
 STAGES = 2
 ROW_BYTES = BLOCK_K // 2  # a row's FP4 codes in one K tile
+HALF_ROW_BYTES = ROW_BYTES // 2  # and in one K half, a row of a K-half-major plane
 OPERAND_BYTES = BLOCK_M * ROW_BYTES
 SCALE_BYTES = BLOCK_M * BLOCK_K // 32
 # A stage: the A tile, the B tile, the A scales, the B scales.
@@ -202,31 +208,61 @@ class G2SRows:
     reads 16-byte chunk ``x % 8 ^ (row & 6)`` of row ``x // 8``, so chunk ``c`` of a row
     lands at ``16 (c ^ (row & 6))`` of the row's 128 LDS bytes. Each four loads of a
     wave share an M0 value. The K tile is the uniform offset.
+
+    With ``plane_bytes`` A is K-half-major (``a_half_major``): each 128-wide K half is a
+    plane of its own, ``plane_bytes`` apart, holding the rows' 64 bytes one after another,
+    so chunk ``c`` of tile ``t`` comes from plane ``2 t + c // 4``. A load's rows are then
+    512 bytes apart in memory but 1 KB apart in LDS: each load takes an M0 value of its
+    own and no instruction offset.
     """
 
-    def __init__(self, tensor, nbytes, row_bytes, wave_id, lane_id, stage_ptrs, row0):
+    def __init__(
+        self,
+        tensor,
+        nbytes,
+        row_bytes,
+        wave_id,
+        lane_id,
+        stage_ptrs,
+        row0,
+        plane_bytes=None,
+    ):
         self.rsrc = _buffer_rsrc(tensor, nbytes)
+        self.plane_bytes = plane_bytes
         chunk = (lane_id % 8) ^ ((lane_id // 8) & 6)
-        # Load q's row offset covers its instruction offset: 8 q rows are at least 1 KB
-        # times q % M0_GROUP.
         row = row0 + wave_id * 64 + lane_id // 8
-        self.voffsets = [
-            (row + 8 * q) * row_bytes + chunk * 16 - (q % M0_GROUP) * 1024
-            for q in range(OPERAND_LOADS)
-        ]
+        if plane_bytes is None:
+            # Load q's row offset covers its instruction offset: 8 q rows are at least
+            # 1 KB times q % M0_GROUP.
+            self.voffsets = [
+                (row + 8 * q) * row_bytes + chunk * 16 - (q % M0_GROUP) * 1024
+                for q in range(OPERAND_LOADS)
+            ]
+        else:
+            self.voffsets = [
+                (chunk // 4) * plane_bytes
+                + (row + 8 * q) * HALF_ROW_BYTES
+                + (chunk % 4) * 16
+                for q in range(OPERAND_LOADS)
+            ]
         self.m0 = _stage_m0(stage_ptrs, wave_id * 8192)
 
     def ops(self, t, stage):
-        soffset = fx.Int32(t * ROW_BYTES)
+        if const_expr(self.plane_bytes is None):
+            soffset = fx.Int32(t * ROW_BYTES)
+            group = M0_GROUP
+        else:
+            soffset = fx.Int32(t) * (self.plane_bytes * 2)
+            group = 1
         return [
             LdsDma(
                 "buffer_load_dwordx4",
                 self.m0[stage],
-                q // M0_GROUP * M0_GROUP * 1024,
+                q // group * group * 1024,
                 self.voffsets[q],
                 self.rsrc,
                 soffset,
-                (q % M0_GROUP) * 1024,
+                (q % group) * 1024,
             )
             for q in range(OPERAND_LOADS)
         ]
@@ -281,21 +317,47 @@ class G2SScales:
     half ``h``. The tile's eight groups are gathered so that lane ``l`` of the wave on row
     half ``w`` finds its four groups' dwords at ``1024 w + 16 l``: LDS dword ``p`` holds
     group ``4 (p // 256) + p % 4``'s dword ``p % 256 // 4``.
+
+    With ``plane_bytes`` the scales are K-half-major (``a_half_major``): each K half is a
+    plane of its own, ``plane_bytes`` apart, holding 256 bytes per pair of 32-row groups,
+    dword ``l`` for MFMA lane ``l``: byte ``r + 2 g`` for group ``g`` of the pair and its
+    16-row half ``r``. Lane ``l`` of the wave on row half ``w`` then finds at ``1024 w + 16
+    l`` the dwords of its two group pairs in K half 0, then in K half 1: LDS dword ``p``
+    holds K half ``p % 4 // 2``'s pair ``2 (p // 256) + p % 2``, dword ``p % 256 // 4``.
     """
 
     def __init__(
-        self, tensor, nbytes, k_tiles, wave_id, lane_id, stage_ptrs, row0, region
+        self,
+        tensor,
+        nbytes,
+        k_tiles,
+        wave_id,
+        lane_id,
+        stage_ptrs,
+        row0,
+        region,
+        plane_bytes=None,
     ):
         self.rsrc = _buffer_rsrc(tensor, nbytes)
+        self.plane_bytes = plane_bytes
         self.voffsets = []
         for k in range(SCALE_LOADS):
             p = (wave_id * SCALE_LOADS + k) * 64 + lane_id
-            group = row0 // 32 + 4 * (p // 256) + p % 4
-            self.voffsets.append(group * (k_tiles * 256) + (p % 256) // 4 * 4)
+            if plane_bytes is None:
+                group = row0 // 32 + 4 * (p // 256) + p % 4
+                self.voffsets.append(group * (k_tiles * 256) + (p % 256) // 4 * 4)
+            else:
+                pair = row0 // 64 + 2 * (p // 256) + p % 2
+                self.voffsets.append(
+                    (p % 4 // 2) * plane_bytes + pair * 256 + (p % 256) // 4 * 4
+                )
         self.m0 = _stage_m0(stage_ptrs, region + wave_id * SCALE_LOADS * 256)
 
     def ops(self, t, stage):
-        soffset = fx.Int32(t * 256)
+        if const_expr(self.plane_bytes is None):
+            soffset = fx.Int32(t * 256)
+        else:
+            soffset = fx.Int32(t) * (self.plane_bytes * 2)
         return [
             LdsDma(
                 "buffer_load_dword",
@@ -309,7 +371,9 @@ class G2SScales:
         ]
 
 
-def _mfma_pairs(a_ops, b_ops, scales_a, scales_b, cells, m0_in_asm=True):
+def _mfma_pairs(
+    a_ops, b_ops, scales_a, scales_b, cells, m0_in_asm=True, a_half_major=False
+):
     """Each cell ``(h0, j, i, c, load)``'s accumulator ``(i, j)``, ``c``, over both K
     halves, ``h0`` first, as two ``v_mfma_scale_f32_16x16x128_f8f6f4``, all cells in one
     inline asm; the new accumulators. The second MFMA reads the first's result: between
@@ -321,7 +385,9 @@ def _mfma_pairs(a_ops, b_ops, scales_a, scales_b, cells, m0_in_asm=True):
     The accumulators are pinned to AGPRs as in the other hosts. Byte ``i % 2 + 2 h`` of
     ``scales_a[i // 2]`` belongs to A row block ``i`` and K half ``h``, byte
     ``j % 2 + 2 h`` of ``scales_b[j // 2]`` to B row block ``j``; op_sel and op_sel_hi
-    hold the byte's low and high bit.
+    hold the byte's low and high bit. With ``a_half_major`` (K-half-major A scales,
+    ``G2SScales``) A row block ``i``'s scale of K half ``h`` is byte ``i % 2 + 2 ((i // 2)
+    % 2)`` of ``scales_a[2 h + i // 4]``.
 
     A cell's ``load`` (an ``LdsDma``) follows its MFMAs. An SGPR operand that LLVM
     restores right before the asm needs five wait states before the load, which the
@@ -371,12 +437,13 @@ def _mfma_pairs(a_ops, b_ops, scales_a, scales_b, cells, m0_in_asm=True):
         for h in (h0, 1 - h0):
             a = number(("a", h, i), Vec(a_ops[h][i]).ir_value(), "v")
             b = number(("b", h, j), Vec(b_ops[h][j]).ir_value(), "v")
-            sa = number(("sa", i // 2), fx.Int32(scales_a[i // 2]).ir_value(), "v")
+            ka, ha = (2 * h + i // 4, (i // 2) % 2) if a_half_major else (i // 2, h)
+            sa = number(("sa", ka), fx.Int32(scales_a[ka]).ir_value(), "v")
             sb = number(("sb", j // 2), fx.Int32(scales_b[j // 2]).ir_value(), "v")
             src_c = "0" if c is None and h == h0 else f"${k}"
             lines.append(
                 f"v_mfma_scale_f32_16x16x128_f8f6f4 ${k}, ${a}, ${b}, {src_c},"
-                f" ${sa}, ${sb} op_sel:[{i % 2},{j % 2},0] op_sel_hi:[{h},{h},0] {fmt}"
+                f" ${sa}, ${sb} op_sel:[{i % 2},{j % 2},0] op_sel_hi:[{ha},{h},0] {fmt}"
             )
             issued += 1
         if load is not None:
@@ -636,6 +703,14 @@ def compile_a4w4_host_4w(
     role_cols: int = 0,
     hooks: GemmHooks | None = None,
     col_amax_offset: int | None = None,
+    out_a: bool = False,
+    gelu: bool = False,
+    out_c: bool = True,
+    residual_gate: bool = False,
+    gate_ones: bool = False,
+    a_half_major: bool = False,
+    k_wait: int = 0,
+    spin_timeout_iters: int = 0,
 ):
     """Compile, once per configuration, the launcher of one A4W4 host kernel.
 
@@ -651,6 +726,39 @@ def compile_a4w4_host_4w(
     but the last, C is planar ``[roles, M, role_cols]`` and ``aux`` starts with the block
     counters. ``col_amax_offset`` makes the last role also write FP32 per-column maxima of
     its stored output to ``aux`` plus that many bytes, ``[ceil(M / 128), role_cols]``.
+
+    ``out_a`` (one projection) also stores the output as the next A4W4 GEMM's MXFP4 A, bit
+    for bit ``get_hip_quant(QuantType.per_1x32)(c, shuffle=True)`` of the BF16 output
+    (``mxfp4_a_store``): codes ``[c_m, c_n / 2]`` and scales ``[pad256(c_m), pad8(c_n /
+    32)]`` bytes (``a_packed``, ``a_scales``), without the scales' padding. ``gelu`` applies
+    the tanh-approximate GELU after the bias; ``out_c=False`` skips the BF16 C.
+
+    ``residual_gate`` (one plain projection): ``C = bf16(res + gate * y)``, ``y`` the output
+    (bias included) rounded to BF16, ``gate`` an FP32 column vector (``gate``, or ones with
+    ``gate_ones``) and ``res`` BF16 [c_m, c_n] (``residual``, which may be ``C``).
+
+    ``a_half_major`` (one projection, ``c_m`` a multiple of 256): A and its scales are
+    K-half-major, each 128-wide K half a plane of its own, so that W ranks' K slices of
+    whole heads can each arrive as one contiguous copy, where the 256-wide K tiles of the
+    plain layout would straddle them. The codes' plane ``H`` holds every row's 64 bytes of
+    columns ``[128 H, 128 H + 128)``, ``64 c_m`` bytes; the scales' plane ``H`` holds, per
+    pair of 32-row groups, 256 bytes: dword ``l`` for MFMA lane ``l`` (row ``l % 16``, the
+    half's 32-column block ``l // 16``), byte ``r + 2 g`` for group ``g`` of the pair and
+    its 16-row half ``r``, ``4 c_m`` bytes. The products and their order are the plain
+    layout's, so the output is too.
+
+    ``k_wait`` = W > 0 makes the GEMM the consumer of an A that W ranks send (one
+    projection, persistent): before its first load, each workgroup waits until every other
+    rank's Int32 flag at ``flags + 4 c`` reaches ``target``, as the A6W6 host's consumer
+    does (system-scope words, monotonic across calls, compared by their difference, so they
+    may wrap). Rank ``me``'s own part, written on the stream before the launch, is not
+    waited for. ``spin_timeout_iters`` > 0 (debug) traps after that many polls of a flag.
+
+    With ``out_a``, ``residual_gate`` or ``k_wait`` the launcher takes the kernel's six
+    slot arguments: ``launch(A, B, C, A_scale, B_scale, Columns, Tables, Partials,
+    *launch.slots(**runtime), c_m, c_n, stream)``, ``runtime`` the arguments named above
+    (``a_packed``, ``a_scales``, ``residual``, ``gate``, ``flags``, ``target``, ``me``)
+    that the build takes.
     """
     if K % BLOCK_K or K < BLOCK_K:
         raise ValueError(f"K must be a positive multiple of {BLOCK_K}, got {K}")
@@ -660,6 +768,19 @@ def compile_a4w4_host_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    if gate_ones and not residual_gate:
+        raise ValueError("gate_ones needs residual_gate")
+    # The maxima would be of the output before GELU and the residual, not of the stored output.
+    if residual_gate and (out_a or roles > 1 or prep is not None or amax):
+        raise ValueError("residual_gate is for one plain projection with a BF16 C")
+    if (out_a or gelu or not out_c) and (roles > 1 or prep is not None or amax):
+        raise ValueError("out_a, gelu and out_c are for one plain projection")
+    if not out_c and not out_a:
+        raise ValueError("out_c=False needs out_a")
+    if a_half_major and (roles > 1 or prep is not None):
+        raise ValueError("a_half_major is for one plain projection")
+    if k_wait and (roles > 1 or num_cu <= 0):
+        raise ValueError("k_wait needs one projection on a persistent grid")
     if prep is not None:
         bias = prep.bias
     if num_xcds is None:
@@ -689,6 +810,22 @@ def compile_a4w4_host_4w(
     early_next = prefetching and K_TILES % 2 == 0
     staged = not bias and prep is None and not amax and roles == 1
     staged = staged and col_amax_offset is None
+    staged = staged and not (out_a or gelu or residual_gate or not out_c)
+    # The runtime arguments each option takes, in the order the docstring names them, and
+    # the slot (h0..h5) each goes to, as on the A6W6 host.
+    runtime = []
+    if k_wait:
+        runtime += [("flags", 4), ("target", 5), ("me", 3)]
+    if out_a:
+        runtime += [("a_packed", 0), ("a_scales", 1)]
+    if residual_gate:
+        runtime += [("residual", 2)] + ([] if gate_ones else [("gate", 1)])
+    slot_of = {}
+    for name, slot in runtime:
+        taken = [n for n, s in slot_of.items() if s == slot]
+        if taken:
+            raise ValueError(f"{taken[0]} and {name} need the same slot, h{slot}")
+        slot_of[name] = slot
     # The staged last tile reads the next block's tile 0, as any tile reads its next,
     # and the block loop carries those operands: a later block starts with no wait,
     # barrier or reads.
@@ -712,6 +849,14 @@ def compile_a4w4_host_4w(
         + ("_bias" if bias else "")
         + ("_prep" + prep.suffix if prep is not None else "")
         + ("_amax" if amax else "")
+        + ("_outa" if out_a else "")
+        + ("_gelu" if gelu else "")
+        + ("_noc" if not out_c else "")
+        + ("_resgate" if residual_gate else "")
+        + ("_g1" if gate_ones else "")
+        + ("_ahm" if a_half_major else "")
+        + (f"_kw{k_wait}" if k_wait else "")
+        + (f"_to{spin_timeout_iters}" if k_wait and spin_timeout_iters else "")
         + name_suffix(
             roles=roles,
             role_cols=role_cols,
@@ -748,6 +893,10 @@ def compile_a4w4_host_4w(
         m_blocks = ceildiv(c_m, BLOCK_M)
         n_blocks = ceildiv(c_n, BLOCK_N)
         hook_args = (h0, h1, h2, h3, h4, h5)
+
+        def slot(name):
+            return hook_args[slot_of[name]] if name in slot_of else None
+
         # The operands' bounds; the shuffled scales have their rows padded to 256.
         a_bytes = fx.Int64(c_m) * K_BYTES
         b_bytes = fx.Int64(c_n) * K_BYTES
@@ -775,6 +924,15 @@ def compile_a4w4_host_4w(
             partials=Partials,
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
+            gelu=gelu,
+            a_out=(
+                StoreAMxfp4(slot("a_packed"), slot("a_scales"), c_m, c_n, lane_id)
+                if out_a
+                else None
+            ),
+            c_out=out_c,
+            residual=slot("residual"),
+            gate=slot("gate"),
         )
         if const_expr(staged):
             c_rsrc = _buffer_rsrc(C, c_m * c_n * 2)
@@ -809,8 +967,14 @@ def compile_a4w4_host_4w(
                 return nbytes if live is None else live.select(nbytes, fx.Int64(0))
 
             common = (wave_id, lane_id, stage_ptrs)
+            # K-half-major A: the planes of the codes and of the scales.
+            planes = (
+                (fx.Int32(c_m) * HALF_ROW_BYTES, fx.Int32(c_m) * 4)
+                if a_half_major
+                else (None, None)
+            )
             return (
-                G2SRows(A, size(a_bytes), K_BYTES, *common, a_row0),
+                G2SRows(A, size(a_bytes), K_BYTES, *common, a_row0, planes[0]),
                 G2SWeights(B, size(b_bytes), K_BYTES, *common, b_row0),
                 G2SScales(
                     A_scale,
@@ -819,6 +983,7 @@ def compile_a4w4_host_4w(
                     *common,
                     a_row0,
                     A_SCALES_OFFSET,
+                    planes[1],
                 ),
                 G2SScales(
                     B_scale,
@@ -925,6 +1090,16 @@ def compile_a4w4_host_4w(
         # The runtime loops stay in the kernel body, where FlyDSL rewrites them; the
         # helpers below hold none. A non-persistent grid runs one block per workgroup.
         grid = fx.Int32(num_cu) if const_expr(persistent) else fx.Int32(fx.grid_dim.x)
+        if const_expr(k_wait > 0):
+            # Every peer's part has landed before the workgroup's first load.
+            _wait_all_slices(
+                k_wait,
+                slot("me"),
+                slot("flags"),
+                slot("target"),
+                fx.Int32(wave_id),
+                spin_timeout_iters,
+            )
         for role in range_constexpr(roles):
             block0 = fx.Int32(fx.block_idx.x)
             if const_expr(roles > 1):
@@ -1034,7 +1209,13 @@ def compile_a4w4_host_4w(
                             or (load is not None and not merge_loads)
                         ):
                             new = _mfma_pairs(
-                                a_ops, b_ops, sa, sb, run, m0_in_asm=merge_loads
+                                a_ops,
+                                b_ops,
+                                sa,
+                                sb,
+                                run,
+                                m0_in_asm=merge_loads,
+                                a_half_major=a_half_major,
                             )
                             for cell, acc in zip(run, new):
                                 accs[cell[2]][cell[1]] = acc
@@ -1319,7 +1500,57 @@ def compile_a4w4_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
-    launcher = launch_gemm_roles if roles > 1 else launch_gemm
+    @flyc.jit
+    def launch_gemm_slots(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        h0: fx.Int64,
+        h1: fx.Int64,
+        h2: fx.Int64,
+        h3: fx.Int64,
+        h4: fx.Int64,
+        h5: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        if const_expr(persistent):
+            grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            fx.Int64(0),
+            h0,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if roles > 1:
+        launcher = launch_gemm_roles
+    elif runtime:
+        launcher = launch_gemm_slots
+        launcher.slots = functools.partial(_slot_args, tuple(runtime))
+    else:
+        launcher = launch_gemm
     # LLVM otherwise aligns a loop only when that takes at most 4 bytes of padding, which
     # leaves the K loop's alignment to the code before it.
     llvm_options = launcher.compile_hints.setdefault("llvm_options", {})
