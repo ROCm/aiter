@@ -520,6 +520,20 @@
             }
         ]
     },
+    "DeepSeek V4.1 Flash": {
+        "gemm_a16w16": [
+            {
+                "N": 512,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 1024,
+                "K": 5120,
+                "TP_dim": null
+            }
+        ]
+    },
     "Llama4 Maverick": {
         "gemm_a8w8_per_token_scale": [
             {

@@ -41,7 +41,7 @@ _G1_CM = 3
 
 
 def _e8m0_scale_fp4(amax):
-    """E8M0 exponent of a 1x32 group's |max| for MXFP4 (the staged A4W4 epilogue's: the |max| rounded to its
+    """E8M0 exponent of a 1x32 group's |max| for MXFP4 (the |max| rounded to its
     nearest power of two, exponent - 2, at least 0) and the dequant scale cvt_scalef32_pk_fp4_f32 takes.
     """
     max_rounded = (amax.bitcast(fx.Int32) + fx.Int32(0x400000)) & fx.Int32(0xFF800000)
@@ -319,13 +319,13 @@ def make_ring_gemm1(
 ):
     """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
     (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
-    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (Gemm1Knobs.epi_tight).
     ``act_rows`` (for m-tiles of at most that many rows): the unit of ``bm`` rows with its ring, DMA (the rows
     past the m-tile's are masked as ever), weight loads and K order, but only the first ``act_rows`` rows' MFMAs,
     activation, quantization and stores. ``map_cm``: the cache modifier of the srcmap slot word loads (activation
     and scale slots), which then follow ``tile``'s ``pre_rows``; None: plain loads.
     ``q_fp4`` (the A4W4 unit; with ``a_fp4``): the output is MXFP4 (E2M1 nibbles, the E8M0 scale of a 32-column
-    group as the staged A4W4 epilogue's: amax rounded to its nearest power of two, exponent - 2, at least 0) in
+    group: amax rounded to its nearest power of two, exponent - 2, at least 0) in
     make_ring_gemm2 a_fp4's layout: 1 KiB per 16 rows and 128-column step, the 16 bytes of lane (g, r) the
     32 columns of group g of row r in order (low nibble first); m-tiles tile_rows * inter_dim / 2 bytes apart.
     With 128-row m-tiles its scales go in words of 4 K steps: the input scales arrive transposed (the lane reads
