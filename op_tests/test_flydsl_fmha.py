@@ -1798,9 +1798,13 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
         out = out.view(4, sum(lens), 64).transpose(0, 1)
         # A strided head dimension forces a copy. A loose bound adds idle blocks.
         q, k, v = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, v))
-    res = flydsl_flash_attn_varlen_func(
-        q, k, v, cu, cu, 512, 512, out=out, softmax_scale=0.05
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = flydsl_flash_attn_varlen_func(
+            q, k, v, cu, cu, 512, 512, out=out, softmax_scale=0.05
+        )
+    copied = any("copies Q/K/V or out" in str(w.message) for w in caught)
+    assert copied == (not contiguous)
     assert res is out
     assert torch.isnan(storage[sum(lens) :]).all()
     _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 0.05)

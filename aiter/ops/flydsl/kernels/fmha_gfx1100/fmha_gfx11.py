@@ -771,6 +771,17 @@ def flash_attn_varlen_func_gfx11(
                 return None
             raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
         o = _varlen_output(out, q.shape, q)
+        if (
+            q_c is not q
+            or k_c is not k
+            or v_c is not v
+            or (out is not None and o is not out)
+        ):
+            warnings.warn(
+                "flydsl_flash_attn_varlen_func copies Q/K/V or out. "
+                "Use aligned packed inputs and a contiguous, aligned output.",
+                stacklevel=3,
+            )
         lse = (
             torch.empty(num_heads, total_q, dtype=torch.float32, device=q.device)
             if return_lse
