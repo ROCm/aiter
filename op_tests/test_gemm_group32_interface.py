@@ -192,9 +192,6 @@ def test_blockscale_batch_invariant_dispatch(
         calls.extend((kernelName, splitK))
         return out
 
-    monkeypatch.setattr(
-        torch, "are_deterministic_algorithms_enabled", lambda: not deterministic
-    )
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", config)
     monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
