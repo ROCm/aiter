@@ -3,7 +3,9 @@
 
 import argparse
 import itertools
+import os
 import random
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -12,7 +14,12 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, get_num_xcds
+from aiter.jit.utils.chip_info import (
+    get_cu_num_device,
+    get_gfx,
+    get_gfx_runtime,
+    get_num_xcds,
+)
 from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -1057,7 +1064,8 @@ def _of_reference(q, kv, q_lens, lens, ctxs, cp_rr):
             vis = j[None, :] <= (n - q_len + t[:, None])
         s = s.masked_fill(~vis[:, None, :], float("-inf"))
         lses.append(s.logsumexp(-1))
-        outs.append(torch.einsum("thl,ld->thd", s.softmax(-1), k[:, :_OF_KV_LORA_RANK]))
+        p = s.softmax(-1).masked_fill(~vis[:, None, :], 0.0)
+        outs.append(torch.einsum("thl,ld->thd", p, k[:, :_OF_KV_LORA_RANK]))
     return torch.cat(outs), torch.cat(lses)
 
 
@@ -1128,7 +1136,10 @@ class _OfCase:
         err = ((o32 - o_ref).abs().max() / o_ref.abs().max()).item()
         # P is rounded to fp8 for P*V and the partials to bf16
         assert err < 5e-2, f"O max error {err:.3e} of the reference's max"
-        lerr = (lse.float() - lse_ref).abs().max().item()
+        masked = torch.isneginf(lse_ref)
+        assert torch.equal(torch.isneginf(lse), masked)
+        assert (o32[masked] == 0).all()
+        lerr = (lse.float() - lse_ref).masked_fill(masked, 0.0).abs().max().item()
         assert lerr < 1e-2, f"LSE max abs error {lerr:.3e}"
 
 
@@ -1275,6 +1286,7 @@ def check_opus_flat_supports():
 
 def check_opus_flat_decode():
     """Host planner, opus fp8 32mx4 stage 1 and bf16-partial merge. gfx950 only."""
+    from aiter.ops.opus.mla_flat import NUM_XCD, OpusMlaFlatDecode
 
     def run_case(dec, case, balance):
         case.plan(dec)
@@ -1298,12 +1310,41 @@ def check_opus_flat_decode():
                 not cp_rr,
             )
 
-    for cp_rr in (True, False):
-        nhead, q_len, bs = (96, 5, 16) if cp_rr else (16, 6, 16)
+    # A short CP column shares its KV reads within one XCD. Distribute the
+    # columns across XCDs and balance whole 64-key stage-1 tiles, including tails.
+    dec = OpusMlaFlatDecode(max_batch=8, num_workers=256)
+    for q_len, lens in ((5, [1057]), (8, [1088, 1153] * 4), (8, [1088] * 8)):
+        ctxs = [n * _OF_CP_WORLD for n in lens]
+        run_case(dec, _OfCase(128, q_len, ctxs, True), False)
+        work = np.diff(dec.work_indptr.cpu().numpy())
+        assert work.max() == 1
+        workers = np.flatnonzero(work)
+        assert len(np.unique(workers % NUM_XCD)) == NUM_XCD
+        items = dec.work_info.view(-1, 8)[: len(workers)].cpu().numpy()
+        first = items[items[:, 2] == 0]
+        assert np.ptp((first[:, 5] - first[:, 4] + 63) // 64) <= 1
+
+    # An explicit cap that fits the original plan must still work.
+    small = OpusMlaFlatDecode(max_batch=1, num_workers=256, item_cap=32)
+    run_case(small, _OfCase(128, 8, [1056 * _OF_CP_WORLD], True), False)
+
+    for nhead, q_len, bs, cp_rr in (
+        (96, 5, 16, True),
+        (16, 6, 16, False),
+        (128, 6, 1, True),
+    ):
         dec = _of_decoder()
+        if nhead == 128:
+            # Replay one graph with short, long and generic plans.
+            contexts = [[n * _OF_CP_WORLD] for n in (1057, 12500, 511)]
+        else:
+            contexts = [
+                _of_ctxs(kind, seed=s, bs=bs)
+                for s, kind in ((1, "mixed"), (2, "tail"), (3, "short"))
+            ]
         cases = [
-            _OfCase(nhead, q_len, _of_ctxs(kind, seed=s, bs=bs), cp_rr, seed=s)
-            for s, kind in ((1, "mixed"), (2, "tail"), (3, "short"))
+            _OfCase(nhead, q_len, ctxs, cp_rr, seed=s)
+            for s, ctxs in enumerate(contexts, 1)
         ]
         rows = max(c.cache.shape[0] for c in cases)
         g = _OfCase(nhead, q_len, cases[0].ctxs, cp_rr, seed=1)
@@ -1460,6 +1501,92 @@ def check_opus_flat_decode():
         dec = _of_decoder()
         dec.plan(_of_indptr(lens), q_len, nhead, _OF_CP_WORLD if cp_rr else 1)
         assert 8 <= dec.last["items"] <= most, dec.last
+
+
+@patch.dict(os.environ, AITER_MLA_USE_OPUS="")
+def check_opus_csr_decode():
+    """The native output-only route must read the new CSR lengths on graph replay."""
+    from aiter.ops.opus import mla_flat
+    from op_tests.test_mla_persistent import _make_mla_metadata
+
+    def run(case, last):
+        splits = 256 if case.cp_rr else 32
+        metadata = _make_mla_metadata(
+            case.qo_indptr,
+            case.kv_indptr,
+            last,
+            case.nhead,
+            1,
+            dtypes.fp8,
+            dtypes.fp8,
+            1,
+            case.q_len,
+            case.q_len,
+            splits,
+            is_cp_round_robin=case.cp_rr,
+        )
+        out, lse = aiter.mla.mla_decode_fwd(
+            case.q,
+            case.cache.view(-1, 1, 1, _OF_DIM),
+            case.out,
+            case.qo_indptr,
+            case.kv_indptr,
+            case.slots,
+            last,
+            case.q_len,
+            num_kv_splits=splits,
+            sm_scale=_OF_DIM**-0.5,
+            q_scale=case.q_scale,
+            kv_scale=case.kv_scale,
+            return_logits=False,
+            return_lse=True,
+            g_kv_indptr=case.g_kv_indptr,
+            cp_world_size=case.cp,
+            cp_rank=_OF_RANK if case.cp_rr else 0,
+            **metadata,
+        )
+        assert out is case.out
+        return lse
+
+    for heads, width, cp, contexts in (
+        (128, 5, True, ([8704, 8704], [565, 8101])),
+        # A captured direct-write batch can need a split when one request grows.
+        (128, 5, True, ([10000] * 16, [96000] + [4000] * 15)),
+        # On rank three only the last query sees a key in the first request.
+        (96, 4, True, ([8192, 8200], [4, 8011])),
+        (96, 1, False, ([32768, 32768], [56, 32000])),
+        # The parallel planner can omit an empty KV request between two split ones.
+        (96, 1, False, ([8192] * 3, [800, 0, 800])),
+        (96, 1, False, ([8192] * 8, [8, 8192, 0, 2048] * 2)),
+    ):
+        first, second = (
+            _OfCase(heads, width, lengths, cp, seed=i)
+            for i, lengths in enumerate(contexts)
+        )
+        last = torch.ones(len(first.lens), dtype=torch.int32, device="cuda")
+        with patch.object(
+            mla_flat, "opus_mla_decode_csr_fwd", wraps=mla_flat.opus_mla_decode_csr_fwd
+        ) as launch:
+            first.check(run(first, last))
+            launch.assert_called_once()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            lse = run(first, last)
+        first.q.copy_(second.q)
+        first.kv_indptr.copy_(second.kv_indptr)
+        if cp:
+            first.g_kv_indptr.copy_(second.g_kv_indptr)
+        first.slots[: second.slots.numel()].copy_(second.slots)
+        first.cache[: second.cache.shape[0]].copy_(second.cache)
+        for zero_scale in (False, True):
+            if zero_scale:
+                first.q_scale.zero_()
+                second.q.zero_()
+            first.out.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            graph.replay()
+            second.out.copy_(first.out)
+            second.check(lse)
 
 
 parser = argparse.ArgumentParser(
@@ -1661,6 +1788,12 @@ def main():
         aiter.logger.info("opus flat-row decode: passed")
         check_opus_flat_supports()
         aiter.logger.info("opus flat-row supports and sizing: passed")
+        if (
+            get_gfx_runtime() == "gfx950"
+            and get_cu_num_device(torch.cuda.current_device()) == 256
+        ):
+            check_opus_csr_decode()
+            aiter.logger.info("opus device CSR replay: passed")
 
     for nhead, decode_qlen in args.nhead:
         df = []

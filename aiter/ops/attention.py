@@ -4148,7 +4148,10 @@ def get_mla_decode_shape_support(
     mla_decode_fwd's cp_world_size, cp_round_robin is True when it is given
     g_kv_indptr, and persistent is True when it is given work_meta_data. fp8 Q is
     assumed to come with q_scale and kv_scale. Only kv_layout="token_major" (the
-    default) is described, not the gfx1250 kv_shuffled layouts.
+    default) is described, not the gfx1250 kv_shuffled layouts. This describes
+    the planner's default path, not an output-only ``return_logits=False``
+    override: the gfx950 device CSR path also needs batch, layout and KV
+    capacity information not present in this query.
     persistent=True describes the persistent route. With num_kv_splits=None,
     mla_decode_fwd runs gfx950 bf16 16-head single-token decode non-persistent
     at batch >= AITER_MLA_DECODE_PERSISTENT_MAX_BATCH; persistent=False

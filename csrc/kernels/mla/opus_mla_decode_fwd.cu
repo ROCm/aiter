@@ -22,6 +22,8 @@
 // opus_mla_decode_flat_plan / opus_mla_decode_flat_fwd: opt-in fp8 path with
 // its own host planner and bf16-partial merge. Rows are token * H + head, so a
 // request's query tokens and heads fill 128-row chunks at any head count.
+// opus_mla_decode_csr_fwd: output and LSE only, one item per workgroup from
+// device metadata. No host planner or split logits exposed to the caller.
 
 #include "aiter_tensor.h"
 
@@ -29,9 +31,10 @@
 
 #include "aiter_hip_common.h"
 #include "opus/gfx950/mla_decode_a8w8_16mx1_32nx4.hpp"
-#include "opus/mla_decode_a8w8_flat_32mx4_64nx1.hpp"
-#include "opus/mla_decode_kargs.h"
 #include "opus/gfx950/mla_decode_mxfp8_16mx8_32nx1.hpp"
+#include "opus/mla_decode_a8w8_flat_32mx4_64nx1.hpp"
+#include "opus/mla_decode_h96.hpp"
+#include "opus/mla_decode_kargs.h"
 
 #include <algorithm>
 #include <array>
@@ -338,6 +341,32 @@ struct UnitRange
     int end   = -1;
 };
 
+// MI355X, 128 heads: one worker per query token in a column. Keep at most
+// four columns per XCD (32 workers) and balance the 64-key stage-1 tiles.
+// The cutoffs below are measured in rank-local tokens, not global CP lengths.
+int cp_mtp_columns(const int* kv_indptr, const std::vector<int>& chunks)
+{
+    const int bs = static_cast<int>(chunks.size());
+    if(bs < 1 || bs > 8 || chunks[0] < 5 || chunks[0] > 8)
+        return 0;
+    int longest = 0;
+    for(int b = 0; b < bs; ++b)
+    {
+        const int len = kv_indptr[b + 1] - kv_indptr[b];
+        if(chunks[b] != chunks[0] || len < 768)
+            return 0;
+        longest = std::max(longest, len);
+    }
+    if(longest > (bs == 1 ? 16384 : 1536))
+        return 0;
+    if(bs == 1)
+        return longest <= 1536 ? 8 : 16; // one trip through the deep merge
+    // At one request per XCD the extra partial traffic dominates for short KV.
+    if(bs == 8 && longest <= 1152)
+        return chunks[0] >= 7 ? 1 : 2;
+    return 4;
+}
+
 // balance: only the last worker of an XCD may absorb a remainder of up to one item's cost (see
 // column_end), and every piece is checked to give each of its rows a key.
 //
@@ -407,18 +436,39 @@ int build_plan_default_impl(const int* kv_indptr,
         tiles[b] = (len + kv_tile - 1) / kv_tile;
     }
 
-    std::vector<int> request_order(bs);
-    std::iota(request_order.begin(), request_order.end(), 0);
-    std::stable_sort(request_order.begin(), request_order.end(), [&](int a, int b) {
-        return tiles[a] > tiles[b];
-    });
-
     // per XCD: the requests (or request tile ranges) it owns with all chunks, as tile segments in
     // request order
     std::vector<std::vector<Segment>> xseg(nxcd);
     std::vector<int> xtiles(nxcd, 0);
     std::vector<std::vector<std::array<int, 3>>> owners(nxcd); // {request, first tile, end tile}
+    const int cp_columns =
+        !balance && h == kSlot && nxcd == 8 && nwg == 256 ? cp_mtp_columns(kv_indptr, nch_v) : 0;
+    const bool single_pass = cp_columns > 0 && cp_columns * coff[bs] <= item_cap;
+    if(single_pass)
     {
+        // Cut on stage-1's 64-key boundaries, not the planner's half tiles.
+        // Rounding down leaves the (possibly partial) last tile a full share.
+        constexpr int step = 64 / kKvTile;
+        for(int b = 0; b < bs; ++b)
+        {
+            const int steps = (tiles[b] + step - 1) / step;
+            int begin       = 0;
+            for(int c = 0; c < cp_columns; ++c)
+            {
+                const int end = std::min(tiles[b], (steps * (c + 1) / cp_columns) * step);
+                owners[(c * bs + b) % nxcd].push_back({b, begin, end});
+                begin = end;
+            }
+        }
+    }
+    else
+    {
+        std::vector<int> request_order(bs);
+        std::iota(request_order.begin(), request_order.end(), 0);
+        std::stable_sort(request_order.begin(), request_order.end(), [&](int a, int b) {
+            return tiles[a] > tiles[b];
+        });
+
         std::vector<long long> xcd_load(nxcd, 0);
         for(const int b : request_order)
         {
@@ -480,17 +530,6 @@ int build_plan_default_impl(const int* kv_indptr,
         const int total_tiles                = xtiles[x];
         if(total_tiles == 0)
             continue;
-        // always the most columns the merge can afford: their nch workers read the same KV tiles
-        // together (L2 hits), tail workers do not (fewer columns can price lower here but cost
-        // ~10 points of L2 hit rate). An XCD whose columns are capped leaves its other workers
-        // idle: as tail workers they would cut the same chunks again.
-        int longest = 0;
-        for(const Segment& segment : segments)
-            longest = std::max(longest, tiles[segment.request]);
-        const int most_columns = std::min(wg_per_xcd / nch, total_tiles);
-        const int full_columns = std::min(most_columns, column_cap(total_tiles, longest, balance));
-        const int xcd_workers  = full_columns < most_columns ? full_columns * nch : wg_per_xcd;
-
         auto emit = [&](int worker, int b, int chunk, int tile_begin, int tile_end) {
             const int kv_len      = kv_indptr[b + 1] - kv_indptr[b];
             const int valid_rows  = std::min(slot, nrows_v[b] - chunk * slot);
@@ -506,6 +545,26 @@ int build_plan_default_impl(const int* kv_indptr,
                                       chunk,
                                       tile_begin});
         };
+        if(single_pass)
+        {
+            int worker = x;
+            for(const Segment& s : segments)
+                for(int chunk = 0; chunk < nch; ++chunk, worker += nxcd)
+                    emit(worker, s.request, chunk, s.tile0, s.tile0 + s.end - s.begin);
+            continue;
+        }
+
+        // always the most columns the merge can afford: their nch workers read the same KV tiles
+        // together (L2 hits), tail workers do not (fewer columns can price lower here but cost
+        // ~10 points of L2 hit rate). An XCD whose columns are capped leaves its other workers
+        // idle: as tail workers they would cut the same chunks again.
+        int longest = 0;
+        for(const Segment& segment : segments)
+            longest = std::max(longest, tiles[segment.request]);
+        const int most_columns = std::min(wg_per_xcd / nch, total_tiles);
+        const int full_columns = std::min(most_columns, column_cap(total_tiles, longest, balance));
+        const int xcd_workers  = full_columns < most_columns ? full_columns * nch : wg_per_xcd;
+
         auto add = [&](int worker, int chunk, int lo, int hi) {
             for(const Segment& segment : segments)
             {
@@ -1189,6 +1248,15 @@ int build_plan_ragged(const int* kv_indptr,
                       int* out_items,
                       int* out_units)
 {
+    // Keep the uniform-width schedule identical for scalar and indptr callers.
+    if(bucketed && !balance && h == kSlot && q_indptr && bs > 0 && bs <= 8)
+    {
+        const int width = q_indptr[1] - q_indptr[0];
+        bool uniform    = true;
+        for(int b = 1; b < bs; ++b)
+            uniform = uniform && q_indptr[b + 1] - q_indptr[b] == width;
+        bucketed = !uniform;
+    }
     if(bucketed)
     {
         const int rc = build_plan_bucketed_impl(kv_indptr,
@@ -1801,6 +1869,110 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 num_heads);
 }
 
+namespace {
+
+// Up to eight splits: read the producer's MFMA stripes, applying the deferred
+// normalization while merging. Wider reductions read row-major normalized O.
+template <int P>
+__global__ __launch_bounds__(256) void csr_merge(const uint16_t* __restrict__ partials,
+                                                 const float* __restrict__ logs,
+                                                 const int4* __restrict__ units,
+                                                 uint16_t* __restrict__ out,
+                                                 float* __restrict__ lse)
+{
+    constexpr int width   = P > 16 ? 4 : 8;
+    constexpr int threads = 512 / width;
+    using Pack            = uint16_t __attribute__((ext_vector_type(width)));
+    const int tile        = gridDim.z == 1 ? blockIdx.x : blockIdx.y;
+    const auto u = units[gridDim.z == 1 ? blockIdx.y : blockIdx.x * gridDim.z + blockIdx.z];
+    constexpr bool striped = P <= 8;
+    const int row =
+        striped ? (tile / 2) * 8 + (threadIdx.x % 8) : (tile * 256 + threadIdx.x) / threads;
+    const int col = striped ? (tile % 2) * 32 + threadIdx.x / 8 : threadIdx.x % threads;
+    if(row >= u.w)
+        return;
+    const int count  = u.y - u.x;
+    const int offset = striped ? (row / 32) * 2048 + col * 32 + row % 32 : row * threads + col;
+    const auto* src  = reinterpret_cast<const Pack*>(partials) + u.x * kSlot * threads + offset;
+    Pack raw[P];
+#pragma unroll
+    for(int i = 0; i < P; ++i)
+        raw[i] = src[min(i, count - 1) * kSlot * threads];
+    const int lane    = striped ? (threadIdx.x % 64) / 8 : threadIdx.x % 64;
+    const int log_row = (u.x + lane) * kSlot + row;
+    float2 norm       = {-3e38f, 0.f};
+    if(lane < count)
+        norm =
+            striped ? reinterpret_cast<const float2*>(logs)[log_row] : float2{logs[log_row], 1.f};
+    const float l = norm.x;
+    float m       = l;
+#pragma unroll
+    for(int d = striped ? 8 : 1; d < 64; d *= 2)
+        m = fmaxf(m, __shfl_xor(m, d));
+    const float w = lane < count ? __expf(l - m) : 0.f;
+    float sum     = w;
+#pragma unroll
+    for(int d = striped ? 8 : 1; d < 64; d *= 2)
+        sum += __shfl_xor(sum, d);
+    const float inv  = 1.f / sum;
+    float acc[width] = {};
+#pragma unroll
+    for(int i = 0; i < P; ++i)
+    {
+        const float weight = __shfl(w * norm.y, striped ? 8 * i + (threadIdx.x % 8) : i);
+#pragma unroll
+        for(int j = 0; j < width; ++j)
+            acc[j] += weight * __uint_as_float(static_cast<uint32_t>(raw[i][j]) << 16);
+    }
+    Pack pk;
+#pragma unroll
+    for(int j = 0; j < width; ++j)
+        pk[j] = f2bf(acc[j] * inv);
+    if constexpr(striped)
+    {
+        auto* dst = reinterpret_cast<uint2*>(out) + (u.z + row) * 128 + (col / 2) * 4 + col % 2;
+        const uint4 packed = __builtin_bit_cast(uint4, pk);
+        dst[0]             = uint2{packed.x, packed.y};
+        dst[2]             = uint2{packed.z, packed.w};
+    }
+    else
+        reinterpret_cast<Pack*>(out)[(u.z + row) * threads + col] = pk;
+    if(col == 0)
+        lse[u.z + row] = m + logf(sum);
+}
+
+void merge_csr(const opus_mla_decode_a8w8_flat_kargs& k, int chunks, hipStream_t stream)
+{
+    const int rows   = k.cp_world_size == 1 ? k.H : kSlot;
+    const int blocks = rows / (k.merge_width > 16 ? 2 : 4);
+    // At one request per XCD all its splits stay local. Give the reducer
+    // the same request-fastest grid order to avoid cross-XCD reads.
+    const dim3 grid =
+        k.batch_size == 8 && chunks > 8 ? dim3(8, blocks, chunks / 8) : dim3(blocks, chunks);
+    auto launch = [&]<int P>() {
+        csr_merge<P><<<grid, dim3(256), 0, stream>>>(static_cast<const uint16_t*>(k.o_accum),
+                                                     static_cast<const float*>(k.lse_accum),
+                                                     reinterpret_cast<const int4*>(k.units),
+                                                     static_cast<uint16_t*>(k.out_ptr),
+                                                     static_cast<float*>(k.lse_ptr));
+    };
+    if(k.merge_width <= 2)
+        launch.operator()<2>();
+    else if(k.merge_width <= 4)
+        launch.operator()<4>();
+    else if(k.merge_width <= 8)
+        launch.operator()<8>();
+    else if(k.merge_width <= 16)
+        launch.operator()<16>();
+    else if(k.merge_width <= 32)
+        launch.operator()<32>();
+    else
+        launch.operator()<64>();
+    HIP_CALL(hipGetLastError());
+}
+
+} // namespace
+
 // Stage 1 on the plan, then the merge of the split units. The merge grid covers max_units units
 // whether or not the plan uses them, so a captured graph replays with any later plan.
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
@@ -1917,10 +2089,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     k.wg_clock       = nullptr;
 
     if(causal)
-        opus_mla_decode_a8w8_flat_32mx4_kernel<true>
+        opus_mla_decode_a8w8_flat_32mx4_kernel<opus_mla_flat::Schedule::CausalPlan>
             <<<dim3(num_workers), dim3(256), 0, stream>>>(k);
     else
-        opus_mla_decode_a8w8_flat_32mx4_kernel<false>
+        opus_mla_decode_a8w8_flat_32mx4_kernel<opus_mla_flat::Schedule::Plan>
             <<<dim3(num_workers), dim3(256), 0, stream>>>(k);
     HIP_CALL(hipGetLastError());
 
@@ -1943,4 +2115,177 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                                       0,
                                       stream>>>(o_acc, l_acc, units, o, l, max_units);
     HIP_CALL(hipGetLastError());
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(opus_mla_decode_csr_fwd,
+                                    (aiter_tensor_t * q,
+                                     aiter_tensor_t* kv,
+                                     aiter_tensor_t* qo_indptr,
+                                     aiter_tensor_t* kv_indptr,
+                                     aiter_tensor_t* kv_indices,
+                                     aiter_tensor_t* work_info,
+                                     aiter_tensor_t* reduce_indptr,
+                                     aiter_tensor_t* unit_info,
+                                     aiter_tensor_t* o_accum,
+                                     aiter_tensor_t* lse_accum,
+                                     aiter_tensor_t* out,
+                                     aiter_tensor_t* lse,
+                                     aiter_tensor_t* q_scale,
+                                     aiter_tensor_t* kv_scale,
+                                     float softmax_scale,
+                                     aiter_tensor_t* g_kv_indptr,
+                                     int64_t cp_world_size,
+                                     int64_t cp_rank,
+                                     int64_t splits,
+                                     hipStream_t stream),
+                                    (q,
+                                     kv,
+                                     qo_indptr,
+                                     kv_indptr,
+                                     kv_indices,
+                                     work_info,
+                                     reduce_indptr,
+                                     unit_info,
+                                     o_accum,
+                                     lse_accum,
+                                     out,
+                                     lse,
+                                     q_scale,
+                                     kv_scale,
+                                     softmax_scale,
+                                     g_kv_indptr,
+                                     cp_world_size,
+                                     cp_rank,
+                                     splits,
+                                     stream))
+{
+    using opus_mla_flat::Schedule;
+    auto check = [&](aiter_tensor_t* t,
+                     AiterDtype dtype,
+                     size_t count,
+                     const char* name,
+                     size_t alignment = 4) {
+        check_tensor(t, dtype, true, count, name);
+        AITER_CHECK(t->data_ptr() != nullptr && t->device_id == q->device_id &&
+                        reinterpret_cast<uintptr_t>(t->data_ptr()) % alignment == 0,
+                    kFn,
+                    ": ",
+                    name,
+                    " must be on Q's device and aligned to ",
+                    alignment,
+                    " bytes");
+    };
+    check(q, AITER_DTYPE_fp8, kHeadDimQk, "q", 16);
+    const HipDeviceGuard device_guard(q->device_id);
+    AITER_CHECK(get_gpu_arch() == "gfx950" && q->dim() == 3 && q->size(2) == kHeadDimQk,
+                kFn,
+                ": expected gfx950 Q [total_q, H, 576]");
+    check(kv, AITER_DTYPE_fp8, kHeadDimQk, "kv", 16);
+    check(qo_indptr, AITER_DTYPE_i32, 2, "qo_indptr");
+    AITER_CHECK(qo_indptr->numel() <= 97 && q->size(0) <= (qo_indptr->numel() - 1) * 8 &&
+                    (q->size(1) == 96 || q->size(1) == 128) && kv->dim() == 4 && kv->size(1) == 1 &&
+                    kv->size(2) == 1 && kv->size(3) == kHeadDimQk &&
+                    kv->numel() < (int64_t(1) << 32),
+                kFn,
+                ": expected up to 96 requests, 96/128 heads and page-1 KV below 4 GiB");
+    const int batch      = qo_indptr->numel() - 1;
+    const int total_q    = q->size(0);
+    const int h          = q->size(1);
+    const bool small_h96 = cp_world_size == 1 && batch <= 6;
+    const int depth      = ((total_q / batch) * h + kSlot - 1) / kSlot;
+    const int chunks     = batch * depth;
+    AITER_CHECK(total_q % batch == 0 &&
+                    (small_h96 ? splits >= 2 && splits <= 80 : splits >= 1 && splits <= 64) &&
+                    (splits == 1 || splits * chunks <= 256) &&
+                    (cp_world_size == 1 || cp_world_size == 8) && cp_rank >= 0 &&
+                    cp_rank < cp_world_size,
+                kFn,
+                ": bad CSR geometry");
+    // -ffast-math can fold isfinite() away.
+    AITER_CHECK((__builtin_bit_cast(uint32_t, softmax_scale) & 0x7f800000u) != 0x7f800000u &&
+                    softmax_scale >= 0,
+                kFn,
+                ": expected a finite, nonnegative softmax scale");
+    check(kv_indptr, AITER_DTYPE_i32, batch + 1, "kv_indptr");
+    check(kv_indices, AITER_DTYPE_i32, 1, "kv_indices");
+    check(out, AITER_DTYPE_bf16, size_t(total_q) * h * kHeadDimVo, "out", 16);
+    check(lse, AITER_DTYPE_fp32, size_t(total_q) * h, "lse");
+    check(q_scale, AITER_DTYPE_fp32, 1, "q_scale");
+    check(kv_scale, AITER_DTYPE_fp32, 1, "kv_scale");
+
+    opus_mla_decode_a8w8_flat_kargs k{};
+    k.q_buffer_ptr  = q->data_ptr();
+    k.kv_buffer_ptr = kv->data_ptr();
+    k.q_scale_ptr   = q_scale->data_ptr();
+    k.kv_scale_ptr  = kv_scale->data_ptr();
+    k.out_ptr       = out->data_ptr();
+    k.lse_ptr       = lse->data_ptr();
+    k.q_indptr      = static_cast<const int*>(qo_indptr->data_ptr());
+    k.kv_indptr     = static_cast<const int*>(kv_indptr->data_ptr());
+    k.kv_indices    = static_cast<const int*>(kv_indices->data_ptr());
+    k.H             = h;
+    k.total_tokens  = kv->numel() / kHeadDimQk;
+    k.softmax_scale = softmax_scale;
+    k.cp_world_size = cp_world_size;
+    k.cp_rank       = cp_rank;
+    k.batch_size    = batch;
+    k.splits        = splits;
+    if(cp_world_size == 1)
+    {
+        AITER_CHECK(batch <= 64 && total_q == batch && h == 96, kFn, ": expected single queries");
+        check(work_info, AITER_DTYPE_i32, batch * 8, "work_info");
+        check(reduce_indptr, AITER_DTYPE_i32, batch + 1, "reduce_indptr");
+        k.work_info_set = static_cast<const opus_mla_decode_work_info*>(work_info->data_ptr());
+        k.reduce_indptr = static_cast<const int*>(reduce_indptr->data_ptr());
+    }
+    else
+    {
+        check(g_kv_indptr, AITER_DTYPE_i32, batch + 1, "g_kv_indptr");
+        k.g_kv_indptr = static_cast<const int*>(g_kv_indptr->data_ptr());
+    }
+    // At one request per XCD keep short reductions local, but redistribute
+    // long columns when the live contexts differ substantially.
+    const bool redistribute = batch > 8 || (batch == 8 && splits > 8);
+    k.merge_width           = splits;
+    if(redistribute && splits <= 16)
+    {
+        k.extra_columns = splits == 1 ? std::min(batch, 16) : batch * (splits - 1);
+        k.merge_width   = cp_world_size == 1 ? 32 : (splits == 1 || splits > 8 ? 16 : 8);
+    }
+    const bool striped = k.merge_width > 1 && k.merge_width <= 8;
+    if(k.merge_width > 1)
+    {
+        const int slots   = splits == 1 ? depth * k.extra_columns : chunks * splits;
+        const size_t rows = size_t(slots) * (small_h96 ? h : kSlot);
+        check(unit_info, AITER_DTYPE_i32, chunks * 4, "unit_info", 16);
+        check(o_accum, AITER_DTYPE_bf16, rows * kHeadDimVo, "o_accum", 16);
+        check(lse_accum, AITER_DTYPE_fp32, striped || small_h96 ? 2 * rows : rows, "lse_accum", 8);
+        k.units     = static_cast<int*>(unit_info->data_ptr());
+        k.o_accum   = o_accum->data_ptr();
+        k.lse_accum = lse_accum->data_ptr();
+    }
+    if(small_h96)
+    {
+        opus_mla_h96::launch(k, stream);
+        HIP_CALL(hipGetLastError());
+        return;
+    }
+    // Consecutive queries of a KV piece run on the same XCD.
+    const int columns = splits == 1 ? batch + k.extra_columns : batch * splits;
+    const dim3 grid(8, depth, (columns + 7) / 8);
+    auto stage = [&]<Schedule S>() {
+        if(striped)
+            opus_mla_decode_a8w8_flat_32mx4_kernel<S, true><<<grid, dim3(256), 0, stream>>>(k);
+        else
+            opus_mla_decode_a8w8_flat_32mx4_kernel<S><<<grid, dim3(256), 0, stream>>>(k);
+    };
+    if(cp_world_size == 1)
+        stage.operator()<Schedule::SingleQuery>();
+    else if(h == 96)
+        stage.operator()<Schedule::Cp96>();
+    else
+        stage.operator()<Schedule::Cp128>();
+    HIP_CALL(hipGetLastError());
+    if(k.merge_width > 1)
+        merge_csr(k, chunks, stream);
 }

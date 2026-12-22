@@ -8,8 +8,8 @@
 // covers up to 128 of them (any head count, a request's tokens and heads packed together) and a KV
 // range [kv_start, kv_end) of kv_indices. An item with partial_slot >= 0 writes its normalised bf16
 // O and fp32 LSE to the 128-row partial slot partial_slot; partial_slot -1 writes out / lse
-// directly. Built with -ffast-math: every row of an item must see at least one key (the planner
-// guarantees it).
+// directly. The device CSR schedules derive one item per workgroup instead, removing empty
+// rows before the softmax and optionally leaving O in MFMA order for a short reduction.
 //
 // Core:
 //   * one wave per SIMD (512 registers: O lives in 256 AGPRs), 32 query rows per wave;
@@ -18,11 +18,8 @@
 //   * KV tile = 64 tokens. Every K/V byte read from LDS feeds 32 rows instead of 16, so LDS
 //     traffic per FLOP halves.
 //
-// LDS tile layout: token-major rows of 37 16-byte units (36 data units = 576 fp8, 1 pad unit).
-// The pad makes the unit stride odd mod 16, so
-//   * QK A-operand reads (ds_read_b128, 16 lanes = 16 tokens at one d-unit) and
-//   * V^T reads (ds_read_b64_tr_b8, 8 tokens of one parity x 2 adjacent d-units per 32 lanes)
-// are both bank-conflict free with purely affine (immediate-offset) addressing.
+// LDS tile layout: 16-token x 64-byte blocks. Rotate the four 16-byte units of each token
+// for conflict-free QK (ds_read_b128) and V^T (ds_read_b64_tr_b8) reads; see make_context.
 //
 // Token order. S comes out of the 32x32 MFMA as lane (n = row = l%32, g = l/32), value i of
 // M-block mb <-> M-row m = (i/4)*8 + g*4 + i%4. The A-operand rows are permuted with
@@ -34,9 +31,9 @@
 //
 // Pipeline (per wave, one s_barrier per KV tile), iteration i:
 //   wait own vmcnt (tile i+1 DMA + idx(i+3) landed) ; s_barrier
-//   idx(i+4) -> private LDS ring ; QK(i+1) -> S[(i+1)&1] ; DMA(i+3) -> slot (i+3)&3
+//   idx(i+5) -> private LDS ring ; QK(i+1) -> S[(i+1)&1] ; DMA(i+3) -> slot (i+3)&3
 //   softmax(i) on S[i&1] -> P ; PV(i) from slot i&3
-// 4 KV slots (37,888 B each) + 4 x 4 x 256 B private page-index rings = 155,648 B of LDS.
+// 4 slots of 36,864 B of KV + 4 x 256 B of page indices = 151,552 B, before epilogue staging.
 
 #include "mla_decode_kargs.h"
 
@@ -49,7 +46,7 @@ struct opus_mla_decode_a8w8_flat_kargs
     const void* __restrict__ kv_buffer_ptr; // [pages, 576] fp8, page_size 1
     const void* __restrict__ kv_scale_ptr;  // float[1] descale
     void* __restrict__ o_accum;             // [slots * 128, 512] bf16 partials
-    void* __restrict__ lse_accum;           // [slots * 128] fp32 partial LSE
+    void* __restrict__ lse_accum;           // fp32 partial LSE or pairs for unnormalized partials
     void* __restrict__ out_ptr;             // [total_q * H, 512] bf16
     void* __restrict__ lse_ptr;             // [total_q * H] fp32
     const int* __restrict__ q_indptr;
@@ -74,11 +71,29 @@ struct opus_mla_decode_a8w8_flat_kargs
     int cp_rank;
     // Optional: each workgroup stores {core cycles, 100 MHz ticks} of its work loop at [2 * wg].
     int* wg_clock;
+    // For a device CSR schedule, one unit per (request, 128-row chunk).
+    int batch_size;
+    int splits;
+    int extra_columns;
+    int merge_width;
+    int* units;
+    const int* reduce_indptr;
 };
+
+namespace opus_mla_flat {
+enum class Schedule
+{
+    Plan,
+    CausalPlan,
+    SingleQuery,
+    Cp96,
+    Cp128,
+};
+} // namespace opus_mla_flat
 
 #if !defined(__HIP_DEVICE_COMPILE__) || !defined(__gfx950__)
 
-template <bool CAUSAL>
+template <opus_mla_flat::Schedule S, bool STRIPED = false>
 __global__ void opus_mla_decode_a8w8_flat_32mx4_kernel(opus_mla_decode_a8w8_flat_kargs)
 {
 }
@@ -243,7 +258,7 @@ struct Ctx
     uint32_t v_ofs[2]; // V^T tr-read bases inside a slot (even / odd d-block)
     uint32_t lds0;     // LDS byte address of the KV ring
     uint32_t idxw;     // slot-relative offset of this wave's page indices
-    // DMA instruction j (k = w + 4j), lane l fills slot unit U = 64k + l = token t * 37 + unit du
+    // DMA instruction j (k = w + 4j), lane l fills 16-byte slot unit U = 64k + l.
     int pofs; // slot-relative offset of the page index of this lane's DMA token
     int vo_k; // 16k: byte offset of this lane's DMA unit inside the 64-byte segment
 };
@@ -420,7 +435,7 @@ rescale(float new_m, f32x16 (&o)[16], float& m_row, float& l_row, bool o_live)
 // 34 MFMA slots (QK(i+1) steps 0..17, then PV(i) d-blocks 0..15) separated by sched_barrier(0), so
 // that source order is issue order. The operands of slot x are read PF slots ahead; softmax(i)
 // runs in the shadow of the QK slots, the row max of tile i+1 and the KV DMA in the shadow of PV.
-// Every iteration issues the same VMEM (DMA past the item end is pointed out of bounds) and runs
+// Every iteration issues the same VMEM (DMA past the item end is clamped or prefetched) and runs
 // QK(i+1) even past the end (masked to -inf), so the steady state and the tail share one body.
 constexpr int PF = 3;
 // DMA(i+3) j in slot DMA_SLOT + DMA_STRIDE * j, the last one in the barrier slot; its page index is
@@ -478,10 +493,17 @@ qk_tile(KBase kb, const i32x8 (&q)[9], f32x16 (&s)[2])
     }
 }
 
+enum class Pv
+{
+    Persistent,
+    First,
+    Accumulate,
+};
+
 // kpre: the first PF K operands of QK(i+1) on entry, of QK(i+2) on exit (read after the slot-30
 // barrier, which is also what makes tile i+2 visible and frees slot (i-1)&3 for DMA(i+4)).
 // IDLE: a wave without valid rows only does its share of the DMAs and the barrier.
-template <bool MASK, bool IDLE = false>
+template <bool MASK, bool IDLE = false, Pv PV = Pv::Persistent>
 __device__ __attribute__((always_inline)) void iteration(const Ctx& c,
                                                          const Bufs& bf,
                                                          const Item& it,
@@ -543,7 +565,31 @@ __device__ __attribute__((always_inline)) void iteration(const Ctx& c,
             if constexpr(x < 18)
                 s_nxt[x & 1] = mfma32(op[x], q[x >> 1], s_nxt[x & 1]);
             else
-                mfma32_acc(op[x], p, o[x - 18]);
+            {
+                if constexpr(PV == Pv::First)
+                {
+                    // The first PV starts with zero, no need to clear 256 AGPRs.
+                    if constexpr(x == 33)
+                        asm volatile("v_mfma_f32_32x32x64_f8f6f4 %0, %1, %2, 0\n\t"
+                                     "s_nop 7\n\ts_nop 7\n\ts_nop 7"
+                                     : "=a"(o[x - 18])
+                                     : "v"(op[x]), "v"(p));
+                    else
+                        asm("v_mfma_f32_32x32x64_f8f6f4 %0, %1, %2, 0"
+                            : "=a"(o[x - 18])
+                            : "v"(op[x]), "v"(p));
+                }
+                else if constexpr(PV == Pv::Accumulate && x == 33)
+                {
+                    // The join with the PV-only path can move AGPRs.
+                    asm volatile("v_mfma_f32_32x32x64_f8f6f4 %0, %1, %2, %0\n\t"
+                                 "s_nop 7\n\ts_nop 7\n\ts_nop 7"
+                                 : "+a"(o[x - 18])
+                                 : "v"(op[x]), "v"(p));
+                }
+                else
+                    mfma32_acc(op[x], p, o[x - 18]);
+            }
         }
 
         // softmax(i), two scores per pair, pair n = slot pair (2d, 2d+1) of M-block mb -> P dword
@@ -707,10 +753,153 @@ load_q(const opus_mla_decode_a8w8_flat_kargs& kargs, const Ctx& c, const Rows& r
     }
 }
 
+__device__ __forceinline__ void load_csr_q(const opus_mla_decode_a8w8_flat_kargs& k,
+                                           const Ctx& c,
+                                           const Rows& rows,
+                                           Item& it,
+                                           i32x8 (&q)[9])
+{
+    // Zero scale gives uniform attention. Zero Q instead of multiplying masked -inf by zero.
+    if(__builtin_expect(it.scale == 0.0f, 0))
+    {
+        it.scale = 1.0f;
+        for(auto& v : q)
+            v = {};
+    }
+    else
+        load_q(k, c, rows, q);
+}
+
+// A final PV has no following QK, page-index or KV DMA. Keep the exact score
+// packing and sum order of iteration(); its input V slot is already complete.
+__device__ __attribute__((always_inline)) void last_pv(const Ctx& c,
+                                                       const Item& it,
+                                                       const Ring& rg,
+                                                       f32x16 (&s)[2],
+                                                       f32x16 (&o)[16],
+                                                       float m_row,
+                                                       float& l_row)
+{
+    const KBase vb = vbase(c, rg.a0);
+    i32x8 v[16];
+#pragma unroll
+    for(int x = 0; x < PF; ++x)
+        v[x] = load_v(vb, x);
+    float sum0 = 0.0f, sum1 = 0.0f;
+    const float m_use = (m_row == NEG_INF) ? 0.0f : m_row;
+    i32x8 p{};
+    float e[32];
+#pragma unroll
+    for(int j = 0; j < 32; ++j)
+        e[j] = fma_scalar(s[j / 16][j % 16], it.scale, m_use);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for(int j = 0; j < 32; ++j)
+        e[j] = __builtin_amdgcn_exp2f(e[j]);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for(int n = 0; n < 16; ++n)
+    {
+        const int mb = n >> 3, d = (n >> 1) & 3, h = n & 1;
+        const float a = e[2 * n];
+        const float b = e[2 * n + 1];
+        if(h)
+            p[mb * 4 + d] = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, p[mb * 4 + d], true);
+        else
+            p[mb * 4 + d] = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, p[mb * 4 + d], false);
+        sum0 += a;
+        sum1 += b;
+        asm volatile("" : "+v"(sum0), "+v"(sum1));
+    }
+    l_row += sum0 + sum1;
+    asm volatile("s_nop 1" : "+v"(p));
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for(int db = 0; db < 16; ++db)
+    {
+        if(db + PF < 16)
+            v[db + PF] = load_v(vb, db + PF);
+        mfma32_acc(v[db], p, o[db]);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+}
+
+// A CSR worker owns only one item: initialize O on the first PV and drain
+// the last V without computing a speculative next QK.
+__device__ __forceinline__ void single_item(const Ctx& c,
+                                            const Bufs& bf,
+                                            const Item& it,
+                                            const Rows& r,
+                                            const i32x8 (&q)[9],
+                                            f32x16 (&o)[16],
+                                            float& m_row,
+                                            float& l_row)
+{
+    f32x16 s[2][2];
+    Ring rg = {slot_addr(c, 0), slot_addr(c, 1), slot_addr(c, 2), slot_addr(c, 3), {}};
+    rg.kb   = kbase(c, rg.a1);
+    qk_tile(kbase(c, rg.a0), q, s[0]);
+    m_row = tile_max<true>(c, it, s[0], 0);
+    if(it.nt >= 2)
+    {
+        i32x8 kpre[PF];
+#pragma unroll
+        for(int x = 0; x < PF; ++x)
+            kpre[x] = load_k(rg.kb, x);
+        iteration<true, false, Pv::First>(c, bf, it, q, s[0], s[1], o, m_row, l_row, kpre, rg, 0);
+        int i = 1;
+        for(; i + 3 <= r.n_clean; i += 2)
+        {
+            iteration<false, false, Pv::Accumulate>(
+                c, bf, it, q, s[1], s[0], o, m_row, l_row, kpre, rg, i);
+            iteration<false, false, Pv::Accumulate>(
+                c, bf, it, q, s[0], s[1], o, m_row, l_row, kpre, rg, i + 1);
+        }
+        for(; i + 1 < it.nt; ++i)
+        {
+            iteration<true, false, Pv::Accumulate>(
+                c, bf, it, q, s[1], s[0], o, m_row, l_row, kpre, rg, i);
+            s[1][0] = s[0][0];
+            s[1][1] = s[0][1];
+        }
+        s[0][0] = s[1][0];
+        s[0][1] = s[1][1];
+    }
+    else
+    {
+#pragma unroll
+        for(int db = 0; db < 16; ++db)
+            o[db] = f32x16{};
+    }
+    last_pv(c, it, rg, s[0], o, m_row, l_row);
+}
+
+// Each 32-row wave stores 32 stripes of 64 contiguous BF16x8 fragments.
+// Keep the unnormalized numerator in MFMA order until the final merge.
+__device__ __forceinline__ void store_stripes(u32x4* base, f32x16 (&o)[16])
+{
+    unsigned dep = 0;
+#pragma unroll
+    for(int db = 0; db < 16; ++db)
+    {
+        asm volatile("" : "+a"(o[db]) : "v"(dep));
+#pragma unroll
+        for(int half = 0; half < 2; ++half)
+        {
+            u32x4 pk;
+#pragma unroll
+            for(int i = 0; i < 4; ++i)
+                pk[i] = pk_bf16(o[db][8 * half + 2 * i], o[db][8 * half + 2 * i + 1]);
+            base[(db * 2 + half) * 64] = pk;
+            dep                        = pk[3];
+        }
+    }
+}
+
 // One item. warm: the previous item already fetched page indices 0..4 and KV tiles 0..2 (tiles 0
 // and 1 landed everywhere) and loaded q. pf: this item's tail prefetches the next one (rn), and q
 // is reloaded with the next item's Q before the epilogue.
-template <bool CAUSAL>
+template <bool CAUSAL, bool STRIPED = false, bool SINGLE_ITEM = false>
 __device__ __attribute__((always_inline)) void
 run_item(const opus_mla_decode_a8w8_flat_kargs& kargs,
          const Ctx& c,
@@ -746,10 +935,13 @@ run_item(const opus_mla_decode_a8w8_flat_kargs& kargs,
     if(!warm)
     {
         // cold: everyone is done with the previous item's slots; idx 0..4, KV 0..2
-        asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier" ::: "memory");
+        if constexpr(!SINGLE_ITEM)
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier" ::: "memory");
 #pragma unroll
         for(int t = 0; t < 4; ++t)
             issue_idx(c, bf, it, t, slot_addr(c, it.base + t));
+        if constexpr(SINGLE_ITEM)
+            load_csr_q(kargs, c, r, it, q);
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         issue_kv(c, bf, it, 0);
         issue_kv(c, bf, it, 1);
@@ -764,7 +956,11 @@ run_item(const opus_mla_decode_a8w8_flat_kargs& kargs,
                {}};
     i32x8 kpre[PF];
     // the padded tail of a request (576 rows = 4.5 items): waves without rows skip the math
-    if(__builtin_amdgcn_readfirstlane(c.w * 32) >= r.q_rows)
+    if constexpr(SINGLE_ITEM)
+    {
+        single_item(c, bf, it, r, q, o, m_row, l_row);
+    }
+    else if(__builtin_amdgcn_readfirstlane(c.w * 32) >= r.q_rows)
     {
         for(int i = 0; i < it.nt; ++i)
             iteration<false, true>(c, bf, it, q, s[0], s[1], o, m_row, l_row, kpre, rg, i);
@@ -828,6 +1024,17 @@ run_item(const opus_mla_decode_a8w8_flat_kargs& kargs,
         lbase = kargs.lse_ptr ? reinterpret_cast<float*>(kargs.lse_ptr) + r.qs : nullptr;
     }
     o_settle(o);
+    if constexpr(STRIPED)
+    {
+        if(row_valid(c, r))
+        {
+            store_stripes(reinterpret_cast<u32x4*>(obase) + c.w * 2048 + c.lane, o);
+            if(c.g == 0)
+                static_cast<float2*>(kargs.lse_accum)[r.pslot * SLOT_ROWS + row_local] =
+                    float2{lse, o_scale};
+        }
+        return;
+    }
     // lane (m, g) holds O[m][db*32 + i4*8 + g*4 + k]: each 8-byte bf16 piece goes to the wave's
     // staging tile, then lane L reads 16 bytes of row L/4 (+16) and the 4 lanes of a quad store 64
     // contiguous bytes. The whole wave takes part (lanes store other lanes' rows); rows >= q_rows
@@ -875,15 +1082,177 @@ run_item(const opus_mla_decode_a8w8_flat_kargs& kargs,
     }
 }
 
-} // namespace opus_mla_flat
-
-template <bool CAUSAL>
-__global__ __launch_bounds__(256, 1) void opus_mla_decode_a8w8_flat_32mx4_kernel(
-    opus_mla_decode_a8w8_flat_kargs kargs)
+__device__ __forceinline__ void empty_rows(const opus_mla_decode_a8w8_flat_kargs& k, int row, int n)
 {
-    using namespace opus_mla_flat;
-    __shared__ __attribute__((aligned(1024))) uint8_t smem[LDS_ALLOC];
+    auto* out = static_cast<uint4*>(k.out_ptr) + row * (D_V / 8);
+    for(int i = threadIdx.x; i < n * (D_V / 8); i += blockDim.x)
+        out[i] = uint4{};
+    if(threadIdx.x < n)
+        static_cast<float*>(k.lse_ptr)[row + threadIdx.x] = NEG_INF;
+}
 
+// V1.2 single-query work items are in batch order. A direct write takes one item
+// but no reduction entry. Read the actual range, including a sparse top-k stride.
+__device__ __forceinline__ int2 single_query_range(const opus_mla_decode_a8w8_flat_kargs& k, int b)
+{
+    if(k.kv_indptr[b] == k.kv_indptr[b + 1])
+        return {0, 0};
+    int wi = 0;
+    if(b > 0)
+    {
+        const int lane    = threadIdx.x & 63;
+        const int i       = min(lane, b - 1);
+        const bool direct = k.reduce_indptr[i] == k.reduce_indptr[i + 1];
+        const bool empty  = k.kv_indptr[i] == k.kv_indptr[i + 1];
+        const int hi      = __builtin_amdgcn_readfirstlane(k.reduce_indptr[b] +
+                                                      __popcll(__ballot(lane < b && direct)));
+        // The parallel planner can omit empty requests; the serial planner
+        // emits them. Start at the lower bound so we never read unwritten items.
+        wi = hi - __popcll(__ballot(lane < b && empty && direct));
+        while(wi < hi && k.work_info_set[wi].batch_idx < b)
+            ++wi;
+    }
+    const auto item = k.work_info_set[wi];
+    return {item.kv_start, item.kv_end + item.kv_offset - item.kv_start};
+}
+
+// One primary column per request. For larger batches redistribute the remaining
+// columns using the live CSR prefix, so a single long request cannot monopolize
+// one CU. Invert the prefix with one ballot per 64 requests; no planning launch.
+__device__ __forceinline__ bool assign_column(
+    const opus_mla_decode_a8w8_flat_kargs& k, int lane, int& b, int& part, int& base, int& limit)
+{
+    const int group = blockIdx.z * gridDim.x + blockIdx.x;
+    const int batch = k.batch_size;
+    const int extra = k.extra_columns;
+    if(!extra)
+    {
+        part  = group / batch;
+        b     = group - part * batch;
+        base  = (b * gridDim.y + blockIdx.y) * k.splits;
+        limit = k.splits;
+        return part < limit;
+    }
+    if(group >= batch + extra)
+        return false;
+    const int start   = k.kv_indptr[0];
+    const float ratio = float(extra) / max(1, k.kv_indptr[batch] - start);
+    auto prefix       = [&](int j) { return __float2int_rn((k.kv_indptr[j] - start) * ratio); };
+    b                 = group;
+    part              = 0;
+    if(group >= batch)
+    {
+        // Keep the request-fastest XCD assignment when lengths are equal.
+        const int col =
+            k.splits == 1 ? group - batch : (group % batch) * (k.splits - 1) + group / batch - 1;
+        b = 0;
+        for(int i = 0; i < batch; i += 64)
+        {
+            const int j = i + lane + 1;
+            b += __popcll(__ballot(j <= batch && prefix(min(j, batch)) <= col));
+        }
+        if(b == batch)
+            return false;
+        part = col - prefix(b) + 1;
+    }
+    // In a normally unsplit grid only outliers need any scratch. Reserve it
+    // solely from the extra pool, not one 128-row slot per direct write.
+    const int lo    = prefix(b);
+    const int slots = prefix(b + 1) - lo + (k.splits > 1);
+    base            = (lo + (k.splits > 1 ? b : 0)) * gridDim.y + blockIdx.y * slots;
+    limit           = min(k.merge_width, max(1, slots));
+    return part < limit;
+}
+
+// Re-read CSR on every launch: the index capacity is not a sequence length.
+template <Schedule S>
+__device__ __forceinline__ bool
+csr_item(const opus_mla_decode_a8w8_flat_kargs& k, const Ctx& c, Item& it, Rows& r)
+{
+    constexpr bool PACKED = S == Schedule::Cp96;
+    int b, part, base, limit;
+    if(!assign_column(k, c.lane, b, part, base, limit))
+        return false;
+    const int t       = blockIdx.y;
+    const int unit    = b * gridDim.y + t;
+    const int q_start = k.q_indptr[b];
+    const int q_len   = k.q_indptr[b + 1] - q_start;
+    const int q_base  = (q_start - k.q_indptr[0]) * k.H;
+    int row           = q_base + t * k.H;
+    int nrows         = t < q_len ? k.H : 0;
+    int clean = 0, visible = 0;
+    int first, count;
+    if constexpr(PACKED)
+    {
+        // Four 96-head tokens fill three 128-row chunks. Rows in a chunk can
+        // have different last keys, but all splits must have at least one key.
+        const int start = k.kv_indptr[b];
+        const int len   = k.kv_indptr[b + 1] - start;
+        const int g_len = k.g_kv_indptr[b + 1] - k.g_kv_indptr[b];
+        const int diag  = g_len - q_len - k.cp_rank;
+        const int begin = t * SLOT_ROWS;
+        const int end   = min(begin + SLOT_ROWS, q_len * 96);
+        const int skip  = len == 0 ? end : min(end, max(begin, min(q_len, max(0, -diag)) * 96));
+        if(part == 0 && skip > begin)
+            empty_rows(k, q_base + begin, skip - begin);
+        row       = q_base + skip;
+        nrows     = max(0, end - skip);
+        first     = start - k.kv_indptr[0];
+        auto keys = [&](int r) { return min(len, (diag + r / 96) / 8 + 1); };
+        count     = nrows > 0 ? keys(end - 1) : 0;
+        clean     = nrows > 0 ? keys(skip) : 0;
+        visible   = keys(skip + c.w * 32 + c.m);
+    }
+    else if constexpr(S == Schedule::SingleQuery)
+    {
+        const int2 kv = single_query_range(k, b);
+        first         = kv.x;
+        count         = kv.y;
+    }
+    else
+    {
+        const int start = k.kv_indptr[b];
+        const int len   = k.kv_indptr[b + 1] - start;
+        const int g_len = k.g_kv_indptr[b + 1] - k.g_kv_indptr[b];
+        const int last  = g_len - q_len + t - k.cp_rank;
+        first           = start - k.kv_indptr[0];
+        count           = min(len, last < 0 ? 0 : last / k.cp_world_size + 1);
+    }
+    const int tiles    = ((PACKED ? clean : count) + KT - 1) / KT;
+    const int parts    = nrows > 0 ? min(tiles, limit) : 0;
+    const bool partial = k.splits > 1 || parts > 1;
+    if(k.units && part == 0 && threadIdx.x == 0)
+    {
+        int* u = k.units + unit * 4;
+        u[0]   = base;
+        u[1]   = base + parts;
+        u[2]   = row;
+        u[3]   = partial && parts > 0 ? nrows : 0;
+    }
+    if(parts == 0 && part == 0 && nrows > 0)
+        empty_rows(k, row, nrows);
+    if(part >= parts)
+        return false;
+    const int lo = (tiles * part / parts) * KT;
+    const int hi = part + 1 == parts ? count : (tiles * (part + 1) / parts) * KT;
+    r.b          = b;
+    r.qs         = row;
+    r.q_rows     = nrows;
+    r.pslot      = partial ? base + part : -1;
+    r.n_clean    = ((PACKED ? min(clean, hi) : hi) - lo) / KT;
+    it.kv_s      = first + lo;
+    it.len       = hi - lo;
+    it.nt        = (it.len + KT - 1) / KT;
+    it.last      = first + hi - 1;
+    it.kvn0      = it.kv_s;
+    it.lastn     = it.last;
+    it.bound_g   = (PACKED ? min(hi, visible) - lo : it.len) - 1 - c.g;
+    it.base      = 0;
+    return true;
+}
+
+__device__ __forceinline__ Ctx make_context(uint32_t lds)
+{
     Ctx c;
     c.lane = threadIdx.x & 63;
     c.w    = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
@@ -907,7 +1276,7 @@ __global__ __launch_bounds__(256, 1) void opus_mla_decode_a8w8_flat_32mx4_kernel
         for(int h = 0; h < 2; ++h)
             c.v_ofs[h] = at(2 * bb + (qq >> 1), 2 * h + (qq & 1)) + hh * 8;
     }
-    c.lds0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>((OPUS_MLA_FLAT_LDS uint8_t*)(smem)));
+    c.lds0 = lds;
     c.idxw = SLOT_B + c.w * IDX_B;
     {
         // lane l = 4p + j lands at 64p + 16j: token t(p), unit (j - r) % 4
@@ -918,6 +1287,11 @@ __global__ __launch_bounds__(256, 1) void opus_mla_decode_a8w8_flat_32mx4_kernel
         c.vo_k      = k * 16;
     }
 
+    return c;
+}
+
+__device__ __forceinline__ Bufs make_buffers(const opus_mla_decode_a8w8_flat_kargs& kargs)
+{
     Bufs bf;
     bf.kv_rsrc = __builtin_amdgcn_make_buffer_rsrc(
         const_cast<void*>(kargs.kv_buffer_ptr),
@@ -926,15 +1300,44 @@ __global__ __launch_bounds__(256, 1) void opus_mla_decode_a8w8_flat_32mx4_kernel
         0x00020000);
     bf.idx_rsrc = __builtin_amdgcn_make_buffer_rsrc(
         const_cast<int*>(kargs.kv_indices), 0, 0x7FFFFFFF, 0x00020000);
+    return bf;
+}
 
-    const int wg           = blockIdx.x;
-    const int beg          = kargs.work_indptr[wg];
-    const int end          = kargs.work_indptr[wg + 1];
+} // namespace opus_mla_flat
+
+template <opus_mla_flat::Schedule S, bool STRIPED = false>
+__global__ __launch_bounds__(256, 1) void opus_mla_decode_a8w8_flat_32mx4_kernel(
+    opus_mla_decode_a8w8_flat_kargs kargs)
+{
+    using namespace opus_mla_flat;
+    __shared__ __attribute__((aligned(1024))) uint8_t smem[LDS_ALLOC];
+    const Ctx c   = make_context(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(smem)));
+    const Bufs bf = make_buffers(kargs);
+
     constexpr float LOG2_E = 1.44269504089f;
     const float descale_q = readfirstlane_f32(reinterpret_cast<const float*>(kargs.q_scale_ptr)[0]);
     const float descale_k =
         readfirstlane_f32(reinterpret_cast<const float*>(kargs.kv_scale_ptr)[0]);
     const float scale = readfirstlane_f32(kargs.softmax_scale * LOG2_E * descale_q * descale_k);
+    constexpr bool CAUSAL = S == Schedule::CausalPlan;
+    if constexpr(S != Schedule::Plan && !CAUSAL)
+    {
+        constexpr bool single = S == Schedule::Cp128;
+        Item it, next;
+        Rows rows, next_rows;
+        if(!csr_item<S>(kargs, c, it, rows))
+            return;
+        it.scale = scale;
+        i32x8 q[9];
+        if constexpr(!single)
+            load_csr_q(kargs, c, rows, it, q);
+        run_item<false, STRIPED, single>(
+            kargs, c, bf, it, rows, q, false, false, -1, next, next_rows, descale_k);
+        return;
+    }
+    const int wg  = blockIdx.x;
+    const int beg = kargs.work_indptr[wg];
+    const int end = kargs.work_indptr[wg + 1];
     // per-WG clock (kargs.wg_clock, when set)
     const unsigned long long fb_c0 = __builtin_amdgcn_s_memtime();
     const unsigned long long fb_r0 = __builtin_amdgcn_s_memrealtime();

@@ -2108,6 +2108,58 @@ def _mla_decode_fwd_routed(
     contract never returns `return_logits=True`'s partial logits -- see
     `mla_decode_fwd`, whose docstring this contract is a narrowing of.
     """
+    # Only the routed contract permits replacing the planner's FP32 split logits
+    # with internal BF16 partials. Honor explicit legacy backend pins (0 or 1).
+    if (
+        return_lse
+        and q.dtype == torch.float8_e4m3fn
+        and causal
+        and fast_mode
+        and has_partials
+        and not intra_batch_mode
+        and page_size == 1
+        and nhead_kv == 1
+        and kv_layout == "token_major"
+        and kv_csr_layout == "page"
+        and logit_cap == 0
+        and work_meta_data is not None
+        and work_indptr is not None
+        and work_info_set is not None
+        and reduce_indptr is not None
+        and reduce_final_map is not None
+        and reduce_partial_map is not None
+        and q_scale is not None
+        and kv_scale is not None
+        and num_kv_splits_indptr is None
+        and q_aux is None
+        and kv_aux is None
+        and nvfp4_params is None
+        and nvfp4_lse is None
+        and seq_lens is None
+        and page_table is None
+        and not os.environ.get("AITER_MLA_USE_OPUS")
+    ):
+        from aiter.ops.opus.mla_flat import try_csr_decode
+
+        lse = try_csr_decode(
+            q,
+            kv_buffer,
+            o,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            work_info_set,
+            reduce_indptr,
+            max_seqlen_q,
+            sm_scale,
+            q_scale,
+            kv_scale,
+            g_kv_indptr,
+            cp_world_size,
+            cp_rank,
+        )
+        if lse is not None:
+            return lse
     _, lse = _mla_decode_fwd_native(
         q,
         kv_buffer,
@@ -2246,7 +2298,9 @@ def mla_decode_fwd(
     - ``False``: an explicit "I only need `o` / `lse`". Routed through
       `_mla_decode_fwd_routed`, so a provider may serve it; returns
       ``(o, lse)`` with `o` mutated in place and `lse` ``None`` unless
-      `return_lse`.
+      `return_lse`. On MI355X, eligible FP8 page-1 calls with LSE may derive
+      their schedule from device metadata and use BF16 partials. Explicitly
+      setting ``AITER_MLA_USE_OPUS`` to 0 or 1 keeps the legacy dispatch.
     - ``True``: the real per-split partial logits, native and unrouted, since
       the registered contract never returns them (see
       `_mla_decode_fwd_routed`).

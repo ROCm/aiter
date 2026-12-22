@@ -117,6 +117,30 @@ def opus_mla_decode_flat_fwd(
 ) -> None: ...
 
 
+@compile_ops(DECODE_MD_NAME, ffi_type="ctypes")
+def opus_mla_decode_csr_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_info: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    unit_info: torch.Tensor | None,
+    o_accum: torch.Tensor | None,
+    lse_accum: torch.Tensor | None,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    softmax_scale: float,
+    g_kv_indptr: torch.Tensor | None,
+    cp_world_size: int,
+    cp_rank: int,
+    splits: int,
+) -> None: ...
+
+
 # ---------------------------------------------------------------------------
 # Sparse prefill
 # ---------------------------------------------------------------------------

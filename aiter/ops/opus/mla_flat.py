@@ -8,7 +8,14 @@ KV into pieces balanced over the XCDs and their workgroups, stage 1 runs the pie
 combines the split chunks' bf16 partials. Built for MTP decode, where a request's tokens and heads
 pack into whole workgroups at any head count (96 heads under 8-way round-robin CP, 12 or 16 without).
 
-Usage, once per decode step (the plan is built on the CPU, outside any CUDA graph)::
+The output-only ``mla_decode_fwd`` route can instead derive work directly from GPU metadata
+on MI355X. It supports single-token H96 and 8-way round-robin H96/H128, using the live
+indptrs and scales on each graph replay. The route requires contiguous, aligned FP8 inputs,
+a cache below 4 GiB and an index capacity of 768-32768 entries per request on average.
+These are dispatch bounds, not assumed sequence lengths. Other calls keep the existing
+dispatch. No explicit host plan is required.
+
+Explicit plan usage, once per decode step (built on the CPU, outside any CUDA graph)::
 
     dec = OpusMlaFlatDecode(max_batch=128, max_q_len=q_len, num_heads=num_heads)
     # a step where supports(num_heads, q_len, cp_world_size, bs, kv_dtype=kv.dtype):
@@ -34,7 +41,7 @@ such requests does (``item_cap_for``), and given neither takes 1024 (128 heads x
 128.5 KiB of partials (``ITEM_BYTES``).
 
 When to use it (``min_batch``; ``supports`` adds the requirements). Speedup over the faster of
-the two ``mla_decode_fwd`` paths (default asm or ``AITER_MLA_USE_OPUS=1``), on MI355X at 8k and
+the original ``mla_decode_fwd`` paths (asm or ``AITER_MLA_USE_OPUS=1``), on MI355X at 8k and
 131k tokens of context per request and batch 1-64. Rows per request are ``q_len * num_heads``.
 Only the measured head counts and CP sizes take the kernel (``MEASURED_HEADS``, up to 8 tokens).
 
@@ -52,18 +59,33 @@ module is built with ``--amdgpu-mfma-vgpr-form`` to keep the compiler's own MFMA
 the AccVGPRs. Validated with ROCm 7.2.4 and ROCm 10.1.
 """
 
+import functools
+import math
+
 import numpy as np
 import torch
 
-from ...jit.utils.chip_info import get_gfx_runtime
+from ...jit.utils.chip_info import (
+    get_cu_num_device,
+    get_gfx_runtime,
+    get_gfx_runtime_device,
+)
 from ...utility import dtypes
-from .mla import opus_mla_decode_flat_fwd, opus_mla_decode_flat_plan
+from .mla import (
+    DECODE_MD_NAME,
+    opus_mla_decode_csr_fwd,
+    opus_mla_decode_flat_fwd,
+    opus_mla_decode_flat_plan,
+)
 
 SLOT_ROWS = 128  # rows per chunk and per partial slot
 NUM_XCD = 8
 MAX_CHUNKS = 8
 KV_DIM = 576  # 512 latent + 64 rope lanes
 KV_BYTES_LIMIT = 1 << 32  # KV is addressed through one 32-bit buffer descriptor
+# Dedicated three-compute-wave H96 path: cap slots by batch, keeping all
+# workgroups in one pass and avoiding overly short KV pieces on small batches.
+_H96_SPLITS = (64, 80, 64, 48, 48, 40)
 CP_MIN_ROWS = 96
 ONE_TOKEN_MIN_BATCH = 8
 # The grid min_batch's boundaries were measured on (MI355X, batch 1-64, 1k-131k tokens of context
@@ -77,6 +99,158 @@ MEASURED_HEADS = {
 MEASURED_MAX_Q = 8
 # Partials a work item holds: SLOT_ROWS rows of bf16 O (512 lanes) and fp32 LSE, about 128.5 KiB.
 ITEM_BYTES = SLOT_ROWS * (512 * 2 + 4)
+
+
+def _csr_splits(batch: int, heads: int, q_len: int, cp: int, capacity: int) -> int:
+    """Static columns per request. The GPU redistributes and clips them on replay."""
+    if batch <= 0 or not 768 * batch <= capacity <= 32768 * batch:
+        return 0
+    if cp == 1:
+        if heads != 96 or q_len != 1 or batch > 64:
+            return 0
+        if batch <= len(_H96_SPLITS):
+            return _H96_SPLITS[batch - 1]
+        return min(16 if capacity <= batch * 4096 else 64, 256 // batch)
+    if cp != 8 or batch > 96:
+        return 0
+    if not ((heads == 128 and 5 <= q_len <= 8) or (heads == 96 and q_len in (3, 4))):
+        return 0
+    if capacity <= 1536 * batch:
+        if batch == 1:
+            return 8
+        if batch > 8:
+            return 1
+        if batch == 8 and capacity <= 1152 * batch:
+            return 1 if q_len >= 7 else 2
+        return 4
+    # Each XCD needs depth workers per column. Do not put the remainder
+    # in a second wave of workgroups on just one or two XCDs.
+    depth = -(-heads * q_len // SLOT_ROWS)
+    return max(1, min(16, NUM_XCD * (32 // depth) // batch))
+
+
+@functools.lru_cache(maxsize=1)
+def _csr_kernel_available() -> bool:
+    """A persistent JIT directory may still contain the pre-CSR Opus module."""
+    import ctypes
+
+    from ... import logger
+    from ...jit.core import build_ctypes_module
+
+    path = build_ctypes_module(DECODE_MD_NAME)
+    if hasattr(ctypes.CDLL(path), "opus_mla_decode_csr_fwd"):
+        return True
+    logger.warning("Rebuild %s to enable MLA device CSR; using legacy dispatch", path)
+    return False
+
+
+def try_csr_decode(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    out: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_info: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    q_len: int,
+    scale: float | None,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    g_kv_indptr: torch.Tensor | None,
+    cp: int,
+    rank: int,
+) -> torch.Tensor | None:
+    """Native output-only path. No host plan, synchronization or data-dependent allocation."""
+    if q.ndim != 3 or q.dtype != torch.float8_e4m3fn or not q.is_cuda:
+        return None
+    total_q, heads, width = q.shape
+    batch = qo_indptr.numel() - 1
+    splits = _csr_splits(batch, heads, q_len, cp, kv_indices.numel())
+    if (
+        not splits
+        or total_q != batch * q_len
+        or width != KV_DIM
+        or kv.ndim != 4
+        or kv.shape[1:] != (1, 1, KV_DIM)
+        or kv.dtype != q.dtype
+        or not 0 < kv.numel() < KV_BYTES_LIMIT
+        or out.shape != (total_q, heads, 512)
+        or out.dtype != torch.bfloat16
+        or (
+            scale is not None
+            and (
+                not isinstance(scale, (int, float))
+                or not math.isfinite(scale)
+                or scale < 0
+            )
+        )
+        or not 0 <= rank < cp
+        or (g_kv_indptr is not None) != (cp > 1)
+        or get_gfx_runtime_device(q.device.index) != "gfx950"
+        or get_cu_num_device(q.device.index) != 256
+    ):
+        return None
+    offsets = (qo_indptr, kv_indptr)
+    if g_kv_indptr is not None:
+        offsets += (g_kv_indptr,)
+    if (
+        any(p.shape != (batch + 1,) for p in offsets)
+        or kv_indices.ndim != 1
+        or work_info.ndim != 2
+        or work_info.shape[1] != 8
+        or work_info.shape[0] < batch
+        or reduce_indptr.numel() < batch + 1
+    ):
+        return None
+    ints = (*offsets, kv_indices, work_info, reduce_indptr)
+    if (
+        any(t.dtype != torch.int32 for t in ints)
+        or any(t.dtype != torch.float32 or t.numel() != 1 for t in (q_scale, kv_scale))
+        or any(
+            t.device != q.device or not t.is_contiguous()
+            for t in (q, kv, out, q_scale, kv_scale, *ints)
+        )
+        or any(t.data_ptr() % 16 for t in (q, kv, out))
+        or not _csr_kernel_available()
+    ):
+        return None
+    units = partials = partial_lse = None
+    if splits > 1 or batch > NUM_XCD:
+        depth = -(-q_len * heads // SLOT_ROWS)
+        chunks = batch * depth
+        # Normally unsplit batches reserve only a small pool for skewed requests.
+        slots = chunks * splits if splits > 1 else depth * min(batch, 16)
+        small_h96 = cp == 1 and batch <= len(_H96_SPLITS)
+        rows = slots * (heads if small_h96 else SLOT_ROWS)
+        # Striped partials store a pair per row, not just the partial LSE.
+        stats = 2 if small_h96 or (1 < splits <= 8 and cp > 1) else 1
+        units = torch.empty((chunks, 4), dtype=torch.int32, device=q.device)
+        partials = torch.empty((rows, 512), dtype=torch.bfloat16, device=q.device)
+        partial_lse = torch.empty(rows * stats, dtype=torch.float32, device=q.device)
+    lse = torch.empty((total_q, heads), dtype=torch.float32, device=q.device)
+    opus_mla_decode_csr_fwd(
+        q,
+        kv,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        work_info,
+        reduce_indptr,
+        units,
+        partials,
+        partial_lse,
+        out,
+        lse,
+        q_scale,
+        kv_scale,
+        KV_DIM**-0.5 if scale is None else scale,
+        g_kv_indptr,
+        cp,
+        rank,
+        splits,
+    )
+    return lse
 
 
 def unsupported_reason(
@@ -191,10 +365,10 @@ def item_cap_for(
 class OpusMlaFlatDecode:
     """Persistent plan, partial buffers and planner state of the flat-row decode on one device.
 
-    The plan spreads the work over every workgroup. With round-robin CP (``cp_world_size > 1``)
-    the merge loads 4 partials per round trip; without CP the planner lets only an XCD's last
-    workgroup absorb a remainder, and the merge loads 16 partials per round trip, for the few rows
-    and many splits per chunk of a small batch at 12 or 16 heads.
+    With round-robin CP the merge normally loads 4 partials per round trip. On MI355X, up to
+    8 short 128-head requests with 5-8 query tokens share KV tiles within an XCD and spread
+    the pieces across XCDs. A single such request with 8-way CP uses the 16-deep merge, as
+    does non-CP decode. The general planner still handles ragged steps and smaller buffers.
     """
 
     def __init__(
@@ -396,6 +570,14 @@ class OpusMlaFlatDecode:
             lse = torch.empty(
                 q.shape[0], q.shape[1], dtype=torch.float32, device=q.device
             )
+        # Only captured tensor shapes may select the merge: plan() can change KV lengths on replay.
+        deep_reduce = cp_world_size == 1 or (
+            self.num_workers == 256
+            and cp_world_size == 8
+            and qo_indptr.numel() == 2
+            and q.shape[1] == SLOT_ROWS
+            and 5 <= q.shape[0] <= 8
+        )
         opus_mla_decode_flat_fwd(
             q,
             kv.view(-1, kv.shape[-1]),
@@ -416,6 +598,6 @@ class OpusMlaFlatDecode:
             g_kv_indptr,
             cp_world_size,
             cp_rank,
-            cp_world_size == 1,
+            deep_reduce,
         )
         return lse
