@@ -16,7 +16,6 @@ compile time), so those calls take sibling entries without it.
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from aiter.ops.triton.utils import unified_attention_utils as config_utils
 from aiter.ops.triton.utils.types import e4m3_dtype

@@ -36,6 +36,7 @@ The defaults match a served model's kernel binary:
 """
 
 import argparse
+import functools
 import json
 import re
 import statistics
@@ -148,27 +149,27 @@ def make_call(pool, seqs, table_width=TABLE_WIDTH, seed=1):
     cu = torch.tensor(
         [0] + torch.tensor(q_lens).cumsum(0).tolist(), device=dev, dtype=torch.int32
     )
-    return dict(
-        q=pool.q[: sum(q_lens)],
-        k=pool.key_cache,
-        v=pool.value_cache,
-        cu_seqlens_q=cu,
-        max_seqlen_q=max(q_lens),
-        seqused_k=torch.tensor(k_lens, device=dev, dtype=torch.int32),
-        max_seqlen_k=max(k_lens),
-        softmax_scale=1.0,
-        causal=True,
-        alibi_slopes=None,
-        window_size=(-1, -1),
-        block_table=table,
-        softcap=0,
-        q_descale=scalar(0.9),
-        k_descale=scalar(1.1),
-        v_descale=scalar(0.8),
-        sinks=None,
-        output_scale=None,
-        shuffled_kv_cache=False,
-    )
+    return {
+        "q": pool.q[: sum(q_lens)],
+        "k": pool.key_cache,
+        "v": pool.value_cache,
+        "cu_seqlens_q": cu,
+        "max_seqlen_q": max(q_lens),
+        "seqused_k": torch.tensor(k_lens, device=dev, dtype=torch.int32),
+        "max_seqlen_k": max(k_lens),
+        "softmax_scale": 1.0,
+        "causal": True,
+        "alibi_slopes": None,
+        "window_size": (-1, -1),
+        "block_table": table,
+        "softcap": 0,
+        "q_descale": scalar(0.9),
+        "k_descale": scalar(1.1),
+        "v_descale": scalar(0.8),
+        "sinks": None,
+        "output_scale": None,
+        "shuffled_kv_cache": False,
+    }
 
 
 class Variants:
@@ -181,11 +182,15 @@ class Variants:
 
     def __call__(self, op, params, backend="triton", arch=None):
         config = self.lookup(op, params, backend=backend, arch=arch)
-        if self.active is not None and (op, backend) == ("attn_2d", "triton"):
-            if params.head_size == HEAD and params.max_seqlen_q >= 256:
-                config.pop(SPLIT, None)
-                config.pop(MINREG, None)
-                config.update(self.active)
+        if (
+            self.active is not None
+            and (op, backend) == ("attn_2d", "triton")
+            and params.head_size == HEAD
+            and params.max_seqlen_q >= 256
+        ):
+            config.pop(SPLIT, None)
+            config.pop(MINREG, None)
+            config.update(self.active)
         return config
 
 
@@ -296,9 +301,7 @@ def main():
             for n in names:
                 variants.active = VARIANTS[n]
 
-                def call():
-                    ua.unified_attention(out=outputs[n], **kw)
-
+                call = functools.partial(ua.unified_attention, out=outputs[n], **kw)
                 ms = do_bench(call, warmup=50, rep=300, return_mode="median")
                 times[n].append(ms)
         row = {"q": q, "k": k, "variants": {}}
