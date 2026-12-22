@@ -31,6 +31,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m
+from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 from aiter.plugin import route as _route
 
 try:
@@ -595,24 +596,6 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
-def _gemm_gfx_cu(device: torch.device) -> tuple[str, int]:
-    """The config lookup's architecture, scoped to the tensor's actual device."""
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    return _gemm_gfx_cu_cached(device)
-
-
-@functools.lru_cache(maxsize=64)
-def _gemm_gfx_cu_cached(device: torch.device) -> tuple[str, int]:
-    from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
-
-    gfx, cu_num = _device_arch_and_cu(device)
-    if gfx not in SUPPORTED_OPUS_ARCHES:
-        gfx = get_gfx_runtime()
-        cu_num = get_cu_num()
-    return gfx, cu_num
-
-
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -690,13 +673,16 @@ def _gemm_a16w16(
             return out.view(shape)
         return torch.empty(shape, dtype=otype, device=A.device)
     try:
-        gfx, cu_num = _gemm_gfx_cu(inp_view.device)
+        gfx, cu_num = _device_arch_and_cu(inp_view.device)
     except RuntimeError:
         # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
         if inp_view.is_cuda:
             raise
         config = {"libtype": "torch", "solidx": 0}
     else:
+        if gfx not in SUPPORTED_OPUS_ARCHES:
+            gfx = get_gfx_runtime()
+            cu_num = get_cu_num()
         config = get_GEMM_A16W16_config(
             M=m,
             N=n,

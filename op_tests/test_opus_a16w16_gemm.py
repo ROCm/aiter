@@ -1333,7 +1333,7 @@ def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
         y.copy_(torch.nn.functional.linear(xq, wq, bias))
         return y
 
-    monkeypatch.setattr(tuned, "_gemm_gfx_cu", lambda _dev: ("gfx942", 80))
+    monkeypatch.setattr(tuned, "_device_arch_and_cu", lambda _dev: ("gfx942", 80))
     monkeypatch.setattr(tuned, "get_GEMM_A16W16_config", lambda **_kw: cfg)
     monkeypatch.setattr(tuned, "_opus_launch_resolved", fake_opus)
     monkeypatch.setattr(tuned, "_opus_launch", pub)
@@ -1364,7 +1364,7 @@ def test_tuned_opus_fast_path_matches_reference(monkeypatch):
     from aiter.ops.opus import opus_gemm
 
     device = torch.device("cuda", torch.cuda.current_device())
-    gfx, cu_num = tuned._gemm_gfx_cu(device)
+    gfx, cu_num = tuned._device_arch_and_cu(device)
     candidates = ((16, 32, 2048), (512, 576, 6144), (12288, 512, 7168))
     picked = None
     for m, n, k in candidates:
