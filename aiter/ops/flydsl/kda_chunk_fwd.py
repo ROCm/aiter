@@ -551,7 +551,10 @@ def chunk_kda_fwd_prepare_flydsl(
         Aqk = torch.empty(a_shape, device=dev, dtype=bf)
         Akk = None
     else:
-        Aqk = torch.empty(B, T, H, BT, **f32)
+        # AITER_KDA_FWD_A_BF16=1 stores the training Aqk / Akk in bf16 (as
+        # Triton does): half their traffic here and in the backward.
+        a_dt = torch.bfloat16 if _A_BF16 and mode == 0 else torch.float32
+        Aqk = torch.empty(B, T, H, BT, device=dev, dtype=a_dt)
         Akk = torch.empty_like(Aqk)
     if mode == 3:
         intra = compile_intra16(
@@ -584,6 +587,7 @@ def chunk_kda_fwd_prepare_flydsl(
             lower_bound is not None,
             compact,
             mode,
+            a_bf16=bool(Akk is not None and Akk.dtype == torch.bfloat16),
         )
     _run_compiled(
         intra,
@@ -1644,6 +1648,7 @@ _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 # (w / u).
 _RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
 # Off, rsolve 3 runs as 1.
+_A_BF16 = _truthy(os.environ.get("AITER_KDA_FWD_A_BF16", "1"))
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 # rsolve 3 on the affine route (one dense sequence); off, it runs rsolve 0.
 _AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))

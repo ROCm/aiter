@@ -448,6 +448,7 @@ def compile_intra(
     use_lower_bound: bool = False,
     compact: bool = False,
     rsolve: int = 0,
+    a_bf16: bool = False,
 ):
     """``g`` is the raw gate: the chunk cumsum (and, with ``use_gate``, the
     ``A_log`` / ``dt_bias`` activation) runs here and ``gc`` gets the log2
@@ -477,7 +478,9 @@ def compile_intra(
     BN = _num(beta_dtype)
     GN = _num(g_dtype)
     BF = fx.BFloat16
-    AQN = BF if compact else fx.Float32
+    AQN = BF if (compact or a_bf16) else fx.Float32
+    # Akk storage: bf16 halves its traffic (Triton keeps it bf16 as well).
+    AKN = BF if a_bf16 else fx.Float32
     # Packed TP8 training. Keep the compact and non-MFMA paths unchanged.
     packed_wy = (
         H == 12
@@ -957,13 +960,13 @@ def compile_intra(
                                 aqk_v4,
                                 r * (H * BT) + j * 16 + seg * 4,
                                 [_zero()] * 4,
-                                fx.Float32,
+                                AQN,
                             )
                 else:
                     for e in range_constexpr(16):
                         j = seg + 4 * e
                         if j // 16 > r // 16:
-                            stg(aqk_v, r * (H * BT) + j, _zero(), fx.Float32)
+                            stg(aqk_v, r * (H * BT) + j, _zero(), AQN)
 
             if const_expr(four_rows):
                 vb_r = []
@@ -1146,7 +1149,7 @@ def compile_intra(
                                     _sel(ja + vi <= r, x4[vi], _zero())
                                     for vi in range_constexpr(4)
                                 ],
-                                fx.Float32,
+                                AKN,
                             )
 
                     # w = X (beta k exp2(g)), u = X (beta v) on MFMA: wave I owns rows
@@ -1169,7 +1172,7 @@ def compile_intra(
                                         _sel(ja + vi <= ia, inverse[jt][vi], _zero())
                                         for vi in range_constexpr(4)
                                     ],
-                                    fx.Float32,
+                                    AKN,
                                 )
                         xa = [_bf4(list(x)) for x in inverse]
                     else:
@@ -1937,7 +1940,7 @@ def compile_recurrence(
         BUF = OS_OFF + BT * LV * 2
         if save_state:
             # With bv=BT, h and v_new exactly fit the dead w and u tiles.
-            assert bv == BT and not rsolve and not A_BF
+            assert bv == BT and not rsolve
             HS_OFF, VS_OFF = W_OFF, U_OFF
             assert HS_OFF + bv * LH * 2 == KT_OFF
             assert VS_OFF + BT * LV * 2 == G_OFF
