@@ -1345,10 +1345,72 @@ def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
     assert torch.equal(buf[:, ::2], ref)
     assert bool((buf[:, 1::2] == -3.5).all())
 
+    padded = torch.full((4, 10), -3.5, dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=padded[:, :6])
+    assert len(opus_calls) == 0
+    assert torch.equal(padded[:, :6], ref)
+    assert bool((padded[:, 6:] == -3.5).all())
+
     contig = torch.empty((4, 6), dtype=torch.bfloat16)
     tuned.gemm_a16w16_out(x_pub, w_pub, out=contig)
     assert opus_calls == [(6, 1)]
     assert torch.equal(contig, ref)
+
+
+def test_tuned_opus_fast_path_matches_reference(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    import aiter.tuned_gemm as tuned
+    from aiter.ops.opus import opus_gemm
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gfx, cu_num = tuned._gemm_gfx_cu(device)
+    candidates = ((16, 32, 2048), (512, 576, 6144), (12288, 512, 7168))
+    picked = None
+    for m, n, k in candidates:
+        cfg = tuned.get_GEMM_A16W16_config(
+            M=m,
+            N=n,
+            K=k,
+            bias=False,
+            dtype=torch.bfloat16,
+            otype=torch.bfloat16,
+            gfx=gfx,
+            cu_num=cu_num,
+        )
+        if cfg["libtype"] == "opus" and cfg.get("_opus_plan") is not None:
+            picked = (m, n, k, cfg)
+            break
+    if picked is None:
+        pytest.skip(f"no tuned BF16 OPUS shape configured for {(gfx, cu_num)}")
+
+    m, n, k, cfg = picked
+    gen = torch.Generator(device=device).manual_seed(0x9820)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
+    w = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen)
+
+    hits = []
+    orig = tuned._opus_launch_resolved
+
+    def spy(*args, **kwargs):
+        hits.append(1)
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(tuned, "_opus_launch_resolved", spy)
+    actual = tuned.tgemm.mm(x, w)
+    expected = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    opus_gemm(
+        x,
+        w,
+        expected,
+        kid=int(cfg["solidx"]),
+        split_k=int(cfg.get("splitK", 0)),
+        family="a16w16",
+    )
+    torch.cuda.synchronize()
+    assert hits == [1]
+    assert torch.equal(actual, expected)
+    _assert_matches_golden(actual, x, w)
 
 
 def test_compile_ops_bound_cache_invalidation(monkeypatch):
