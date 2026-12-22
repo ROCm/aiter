@@ -298,8 +298,8 @@ def check_gfx942_bf16_hip_decode():
             )
             if decode_qlen == 1:
                 lens = kv_indptr[1:] - kv_indptr[:-1]
-                written = (
-                    torch.arange(parts[0].shape[1]).view(1, -1) * 64 < lens.view(-1, 1)
+                written = torch.arange(parts[0].shape[1]).view(1, -1) * 64 < lens.view(
+                    -1, 1
                 )
                 a = parts[0][written].view(torch.int32)
                 b = parts[1][written].view(torch.int32)
