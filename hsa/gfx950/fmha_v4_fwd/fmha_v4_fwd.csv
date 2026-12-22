@@ -44,6 +44,12 @@ q_format,k_format,v_format,v_pack,o_format,q_scale_mode,k_scale_mode,v_scale_mod
 9,9,9,1,2,5,5,5,0,256,256,1,0,256,64,0,1,1,0,0,0,0,1,_ZN5aiter34fmha_fwd_hd256_mxfp4_causal_gfx950E,fwd_hd256_mxfp4_causal.co
 7,7,7,1,2,5,5,5,0,256,256,1,0,256,64,0,1,1,0,0,0,0,1,_ZN5aiter34fmha_fwd_hd256_mxfp6_causal_gfx950E,fwd_hd256_mxfp6_causal.co
 3,3,3,0,2,5,5,1,0,256,256,1,0,256,64,0,1,1,0,0,0,0,1,_ZN5aiter34fmha_fwd_hd256_mxfp8_causal_gfx950E,fwd_hd256_mxfp8_causal.co
+# Dense causal, head dimension 128
+10,10,3,0,2,1,1,1,0,128,128,1,0,256,128,0,1,1,0,0,0,0,0,_ZN5aiter34fmha_fwd_hd128_i8fp8_causal_gfx950E,fwd_hd128_i8fp8_causal.co
+3,3,3,0,2,5,5,1,0,128,128,1,0,256,128,0,1,1,0,0,0,0,0,_ZN5aiter34fmha_fwd_hd128_mxfp8_causal_gfx950E,fwd_hd128_mxfp8_causal.co
+3,3,3,0,2,1,1,1,0,128,128,1,0,256,128,0,1,1,0,0,0,0,0,_ZN5aiter32fmha_fwd_hd128_fp8_causal_gfx950E,fwd_hd128_fp8_causal.co
+7,7,7,1,2,5,5,5,0,128,128,1,0,256,128,0,1,1,0,0,0,0,0,_ZN5aiter34fmha_fwd_hd128_mxfp6_causal_gfx950E,fwd_hd128_mxfp6_causal.co
+9,9,9,1,2,5,5,5,0,128,128,1,0,256,128,0,1,1,0,0,0,0,0,_ZN5aiter34fmha_fwd_hd128_mxfp4_causal_gfx950E,fwd_hd128_mxfp4_causal.co
 # THD
 2,2,2,0,2,0,0,0,0,256,256,0,3,256,64,0,1,1,0,0,0,0,0,_ZN5aiter26fmha_fwd_hd256_bf16_varlenE,fwd_hd256_bf16_varlen.co
 2,2,2,0,2,0,0,0,0,256,256,1,3,256,64,0,1,1,0,0,0,1,0,_ZN5aiter33fmha_fwd_hd256_bf16_varlen_causalE,fwd_hd256_bf16_varlen_causal.co
