@@ -425,32 +425,50 @@ def fused_moe(
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
     ``deterministic=True`` gives bitwise the same output for a token whatever the
-    batch, and from run to run: the FlyDSL kernels with one K structure for
-    every token count, no split-K, and the non-atomic reduce epilogue in stage 2
-    (the top-k partials are summed in a fixed order). It changes only the order
-    of the sums. Because the default picks the activation dtype by token count,
-    which would make a token's result depend on its batch, the caller chooses
-    one activation dtype with ``quant_dtype_a``, which is required with
-    ``deterministic=True``: today ``dtypes.fp8`` (MXFP8, the precision the
-    default uses from 256 tokens). It is supported on gfx950 for MXFP4 weights
-    (``QuantType.per_1x32``, preshuffled gate/up-interleaved) with SwiGLU or SiLU, bf16
-    output, without expert parallelism.
+    batch it is in, and from run to run. It has kernels for two weight schemes,
+    each on one architecture, and a call it cannot run raises
+    ``NotImplementedError`` naming what it does not support. What the caller
+    passes differs between the two:
 
-    On gfx942 it is also supported for FP8 weights with one scale per 128x128
-    block (``QuantType.per_128x128`` / ``per_1x128``) or per output channel
-    (``QuantType.per_Token``, PTPC), preshuffled in ``shuffle_weight``'s 16-row
-    blocks and separated, with SiLU or SwiGLU and any ``swiglu_limit``, bf16
-    input and output, without expert parallelism. Every token count runs the
-    gfx942 FlyDSL prefill pipeline: each route's result is rounded to bf16 into
-    a row of its own, and a token's top-k rows are added in slot order in fp32
-    and rounded to bf16 once, in place of the BF16 atomic adds of the default
-    pipelines. Only the height of the pipeline's row blocks (16, 32 or 64 rows)
-    follows the token count; it changes how many rows a workgroup computes, not
-    a row's result, and ``block_size_M`` must be left unset. The activations
-    are FP8 at every token count, so ``quant_dtype_a`` may be left unset there.
-    A batch the pipeline cannot address is refused: the Gate/Up output has
-    32-bit byte offsets (349,524 tokens at most at intermediate 768 and top-k
-    8) and a launch takes 65536 row blocks.
+    =================  ==========================  ==============================
+    Caller passes      MXFP4 weights, gfx950       FP8 weights, gfx942
+    =================  ==========================  ==============================
+    ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or
+                       (MXFP8)                     ``dtypes.fp8``
+    ``block_size_M``   unset, or the tile the      unset (any value is refused)
+                       mode runs: 64 up to 2,048
+                       tokens, then 128
+    Token count        no cap enforced             capped by the shape, see below
+    =================  ==========================  ==============================
+
+    MXFP4 weights (``QuantType.per_1x32``, preshuffled gate/up-interleaved) with
+    SwiGLU or SiLU, bf16 output, without expert parallelism: the FlyDSL kernels
+    with one K structure for every token count, no split-K, and the non-atomic
+    reduce epilogue in stage 2 (the top-k partials are summed in a fixed order).
+    It changes only the order of the sums. Because the default picks the
+    activation dtype by token count, which would make a token's result depend on
+    its batch, the caller chooses one activation dtype with ``quant_dtype_a``:
+    today ``dtypes.fp8`` (MXFP8, the precision the default uses from 256
+    tokens).
+
+    FP8 weights with one scale per 128x128 block (``QuantType.per_128x128`` /
+    ``per_1x128``) or per output channel (``QuantType.per_Token``, PTPC),
+    preshuffled in ``shuffle_weight``'s 16-row blocks and separated, with SiLU
+    or SwiGLU and any ``swiglu_limit``, bf16 input and output, without expert
+    parallelism: every token count runs the gfx942 FlyDSL prefill pipeline. Each
+    route's result is rounded to bf16 into a row of its own, and a token's top-k
+    rows are added in slot order in fp32 and rounded to bf16 once, in place of
+    the BF16 atomic adds of the default pipelines. Only the height of the
+    pipeline's row blocks (16, 32 or 64 rows) follows the token count; it
+    changes how many rows a workgroup computes, not a row's result. The
+    activations are FP8 at every token count, so the caller has no activation
+    dtype to choose. A batch the pipeline cannot address is refused: the Gate/Up
+    kernel reads its FP8 input (``tokens * hidden`` bytes) and writes its output
+    with 32-bit byte offsets, and a launch takes 65536 row blocks. At hidden
+    2048, intermediate 768 and top-k 8 that is 349,524 tokens at most (the
+    output); the input is the limit for a hidden size that is large against
+    top-k times the intermediate size, e.g. 1,048,575 tokens at hidden 4096,
+    intermediate 256 and top-k 2.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1387,6 +1405,7 @@ def _fused_moe_impl(
             hidden_pad=hidden_pad,
             intermediate_pad=intermediate_pad,
             has_bias=bias1 is not None or bias2 is not None,
+            staged=_stage2_override is not None,
         )
         q_dtype_a = dtypes.fp8
     elif deterministic:
@@ -3077,7 +3096,9 @@ def fused_moe_prepare_stage2(
 
     Raises ``RuntimeError`` if the selected pipeline has no separate stage2
     (1-stage, full or direct implementations); for some of them the MoE has
-    already run by then.
+    already run by then. ``deterministic=True`` with FP8 weights (gfx942) is
+    such a pipeline at every token count and is refused before anything runs,
+    with ``NotImplementedError``.
     """
     captured = []
 
@@ -3681,6 +3702,22 @@ def _deterministic_metadata(
 # tile, so a token has the same bits whichever tile computes it
 # (op_tests/test_moe_mxfp4_deterministic.py asserts it), and the tile is free
 # to follow the token count.
+#
+# The quantization is the same because two pairs of quantizers give the same
+# bytes, and the token count chooses within each pair:
+# - Block scales (per_1x128), the Gate/Up output: the 16-row tile's Gate/Up
+#   quantizes it for the Down inside the kernel, while the 32- and 64-row
+#   tiles store bf16 and launch the HIP quant kernel on it
+#   (dynamic_per_token_scaled_quant over the 128-wide groups of a row).
+#   test_fp8_deterministic_tiles_same_bits compares the tiles.
+# - PTPC (per_Token), the hidden states and the Gate/Up output:
+#   dynamic_per_token_scaled_quant launches its multi-row kernel or its
+#   one-row-per-block kernel by the rows and columns of the tensor (the
+#   multi-row one for rows of at most 2048 elements, from 256 rows where a
+#   row has more than 512) and by AITER_PER_TOKEN_QUANT_DISABLE_MULTIROW.
+#   op_tests/test_quant.py compares the two byte for byte, and the prefixes
+#   of the batch-invariance checks are on both sides of the row counts where
+#   the kernel changes at the shape they run.
 _DETERMINISTIC_FP8_BLOCK_M = (16, 32, 64)
 # The shortest tile is the fastest while the experts' routes fill few of its
 # rows. Measured on MI300X as GPU time of a CUDA-graph replay, at hidden 2048 x
@@ -3737,16 +3774,22 @@ def _deterministic_fp8_config(tokens, model_dim, inter_dim, experts, topk, quant
     return None
 
 
-# The prefill Gate/Up kernels address their output with 32-bit byte offsets,
-# and a launch takes at most this many tile blocks.
+# The prefill Gate/Up kernels address their input and their output with 32-bit
+# byte offsets, and a launch takes at most this many tile blocks.
 _DETERMINISTIC_FP8_GATEUP_BYTES = 1 << 32
 _DETERMINISTIC_FP8_MAX_BLOCKS = 65536
 
 
-def _deterministic_fp8_max_tokens(block_m, inter_dim, experts, topk, quant_type):
+def _deterministic_fp8_max_tokens(
+    block_m, model_dim, inter_dim, experts, topk, quant_type
+):
     """Largest token count fused_moe(deterministic=True) runs on a tile of
     ``block_m`` rows with FP8 weights. Measured on MI300X on both sides of
     each limit, with both scale schemes.
+
+    Gate/Up reads the hidden states in FP8, [tokens, model_dim] with one byte
+    an element, through one buffer. It must be smaller than 2^32 bytes: from
+    2^32 bytes on, every row of the batch is wrong.
 
     Gate/Up writes [tokens, topk, inter_dim] in bf16, or in FP8 where it
     quantizes its own output for the Down (block scales on the 16-row tile),
@@ -3757,11 +3800,12 @@ def _deterministic_fp8_max_tokens(block_m, inter_dim, experts, topk, quant_type)
     The launch grid is the sort's block capacity, and the launch fails above
     65536 blocks.
     """
+    by_input = (_DETERMINISTIC_FP8_GATEUP_BYTES - 1) // model_dim
     fused = quant_type == QuantType.per_1x128 and block_m == 16
     rows = _DETERMINISTIC_FP8_GATEUP_BYTES // (inter_dim * (1 if fused else 2))
-    by_bytes = (rows - 1) // topk - 1
+    by_output = (rows - 1) // topk - 1
     by_blocks = ((_DETERMINISTIC_FP8_MAX_BLOCKS - experts) * block_m + topk) // topk
-    return min(by_bytes, by_blocks)
+    return min(by_input, by_output, by_blocks)
 
 
 def _deterministic_fp8_unreadable_shuffle(weight):
@@ -3809,6 +3853,7 @@ def _check_deterministic_fp8_supported(
     hidden_pad,
     intermediate_pad,
     has_bias,
+    staged,
 ):
     """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
     run with FP8 weights (QuantType.per_1x128 or per_Token)."""
@@ -3826,7 +3871,7 @@ def _check_deterministic_fp8_supported(
         None
         if block_m is None
         else _deterministic_fp8_max_tokens(
-            block_m, inter_dim, experts, topk, quant_type
+            block_m, model_dim, inter_dim, experts, topk, quant_type
         )
     )
     unsupported = [
@@ -3871,6 +3916,9 @@ def _check_deterministic_fp8_supported(
             ),
             (expert_mask is not None, "expert-parallel masking"),
             (stage2_scatter is not None, "stage2_scatter"),
+            # The pipeline is one implementation of the whole MoE: a call of
+            # fused_moe_prepare_stage2 has no stage 2 of it to take over.
+            (staged, "a staged call (separate stage 2)"),
             (
                 a1_scale is not None or a2_scale is not None,
                 "prequantized activations",
@@ -3893,11 +3941,11 @@ def _check_deterministic_fp8_supported(
             (
                 max_tokens is not None and tokens > max_tokens,
                 (
-                    f"{tokens} tokens (at most {max_tokens} at intermediate size "
-                    f"{inter_dim} with {experts} experts and top-k {topk}: the "
-                    "32-bit offsets of the Gate/Up output reach 2^32 bytes and a "
-                    f"launch takes {_DETERMINISTIC_FP8_MAX_BLOCKS} tile blocks; "
-                    "split the batch)"
+                    f"{tokens} tokens (at most {max_tokens} at hidden size "
+                    f"{model_dim} and intermediate size {inter_dim} with {experts} "
+                    f"experts and top-k {topk}: the 32-bit offsets of the Gate/Up "
+                    "input and output reach 2^32 bytes and a launch takes "
+                    f"{_DETERMINISTIC_FP8_MAX_BLOCKS} tile blocks; split the batch)"
                 ),
             ),
             (

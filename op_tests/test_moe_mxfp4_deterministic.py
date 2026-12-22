@@ -45,8 +45,15 @@ import torch.profiler as tpf
 import aiter
 import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
+from aiter.fused_moe import (
+    fused_moe,
+    fused_moe_prepare_stage2,
+    fused_topk,
+    torch_moe_stage1,
+    torch_moe_stage2,
+)
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, normalize_swiglu_limit
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
@@ -1194,8 +1201,10 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     E, topk = 8, 2
     p = _fp8_rows(_fp8_problem("per_Token", 1024, 256, E, topk), slice(0, 8))
 
-    def call(in_dtype=dtypes.bf16, quant="per_Token", **kw):
+    def call(in_dtype=dtypes.bf16, quant="per_Token", w1_scale=None, **kw):
         q = dict(p, quant=quant, x=p["x"].to(in_dtype))
+        if w1_scale is not None:
+            q["w1_scale"] = w1_scale
         return _fp8_run(q, slice(None), True, **kw)
 
     def shuffled(**kw):
@@ -1237,6 +1246,37 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
             {"bias2": torch.zeros((E, 1024), dtype=dtypes.fp32, device=_CUDA)},
         ),
         ("padding", {"hidden_pad": 128}),
+        (r"output dtype torch.float16 \(bf16 only", {"dtype": dtypes.fp16}),
+        (
+            "prequantized activations",
+            {"a2_scale": torch.ones((8 * topk, 1), dtype=dtypes.fp32, device=_CUDA)},
+        ),
+        (
+            "per-expert bias",
+            {"bias1": torch.zeros((E, 512), dtype=dtypes.fp32, device=_CUDA)},
+        ),
+        ("padding", {"intermediate_pad": 64}),
+        (
+            # Gate rows only.
+            "non-g1u1 weights",
+            {
+                "w1": shuffle_weight(p["w1_qt"][:, :256].contiguous(), layout=(16, 16)),
+                "w1_scale": p["w1_scale"][:, :256].contiguous(),
+            },
+        ),
+        (
+            "stage2_scatter",
+            {
+                "stage2_scatter": Stage2ScatterContext(
+                    arena_handle=0,
+                    combine_input_offset=0,
+                    slot_stride_bytes=2048,
+                    max_tokens_per_rank=8,
+                    world_size=1,
+                    source_token_map=torch.arange(8, dtype=dtypes.i32, device=_CUDA),
+                )
+            },
+        ),
         # The token count picks the tile: any block_size_M is refused, also the
         # 16 rows that the mode itself runs 8 tokens of this shape on.
         (r"block_size_M=16 \(the token count picks", {"block_size_M": 16}),
@@ -1251,6 +1291,23 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
             call(**kw)
     # -1 is fused_moe's own value for an unset block_size_M.
     assert _fp8_same_bits(call(block_size_M=-1), call())
+    # The mode is one implementation of the whole MoE, with no stage 2 for a
+    # staged call to take over: refused in the words of the default dispatch.
+    with pytest.raises(
+        NotImplementedError, match=r"a staged call \(separate stage 2\)"
+    ):
+        fused_moe_prepare_stage2(
+            p["x"],
+            p["w1"],
+            p["w2"],
+            p["weights"],
+            p["ids"],
+            w1_scale=p["w1_scale"],
+            w2_scale=p["w2_scale"],
+            quant_type=QuantType.per_Token,
+            activation=ActivationType.Silu,
+            deterministic=True,
+        )
     # Shuffles with the bytes of layout (16, 16): the layout's second number
     # does not change them, nor does is_guinterleave without gate_up.
     for kw in ({"layout": (16, 32)}, {"is_guinterleave": True}):
@@ -1273,32 +1330,69 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     with pytest.raises(NotImplementedError, match="no tile of the gfx942"):
         _fp8_run(q, slice(None), True)
 
-    # The largest batch of each tile. Measured on MI300X: the mode has the bits
+    # The largest batch of each tile: tile, hidden and intermediate size,
+    # experts, top-k, scheme, tokens. Measured on MI300X: the mode has the bits
     # of the same tokens in small batches at these counts; one token more gives
-    # wrong rows (the first five, where the 32-bit offsets of the Gate/Up
-    # output wrap) or a failed launch (the last two, past 65536 tile blocks).
+    # wrong rows (where the 32-bit offsets of the Gate/Up output wrap, or its
+    # input reaches 2^32 bytes) or a failed launch (past 65536 tile blocks).
     most = (
-        (16, 2304, 8, 2, "per_Token", 466032),
-        (32, 1536, 16, 4, "per_128x128", 349524),
-        (64, 768, 128, 8, "per_Token", 349524),
-        (16, 4096, 8, 8, "per_Token", 65534),
-        # Gate/Up writes FP8 here, one byte an element.
-        (16, 8192, 8, 2, "per_128x128", 262142),
-        (16, 2304, 8, 2, "per_128x128", 524225),
-        (64, 256, 8, 2, "per_Token", 2096897),
+        # The Gate/Up output, bf16.
+        (16, 1024, 2304, 8, 2, "per_Token", 466032),
+        (32, 2048, 1536, 16, 4, "per_128x128", 349524),
+        (64, 2048, 768, 128, 8, "per_Token", 349524),
+        (16, 2048, 4096, 8, 8, "per_Token", 65534),
+        # The Gate/Up output where it is FP8, one byte an element.
+        (16, 1024, 8192, 8, 2, "per_128x128", 262142),
+        # The tile blocks of a launch.
+        (16, 1024, 2304, 8, 2, "per_128x128", 524225),
+        (64, 1024, 256, 8, 2, "per_Token", 2096897),
+        # The Gate/Up input, FP8: the same shape at a hidden size of 4096, a
+        # hidden size that does not divide 2^32, and the 16-row tile.
+        (64, 4096, 256, 8, 2, "per_Token", 1048575),
+        (64, 4096, 256, 8, 2, "per_128x128", 1048575),
+        (64, 3072, 256, 8, 2, "per_Token", 1398101),
+        (16, 8192, 2304, 8, 1, "per_Token", 524287),
+        (16, 8192, 2304, 8, 1, "per_128x128", 524287),
     )
-    for block_m, inter_dim, experts, routes, quant, tokens in most:
+    for block_m, model_dim, inter_dim, experts, routes, quant, tokens in most:
         assert (
             fused_moe_module._deterministic_fp8_max_tokens(
-                block_m, inter_dim, experts, routes, _fp8_q_type(quant)
+                block_m, model_dim, inter_dim, experts, routes, _fp8_q_type(quant)
             )
             == tokens
-        ), (block_m, inter_dim, experts, routes, quant)
-    # One token more is refused, before anything is allocated for the call.
+        ), (block_m, model_dim, inter_dim, experts, routes, quant)
+    # At the cap of a shape the rows are right: each token has the bits it has
+    # in chunks of 8192 tokens. One token more is refused, before anything is
+    # allocated for the call.
     wide = _fp8_problem("per_Token", 1024, 4096, 8, 8)
-    rows = torch.arange(65535, device=_CUDA) % _M
+    cap = fused_moe_module._deterministic_fp8_max_tokens(
+        16, 1024, 4096, 8, 8, QuantType.per_Token
+    )
+    assert cap == 65534
+    rows = torch.arange(cap + 1, device=_CUDA) % _M
+    chunks = [
+        _fp8_run(wide, rows[start : start + 8192], True)
+        for start in range(0, cap, 8192)
+    ]
+    assert _fp8_same_bits(
+        _fp8_run(wide, rows[:cap], True), torch.cat(chunks)[:cap]
+    ), f"{cap} tokens differ from the same tokens in chunks of 8192"
+    del chunks
     with pytest.raises(NotImplementedError, match=r"65535 tokens \(at most 65534"):
         _fp8_run(wide, rows, True)
+    # The Gate/Up input is the limit where the hidden size is large against
+    # top-k times the intermediate size. The call is refused before its
+    # tokens are read, so they are left uninitialized.
+    tall = dict(_fp8_problem("per_Token", 4096, 256, E, topk))
+    tall["x"] = torch.empty((1048576, 4096), dtype=dtypes.bf16, device=_CUDA)
+    tall["weights"] = torch.zeros((1048576, topk), device=_CUDA)
+    tall["ids"] = torch.zeros((1048576, topk), dtype=dtypes.i32, device=_CUDA)
+    with pytest.raises(
+        NotImplementedError,
+        match=r"1048576 tokens \(at most 1048575 at hidden size 4096 ",
+    ):
+        _fp8_run(tall, slice(None), True)
+    del tall
 
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     with pytest.raises(NotImplementedError, match=r"FP8 weights on .* \(gfx942 only"):
