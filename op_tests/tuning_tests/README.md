@@ -14,22 +14,40 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_mp_tuner_fault.py` | 2 | Yes | `mp_tuner` when a candidate faults, kills its worker, or fails preparing inputs: only that candidate fails, for untyped and `return_status` callers |
 | `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
+| `test_fmoe_winner_replay.py` | 1 | No | `FmoeTuner.post_process` winner on hand-made results: filters, stage pairing, ties, power ranking, fairness costs, FLAT head-to-head (timing replaced) |
+| `test_fmoe_tune_dispatch.py` | 1 | No | `FmoeTuner.tune()` generator dispatch, opus/FlyDSL shape filters, grouped and MXFP4 candidate selection, the MXFP4 shape worker's default device, `result_to_csv` |
+| `test_fmoe_e2e_tune.py` | 1 | No | FlyDSL gfx942 `--e2e_tune` on stubbed timings: configs tried per shape, a failed config never wins, nor one above `--e2e_max_calc_diff`, the winner must beat the baseline, whole-MoE TFLOPS and bandwidth, existing rows kept unless replaced |
+| `test_fmoe_calculate.py` | 1 | No | `FmoeTuner.calculate` TFLOPS and bandwidth: first GEMM for stage1, second GEMM for stage2, whole MoE for any other stage, `(0, 0)` for an invalid time |
+| `test_fmoe_tag_rows.py` | 1 | No | `FmoeTuner` tuned rows by `_tag`: which rows a run with or without `--swiglu_limit` keeps, replaces and skips |
+| `test_fmoe_ck_swiglu_limit.py` | 1 | No | `--swiglu_limit` in the CK two-stage candidates: stage-1 kwargs, torch reference and compare of both stages, only for FP8 `per_1x128`, `per_Token` and `per_Tensor` |
+| `test_fmoe_aiter_import.py` | 1 | No | fmoe tuner modules that read `aiter.<name>` have a module-level `import aiter`; `aiter` is also a Python builtin, so ruff and the import do not catch a missing one. `gemm_moe_tune.py --help` and `python3 -m aiter.tuning.moe --help` start, and the shim exports `FmoeTuner`, `GroupedFmoeTuner`, `Mxfp4FlydslTuner` and `main` |
+| `test_fmoe_input_devices.py` | 1 | No | FlyDSL v2 data helpers called directly: each step runs under `device=`, not the process default, the EP buffers `isq` and `iss` follow the sorted ids and the non-EP buffers follow the data, also outside a device context, and the default is kept after a return or an error (generators and GPU kernels replaced) |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
 | `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
+| `test_fhmoe_dsv4_tuner.py` | 1 | No | `FhmoeTuner` (`aiter/tuning/moe/fhmoe.py`): token buckets and the reduce-buffer token limit, MXFP4 and MXFP8 (HY4) kernel pairs, `--swiglu_limit` and the shared-expert clamp, `post_process`, CSV rewrite, gfx/cu_num guard on the untuned catalogue |
+| `test_fhmoe_replay.py` | 2 | Yes | `FhmoeTuner` output replayed through the public `fused_moe` in a fresh process (gfx950). Not run by any workflow job |
 
 ## CI coverage
 
 Fast deterministic tuning validation is part of the normal pull-request test
 sharding through `.github/scripts/split_tests.sh`. That gate includes CSV
 validation, shape-collision checks, the mixed-MXFP tuner unit tests, the
-compare logic, the dispatch verification, and the one-GPU `mp_tuner` fault and
-worker-death tests.
+compare logic, the dispatch verification, the one-GPU `mp_tuner` fault and
+worker-death tests, the fused-MoE winner replay, the fused-MoE tune-dispatch
+locks, the FlyDSL gfx942 e2e tune selection, the fused-MoE TFLOPS and
+bandwidth estimate, the fused-MoE `--swiglu_limit` rows and CK candidates, the
+`aiter` import check and the two entry points of the fused-MoE tuner, and the
+devices of the FlyDSL v2 data helpers.
 
 The full Level 0+1 workflow repeats the broader CPU suite on its daily/manual
 schedule. GPU tuner-pipeline and all-shape `--run_config` validation remain
 scheduled/manual because they require gfx950 and have substantially longer
 runtime budgets.
+
+`test_fhmoe_replay.py` is not part of any job in
+`.github/workflows/tuning-tests.yaml`. Run it by hand on a gfx950 node:
+`python3 -m unittest op_tests.tuning_tests.test_fhmoe_replay -v`.
 
 ## Tuner family coverage
 
@@ -44,6 +62,7 @@ runtime budgets.
 | `batched_bf16` | `csrc/ck_batched_gemm_bf16/batched_gemm_bf16_tune.py` | `bf16_tuned_batched_gemm.csv` | ✓ | ✓ + shape_grouped |
 | `fmoe` | `csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py` | `tuned_fmoe.csv` + model_configs | ✓ | ✓ (bf16/fp8/int8/gelu) |
 | `fhmoe` | `op_tests/tuners/tune_fhmoe.py` | `tuned_fhmoe.csv` | — | ✓ (HY4 MXFP8/FP8) |
+| `fhmoe_dsv4` | `csrc/ck_gemm_moe_2stages_codegen/fhmoe_tune.py` | `tuned_fhmoe.csv` | ✓ (DSv4 MXFP4/FP8 + HY4 MXFP8/FP8 rows) | ✓ (DSv4 MXFP4/FP8, mp1, gfx950) |
 | `gradlib_bf16` | `gradlib/gradlib/gemm_tuner.py` | `bf16_tuned_gemm.csv` | ✓ | ✓ (hipBLASLt/ASM/FlyDSL) |
 | `gdn_k5_opt` | `csrc/gdn_k5/chunk_gdn_h_opt_tune.py` | `model_configs/*_chunk_gdn_h_opt_tuned.csv` | ✓ | ✓ (shape-only varlen smoke) |
 
@@ -71,6 +90,14 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
   op_tests.tuning_tests.test_mp_tuner_logic \
   op_tests.tuning_tests.test_arch_resolution \
   op_tests.tuning_tests.test_mixed_mxfp_tuning \
+  op_tests.tuning_tests.test_fmoe_winner_replay \
+  op_tests.tuning_tests.test_fmoe_tune_dispatch \
+  op_tests.tuning_tests.test_fmoe_e2e_tune \
+  op_tests.tuning_tests.test_fmoe_calculate \
+  op_tests.tuning_tests.test_fmoe_tag_rows \
+  op_tests.tuning_tests.test_fmoe_ck_swiglu_limit \
+  op_tests.tuning_tests.test_fmoe_aiter_import \
+  op_tests.tuning_tests.test_fmoe_input_devices \
   op_tests.tuning_tests.test_online_tune -v
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 
@@ -221,6 +248,6 @@ python3 -m unittest op_tests.tuning_tests.test_run_config.TestRunConfigCustom -v
 Available families include `a8w8`, `a8w8_bpreshuffle`,
 `a8w8_blockscale`, `a8w8_blockscale_bpreshuffle`, `a4w4_blockscale`,
 `a6w4_asm`, `a4w6_asm`, `batched_a8w8`, `batched_bf16`,
-`fmoe`, `gradlib_bf16`, and `gdn_k5_opt`.
+`fmoe`, `fhmoe_dsv4`, `gradlib_bf16`, and `gdn_k5_opt`.
 
 The test checks both **exit code** and **per-shape status** — shapes with `ERROR` (kernel crash) or `MISMATCH` (accuracy exceeded errRatio) will fail the test.
