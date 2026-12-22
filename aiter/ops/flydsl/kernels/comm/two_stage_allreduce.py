@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: MIT
-"""Fused prefill all-reduce + AttnRes read in one launch of NWG workgroups x NWAVES waves. The all-reduce follows
-aiter's exact two-stage custom all-reduce (cross_device_reduce_2stage): bf16 on the wire, fp32 accumulation in rank
-order, so the prefix is bit-exact with it; the AttnRes read takes the place of its second (all-gather) stage. The flag
-layout is in fused_attn_res_layout.py.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Exact two-stage all-reduce in one launch of NWG workgroups x NWAVES waves, with a row epilogue in place of the
+all-gather. The transport follows aiter's exact two-stage custom all-reduce (cross_device_reduce_2stage): bf16 on
+the wire, fp32 accumulation in rank order, so the sum is bit-exact with it. The flag layout is in
+fused_attn_res_layout.py.
 
-  phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M padded up to a multiple of WORLD; a row is whole on one rank), summed in
-            rank order, rounded to bf16, into its tmp buffer
+  phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M padded up to a multiple of WORLD; a row is whole on
+            one rank), summed in rank order, rounded to bf16, into its tmp buffer
   sync      per-workgroup end flags with every peer, then a grid barrier on this rank
-  phase 2   AttnRes read per row: S comes straight from the tmp of the rank that owns the row, ps = prefix + S,
-            online softmax over the nvb bank rows with a bank prefetch, output RMSNorm; S is never written to HBM
+  phase 2   the epilogue's row(row, turn) for every real row this workgroup walks; it reads the summed row from the
+            tmp buffer of the rank that owns it (ctx.row_src), so the full sum is never written to HBM
 
-Knobs (off = the build above; the shipped launch is in the policy file):
-  ps_round  round ps to bf16 before scoring and mixing, as the reference and SGLang's attn_res_hip do (changes out,
-            closer to the reference); FlyQuickAllReduceAttnResPrefill.fused() turns it on unless knobs sets ps_round=0
+The epilogue (e.g. two_stage_allreduce_attn_res_prefill.py) is traced into this kernel: one kernel, one launch.
+It provides name, KNOBS (its own, ordered before the transport's in the kernel name), lds (extra LDS fields),
+and bind(ctx) -> an object with setup() (once, after the grid barrier) and row(row, turn).
+
+Transport knobs (off = the build above; the shipped launch is in the policy file):
   row_map   order of the rows a rank walks in phase 2: 0 row = bid + turn * NWG; 1 rotate by this rank's rows;
             2 interleave the owners (logical row l -> owner (l + rank) % WORLD), so the rows in flight read S from
             every peer at once; 3 as 2, the owner also rotated per turn (needs NWG % WORLD == 0)
@@ -32,7 +35,6 @@ Knobs (off = the build above; the shipped launch is in the policy file):
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, ReductionOp, T
 from flydsl.extension.coop.warp.rocdl import warp_reduce
 
@@ -53,7 +55,6 @@ from aiter.ops.flydsl.kernels.comm.transport import (
     WORLD,
     _buffer_load,
     _buffer_ptr,
-    _buffer_store,
     _to_sgpr_i64,
     atom_bf16_to_f32,
     atom_f32_to_bf16,
@@ -73,7 +74,7 @@ def _st16(base_i64, pack, vec):
     fx.generic_store(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), vec)
 
 
-KNOBS = ("ps_round", "row_map", "rs_wgs", "stag", "cpq", "cpq_l", "lsync", "p2d")
+KNOBS = ("row_map", "rs_wgs", "stag", "cpq", "cpq_l", "lsync", "p2d")
 
 
 # The workgroup barriers stay raw s_waitcnt + s_barrier: with all 14 as fgpu.barrier() the compiler moved vmcnt waits and
@@ -102,21 +103,35 @@ def _dpp_sum(v):
     return warp_reduce(v, ReductionOp.ADD, width=WAVE)
 
 
-def knob_tag(kn):
-    return "".join(f"_{k}{int(kn[k])}" for k in KNOBS if int(kn.get(k, 0)))
+def knob_tag(kn, names=KNOBS):
+    return "".join(f"_{k}{int(kn[k])}" for k in names if int(kn.get(k, 0)))
 
 
-def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar=0):
+def _bind(epilogue, ctx):
+    b = epilogue.bind(ctx)
+    return b.setup, b.row
+
+
+class RowContext:
+    """What the transport hands a row epilogue (all trace-time values or kernel values of the current trace)."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def make_two_stage_allreduce_kernel(
+    H, nwg, nwaves, rank, epilogue, world=WORLD, knobs=None, gbar=0
+):
+    """The launch of the two-stage all-reduce with *epilogue* as its phase 2 (see the module docstring)."""
     H = int(H)
-    nvb = int(nvb)
     NWG = int(nwg)
     NWAVES = int(nwaves)
     RANK = int(rank)
     WORLD_ = int(world)
     kn = {k: int(v) for k, v in (knobs or {}).items() if int(v)}
-    unknown = set(kn) - set(KNOBS)
+    names = tuple(epilogue.KNOBS) + KNOBS
+    unknown = set(kn) - set(names)
     assert not unknown, f"unknown knobs {unknown}"
-    PS_ROUND = bool(kn.get("ps_round", 0))
     ROW_MAP = int(kn.get("row_map", 0))
     assert ROW_MAP in (0, 1, 2, 3)
     assert ROW_MAP != 3 or NWG % int(world) == 0, "row_map=3 needs NWG % WORLD == 0"
@@ -141,41 +156,40 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
     APT = (A_TOTAL + THREADS - 1) // THREADS
     TAIL = A_TOTAL % THREADS != 0
     ROW_I32 = H // 2
-    INV_H = 1.0 / H
-    PF = 2 if APT <= 4 else 1
-    NSLOT = 2
-    NVAL = 2  # block-sum values per call
-    # block sums per row; an odd count would hand the next row the slot the last one is still being read from
-    NSUM = nvb + 2
-    ODD = NSUM % 2 == 1
-    EPS = float(eps)
-    OUT_EPS = float(out_eps)
     # the token count is a launch argument, so one build serves every M
-    name = f"fused_ar_attnres_v{nvb}_g{NWG}_w{NWAVES}_r{RANK}"
+    name = f"{epilogue.name}_g{NWG}_w{NWAVES}_r{RANK}"
     if WORLD_ != 8:
         name += f"_W{WORLD_}"
-    name += knob_tag(kn)
+    name += knob_tag(kn, names)
     if GB:
         name += f"_gb{GB}"
 
-    @fx.struct
-    class Shared:
-        stage: fx.Array[fx.Int32, THREADS * 4, 16]
-        part: fx.Array[fx.Float32, NVAL * NSLOT * NWAVES, 16]
+    Shared = fx.struct(
+        type(
+            "Shared",
+            (),
+            {
+                "__annotations__": {
+                    "stage": fx.Array[fx.Int32, THREADS * 4, 16],
+                    **epilogue.lds(NWAVES),
+                }
+            },
+        )
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def fused_kernel(
         in_tab: fx.Tensor,
         tmp_tab: fx.Tensor,
         flag_tab: fx.Tensor,
-        prefix_ptr: fx.Tensor,
-        bank_ptr: fx.Tensor,
-        cw_ptr: fx.Tensor,
-        ow_ptr: fx.Tensor,
-        out_ptr: fx.Tensor,
-        pout_ptr: fx.Tensor,
-        bank_stride_t: Int32,
-        bank_stride_b: Int32,
+        op0: fx.Tensor,
+        op1: fx.Tensor,
+        op2: fx.Tensor,
+        op3: fx.Tensor,
+        op4: fx.Tensor,
+        op5: fx.Tensor,
+        iarg0: Int32,
+        iarg1: Int32,
         m_rows: Int32,
         x_ptr: fx.Tensor,
         ws_ptr: fx.Tensor,
@@ -198,7 +212,6 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         wave = tid // fx.Int32(WAVE)
         shs = fx.SharedAllocator().allocate(Shared).peek()
         sh = shs.stage.ptr
-        part = shs.part.ptr
 
         it_tab = _buffer_ptr(_to_sgpr_i64(buf_base_i64(in_tab)), T.i64, 8)
         tt_tab = _buffer_ptr(_to_sgpr_i64(buf_base_i64(tmp_tab)), T.i64, 8)
@@ -405,17 +418,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         else:
             rs_passes()
 
-        # ---- phase-2 buffers and per-thread columns ----
-        def bufs():
-            return (
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(prefix_ptr)), T.i32, 16),
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(bank_ptr)), T.i32, 16),
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(cw_ptr)), T.f32, 16),
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(ow_ptr)), T.f32, 16),
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(out_ptr)), T.i32, 16),
-                _buffer_ptr(_to_sgpr_i64(buf_base_i64(pout_ptr)), T.i32, 16),
-            )
-
+        # ---- phase 2: the row epilogue ----
         def phys(l):
             """logical row (the walk order) -> physical row; identity when row_map is off"""
             if const_expr(ROW_MAP == 1):
@@ -432,53 +435,28 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 ) * MR_ + l // fx.Int32(WORLD_)
             return l
 
-        zero8 = fx.Vector.from_elements([fx.Float32(0.0)] * ATOM, fx.Float32)
-
-        def f32x8(buf, col_f32):
-            lo = _buffer_load(buf, col_f32, 4, fx.Float32)
-            hi = _buffer_load(buf, col_f32 + fx.Int32(4), 4, fx.Float32)
-            return fx.Vector.from_elements(
-                [lo[e] for e in range_constexpr(4)]
-                + [hi[e] for e in range_constexpr(4)],
-                fx.Float32,
-            )
-
-        def block_sum(vals, slot, par=None):
-            """par (odd block-sum count per row only): the turn's parity, flips the slot every turn."""
-            if const_expr(par is None):
-                base = fx.Int32(slot * NVAL * NWAVES)
-            else:
-                base = ((fx.Int32(slot) + par) % fx.Int32(2)) * fx.Int32(NVAL * NWAVES)
-            for i in range_constexpr(len(vals)):
-                if const_expr(par is None):
-                    off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES) + wave
-                else:
-                    off = base + fx.Int32(i * NWAVES) + wave
-                fx.ptr_store(_dpp_sum(vals[i]), part + fx.Int64(off))
-            _lds_barrier()
-            res = []
-            for i in range_constexpr(len(vals)):
-                t = fx.Float32(0.0)
-                for w in range_constexpr(NWAVES):
-                    if const_expr(par is None):
-                        off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES + w)
-                    else:
-                        off = base + fx.Int32(i * NWAVES + w)
-                    t = t + fx.Float32(part[off])
-                res.append(t)
-            return res
-
-        def dot_sq_w(vs, cw_):
-            d = fx.Float32(0.0)
-            q = fx.Float32(0.0)
-            for k in range_constexpr(APT):
-                d = d + fx.Float32(
-                    (vs[k] * cw_[k]).reduce(ReductionOp.ADD, fastmath="reassoc")
-                )
-                q = q + fx.Float32(
-                    (vs[k] * vs[k]).reduce(ReductionOp.ADD, fastmath="reassoc")
-                )
-            return [d, q]
+        ctx = RowContext(
+            tid=tid,
+            wave=wave,
+            THREADS=THREADS,
+            NWAVES=NWAVES,
+            A_TOTAL=A_TOTAL,
+            ATOM=ATOM,
+            ATOM_I32=ATOM_I32,
+            APT=APT,
+            TAIL=TAIL,
+            ROW_I32=ROW_I32,
+            ops=(op0, op1, op2, op3, op4, op5),
+            iargs=(iarg0, iarg1),
+            lds=shs,
+            row_src=lambda row: (
+                _buffer_load(tt_tab, row // MR_, 1, fx.Int64)[0],
+                (row - (row // MR_) * MR_) * fx.Int32(A_TOTAL),
+            ),
+            knobs=kn,
+        )
+        # plain callables: a method call on an object inside a dynamic if reads to the AST rewriter as a mutation
+        epi_setup, epi_row = _bind(epilogue, ctx)
 
         # ---- end_sync, then a grid barrier on this rank ----
         _mem_barrier()
@@ -540,103 +518,12 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                     )
         _barrier()
 
-        pre_buf, bank_buf, cw_buf, ow_buf, out_buf, pout_buf = bufs()
-
-        atoms = []
-        cols = []
-        valids = []
-        cws = []
-        for k in range_constexpr(APT):
-            a_ = tid + fx.Int32(k * THREADS)
-            valid = a_ < fx.Int32(A_TOTAL)
-            sa = valid.select(a_, fx.Int32(0)) if TAIL else a_
-            atoms.append(sa)
-            cols.append(sa * fx.Int32(ATOM_I32))
-            valids.append(valid)
-            cws.append(f32x8(cw_buf, sa * fx.Int32(ATOM)))
-
-        def masked(k, v):
-            return valids[k].select(v, zero8) if TAIL else v
-
-        def dot_sq(vs):
-            return dot_sq_w(vs, cws)
+        epi_setup()
 
         def row_body(lrow, turn):
             row = phys(lrow)
             if row < M_:  # a padding row (M_ <= row < MP_): nothing to read or write
-                row_body_real(row, turn)
-
-        def row_body_real(row, turn):
-            rbase = row * fx.Int32(ROW_I32)
-            bbase = row * fx.Int32(bank_stride_t)
-            owner = row // MR_
-            s_base = _buffer_load(tt_tab, owner, 1, fx.Int64)[0]
-            s_row = (row - owner * MR_) * fx.Int32(A_TOTAL)
-            # odd block-sum count per row: alternate the slot parity per turn (else the next row's first write
-            # lands in the slot the last sum of this row is still being read from)
-            sb = (turn % fx.Int32(2)) if ODD else None
-
-            def slot(i):
-                return i % 2
-
-            def load_row(b):
-                brow = (bbase + fx.Int32(b) * fx.Int32(bank_stride_b)) // fx.Int32(2)
-                return [
-                    _buffer_load(bank_buf, brow + cols[k], ATOM_I32, fx.Int32)
-                    for k in range_constexpr(APT)
-                ]
-
-            o = []
-            for k in range_constexpr(APT):
-                praw = _buffer_load(pre_buf, rbase + cols[k], ATOM_I32, fx.Int32)
-                p = atom_bf16_to_f32(praw)
-                sv = atom_bf16_to_f32(_ld16(s_base, s_row + atoms[k]))
-                if const_expr(PS_ROUND):
-                    pb = atom_f32_to_bf16(p + sv)
-                    ps = masked(k, atom_bf16_to_f32(pb))
-                    if valids[k]:
-                        _buffer_store(pout_buf, rbase + cols[k], pb)
-                else:
-                    ps = masked(k, p + sv)
-                    if valids[k]:
-                        _buffer_store(pout_buf, rbase + cols[k], atom_f32_to_bf16(ps))
-                o.append(ps)
-            queue = [load_row(b) for b in range_constexpr(min(PF, nvb))]
-            d, q = block_sum(dot_sq(o), slot(0), sb)
-            with fx.fastmath("afn"):
-                m = d * fmath.rsqrt(q * INV_H + EPS)
-            acc = fx.Float32(1.0)
-            for b in range_constexpr(nvb):
-                cur = queue.pop(0)
-                if const_expr(b + PF < nvb):
-                    queue.append(load_row(b + PF))
-                v = [masked(k, atom_bf16_to_f32(cur[k])) for k in range_constexpr(APT)]
-                d, q = block_sum(dot_sq(v), slot(b + 1), sb)
-                with fx.fastmath("afn"):
-                    s = d * fmath.rsqrt(q * INV_H + EPS)
-                mn = (s > m).select(s, m)
-                r = fmath.exp(m - mn)
-                p = fmath.exp(s - mn)
-                acc = acc * r + p
-                o = [o[k] * r + v[k] * p for k in range_constexpr(APT)]
-                m = mn
-            inv = fx.Float32(1.0) / acc
-            o = [o[k] * inv for k in range_constexpr(APT)]
-            fin_slot = (nvb + 1) % 2
-            sq = fx.Float32(0.0)
-            for k in range_constexpr(APT):
-                sq = sq + fx.Float32(
-                    (o[k] * o[k]).reduce(ReductionOp.ADD, fastmath="reassoc")
-                )
-            (tot,) = block_sum([sq], fin_slot, sb)
-            with fx.fastmath("afn"):
-                rs = fmath.rsqrt(tot * INV_H + OUT_EPS)
-            for k in range_constexpr(APT):
-                ow = f32x8(ow_buf, cols[k] * fx.Int32(2))
-                if valids[k]:
-                    _buffer_store(
-                        out_buf, rbase + cols[k], atom_f32_to_bf16(o[k] * rs * ow)
-                    )
+                epi_row(row, turn)
 
         if const_expr(STAG):
             t_go = C.memrealtime() + (
@@ -680,14 +567,14 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         in_tab,
         tmp_tab,
         flag_tab,
-        prefix_ptr,
-        bank_ptr,
-        cw_ptr,
-        ow_ptr,
-        out_ptr,
-        pout_ptr,
-        bank_stride_t: Int32,
-        bank_stride_b: Int32,
+        op0,
+        op1,
+        op2,
+        op3,
+        op4,
+        op5,
+        iarg0: Int32,
+        iarg1: Int32,
         m_rows: Int32,
         x_ptr,
         ws_ptr,
@@ -697,14 +584,14 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
             in_tab,
             tmp_tab,
             flag_tab,
-            prefix_ptr,
-            bank_ptr,
-            cw_ptr,
-            ow_ptr,
-            out_ptr,
-            pout_ptr,
-            bank_stride_t,
-            bank_stride_b,
+            op0,
+            op1,
+            op2,
+            op3,
+            op4,
+            op5,
+            iarg0,
+            iarg1,
             m_rows,
             x_ptr,
             ws_ptr,

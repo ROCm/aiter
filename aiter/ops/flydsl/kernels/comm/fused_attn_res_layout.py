@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Flag-word layout of the fused prefill kernel (fused_ar_attn_res_prefill.py): the start / end flags and the
+"""Flag-word layout of the fused prefill kernel (two_stage_allreduce.py): the start / end flags and the
 grid-barrier counters of its two-stage all-reduce, the cpq copy-in flags and the p2d row counters.
 """
 

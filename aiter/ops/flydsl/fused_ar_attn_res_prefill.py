@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Host side of the fused prefill all-reduce + AttnRes read. Kernel and algorithm: kernels/comm/fused_ar_attn_res_prefill.py."""
+"""Host side of the fused prefill all-reduce + AttnRes read. Kernels: kernels/comm/two_stage_allreduce.py (transport) and two_stage_allreduce_attn_res_prefill.py (row epilogue)."""
 
 import flydsl.compiler as flyc
 import torch
 
 from aiter.ops.flydsl.ar_2stage import FlyAR2Stage
-from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res_prefill import (
+from aiter.ops.flydsl.kernels.comm.two_stage_allreduce_attn_res_prefill import (
     build,
     compile_hints,
 )
