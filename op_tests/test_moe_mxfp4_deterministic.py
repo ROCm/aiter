@@ -17,6 +17,7 @@ path that ends in a markdown table; on gfx942 the checks only):
 """
 
 import argparse
+import dataclasses
 import functools
 import itertools
 import sys
@@ -649,6 +650,40 @@ def test_bf16_default_is_not_batch_invariant(monkeypatch, limit):
         fused_moe_module._staged_2stage_cfgs.cache_clear()
     assert modes == (set() if limit is None else {"atomic"}), modes
     assert found["batch"], f"no batch dependence found; repeats: {found['repeat']}"
+
+
+@_BF16_SKIP
+@pytest.mark.parametrize("limit", [None, 7.0])
+def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
+    """The whole-MoE launch gives the bits of the generic two-stage path with the
+    same kernels, also into a caller's output and with num_local_tokens."""
+    capacity, local = 300, 129
+    model_dim = _BF16_SHAPE[0]
+    p = _bf16_problem(capacity, *_BF16_SHAPE)
+    n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
+
+    def results():
+        buf = torch.empty((capacity, model_dim), dtype=dtypes.bf16, device="cuda")
+        kw = {"swiglu_limit": limit}
+        outs = [_bf16_run(p, slice(0, k), True, **kw) for k in (1, 64, capacity)]
+        outs.append(_bf16_run(p, slice(None), True, output=buf, **kw))
+        assert outs[-1].data_ptr() == buf.data_ptr(), "output= not used"
+        outs.append(_bf16_run(p, slice(None), True, num_local_tokens=n_local, **kw))
+        return [_bf16_bits(o, o.shape[0], model_dim) for o in outs]
+
+    direct = results()
+    metadata = fused_moe_module._deterministic_bf16_metadata
+    used = []
+
+    def two_stage(*args):
+        used.append(args)
+        return dataclasses.replace(metadata(*args), full_impl=None)
+
+    monkeypatch.setattr(fused_moe_module, "_deterministic_bf16_metadata", two_stage)
+    generic = results()
+    assert len(used) == len(generic)
+    for i, (a, b) in enumerate(zip(direct, generic)):
+        assert torch.equal(a, b), f"call {i} differs from the two-stage path"
 
 
 @_BF16_SKIP
