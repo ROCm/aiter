@@ -27,6 +27,7 @@ from ..jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
 from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
+from ..ops.asm.gemm_a8w8_blockscale_large_m import gemm_a8w8_blockscale_large_m
 from ..ops.gemm_op_common import (
     find_padded_m_row,
     get_padded_m,
@@ -2076,7 +2077,12 @@ def _gemm_a8w8_blockscale_native(
             XQ, WQ, x_scale, w_scale, dtype, group32=is_group32, split_k=split_k
         )
     min_m = _BLOCKSCALE_TRITON_FALLBACK_MIN_M.get(get_gfx())
-    if min_m is not None and m >= min_m:
+    use_triton = min_m is not None and m >= min_m
+    if dtype == dtypes.bf16:
+        Y = gemm_a8w8_blockscale_large_m(XQ, WQ, x_scale, w_scale, use_triton)
+        if Y is not None:
+            return Y
+    if use_triton:
         return _blockscale_triton(XQ, WQ, x_scale, w_scale, dtype)
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     try:
