@@ -187,14 +187,13 @@ void wvSplitKQ(aiter_tensor_t& in_a,
 
 void gemm_a8w8_blockscale_small_m_(const void* xq,
                                    const float* x_scale,
-                                   int64_t xs_row,
-                                   int64_t xs_col,
                                    const void* wq,
                                    const float* w_scale,
                                    void* y,
                                    const int M,
                                    const int N,
                                    const int K,
+                                   int64_t wq_row,
                                    hipStream_t stream);
 void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
                                   aiter_tensor_t& WQ,
@@ -211,7 +210,9 @@ void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
     AITER_CHECK(M >= 1 && M <= 64, "M must be 1..64");
     AITER_CHECK(K == 4096 || K == 3072 || K == 1536 || (K == 7168 && M <= 16), "K must be 4096, 3072 or 1536, or 7168 with M <= 16");
     AITER_CHECK(N % 64 == 0 && WQ.size(1) == K, "WQ must be [N, K] with N % 64 == 0");
-    AITER_CHECK(XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "XQ, WQ, Y must be contiguous");
+    AITER_CHECK(XQ.is_contiguous() && Y.is_contiguous(), "XQ, Y must be contiguous");
+    AITER_CHECK(WQ.stride(1) == 1 && WQ.stride(0) >= K && WQ.stride(0) * N < (int64_t(1) << 31),
+                "WQ must be row-major with a row stride >= K and stride * N < 2^31");
     AITER_CHECK(Y.size(0) == M && Y.size(1) == N, "Y must be [M, N]");
     AITER_CHECK(x_scale.is_contiguous() && x_scale.size(0) == M && x_scale.size(1) == K / 128,
                 "x_scale must be contiguous [M, K / 128]");
@@ -220,14 +221,13 @@ void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
     HipDeviceGuard device_guard(XQ.device_id);
     gemm_a8w8_blockscale_small_m_(XQ.data_ptr(),
                                   reinterpret_cast<const float*>(x_scale.data_ptr()),
-                                  x_scale.stride(0),
-                                  x_scale.stride(1),
                                   WQ.data_ptr(),
                                   reinterpret_cast<const float*>(w_scale.data_ptr()),
                                   Y.data_ptr(),
                                   M,
                                   N,
                                   K,
+                                  WQ.stride(0),
                                   aiter::getCurrentHIPStream());
 }
 
