@@ -41,9 +41,18 @@ struct opus_moe_sort_kargs {
     int* sorted_token_ids;   // [R]  token of the row, -1: padding
     int* grouped_layout;     // [R]  expert of the row, -1: padding
     int* group_rows;         // [E]  rows of each expert, without padding
-    int* num_valid_ids;      // [1]  rows in use: up to the end of the last group; the rows from there on are the tail
+    int* group_starts;       // [E]  first row of each expert
+    int* padded_rows;        // [1]  allocation length, only during padded preparation
     int tokens, experts, rows;
     int blocks;              // token blocks: ceil(N / tokens of a block)
+};
+
+struct opus_moe_mask_kargs {
+    const int* sorted_token_ids;
+    const int* group_rows;
+    int* masked_token_ids;
+    int* reverse_sorted;
+    int rows, tokens, experts, max_m;
 };
 
 // The row movers (K2 / K3 / K4): one workgroup per row of dst. dst[b] = src[index[b]], times weights[b] if given;
@@ -71,18 +80,29 @@ struct opus_moe_unpermute_bwd_kargs {
 
 // ---- entries --------------------------------------------------------------------
 
-// The sort, from expert_ids [N] (or [N, 1]): reverse_sorted [N] (row of token i, -1: its id is not an expert),
-// sorted_token_ids [R] (token of the row, -1 padding), grouped_layout [R] (expert of the row, -1 padding),
-// group_rows [E], num_valid_ids [1] (rows in use: up to the end of the last group); R = N rounded up to 128, + 128 (E - 1). Rows: experts
-// ascending, tokens ascending inside an expert, every group padded to 128 rows, no rows for an expert without
-// tokens. E up to 256. counts: workspace, int32 [E * blocks], blocks = ceil(N / 256) rounded up to 64.
-void opus_moe_sort(aiter_tensor_t& expert_ids,
-                           aiter_tensor_t& counts,
-                           aiter_tensor_t& reverse_sorted,
-                           aiter_tensor_t& sorted_token_ids,
-                           aiter_tensor_t& grouped_layout,
-                           aiter_tensor_t& group_rows,
-                           aiter_tensor_t& num_valid_ids);
+// Count the tokens and compute group starts. A padded sort also writes the exact allocation length.
+void opus_moe_sort_prepare(aiter_tensor_t& expert_ids,
+                          aiter_tensor_t& counts,
+                          aiter_tensor_t& group_rows,
+                          aiter_tensor_t& group_starts,
+                          std::optional<aiter_tensor_t> padded_rows);
+
+// Write the two row maps and the per-row expert IDs from the prepared counts and starts.
+void opus_moe_sort_rows(aiter_tensor_t& expert_ids,
+                       aiter_tensor_t& counts,
+                       aiter_tensor_t& group_rows,
+                       aiter_tensor_t& group_starts,
+                       aiter_tensor_t& reverse_sorted,
+                       aiter_tensor_t& sorted_token_ids,
+                       aiter_tensor_t& grouped_layout,
+                       bool pad);
+
+// Place the sorted tokens into fixed slots. reverse_sorted is initialized to -1 by the caller.
+void opus_moe_mask_rows(aiter_tensor_t& sorted_token_ids,
+                       aiter_tensor_t& group_rows,
+                       aiter_tensor_t& masked_token_ids,
+                       aiter_tensor_t& reverse_sorted,
+                       int max_m);
 
 // Scatter copy (K2): x_perm[r] = x[sorted_token_ids[r]], the rows with -1 (padding) 0. x [N, H], x_perm [R, H].
 void opus_moe_permute_fwd(aiter_tensor_t& x, aiter_tensor_t& sorted_token_ids, aiter_tensor_t& x_perm);

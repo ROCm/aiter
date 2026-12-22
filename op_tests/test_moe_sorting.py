@@ -24,6 +24,28 @@ BLOCK_SIZE_M = 32
 SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250"]
 
 
+def test_opus_moe_token_reorder():
+    if get_gfx_runtime() != "gfx950":
+        return
+    from aiter.ops.opus.moe_token_reorder import moe_permute, moe_unpermute
+
+    ids = torch.tensor([2, 0, 2], dtype=torch.int32)
+    x = torch.arange(24, dtype=torch.bfloat16).view(3, 8).requires_grad_()
+    weights = torch.tensor([0.5, 1.0, 2.0], requires_grad=True)
+    permuted, sort = moe_permute(x, ids, num_experts=3)
+    assert sort.group_rows.tolist() == [1, 0, 2]
+    # Empty expert 1 takes no space between the two 128-row groups.
+    expected = x.new_zeros((256, 8))
+    expected[[0, 128, 129]] = x[[1, 0, 2]]
+    assert torch.equal(permuted, expected)
+
+    out = moe_unpermute(permuted, sort, weights)
+    assert torch.equal(out, (x * weights[:, None]).bfloat16())
+    out.sum().backward()
+    assert torch.equal(x.grad, weights[:, None].bfloat16().expand_as(x))
+    assert torch.equal(weights.grad, x.float().sum(dim=1))
+
+
 def test_moe_sorting_opus_host_dispatch_boundaries():
     if get_gfx() != "gfx950":
         device_id = torch.cuda.current_device()
@@ -1455,6 +1477,7 @@ def main():
     model_configs = list(zip(args.expert, args.topk))
     routing_cases = args.routing_case if args.routing_case is not None else ["valid"]
 
+    test_opus_moe_token_reorder()
     test_moe_sorting_opus_host_dispatch_boundaries()
     test_moe_sorting_onewg()
     if get_gfx_runtime() == "gfx950":  # asserts the one-workgroup path is taken

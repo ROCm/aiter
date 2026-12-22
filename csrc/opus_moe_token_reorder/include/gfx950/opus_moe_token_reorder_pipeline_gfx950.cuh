@@ -218,12 +218,11 @@ __global__ void __launch_bounds__(row_traits::BLOCK_SIZE) moe_unpermute_bwd(opus
 // Sort
 // ============================================================================
 // in:  expert_ids [N]
-// out: reverse_sorted [N], sorted_token_ids [R], grouped_layout [R], group_rows [E], num_valid_ids [1]
-// R = roundup(N, 128) + 128 * (E - 1)
-// rows in use = num_valid_ids <= R
+// out: reverse_sorted [N], sorted_token_ids [R], grouped_layout [R], group_rows [E]
+// R = sum of the per-expert padded lengths, or N for compact rows.
 //
-// Two launches, one workgroup per block of 256 tokens (one thread per token), E <= 256 (one thread per expert).
-// counts [E][blocks] (global) carries the count of every expert in every block from launch 1 to launch 2.
+// Count tokens per block, compute group starts in one workgroup, then write the row tables.
+// Each token block has 256 tokens (one thread per token). E <= 256 (one thread per expert).
 
 // expert_ids / reverse_sorted of the block: [NUM_WAVES][WARP_SIZE] -> [256]
 template<class T>
@@ -345,145 +344,166 @@ __global__ void __launch_bounds__(workgroup_traits::BLOCK_SIZE) moe_sort_count(o
     sort_count_body(k);
 }
 
-// Launch 2: the row of every token. The workgroups behind the token blocks are fill workgroups (8 experts each):
-// group_rows and the -1 of the padding rows.
+__device__ inline int round_group_rows(int rows) {
+    constexpr int align = sort_traits::GROUP_ALIGN;
+    return (rows + align - 1) & ~(align - 1);
+}
+
+// Sum the first end block counts for one expert. The workspace is rounded up to COUNT_BATCH.
+template<class Counts>
+__device__ __forceinline__ int sum_block_counts(Counts g_counts, int row, int end) {
+    constexpr int batch = sort_traits::COUNT_BATCH;
+    int total = 0;
+    for (int b0 = 0; b0 < end; b0 += batch) {
+        opus::vector_t<int, 4> count[batch / 4];
+        for (int q = 0; q < batch / 4; ++q)
+            count[q] = opus::load<4>(g_counts, row + b0 + 4 * q);
+        for (int j = 0; j < batch; ++j)
+            total += b0 + j < end ? count[j / 4][j % 4] : 0;
+    }
+    return total;
+}
+
+// One thread per expert computes its count and the prefix of the group lengths.
+__global__ void __launch_bounds__(workgroup_traits::BLOCK_SIZE) moe_sort_prefix(opus_moe_sort_kargs k) {
+    using T = sort_traits;
+    const int tid = opus::thread_id_x();
+    const int block_stride = (k.blocks + T::COUNT_BATCH - 1) / T::COUNT_BATCH * T::COUNT_BATCH;
+    __shared__ int lengths[T::EXPERTS];
+    if (tid < k.experts) {
+        const int count = sum_block_counts(opus::make_gmem(k.counts), tid * block_stride, k.blocks);
+        k.group_rows[tid] = count;
+        lengths[tid] = k.padded_rows ? round_group_rows(count) : count;
+    }
+    lds_barrier();
+    if (tid < k.experts) {
+        int start = 0;
+        for (int g = 0; g < tid; ++g)
+            start += lengths[g];
+        k.group_starts[tid] = start;
+        if (tid == k.experts - 1) {
+            const int rows = start + lengths[tid];
+            if (k.padded_rows)
+                *k.padded_rows = rows;
+            else if (rows != k.tokens)
+                __builtin_trap(); // compact inputs require one valid expert ID per token
+        }
+    }
+}
+
+// Write the row of every token. The workgroups after the token blocks fill the padded gaps.
 __device__ __forceinline__ void sort_rows_body(const opus_moe_sort_kargs& k) {
     using T = sort_traits;
     const int tid = opus::thread_id_x();
     const int wave_id = tid / T::WARP_SIZE, lane_id = tid % T::WARP_SIZE;
     const unsigned block = opus::block_id_x();
-    const bool token_wg = block < static_cast<unsigned>(k.blocks);   // else: a fill workgroup
+    const bool token_wg = block < static_cast<unsigned>(k.blocks);
     const int block_stride = (k.blocks + T::COUNT_BATCH - 1) / T::COUNT_BATCH * T::COUNT_BATCH;
-    auto padded = [](int rows) { return (rows + T::GROUP_ALIGN - 1) & ~(T::GROUP_ALIGN - 1); };   // up to 128
 
     // views
-    __shared__ unsigned bits[T::EXPERTS * T::WORDS];
-    __shared__ int total[T::EXPERTS];   // tokens of the expert in all blocks
-    __shared__ int first[T::EXPERTS];   // row of the expert's first token of this block
-    auto s_bits = opus::make_smem(bits);
-    auto s_total = opus::make_smem(total);
-    auto s_first = opus::make_smem(first);
-    auto words = reinterpret_cast<OPUS_LDS_ADDR unsigned*>(s_bits.ptr);   // the bitmap storage, for the atomic
-    auto g_counts = opus::make_gmem(k.counts);
     auto g_sorted = opus::make_gmem(k.sorted_token_ids);
     auto g_layout = opus::make_gmem(k.grouped_layout);
 
-    // layouts: the thread's token; thread i -> expert i (its counts row, its total / first slot)
-    const auto u_token = make_layout_global_token<T>(wave_id, lane_id);
-    const auto u_i_count = make_layout_global_count<T>(tid, block_stride);
-    const auto u_i_expert = make_layout_lds_expert<T>(tid);
-
-    // 5 as 1 and 2 (LDS does not survive launch 1): expert id of the thread's token, bitmap = 0
-    const int token = block * T::TOKENS + tid;
-    const bool live = token_wg && token < k.tokens;
-    int expert = -1;
-    if (live) {
-        auto g_ids = opus::make_gmem(k.expert_ids + static_cast<size_t>(block) * T::TOKENS);   // the block
-        expert = opus::load<1>(g_ids, u_token)[0];
-    }
-    const bool valid = static_cast<unsigned>(expert) < static_cast<unsigned>(k.experts);
-    if (token_wg)
-        for (int word = tid; word < k.experts * T::WORDS; word += T::BLOCK_SIZE)
-            opus::store<1>(s_bits, 0u, word);
-
-    // 6 thread i has expert i: total[i] = its tokens in all blocks, first[i] = in the blocks before this one
-    // (fill workgroup: all blocks). global -> vgpr -> LDS
-    if (tid < k.experts) {
-        const int before_blocks = token_wg ? static_cast<int>(block) : k.blocks;
-        const int row = u_i_count(0);   // counts[tid][0]
-        int before = 0, all = 0;
-        for (int b0 = 0; b0 < k.blocks; b0 += T::COUNT_BATCH) {   // the loads of COUNT_BATCH blocks go out together
-            opus::vector_t<int, 4> count[T::COUNT_BATCH / 4];     // 4 blocks per load
-            for (int q = 0; q < T::COUNT_BATCH / 4; q++)
-                count[q] = opus::load<4>(g_counts, row + b0 + 4 * q);
-            for (int j = 0; j < T::COUNT_BATCH; j++) {
-                const int c = b0 + j < k.blocks ? count[j / 4][j % 4] : 0;   // past the blocks: not written
-                all += c;
-                before += b0 + j < before_blocks ? c : 0;
+    if (!token_wg) {
+        const int fill = block - k.blocks;
+        const int e = fill * T::FILL_EXPERTS + tid / T::FILL_THREADS;
+        if (e < k.experts) {
+            const int count = k.group_rows[e];
+            const int start = k.group_starts[e];
+            const int end = start + round_group_rows(count);
+            for (int r = start + count + tid % T::FILL_THREADS; r < end && r < k.rows; r += T::FILL_THREADS) {
+                opus::store<1>(g_sorted, -1, r);
+                opus::store<1>(g_layout, -1, r);
             }
-        }
-        opus::store<1>(s_total, opus::make_vector(all), u_i_expert);
-        opus::store<1>(s_first, opus::make_vector(before), u_i_expert);
-    }
-    lds_barrier();
-
-    // as 3: bit (expert, token) = 1
-    if (valid) {
-        const auto u_bits = make_layout_lds_expert_bitmap<T>(expert);   // the token's expert row
-        __hip_atomic_fetch_or(words + u_bits(0) + tid / T::WORD_BITS, 1u << (tid % T::WORD_BITS),
-                              __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
-    }
-
-    // 7 first[i] += first row of expert i's group = the padded totals of the experts before i; used = the rows
-    // in use = the padded totals of all experts. LDS -> vgpr -> LDS
-    int start = 0, used = 0;
-    for (int e0 = 0; e0 < k.experts; e0 += 4) {   // 4 experts per LDS load
-        const auto total4 = opus::load<4>(s_total, e0);
-        for (int j = 0; j < 4; j++) {
-            const int rows = e0 + j < k.experts ? padded(total4[j]) : 0;
-            used += rows;
-            start += e0 + j < tid ? rows : 0;
-        }
-    }
-    if (tid < k.experts)
-        opus::store<1>(s_first, opus::make_vector(opus::load<1>(s_first, u_i_expert)[0] + start), u_i_expert);
-    if (block == 0 && tid == 0) {   // num_valid_ids: one thread of the launch
-        auto g_valid = opus::make_gmem(k.num_valid_ids);
-        opus::store<1>(g_valid, used, 0);
-    }
-    lds_barrier();
-
-    // 8 token workgroup: row of the token = first[expert] + the tokens of the block with the expert before it
-    // (the 1 bits below its own). Writes reverse_sorted[token], sorted_token_ids[row], grouped_layout[row].
-    // LDS -> vgpr -> global
-    if (token_wg) {
-        if (!live)
-            return;
-        const int e = valid ? expert : 0;
-        const auto u_e_bits = make_layout_lds_expert_bitmap<T>(e);   // the token's expert row
-        const auto u_e_expert = make_layout_lds_expert<T>(e);        // first[the token's expert]
-        const auto row_bits = opus::load<T::WORDS>(s_bits, u_e_bits);
-        int rank = 0;
-        for (int w = 0; w < T::WORDS; w++) {
-            const int my_word = tid / T::WORD_BITS;
-            const unsigned below = w < my_word ? ~0u : w == my_word ? (1u << (tid % T::WORD_BITS)) - 1u : 0u;
-            rank += __builtin_popcount(row_bits[w] & below);
-        }
-        const int row = valid ? opus::load<1>(s_first, u_e_expert)[0] + rank : -1;
-        auto g_rows = opus::make_gmem(k.reverse_sorted + static_cast<size_t>(block) * T::TOKENS);   // the block
-        opus::store<1>(g_rows, opus::make_vector(row), u_token);
-        if (valid) {
-            opus::store<1>(g_sorted, token, row);
-            opus::store<1>(g_layout, expert, row);
         }
         return;
     }
 
-    // 9 fill workgroup `fill`, FILL_THREADS (32) threads per expert: group_rows[e], -1 in the expert's padding
-    // rows; then -1 in a piece of the rows past the last group. LDS -> vgpr -> global
-    const int fill = block - k.blocks;
-    const int e = fill * T::FILL_EXPERTS + tid / T::FILL_THREADS, member = tid % T::FILL_THREADS;
-    if (e < k.experts) {
-        const auto u_e_expert = make_layout_lds_expert<T>(e);
-        const int count = opus::load<1>(s_total, u_e_expert)[0];
-        const int pad = opus::load<1>(s_first, u_e_expert)[0];   // behind the expert's last token
-        if (member == 0) {
-            auto g_group_rows = opus::make_gmem(k.group_rows);
-            opus::store<1>(g_group_rows, count, e);
-        }
-        for (int i = member; i < padded(count) - count; i += T::FILL_THREADS) {
-            opus::store<1>(g_sorted, -1, pad + i);
-            opus::store<1>(g_layout, -1, pad + i);
-        }
+    __shared__ unsigned bits[T::EXPERTS * T::WORDS];
+    __shared__ int first[T::EXPERTS];
+    auto s_bits = opus::make_smem(bits);
+    auto s_first = opus::make_smem(first);
+    auto words = reinterpret_cast<OPUS_LDS_ADDR unsigned*>(s_bits.ptr);
+    const auto u_token = make_layout_global_token<T>(wave_id, lane_id);
+
+    const int token = block * T::TOKENS + tid;
+    const bool live = token < k.tokens;
+    int expert = -1;
+    if (live) {
+        auto g_ids = opus::make_gmem(k.expert_ids + static_cast<size_t>(block) * T::TOKENS);
+        expert = opus::load<1>(g_ids, u_token)[0];
     }
-    for (int r = used + fill * T::FILL_TAIL_ROWS + tid; r < used + (fill + 1) * T::FILL_TAIL_ROWS && r < k.rows; r += T::BLOCK_SIZE) {
-        opus::store<1>(g_sorted, -1, r);
-        opus::store<1>(g_layout, -1, r);
+    for (int word = tid; word < k.experts * T::WORDS; word += T::BLOCK_SIZE)
+        opus::store<1>(s_bits, 0u, word);
+    if (tid < k.experts) {
+        const int before = sum_block_counts(opus::make_gmem(k.counts), tid * block_stride, block);
+        opus::store<1>(s_first, opus::make_vector(k.group_starts[tid] + before), make_layout_lds_expert<T>(tid));
     }
+    lds_barrier();
+
+    const bool valid = static_cast<unsigned>(expert) < static_cast<unsigned>(k.experts);
+    if (valid) {
+        const auto u_bits = make_layout_lds_expert_bitmap<T>(expert);
+        __hip_atomic_fetch_or(words + u_bits(0) + tid / T::WORD_BITS, 1u << (tid % T::WORD_BITS),
+                              __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+    }
+    lds_barrier();
+    if (!live)
+        return;
+
+    // Count the preceding tokens of this expert in the same block.
+    int row = -1;
+    if (valid) {
+        const auto row_bits = opus::load<T::WORDS>(s_bits, make_layout_lds_expert_bitmap<T>(expert));
+        int rank = 0;
+        const int my_word = tid / T::WORD_BITS;
+        for (int w = 0; w < T::WORDS; w++) {
+            const unsigned below = w < my_word ? ~0u : w == my_word ? (1u << (tid % T::WORD_BITS)) - 1u : 0u;
+            rank += __builtin_popcount(row_bits[w] & below);
+        }
+        row = opus::load<1>(s_first, make_layout_lds_expert<T>(expert))[0] + rank;
+        if (static_cast<unsigned>(row) >= static_cast<unsigned>(k.rows))
+            __builtin_trap();
+        opus::store<1>(g_sorted, token, row);
+        opus::store<1>(g_layout, expert, row);
+    }
+    auto g_rows = opus::make_gmem(k.reverse_sorted + static_cast<size_t>(block) * T::TOKENS);
+    opus::store<1>(g_rows, opus::make_vector(row), u_token);
 }
 
 __global__ void __launch_bounds__(workgroup_traits::BLOCK_SIZE) moe_sort_rows(opus_moe_sort_kargs k) {
     sort_rows_body(k);
+}
+
+__global__ void __launch_bounds__(workgroup_traits::BLOCK_SIZE) moe_mask_rows(opus_moe_mask_kargs k) {
+    const int expert = opus::block_id_x(), tid = opus::thread_id_x();
+    __shared__ int first;
+    if (tid == 0) {
+        int packed_rows = 0, packed_start = 0, padded_start = 0;
+        for (int g = 0; g < k.experts; ++g) {
+            const int count = k.group_rows[g];
+            packed_rows += count;
+            if (g < expert) {
+                packed_start += count;
+                padded_start += round_group_rows(count);
+            }
+        }
+        // The source table has its exact length. If both layouts have that length, their starts coincide.
+        first = k.rows == packed_rows ? packed_start : padded_start;
+    }
+    lds_barrier();
+    const int count = k.group_rows[expert];
+    for (int j = tid; j < k.max_m; j += workgroup_traits::BLOCK_SIZE) {
+        const int slot = expert * k.max_m + j;
+        const int row = first + j;
+        const int token = j < count && static_cast<unsigned>(row) < static_cast<unsigned>(k.rows)
+                              ? k.sorted_token_ids[row]
+                              : -1;
+        const bool live = static_cast<unsigned>(token) < static_cast<unsigned>(k.tokens);
+        k.masked_token_ids[slot] = live ? token : -1;
+        if (live)
+            k.reverse_sorted[token] = slot;
+    }
 }
 
 } // namespace opus_moe_token_reorder

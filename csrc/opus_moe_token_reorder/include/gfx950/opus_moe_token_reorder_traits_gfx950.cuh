@@ -52,13 +52,11 @@ struct sort_traits : workgroup_traits {
     static constexpr int GROUP_ALIGN = OPUS_MOE_TOKEN_REORDER_GROUP_ALIGN;   // rows every expert's group is padded to
     static_assert((GROUP_ALIGN & (GROUP_ALIGN - 1)) == 0);
 
-    // Fill workgroups: FILL_EXPERTS experts each, FILL_THREADS threads per expert; then FILL_TAIL_ROWS of the
-    // rows past the last group.
+    // Fill workgroups: FILL_EXPERTS experts each, FILL_THREADS threads per expert.
     static constexpr int FILL_EXPERTS = OPUS_MOE_SORT_FILL_EXPERTS;
     static constexpr int FILL_THREADS = BLOCK_SIZE / FILL_EXPERTS;
-    static constexpr int FILL_TAIL_ROWS = FILL_EXPERTS * GROUP_ALIGN;
 
-    static constexpr int LDS_BYTES = EXPERTS * WORDS * 4 + 2 * EXPERTS * 4;   // bitmap + total, first
+    static constexpr int LDS_BYTES = EXPERTS * WORDS * 4 + EXPERTS * 4;   // bitmap and first rows
     static_assert(LDS_BYTES <= LDS_LIMIT);
 };
 
