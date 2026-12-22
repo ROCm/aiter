@@ -10,7 +10,9 @@ The entry runs the prefill chunks of models with a 512-wide global-attention hea
 kernel at one wave per SIMD otherwise spills VGPRs to scratch (see
 op_benchmarks/triton/bench_unified_attention_d512_prefill.py). The split loop does not
 support sliding-window attention or the shuffled KV layout (the kernel asserts at
-compile time), so those calls take sibling entries without it.
+compile time), so those calls take sibling entries without it. Page size 64 takes one
+too: with the split loop and a KV cache under 2 GiB, its kernel spills VGPRs and runs
+3.4x slower.
 """
 
 from types import SimpleNamespace
@@ -23,7 +25,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 MINREG = "amdgpu-sched-strategy=iterative-minreg"
 
 
-def _params(q, *, sliding_window=0, shuffled=False):
+def _params(q, *, sliding_window=0, shuffled=False, page=128):
     return SimpleNamespace(
         num_seqs=16,
         num_queries_per_kv=8,
@@ -39,7 +41,7 @@ def _params(q, *, sliding_window=0, shuffled=False):
         head_size_v=512,
         q_dtype=e4m3_dtype,
         kv_cache_dtype=e4m3_dtype,
-        block_size=128,
+        block_size=page,
         num_sms=128,
         num_query_heads=16,
         num_kv_heads=2,
@@ -66,10 +68,10 @@ def test_plain_prefill_takes_the_split_loop_with_minreg(q):
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"sliding_window": 1024}, {"shuffled": True}],
-    ids=["window", "shuffled"],
+    [{"sliding_window": 1024}, {"shuffled": True}, {"page": 64}],
+    ids=["window", "shuffled", "page64"],
 )
-def test_window_and_shuffled_calls_keep_the_plain_loop(overrides):
+def test_window_shuffled_and_page64_calls_keep_the_plain_loop(overrides):
     config = _config(_params(8177, **overrides))
     assert config["num_stages"] == 1
     assert "SPLIT_UNMASKED_LOOP" not in config
