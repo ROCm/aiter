@@ -236,11 +236,8 @@ def test_ladders_are_well_formed(cell):
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_one_tile_rungs_fit_every_mesh_codec(cell):
-    """A ``one_tile`` rung's payloads fit the grid the plain engine gives it
-    on every mesh codec (``clamp_grid_cap``, then the LDS bound), at 256 CUs
-    (MI355X); otherwise ``_check_one_tile_rungs`` rejects the shipping ladder
-    for that codec. The wider codecs need more LDS, so INT4 alone is not
-    enough."""
+    """A shipped ``one_tile`` rung's payloads fit the plain engine's grid on
+    every mesh codec at 256 CUs (MI355X); the wider codecs need more LDS."""
     from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import mesh_lds_bytes
 

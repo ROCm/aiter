@@ -578,11 +578,8 @@ KNOB_CASES = (
     (2, "ring", 9216, 4096, 128),
 )
 
-# The low-latency knobs, singly and together. They need their own geometry:
-# ``atoms=4`` tiles like the default at twice the block (so the default build
-# runs at half the block), and a ``one_tile`` rung must hold each payload it
-# runs in one launch's grid, so its ladder ends in a rung without it
-# (``_ll_ladders``). ``atoms=4`` splits a tile over at most 4 ranks.
+# The low-latency knobs, singly and together. ``atoms=4`` is checked against
+# the default at half the block, and only up to TP4 (``_ll_ladders``).
 LL_KNOB_COVERAGE = (
     "atoms=4",
     "one_tile=1",
@@ -1549,17 +1546,11 @@ def _knob_rank(
     shapes: tuple[tuple[int, int], ...],
     ladders,
 ) -> list[dict]:
-    """One rank of a knob spawn: for each of *tunings*, a Lamport mesh engine
-    with those knobs next to the default-knob engine, on the same inputs.
-    *ladders* maps a ``MeshKnobs`` to the (default, knobs) engines' ladders.
-
-    Per tuning, ``LL_ITERS`` back-to-back calls of each engine on every
-    shape of *shapes*, a fresh input per call and no barrier between them,
-    with rank 0 dragged now and then so the others run ahead into the next call
-    (a stale or overwritten inbox slot is the wrong answer; a lost wake-up is a
-    hang, which the spawn's timeout reports). Returned per tuning: how many
-    outputs differ from the default build's, bit for bit, how many lanes differ
-    between ranks, and the worst SQNR against an fp32 reference.
+    """One rank of a knob spawn: for each of *tunings*, ``LL_ITERS``
+    back-to-back calls of a knob engine and the default-knob engine on every
+    shape, with rank 0 dragged now and then. Returned per tuning: outputs that
+    differ from the default build, lanes that differ between ranks, and the
+    worst SQNR against an fp32 reference.
     """
     import torch.distributed as dist
 
@@ -2985,11 +2976,8 @@ def _cfg_labels(cfgs) -> list[tuple]:
 
 @benchmark()
 def test_quick_allreduce_low_latency_knobs(tp, block):
-    """The low-latency knobs (``LL_KNOB_COVERAGE``) on a rung at *block*, against
-    the default knobs at the block that tiles alike: bit for bit, the same on
-    every rank, over back-to-back calls with a rank dragged, on payloads up to
-    the rung's end (``LL_RUNGS``). At TP8 only the cases with 8 atoms run.
-    """
+    """The low-latency knobs (``LL_KNOB_COVERAGE``) at *block* match the
+    default knobs bit for bit on every rank. At TP8 only 8-atom cases run."""
     tunings = tuple(t for t in LL_KNOB_COVERAGE if MeshKnobs.parse(t).atoms % tp == 0)
     _, shapes = LL_RUNGS[block]
     ranks = _spawn(

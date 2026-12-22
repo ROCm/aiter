@@ -68,9 +68,8 @@ class QuickReducePlainEpilogue:
             raise ValueError(f"block must be one of {SUPPORTED_BLOCKS}, got {block!r}")
         self.block = int(block)
         self.atoms = int(atoms)
-        # The bound object also gives the raw bf16 load and its fp16 decode
-        # apart (``load_raw``, ``decode``), for a kernel that issues every load
-        # of a tile before it converts any.
+        # The bound object also exposes the raw bf16 load and its fp16 decode
+        # separately (``load_raw``, ``decode``).
         self.split_load = bool(split_load)
         self.rows_per_tile = self.atoms
         self.rows_per_chunk = self.atoms // world_size

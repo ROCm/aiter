@@ -837,13 +837,9 @@ class FlyQuickAllReduce:
         return max(1, (live_bytes + tile_bytes - 1) // tile_bytes)
 
     def _check_one_tile_rungs(self) -> None:
-        """Raise unless every payload of a ``one_tile`` rung has at most its
-        engine's grid of tiles: that build has no tile loop, so a workgroup
-        runs exactly one tile and a payload with more would lose the rest.
-        The rung's payloads end where the next rung starts, so the last rung
-        of a ladder cannot be a ``one_tile`` one. With a ``payload_range``,
-        only the payloads inside it count, and rungs it does not reach are
-        not built."""
+        """Raise unless every payload of a ``one_tile`` rung fits its engine's
+        grid: that build has no tile loop, so the last rung of a ladder cannot
+        be one. Only payloads inside ``payload_range`` count."""
         for i, rung in enumerate(self._ladder):
             if not getattr(rung.knobs, "one_tile", 0):
                 continue

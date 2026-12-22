@@ -464,10 +464,8 @@ def make_quick_allreduce_mesh_kernel(
         _finish_tile = ep.finish_tile
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
-        # ``one_tile``: the workgroup's one tile is ``bid``. Its input loads go
-        # out here, ahead of the colour load and of everything they do not
-        # need, and all of them before any is converted, so the setup below
-        # rides their round trip.
+        # ``one_tile``: the one tile is ``bid``; issue its input loads first so
+        # the setup below overlaps them.
         raw_atoms = None
         if const_expr(one_tile):
             _load_bf16 = ep.load_raw
@@ -475,7 +473,6 @@ def make_quick_allreduce_mesh_kernel(
             raw_atoms = [_load_bf16(bid, atom) for atom in range_constexpr(n_atoms)]
 
         # ``stagger`` knob: this workgroup's share of the spread, in sleeps.
-        # Taken here so that the division rides the input loads.
         n_stagger = None
         if const_expr(knobs.stagger != 0):
             n_stagger = (bid * fx.Int32(8 * knobs.stagger)) // n_blocks
@@ -649,20 +646,10 @@ def make_quick_allreduce_mesh_kernel(
             """``rs_stream`` knob: pack and push the reduce-scatter one
             destination at a time.
 
-            Step *s* of workgroup ``bid`` serves ``push_peers[(bid + s) %
-            n_push]``: its slice is packed into its own LDS rows, the
-            workgroup joins, and the rows go out while the next step packs.
-            A step's rows are not written again before the all-gather pack,
-            which waits for the workgroup's LDS reads (``_pack_free``). The
-            rotation gives every link the same share of the blocks at every
-            step. The ``stagger`` sleep comes before the first push, so a
-            block's packets leave at its share of the spread plus the time of
-            each step: every link carries an even flow from the first step of
-            the first block on.
-
-            The slice of a step is picked from the raw input atoms and only
-            then converted and scaled, so a push waits for its own slice
-            alone. Returns our own share, converted last.
+            Step *s* serves ``push_peers[(bid + s) % n_push]``: its slice is
+            packed into its own LDS rows and pushed while the next step packs.
+            The ``stagger`` sleep comes before the first push. Returns our own
+            share, converted last.
             """
             rot = bid % fx.Int32(n_push)
             for step in range_constexpr(n_push):
@@ -1019,19 +1006,14 @@ def make_quick_allreduce_mesh_kernel(
 
         def _stagger():
             """``stagger`` knob: sleep in proportion to the block's position in
-            the launch, so the reduce-scatter pushes enter the links in block
-            order, spread over ``8 * stagger`` sleeps."""
+            the launch, ``8 * stagger`` sleeps for the last block."""
             if const_expr(knobs.stagger != 0):
                 for _unused_i in range(fx.Int32(0), n_stagger, fx.Int32(1)):
                     rocdl.s_sleep(1)
 
         def _lamport_tile_st1(tile, atoms, pre, color, first=False):
             """One ST=1 Lamport tile: both rounds. Returns the next colour.
-
-            *first* (trace-time) says that this is the first pack of the
-            workgroup in this launch: no wave has an LDS read of the staging
-            in flight, so the pack needs no join ahead of it.
-            """
+            *first*: the workgroup's first pack, which needs no join ahead."""
             ag_buf = _next_buf(color)
             rs_row0 = None  # pack 0 of the tile: the first buffer
             ag_row0 = fx.Int32(pack_rows) if const_expr(lds_bufs == 2) else None
@@ -1063,12 +1045,9 @@ def make_quick_allreduce_mesh_kernel(
             return _next_buf(ag_buf)
 
         if const_expr(one_tile):
-            # Straight-line: the host launches one workgroup per tile
-            # (``n_blocks == num_tiles``), so there is no loop and no
-            # zero-trip branch ahead of the loads issued above. The explicit
-            # wait keeps every load ahead of the first conversion: left to
-            # itself the compiler issues some of them only after the first has
-            # landed, which is a second, serial round trip.
+            # One workgroup per tile, so no loop. The wait keeps every load
+            # ahead of the first conversion; otherwise the compiler issues some
+            # only after the first lands, a second serial round trip.
             rocdl.s_waitcnt(vmcnt=0)
             if const_expr(knobs.rs_stream):
                 # The streamed reduce-scatter converts each slice as it packs it.
