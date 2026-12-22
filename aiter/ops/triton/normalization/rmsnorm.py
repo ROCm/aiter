@@ -342,7 +342,7 @@ def rmsnorm_forward_inference(
         _get_activation_from_str(activation)
     x = x.contiguous()
     weight = weight.contiguous()
-    bias_in = bias_in.contiguous() if bias_in is not None else None
+    assert bias_in is None or bias_in.is_contiguous(), "bias_in must be contiguous"
     M, N = x.shape
 
     if _should_use_large_m_small_n(M, N):

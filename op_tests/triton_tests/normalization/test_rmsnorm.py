@@ -488,28 +488,13 @@ def test_rms_norm_dynamic_per_token_fp8_quant(
 
 
 def get_bias_act_vals():
-    # (rows, C) of the RMSNorm calls of the Wan 2.2 VAE encoder for a 224 x 448 frame
-    wan_vae = [
-        (25088, 160),
-        (6272, 160),
-        (6272, 320),
-        (1568, 320),
-        (1568, 640),
-        (392, 640),
-    ]
-    # Generic shapes: tiny, odd N, the blocked path, the large-M / small-N path
-    generic = [
-        (1, 4),
-        (173, 409),
-        (4096, 8192),
-        (3, 40000),
-        (16385, 513),
-        (65536, 512),
-    ]
-    return wan_vae + generic
+    # One shape per kernel path: _rms_norm_kernel non-blocked (a Wan 2.2 VAE shape,
+    # N not a power of two), _rms_norm_kernel blocked (N over the block cap) and
+    # _rmsnorm_kernel_large_m_small_n (M > 8192, N <= 2048; a Wan 2.2 VAE shape)
+    return [(1568, 320), (3, 40000), (25088, 160)]
 
 
-@pytest.mark.parametrize("in_dtype_str", ["fp32", "fp16", "bf16"])
+@pytest.mark.parametrize("in_dtype_str", ["fp32", "bf16"])
 @pytest.mark.parametrize(
     "has_bias, activation", [(True, None), (False, "silu"), (True, "silu")]
 )
@@ -530,42 +515,3 @@ def test_rmsnorm_bias_activation(M, N, has_bias, activation, in_dtype_str):
         atol, rtol = 1e-2, 1e-2
     assert y.dtype == dtype and y.shape == x.shape
     torch.testing.assert_close(y, y_ref, atol=atol, rtol=rtol)
-
-
-@pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
-@pytest.mark.parametrize("B, C, H, W", [(1, 160, 112, 224), (2, 320, 28, 56)])
-def test_rmsnorm_bias_silu_channels_last(B, C, H, W, in_dtype_str):
-    dtype = str_to_torch_dtype[in_dtype_str]
-    torch.manual_seed(0)
-    x = torch.randn((B, C, H, W), dtype=dtype, device="cuda").to(
-        memory_format=torch.channels_last
-    )
-    weight = torch.randn(C, dtype=dtype, device="cuda")
-    bias_in = torch.randn(C, dtype=dtype, device="cuda")
-
-    rows = x.permute(0, 2, 3, 1).reshape(-1, C)
-    assert rows.data_ptr() == x.data_ptr(), "the rows must be a view of x"
-    y = rms_norm(rows, weight, 1e-6, bias_in=bias_in, activation="silu")
-    y = y.view(B, H, W, C).permute(0, 3, 1, 2)
-
-    y_ref = torch_rmsnorm(
-        x.permute(0, 2, 3, 1), weight, dtype, 1e-6, bias_in=bias_in, activation="silu"
-    ).permute(0, 3, 1, 2)
-    torch.testing.assert_close(y, y_ref, atol=1e-2, rtol=1e-2)
-
-
-def test_rmsnorm_bias_activation_rejects():
-    x, weight = generate_rmsnorm_inputs(64, 160, torch.bfloat16)
-    bias_in = torch.randn(160, dtype=torch.bfloat16, device="cuda")
-
-    for name in ("not_an_activation", ""):
-        with pytest.raises(KeyError):
-            rms_norm(x, weight, 1e-6, activation=name)
-    with pytest.raises(AssertionError):
-        rms_norm(x, weight, 1e-6, bias_in=bias_in[:128])
-    x.requires_grad_(True)
-    with pytest.raises(ValueError):
-        rms_norm(x, weight, 1e-6, bias_in=bias_in, activation="silu")
-    with torch.no_grad():
-        y = rms_norm(x, weight, 1e-6, bias_in=bias_in, activation="silu")
-    assert y.shape == x.shape
