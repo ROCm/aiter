@@ -216,9 +216,9 @@ class TestCSVValidation(unittest.TestCase):
 
     def test_flydsl_stage2_fp8_route_out_rows(self):
         """A stage 2 name that selects FP8 route output (a v1 ``_fp8`` suffix, or
-        ``fp8`` in a v2 name's output field) must parse, be a reduce kernel and
-        sit on a row with doweight_stage1=0: the reduction applies the route
-        weights, which doweight_stage1 rows leave out of stage 2."""
+        ``fp8`` in a v2 name's output field) must parse and be a reduce kernel.
+        A v2 name must also sit on a row with doweight_stage1=0: the v2 reduction
+        applies the route weights, which doweight_stage1 rows leave out of stage 2."""
         spec = importlib.util.spec_from_file_location(
             "mxfp4_kname",
             os.path.join(AITER_ROOT, "aiter", "ops", "flydsl", "mxfp4_kname.py"),
@@ -228,8 +228,10 @@ class TestCSVValidation(unittest.TestCase):
         v1_fp8 = re.compile(r"_fp8(?:_sbm[0-9]+)?$")
         problems = []
         for path in self._iter_all_config_csvs(tuned_only=True):
-            if "tuned_fmoe" not in os.path.basename(path):
+            base = os.path.basename(path)
+            if not re.search(r"tuned.*_f(h)?moe", base):
                 continue
+            fhmoe = "fhmoe" in base
             df = pd.read_csv(path)
             if not {"kernelName2", "doweight_stage1"} <= set(df.columns):
                 continue
@@ -245,15 +247,20 @@ class TestCSVValidation(unittest.TestCase):
                         problems.append(f"{rel}:{index + 2}: {name} does not parse")
                         continue
                     fp8, reduce = cfg["out_dtype"] == "fp8", cfg["epilog"] == "reduce"
+                    v2 = True
                 elif name.startswith("flydsl_moe2_") and v1_fp8.search(name):
-                    fp8, reduce = True, "_reduce_fp8" in name
+                    # The tuner appends _fp8 to the whole base name, so the base may
+                    # carry _bnt / _xcd / _persist after _reduce.
+                    fp8, reduce, v2 = True, "_reduce" in v1_fp8.sub("", name), False
                 else:
                     continue
                 if not fp8:
                     continue
+                if fhmoe:
+                    problems.append(f"{rel}:{index + 2}: {name} in an FHMoE table")
                 if not reduce:
                     problems.append(f"{rel}:{index + 2}: {name} is not a reduce kernel")
-                if str(row["doweight_stage1"]).strip() in ("1", "True", "true"):
+                if v2 and str(row["doweight_stage1"]).strip() in ("1", "True", "true"):
                     problems.append(f"{rel}:{index + 2}: {name} with doweight_stage1")
         self.assertFalse(
             problems, "FP8 route-output stage 2 rows:\n" + "\n".join(problems)

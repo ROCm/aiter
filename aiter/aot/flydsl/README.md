@@ -341,8 +341,8 @@ BN128/BN256 without bias. With both enabled, reduce uses FP8 and scatter uses
 FP4. Bias scatter retains BF16. Each switch is enabled only by the value `1`.
 
 A tuned row can also select FP8 route output by its stage 2 name, without the
-switch: a v1 reduce name ending in `_fp8` (`..._reduce_fp8`,
-`..._reduce_fp8_sbm64`) or a v2 reduce name with `fp8` in the output field
+switch: a v1 reduce name with an `_fp8` suffix (`..._reduce_fp8`,
+`..._reduce_bnt2_fp8_sbm64`) or a v2 reduce name with `fp8` in the output field
 (`flydsl_moe2_layout_afp8_wfp4_fp8_..._reduce_...`). Tuning (`--flydsl-stage2-fp8`),
 AOT and production all read it from the name. `AITER_FLYDSL_STAGE2_FP8=1` remains
 a global override that turns FP8 route output on for every other reduce row.
