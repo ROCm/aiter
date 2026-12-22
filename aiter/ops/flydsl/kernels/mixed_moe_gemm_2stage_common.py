@@ -480,7 +480,6 @@ def compile_mixed_moe_gemm1_common(
         ):
 
             tokens_in = fx.Index(i32_tokens_in)
-            n_in = fx.Index(i32_n_in)
             k_in = fx.Index(i32_k_in)
             size_expert_ids_in = fx.Index(i32_size_expert_ids_in)
             # Runtime clamp bound for the activation.  Host passes the configured
