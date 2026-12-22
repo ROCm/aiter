@@ -175,7 +175,7 @@ def _triton_chain(
     D,
 ):
     M = x.shape[0]
-    qkv = gemm_a16w16(x, w, bias)
+    qkv = gemm_a16w16(x, w, bias, backend="triton")
     q, k, v = qkv.split([QH * D, KH * D, KH * D], dim=-1)
     q = fused_qk_rope_reshape_and_cache(
         q.view(M, QH, D),
@@ -215,7 +215,7 @@ def _hip_proxy_chain(
     D,
 ):
     M = x.shape[0]
-    qkv = gemm_a16w16(x, w, bias)
+    qkv = gemm_a16w16(x, w, bias, backend="triton")
     q_bf16 = torch.empty((M, QH * D), dtype=torch.bfloat16, device=x.device)
     q_fp8 = torch.empty((M, QH * D), dtype=e4m3_dtype, device=x.device)
     fused_qk_norm_rope_cache_pts_quant_shuffle(
