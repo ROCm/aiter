@@ -92,6 +92,18 @@ not with it off. The default legacy scale-8 fallback for these large TP4
 shapes uses 630/1260 MiB respectively. The 32768-row probe is outside the
 16384-token serving limit below; use a standalone operator replay for it.
 
+**Optional 16K prefill:** set `AITER_MOE_PREFILL_16K=1` before running
+preflight and starting the worker. With the candidate settings this replaces
+only the untuned fallback for exactly 16,384 rows. It keeps the legacy
+weighted scale-8 reduction and uses BM64/PF3 with V2 output. Expect
+`m32tail_xcd64m_omit128_bpf33` and `kv576_bm64_bn256_bk128` with
+`weighted_s8`. Existing tuned pairs and shorter chunks sharing the same
+bucket do not select this override. Leave unset to disable it.
+
+Before comparing serving results, check the legacy BN128 FP8 scale fix on
+both images: `python -m pytest -q op_tests/test_fhmoe.py -k test_dsv4_fhmoe_fp8_route_out_matches_fp32`.
+Confirm that both regression cases actually run.
+
 **SGLang tuning tables:** leave in-tree tuning enabled. SGLang may set
 `AITER_CONFIG_FMOE` to a merged file under `sglang_aiter_intree_*`. This
 branch checks the actual kernel pair, so unchanged DSv4.1 rows still qualify.

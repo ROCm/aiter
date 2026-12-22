@@ -2004,7 +2004,7 @@ def _flydsl_moe_stage1_impl(
         compile_kwargs["v2_output_layout"] = True
         if stage2_skips_inter_pad and inter_dim_pad > 0:
             compile_kwargs["stage2_skips_inter_pad"] = True
-            if skip_m_tail and token_num == 1024 and tile_m == 64:
+            if skip_m_tail and token_num in (1024, 16384) and tile_m == 64:
                 compile_kwargs["skip_m_tail"] = True
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)

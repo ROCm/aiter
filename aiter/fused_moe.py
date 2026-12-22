@@ -1213,7 +1213,10 @@ def supports_a8w4_intermediate_pad(
     Older builds may leave BF16 scratch unwritten when padding is declared.
     """
     return (
-        tokens in (128, 1024)
+        (
+            tokens in (128, 1024)
+            or (tokens == 16384 and os.getenv("AITER_MOE_PREFILL_16K") == "1")
+        )
         and (model_dim, inter_dim, logical_inter, experts, topk)
         == (5120, 640, 576, 385, 7)
         and os.environ.get("AITER_MOE_SKIP_INTER_PAD", "0") == "1"
@@ -2195,6 +2198,16 @@ def _fused_moe_impl(
             ),
             prefer_prefill_lds_ab=(
                 M == 1024 and os.getenv("AITER_MOE_PREFILL_S1_LDS_AB") == "1"
+            ),
+            prefer_prefill_16k=(
+                M == 16384
+                and _config_shape is None
+                and intermediate_pad == 64
+                and block_size_M is None
+                and _metadata_transform is None
+                and _stage2_override is None
+                and not (_stage1_extra_args or _stage2_extra_args)
+                and os.getenv("AITER_MOE_PREFILL_16K") == "1"
             ),
             prefer_prefill_v2_128=(
                 M == 128
@@ -5229,6 +5242,7 @@ def get_2stage_cfgs(
     prefer_prefill_bm64=False,
     prefer_prefill_lds_ab=False,
     prefer_prefill_v2_128=False,
+    prefer_prefill_16k=False,
 ):
     gate_mode = GateMode(gate_mode)
     cktile_mxfp4_unsafe = q_dtype_w == dtypes.fp4x2 and inter_dim % 256 != 0
@@ -5943,6 +5957,53 @@ def get_2stage_cfgs(
     use_non_temporal_load = False
     skip_m_tail = False
     weighted_fp8_s8 = False
+    # SGLang may set AITER_CONFIG_FMOE while merging unrelated rows.
+    # Match exact kernel pairs below rather than the table's file name.
+    prefill = (
+        (
+            (prefer_prefill_bm64 and token == 1024)
+            or (prefer_prefill_v2_128 and token == 128)
+            or (prefer_prefill_16k and token == 16384)
+        )
+        and config_file is None
+        and not bypass_tuned_config
+        and supports_a8w4_intermediate_pad(
+            token, model_dim, inter_dim, inter_dim - intermediate_pad, expert, topk
+        )
+        and input_dtype == dtype == dtypes.bf16
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp4x2
+        and q_type == QuantType.per_1x32
+        and activation == ActivationType.Silu
+        and gate_mode == GateMode.INTERLEAVE
+        and gate_up_interleave is not False
+        and weights_shuffled
+        and use_g1u1
+        and not doweight_stage1
+        and not (is_ep or has_stage1_bias or has_stage2_bias or hidden_pad)
+        and not (has_stage2_scatter or has_activation_scales or has_num_local_tokens)
+        and _flydsl_stage2_fp8_enabled()
+    )
+    # Only replace the untuned 16K fallback. Keep smaller calls sharing
+    # its tuning bucket and existing tuned pairs on their original paths.
+    if (
+        prefill
+        and token == 16384
+        and cfg is None
+        and not _MOE_A8W4_BYPASS_QUANT
+        and q_dtype_a2 in (None, dtypes.fp8)
+        and use_exact_fp8_epilogue(64, 3, 1)
+    ):
+        # Preserve the legacy FP8 reduction's weighting order and scale width.
+        cfg = dict(
+            kernelName1=PREFILL_S1_BM64,
+            kernelName2="flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_reduce",
+            block_m=64,
+            ksplit=0,
+            run_1stage=False,
+        )
+        weighted_fp8_s8 = True
+        skip_m_tail = True
     if cfg is None or bypass_tuned_config:
         ksplit = 0
         kernelName1 = ""
@@ -6043,35 +6104,7 @@ def get_2stage_cfgs(
                     f"different activation; using {retargeted!r} for {activation}"
                 )
                 kernelName1 = retargeted
-        # SGLang also sets AITER_CONFIG_FMOE for merged tables. Match the
-        # exact stock pair below, not the source of an otherwise identical row.
-        prefill = (
-            (
-                (prefer_prefill_bm64 and token == 1024)
-                or (prefer_prefill_v2_128 and token == 128)
-            )
-            and supports_a8w4_intermediate_pad(
-                token, model_dim, inter_dim, inter_dim - intermediate_pad, expert, topk
-            )
-            and config_file is None
-            and input_dtype == dtype == dtypes.bf16
-            and q_dtype_a == dtypes.fp8
-            and q_dtype_w == dtypes.fp4x2
-            and q_type == QuantType.per_1x32
-            and activation == ActivationType.Silu
-            and gate_mode == GateMode.INTERLEAVE
-            and gate_up_interleave is not False
-            and weights_shuffled
-            and use_g1u1
-            and not doweight_stage1
-            and not (is_ep or has_stage1_bias or has_stage2_bias or hidden_pad)
-            and not (
-                has_stage2_scatter or has_activation_scales or has_num_local_tokens
-            )
-            and not (run_1stage or ksplit)
-            and _flydsl_stage2_fp8_enabled()
-            and block_m == 32
-        )
+        prefill = prefill and not (run_1stage or ksplit) and block_m == 32
         if (
             prefill
             and token == 128

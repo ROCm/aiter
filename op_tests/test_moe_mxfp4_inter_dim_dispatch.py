@@ -271,6 +271,81 @@ def test_a8w4_prefill_tile_pair(
 
 
 @_SKIP
+@pytest.mark.parametrize(
+    "enabled,exact,tuned",
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+def test_prefill_16k_untuned_only(monkeypatch, enabled, exact, tuned):
+    fm = fused_moe_module
+    monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fm, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(fm, "_MOE_A8W4_BYPASS_QUANT", False)
+    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+    monkeypatch.setenv("AITER_MOE_PREFILL_16K", str(int(enabled)))
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
+    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", "64/3/1" if exact else "")
+    monkeypatch.setattr(type(fm.AITER_CONFIGS), "AITER_CONFIG_FMOE_FILE", "stub.csv")
+    shape = (16384, 5120, 640, 385, 7)
+    key = (
+        "gfx950",
+        256,
+        *shape,
+        str(ActivationType.Silu),
+        str(dtypes.bf16),
+        str(dtypes.fp8),
+        str(dtypes.fp4x2),
+        str(QuantType.per_1x32),
+        True,
+        False,
+    )
+    existing = {
+        "block_m": 32,
+        "ksplit": 0,
+        "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_xcd4",
+        "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce",
+    }
+    monkeypatch.setattr(fm, "cfg_2stages", ({key: existing} if tuned else {}, {}))
+    for m in (8193, 16383, 16385, 32768):
+        assert not fm.supports_a8w4_intermediate_pad(m, 5120, 640, 576, 385, 7)
+    assert fm.supports_a8w4_intermediate_pad(16384, 5120, 640, 576, 385, 7) is enabled
+    get_2stage_cfgs.cache_clear()
+    try:
+        for request in (False, True, False):
+            meta = get_2stage_cfgs(
+                *shape,
+                dtypes.bf16,
+                dtypes.fp8,
+                dtypes.fp4x2,
+                QuantType.per_1x32,
+                True,
+                ActivationType.Silu,
+                False,
+                0,
+                64,
+                gate_mode=GateMode.INTERLEAVE,
+                input_dtype=dtypes.bf16,
+                opus_weights_shuffled=True,
+                prefer_prefill_16k=request,
+            )
+            selected = request and enabled and exact and not tuned
+            assert meta.stage1.keywords.get("skip_m_tail", False) is selected
+            assert meta.stage2.keywords.get("weighted_fp8_s8", False) is selected
+            if selected:
+                assert meta.block_m == 64 and meta.skip_inter_quant
+                assert meta.stage1.keywords["kernelName"] == fm.PREFILL_S1_BM64
+            if tuned:
+                assert meta.stage2.keywords["kernelName"] == existing["kernelName2"]
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+@_SKIP
 @pytest.mark.parametrize("bm", [32, 64])
 def test_prefill_partial_m_compile_key(monkeypatch, bm):
     pytest.importorskip("flydsl")
