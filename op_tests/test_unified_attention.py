@@ -1045,6 +1045,17 @@ def check_split_count_rule():
     ):
         got = kernels._packed_kv_splits(*args)
         assert got == want, f"_packed_kv_splits{args} = {got}, expected {want}"
+    # _split_plan args (Hkv, Hq, D, total_q, max_q, max_k) at D256: R1 split, then the long-KV
+    # override to 2 when R1 gave 1, max_q > 1, num_wgs < 512 and max_k >= 8192.
+    for args, want in (
+        ((1, 3, 256, 12288, 12288, 12288), 2),  # wgs 293; R1 already 2
+        ((1, 6, 256, 8192, 8192, 8192), 2),  # wgs 391; R1 1, override
+        ((1, 8, 256, 8192, 8192, 8192), 1),  # wgs 512: a full round, no tail
+        ((1, 8, 256, 6144, 6144, 6144), 1),  # wgs 384, kv below 8192
+        ((1, 3, 256, 12288, 1, 12288), 1),  # decode
+    ):
+        got = kernels._split_plan(*args)[0]
+        assert got == want, f"_split_plan{args}[0] = {got}, expected {want}"
     # 528 B rows at head_dim 256: limit is 2**32 // 528 = 8,134,407 rows.
     for args, want in (
         ((16, 24000, 24, 256), 8),  # s=16: 9.22M rows over; s=8: 4.61M

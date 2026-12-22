@@ -106,6 +106,7 @@ _SPLIT_MIN_TILES = 12
 _SPLIT_MAX_TILES = 256
 _SPLIT_ROUND_BIAS = 0.35
 _SPLIT_S_MAX = 16
+_SPLIT_LONG_KV = 8192
 
 
 def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, max_seqlen_q: int) -> int:
@@ -653,6 +654,15 @@ def _split_plan(
     # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
     num_wgs = num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
     splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q)
+    # Below one full round of WG slots a second KV split shortens the per-WG KV loop that sets the last
+    # round's tail; at exactly one round there is no tail, so splitting only adds combine cost.
+    if (
+        splits == 1
+        and max_seqlen_q > 1
+        and num_wgs < _SPLIT_FILL_WGS
+        and max_seqlen_k >= _SPLIT_LONG_KV
+    ):
+        splits = 2
     splits = _cap_splits_for_workspace(splits, total_q, num_query_heads, head_size)
     s_cap = splits
     if splits > 1:
