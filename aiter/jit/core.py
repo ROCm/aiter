@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import hashlib
 import importlib
 import json
 import logging
@@ -334,15 +335,17 @@ def _runtime_power_selection() -> bool:
 
 
 def model_config_files(tuned_file_name: str) -> list[str]:
-    """Per-model tuned CSVs merged with the default one when no env var is set."""
+    """Per-model tuned CSVs merged with the default one when no env var is set, in
+    name order: readers keep the first of a repeated key, and the merged columns
+    follow the files' order, so the filesystem's order must not decide them."""
     from pathlib import Path
 
     model_config_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/")
-    return [
+    return sorted(
         str(p)
         for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
         if (p.is_file() and "untuned" not in p.name)
-    ]
+    )
 
 
 class AITER_CONFIG:
@@ -1215,6 +1218,19 @@ def rename_cpp_to_cu(els, dst, hipify, recursive=False):
     return ret
 
 
+def _short_source(path, dst, max_name=128):
+    # ROCm 10.3's clang-linker-wrapper names its temporary files after the
+    # source, which fails past the 255-byte file name limit.
+    name = os.path.basename(path)
+    if len(name) <= max_name:
+        return path
+    stem, ext = os.path.splitext(name)
+    digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+    short = os.path.join(dst, f"{stem[:100]}_{digest}{ext}")
+    shutil.copy(path, short)
+    return short
+
+
 def _stage_blob_sources(
     blob_gen_cmd, op_dir, src_dir, sources, hipify, seed_files=None
 ):
@@ -1230,7 +1246,10 @@ def _stage_blob_sources(
     )
     if staging_dir is None:
         return sources, None, None
-    generated_sources = rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    generated_sources = [
+        _short_source(path, src_dir)
+        for path in rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    ]
     require_blob_generation(staging_dir, token)
     return sources + generated_sources, staging_dir, token
 
