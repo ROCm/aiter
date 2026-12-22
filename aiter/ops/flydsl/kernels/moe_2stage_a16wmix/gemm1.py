@@ -197,7 +197,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=(k_blocks16 & (k_blocks16 - 1)) == 0,
+        swizzle=_is_gfx942 and (k_blocks16 & (k_blocks16 - 1)) == 0,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
@@ -294,8 +294,8 @@ def _gemm1_body_a16w4(
     def compute_tile(b_tile, a_frags):
         # Accumulators are the enclosing rmem tensors, mutated in place.
         g_raw, u_raw, g_sc, u_sc = b_tile
-        for ku in range_constexpr(k_unroll):
-            for ni in range_constexpr(num_acc_n):
+        for ni in range_constexpr(num_acc_n):
+            for ku in range_constexpr(k_unroll):
                 gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
                 ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
                 for mi in range_constexpr(m_repeat):
@@ -304,6 +304,7 @@ def _gemm1_body_a16w4(
                     _mma(acc_up[mi][ni], a8, ub)
 
     def compute_tile_lds(b_tile, read_slot):
+        # gfx942: K outermost, each A fragment read from LDS right before its MFMAs.
         g_raw, u_raw, g_sc, u_sc = b_tile
         for ku in range_constexpr(k_unroll):
             a_ku = [
@@ -340,7 +341,10 @@ def _gemm1_body_a16w4(
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()  # single barrier: A(kt) visible before ds_read
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
-            # so they overlap the MFMA cluster.
+            # so they overlap the MFMA cluster. gfx942 reads A inside the cluster and
+            # writes kt+1 to LDS after it.
+            if const_expr(not _is_gfx942):
+                a_frags = preload_a(cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 _k_nxt = k_base + fx.Int32((kt + 1) * TILE_K)
                 if const_expr(_is_gfx942):
@@ -348,7 +352,10 @@ def _gemm1_body_a16w4(
                 else:
                     a_loader.store_tile(_k_nxt, slot=(kt + 1) % A_LDS_STAGES)
                 b_nxt = load_b_tile(_k_nxt)
-            compute_tile_lds(b_cur, cur_slot)
+            if const_expr(_is_gfx942):
+                compute_tile_lds(b_cur, cur_slot)
+            else:
+                compute_tile(b_cur, a_frags)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 if const_expr(_is_gfx942):
                     a_loader.commit_tile(a_nxt, slot=(kt + 1) % A_LDS_STAGES)

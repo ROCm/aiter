@@ -825,7 +825,9 @@ def get_flydsl_stage2_kernels_int4_bf16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
-def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
+def get_flydsl_stage1_kernels_a16w16(
+    out_dtype: str, xcds: tuple[int, ...] = (0,)
+) -> dict[str, dict]:
     """Return {kernelName: params} for a16w16 (bf16 A x bf16 W) stage1 configs.
 
     Same tile / k_wave constraints as a16wi4: the shared a16w-mix port has no
@@ -835,6 +837,9 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     ``f16`` name would compile the same kernel and store bf16 bits into an
     fp16 buffer, so only ``out_dtype=="bf16"`` emits names. Tuner and AOT
     replay (``aiter.aot.flydsl.moe._caller_inputs``) use these bf16 names.
+
+    The tuner and moev2 search the default list. ``1`` in ``xcds`` adds the
+    ``_xcd1`` names ``fused_moe(deterministic=True)`` pins, for k_wave 1 only.
     """
     if out_dtype != "bf16":
         return {}
@@ -880,7 +885,7 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                     if _gemm1_lds_bytes(tm, tn, tk, kw) > _MAX_LDS_BYTES:
                         continue
                     for bnt in (0, 2):
-                        for xcd in ((0, 1) if kw == 1 else (0,)):
+                        for xcd in xcds if kw == 1 else (0,):
                             _emit(tm, tn, tk, kw=kw, bnt=bnt, xcd=xcd)
     return kernels
 
@@ -951,7 +956,7 @@ def _register_all_configs():
     _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a8w4_gfx942())
     # a16w16: bf16 output only. Do not copy the a16w4/a16wi4 f16 loop —
     # compile_flydsl_moe_stage{1,2} never pass out_dtype into the a16w-mix port.
-    _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16"))
+    _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16", xcds=(0, 1)))
     _KERNEL_PARAMS.update(
         get_flydsl_stage2_kernels_a16w16("bf16", modes=("atomic", "reduce"))
     )
@@ -2614,10 +2619,10 @@ def _flydsl_moe_stage2_impl(
                 model_dim,
                 expert_mask,
                 topk_ids,
-                streaming_loads=True,
+                streaming_loads=b_dtype == "bf16",
                 skip_dropped=skip_dropped_routes,
             )
-            if use_valid_token_count:
+            if use_valid_token_count and b_dtype == "bf16":
                 # The sort leaves out the tokens past the local count
                 # (num_valid_ids[1]), so the GEMM writes none of their routes and
                 # the reduction summed unwritten rows for them.
@@ -2901,7 +2906,8 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: a16w-mix only; the atomic epilog bounds scatter rows
         by num_valid_ids[1] (the sort's real token count) when out is padded,
-        and mode="reduce" zeroes the rows of out from that count on.
+        and mode="reduce" with bf16 weights zeroes the rows of out from that
+        count on.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8

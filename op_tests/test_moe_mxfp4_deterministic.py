@@ -17,6 +17,7 @@ path that ends in a markdown table; on gfx942 the checks only):
 """
 
 import argparse
+import functools
 import itertools
 import sys
 import types
@@ -415,10 +416,11 @@ _BF16_SKIP = pytest.mark.skipif(
 # Hidden, intermediate, experts, topk. One shape: each new one builds its own kernels.
 _BF16_SHAPE = (2048, 768, 128, 8)
 # Token counts on both sides of where the deterministic tile height grows (256 and
-# 512) and of the default's kernel switches.
+# 512), where the sort changes kernels (9, 512 and 2,048) and of the default's
+# kernel switch at 2,048.
 _BF16_PREFIXES = (
-    1, 2, 3, 16, 17, 31, 64, 127, 128, 255, 256, 257, 511, 512, 513, 1024, 2047,
-    2048, 2049,
+    1, 2, 3, 8, 9, 16, 17, 31, 64, 127, 128, 255, 256, 257, 511, 512, 513, 1024,
+    2047, 2048, 2049,
 )  # fmt: skip
 _INF = float("inf")
 # One bf16 ulp, relative to the value it is next to.
@@ -496,15 +498,14 @@ def _activation(gate, up, activation, limit):
 
 
 def _bf16_oracle(p, activation, limit):
-    """fp32 MoE rounded to bf16 where the kernels round, and a tolerance for each
-    element; also the unrounded fp32 result.
+    """fp64 MoE rounded to bf16 where the kernels round, and a tolerance for each
+    element; also the unrounded fp64 result.
 
     The kernels accumulate both GEMMs in fp32 and round three times: the
     activation h, each route's weighted output r_k = w_k * (h_k @ W2^T), and
     the sum of the routes, added in slot order in fp32. ``staged`` rounds at the
-    same points, so it and the kernel differ only where their fp32 values
-    (accumulated in another order, or with another exp) land on different
-    sides of a rounding boundary, by one ulp, at most 2**-7 of the value:
+    same points, so it and the kernel differ only where the kernel's fp32 value
+    and the fp64 one land on different sides of a rounding boundary, by one ulp, at most 2**-7 of the value:
 
     * the sum, and each r_k: 2**-7 * (|out| + sum_k |r_k|);
     * h: the elements that round the other way are few and their signs are
@@ -512,9 +513,9 @@ def _bf16_oracle(p, activation, limit):
       2**-7 * sum_k w_k * sqrt(sum_j (h_kj * W2_ij)**2), the standard
       deviation of a one-ulp move of every h element; _FLIP_SIGMAS of them.
 
-    On MI300X the kernel stays within 0.37 of this tolerance (0.68 without the h
-    term), while a row 3% off exceeds it somewhere in every row (by 1.27x at
-    least; with 4 sigmas no row does).
+    On MI300X the kernel stays within 0.32 of this tolerance (0.50 without the h
+    term), while a row 3% off exceeds it somewhere in every row (by 1.28x at
+    least), and 99.6% of its elements equal ``staged`` exactly.
 
     A dropped route (id -1) contributes zero.
     """
@@ -523,35 +524,35 @@ def _bf16_oracle(p, activation, limit):
     ids, weights = p["topk_ids"], p["topk_weights"]
     M, model_dim = inp.shape
     topk = ids.shape[1]
-    routes = torch.zeros((M, topk, model_dim), device=inp.device)
-    flip = torch.zeros((M, model_dim), device=inp.device)
-    ref = torch.zeros((M, model_dim), device=inp.device)
+    zeros = functools.partial(torch.zeros, dtype=torch.float64, device=inp.device)
+    routes = zeros((M, topk, model_dim))
+    flip = zeros((M, model_dim))
+    ref = zeros((M, model_dim))
     for expert in range(w1.shape[0]):
         rows, slots = torch.where(ids == expert)
         if rows.numel() == 0:
             continue
-        gate, up = F.linear(inp[rows].float(), w1[expert].float()).chunk(2, dim=-1)
+        gate, up = F.linear(inp[rows].double(), w1[expert].double()).chunk(2, dim=-1)
         hidden = _activation(gate, up, activation, limit)
-        w = weights[rows, slots, None].float()
-        down = w2[expert].float()
+        w = weights[rows, slots, None].double()
+        down = w2[expert].double()
         ref.index_add_(0, rows, F.linear(hidden, down) * w)
-        hidden = hidden.to(dtypes.bf16).float()
-        routes[rows, slots] = (F.linear(hidden, down) * w).to(dtypes.bf16).float()
+        hidden = hidden.to(dtypes.bf16).double()
+        routes[rows, slots] = (F.linear(hidden, down) * w).to(dtypes.bf16).double()
         flip.index_add_(0, rows, F.linear(hidden * hidden, down * down).sqrt() * w)
-    staged = torch.zeros((M, model_dim), device=inp.device)
-    for k in range(topk):
-        staged = staged + routes[:, k]
-    staged = staged.to(dtypes.bf16).float()
+    staged = routes.sum(dim=1).to(dtypes.bf16).double()
     tol = _ULP * (staged.abs() + routes.abs().sum(dim=1) + _FLIP_SIGMAS * flip)
     return {"staged": staged, "tol": tol, "ref": ref}
 
 
 def _beyond_rounding(out, oracle):
     """Elements of ``out`` outside the oracle's tolerance (NaN included)."""
-    return ~((out.float() - oracle["staged"]).abs() <= oracle["tol"])
+    return ~((out.double() - oracle["staged"]).abs() <= oracle["tol"])
 
 
 def _assert_within_rounding(out, oracle, what=""):
+    """Every element within its tolerance, and at least 99% equal to the
+    reference rounded to bf16."""
     bad = _beyond_rounding(out, oracle)
     n = int(bad.sum())
     if n:
@@ -561,6 +562,8 @@ def _assert_within_rounding(out, oracle, what=""):
             f"{out[r, c].item()} vs {oracle['staged'][r, c].item()} "
             f"(tolerance {oracle['tol'][r, c].item():.3e})"
         )
+    exact = (out.double() == oracle["staged"]).double().mean().item()
+    assert exact >= 0.99, f"{what}only {exact:.2%} of elements equal the reference"
 
 
 def _check_accuracy(p, out, activation, limit):
@@ -620,19 +623,31 @@ def test_bf16_swiglu():
 
 
 @_BF16_SKIP
-def test_bf16_default_is_not_batch_invariant(monkeypatch):
+@pytest.mark.parametrize("limit", [None, 7.0])
+def test_bf16_default_is_not_batch_invariant(monkeypatch, limit):
     """Negative control: the batch check finds tokens whose bits depend on the
-    batch with deterministic=False (untuned CK, atomic adds)."""
+    batch with deterministic=False, on untuned CK without a clamp and on the
+    FlyDSL atomic kernels with one."""
+    from aiter.ops.flydsl import moe_kernels
+
+    stage2, modes = moe_kernels.flydsl_moe_stage2, set()
+
+    def spy(*args, **kwargs):
+        modes.add(kwargs["mode"])
+        return stage2(*args, **kwargs)
+
+    monkeypatch.setattr(moe_kernels, "flydsl_moe_stage2", spy)
     monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
     get_2stage_cfgs.cache_clear()
     fused_moe_module._staged_2stage_cfgs.cache_clear()
     try:
         p = _bf16_problem(_M, *_BF16_SHAPE)
-        out = _bf16_run(p, slice(None), False)
-        found = _bf16_mismatches(p, out, False)
+        out = _bf16_run(p, slice(None), False, swiglu_limit=limit)
+        found = _bf16_mismatches(p, out, False, swiglu_limit=limit)
     finally:
         get_2stage_cfgs.cache_clear()
         fused_moe_module._staged_2stage_cfgs.cache_clear()
+    assert modes == (set() if limit is None else {"atomic"}), modes
     assert found["batch"], f"no batch dependence found; repeats: {found['repeat']}"
 
 
@@ -642,7 +657,7 @@ def test_bf16_sorted_intermediate_past_4gib(deterministic):
     """Stage 1 stores past 4 GiB of sorted intermediate (66,000 tokens at
     intermediate 4,096: 1.01 * 2**32 bytes), where a 32-bit store offset wraps.
     The default path shares the stage-1 kernel, so it is checked too (its bf16
-    atomic adds are not staged, so against a loose fp32 bound)."""
+    atomic adds are not staged, so against the unrounded fp64 result)."""
     M, model_dim = 66000, 2048
     p = _bf16_problem(M, model_dim, 4096, 128, 8)
     kw = {"swiglu_limit": 7.0}
@@ -658,9 +673,9 @@ def test_bf16_sorted_intermediate_past_4gib(deterministic):
             alone = _bf16_bits(_bf16_run(p, rows, True, **kw), 64, model_dim)
             assert torch.equal(alone, _bf16_bits(out[rows], 64, model_dim)), f"{rows}"
         else:
-            err = (out[rows].float() - oracle["ref"]).abs()
+            err = (out[rows].double() - oracle["ref"]).abs()
             n = int((~(err <= oracle["tol"])).sum())
-            assert n == 0, f"rows {rows}: {n} elements off the fp32 reference"
+            assert n == 0, f"rows {rows}: {n} elements off the fp64 reference"
     del out
     torch.cuda.empty_cache()
 
@@ -912,11 +927,12 @@ def test_stage2_compile_helper_builds_bf16_reduce(monkeypatch):
     ]
 
 
-def test_bf16_reduce_names_registered_but_not_searched():
-    """The a16w16 reduce names deterministic mode pins are registered; the list
-    the tuner and moev2 search stays atomic-only."""
+def test_bf16_deterministic_names_registered_but_not_searched():
+    """The a16w16 names deterministic mode pins (stage 1 ``_xcd1``, stage 2
+    reduce) are registered; the lists the tuner and moev2 search leave them out."""
     from aiter.ops.flydsl.moe_kernels import (
         get_flydsl_kernel_params,
+        get_flydsl_stage1_kernels_a16w16,
         get_flydsl_stage2_kernels_a16w16,
     )
 
@@ -927,6 +943,11 @@ def test_bf16_reduce_names_registered_but_not_searched():
         assert params is not None and params["mode"] == "reduce"
     for name in ("t128x128x128_reduce", "t32x128x256_reduce"):
         assert get_flydsl_kernel_params(f"flydsl_moe2_abf16_wbf16_bf16_{name}") is None
+    for tile in ("t16x128x128", "t32x128x128", "t64x128x128_bnt0"):
+        name = f"flydsl_moe1_abf16_wbf16_bf16_{tile}_xcd1"
+        assert get_flydsl_kernel_params(name)["xcd_swizzle"] == 1
+    searched = get_flydsl_stage1_kernels_a16w16("bf16")
+    assert searched and not any(k["xcd_swizzle"] for k in searched.values())
     searched = get_flydsl_stage2_kernels_a16w16("bf16")
     assert searched and all(k["mode"] == "atomic" for k in searched.values())
 
