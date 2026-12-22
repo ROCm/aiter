@@ -1,0 +1,2 @@
+num_heads,head_dim,max_tiles,units_per_group,knl_name,co_name
+16,512,2048,2,mla_reduce_row_h16_d512_bf16,mla_reduce_row.co

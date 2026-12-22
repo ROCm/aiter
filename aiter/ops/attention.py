@@ -4931,7 +4931,25 @@ def mla_reduce_v1(
 
     Writes ``final_output`` (and ``final_lse`` when given) in place and
     returns None.
+
+    On gfx942, bf16 16 heads x 512 decode calls with at most one reduce tile per
+    CU run a prebuilt kernel (``hsa/gfx942/mla_reduce_row/mla_reduce_row.csv``)
+    with bit-identical output; ``AITER_MLA_REDUCE_ROW=0`` turns it off.
     """
+    from aiter.ops.asm.mla_reduce_row import try_mla_reduce_row
+
+    if try_mla_reduce_row(
+        partial_output,
+        partial_lse,
+        reduce_indptr,
+        reduce_final_map,
+        reduce_partial_map,
+        max_seqlen_q,
+        num_kv_splits,
+        final_output,
+        final_lse,
+    ):
+        return
     _mla_reduce_v1_binding(
         partial_output,
         partial_lse,
