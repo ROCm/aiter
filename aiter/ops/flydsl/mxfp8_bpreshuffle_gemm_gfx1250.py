@@ -227,6 +227,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
 
     ``rotate_n`` (kernelName ``_rn``; compute, ``_ps``, batch 1): each cluster
     row starts its persistent N strip at a different tile.
+
+    ``n_major`` (kernelName ``_nm``; compute, split_k 1, batch 1,
+    non-persistent): remap launch clusters to traverse N before M while
+    preserving each workgroup's intra-cluster position.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None

@@ -200,7 +200,10 @@ def launch_gemm_a8w8_256x256(
     starts its N strip at a different tile, so concurrent clusters read
     different B tiles instead of all waiting on the same cold ones. It also
     gives mid-K nb2 persistent kernels the single-stage A-scale panel that C
-    relocation needs."""
+    relocation needs.
+    ``n_major`` (``_nm``; split_k 1, not batched, non-persistent): remap launch
+    clusters to traverse N before M while preserving each workgroup's
+    intra-cluster position."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),

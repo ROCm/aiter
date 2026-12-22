@@ -533,11 +533,12 @@ def _kernel_tile_m(kernel_name: str | None) -> int | None:
 
 def check_batches(out, ref, msg, tile_m: int | None = None):
     """Every batch of ``out`` must be finite and match its own slice of ``ref``;
-    returns the worst mismatch ratio. For a partial last M tile, also checks
-    that tail tile and its last row on their own so a corrupted row fails."""
+    returns the worst mismatch ratio. When ``tile_m`` is given, also checks
+    every row of the final M tile independently (full or partial) so any
+    corrupted row fails."""
     assert torch.isfinite(out).all(), f"{msg}: unwritten or non-finite output"
     m = ref.shape[0]
-    tail = m % tile_m if tile_m else 0
+    tail = (m % tile_m or min(m, tile_m)) if tile_m else 0
     worst = 0.0
     for i in range(ref.shape[1]):
         out_f32 = out[:, i].to(dtypes.fp32)
@@ -548,19 +549,28 @@ def check_batches(out, ref, msg, tile_m: int | None = None):
             ),
         )
         if tail:
+            tail_start = m - tail
+            ref_tail = ref[tail_start:, i]
+            out_tail = out_f32[tail_start:]
+            row_err = (
+                (~torch.isclose(ref_tail, out_tail, rtol=1e-2, atol=1e-2))
+                .to(dtypes.fp32)
+                .mean(dim=-1)
+            )
+            bad_off = int(row_err.argmax())
             worst = max(
                 worst,
                 assertAllclose(
-                    ref[m - tail :, i],
-                    out_f32[m - tail :],
+                    ref_tail,
+                    out_tail,
                     tol_err_ratio=0.01,
-                    msg=f"{msg} batch {i} M-tail",
+                    msg=f"{msg} batch {i} final M tile",
                 ),
                 assertAllclose(
-                    ref[-1:, i],
-                    out_f32[-1:],
+                    ref_tail[bad_off : bad_off + 1],
+                    out_tail[bad_off : bad_off + 1],
                     tol_err_ratio=0.01,
-                    msg=f"{msg} batch {i} last row",
+                    msg=f"{msg} batch {i} final M tile row {tail_start + bad_off}",
                 ),
             )
     return worst
