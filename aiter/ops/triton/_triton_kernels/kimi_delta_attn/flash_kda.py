@@ -164,7 +164,7 @@ _K1_FALLBACK_CONFIG = triton.Config({}, num_warps=2, num_stages=1)
     key=["H", "K", "C"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "TOTAL_TILES"])
 def _flash_kda_prepare_kernel(
     q,
     k,
@@ -442,7 +442,7 @@ def _seg_occupancy_class(num_segs: int) -> int:
         ),
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["TOTAL_TILES", "NUM_SEGS_CLASS"])
 def _flash_kda_segment_kernel(
     ws_kd,
     ws_qd,
@@ -1399,10 +1399,11 @@ def _build_segments(
         seq_seg_off.append(len(chunk_base))
         g_chunk += nch
 
-    desc = _upload(
-        [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last], device, scope
-    )
-    desc = tuple(desc.unbind(0))
+    # Pad rows to 16 bytes: Triton specializes pointers on alignment.
+    pad = [0] * (-len(chunk_base) % 4)
+    rows = [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last]
+    desc = _upload([r + pad for r in rows], device, scope)
+    desc = tuple(r[: len(chunk_base)] for r in desc.unbind(0))
     off = _upload(seq_seg_off, device, scope)
     max_per_seq = max(
         seq_seg_off[i + 1] - seq_seg_off[i] for i in range(len(seq_seg_off) - 1)
