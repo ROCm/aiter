@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
 
-"""Launch the RDNA3.5 MXFP4 WMMA kernels and checkpoint-order fallback."""
+"""Launch the RDNA3.5 MXFP4 WMMA kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
-from .common import _row_extent
 from .compact import _launch_matmul_mxfp4_repacked as _launch_compact
-from .compat import _mxfp4_w4a16_compat
 from .general import _launch_matmul_mxfp4_repacked as _launch_general
 from .pipeline import _launch_matmul_mxfp4_repacked as _launch_pipeline
 
@@ -40,8 +38,6 @@ def launch_mxfp4_w4a16(
     A_ROW_LAYOUT: fx.Constexpr,
     B_ROW_LAYOUT: fx.Constexpr,
     LDS_BUFFERS: fx.Constexpr,
-    LEGACY_PACKED: fx.Constexpr,
-    SPLIT_NIBBLES: fx.Constexpr,
     stream: fx.Stream,
     SERPENTINE_TRAVERSAL: fx.Constexpr = False,
     TWO_ACCUMULATOR_REDUCTION: fx.Constexpr = False,
@@ -57,95 +53,48 @@ def launch_mxfp4_w4a16(
     COOPERATIVE_DIRECT_B: fx.Constexpr = False,
     LAST_SPLIT_PARTIAL_BYPASS: fx.Constexpr = False,
 ):
-    if fx.const_expr(SPLIT_NIBBLES):
-        _launch_general(
-            a,
-            b_packed,
-            b_scales,
-            c,
-            partials,
-            counters,
-            m,
-            n,
-            k,
-            stream=stream,
-            GROUP_TILE_M=GROUP_TILE_M,
-            GROUP_TILE_N=GROUP_TILE_N,
-            STAGE_K=STAGE_K,
-            WAVES_M=WAVES_M,
-            WAVES_N=WAVES_N,
-            WAVE_GROUPS_M=WAVE_GROUPS_M,
-            WAVE_GROUPS_N=WAVE_GROUPS_N,
-            K_UNROLL=K_UNROLL,
-            RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
-            LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
-            LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
-            RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
-            GROUP_M=GROUP_M,
-            SPLIT_K=SPLIT_K,
-            A_ROW_LAYOUT=A_ROW_LAYOUT,
-            B_ROW_LAYOUT=B_ROW_LAYOUT,
-            LDS_BUFFERS=LDS_BUFFERS,
-            SERPENTINE_TRAVERSAL=SERPENTINE_TRAVERSAL,
-            TWO_ACCUMULATOR_REDUCTION=TWO_ACCUMULATOR_REDUCTION,
-            COLUMN_SHIFT_PER_ROW=COLUMN_SHIFT_PER_ROW,
-            SHARED_LDS_SCALE_TABLE=SHARED_LDS_SCALE_TABLE,
-            COMPACT_MODE=COMPACT_MODE,
-            FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
-            HOIST_B_SCALE_GUARD=HOIST_B_SCALE_GUARD,
-            SPLIT_K_IN_WORKGROUP=SPLIT_K_IN_WORKGROUP,
-            RIGHT_CACHE_HOT_STAGES=RIGHT_CACHE_HOT_STAGES,
-            RIGHT_CACHE_PHASE_LENGTH=RIGHT_CACHE_PHASE_LENGTH,
-            B_DECODE_INTERLEAVE=B_DECODE_INTERLEAVE,
-            COOPERATIVE_DIRECT_B=COOPERATIVE_DIRECT_B,
-            LAST_SPLIT_PARTIAL_BYPASS=LAST_SPLIT_PARTIAL_BYPASS,
-        )
-    else:
-        WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
-        BLOCK_M = GROUP_TILE_M * WAVE_GROUPS_M
-        BLOCK_N = GROUP_TILE_N * WAVE_GROUPS_N
-        THREADS_PER_GROUP = 32 * WAVES_M * WAVES_N
-        THREADS_PER_BLOCK = THREADS_PER_GROUP * WAVE_GROUPS
-        rows = _row_extent(a, m)
-        _mxfp4_w4a16_compat(
-            a,
-            b_packed,
-            b_scales,
-            c,
-            partials,
-            counters,
-            m,
-            n,
-            k,
-            GROUP_TILE_M=GROUP_TILE_M,
-            GROUP_TILE_N=GROUP_TILE_N,
-            STAGE_K=STAGE_K,
-            WAVES_M=WAVES_M,
-            WAVES_N=WAVES_N,
-            WAVE_GROUPS_M=WAVE_GROUPS_M,
-            WAVE_GROUPS_N=WAVE_GROUPS_N,
-            K_UNROLL=K_UNROLL,
-            RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
-            LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
-            LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
-            RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
-            LEGACY_PACKED=LEGACY_PACKED,
-            COLUMN_SHIFT_PER_ROW=COLUMN_SHIFT_PER_ROW,
-            FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
-            GROUP_M=GROUP_M,
-            SPLIT_K=SPLIT_K,
-            A_ROW_LAYOUT=A_ROW_LAYOUT,
-            B_ROW_LAYOUT=B_ROW_LAYOUT,
-            LDS_BUFFERS=LDS_BUFFERS,
-        ).launch(
-            grid=(
-                fx.ceildiv(rows, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
-                1,
-                1,
-            ),
-            block=(THREADS_PER_BLOCK, 1, 1),
-            stream=stream,
-        )
+    _launch_general(
+        a,
+        b_packed,
+        b_scales,
+        c,
+        partials,
+        counters,
+        m,
+        n,
+        k,
+        stream=stream,
+        GROUP_TILE_M=GROUP_TILE_M,
+        GROUP_TILE_N=GROUP_TILE_N,
+        STAGE_K=STAGE_K,
+        WAVES_M=WAVES_M,
+        WAVES_N=WAVES_N,
+        WAVE_GROUPS_M=WAVE_GROUPS_M,
+        WAVE_GROUPS_N=WAVE_GROUPS_N,
+        K_UNROLL=K_UNROLL,
+        RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+        LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
+        LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
+        RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
+        GROUP_M=GROUP_M,
+        SPLIT_K=SPLIT_K,
+        A_ROW_LAYOUT=A_ROW_LAYOUT,
+        B_ROW_LAYOUT=B_ROW_LAYOUT,
+        LDS_BUFFERS=LDS_BUFFERS,
+        SERPENTINE_TRAVERSAL=SERPENTINE_TRAVERSAL,
+        TWO_ACCUMULATOR_REDUCTION=TWO_ACCUMULATOR_REDUCTION,
+        COLUMN_SHIFT_PER_ROW=COLUMN_SHIFT_PER_ROW,
+        SHARED_LDS_SCALE_TABLE=SHARED_LDS_SCALE_TABLE,
+        COMPACT_MODE=COMPACT_MODE,
+        FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
+        HOIST_B_SCALE_GUARD=HOIST_B_SCALE_GUARD,
+        SPLIT_K_IN_WORKGROUP=SPLIT_K_IN_WORKGROUP,
+        RIGHT_CACHE_HOT_STAGES=RIGHT_CACHE_HOT_STAGES,
+        RIGHT_CACHE_PHASE_LENGTH=RIGHT_CACHE_PHASE_LENGTH,
+        B_DECODE_INTERLEAVE=B_DECODE_INTERLEAVE,
+        COOPERATIVE_DIRECT_B=COOPERATIVE_DIRECT_B,
+        LAST_SPLIT_PARTIAL_BYPASS=LAST_SPLIT_PARTIAL_BYPASS,
+    )
 
 
 @flyc.jit
@@ -176,8 +125,6 @@ def launch_pipeline(
     A_ROW_LAYOUT: fx.Constexpr,
     B_ROW_LAYOUT: fx.Constexpr,
     LDS_BUFFERS: fx.Constexpr,
-    LEGACY_PACKED: fx.Constexpr,
-    SPLIT_NIBBLES: fx.Constexpr,
     stream: fx.Stream,
     SERPENTINE_TRAVERSAL: fx.Constexpr,
     TWO_ACCUMULATOR_REDUCTION: fx.Constexpr,
@@ -262,8 +209,6 @@ def launch_compact(
     A_ROW_LAYOUT: fx.Constexpr,
     B_ROW_LAYOUT: fx.Constexpr,
     LDS_BUFFERS: fx.Constexpr,
-    LEGACY_PACKED: fx.Constexpr,
-    SPLIT_NIBBLES: fx.Constexpr,
     stream: fx.Stream,
     SERPENTINE_TRAVERSAL: fx.Constexpr,
     TWO_ACCUMULATOR_REDUCTION: fx.Constexpr,

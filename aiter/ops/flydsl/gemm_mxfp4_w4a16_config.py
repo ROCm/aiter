@@ -134,12 +134,11 @@ class MXFP4W4A16Config:
         )
 
 
-def _can_reuse_two_scale_words(config, k):
+def _can_reuse_two_scale_words(config):
     # Consecutive register slots must belong to one channel and one scale.
     # Lanes iterate linear words (K word major, N channel minor).
     return (
-        k % 32 == 0
-        and config.stage_k % 32 == 0
+        config.stage_k % 32 == 0
         and config.compute_threads in (config.group_tile_n, 2 * config.group_tile_n)
         and config.b_decode_prefetch
         and not config.right_in_registers
@@ -147,11 +146,10 @@ def _can_reuse_two_scale_words(config, k):
     )
 
 
-def _can_share_b_scale_table(config, k):
+def _can_share_b_scale_table(config):
     threads = config.compute_threads
     return (
-        k % 32 == 0
-        and (config.stage_k, config.group_tile_n) in ((16, threads), (16, 2 * threads), (32, threads))
+        (config.stage_k, config.group_tile_n) in ((16, threads), (16, 2 * threads), (32, threads))
         # On gfx1151 with FlyDSL 0.5.5, the shared-table loop stalls at
         # unroll 1 in both single-split and grouped split-K schedules.
         and config.k_unroll > 1
@@ -208,6 +206,7 @@ def validate_config(
     if len(shape) != 3 or any(value <= 0 for value in shape):
         raise ValueError("Shape must contain positive M,N,K")
     m, n, k = shape
+    assert k % 32 == 0, "MXFP4 requires K divisible by 32"
     if config.family == "dot2":
         # Each lane consumes a complete 32-element block. The only LDS
         # storage is (waves - 1) FP32 tiles, at most 15 * 8 * 32 * 4 bytes.
@@ -229,8 +228,7 @@ def validate_config(
             raise ValueError("dot2 needs exact small M, whole column tiles and equal K partitions")
         return config
     if config.last_split_partial_bypass and (
-        k % 32
-        or config.split_k != 4
+        config.split_k != 4
         or config.b_decode_prefetch
         or config.b_decode_scale_reuse
         or config.b_scale_reuse4
@@ -289,7 +287,7 @@ def validate_config(
         and config.left_in_registers and config.right_in_registers
     )
     if config.split_k_in_workgroup and (
-        k % 32 or config.split_k < 2
+        config.split_k < 2
         or config.threads * config.split_k > (512 if small_register_tile else 256)
         or config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
         or config.b_decode_interleave or config.b_channel_owner or config.shared_b_scale_table
@@ -341,7 +339,7 @@ def validate_config(
         or bn != 32 * config.waves_per_group_n
     ):
         raise ValueError("Cooperative direct B needs two columns per lane and a K32 stage")
-    if config.shared_b_scale_table and not _can_share_b_scale_table(config, k):
+    if config.shared_b_scale_table and not _can_share_b_scale_table(config):
         raise ValueError("A shared B scale table requires the channel-to-lane layout")
     hot_stages = config.right_cache_hot_stages
     phase_length = config.right_cache_phase_length
@@ -355,17 +353,16 @@ def validate_config(
     ):
         raise ValueError("Cache phase selection requires shared B scales and a complete phase per unroll")
     if config.b_decode_interleave and (
-        k % 32 or not config.right_in_registers or config.b_decode_prefetch
+        not config.right_in_registers or config.b_decode_prefetch
         or config.b_decode_scale_reuse or config.b_scale_reuse4
         or config.column_shift_per_row or config.last_split_partial_bypass
     ):
         raise ValueError("Interleaved decode needs word-major, register-resident B")
-    if config.b_decode_scale_reuse and not _can_reuse_two_scale_words(config, k):
+    if config.b_decode_scale_reuse and not _can_reuse_two_scale_words(config):
         raise ValueError("B scale reuse requires two words from the same channel and scale")
     if config.b_scale_reuse4 and (
         bk != 32
         or bn != config.compute_threads
-        or k % 32
         or config.right_in_registers
     ):
         raise ValueError("Four-word B scale reuse requires one channel per lane and a K32 stage")
@@ -373,7 +370,6 @@ def validate_config(
         raise ValueError("Unknown B channel ownership layout")
     if config.b_channel_owner and (
         bk != 32
-        or k % 32
         or config.compute_threads != 2 * bn
         or config.right_in_registers
         or config.b_decode_scale_reuse
@@ -382,7 +378,7 @@ def validate_config(
     ):
         raise ValueError("Channel ownership requires a K32 stage and two lanes per B channel")
     if config.hoist_b_scale_guard and not (config.b_channel_owner or config.b_scale_reuse4) and (
-        k % 32 or config.right_in_registers or config.b_decode_prefetch
+        config.right_in_registers or config.b_decode_prefetch
         or config.b_decode_scale_reuse or config.b_decode_interleave
         or config.last_split_partial_bypass or config.column_shift_per_row
     ):
@@ -409,7 +405,6 @@ def validate_config(
         raise ValueError("The schedule has no smaller aligned M tail")
     if config.compact_m_partials and (
         not 1 <= m <= 8
-        or k % 32
         or bm != 16
         or config.compute_threads != 32
         or config.wave_groups_m != 1
@@ -468,7 +463,7 @@ def _heuristic_config(m: int, n: int, k: int, cu_count: int) -> MXFP4W4A16Config
         if bn <= n and workgroups >= cu_count:
             break
 
-    stage_k = 16 if k <= 16 else 32
+    stage_k = 32
     k_stages = _ceildiv(k, stage_k)
     a_staging_rows = 32 * wm * wn // (stage_k // 8)
     split_k = 1
@@ -838,7 +833,8 @@ def select_mxfp4_w4a16_config(
         raise ValueError(f"Unsupported MXFP4 W4A16 target {arch!r}")
     if min(m, n, k, cu_count) < 1:
         raise ValueError("M, N, K and the compute-unit count must be positive")
-    if k % 32 or k < 1024 or n % 32 or (128 < n < 128 * cu_count):
+    assert k % 32 == 0, "MXFP4 requires K divisible by 32"
+    if k < 1024 or n % 32 or (128 < n < 128 * cu_count):
         return _heuristic_config(m, n, k, cu_count)
     if m <= 8:
         dot2 = _small_m_dot2(m, n, k, cu_count)

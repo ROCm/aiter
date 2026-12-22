@@ -8,14 +8,12 @@ from typing import Literal
 
 import flydsl.expr as fx
 import torch
-from torch.nn.functional import pad
 
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
 from .gemm_mxfp4_w4a16_config import (
     SUPPORTED_ARCHS,
     MXFP4W4A16Config,
-    _heuristic_config,
     _smaller_m_tail,
     select_mxfp4_w4a16_config,
     validate_config,
@@ -42,7 +40,7 @@ class PreparedMXFP4Weight:
     """Word-major E2M1 bytes and scale-major E8M0 bytes.
 
     Split-nibble words hold codes 0–3 in their low nibbles and codes 4–7
-    in their high nibbles. Older prepared weights default to checkpoint order.
+    in their high nibbles.
     """
 
     packed: torch.Tensor
@@ -55,7 +53,7 @@ class PreparedMXFP4Weight:
 def prepare_gemm_mxfp4_w4a16_weight(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> PreparedMXFP4Weight:
-    """Repack checkpoint E2M1 bytes [N, K/2] and E8M0 scales [N, ceil(K/32)]."""
+    """Repack checkpoint E2M1 bytes [N, K/2] and E8M0 scales [N, K/32]."""
     if weight.ndim != 2 or scale.ndim != 2:
         raise ValueError("weight and scale must be 2-D")
     if weight.device != scale.device:
@@ -65,26 +63,20 @@ def prepare_gemm_mxfp4_w4a16_weight(
 
     n, packed_k = weight.shape
     k = 2 * packed_k
-    if min(n, k) < 1 or scale.shape != (n, (k + MX_BLOCK_K - 1) // MX_BLOCK_K):
+    assert k % MX_BLOCK_K == 0, "MXFP4 requires K divisible by 32"
+    if min(n, k) < 1 or scale.shape != (n, k // MX_BLOCK_K):
         raise ValueError(
             "weight and scale shapes must agree and N and K must be positive"
         )
-    word_count = (packed_k + 3) // 4
-    if max(n * k, word_count * n * 4) >= 1 << 31:
+    if n * k >= 1 << 31:
         raise ValueError("Packed weight offsets must fit in signed 32 bits")
-
-    if packed_k % 4:
-        weight = pad(weight, (0, -packed_k % 4))
-    words = weight.reshape(n, word_count, 4)
-    split_nibbles = k % MX_BLOCK_K == 0
-    if split_nibbles:
-        words = _split_nibble_words(words)
+    words = _split_nibble_words(weight.reshape(n, k // 8, 4))
     return PreparedMXFP4Weight(
         words.transpose(0, 1).clone(memory_format=torch.contiguous_format),
         scale.T.clone(memory_format=torch.contiguous_format),
         n,
         k,
-        split_nibbles=split_nibbles,
+        split_nibbles=True,
     )
 
 
@@ -145,22 +137,15 @@ def _launch_rows(m, n, k, config, mode):
     return RUNTIME_M if mode else m
 
 
-def _select_launch(config, legacy_packed, split_nibbles, stream):
+def _select_launch(config, stream):
     if config.family == "dot2":
-        if not split_nibbles:
-            raise ValueError("dot2 requires word-major split-nibble weights")
         return launch_dot2, (stream,)
     launch = launch_mxfp4_w4a16
     launch_tail = (
-        legacy_packed,
-        split_nibbles,
         stream,
         config.serpentine_traversal,
         config.two_accumulator_reduction,
     )
-    if not split_nibbles and config.family != "general":
-        # The compatibility kernel consumes the original checkpoint order.
-        return launch, launch_tail
     if config.family == "pipeline":
         launch = launch_pipeline
         owner = config.b_channel_owner
@@ -218,14 +203,13 @@ def flydsl_gemm_mxfp4_w4a16(
         raise ValueError(
             "K must match the prepared weight and N and K must be positive"
         )
-    legacy_packed = prepared.packed.ndim == 1
-    split_nibbles = prepared.split_nibbles
-    if split_nibbles and legacy_packed:
-        raise ValueError("Split-nibble weights require word-major storage")
-    packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
+    assert k % MX_BLOCK_K == 0, "MXFP4 requires K divisible by 32"
+    if not prepared.split_nibbles:
+        raise ValueError("Expected split-nibble weights from prepare_gemm_mxfp4_w4a16_weight")
+    packed_shape = (k // 8, n, 4)
     for tensor, shape in (
         (prepared.packed, packed_shape),
-        (prepared.scales, ((k + MX_BLOCK_K - 1) // MX_BLOCK_K, n)),
+        (prepared.scales, (k // MX_BLOCK_K, n)),
     ):
         if tensor.device != a.device or tensor.dtype != torch.uint8:
             raise ValueError(
@@ -257,32 +241,13 @@ def flydsl_gemm_mxfp4_w4a16(
 
         if config is None:
             cu_count = get_cu_num_device(a.device.index)
-            if split_nibbles:
-                config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
-                if runtime_m is None:
-                    runtime_m = "tiles"
-            else:
-                config = _heuristic_config(*shape, cu_count)
+            config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
+            if runtime_m is None:
+                runtime_m = "tiles"
         elif isinstance(config, MXFP4W4A16Config):
             validate_config(config, shape)
         else:
             raise TypeError("config must be an MXFP4W4A16Config")
-        if config.hoist_b_scale_guard and not split_nibbles and not config.b_channel_owner:
-            raise ValueError("The scale lookup needs split-nibble weights")
-        if config.right_cache_hot_stages and not split_nibbles:
-            raise ValueError("Cache phase selection requires split-nibble weights")
-        if config.vector_m_partials and not split_nibbles:
-            raise ValueError("Vector compact partials require split-nibble weights")
-        if config.xor_lds and not split_nibbles:
-            raise ValueError("XOR LDS requires split-nibble weights")
-        if config.fragment_major_lds and not split_nibbles:
-            raise ValueError("Fragment-major LDS requires split-nibble weights")
-        if config.wmma_a_chunk and not split_nibbles:
-            raise ValueError("Chunked WMMA A requires split-nibble weights")
-        if config.split_k_in_workgroup and not split_nibbles:
-            raise ValueError("Workgroup split-K requires split-nibble weights")
-        if split_nibbles and k % MX_BLOCK_K and config.b_decode_prefetch:
-            raise ValueError("Prefetched split-nibble B requires complete scale groups")
 
         partials, counters = fx.Empty(), fx.Empty()
         if config.split_k > 1 and not config.split_k_in_workgroup:
@@ -294,9 +259,7 @@ def flydsl_gemm_mxfp4_w4a16(
                 partials, counters = _eager_workspace(a.device, current, shape, config)
 
         # The validated tensors have fixed dtype, rank and layout for this key.
-        launch, launch_tail = _select_launch(
-            config, legacy_packed, split_nibbles, current_stream_arg(a.device)
-        )
+        launch, launch_tail = _select_launch(config, current_stream_arg(a.device))
         row_segments = ()
         if config.split_m_tail:
             main_rows, remainder = _smaller_m_tail(config, m)
@@ -309,7 +272,6 @@ def flydsl_gemm_mxfp4_w4a16(
             and not config.compact_m_partials
             and not config.last_split_partial_bypass
             and not config.b_channel_owner
-            and (split_nibbles or config.family == "general")
         )
         row_mode = runtime_m if use_runtime_m else False
         if config.family == "dot2":
@@ -336,7 +298,7 @@ def flydsl_gemm_mxfp4_w4a16(
                     *sub_shape,
                     *row_config.kernel_args(),
                     *launch_tail,
-                    specialization_key=(a.device, key_shape, row_config, legacy_packed, split_nibbles, suffix),
+                    specialization_key=(a.device, key_shape, row_config, suffix),
                 )
         else:
             launch_shape = (_launch_rows(m, n, k, config, row_mode), n, k)
@@ -351,7 +313,7 @@ def flydsl_gemm_mxfp4_w4a16(
                 *launch_shape,
                 *config.kernel_args(),
                 *launch_tail,
-                specialization_key=(a.device, launch_shape, config, legacy_packed, split_nibbles),
+                specialization_key=(a.device, launch_shape, config),
             )
     if supplied_out:
         torch.autograd.graph.increment_version(out)

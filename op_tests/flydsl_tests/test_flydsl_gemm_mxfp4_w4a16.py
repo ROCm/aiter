@@ -11,13 +11,11 @@ pytest.importorskip("flydsl")
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.flydsl import (
-    PreparedMXFP4Weight,
     flydsl_gemm_mxfp4_w4a16,
     prepare_gemm_mxfp4_w4a16_weight,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
     RUNTIME_M,
-    _split_nibble_words,
     launch_mxfp4_w4a16,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
@@ -56,7 +54,7 @@ def test_shape_selector(n, k):
         assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == config
 
 
-@pytest.mark.parametrize("m,n,k", [(1, 5120, 1022), (257, 8193, 4096), (19, 96, 256)])
+@pytest.mark.parametrize("m,n,k", [(1, 5120, 992), (257, 8193, 4096), (19, 96, 256)])
 def test_fallback_geometry(m, n, k):
     assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == _heuristic_config(m, n, k, 40)
 
@@ -230,16 +228,13 @@ def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n,
 
 
 def test_prepare_odd_n():
-    packed = torch.arange(15, dtype=torch.uint8).view(3, 5)
+    packed = torch.tensor([[0x11] * 16, [0x22] * 16, [0x33] * 16], dtype=torch.uint8)
     scales = torch.tensor([[1], [2], [3]], dtype=torch.uint8)
     prepared = prepare_gemm_mxfp4_w4a16_weight(packed, scales)
     packed.zero_()
     scales.zero_()
-    assert (prepared.n, prepared.k) == (3, 10)
-    assert prepared.packed.tolist() == [
-        [[0, 1, 2, 3], [5, 6, 7, 8], [10, 11, 12, 13]],
-        [[4, 0, 0, 0], [9, 0, 0, 0], [14, 0, 0, 0]],
-    ]
+    assert (prepared.n, prepared.k) == (3, 32)
+    assert prepared.packed.tolist() == [[[0x11] * 4, [0x22] * 4, [0x33] * 4]] * 4
     assert prepared.scales.tolist() == [[1, 2, 3]]
 
 
@@ -285,7 +280,7 @@ def _inputs(m, n, k):
         (53, 96, 5120), (261, 96, 5120), (109, 5120, 1024), (211, 16384, 1024),
         (405, 5120, 1024), (1025, 10240, 1024),
         (105, 10240, 1024), (107, 15360, 1024), (233, 15360, 1024),
-        (3, 33, 38), (29, 127, 250), (5, 1, 2)]
+        (3, 33, 64), (29, 127, 256), (5, 1, 32)]
 )
 def test_dense_gemm(m, n, k):
     a, prepared, reference = _inputs(m, n, k)
@@ -376,7 +371,7 @@ def test_dot2_offset_views_and_graphs(shape):
 
 
 @_GFX1151
-@pytest.mark.parametrize("shape", [(11, 137, 94), (17, 96, 5120), (48, 128, 3072)])
+@pytest.mark.parametrize("shape", [(11, 137, 96), (17, 96, 5120), (48, 128, 3072)])
 def test_default_graph_replay(shape):
     a, prepared, reference = _inputs(*shape)
     out = flydsl_gemm_mxfp4_w4a16(a, prepared)
@@ -391,37 +386,7 @@ def test_default_graph_replay(shape):
 
 
 @_GFX1151
-@pytest.mark.parametrize(
-    "shape,right_in_registers",
-    [((5, 1, 2), False), ((33, 67, 70), True), ((29, 127, 94), False)],
-)
-def test_repacked_partial_k(shape, right_in_registers):
-    a, prepared, reference = _inputs(*shape)
-    prepared = replace(
-        prepared,
-        packed=_split_nibble_words(prepared.packed).contiguous(),
-        split_nibbles=True,
-    )
-    config = replace(
-        _heuristic_config(*shape, 40), right_in_registers=right_in_registers
-    )
-    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
-    torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        flydsl_gemm_mxfp4_w4a16(
-            a, prepared, out=out, config=config
-        )
-    for activation, expected in ((1, reference), (-1, -reference)):
-        if activation < 0:
-            a.neg_()
-        out.fill_(float("nan"))
-        graph.replay()
-        torch.testing.assert_close(out, expected, rtol=0.016, atol=0.03125)
-
-
-@_GFX1151
-@pytest.mark.parametrize("k,lds_buffers", [(70, 1), (224, 2)])
+@pytest.mark.parametrize("k,lds_buffers", [(96, 1), (224, 2)])
 def test_split_k_graph_replays(k, lds_buffers):
     shape = (3, 33, k)
     a, prepared, reference = _inputs(*shape)
@@ -456,7 +421,7 @@ def test_split_k_graph_replays(k, lds_buffers):
 
 
 @_GFX1151
-@pytest.mark.parametrize("k", (382, 416))
+@pytest.mark.parametrize("k", (384, 416))
 @pytest.mark.parametrize("row_mode", (True, "tiles"))
 def test_runtime_m_graph_replays(k, row_mode):
     n = 95
@@ -464,7 +429,7 @@ def test_runtime_m_graph_replays(k, row_mode):
     cfg = MXFP4W4A16Config(
         group_tile_m=16, group_tile_n=32, stage_k=64, waves_per_group_n=1,
         traversal_group_m=3, split_k=3, k_unroll=2, left_in_registers=False,
-        serpentine_traversal=prepared.split_nibbles,
+        serpentine_traversal=k == 416,
     )
     options = {"config": cfg, "runtime_m": row_mode}
     graphs = []
@@ -475,7 +440,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         flydsl_gemm_mxfp4_w4a16(a[:m], prepared, out=out, **options)
         torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
         kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
-        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles)
+        key = (a.device, (kernel_rows, n, k), cfg)
         handle = launch_mxfp4_w4a16._cf_by_specialization[key]
         assert handle is compiled.setdefault(kernel_rows, handle)
         graph = torch.cuda.CUDAGraph()
@@ -579,13 +544,13 @@ def test_runtime_m_graph_replays(k, row_mode):
                 "split_m_tail": True,
             },
         ),
-        ((5, 29, 278), {"split_k": 9}),
+        ((5, 29, 288), {"split_k": 9}),
         ((97, 155, 352), {"fence_stage_loads": True}),
-        ((97, 155, 346), {"fence_stage_loads": True}),
+        ((97, 155, 352), {"stage_k": 64, "fence_stage_loads": True}),
         ((65, 131, 160), {"column_shift_per_row": 2, "traversal_group_m": 2, "serpentine_traversal": True}),
-        ((95, 163, 162), {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
+        ((95, 163, 192), {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
         (
-            (97, 109, 258),
+            (97, 109, 288),
             {"group_tile_m": 48, "group_tile_n": 96, "waves_per_group_n": 3,
              "left_in_registers": False, "split_k": 3, "fence_stage_loads": True},
         ),
@@ -672,7 +637,7 @@ def test_half_wave_channel_owner(owner):
 
 @_GFX1151
 @pytest.mark.parametrize("b_lds_mode", B_LDS_MODES)
-@pytest.mark.parametrize("k", (94, 96))
+@pytest.mark.parametrize("k", (128, 96))
 def test_cooperative_lds_layouts(b_lds_mode, k):
     shape = (33, 67, k)
     a, prepared, reference = _inputs(*shape)
@@ -715,24 +680,17 @@ def test_double_buffered_repacked(k_unroll, right_in_registers):
 @pytest.mark.parametrize(
     "left_in_registers,right_in_registers", [(True, True), (False, True), (True, False)]
 )
-def test_legacy_prepared_layout(left_in_registers, right_in_registers):
-    shape = (3, 33, 38)
+def test_repacked_register_layouts(left_in_registers, right_in_registers):
+    shape = (3, 33, 64)
     a, prepared, reference = _inputs(*shape)
-    m, n, k = shape
-    word_count = (k + 7) // 8
-    checkpoint = prepared.packed.transpose(0, 1).reshape(n, word_count * 4)[:, : k // 2]
-    packed_k_rows = checkpoint.T.contiguous()
-    codes = torch.stack((packed_k_rows & 15, packed_k_rows >> 4), dim=1).reshape(-1)
-    legacy = PreparedMXFP4Weight(codes[::2] | (codes[1::2] << 4), prepared.scales, n, k)
     config = replace(
-        select_mxfp4_w4a16_config("gfx1151", m, n, k, 40),
+        select_mxfp4_w4a16_config("gfx1151", *shape, 40),
         left_in_registers=left_in_registers,
         right_in_registers=right_in_registers,
         b_lds_mode="padding_swizzle",
     )
-    for weight in (prepared, legacy):
-        actual = flydsl_gemm_mxfp4_w4a16(a, weight, config=config)
-        torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
+    actual = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
+    torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
 
 
 def test_selected_kernel_families():
@@ -749,7 +707,7 @@ def test_selected_kernel_families():
     for n, k in _QWEN_PROJECTIONS:
         for m in _ROWS:
             config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-            launch, _ = _select_launch(config, False, True, None)
+            launch, _ = _select_launch(config, None)
             assert launch is launches[config.family]
             seen.add(config.family)
     assert seen == set(launches)
