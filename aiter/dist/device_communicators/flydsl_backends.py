@@ -1101,8 +1101,6 @@ class FlyDSLQuickRsAg:
 
     # Largest max_bytes of the direct setup: the engine's bound, the window of a
     # buffer descriptor (``collectives_shared_policy.MAX_PAYLOAD_BYTES``).
-    # ``test_flydsl_quick_rs_ag.py --large`` gathers a stacked block just
-    # under it.
     MAX_BYTES = 0xFFFFFFFF
     # Most parts one ``all_gather_parts`` takes.
     MAX_PARTS = 4
