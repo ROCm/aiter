@@ -3678,8 +3678,8 @@ def _deterministic_metadata(
 # the deterministic FP8 mode runs. A workgroup computes one tile of an expert's
 # routes; each row's K order, rounding and quantization are the same on every
 # tile, so a token has the same bits whichever tile computes it
-# (op_tests/test_moe_fp8_deterministic.py asserts it), and the tile is free to
-# follow the token count.
+# (op_tests/test_moe_mxfp4_deterministic.py asserts it), and the tile is free
+# to follow the token count.
 _DETERMINISTIC_FP8_BLOCK_M = (16, 32, 64)
 # The shortest tile is the fastest while the experts' routes fill few of its
 # rows. Measured on MI300X as GPU time of a CUDA-graph replay, at hidden 2048 x

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""fused_moe(deterministic=True) for MXFP4 MoE.
+"""fused_moe(deterministic=True) for MXFP4 MoE (gfx950) and FP8 MoE (gfx942).
 
 A token's output must be bitwise the same whatever the batch it is in and from
 run to run, including across the token counts where the default changes its
@@ -9,27 +9,47 @@ default. The deterministic path takes gate/up-interleaved weights and MXFP8
 activations, as the default does from 256 tokens. SwiGLU and SiLU experts are
 covered.
 
-Run (the checks, then a latency sweep of the default and the deterministic
-path that ends in a markdown table):
+The FP8 checks (test_fp8_*, gfx942) cover both FP8 weight schemes: one scale
+per 128x128 block (QuantType.per_128x128, which fused_moe reads as per_1x128)
+and one per output channel (QuantType.per_Token, PTPC), at the routed-expert
+shape of North Mini Code (hidden 2048, intermediate 768, 128 experts, top-k
+8) and widths that change the tiles. There the mode runs one pipeline and
+lets the token count choose the height of its row blocks (tiles of 16, 32 or
+64 rows), which is batch invariant only if a token has the same bits on every
+tile; that is asserted for the tiles of a shape. The reference is float64 on
+the CPU, and both the relative L2 error of each token's row and the largest
+error of one element are bounded.
+
+Run (the checks of the GPU's architecture; on gfx950 then a latency sweep of
+the default and the deterministic path that ends in a markdown table, on
+gfx942 the GPU-time sweep only with --bench):
     python3 op_tests/test_moe_mxfp4_deterministic.py
     python3 op_tests/test_moe_mxfp4_deterministic.py -t 1 256 -s 3072,3072,128,4
+    python3 op_tests/test_moe_mxfp4_deterministic.py --bench -t 1 64 -q per_Token -l 7
     pytest op_tests/test_moe_mxfp4_deterministic.py -q
 """
 
 import argparse
+import functools
 import itertools
+import math
+import statistics
 import sys
+import time
 
 import pandas as pd
 import pytest
 import torch
+import torch.profiler as tpf
 
 import aiter
+import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, normalize_swiglu_limit
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = ["gfx950"]
@@ -436,24 +456,965 @@ def test_fused_moe_mxfp4(token, model_dim, inter_dim, E, topk):
 test_fused_moe_mxfp4.__test__ = False
 
 
+# ---------------------------------------------------------------------------
+# FP8 weights on gfx942
+# ---------------------------------------------------------------------------
+
+SUPPORTED_GFX_FP8 = ["gfx942"]
+
+_SKIP_FP8 = pytest.mark.skipif(
+    get_gfx_runtime() not in SUPPORTED_GFX_FP8,
+    reason="fused_moe(deterministic=True) with FP8 weights requires gfx942",
+)
+
+# QuantType names as vLLM passes them.
+_FP8_QUANTS = ("per_128x128", "per_Token")
+# model_dim, inter_dim, experts, topk of North Mini Code's routed experts.
+_FP8_SHAPE = (2048, 768, 128, 8)
+# Token counts on both sides of where the default changes its pipeline for
+# these weights: split-K in stage 1 up to 4 tokens (block scales, no limit),
+# the one-stage asm kernels from 17 (PTPC) and 33 (block scales), and with a
+# limit the FlyDSL rows at 1, 17 to 32 and from 513, plus the power-of-two
+# buckets of the tuned tables. They are also on both sides of where the mode
+# changes its tile at this shape (160 and 512 tokens) and of the 128 and 256
+# tokens a schedule by powers of two would use. Every check slices the one
+# batch of _M tokens, so row r holds the same token and routing at every size.
+_FP8_PREFIXES = (1, 2, 3, 4, 8, 16, 17, 32, 33, 64, 65, 128, 129, 160, 161, 256)
+_FP8_PREFIXES += (257, 512, 513, 1024, 1025, 2048, 2049)
+_FP8_ALONE = (0, 1, 31, 1000, 2303)
+# Rows _fp8_stress_rows rewrites, and that the tile comparison runs alone too.
+_FP8_STRESS = tuple(range(40, 50)) + (60, 61, 62, 63)
+# Rows graded against the float64 reference.
+_FP8_REF_ROWS = 256
+# Largest relative L2 error of a token's row. FP8 activations and the bf16
+# output put the deterministic path at 0.25% to 0.55% on MI300X.
+_FP8_ROW_ERR_MAX = 1e-2
+# Largest error of one element, relative to the RMS of its row. The row error
+# alone lets one element of a 2048-wide row be off by 45% of the row RMS; the
+# deterministic path stays below 0.022 on MI300X.
+_FP8_ELEM_ERR_MAX = 5e-2
+
+_CUDA = torch.device("cuda")
+
+
+def _fp8_is_block(quant):
+    return quant in ("per_128x128", "per_1x128")
+
+
+def _fp8_q_type(quant):
+    return QuantType.per_1x128 if _fp8_is_block(quant) else QuantType.per_Token
+
+
+def _fp8_quant_blockscale_weight(w):
+    """FP8 weights with one fp32 scale per 128x128 block, [E, N/128, K/128]."""
+    e, n, k = w.shape
+    blocks = w.view(e, n // 128, 128, k // 128, 128).permute(0, 1, 3, 2, 4)
+    q, scale = aiter.pertoken_quant(
+        blocks.contiguous().view(e, -1, 128 * 128), quant_dtype=dtypes.fp8
+    )
+    q = q.view(e, n // 128, k // 128, 128, 128).permute(0, 1, 3, 2, 4)
+    return q.contiguous().view_as(w), scale.view(e, n // 128, k // 128)
+
+
+_fp8_problems = {}
+
+
+def _fp8_problem(quant, model_dim, inter_dim, E, topk):
+    """Random weights of the layer in the layout vLLM hands over (FP8,
+    preshuffled, separated gate and up rows) and _M tokens with their routing."""
+    key = (quant, model_dim, inter_dim, E, topk)
+    if key in _fp8_problems:
+        return _fp8_problems[key]
+    torch.manual_seed(0)
+    torch.cuda.manual_seed(0)
+    # Gate/up pre-activations of std ~8 put many of them past the limits tested.
+    kw = {"dtype": dtypes.bf16, "device": _CUDA}
+    dense = {
+        "w1": torch.randn((E, 2 * inter_dim, model_dim), **kw) * (8.0 / model_dim**0.5),
+        "w2": torch.randn((E, model_dim, inter_dim), **kw) / inter_dim**0.5,
+    }
+    # "dequant" holds the float64 weights of the reference; copies share it.
+    p = {"quant": quant, "shape": (model_dim, inter_dim, E, topk), "ref": {}}
+    p["dequant"] = {}
+    for name, value in dense.items():
+        if _fp8_is_block(quant):
+            q, scale = _fp8_quant_blockscale_weight(value)
+        else:
+            # One scale per output channel of an expert.
+            q, scale = aiter.pertoken_quant(value, quant_dtype=dtypes.fp8)
+        p[f"{name}_qt"] = q
+        p[name] = shuffle_weight(q, layout=(16, 16))
+        p[f"{name}_scale"] = scale
+    x = torch.randn((_M, model_dim), **kw)
+    router = torch.randn((_M, E), **kw)
+    p["x"] = x
+    p["weights"], p["ids"] = fused_topk(x, router, topk, True)
+    _fp8_problems[key] = p
+    return p
+
+
+def _fp8_dequant(p, name):
+    """What the kernels multiply with, exactly: [E, N, K] in float64."""
+    if name not in p["dequant"]:
+        scale = p[f"{name}_scale"]
+        if _fp8_is_block(p["quant"]):
+            scale = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
+        p["dequant"][name] = (p[f"{name}_qt"].double() * scale.double()).cpu()
+    return p["dequant"][name]
+
+
+def _fp8_rows(p, rows):
+    """A copy of the problem restricted to some tokens, for a test to change."""
+    q = dict(p)
+    for name in ("x", "weights", "ids"):
+        q[name] = p[name][rows].clone()
+    q["ref"] = {}
+    return q
+
+
+def _fp8_run(
+    p, rows, deterministic, swiglu_limit=0.0, activation=ActivationType.Silu, **kw
+):
+    """fused_moe as vLLM's AITER FP8 experts call it: it allocates the output,
+    the routing weights are applied in the Down, and an unset limit arrives as
+    0.0."""
+    return fused_moe(
+        p["x"][rows],
+        kw.pop("w1", p["w1"]),
+        kw.pop("w2", p["w2"]),
+        p["weights"][rows],
+        p["ids"][rows],
+        w1_scale=p["w1_scale"],
+        w2_scale=p["w2_scale"],
+        quant_type=getattr(QuantType, p["quant"]),
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+        deterministic=deterministic,
+        **kw,
+    )
+
+
+def _fp8_bits(out):
+    return out.contiguous().view(torch.int16)
+
+
+def _fp8_same_bits(a, b):
+    return a.shape == b.shape and torch.equal(_fp8_bits(a), _fp8_bits(b))
+
+
+def _fp8_hip_requant(v, block):
+    """[rows, n] float64 values, each bf16-representable, through the FP8
+    activation quantizer the pipelines launch (one scale per 128 elements of a
+    row for block scales, else one per row), returned dequantized."""
+    quant = aiter.get_hip_quant(QuantType.per_1x128 if block else QuantType.per_Token)
+    bf16 = v.to(dtypes.bf16)
+    assert torch.equal(bf16.double(), v), "the activation quantizer reads bf16"
+    q, scale = quant(bf16.to(_CUDA), quant_dtype=dtypes.fp8)
+    groups = scale.numel() // v.shape[0]
+    q = q.double().view(v.shape[0], groups, -1)
+    return (q * scale.double().view(v.shape[0], groups, 1)).view_as(v).cpu()
+
+
+def _fp8_run_torch(
+    x, w1, w2, weights, ids, block, activation, swiglu_limit, clamp_first=True
+):
+    """float64 CPU reference of the layer: x [T, D], dequantized w1 [E, 2*I, D]
+    (gate rows, then up rows) and w2 [E, D, I], routing weights and ids
+    [T, topk]; routes with id -1 are dropped.
+
+    The two GEMMs, the clamp, the activation and the routing sum are exact,
+    and the activations are quantized where aiter's own FP8 quantizer puts
+    them (the kernels read its output, so a reference with another
+    tie-breaking would grade the quantizer and not the MoE).
+
+    The clamp bounds the gate from above and the up projection on both sides
+    before the activation, as the vLLM Triton path does. clamp_first=False is
+    the other order for SiLU, clamp(SiLU(gate)), which the kernels must not
+    match. The Gate/Up output is rounded to bf16 before the Down quantizes it,
+    as the pipeline stores it.
+    """
+    tokens, topk = ids.shape
+    inter_dim = w2.shape[2]
+    if activation == ActivationType.Swiglu:
+        limit = SWIGLU_DEFAULT_LIMIT if not swiglu_limit else float(swiglu_limit)
+        limit = None if math.isinf(limit) else limit
+    else:
+        limit = normalize_swiglu_limit(swiglu_limit)
+
+    a1 = _fp8_hip_requant(x, block)
+    act = torch.zeros((tokens, topk, inter_dim), dtype=torch.float64, device="cpu")
+    routes = [
+        (e, *(ids == e).nonzero(as_tuple=True)) for e in ids.unique().tolist() if e >= 0
+    ]
+    for e, t, k in routes:
+        gate, up = (a1[t] @ w1[e].t()).chunk(2, dim=-1)
+        if limit is not None:
+            up = up.clamp(-limit, limit)
+            if clamp_first:
+                gate = gate.clamp(max=limit)
+        if activation == ActivationType.Swiglu:
+            act[t, k] = gate * torch.sigmoid(1.702 * gate) * (up + 1)
+        else:
+            gate = torch.nn.functional.silu(gate)
+            if limit is not None and not clamp_first:
+                gate = gate.clamp(max=limit)
+            act[t, k] = gate * up
+    act = act.to(dtypes.bf16).double()
+    a2 = _fp8_hip_requant(act.view(tokens * topk, inter_dim), block).view_as(act)
+    out = torch.zeros((tokens, w2.shape[1]), dtype=torch.float64, device="cpu")
+    for e, t, k in routes:
+        out.index_add_(0, t, weights[t, k, None] * (a2[t, k] @ w2[e].t()))
+    return out
+
+
+def _fp8_reference(
+    p, rows=_FP8_REF_ROWS, swiglu_limit=0.0, activation=ActivationType.Silu, **kw
+):
+    """The first `rows` rows of the float64 reference. Every row depends on its
+    own token only, so they are computed once for each limit."""
+    rows = min(rows, p["x"].shape[0])
+    key = (rows, swiglu_limit, activation, *sorted(kw.items()))
+    if key not in p["ref"]:
+        p["ref"][key] = _fp8_run_torch(
+            p["x"][:rows].double().cpu(),
+            _fp8_dequant(p, "w1"),
+            _fp8_dequant(p, "w2"),
+            p["weights"][:rows].double().cpu(),
+            p["ids"][:rows].long().cpu(),
+            _fp8_is_block(p["quant"]),
+            activation,
+            swiglu_limit,
+            **kw,
+        )
+    return p["ref"][key]
+
+
+def _fp8_errors(ref, out):
+    """Over the rows both have: the largest relative L2 error of a token's row,
+    and the largest error of one element relative to the RMS of its row. A NaN
+    or unwritten row scores inf."""
+    rows = min(ref.shape[0], out.shape[0])
+    ref = ref[:rows]
+    diff = out[:rows].double().cpu() - ref
+    norm = ref.norm(dim=1).clamp_min(1e-30)
+    row = diff.norm(dim=1) / norm
+    elem = diff.abs().amax(dim=1) / (norm / ref.shape[1] ** 0.5)
+    return tuple(float(e.nan_to_num(float("inf")).max()) for e in (row, elem))
+
+
+def _fp8_row_err(ref, out):
+    return _fp8_errors(ref, out)[0]
+
+
+def _fp8_check_close(ref, out, what="deterministic"):
+    """Both error bounds of the deterministic path; returns the row error."""
+    row, elem = _fp8_errors(ref, out)
+    assert (
+        row <= _FP8_ROW_ERR_MAX
+    ), f"{what}: row error vs the float64 reference {row:.3%}"
+    assert (
+        elem <= _FP8_ELEM_ERR_MAX
+    ), f"{what}: largest element error {elem:.4f} of its row's RMS"
+    return row
+
+
+def _fp8_check_repeatable(p, rows, out, deterministic, calls=3, **kw):
+    """`out` is the result of the tokens `rows`: the same call gives its bits
+    again."""
+    for _ in range(calls):
+        assert _fp8_same_bits(
+            _fp8_run(p, rows, deterministic, **kw), out
+        ), "differs from call to call"
+
+
+def _fp8_check_alone_matches_batch(p, out, deterministic, alone=_FP8_ALONE, **kw):
+    """`out` is the result of a batch of the first tokens: each token of
+    `alone`, run alone, has the bits it has in that batch."""
+    for r in alone:
+        assert _fp8_same_bits(
+            _fp8_run(p, slice(r, r + 1), deterministic, **kw), out[r : r + 1]
+        ), f"token {r} alone differs from the same token in the batch"
+
+
+def _fp8_check_batch_invariant(p, out, **kw):
+    """`out` is the mode's result of all _M tokens. The same call again, single
+    tokens, every prefix and a shuffled part of the batch must give its bits."""
+    _fp8_check_repeatable(p, slice(None), out, True, **kw)
+    _fp8_check_alone_matches_batch(p, out, True, **kw)
+    for k in _FP8_PREFIXES:
+        assert _fp8_same_bits(
+            _fp8_run(p, slice(0, k), True, **kw), out[:k]
+        ), f"first {k} tokens differ from the same tokens in the full batch"
+    order = torch.randperm(_M, generator=torch.Generator().manual_seed(0))[:777]
+    order = order.to(_CUDA)
+    assert _fp8_same_bits(
+        _fp8_run(p, order, True, **kw), out[order]
+    ), "tokens in another order and batch differ from the same tokens"
+
+
+def _fp8_launched_kernels(fn):
+    """The result of one call and the names of the GPU kernels it launches, in
+    launch order."""
+    with tpf.profile(
+        activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA]
+    ) as prof:
+        result = fn()
+        torch.cuda.synchronize()
+    names = []
+    for event in prof.events():
+        if str(event.device_type).split(".")[-1] != "CUDA":
+            continue
+        if event.name.startswith("Mem") or event.name in names:
+            continue
+        names.append(event.name)
+    return result, names
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("limit", [0.0, 7.0])
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_batch_invariant(quant, limit):
+    """SiLU without a clamp (0.0, as vLLM sends an unset limit) and with one:
+    close to the reference, and every token has the same bits alone, in every
+    prefix across the dispatch thresholds and from call to call."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    kw = {"swiglu_limit": limit}
+    out = _fp8_run(p, slice(None), True, **kw)
+    assert out.dtype == dtypes.bf16 and out.shape == (_M, _FP8_SHAPE[0])
+    assert not out.isnan().any().item(), "deterministic output contains NaN"
+    err = _fp8_check_close(_fp8_reference(p, **kw), out)
+    if limit:
+        # The clamp is applied: without it the result is far from this output.
+        unclamped = _fp8_row_err(_fp8_reference(p, swiglu_limit=0.0), out)
+        assert unclamped > 4 * err, f"clamp {limit} not applied ({unclamped:.3%})"
+    _fp8_check_batch_invariant(p, out, **kw)
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_default_depends_on_batch(quant):
+    """Negative controls: each part of the batch-invariance check fails with
+    deterministic=False, on its own.
+
+    At top-k 8 the default adds a token's routes with atomic adds, and no call
+    repeats another: the repeat check fails, and so would any comparison of a
+    token alone with the same token in a batch, whatever the batch does to it.
+
+    At top-k 1 with the limit unset, the default repeats itself exactly both
+    for a token alone and for a batch of 32 tokens (20 calls of 20 on MI300X),
+    so no race is involved there, and the token alone still does not have the
+    bits it has in that batch: the comparison of the two fails on batch
+    dependence alone. The mode passes it on the same tokens."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    with pytest.raises(AssertionError, match="differs from call to call"):
+        _fp8_check_repeatable(p, slice(None), _fp8_run(p, slice(None), False), False)
+
+    p = _fp8_problem(quant, *_FP8_SHAPE[:3], 1)
+    batch, alone = slice(0, 32), (0, 1, 7, 31)
+    for deterministic in (True, False):
+        out = _fp8_run(p, batch, deterministic)
+        _fp8_check_repeatable(p, batch, out, deterministic, calls=5)
+        for r in alone:
+            row = slice(r, r + 1)
+            first = _fp8_run(p, row, deterministic)
+            _fp8_check_repeatable(p, row, first, deterministic, calls=5)
+        if deterministic:
+            _fp8_check_alone_matches_batch(p, out, True, alone)
+            continue
+        with pytest.raises(AssertionError, match="alone differs from the same token"):
+            _fp8_check_alone_matches_batch(p, out, False, alone)
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_clamp_before_silu(quant):
+    """The limit clamps the gate and the up projection before SiLU, the order of
+    the vLLM Triton path. At a limit of 1 the other order, clamp(SiLU(gate)),
+    and no clamp are both far from the output. None, 0 and inf do not clamp,
+    with the same bits."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    rows = slice(0, _FP8_REF_ROWS)
+    out = _fp8_run(p, rows, True, swiglu_limit=1.0)
+    err = _fp8_check_close(_fp8_reference(p, swiglu_limit=1.0), out)
+    other_order = _fp8_row_err(
+        _fp8_reference(p, swiglu_limit=1.0, clamp_first=False), out
+    )
+    unclamped = _fp8_row_err(_fp8_reference(p, swiglu_limit=0.0), out)
+    assert other_order > 10 * err, f"matches SiLU-then-clamp too ({other_order:.3%})"
+    assert unclamped > 10 * err, f"clamp 1 not applied ({unclamped:.3%})"
+
+    unset = _fp8_run(p, rows, True, swiglu_limit=0.0)
+    for sentinel in (None, math.inf):
+        assert _fp8_same_bits(
+            _fp8_run(p, rows, True, swiglu_limit=sentinel), unset
+        ), f"swiglu_limit={sentinel} differs from 0.0"
+    assert not _fp8_same_bits(out, unset), "a limit of 1 changed nothing"
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_swiglu(quant):
+    """SwiGLU experts, with the limit left at None: it clamps at 7, SwiGLU's
+    default."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    kw = {"swiglu_limit": None, "activation": ActivationType.Swiglu}
+    out = _fp8_run(p, slice(None), True, **kw)
+    _fp8_check_close(_fp8_reference(p, **kw), out)
+    _fp8_check_batch_invariant(p, out, **kw)
+
+
+def _fp8_stress_rows(p):
+    """Rewrite the rows _FP8_STRESS of a problem to what the activation
+    quantizers and the routing sum round differently if anything does: zero,
+    one nonzero element, tiny and large magnitudes, constants, alternating
+    signs, an outlier, half a row of zeros, and routes with zero weight or no
+    expert.
+    """
+    x, weights, ids = p["x"], p["weights"], p["ids"]
+    model_dim, topk = x.shape[1], ids.shape[1]
+    r = _FP8_STRESS[0]
+    x[r] = 0
+    x[r + 1] = 0
+    x[r + 1, 5] = 1.0
+    x[r + 2] *= 1e-6
+    x[r + 3] *= 1e-20
+    x[r + 4] *= 32.0
+    x[r + 5] = 1.0
+    x[r + 6] = -1.0
+    x[r + 7, 100] = 300.0
+    x[r + 8] = torch.where(torch.arange(model_dim, device=_CUDA) % 2 == 0, 0.5, -0.5)
+    x[r + 9, : model_dim // 2] = 0
+    weights[60, 1:] = 0
+    ids[61, 1:] = -1
+    weights[62] = 1.0 / topk
+    weights[63] = 0
+
+
+def _fp8_run_on_tile(monkeypatch, block_m):
+    """Make the mode try one tile height only, whatever the token count, and
+    return the list that receives the config of every call from then on."""
+    ran = []
+    metadata = fused_moe_module._deterministic_fp8_metadata
+
+    def recorded(*args):
+        result = metadata(*args)
+        ran.append(result.full_impl.config)
+        return result
+
+    monkeypatch.setattr(
+        fused_moe_module, "_deterministic_fp8_tile_order", lambda *args: (block_m,)
+    )
+    monkeypatch.setattr(fused_moe_module, "_deterministic_fp8_metadata", recorded)
+    return ran
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize(
+    "quant,model_dim,inter_dim,E,topk,tiles",
+    [
+        # North Mini Code: all three tiles.
+        ("per_128x128", 2048, 768, 128, 8, (16, 32, 64)),
+        ("per_Token", 2048, 768, 128, 8, (16, 32, 64)),
+        # Its intermediate width per GPU at TP2 is not a multiple of 256: no
+        # 16-row tile.
+        ("per_128x128", 2048, 384, 128, 8, (32, 64)),
+        # A wide intermediate does not fit the 64-row tile.
+        ("per_Token", 2048, 1536, 16, 4, (16, 32)),
+    ],
+)
+def test_fp8_deterministic_tiles_same_bits(
+    quant, model_dim, inter_dim, E, topk, tiles, monkeypatch
+):
+    """The token count chooses the tile, so batch invariance rests on this: the
+    same token has the same bits on every tile that runs its shape, in the full
+    batch, in batches of every size around the tile heights and the schedule's
+    bounds, alone, and in another order; rows of extreme values included. The
+    result is close to the reference."""
+    shape = (model_dim, inter_dim, E, topk)
+    assert tuple(
+        fused_moe_module._deterministic_fp8_tiles(*shape, _fp8_q_type(quant))
+    ) == (tiles), "the tiles that run this shape changed"
+    p = _fp8_rows(_fp8_problem(quant, *shape), slice(None))
+    _fp8_stress_rows(p)
+    kw = {"swiglu_limit": 7.0}
+    # The tile the schedule picks for the whole batch.
+    out = _fp8_run(p, slice(None), True, **kw)
+    _fp8_check_close(_fp8_reference(p, **kw), out)
+    batches = (1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 160, 161)
+    batches += (255, 256, 257, 512, 513, 1025)
+    order = torch.randperm(_M, generator=torch.Generator().manual_seed(1))[:777]
+    order = order.to(_CUDA)
+    for block_m in tiles:
+        with monkeypatch.context() as patch:
+            ran = _fp8_run_on_tile(patch, block_m)
+            assert _fp8_same_bits(
+                _fp8_run(p, slice(None), True, **kw), out
+            ), f"the {block_m}-row tile differs on the full batch"
+            for k in batches:
+                assert _fp8_same_bits(
+                    _fp8_run(p, slice(0, k), True, **kw), out[:k]
+                ), f"the {block_m}-row tile differs on the first {k} tokens"
+            for r in _FP8_ALONE + _FP8_STRESS:
+                assert _fp8_same_bits(
+                    _fp8_run(p, slice(r, r + 1), True, **kw), out[r : r + 1]
+                ), f"the {block_m}-row tile differs on token {r} alone"
+            assert _fp8_same_bits(
+                _fp8_run(p, order, True, **kw), out[order]
+            ), f"the {block_m}-row tile differs on a shuffled part of the batch"
+        nk = 256 if block_m == 16 else 128
+        assert set(ran) == {f"{block_m}_{nk}_{nk}_True:default:0"}, set(ran)
+
+
+@_SKIP_FP8
+def test_fp8_deterministic_tile_schedule():
+    """The tile at each token count, and its fallback where a tile does not run
+    the shape."""
+    # North Mini Code: 16 rows while an expert has at most 10 routes on average
+    # (160 tokens), 32 rows up to 4096 routes (512 tokens), then 64.
+    nmc = {1: 16, 128: 16, 160: 16, 161: 32, 256: 32, 512: 32, 513: 64, 16400: 64}
+    schedule = (
+        ("per_128x128", (2048, 768, 128, 8), nmc),
+        ("per_Token", (2048, 768, 128, 8), nmc),
+        # Its widths under tensor parallelism have no 16-row tile (they are not
+        # a multiple of 256): the next tile that runs the shape takes over.
+        ("per_128x128", (2048, 384, 128, 8), {1: 32, 160: 32, 512: 32, 513: 64}),
+        ("per_Token", (2048, 192, 128, 8), {1: 64, 161: 64, 8192: 64}),
+        # Fewer experts and routes: the bounds follow the routes, not the tokens.
+        ("per_Token", (2048, 768, 32, 8), {40: 16, 41: 32, 512: 32, 513: 64}),
+        ("per_Token", (2048, 768, 128, 4), {320: 16, 321: 32, 1024: 32, 1025: 64}),
+        # No 64-row tile: large batches stay on the 32-row one.
+        ("per_128x128", (2048, 1536, 16, 4), {1: 16, 40: 16, 41: 32, 8192: 32}),
+        # The 16-row tile alone.
+        ("per_Token", (1024, 2304, 8, 2), {1: 16, 41: 16, 8192: 16}),
+    )
+    for quant, shape, expected in schedule:
+        for tokens, block_m in expected.items():
+            where = f"{quant} {shape}, {tokens} tokens"
+            config = fused_moe_module._deterministic_fp8_config(
+                tokens, *shape, _fp8_q_type(quant)
+            )
+            assert (
+                config is not None and int(config.split("_")[0]) == block_m
+            ), f"{where}: {config}, expected the {block_m}-row tile"
+            metadata = fused_moe_module._deterministic_fp8_metadata(
+                tokens, *shape, _fp8_q_type(quant)
+            )
+            assert metadata.block_m == block_m, where
+            assert metadata.full_impl.config == config, where
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize(
+    "quant,model_dim,inter_dim,E,topk,tiles",
+    [
+        # North Mini Code's intermediate width per GPU at TP4: the 64-row tile
+        # at every token count.
+        ("per_Token", 2048, 192, 128, 8, (64,)),
+        # Only the 16-row tile is wide enough; with block scales its Gate/Up
+        # quantizes its own output for the Down.
+        ("per_128x128", 1024, 2304, 8, 2, (16,)),
+    ],
+)
+def test_fp8_deterministic_single_tile_shapes(
+    quant, model_dim, inter_dim, E, topk, tiles
+):
+    """Shapes that one tile runs at every token count: every token has the same
+    bits alone and in every prefix, and stays close to the reference."""
+    p = _fp8_problem(quant, model_dim, inter_dim, E, topk)
+    assert tuple(
+        fused_moe_module._deterministic_fp8_tiles(
+            model_dim, inter_dim, E, topk, _fp8_q_type(quant)
+        )
+    ) == (tiles)
+    kw = {"swiglu_limit": 7.0}
+    out = _fp8_run(p, slice(None), True, **kw)
+    _fp8_check_close(_fp8_reference(p, **kw), out)
+    _fp8_check_batch_invariant(p, out, **kw)
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_large_batch(quant):
+    """16,400 tokens (past the largest tuned bucket), each with the bits it has
+    in the _M-token batch; no tokens give an empty result."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    kw = {"swiglu_limit": 7.0}
+    out = _fp8_run(p, slice(None), True, **kw)
+    rows = torch.arange(16400, device=_CUDA) % _M
+    assert _fp8_same_bits(_fp8_run(p, rows, True, **kw), out[rows])
+    empty = _fp8_run(p, slice(0, 0), True, **kw)
+    assert empty.shape == (0, _FP8_SHAPE[0]) and empty.dtype == dtypes.bf16
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_zero_routing_weights(quant):
+    """Routes with zero weight do not change a token's result: half the tokens
+    keep only their first route. Dropped routes (topk_ids -1) give the same
+    bits as zero-weight ones."""
+    M = 300
+    p = _fp8_rows(_fp8_problem(quant, *_FP8_SHAPE), slice(0, M))
+    p["weights"][::2, 1:] = 0
+    kw = {"swiglu_limit": 7.0}
+    out = _fp8_run(p, slice(None), True, **kw)
+    _fp8_check_close(_fp8_reference(p, **kw), out, "zero routing weights")
+    for i in range(4):
+        alone = _fp8_run(p, slice(i, i + 1), True, **kw)
+        assert _fp8_same_bits(alone, out[i : i + 1]), f"token {i} alone differs"
+    p["ids"][::2, 1:] = -1
+    for _ in range(2):
+        assert _fp8_same_bits(
+            _fp8_run(p, slice(None), True, **kw), out
+        ), "dropped routes differ from zero-weight routes"
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_call_variants(quant):
+    """Ways to make the same call give the same bits: num_local_tokens below the
+    batch capacity, a caller's output buffer (NaN-filled, so an unwritten
+    element shows), the FP8 activation dtype named, and the weight scales
+    without their trailing axis or flat per expert (they are read by position,
+    [E, 2*I] channels for PTPC or [E, N/128, K/128] blocks)."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    E = _FP8_SHAPE[2]
+    kw = {"swiglu_limit": 7.0}
+    rows = slice(0, 300)
+    out = _fp8_run(p, rows, True, **kw)
+
+    local = 129
+    n_local = torch.tensor([local], dtype=dtypes.i32, device=_CUDA)
+    capacity = _fp8_run(p, rows, True, num_local_tokens=n_local, **kw)
+    assert _fp8_same_bits(capacity[:local], out[:local]), "local tokens differ"
+
+    buffer = torch.full_like(out, float("nan"))
+    returned = _fp8_run(p, rows, True, output=buffer, **kw)
+    assert returned is buffer and _fp8_same_bits(buffer, out)
+
+    assert _fp8_same_bits(_fp8_run(p, rows, True, quant_dtype_a=dtypes.fp8, **kw), out)
+
+    flat = dict(
+        p,
+        w1_scale=p["w1_scale"].reshape(E, -1),
+        w2_scale=p["w2_scale"].reshape(E, -1),
+    )
+    assert flat["w1_scale"].shape != p["w1_scale"].shape
+    assert _fp8_same_bits(_fp8_run(flat, rows, True, **kw), out)
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_deterministic_runs_one_pipeline(quant, monkeypatch):
+    """The mode asks no tuned table and launches the same FlyDSL kernels at
+    every token count, on each of its tiles: no CK kernel (the stage-2 tiles of
+    #9633 among them) and no asm kernel (the stage-1 kernels of #9338 among
+    them)."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+    tiles = {1: 16, 160: 16, 161: 32, 512: 32, 513: 64, _M: 64}
+    for token, block_m in tiles.items():
+        metadata = fused_moe_module._deterministic_fp8_metadata(
+            token, *_FP8_SHAPE, _fp8_q_type(quant)
+        )
+        assert metadata.stage1 is None and metadata.stage2 is None
+        assert not metadata.run_1stage and metadata.ksplit == 0
+        assert metadata.block_m == block_m
+        nk = 256 if block_m == 16 else 128
+        assert metadata.full_impl.config == f"{block_m}_{nk}_{nk}_True:default:0"
+
+    out = _fp8_run(p, slice(None), True)
+
+    def no_tuned_dispatch(*args, **kwargs):
+        raise AssertionError("the tuned dispatch was consulted")
+
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", no_tuned_dispatch)
+    # The default does consult it, so the patch bites.
+    with pytest.raises(AssertionError, match="tuned dispatch"):
+        _fp8_run(p, slice(0, 8), False)
+
+    # The first profile of a process has been seen without a call's first
+    # launches (the sort, the quantizer and Gate/Up); this one is not read.
+    _fp8_launched_kernels(functools.partial(_fp8_run, p, slice(0, 1), True))
+    pipelines = set()
+    for token in (1, 3, 16, 17, 33, 64, 160, 161, 257, 512, 513, 1024, _M):
+        result, names = _fp8_launched_kernels(
+            functools.partial(_fp8_run, p, slice(0, token), True)
+        )
+        assert _fp8_same_bits(result, out[:token])
+        text = " ".join(names)
+        assert "ck::" not in text and "fmoe_" not in text, names
+        assert "moe_ck2stages" not in text and "blockscale" not in text.lower(), names
+        # Sorting and the activation quantizer are shared with the default.
+        shared = ("moe_sorting", "scaled_quant")
+        pipelines.add(tuple(n for n in names if not any(s in n for s in shared)))
+    assert pipelines == {
+        (
+            "moe_2stage_gateup_prefill_1x4_0",
+            "moe_2stage_down_prefill_1x4_0",
+            "sorted_sum_kernel_0",
+        )
+    }, pipelines
+
+
+@_SKIP_FP8
+@pytest.mark.parametrize("quant", _FP8_QUANTS)
+def test_fp8_default_does_not_reach_deterministic_code(quant, monkeypatch):
+    """deterministic=False never enters the deterministic selection."""
+    p = _fp8_problem(quant, *_FP8_SHAPE)
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("the deterministic selection ran with the mode off")
+
+    for name in (
+        "_check_deterministic_fp8_supported",
+        "_deterministic_fp8_metadata",
+        "_deterministic_fp8_config",
+        "_deterministic_fp8_tiles",
+        "_deterministic_fp8_tile_order",
+        "_deterministic_fp8_max_tokens",
+        "_deterministic_fp8_unreadable_shuffle",
+    ):
+        monkeypatch.setattr(fused_moe_module, name, unreachable)
+    for token, limit in itertools.product((1, 17, 64, 600), (0.0, 7.0)):
+        out = _fp8_run(p, slice(0, token), False, swiglu_limit=limit)
+        err = _fp8_row_err(_fp8_reference(p, swiglu_limit=limit), out)
+        # The default's one-stage asm kernels reach 3.7% on MI300X.
+        assert err <= 6e-2, f"default, {token} tokens, limit {limit}: {err:.3%}"
+    with pytest.raises(AssertionError, match="mode off"):
+        _fp8_run(p, slice(0, 8), True)
+
+
+@_SKIP_FP8
+def test_fp8_deterministic_rejects_unsupported(monkeypatch):
+    """Calls the deterministic path cannot run raise instead of running a path
+    whose results would depend on the batch, or returning wrong rows."""
+    E, topk = 8, 2
+    p = _fp8_rows(_fp8_problem("per_Token", 1024, 256, E, topk), slice(0, 8))
+
+    def call(in_dtype=dtypes.bf16, quant="per_Token", **kw):
+        q = dict(p, quant=quant, x=p["x"].to(in_dtype))
+        return _fp8_run(q, slice(None), True, **kw)
+
+    def shuffled(**kw):
+        return {name: shuffle_weight(p[f"{name}_qt"], **kw) for name in ("w1", "w2")}
+
+    assert call().shape == (8, 1024)
+    cases = (
+        ("SiLU or SwiGLU only", {"activation": ActivationType.Gelu}),
+        ("activation dtype", {"quant_dtype_a": dtypes.bf16}),
+        ("stage-2 activation dtype", {"quant_dtype_a2": dtypes.bf16}),
+        ("bf16 only", {"in_dtype": dtypes.fp16}),
+        ("separated only", {"gate_mode": GateMode.INTERLEAVE.value}),
+        ("not both preshuffled", {"w2": p["w2_qt"]}),
+        # Shuffles the kernels cannot read: they would give wrong rows.
+        (r"layout \(32, 16\) \(only shuffle_weight's", shuffled(layout=(32, 16))),
+        (
+            r"layout \(32, 16\)",
+            {"w2": shuffle_weight(p["w2_qt"], layout=(32, 16))},
+        ),
+        (
+            "gate and up rows interleaved",
+            {"w1": shuffle_weight(p["w1_qt"], is_guinterleave=True, gate_up=True)},
+        ),
+        (
+            r"layout \(16, 32\), is_guinterleave",
+            shuffled(layout=(16, 32), is_guinterleave=True),
+        ),
+        ("doweight_stage1", {"doweight_stage1": True}),
+        (
+            "expert-parallel masking",
+            {"expert_mask": torch.ones(E, dtype=dtypes.i32, device=_CUDA)},
+        ),
+        (
+            "prequantized activations",
+            {"a1_scale": torch.ones((8, 1), dtype=dtypes.fp32, device=_CUDA)},
+        ),
+        (
+            "per-expert bias",
+            {"bias2": torch.zeros((E, 1024), dtype=dtypes.fp32, device=_CUDA)},
+        ),
+        ("padding", {"hidden_pad": 128}),
+        # 8 tokens of this shape run the 16-row tile.
+        (r"block_size_M=32 \(uses 16 at 8 tokens", {"block_size_M": 32}),
+    )
+    for match, kw in cases:
+        with pytest.raises(NotImplementedError, match=match):
+            call(**kw)
+    assert _fp8_same_bits(call(block_size_M=16), call())
+    # Shuffles with the bytes of layout (16, 16): the layout's second number
+    # does not change them, nor does is_guinterleave without gate_up.
+    for kw in ({"layout": (16, 32)}, {"is_guinterleave": True}):
+        assert _fp8_same_bits(call(**shuffled(**kw)), call()), kw
+
+    # One scale per tensor is not one of the two FP8 schemes: the message names
+    # them, with or without an activation dtype, and no MXFP4 requirement.
+    for kw in ({}, {"quant_dtype_a": dtypes.fp8}):
+        with pytest.raises(NotImplementedError) as refused:
+            call(quant="per_Tensor", **kw)
+        message = str(refused.value)
+        assert "QuantType.per_Tensor" in message, message
+        assert "FP8 weights with QuantType.per_1x128 (per_128x128) or" in message
+        assert "QuantType.per_Token on gfx942" in message, message
+        for mxfp4_only in ("interleaved", "quant_dtype_a", "gfx=", "MXFP8"):
+            assert mxfp4_only not in message, message
+
+    # A hidden size the prefill tiles cannot split.
+    q = _fp8_rows(_fp8_problem("per_Token", 1152, 256, E, topk), slice(0, 8))
+    with pytest.raises(NotImplementedError, match="no tile of the gfx942"):
+        _fp8_run(q, slice(None), True)
+
+    # The largest batch of each tile. Measured on MI300X: the mode has the bits
+    # of the same tokens in small batches at these counts; one token more gives
+    # wrong rows (the first five, where the 32-bit offsets of the Gate/Up
+    # output wrap) or a failed launch (the last two, past 65536 tile blocks).
+    most = (
+        (16, 2304, 8, 2, "per_Token", 466032),
+        (32, 1536, 16, 4, "per_128x128", 349524),
+        (64, 768, 128, 8, "per_Token", 349524),
+        (16, 4096, 8, 8, "per_Token", 65534),
+        # Gate/Up writes FP8 here, one byte an element.
+        (16, 8192, 8, 2, "per_128x128", 262142),
+        (16, 2304, 8, 2, "per_128x128", 524225),
+        (64, 256, 8, 2, "per_Token", 2096897),
+    )
+    for block_m, inter_dim, experts, routes, quant, tokens in most:
+        assert (
+            fused_moe_module._deterministic_fp8_max_tokens(
+                block_m, inter_dim, experts, routes, _fp8_q_type(quant)
+            )
+            == tokens
+        ), (block_m, inter_dim, experts, routes, quant)
+    # One token more is refused, before anything is allocated for the call.
+    wide = _fp8_problem("per_Token", 1024, 4096, 8, 8)
+    rows = torch.arange(65535, device=_CUDA) % _M
+    with pytest.raises(NotImplementedError, match=r"65535 tokens \(at most 65534"):
+        _fp8_run(wide, rows, True)
+
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    with pytest.raises(NotImplementedError, match=r"FP8 weights on .* \(gfx942 only"):
+        call()
+
+
+# Replays of a captured call in one timed round, and rounds.
+_FP8_REPLAYS = 20
+_FP8_ROUNDS = 5
+
+
+def _fp8_capture(fn):
+    """One call of fn captured in a CUDA graph (after the calls that compile
+    and cache its kernels), and the tensor each replay writes its result to."""
+    for _ in range(3):
+        fn()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn()
+    return graph, out
+
+
+def _fp8_replay_us(graph):
+    """Time of one replay of a captured call: _FP8_REPLAYS replays between two
+    synchronizes, so the host waits for the device once."""
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(_FP8_REPLAYS):
+        graph.replay()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) / _FP8_REPLAYS * 1e6
+
+
+@benchmark()
+def test_fused_moe_fp8(token, model_dim, inter_dim, E, topk, quant, swiglu_limit):
+    """GPU time of the default and the deterministic path (SiLU), each graded
+    against the float64 reference.
+
+    `us` is the time of one replay of the call captured in a CUDA graph: what
+    the GPU spends on the call's kernels, from the first launch to the last
+    result, without the Python and launch time of the call, which a server
+    that replays a graph does not pay either and which is most of a single
+    call's wall time at small token counts. It is the median of _FP8_ROUNDS
+    rounds of _FP8_REPLAYS replays; the two paths take turns, so that load on
+    the host and the device meets both alike. `kernels us` is run_perftest's
+    profiler time on the device, the kernels alone, without the gaps between
+    them.
+    """
+    full = _fp8_problem(quant, model_dim, inter_dim, E, topk)
+    p = _fp8_rows(full, torch.arange(token, device=_CUDA) % _M)
+    ref = _fp8_reference(full, min(token, _FP8_REF_ROWS), swiglu_limit=swiglu_limit)
+    candidates = {"default": False, "deterministic": True}
+
+    # Gate/up and down projections; FP8 weights of the experts the tokens use,
+    # bf16 activations in and out.
+    flops = 2 * token * topk * 3 * model_dim * inter_dim
+    used = p["ids"].unique().numel()
+    nbytes = used * 3 * model_dim * inter_dim + 2 * (2 * token * model_dim)
+
+    graphs = {
+        name: _fp8_capture(
+            functools.partial(_fp8_run, p, slice(None), deterministic, swiglu_limit)
+        )
+        for name, deterministic in candidates.items()
+    }
+    replay = {name: [] for name in candidates}
+    for _ in range(_FP8_ROUNDS):
+        for name, (graph, _) in graphs.items():
+            replay[name].append(_fp8_replay_us(graph))
+
+    ret = {"gfx": get_gfx_runtime()}
+    for name, deterministic in candidates.items():
+        # One copy of the arguments: rotating copies of every expert's weights
+        # would not fit, and the weights exceed the caches anyway.
+        out, kernels_us = run_perftest(
+            _fp8_run,
+            p,
+            slice(None),
+            deterministic,
+            swiglu_limit,
+            num_rotate_args=1,
+        )
+        us = statistics.median(replay[name])
+        ret[f"{name} us"] = us
+        ret[f"{name} kernels us"] = kernels_us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        replayed = graphs[name][1]
+        if deterministic:
+            assert _fp8_same_bits(
+                replayed, out
+            ), f"{name}, token={token}: replay differs"
+        # Both the call and the replay of its graph are graded. The default's
+        # one-stage asm kernels reach 3.7% on MI300X.
+        err = max(_fp8_row_err(ref, out), _fp8_row_err(ref, replayed))
+        bound = _FP8_ROW_ERR_MAX if deterministic else 6e-2
+        assert err <= bound, f"{name}, token={token}: row error {err:.3%}"
+        ret[f"{name} err"] = err
+    return ret
+
+
+test_fused_moe_fp8.__test__ = False
+
+
 def main():
-    if get_gfx_runtime() not in SUPPORTED_GFX:
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX + SUPPORTED_GFX_FP8:
         aiter.logger.warning(
-            "fused_moe(deterministic=True) unsupported on %s; skipping",
-            get_gfx_runtime(),
+            "fused_moe(deterministic=True) unsupported on %s; skipping", gfx
         )
         return 0
+    fp8 = gfx in SUPPORTED_GFX_FP8
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="fused_moe(deterministic=True) for MXFP4 MoE: checks and latency",
+        description="fused_moe(deterministic=True) for MXFP4 MoE (gfx950) and FP8 "
+        "MoE (gfx942): checks and latency",
     )
     parser.add_argument(
         "-t",
         "--token",
         type=int,
         nargs="*",
-        default=[1, 8, 32, 128, 256, 1024, 4096],
+        default=(
+            [1, 8, 128, 256, 1024, 8192] if fp8 else [1, 8, 32, 128, 256, 1024, 4096]
+        ),
         help="""Tokens.
     e.g.: -t 1 256""",
     )
@@ -462,9 +1423,35 @@ def main():
         "--shape",
         type=dtypes.str2tuple,
         nargs="*",
-        default=[(3072, 3072, 128, 4), (6144, 1536, 129, 5)],
-        help="""model_dim, inter_dim, experts, topk (gpt-oss-120b; MiniMax-M3 at TP2).
+        default=[_FP8_SHAPE] if fp8 else [(3072, 3072, 128, 4), (6144, 1536, 129, 5)],
+        help="""model_dim, inter_dim, experts, topk (gfx950: gpt-oss-120b; MiniMax-M3
+    at TP2. gfx942: North Mini Code).
     e.g.: -s 3072,3072,128,4""",
+    )
+    parser.add_argument(
+        "-q",
+        "--quant",
+        type=str,
+        choices=_FP8_QUANTS,
+        nargs="*",
+        default=list(_FP8_QUANTS),
+        help="""FP8 weight scheme (gfx942).
+    e.g.: -q per_Token""",
+    )
+    parser.add_argument(
+        "-l",
+        "--limit",
+        type=float,
+        nargs="*",
+        default=[0.0, 7.0],
+        help="""swiglu_limit of the FP8 sweep (gfx942); 0 is unset, as vLLM sends it.
+    e.g.: -l 0 7""",
+    )
+    parser.add_argument(
+        "--bench",
+        action="store_true",
+        help="gfx942: after the checks, the GPU-time sweep of the default and the\n"
+        "deterministic path with FP8 weights (not part of CI).",
     )
     args = parser.parse_args()
 
@@ -476,6 +1463,27 @@ def main():
             int(status),
         )
         return 1
+
+    if fp8:
+        if not args.bench:
+            return 0
+        for quant in args.quant:
+            df = []
+            for (model_dim, inter_dim, E, topk), limit, token in itertools.product(
+                args.shape, args.limit, args.token
+            ):
+                df.append(
+                    test_fused_moe_fp8(
+                        token, model_dim, inter_dim, E, topk, quant, limit
+                    )
+                )
+            df = pd.DataFrame(df)
+            aiter.logger.info(
+                "fused_moe FP8 deterministic summary, %s (markdown):\n%s",
+                quant,
+                df.to_markdown(index=False),
+            )
+        return 0
 
     df = []
     for (model_dim, inter_dim, E, topk), token in itertools.product(
