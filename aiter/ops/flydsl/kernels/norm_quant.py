@@ -1,26 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""LayerNorm, per-channel affine and MXFP6 quantize in one pass.
+"""LayerNorm, per-channel affine and MXFP6 or MXFP4 quantize in one pass.
 
 For each row ``x`` of a BF16 [rows, D] stream:
 
     y = bf16(((x - mean(x)) * rsqrt(var(x) + eps)) * mul + add)
     A = quant_mxfp6_gemm(y)                               stored (the next GEMM's A)
 
+or, for the A4W4 GEMM, ``A = get_hip_quant(QuantType.per_1x32)(y, shuffle=True)``.
 ``mul`` and ``add`` are FP32 per-channel vectors: a LayerNorm's weight and bias (``mul =
 w``, ``add = b``) or AdaLN modulation (``1 + scale`` and ``shift``, with ``add_one``). The
 variance is the biased one, as ``F.layer_norm`` computes it.
 
 One wave per row: lane ``l`` holds columns ``512 c + 8 l .. + 7`` of chunk ``c``, so a
-32-column MXFP6 group is a lane quad and ``mxfp6_a_store.StoreAMxfp6`` stores A bit for
-bit as ``quant_mxfp6_gemm`` does from the same BF16 values.
+32-column MX group is a lane quad and ``mxfp6_a_store.StoreAMxfp6`` (``mxfp4_a_store.
+StoreAMxfp4``) stores A bit for bit as the quantize does from the same BF16 values.
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 
+from aiter.ops.flydsl.kernels.mxfp4_a_store import StoreAMxfp4
 from aiter.ops.flydsl.kernels.mxfp6_a_store import StoreAMxfp6
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
@@ -28,19 +30,24 @@ WAVES = 4
 CHUNK = 512  # columns per chunk: 64 lanes x 8
 
 
-def compile_norm_quant(D: int, eps: float, add_one: bool = False):
+def compile_norm_quant(D: int, eps: float, add_one: bool = False, mxfp4: bool = False):
     """Launcher ``(x, mul, add, a_packed, a_scales, rows, stream)``; every argument but
     ``rows`` and ``stream`` is an Int64 device address. ``x`` is BF16 [rows, D], the vectors
     FP32 [D], A and its scales sized as ``quant_mxfp6_gemm`` sizes them; the kernel writes no
     guard tile or padding row, which no A6W6 GEMM reads. ``add_one``: the multiplier is
-    ``1 + mul`` (AdaLN's ``1 + scale``, taken as Wan computes it, in FP32)."""
+    ``1 + mul`` (AdaLN's ``1 + scale``, taken as Wan computes it, in FP32). ``mxfp4``: A
+    is the A4W4 GEMM's instead, codes ``[rows, D / 2]`` and shuffled scales
+    ``[pad256(rows), pad8(D / 32)]`` bytes, without the scales' padding."""
     if D % CHUNK:
         raise ValueError(f"D must be a multiple of {CHUNK}, got {D}")
     CHUNKS = D // CHUNK
     UNITS = D // 8  # 8-element units per row
+    store_cls = StoreAMxfp4 if mxfp4 else StoreAMxfp6
 
     @flyc.kernel(
-        name=f"flydsl_norm_quant_d{D}" + ("_p1" if add_one else ""),
+        name=f"flydsl_norm_quant_d{D}"
+        + ("_p1" if add_one else "")
+        + ("_mxfp4" if mxfp4 else ""),
         known_block_size=[WAVES * 64, 1, 1],
     )
     def kernel(
@@ -63,7 +70,7 @@ def compile_norm_quant(D: int, eps: float, add_one: bool = False):
             )
             for p in (mul, add)
         ]
-        store_a = StoreAMxfp6(a_packed, a_scales, rows, D, lane)
+        store_a = store_cls(a_packed, a_scales, rows, D, lane)
         base = (row < rows).select(row * UNITS, fx.Int32(0))
 
         def channel(v, c):

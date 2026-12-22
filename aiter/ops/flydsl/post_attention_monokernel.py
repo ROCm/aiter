@@ -21,6 +21,14 @@ rank's input holds rank c's heads, in the output all-to-all's head order (head
 (``host_weight_order``). The GEMM reads this rank's own slice where the quantize wrote it
 (its ``self_delta``).
 
+``gemm="a4w4"`` runs the projection on the A4W4 host instead, on MXFP4: the quantize
+(``post_attention_monokernel_quant``) writes chunk p K-half-major, one plane per head, so
+that it is slice ``rank`` of rank p's A as the consumer reads it (``compile_a4w4_host_4w(
+a_half_major=True)``); the A6W6 layout's 128-wide K tiles align with the heads, the A4W4
+host's 256-wide ones do not. Each code and scale is AITER's MXFP4 quantize's for its row,
+so the result is the A4W4 host's on the output all-to-all's result quantized as the MXFP4
+linear does. This rank's own chunk goes straight to its slice of the receive buffer.
+
 Protocol: call n (from 1) runs on the caller's stream as the quantize into the source buffer
 of n's parity; the send (``post_attention_monokernel_send``), which posts every peer its
 chunk and then a copy of n into the peer's flag for this rank, on the peer's copy queue, and
@@ -70,14 +78,17 @@ def _int32(n):
     return (n + 2**31) % 2**32 - 2**31
 
 
+GEMMS = ("a6w6", "a4w4")
+
+
 def post_attention_monokernel_unsupported(
-    *, world_size, rows, heads_local, out_features
+    *, world_size, rows, heads_local, out_features, gemm="a6w6"
 ):
     """Why the post-attention monokernel cannot run this configuration, or None when it can.
 
     ``rows`` are the tokens per rank, ``heads_local`` the heads each rank attends,
-    ``out_features`` the projection's width. Callers fall back to the unfused path on a
-    reason.
+    ``out_features`` the projection's width, ``gemm`` the host (``"a6w6"`` or ``"a4w4"``).
+    Callers fall back to the unfused path on a reason.
 
     Precondition: the ``world_size`` ranks are on one node. This function cannot see the
     group; the constructor checks that every rank reaches every peer by load/store.
@@ -103,6 +114,15 @@ def post_attention_monokernel_unsupported(
         return (
             f"out_features must be a positive multiple of {BLOCK_N}, got {out_features}"
         )
+    if gemm not in GEMMS:
+        return f"gemm must be one of {GEMMS}, got {gemm!r}"
+    if gemm == "a4w4":
+        from .kernels.post_attention_monokernel_quant import mxfp4_chunk_sizes
+
+        # The GEMM's A, the W chunks, past the 2 GiB its Int32 byte offsets reach.
+        if max(mxfp4_chunk_sizes(rows, heads_local)) * world_size > 2**31:
+            return "the GEMM's A is past the 2 GiB its Int32 byte offsets reach"
+        return None
     from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
 
     # The GEMM's A, the attention output quantized as one block, past the 2 GiB its Int32
@@ -130,14 +150,22 @@ class PostAttentionMonokernel:
 
     ``rows``: tokens per rank, a multiple of 256. ``heads_local``: the heads each rank
     attends, 128 channels each. ``out_features``: the projection's width, a multiple of 256.
+    ``gemm``: the host, ``"a6w6"`` (MXFP6) or ``"a4w4"`` (MXFP4).
 
     Debug: AITER_A2A_SPIN_TIMEOUT_ITERS=N (default 0, off), as for the Attention A2A ops,
     makes the GEMM's wait for a peer's flag trap after N polls instead of hanging.
     """
 
-    def __init__(self, *, rank, world_size, rows, heads_local, out_features, group):
+    def __init__(
+        self, *, rank, world_size, rows, heads_local, out_features, group, gemm="a6w6"
+    ):
         from ..communication import SdmaWindow
+        from .kernels.gemm_a4w4_4wave_host import compile_a4w4_host_4w
         from .kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
+        from .kernels.post_attention_monokernel_quant import (
+            compile_mxfp4_half_major_quant,
+            mxfp4_chunk_sizes,
+        )
         from .kernels.post_attention_monokernel_send import (
             compile_l2_writeback,
             compile_post_attention_send,
@@ -148,6 +176,7 @@ class PostAttentionMonokernel:
             rows=rows,
             heads_local=heads_local,
             out_features=out_features,
+            gemm=gemm,
         )
         if reason is not None:
             raise ValueError(f"post-attention monokernel: {reason}")
@@ -157,11 +186,11 @@ class PostAttentionMonokernel:
                 "process at rank"
             )
         self.rank, self.world_size, self.rows = rank, world_size, rows
-        self.heads_local, self.out_features = heads_local, out_features
+        self.heads_local, self.out_features, self.gemm = heads_local, out_features, gemm
         self.K = world_size * heads_local * HEAD_DIM
         self.device = torch.device("cuda", torch.cuda.current_device())
         workgroups, xcds = get_cu_num(), get_cdna4_num_xcds()
-        config = (rows, heads_local, out_features, workgroups, xcds)
+        config = (rows, heads_local, out_features, workgroups, xcds, gemm)
         configs = [None] * world_size
         dist.all_gather_object(configs, config, group=group)
         if any(c != configs[0] for c in configs):
@@ -171,8 +200,11 @@ class PostAttentionMonokernel:
 
         blocks = rows // BLOCK_M
         row_tiles = heads_local + PADK
-        self.chunk = blocks * row_tiles * TILE_BYTES
-        self.chunk_scale = blocks * row_tiles * SCALE_TILE_BYTES
+        if gemm == "a4w4":
+            self.chunk, self.chunk_scale = mxfp4_chunk_sizes(rows, heads_local)
+        else:
+            self.chunk = blocks * row_tiles * TILE_BYTES
+            self.chunk_scale = blocks * row_tiles * SCALE_TILE_BYTES
         self.codes = world_size * self.chunk
         scales = world_size * self.chunk_scale
         # The window: the receive buffers of parities 0 and 1, then the source buffers of
@@ -231,17 +263,28 @@ class PostAttentionMonokernel:
                 "K": self.K,
                 "num_cu": workgroups,
                 "bias": True,
-                "a_tile_strides": (row_tiles, blocks * row_tiles),
-                "a_slice_tiles": heads_local,
                 "k_wait": world_size,
                 "spin_timeout_iters": int(
                     os.environ.get("AITER_A2A_SPIN_TIMEOUT_ITERS", "0")
                 ),
             }
+            if gemm == "a4w4":
+                self._quant = compile_mxfp4_half_major_quant(
+                    rank=rank,
+                    world_size=world_size,
+                    rows=rows,
+                    heads_local=heads_local,
+                )
+                compile_host = compile_a4w4_host_4w
+                consumer["a_half_major"] = True
+            else:
+                compile_host = compile_a6w6_host_4w
+                consumer["a_tile_strides"] = (row_tiles, blocks * row_tiles)
+                consumer["a_slice_tiles"] = heads_local
             self._gemms = {
-                (False, False): compile_a6w6_host_4w(**consumer),
-                (True, False): compile_a6w6_host_4w(**consumer, residual_gate=True),
-                (True, True): compile_a6w6_host_4w(
+                (False, False): compile_host(**consumer),
+                (True, False): compile_host(**consumer, residual_gate=True),
+                (True, True): compile_host(
                     **consumer, residual_gate=True, gate_ones=True
                 ),
             }
@@ -258,9 +301,11 @@ class PostAttentionMonokernel:
         contiguous BF16 of ``W * rows * heads_local * 128`` elements in ``[W * rows,
         heads_local, 128]`` order. ``weight`` and ``weight_scale``: the projection's rows in
         the host layout (``w[host_weight_order(out_features)]``), packed by
-        ``quant_mxfp6_gemm``. ``bias``: FP32 ``[out_features]``. With ``residual`` (BF16
-        ``[rows, out_features]``, contiguous): ``bf16(residual + gate * projection)``,
-        ``gate`` FP32 ``[out_features]`` or None for ones.
+        ``quant_mxfp6_gemm``, or on the A4W4 host quantized by ``get_hip_quant(QuantType.
+        per_1x32)(w, shuffle=True)`` with the codes then ``shuffle_weight(layout=(16, 16))``
+        (the dtypes or their bytes). ``bias``: FP32 ``[out_features]``. With ``residual``
+        (BF16 ``[rows, out_features]``, contiguous): ``bf16(residual + gate *
+        projection)``, ``gate`` FP32 ``[out_features]`` or None for ones.
         """
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -273,75 +318,91 @@ class PostAttentionMonokernel:
                 "post-attention monokernel: every call must be on the stream of the first, "
                 "which orders a call's buffers against the calls two before and after it"
             )
-        from aiter.ops.gemm_op_a6w6 import (
-            mxfp6_gemm_pack_size,
-            quant_mxfp6_gemm_hip_out,
-        )
-
         rows, n, width = self.rows, self.out_features, self.heads_local * HEAD_DIM
-        w_sizes = mxfp6_gemm_pack_size(n, self.K)
+        if self.gemm == "a4w4":
+            from aiter.utility import dtypes
+
+            # The weight's MXFP4 codes and its shuffled scales (out_features a multiple
+            # of 256 and K of 256 leave no padding).
+            w_sizes = (n * self.K // 2, n * self.K // 32)
+            w_dtypes = ((dtypes.fp4x2, torch.uint8), (dtypes.fp8_e8m0, torch.uint8))
+        else:
+            from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
+
+            w_sizes = mxfp6_gemm_pack_size(n, self.K)
+            w_dtypes = ((torch.uint8,), (torch.uint8,))
         operands = [
-            ("attention", attention, torch.bfloat16, self.world_size * rows * width),
-            ("weight", weight, torch.uint8, w_sizes[0]),
-            ("weight_scale", weight_scale, torch.uint8, w_sizes[1]),
-            ("bias", bias, torch.float32, n),
+            ("attention", attention, (torch.bfloat16,), self.world_size * rows * width),
+            ("weight", weight, w_dtypes[0], w_sizes[0]),
+            ("weight_scale", weight_scale, w_dtypes[1], w_sizes[1]),
+            ("bias", bias, (torch.float32,), n),
         ]
         if residual is not None:
-            operands.append(("residual", residual, torch.bfloat16, rows * n))
+            operands.append(("residual", residual, (torch.bfloat16,), rows * n))
             if gate is not None:
-                operands.append(("gate", gate, torch.float32, n))
+                operands.append(("gate", gate, (torch.float32,), n))
         elif gate is not None:
             raise ValueError("gate needs a residual")
-        for name, tensor, dtype, numel in operands:
+        for name, tensor, allowed, numel in operands:
             if (
-                tensor.dtype != dtype
+                tensor.dtype not in allowed
                 or tensor.numel() != numel
                 or not tensor.is_contiguous()
                 or tensor.device != self.device
             ):
                 raise ValueError(
-                    f"{name} must be a contiguous {dtype} tensor of {numel} elements on "
-                    f"{self.device}"
+                    f"{name} must be a contiguous {' or '.join(map(str, allowed))} "
+                    f"tensor of {numel} elements on {self.device}"
                 )
         self._stream = current.cuda_stream
         self.calls += 1
         call, parity = _int32(self.calls), self.calls & 1
         stream = fx.Stream(current)
         codes, scales = self._source[parity]
-        quant_mxfp6_gemm_hip_out(
-            attention.view(self.world_size * rows, width), codes, scales
-        )
+        if self.gemm == "a4w4":
+            recv_codes, recv_scales = self._recv[parity]
+            _run_compiled(
+                self._quant,
+                attention.data_ptr(),
+                codes.data_ptr(),
+                scales.data_ptr(),
+                recv_codes.data_ptr(),
+                recv_scales.data_ptr(),
+                stream,
+            )
+        else:
+            from aiter.ops.gemm_op_a6w6 import quant_mxfp6_gemm_hip_out
+
+            quant_mxfp6_gemm_hip_out(
+                attention.view(self.world_size * rows, width), codes, scales
+            )
         _run_compiled(self._writeback, stream)
         _run_compiled(
             self._send, self.sdma.dev_comm.ptr, self.sdma.win.handle, call, stream
         )
         out = torch.empty((rows, n), dtype=torch.bfloat16, device=self.device)
         a, a_scale = self._recv[parity]
-        epilogue = {}
+        runtime = {"flags": self._flags.data_ptr(), "target": call, "me": self.rank}
+        if self.gemm == "a6w6":
+            runtime["self_delta"] = self._self_delta
         if residual is not None:
-            epilogue["residual"] = residual.data_ptr()
+            runtime["residual"] = residual.data_ptr()
             if gate is not None:
-                epilogue["gate"] = gate.data_ptr()
+                runtime["gate"] = gate.data_ptr()
         gemm = self._gemms[
             (residual is not None, residual is not None and gate is None)
         ]
         _run_compiled(
             gemm,
             a,
-            weight.view(-1),
+            weight.view(torch.uint8).view(-1),
             out.view(-1),
             a_scale,
-            weight_scale.view(-1),
+            weight_scale.view(torch.uint8).view(-1),
             bias,
             bias[:1],
             bias[:1],
-            *gemm.slots(
-                flags=self._flags.data_ptr(),
-                target=call,
-                me=self.rank,
-                self_delta=self._self_delta,
-                **epilogue,
-            ),
+            *gemm.slots(**runtime),
             rows,
             n,
             stream,
