@@ -19,7 +19,9 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
     get_shape_benchmark_object,
 )
-from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import RotatingBufferBench
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
+)
 from op_tests.triton_tests.attention.test_gfx1250_fp8_sparse_mla import (
     SCALE,
     make_packed_qkv,
