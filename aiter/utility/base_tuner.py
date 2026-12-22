@@ -26,6 +26,10 @@ _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 
 INVALID_TIME = -1
 
+# A launch that misses a FlyDSL AOT entry builds it, for later processes: not
+# for the candidate configs a tuner tries, of which one or none is kept.
+os.environ.setdefault("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+
 
 def _read_csv(filepath, **kwargs):
     """Read CSV with automatic cleanup of common formatting issues:
@@ -315,7 +319,9 @@ class TunerCommon:
             "'power' (experimental; aliases: efficiency, power_efficiency) "
             "ranks by package energy (us * PPT watts), measured from the GPU PPT "
             "sysfs node (power1_input) over AITER_POWER_WINDOW_S seconds "
-            "(default 0.4) while the kernel launches back to back, on the "
+            "(default 0.4) while a CUDA graph of the kernel replays back to "
+            "back (eager launches when it cannot be captured; the temporary "
+            "rollback switch AITER_POWER_GRAPH=0 forces them), on the "
             "accurate pass only. It adds no latency "
             "bound, and the score is an isolated replay under the clock and "
             "power cap in effect, so the winner can change in another model "
@@ -495,7 +501,7 @@ class TunerCommon:
             results[name] = value
         # watts / tflops_per_w are power-tune columns. They stay off the
         # latency CSV schema, which is the column list a latency tune writes.
-        power_columns = ("watts", "tflops_per_w") + POWER_ROW_COLUMNS
+        power_columns = ("watts", "tflops_per_w", "power_sample") + POWER_ROW_COLUMNS
         missing = [
             c for c in power_columns if c in results.columns and c not in self.columns
         ]
@@ -744,7 +750,7 @@ class TunerCommon:
 
         # Power columns exist only on power-tuned rows; a latency result frame
         # without them stays valid.
-        optional = ("watts", "tflops_per_w") + POWER_ROW_COLUMNS
+        optional = ("watts", "tflops_per_w", "power_sample") + POWER_ROW_COLUMNS
         missing = [
             c for c in self.columns if c in optional and c not in df_updates.columns
         ]
@@ -870,7 +876,8 @@ class TunerCommon:
         for el in rets:
             info, us, max_err_ratio = el
             watts = getattr(el, "watts", float("nan"))
-            grouped_rets[info[0]].append((info[1:], us, max_err_ratio, watts))
+            sample = getattr(el, "power_sample", "")
+            grouped_rets[info[0]].append((info[1:], us, max_err_ratio, watts, sample))
 
         grouped_results = list(grouped_rets.items())
 
@@ -879,14 +886,14 @@ class TunerCommon:
             # Drop invalid candidates before sorting: a NaN timing makes every
             # comparison False, so sorting first leaves the list out of order.
             valid_time = [
-                (info_ex, us, max_err_ratio, watts)
-                for info_ex, us, max_err_ratio, watts in time_list
+                (info_ex, us, max_err_ratio, watts, sample)
+                for info_ex, us, max_err_ratio, watts, sample in time_list
                 if max_err_ratio <= tol_err_ratio and math.isfinite(us) and us > 0
             ]
             filtered_time = [
-                (info_ex, round(us, 4), max_err_ratio, watts)
-                for info_ex, us, max_err_ratio, watts in sorted(
-                    valid_time, key=lambda x: policy.rank(x[1], x[3])
+                (info_ex, round(us, 4), max_err_ratio, watts, sample)
+                for info_ex, us, max_err_ratio, watts, sample in sorted(
+                    valid_time, key=lambda x: policy.rank(x[1], x[3], x[4])
                 )
             ]
             if len(filtered_time) == 0:
@@ -899,8 +906,10 @@ class TunerCommon:
                 print(f"choose {effective_topk} kernels")
             self.topk = effective_topk
             best_config = [
-                TuneResult((info_key, *info_ex), us, max_err_ratio, watts)
-                for info_ex, us, max_err_ratio, watts in filtered_time[0:effective_topk]
+                TuneResult((info_key, *info_ex), us, max_err_ratio, watts, sample)
+                for info_ex, us, max_err_ratio, watts, sample in filtered_time[
+                    0:effective_topk
+                ]
             ]
             if not best_config:
                 logger.info(f"No kernel can be used for {info_key}")
@@ -1153,7 +1162,7 @@ class TunerCommon:
         return old_val, old_rebuild
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
-        """Restore the config env var and AITER_REBUILD to original values."""
+        """Restore the config env and invalidate the temporary config lookups."""
         self._substituted_config = None
         if env_name is None:
             return
@@ -1165,6 +1174,8 @@ class TunerCommon:
             from aiter.jit import core as jit_core
 
             jit_core.AITER_REBUILD = old_rebuild
+            jit_core.AITER_CONFIGS.get_config_file.cache_clear()
+            self._clear_op_caches()
         except ImportError:
             pass
 
@@ -2097,12 +2108,10 @@ class TunerCommon:
                         batch_header,
                         "Pre-tune",
                         report_file=compare_report_file,
-                        # A probe verifies the row the tuned CSV holds.
+                        # Compare against the table being updated, including
+                        # tuners without a selection probe.
                         config_file=(
-                            output_file
-                            if self.SELECTION_PROBE_MODULE
-                            and os.path.exists(output_file)
-                            else None
+                            output_file if os.path.exists(output_file) else None
                         ),
                         print_results=args.verbose,
                     )

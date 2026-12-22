@@ -5,6 +5,7 @@
 import ast
 import builtins
 import contextlib
+import hashlib
 import importlib.util
 import json
 import multiprocessing
@@ -914,6 +915,7 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
         version = lambda value: tuple(int(part) for part in value.split("."))
         namespace = {
             "os": os,
+            "hashlib": hashlib,
             "shutil": shutil,
             "sys": sys,
             "time": time,
@@ -967,6 +969,7 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
                 "_jit_build_scope",
                 "build_module",
                 "_stage_blob_sources",
+                "_short_source",
                 "rename_cpp_to_cu",
             ],
             namespace,
@@ -1143,6 +1146,13 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
         )
         self.assertEqual(result, (sources, None, None))
         self.assertFalse(os.path.exists(self.op_dir))
+
+    def test_long_generated_source_gets_a_short_name(self):
+        source = os.path.join(self.root, "k" * 200 + ".cpp")
+        _write(source, "// kernel")
+        short = self.core["_short_source"](source, self.root)
+        self.assertLessEqual(len(os.path.basename(short)), 128)
+        self.assertEqual(_read(short), "// kernel")
 
     def test_codegen_returns_own_token_even_if_peer_finishes_before_return(self):
         self.build(7)

@@ -11,7 +11,8 @@ import torch
 import torch.distributed as dist
 
 import aiter
-from aiter import logger
+from aiter import dtypes, logger
+from aiter.dist.ar_rms_quant import GROUP_QUANTS
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_fused_allreduce_rmsnorm,
@@ -19,6 +20,7 @@ from aiter.dist.communication_op import (
 )
 from aiter.dist.parallel_state import get_tp_group
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+from aiter.ops.quant import per_1x32_mx_quant_hip
 from aiter.ops.triton.comms import all_reduce as plain
 from aiter.ops.triton.comms.all_reduce import (
     all_reduce,
@@ -308,6 +310,17 @@ def test_all_reduce_rmsnorm_per_token_quant():
     assert not failures, "\n".join(failures[:20])
 
 
+def _mxfp8_same(outs, y, res_out):
+    """Whether outs are the bytes of (y, res_out) after per_1x32_mx_quant_hip."""
+    q, scale = per_1x32_mx_quant_hip(
+        y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    return all(
+        torch.equal(o.view(torch.uint8), r.view(torch.uint8))
+        for o, r in zip(outs, (q, res_out, scale))
+    )
+
+
 def _dispatch_worker(rank, init_method):
     os.environ["AITER_GLUON_FUSED_AR"] = "1"  # read when the TP communicator is made
     device = torch.device(f"cuda:{rank}")
@@ -343,10 +356,10 @@ def _dispatch_worker(rank, init_method):
                 failures.append(f"rank {rank} plain dispatch tokens {tokens}: wrong")
 
         # all_reduce_rmsnorm_per_token_quant: up to 128 rows where the Lamport
-        # one-shot could take the call, up to 4 MiB where it cannot (6152).
+        # one-shot could take the call, up to 4 MiB where it cannot (12288).
         ar = (tp.cpu_group, *tp.device_communicator.gluon_ar_plain)
         for (tokens, hidden), quant in itertools.product(
-            ((1, PT_HIDDEN), (128, PT_HIDDEN), (340, 6152)), (True, False)
+            ((1, PT_HIDDEN), (128, PT_HIDDEN), (170, 12288)), (True, False)
         ):
             xs, res, w = _pt_inputs(tokens, hidden, 500 + tokens, device)
             with patch.object(
@@ -364,6 +377,71 @@ def _dispatch_worker(rank, init_method):
                     )
             name = f"rank {rank} per-token dispatch tokens {tokens} quant {quant}"
             if not op.called or _pt_wrong(outs, xs, res, w, quant, rank, ar):
+                failures.append(f"{name}: another path or wrong")
+
+        # MXFP8: the bytes of the route's AR + RMSNorm, then per_1x32_mx_quant_hip.
+        # One Lamport launch up to 1.25 MiB (6144 x 1 / 100; 7168: split sends; 2880: a
+        # row that is not whole waves of packs, up to the 1280 KiB of the TP4
+        # one-shot); the Lamport two-shot all-reduce, RMSNorm and the quant above it
+        # (6144 x 128, x 192 and x 512; 1024 x 4096, the 8 MiB cap), where the Lamport
+        # kernel, called directly, must still give its bytes (192 and 512 rows: 4 and
+        # 8 packs a thread); one Gluon launch where Lamport cannot run (12288: a row
+        # above one 1024-thread block) or is slower (2880 x 256).
+        ca = tp.device_communicator.ca_comm
+        for tokens, hidden, path in (
+            (1, 2880, "lamport"),
+            (168, 2880, "lamport"),
+            (256, 2880, "gluon"),
+            (1, 12288, "gluon"),
+            (1, PT_HIDDEN, "lamport"),
+            (64, 7168, "lamport"),
+            (100, PT_HIDDEN, "lamport"),
+            (128, PT_HIDDEN, "two_shot"),
+            (192, PT_HIDDEN, "two_shot"),
+            (512, PT_HIDDEN, "two_shot"),
+            (4096, 1024, "two_shot"),
+        ):
+            xs, res, w = _pt_inputs(tokens, hidden, 600 + tokens, device)
+            with patch.object(
+                plain,
+                "all_reduce_rmsnorm_mxfp8_quant",
+                wraps=plain.all_reduce_rmsnorm_mxfp8_quant,
+            ) as op, patch.object(
+                ca,
+                "lamport_fused_ar_rms_quant",
+                wraps=ca.lamport_fused_ar_rms_quant,
+            ) as lamport:
+                outs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+                    xs[rank],
+                    res,
+                    w,
+                    EPS,
+                    quant_type=aiter.QuantType.per_1x32,
+                    quant_dtype=dtypes.fp8,
+                    gemma_norm=True,
+                )
+            if path == "gluon":
+                y, res_out = all_reduce_rmsnorm_per_token_quant(
+                    xs[rank], res, w, EPS, True, False, *ar
+                )
+            elif path == "two_shot":
+                y, res_out = torch.empty_like(res), torch.empty_like(res)
+                aiter.rmsnorm2d_fwd_with_add(
+                    y, ca.custom_all_reduce(xs[rank]), res, res_out, w, EPS, True, 0
+                )
+            else:
+                y, res_out = ca.lamport_fused_ar_rms(xs[rank], res, w, EPS, True)
+            same = _mxfp8_same(outs, y, res_out)
+            if path == "two_shot":
+                same = same and _mxfp8_same(
+                    ca.lamport_fused_ar_rms_quant(
+                        xs[rank], res, w, EPS, True, quant=GROUP_QUANTS["mxfp8"]
+                    ),
+                    *ca.lamport_fused_ar_rms(xs[rank], res, w, EPS, True),
+                )
+            taken = (op.called, lamport.called)
+            if taken != (path == "gluon", path == "lamport") or not same:
+                name = f"rank {rank} mxfp8 tokens {tokens} hidden {hidden}"
                 failures.append(f"{name}: another path or wrong")
     finally:
         aiter.destroy_dist_env()
