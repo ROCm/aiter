@@ -1967,8 +1967,15 @@ def main():
                     if (m, n, k) in wanted
                 ],
             )
+    # the band-stream kernel is built for gfx950 with 256 CUs only
+    band = (
+        get_gfx_runtime() == "gfx950"
+        and torch.cuda.get_device_properties(0).multi_processor_count == 256
+    )
+    if not band:
+        aiter.logger.info("band-stream HGEMM needs gfx950 with 256 CUs: skipped")
     for dtype in args.dtype:
-        if dtype == dtypes.bf16:
+        if band and dtype == dtypes.bf16:
             summarize(
                 "band-stream HGEMM",
                 [
@@ -1986,7 +1993,8 @@ def main():
             )
         ],
     )
-    check_band_rejects()
+    if band:
+        check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()
     check_skinny_large_weight()
