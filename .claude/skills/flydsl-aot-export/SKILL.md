@@ -28,8 +28,8 @@ Converted wrappers to copy from:
 | Module-level `@flyc.jit` with constexpr launch arguments | `kernels/gemm_a16w16_gfx950.py` (`bind_aot` under key `()`, the config in `specialization_key`) |
 | Constexprs bound by a cached `@flyc.jit` wrapper | `mxscale_preshuffle_kernels.py` (`_bound_gemm_exe`), `batched_gemm_a8w8_gfx950.py` |
 | Launcher built inside a wrapper and kept in its own dict | `kernels/mxmoe_dispatcher.py` (`bind_aot` with `make_exe`) |
-| Factory argument the cache cannot key (a tuple of dataclasses) | `kernels/mega_moe/mega_moe_stage1.py` (`_stage1_bundle_launcher`: the configs as tuples of their fields) |
-| Caller keeps the function `flyc.compile` returned, or preloads it | `kernels/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`, `_preload_compiled` of a `lazy` handle) |
+| Factory argument the cache cannot key (a dataclass) | `kernels/mega_moe/mega_moe_large_m.py` (`large_m_kernel_specs`: the config's knobs as tuples of (name, value) pairs) |
+| Caller keeps the function `flyc.compile` returned | `kernels/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`) |
 
 ## The one rule
 
