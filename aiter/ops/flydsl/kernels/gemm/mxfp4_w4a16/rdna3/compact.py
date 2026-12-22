@@ -21,8 +21,8 @@ from .common import (
     _runtime_m_output_tile,
     _slot_view,
     _word_coordinates,
+    reduce_tiny_m_partials,
 )
-from .compact_partials import reduce_tiny_m_partials
 
 
 def _create_staging_views(
@@ -125,7 +125,6 @@ def _matmul_mxfp4_repacked(
     B_DECODE_PREFETCH: fx.Constexpr = False,
     B_SCALE_REUSE4: fx.Constexpr = False,
     COMPACT_M_PARTIALS: fx.Constexpr = False,
-    GROUPED_WORDS: fx.Constexpr = False,
     HOIST_B_SCALE_GUARD: fx.Constexpr = False,
     FENCE_STAGE_LOADS: fx.Constexpr = False,
 ):
@@ -154,15 +153,6 @@ def _matmul_mxfp4_repacked(
     a_buffer = fx.rocdl.make_buffer_tensor(a, max_size=False)
     # The incoming contiguous tensors are [K/8, N, 4] and [K/32, N].
     b_packed_buffer = fx.rocdl.make_buffer_tensor(b_packed, max_size=False)
-    if fx.const_expr(GROUPED_WORDS):
-        # Recast before constructing the descriptor so its offsets name whole dwords.
-        packed_iter = fx.get_iter(b_packed)
-        u32_pointer = fx.PointerType.get(fx.Uint32.ir_type, packed_iter.memspace, 16)
-        packed_dwords = fx.make_view(
-            fx.recast_iter(u32_pointer, packed_iter), fx.make_layout((k // MX_BLOCK_K) * n * 4, 1)
-        )
-        packed_group_buffer = fx.rocdl.make_buffer_tensor(packed_dwords, max_size=False)
-        packed_group_load = fx.make_copy_atom(fx.rocdl.BufferCopy128b(RIGHT_CACHE_MODIFIER), fx.Uint32)
     b_scales_buffer = fx.rocdl.make_buffer_tensor(b_scales, max_size=False)
     c_buffer = fx.rocdl.make_buffer_tensor(c, max_size=False)
     rows = _row_extent(a, m)
@@ -486,25 +476,16 @@ def _matmul_mxfp4_repacked(
                 ] = load_b_packed_word(local_channel, first_k)
 
     def prefetch_b_for_lds(stage_first_k):
-        if fx.const_expr(GROUPED_WORDS):
-            channel = output_group_col * GROUP_TILE_N + thread_id_in_wave_group
-            group_index = (stage_first_k // MX_BLOCK_K) * n + channel
-            if fx.const_expr(HAS_N_TAIL):
-                group_index = (channel < n).select(group_index, (k // MX_BLOCK_K) * n)
-            source = fx.make_view(fx.get_iter(packed_group_buffer) + group_index * 4, fx.make_layout(4, 1))
-            fx.copy(packed_group_load, source, b_packed_staging_fragment)
-            b_scale_staging_fragment[0] = load_b_scale(thread_id_in_wave_group, stage_first_k)
-        else:
-            for slot in fx.range_constexpr(WORDS_PER_THREAD):
-                word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
-                local_channel, word_in_row = _word_coordinates(word, GROUP_TILE_N)
-                first_k = stage_first_k + word_in_row * 8
-                b_packed_staging_fragment[slot] = load_b_packed_word(local_channel, first_k)
-                if fx.const_expr(B_SCALE_REUSE4):
-                    if fx.const_expr(slot == 0):
-                        b_scale_staging_fragment[0] = load_b_scale(local_channel, first_k)
-                else:
-                    b_scale_staging_fragment[slot] = load_b_scale(local_channel, first_k)
+        for slot in fx.range_constexpr(WORDS_PER_THREAD):
+            word = slot * THREADS_PER_GROUP + thread_id_in_wave_group
+            local_channel, word_in_row = _word_coordinates(word, GROUP_TILE_N)
+            first_k = stage_first_k + word_in_row * 8
+            b_packed_staging_fragment[slot] = load_b_packed_word(local_channel, first_k)
+            if fx.const_expr(B_SCALE_REUSE4):
+                if fx.const_expr(slot == 0):
+                    b_scale_staging_fragment[0] = load_b_scale(local_channel, first_k)
+            else:
+                b_scale_staging_fragment[slot] = load_b_scale(local_channel, first_k)
 
     def load_nonempty_stage(tile_k):
         a_block_view = fx.slice(a_block_tiles, (None, None, block_row, tile_k))
@@ -700,7 +681,7 @@ def _matmul_mxfp4_repacked(
         else:
             decoded_next_b = ()
         if fx.const_expr(FENCE_STAGE_LOADS):
-            # The grouped load keeps four dwords live across the previous tile.
+            # Keep the next stage loads ahead of the current WMMA operations.
             fx.rocdl.sched_barrier(0)
         compute_stage(_lds_slot(slot_tile - 1, LDS_BUFFERS))
         if fx.const_expr(LDS_BUFFERS == 1):
@@ -883,7 +864,6 @@ def _launch_matmul_mxfp4_repacked(
     B_DECODE_PREFETCH: fx.Constexpr = False,
     B_SCALE_REUSE4: fx.Constexpr = False,
     COMPACT_M_PARTIALS: fx.Constexpr = False,
-    GROUPED_WORDS: fx.Constexpr = False,
     HOIST_B_SCALE_GUARD: fx.Constexpr = False,
     FENCE_STAGE_LOADS: fx.Constexpr = False,
 ):
@@ -926,7 +906,6 @@ def _launch_matmul_mxfp4_repacked(
         B_DECODE_PREFETCH=B_DECODE_PREFETCH,
         B_SCALE_REUSE4=B_SCALE_REUSE4,
         COMPACT_M_PARTIALS=COMPACT_M_PARTIALS,
-        GROUPED_WORDS=GROUPED_WORDS,
         HOIST_B_SCALE_GUARD=HOIST_B_SCALE_GUARD,
         FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
     ).launch(

@@ -13,17 +13,22 @@ prepared = prepare_gemm_mxfp4_w4a16_weight(weight, scale)
 output = flydsl_gemm_mxfp4_w4a16(activations, prepared)
 ```
 
+For K divisible by 32, all four kernel families share one prepared layout.
+The packed E2M1 bytes have shape `[K/8, N, 4]` and the E8M0 scales have
+shape `[K/32, N]`. Reuse the same prepared weight as M changes between
+decode and prefill.
+
 ## Schedule selection
 
-`select_mxfp4_w4a16_config` uses M, N, K, packing, architecture and CU count.
+`select_mxfp4_w4a16_config` uses M, N, K, architecture and CU count.
 It validates and caches the selected schedule. The first call can compile
 a kernel. Warm up the operation before capturing a graph.
 
 | Kernel family | Source under `rdna3/` | Typical use |
 | --- | --- | --- |
 | Dot2 | `dot2.py` | Small-M decode with BF16 pairs and FP32 accumulation |
-| General | `repacked.py` | Narrow outputs, split-K reductions and cache-aware decode |
-| Compact | `scale_reuse4_repacked.py` | Four packed words per scale, with optional compact split-K partials |
+| General | `general.py` | Narrow outputs, split-K reductions and cache-aware decode |
+| Compact | `compact.py` | Four packed words per scale, with optional compact split-K partials |
 | Pipeline | `pipeline.py` | Larger prefills with prefetched weights and scale reuse |
 
 The dot2 kernel handles selected word-major shapes with one to eight rows.
@@ -35,8 +40,9 @@ shares activation loads. The waves reduce FP32 partials in LDS before a
 single BF16 store per output. No global reduction workspace is needed.
 
 Dot2 specializes on the exact row count in every `runtime_m` mode. The
-three WMMA families handle the remaining shapes. Grouped weights keep
-their compact WMMA schedule where supported.
+three WMMA families handle the remaining shapes. The WMMA launchers in
+`dispatch.py` also route checkpoint-order weights to `compat.py`. Shared
+decoding and split-K reduction helpers live in `common.py`.
 
 At M=64–128, the selector uses the output grid and K length to choose the
 number of waves per tile and whether to split K. Selected schedules check

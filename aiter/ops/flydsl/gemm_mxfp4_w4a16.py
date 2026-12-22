@@ -20,14 +20,13 @@ from .gemm_mxfp4_w4a16_config import (
     select_mxfp4_w4a16_config,
     validate_config,
 )
-from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
-from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import launch_dot2
-from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16 import (
-    MX_BLOCK_K,
+from .kernels.gemm.mxfp4_w4a16.rdna3.common import MX_BLOCK_K, RUNTIME_M
+from .kernels.gemm.mxfp4_w4a16.rdna3.dispatch import (
     launch_compact,
     launch_mxfp4_w4a16,
     launch_pipeline,
 )
+from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import launch_dot2
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -51,11 +50,10 @@ class PreparedMXFP4Weight:
     n: int
     k: int
     split_nibbles: bool = False
-    grouped_words: bool = False
 
 
 def prepare_gemm_mxfp4_w4a16_weight(
-    weight: torch.Tensor, scale: torch.Tensor, *, grouped_words: bool = False
+    weight: torch.Tensor, scale: torch.Tensor
 ) -> PreparedMXFP4Weight:
     """Repack checkpoint E2M1 bytes [N, K/2] and E8M0 scales [N, ceil(K/32)]."""
     if weight.ndim != 2 or scale.ndim != 2:
@@ -79,19 +77,14 @@ def prepare_gemm_mxfp4_w4a16_weight(
         weight = pad(weight, (0, -packed_k % 4))
     words = weight.reshape(n, word_count, 4)
     split_nibbles = k % MX_BLOCK_K == 0
-    if grouped_words and not split_nibbles:
-        raise ValueError("Grouped words require complete MXFP4 scale blocks")
     if split_nibbles:
         words = _split_nibble_words(words)
-    if grouped_words:
-        words = words.reshape(n, k // MX_BLOCK_K, MX_BLOCK_K // 2)
     return PreparedMXFP4Weight(
         words.transpose(0, 1).clone(memory_format=torch.contiguous_format),
         scale.T.clone(memory_format=torch.contiguous_format),
         n,
         k,
         split_nibbles=split_nibbles,
-        grouped_words=grouped_words,
     )
 
 
@@ -152,9 +145,9 @@ def _launch_rows(m, n, k, config, mode):
     return RUNTIME_M if mode else m
 
 
-def _select_launch(config, legacy_packed, split_nibbles, grouped_words, stream):
+def _select_launch(config, legacy_packed, split_nibbles, stream):
     if config.family == "dot2":
-        if not split_nibbles or grouped_words:
+        if not split_nibbles:
             raise ValueError("dot2 requires word-major split-nibble weights")
         return launch_dot2, (stream,)
     launch = launch_mxfp4_w4a16
@@ -180,7 +173,7 @@ def _select_launch(config, legacy_packed, split_nibbles, grouped_words, stream):
         launch = launch_compact
         launch_tail += (
             config.b_decode_prefetch, True, config.compact_m_partials,
-            grouped_words, config.hoist_b_scale_guard, config.fence_stage_loads,
+            config.hoist_b_scale_guard, config.fence_stage_loads,
         )
     else:
         compact_mode = 2 if config.vector_m_partials else (3 if config.compact_m_partials else 0)
@@ -227,15 +220,9 @@ def flydsl_gemm_mxfp4_w4a16(
         )
     legacy_packed = prepared.packed.ndim == 1
     split_nibbles = prepared.split_nibbles
-    grouped_words = prepared.grouped_words
-    if grouped_words and (not split_nibbles or k % MX_BLOCK_K or prepared.packed.data_ptr() % 16):
-        raise ValueError("Grouped words require aligned split-nibble storage in complete scale blocks")
     if split_nibbles and legacy_packed:
         raise ValueError("Split-nibble weights require word-major storage")
-    if grouped_words:
-        packed_shape = (k // MX_BLOCK_K, n, MX_BLOCK_K // 2)
-    else:
-        packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
+    packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
     for tensor, shape in (
         (prepared.packed, packed_shape),
         (prepared.scales, ((k + MX_BLOCK_K - 1) // MX_BLOCK_K, n)),
@@ -271,9 +258,7 @@ def flydsl_gemm_mxfp4_w4a16(
         if config is None:
             cu_count = get_cu_num_device(a.device.index)
             if split_nibbles:
-                config = select_mxfp4_w4a16_config(
-                    arch, *shape, cu_count, grouped_words=grouped_words
-                )
+                config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
                 if runtime_m is None:
                     runtime_m = "tiles"
             else:
@@ -282,12 +267,6 @@ def flydsl_gemm_mxfp4_w4a16(
             validate_config(config, shape)
         else:
             raise TypeError("config must be an MXFP4W4A16Config")
-        if grouped_words and (
-            not config.b_scale_reuse4 or config.b_decode_scale_reuse
-            or config.b_channel_owner or config.last_split_partial_bypass
-            or config.b_decode_interleave or config.column_shift_per_row
-        ):
-            raise ValueError("Grouped words require the general four-word B scale reuse schedule")
         if config.hoist_b_scale_guard and not split_nibbles and not config.b_channel_owner:
             raise ValueError("The scale lookup needs split-nibble weights")
         if config.right_cache_hot_stages and not split_nibbles:
@@ -316,7 +295,7 @@ def flydsl_gemm_mxfp4_w4a16(
 
         # The validated tensors have fixed dtype, rank and layout for this key.
         launch, launch_tail = _select_launch(
-            config, legacy_packed, split_nibbles, grouped_words, current_stream_arg(a.device)
+            config, legacy_packed, split_nibbles, current_stream_arg(a.device)
         )
         row_segments = ()
         if config.split_m_tail:
@@ -357,7 +336,7 @@ def flydsl_gemm_mxfp4_w4a16(
                     *sub_shape,
                     *row_config.kernel_args(),
                     *launch_tail,
-                    specialization_key=(a.device, key_shape, row_config, legacy_packed, split_nibbles, grouped_words, suffix),
+                    specialization_key=(a.device, key_shape, row_config, legacy_packed, split_nibbles, suffix),
                 )
         else:
             launch_shape = (_launch_rows(m, n, k, config, row_mode), n, k)
@@ -372,9 +351,7 @@ def flydsl_gemm_mxfp4_w4a16(
                 *launch_shape,
                 *config.kernel_args(),
                 *launch_tail,
-                specialization_key=(
-                    a.device, launch_shape, config, legacy_packed, split_nibbles, grouped_words,
-                ),
+                specialization_key=(a.device, launch_shape, config, legacy_packed, split_nibbles),
             )
     if supplied_out:
         torch.autograd.graph.increment_version(out)

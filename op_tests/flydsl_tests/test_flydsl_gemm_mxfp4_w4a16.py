@@ -105,8 +105,6 @@ def test_short_prefill_grid_boundaries():
     for n, waves in [(16352, 4), (16384, 7), (17888, 7), (17920, 4)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 112, n, 5120, 40)
         assert cfg.waves_per_group_m == waves
-    grouped = select_mxfp4_w4a16_config("gfx1151", 112, 14336, 5120, 40, grouped_words=True)
-    assert grouped.family == "compact"
 
 
 def test_prefill_k_partitions():
@@ -161,8 +159,6 @@ def test_dot2_boundaries():
     for shape in [(9, 96, 5120), (9, 5120, 6144), (1, 96, 5152), (1, 5120, 6176),
                   (1, 5120, 17408), (2, 14336, 5120), (4, 16384, 5120), (8, 34816, 5120)]:
         assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).family != "dot2"
-    grouped = select_mxfp4_w4a16_config("gfx1151", 1, 5120, 6144, 40, grouped_words=True)
-    assert grouped.family == "compact"
 
 
 def test_narrow_workgroup_split_limits():
@@ -337,19 +333,17 @@ def test_scale_bytes(m, n, k, index):
 
 
 @_GFX1151
-def test_dot2_grouped_weights_keep_compact_schedule():
-    m, n, k = 2, 5120, 1024
-    a, prepared, reference = _inputs(m, n, k)
-    grouped = replace(
-        prepared,
-        packed=prepared.packed.view(k // 32, 4, n, 4).transpose(1, 2).reshape(k // 32, n, 16),
-        grouped_words=True,
-    )
-    actual = flydsl_gemm_mxfp4_w4a16(a, grouped)
-    torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
-    config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-    with pytest.raises(ValueError, match="Grouped words"):
-        flydsl_gemm_mxfp4_w4a16(a, grouped, config=config)
+def test_one_prepared_weight_across_families():
+    n, k = 5120, 6144
+    a, prepared, reference = _inputs(144, n, k)
+    assert prepared.packed.shape == (k // 8, n, 4)
+    assert prepared.scales.shape == (k // 32, n)
+    families = set()
+    for m in (1, 16, 112, 144):
+        families.add(select_mxfp4_w4a16_config("gfx1151", m, n, k, 40).family)
+        actual = flydsl_gemm_mxfp4_w4a16(a[:m], prepared)
+        torch.testing.assert_close(actual, reference[:m], rtol=0.016, atol=0.03125)
+    assert families == {"dot2", "general", "compact", "pipeline"}
 
 
 @_GFX1151
@@ -481,7 +475,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         flydsl_gemm_mxfp4_w4a16(a[:m], prepared, out=out, **options)
         torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
         kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
-        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles, False)
+        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles)
         handle = launch_mxfp4_w4a16._cf_by_specialization[key]
         assert handle is compiled.setdefault(kernel_rows, handle)
         graph = torch.cuda.CUDAGraph()
@@ -743,19 +737,19 @@ def test_legacy_prepared_layout(left_in_registers, right_in_registers):
 
 def test_selected_kernel_families():
     from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch, launch_dot2
-    from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16
+    from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import dispatch
 
     launches = {
         "dot2": launch_dot2,
-        "general": mxfp4_w4a16.launch_mxfp4_w4a16,
-        "compact": mxfp4_w4a16.launch_compact,
-        "pipeline": mxfp4_w4a16.launch_pipeline,
+        "general": dispatch.launch_mxfp4_w4a16,
+        "compact": dispatch.launch_compact,
+        "pipeline": dispatch.launch_pipeline,
     }
     seen = set()
     for n, k in _QWEN_PROJECTIONS:
         for m in _ROWS:
             config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-            launch, _ = _select_launch(config, False, True, False, None)
+            launch, _ = _select_launch(config, False, True, None)
             assert launch is launches[config.family]
             seen.add(config.family)
     assert seen == set(launches)

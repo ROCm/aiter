@@ -26,8 +26,8 @@ from .common import (
     _slot_view,
     _tail_segments,
     _word_coordinates,
+    reduce_tiny_m_partials,
 )
-from .compact_partials import reduce_tiny_m_partials
 
 
 def _checked_bf16_tables(scale, select_bias):

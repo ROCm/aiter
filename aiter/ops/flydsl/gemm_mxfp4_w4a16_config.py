@@ -675,7 +675,7 @@ def _partial_grid_config(m, n, k, cu_count):
     )
 
 
-def _prefill_config(m, n, k, cu_count, grouped_words):
+def _prefill_config(m, n, k, cu_count):
     wide = n >= 256 * cu_count
     long_k = k >= 2 * n
     swizzle = "padding_swizzle"
@@ -687,7 +687,7 @@ def _prefill_config(m, n, k, cu_count, grouped_words):
         blocks = _ceildiv(n, 64)
         staged_capacity = 9 * cu_count // 2
         fewer_batches = _ceildiv(blocks, 6 * cu_count) < _ceildiv(blocks, staged_capacity)
-        if wide and not grouped_words and (
+        if wide and (
             n <= 384 * cu_count or (blocks > 5 * cu_count and fewer_batches)
         ):
             return _short_row_config(m, n, k, cu_count)
@@ -831,16 +831,16 @@ def _prefill_config(m, n, k, cu_count, grouped_words):
 
 @lru_cache(maxsize=256)
 def select_mxfp4_w4a16_config(
-    arch: str, m: int, n: int, k: int, cu_count: int, *, grouped_words: bool = False
+    arch: str, m: int, n: int, k: int, cu_count: int
 ) -> MXFP4W4A16Config:
-    """Choose a legal dot2 or WMMA schedule from the geometry and packed layout."""
+    """Choose a legal dot2 or WMMA schedule from the geometry and CU count."""
     if arch not in SUPPORTED_ARCHS:
         raise ValueError(f"Unsupported MXFP4 W4A16 target {arch!r}")
     if min(m, n, k, cu_count) < 1:
         raise ValueError("M, N, K and the compute-unit count must be positive")
     if k % 32 or k < 1024 or n % 32 or (128 < n < 128 * cu_count):
         return _heuristic_config(m, n, k, cu_count)
-    if m <= 8 and not grouped_words:
+    if m <= 8:
         dot2 = _small_m_dot2(m, n, k, cu_count)
         if dot2 is not None:
             return validate_config(dot2, (m, n, k))
@@ -849,5 +849,5 @@ def select_mxfp4_w4a16_config(
     elif m <= 64:
         config = _decode_config(m, n, k, cu_count)
     else:
-        config = _prefill_config(m, n, k, cu_count, grouped_words)
+        config = _prefill_config(m, n, k, cu_count)
     return validate_config(config, (m, n, k))
