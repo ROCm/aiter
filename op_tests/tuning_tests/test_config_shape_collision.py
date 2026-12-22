@@ -473,6 +473,12 @@ class TestConfigShapeCollision(unittest.TestCase):
     def test_bf16(self):
         self._check_family("AITER_CONFIG_GEMM_BF16", "bf16_tuned_gemm")
 
+    def test_flydsl_gfx942(self):
+        self._check_family(
+            "AITER_CONFIG_FLYDSL_GEMM_A16W16_GFX942",
+            "flydsl_gemm_a16w16_gfx942_tuned",
+        )
+
     def test_conv3d_bf16(self):
         self._check_family("AITER_CONFIG_CONV3D_BF16", "bf16_tuned_conv3d")
 
