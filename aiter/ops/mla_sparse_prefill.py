@@ -43,6 +43,13 @@ from .mla_sparse_prefill_v41_asm import (
     _V41_ASM_ROPE_DTYPE,
     _asm_sparse_prefill_v41,
 )
+from .mla_sparse_v41_fp8kv_gfx942 import (
+    mla_sparse_v41_fp8kv_gfx942_applies,
+    mla_sparse_v41_fp8kv_gfx942_num_splits,
+    mla_sparse_v41_fp8kv_gfx942_supported,
+    mla_sparse_v41_fp8kv_split_partials_gfx942,
+    warm_up_mla_sparse_v41_fp8kv_gfx942,
+)
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd,
     opus_mla_v4_prefill_a8w8_gfx1250_fwd,
@@ -1569,4 +1576,9 @@ __all__ = [
     "mla_sparse_prefill_v4",
     "mla_sparse_prefill_v41",
     "mla_sparse_prefill_v41_fused",
+    "mla_sparse_v41_fp8kv_gfx942_applies",
+    "mla_sparse_v41_fp8kv_gfx942_num_splits",
+    "mla_sparse_v41_fp8kv_gfx942_supported",
+    "mla_sparse_v41_fp8kv_split_partials_gfx942",
+    "warm_up_mla_sparse_v41_fp8kv_gfx942",
 ]
