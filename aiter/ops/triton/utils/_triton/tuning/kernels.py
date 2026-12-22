@@ -1158,10 +1158,15 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
             return True  # Triton's largest tensor
         if config["REGISTER_STORE"] == 0 and cta_n * c_bytes > 1024:
             return True  # the TDM store: a C row must fit the 1 KB LDS pad interval
-        # LDS of one CTA: the A tiles (16 bytes of pad per row), the B tiles and one
-        # B-scale slab of the cluster tile.
+        # LDS of one CTA: the A tiles (16 bytes of pad per row), the B tiles, one B-scale
+        # slab of the cluster tile and one A-scale slab. Only transposed x_scales use the
+        # A-scale slab (up to 32 KiB, else the kernel reads them from memory), but they
+        # share this config.
         k_groups = max(1, k_tiles * block_k // 128)
-        scale_bytes = max(1, block_n // 128) * (1 << (k_groups - 1).bit_length())
+        scale_cols = 1 << (k_groups - 1).bit_length()
+        scale_bytes = max(1, block_n // 128) * scale_cols
+        if k_groups * cta_m <= 32768:
+            scale_bytes += scale_cols * cta_m
         lds_bytes = (
             num_buffers * (cta_m + cta_n) * block_k
             + (num_buffers * cta_m - 1) * 16
