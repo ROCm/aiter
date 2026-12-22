@@ -260,6 +260,70 @@ def test_muse_spark_large_m_specs(world):
         assert dict(c_norm)["post_norm"] and dict(c_norm)["post_norm_zero_centered"]
 
 
+@pytest.mark.parametrize("inter_dim", (2048, 4096))
+def test_ergo_large_m_bf16_rows_specs(inter_dim):
+    """Ergo's large-input tune builds with BF16 combine rows and the per-expert post-norm at every capacity and
+    bucket, and its buckets share one runtime."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_bf16_wire,
+        large_m_post_norm,
+        large_m_runtime_knobs,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    shape = {
+        "world_size": 8,
+        "experts_per_rank": 32,
+        "model_dim": 8192,
+        "inter_dim": inter_dim,
+    }
+    mtprs = [m for m in LARGE_M_MTPRS if large_m_layout_mtpr(m, **shape)]
+    assert 1024 in mtprs
+    for mtpr in mtprs:
+        num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
+            world_size=8,
+            model_dim=8192,
+            inter_dim=inter_dim,
+            experts=256,
+            topk=8,
+            max_tok_per_rank=mtpr,
+        )
+        configs = [
+            large_m_post_norm(
+                large_m_bf16_wire(
+                    select_fused_config(
+                        b, mtpr, **shape, topk=8, quant="a8w4", combine_wire="bf16"
+                    )
+                )
+            )
+            for b in large_m_buckets(mtpr)
+        ]
+        assert len({large_m_runtime_knobs(c) for c in configs}) == 1, mtpr
+        for config in configs:
+            assert config.gemm1_knobs.dedup_rows, (mtpr, config)
+            # Four combine waves a token: the per-expert norm's waves add their parts' sums of squares.
+            assert config.gemm2_knobs.comb_split == 4, (mtpr, config)
+            for per_expert in (True, False):
+                _, c_spec = large_m_kernel_specs(
+                    config,
+                    model_dim=8192,
+                    inter_dim=inter_dim,
+                    topk=8,
+                    npes=8,
+                    mtpr=mtpr,
+                    experts_per_rank=32,
+                    num_valid_max=num_valid_max,
+                    post_norm=True,
+                    post_norm_per_expert=per_expert,
+                )
+                c = dict(c_spec)
+                assert c["split"] == 4 and not c["blockwise"], (mtpr, per_expert)
+                assert c.get("post_norm_per_expert", False) == per_expert
+
+
 def _w1_scale_kinds():
     """W1 and scale tensors as their AITER shuffles leave them."""
     import torch

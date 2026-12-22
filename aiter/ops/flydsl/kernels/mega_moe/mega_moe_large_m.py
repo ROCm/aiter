@@ -3837,6 +3837,12 @@ def compile_mega_moe_large_m(
     else:
         ctl_byte_off = n_scale_bytes
         assert not G2_SKIP_PAD or G2_CLASS_BYTE + G2_CLASS_N <= n_scale_bytes
+    # A column-split per-expert norm: each wave's sums of squares over its part of the row, an f32 a route, in the
+    # control words.
+    _cf = dict(fused_combine)
+    C_PE_SPLIT = int(_cf.get("split", 1)) > 1 and bool(_cf.get("post_norm_per_expert", False))
+    CTL_CNORM = ctl_words
+    ctl_words += NUM_WAVES * int(_cf["topk"]) if C_PE_SPLIT else 0
     a_scale_bytes = ctl_byte_off + ctl_words * 4
     if lds_pool_bytes + a_scale_bytes > lds_max:
         raise ValueError(f"large-input kernel LDS: pool {lds_pool_bytes} + A-scale {a_scale_bytes} B > {lds_max} B")
@@ -3889,7 +3895,7 @@ def compile_mega_moe_large_m(
     assert C_BLOCKWISE or not C_ROUTE_I8
     # post_norm: out = sum_k w_k * rms_norm(g * y_k) (+ the shared expert's row under shared_add); GEMM2 rows y_k
     # arrive unweighted (FP8 or BF16), each route on its own row: every wave of a split token takes the RMS of the
-    # whole row.
+    # whole row (per expert: the token's split waves add their parts' sums of squares through LDS, C_PE_SPLIT).
     C_NORM = bool(_c.get("post_norm", False))
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
     assert not (C_NORM and RET_MERGE)
@@ -4027,13 +4033,16 @@ def compile_mega_moe_large_m(
         return Vec(buffer_load(c_gain_rsrc, c_eid * fx.Int32(model_dim) + c_ec * fx.Int32(4), vec_width=4,
             dtype=T.i32)).bitcast(fx.Float32)
 
-    def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
+    def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps, c_col0=0,
+                      c_red=None, c_wave=None):
         # Each route's coefficient over its whole row (row-base resources, whatever part of it the wave combines);
         # 0 for an invalid slot, whose weight may be NaN. Per expert: (1 / rms, w) a slot, the gain and the weight
-        # applied after the route's BF16 rounding.
+        # applied after the route's BF16 rounding. C_PE_SPLIT: the wave sums its own columns (from c_col0) and adds
+        # its token's other waves' sums through the LDS words at c_red.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
-        for j in range_constexpr(C_N_I32 // 64):
-            c_ec = c_lane + fx.Int32(j * 64)
+        c_row_col0 = c_col0 if C_PE_SPLIT else fx.Int32(0)
+        for j in range_constexpr(C_SPAN // 64 if C_PE_SPLIT else C_N_I32 // 64):
+            c_ec = c_row_col0 + c_lane + fx.Int32(j * 64)
             words = []
             sc_raw = []
             for c_k in range_constexpr(C_TOPK):
@@ -4056,11 +4065,29 @@ def compile_mega_moe_large_m(
                 zz = z * z
                 # The row's sum of squares adds lanes of one register pair: unpacked adds (_f32_add), same order.
                 sumsq[c_k] = _f32_add(sumsq[c_k], _f32_add(_f32_add(zz[0], zz[1]), _f32_add(zz[2], zz[3])))
-        coefs = []
+        sums = []
         for c_k in range_constexpr(C_TOPK):
             s = sumsq[c_k]
             for sh in range_constexpr(6):
                 s = s + s.shuffle_xor(32 >> sh, 64)
+            sums.append(s)
+        if const_expr(C_PE_SPLIT):
+            # The token's split waves' partials (every wave of the workgroup gets here: one barrier). Every lane
+            # holds the reduced sum and stores it.
+            for c_k in range_constexpr(C_TOPK):
+                fx.ptr_store(Vec.from_elements([sums[c_k]], fx.Float32),
+                    c_red + (c_wave * fx.Int32(C_TOPK) + fx.Int32(c_k)))
+            fx.barrier()
+            c_w0 = (c_wave // fx.Int32(C_SPLIT)) * fx.Int32(C_SPLIT)
+            for c_k in range_constexpr(C_TOPK):
+                t = fx.Float32(0.0)
+                for p in range_constexpr(C_SPLIT):
+                    slot = c_red + ((c_w0 + fx.Int32(p)) * fx.Int32(C_TOPK) + fx.Int32(c_k))
+                    t = t + Vec(fx.make_view(slot, fx.make_layout(1, 1)).load())[0]
+                sums[c_k] = t
+        coefs = []
+        for c_k in range_constexpr(C_TOPK):
+            s = sums[c_k]
             w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
             rs = fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
             if const_expr(C_NORM_PE):
@@ -6128,7 +6155,12 @@ def compile_mega_moe_large_m(
             c_tok = c_claim_b * fx.Int32(NUM_WAVES) + c_wave
             if const_expr(C_SPLIT > 1):
                 c_tok = c_claim_b * fx.Int32(C_TOK_PER_BLOCK) + c_wave // fx.Int32(C_SPLIT)
-            if (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
+            c_live = c_tok < c_cur_tok
+            if const_expr(C_PE_SPLIT):
+                # Block-uniform (the norm's barrier): a wave past the last token redoes it, storing the same values.
+                c_live = c_claim_b < c_blocks
+                c_tok = (c_tok < c_cur_tok).select(c_tok, c_cur_tok - fx.Int32(1))
+            if (c_claim_b < c_blocks) & c_live:
                 c_row0 = c_comb_inp + fx.Int64(c_tok * fx.Int32(C_TOPK)) * fx.Int64(c_row_nbytes)
                 c_rsrcs = []
                 c_srsrcs = []
@@ -6175,7 +6207,10 @@ def compile_mega_moe_large_m(
                 if const_expr(C_NORM):
                     c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
                     c_norm = (
-                        _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps),
+                        _c_norm_coefs(
+                            c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps, c_col0,
+                            fx.recast_iter(fx.Float32, a_scale_lds.ptr) + (ctl_byte_off // 4 + CTL_CNORM), c_wave,
+                        ),
                         c_gain_rsrc,
                     )
                     if const_expr(C_NORM_PE):
