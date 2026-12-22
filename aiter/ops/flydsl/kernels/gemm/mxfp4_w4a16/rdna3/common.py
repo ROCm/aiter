@@ -22,7 +22,7 @@ def _row_extent(a, m):
     return fx.Int32(fx.get_scalar(a.shape[0])) if m == RUNTIME_M else m
 
 
-def _runtime_m_output_tile(tile, rows, columns, group_m, serpentine=False):
+def _runtime_m_output_tile(tile, rows, columns, group_m):
     group = tile // (group_m * columns)
     local = tile % (group_m * columns)
     if group_m == 1:
@@ -33,8 +33,6 @@ def _runtime_m_output_tile(tile, rows, columns, group_m, serpentine=False):
         width = (remaining < group_m).select(remaining, fx.Int32(group_m))
         row = first_row + local % width
         column = local // width
-    if serpentine:
-        column = ((group % 2) != 0).select(fx.Int32(columns - 1) - column, column)
     return row, column
 
 
@@ -59,6 +57,75 @@ def _copy_valid_columns(atom, source, destination, coordinates, extent, width):
                 valid = column + width <= extent
                 predicate[(x, y, z)] = valid
     fx.copy(atom, source, destination, pred=predicate)
+
+
+def _make_b_loaders(b_packed_buffer, b_scales_buffer, output_group_col, n, k, config):
+    """Build word and scale loads with the same channel mapping and N-tail guard."""
+    GROUP_TILE_N = config.group_tile_n
+    HAS_N_TAIL = n % (GROUP_TILE_N * config.wave_groups_n) != 0
+    b_thread_layout = fx.make_layout((GROUP_TILE_N, 1), (1, 0))
+    b_packed_load = fx.make_copy_atom(
+        fx.rocdl.BufferCopy32b(config.right_cache_modifier), fx.Uint8
+    )
+    packed_value_layout = fx.make_layout((1, 4), (1, 1))
+    packed_copy_tile, packed_copy_tv = fx.make_layout_tv(
+        b_thread_layout, packed_value_layout
+    )
+    b_packed_copy = fx.make_tiled_copy(b_packed_load, packed_copy_tv, packed_copy_tile)
+    b_scale_load = fx.make_copy_atom(
+        fx.rocdl.BufferCopy8b(config.right_cache_modifier), fx.Uint8
+    )
+    scale_value_layout = fx.make_layout((1, 1), (1, 1))
+    scale_copy_tile, scale_copy_tv = fx.make_layout_tv(
+        b_thread_layout, scale_value_layout
+    )
+    b_scale_copy = fx.make_tiled_copy(b_scale_load, scale_copy_tv, scale_copy_tile)
+    if fx.const_expr(config.right_cache_hot_stages):
+        b_packed_hot_load = fx.make_copy_atom(fx.rocdl.BufferCopy32b(2), fx.Uint8)
+        b_scale_hot_load = fx.make_copy_atom(fx.rocdl.BufferCopy8b(2), fx.Uint8)
+
+    def b_word_tile(buffer, local_channel, first_k, group_k, copy_bytes):
+        first_channel = output_group_col * GROUP_TILE_N
+        start = ((first_k // group_k) * n + first_channel) * copy_bytes
+        if fx.const_expr(HAS_N_TAIL):
+            # A channel past N would otherwise read the next K group's bytes.
+            start = (first_channel + local_channel < n).select(
+                start, (k // group_k) * n * copy_bytes
+            )
+        return fx.make_view(
+            fx.get_iter(buffer) + start,
+            fx.make_layout((GROUP_TILE_N, copy_bytes), (copy_bytes, 1)),
+        )
+
+    def load_b_packed_word(local_channel, first_k, hot_b=False):
+        packed_group_view = b_word_tile(b_packed_buffer, local_channel, first_k, 8, 4)
+        thread_copy = b_packed_copy.get_slice(local_channel)
+        packed_source = thread_copy.partition_S(packed_group_view)
+        packed_registers = fx.make_fragment_like(packed_source)
+        if fx.const_expr(hot_b):
+            fx.copy(b_packed_hot_load, packed_source, packed_registers)
+        else:
+            fx.copy(b_packed_load, packed_source, packed_registers)
+        word = fx.Uint32(0)
+        for byte_slot in fx.range_constexpr(4):
+            byte = fx.Uint8(packed_registers[byte_slot]).to(fx.Uint32)
+            word = word | (byte << (8 * byte_slot))
+        return word
+
+    def load_b_scale(local_channel, first_k, hot_b=False):
+        scale_group_view = b_word_tile(
+            b_scales_buffer, local_channel, first_k, MX_BLOCK_K, 1
+        )
+        thread_copy = b_scale_copy.get_slice(local_channel)
+        scale_source = thread_copy.partition_S(scale_group_view)
+        scale_register = fx.make_fragment_like(scale_source)
+        if fx.const_expr(hot_b):
+            fx.copy(b_scale_hot_load, scale_source, scale_register)
+        else:
+            fx.copy(b_scale_load, scale_source, scale_register)
+        return fx.Uint8(scale_register[0])
+
+    return load_b_packed_word, load_b_scale
 
 
 def _create_staging_views(
@@ -234,23 +301,12 @@ def _decode_bf16_word(split_word, tables):
     return Vector.from_elements([*first, *last], fx.Uint32).bitcast(fx.BFloat16)
 
 
-def _decode_mxfp4_word(split_word, scale_byte, destination):
+def _decode_mxfp4_word(split_word, scale_byte, destination, tables=None):
     normal_scale = (scale_byte >= 2) & (scale_byte <= 252)
     decode = scf.IfOp(normal_scale.ir_value(), [], has_else=True)
     with ir.InsertionPoint(decode.then_block):
-        destination.store(_decode_bf16_word(split_word, _bf16_tables(scale_byte)))
-        scf.yield_([])
-    with ir.InsertionPoint(decode.else_block):
-        values = _decode_edge_word(split_word, scale_byte)
-        for value_id in fx.range_constexpr(8):
-            destination[value_id] = values[value_id]
-        scf.yield_([])
-
-
-def _decode_mxfp4_word_with_tables(split_word, scale_byte, destination, tables):
-    normal_scale = (scale_byte >= 2) & (scale_byte <= 252)
-    decode = scf.IfOp(normal_scale.ir_value(), [], has_else=True)
-    with ir.InsertionPoint(decode.then_block):
+        if tables is None:
+            tables = _bf16_tables(scale_byte)
         destination.store(_decode_bf16_word(split_word, tables))
         scf.yield_([])
     with ir.InsertionPoint(decode.else_block):
@@ -307,3 +363,127 @@ def reduce_tiny_m_partials(
             scf.yield_([])
     else:
         reduce()
+
+
+def _store_output(
+    c_accum, c_group_view, mma, thread_id_in_wave_group, n, config,
+    c_coordinate_tiles, block_row, block_col, group_col, output_group_col,
+):
+    """Convert a WMMA fragment to BF16 and guard the last column tile."""
+    GROUP_TILE_M = config.group_tile_m
+    GROUP_TILE_N = config.group_tile_n
+    ACCUMULATOR_VALUES = fx.size(c_accum.shape).to_py_value()
+    c_registers = fx.make_rmem_tensor(c_accum.layout, fx.BFloat16)
+    for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
+        c_registers[slot] = c_accum[slot].to(fx.BFloat16)
+    gmem_store_16b = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
+    reg2gmem_copy_plan = fx.make_tiled_copy_C(gmem_store_16b, mma)
+    reg2gmem_thread_copy = reg2gmem_copy_plan.get_slice(thread_id_in_wave_group)
+    reg2gmem_source = reg2gmem_thread_copy.retile(c_registers)
+    reg2gmem_dest = reg2gmem_thread_copy.partition_D(c_group_view)
+    if c_coordinate_tiles is not None:
+        complete_n = (output_group_col + 1) * GROUP_TILE_N <= n
+        n_tile = scf.IfOp(complete_n.ir_value(), [], has_else=True)
+        with ir.InsertionPoint(n_tile.then_block):
+            fx.copy(gmem_store_16b, reg2gmem_source, reg2gmem_dest)
+            scf.yield_([])
+        with ir.InsertionPoint(n_tile.else_block):
+            coordinate_block = fx.slice(
+                c_coordinate_tiles, (None, None, block_row, block_col)
+            )
+            coordinate_groups = fx.flat_divide(
+                coordinate_block, (GROUP_TILE_M, GROUP_TILE_N)
+            )
+            group_coordinates = fx.slice(
+                coordinate_groups, (None, None, 0, group_col)
+            )
+            output_thread_coordinates = reg2gmem_thread_copy.partition_D(
+                group_coordinates
+            )
+            _copy_valid_columns(
+                gmem_store_16b,
+                reg2gmem_source,
+                reg2gmem_dest,
+                output_thread_coordinates,
+                n,
+                1,
+            )
+            scf.yield_([])
+    else:
+        fx.copy(gmem_store_16b, reg2gmem_source, reg2gmem_dest)
+
+
+def _reduce_split_k(
+    c_accum, partials, counters, flat_group_id, split_id, thread_id_in_wave_group,
+    config, store_output, stagger_a=False,
+):
+    """Publish FP32 partials and let the last arriving peer store the sum."""
+    SPLIT_K = config.split_k
+    THREADS_PER_GROUP = config.compute_threads
+    ACCUMULATOR_VALUES = fx.size(c_accum.shape).to_py_value()
+    # Publish each thread's FP32 slots to the group's distinct split plane.
+    tile_values = config.group_tile_m * config.group_tile_n
+    thread_offset = thread_id_in_wave_group * ACCUMULATOR_VALUES
+    partial_offset = (
+        flat_group_id * SPLIT_K + split_id
+    ) * tile_values + thread_offset
+    partial_view = fx.make_view(
+        fx.get_iter(partials) + partial_offset, c_accum.layout
+    )
+    copy_128b_f32 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+    fx.copy(copy_128b_f32, c_accum, partial_view)
+    # One counter per (output tile, thread), shared by its split-K peers.
+    # AcqRel publishes this thread's stores and acquires all earlier arrivals.
+    counter_ptr = (
+        fx.get_iter(counters)
+        + flat_group_id * THREADS_PER_GROUP
+        + thread_id_in_wave_group
+    )
+    arrived = fx.atomic_add(
+        counter_ptr,
+        1,
+        ordering=fx.AtomicOrdering.AcqRel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+    )
+    last_arrival = arrived == SPLIT_K - 1
+    finalizer = scf.IfOp(last_arrival.ir_value(), [], has_else=False)
+    with ir.InsertionPoint(finalizer.then_block):
+        # No polling: only the last thread for these output slots reduces.
+        partial_registers = fx.make_fragment_like(c_accum)
+        if fx.const_expr(stagger_a and SPLIT_K == 2 and ACCUMULATOR_VALUES == 128):
+            # The last arrival still owns its contribution. Read its
+            # peer in physical register order, just as partial_view
+            # stored it. WMMA's logical M and N axes are transposed.
+            flat_c = fx.make_view(fx.get_iter(c_accum), fx.make_layout(128, 1))
+            peer = (flat_group_id * 2 + (1 - split_id)) * tile_values + thread_offset
+            for half in fx.range_constexpr(2):
+                first = half * 64
+                src = fx.make_view(fx.get_iter(partials) + peer + first, fx.make_layout(64, 1))
+                other = fx.make_rmem_tensor(64, fx.Float32)
+                fx.copy(copy_128b_f32, src, other)
+                for slot in fx.range_constexpr(64):
+                    flat_c[first + slot] = flat_c[first + slot] + other[slot]
+                # Without an instruction fence LLVM hoists both loads
+                # and spills 16 bytes per lane on gfx1151.
+                fx.rocdl.sched_barrier(0)
+        else:
+            c_accum.fill(0)
+            for part in fx.range_constexpr(SPLIT_K):
+                source_offset = (
+                    flat_group_id * SPLIT_K + part
+                ) * tile_values + thread_offset
+                partial_source = fx.make_view(
+                    fx.get_iter(partials) + source_offset, c_accum.layout
+                )
+                fx.copy(copy_128b_f32, partial_source, partial_registers)
+                for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
+                    c_accum[slot] = c_accum[slot] + partial_registers[slot]
+        store_output()
+        # Same-stream launches can reuse the workspace without a clear kernel.
+        fx.generic_store(
+            counter_ptr,
+            fx.Int32(0),
+            memory_order=fx.AtomicOrdering.Release,
+            syncscope=fx.rocdl.SyncScope.Agent,
+        )
+        scf.yield_([])

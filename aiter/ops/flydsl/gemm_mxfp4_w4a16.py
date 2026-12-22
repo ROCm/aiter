@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Literal
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
@@ -18,11 +19,10 @@ from .gemm_mxfp4_w4a16_config import (
     select_mxfp4_w4a16_config,
     validate_config,
 )
-from .kernels.gemm.mxfp4_w4a16.rdna3.common import MX_BLOCK_K, RUNTIME_M
-from .kernels.gemm.mxfp4_w4a16.rdna3.compact import launch_compact
-from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import launch_dot2
-from .kernels.gemm.mxfp4_w4a16.rdna3.general import launch_mxfp4_w4a16
-from .kernels.gemm.mxfp4_w4a16.rdna3.pipeline import launch_pipeline
+from .kernels.gemm.mxfp4_w4a16.rdna3.common import MX_BLOCK_K, RUNTIME_M, _row_extent
+from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import _gemv_mxfp4_dot2
+from .kernels.gemm.mxfp4_w4a16.rdna3.general import _matmul_general
+from .kernels.gemm.mxfp4_w4a16.rdna3.pipeline import _matmul_pipeline
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -45,7 +45,6 @@ class PreparedMXFP4Weight:
     scales: torch.Tensor
     n: int
     k: int
-    split_nibbles: bool = False
 
 
 def prepare_gemm_mxfp4_w4a16_weight(
@@ -74,7 +73,6 @@ def prepare_gemm_mxfp4_w4a16_weight(
         scale.T.clone(memory_format=torch.contiguous_format),
         n,
         k,
-        split_nibbles=True,
     )
 
 
@@ -92,7 +90,11 @@ def _allocate_workspace(device, shape, config):
         * ((n + block_n - 1) // block_n)
         * config.wave_groups_n
     )
-    partial_count = tiles * config.split_k * config.group_tile_m * config.group_tile_n
+    # Compact partials store only live row pairs. A single row uses half a wave.
+    tile_rows = config.group_tile_m
+    if config.split_k_mode == "compact":
+        tile_rows = 1 if m == 1 else 2 * ((m + 1) // 2)
+    partial_count = tiles * config.split_k * tile_rows * config.group_tile_n
     if partial_count >= 1 << 31:
         raise ValueError("Split-K workspace exceeds the 32-bit element offset limit")
     partials = torch.empty(partial_count, dtype=torch.float32, device=device)
@@ -135,12 +137,57 @@ def _launch_rows(m, n, k, config, mode):
     return RUNTIME_M if mode else m
 
 
-_LAUNCHERS = {
-    "general": launch_mxfp4_w4a16,
-    "compact": launch_compact,
-    "pipeline": launch_pipeline,
-    "dot2": launch_dot2,
+_WMMA_KERNELS = {
+    "general": _matmul_general,
+    "pipeline": _matmul_pipeline,
 }
+
+
+@flyc.jit
+def _launch_wmma(
+    a: fx.Tensor,
+    packed: fx.Tensor,
+    scales: fx.Tensor,
+    out: fx.Tensor,
+    partials,
+    counters,
+    m: fx.Constexpr,
+    n: fx.Constexpr,
+    k: fx.Constexpr,
+    config: fx.Constexpr,
+    stream: fx.Stream,
+):
+    kernel = _WMMA_KERNELS[config.family]
+    rows = _row_extent(a, m)
+    blocks_m = fx.ceildiv(rows, config.group_tile_m)
+    blocks_n = fx.ceildiv(n, config.group_tile_n * config.wave_groups_n)
+    grid_splits = 1 if config.split_k_mode == "workgroup" else config.split_k
+    local_splits = config.split_k if config.split_k_mode == "workgroup" else 1
+    kernel(a, packed, scales, out, partials, counters, m, n, k, config).launch(
+        grid=(blocks_m * blocks_n * grid_splits, 1, 1),
+        block=(config.threads * local_splits, 1, 1),
+        stream=stream,
+    )
+
+
+@flyc.jit
+def _launch_dot2(
+    a: fx.Tensor,
+    packed: fx.Tensor,
+    scales: fx.Tensor,
+    out: fx.Tensor,
+    m: fx.Constexpr,
+    n: fx.Constexpr,
+    k: fx.Constexpr,
+    config: fx.Constexpr,
+    aligned: fx.Constexpr,
+    stream: fx.Stream,
+):
+    _gemv_mxfp4_dot2(a, packed, scales, out, m, n, k, config, aligned).launch(
+        grid=(n // config.group_tile_n, 1, 1),
+        block=(32 * config.split_k, 1, 1),
+        stream=stream,
+    )
 
 
 def flydsl_gemm_mxfp4_w4a16(
@@ -175,8 +222,6 @@ def flydsl_gemm_mxfp4_w4a16(
             "K must match the prepared weight and N and K must be positive"
         )
     assert k % MX_BLOCK_K == 0, "MXFP4 requires K divisible by 32"
-    if not prepared.split_nibbles:
-        raise ValueError("Expected split-nibble weights from prepare_gemm_mxfp4_w4a16_weight")
     packed_shape = (k // 8, n, 4)
     for tensor, shape in (
         (prepared.packed, packed_shape),
@@ -221,7 +266,7 @@ def flydsl_gemm_mxfp4_w4a16(
             raise TypeError("config must be an MXFP4W4A16Config")
 
         partials, counters = fx.Empty(), fx.Empty()
-        if config.split_k > 1 and not config.split_k_in_workgroup:
+        if config.split_k > 1 and config.split_k_mode != "workgroup":
             if torch.cuda.is_current_stream_capturing():
                 # Graph-private scratch keeps replays independent of eager calls.
                 partials, counters = _allocate_workspace(a.device, shape, config)
@@ -230,7 +275,6 @@ def flydsl_gemm_mxfp4_w4a16(
                 partials, counters = _eager_workspace(a.device, current, shape, config)
 
         # The validated tensors have fixed dtype, rank and layout for this key.
-        launch = _LAUNCHERS[config.family]
         launch_stream = current_stream_arg(a.device)
         row_segments = ()
         if config.split_m_tail:
@@ -239,52 +283,46 @@ def flydsl_gemm_mxfp4_w4a16(
                 (0, main_rows, replace(config, split_m_tail=False), "main"),
                 (main_rows, m - main_rows, remainder, "m-tail"),
             )
-        use_runtime_m = (
-            runtime_m
-            and not config.compact_m_partials
-            and not config.last_split_partial_bypass
-        )
+        use_runtime_m = runtime_m and config.split_k_mode not in ("compact", "bypass")
         row_mode = runtime_m if use_runtime_m else False
         if config.family == "dot2":
             # A scalar dword load would round an odd BF16 offset down.
             # Keep the vector buffer path for unaligned contiguous views.
             aligned = a.data_ptr() % 16 == 0
             _run_compiled(
-                launch, a, prepared.packed, prepared.scales, out,
-                *shape, *config.kernel_args(), aligned, launch_stream,
+                _launch_dot2, a, prepared.packed, prepared.scales, out,
+                m, n, k, config, aligned, launch_stream,
                 specialization_key=(a.device, shape, config, aligned),
             )
         elif row_segments:
             for row_start, row_count, row_config, suffix in row_segments:
-                sub_shape = (_launch_rows(row_count, n, k, row_config, row_mode), n, k)
-                key_shape = sub_shape if use_runtime_m else shape
+                launch_m = _launch_rows(row_count, n, k, row_config, row_mode)
+                key_shape = (launch_m, n, k) if use_runtime_m else shape
                 _run_compiled(
-                    launch,
+                    _launch_wmma,
                     a[row_start : row_start + row_count],
                     prepared.packed,
                     prepared.scales,
                     out[row_start : row_start + row_count],
                     partials,
                     counters,
-                    *sub_shape,
-                    *row_config.kernel_args(),
+                    launch_m, n, k, row_config,
                     launch_stream,
                     specialization_key=(a.device, key_shape, row_config, suffix),
                 )
         else:
-            launch_shape = (_launch_rows(m, n, k, config, row_mode), n, k)
+            launch_m = _launch_rows(m, n, k, config, row_mode)
             _run_compiled(
-                launch,
+                _launch_wmma,
                 a,
                 prepared.packed,
                 prepared.scales,
                 out,
                 partials,
                 counters,
-                *launch_shape,
-                *config.kernel_args(),
+                launch_m, n, k, config,
                 launch_stream,
-                specialization_key=(a.device, launch_shape, config),
+                specialization_key=(a.device, (launch_m, n, k), config),
             )
     if supplied_out:
         torch.autograd.graph.increment_version(out)

@@ -15,11 +15,12 @@ from aiter.ops.flydsl import (
     prepare_gemm_mxfp4_w4a16_weight,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
-    _LAUNCHERS,
+    _WMMA_KERNELS,
     RUNTIME_M,
+    _allocate_workspace,
+    _launch_wmma,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
-    B_LDS_MODES,
     MXFP4W4A16Config,
     _heuristic_config,
     select_mxfp4_w4a16_config,
@@ -68,7 +69,7 @@ def test_prefill_row_coverage(m, rows):
     config = select_mxfp4_w4a16_config("gfx1151", m, 14336, 5120, 40)
     assert config.group_tile_m == rows
     assert config.split_k == 1
-    assert config.shared_b_scale_table == (m <= 96)
+    assert (config.b_decode_mode == "shared") == (m <= 96)
 
 
 @pytest.mark.parametrize("n", [14336, 16384])
@@ -90,12 +91,12 @@ def test_seven_fragment_prefill(n, k, use_short_tile):
 
 
 def test_short_prefill_grid_boundaries():
-    for n, compact in [(30720, False), (30784, True), (35808, False), (35840, True), (35904, False)]:
+    for n, four_words in [(30720, False), (30784, True), (35808, False), (35840, True), (35904, False)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 64, n, 5120, 40)
-        assert (cfg.family == "compact") == compact
+        assert (cfg.b_decode_mode == "prefetch4") == four_words
     for n, half in [(15360, False), (15392, True), (17920, True), (17952, False)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 80, n, 5120, 40)
-        assert cfg.shared_b_scale_table and (cfg.stage_k == 16) == half
+        assert cfg.b_decode_mode == "shared" and (cfg.stage_k == 16) == half
         assert cfg.hoist_b_scale_guard == half
     for n, splits in [(5760, 2), (5792, 1)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 112, n, 6144, 40)
@@ -103,6 +104,17 @@ def test_short_prefill_grid_boundaries():
     for n, waves in [(16352, 4), (16384, 7), (17888, 7), (17920, 4)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 112, n, 5120, 40)
         assert cfg.waves_per_group_m == waves
+
+
+@pytest.mark.parametrize("m,stored_rows", [(1, 1), (3, 4), (8, 8)])
+def test_tiny_split_k_workspace(m, stored_rows):
+    # K is aligned to a scale block but does not divide evenly across dot2 waves.
+    shape = (m, 5120, 1056)
+    cfg = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
+    assert cfg.family == "general" and cfg.b_decode_mode == "shared"
+    assert cfg.split_k_mode == "compact"
+    partials, _ = _allocate_workspace("cpu", shape, cfg)
+    assert partials.numel() == stored_rows * shape[1] * cfg.split_k
 
 
 def test_prefill_k_partitions():
@@ -143,12 +155,12 @@ def test_dot2_schedule(m, n, k, columns, waves):
     cfg = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
     assert cfg.family == "dot2"
     assert (cfg.group_tile_m, cfg.group_tile_n) == (m, columns)
-    assert cfg.split_k_in_workgroup and cfg.split_k == waves
+    assert cfg.split_k_mode == "workgroup" and cfg.split_k == waves
     assert cfg.lds_bytes == (waves - 1) * m * columns * 4
     for shape in [(m + 1, n, k), (m, n - 1, k), (m, n, k - 32)]:
         with pytest.raises(ValueError, match="dot2"):
             validate_config(cfg, shape)
-    for override in ({"split_k": 1}, {"left_in_registers": False}, {"b_scale_reuse4": True}):
+    for override in ({"split_k": 1}, {"left_in_registers": False}, {"b_decode_mode": "prefetch4"}):
         with pytest.raises(ValueError, match="dot2"):
             validate_config(replace(cfg, **override), (m, n, k))
 
@@ -162,7 +174,7 @@ def test_dot2_boundaries():
 def test_narrow_workgroup_split_limits():
     shape = (48, 96, 5120)
     cfg = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
-    assert cfg.split_k_in_workgroup and cfg.split_k == 16
+    assert cfg.split_k_mode == "workgroup" and cfg.split_k == 16
     assert cfg.lds_bytes == 15 * 1024
     for other in [(49, 96, 5120), (48, 64, 5120), (48, 96, 2048), (48, 96, 5152)]:
         assert select_mxfp4_w4a16_config("gfx1151", *other, 40).split_k == 8
@@ -175,7 +187,7 @@ def test_narrow_register_tiles():
     for m, rows in [(48, 16), (49, 32), (96, 32), (97, 48), (128, 48), (129, 48), (145, 32),
                     (192, 32), (193, 48), (288, 48), (289, 32)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", m, 96, 5120, 40)
-        assert cfg.split_k_in_workgroup and cfg.group_tile_m == rows
+        assert cfg.split_k_mode == "workgroup" and cfg.group_tile_m == rows
         assert cfg.right_in_registers == (m <= 288)
     for k in (4096, 5152):
         assert select_mxfp4_w4a16_config("gfx1151", 128, 96, k, 40).group_tile_m == 32
@@ -190,21 +202,27 @@ def test_deep_k_split_depends_on_grid_coverage():
 @pytest.mark.parametrize("operand,expected", [("a", 192 * 64 + 128 * 72), ("b", 192 * 72 + 128 * 64)])
 def test_xor_operand_storage(operand, expected):
     shape = (192, 14336, 5120)
-    cfg = replace(select_mxfp4_w4a16_config("gfx1151", *shape, 40), xor_lds=operand)
+    cfg = replace(select_mxfp4_w4a16_config("gfx1151", *shape, 40), lds_mode=f"xor_{operand}")
     assert validate_config(cfg, shape).lds_bytes == 2 * expected
-    for override in ({"stage_k": 32}, {"lds_buffers": 2}, {"fragment_major_lds": "b"}):
+    for side, rows in (("a", 192), ("b", 128)):
+        layout = cfg.lds_rows(rows, side)
+        if side == operand:
+            assert layout == (rows, 64, 64)
+        else:
+            assert layout == ((2, 2, 2, rows // 8), (288, 144, 72, 576), 72)
+    for override in ({"stage_k": 32}, {"lds_buffers": 2}, {"wmma_a_pipeline": True}):
         with pytest.raises(ValueError, match="XOR"):
             validate_config(replace(cfg, **override), shape)
 
 
 @pytest.mark.parametrize(
-    "shape,operand",
-    [((192, 14336, 5120), "a"), ((384, 34816, 5120), "b"),
-     ((384, 5120, 6144), ""), ((192, 5120, 17408), ""),
-     ((256, 5120, 6144), "b"), ((1024, 5120, 17408), "b")],
+    "shape,lds_mode",
+    [((192, 14336, 5120), "xor_a"), ((384, 34816, 5120), "xor_b"),
+     ((384, 5120, 6144), "swizzle"), ((192, 5120, 17408), "swizzle"),
+     ((256, 5120, 6144), "xor_b"), ((1024, 5120, 17408), "xor_b")],
 )
-def test_selected_xor_layout(shape, operand):
-    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).xor_lds == operand
+def test_selected_lds_layout(shape, lds_mode):
+    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).lds_mode == lds_mode
 
 
 def test_unknown_projection_uses_heuristic():
@@ -220,7 +238,7 @@ def test_unknown_projection_uses_heuristic():
 def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n, split):
     config = MXFP4W4A16Config(
         group_tile_n=tile_n, stage_k=stage_k, waves_per_group_n=1, wave_groups_n=groups_n,
-        split_k=split, k_unroll=2, shared_b_scale_table=True,
+        split_k=split, k_unroll=2, b_decode_mode="shared",
     )
     validate_config(config, shape)
     with pytest.raises(ValueError, match="shared B scale table"):
@@ -243,7 +261,6 @@ def test_prepare_split_nibbles():
     prepared = prepare_gemm_mxfp4_w4a16_weight(
         packed, torch.tensor([[127]], dtype=torch.uint8)
     )
-    assert prepared.split_nibbles
     assert prepared.packed.tolist() == [[[0x40, 0x51, 0x62, 0x73]]] * 4
 
 
@@ -271,6 +288,7 @@ def _inputs(m, n, k):
 @pytest.mark.parametrize(
     "m,n,k", [
         (1, 96, 5120), (23, 96, 1024), (769, 96, 1024),
+        (1, 5120, 1056), (3, 5152, 1056), (8, 5120, 1056),
         (3, 5120, 1024), (33, 5120, 1024), (257, 5120, 1024), (513, 10240, 1024),
         (47, 10240, 1024), (77, 5120, 1024), (95, 5120, 1024),
         (64, 34816, 1024), (67, 16384, 1024), (89, 14336, 1024), (99, 16384, 1024),
@@ -338,7 +356,7 @@ def test_one_prepared_weight_across_families():
         families.add(select_mxfp4_w4a16_config("gfx1151", m, n, k, 40).family)
         actual = flydsl_gemm_mxfp4_w4a16(a[:m], prepared)
         torch.testing.assert_close(actual, reference[:m], rtol=0.016, atol=0.03125)
-    assert families == {"dot2", "general", "compact", "pipeline"}
+    assert families == {"dot2", "general", "pipeline"}
 
 
 @_GFX1151
@@ -425,9 +443,8 @@ def test_split_k_graph_replays(k, lds_buffers):
     "k,schedule",
     [
         (384, {"stage_k": 64, "traversal_group_m": 3}),
-        (384, {"stage_k": 32, "b_scale_reuse4": True}),
-        (416, {"stage_k": 64, "traversal_group_m": 3, "serpentine_traversal": True,
-               "b_decode_prefetch": True, "b_decode_scale_reuse": True}),
+        (384, {"stage_k": 32, "b_decode_mode": "prefetch4"}),
+        (416, {"stage_k": 64, "traversal_group_m": 3, "b_decode_mode": "prefetch2"}),
     ],
 )
 @pytest.mark.parametrize("row_mode", (True, "tiles"))
@@ -448,7 +465,7 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
         torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
         kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
         key = (a.device, (kernel_rows, n, k), cfg)
-        handle = _LAUNCHERS[cfg.family]._cf_by_specialization[key]
+        handle = _launch_wmma._cf_by_specialization[key]
         assert handle is compiled.setdefault(kernel_rows, handle)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -476,48 +493,46 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
                     "waves_per_group_m": 2,
                     "waves_per_group_n": 4,
                     "left_in_registers": False,
-                    "b_decode_prefetch": True,
-                    "b_decode_scale_reuse": True,
-                    "b_lds_mode": "padding_swizzle",
-                    "xor_lds": operand,
+                    "b_decode_mode": "prefetch2",
+                    "lds_mode": lds_mode,
                 },
             )
-            for operand in ("a", "b")
+            for lds_mode in ("xor_a", "xor_b")
         ],
-        ((37, 93, 288), {"split_k": 4, "last_split_partial_bypass": True}),
+        ((37, 93, 288), {"split_k": 4, "split_k_mode": "bypass"}),
         (
             (517, 127, 5120),
             {
                 "stage_k": 64,
                 "split_k": 4,
                 "wave_groups_n": 2,
-                "last_split_partial_bypass": True,
+                "split_k_mode": "bypass",
             },
         ),
-        ((3, 127, 192), {"shared_b_scale_table": True, "compact_m_partials": True}),
+        ((3, 127, 192), {"b_decode_mode": "shared", "split_k_mode": "compact"}),
         (
             (5, 191, 320),
             {
                 "stage_k": 16,
                 "group_tile_n": 64,
-                "shared_b_scale_table": True,
-                "compact_m_partials": True,
+                "b_decode_mode": "shared",
+                "split_k_mode": "compact",
             },
         ),
-        ((1, 155, 224), {"wave_groups_n": 2, "compact_m_partials": True}),
+        ((1, 155, 224), {"wave_groups_n": 2, "split_k_mode": "compact"}),
         (
             (4, 67, 288),
-            {"group_tile_n": 16, "wave_groups_n": 2, "split_k": 3, "compact_m_partials": True,
+            {"group_tile_n": 16, "wave_groups_n": 2, "split_k": 3, "split_k_mode": "compact",
              "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (8, 111, 352),
-            {"group_tile_n": 16, "wave_groups_n": 4, "split_k": 5, "compact_m_partials": True,
+            {"group_tile_n": 16, "wave_groups_n": 4, "split_k": 5, "split_k_mode": "compact",
              "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (7, 273, 320),
-            {"wave_groups_n": 4, "b_scale_reuse4": True, "compact_m_partials": True},
+            {"wave_groups_n": 4, "b_decode_mode": "shared", "split_k_mode": "compact"},
         ),
         (
             (129, 77, 320),
@@ -542,8 +557,8 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
         (
             (193, 147, 320),
             {"group_tile_m": 96, "group_tile_n": 96, "waves_per_group_m": 3, "waves_per_group_n": 2,
-             "left_in_registers": False, "b_decode_prefetch": True, "b_decode_scale_reuse": True,
-             "serpentine_traversal": True, "traversal_group_m": 2, "lds_buffers": 2},
+             "left_in_registers": False, "b_decode_mode": "prefetch2",
+             "traversal_group_m": 2, "lds_buffers": 2},
         ),
         (
             (83, 109, 160),
@@ -558,27 +573,26 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
         (
             (121, 157, 320),
             {"group_tile_m": 128, "group_tile_n": 64, "waves_per_group_m": 2,
-             "shared_b_scale_table": True, "hoist_b_scale_guard": True, "fence_stage_loads": True},
+             "b_decode_mode": "shared", "hoist_b_scale_guard": True, "fence_stage_loads": True},
         ),
         (
             (109, 151, 352),
             {"group_tile_m": 112, "group_tile_n": 64, "waves_per_group_n": 2,
-             "left_in_registers": False, "b_decode_prefetch": True, "b_scale_reuse4": True},
+             "left_in_registers": False, "b_decode_mode": "prefetch4"},
         ),
-        ((17, 67, 96), {"b_decode_prefetch": True, "b_decode_scale_reuse": True}),
-        ((13, 273, 128), {"wave_groups_n": 2, "b_scale_reuse4": True, "lds_buffers": 2}),
+        ((17, 67, 96), {"b_decode_mode": "prefetch2"}),
+        ((13, 273, 128), {"b_decode_mode": "prefetch4", "lds_buffers": 2}),
         (
             (67, 155, 224),
             {
                 "group_tile_n": 128,
                 "waves_per_group_n": 4,
-                "b_decode_prefetch": True,
-                "b_scale_reuse4": True,
+                "b_decode_mode": "prefetch4",
             },
         ),
     ],
 )
-def test_general_schedule_graph_replays(shape, schedule):
+def test_wmma_schedule_graph_replays(shape, schedule):
     a, prepared, reference = _inputs(*shape)
     config = MXFP4W4A16Config(
         k_unroll=2,
@@ -600,9 +614,9 @@ def test_general_schedule_graph_replays(shape, schedule):
 
 
 @_GFX1151
-@pytest.mark.parametrize("b_lds_mode", B_LDS_MODES)
+@pytest.mark.parametrize("lds_mode", ("padding", "swizzle"))
 @pytest.mark.parametrize("k", (128, 96))
-def test_cooperative_lds_layouts(b_lds_mode, k):
+def test_cooperative_lds_layouts(lds_mode, k):
     shape = (33, 67, k)
     a, prepared, reference = _inputs(*shape)
     config = replace(
@@ -613,7 +627,7 @@ def test_cooperative_lds_layouts(b_lds_mode, k):
         waves_per_group_n=4,
         left_in_registers=False,
         split_k=2,
-        b_lds_mode=b_lds_mode,
+        lds_mode=lds_mode,
     )
     actual = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
     torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
@@ -651,7 +665,7 @@ def test_repacked_register_layouts(left_in_registers, right_in_registers):
         select_mxfp4_w4a16_config("gfx1151", *shape, 40),
         left_in_registers=left_in_registers,
         right_in_registers=right_in_registers,
-        b_lds_mode="padding_swizzle",
+        lds_mode="swizzle",
     )
     actual = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
     torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
@@ -663,7 +677,7 @@ def test_selected_kernel_families():
         for m in _ROWS:
             config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
             seen.add(config.family)
-    assert seen == set(_LAUNCHERS)
+    assert seen == set(_WMMA_KERNELS) | {"dot2"}
 
 
 @_GFX1151

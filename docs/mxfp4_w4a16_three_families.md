@@ -14,7 +14,7 @@ output = flydsl_gemm_mxfp4_w4a16(activations, prepared)
 ```
 
 K must be divisible by 32. Pass checkpoint bytes to the preparation function
-before calling the GEMM. All four kernel families share one prepared layout.
+before calling the GEMM. All three kernel families share one prepared layout.
 The packed E2M1 bytes have shape `[K/8, N, 4]` and the E8M0 scales have
 shape `[K/32, N]`. Reuse the same prepared weight as M changes between
 decode and prefill.
@@ -29,8 +29,7 @@ a kernel. Warm up the operation before capturing a graph.
 | --- | --- | --- |
 | Dot2 | `dot2.py` | Small-M decode with BF16 pairs and FP32 accumulation |
 | General | `general.py` | Narrow outputs, split-K reductions and cache-aware decode |
-| Compact | `compact.py` | Four packed words per scale, with optional compact split-K partials |
-| Pipeline | `pipeline.py` | Larger prefills with prefetched weights and scale reuse |
+| Pipeline | `pipeline.py` | Prefetched WMMA with two or four packed words per scale lookup |
 
 The dot2 kernel handles selected word-major shapes with one to eight rows.
 Each lane decodes four packed words per E8M0 scale, then uses
@@ -41,8 +40,25 @@ shares activation loads. The waves reduce FP32 partials in LDS before a
 single BF16 store per output. No global reduction workspace is needed.
 
 Dot2 specializes on the exact row count in every `runtime_m` mode. The
-three WMMA families handle the remaining shapes. The WMMA launchers live in
-`dispatch.py`. Shared decoding and split-K helpers live in `common.py`.
+two WMMA kernels share a launcher in `gemm_mxfp4_w4a16.py`. Each launch
+passes one frozen `MXFP4W4A16Config` as a compile-time argument. The
+kernels share B loads, decoding, output stores and global split-K reduction
+in `common.py`.
+
+For explicit schedules, `b_decode_mode` chooses how to decode the weights.
+General supports `standard` and `shared` scale tables. Pipeline uses
+`prefetch2` or `prefetch4` to reuse one scale lookup across two or four
+eight-weight words. Four-word prefetch requires one lane per channel and
+a K32 stage. With `wmma_a_pipeline=True`, Pipeline uses fragment-major B
+storage and overlaps the next A fragment load with the current WMMA.
+`lds_buffers` selects one or two staging buffers. When phased B caching
+is enabled, one cache phase spans `k_unroll` stages.
+
+`split_k` sets the number of partitions. `split_k_mode` selects `global`
+for ordinary FP32 partials, `workgroup` for local reduction, `compact`
+for live row pairs at M ≤ 8, or `bypass` to keep the last arrival's partial
+in registers. Compact partials use General and allocate only the required
+row slots. M=1 uses a single row.
 
 At M=64–128, the selector uses the output grid and K length to choose the
 number of waves per tile and whether to split K. Selected schedules check
@@ -59,11 +75,13 @@ K parallelism to expose. Larger inputs use staged tiles and can split off a
 smaller final row tile. The launch derives its family and options directly
 from the config.
 
-For selected K64 pipeline tiles, `xor_lds` permutes the eight 16-byte
-vectors in each row of A or decoded B. The vector index is XORed with the
-low three row bits. This removes eight BF16 padding elements per row
-on that operand and keeps vector loads aligned. The other operand keeps
-its padded row permutation.
+The `lds_mode` setting controls both staged operands. The default
+`padding` adds eight BF16 elements per row. `swizzle` also exchanges
+row bits 0 and 2. On single-buffer K64 pipeline tiles, `xor_a` or
+`xor_b` replaces the selected operand's padding and row permutation
+with an XOR of the 16-byte vector index and the low three row bits.
+The other operand keeps the padded row permutation. `lds_buffers`
+controls the number of staging buffers separately.
 
 The default prepared layout uses tile-count specialization with runtime
 row bounds where supported. Explicit configs use exact rows by default.

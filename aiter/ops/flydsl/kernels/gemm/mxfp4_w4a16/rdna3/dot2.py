@@ -47,12 +47,14 @@ def _gemv_mxfp4_dot2(
     M: fx.Constexpr,
     N: fx.Constexpr,
     K: fx.Constexpr,
-    COLUMNS: fx.Constexpr,
-    WAVES: fx.Constexpr,
-    UNROLL: fx.Constexpr,
-    CACHE: fx.Constexpr,
+    config: fx.Constexpr,
     ALIGNED: fx.Constexpr,
 ):
+    COLUMNS = config.group_tile_n
+    WAVES = config.split_k
+    UNROLL = config.k_unroll
+    CACHE = config.right_cache_modifier
+
     # Adjacent lanes read adjacent words. On narrow projections several
     # lanes in each wave own different scale blocks of the same column.
     LANES_K = 32 // COLUMNS
@@ -158,24 +160,3 @@ def _gemv_mxfp4_dot2(
                 total = total + sums[(wave * SLOTS + slot) * ACTIVE + lane]
             offset = (slot + lane // COLUMNS) * N + col
             buf_copy_store(dst, offset, total.to(fx.BFloat16), fx.BFloat16)
-
-
-@flyc.jit
-def launch_dot2(
-    a: fx.Tensor,
-    packed: fx.Tensor,
-    scales: fx.Tensor,
-    out: fx.Tensor,
-    m: fx.Constexpr,
-    n: fx.Constexpr,
-    k: fx.Constexpr,
-    columns: fx.Constexpr,
-    waves: fx.Constexpr,
-    unroll: fx.Constexpr,
-    cache: fx.Constexpr,
-    aligned: fx.Constexpr,
-    stream: fx.Stream,
-):
-    _gemv_mxfp4_dot2(
-        a, packed, scales, out, m, n, k, columns, waves, unroll, cache, aligned
-    ).launch(grid=(n // columns, 1, 1), block=(32 * waves, 1, 1), stream=stream)
