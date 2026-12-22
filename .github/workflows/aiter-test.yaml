@@ -14,19 +14,35 @@ on:
 
 concurrency:
   # Keep scheduled main runs from blocking push-triggered validation.
-  # Keep opt-in label runs from canceling normal PR validation.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name || 'default' }}
+  # Keep PR validation to one active run per PR and opt-in label.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.number && 'pr' || github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name || 'default' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  GPU_ARCH_LIST: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
-  AITER_PREBUILD_CACHE_SUFFIX: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}
+  GPU_ARCH_LIST: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
+  # A forced full build (see AITER_WHEEL_REUSE) caches its wheel under its own
+  # key, so neither it nor the tests pick up a wheel that reused main modules.
+  AITER_PREBUILD_CACHE_SUFFIX: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}${{ (vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && '-full' || '' }}
+  # A PR takes the compiled modules (aiter/jit/*.so) of the main wheel whose
+  # build inputs hash the same instead of running the prebuild; see
+  # .github/scripts/aiter_build_input_hash.py. The ci:full-build label or the
+  # repository variable AITER_CI_DISABLE_WHEEL_REUSE=true builds from source.
+  AITER_WHEEL_REUSE: ${{ github.event_name == 'pull_request' && !(vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && 'true' || 'false' }}
+  AITER_MAIN_WHEEL_INDEX: https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
+  AITER_CI_S3_STAGING: s3://framework-whls-nightlies/ci-artifacts/aiter
+  AITER_CI_S3_PUBLIC: https://rocm.frameworks-nightlies.amd.com/ci-artifacts/aiter
+
+permissions:
+  contents: read
 
 jobs:
   detect_aiter_test_scope:
     name: Detect Aiter Test Scope
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,13 +60,13 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
-          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-          HAS_MULTIGPU_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:multi-gpu') && 'true' || 'false' }}
+          HAS_MULTIGPU_LABEL: ${{ github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'ci:multi-gpu') && 'true' || 'false' }}
         run: |
           set -euo pipefail
 
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
@@ -87,7 +103,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ]; then
+          # ci:extended-test and run-ci are handled by other gates, but Aiter Test
+          # should still use normal changed-file scope instead of creating an empty run.
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:extended-test" ] && [ "${LABEL_NAME}" != "run-ci" ]; then
             if [ "${LABEL_NAME}" = "ci:mi300x" ]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
               echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
@@ -114,7 +132,17 @@ jobs:
           )
 
           run_tests=false
+          run_multigpu_tests="${HAS_MULTIGPU_LABEL}"
           reason=only_ignored_changed_files
+          for file in "${changed_files[@]}"; do
+            case "${file}" in
+              op_tests/multigpu_tests/*)
+                run_multigpu_tests=true
+                break
+                ;;
+            esac
+          done
+
           for file in "${changed_files[@]}"; do
             case "${file}" in
               .github/workflows/aiter-test.yaml)
@@ -133,7 +161,7 @@ jobs:
           done
 
           echo "run_tests=${run_tests}" >> "$GITHUB_OUTPUT"
-          echo "run_multigpu_tests=${HAS_MULTIGPU_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "run_multigpu_tests=${run_multigpu_tests}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
 
           {
@@ -141,46 +169,84 @@ jobs:
             echo
             echo "- Changed files: ${#changed_files[@]}"
             echo "- Aiter tests required: ${run_tests}"
-            echo "- Aiter multi-GPU tests required: ${HAS_MULTIGPU_LABEL}"
+            echo "- Aiter multi-GPU tests required: ${run_multigpu_tests}"
             echo "- Reason: ${reason}"
             if [ "${run_tests}" = "true" ]; then
               echo "Aiter tests are required because at least one changed file matches the Aiter test scope."
-            elif [ "${HAS_MULTIGPU_LABEL}" = "true" ]; then
-              echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present."
+            elif [ "${run_multigpu_tests}" = "true" ]; then
+              echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present or op_tests/multigpu_tests/** changed."
             else
               echo "Aiter tests are not required for this pull request."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  ci-gate:
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
+    uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+        .github/actionlint.yaml
+        .github/scripts/aiter_revert_fast.py
+        .github/scripts/sglang_downstream.py
+        .claude/*
+        op_tests/windows/*
+      duplicate-job-patterns: |
+        build_aiter_wheels
+        Build Aiter wheel
+        Standard Tests (1 GPU)
+        Standard Test Results
+
   ci_config:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: detect_aiter_test_scope
-    uses: ./.github/workflows/ci-config.yaml
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate]
+    uses: ./.github/workflows/ci-config.yaml # zizmor: ignore[self-repository]
 
   check-signal:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: detect_aiter_test_scope
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_SIGNAL_EVENT_NAME: ${{ github.event.pull_request && 'pull_request' || github.event_name }}
+          CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
+          CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
+    # The arch expression mirrors GPU_ARCH_LIST; job names cannot read env.
+    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
     runs-on: ${{ matrix.build_enabled && 'build-only-aiter' || 'ubuntu-latest' }}
-    needs: [detect_aiter_test_scope, check-signal, ci_config]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, ci_config]
     permissions:
       id-token: write
       contents: read
@@ -197,7 +263,7 @@ jobs:
         if: ${{ matrix.build_enabled }}
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -218,8 +284,9 @@ jobs:
 
       - name: Checkout code
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Sync submodules for wheel build
@@ -241,8 +308,8 @@ jobs:
       - name: Docker login
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -259,67 +326,246 @@ jobs:
 
       - name: Pull Aiter build image
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ matrix.docker_image }}
+
+      # Hash what the compiled modules are built from: the source files the
+      # prebuild reads and the build container (image ID, toolchain and pip
+      # build dependencies). Main publishes its wheels under this hash; a PR
+      # looks it up. A failure here only turns reuse and publishing off.
+      - name: Record build inputs
+        id: build_inputs
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && github.event_name != 'schedule' }}
+        continue-on-error: true
+        timeout-minutes: 20
         env:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
-          DOCKER_PULL_MAX_ATTEMPTS: "5"
-          DOCKER_PULL_RETRY_DELAY_SECONDS: "60"
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          # Fork PRs intentionally have no registry credentials. Reuse the
-          # runner's pinned image when present; otherwise tolerate transient
-          # registry throttling without retrying the whole wheel build.
-          if docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then
-            echo "Using locally cached build image: ${DOCKER_IMAGE}"
-          else
-            bash .github/scripts/docker_pull_with_retry.sh "${DOCKER_IMAGE}"
+          rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash
+          image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
+          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
+          docker run --rm --pull=never \
+            --network=host \
+            -v "${WORKSPACE}:/workspace" \
+            -w /workspace \
+            "${DOCKER_IMAGE}" \
+            bash -lc '
+              set -euo pipefail
+              # The checkout and its submodules belong to the runner user.
+              git config --global --add safe.directory "*"
+              bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
+              python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
+              # With the build Python, so main and PRs parse the sources alike.
+              python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --out .aiter-build-input.json > .aiter-build-input.hash
+            ' _ "${DOCKER_IMAGE}" "${image_id}"
+          hash="$(cat .aiter-build-input.hash)"
+          if ! [[ "${hash}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::warning::No build-input hash: ${hash}"
+            exit 1
           fi
+          echo "Build input hash: ${hash}"
+          echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+
+      # Take aiter/jit/*.so from the main wheel built from the same inputs,
+      # then package the PR around them (PREBUILD_KERNELS=0 below). Any
+      # failure here falls back to the full prebuild.
+      - name: Reuse compiled modules of a main wheel
+        id: reuse
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && env.AITER_WHEEL_REUSE == 'true' && steps.build_inputs.outputs.hash != '' }}
+        continue-on-error: true
+        env:
+          BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
+          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
+          PYTHON_VERSION: ${{ matrix.python_version }}
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
+        run: |
+          set -euo pipefail
+          if compgen -G "aiter/jit/*.so" > /dev/null; then
+            echo "::warning::aiter/jit already holds compiled modules; not reusing"
+            exit 1
+          fi
+          reuse_dir="${RUNNER_TEMP}/aiter-wheel-reuse"
+          rm -rf "${reuse_dir}" .aiter-reused-kernels.txt
+          mkdir -p "${reuse_dir}/so"
+          done=0
+          trap '[ "${done}" = 1 ] || rm -f aiter/jit/*.so .aiter-reused-kernels.txt; rm -rf "${reuse_dir}"' EXIT
+
+          code="$(curl -sS -o "${reuse_dir}/record.json" -w '%{http_code}' --retry 2 --max-time 60 \
+            "${AITER_MAIN_WHEEL_INDEX}/build-inputs/${BUILD_INPUT_HASH}.json" || true)"
+          if [ "${code}" != "200" ]; then
+            echo "::notice::No main wheel built from these inputs (${BUILD_INPUT_HASH}, HTTP ${code}); running the full prebuild"
+            exit 1
+          fi
+
+          # Do not trust the record alone: it must name a commit on main whose
+          # tree, hashed with the record's own build environment, gives these
+          # build inputs. That checks the commit, the environment and the hash
+          # rules together.
+          python3 - "${reuse_dir}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          reuse_dir = Path(sys.argv[1])
+          record = json.loads((reuse_dir / "record.json").read_text())
+          commit = str(record.get("commit", ""))
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not isinstance(record.get("env"), dict):
+              raise SystemExit(f"Record has no valid commit or build environment: {commit!r}")
+          (reuse_dir / "record-commit").write_text(commit)
+          (reuse_dir / "record-env.json").write_text(json.dumps(record["env"]))
+          PY
+          record_commit="$(cat "${reuse_dir}/record-commit")"
+          status="$(curl -sS --fail --retry 2 --max-time 60 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${record_commit}...main" |
+            python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')" || status=""
+          # compare/<record commit>...main: main is ahead of, or at, the commit.
+          if [ "${status}" != ahead ] && [ "${status}" != identical ]; then
+            echo "::warning::The record's commit ${record_commit} is not on main (${status:-unknown}); running the full prebuild"
+            exit 1
+          fi
+          if ! git fetch -q --no-tags --depth=1 origin "${record_commit}"; then
+            echo "::warning::Could not fetch ${record_commit}; running the full prebuild"
+            exit 1
+          fi
+          # With the build image's Python, as in 'Record build inputs'.
+          cp "${reuse_dir}/record-env.json" .aiter-record-env.json
+          rm -f .aiter-record-rehash
+          docker run --rm --pull=never --network=none \
+            -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace "${DOCKER_IMAGE}" \
+            bash -lc 'git config --global --add safe.directory "*" &&
+              python3 .github/scripts/aiter_build_input_hash.py --rev "$1" \
+                --env .aiter-record-env.json > .aiter-record-rehash' \
+            _ "${record_commit}" || true
+          rehash="$(cat .aiter-record-rehash 2> /dev/null || true)"
+          rm -f .aiter-record-env.json .aiter-record-rehash
+          if [ "${rehash}" != "${BUILD_INPUT_HASH}" ]; then
+            echo "::warning::${record_commit} hashes to '${rehash}', not ${BUILD_INPUT_HASH}; running the full prebuild"
+            exit 1
+          fi
+
+          python3 - "${reuse_dir}" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import time
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          reuse_dir = Path(sys.argv[1])
+          index = os.environ["AITER_MAIN_WHEEL_INDEX"]
+          want = os.environ["BUILD_INPUT_HASH"]
+          tag = "cp" + os.environ["PYTHON_VERSION"].replace(".", "")
+          archs = [a for a in os.environ["GPU_ARCHS"].split(";") if a]
+          record = json.loads((reuse_dir / "record.json").read_text())
+          if record.get("build_input_hash") != want:
+              raise SystemExit(f"Record is for {record.get('build_input_hash')}, not {want}")
+          if record.get("python_tag") != tag:
+              raise SystemExit(f"Main wheel is {record.get('python_tag')}, not {tag}")
+          # The code generators read the whole target list: the last target
+          # picks the tuning tables (chip_info.get_gfx) and some targets add
+          # instances or flags. So the main wheel must target the same list,
+          # except that main also builds gfx942, which only adds gfx942 code.
+          built = record.get("gpu_archs") or []
+          extra = [a for a in built if a not in archs]
+          if [a for a in built if a in archs] != archs or set(extra) - {"gfx942"} or built[-1] != archs[-1]:
+              raise SystemExit(f"Main wheel targets {built}, this build {archs}")
+          url, name, sha = record["wheel_url"], record["wheel_name"], record["wheel_sha256"]
+          if (
+              not re.fullmatch(r"amd_aiter-[A-Za-z0-9_.+-]+\.whl", name)
+              or url != f"{index}/{quote(name, safe='')}"
+              or not re.fullmatch(r"[0-9a-f]{64}", sha)
+          ):
+              raise SystemExit(f"Unexpected record: {record}")
+          print(f"Main wheel {name} from {record.get('commit')}")
+
+          wheel = reuse_dir / name
+          for attempt in range(3):
+              try:
+                  with urlopen(url, timeout=600) as r, open(wheel, "wb") as f:
+                      shutil.copyfileobj(r, f, 1 << 20)
+                  break
+              except OSError as e:
+                  print(f"Download attempt {attempt + 1} failed: {e}")
+                  if attempt == 2:
+                      raise
+                  time.sleep(10)
+          digest = hashlib.sha256()
+          with open(wheel, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  digest.update(chunk)
+          if digest.hexdigest() != sha:
+              raise SystemExit(f"{name}: SHA-256 {digest.hexdigest()} != {sha}")
+
+          with zipfile.ZipFile(wheel) as zf:
+              kernels = [n for n in zf.namelist() if re.fullmatch(r"aiter/jit/[^/]+\.so", n)]
+              if len(kernels) < 10:
+                  raise SystemExit(f"{name} carries only {len(kernels)} compiled modules")
+              for n in kernels:
+                  with zf.open(n) as src, open(reuse_dir / "so" / Path(n).name, "wb") as dst:
+                      shutil.copyfileobj(src, dst, 1 << 20)
+          (reuse_dir / "commit").write_text(str(record.get("commit")))
+          print(f"Extracted {len(kernels)} compiled modules from {name}")
+          PY
+
+          # Only the compiled modules: no FlyDSL cache or Python of the main wheel.
+          cp "${reuse_dir}"/so/*.so aiter/jit/
+          (cd "${reuse_dir}/so" && ls -1 -- *.so) > .aiter-reused-kernels.txt
+          wheel_commit="$(cat "${reuse_dir}/commit")"
+          done=1
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Aiter wheel"
+            echo
+            echo "Reused $(wc -l < .aiter-reused-kernels.txt) compiled modules of the main wheel built at ${wheel_commit}"
+            echo "from the same build inputs (${BUILD_INPUT_HASH}); the prebuild is skipped."
+            echo "To build from source, add the ci:full-build label, then push a commit."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build Aiter wheel in base container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        env:
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
+          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
+          WORKSPACE: ${{ github.workspace }}
+          IMAGE_ID: ${{ steps.build_inputs.outputs.image_id }}
+          # 0 when the compiled modules were taken from a main wheel: package only.
+          AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           docker run --rm --pull=never \
             --network=host \
-            -e AITER_PREBUILD_MAX_JOBS="${{ env.AITER_PREBUILD_MAX_JOBS }}" \
+            -e AITER_PREBUILD_MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
+            -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
+            -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
+            -e AITER_CI_AUDIT_READS=1 \
+            -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
-            -v "${{ github.workspace }}:/workspace" \
+            -v "${WORKSPACE}:/workspace" \
             -w /workspace \
-            ${{ matrix.docker_image }} \
+            "${DOCKER_IMAGE}" \
             bash -lc '
-              set -euo pipefail
               git config --global --add safe.directory /workspace &&
-              git -C /workspace rev-parse HEAD >/dev/null &&
-              shopt -s nullglob &&
-              rm -rf dist build aiter_meta ./*.egg-info &&
-              pip install -r requirements.txt &&
-              pip install --upgrade pandas pyzmq einops numpy==1.26.2 &&
-              pip install --upgrade "pybind11>=3.0.1" &&
-              pip install --upgrade "ninja>=1.11.1" &&
-              pip install --upgrade setuptools_scm &&
-              pip install tabulate &&
-              echo "Prebuilding kernels with GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}, PREBUILD_KERNELS: 1, and MAX_JOBS: ${AITER_PREBUILD_MAX_JOBS}" &&
-              export PREBUILD_KERNELS=1 &&
-              export MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" &&
-              export GPU_ARCHS="${{ env.GPU_ARCH_LIST }}" &&
-              prebuild_start=$(date +%s) &&
-              set +e &&
-              python setup.py bdist_wheel 2>&1 | tee .aiter-prebuild.log
-              build_status=${PIPESTATUS[0]}
-              set -e
-              prebuild_end=$(date +%s)
-              {
-                echo "BUILD_STATUS=${build_status}"
-                echo "PREBUILD_START=${prebuild_start}"
-                echo "PREBUILD_END=${prebuild_end}"
-              } > .aiter-prebuild.env
-              if [ "${build_status}" -ne 0 ]; then
-                exit "${build_status}"
-              fi
-              ls -lh dist/*.whl
+              bash .github/scripts/aiter_wheel_build.sh
             '
 
       - name: Summarize Aiter prebuild
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        env:
+          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
+          MAX_JOBS: ${{ env.AITER_PREBUILD_MAX_JOBS }}
+          AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           if [ ! -f .aiter-prebuild.env ]; then
@@ -328,9 +574,9 @@ jobs:
           fi
           . ./.aiter-prebuild.env
           AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
-          GPU_ARCHS="${{ env.GPU_ARCH_LIST }}" \
-          PREBUILD_KERNELS=1 \
-          MAX_JOBS="${{ env.AITER_PREBUILD_MAX_JOBS }}" \
+          GPU_ARCHS="${GPU_ARCHS}" \
+          PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
+          MAX_JOBS="${MAX_JOBS}" \
           python3 .github/scripts/aiter_prebuild_summary.py \
             --log .aiter-prebuild.log \
             --build-status "${BUILD_STATUS}" \
@@ -344,6 +590,7 @@ jobs:
           python3 - <<'PY'
           import glob
           import zipfile
+          from pathlib import Path
 
           wheels = glob.glob("dist/*.whl")
           if len(wheels) != 1:
@@ -351,16 +598,44 @@ jobs:
 
           wheel = wheels[0]
           with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
               kernels = sorted(
-                  name for name in zf.namelist()
+                  name for name in names
                   if name.startswith("aiter/jit/") and name.endswith(".so")
               )
 
           print("=== Prebuilt kernel validation ===")
           print(f"Wheel: {wheel}")
           print(f"Prebuilt kernel .so files: {len(kernels)}")
+          fly = "aiter/jit/flydsl_cache/"
+          jit = [n for n in names if n.startswith(fly) and n.endswith(".pkl")]
+          aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
+          print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
+          print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
+          # The build replays the MoE tables only: a tuned GEMM shape is built
+          # on the device at its first lookup (aiter/ops/flydsl/aot_warm_up.py),
+          # so the wheel should carry no entry of a GEMM cache.
+          # The caches of aiter/aot/flydsl/gemm.py's tables (sources.py), not
+          # the MoE ones nor the QKV front's mxfp8_gemm_decode_splitk.
+          gemm_caches = ("preshuffle_gemm", "gemm_", "mxscale_preshuffle", "bmm_")
+          gemm = [n for n in aot if n.split("/")[-2].startswith(gemm_caches)]
+          print(f"FlyDSL AOT entries of GEMM caches: {len(gemm)}")
+          if gemm:
+              print(
+                  f"::warning::The wheel carries {len(gemm)} FlyDSL GEMM AOT entries, e.g. {gemm[0]}: "
+                  "was it built with AITER_FLYDSL_AOT_PREBUILD_GEMM=1, or from a tree with an old flydsl_cache?"
+              )
           for kernel in kernels:
               print(kernel)
+
+          # A wheel packaged around the modules of a main wheel must carry each.
+          reused = Path(".aiter-reused-kernels.txt")
+          if reused.exists():
+              expected = {f"aiter/jit/{n}" for n in reused.read_text().split()}
+              missing = sorted(expected - set(kernels))
+              if missing:
+                  raise SystemExit(f"The wheel is missing reused modules: {missing[:5]}")
+              print(f"All {len(expected)} reused compiled modules are in the wheel")
 
           if len(kernels) < 10:
               print(
@@ -369,6 +644,84 @@ jobs:
               )
           else:
               print(f"Prebuild validation passed: {len(kernels)} kernels compiled")
+          PY
+
+      - name: Check the build environment against the build inputs
+        id: build_record
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.build_inputs.outputs.hash != '' }}
+        # Only a reused build depends on this check; otherwise a failure just
+        # leaves the wheel unrecorded.
+        continue-on-error: ${{ steps.reuse.outputs.reused != 'true' }}
+        env:
+          BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
+          GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
+          PYTHON_VERSION: ${{ matrix.python_version }}
+          REUSED: ${{ steps.reuse.outputs.reused == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          from pathlib import Path
+
+          reused = os.environ["REUSED"] == "true"
+          hashed = Path(".aiter-build-env.json")
+          built = Path(".aiter-build-env.build.json")
+          a = json.loads(hashed.read_text())
+          b = json.loads(built.read_text()) if built.is_file() else {}
+          if a != b:
+              diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+              diff += sorted(
+                  f"env.{k}"
+                  for k in a.get("env", {}).keys() | b.get("env", {}).keys()
+                  if a.get("env", {}).get(k) != b.get("env", {}).get(k)
+              )
+              msg = (
+                  "The build container differs from the one hashed in 'Record build inputs'"
+                  f" in {diff}."
+              )
+              if reused:
+                  raise SystemExit(
+                      f"::error::{msg} The reused modules may not match. Re-run the job; if it"
+                      " fails again, add the ci:full-build label and push."
+                  )
+              print(f"::warning::{msg} Not recording this wheel's build inputs.")
+              raise SystemExit(0)
+          if reused:
+              print("The build container matches the hashed one.")
+              raise SystemExit(0)
+          # The full build logged the repository files it read; all must be
+          # hashed (aiter_build_input_hash.py --check-reads).
+          if not Path(".aiter-build-reads.ok").is_file():
+              log = Path(".aiter-build-reads.txt")
+              detail = log.read_text().strip() if log.is_file() else "no read log"
+              print(
+                  "::warning::The build read files that are not build inputs, or the"
+                  " read log is missing. Not recording this wheel's build inputs."
+              )
+              print(detail)
+              raise SystemExit(0)
+
+          inputs = json.loads(Path(".aiter-build-input.json").read_text())
+          assert inputs["build_input_hash"] == os.environ["BUILD_INPUT_HASH"]
+          (wheel,) = glob.glob("dist/*.whl")
+          record = {
+              "schema": inputs["schema"],
+              "build_input_hash": inputs["build_input_hash"],
+              "commit": inputs["commit"],
+              "python_tag": "cp" + os.environ["PYTHON_VERSION"].replace(".", ""),
+              # In GPU_ARCHS order: the code generators use the last one.
+              "gpu_archs": [a for a in os.environ["GPU_ARCHS"].split(";") if a],
+              "wheel_name": os.path.basename(wheel),
+              "env": inputs["env"],
+          }
+          out = Path("aiter_build_record")
+          out.mkdir(exist_ok=True)
+          (out / f"{record['python_tag']}.json").write_text(json.dumps(record, indent=2) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("recorded=true\n")
+          print(json.dumps(record, indent=2))
           PY
 
       - name: Prepare Aiter wheel cache
@@ -383,20 +736,47 @@ jobs:
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: aiter_wheels
           key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Upload wheel as artifact
         if: ${{ matrix.build_enabled }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py${{ matrix.python_version }}
           path: aiter_wheels/*.whl
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Upload build inputs record
+        if: ${{ matrix.build_enabled && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build_record.outputs.recorded == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: aiter-build-inputs-${{ github.run_id }}-py${{ matrix.python_version }}
+          path: aiter_build_record/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Setup AWS CLI for CI wheel mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/setup-aws-cli
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
+
+      - name: Upload wheel to S3 CI mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/upload-aiter-wheel-s3
+        with:
+          wheel-dir: aiter_wheels
+          python-version: ${{ matrix.python_version }}
+          s3-staging: ${{ env.AITER_CI_S3_STAGING }}
+          s3-public: ${{ env.AITER_CI_S3_PUBLIC }}
+          retention-days: "14"
 
       - name: Drop registry credentials
         if: always()
@@ -407,35 +787,47 @@ jobs:
           docker logout || true
 
   upload_s3_manifest:
-    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' }}
-    needs: [build_aiter_wheels]
+    if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && needs.build_aiter_wheels.result == 'success' }}
+    needs: [build_aiter_wheels, build_aiter_rocm10_3]
     name: Upload wheels and manifest to S3
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     steps:
+      - name: Checkout local actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/setup-aws-cli
+
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py*
           path: all-wheels
           merge-multiple: true
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Download the build inputs records
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          aws-region: us-east-1
-          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
+          pattern: aiter-build-inputs-${{ github.run_id }}-py*
+          path: build-inputs
+          merge-multiple: true
 
-      - name: Install AWS CLI
-        run: |
-          if ! command -v aws &> /dev/null; then
-            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-            unzip -q awscliv2.zip
-            sudo ./aws/install
-            rm -rf awscliv2.zip aws
-          fi
+      - name: Download the ROCm 10.3 wheel
+        if: ${{ needs.build_aiter_rocm10_3.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: aiter-whl-packages-py3.12-rocm10.3-${{ github.run_id }}-*
+          path: rocm103-wheels
+          merge-multiple: true
+
+      - name: Setup AWS CLI
+        uses: ./.github/actions/setup-aws-cli
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
 
       - name: Upload wheels and versioned manifest to S3
         run: |
@@ -444,7 +836,8 @@ jobs:
           S3_PUBLIC="https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
 
           echo "=== Uploading all wheels to S3 ==="
-          for WHL in all-wheels/amd_aiter*.whl; do
+          for WHL in all-wheels/amd_aiter*.whl rocm103-wheels/amd_aiter*.whl; do
+            [ -f "${WHL}" ] || continue
             WHL_NAME=$(basename "${WHL}")
             echo "Uploading ${WHL_NAME}..."
             aws s3 cp "${WHL}" "${S3_STAGING}/${WHL_NAME}" \
@@ -455,8 +848,9 @@ jobs:
           export MANIFEST_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
           python3 - <<'PY'
-          import json, glob, os, re, sys
+          import json, glob, hashlib, os, re, sys
           from urllib.parse import quote
+          from urllib.request import urlopen
 
           s3_public = os.environ["S3_PUBLIC"]
           timestamp = os.environ["MANIFEST_TIMESTAMP"]
@@ -472,6 +866,18 @@ jobs:
           default_wheel_name = None
           default_wheel_url = None
 
+          # Build-input records (see build_aiter_wheels): index each wheel by
+          # the hash of what its compiled modules were built from.
+          records = {}
+          for p in glob.glob("build-inputs/*.json"):
+              try:
+                  with open(p) as f:
+                      rec = json.load(f)
+                  records[rec["wheel_name"]] = rec
+              except (OSError, ValueError, KeyError, TypeError) as e:
+                  print(f"::warning::Ignoring build-input record {p}: {e}")
+          os.makedirs("build-inputs-out", exist_ok=True)
+
           for whl_path in wheels:
               whl_name = os.path.basename(whl_path)
               whl_url = f"{s3_public}/{quote(whl_name, safe='')}"
@@ -481,6 +887,40 @@ jobs:
                   wheels_by_tag[tag] = {"wheel_name": whl_name, "wheel_url": whl_url}
                   default_wheel_name = whl_name
                   default_wheel_url = whl_url
+                  rec = records.get(whl_name)
+                  if rec and rec.get("commit") == commit and rec.get("python_tag") == tag:
+                      sha = hashlib.sha256()
+                      with open(whl_path, "rb") as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b""):
+                              sha.update(chunk)
+                      rec.update(wheel_url=whl_url, wheel_sha256=sha.hexdigest())
+                      wheels_by_tag[tag]["build_input_hash"] = rec["build_input_hash"]
+                      wheels_by_tag[tag]["wheel_sha256"] = rec["wheel_sha256"]
+                      with open(f"build-inputs-out/{rec['build_input_hash']}.json", "w") as f:
+                          json.dump(rec, f, indent=2)
+                          f.write("\n")
+                  else:
+                      print(f"::warning::No build-input record for {whl_name}")
+
+          # "wheels" stays the ROCm 7.2 build; other ROCm lines go under
+          # "rocm". A run whose 10.3 build failed keeps the previous one.
+          rocm = {}
+          for whl_path in glob.glob("rocm103-wheels/amd_aiter*.whl"):
+              whl_name = os.path.basename(whl_path)
+              tag = re.search(r"-(cp3\d+)-", whl_name).group(1)
+              rocm.setdefault("10.3", {})[tag] = {
+                  "wheel_name": whl_name,
+                  "wheel_url": f"{s3_public}/{quote(whl_name, safe='')}",
+              }
+          if "10.3" not in rocm:
+              try:
+                  with urlopen(f"{s3_public}/main/latest.json", timeout=30) as r:
+                      previous = json.load(r).get("rocm", {}).get("10.3")
+              except Exception as e:
+                  print(f"::warning::Could not read the previous manifest: {e}")
+                  previous = None
+              if previous:
+                  rocm["10.3"] = previous
 
           manifest = {
               "branch": branch,
@@ -489,6 +929,7 @@ jobs:
               "wheels": wheels_by_tag,
               "wheel_name": default_wheel_name,
               "wheel_url": default_wheel_url,
+              "rocm": rocm,
           }
 
           with open("latest-main-wheel.json", "w") as f:
@@ -517,22 +958,64 @@ jobs:
           fi
 
           echo "Uploaded versioned manifest"
+
+          # Index each wheel by its build-input hash, after the wheels are up:
+          # PRs built from the same inputs reuse its compiled modules.
+          for REC in build-inputs-out/*.json; do
+            [ -f "${REC}" ] || continue
+            aws s3 cp "${REC}" "${S3_STAGING}/build-inputs/$(basename "${REC}")" \
+              --content-type application/json \
+              --cache-control "no-cache, max-age=0" ||
+              echo "::warning::Could not upload build-input record ${REC}"
+          done
         env:
           S3_PUBLIC: "https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
           CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AITER_WHEEL_CLOUDFRONT_DISTRIBUTION_ID }}
 
+  # ROCm 10.3 wheel for 10.3 consumers (ATOM), built on main and listed under
+  # rocm.10.3 in main/latest.json. Tests still run on ROCm 7.2.4.
+  build_aiter_rocm10_3:
+    name: Build Aiter wheel (ROCm 10.3.0rc0)
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'schedule' &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.detect_aiter_test_scope.outputs.run_tests == 'true'
+    needs: [detect_aiter_test_scope, ci-gate, check-signal]
+    uses: ./.github/workflows/aiter-release.yaml
+    with:
+      release_type: none
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.2
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.2
+      build_py310: false
+      build_py312: true
+      gpu_archs: gfx942;gfx950
+      runner: build-only-aiter
+      add_date_stamp: false
+      use_manylinux: true
+      docker_login: false
+      commit: ${{ github.sha }}
+      artifact_suffix: rocm10.3
+      torch_index_url: https://rc.repo.amd.com/rocm/whl-next/
+      torch_pin: 2.14.0+rocm10.3.0rc0
+      rocm_label: rocm10.3.g${{ github.sha }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+
   split_aiter_tests:
-    if: ${{ needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, check-signal, build_aiter_wheels]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
     outputs:
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
       expected_standard_runners: ${{ steps.standard_matrix.outputs.expected_runners }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Split Aiter Tests (8 shards)
@@ -544,6 +1027,7 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          IS_PR_EVENT: ${{ github.event.pull_request && 'true' || 'false' }}
         run: |
           python3 - <<'PY'
           import json
@@ -551,12 +1035,13 @@ jobs:
 
           labels = json.loads(os.environ.get("PR_LABELS") or "[]") or []
           labeled_event = (
-              os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+              os.environ["IS_PR_EVENT"] == "true"
               and os.environ.get("EVENT_ACTION") == "labeled"
+              and os.environ.get("LABEL_NAME") != "run-ci"
           )
           run_mi35x = not labeled_event
           run_mi300x = os.environ["GITHUB_REF"] == "refs/heads/main" or (
-              os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+              os.environ["IS_PR_EVENT"] == "true"
               and (
                   "ci:mi300x" in labels
                   or (
@@ -592,7 +1077,7 @@ jobs:
           PY
 
       - name: Upload test shard lists as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter_shards
           path: aiter_shard_*.list
@@ -600,10 +1085,11 @@ jobs:
 
   prepare_triton_wheel:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: [detect_aiter_test_scope, check-signal, ci_config]
-    uses: ./.github/workflows/prepare-triton-wheel.yaml
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, ci_config]
+    uses: ./.github/workflows/prepare-triton-wheel.yaml # zizmor: ignore[self-repository]
     with:
       docker-image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       artifact-name: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -613,12 +1099,13 @@ jobs:
     name: Detect Multi-GPU Test Scope
     if: >-
       always() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
       needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true') &&
       needs.check-signal.result == 'success' &&
       needs.build_aiter_wheels.result == 'success' &&
       needs.prepare_triton_wheel.result == 'success'
-    needs: [detect_aiter_test_scope, check-signal, build_aiter_wheels, prepare_triton_wheel]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels, prepare_triton_wheel]
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -634,10 +1121,11 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
+          REQUEST_MULTIGPU_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_multigpu_tests }}
         run: |
           set -euo pipefail
 
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
               echo "reason=main_branch" >> "$GITHUB_OUTPUT"
@@ -657,10 +1145,17 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:multi-gpu" ]; then
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:multi-gpu" ] && [ "${LABEL_NAME}" != "run-ci" ]; then
             echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
             echo "reason=non_multigpu_label" >> "$GITHUB_OUTPUT"
             echo "Aiter multi-GPU tests are skipped for label '${LABEL_NAME}'." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "${REQUEST_MULTIGPU_TESTS}" = "true" ]; then
+            echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
+            echo "reason=multigpu_requested_after_build" >> "$GITHUB_OUTPUT"
+            echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present or op_tests/multigpu_tests/** changed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -681,10 +1176,11 @@ jobs:
 
   standard:
     if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Tests (1 GPU)
-    needs: [detect_aiter_test_scope, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -696,8 +1192,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Network preflight before Aiter test artifact downloads
@@ -735,7 +1232,7 @@ jobs:
 
       - name: Download test shard lists
         id: download_aiter_shards
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: aiter_shards
@@ -753,17 +1250,27 @@ jobs:
       - name: Restore Aiter wheel cache
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
           key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
+      - name: Download Aiter wheel from S3 CI mirror
+        if: ${{ steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        id: download_aiter_wheel_s3
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/download-aiter-wheel-s3
+        with:
+          manifest-url: ${{ env.AITER_CI_S3_PUBLIC }}/runs/${{ github.run_id }}/${{ github.run_attempt }}/py3.12/manifest.json
+          output-dir: aiter_wheels
+
       - name: Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success'
         id: download_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -771,9 +1278,9 @@ jobs:
           path: aiter_wheels
 
       - name: Retry Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success' && steps.download_aiter_wheel.outcome == 'failure'
         id: retry_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
@@ -786,7 +1293,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -796,7 +1303,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -827,7 +1334,7 @@ jobs:
         id: restore_ck_submodule
         if: ${{ github.event_name != 'schedule' }}
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -859,8 +1366,8 @@ jobs:
       - name: Docker login
         if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -875,6 +1382,11 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull Aiter test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         run: |
           set -ex
@@ -886,9 +1398,9 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          IMAGE_TAG=${{ env.DOCKER_IMAGE }}
+          IMAGE_TAG="${DOCKER_IMAGE}"
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           --network=host \
@@ -916,6 +1428,10 @@ jobs:
 
       - name: Sync CK submodule
         id: sync_ck_submodule
+        env:
+          CK_CACHE_HIT: ${{ steps.restore_ck_submodule.outputs.cache-hit }}
+          CK_CACHE_OUTCOME: ${{ steps.restore_ck_submodule.outcome }}
+          CK_SHA: ${{ steps.ck_submodule.outputs.sha }}
         run: |
           set -ex
           if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
@@ -926,10 +1442,10 @@ jobs:
           else
             echo "Using pinned CK commit..."
             ck_path="3rdparty/composable_kernel"
-            ck_sha="${{ steps.ck_submodule.outputs.sha }}"
+            ck_sha="${CK_SHA}"
             git submodule sync "${ck_path}"
-            if [ "${{ steps.restore_ck_submodule.outcome }}" = "success" ] && \
-              [ -n "${{ steps.restore_ck_submodule.outputs.cache-hit }}" ] && \
+            if [ "${CK_CACHE_OUTCOME}" = "success" ] && \
+              [ -n "${CK_CACHE_HIT}" ] && \
               git -C "${ck_path}" rev-parse --git-dir >/dev/null 2>&1 && \
               git -C "${ck_path}" cat-file -e "${ck_sha}^{commit}" >/dev/null 2>&1; then
               echo "Using restored CK submodule cache for ${ck_sha}"
@@ -947,7 +1463,7 @@ jobs:
       - name: Save CK submodule cache
         if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             .git/modules/3rdparty/composable_kernel
@@ -1003,13 +1519,15 @@ jobs:
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
 
-          # Source imports discover FlyDSL AOT entries under their own jit dir.
-          # Reuse the wheel's cache instead of JIT-compiling the CSV sweep again.
+          # Source imports discover the FlyDSL cache under their own jit dir:
+          # JIT artifacts (<kernel>/*.pkl) and export_to_c AOT entries
+          # (aot/<fingerprint>/<cache>/*.o). Reuse the wheel's cache instead of
+          # compiling the CSV sweep again.
           installed_cache = installed_jit / "flydsl_cache"
           workspace_cache = workspace_jit / "flydsl_cache"
           if installed_cache.is_dir() and not workspace_cache.exists():
               workspace_cache.symlink_to(installed_cache, target_is_directory=True)
-              print(f"Linked FlyDSL AOT cache from {installed_cache} to {workspace_cache}")
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
 
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
@@ -1066,7 +1584,7 @@ jobs:
           python3 ./.github/scripts/collect_logs.py latest_test.log >> $GITHUB_STEP_SUMMARY
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: standard-test-log-${{ matrix.runner }}-shard-${{ matrix.shard_idx }}
@@ -1081,7 +1599,7 @@ jobs:
           always() &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           matrix.label == 'MI35X'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: moe-2stage-full-matrix-log-${{ github.run_id }}
           path: full_matrix.log
@@ -1100,14 +1618,15 @@ jobs:
   standard-test-finish:
     if: >-
       always() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Test Results
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, split_aiter_tests, standard]
+    needs: [detect_aiter_test_scope, ci-gate, split_aiter_tests, standard]
     steps:
       - name: Download all test logs
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         continue-on-error: true
         with:
@@ -1154,8 +1673,8 @@ jobs:
 
   multi-gpu:
     name: Multi-GPU Tests (8 GPU)
-    if: ${{ needs.detect_multigpu_test_scope.outputs.run_multigpu_tests == 'true' }}
-    needs: [detect_multigpu_test_scope, build_aiter_wheels, prepare_triton_wheel, ci_config]
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_multigpu_test_scope.outputs.run_multigpu_tests == 'true' }}
+    needs: [ci-gate, detect_multigpu_test_scope, build_aiter_wheels, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -1169,14 +1688,15 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Restore Aiter wheel cache
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1186,7 +1706,7 @@ jobs:
       - name: Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
         id: download_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -1195,7 +1715,7 @@ jobs:
 
       - name: Retry Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
@@ -1208,7 +1728,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1217,7 +1737,7 @@ jobs:
 
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -1248,7 +1768,7 @@ jobs:
         id: restore_ck_submodule
         if: ${{ github.event_name != 'schedule' }}
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1262,8 +1782,8 @@ jobs:
       - name: Docker login
         if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -1278,6 +1798,11 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull Aiter test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         run: |
           set -ex
@@ -1289,9 +1814,9 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          IMAGE_TAG=${{ env.DOCKER_IMAGE }}
+          IMAGE_TAG="${DOCKER_IMAGE}"
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           --network=host \
@@ -1319,6 +1844,8 @@ jobs:
 
       - name: Sync CK submodule
         id: sync_ck_submodule
+        env:
+          CK_SHA: ${{ steps.ck_submodule.outputs.sha }}
         run: |
           set -ex
           if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
@@ -1329,7 +1856,7 @@ jobs:
           else
             echo "Using pinned CK commit..."
             ck_path="3rdparty/composable_kernel"
-            ck_sha="${{ steps.ck_submodule.outputs.sha }}"
+            ck_sha="${CK_SHA}"
             git submodule sync "${ck_path}"
             if git -C "${ck_path}" rev-parse --git-dir >/dev/null 2>&1 && \
               git -C "${ck_path}" cat-file -e "${ck_sha}^{commit}" >/dev/null 2>&1; then
@@ -1348,7 +1875,7 @@ jobs:
       - name: Save CK submodule cache
         if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             .git/modules/3rdparty/composable_kernel
@@ -1416,6 +1943,13 @@ jobs:
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
 
+          # The FlyDSL cache (JIT artifacts and AOT entries), as above.
+          installed_cache = installed_jit / "flydsl_cache"
+          workspace_cache = workspace_jit / "flydsl_cache"
+          if installed_cache.is_dir() and not workspace_cache.exists():
+              workspace_cache.symlink_to(installed_cache, target_is_directory=True)
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
+
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
               f"to {workspace_jit}"
@@ -1459,7 +1993,7 @@ jobs:
           bash -c "./.github/scripts/aiter_test.sh"
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: multigpu-test-${{ matrix.runner }}
@@ -1489,17 +2023,19 @@ jobs:
     if: >-
       always() &&
       !cancelled() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      github.event.action != 'labeled' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
       github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, standard]
+    needs: [detect_aiter_test_scope, ci-gate, standard]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download standard test logs (mi35x only)
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         continue-on-error: true
         with:
@@ -1554,7 +2090,7 @@ jobs:
         if: steps.current.outputs.found == 'true' && github.event_name == 'pull_request'
         id: baseline_pinned
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@a92c7ae74cf1df8810783758581e485ac3aaa309 # v28
         timeout-minutes: 15
         with:
           workflow: aiter-test.yaml
@@ -1572,7 +2108,7 @@ jobs:
           github.event_name == 'pull_request'
         id: baseline_main
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@a92c7ae74cf1df8810783758581e485ac3aaa309 # v28
         timeout-minutes: 15
         with:
           workflow: aiter-test.yaml
@@ -1653,7 +2189,7 @@ jobs:
           steps.current.outputs.found == 'true' &&
           (github.event_name == 'push' && github.ref == 'refs/heads/main'
            || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tuned-op-bench-${{ github.sha }}
           path: /tmp/publish/
@@ -1661,10 +2197,11 @@ jobs:
 
   aiter-test-gate:
     name: Aiter Test Gate
-    if: always()
+    if: ${{ always() && needs.ci-gate.outputs.should_run == 'true' }}
     runs-on: ubuntu-latest
     needs:
       - detect_aiter_test_scope
+      - ci-gate
       - check-signal
       - build_aiter_wheels
       - split_aiter_tests
@@ -1675,6 +2212,10 @@ jobs:
     steps:
       - name: Evaluate Aiter test gate
         env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+          CI_GATE_SHOULD_RUN: ${{ needs.ci-gate.outputs.should_run }}
+          CI_GATE_REASON: ${{ needs.ci-gate.outputs.reason }}
+          CI_GATE_REVIEW_DECISION: ${{ needs.ci-gate.outputs.review_decision }}
           RUN_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_tests }}
           REQUEST_MULTIGPU_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_multigpu_tests }}
           RUN_MULTIGPU_TESTS: ${{ needs.detect_multigpu_test_scope.outputs.run_multigpu_tests }}
@@ -1694,6 +2235,10 @@ jobs:
           {
             echo "## Aiter Test Gate"
             echo
+            echo "- Heavy CI gate: ${CI_GATE_RESULT}"
+            echo "- Heavy CI gate decision: ${CI_GATE_SHOULD_RUN:-unknown}"
+            echo "- Heavy CI gate reason: ${CI_GATE_REASON:-unknown}"
+            echo "- Review decision: ${CI_GATE_REVIEW_DECISION:-unknown}"
             echo "- Scope detection: ${DETECT_RESULT}"
             echo "- Aiter tests required: ${RUN_TESTS:-unknown}"
             echo "- Aiter multi-GPU tests requested: ${REQUEST_MULTIGPU_TESTS:-unknown}"
@@ -1710,6 +2255,11 @@ jobs:
           multigpu_required="${RUN_MULTIGPU_TESTS:-false}"
           if [ "${REQUEST_MULTIGPU_TESTS}" = "true" ]; then
             multigpu_required=true
+          fi
+
+          if [ "${CI_GATE_RESULT}" != "success" ]; then
+            echo "::error::Heavy CI gate did not succeed: ${CI_GATE_RESULT}"
+            exit 1
           fi
 
           if [ "${RUN_TESTS}" != "true" ] && [ "${multigpu_required}" != "true" ]; then
