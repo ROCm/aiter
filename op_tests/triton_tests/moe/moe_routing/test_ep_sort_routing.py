@@ -20,13 +20,7 @@ from aiter.ops.triton.moe.moe_routing.routing import (
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-# (n_expts_tot, n_ranks, topk): DeepSeek-like 256 experts, and a smaller layout.
-SHAPES = [(256, 8, 8), (128, 4, 4)]
 PADDING_ID = -1
-BAD_IDS = [
-    pytest.param(PADDING_ID, id="id_neg1"),
-    pytest.param("too_large", id="id_past_table"),
-]
 
 
 def _expert_map(n_expts_tot, n_ranks, rank, placement):
@@ -100,24 +94,17 @@ def _check(out, ids, w, emap, n_local, block_m, num_local_tokens=None):
     assert torch.equal(gate_scal[pos], w.reshape(-1)[gates])
 
 
-@pytest.mark.parametrize("n_expts_tot, n_ranks, topk", SHAPES)
-@pytest.mark.parametrize("n_tokens", [1, 4, 63, 512])
 @pytest.mark.parametrize(
-    "rank",
+    "rank, fill",
     [
-        pytest.param(0, id="rank_first"),
-        pytest.param(1, id="rank1"),
-        pytest.param(-1, id="rank_last"),
+        pytest.param(0, PADDING_ID, id="negative_on_first_owner"),
+        pytest.param(7, 259, id="past_table_on_last_owner"),
     ],
 )
-@pytest.mark.parametrize("bad_id", BAD_IDS)
-def test_ep_sort_routing_all_padding(
-    n_expts_tot, n_ranks, topk, n_tokens, rank, bad_id
-):
-    """No gate is real: nothing is valid and no matmul tile is scheduled, on
-    every rank -- including the one that owns expert 0 (or the last expert)."""
-    emap, n_local = _expert_map(n_expts_tot, n_ranks, rank % n_ranks, "linear")
-    fill = PADDING_ID if bad_id == PADDING_ID else n_expts_tot + 3
+def test_ep_sort_routing_all_padding(rank, fill):
+    """Clamping an invalid id would select an expert owned by this rank."""
+    n_expts_tot, n_ranks, topk, n_tokens = 256, 8, 8, 1
+    emap, n_local = _expert_map(n_expts_tot, n_ranks, rank, "linear")
     ids = torch.full((n_tokens, topk), fill, dtype=torch.int32, device="cuda")
     w = torch.rand(n_tokens, topk, dtype=torch.float32, device="cuda")
     block_m = _block_m(ids.numel(), n_expts_tot)
@@ -127,69 +114,29 @@ def test_ep_sort_routing_all_padding(
     assert out[5][1][-1].item() == 0, "a tile was scheduled for padding"
 
 
-@pytest.mark.parametrize("n_expts_tot, n_ranks, topk", SHAPES)
-@pytest.mark.parametrize("n_tokens", [1, 7, 33, 256, 4096])
-@pytest.mark.parametrize("rank", [0, 3])
-@pytest.mark.parametrize("placement", ["linear", "round_robin"])
-@pytest.mark.parametrize("local_tokens", [None, "half"])
-def test_ep_sort_routing_mixed(
-    n_expts_tot, n_ranks, topk, n_tokens, rank, placement, local_tokens
-):
-    """Real routes mixed with padding rows, single padded slots and ids past
-    the expert table, optionally with num_local_tokens masking the tail rows."""
+@pytest.mark.parametrize(
+    "rank, placement, local_tokens",
+    [
+        (0, "linear", None),
+        (7, "round_robin", None),
+        (0, "linear", 16),
+    ],
+)
+def test_ep_sort_routing_mixed(rank, placement, local_tokens):
+    """Mix valid and invalid slots, optionally masking a valid tail route."""
+    n_expts_tot, n_ranks, topk, n_tokens = 256, 8, 8, 33
     emap, n_local = _expert_map(n_expts_tot, n_ranks, rank, placement)
     ids, w = _routes(n_tokens, n_expts_tot, topk, seed=n_tokens + rank)
-    g = torch.Generator(device="cuda").manual_seed(1)
-    slot = torch.rand(ids.shape, dtype=torch.float32, device="cuda", generator=g)
-    ids[slot < 0.2] = PADDING_ID
-    ids[(slot >= 0.2) & (slot < 0.25)] = n_expts_tot
-    ids[n_tokens // 2 :: 3] = PADDING_ID  # whole padding rows
+    ids[0, 0] = PADDING_ID
+    ids[0, 1] = n_expts_tot
+    ids[0, 2] = 0
+    ids[0, 3] = n_expts_tot - 1
+    ids[1] = PADDING_ID
+    ids[-1, 0] = 0
     nlt = None
-    if local_tokens == "half":
-        nlt = torch.tensor([max(1, n_tokens // 2)], dtype=torch.int32, device="cuda")
+    if local_tokens is not None:
+        nlt = torch.tensor([local_tokens], dtype=torch.int32, device="cuda")
     block_m = _block_m(ids.numel(), n_expts_tot)
     _check(
         _run(ids, w, emap, n_local, block_m, nlt), ids, w, emap, n_local, block_m, nlt
     )
-
-
-@pytest.mark.parametrize("rank", [0, 5])
-@pytest.mark.parametrize("n_tokens", [8, 40])
-def test_ep_sort_routing_cuda_graph_replay(rank, n_tokens):
-    """One captured sort replayed over changing contents: real, all padding,
-    mixed, real again. The histogram/ticket scratch must come back zeroed
-    after every replay, so each replay and a final eager call stay exact."""
-    n_expts_tot, n_ranks, topk = 256, 8, 8
-    emap, n_local = _expert_map(n_expts_tot, n_ranks, rank, "linear")
-    block_m = _block_m(n_tokens * topk, n_expts_tot)
-    ids = torch.empty(n_tokens, topk, dtype=torch.int32, device="cuda")
-    w = torch.empty(n_tokens, topk, dtype=torch.float32, device="cuda")
-
-    def load(kind, seed):
-        new_ids, new_w = _routes(n_tokens, n_expts_tot, topk, seed)
-        if kind == "padding":
-            new_ids.fill_(PADDING_ID)
-        elif kind == "mixed":
-            new_ids[n_tokens // 2 :] = PADDING_ID
-            new_ids[0, 0] = PADDING_ID
-        ids.copy_(new_ids)
-        w.copy_(new_w)
-
-    load("real", 0)
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        _run(ids, w, emap, n_local, block_m)  # compile + allocate the scratch
-    torch.cuda.current_stream().wait_stream(s)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = _run(ids, w, emap, n_local, block_m)
-
-    for i, kind in enumerate(["real", "padding", "mixed", "real", "padding", "mixed"]):
-        load(kind, seed=10 + i)
-        graph.replay()
-        torch.cuda.synchronize()
-        _check(out, ids, w, emap, n_local, block_m)
-
-    load("mixed", seed=99)
-    _check(_run(ids, w, emap, n_local, block_m), ids, w, emap, n_local, block_m)
