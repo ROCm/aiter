@@ -44,23 +44,26 @@ Efficient grouped matrix multiplication for Mixture of Experts (MoE) layers.
 FlyDSL A8W4 prefill on MI355X
 ------------------------------
 
-For concentrated routing on the DeepSeek-V4.1 TP4 shape, set these variables
-before starting the worker or capturing a graph:
+Eligible DeepSeek-V4.1 TP4 A8W4 calls need no AITER environment settings.
+The selected pairs default to skipping zero padding, exact MXFP8 rounding
+in stage 1 and FP8 route output in stage 2. Other shapes retain their
+existing precision defaults. Explicit overrides still take precedence.
+The patched SGLang runner passes ``quant_dtype_a=dtypes.fp8`` and the
+padding declaration; direct callers should pass both as well.
 
-.. code-block:: bash
-
-   export AITER_FLYDSL_STAGE2_FP8=1
-   export AITER_MOE_SKIP_INTER_PAD=1
-   export AITER_MOE_PREFILL_BM64=1
-
-The last option selects BM64/XCD1 and the matching down projection and sort
-only for exactly 1024 rows with interleaved SiLU, 5120 hidden columns, 385
+BM64/XCD1 and the matching down projection and sort are enabled by default
+for eligible 1024- and 16384-row calls with interleaved SiLU, 5120 hidden columns, 385
 expert slots and top-7 routing. The caller must declare ``intermediate_pad=64``
 for a logical width of 576 zero-padded to 640. Never declare padding for a
 model with 640 real columns. The 128-row replay and smaller prefills keep
-their existing tile sizes. An explicit block size, a different tuned kernel
-pair or mismatched FP8 rounding rules prevent the switch. An SGLang-merged
-``AITER_CONFIG_FMOE`` that preserves the stock pair remains eligible.
+their existing tile sizes. An explicit block size prevents the switch.
+
+At exactly 1024 rows, the override requires the stock BM32 kernel pair and
+matching FP8 rounding rules. An SGLang-merged ``AITER_CONFIG_FMOE`` that
+preserves the stock pair remains eligible. At exactly 16384 rows, only the
+untuned fallback is replaced, and the exact ``64/3/1`` FP8 epilogue is
+required. Set ``AITER_MOE_PREFILL_BM64=0`` for the 1024-row rollback or
+``AITER_MOE_PREFILL_16K=0`` for the independent 16384-row rollback.
 
 By default the BM64 stage-1 workgroup tests sorted row 32 (zero-based) before
 the K loop. If it is padding, the group processes only the first 32 rows.
@@ -75,14 +78,12 @@ the M32 and M64 depths independently, in that order. For example, ``4,3``
 uses four stages for short tiles and three for full tiles. Each depth must
 be 2, 3 or 4. Use ``2,2`` to restore the original schedule.
 
-This is a workload hint, not an online expert count. BM64 reduces repeated
+The selection does not count active experts at runtime. BM64 reduces repeated
 weight loads when many tokens share experts, but adds padded work for diffuse
-routing. Leave ``AITER_MOE_PREFILL_BM64`` unset for uniform routing, or to
-benchmark padding alone. Compare representative route captures before rollout.
+routing. Compare representative route captures before rollout.
 
 For exactly 128 rows on the same padded TP4 shape, the stock BM32 pair
-uses sorted MXFP8 output from stage 1 and a V2 down projection when padding
-skip, FP8 stage 2 and the exact FP8 epilogue for ``32/3/4`` are enabled.
+defaults to sorted MXFP8 output from stage 1 and a V2 down projection.
 This is independent of ``AITER_MOE_PREFILL_BM64``. The fused path omits the
 fully padded gate/up tile and the separate intermediate quantization kernel.
 Set ``AITER_MOE_PREFILL_V2_128=0`` before worker startup or graph capture to
@@ -90,11 +91,11 @@ restore the BF16 intermediate. Smaller inputs sharing the 128-row tuning
 entry retain their previous dispatch.
 
 ``AITER_MOE_PREFILL_S1_PARTIAL_M=1`` (default) enables the 32-row shortcut
-only on the 1024-row BM64 register-B path. Set it to ``0`` before graph
+on both BM64 register-B paths. Set it to ``0`` before graph
 capture to always compute 64 rows. The 128-row V2 path always computes
 full BM32 tiles. Sorting, stage 2 and the cooperative LDS A+B path are unchanged.
 
-With ``AITER_FLYDSL_STAGE2_FP8=1``, set
+For FP8 route output, set
 ``AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING=1`` for non-temporal reads of
 large FP8 route buffers in V2 and legacy reductions, or ``0`` to disable
 them. Unset keeps automatic streaming for V2 only. The buffer must exceed

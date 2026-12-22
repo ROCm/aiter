@@ -22,10 +22,7 @@ ENV PYTHONPATH=/opt/ds41-python:/opt/ds41-aiter:${PYTHONPATH} \
     CK_DIR=/opt/ds41-aiter/3rdparty/composable_kernel \
     OPUS_GEN_CO_DIR=/opt/ds41-aiter/csrc/opus_gemm/gen_co
 
+# Select the serving backend and padded layout. AITER selects the eligible
+# prefill kernels without changing the precision policy for other workloads.
 ENV SGLANG_USE_AITER=1 SGLANG_USE_AITER_MOE_GU_ITLV=1 SGLANG_MOE_PADDING=1 \
-    SGLANG_AITER_MOE_SORTING_DISPATCH_POLICY=2 \
-    AITER_BF16_FP8_MOE_BOUND=0 AITER_FLYDSL_FORCE_REDUCE=0 AITER_FLYDSL_STAGE2_FP8=1 \
-    AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING=1 \
-    AITER_DEVB_FUSED_S12=0 AITER_DEVB_S1FP8_EXACT=1 \
-    AITER_DEVB_S1FP8_EXACT_KEYS=32/2/1,32/3/4,64/3/1 \
-    AITER_MOE_SKIP_INTER_PAD=1 AITER_MOE_PREFILL_BM64=1
+    SGLANG_AITER_MOE_SORTING_DISPATCH_POLICY=2

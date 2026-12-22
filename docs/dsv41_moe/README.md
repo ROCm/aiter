@@ -9,6 +9,12 @@ This ports `ds41-moe-prefill-e2e` through `5b8b7bccb0` onto
 optimizations and the large-buffer FP8 streaming reduction. Use the included
 SGLang companion patch, Dockerfile and preflight together.
 
+**No AITER tuning flags are required** for the eligible 128-, 1024- and
+16384-row A8W4 paths. The patched runner supplies the FP8 activation type
+and the logical padding. AITER defaults to padding skip, exact stage-1
+rounding and FP8 route output for these pairs only. Explicit settings in
+the image or launcher still take precedence.
+
 ## 1. Build the candidate and check dispatch
 
 From a clone of the supplied AITER branch, run the following on the test host.
@@ -34,8 +40,9 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
   -e HIP_VISIBLE_DEVICES=0 --entrypoint python "$TEST_IMAGE" /opt/dsv41_moe/preflight.py
 ```
 
-Expect `1024 rows` with `t64x128x256` / `t64x256x128` and `S1 M=32/64`,
-`128 rows` with `t32x128x256` / `t32x256x128` and `S1 M=32`, then `PASS`.
+Expect `1024 rows` and `16384 rows` with `t64x128x256` / `t64x256x128`
+and `S1 M=32/64`, `128 rows` with `t32x128x256` / `t32x256x128` and
+`S1 M=32`, then `PASS`.
 Preflight initializes SGLang's in-tree tables as the worker does, checks the
 resolved AITER pair, and prints the FP8 streaming policy. It does **not** run
 the checkpoint or prove the server selected those kernels. Check the trace below.
@@ -56,21 +63,17 @@ the same GPU set, checkpoint, tokenizer, prompts, seed, clock policy, graph
 settings and all non-MoE flags. Start a fresh worker for each run; allow JIT
 and graph capture to finish. **Do not simulate uniform routing.**
 
-| Run | Image | `AITER_MOE_SKIP_INTER_PAD` | `AITER_MOE_PREFILL_BM64` |
-|---|---|---:|---:|
-| Baseline | `$BASE_IMAGE` (unmodified) | 0 | 0 |
-| Candidate | `$TEST_IMAGE` | 1 | 1 |
-
-Pass the switches **inside the server container** before startup. The candidate
-image already sets both to 1. If the launcher hardcodes values, override them
-last. Set `AITER_DEVB_FUSED_S12=0` on both for a controlled two-stage comparison.
+Use `$BASE_IMAGE` unmodified for the baseline and `$TEST_IMAGE` with the
+default prefill settings for the candidate. For a controlled two-stage
+comparison, set `AITER_DEVB_FUSED_S12=0` inside both server containers before startup.
 For a separate comparison to production defaults, retain the original production
-baseline and record any change in fusion. Turning both switches off on the
+baseline and record any change in fusion. Disabling the prefill paths on the
 candidate is **not** a full rollback: the replay CSV and SGLang scatter remain.
 The base image and candidate also use different AITER and FlyDSL revisions;
 this comparison measures the whole software stack, not just one kernel.
 
-Keep `SGLANG_USE_AITER=1`, `SGLANG_USE_AITER_MOE_GU_ITLV=1`, `SGLANG_MOE_PADDING=1`,
+For comparison with the original production recipe only, pin
+`SGLANG_USE_AITER=1`, `SGLANG_USE_AITER_MOE_GU_ITLV=1`, `SGLANG_MOE_PADDING=1`,
 `SGLANG_AITER_MOE_SORTING_DISPATCH_POLICY=2`, `AITER_BF16_FP8_MOE_BOUND=0`,
 `AITER_FLYDSL_STAGE2_FP8=1`, `AITER_FLYDSL_FORCE_REDUCE=0`,
 `AITER_DEVB_S1FP8_EXACT=1` and `AITER_DEVB_S1FP8_EXACT_KEYS=32/2/1,32/3/4,64/3/1`
@@ -88,17 +91,21 @@ automatic threshold and legacy reductions use ordinary loads.
 Verify the final `moe_reduction_fp8_...` symbol, not the GEMM name. At the
 default threshold 128/1024 rows have no `_nt` suffix. A separate large-row
 probe with 16384 or 32768 rows should end in `_nt` with streaming on and
-not with it off. The default legacy scale-8 fallback for these large TP4
+not with it off. The scale-8 route buffer for these large TP4
 shapes uses 630/1260 MiB respectively. The 32768-row probe is outside the
 16384-token serving limit below; use a standalone operator replay for it.
 
-**Optional 16K prefill:** set `AITER_MOE_PREFILL_16K=1` before running
-preflight and starting the worker. With the candidate settings this replaces
+**1024-row prefill:** BM64/PF3 is the default for the matching tuned pair.
+Set `AITER_MOE_PREFILL_BM64=0` before worker startup to keep BM32 at 1024
+rows without affecting 128 or 16K.
+
+**16K prefill:** enabled by default. It replaces
 only the untuned fallback for exactly 16,384 rows. It keeps the legacy
 weighted scale-8 reduction and uses BM64/PF3 with V2 output. Expect
 `m32tail_xcd64m_omit128_bpf33` and `kv576_bm64_bn256_bk128` with
 `weighted_s8`. Existing tuned pairs and shorter chunks sharing the same
-bucket do not select this override. Leave unset to disable it.
+bucket do not select this override. Set `AITER_MOE_PREFILL_16K=0` before
+worker startup to restore the previous 16K dispatch.
 
 Before comparing serving results, check the legacy BN128 FP8 scale fix on
 both images: `python -m pytest -q op_tests/test_fhmoe.py -k test_dsv4_fhmoe_fp8_route_out_matches_fp32`.
@@ -167,7 +174,8 @@ point() {
   local arm=$1 image=$2 enabled=$3 c=$4
   export IMAGE="$image" NAME="ds41-${arm}-c${c}" SPEC=dspark
   export WORK="$PWD/results/${arm}-stream${streaming}-c${c}"
-  export EXTRA_ENV="-e AITER_DEVB_FUSED_S12=0 -e AITER_MOE_SKIP_INTER_PAD=$enabled -e AITER_MOE_PREFILL_BM64=$enabled -e AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING=$streaming"
+  # The original launcher hardcodes padding skip, so override it for the control.
+  export EXTRA_ENV="-e AITER_DEVB_FUSED_S12=0 -e AITER_MOE_SKIP_INTER_PAD=$enabled -e AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING=$streaming"
   bash capture/plain_sglang/start_server.sh
   PROFILE=0 TAG=timing bash capture/plain_sglang/capture_point.sh "$c"
   WARM=0 PROFILE=1 TAG=trace bash capture/plain_sglang/capture_point.sh "$c"
@@ -229,7 +237,7 @@ In a separate V2-only comparison with padding skip enabled in both runs,
 on all 107 routes, including graph replay.
 
 **Stage-1 partial M:** `AITER_MOE_PREFILL_S1_PARTIAL_M=1` (default) enables
-the 32-row shortcut on the 1024-row BM64 register-B path. Set `0` before
+the 32-row shortcut on the 1024- and 16384-row BM64 register-B paths. Set `0` before
 worker startup or graph capture to force full BM64 tiles. Sort stride, XCD
 mapping, B prefetch and stage 2 stay fixed. The 128-row replay always computes
 full BM32 tiles. The cooperative LDS A+B experiment ignores this switch.

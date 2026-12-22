@@ -23,18 +23,24 @@ def use_prefill_partial_m() -> bool:
     return value == "1"
 
 
-def use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle):
+def use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle, *, prefill=False):
     """Whether fused stage 1 rounds like BF16 followed by MXFP8 quantization."""
-    if os.getenv("AITER_DEVB_S1FP8_EXACT") != "1":
+    if os.getenv("AITER_DEVB_S1FP8_EXACT", "1" if prefill else "0") != "1":
         return False
     if xcd_swizzle == 0:
         return True
-    keys = os.getenv("AITER_DEVB_S1FP8_EXACT_KEYS", "").split(",")
+    default_keys = "32/3/4,64/3/1" if prefill else ""
+    keys = os.getenv("AITER_DEVB_S1FP8_EXACT_KEYS", default_keys).split(",")
     return f"{tile_m}/{waves_per_eu}/{xcd_swizzle}" in map(str.strip, keys)
 
 
-def _flydsl_stage2_fp8_enabled():
-    return os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
+def _flydsl_stage2_fp8_enabled(*, prefill=False):
+    # Only the validated prefill pairs default to FP8 route output. Respect
+    # explicit precision choices, including the alternative FP4 intermediate.
+    flag = os.getenv("AITER_FLYDSL_STAGE2_FP8")
+    if flag is None:
+        return prefill and not _mxfp4_intermediate_enabled()
+    return flag == "1"
 
 
 # The streaming branch selects non-temporal loads by size for V2. Legacy

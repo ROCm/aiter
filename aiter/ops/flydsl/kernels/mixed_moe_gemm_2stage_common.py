@@ -146,6 +146,7 @@ def compile_mixed_moe_gemm1_common(
     stage2_skips_inter_pad: bool = False,
     skip_m_tail: bool = False,
     prefill_bm64: bool = False,
+    prefill_fp8: bool = False,
     b_prefetch: tuple[int, int] = (2, 2),
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
@@ -333,7 +334,9 @@ def compile_mixed_moe_gemm1_common(
     fp8_exact = (
         need_fp8
         and not is_splitk
-        and use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle)
+        and use_exact_fp8_epilogue(
+            tile_m, waves_per_eu, xcd_swizzle, prefill=prefill_fp8
+        )
     )
 
     fp4q_tag = "_fp4q" if need_fp4 else ""
@@ -372,7 +375,7 @@ def compile_mixed_moe_gemm1_common(
     # memory, and the tile still stores the zeros stage 2 reads. Off: the IR is
     # unchanged.
     pad_skip_s1 = (
-        os.environ.get("AITER_MOE_SKIP_INTER_PAD", "0") == "1"
+        os.environ.get("AITER_MOE_SKIP_INTER_PAD", "1" if prefill_fp8 else "0") == "1"
         and inter_dim_pad > 0
         and gate_up_interleave
         and not heterogeneous_b

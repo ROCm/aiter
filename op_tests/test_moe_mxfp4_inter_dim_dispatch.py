@@ -4,6 +4,7 @@
 
 import functools
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -146,10 +147,87 @@ def test_mxfp4_takeover_requires_both_weights_shuffled():
 
 
 @_SKIP
+@pytest.mark.parametrize(
+    "rows,flag,preference",
+    [
+        (128, "AITER_MOE_PREFILL_V2_128", "prefer_prefill_v2_128"),
+        (1024, "AITER_MOE_PREFILL_BM64", "prefer_prefill_bm64"),
+        (16384, "AITER_MOE_PREFILL_16K", "prefer_prefill_16k"),
+    ],
+)
+def test_prefill_runtime_defaults(monkeypatch, rows, flag, preference):
+    """Check the exact-row preference passed to the shared tuning bucket."""
+    fm = fused_moe_module
+    lookup = Mock(side_effect=StopIteration)
+    monkeypatch.setattr(fm, "get_2stage_cfgs", lookup)
+    monkeypatch.delenv(flag, raising=False)
+    with torch.device("meta"):
+        w1 = torch.empty(385, 1280, 2560, dtype=dtypes.fp4x2)
+        w2 = torch.empty(385, 5120, 320, dtype=dtypes.fp4x2)
+        w1.is_shuffled = w2.is_shuffled = True
+        w1.gate_up_interleave = True
+        for m, value, expected in (
+            (rows - 1, None, False),
+            (rows, None, True),
+            (rows, "0", False),
+            (rows, "1", True),
+        ):
+            if value is not None:
+                monkeypatch.setenv(flag, value)
+            with pytest.raises(StopIteration):
+                fm._fused_moe_impl(
+                    torch.empty(m, 5120, dtype=dtypes.bf16),
+                    w1,
+                    w2,
+                    torch.empty(m, 7, dtype=torch.float32),
+                    torch.empty(m, 7, dtype=torch.int32),
+                    quant_type=QuantType.per_1x32.value,
+                    quant_dtype_a=dtypes.fp8,
+                    gate_mode=GateMode.INTERLEAVE.value,
+                    intermediate_pad=64,
+                )
+            assert lookup.call_args.args[0] == rows
+            assert lookup.call_args.kwargs[preference] is expected
+
+
+def _clear_prefill_env(monkeypatch):
+    for key in (
+        "AITER_MOE_SKIP_INTER_PAD",
+        "AITER_FLYDSL_STAGE2_FP8",
+        "AITER_DEVB_S1FP8_EXACT",
+        "AITER_DEVB_S1FP8_EXACT_KEYS",
+        "AITER_MXFP4_INTERMEDIATE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_prefill_precision_defaults_are_scoped(monkeypatch):
+    from aiter.ops.flydsl.moe_common import (
+        _flydsl_stage2_fp8_enabled,
+        use_exact_fp8_epilogue,
+    )
+
+    _clear_prefill_env(monkeypatch)
+    assert not _flydsl_stage2_fp8_enabled()
+    assert _flydsl_stage2_fp8_enabled(prefill=True)
+    for tile in ((32, 3, 4), (64, 3, 1)):
+        assert not use_exact_fp8_epilogue(*tile)
+        assert use_exact_fp8_epilogue(*tile, prefill=True)
+    monkeypatch.setenv("AITER_MXFP4_INTERMEDIATE", "1")
+    assert not _flydsl_stage2_fp8_enabled(prefill=True)
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "0")
+    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "0")
+    assert not _flydsl_stage2_fp8_enabled(prefill=True)
+    assert not use_exact_fp8_epilogue(32, 3, 4, prefill=True)
+
+
+@_SKIP
 @pytest.mark.parametrize("rows", [128, 1024])
 @pytest.mark.parametrize(
     "overrides,exact_keys,custom,expected,allow_v2",
     [
+        ({}, None, False, 64, True),
+        ({}, None, "different", 32, False),
         ({}, "32/3/4,64/3/1", False, 64, True),
         ({}, "", False, 64, False),
         ({}, "32/3/4", False, 32, True),
@@ -174,10 +252,12 @@ def test_a8w4_prefill_tile_pair(
     monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fm, "get_cu_num", lambda: 256)
     monkeypatch.setattr(fm, "_MOE_A8W4_BYPASS_QUANT", False)
-    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
-    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
-    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
-    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", exact_keys)
+    _clear_prefill_env(monkeypatch)
+    if exact_keys is not None:
+        monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+        monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
+        monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", exact_keys)
     monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
     if custom:
         monkeypatch.setenv("AITER_CONFIG_FMOE", "custom.csv")
@@ -241,6 +321,9 @@ def test_a8w4_prefill_tile_pair(
                 **kwargs,
             )
             assert row == original
+            selected = (prefer and allow_v2) if rows == 128 else bm == 64
+            assert meta.stage1.keywords["prefill_fp8"] is selected
+            assert meta.stage2.keywords.get("prefill_fp8", False) is selected
             if rows == 128:
                 # Only the BM32 key is required, since the tile never changes.
                 fused = prefer and allow_v2
@@ -274,6 +357,7 @@ def test_a8w4_prefill_tile_pair(
 @pytest.mark.parametrize(
     "enabled,exact,tuned",
     [
+        (None, True, False),
         (False, True, False),
         (True, False, False),
         (True, True, False),
@@ -285,11 +369,16 @@ def test_prefill_16k_untuned_only(monkeypatch, enabled, exact, tuned):
     monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fm, "get_cu_num", lambda: 256)
     monkeypatch.setattr(fm, "_MOE_A8W4_BYPASS_QUANT", False)
-    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
-    monkeypatch.setenv("AITER_MOE_PREFILL_16K", str(int(enabled)))
-    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
-    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
-    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", "64/3/1" if exact else "")
+    _clear_prefill_env(monkeypatch)
+    if enabled is None:
+        monkeypatch.delenv("AITER_MOE_PREFILL_16K", raising=False)
+        enabled = True
+    else:
+        monkeypatch.setenv("AITER_MOE_PREFILL_16K", str(int(enabled)))
+        monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+        monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
+        monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", "64/3/1" if exact else "")
     monkeypatch.setattr(type(fm.AITER_CONFIGS), "AITER_CONFIG_FMOE_FILE", "stub.csv")
     shape = (16384, 5120, 640, 385, 7)
     key = (
@@ -334,6 +423,8 @@ def test_prefill_16k_untuned_only(monkeypatch, enabled, exact, tuned):
                 prefer_prefill_16k=request,
             )
             selected = request and enabled and exact and not tuned
+            assert meta.stage1.keywords.get("prefill_fp8", False) is selected
+            assert meta.stage2.keywords.get("prefill_fp8", False) is selected
             assert meta.stage1.keywords.get("skip_m_tail", False) is selected
             assert meta.stage2.keywords.get("weighted_fp8_s8", False) is selected
             if selected:

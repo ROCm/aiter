@@ -835,6 +835,7 @@ def compile_flydsl_moe_stage1(
     activation_bf16: bool = False,
     stage2_skips_inter_pad: bool = False,
     skip_m_tail: bool = False,
+    prefill_fp8: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -907,6 +908,7 @@ def compile_flydsl_moe_stage1(
             stage2_skips_inter_pad=stage2_skips_inter_pad,
             skip_m_tail=prefill_bm64 and use_prefill_partial_m(),
             prefill_bm64=prefill_bm64,
+            prefill_fp8=prefill_fp8,
             b_prefetch=(
                 _prefill_s1_b_prefetch(os.getenv("AITER_MOE_PREFILL_S1_B_PF", "3,3"))
                 if prefill_bm64
@@ -1694,6 +1696,7 @@ def _flydsl_moe_stage1_impl(
     shared_tile: dict | None = None,
     stage2_skips_inter_pad: bool = False,
     skip_m_tail: bool = False,
+    prefill_fp8: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2004,6 +2007,8 @@ def _flydsl_moe_stage1_impl(
         compile_kwargs["v2_output_layout"] = True
         if stage2_skips_inter_pad and inter_dim_pad > 0:
             compile_kwargs["stage2_skips_inter_pad"] = True
+            if prefill_fp8:
+                compile_kwargs["prefill_fp8"] = True
             if skip_m_tail and token_num in (1024, 16384) and tile_m == 64:
                 compile_kwargs["skip_m_tail"] = True
     exe = _compile_kernel(**compile_kwargs)
@@ -2194,6 +2199,7 @@ def flydsl_moe_stage1(
     shared_tile: dict | None = None,
     stage2_skips_inter_pad: bool = False,
     skip_m_tail: bool = False,
+    prefill_fp8: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2262,6 +2268,7 @@ def flydsl_moe_stage1(
         shared_tile=shared_tile,
         stage2_skips_inter_pad=stage2_skips_inter_pad,
         skip_m_tail=skip_m_tail,
+        prefill_fp8=prefill_fp8,
     )
 
 
