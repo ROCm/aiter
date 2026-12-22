@@ -161,7 +161,7 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 5,
         "num_warps": 4,
-        "waves_per_eu": 1,
+        "waves_per_eu": 6,
         "READ_AHEAD": 1,
         "REGISTER_STORE": 0,
         "num_ctas": 1,

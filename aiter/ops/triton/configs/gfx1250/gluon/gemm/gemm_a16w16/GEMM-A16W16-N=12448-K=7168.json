@@ -78,7 +78,7 @@
         "B2B_WMMA": 0
     },
     "any": {
-        "BLOCK_M": 256,
+        "BLOCK_M": 128,
         "BLOCK_N": 256,
         "BLOCK_K": 128,
         "NUM_BUFFERS": 2,

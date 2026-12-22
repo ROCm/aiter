@@ -3,7 +3,7 @@
   "BLOCK_M": 16,
   "BLOCK_N": 16,
   "BLOCK_K": 512,
-  "NUM_BUFFERS": 3,
+  "NUM_BUFFERS": 4,
   "num_warps": 2,
   "waves_per_eu": 0,
   "READ_AHEAD": 0,

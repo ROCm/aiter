@@ -72,7 +72,7 @@
         "num_warps": 8,
         "waves_per_eu": 0,
         "READ_AHEAD": 0,
-        "REGISTER_STORE": 1,
+        "REGISTER_STORE": 2,
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "B2B_WMMA": 0
