@@ -2299,12 +2299,46 @@ def compile_dav_mfma(
         c_tile = fx.make_view(fx.get_iter(s_c), fx.make_layout((BT, 64), (LDC, 1)))
         mma = _Mma(tid)
 
-        if const_expr(compute_da):
-            _stage(do_v, H * V, s_do, LDK, BT, V, nvalid, tid, VN, BF)
-        if const_expr(compute_dv):
-            _stage(do_v, H * V, s_doT, LDT, BT, V, nvalid, tid, VN, BF, transpose=True)
-        if const_expr(compute_da):
-            _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF)
+        if const_expr(VN is BF):
+            # do: one 16-byte load per vector, written as a b128 row piece
+            # (s_do) and as 8 transposed elements (s_doT); v_new: b128 rows.
+            dcv = V // 8
+            do3 = _view3(do, (tok * H + fx.Int64(h)) * V, BT, H * V, V, BF)
+            vn3 = _view3(
+                vnew, (fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V, BT, V, V, BF
+            )
+            cpb = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
+            zero8 = [fx.BFloat16(0.0)] * 8
+            for e in range_constexpr(BT * dcv // NUM_THREADS):
+                t, cvi = _tcoord(tid + e * NUM_THREADS, BT, dcv)
+                ok_t = t < nvalid
+                vals = _load_vec(
+                    cpb, fx.slice(do3, (_sel(ok_t, t, 0), cvi, None)), 8, BF
+                )
+                vb = [_sel(ok_t, vals[p], zero8[p]) for p in range(8)]
+                if const_expr(compute_da):
+                    _lds_st_bf16(s_do, t * LDK + cvi * 8, vb)
+                if const_expr(compute_dv):
+                    for p in range_constexpr(8):
+                        lds_st(s_doT, (cvi * 8 + p) * LDT + t, vb[p].to(fx.Float32), BF)
+                if const_expr(compute_da):
+                    vv = _load_vec(
+                        cpb, fx.slice(vn3, (_sel(ok_t, t, 0), cvi, None)), 8, BF
+                    )
+                    _lds_st_bf16(
+                        s_vn,
+                        t * LDK + cvi * 8,
+                        [_sel(ok_t, vv[p], zero8[p]) for p in range(8)],
+                    )
+        else:
+            if const_expr(compute_da):
+                _stage(do_v, H * V, s_do, LDK, BT, V, nvalid, tid, VN, BF)
+            if const_expr(compute_dv):
+                _stage(
+                    do_v, H * V, s_doT, LDT, BT, V, nvalid, tid, VN, BF, transpose=True
+                )
+            if const_expr(compute_da):
+                _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF)
         if const_expr(compute_dv):
             # amT[s][t] = A[t, s] for t >= s (Aqk's upper triangle is never
             # written). 16-byte row loads; the transposed LDS writes walk 8 x 8
