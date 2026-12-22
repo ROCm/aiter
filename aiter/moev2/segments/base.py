@@ -15,7 +15,9 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, MoeProblem
@@ -46,6 +48,27 @@ def _short(dtype):
     return str(dtype).removeprefix("torch.")
 
 
+# `Cap.clamps` values. RUNTIME: the kernel clamps at whatever value the call sets, or
+# not at all.
+RUNTIME = "runtime"
+# SiLU and Swiglu at the call's clamp.
+RUNTIME_CLAMPS = FrozenMap(
+    {"silu": frozenset({RUNTIME}), "swiglu": frozenset({RUNTIME})}
+)
+# Swiglu only at the clamp the kernels build in (7.0, never unclamped); SiLU
+# unclamped only.
+FIXED_SWIGLU = FrozenMap({"swiglu": frozenset({SWIGLU_DEFAULT_LIMIT})})
+# FIXED_SWIGLU's Swiglu, and SiLU at the call's clamp.
+RUNTIME_SILU = FrozenMap(
+    {"silu": frozenset({RUNTIME}), "swiglu": frozenset({SWIGLU_DEFAULT_LIMIT})}
+)
+
+
+def with_clamps(caps, clamps) -> tuple:
+    """`caps` with `Cap.clamps` set to `clamps`."""
+    return tuple(replace(cap, clamps=clamps) for cap in caps)
+
+
 # Extras every segment takes at launch anyway (the caller's block size). They key the
 # problem for the tuned-row checks that read them, so no capability has to list them.
 LAUNCH_EXTRAS = frozenset({"block_size_M"})
@@ -57,7 +80,10 @@ class Cap:
 
     How each kind of field matches (closed for features and extras, open for facts):
     `MoeProblem`. `features`: every feature the problem uses. `extras`: every extra it
-    sets. `facts`: `CallFacts` field -> the value the call must have. A segment whose
+    sets. `facts`: `CallFacts` field -> the value the call must have. `clamps`, read
+    only for a segment that covers `Op.ACT`: activation kind -> every clamp its kernels
+    apply to that activation (`RUNTIME`: any value, or none), closed: a kind it does
+    not list runs unclamped only (`applies_clamp`). A segment whose
     `Cap`s name a fact usually has a fallback structure for the same tuned row: with
     the fact, the row runs the fewer segments (`resolver.match_row`); without it, the
     fallback.
@@ -79,9 +105,20 @@ class Cap:
     parallel: bool = False
     tail: bool = False
     facts: FrozenMap = field(default_factory=FrozenMap)
+    clamps: FrozenMap = field(default_factory=FrozenMap)
 
-    def reject_reason(self, p: MoeProblem) -> str | None:
-        """Why this capability does not cover `p`, or None if it does."""
+    def applies_clamp(self, activation) -> bool:
+        """The kernels apply `activation`'s clamp (an `ActSpec`): one `clamps` lists
+        for its kind (`RUNTIME`: any, unclamped too), or none for a kind it does not
+        list."""
+        values = self.clamps.get(activation.kind)
+        if values is None:
+            return activation.swiglu_limit is None
+        return RUNTIME in values or activation.swiglu_limit in values
+
+    def reject_reason(self, p: MoeProblem, act: bool = False) -> str | None:
+        """Why this capability does not cover `p`, or None if it does. `act`: the
+        segment covers `Op.ACT`, so `clamps` applies."""
         layout = p.layout
         checks = (
             ("arch", self.arch, p.arch, str),
@@ -115,6 +152,10 @@ class Cap:
         for fact, required in self.facts.items():
             if getattr(p.call, fact) != required:
                 return f"call fact {fact} is not {required}"
+        if act and not self.applies_clamp(p.activation):
+            clamp = p.activation.swiglu_limit
+            shown = "unclamped" if clamp is None else f"clamped at {clamp:g}"
+            return f"{p.activation.kind} {shown} not supported"
         return None
 
 
@@ -158,8 +199,8 @@ class UntunedFallback(str):
 
 @dataclass(frozen=True)
 class DefaultKernels:
-    """The kernels a segment picks when no tuned row applies, and the warning logged
-    (None: none). `options`: extra stage 1 parameters (`Params`) of the choice."""
+    """A legacy default branch's choice: both stages' kernels, `block_m`, split-K and
+    the warning logged (None: none). `options`: extra stage 1 parameters."""
 
     kernel1: str
     kernel2: str
@@ -217,16 +258,19 @@ class Segment:
       too, and are not checked (a retune that drops its last row leaves it reachable).
       "tuned": in no ranking entry, so run only through tuned rows, as in legacy; some
       shipped tuned row runs it. "hibernating": in no ranking entry and run by no
-      shipped row, only by a table passed with AITER_CONFIG_FMOE or by a test; it needs
-      a GPU test (tests/moe_dispatch/hibernating.py).
+      shipped row, only by a table passed with AITER_MOEV2_TUNED_TABLE or by a test; it
+      needs a GPU test (tests/moe_dispatch/hibernating.py).
 
-    Plan parameters (declared for the tuner and the engine; nothing reads them yet):
+    Plan parameters (declared for the tuner and the engine):
 
     - `structure_params`: parameters that change a boundary buffer, a wire format or a
       buffer size (sort `block_m`, a dispatch scheme, a capacity), so every segment of
       a plan and every rank must agree on them; the tuner enumerates their values as
       separate structures. Today `block_m` is a plan field (`MoePlan.params`, copied to
-      `MOEMetadata.block_m`); `Sort` declares it here, unread.
+      `MOEMetadata.block_m`). After the kernels are chosen, the resolver hands a
+      segment the plan's value of each one it declares and does not set, and fails the
+      plan when a segment sets one to another value than the plan or another segment
+      (`resolver.plan_mismatch`).
     - `rank_local_params`: True if the local parameters (tiles, a bundle entry) may be
       picked from the rank's own tokens, because they never change the wire. False: all
       ranks use the same ones.
@@ -268,23 +312,40 @@ class Segment:
       ranking region (`ranking._shape_free`).
     - Boundaries, which the op chain's dependencies fix (defined in `dispatch.ops`):
       `reads(p)`, `produces(p, params)` (the primary output), `side_outputs(p,
-      params)`. The resolver chains segments whose formats match; the coverage
-      gate checks the boundaries against the dependencies (`ops.span_errors`), and
-      `executor.run` in the call cache's check mode that `execute` writes exactly the
-      declared kinds.
+      params)`. The resolver chains segments whose formats match, before the kernels
+      are chosen (`produces` with empty params). `reads_with(p, params)`: what it reads
+      once its kernel is chosen (default `reads(p)`); after the choice the resolver
+      matches each against what is handed on with the chosen params and fails the plan
+      on a mismatch (`resolver.plan_mismatch`). The coverage gate checks the boundaries
+      against the dependencies (`ops.span_errors`), and `executor.run` in the call
+      cache's check mode that `execute` writes exactly the declared kinds.
     - Tuned rows: `owns` (from `prefixes`), `fits_row` (the plan structure cannot run
       the owned row, another may: a fused segment for a row its unfused fallback runs
       too), `check_row` (the row is discarded, as legacy discards it, with an optional
       warning), `declines_row` (migration only: the row goes back to the legacy code),
       `row_params` (what the row sets besides the kernel names).
-    - Without a tuned row: `default_kernels` (a stage 1 naming both stages' kernels),
-      `default_params` (not called yet).
+    - Without a tuned row: `default_params(p)`, the `Params` it runs at, None where
+      legacy runs it only from tuned rows (any `reach` but "ranked"). A stage 1's params
+      also hold the plan's `block_m`, `ksplit` and `nt`, as legacy's default branches pick
+      them; `default_warning(p)` is the line legacy logs when it runs them.
+    - Tuning: `param_space(p)`, the candidates the tuner may try for `p`, one `Params`
+      each: `kernel` and the structure values (`block_m`, `nt`, `ksplit`) that the
+      other segments of the plan must share. It reads the family's own instance list,
+      filtered by the problem as the legacy tuner's `gen_*_task` for the family
+      filters it; () for a problem the segment does not accept, one the legacy
+      `tune()` skips (`defaults.tunable`; FlyDSL lists per-1x32 bf16 X with MXFP4 or
+      int4 weights on gfx942 too), or one where dispatch would discard the tuned
+      row. `params_reason(p, params)` / `params_valid`: whether a tuned row's
+      choice is one of them, by `effective_kernel` (what runs under a name) and the
+      candidate's other fields; only a report reads it, not dispatch.
     - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
-      `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call;
-      `stage.Stage1.stage1_args` and `stage.Stage2.stage2_args` the arguments of a
-      family's kernel, `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs
-      the plan's stage 2 kernel through its runner).
+      `MOEMetadata` fields it sets (not `fuse_quant`, `skip_inter_quant` or
+      `output_aux`, which the resolver reads off the boundaries), `call_args(c)` the
+      arguments taken from the call; `stage.Stage1.stage1_args` and
+      `stage.Stage2.stage2_args` the arguments of a family's kernel,
+      `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs the plan's stage 2
+      kernel through its runner).
     - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
       lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
       `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
@@ -294,10 +355,8 @@ class Segment:
       healthy group (collective); `abort()` frees this rank's state without
       communicating.
 
-    Read off specific segments, not declared here: `flat` (`sort.flat`),
-    `default_xbf16` (`asm.fmoe_1stage`; the resolver), `transpose_a1_scale` (stage 1s
-    whose activation scales `quant.a1` transposes), and `out_buffer` and `split_out`
-    (stage 1s that write GEMM2's input; `stage.Stage1`).
+    Read off specific segments, not declared here: `flat` (`sort.flat`), and
+    `out_buffer` and `split_out` (stage 1s that write GEMM2's input; `stage.Stage1`).
     """
 
     name: str = ""
@@ -320,7 +379,7 @@ class Segment:
             return "no capabilities declared"
         reasons = []
         for cap in self.capabilities:
-            reason = cap.reject_reason(p)
+            reason = cap.reject_reason(p, self.applies_activation)
             if reason is None:
                 return None
             reasons.append(reason)
@@ -329,8 +388,54 @@ class Segment:
     def accepts(self, p: MoeProblem) -> bool:
         return self.reject_reason(p) is None
 
-    def default_params(self, p: MoeProblem) -> Params:
-        return Params()
+    @property
+    def applies_activation(self) -> bool:
+        """It covers `Op.ACT`, so its capabilities say which clamps it applies."""
+        return self.covers[0] <= Op.ACT <= self.covers[1]
+
+    def default_params(self, p: MoeProblem) -> Params | None:
+        """The params it runs at without a tuned row, or None (see the class)."""
+        return None
+
+    def default_warning(self, p: MoeProblem) -> str | None:
+        """For a stage 1: the warning logged when it runs at `default_params`."""
+        return None
+
+    def param_space(self, p: MoeProblem) -> tuple:
+        return ()
+
+    def effective_kernel(self, p: MoeProblem, params: Params):
+        """What runs under `params`' kernel, to compare a choice with `param_space`:
+        the name, unless this segment runs one name as another."""
+        return params.get("kernel", "")
+
+    def params_reason(self, p: MoeProblem, params: Params) -> str | None:
+        """None if `params` (a choice's, over the plan's) is a candidate of
+        `param_space(p)`: the same `effective_kernel` and the candidate's other fields.
+        Else "no candidates", "not a candidate" (no candidate has its effective kernel)
+        or "differs: <fields>", the fields of the closest such candidate."""
+        space = self.param_space(p)
+        if not space:
+            return "no candidates"
+        kernel = self.effective_kernel(p, params)
+        differs = []
+        for candidate in space:
+            if self.effective_kernel(p, candidate) != kernel:
+                continue
+            fields = [
+                f
+                for f, v in sorted(candidate.items())
+                if f != "kernel" and params.get(f) != v
+            ]
+            if not fields:
+                return None
+            differs.append(fields)
+        if not differs:
+            return "not a candidate"
+        return "differs: " + ", ".join(min(differs, key=lambda f: (len(f), f)))
+
+    def params_valid(self, p: MoeProblem, params: Params) -> bool:
+        return self.params_reason(p, params) is None
 
     def owns(self, kernel) -> bool:
         """Whether this segment runs the parsed tuned kernel name `kernel`."""
@@ -338,16 +443,24 @@ class Segment:
 
     def reads(self, p: MoeProblem) -> tuple:
         """The boundary `Buf`s this segment reads, each from the last segment before it
-        that produced that kind. `fmt=None` reads any format; `block_m` is a plan
-        parameter, shared by every segment, so it is not compared."""
+        that produced that kind. None in a field but `kind` reads any value; a frozenset
+        of `rows` or `scales`, any of those."""
         raise NotImplementedError(self.name)
 
+    def reads_with(self, p: MoeProblem, params: Params) -> tuple:
+        """The `Buf`s it reads with its kernel chosen (`params`): `reads(p)`, narrowed
+        where the kernel fixes a format or a `block_m`."""
+        return self.reads(p)
+
     def produces(self, p: MoeProblem, params: Params):
-        """The `Buf` its last op writes: what it hands to the next segment."""
+        """The `Buf` its last op writes: what it hands to the next segment, with one
+        `rows`, `scales` and `pad` value (`params` empty before the kernels are chosen:
+        a format the kernel fixes is then None, any)."""
         raise NotImplementedError(self.name)
 
     def side_outputs(self, p: MoeProblem, params: Params) -> tuple:
-        """The `Buf`s its earlier ops write that a later segment reads."""
+        """The `Buf`s its earlier ops write that a later segment reads, each with one
+        value per field as `produces`."""
         return ()
 
     def fits_row(self, p: MoeProblem, row) -> bool:
@@ -361,11 +474,6 @@ class Segment:
 
     def declines_row(self, p: MoeProblem, row) -> str | None:
         """Why tuned `row` goes back to the legacy code for `p`, though owned, or None."""
-        return None
-
-    def default_kernels(self, p: MoeProblem) -> DefaultKernels | None:
-        """For a stage 1 without a tuned row: the kernels it names for both stages (with
-        block_m, ksplit and the warning logged), or None to keep the defaults."""
         return None
 
     def stage2_kernel(self, p: MoeProblem, kernel_name1, kernel_name2) -> str:
