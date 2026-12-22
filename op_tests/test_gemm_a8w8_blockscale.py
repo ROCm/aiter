@@ -416,7 +416,7 @@ def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays
 
 
 def test_blockscale_batch_invariance(n, k):
-    """North Mini Code dense FP8 projections: vary tokens, never the shared rows."""
+    """Check shared FP8 GEMM rows for bitwise equality as M varies at fixed N and K."""
     torch.manual_seed(352)
     max_m = 2048
 

@@ -46,6 +46,7 @@ lookup misses or selects another backend.
 
 The default `deterministic=False` keeps normal M-dependent dispatch
 regardless of PyTorch's global deterministic setting.
+On MI300X at `M=16384, N=5120, K=2048`, `deterministic=True` took about twice as long as the default dispatch.
 
 Run the batch-invariance checks without the benchmark sweep:
 `python3 op_tests/test_gemm_a8w8_blockscale.py -m`.
