@@ -240,8 +240,9 @@ def dry_run(
     num_xcds: int | None = None,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
-    and, when given, ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``;
-    the count is a device property, not derivable from the arch).
+    and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
+    a device property, not derivable from the arch, so it defaults to the known
+    part with that arch and CU count).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
@@ -368,8 +369,7 @@ def dry_run(
         "GPU_ARCHS": arch,
         "CU_NUM": str(cu_num),
     }
-    if num_xcds:
-        env["AITER_NUM_XCDS"] = str(num_xcds)
+    env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
         for function in cached:
@@ -405,13 +405,6 @@ def dry_run(
             (torch.Tensor, "contiguous", contiguous),
             (torch.Tensor, "record_stream", lambda *_a, **_k: None),
             (chip_info, "_detect_native", lambda: [arch]),
-            # FlyDSL kernels bake the XCD count in, so answer the target's.
-            (chip_info, "get_current_hip_device", lambda: 0),
-            (
-                chip_info,
-                "_num_xcds_for_device",
-                lambda _device_id: target_num_xcds(arch, cu_num),
-            ),
             (
                 jit_core,
                 "_pybind_develop_hooks_cache",
