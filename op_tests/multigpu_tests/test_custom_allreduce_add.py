@@ -39,6 +39,7 @@ Arguments:
 """
 
 import argparse
+import os
 import statistics
 from multiprocessing import Pool, set_start_method
 
@@ -436,6 +437,9 @@ def main():
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
     tps, dts = resolve_multigpu_args(args)
+    # The mixed sequence expects the uncapped lamport ranges.
+    for k in ("LAMPORT_ONE_SHOT", "LAMPORT_TWO_SHOT", "LL"):
+        os.environ.setdefault(f"AITER_CUSTOM_AR_{k}_MAX_SIZE", str(1 << 30))
 
     set_start_method("spawn", force=True)
     for dtype in dts:

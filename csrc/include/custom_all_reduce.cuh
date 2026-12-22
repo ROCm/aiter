@@ -4789,6 +4789,8 @@ struct LamportState
     uint32_t* d_two_shot_round = nullptr; // [lamportTwoShotMaxBlocks(world_size)], rank-local
     int rank                   = 0;
     int world_size             = 0;
+    int64_t one_shot_cap       = -1; // bytes, < 0 for none (initLamport)
+    int64_t two_shot_cap       = -1;
 
     ~LamportState()
     {
@@ -4891,6 +4893,7 @@ class CustomAllreduce
     int world_size_;
     bool full_nvlink_;
     bool is_gfx950_ = false;
+    int64_t ll_cap_ = -1; // bytes, < 0 for none (set_ll_cap)
 
     // below are device pointers
     RankSignals sg_;
@@ -5515,7 +5518,16 @@ class CustomAllreduce
             else if(numel <= 64 * 7168)
                 ll128_bs = 512;
         }
+        if(ll_cap_ >= 0 && nbytes > (size_t)ll_cap_)
+        {
+            ll_bs    = 0;
+            ll128_bs = 0;
+        }
     }
+
+    // Caps LL / LL128 at cap bytes; 0 turns them off. Same on every rank, set
+    // outside graph capture.
+    void set_ll_cap(int64_t cap) { ll_cap_ = cap; }
 
     // 1-/2-stage crossover of the use_new kernels, shared by allreduce and
     // allreduce_residual. Neither is set when the peers are not fully connected.
@@ -5576,16 +5588,24 @@ class CustomAllreduce
     // here, so the caller must barrier across ranks after this returns and
     // before the first all-reduce: otherwise a fast peer's first round could be
     // wiped by this memset. Must run outside graph capture.
+    // one_shot_cap / two_shot_cap (bytes, < 0 for none) cap the ranges of
+    // lamportKernel. Same on every rank.
     // -----------------------------------------------------------------------
-    void initLamport(void* self_ptr, const hipIpcMemHandle_t* handles, const int64_t* offsets)
+    void initLamport(void* self_ptr,
+                     const hipIpcMemHandle_t* handles,
+                     const int64_t* offsets,
+                     int64_t one_shot_cap = -1,
+                     int64_t two_shot_cap = -1)
     {
         if(lamport_)
             throw std::runtime_error("initLamport: already initialized");
         if(world_size_ != 2 && world_size_ != 4 && world_size_ != 8)
             throw std::invalid_argument("initLamport: world size must be 2, 4 or 8");
-        auto state        = std::make_unique<LamportState>();
-        state->rank       = rank_;
-        state->world_size = world_size_;
+        auto state          = std::make_unique<LamportState>();
+        state->rank         = rank_;
+        state->world_size   = world_size_;
+        state->one_shot_cap = one_shot_cap;
+        state->two_shot_cap = two_shot_cap;
         for(int i = 0; i < world_size_; i++)
         {
             char* base = i == rank_ ? static_cast<char*>(self_ptr)
@@ -5623,16 +5643,21 @@ class CustomAllreduce
     // 1.01-1.27x faster above these caps on gfx942; that gain is given up.
     // The forced kernels (lamportAllReduce) take up to oneShotMaxBytes()
     // (640KB) and twoShotMaxBytes() (2MB), for the sweeps.
+    // initLamport's caps can lower both ranges.
     LamportKernel lamportKernel(int64_t numel) const
     {
         if(!lamport_)
             return LamportKernel::none;
         const int64_t bytes  = numel * 2;
         // one-shot in (0, one_shot_max], then two-shot in (one_shot_max, two_shot_max]
-        const int64_t one_shot_max = world_size_ == 2 ? 128 * 1024 : 64 * 1024;
-        const int64_t two_shot_max =
+        int64_t one_shot_max = world_size_ == 2 ? 128 * 1024 : 64 * 1024;
+        if(lamport_->one_shot_cap >= 0)
+            one_shot_max = std::min(one_shot_max, lamport_->one_shot_cap);
+        int64_t two_shot_max =
             std::min(world_size_ == 2 ? int64_t(2) << 20 : int64_t(1) << 20,
                      lamport_->twoShotMaxBytes());
+        if(lamport_->two_shot_cap >= 0)
+            two_shot_max = std::min(two_shot_max, lamport_->two_shot_cap);
         if(bytes <= one_shot_max)
             return LamportKernel::one_shot;
         if(bytes <= two_shot_max && bytes % (16 * world_size_) == 0)

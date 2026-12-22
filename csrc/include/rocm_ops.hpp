@@ -798,7 +798,10 @@ namespace py = pybind11;
           py::arg("_fa"),                                                            \
           py::arg("self_ptr"),                                                       \
           py::arg("ipc_handle_ptrs"),                                                \
-          py::arg("offsets"));                                                       \
+          py::arg("offsets"),                                                        \
+          py::arg("one_shot_cap_bytes") = -1,                                        \
+          py::arg("two_shot_cap_bytes") = -1);                                       \
+    m.def("setLLCap", &aiter::setLLCap, py::arg("_fa"), py::arg("cap_bytes"));       \
     m.def("lamportKernel", &aiter::lamportKernel, py::arg("_fa"), py::arg("numel")); \
     m.def("lamportAllReduce",                                                        \
           &aiter::lamportAllReduce,                                                  \
