@@ -64,6 +64,7 @@ from .flash_attn_func_gfx11 import (
     lds_bytes,
 )
 
+MAX_I32 = 2**31 - 1  # layout extent for runtime token / block coordinates
 KERNEL_NAME = "flash_attn_varlen_func_gfx11_kernel"
 
 POS_BIG = 1.0e30  # initial m of a causal row with no visible key: all its p are 0
@@ -333,12 +334,14 @@ def build_flash_attn_varlen_func_module_gfx11(
             return buf_copy_load(buf, off, elem=elem, unit_elems=8)
 
         def tok_off(tok, stride=TOK):
-            return tok * stride + head * D
+            layout = fx.make_layout((MAX_I32, H), (stride, D))
+            return fx.get_scalar(layout(tok, head))
 
         kv_head = head // GROUP if GROUP > 1 else head  # GROUP is a Python int
 
         def kv_off(tok, stride):
-            return tok * stride + kv_head * D
+            layout = fx.make_layout((MAX_I32, HKV), (stride, D))
+            return fx.get_scalar(layout(tok, kv_head))
 
         if const_expr(rope is not None):
             # RoPE tables, [total, D/2] rows cs_stride elements apart, bounded
@@ -391,7 +394,13 @@ def build_flash_attn_varlen_func_module_gfx11(
 
         # ---- Q -> VGPRs as WMMA B operands (zero past seq_q / past head_dim) ----
         zero_e8 = Vec.filled(8, 0.0, elem)
-        q_row = qblk * BLOCK_M + wave * 16 + l16
+        q_rows = fx.make_layout((MAX_I32, num_waves, WMMA_MNK), (BLOCK_M, WMMA_MNK, 1))
+        q_row = fx.get_scalar(q_rows(qblk, wave, l16))
+        k_read = fx.make_layout((NK, WMMA_MNK, ND), (WMMA_MNK * K_ROW, K_ROW, WMMA_MNK))
+        v_read = fx.make_layout((ND, WMMA_MNK, NK), (WMMA_MNK * V_ROW, V_ROW, WMMA_MNK))
+        keys = fx.make_layout(
+            (MAX_I32, NK, WMMA_MNK // 2, 2), (BLOCK_N, WMMA_MNK, 2, 1)
+        )
         q_base = tok_off(q_row, TOK_Q)
         if const_expr(rope is not None):
             # Rotated in registers: the lane holds its query row's whole head.
@@ -523,7 +532,9 @@ def build_flash_attn_varlen_func_module_gfx11(
                 zrow = tid + i * THREADS
                 zrow = (zrow < BLOCK_N).select(zrow, BLOCK_N - 1)
                 for b in range_constexpr(NBUF):
-                    lds_view(b * BUF + zrow * K_ROW + D, 8).store(zero_e8)
+                    pad = fx.make_layout((BLOCK_N, K_ROW), (K_ROW, 1))
+                    off = b * BUF + fx.get_scalar(pad(zrow, D))
+                    lds_view(off, 8).store(zero_e8)
 
         # ---- P^T operand assembly ----
         def pack2(a, b):
@@ -582,7 +593,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             s_accs = [zero8 for _ in range_constexpr(NK)]
             for c in range_constexpr(ND):
                 for kb in range_constexpr(NK):
-                    a = lds_v16(cur + (kb * 16 + l16) * K_ROW + 16 * c)
+                    a = lds_v16(cur + fx.get_scalar(k_read(kb, l16, c)))
                     s_accs[kb] = _wmma(a, q_vecs[c], s_accs[kb], is_bf16)
 
             s_vals = []
@@ -592,7 +603,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 for si in range_constexpr(8):
                     x = fx.Float32(acc[si])
                     if const_expr(causal or mask_tail):
-                        key = j32 * BLOCK_N + kb * 16 + 2 * si + hh
+                        key = fx.get_scalar(keys(j32, kb, si, hh))
                     if const_expr(causal):
                         x = (key > q_lim).select(fx.Float32(NEG_BIG), x)
                     if const_expr(mask_tail):
@@ -640,7 +651,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                     )
                 p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
                 for dc in range_constexpr(ND):
-                    a = lds_v16(cur + K_SIZE + (dc * 16 + l16) * V_ROW + kb * 16)
+                    a = lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
                     o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc], is_bf16))
 
             if const_expr(double_buffer):
@@ -673,7 +684,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         # l is 0 only when no key was seen (a sequence without keys): O = 0 then.
         inv = (l_fin > 0.0).select(fx.Float32(1.0) / l_fin, fx.Float32(0.0))
         # Recomputed rather than kept live across the main loop (VGPR pressure).
-        q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
+        q_base = tok_off(fx.get_scalar(q_rows(qblk, tid // WAVE_SIZE, tid % WMMA_MNK)))
         for dc in range_constexpr(ND):
             if const_expr(dc * 16 < D):
                 o = Vec(results[2 + dc])
@@ -706,7 +717,6 @@ def build_flash_attn_varlen_func_module_gfx11(
             lse = (
                 fx.Float32(results[0]) * fx.Float32(SCALE_LOG2) + _log2(l_fin)
             ) * fx.Float32(_LN2)
-            q_row_fin = qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16)
             lse_base = buf_base_i64(LSE) + (
                 (fx.Int64(head) * fx.Int64(lse_stride) + fx.Int64(q_start)) * 4
             )
@@ -718,7 +728,9 @@ def build_flash_attn_varlen_func_module_gfx11(
             )
             buf_copy_store(
                 lse_buf,
-                is_h0.select(q_row_fin, seq_q),
+                is_h0.select(
+                    fx.get_scalar(q_rows(qblk, tid // WAVE_SIZE, tid % WMMA_MNK)), seq_q
+                ),
                 lse,
                 elem=fx.Float32,
                 unit_elems=1,
