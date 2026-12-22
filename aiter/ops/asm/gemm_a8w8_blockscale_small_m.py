@@ -24,13 +24,12 @@ class GemmA8W8BlockscaleSmallMArgs(ctypes.Structure):
     _fields_ = [
         ("xq", ctypes.c_void_p),
         ("x_scale", ctypes.c_void_p),
-        ("x_scale_stride_m", ctypes.c_int64),
-        ("x_scale_stride_k", ctypes.c_int64),
         ("wq", ctypes.c_void_p),
         ("w_scale", ctypes.c_void_p),
         ("y", ctypes.c_void_p),
         ("m", ctypes.c_int32),
         ("n", ctypes.c_int32),
+        ("wq_stride", ctypes.c_int32),
     ]
 
 
@@ -56,7 +55,9 @@ def gemm_a8w8_blockscale_small_m(
         and tuple(x_scale.shape) == (m, k // 128)
         and tuple(w_scale.shape) == (n // 128, k // 128)
         and XQ.is_contiguous()
-        and WQ.is_contiguous()
+        and WQ.stride(1) == 1
+        and WQ.stride(0) >= k
+        and WQ.stride(0) * n < 2**31
         and Y.is_contiguous()
         and x_scale.is_contiguous()
         and w_scale.is_contiguous()
@@ -65,19 +66,19 @@ def gemm_a8w8_blockscale_small_m(
     ):
         raise RuntimeError(
             "gemm_a8w8_blockscale_small_m: needs FP8 XQ [M, 4096] and WQ [N, 4096], "
-            "FP32 block scales, BF16 Y [M, N], M 1-16, N % 128 == 0, contiguous, one GPU"
+            "FP32 block scales, BF16 Y [M, N], M 1-16, N % 128 == 0, one GPU, WQ row-major "
+            "with a row stride >= 4096 and stride * N < 2^31, all others contiguous"
         )
     dev = XQ.device.index
     args = GemmA8W8BlockscaleSmallMArgs(
         XQ.data_ptr(),
         x_scale.data_ptr(),
-        x_scale.stride(0),
-        x_scale.stride(1),
         WQ.data_ptr(),
         w_scale.data_ptr(),
         Y.data_ptr(),
         m,
         n,
+        WQ.stride(0),
     )
     launch_co(
         get_function(_CO, _KERNEL, dev),

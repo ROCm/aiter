@@ -1963,7 +1963,8 @@ def _blockscale_small_m_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
         and tuple(x_scale.shape) == (m, k // 128)
         and tuple(w_scale.shape) == (n // 128, k // 128)
         and XQ.is_contiguous()
-        and WQ.is_contiguous()
+        and WQ.stride(1) == 1
+        and k <= WQ.stride(0) < 2**31 // n
         and x_scale.is_contiguous()
         and w_scale.is_contiguous()
         and get_gfx() == "gfx942"
