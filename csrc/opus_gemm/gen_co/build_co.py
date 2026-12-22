@@ -3,6 +3,14 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Offline builder for gfx1250 and gfx950 pre-compiled kernels.
 
+``--arch gfx1250`` (default) builds the gfx1250 4-wave CO families described
+below. With ``--arch gfx950``, ``--family`` selects ``a8w8_blockscale_bpreshuffle``
+(default), ``a8w8_blockscale_mxfp8``, ``a16w16``, ``a4w4``, or ``a4w4_grouped``. The
+a16w16 4-wave family
+(``gen_co/co_kernels_gfx950_a16w16.json``, kernel tags ``a16w16_4wave`` and
+``a16w16_4wave_ws``) builds an image for each kid and layout (NT/NN/TT/TN).
+See ``_build_a16w16_gfx950``.
+
 Why this exists
 ---------------
 The 4wave_compute pipeline needs things a release ROCm toolchain does not have:
@@ -31,9 +39,17 @@ identical without any sidecar::
     .co filename == extern "C" symbol inside the .co == host launcher symbol
 
 gfx950 uses short image/launcher names while retaining each verified ELF symbol.
-Its manifest is
-``gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json``. Its images and
-build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``.
+Its preshuffled-B manifest is
+``gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json``; its images and
+build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``. The
+plain-B MXFP8 NT / NN / TT / TN kernels (the a8w8_blockscale_mxfp8 family, its
+own kid space; select it with --family) are declared in
+``gen_co/co_kernels_gfx950_a8w8_blockscale.json`` and live in
+``gen_co/gfx950/a8w8_blockscale_mxfp8/``. Without --out-dir, a build goes to the
+family's directory.
+The a16w16 4-wave images live in ``gen_co/gfx950/a16w16/``.
+The gfx950 MXFP4 K-grouped family uses ``co_kernels_gfx950_a4w4_grouped.json``
+and writes its images to ``gen_co/gfx950/a4w4_grouped/``.
 The gfx1250 manifest is ``gen_co/co_kernels_gfx1250.json``.
 
 The compiler is NOT pinned to a version
@@ -56,6 +72,29 @@ Usage
 
 ``HIP_CLANG_PATH`` is how hipcc is pointed at another clang, so the driver flags
 stay identical whichever toolchain is selected.
+
+gfx950 a16w16::
+
+    python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a16w16 \\
+        --llvm-bin /path/to/amdgpu-pin-llvm/bin --fail-on-spill
+
+gfx950 a4w4 (``--arch gfx950 --family a4w4``)
+---------------------------------------------
+The a4w4_mxfp4_nt pipeline pins its A / B / C fragments with
+``[[clang::amdgpu_pin_agpr/vgpr]]``; only a pin toolchain compiles it. Its
+entries are ``co_kernels_gfx950_a4w4.json`` and land in
+``gen_co/gfx950/a4w4/``. The stub calls the pipeline's ``__device__`` body and is
+compiled with that toolchain's ``clang++ --cuda-device-only`` (``-cuid`` pinned,
+so a rebuild reproduces the device code; only ``.comment``, which names the
+toolchain and ROCm install, differs between machines); ``--opus-include`` selects the opus headers
+it builds against (default: this tree's ``csrc/include``). ``build_info.json``
+records ``source_sha256``, the comment- and whitespace-insensitive hash of the
+pipeline header and the headers it includes by quotes, i.e. which headers the
+images were built from; ``op_tests/test_gemm_a4w4.py`` recomputes it, so a header
+change without a rebuild fails the test::
+
+    python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4 \\
+        --llvm-bin /path/to/pin-toolchain/bin --opus-include /path/to/csrc/include
 """
 
 import argparse
@@ -68,6 +107,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from typing import NamedTuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _OPUS_GEMM_DIR = os.path.dirname(_HERE)  # csrc/opus_gemm
@@ -89,9 +130,19 @@ from codegen.gen_instances_gfx1250 import (
 # whose .co is not on disk (so nothing downstream can register an unlaunchable
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
+    A4W4_CO_PIPELINE_HEADER,
+    A16W16_4WAVE_FP32_SUFFIX,
+    a4w4_co_kernels_declared,
+    a4w4_co_traits_args,
+    a16w16_4wave_co_images,
+    a16w16_co_kernels_declared,
+    co_source_sha256,
     gfx950_co_kernels_declared,
+    gfx950_mxfp8_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
+    mxfp8_direction,
 )
+from opus_gemm_grouped_common import a4w4_grouped_kids_declared
 
 from aiter_worker_limits import (
     JOBS_CLI_HELP,
@@ -353,18 +404,44 @@ def _check_gfx950_pin(
             path,
         ]
     ).stdout
-    reads = {int(x) for x in re.findall(r"ds_read_b128\s+a\[(\d+):", asm)}
-    bm, bn, bk = entry["tile"]
-    wm, wn = entry["wave_layout"]
-    a_regs = bm // (wm * 16) * (bk // 128) * 8
-    if entry["pipeline"] == "pingpong_lds":
-        a_regs = min(bm // (wm * 16), 3) * 8
-    b_regs = bn // (wn * 16) * 8
-    for bit, first, size in ((1, 0, a_regs), (2, 64, b_regs)):
-        if mask & bit and not set(range(first, first + size, 4)).issubset(reads):
-            raise ValueError(
-                f"pin mask {mask}: LDS reads did not reach AGPR range {first}:{first + size}"
-            )
+    if mxfp8_direction(entry):
+        # NT / NN / TT / TN pin A / B anywhere in the AGPRs, loaded by plain or TR8 reads:
+        # every MFMA A / B operand must be an AGPR range that an LDS read filled.
+        reads = {
+            reg
+            for first, last in re.findall(r"\bds_read\w*\s+a\[(\d+):(\d+)\]", asm)
+            for reg in range(int(first), int(last) + 1)
+        }
+        mmas = [
+            re.split(r",\s*", line.split("//", 1)[0].strip().split(None, 1)[1])
+            for line in asm.splitlines()
+            if "v_mfma_scale_" in line
+        ]
+        if not mmas:
+            raise ValueError("pin A/B: no MFMA instructions")
+        for bit, index, operand in ((1, 1, "A"), (2, 2, "B")):
+            if not mask & bit:
+                continue
+            for op in mmas:
+                match = re.fullmatch(r"a\[(\d+):(\d+)\]", op[index])
+                if match is None:
+                    raise ValueError(f"pin {operand}: MFMA operand is not in AGPRs")
+                first, last = map(int, match.groups())
+                if not set(range(first, last + 1)).issubset(reads):
+                    raise ValueError(
+                        f"pin {operand}: MFMA AGPRs were not loaded from LDS"
+                    )
+    else:
+        reads = {int(x) for x in re.findall(r"ds_read_b128\s+a\[(\d+):", asm)}
+        bm, bn, bk = entry["tile"]
+        wm, wn = entry["wave_layout"]
+        a_regs = bm // (wm * 16) * (bk // 128) * 8
+        b_regs = bn // (wn * 16) * 8
+        for bit, first, size in ((1, 0, a_regs), (2, 64, b_regs)):
+            if mask & bit and not set(range(first, first + size, 4)).issubset(reads):
+                raise ValueError(
+                    f"pin mask {mask}: LDS reads did not reach AGPR range {first}:{first + size}"
+                )
     if mask & 4:
         mmas = [
             line.split("//", 1)[0].strip().split(None, 1)[1].split(", ")
@@ -828,12 +905,511 @@ def build_one(k, args, llvm_bin, workdir):
     return info
 
 
-def _default_co_output_dir(arch, offload_arch):
+# Device-only clang++ flags of every gfx950 entry (build_one_gfx950, recorded in build_info.json).
+_A4W4_FLAGS = ["--cuda-device-only", "-D__HIPCC_RTC__", "-O3", "-std=c++17"]
+# sizeof(opus_gemm_mxfp4_kargs_gfx950).
+_A4W4_KERNARG_BYTES = 128
+
+_A4W4_STUB_TEMPLATE = """// generated by build_co.py -- do not edit
+#include <opus/hip_minimal.hpp>
+#include "{pipeline_header}"
+extern "C" __global__ __launch_bounds__({lb_threads}, {lb_waves}) void {symbol}({kargs_name} kargs) {{
+    {body_func}<{traits_name}<{traits_args}>>(kargs);
+}}
+"""
+
+
+def build_one_a4w4(k, args, llvm_bin, workdir):
+    """Build one gfx950 a4w4 entry: device-only clang++ on the pin toolchain."""
+    from codegen import gen_instances_gfx950 as gfx950
+
+    symbol = k.name
+    stub_path = os.path.join(workdir, f"{symbol}.cc")
+    with open(stub_path, "w") as f:
+        f.write(
+            _A4W4_STUB_TEMPLATE.format(
+                pipeline_header=gfx950.PIPELINE_HEADER_MAP[k.kernel_tag],
+                lb_threads=k.BLOCK_SIZE,
+                lb_waves=k.co_min_waves_per_eu,
+                symbol=symbol,
+                kargs_name=gfx950.KARGS_NAME_MAP[k.kernel_tag],
+                body_func=gfx950.KERNEL_FUNC_MAP[k.kernel_tag],
+                traits_name=gfx950.TRAITS_NAME_MAP[k.kernel_tag],
+                traits_args=a4w4_co_traits_args(k),
+            )
+        )
+    out_path = os.path.join(args.out_dir, f"{symbol}.co")
+    device_flags = list(k.co_device_flags) + list(args.device_flag)
+    include = os.path.join(_OPUS_GEMM_DIR, "include")
+    cmd = [
+        _tool(llvm_bin, "clang++"),
+        "-x",
+        "hip",
+        stub_path,
+        "--offload-arch=gfx950",
+        *_A4W4_FLAGS,
+        # Reproducible: the default CUID derives from the (temporary) path.
+        f"-cuid={symbol}",
+        f"-I{include}",
+        f"-I{os.path.join(include, 'gfx950')}",
+        f"-I{args.opus_include}",
+        *device_flags,
+        "-o",
+        out_path,
+    ]
+    print(f"[build_co] compiling {symbol}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise SystemExit(f"build_co: clang++ failed for {symbol}")
+    unbundled = _unbundle_if_needed(out_path, llvm_bin, "gfx950")
+    readelf = _tool(llvm_bin, "llvm-readelf")
+    md = _kernel_metadata(readelf, out_path, symbol)
+    target_md = _elf_target_metadata(out_path, "gfx950")
+    target_md.update(_device_link_metadata(readelf, out_path))
+    if md["kernarg_segment_size"] != _A4W4_KERNARG_BYTES:
+        raise SystemExit(
+            f"build_co: {symbol} kernarg mismatch: .co says "
+            f"{md['kernarg_segment_size']}, host ABI requires {_A4W4_KERNARG_BYTES}"
+        )
+    if md["vgpr_spill_count"]:
+        msg = f"{symbol} spills {md['vgpr_spill_count']} VGPRs"
+        if args.fail_on_spill:
+            raise SystemExit(f"build_co: {msg} and --fail-on-spill is set")
+        print(f"[build_co]   WARNING: {msg}", file=sys.stderr)
+    with open(out_path, "rb") as f:
+        co_sha256 = hashlib.sha256(f.read()).hexdigest()
+    if not args.no_asm:
+        asm_dir = os.path.join(args.out_dir, "asm")
+        os.makedirs(asm_dir, exist_ok=True)
+        objdump = _tool(llvm_bin, "llvm-objdump")
+        with open(os.path.join(asm_dir, f"{symbol}.dis"), "w") as f:
+            f.write(_run([objdump, "-d", "--mcpu=gfx950", out_path]).stdout)
+    print(
+        f"[build_co]   {symbol}: VGPR={md['vgpr_count']} SGPR={md['sgpr_count']} "
+        f"LDS={md['group_segment_fixed_size']} kernarg={md['kernarg_segment_size']} "
+        f"{'(unbundled)' if unbundled else '(bare ELF)'}"
+    )
+    return {
+        "symbol": symbol,
+        "status": "ready",
+        "co_sha256": co_sha256,
+        "kid": next(kid for kid, v in a4w4_co_kernels_declared.items() if v is k),
+        "tile": [k.B_M, k.B_N, k.B_K],
+        "variant": k.co_variant,
+        "launch_bounds": [k.BLOCK_SIZE, k.co_min_waves_per_eu],
+        "device_flags": device_flags,
+        "traits_args": a4w4_co_traits_args(k),
+        **target_md,
+        **md,
+    }
+
+
+# gfx950 CO families: their declared manifests (separate kid spaces) and image dirs.
+_GFX950_CO_FAMILIES = {
+    "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
+    "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
+}
+
+
+# ---------------------------------------------------------------------------
+# gfx950 grouped GEMM families (--family): one image per kid and layout,
+# <name>_<layout>.co, each with its plan kernel <symbol>_plan.
+# ---------------------------------------------------------------------------
+_A4W4_K_GROUPED_STUB_TEMPLATE = """// SPDX-License-Identifier: MIT
+// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+//
+// Auto-generated by csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4_grouped. Do not edit or commit.
+#include "gfx950/opus_gemm_pipeline_a4w4_mxfp4_tn_k_grouped_gfx950.cuh"
+
+using CoTraits = opus_gemm_a4w4_mxfp4_tn_k_grouped_traits_gfx950<{bm}, {bn}>;
+
+extern "C" __global__ __launch_bounds__(CoTraits::BLOCK_SIZE, 1)
+void {symbol}(opus_gemm_a4w4_k_grouped_kargs_gfx950 kargs)
+{{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx950__)
+    gemm_a4w4_mxfp4_tn_k_grouped_body<CoTraits>(kargs);
+#else
+    (void)kargs;
+#endif
+}}
+
+// The plan kernel: grouped_layout -> the work-item table.
+extern "C" __global__ __launch_bounds__(OPUS_A4W4_K_GROUPED_PLAN_THREADS)
+void {symbol}_plan(opus_gemm_a4w4_k_grouped_plan_kargs_gfx950 kargs)
+{{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx950__)
+    opus_mxfp4_tn::k_grouped_plan_body(kargs);
+#else
+    (void)kargs;
+#endif
+}}
+"""
+
+
+def _a4w4_grouped_stub(job):
+    k = job["k"]
+    return _A4W4_K_GROUPED_STUB_TEMPLATE.format(
+        bm=k.B_M, bn=k.B_N, symbol=job["symbol"]
+    )
+
+
+# The device flags of the MXFP4 NT images (co_kernels_gfx950_a4w4.json), whose schedule the kernel keeps.
+_MXFP4_K_GROUPED_FLAGS = ("-ffast-math", "-fno-gpu-rdc", "-Wno-deprecated-attributes")
+
+
+class GroupedFamily(NamedTuple):
+    kids_declared: dict  # kid -> kid record with .kind / .B_M / .B_N / .images()
+    stub: Callable  # job -> stub TU text
+    kargs_bytes: dict  # kind -> kernarg bytes of the image's main kernel
+    plan_kargs_bytes: dict  # kind -> kernarg bytes of its plan kernel
+    b_k: int  # K tile (build_info "tile")
+    device_flags: tuple
+
+
+GROUPED_FAMILIES = {
+    # sizeof the kargs of include/gfx950/opus_gemm_traits_a4w4_mxfp4_tn_k_grouped_gfx950.cuh
+    "a4w4_grouped": GroupedFamily(
+        a4w4_grouped_kids_declared,
+        _a4w4_grouped_stub,
+        {"k_grouped": 104},
+        {"k_grouped": 3 * 8 + 6 * 4},
+        256,
+        _MXFP4_K_GROUPED_FLAGS,
+    ),
+}
+
+
+def _grouped_jobs(fam, kids):
+    """One build job per image of the kids."""
+    return [
+        {"kid": k.kid, "k": k, "layout": layout, "symbol": symbol, "fam": fam}
+        for k in kids
+        for layout, symbol in k.images()
+    ]
+
+
+def build_one_grouped(job, args, llvm_bin, workdir):
+    """Build one grouped GEMM image (one of _grouped_jobs)."""
+    fam, k, layout, symbol = job["fam"], job["k"], job["layout"], job["symbol"]
+    stub_path = os.path.join(workdir, f"{symbol}.cc")
+    with open(stub_path, "w") as f:
+        f.write(fam.stub(job))
+    out_path = os.path.join(args.out_dir, f"{symbol}.co")
+    device_flags = list(fam.device_flags) + list(args.device_flag)
+    print(f"[build_co] compiling {symbol}", flush=True)
+    _compile(args, llvm_bin, device_flags, stub_path, out_path, ["--genco"])
+    unbundled = _unbundle_if_needed(out_path, llvm_bin, args.offload_arch)
+
+    readelf = _tool(llvm_bin, "llvm-readelf")
+    symbols = (symbol, f"{symbol}_plan")
+    md = _kernel_metadata(readelf, out_path, symbol, expected_symbols=symbols)
+    target_md = _elf_target_metadata(out_path, args.offload_arch)
+    target_md.update(_device_link_metadata(readelf, out_path))
+    expected = {
+        symbol: fam.kargs_bytes[k.kind],
+        f"{symbol}_plan": fam.plan_kargs_bytes[k.kind],
+    }
+    for sym, kargs_bytes in expected.items():
+        got = _kernel_metadata(readelf, out_path, sym, expected_symbols=symbols)
+        if got["kernarg_segment_size"] != kargs_bytes:
+            raise SystemExit(
+                f"build_co: {sym} kernarg mismatch: .co says "
+                f"{got['kernarg_segment_size']}, host ABI requires {kargs_bytes}"
+            )
+    if md["vgpr_spill_count"] or md["sgpr_spill_count"]:
+        msg = (
+            f"{symbol} spills (vgpr={md['vgpr_spill_count']}, "
+            f"sgpr={md['sgpr_spill_count']})"
+        )
+        if args.fail_on_spill:
+            raise SystemExit(f"build_co: {msg} and --fail-on-spill is set")
+        print(f"[build_co]   WARNING: {msg}", file=sys.stderr)
+    with open(out_path, "rb") as f:
+        co_sha256 = hashlib.sha256(f.read()).hexdigest()
+    if not args.no_asm:
+        asm_dir = os.path.join(args.out_dir, "asm")
+        os.makedirs(asm_dir, exist_ok=True)
+        _compile(
+            args,
+            llvm_bin,
+            device_flags,
+            stub_path,
+            os.path.join(asm_dir, f"{symbol}.s"),
+            ["-S", "--cuda-device-only"],
+        )
+    print(
+        f"[build_co]   {symbol}: VGPR={md['vgpr_count']} "
+        f"SGPR={md['sgpr_count']} LDS={md['group_segment_fixed_size']} "
+        f"kernarg={md['kernarg_segment_size']} spill={md['vgpr_spill_count']}/"
+        f"{md['sgpr_spill_count']} {'(unbundled)' if unbundled else '(bare ELF)'}"
+    )
+    return {
+        "symbol": symbol,
+        "status": "ready",
+        "co_sha256": co_sha256,
+        "kid": k.kid,
+        "kind": k.kind,
+        "tile": [k.B_M, k.B_N, fam.b_k],
+        "layout": layout,
+        "device_flags": device_flags,
+        **target_md,
+        **md,
+    }
+
+
+def _built_sort_key(record):
+    """build_info order: kid, then symbol (a grouped kid has one image per layout). A rejected
+    gfx950 record carries no symbol."""
+    return record["kid"], record.get("symbol", "")
+
+
+def _default_co_output_dir(arch, offload_arch, family=None):
     if arch == "gfx950":
-        return os.path.join(_HERE, arch, "a8w8_blockscale_bpreshuffle")
+        return os.path.join(_HERE, arch, family or "a8w8_blockscale_bpreshuffle")
     if offload_arch == "gfx1250-strict":
         return os.path.join(_HERE, arch + "-strict")
     return os.path.join(_HERE, "named_reg", arch)
+
+
+# ---------------------------------------------------------------------------
+# gfx950: a16w16 4-wave family (gen_co/co_kernels_gfx950_a16w16.json)
+# ---------------------------------------------------------------------------
+# The pipeline needs [[clang::amdgpu_pin_agpr]] (pinned large tiles) and the
+# newer LLVM's scheduling of ds_read_b64_tr_b16 (the M/N-contiguous layouts),
+# so its device code is built here and loaded by
+# include/gfx950/opus_co_launch_gfx950.cuh. One kid launches one of several
+# images, chosen at runtime from the tensor strides (layout):
+# <kid symbol>_<nt|nn|tt|tn>. Each image's extern "C" entry wraps the
+# header's gemm_a16w16_4wave_body<Traits> with the traits' launch bounds.
+_A16W16_GFX950_STUB_TEMPLATE = """// SPDX-License-Identifier: MIT
+// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+//
+// Auto-generated by csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a16w16. Do not edit or commit.
+#include "gfx950/opus_gemm_pipeline_a16w16_4wave_gfx950.cuh"
+
+using CoTraits = opus_gemm_a16w16_4wave_traits_gfx950<{bm}, {bn}, {a_t}, {b_t}, {splitk}, {c_acc}>;
+
+extern "C" __global__ __launch_bounds__(CoTraits::BLOCK_SIZE, CoTraits::WG_PER_CU)
+void {symbol}(opus_gemm_a16w16_4wave_kargs_gfx950 kargs)
+{{
+#ifdef __HIP_DEVICE_COMPILE__
+    gemm_a16w16_4wave_body<CoTraits>(kargs);
+#else
+    (void)kargs;
+#endif
+}}
+"""
+
+# sizeof(opus_gemm_a16w16_4wave_kargs_gfx950): 4 pointers + 13 ints, padded to 8 bytes.
+_A16W16_GFX950_KARGS_BYTES = (4 * 8 + 13 * 4 + 7) // 8 * 8
+
+
+def _a16w16_gfx950_jobs(instances):
+    jobs = []
+    for kid, k in instances:
+        splitk = k.kernel_tag == "a16w16_4wave_ws"
+        for image, symbol in a16w16_4wave_co_images(k):
+            # <layout> (bf16 C) or <layout>_f32_acc (fp32 C +=)
+            c_acc = image.endswith(A16W16_4WAVE_FP32_SUFFIX)
+            base = image.removesuffix(A16W16_4WAVE_FP32_SUFFIX)
+            jobs.append(
+                {
+                    "kid": kid,
+                    "instance": k,
+                    "layout": image,
+                    "a_t": base in ("tt", "tn"),
+                    "b_t": base in ("nn", "tn"),
+                    "c_acc": c_acc,
+                    "splitk": splitk,
+                    "symbol": symbol,
+                }
+            )
+    return jobs
+
+
+def _cpp_bool(value):
+    return "true" if value else "false"
+
+
+def build_one_a16w16_gfx950(job, args, llvm_bin, workdir):
+    k = job["instance"]
+    symbol = job["symbol"]
+    stub_path = os.path.join(workdir, f"{symbol}.cc")
+    with open(stub_path, "w") as f:
+        f.write(
+            _A16W16_GFX950_STUB_TEMPLATE.format(
+                bm=k.B_M,
+                bn=k.B_N,
+                a_t=_cpp_bool(job["a_t"]),
+                b_t=_cpp_bool(job["b_t"]),
+                splitk=_cpp_bool(job["splitk"]),
+                c_acc=_cpp_bool(job["c_acc"]),
+                symbol=symbol,
+            )
+        )
+    out_path = os.path.join(args.out_dir, f"{symbol}.co")
+    device_flags = list(args.device_flag)
+    common = [
+        *args.hipcc.split(),
+        "-x",
+        "hip",
+        f"--offload-arch={args.offload_arch}",
+        "-std=c++20",
+        "-O3",
+        # No host runtime wrapper / hidden kernargs: launched through
+        # HIP_LAUNCH_PARAM_BUFFER_POINTER with exactly the kargs bytes.
+        "-D__HIPCC_RTC__",
+        "-Werror=ignored-attributes",
+        # opus.hpp deduction guides carry __host__ __device__ (newer clang warns).
+        "-Wno-deprecated-attributes",
+        f"-I{_CSRC_DIR}/include",
+        f"-I{_OPUS_GEMM_DIR}/include",
+        *device_flags,
+    ]
+    env = dict(os.environ)
+    if llvm_bin:
+        env["HIP_CLANG_PATH"] = llvm_bin
+
+    def run_compile(extra, out, what):
+        proc = subprocess.run(
+            [*common, *extra, "-o", out, stub_path],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stdout)
+            sys.stderr.write(proc.stderr)
+            raise SystemExit(f"build_co: hipcc failed for {symbol} ({what})")
+        if proc.stderr.strip():
+            sys.stderr.write(proc.stderr)
+
+    print(f"[build_co] compiling {symbol}")
+    run_compile(["--genco"], out_path, "genco")
+    unbundled = _unbundle_if_needed(out_path, llvm_bin, args.offload_arch)
+
+    readelf = _tool(llvm_bin, "llvm-readelf")
+    md = _kernel_metadata(readelf, out_path, symbol)
+    target_md = _elf_target_metadata(out_path, args.offload_arch)
+    target_md.update(_device_link_metadata(readelf, out_path))
+
+    if md["kernarg_segment_size"] != _A16W16_GFX950_KARGS_BYTES:
+        raise SystemExit(
+            f"build_co: {symbol} kernarg mismatch: .co says "
+            f"{md['kernarg_segment_size']}, host ABI requires {_A16W16_GFX950_KARGS_BYTES}"
+        )
+    if md["vgpr_spill_count"] or md["sgpr_spill_count"]:
+        msg = (
+            f"{symbol} spills (vgpr={md['vgpr_spill_count']}, "
+            f"sgpr={md['sgpr_spill_count']})"
+        )
+        if args.fail_on_spill:
+            raise SystemExit(f"build_co: {msg} and --fail-on-spill is set")
+        print(f"[build_co]   WARNING: {msg}", file=sys.stderr)
+
+    with open(out_path, "rb") as f:
+        co_sha256 = hashlib.sha256(f.read()).hexdigest()
+    info = {
+        "symbol": symbol,
+        "co_sha256": co_sha256,
+        "kid": job["kid"],
+        "kernel_tag": k.kernel_tag,
+        "tile": [k.B_M, k.B_N, k.B_K],
+        "layout": job["layout"],
+        "a_t": job["a_t"],
+        "b_t": job["b_t"],
+        "splitk": job["splitk"],
+        "c_acc": job["c_acc"],
+        "device_flags": device_flags,
+        **target_md,
+        **md,
+    }
+    if not args.no_asm:
+        asm_dir = os.path.join(args.out_dir, "asm")
+        os.makedirs(asm_dir, exist_ok=True)
+        s_path = os.path.join(asm_dir, f"{symbol}.s")
+        run_compile(["-S", "--cuda-device-only"], s_path, "-S")
+    print(
+        f"[build_co]   {symbol}: VGPR={md['vgpr_count']} "
+        f"SGPR={md['sgpr_count']} LDS={md['group_segment_fixed_size']} "
+        f"kernarg={md['kernarg_segment_size']} spill={md['vgpr_spill_count']}/"
+        f"{md['sgpr_spill_count']} {'(unbundled)' if unbundled else '(bare ELF)'}"
+    )
+    return info
+
+
+def _build_a16w16_gfx950(p, args, llvm_bin):
+    declared = a16w16_co_kernels_declared
+    instances = sorted(declared.items())
+    if args.kids:
+        try:
+            selected = {
+                int(kid.strip()) for token in args.kids for kid in token.split(",")
+            }
+        except ValueError:
+            p.error("--kids must contain integer kids separated by spaces or commas")
+        unknown = selected - set(declared)
+        if unknown:
+            p.error(f"unknown gfx950 4wave kids: {sorted(unknown)}")
+        instances = [(kid, k) for kid, k in instances if kid in selected]
+    jobs = _a16w16_gfx950_jobs(instances)
+    if not jobs:
+        raise SystemExit(
+            "build_co: no gfx950 entries -- check gen_co/co_kernels_gfx950_a16w16.json"
+        )
+    n_jobs = get_worker_count_for(len(jobs), args.jobs)
+    workdir = tempfile.mkdtemp(prefix="opus_build_co_gfx950_")
+    try:
+        if n_jobs == 1:
+            built = [build_one_a16w16_gfx950(j, args, llvm_bin, workdir) for j in jobs]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            print(f"[build_co] {len(jobs)} images on {n_jobs} jobs")
+            with ThreadPoolExecutor(max_workers=n_jobs) as pool:
+                built = list(
+                    pool.map(
+                        lambda j: build_one_a16w16_gfx950(j, args, llvm_bin, workdir),
+                        jobs,
+                    )
+                )
+    finally:
+        if args.keep_temps:
+            print(f"[build_co] stub TUs kept in {workdir}")
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
+    built.sort(key=lambda b: (b["kid"], b["symbol"]))
+
+    try:
+        clang = os.path.join(llvm_bin, "clang") if llvm_bin else "clang"
+        ver = _run([clang, "--version"]).stdout.strip().splitlines()[0]
+    except Exception:  # noqa: BLE001
+        ver = "unknown"
+    info = {
+        "arch": args.arch,
+        "offload_arch": args.offload_arch,
+        "hipcc": args.hipcc,
+        "device_clang": ver,
+        "hip_clang_path": llvm_bin,
+        "common_flags": [
+            "-D__HIPCC_RTC__",
+            "-O3",
+            "-std=c++20",
+            "-Werror=ignored-attributes",
+            "-Wno-deprecated-attributes",
+        ],
+        "kernels": built,
+    }
+    info_path = os.path.join(args.out_dir, "build_info.json")
+    with open(info_path, "w") as f:
+        json.dump(info, f, indent=2, sort_keys=True)
+        f.write("\n")
+    spills = sum(1 for b in built if b["vgpr_spill_count"] or b["sgpr_spill_count"])
+    print(
+        f"[build_co] wrote {len(built)} gfx950 .co ({spills} with spills) + {info_path}"
+    )
 
 
 def main():
@@ -860,6 +1436,23 @@ def main():
         help="logical runtime architecture (A0 images use an -a0 storage suffix)",
     )
     p.add_argument(
+        "--family",
+        choices=sorted([*_GFX950_CO_FAMILIES, "a16w16", "a4w4", *GROUPED_FAMILIES]),
+        default="a8w8_blockscale_bpreshuffle",
+        help="gfx950 CO family (manifest) the --kids refer to; each has its own kid "
+        "space and image directory. a16w16 builds the 4-wave family of "
+        "co_kernels_gfx950_a16w16.json; a4w4 builds gen_co/gfx950/a4w4 on the pin "
+        "toolchain",
+    )
+    p.add_argument(
+        "--opus-include",
+        default=os.environ.get(
+            "OPUS_CO_OPUS_INCLUDE", os.path.join(_CSRC_DIR, "include")
+        ),
+        help="gfx950 a4w4: include dir holding the opus/ headers the pin toolchain builds "
+        "against (default: this tree's csrc/include; $OPUS_CO_OPUS_INCLUDE)",
+    )
+    p.add_argument(
         "--offload-arch",
         choices=("gfx1250", "gfx1250-strict", "gfx950"),
         default=None,
@@ -881,7 +1474,8 @@ def main():
         "--out-dir",
         default="",
         help="default: <this dir>/named_reg/<arch>; with gfx1250-strict: "
-        "<this dir>/<arch>-strict. Pass an explicit output for production rebuilds",
+        "<this dir>/<arch>-strict; gfx950: <this dir>/gfx950. Pass an explicit "
+        "output for production gfx1250 rebuilds",
     )
     p.add_argument(
         "--no-asm",
@@ -918,18 +1512,30 @@ def main():
         "gfx1250-strict",
     ):
         p.error("--offload-arch does not match --arch")
+    if args.family in GROUPED_FAMILIES and args.arch != "gfx950":
+        p.error(f"--family {args.family} requires --arch gfx950")
     if not args.out_dir:
-        args.out_dir = _default_co_output_dir(args.arch, args.offload_arch)
+        args.out_dir = _default_co_output_dir(args.arch, args.offload_arch, args.family)
     os.makedirs(args.out_dir, exist_ok=True)
 
     llvm_bin = os.path.abspath(args.llvm_bin) if args.llvm_bin else ""
     print(f"[build_co] clang from: {llvm_bin or '(PATH / hipcc default)'}")
+    if args.arch == "gfx950" and args.family == "a16w16":
+        _build_a16w16_gfx950(p, args, llvm_bin)
+        return
 
-    table = (
-        gfx950_co_kernels_declared
-        if args.arch == "gfx950"
-        else gfx1250_4wave_co_kernels_declared
-    )
+    a4w4 = args.arch == "gfx950" and args.family == "a4w4"
+    grouped = GROUPED_FAMILIES.get(args.family) if args.arch == "gfx950" else None
+    if a4w4:
+        table = a4w4_co_kernels_declared
+    elif grouped:
+        table = grouped.kids_declared
+    else:
+        table = (
+            _GFX950_CO_FAMILIES[args.family]
+            if args.arch == "gfx950"
+            else gfx1250_4wave_co_kernels_declared
+        )
     selected = set(table)
     if args.kids:
         try:
@@ -949,7 +1555,13 @@ def main():
     ]
     if not instances:
         raise SystemExit(f"build_co: no pre-compiled entries for {args.arch}")
-    build = build_one_gfx950 if args.arch == "gfx950" else build_one
+    if a4w4:
+        build = build_one_a4w4
+    elif grouped:
+        instances = _grouped_jobs(grouped, instances)
+        build = build_one_grouped
+    else:
+        build = build_one_gfx950 if args.arch == "gfx950" else build_one
     jobs = get_worker_count_for(len(instances), args.jobs)
 
     workdir = tempfile.mkdtemp(
@@ -970,7 +1582,7 @@ def main():
                 built = list(
                     pool.map(lambda k: build(k, args, llvm_bin, workdir), instances)
                 )
-            built.sort(key=lambda b: b["kid"])
+            built.sort(key=_built_sort_key)
     finally:
         if args.keep_temps:
             print(f"[build_co] stub TUs kept in {workdir}")
@@ -1005,6 +1617,13 @@ def main():
         "common_flags": common_flags,
         "kernels": built,
     }
+    if a4w4:
+        # clang++ device-only, not hipcc (build_one_a4w4).
+        del info["hipcc"]
+        info["common_flags"] = [*_A4W4_FLAGS, "-cuid=<symbol>"]
+        info["opus_include"] = os.path.abspath(args.opus_include)
+        # op_tests/test_gemm_a4w4.py fails once the headers no longer hash to this.
+        info["source_sha256"] = co_source_sha256(A4W4_CO_PIPELINE_HEADER)
     info_path = os.path.join(args.out_dir, "build_info.json")
     with open(info_path, "w") as f:
         json.dump(info, f, indent=2, sort_keys=True)
