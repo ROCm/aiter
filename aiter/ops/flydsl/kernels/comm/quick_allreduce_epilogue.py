@@ -54,15 +54,27 @@ class QuickReducePlainEpilogue:
     partial_floats = 0
     tag = ""
 
-    def __init__(self, *, block: int | None, world_size: int):
+    def __init__(
+        self,
+        *,
+        block: int | None,
+        world_size: int,
+        atoms: int = ATOMS,
+        split_load: bool = False,
+    ):
         if block is None:
             raise ValueError("a plain build requires block")
         if block not in SUPPORTED_BLOCKS:
             raise ValueError(f"block must be one of {SUPPORTED_BLOCKS}, got {block!r}")
         self.block = int(block)
-        self.rows_per_tile = ATOMS
-        self.rows_per_chunk = ATOMS // world_size
-        self.hbm_tile_bytes = self.block * ATOMS * 16
+        self.atoms = int(atoms)
+        # The bound object also gives the raw bf16 load and its fp16 decode
+        # apart (``load_raw``, ``decode``), for a kernel that issues every load
+        # of a tile before it converts any.
+        self.split_load = bool(split_load)
+        self.rows_per_tile = self.atoms
+        self.rows_per_chunk = self.atoms // world_size
+        self.hbm_tile_bytes = self.block * self.atoms * 16
 
     def spec(self) -> dict:
         return {
@@ -75,25 +87,46 @@ class QuickReducePlainEpilogue:
         }
 
     def bind(self, *, tid, nbytes, num_tiles, inp_ptr, out_ptr, **_unused):
+        if self.split_load:
+            load_raw, store = _payload_io(
+                inp_ptr,
+                out_ptr,
+                nbytes,
+                num_tiles,
+                self.atoms,
+                self.block,
+                tid,
+                encode=_atom_f16_to_bf16,
+            )
+
+            def load(tile, atom):
+                return _atom_bf16_to_f16(load_raw(tile, atom))
+
+            bound = _BoundPlain(load, store, atoms=self.atoms)
+            bound.load_raw = load_raw
+            bound.decode = _atom_bf16_to_f16
+            return bound
         return _BoundPlain(
             *_payload_io(
                 inp_ptr,
                 out_ptr,
                 nbytes,
                 num_tiles,
-                ATOMS,
+                self.atoms,
                 self.block,
                 tid,
                 decode=_atom_bf16_to_f16,
                 encode=_atom_f16_to_bf16,
-            )
+            ),
+            atoms=self.atoms,
         )
 
 
 class _BoundPlain:
-    def __init__(self, load, store):
+    def __init__(self, load, store, atoms=ATOMS):
         self.load_atom = load
         self._store = store
+        self._atoms = atoms
 
     def stash_own(self, tile, atom, value):
         """A plain build's store here is already its final one."""
@@ -106,7 +139,7 @@ class _BoundPlain:
         return None
 
     def finish_tile(self, tile, gathered, pre=None):
-        for atom in range_constexpr(ATOMS):
+        for atom in range_constexpr(self._atoms):
             if gathered[atom] is not None:
                 self._store(tile, atom, gathered[atom])
 

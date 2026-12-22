@@ -100,6 +100,7 @@ from .transport import (
     _load_flag,
     _release_inbox,
     _store_flag_peer,
+    _store_v4i32_peer,
     fanout_striped,
     fanout_stripes,
     lds_write_packet,
@@ -182,6 +183,7 @@ def mesh_lds_bytes(
     codec: str,
     partial_floats: int = 0,
     lds_bufs: int = 1,
+    atoms: int = ATOMS,
 ) -> int:
     """LDS of one mesh workgroup: a packed rank-tile per (destination,
     rank-atom), ``lds_bufs`` times over, then the epilogue's per-wave
@@ -191,7 +193,7 @@ def mesh_lds_bytes(
     can bound how many workgroups a CU holds (gfx942 TP8 ST=8).
     """
     c = codecs_for_block(int(block))[codec]
-    pack_rows = (int(world_size) - 1) * (ATOMS // int(world_size))
+    pack_rows = (int(world_size) - 1) * (int(atoms) // int(world_size))
     return int(lds_bufs) * pack_rows * c.rank_tile_bytes + int(partial_floats) * 4
 
 
@@ -221,7 +223,7 @@ def make_quick_allreduce_mesh_kernel(
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     lamport = check_handshake(handshake)
     knobs = MeshKnobs.parse(knobs)
-    knobs.check(handshake=handshake, where="knobs")
+    knobs.check(handshake=handshake, super_tile=super_tile, where="knobs")
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
     if world_size not in SUPPORTED_WORLDS:
@@ -237,8 +239,21 @@ def make_quick_allreduce_mesh_kernel(
     if not 0 <= int(rank) < world_size:
         raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
 
+    # ``atoms`` knob: 16 B atoms a thread carries per tile.
+    n_atoms = knobs.atoms
+    if n_atoms != ATOMS and fusion != "none":
+        raise ValueError("atoms != 8 needs the plain epilogue (fusion='none')")
+    # ``one_tile`` knob: straight-line, one tile per workgroup, no tile loop.
+    one_tile = bool(knobs.one_tile)
+    if one_tile and (fusion != "none" or not lamport or super_tile != 1):
+        raise ValueError(
+            "one_tile=1 needs the plain epilogue (fusion='none'), "
+            "handshake='lamport' and super_tile=1"
+        )
     if fusion == "none":
-        epilogue = QuickReducePlainEpilogue(block=block, world_size=world_size)
+        epilogue = QuickReducePlainEpilogue(
+            block=block, world_size=world_size, atoms=n_atoms, split_load=one_tile
+        )
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
@@ -249,7 +264,7 @@ def make_quick_allreduce_mesh_kernel(
             low_latency=low_latency,
         )
     block = epilogue.block
-    tile_i32 = block * ATOMS * 4
+    tile_i32 = block * n_atoms * 4
     tile_bytes = tile_i32 * 4
 
     c = codecs_for_block(block)[codec]
@@ -260,8 +275,8 @@ def make_quick_allreduce_mesh_kernel(
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
-    if ATOMS % world_size != 0:
-        raise ValueError(f"ATOMS={ATOMS} is not divisible by world_size={world_size}")
+    if n_atoms % world_size != 0:
+        raise ValueError(f"ATOMS={n_atoms} is not divisible by world_size={world_size}")
     legal_super_tiles = mesh_super_tiles(handshake)
     if super_tile not in legal_super_tiles:
         raise ValueError(
@@ -272,7 +287,7 @@ def make_quick_allreduce_mesh_kernel(
         raise ValueError(f"grid must be positive, got {grid}")
     # Each rank owns this many 16-byte atoms of a 32 KiB tile
     # (8 GPUs → 1, 4 → 2, 2 → 4). LDS still holds all ATOMS atoms.
-    rank_atoms = ATOMS // world_size
+    rank_atoms = n_atoms // world_size
     # Last-sector pad is ST * rank_atoms * rank_tile_i32 after the ST tiles.
     rank_payload_i32 = rank_atoms * c.rank_tile_i32
     release_i32_off = super_tile * rank_payload_i32
@@ -330,7 +345,7 @@ def make_quick_allreduce_mesh_kernel(
     pack_i32 = lds_bufs * pack_rows * c.rank_tile_i32
     # The epilogue's per-wave LDS partials, if any, follow the pack staging.
     lds_bytes = mesh_lds_bytes(
-        block, world_size, codec, epilogue.partial_floats, lds_bufs
+        block, world_size, codec, epilogue.partial_floats, lds_bufs, n_atoms
     )
     PackStorage = make_pack_storage(pack_i32)
 
@@ -449,6 +464,22 @@ def make_quick_allreduce_mesh_kernel(
         _finish_tile = ep.finish_tile
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
+        # ``one_tile``: the workgroup's one tile is ``bid``. Its input loads go
+        # out here, ahead of the colour load and of everything they do not
+        # need, and all of them before any is converted, so the setup below
+        # rides their round trip.
+        raw_atoms = None
+        if const_expr(one_tile):
+            _load_bf16 = ep.load_raw
+            _decode_bf16 = ep.decode
+            raw_atoms = [_load_bf16(bid, atom) for atom in range_constexpr(n_atoms)]
+
+        # ``stagger`` knob: this workgroup's share of the spread, in sleeps.
+        # Taken here so that the division rides the input loads.
+        n_stagger = None
+        if const_expr(knobs.stagger != 0):
+            n_stagger = (bid * fx.Int32(8 * knobs.stagger)) // n_blocks
+
         # One shared divisor. Every read of the input is scaled, so the group
         # max and E4M3 byte of the first pack see the scaled values, and so
         # does our own share, which stays in registers or is reloaded. The
@@ -461,14 +492,16 @@ def make_quick_allreduce_mesh_kernel(
         # The fused build keeps the divisor at 1, so it skips the scaling.
         scaled = c.has_scale and not epilogue.takes_operands
 
-        def _load_atom(tile, atom):
-            raw = _load_atom_raw(tile, atom)
+        def _scale_atom(raw):
             if const_expr(not scaled):
                 return raw
             return fx.Vector.from_elements(
                 [_i32(_f16x2(raw[j]) * inv_div_h) for j in range_constexpr(4)],
                 fx.Int32,
             )
+
+        def _load_atom(tile, atom):
+            return _scale_atom(_load_atom_raw(tile, atom))
 
         def _ag_scale(scale):
             """The all-gather dequant scale, with the divisor multiply folded in:
@@ -485,7 +518,7 @@ def make_quick_allreduce_mesh_kernel(
             return fx.Int32(flags_i32) + slot
 
         def _load_tile_atoms(tile):
-            return [_load_atom(tile, atom) for atom in range_constexpr(ATOMS)]
+            return [_load_atom(tile, atom) for atom in range_constexpr(n_atoms)]
 
         def _own_atoms(atoms):
             """This rank's reduce-scatter share, out of a whole tile's atoms."""
@@ -585,6 +618,84 @@ def make_quick_allreduce_mesh_kernel(
                 _wire_i32,
                 payload_policy,
             )
+
+        def _fanout_dest(phase, inbox_src, sub, j):
+            """``rs_stream`` knob: NT-store one destination's rank-tile(s) from
+            LDS to its inbox. *j* is a workgroup-uniform ``push_peers`` index.
+            One quad per sector, in sector order; the rest idle."""
+            for k in range_constexpr(rank_atoms):
+                for sector_base, width in fanout_stripes(c.n_sectors, quads_per_block):
+                    in_stripe = quad_id < fx.Int32(width)
+                    sector = fx.Int32(sector_base) + in_stripe.select(
+                        quad_id, fx.Int32(0)
+                    )
+                    if quad_id < fx.Int32(width):
+                        vec_idx = sector * fx.Int32(16) + lane_in_quad * fx.Int32(4)
+                        pack_row = j
+                        wire_idx = vec_idx
+                        if const_expr(rank_atoms != 1):
+                            pack_row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                            wire_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
+                        v4 = fx.ptr_load(
+                            smem_ptr + _pack_off(pack_row, vec_idx),
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
+                        byte_off = _i32_to_bytes(
+                            _sub_tile_i32(phase, inbox_src, sub) + wire_idx
+                        )
+                        _store_v4i32_peer(_push_base(j) + byte_off, v4, payload_policy)
+
+        def _stream_reduce_scatter(atoms, buf):
+            """``rs_stream`` knob: pack and push the reduce-scatter one
+            destination at a time.
+
+            Step *s* of workgroup ``bid`` serves ``push_peers[(bid + s) %
+            n_push]``: its slice is packed into its own LDS rows, the
+            workgroup joins, and the rows go out while the next step packs.
+            A step's rows are not written again before the all-gather pack,
+            which waits for the workgroup's LDS reads (``_pack_free``). The
+            rotation gives every link the same share of the blocks at every
+            step. The ``stagger`` sleep comes before the first push, so a
+            block's packets leave at its share of the spread plus the time of
+            each step: every link carries an even flow from the first step of
+            the first block on.
+
+            The slice of a step is picked from the raw input atoms and only
+            then converted and scaled, so a push waits for its own slice
+            alone. Returns our own share, converted last.
+            """
+            rot = bid % fx.Int32(n_push)
+            for step in range_constexpr(n_push):
+                j = rot + fx.Int32(step)
+                j = (j >= fx.Int32(n_push)).select(j - fx.Int32(n_push), j)
+                for k in range_constexpr(rank_atoms):
+                    atom = atoms[push_peers[0] * rank_atoms + k]
+                    for i in range_constexpr(1, n_push):
+                        other = atoms[push_peers[i] * rank_atoms + k]
+                        pick = j == fx.Int32(i)
+                        atom = fx.Vector.from_elements(
+                            [
+                                pick.select(other[e], atom[e])
+                                for e in range_constexpr(4)
+                            ],
+                            fx.Int32,
+                        )
+                    atom = _scale_atom(_decode_bf16(atom))
+                    words, scale, is_leader = _codec_quant(c, atom, lane, tid)
+                    words = lamport_safe_plane_words(c, words, tid)
+                    _lds_write_packet(
+                        j * fx.Int32(rank_atoms) + fx.Int32(k), words, scale, is_leader
+                    )
+                gpu.barrier()
+                if const_expr(step == 0):
+                    _stagger()
+                _prio(knobs.prio)
+                _fanout_dest(buf, fx.Int32(self_rank), fx.Int32(0), j)
+                lamport_pushed(release_scope)
+            return [
+                _scale_atom(_decode_bf16(atoms[self_rank * rank_atoms + k]))
+                for k in range_constexpr(rank_atoms)
+            ]
 
         def _publish(phase, inbox_src, color):
             """Drain payload NT stores, then write *color* into every peer inbox.
@@ -748,7 +859,12 @@ def make_quick_allreduce_mesh_kernel(
             polls next passes *keep_prio*, and the poll resets it.
             """
             _prio(knobs.prio)
-            _fanout_nt(buf, rank, sub, row0)
+            if const_expr(one_tile):
+                # ``rank`` as the trace-time constant it equals: one kernel
+                # argument less to load between the pack and the push.
+                _fanout_nt(buf, fx.Int32(self_rank), sub, row0)
+            else:
+                _fanout_nt(buf, rank, sub, row0)
             lamport_pushed(release_scope)
             if const_expr(not keep_prio):
                 _prio(0)
@@ -901,18 +1017,40 @@ def make_quick_allreduce_mesh_kernel(
         # one it is the buffer of the next reduce-scatter round.
         color = _load_color()
 
-        def _lamport_tile_st1(tile, atoms, pre, color):
-            """One ST=1 Lamport tile: both rounds. Returns the next colour."""
+        def _stagger():
+            """``stagger`` knob: sleep in proportion to the block's position in
+            the launch, so the reduce-scatter pushes enter the links in block
+            order, spread over ``8 * stagger`` sleeps."""
+            if const_expr(knobs.stagger != 0):
+                for _unused_i in range(fx.Int32(0), n_stagger, fx.Int32(1)):
+                    rocdl.s_sleep(1)
+
+        def _lamport_tile_st1(tile, atoms, pre, color, first=False):
+            """One ST=1 Lamport tile: both rounds. Returns the next colour.
+
+            *first* (trace-time) says that this is the first pack of the
+            workgroup in this launch: no wave has an LDS read of the staging
+            in flight, so the pack needs no join ahead of it.
+            """
             ag_buf = _next_buf(color)
             rs_row0 = None  # pack 0 of the tile: the first buffer
             ag_row0 = fx.Int32(pack_rows) if const_expr(lds_bufs == 2) else None
-            _pack_free()
-            _pack_reduce_scatter(atoms, rs_row0)
-            _pack_join()
-            _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
+            if const_expr(not first):
+                _pack_free()
+            own_rs = None
+            if const_expr(knobs.rs_stream):
+                # *atoms* are the raw input atoms here.
+                own_rs = _stream_reduce_scatter(atoms, color)
+            else:
+                _pack_reduce_scatter(atoms, rs_row0)
+                _pack_join()
+                _stagger()
+                _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
             _rearm_round(color)
             polled = _lamport_recv(color, fx.Int32(0))
-            acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms), polled)
+            if const_expr(own_rs is None):
+                own_rs = _own_atoms(atoms)
+            acc = _reduce_scattered(fx.Int32(0), own_rs, polled)
 
             _pack_free()
             own_ag = _pack_all_gather(acc, ag_row0)
@@ -924,7 +1062,21 @@ def make_quick_allreduce_mesh_kernel(
             _finish_tile(tile, gathered, pre)
             return _next_buf(ag_buf)
 
-        if const_expr(lamport and super_tile == 1):
+        if const_expr(one_tile):
+            # Straight-line: the host launches one workgroup per tile
+            # (``n_blocks == num_tiles``), so there is no loop and no
+            # zero-trip branch ahead of the loads issued above. The explicit
+            # wait keeps every load ahead of the first conversion: left to
+            # itself the compiler issues some of them only after the first has
+            # landed, which is a second, serial round trip.
+            rocdl.s_waitcnt(vmcnt=0)
+            if const_expr(knobs.rs_stream):
+                # The streamed reduce-scatter converts each slice as it packs it.
+                atoms0 = raw_atoms
+            else:
+                atoms0 = [_scale_atom(_decode_bf16(raw)) for raw in raw_atoms]
+            color = _lamport_tile_st1(bid, atoms0, None, color, first=True)
+        elif const_expr(lamport and super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)

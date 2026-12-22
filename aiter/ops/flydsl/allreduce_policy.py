@@ -215,6 +215,39 @@ INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
 #   lds_bufs     2: the reduce-scatter and all-gather packs stage in separate
 #                LDS buffers, which drops one workgroup join per pack.
 #   prio         ``s_setprio`` level raised around the fanout and the poll.
+#   atoms        16 B atoms a thread carries per tile (8: the kernel as it was).
+#                4 halves a wave's serial work (load, pack, reduce, decode) and
+#                the tile, so a payload spreads over twice the waves. Unlike the
+#                other knobs it moves the reduce-scatter ownership boundaries
+#                (``block * atoms / world_size * 16 B`` per rank): it is
+#                bit-identical to the default only together with twice the
+#                block (``block=256, atoms=4`` reduces as ``block=128`` does).
+#   one_tile     1: a straight-line build for payloads whose tiles all fit the
+#                grid, one tile per workgroup. Without the tile loop there is
+#                no zero-trip branch for the compiler to sink loads behind: the
+#                kernel arguments load in one batch and the tile's input loads
+#                are issued first, ahead of the colour load and the setup.
+#                Bit-identical. The host checks that every payload of such a
+#                rung has at most ``grid`` tiles (``FlyQuickAllReduce``), so a
+#                ladder must end in rungs without it. Needs super_tile=1.
+#   stagger      Spread the reduce-scatter pushes of a launch over
+#                ``8 * stagger`` ``s_sleep 1`` (about 0.19 us a unit) in block
+#                order: workgroup ``b`` of ``n`` sleeps ``b / n`` of that
+#                before its push (0: none). With the pushes issued at about the
+#                rate the links carry them, a block's packets do not queue
+#                behind the whole launch's, so an early block's reduce-scatter
+#                completes early and its all-gather overlaps the later blocks'
+#                reduce-scatter. It pays while the spread is of the order of a
+#                lap's wire time (160-384 rows of 5120 at TP4); a backlog is
+#                served in no particular order, so it does little for payloads
+#                whose lap is much longer. Bit-identical: it only delays a
+#                push. Needs one_tile=1.
+#   rs_stream    1: the reduce-scatter goes out one destination at a time, each
+#                packet as soon as it is packed, instead of all destinations
+#                after the whole pack. The order of the destinations rotates
+#                with the block index, so at every step each link gets a third
+#                of the blocks' packets (TP4) and carries them while the waves
+#                pack the next ones. Bit-identical. Needs one_tile=1.
 MESH_KNOB_VALUES = {
     "stripe": ("cap8", "full"),
     "fanout": ("policy", "sector", "peer"),
@@ -222,6 +255,10 @@ MESH_KNOB_VALUES = {
     "recv_order": ("batch", "per_source"),
     "lds_bufs": (1, 2),
     "prio": (0, 1, 2),
+    "atoms": (8, 4),
+    "one_tile": (0, 1),
+    "stagger": tuple(range(65)),
+    "rs_stream": (0, 1),
 }
 # Short key and value spellings of ``MeshKnobs.tag``.
 _KNOB_TAG_KEY = {
@@ -231,6 +268,10 @@ _KNOB_TAG_KEY = {
     "recv_order": "ord",
     "lds_bufs": "lds",
     "prio": "prio",
+    "atoms": "atoms",
+    "one_tile": "one",
+    "stagger": "stg",
+    "rs_stream": "rss",
 }
 _KNOB_TAG_VALUE = {"per_source": "src"}
 
@@ -250,6 +291,10 @@ class MeshKnobs:
     recv_order: str = "batch"
     lds_bufs: int = 1
     prio: int = 0
+    atoms: int = 8
+    one_tile: int = 0
+    stagger: int = 0
+    rs_stream: int = 0
 
     def __post_init__(self) -> None:
         for f in dataclasses.fields(self):
@@ -316,7 +361,7 @@ class MeshKnobs:
             values[key] = raw
         return cls(**values)
 
-    def check(self, *, handshake: str, where: str = "knobs") -> None:
+    def check(self, *, handshake: str, super_tile: int, where: str = "knobs") -> None:
         """Reject a combination the kernel cannot build. The defaults pass on
         every rung."""
         if self.is_default():
@@ -325,6 +370,14 @@ class MeshKnobs:
             raise ValueError(
                 f"{where}: mesh knobs ({self}) need handshake='lamport', got "
                 f"{handshake!r}"
+            )
+        if self.stagger and not self.one_tile:
+            raise ValueError(f"{where}: stagger needs one_tile=1")
+        if self.rs_stream and not self.one_tile:
+            raise ValueError(f"{where}: rs_stream=1 needs one_tile=1")
+        if self.one_tile and super_tile != 1:
+            raise ValueError(
+                f"{where}: one_tile=1 needs super_tile=1, got {super_tile}"
             )
 
 
@@ -462,6 +515,7 @@ class TwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
+            super_tile=self.super_tile,
             where="TwoShotRung.knobs",
         )
 
@@ -580,6 +634,7 @@ class FusedTwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
+            super_tile=self.super_tile,
             where="FusedTwoShotRung.knobs",
         )
 
@@ -1037,15 +1092,28 @@ _STRIPE_FULL = MeshKnobs(stripe="full")
 #
 #   xGMI, gfx950 (Lamport handshake: no publish to batch)
 #
-#     TP2  ST=1 with stripe=full to 12 MiB, then default knobs.
-#     TP4  ST=1 with stripe=full; default knobs from 32 MiB.
+#     TP2  Below 4 MiB ST=1 at block 256 with atoms=4, one_tile, rs_stream,
+#          stagger=4, lds_bufs=2 and fanout=peer; then ST=1 with stripe=full
+#          to 12 MiB, then default knobs.
+#     TP4  ST=1 with stripe=full; below 8 MiB atoms=4, one_tile, rs_stream,
+#          a push stagger (8, then 24 from 4.5 MiB), lds_bufs=2 and
+#          fanout=peer at blocks 256/512; default knobs from 32 MiB.
 #
 #     No rung sets ST>1 below TP8: without publish batching the super-tile
 #     only runs once the tiles outnumber the grid, and no payload of the TP2
 #     and TP4 rungs does, so an ST>1 engine would be built and never selected.
-#     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
 #
-#     Block 128 at the small end of each ladder, block 256 at the large end.
+#     A one_tile rung has to hold its payloads in the grid of every mesh
+#     codec, and int5/int6/fp16 need more LDS than INT4: at block 512 they
+#     fit one workgroup per CU, 8 MiB of tiles.
+#     TP8  ST=1 with stripe=full, one_tile, lds_bufs=2 and fanout=peer to
+#          14 MiB: rs_stream from 1.25 MiB (below it the seven streamed
+#          steps cost more than they save), stagger=8 from 4 MiB. Then ST=2
+#          with fanout=peer and prio=1.
+#
+#     Block 128 at the small end of each ladder, block 256 at the large end
+#     (TP2 below 4 MiB and TP4 below 10 MiB at atoms=4 and twice the block,
+#     the same tiles).
 #
 #   PCIe, gfx950 (Lamport handshake)
 #
@@ -1072,10 +1140,18 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
         TwoShotRung(
             min_bytes=0,
             super_tile=1,
-            grid_cap=256,
-            block=128,
+            grid_cap=384,
+            block=256,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=4,
+                lds_bufs=2,
+                fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB,
@@ -1098,12 +1174,36 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
             min_bytes=0,
             super_tile=1,
             grid_cap=1024,
-            block=128,
+            block=256,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=8,
+                lds_bufs=2,
+                fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB + 512 * KiB,
+            super_tile=1,
+            grid_cap=512,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=24,
+                lds_bufs=2,
+                fanout="peer",
+            ),
+        ),
+        TwoShotRung(
+            min_bytes=8 * MiB,
             super_tile=1,
             grid_cap=768,
             block=256,
@@ -1128,10 +1228,40 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ),
     ("gfx950", "xgmi", 8): (
         TwoShotRung(
-            min_bytes=0, super_tile=1, grid_cap=384, block=128, handshake="lamport"
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=384,
+            block=128,
+            handshake="lamport",
+            knobs=MeshKnobs(stripe="full", one_tile=1, lds_bufs=2, fanout="peer"),
+        ),
+        TwoShotRung(
+            min_bytes=MiB + 256 * KiB,
+            super_tile=1,
+            grid_cap=384,
+            block=128,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full", one_tile=1, rs_stream=1, lds_bufs=2, fanout="peer"
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB,
+            super_tile=1,
+            grid_cap=512,
+            block=256,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full",
+                one_tile=1,
+                rs_stream=1,
+                stagger=8,
+                lds_bufs=2,
+                fanout="peer",
+            ),
+        ),
+        TwoShotRung(
+            min_bytes=14 * MiB,
             super_tile=2,
             grid_cap=384,
             block=256,

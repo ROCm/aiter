@@ -234,6 +234,43 @@ def test_ladders_are_well_formed(cell):
         assert r.block in SUPPORTED_BLOCKS, r
 
 
+@pytest.mark.parametrize("cell", CELLS)
+def test_one_tile_rungs_fit_every_mesh_codec(cell):
+    """A ``one_tile`` rung's payloads fit the grid the plain engine gives it
+    on every mesh codec (``clamp_grid_cap``, then the LDS bound), at 256 CUs
+    (MI355X); otherwise ``_check_one_tile_rungs`` rejects the shipping ladder
+    for that codec. The wider codecs need more LDS, so INT4 alone is not
+    enough."""
+    from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import mesh_lds_bytes
+
+    link, ws, arch = cell
+    rungs = mesh_st_ladder(world_size=ws, link=link, arch=arch)
+    cu_count, lds_capacity = 256, get_lds_capacity_bytes(arch)
+    for i, r in enumerate(rungs):
+        if not r.knobs.one_tile:
+            continue
+        assert i + 1 < len(rungs), r
+        last = rungs[i + 1].min_bytes - P.PAYLOAD_ALIGN_BYTES
+        tiles = -(-last // (r.block * r.knobs.atoms * 16))
+        for codec in P.MESH_CODECS:
+            grid = H.clamp_grid_cap(
+                r.grid_cap,
+                arch=arch,
+                world_size=ws,
+                super_tile=1,
+                cu_count=cu_count,
+                block=r.block,
+                handshake=r.handshake,
+                codec=codec,
+            )
+            wg_lds = mesh_lds_bytes(
+                r.block, ws, codec, lds_bufs=r.knobs.lds_bufs, atoms=r.knobs.atoms
+            )
+            grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
+            assert tiles <= grid, (codec, r)
+
+
 def test_ladder_lookup_rejects_unknown_keys():
     """No fallback rungs: an unknown platform raises."""
     for ladder in (oneshot_ladder, mesh_st_ladder, ring_st_ladder):
@@ -1457,8 +1494,15 @@ _KNOB_TEXTS = (
     "lds_bufs=2",
     "prio=1",
     "prio=2",
+    "atoms=4",
+    "one_tile=1",
+    "stagger=8",
+    "rs_stream=1",
     "stripe=full;lds_bufs=2",
+    "one_tile=1;stagger=8",
+    "one_tile=1;rs_stream=1",
     "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=2",
+    "stripe=full;fanout=peer;lds_bufs=2;atoms=4;one_tile=1;stagger=24;rs_stream=1",
 )
 
 
@@ -1495,6 +1539,10 @@ def test_mesh_knobs_round_trip_through_their_string_and_tag():
         "recv_order=random",
         "lds_bufs=3",
         "prio=-1",
+        "atoms=2",
+        "one_tile=2",
+        "stagger=65",
+        "rs_stream=2",
         "stripe",
         "stripe=full;stripe=cap8",
         # Constructor arguments: a bool is not an int here.
@@ -1509,6 +1557,20 @@ def test_mesh_knobs_reject_unknown_keys_and_values(bad):
             P.MeshKnobs(**bad)
         else:
             P.MeshKnobs.parse(bad)
+
+
+def test_two_shot_rung_low_latency_knob_combinations():
+    base = {"min_bytes": 0, "grid_cap": 64, "block": 256, "handshake": "lamport"}
+    one = P.MeshKnobs.parse("atoms=4;one_tile=1;stagger=8;rs_stream=1")
+    P.TwoShotRung(**base, super_tile=1, knobs=one)
+    # atoms alone runs on any super-tile.
+    P.TwoShotRung(**base, super_tile=8, knobs=P.MeshKnobs.parse("atoms=4"))
+    # one_tile is ST=1; stagger and rs_stream need one_tile.
+    with pytest.raises(ValueError, match="one_tile=1 needs super_tile=1"):
+        P.TwoShotRung(**base, super_tile=8, knobs=one)
+    for text in ("stagger=8", "rs_stream=1"):
+        with pytest.raises(ValueError, match="needs one_tile=1"):
+            P.TwoShotRung(**base, super_tile=1, knobs=P.MeshKnobs.parse(text))
 
 
 def test_lamport_super_tiles_2_and_4_flag_does_not():

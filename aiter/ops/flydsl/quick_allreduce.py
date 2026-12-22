@@ -49,9 +49,11 @@ from .allreduce_policy import (
     HIER_X_CODEC,
     INBOX_MEMORY_MODES,
     LAMPORT_SUPER_TILES,
+    MAX_PAYLOAD_BYTES,
     MESH_CODECS,
     MIN_BATCH_BLOCKS,
     PAD_MASK_MAX_BYTES,
+    PAYLOAD_ALIGN_BYTES,
     PULL_CODECS,
     RING_SUPER_TILES,
     RS_CODECS,
@@ -732,7 +734,11 @@ class FlyQuickAllReduce:
                         # The VGPR table assumes INT4's rank-tile; a wider
                         # codec can run out of LDS first.
                         wg_lds = algo.lds_bytes(
-                            b, self.world_size, rs_codec, lds_bufs=kn.lds_bufs
+                            b,
+                            self.world_size,
+                            rs_codec,
+                            lds_bufs=kn.lds_bufs,
+                            atoms=kn.atoms,
                         )
                         grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
                     shared_grid = torch.tensor(grid, dtype=torch.int64)
@@ -764,6 +770,7 @@ class FlyQuickAllReduce:
                         world_size=self.world_size,
                         inbox_flags=inbox_flags,
                     )
+                self._check_one_tile_rungs()
         except Exception:
             self.close()
             raise
@@ -807,7 +814,8 @@ class FlyQuickAllReduce:
             if rung.super_tile == 1:
                 continue
             enough = rung.super_tile if self._batch_publishes else rung.grid_cap + 1
-            if self._num_tiles(nbytes, rung.block) < enough:
+            atoms = rung.knobs.atoms if self._algo.has_knobs else ATOMS
+            if self._num_tiles(nbytes, rung.block, atoms) < enough:
                 keys.add((1, *rung.engine_key[1:]))
         return keys
 
@@ -824,9 +832,40 @@ class FlyQuickAllReduce:
         return select_rung(self._ladder, live_bytes).engine_key
 
     @staticmethod
-    def _num_tiles(live_bytes: int, block: int) -> int:
-        tile_bytes = int(block) * ATOMS * 16
+    def _num_tiles(live_bytes: int, block: int, atoms: int = ATOMS) -> int:
+        tile_bytes = int(block) * int(atoms) * 16
         return max(1, (live_bytes + tile_bytes - 1) // tile_bytes)
+
+    def _check_one_tile_rungs(self) -> None:
+        """Raise unless every payload of a ``one_tile`` rung has at most its
+        engine's grid of tiles: that build has no tile loop, so a workgroup
+        runs exactly one tile and a payload with more would lose the rest.
+        The rung's payloads end where the next rung starts, so the last rung
+        of a ladder cannot be a ``one_tile`` one. With a ``payload_range``,
+        only the payloads inside it count, and rungs it does not reach are
+        not built."""
+        for i, rung in enumerate(self._ladder):
+            if not getattr(rung.knobs, "one_tile", 0):
+                continue
+            eng = self._by_cfg.get((1, *rung.engine_key[1:]))
+            if eng is None:
+                continue
+            last = (
+                self._ladder[i + 1].min_bytes - PAYLOAD_ALIGN_BYTES
+                if i + 1 < len(self._ladder)
+                else MAX_PAYLOAD_BYTES
+            )
+            if self._payload_range is not None:
+                last = min(last, self._payload_range[1])
+            grid = eng.grid
+            tiles = self._num_tiles(last, rung.block, rung.knobs.atoms)
+            if tiles > grid:
+                raise ValueError(
+                    f"the one_tile rung from {rung.min_bytes} B runs payloads "
+                    f"up to {last} B, {tiles} tiles, over its grid of {grid}: "
+                    "end it with a rung without one_tile at or below "
+                    f"{grid * rung.block * rung.knobs.atoms * 16} B"
+                )
 
     def _pick_cfg(self, live_bytes: int) -> tuple[tuple, int]:
         """Engine key for a *live_bytes* payload, and its tile count.
@@ -839,7 +878,20 @@ class FlyQuickAllReduce:
 
         key = self._ladder_cfg(live_bytes)
         want, b = key[0], key[1]
-        num_tiles = self._num_tiles(live_bytes, b)
+        # The mesh's ``atoms`` knob sets the tile with the block.
+        atoms = key[2].atoms if self._algo.has_knobs else ATOMS
+        num_tiles = self._num_tiles(live_bytes, b, atoms)
+        # Checked for every payload of the rung at construction
+        # (``_check_one_tile_rungs``); cheap enough to keep at launch.
+        if (
+            self._algo.has_knobs
+            and key[2].one_tile
+            and num_tiles > self._by_cfg[key].grid
+        ):
+            raise ValueError(
+                f"{live_bytes} B is {num_tiles} tiles, over the grid of "
+                f"{self._by_cfg[key].grid} of its one_tile rung"
+            )
         if want == 1:
             st = 1
         elif self._batch_publishes:
