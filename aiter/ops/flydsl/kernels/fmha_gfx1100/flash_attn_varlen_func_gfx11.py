@@ -131,11 +131,13 @@ def build_flash_attn_varlen_func_module_gfx11(
         ``return_lse``, ``cos`` / ``sin`` (row stride a multiple of 8 elements,
         16-byte aligned) with ``rope``.
 
-    The builder does not check launch arguments. ``flydsl_flash_attn_varlen_fwd``
-    does; a direct caller must guarantee ``max_seqlen_q >= 1``, ``sm_scale > 0``,
-    every sequence of Q / K / V / O below 2 GiB (32-bit buffer offsets; the
-    dropped stores past ``head_dim`` rely on it), 16-byte aligned tensors, and O
-    as plain THD. Sequences may be empty.
+    The builder does not check launch arguments. The public wrapper
+    ``flydsl_flash_attn_varlen_fwd`` checks tensor metadata. Callers must ensure
+    int32 offsets start at zero, never decrease and end at the corresponding
+    total, and max_seqlen_q covers the longest query and is at least one.
+    Direct calls require a finite sm_scale >= 1e-28, 16-byte aligned Q/K/V/O,
+    plain THD output and a span below 2 GiB per sequence in each tensor.
+    The selected K/V tile must fit in 64 KiB of LDS. Sequences may be empty.
     """
     if head_dim % 8 != 0 or head_dim <= 0:
         raise ValueError(f"head_dim must be a positive multiple of 8, got {head_dim}")

@@ -625,6 +625,14 @@ def flydsl_flash_attn_varlen_func(
     a sequence sees keys up to ``r + seq_k - seq_q``), ``softmax_scale``,
     a non-overlapping ``out=`` and an optional fp32 LSE of ``[heads, total]``.
 
+    The caller must supply non-decreasing int32 offsets starting at zero
+    and ending at the total token count for Q and K/V respectively. Each
+    max_seqlen_q / max_seqlen_k must cover the longest corresponding sequence.
+    Values are not checked on the host to avoid synchronizing the device.
+    Each sequence must span less than 2 GiB per tensor, the K/V tile must fit
+    in 64 KiB of LDS and softmax_scale must be finite and at least 1e-28.
+    Broadcast or overlapping output storage is unsupported.
+
     This explicit entry raises ValueError for unsupported calls. The generic
     ``flash_attn_varlen_func`` can also select this kernel through the varlen
     hook, which returns None for unsupported calls.
@@ -1001,10 +1009,16 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     separate rotary + ``flydsl_flash_attn_varlen_fwd``, without writing the
     rotated Q / K to memory.
 
+    The caller must supply non-decreasing int32 cu_seqlens starting at zero
+    and ending at total, with max_seqlen at least the longest sequence.
+    Values are not checked on the host to avoid synchronizing the device.
+    Each sequence must span less than 2 GiB per tensor, including row strides.
+    softmax_scale must be finite and at least 1e-28.
+
     Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
     supported here, so the caller falls back to the unfused path. gfx110x /
     gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``. The selected K/V tile must
-    fit in LDS and ``out`` must not overlap itself or any input.
+    fit in 64 KiB of LDS and ``out`` must not overlap itself or any input.
     """
     if not (torch.is_tensor(qkv) and qkv.is_cuda):
         return None
