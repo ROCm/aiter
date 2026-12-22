@@ -279,6 +279,13 @@ def check_lse(actual, expected):
 
 # NHD (rank-4 linear) caches at page 64, each width with both metadata forms.
 NHD_PAGE64_CASES = [(d, dv, csr) for d, dv in DIMS for csr in (False, True)]
+# Short requests fit in the prologue prefetch (at most 4 tiles). The long ones
+# (16, 16 and 10 tiles) wrap the 6- or 8-slot LDS ring, so the main loop's
+# prefetch and slot reuse run; 300 queries span two 256-row Q blocks.
+NHD_PAGE64_SHAPES = {
+    "short": {"qlens": (33, 17, 1), "klens": (129, 65, 200)},
+    "long": {"qlens": (300, 1, 64), "klens": (1000, 1024, 577)},
+}
 
 
 def _poison_last_page_tails(case):
@@ -295,12 +302,13 @@ def _poison_last_page_tails(case):
 
 
 @gfx950
+@pytest.mark.parametrize("shape", NHD_PAGE64_SHAPES)
 @pytest.mark.parametrize("d,dv,csr", NHD_PAGE64_CASES)
-def test_nhd_page64_matches_vectorized(d, dv, csr):
+def test_nhd_page64_matches_vectorized(d, dv, csr, shape):
     # Same seed and shapes give the same logical K/V, page table and queries in
-    # both layouts. Partial last pages (129, 65, 200 tokens), two KV heads and a
-    # shuffled page table; the NHD tails are NaN-poisoned, the 5D ones are not.
-    shape = {"qlens": (33, 17, 1), "klens": (129, 65, 200), "heads": (6, 2)}
+    # both layouts. Partial and full last pages, two KV heads and a shuffled
+    # page table; the NHD tails are NaN-poisoned, the 5D ones are not.
+    shape = {**NHD_PAGE64_SHAPES[shape], "heads": (6, 2)}
     vectorized = make_case(64, "vectorized", d, dv, **shape)
     nhd = make_case(64, "linear", d, dv, **shape)
     _poison_last_page_tails(nhd)
