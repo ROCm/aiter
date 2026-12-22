@@ -19,6 +19,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     INST_PREFETCH,
     flush_lds_store,
     gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_use_quadrant,
     get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
@@ -240,7 +241,7 @@ def launch_gemm_a8w8(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
             f"limit is {lds_cap} bytes"
         )
-    use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
+    use_quadrant = gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep)
     if not gemm_a8w8_k_pipe_valid(
         tile_m, tile_n, tile_k, m_warp, n_warp, k_pipe, is_mxscale
     ):

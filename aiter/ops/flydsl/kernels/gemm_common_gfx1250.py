@@ -508,6 +508,15 @@ def cluster_dims_valid(cluster_m: int, cluster_n: int) -> bool:
     return 1 <= cluster_m < 16 and 1 <= cluster_n < 16 and cluster_m * cluster_n <= 16
 
 
+def gemm_a8w8_use_quadrant(wmma_m_rep: int, wmma_n_rep: int) -> bool:
+    """Whether ``launch_gemm_a8w8`` selects its quadrant compute path."""
+    return (
+        (wmma_m_rep % 2 == 0)
+        and (wmma_n_rep % 2 == 0)
+        and (wmma_m_rep * wmma_n_rep >= 8)
+    )
+
+
 def gemm_a8w8_k_pipe_valid(
     tile_m: int,
     tile_n: int,
@@ -531,12 +540,9 @@ def gemm_a8w8_k_pipe_valid(
     wmma_n_rep = tile_n // (n_warp * 16)
     if wmma_m_rep <= 0 or wmma_n_rep <= 0:
         return False
-    use_quadrant = (
-        (wmma_m_rep % 2 == 0)
-        and (wmma_n_rep % 2 == 0)
-        and (wmma_m_rep * wmma_n_rep >= 8)
+    return (
+        not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep) and k_pipe <= tile_k // 128
     )
-    return not use_quadrant and k_pipe <= tile_k // 128
 
 
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
@@ -587,6 +593,7 @@ __all__ = [
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
     "gemm_a8w8_k_pipe_valid",
+    "gemm_a8w8_use_quadrant",
     "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
     "lds_load_b128_raw",

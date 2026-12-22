@@ -792,6 +792,7 @@ def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
     return None
 
 
+@functools.lru_cache(maxsize=1024)
 def is_compute_wmma_kernel_name(name: str) -> bool:
     """Return whether ``name`` selects the compute-bound implementation."""
     return (

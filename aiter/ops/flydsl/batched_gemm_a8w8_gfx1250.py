@@ -554,6 +554,7 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+@functools.lru_cache(maxsize=1024)
 def fused_quant_kernel_ok(name: str) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
     the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an

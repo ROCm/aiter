@@ -1262,10 +1262,9 @@ def launch_gemm_a8w8_256x256(
                 ]
             return head + early, tail
 
-        def _prep_refill_tdm(slot, future_kt, sa_super, refill=True):
-            if const_expr(not refill):
-                return None
-            if const_expr(SA_PANEL_STAGES > 1):
+        def _prep_refill_tdm(slot, future_kt, sa_super, refill):
+            prep = None
+            if const_expr(refill and SA_PANEL_STAGES > 1):
                 panel, step, step_c = _sa_panel(sa_super)
                 sa_next_panel = panel + SA_RING
                 sa_refill = (
@@ -1279,14 +1278,15 @@ def launch_gemm_a8w8_256x256(
                         )
                     ).select(fx.Int32(1), fx.Int32(0))
                 )
-                return _prepare_tdm(slot, future_kt, sa_next_panel, sa_refill)
-            prep = _prepare_tdm(slot, future_kt)
-            if const_expr(short_drain and slot == 1):
-                # An odd number of K-pairs drains only slot 0. Mask the
-                # duplicate slot-1 load but keep the TDM wait count.
-                next_pair = (sa_super[0] + 1) * num_buffers + slot
-                valid = (next_pair < SUPERS).select(fx.Int32(1), fx.Int32(0))
-                prep = tdm_ops.update_tensor_descriptor_2d_pred(prep, valid)
+                prep = _prepare_tdm(slot, future_kt, sa_next_panel, sa_refill)
+            elif const_expr(refill):
+                prep = _prepare_tdm(slot, future_kt)
+                if const_expr(short_drain and slot == 1):
+                    # An odd number of K-pairs drains only slot 0. Mask the
+                    # duplicate slot-1 load but keep the TDM wait count.
+                    next_pair = (sa_super[0] + 1) * num_buffers + slot
+                    valid = (next_pair < SUPERS).select(fx.Int32(1), fx.Int32(0))
+                    prep = tdm_ops.update_tensor_descriptor_2d_pred(prep, valid)
             return prep
 
         def _signal_refill(
@@ -1343,8 +1343,6 @@ def launch_gemm_a8w8_256x256(
 
         def _spread_thunks(thunks, slots):
             out = {}
-            if const_expr(len(thunks) == 0):
-                return out
             for ti, fn in enumerate(thunks):
                 out.setdefault(slots[ti * len(slots) // len(thunks)], []).append(fn)
             return out
