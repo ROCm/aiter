@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 import os
 import random
 import sys
@@ -13,6 +14,7 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton.attention.unified_attention import (
+    _DETERMINISTIC_PREFILL_ARCHS,
     _is_gluon_available,
     is_2d_gluon_available,
     unified_attention,
@@ -35,6 +37,10 @@ from op_tests.triton_tests.utils.test_common_utils import (
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+requires_det_prefill = pytest.mark.skipif(
+    DEVICE_ARCH not in _DETERMINISTIC_PREFILL_ARCHS,
+    reason=f"requires one of {', '.join(_DETERMINISTIC_PREFILL_ARCHS)}",
+)
 
 
 def shuffle_kv_cache(
@@ -1608,6 +1614,48 @@ def test_triton_unified_attn_sw_verify_split(
             sinks=sinks,
         )
         torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_segments", [2, 16])
+@torch.inference_mode()
+def test_triton_unified_attn_split_masked_row(num_segments, monkeypatch):
+    """Key 64 is seen only by query 1; all logits are -128, so the output is all 1."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
+    monkeypatch.setattr(
+        module, "_split_launch_config", lambda config: (num_segments, 64)
+    )
+    head_size, block_size, query_len, seq_len = 64, 16, 2, 65
+    num_blocks = triton.cdiv(seq_len, block_size)
+    dtype = torch.bfloat16
+    query = torch.ones(query_len, 1, head_size, dtype=dtype, device="cuda")
+    key_cache = torch.full(
+        (num_blocks, block_size, 1, head_size), -16.0, dtype=dtype, device="cuda"
+    )
+    value_cache = torch.ones_like(key_cache)
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32, device="cuda"),
+        seqused_k=torch.tensor([seq_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=query_len,
+        max_seqlen_k=seq_len,
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None],
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    torch.testing.assert_close(
+        output.float(), torch.ones_like(output, dtype=torch.float)
+    )
 
 
 @pytest.mark.parametrize(
@@ -3729,7 +3777,7 @@ def test_triton_unified_attn_deterministic_rejects_unverified_arch(
 ) -> None:
     from aiter.ops.triton.attention import unified_attention as ua
 
-    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx90a")
     with pytest.raises(NotImplementedError, match="verified on gfx950, gfx942 only"):
         ua.unified_attention(
             q=None,
@@ -3752,29 +3800,518 @@ def test_triton_unified_attn_deterministic_rejects_unverified_arch(
         )
 
 
-def test_triton_unified_attn_deterministic_rejects_extend() -> None:
+def _call_deterministic_extend(**overrides):
     q = torch.empty(4, 8, 64, dtype=torch.bfloat16, device="cuda")
     kv = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(NotImplementedError, match="decode only"):
-        unified_attention(
-            q=q,
-            k=kv,
-            v=kv,
-            out=torch.empty_like(q),
-            cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
-            max_seqlen_q=4,
-            seqused_k=torch.tensor([4], dtype=torch.int32, device="cuda"),
-            max_seqlen_k=4,
-            softmax_scale=0.125,
-            causal=True,
-            window_size=(-1, -1),
-            block_table=torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
-            softcap=0,
-            q_descale=None,
-            k_descale=None,
-            v_descale=None,
-            deterministic=True,
+    kwargs = {
+        "q": q,
+        "k": kv,
+        "v": kv,
+        "out": torch.empty_like(q),
+        "cu_seqlens_q": torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
+        "max_seqlen_q": 4,
+        "seqused_k": torch.tensor([4], dtype=torch.int32, device="cuda"),
+        "max_seqlen_k": 4,
+        "softmax_scale": 0.125,
+        "causal": True,
+        "window_size": (-1, -1),
+        "block_table": torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
+        "softcap": 0,
+        "q_descale": None,
+        "k_descale": None,
+        "v_descale": None,
+        "deterministic": True,
+    }
+    kwargs.update(overrides)
+    unified_attention(**kwargs)
+
+
+def test_triton_unified_attn_deterministic_extend_rejects_unverified_arch(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx90a")
+    with pytest.raises(
+        NotImplementedError,
+        match=r"prefill .* on gfx90a \(verified on gfx950, gfx942 only\)",
+    ):
+        _call_deterministic_extend()
+
+
+def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    for arch, decode, prefill in (
+        ("gfx950", True, True),
+        # gfx942 prefill needs a head size, which this call does not pass
+        ("gfx942", True, False),
+        ("gfx90a", False, False),
+    ):
+        monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
+        assert ua.unified_attention_deterministic_supported() is decode
+        assert ua.unified_attention_deterministic_supported(prefill=True) is prefill
+    # gfx942 has deterministic decode but no Gluon kernels: the call would fail
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    assert not ua.unified_attention_deterministic_supported(backend="gluon")
+    assert ua.unified_attention_deterministic_supported(backend="TRITON")
+    # the helper checks what the call checks
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
+    supported = ua.unified_attention_deterministic_supported
+    assert supported(prefill=True, q_dtype=torch.bfloat16, backend="Triton")
+    assert not supported(prefill=True, kv_cache_dtype=e4m3_dtype)
+    assert not supported(prefill=True, shuffled_kv_cache=True)
+    assert not supported(prefill=True, backend="gluon")
+    assert not supported(prefill=True, v_cache_dtype=e4m3_dtype)
+    assert not supported(prefill=True, bidirectional_query_block=True)
+    assert not supported(prefill=True, use_alibi_slopes=True)
+    assert not supported(prefill=True, use_qq_bias=True)
+    assert supported(kv_cache_dtype=e4m3_dtype)  # decode takes fp8 KV
+    assert supported(use_alibi_slopes=True, use_qq_bias=True)
+
+
+def test_triton_unified_attn_deterministic_prefill_rejects_large_head_size_gfx942(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    # The refusal comes before any config read or kernel launch, so the tensors are
+    # empty.
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    q = torch.empty(4, 8, 256, dtype=torch.bfloat16, device="cuda")
+    kv = torch.empty(4, 16, 8, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(
+        NotImplementedError,
+        match=r"prefill with head size 256 on gfx942 \(verified up to 128\)",
+    ):
+        _call_deterministic_extend(q=q, k=kv, v=kv, out=torch.empty_like(q))
+
+
+def test_triton_unified_attn_deterministic_prefill_rejects_wide_v_head_gfx942(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    # The limit applies to max(head_size, head_size_v): Q/K head size 64 with V head
+    # size 256 is refused. The refusal comes before any config read or launch.
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    q = torch.empty(4, 8, 64, dtype=torch.bfloat16, device="cuda")
+    k = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.empty(4, 16, 8, 256, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(4, 8, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="head size 256 on gfx942"):
+        _call_deterministic_extend(q=q, k=k, v=v, out=out)
+
+
+def test_triton_unified_attn_deterministic_supported_head_size(monkeypatch) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    supported = ua.unified_attention_deterministic_supported
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    assert not supported(prefill=True, head_size=256)
+    assert supported(prefill=True, head_size=128)
+    # the limit applies to max(head_size, head_size_v)
+    assert not supported(prefill=True, head_size=64, head_size_v=256)
+    assert supported(prefill=True, head_size=64, head_size_v=128)
+    assert supported(prefill=True, head_size_v=128)
+    # gfx942 prefill is verified per head size: an unknown one is unsupported
+    assert not supported(prefill=True)
+    # the limit is for prefill only
+    assert supported(head_size=256)
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
+    assert supported(prefill=True, head_size=256)
+    assert supported(prefill=True, head_size=64, head_size_v=256)
+    assert supported(prefill=True)  # no head size limit on gfx950
+
+
+@requires_det_prefill
+def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
+    with pytest.raises(NotImplementedError, match="Triton backend"):
+        _call_deterministic_extend(backend="gluon")
+
+
+@requires_det_prefill
+def test_triton_unified_attn_deterministic_extend_rejects_position_biases() -> None:
+    with pytest.raises(NotImplementedError, match="alibi_slopes and qq_bias"):
+        _call_deterministic_extend(
+            alibi_slopes=torch.ones(8, dtype=torch.float32, device="cuda")
         )
+    with pytest.raises(NotImplementedError, match="alibi_slopes and qq_bias"):
+        _call_deterministic_extend(
+            qq_bias=torch.zeros(4, 4, dtype=torch.float32, device="cuda")
+        )
+
+
+@requires_det_prefill
+def test_triton_unified_attn_deterministic_extend_backend_name_any_case() -> None:
+    _call_deterministic_extend(backend="TRITON")
+    with pytest.raises(NotImplementedError, match="Triton backend"):
+        _call_deterministic_extend(backend="GLUON")
+
+
+@pytest.mark.parametrize("arch", _DETERMINISTIC_PREFILL_ARCHS)
+def test_triton_unified_attn_deterministic_prefill_config_has_one_entry(arch) -> None:
+    """Deterministic prefill must run every batch with the same config: its table
+    may hold only an "any" entry, and every head size must select that entry. Inputs
+    that follow the batch must not change the config either."""
+    from aiter.ops.triton.utils.unified_attention_utils import _load, _lookup
+
+    table, axes, _ = _load("attn_2d_deterministic", "triton", arch)
+    assert set(table) == {"any"}
+    for head_size in (64, 128, 256):
+        values = {axis: head_size for axis in axes}
+        assert _lookup(table, axes, values) == ("any", table["any"])
+    # the reduction order over the KV range, so the output is batch-invariant
+    assert table["any"]["TILE_SIZE"] == 64
+    assert table["any"]["SPLIT_UNMASKED_LOOP"] is False
+
+    def params(head_size, **batch):
+        fields = {
+            "head_size": head_size,
+            "head_size_v": head_size,
+            "max_seqlen_q": 2,
+            "max_seqlen_k": 2048,
+            "sliding_window": 0,
+            "shuffled_kv_cache": False,
+            "q_dtype": torch.bfloat16,
+            "kv_cache_dtype": torch.bfloat16,
+            "v_cache_dtype": torch.bfloat16,
+            "block_size": 16,
+            "num_queries_per_kv": 8,
+            "num_seqs": 1,
+            "num_2d_prgms": 8,
+            "num_sms": 304,
+        }
+        fields.update(batch)
+        return SimpleNamespace(**fields)
+
+    for head_size in (64, 128):
+        expected = get_unified_attention_config(
+            "attn_2d_deterministic", params(head_size), arch=arch
+        )
+        for batch in (
+            {"num_seqs": 64, "num_2d_prgms": 4096},
+            {"max_seqlen_q": 8192, "max_seqlen_k": 32768},
+            {"max_seqlen_q": 3, "max_seqlen_k": 17, "num_seqs": 7, "num_2d_prgms": 512},
+            {"sliding_window": 128, "max_seqlen_k": 8192},
+        ):
+            assert (
+                get_unified_attention_config(
+                    "attn_2d_deterministic", params(head_size, **batch), arch=arch
+                )
+                == expected
+            ), (head_size, batch)
+
+
+@requires_det_prefill
+@pytest.mark.parametrize("key_value", [-0.5, -32.0])
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) -> None:
+    """A row whose visible scores are all negative, with no sinks, must not change
+    when an earlier tile is fully masked by the window: the masked tile may not
+    move the running max (it once went to 0, giving other rounding, or NaN)."""
+    device, block_size, sliding_window = "cuda", 16, 128
+    total, cached = 193, 191
+    num_blocks = 1024 // block_size
+    torch.manual_seed(0)
+    query = torch.ones(total, 64, 64, dtype=torch.bfloat16, device=device)
+    key_cache = torch.full(
+        (num_blocks, block_size, 8, 64), key_value, dtype=torch.bfloat16, device=device
+    )
+    key_cache += 0.01 * torch.randn_like(key_cache)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(num_blocks, dtype=torch.int32, device=device)
+    window = (sliding_window - 1, 0)
+    whole = _prefill_batch(
+        [(query, total, blocks)], key_cache, value_cache, window, None
+    )[0][cached:]
+    tail = _prefill_batch(
+        [(query[cached:], total, blocks)], key_cache, value_cache, window, None
+    )[0]
+    assert not whole.isnan().any()
+    assert _same_bits(whole, tail)
+
+
+@requires_det_prefill
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
+    """A one-token row has the same bits in every decode-only batch, and the same
+    bits in every batch that also holds a prefill row (max_seqlen_q > 1, the
+    prefill schedule). The two paths may differ from each other (docstring)."""
+    device, block_size, kv_len = "cuda", 16, 600
+    num_blocks = 4 * ((kv_len + block_size - 1) // block_size)
+    torch.manual_seed(0)
+    key_cache = torch.randn(
+        num_blocks, block_size, 8, 64, dtype=torch.bfloat16, device=device
+    )
+    value_cache = torch.randn_like(key_cache)
+    per_seq = num_blocks // 4
+    tables = [
+        torch.arange(i * per_seq, (i + 1) * per_seq, dtype=torch.int32, device=device)
+        for i in range(4)
+    ]
+    row = torch.randn(1, 64, 64, dtype=torch.bfloat16, device=device)
+    mate1 = torch.randn(1, 64, 64, dtype=torch.bfloat16, device=device)
+    prefill = torch.randn(512, 64, 64, dtype=torch.bfloat16, device=device)
+    window = (-1, -1)
+
+    def run(parts, min_seqlen_q):
+        out = _prefill_batch(
+            parts, key_cache, value_cache, window, None, min_seqlen_q=min_seqlen_q
+        )
+        return out[0]
+
+    decode_alone = run([(row, kv_len, tables[0])], 1)
+    decode_mates = run([(row, kv_len, tables[0]), (mate1, 300, tables[1])], 1)
+    assert _same_bits(decode_alone, decode_mates)
+    mixed_a = run([(row, kv_len, tables[0]), (prefill, 512, tables[2])], 2)
+    mixed_b = run(
+        [
+            (row, kv_len, tables[0]),
+            (mate1, 300, tables[1]),
+            (prefill[:37], 37, tables[3]),
+        ],
+        2,
+    )
+    assert _same_bits(mixed_a, mixed_b)
+    torch.testing.assert_close(mixed_a, decode_alone, atol=2e-2, rtol=2e-2)
+
+
+@requires_det_prefill
+@pytest.mark.parametrize("deterministic", [True, False])
+@torch.inference_mode()
+def test_triton_unified_attn_nan_in_unused_page_slots(deterministic) -> None:
+    """Keys past the sequence end get zero weight, but 0 * NaN is NaN: NaN in the
+    unused slots of the last page must not reach the output, also when the page is
+    as wide as the tile (64), where the key loads need no mask."""
+    device, block_size, kv_len = "cuda", 64, 100  # the last page holds 36 tokens
+    torch.manual_seed(0)
+    key_cache = torch.randn(4, block_size, 8, 64, dtype=torch.bfloat16, device=device)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(4, dtype=torch.int32, device=device)
+    query = torch.randn(kv_len, 64, 64, dtype=torch.bfloat16, device=device)
+    # the Triton kernels (the default path on gfx950 would run Gluon)
+    run = functools.partial(
+        _prefill_batch,
+        [(query, kv_len, blocks)],
+        window_size=(-1, -1),
+        sinks=None,
+        deterministic=deterministic,
+        backend="triton",
+    )
+    clean = run(key_cache=key_cache, value_cache=value_cache)[0]
+    key_cache[1, kv_len - block_size :] = float("nan")
+    value_cache[1, kv_len - block_size :] = float("nan")
+    dirty = run(key_cache=key_cache, value_cache=value_cache)[0]
+    assert not dirty.isnan().any()
+    assert _same_bits(dirty, clean)
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@torch.inference_mode()
+def test_triton_unified_attn_window_without_sinks_negative_scores(decode) -> None:
+    """The default path (deterministic=False) with a 128-token window and no sinks,
+    on rows whose visible scores are all negative: a fully masked tile must not move
+    the softmax state there either. Prefill runs the 2d kernel; decode over a long
+    context the split-KV kernel. Compared with the reference."""
+    device, block_size, sliding_window = "cuda", 16, 128
+    kv_len = 4096 if decode else 193
+    q_len = 1 if decode else kv_len
+    num_blocks = kv_len // block_size + 1
+    torch.manual_seed(0)
+    query = torch.ones(q_len, 64, 64, dtype=torch.bfloat16, device=device)
+    key_cache = torch.full(
+        (num_blocks, block_size, 8, 64), -0.5, dtype=torch.bfloat16, device=device
+    )
+    key_cache += 0.01 * torch.randn_like(key_cache)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(num_blocks, dtype=torch.int32, device=device)
+    out = _prefill_batch(
+        [(query, kv_len, blocks)],
+        key_cache,
+        value_cache,
+        (sliding_window - 1, 0),
+        None,
+        deterministic=False,
+        min_seqlen_q=1,
+        backend="triton",
+    )[0]
+    ref = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[q_len],
+        kv_lens=[kv_len],
+        block_tables=blocks[None, :],
+        scale=64**-0.5,
+        out_dtype=torch.bfloat16,
+        sliding_window=sliding_window,
+    )
+    assert not out.isnan().any()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@requires_det_prefill
+def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() -> None:
+    kv8 = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda").to(e4m3_dtype)
+    with pytest.raises(NotImplementedError, match="bf16"):
+        _call_deterministic_extend(k=kv8, v=kv8)
+    with pytest.raises(NotImplementedError, match="bf16"):
+        _call_deterministic_extend(shuffled_kv_cache=True)
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    # torch.equal treats +0 and -0 as equal; compare the bf16 bits instead
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+def _prefill_batch(
+    parts,
+    key_cache,
+    value_cache,
+    window_size,
+    sinks,
+    deterministic=True,
+    min_seqlen_q=2,
+    backend=None,
+):
+    """One extend per part: (q rows, kv_len, block-table row). max_seqlen_q is at
+    least min_seqlen_q: 2 runs an extend batch, 1 lets one-token parts run as decode."""
+    device = key_cache.device
+    lens = [q.shape[0] for q, _, _ in parts]
+    cu = torch.tensor([0] + lens, dtype=torch.int32, device=device).cumsum(0)
+    cu = cu.to(torch.int32)
+    max_blocks = max(b.numel() for _, _, b in parts)
+    block_tables = torch.zeros(len(parts), max_blocks, dtype=torch.int32, device=device)
+    for i, (_, _, b) in enumerate(parts):
+        block_tables[i, : b.numel()] = b
+    query = torch.cat([q for q, _, _ in parts])
+    output = query.new_empty(*query.shape[:-1], value_cache.shape[-1])
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu,
+        seqused_k=torch.tensor(
+            [n for _, n, _ in parts], dtype=torch.int32, device=device
+        ),
+        max_seqlen_q=max(min_seqlen_q, max(lens)),
+        max_seqlen_k=max(n for _, n, _ in parts),
+        softmax_scale=query.shape[-1] ** -0.5,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        deterministic=deterministic,
+        backend=backend,
+    )
+    return output.split(lens)
+
+
+@requires_det_prefill
+@pytest.mark.parametrize(
+    "num_heads,head_size,head_size_v,sliding_window,use_sinks",
+    [
+        ((64, 8), 64, 64, None, True),
+        ((64, 8), 64, 64, 128, True),
+        ((32, 8), 128, 128, None, False),
+        ((32, 8), 128, 64, None, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_prefill(
+    num_heads, head_size, head_size_v, sliding_window, use_sinks
+) -> None:
+    """With deterministic=True a prompt's rows are the same bits however the prompt
+    is extended: whole, over a cached prefix of any length, in chunks cut anywhere,
+    or beside batchmates of other lengths (including one-token extends)."""
+    rng = random.Random(0)
+    torch.manual_seed(0)
+    device, block_size = "cuda", 16
+    num_query_heads, num_kv_heads = num_heads
+    num_blocks = 2 * 8192 // block_size
+    key_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    value_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size_v,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    sinks = (
+        torch.randn(num_query_heads, dtype=torch.float32, device=device)
+        if use_sinks
+        else None
+    )
+    window_size = (sliding_window - 1, 0) if sliding_window else (-1, -1)
+
+    def prompt(n):
+        blocks = torch.randint(
+            0,
+            num_blocks,
+            ((n + block_size - 1) // block_size,),
+            dtype=torch.int32,
+            device=device,
+        )
+        q = torch.randn(
+            n, num_query_heads, head_size, dtype=torch.bfloat16, device=device
+        )
+        return q, blocks
+
+    def run(parts):
+        return _prefill_batch(parts, key_cache, value_cache, window_size, sinks)
+
+    for total in (7, 129, 1031, 4097):
+        q, blocks = prompt(total)
+        whole = run([(q, total, blocks)])[0]
+        ref = ref_paged_attn(
+            query=q,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            query_lens=[total],
+            kv_lens=[total],
+            block_tables=blocks.unsqueeze(0),
+            scale=head_size**-0.5,
+            out_dtype=torch.bfloat16,
+            sliding_window=sliding_window,
+            sinks=sinks,
+        )
+        torch.testing.assert_close(whole, ref, atol=2e-2, rtol=2e-2)
+        cuts = sorted({1, total - 1, *rng.sample(range(1, total), min(4, total - 1))})
+        for cached in cuts:
+            tail = run([(q[cached:], total, blocks)])[0]
+            assert _same_bits(
+                tail, whole[cached:]
+            ), f"{total - cached} rows over {cached} cached differ from the whole prompt"
+        ends = cuts + [total]
+        chunks = [run([(q[a:b], b, blocks)])[0] for a, b in zip([0] + cuts, ends)]
+        assert _same_bits(torch.cat(chunks), whole), "the chunked prompt differs"
+        for bs in (2, 9, 33):
+            mates = []
+            for _ in range(bs - 1):
+                n = rng.choice((1, 2, rng.randrange(1, 2048)))
+                mq, mb = prompt(n)
+                mates.append((mq, n, mb))
+            pos = rng.randrange(bs)
+            cached = rng.choice(cuts)
+            parts = mates[:pos] + [(q[cached:], total, blocks)] + mates[pos:]
+            assert _same_bits(run(parts)[pos], whole[cached:]), (
+                f"the prompt's last {total - cached} rows at position {pos} of {bs} "
+                "differ from the whole prompt"
+            )
 
 
 @pytest.mark.parametrize(

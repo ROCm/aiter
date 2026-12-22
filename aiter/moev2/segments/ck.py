@@ -24,7 +24,8 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..policy import quant_remap
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap
+from .base import FIXED_SWIGLU, RUNTIME_SILU, Cap, Params, RowRejection
+from .defaults import TUNE_BLOCK_MS, default_stage1_params, tunable
 from .stage import Stage1, Stage2
 
 
@@ -137,6 +138,8 @@ def per_tensor_fp8():
 
 
 def _cap(specs, weights=None):
+    """Padding is taken and ignored: the kernels size from the weights, whose padded
+    rows and columns are zero."""
     weights = specs if weights is None else weights
     return Cap(
         arch=frozenset({"gfx942", "gfx950"}),
@@ -144,11 +147,12 @@ def _cap(specs, weights=None):
         w1=weights,
         w2=weights,
         out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
-        activation=frozenset({"silu", "gelu"}),
+        activation=frozenset({"silu", "gelu", "swiglu", "gelutanh"}),
         gate_mode=frozenset({"separated"}),
         features=frozenset(
             {"ep_mask", "num_local_tokens", "doweight_stage1", "act_scales", "a1_scale"}
         ),
+        pads=True,
     )
 
 
@@ -164,6 +168,21 @@ def blockscale_fp8():
 
 def a8w8_per_tensor_caps():
     return (_cap(frozenset({per_tensor_fp8()})),)
+
+
+def relu2_per_tensor_caps():
+    """Gate-only Relu2, per-tensor fp8, as legacy runs it since #9185: gfx950, CK's
+    non-gated stage 1 (`N = w1.size(1)`), without doweight_stage1."""
+    cap = _cap(frozenset({per_tensor_fp8()}))
+    return (
+        replace(
+            cap,
+            arch=frozenset({"gfx950"}),
+            activation=frozenset({"relu2"}),
+            g1u1=frozenset({False}),
+            features=cap.features - {"doweight_stage1"},
+        ),
+    )
 
 
 def a8w8_per_token_caps():
@@ -249,10 +268,11 @@ def mxfp8_caps():
 
 def ck_2stage_caps():
     """The `gen_instances.py` build list: f8 and i8 (and f8 x i4) per-tensor/per-token,
-    f8 1x128, fp4 1x32 (fp4 or fp8 activations), and unquantized f16/b16; and the f8
-    1x32 calls legacy hands the CK branch."""
+    f8 1x128, fp4 1x32 (fp4 or fp8 activations), and unquantized f16/b16; the f8 1x32
+    calls legacy hands the CK branch, and gate-only Relu2 per-tensor fp8."""
     return (
         a8w8_per_tensor_caps()
+        + relu2_per_tensor_caps()
         + a8w8_per_token_caps()
         + a8w8_blockscale_caps()
         + int8_per_tensor_caps()
@@ -266,8 +286,159 @@ def ck_2stage_caps():
 
 
 def ck_stage1_caps():
-    """Stage 1 always splits w1 into gate and up (`N = w1.size(1) / 2`): g1u1 only."""
-    return tuple(replace(cap, g1u1=frozenset({True})) for cap in ck_2stage_caps())
+    """Stage 1 splits w1 into gate and up (`N = w1.size(1) / 2`) for every activation
+    but Relu2: g1u1 only, unless the cap is gate-only Relu2."""
+    return tuple(
+        cap if cap.g1u1 is not None else replace(cap, g1u1=frozenset({True}))
+        for cap in ck_2stage_caps()
+    )
+
+
+def _ck_dtype(dtype):
+    """The codegen name of a dtype (legacy `dtype2str_dict`), for either fp8; None for
+    a dtype the codegen has no name for."""
+    if dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        return "f8"
+    return {
+        dtypes.fp16: "f16",
+        dtypes.bf16: "b16",
+        dtypes.i8: "i8",
+        dtypes.fp4x2: "fp4x2",
+        torch.uint32: "i4",
+        torch.int4: "i4",
+    }.get(dtype)
+
+
+def ck_module_builds(p) -> bool:
+    """False where the CK module of the problem fails to build, so every plan with a
+    CK GEMM raises: 1x128 Swiglu (`gridwise_moe_gemm_blockscale` static-asserts on its
+    activation)."""
+    return not (p.quant_type == QuantType.per_1x128 and p.activation.kind == "swiglu")
+
+
+def _ck_tunable(p) -> bool:
+    """The problems the legacy CK generator lists instances for without raising:
+    per-1x32 only as fp4 x fp4 without Swiglu (fp8 x fp4 goes to CK-Tile), and the
+    activations the codegen maps (`ACT_OP_MAP`) where the module builds."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        ACT_OP_MAP,
+    )
+
+    if p.quant_type == QuantType.per_1x32 and not (
+        p.act_in.dtype == p.w1.dtype == dtypes.fp4x2 and p.activation.kind != "swiglu"
+    ):
+        return False
+    return p.activation.kind in ACT_OP_MAP and ck_module_builds(p)
+
+
+@functools.cache
+def _ck_instances(stage, arch, a, b, c, quant, act, doweight, splitk=False):
+    """`(name, MPerBlock)` of the CK instances the codegen builds for one call;
+    `splitk`: the 1x128 split-K stage 1 ones."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        get_gemm1_kernels_list,
+        get_gemm2_kernels_list,
+    )
+
+    if stage == 1:
+        _, kernels = get_gemm1_kernels_list(
+            a, b, c, False, quant, act, doweight, True, splitk=splitk, arch=arch
+        )
+    else:
+        _, kernels = get_gemm2_kernels_list(
+            a, b, c, False, quant, not doweight, True, arch=arch
+        )
+    return tuple((k.name, k.MPerBlock) for k in kernels.values())
+
+
+def ck_param_space(segment, p, stage):
+    names = tuple(_ck_dtype(d) for d in (p.act_in.dtype, p.w1.dtype, p.out_dtype))
+    if not (segment.accepts(p) and tunable(p) and _ck_tunable(p)) or None in names:
+        return ()
+    key = (
+        p.arch,
+        *names,
+        int(p.quant_type),
+        p.activation.kind,
+        "doweight_stage1" in p.features,
+    )
+    blockscale = p.quant_type == QuantType.per_1x128
+    nts = (False, True) if blockscale else (False,)
+    fields = {"ksplit": 0} if blockscale and stage == 1 else {}
+    plain = tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, **fields)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(stage, *key)
+        if m_per_block == block_m
+        for nt in nts
+    )
+    # Split-K stage 1 applies the activation after the reduction, which
+    # `ck_moe_stage1` does for Silu and Gelu only, without the SiLU clamp.
+    if not (
+        blockscale
+        and stage == 1
+        and names[:2] == ("f8", "f8")
+        and p.activation.kind in ("silu", "gelu")
+        and p.activation.swiglu_limit is None
+    ):
+        return plain
+    # Some candidates fail and the tuner drops them: the launcher rejects some
+    # splits for KPerBlock 256 (7168 / 8), pipeline v3 writes zeros (todo 5.67).
+    model_dim = p.shape.model_dim
+    ksplits = [k for k in range(2, 9) if model_dim % (128 * k) == 0]
+    return plain + tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, ksplit=ksplit)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(1, *key, splitk=True)
+        if m_per_block == block_m
+        for ksplit in ksplits
+        for nt in nts
+    )
+
+
+def _silu_clamp(p) -> float | None:
+    """The value stage 1 clamps `p`'s SiLU at, or None (Swiglu's clamp is built in)."""
+    if p.activation.activation != ActivationType.Silu:
+        return None
+    return p.activation.swiglu_limit
+
+
+def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
+    """Why CK stage 1 cannot clamp `p`'s SiLU with this kernel (the launcher's
+    heuristic for an empty name) and split, or None: the clamping instances are the
+    non-split `_silu_` ones, for `inter_dim % 128 == 0`."""
+    if _silu_clamp(p) is None:
+        return None
+    if p.shape.inter_dim % 128:
+        return f"inter_dim={p.shape.inter_dim} is not a multiple of 128"
+    if ksplit > 1 or "Splitk" in kernel_name:
+        return "split-K"
+    if kernel_name and "_silu_" not in kernel_name:
+        return "not a SiLU instance"
+    return None
+
+
+def _fp4_shape_unsupported(p) -> bool:
+    """The CK fp4 x fp4 instances on weights not preshuffled launch only for
+    `model_dim` and `inter_dim` multiples of 256 (elsewhere they raise)."""
+    return (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and bool(p.shape.model_dim % 256 or p.shape.inter_dim % 256)
+    )
+
+
+def _fp4_shape_rejection(p, name) -> RowRejection | None:
+    """A tuned CK row at a shape `_fp4_shape_unsupported` (its default params decline
+    it too)."""
+    if not _fp4_shape_unsupported(p):
+        return None
+    return RowRejection(
+        f"[fused_moe] discarding tuned config {name!r} for {p.log_keys()}: the CK "
+        "fp4 x fp4 instances on weights not preshuffled need model_dim and inter_dim "
+        "multiples of 256; using default heuristics"
+    )
 
 
 class CkGemm1(Stage1):
@@ -277,12 +448,13 @@ class CkGemm1(Stage1):
 
     @property
     def capabilities(self):
-        return ck_stage1_caps()
-
-    def stage1_args(self, run, activation):
-        if run.stage1_func is ck_moe_stage1 and activation.silu_limit is not None:
-            return {"swiglu_limit": activation.silu_limit}
-        return {}
+        """Swiglu at the 7.0 the kernels build in; SiLU at the call's value only for
+        fp8 weights of `RUNTIME_SILU_LIMIT_QUANT_TYPES` (`ck_moe_stage1`)."""
+        silu = frozenset({per_tensor_fp8(), per_token_fp8(), blockscale_fp8()})
+        return tuple(
+            replace(cap, clamps=RUNTIME_SILU if cap.w1 <= silu else FIXED_SWIGLU)
+            for cap in ck_stage1_caps()
+        )
 
     def owns(self, kernel) -> bool:
         """An empty kernelName1 runs the CK heuristic kernel."""
@@ -313,13 +485,36 @@ class CkGemm1(Stage1):
             return "tuned CK row for shuffled MXFP4 weights"
         return None
 
+    def check_row(self, p, row, kernel_name1=""):
+        name = str(row.get("kernelName1", "") or "")
+        rejection = _fp4_shape_rejection(p, name)
+        if rejection is not None:
+            return rejection
+        reason = _silu_clamp_unsupported(p, name, int(row.get("ksplit", 0) or 0))
+        if reason is None:
+            return None
+        return RowRejection(
+            f"[fused_moe] discarding tuned config {name!r} for {p.log_keys()}: it "
+            f"cannot clamp SiLU at {p.activation.swiglu_limit:g} ({reason}); using "
+            "default heuristics"
+        )
+
     def reads(self, p):
         return (Buf("sorted", None), Buf("tokens", p.act_in))
 
     def produces(self, p, params):
         return Buf("inter", ScaleSpec(p.out_dtype))
 
+    def default_params(self, p):
+        if _silu_clamp_unsupported(p) is not None or _fp4_shape_unsupported(p):
+            return None
+        params = default_stage1_params(p)
+        if _silu_clamp(p) is None:
+            return params
+        return params.replace(ksplit=0)
+
     def build(self, p, params):
+        clamp = _silu_clamp(p)
         return functools.partial(
             ck_moe_stage1,
             kernelName=params.kernel,
@@ -328,7 +523,11 @@ class CkGemm1(Stage1):
             dtype=p.out_dtype,
             splitk=int(params.ksplit),
             use_non_temporal_load=params.nt,
+            **({} if clamp is None else {"swiglu_limit": clamp}),
         )
+
+    def param_space(self, p):
+        return ck_param_space(self, p, 1)
 
 
 class CkGemm2(Stage2):
@@ -351,6 +550,12 @@ class CkGemm2(Stage2):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
+    def default_params(self, p):
+        return None if _fp4_shape_unsupported(p) else Params(kernel="")
+
+    def check_row(self, p, row, kernel_name1=""):
+        return _fp4_shape_rejection(p, str(row.get("kernelName2", "") or ""))
+
     def build(self, p, params):
         return functools.partial(
             aiter.ck_moe_stage2_fwd,
@@ -359,3 +564,6 @@ class CkGemm2(Stage2):
             quant_type=p.quant_type,
             use_non_temporal_load=params.nt,
         )
+
+    def param_space(self, p):
+        return ck_param_space(self, p, 2)
