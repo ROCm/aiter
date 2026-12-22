@@ -1006,7 +1006,7 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     ``x[d + D/2] * cos[d] + x[d] * sin[d]``) using ``cos`` / ``sin`` of shape
     ``[total, D/2]`` (bf16 or fp32, one row per token), then attend within each
     ``cu_seqlens`` sequence (self-attention, non-causal). Equivalent to the
-    separate rotary + ``flydsl_flash_attn_varlen_fwd``, without writing the
+    separate rotary + ``flydsl_flash_attn_varlen_func``, without writing the
     rotated Q / K to memory.
 
     The caller must supply non-decreasing int32 cu_seqlens starting at zero

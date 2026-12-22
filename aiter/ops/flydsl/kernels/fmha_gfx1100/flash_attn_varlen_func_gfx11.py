@@ -132,7 +132,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         16-byte aligned) with ``rope``.
 
     The builder does not check launch arguments. The public wrapper
-    ``flydsl_flash_attn_varlen_fwd`` checks tensor metadata. Callers must ensure
+    ``flydsl_flash_attn_varlen_func`` checks tensor metadata. Callers must ensure
     int32 offsets start at zero, never decrease and end at the corresponding
     total, and max_seqlen_q covers the longest query and is at least one.
     Direct calls require a finite sm_scale >= 1e-28, 16-byte aligned Q/K/V/O,
