@@ -194,7 +194,8 @@ def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
     """A-LDS bank-conflict XOR swizzle (aiter swizzle_xor16: col ^ ((row&(kb16-1))*16)).
 
     Both the DMA write and the LDS read go through this helper so the physical layout
-    stays consistent. gemm1 keeps linear (enable=False); gemm2 enables it.
+    stays consistent. gemm2 enables it; gemm1 does on gfx942 when k_blocks16 is a
+    power of two, and keeps linear (enable=False) otherwise.
     """
     if not enable:
         return col_bytes
@@ -284,8 +285,9 @@ def make_a_loader(
       * ``swizzle``          gemm2 XOR-swizzles A to kill LDS bank conflicts: the GMEM
                              source column is swizzled on the write (buffer_load_lds
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
-                             ``load`` applies the SAME swizzle on the read. gemm1 is
-                             linear -- its DMA source is already conflict-free.
+                             ``load`` applies the SAME swizzle on the read. gemm1
+                             does so on gfx942 when ``k_blocks16`` is a power of two
+                             and is linear otherwise.
       * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
                              ``A_SLOT_BYTES`` and the per-call ``slot`` it selects the
                              double-buffer ping/pong slot. None (gemm2) omits the term

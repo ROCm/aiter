@@ -167,8 +167,8 @@ def _gemm1_body_a16w4(
 
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
     # a_load_threads (256 at k_wave=1) cooperatively stage one k-group's BM x TILE_K bf16
-    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots, and
-    # is NOT XOR-swizzled (its DMA source is already conflict-free).
+    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots. It is
+    # XOR-swizzled on gfx942 when k_blocks16 is a power of two, and linear otherwise.
     c_k_div4 = (K * elem_bytes) // 4
 
     def _a_row_base_dwords(row_local):
