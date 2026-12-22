@@ -206,6 +206,13 @@ def rtc():
     )
 
 
+# Cross-rank flags (ld_sys / st_sys / ld64_sys / st64_sys, monotonic one-as) carry no release / acquire fence. Invariant
+# that makes them sufficient: every cross-rank address is in mori's symmetric heap, which mori allocates uncached
+# (hipDeviceMallocUncached, its default MORI_SHMEM_HEAP_TYPE; the host refuses "normal"), so P2P stores and loads bypass
+# L2 on both ranks. A writer issues its payload stores, waits for their completion (rel_xcd: s_waitcnt vmcnt(0)) and
+# then stores the flag; the reader spins on the flag, drops its CU's L1 (acq_xcd) and its payload loads then read
+# memory, not a stale L2 line. On a cached heap a system-scope release / acquire (L2 writeback / invalidate) would be
+# needed around every flag.
 def ld_sys(addr):
     return fx.Int32(
         fx.generic_load(

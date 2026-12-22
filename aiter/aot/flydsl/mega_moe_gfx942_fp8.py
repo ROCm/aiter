@@ -12,6 +12,11 @@ entry, shared by every rank and every token count up to its capacity. Each job c
 inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), i.e. the runtime's own launch path, so the AOT
 and runtime keys match. Other CU counts (e.g. MI308X) build their entry at the first launch. gfx942 only.
 
+First use: this module is a ``WARM_UP_MODULES`` entry (``sources.py``), so with a cold cache the first
+MegaMoEGfx942Fp8 launch in a process runs this whole replay, all 36 entries (6 geometries x EP 2 / 4 / 8 x 128 / 512
+tokens), not only its own, and waits for it (41-110 s on an MI300X host). Prebuild them where the image is built (the
+command below), or set ``AITER_FLYDSL_AOT_WARM_UP=0`` to build only the instance's own entry at its first launch.
+
 Usage:
     python -m aiter.aot.flydsl.mega_moe_gfx942_fp8
     python -m aiter.aot.flydsl.mega_moe_gfx942_fp8 --check
@@ -26,7 +31,7 @@ from aiter.aot.flydsl import replay as _replay
 LABEL = "MEGA_MOE_GFX942_FP8"
 # No tuned table: the jobs are the operator's geometry table.
 DEFAULT_CSVS: list[str] = []
-ARCH = "gfx942"
+AOT_ARCH_DEFAULT = "gfx942"
 NUM_CU = 304
 
 
@@ -36,7 +41,7 @@ def default_jobs() -> list[dict]:
     return [
         {
             "kernel_name": f"mega_moe_gfx942_{m.lower()}_ep{w}_t{t}",
-            "gfx": ARCH,
+            "gfx": AOT_ARCH_DEFAULT,
             "cu_num": NUM_CU,
             "model_dim": h,
             "inter_dim": i,
