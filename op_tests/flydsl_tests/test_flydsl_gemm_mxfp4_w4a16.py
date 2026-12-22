@@ -61,6 +61,122 @@ def test_fallback_geometry(m, n, k):
     assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == _heuristic_config(m, n, k, 40)
 
 
+@pytest.mark.parametrize(
+    "m,rows",
+    [(33, 48), (64, 64), (65, 80), (96, 96), (129, 160), (192, 192),
+     (289, 160), (384, 192), (640, 128), (896, 128)],
+)
+def test_prefill_row_coverage(m, rows):
+    config = select_mxfp4_w4a16_config("gfx1151", m, 14336, 5120, 40)
+    assert config.group_tile_m == rows
+    assert config.split_k == 1
+    assert config.shared_b_scale_table == (m <= 96)
+
+
+@pytest.mark.parametrize("n", [14336, 16384])
+def test_attention_short_row_unroll(n):
+    for m, unroll in [(48, 2), (49, 4), (64, 4), (65, 2)]:
+        config = select_mxfp4_w4a16_config("gfx1151", m, n, 5120, 40)
+        assert config.k_unroll == unroll
+
+
+@pytest.mark.parametrize("n,k", [(5120, 6144), (34816, 5120), (5120, 17408), (14336, 5120)])
+def test_seven_fragment_prefill(n, k):
+    use_short_tile = (n, k) in ((5120, 6144), (34816, 5120))
+    for m in (96, 97, 112, 113):
+        cfg = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
+        assert (cfg.group_tile_m == 112) == (use_short_tile and 96 < m <= 112)
+
+
+def test_prefill_tail_selection():
+    for m, n, rows, split in [
+        (193, 14336, 128, True), (224, 16384, 224, False),
+        (225, 14336, 256, False), (385, 5120, 128, True),
+        (448, 14336, 128, True), (449, 14336, 256, False),
+        (1024, 14336, 256, False), (1025, 14336, 128, True),
+    ]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", m, n, 5120, 40)
+        assert (cfg.group_tile_m, cfg.split_m_tail) == (rows, split)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,columns,waves",
+    [
+        (1, 96, 5120, 8, 8),
+        (2, 96, 5120, 8, 10),
+        (4, 96, 5120, 4, 10),
+        (4, 5120, 6144, 32, 4),
+        (8, 5120, 6144, 32, 6),
+    ],
+)
+def test_dot2_schedule(m, n, k, columns, waves):
+    cfg = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
+    assert cfg.family == "dot2"
+    assert (cfg.group_tile_m, cfg.group_tile_n) == (m, columns)
+    assert cfg.split_k_in_workgroup and cfg.split_k == waves
+    assert cfg.lds_bytes == (waves - 1) * m * columns * 4
+    for shape in [(m + 1, n, k), (m, n - 1, k), (m, n, k - 32)]:
+        with pytest.raises(ValueError, match="dot2"):
+            validate_config(cfg, shape)
+    for override in ({"split_k": 1}, {"left_in_registers": False}, {"b_scale_reuse4": True}):
+        with pytest.raises(ValueError, match="dot2"):
+            validate_config(replace(cfg, **override), (m, n, k))
+
+
+def test_dot2_boundaries():
+    for shape in [(9, 96, 5120), (9, 5120, 6144), (1, 96, 5152), (1, 5120, 6176),
+                  (1, 5120, 17408), (2, 14336, 5120), (4, 16384, 5120), (8, 34816, 5120)]:
+        assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).family != "dot2"
+    grouped = select_mxfp4_w4a16_config("gfx1151", 1, 5120, 6144, 40, grouped_words=True)
+    assert grouped.family == "compact"
+
+
+def test_narrow_workgroup_split_limits():
+    shape = (48, 96, 5120)
+    cfg = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
+    assert cfg.split_k_in_workgroup and cfg.split_k == 16
+    assert cfg.lds_bytes == 15 * 1024
+    for other in [(49, 96, 5120), (48, 64, 5120), (48, 96, 2048), (48, 96, 5152)]:
+        assert select_mxfp4_w4a16_config("gfx1151", *other, 40).split_k == 8
+    for override in ({"split_k": 17}, {"group_tile_m": 32}, {"right_in_registers": False}):
+        with pytest.raises(ValueError, match="Workgroup split-K"):
+            validate_config(replace(cfg, **override), shape)
+
+
+def test_narrow_register_tiles():
+    for m, rows in [(48, 16), (49, 32), (128, 32), (129, 48), (145, 32),
+                    (192, 32), (193, 48), (288, 48), (289, 32)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", m, 96, 5120, 40)
+        assert cfg.split_k_in_workgroup and cfg.group_tile_m == rows
+        assert cfg.right_in_registers == (m <= 288)
+
+
+def test_deep_k_split_depends_on_grid_coverage():
+    for m, split in [(192, 2), (384, 1)]:
+        cfg = select_mxfp4_w4a16_config("gfx1151", m, 5120, 17408, 40)
+        assert cfg.split_k == split
+
+
+@pytest.mark.parametrize("operand,expected", [("a", 192 * 64 + 128 * 72), ("b", 192 * 72 + 128 * 64)])
+def test_xor_operand_storage(operand, expected):
+    shape = (192, 14336, 5120)
+    cfg = replace(select_mxfp4_w4a16_config("gfx1151", *shape, 40), xor_lds=operand)
+    assert validate_config(cfg, shape).lds_bytes == 2 * expected
+    for override in ({"stage_k": 32}, {"lds_buffers": 2}, {"fragment_major_lds": "b"}):
+        with pytest.raises(ValueError, match="XOR"):
+            validate_config(replace(cfg, **override), shape)
+
+
+@pytest.mark.parametrize(
+    "shape,operand",
+    [((192, 14336, 5120), "a"), ((384, 34816, 5120), "b"),
+     ((384, 5120, 6144), ""), ((192, 5120, 17408), ""),
+     ((256, 5120, 6144), "b"), ((1024, 5120, 17408), "b")],
+)
+def test_selected_xor_layout(shape, operand):
+    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).xor_lds == operand
+
+
 def test_unknown_projection_uses_heuristic():
     shape = (83, 3072, 2048)
     assert select_mxfp4_w4a16_config("gfx1151", *shape, 40) == _heuristic_config(*shape, 40)
@@ -128,7 +244,12 @@ def _inputs(m, n, k):
     "m,n,k", [
         (1, 96, 5120), (23, 96, 1024), (769, 96, 1024),
         (3, 5120, 1024), (33, 5120, 1024), (257, 5120, 1024), (513, 10240, 1024),
-        (105, 10240, 1024), (233, 15360, 1024),
+        (47, 10240, 1024), (77, 5120, 1024), (95, 5120, 1024),
+        (151, 5120, 1024), (183, 5120, 1024), (297, 5120, 1024),
+        (363, 5120, 1024), (627, 5120, 1024),
+        (53, 96, 5120), (261, 96, 5120), (109, 5120, 1024), (211, 16384, 1024),
+        (405, 5120, 1024), (1025, 10240, 1024),
+        (105, 10240, 1024), (107, 15360, 1024), (233, 15360, 1024),
         (3, 33, 38), (29, 127, 250), (5, 1, 2)]
 )
 def test_dense_gemm(m, n, k):
@@ -144,8 +265,78 @@ def test_dense_gemm(m, n, k):
 
 
 @_GFX1151
-def test_default_graph_replay():
-    a, prepared, reference = _inputs(11, 137, 94)
+def test_dot2_scale_bytes():
+    # One nonzero activation isolates every E2M1 code at every E8M0 scale.
+    n, k = 5120, 1024
+    channels = torch.arange(n)
+    codes = channels % 16
+    exponents = (channels // 16) % 256
+    packed = torch.zeros((n, k // 2), dtype=torch.uint8)
+    scales = torch.full((n, k // 32), 127, dtype=torch.uint8)
+    packed[:, 0] = codes
+    scales[:, 0] = exponents
+    prepared = prepare_gemm_mxfp4_w4a16_weight(packed.cuda(), scales.cuda())
+    a = torch.zeros((1, k), dtype=torch.bfloat16, device=prepared.packed.device)
+    a[:, 0] = 1
+    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])[codes & 7]
+    signed = torch.where(codes & 8 != 0, -values, values)
+    expected = (signed * (exponents.float() - 127).exp2()).bfloat16()
+    # gfx1151 BF16 dot and WMMA both flush subnormal operands to zero.
+    expected[expected.abs() < torch.finfo(torch.bfloat16).tiny] = 0
+    expected[exponents == 255] = float("nan")
+    actual = flydsl_gemm_mxfp4_w4a16(a, prepared)
+    torch.testing.assert_close(actual[0].cpu(), expected, atol=0, rtol=0, equal_nan=True)
+
+
+@_GFX1151
+def test_dot2_grouped_weights_keep_compact_schedule():
+    m, n, k = 2, 5120, 1024
+    a, prepared, reference = _inputs(m, n, k)
+    grouped = replace(
+        prepared,
+        packed=prepared.packed.view(k // 32, 4, n, 4).transpose(1, 2).reshape(k // 32, n, 16),
+        grouped_words=True,
+    )
+    actual = flydsl_gemm_mxfp4_w4a16(a, grouped)
+    torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
+    config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
+    with pytest.raises(ValueError, match="Grouped words"):
+        flydsl_gemm_mxfp4_w4a16(a, grouped, config=config)
+
+
+@_GFX1151
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 96, 5120), (2, 96, 5120), (7, 96, 5120), (4, 5120, 4096), (8, 5120, 3456)],
+)
+def test_dot2_offset_views_and_graphs(shape):
+    m, n, k = shape
+    a, prepared, reference = _inputs(*shape)
+    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).family == "dot2"
+    unaligned = a.new_empty(m * k + 1)[1:].view_as(a)
+    unaligned.copy_(a)
+    graphs = []
+    for x in (a, unaligned):
+        storage = a.new_full((m * n + 2,), -99)
+        out = storage[1:-1].view(m, n)
+        assert flydsl_gemm_mxfp4_w4a16(x, prepared, out=out) is out
+        torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            flydsl_gemm_mxfp4_w4a16(x, prepared, out=out)
+        graphs.append((graph, out, storage))
+    prepared.packed.bitwise_xor_(0x88)
+    for graph, out, storage in graphs:
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, -reference, rtol=0.016, atol=0.03125)
+        assert storage[0].item() == storage[-1].item() == -99
+
+
+@_GFX1151
+@pytest.mark.parametrize("shape", [(11, 137, 94), (17, 96, 5120), (48, 128, 3072)])
+def test_default_graph_replay(shape):
+    a, prepared, reference = _inputs(*shape)
     out = flydsl_gemm_mxfp4_w4a16(a, prepared)
     torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
     graph = torch.cuda.CUDAGraph()
@@ -261,6 +452,24 @@ def test_runtime_m_graph_replays(k, row_mode):
 @pytest.mark.parametrize(
     "shape,schedule",
     [
+        *[
+            (
+                (173, 157, 608),
+                {
+                    "stage_k": 64,
+                    "group_tile_m": 128,
+                    "group_tile_n": 128,
+                    "waves_per_group_m": 2,
+                    "waves_per_group_n": 4,
+                    "left_in_registers": False,
+                    "b_decode_prefetch": True,
+                    "b_decode_scale_reuse": True,
+                    "b_lds_mode": "padding_swizzle",
+                    "xor_lds": operand,
+                },
+            )
+            for operand in ("a", "b")
+        ],
         ((37, 93, 288), {"split_k": 4, "last_split_partial_bypass": True}),
         (
             (517, 127, 5120),
@@ -462,10 +671,11 @@ def test_legacy_prepared_layout(left_in_registers, right_in_registers):
 
 
 def test_selected_kernel_families():
-    from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch
+    from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch, launch_dot2
     from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16
 
     launches = {
+        "dot2": launch_dot2,
         "general": mxfp4_w4a16.launch_mxfp4_w4a16,
         "compact": mxfp4_w4a16.launch_compact,
         "pipeline": mxfp4_w4a16.launch_pipeline,

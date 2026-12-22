@@ -139,6 +139,7 @@ def _matmul_mxfp4_repacked(
     FRAGMENT_MAJOR_LDS: fx.Constexpr = "",
     WMMA_A_CHUNK: fx.Constexpr = 0,
     WMMA_A_PIPELINE: fx.Constexpr = False,
+    XOR_LDS: fx.Constexpr = "",
     UPPER_OWNER: fx.Constexpr = False,
     B_CHANNEL_OWNER: fx.Constexpr = False,
     B_CHANNEL_OWNER_HOIST_SCALE_GUARD: fx.Constexpr = False,
@@ -385,6 +386,16 @@ def _matmul_mxfp4_repacked(
                 LDS_BUFFERS,
                 FRAGMENT_MAJOR_LDS,
             )
+    if fx.const_expr(XOR_LDS != ""):
+        # A K64 row has eight 16-byte vectors. XOR the row's low three
+        # bits into the vector index, keeping each eight-BF16 copy aligned.
+        swizzle = fx.static(fx.SwizzleType.get(3, 3, 3))
+        if fx.const_expr(XOR_LDS == "a"):
+            layout = fx.make_composed_layout(swizzle, 0, a_group_staging_view.layout)
+            a_group_staging_view = fx.make_view(fx.get_iter(a_group_staging_view), layout)
+        else:
+            layout = fx.make_composed_layout(swizzle, 0, b_group_staging_view.layout)
+            b_group_staging_view = fx.make_view(fx.get_iter(b_group_staging_view), layout)
     A_SLOT_STRIDE = WAVE_GROUPS * GROUP_TILE_M * A_ROW_LAYOUT[2]
     B_SLOT_STRIDE = WAVE_GROUPS * GROUP_TILE_N * B_ROW_LAYOUT[2]
     thread_mma = mma.thr_slice(thread_id_in_wave_group)
@@ -464,7 +475,7 @@ def _matmul_mxfp4_repacked(
                     b_lds_words = fx.flat_divide(b_group_staging_view, (GROUP_TILE_N, 8))
                 b_packed_staging_fragment = fx.make_rmem_tensor(WORDS_PER_THREAD, fx.Uint32)
                 b_scale_staging_fragment = fx.make_rmem_tensor(WORDS_PER_THREAD, fx.Uint8)
-    lds_read = copy_128b if STAGE_K == 32 else copy_16b
+    lds_read = copy_128b if STAGE_K == 32 or XOR_LDS != "" else copy_16b
     if fx.const_expr(B_CHANNEL_OWNER):
         a_group_staging_tiled = fx.flat_divide(a_group_staging_view, (GROUP_TILE_M, MMA_K))
     else:
@@ -760,7 +771,11 @@ def _matmul_mxfp4_repacked(
             else:
                 if fx.const_expr(B_LDS_FACTORED):
                     return fx.slice(b_lds_words, (row, None, 0, word_in_row))
-        offset = row * (STAGE_K + B_ROW_PADDING) + word_in_row * 8
+        if fx.const_expr(XOR_LDS == "b"):
+            # B publication writes one contiguous decoded word per lane.
+            offset = row * STAGE_K + ((row & 7) ^ word_in_row) * 8
+        else:
+            offset = row * (STAGE_K + B_ROW_PADDING) + word_in_row * 8
         return fx.make_view(
             fx.get_iter(b_group_staging_view) + offset, fx.make_layout(8, 1)
         )
@@ -1269,6 +1284,7 @@ def _launch_matmul_mxfp4_repacked(
     FRAGMENT_MAJOR_LDS: fx.Constexpr = "",
     WMMA_A_CHUNK: fx.Constexpr = 0,
     WMMA_A_PIPELINE: fx.Constexpr = False,
+    XOR_LDS: fx.Constexpr = "",
     UPPER_OWNER: fx.Constexpr = False,
     B_CHANNEL_OWNER: fx.Constexpr = False,
     B_CHANNEL_OWNER_HOIST_SCALE_GUARD: fx.Constexpr = False,
@@ -1314,6 +1330,7 @@ def _launch_matmul_mxfp4_repacked(
         FRAGMENT_MAJOR_LDS=FRAGMENT_MAJOR_LDS,
         WMMA_A_CHUNK=WMMA_A_CHUNK,
         WMMA_A_PIPELINE=WMMA_A_PIPELINE,
+        XOR_LDS=XOR_LDS,
         UPPER_OWNER=UPPER_OWNER,
         B_CHANNEL_OWNER=B_CHANNEL_OWNER,
         B_CHANNEL_OWNER_HOIST_SCALE_GUARD=B_CHANNEL_OWNER_HOIST_SCALE_GUARD,

@@ -21,6 +21,7 @@ from .gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
+from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import launch_dot2
 from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16 import (
     MX_BLOCK_K,
     launch_compact,
@@ -152,6 +153,10 @@ def _launch_rows(m, n, k, config, mode):
 
 
 def _select_launch(config, legacy_packed, split_nibbles, grouped_words, stream):
+    if config.family == "dot2":
+        if not split_nibbles or grouped_words:
+            raise ValueError("dot2 requires word-major split-nibble weights")
+        return launch_dot2, (stream,)
     launch = launch_mxfp4_w4a16
     launch_tail = (
         legacy_packed,
@@ -169,7 +174,7 @@ def _select_launch(config, legacy_packed, split_nibbles, grouped_words, stream):
         launch_tail += (
             config.b_decode_prefetch, config.b_decode_scale_reuse or bool(owner),
             bool(owner), owner == "upper", config.hoist_b_scale_guard,
-            config.fragment_major_lds, config.wmma_a_chunk, config.wmma_a_pipeline,
+            config.fragment_major_lds, config.wmma_a_chunk, config.wmma_a_pipeline, config.xor_lds,
         )
     elif config.family == "compact":
         launch = launch_compact
@@ -201,8 +206,9 @@ def flydsl_gemm_mxfp4_w4a16(
     """Run dense BF16 × MXFP4 on gfx1151 with BF16 output and FP32 accumulation.
 
     The default schedule depends only on geometry and device properties.
-    Automatic schedules specialize on tile count with runtime row bounds.
+    Automatic WMMA schedules specialize on tile count with runtime row bounds.
     Set runtime_m=True for dynamic rows or False for exact specialization.
+    Small-M dot2 schedules always specialize on the exact row count.
     """
     if not isinstance(prepared, PreparedMXFP4Weight):
         raise TypeError("prepared must be a PreparedMXFP4Weight")
@@ -265,7 +271,9 @@ def flydsl_gemm_mxfp4_w4a16(
         if config is None:
             cu_count = get_cu_num_device(a.device.index)
             if split_nibbles:
-                config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
+                config = select_mxfp4_w4a16_config(
+                    arch, *shape, cu_count, grouped_words=grouped_words
+                )
                 if runtime_m is None:
                     runtime_m = "tiles"
             else:
@@ -286,6 +294,8 @@ def flydsl_gemm_mxfp4_w4a16(
             raise ValueError("Cache phase selection requires split-nibble weights")
         if config.vector_m_partials and not split_nibbles:
             raise ValueError("Vector compact partials require split-nibble weights")
+        if config.xor_lds and not split_nibbles:
+            raise ValueError("XOR LDS requires split-nibble weights")
         if config.fragment_major_lds and not split_nibbles:
             raise ValueError("Fragment-major LDS requires split-nibble weights")
         if config.wmma_a_chunk and not split_nibbles:
@@ -323,7 +333,16 @@ def flydsl_gemm_mxfp4_w4a16(
             and (split_nibbles or config.family == "general")
         )
         row_mode = runtime_m if use_runtime_m else False
-        if row_segments:
+        if config.family == "dot2":
+            # A scalar dword load would round an odd BF16 offset down.
+            # Keep the vector buffer path for unaligned contiguous views.
+            aligned = a.data_ptr() % 16 == 0
+            _run_compiled(
+                launch, a, prepared.packed, prepared.scales, out,
+                *shape, *config.kernel_args(), aligned, *launch_tail,
+                specialization_key=(a.device, shape, config, aligned),
+            )
+        elif row_segments:
             for row_start, row_count, row_config, suffix in row_segments:
                 sub_shape = (_launch_rows(row_count, n, k, row_config, row_mode), n, k)
                 key_shape = sub_shape if use_runtime_m else shape

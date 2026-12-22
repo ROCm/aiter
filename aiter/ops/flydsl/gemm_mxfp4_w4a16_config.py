@@ -51,10 +51,13 @@ class MXFP4W4A16Config:
     split_k_in_workgroup: bool = False
     right_cache_hot_stages: int = 0
     right_cache_phase_length: int = 4
+    xor_lds: str = ""
 
     @property
     def family(self):
         """Derive the kernel from the schedule."""
+        if self.group_tile_m < 16:
+            return "dot2"
         if self.b_decode_interleave or self.last_split_partial_bypass:
             return "general"
         if self.b_scale_reuse4:
@@ -67,7 +70,13 @@ class MXFP4W4A16Config:
     def lds_row_stride(self):
         return self.stage_k + (0 if self.b_lds_mode == "baseline" else 8)
 
-    def lds_rows(self, rows):
+    def _operand_stride(self, operand):
+        # XOR permutes vectors within a row and needs no padding.
+        return self.stage_k if operand == self.xor_lds else self.lds_row_stride
+
+    def lds_rows(self, rows, operand=None):
+        if operand == self.xor_lds:
+            return rows, self.stage_k, self.stage_k
         stride = self.lds_row_stride
         if self.b_lds_mode == "padding_swizzle":
             # Exchange logical row bits 0 and 2 in physical LDS.
@@ -92,10 +101,9 @@ class MXFP4W4A16Config:
 
     @property
     def lds_bytes(self):
-        rows = (0 if self.left_in_registers else self.group_tile_m) + (
-            0 if self.right_in_registers else self.group_tile_n
-        )
-        staging = 2 * self.lds_buffers * self.wave_groups * rows * self.lds_row_stride
+        a_words = 0 if self.left_in_registers else self.group_tile_m * self._operand_stride("a")
+        b_words = 0 if self.right_in_registers else self.group_tile_n * self._operand_stride("b")
+        staging = 2 * self.lds_buffers * self.wave_groups * (a_words + b_words)
         if self.split_k_in_workgroup:
             partials = 4 * (self.split_k - 1) * self.group_tile_m * self.group_tile_n * self.wave_groups
             return staging * self.split_k + partials
@@ -103,6 +111,8 @@ class MXFP4W4A16Config:
 
     def kernel_args(self):
         """Positional launch arguments shared by runtime dispatch and prebuild."""
+        if self.family == "dot2":
+            return self.group_tile_n, self.split_k, self.k_unroll, self.right_cache_modifier
         return (
             self.group_tile_m,
             self.group_tile_n,
@@ -118,8 +128,8 @@ class MXFP4W4A16Config:
             self.right_in_registers,
             self.traversal_group_m,
             self.split_k,
-            self.lds_rows(self.group_tile_m),
-            self.lds_rows(self.group_tile_n),
+            self.lds_rows(self.group_tile_m, "a"),
+            self.lds_rows(self.group_tile_n, "b"),
             self.lds_buffers,
         )
 
@@ -173,6 +183,14 @@ def _smaller_m_tail(config, m):
     return m - remainder, replace(config, group_tile_m=smaller_tile, split_m_tail=False)
 
 
+def _dot2_config(m, columns, waves, unroll=1, cache=0):
+    return MXFP4W4A16Config(
+        group_tile_m=m, group_tile_n=columns, stage_k=32, waves_per_group_n=1,
+        split_k=waves, split_k_in_workgroup=True, k_unroll=unroll,
+        right_cache_modifier=cache, right_in_registers=True,
+    )
+
+
 def validate_config(
     config: MXFP4W4A16Config, shape: tuple[int, int, int]
 ):
@@ -190,6 +208,26 @@ def validate_config(
     if len(shape) != 3 or any(value <= 0 for value in shape):
         raise ValueError("Shape must contain positive M,N,K")
     m, n, k = shape
+    if config.family == "dot2":
+        # Each lane consumes a complete 32-element block. The only LDS
+        # storage is (waves - 1) FP32 tiles, at most 15 * 8 * 32 * 4 bytes.
+        waves, unroll, cache = config.split_k, config.k_unroll, config.right_cache_modifier
+        if (
+            any(type(x) is not int for x in (bm, bn, waves, unroll, cache))
+            or bm != m
+            or m > 8
+            or bn not in (4, 8, 32)
+            or n % bn
+            or (bn < 32 and m * bn > 32)
+            or not 2 <= waves <= 16
+            or k % (32 * waves * (32 // bn))
+            or unroll not in (1, 2, 4)
+            or cache not in (0, 2, 6)
+            or (cache == 6 and (bn != 32 or unroll != 1))
+            or config != _dot2_config(m, bn, waves, unroll, cache)
+        ):
+            raise ValueError("dot2 needs exact small M, whole column tiles and equal K partitions")
+        return config
     if config.last_split_partial_bypass and (
         k % 32
         or config.split_k != 4
@@ -244,19 +282,33 @@ def validate_config(
         raise ValueError("b_decode_prefetch must be a boolean")
     if type(config.split_k_in_workgroup) is not bool:
         raise ValueError("split_k_in_workgroup must be a boolean")
+    # A one-wave 16x16 register tile needs only 1 KiB per extra
+    # partition, so the K32 decoder can run 16 waves in one workgroup.
+    small_register_tile = (
+        bm == bn == 16 and bk == 32 and config.threads == 32
+        and config.left_in_registers and config.right_in_registers
+    )
     if config.split_k_in_workgroup and (
-        k % 32
-        or config.split_k < 2 or config.threads * config.split_k > 256
+        k % 32 or config.split_k < 2
+        or config.threads * config.split_k > (512 if small_register_tile else 256)
         or config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
         or config.b_decode_interleave or config.b_channel_owner or config.shared_b_scale_table
         or config.compact_m_partials or config.vector_m_partials or config.last_split_partial_bypass
         or config.two_accumulator_reduction
     ):
-        raise ValueError("Workgroup split-K needs the standard decoder and at most 256 total threads")
+        raise ValueError("Workgroup split-K requires a supported thread count and the standard decoder")
     if type(config.b_scale_reuse4) is not bool:
         raise ValueError("b_scale_reuse4 must be a boolean")
     if type(config.b_decode_scale_reuse) is not bool:
         raise ValueError("b_decode_scale_reuse must be a boolean")
+    if config.xor_lds not in ("", "a", "b"):
+        raise ValueError("XOR layout selects one LDS operand")
+    if config.xor_lds and (
+        bk != 64 or not config.b_decode_scale_reuse
+        or config.left_in_registers or config.right_in_registers
+        or config.lds_buffers != 1 or config.wave_groups != 1 or config.fragment_major_lds
+    ):
+        raise ValueError("XOR layout requires a single K64 stage with both operands in LDS")
     if config.fragment_major_lds not in ("", "a", "b", "both"):
         raise ValueError("Select A, B, or both operands for fragment-major LDS")
     if config.fragment_major_lds and (
@@ -440,15 +492,62 @@ def _heuristic_config(m: int, n: int, k: int, cu_count: int) -> MXFP4W4A16Config
     )
 
 
-def _narrow_config(m):
+def _small_m_dot2(m, n, k, cu_count):
+    if n <= 128:
+        # Split K between lanes as well as waves. Use eight columns with
+        # four unrolled scale blocks, then two blocks per lane as M grows.
+        if 3072 <= k <= 8192 and k % 512 == 0:
+            if m <= 2:
+                waves = 8 if m == 1 and k >= 4096 and k % 1024 == 0 else k // 512
+                return _dot2_config(m, 8, waves, unroll=4)
+            if n <= 96 or m <= 4:
+                return _dot2_config(m, 4, k // 512)
+        return None
+
+    # One column per lane. Leave long reductions and wide grids on WMMA.
+    if n >= 256 * cu_count or k >= 2 * n or k > 8192 or k % 128:
+        return None
+    # For weights between a quarter and half of the 32 MiB cache, streaming
+    # part of B balances a single hot layer with rotating layers. With fewer
+    # than five tiles per CU, larger M needs six waves to hide those loads.
+    weight_bytes = n * k * 17 // 32
+    if 8 * 1024**2 < weight_bytes <= 16 * 1024**2:
+        if m <= 4 or n >= 5 * 32 * cu_count:
+            return _dot2_config(m, 32, 4, cache=6)
+        if k % (6 * 32) == 0:
+            return _dot2_config(m, 32, 6, cache=6)
+    return _dot2_config(m, 32, 4, cache=2)
+
+
+def _narrow_config(m, n, k, cu_count):
     # Few output columns leave too little grid parallelism. Reduce K within
     # the workgroup until there are enough rows for independent split tiles.
+    # Up to three row tiles leave most CUs idle. Split long, aligned
+    # reductions into sixteen equal ranges while keeping both inputs in registers.
+    if m <= 48 and n >= 96 and k >= 3072 and k % 512 == 0:
+        return MXFP4W4A16Config(
+            group_tile_m=16, group_tile_n=16, stage_k=32,
+            waves_per_group_n=1, split_k=16, k_unroll=1,
+            right_cache_modifier=0, right_in_registers=True, split_k_in_workgroup=True,
+        )
     if m <= 512:
         small = m <= 128
+        rows = 16 if small else 32
+        # For a narrow grid, larger register tiles amortize the LDS reduction.
+        # Avoid changing a grid that already fills one batch of CUs.
+        columns = _ceildiv(n, 16)
+        if 6 * columns <= cu_count < 8 * columns:
+            larger = rows + 16
+            tiles = _ceildiv(m, larger)
+            blocks = _ceildiv(m, rows) * columns
+            if (small and m > 48) or (
+                not small and tiles <= 6 and (tiles <= 3 or blocks > cu_count)
+            ):
+                rows = larger
         return MXFP4W4A16Config(
-            group_tile_m=16 if small else 32, group_tile_n=16,
+            group_tile_m=rows, group_tile_n=16,
             waves_per_group_n=1, split_k=8 if small else 4, k_unroll=2,
-            right_cache_modifier=0, right_in_registers=m <= 256,
+            right_cache_modifier=0, right_in_registers=m <= 256 or rows == 48,
             split_k_in_workgroup=True,
         )
     if m <= 1024:
@@ -469,6 +568,8 @@ def _narrow_config(m):
 
 
 def _decode_config(m, n, k, cu_count):
+    if m > 32 and n >= 256 * cu_count and (m <= 48 or n < 512 * cu_count):
+        return _short_row_config(m)
     bm = 16 if m <= 16 else 32 if m <= 32 else 64
     # With many independent output tiles, stream B in half-scale stages.
     if n >= 512 * cu_count:
@@ -478,12 +579,6 @@ def _decode_config(m, n, k, cu_count):
             wave_groups_n=4 if bm == 32 else 1, k_unroll=1 if bm == 32 else 2,
             right_cache_modifier=4, shared_b_scale_table=bm == 64,
             b_lds_mode="padding_swizzle" if bm == 16 else "padding",
-        )
-    if bm == 64 and n >= 256 * cu_count:
-        return MXFP4W4A16Config(
-            group_tile_m=bm, group_tile_n=128, stage_k=32, waves_per_group_m=2,
-            traversal_group_m=2, split_k=1, k_unroll=4, right_cache_modifier=4,
-            shared_b_scale_table=True,
         )
     # Four waves cover a 128-column stripe. Split long reductions when
     # the number of stripes alone cannot fill multiple waves per CU.
@@ -508,11 +603,60 @@ def _decode_config(m, n, k, cu_count):
     )
 
 
+def _short_row_config(m):
+    # Match 3, 4, 5 or 6 WMMA row fragments. One B channel per lane
+    # allows the waves to share scale lookups even on the odd heights.
+    rows = _ceildiv(m, 16) * 16
+    columns = 32 if rows == 80 else 64
+    waves_m = 2 if rows in (64, 96) else 1
+    return MXFP4W4A16Config(
+        group_tile_m=rows, group_tile_n=columns, stage_k=32,
+        waves_per_group_m=waves_m, waves_per_group_n=columns // (32 * waves_m),
+        split_k=1, k_unroll=4 if rows == 64 else 2,
+        right_cache_modifier=4, b_lds_mode="padding_swizzle", shared_b_scale_table=True,
+    )
+
+
+def _partial_grid_config(m, n, k, cu_count):
+    # Share the rows across one or two workgroups instead of padding
+    # each to 256. A 160-row tile needs four waves for aligned A staging.
+    tiles_m = _ceildiv(m, 256)
+    rows = _ceildiv(m, 32 * tiles_m) * 32
+    columns = 64 if rows == 160 and tiles_m == 1 else 128
+    blocks = tiles_m * _ceildiv(n, columns)
+    # With 192 rows, A XOR reduces VGPR pressure on wide grids. On
+    # narrower grids both padded layouts win with rotating weights.
+    xor_lds = ""
+    if rows == 192 and n >= 256 * cu_count:
+        xor_lds = "a" if n < 512 * cu_count else "b"
+    return MXFP4W4A16Config(
+        group_tile_m=rows, group_tile_n=columns,
+        xor_lds=xor_lds,
+        stage_k=32 if rows == 160 and tiles_m == 2 else 64,
+        waves_per_group_m=4 if rows == 192 else 2, waves_per_group_n=2,
+        traversal_group_m=4 if rows == 192 else 1,
+        split_k=2 if blocks < 2 * cu_count and k >= 2 * n else 1,
+        k_unroll=1 if rows == 192 else 2, left_in_registers=False,
+        b_lds_mode="padding_swizzle", b_decode_prefetch=True, b_decode_scale_reuse=True,
+    )
+
+
 def _prefill_config(m, n, k, cu_count):
     wide = n >= 256 * cu_count
     long_k = k >= 2 * n
     swizzle = "padding_swizzle"
+    if m <= 96:
+        return _short_row_config(m)
     if m <= 128:
+        # Seven WMMA row fragments fit a two-wave tile. Keep the wider
+        # 128-row schedules for deep reductions and mid-sized grids.
+        if m <= 112 and (n >= 512 * cu_count or (not wide and not long_k)):
+            return MXFP4W4A16Config(
+                group_tile_m=112, group_tile_n=64, stage_k=32,
+                waves_per_group_n=2, split_k=1, k_unroll=1,
+                right_cache_modifier=4, left_in_registers=False,
+                b_lds_mode=swizzle, b_decode_prefetch=True, b_decode_scale_reuse=True,
+            )
         if n >= 512 * cu_count:
             return MXFP4W4A16Config(
                 group_tile_m=128, stage_k=16, waves_per_group_m=2,
@@ -530,8 +674,9 @@ def _prefill_config(m, n, k, cu_count):
             )
         if wide:
             return MXFP4W4A16Config(
-                group_tile_m=64, group_tile_n=128, stage_k=32, waves_per_group_m=2,
-                split_k=1, k_unroll=2, right_cache_modifier=4,
+                group_tile_m=128, group_tile_n=64, stage_k=32,
+                waves_per_group_m=4, waves_per_group_n=1,
+                split_k=1, k_unroll=2, right_cache_modifier=4, b_lds_mode=swizzle,
                 b_decode_prefetch=True, b_decode_scale_reuse=True,
             )
         return MXFP4W4A16Config(
@@ -539,6 +684,31 @@ def _prefill_config(m, n, k, cu_count):
             waves_per_group_n=2 if long_k else 4, split_k=2 if long_k else 1,
             k_unroll=1, right_cache_modifier=6, left_in_registers=False,
             b_lds_mode=swizzle, b_decode_prefetch=long_k, b_decode_scale_reuse=long_k,
+        )
+
+    # With fewer than two workgroups per CU, the 192-row tile needs
+    # a deep enough reduction to amortize a second K split.
+    first_tile = 192 if wide or long_k else 160
+    if k % 64 == 0 and n % 128 == 0 and (m <= first_tile or 288 < m <= 384):
+        return _partial_grid_config(m, n, k, cu_count)
+
+    # A 128-row pipeline can shrink its final tile in 32-row increments.
+    # This avoids padding out a 256-row tile for short or uneven grids.
+    tail = m % 256
+    short = 192 < m <= 224 and wide
+    tiny_tail = 0 < tail <= 32 and (m > 1024 or (m > 512 and not wide and not long_k))
+    trim = short or 384 < m <= 448 or tiny_tail
+    if trim or (512 < m < 2048 and 32 < tail <= 128):
+        # At three to four column tiles per CU, halving the column
+        # width gives enough workgroups to cover all 224 rows at once.
+        single_tile = short and 3 * 128 * cu_count <= n < 4 * 128 * cu_count
+        return MXFP4W4A16Config(
+            group_tile_m=224 if single_tile else 128, group_tile_n=64 if single_tile else 128,
+            stage_k=32, waves_per_group_m=2, waves_per_group_n=2,
+            traversal_group_m=1 if trim else 4,
+            split_k=1, k_unroll=2, left_in_registers=False, b_lds_mode=swizzle,
+            b_decode_prefetch=True, b_decode_scale_reuse=True,
+            split_m_tail=trim and not single_tile,
         )
 
     # Rotate columns when the packed weight fits in the 32 MiB cache.
@@ -560,8 +730,9 @@ def _prefill_config(m, n, k, cu_count):
                 waves_per_group_n=1, left_in_registers=True, k_unroll=2,
                 right_cache_modifier=0,
             )
+        stage_k = 32 if wide and n < 512 * cu_count else 64
         return replace(
-            tile, stage_k=32 if wide and n < 512 * cu_count else 64,
+            tile, stage_k=stage_k, xor_lds="b" if stage_k == 64 else "",
             k_unroll=2, right_cache_modifier=0 if wide else 4 if long_k else 6,
         )
     # Avoid a nearly empty final tile by sharing its rows across the grid.
@@ -583,7 +754,10 @@ def _prefill_config(m, n, k, cu_count):
             return replace(tile, k_unroll=1, right_cache_modifier=0)
         if m <= 768:
             return replace(tile, k_unroll=2, traversal_group_m=2, right_cache_modifier=4)
-        return replace(tile, stage_k=64, k_unroll=2, right_cache_modifier=6 if m > 1024 else 2)
+        return replace(
+            tile, stage_k=64, k_unroll=2, xor_lds="b",
+            right_cache_modifier=6 if m > 1024 else 2,
+        )
     if m <= 512 and n >= 512 * cu_count:
         return replace(tile, k_unroll=1)
     return replace(
@@ -594,17 +768,21 @@ def _prefill_config(m, n, k, cu_count):
 
 @lru_cache(maxsize=256)
 def select_mxfp4_w4a16_config(
-    arch: str, m: int, n: int, k: int, cu_count: int
+    arch: str, m: int, n: int, k: int, cu_count: int, *, grouped_words: bool = False
 ) -> MXFP4W4A16Config:
-    """Choose a legal WMMA schedule using only problem and device geometry."""
+    """Choose a legal dot2 or WMMA schedule from the geometry and packed layout."""
     if arch not in SUPPORTED_ARCHS:
         raise ValueError(f"Unsupported MXFP4 W4A16 target {arch!r}")
     if min(m, n, k, cu_count) < 1:
         raise ValueError("M, N, K and the compute-unit count must be positive")
     if k % 32 or k < 1024 or n % 32 or (128 < n < 128 * cu_count):
         return _heuristic_config(m, n, k, cu_count)
+    if m <= 8 and not grouped_words:
+        dot2 = _small_m_dot2(m, n, k, cu_count)
+        if dot2 is not None:
+            return validate_config(dot2, (m, n, k))
     if n <= 128:
-        config = _narrow_config(m)
+        config = _narrow_config(m, n, k, cu_count)
     elif m <= 64:
         config = _decode_config(m, n, k, cu_count)
     else:

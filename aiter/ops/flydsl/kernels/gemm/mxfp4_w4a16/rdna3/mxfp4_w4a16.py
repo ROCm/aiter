@@ -873,6 +873,7 @@ def launch_pipeline(
     FRAGMENT_MAJOR_LDS: fx.Constexpr,
     WMMA_A_CHUNK: fx.Constexpr,
     WMMA_A_PIPELINE: fx.Constexpr,
+    XOR_LDS: fx.Constexpr,
 ):
     _launch_pipeline(
         a,
@@ -912,6 +913,7 @@ def launch_pipeline(
         FRAGMENT_MAJOR_LDS=FRAGMENT_MAJOR_LDS,
         WMMA_A_CHUNK=WMMA_A_CHUNK,
         WMMA_A_PIPELINE=WMMA_A_PIPELINE,
+        XOR_LDS=XOR_LDS,
     )
 
 
