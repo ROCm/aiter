@@ -48,6 +48,13 @@ torch.set_printoptions(sci_mode=False)
 
 SUPPORTED_GFX = ["gfx1250"]
 
+requires_gfx1250_b0 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250"
+    or not aiter.is_gfx1250_asm_supported(),
+    reason="requires gfx1250 B0+",
+)
+
 
 def check_support(dtype, kv_dtype, nhead):
     return dtype == dtypes.fp8 and kv_dtype == dtypes.fp8
@@ -714,15 +721,10 @@ def test_mla_nvfp4_page64(batch, ctx_len, init, tolerance=0.3, compare_fp8=False
 test_mla_nvfp4_page64.__test__ = False
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or get_gfx() != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaNvfp4Page64:
     @pytest.mark.parametrize("init", ["randn", "const0.25"])
     def test_fp8_comparison(self, init):
-        if not aiter.is_gfx1250_asm_supported():
-            pytest.skip("requires gfx1250 B0+")
         case = _make_nvfp4_page64_case([0, 1, 17, 65, 129, 513], init)
         _add_fp8_page64_case(case)
         calls = _page64_decode_calls(case)
@@ -745,15 +747,11 @@ class TestMlaNvfp4Page64:
         ],
     )
     def test_bf16_reference(self, lengths, init):
-        if not aiter.is_gfx1250_asm_supported():
-            pytest.skip("requires gfx1250 B0+")
         case = _make_nvfp4_page64_case(lengths, init)
         aiter.mla.mla_decode_fwd(**case["args"])
         _check_nvfp4_page64_case(case)
 
     def test_graph_replay(self):
-        if not aiter.is_gfx1250_asm_supported():
-            pytest.skip("requires gfx1250 B0+")
         case = _make_nvfp4_page64_case([0, 65, 129, 513])
         aiter.mla.mla_decode_fwd(**case["args"])
         stream = torch.cuda.Stream()
@@ -1058,8 +1056,10 @@ def _format_summary(rows):
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("test_mla_mi400 unsupported on %s; skipping", get_gfx())
+    if get_gfx() not in SUPPORTED_GFX or not aiter.is_gfx1250_asm_supported():
+        aiter.logger.warning(
+            "test_mla_mi400 requires gfx1250 B0+, got %s; skipping", get_gfx()
+        )
         return
 
     parser = argparse.ArgumentParser(
@@ -1355,11 +1355,7 @@ def _check_qh128_case(case):
     assert (got[empty] == 0).all() and torch.isneginf(lse.cpu()[empty]).all()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaQh128:
     @pytest.mark.parametrize(
         "lengths,stride",
@@ -1566,11 +1562,7 @@ def _run_atom_shuffled(args, **overrides):
     return aiter.mla.mla_decode_fwd(**kwargs)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaV3Unified:
     @pytest.mark.parametrize("return_lse", [False, True])
     @pytest.mark.parametrize("causal", [False, True])
@@ -2080,11 +2072,7 @@ def _check_qh64_bigraw(offset, splits, ctx_len, q_len=1, *, kv_csr_layout="page"
     assert torch.equal(lse.view(torch.int32), expected_lse.view(torch.int32))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaQh64Shuffled:
     @pytest.mark.parametrize("batch", [1, 3])
     @pytest.mark.parametrize(
@@ -2373,11 +2361,7 @@ def _run_qh64_gluon_case(case, *, out=None):
     return out
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaQh64ShuffledCausal:
     @pytest.mark.parametrize("lengths", [[0, 65, 1], [1024, 17, 0], [0, 0, 0]])
     def test_public_auto_with_compact_csr(self, lengths, monkeypatch):
@@ -2692,11 +2676,7 @@ def _qh64_page_inputs(case):
     return lengths, table, indptr, indices, last
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaQh64PageMetadata:
     @pytest.mark.parametrize("batch", [1, 3])
     @pytest.mark.parametrize("q_len", [1, 4])
@@ -2853,11 +2833,7 @@ def _check_qh64_token_case(case, *, token_csr=None, return_lse=True):
     return out, lse
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250",
-    reason="requires gfx1250",
-)
+@requires_gfx1250_b0
 class TestMlaQh64TokenCsr:
     def test_default_page_mode_is_unchanged(self):
         case = _make_qh64_case(2, 65, 3, q_lengths=[1, 3])
