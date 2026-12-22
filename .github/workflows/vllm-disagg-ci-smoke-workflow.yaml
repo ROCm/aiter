@@ -105,7 +105,7 @@ jobs:
       image_ref: ${{ steps.base_image.outputs.image_ref }}
     steps:
       - name: Checkout AITER
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Sync submodules
         run: |
@@ -132,11 +132,17 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull vLLM image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
+
       - name: Pin the vLLM image to a digest
         id: base_image
+        env:
+          BASE_IMAGE: ${{ env.BASE_IMAGE }}
         run: |
           set -euo pipefail
-          bash .github/scripts/docker_pull_with_retry.sh "${BASE_IMAGE}"
           if [[ "${BASE_IMAGE}" == *@sha256:* ]]; then
             image_ref="${BASE_IMAGE}"
           else
@@ -152,7 +158,7 @@ jobs:
             echo "Could not resolve a digest for ${BASE_IMAGE}" >&2
             exit 1
           fi
-          vllm_version="$(docker run --rm --entrypoint python3 "${image_ref}" \
+          vllm_version="$(docker run --rm --pull=never --entrypoint python3 "${image_ref}" \
             -c 'from importlib.metadata import version; print(version("vllm"))')"
           echo "Pinned ${BASE_IMAGE} to ${image_ref} (vllm ${vllm_version})"
           {
@@ -172,7 +178,7 @@ jobs:
           BASE_IMAGE: ${{ steps.base_image.outputs.image_ref }}
         run: |
           set -euo pipefail
-          docker run --rm \
+          docker run --rm --pull=never \
             --network=host \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
@@ -225,7 +231,7 @@ jobs:
             '
 
       - name: Upload AITER overlay wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: |
@@ -260,7 +266,7 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout the vLLM harness
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vllm-project/vllm
           ref: ${{ steps.vllm_ref.outputs.sha }}
@@ -510,7 +516,7 @@ jobs:
         run: grep -E '^SPUR_(CONTROLLER|ACCOUNTING)_ADDR=' /etc/environment >> "${GITHUB_ENV}"
 
       - name: Download AITER overlay wheels
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: ${{ env.AITER_WHEEL_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.case_slug }}
@@ -897,7 +903,7 @@ jobs:
 
       - name: Upload vLLM disagg smoke artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vllm-disagg-${{ matrix.case_slug }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
