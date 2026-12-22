@@ -636,7 +636,7 @@ def bind_protocol(kc):
                     pkw.append(raw)
         if const_expr(COMPACT):
             # After unpacking, expert e = lane + 32 j is entry e.
-            if const_expr(SPLIT):  # noqa: SIM102 - preserve DSL staging
+            if const_expr(SPLIT):
                 cmd_e = EPR + 1
                 if lane == fx.Int32(cmd_e % WAVE):
                     # Word EPR+1 follows the native counts and the shard.
@@ -1001,15 +1001,11 @@ def gemm_queue(kc, n_mt):
         if const_expr(SLOT_DECODE):
             for j in range_constexpr(slot_ch):
                 e_j = lane + fx.Int32(j * WAVE)
-                passed = (e_j < fx.Int32(EPR)) & (
-                    (slot_ends[j] >> fx.Int32(12)) <= i
-                )
+                passed = (e_j < fx.Int32(EPR)) & ((slot_ends[j] >> fx.Int32(12)) <= i)
                 e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
             e_ = _uniform(e_)
             if const_expr(slot_ch == 2):
-                word = fx.Int32(
-                    (e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1])
-                )
+                word = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
             else:
                 low = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
                 word = fx.Int32((e_ < fx.Int32(64)).select(low, slot_ends[2]))
@@ -1046,9 +1042,7 @@ def gemm_queue(kc, n_mt):
             else:
                 for j in range_constexpr(half_ch):
                     e_j = lane + fx.Int32(j * WAVE)
-                    passed = (e_j < fx.Int32(EPR)) & (
-                        (ends[j] >> fx.Int32(8)) <= i
-                    )
+                    passed = (e_j < fx.Int32(EPR)) & ((ends[j] >> fx.Int32(8)) <= i)
                     e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
                 e_ = _uniform(e_)
                 if const_expr(half_ch == 2):
@@ -2052,9 +2046,7 @@ def reduce(kc):
         # but a CTA can consume them without a lead CTA and a second gate.
         if const_expr(kc.PEER_CLOSE == 2):
             if wave == fx.Int32(0):
-                wait_close(
-                    kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes)
-                )
+                wait_close(kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes))
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
@@ -2066,9 +2058,7 @@ def reduce(kc):
             # started their reductions. This wait cannot block a claim:
             # each CTA called close() before entering reduce().
             if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
-                wait_close(
-                    kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes)
-                )
+                wait_close(kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes))
         stamp(7)
         return
     # CTA 0 alone polls the peers' comb_flag (and the shared experts' last

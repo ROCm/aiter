@@ -477,11 +477,7 @@ def make_megakernel(
             and IS_EP4
             and (TM not in (16, 32) or int(max_tok_per_rank) > EP4_SLOTS_TOKENS)
         )
-        or (
-            not COMPACT
-            and IS_EP8
-            and (TM not in (16, 32, 64) or int(cap) >= 4096)
-        )
+        or (not COMPACT and IS_EP8 and (TM not in (16, 32, 64) or int(cap) >= 4096))
     ):
         raise ValueError("unexpected DSV4.1 EP4/EP8 geometry")
     GROUP_RESERVE = IS_EP4 and not COMPACT and TM == 32 and G > 256
