@@ -79,7 +79,7 @@ file is a fact. This list is the one description of what each holds:
   `validation.txt`: whether the PR needs runtime evidence; `how_to_confirm.txt`: how to
   confirm a finding.
 - `scope.json`, `prior.jsonl`, `range_diff.txt`: the round, the last round's open
-  findings and what changed since it (Step 1a; `range_diff.txt` from round 2 on, none in round 1); `base_head.txt`, `merge_target.txt`: the base tip and
+  findings and what changed since it (Step 1a; `range_diff.txt` from round 2 on, none in round 1 nor in a round reset or whose last reviewed head is gone); `base_head.txt`, `merge_target.txt`: the base tip and
   the merge target; `applies.txt`, `applies.json`: whether the head still merges into it.
 - `ci/runs.json`: `gh run list` at the head, each run with its `headSha` and its
   workflow's conclusion. `ci/check_runs.json`: GitHub's check-runs pages for the head,
@@ -163,7 +163,8 @@ both post.
   change it), and name each bug's class (K8) so the author fixes every instance in one
   round.
 - Later rounds: review the whole diff again, `range_diff.txt` (`git range-diff` from
-  the last reviewed head, rebase-safe) showing what changed since, and re-check each
+  the last reviewed head, rebase-safe; none in a reset or gone-head round, which is
+  reviewed as round 1 is) showing what changed since, and re-check each
   finding in `prior.jsonl` at head. `steps.json`'s
   `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |
   "still_open" | "withdrawn", "why"}`, `why` the evidence it is fixed or the reason it is
@@ -480,8 +481,8 @@ diff>", "validation": {...}}`, `validation` the facts of the Validation line (be
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
 body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no other
 class is on the base; PR text is `head`), `line` (a line of that file
-in that tree, or null; null for PR text and for a symbolic link, whose text is a path,
-no source), `sev` (`red`,
+in that tree, or null; null for PR text, for a symbolic link, whose text is a path,
+no source, and for a submodule's gitlink, whose pin is the path alone), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `basis` (`verified` or `inferred`, below), `refutation` (Step
 7.6), Step 1a's `via` (only on a K2, K3 or K8 site outside the PR's files, else left

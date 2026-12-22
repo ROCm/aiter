@@ -190,7 +190,8 @@ cat > "$WORK/how_to_confirm.txt" <<'CONFIRM'
       reassigned every run and identifies nothing.
   a new or changed op test         -> .claude/skills/aiter-op-test
       CI runs op_tests/test_*.py and tests/test_*.py at the top level,
-      op_tests/triton_tests/** and what split_tests.sh lists; elsewhere is never run.
+      op_tests/triton_tests/** and what split_tests.sh lists, and
+      op_tests/multigpu_tests/** with the ci:multi-gpu label; nothing else (REVIEW.md).
   a FlyDSL kernel                  -> .claude/skills/flydsl-kernel-authoring
       Compile and launch are one call; a compile-only check does not run the kernel.
   a tuned-config row               -> .claude/skills/aiter-config-shape

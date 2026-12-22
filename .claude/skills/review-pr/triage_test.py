@@ -942,3 +942,12 @@ def test_a_missing_name_beside_a_submodule_is_still_unresolved(tmp_path):
 def test_the_kernel_and_config_rows_are_their_trees(path, family, want):
     """kernel-source and tuning-configs by path, and not on the neighbouring paths."""
     assert (family in families_of(path)) is want
+
+
+def test_a_category_s_intro_comes_with_its_rules():
+    """The text before a category's first rule (where to look, what a hit means) is
+    printed with its heading, as the housekeeping table's is."""
+    text, emitted, _ = triage.expand_rules(["G1b"])
+    assert emitted == ["G1b"]
+    assert "What to look for: a stream created or handed off" in text
+    assert text.index("### G") < text.index("What to look for") < text.index("**G1b")

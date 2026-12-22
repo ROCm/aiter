@@ -468,7 +468,8 @@ def rule_text(rule):
 
 def expand_rules(rule_ids):
     """(text, emitted, unresolved): exactly the derived rules, looked up by id in
-    _rules_data, each under its category heading; housekeeping rows under their table's.
+    _rules_data, each under its category heading and intro; housekeeping rows under
+    their table's.
     """
     want = set(rule_ids)
     cats = {c["key"]: c for c in _rules_data.CATEGORIES}
@@ -479,7 +480,8 @@ def expand_rules(rule_ids):
             continue
         if rule["category"] != last:
             last = rule["category"]
-            out.append(f"{cats[last]['heading']}\n\n")
+            # The category's intro is read with its rules: where to look, what a hit means.
+            out.append(f"{cats[last]['heading']}\n{cats[last]['intro']}")
         out.append(rule_text(rule))
         emitted.append(rule["id"])
     if rows:

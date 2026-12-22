@@ -569,6 +569,8 @@ Severity (param-discard): 🔴 if the param controls output correctness (`expert
 `q_scale`, `kv_scale`); ⚠️ for a perf knob or an optional feature with a working default.
 A public op's rename or removed param breaks ATOM / SGLang / vLLM, not just same-file
 callers: apply E1 and E5 too.
+Exception: a method override whose base class forces the signature, and whose subclass
+rightly ignores the parameter, is a 📝 (a structural discard, not a bug).
 FP self-check (rename / param-removed): the old symbol is not kept by a shim in the same
 PR -- a same-named wrapper, an alias, or `@compile_ops(..., fc_name='old_name')` keeping
 the C++ symbol. aiter PR 4227 renamed `get_mla_metadata_v1` to `_impl` behind such a

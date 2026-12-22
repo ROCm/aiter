@@ -53,7 +53,8 @@ case "\$1 \$2" in
       *) python3 -c 'import json, os
 print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files": [],
   "author": {"login": "someone"}, "reviews": [], "comments": [], "baseRefName": "main",
-  "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": os.environ.get("STATE", "OPEN")}),
+  "baseRefOid": "$BASE", "headRefOid": os.environ.get("HEADOID", "$HEAD"),
+  "state": os.environ.get("STATE", "OPEN")}),
   end="")' ;;
     esac ;;
   "api graphql")
@@ -273,6 +274,14 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WH" ODDREVIE
 check "a review's commit GitHub holds but git could not fetch stops the fetch" \
   "$rc:$(grep -c 'could not be fetched, and GitHub may hold it' "$T/out-held")" "1:1"
 check "and the run is not marked finished" "$([ -e "$WH/artifacts.txt" ] && echo yes || echo no)" "no"
+# A head with no change since the merge base has no diff to review: the fetch stops.
+EMPTYH=$(g "$O" commit-tree -p "$FORK" -m empty "$(g "$O" rev-parse "$FORK^{tree}")")
+WE="$T/work-empty"; mkdir -p "$WE"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WE" HEADOID="$EMPTYH" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-empty" 2>&1 || rc=$?
+check "a head with no diff from the merge base stops the fetch" \
+  "$rc:$(grep -c 'no diff between the merge base and the head' "$T/out-empty")" "1:1"
+check "and that run is not marked finished" "$([ -e "$WE/artifacts.txt" ] && echo yes || echo no)" "no"
 # Too old a git or Python is refused before anything is written: a git that names
 # itself 2.42 (every other call goes to the real one), a python3 whose version probe
 # fails; and render.sh refuses that python3 too.
