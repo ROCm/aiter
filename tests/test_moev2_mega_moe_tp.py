@@ -13,6 +13,7 @@ TP GPU differential is tests/moe_dispatch/mega_moe_tp_differential.py.
 """
 
 import contextlib
+import dataclasses
 import types
 from unittest import mock
 
@@ -897,6 +898,7 @@ def _patch_bigm_cpu(monkeypatch, *, world_size=4, rank=0, cu=256):
 
         return types.SimpleNamespace(
             mmax=mmax,
+            arena=types.SimpleNamespace(close=lambda: None),
             tn_eps=1e-6,
             tn_gemma=True,
             tn_local=True,
@@ -962,7 +964,7 @@ def _owned_device_bytes(bigm) -> int:
         ("ar", "fp8", "auto", "fp4", None, 512, "fp8", "fp8", True),
         ("ar", "fp8", "bf16", "fp4", None, 512, "fp8", "bf16", False),
         ("ar", "bf16", "auto", "fp4", None, 512, "bf16", "bf16", False),
-        ("ar", "int8", "auto", "fp8", None, 1024, "fp8", "fp8", True),
+        ("ar", "fp8", "auto", "fp8", None, 1024, "fp8", "fp8", True),
         ("ar", "int4", "auto", "fp8", "fp4", 512, "int4", "int4", True),
     ],
 )
@@ -1052,6 +1054,57 @@ def test_bigm_capacity_also_limits_bf16_row_offsets():
     capacity, _ = bigm_p8_plan(hidden, requested, 4, 8)
     assert capacity == requested - step
     assert capacity * hidden * 2 < 1 << 31
+
+
+@pytest.mark.parametrize(
+    "hidden,topk,p_dtype,requested,limit",
+    [(8192, 4, "fp8", 16384, 16320), (3584, 16, "bf16", 8192, 5376)],
+)
+def test_bigm_capacity_requires_opt_in_to_lower(
+    monkeypatch, hidden, topk, p_dtype, requested, limit
+):
+    _patch_bigm_cpu(monkeypatch, world_size=8)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=8,
+        model_dim=hidden,
+        inter_dim=512,
+        experts=33,
+        topk=topk,
+        max_local_tokens=requested,
+        act_dtype="fp8",
+        p_dtype=p_dtype,
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    weights = {"w1": w, "w1_scale": w, "w2": w, "w2_scale": w}
+    with pytest.raises(
+        ValueError, match=f"max_local_tokens={requested} exceeds big-M capacity {limit}"
+    ):
+        legacy.MegaMoeTP(cfg, **weights)
+
+    layer = legacy.MegaMoeTP(dataclasses.replace(cfg, fit_max_local=True), **weights)
+    assert layer.max_local_tokens == limit
+    with pytest.raises(ValueError, match=f"exceed max_local_tokens={limit}"):
+        layer.prepare([limit + 1])
+
+
+def test_mega_moe_tp_rejects_int8_wire(monkeypatch):
+    _patch_bigm_cpu(monkeypatch)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=4,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=128,
+        comm_dtype="int8",
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="unsupported comm_dtype='int8'"):
+        legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
+    with pytest.raises(ValueError, match="unsupported comm_dtype='int8'"):
+        bigm_need(cfg)
 
 
 def test_bigm_fits_lds_and_cu_guard(monkeypatch):
@@ -1326,8 +1379,6 @@ def test_bigm_prepare_tp1_ar(monkeypatch, rep_rows):
 
 
 def test_bigm_h_dtype_validation_and_lds(monkeypatch):
-    import dataclasses
-
     from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import (
         MAX_LDS_OCC2,
         BigMV2LdsLayout,
@@ -1438,7 +1489,7 @@ def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
 
     # comm_dtype="fp8" + ar_gather="auto" enables YG8 without matching _int8 CSV rows
     # and writes directly into caller out= (skipping _kcopy) on PAD-aligned ar batches
-    # when out does not overlap x/full[0], falling back to internal _ar_out + _kcopy when it does.
+    # when out does not overlap the input activations or route masks.
     _patch_bigm_cpu(monkeypatch, world_size=4)
     cfg = legacy.MegaMoeTPConfig(
         rank=0,
@@ -1456,7 +1507,7 @@ def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
     )
     w = torch.zeros(1, dtype=torch.uint8)
     bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
-    assert bigm.yg8 and not bigm.comm_int8
+    assert bigm.yg8 and bigm.ar_fmt == "fp8"
     # Pre-allocated _ar_out guarantees AR graph capture with out=x never cold-allocates.
     assert bigm._ar_out is not None and bigm._ar_out.shape == (bigm.Tmax, bigm.H)
     seen_out, kcopy_called = [], []
@@ -1483,15 +1534,34 @@ def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
     buf = torch.zeros((260, 512), dtype=torch.bfloat16)
     x_view, out_shift = buf[:256], buf[2:258]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    for ov_x, ov_out in ((x_full, x_full), (x_view, out_shift)):
+    # The output can overlap the replicated IDs while x remains disjoint.
+    ids_view = out.view(torch.int32).flatten()[: 256 * 5].view(256, 5)
+    for ov_x, ov_ids, ov_out in (
+        (x_full, ids, x_full),
+        (x_view, ids, out_shift),
+        (x_full, ids_view, out),
+    ):
         seen_out.clear()
         kcopy_called.clear()
-        ret = bigm.moe(x, tw, ids, out=ov_out, gather=True, full=(ov_x, tw, ids))
+        ret = bigm.moe(x, tw, ids, out=ov_out, gather=True, full=(ov_x, tw, ov_ids))
         assert (
             ret is ov_out
             and seen_out == [None]
             and kcopy_called == [(ov_out, internal)]
         )
+
+
+@pytest.mark.parametrize("code", [0, 1, 2, 4, 8, 12])
+def test_bigm_watchdog_reports_the_public_error_bit(code):
+    small_flag = torch.tensor([4], dtype=torch.int32)
+    bigm_flag = torch.tensor([code], dtype=torch.int32)
+    layer = types.SimpleNamespace(
+        engine=types.SimpleNamespace(error_flag=lambda: small_flag),
+        engine16=None,
+        _bigm=types.SimpleNamespace(error_flag=lambda: bigm_flag),
+    )
+    expected = small_flag | (legacy.ERR_BIGM if code else 0)
+    torch.testing.assert_close(legacy.MegaMoeTP.error_flag(layer), expected)
 
 
 def test_compile_bigm_kernel_cached_per_device():
@@ -1528,3 +1598,45 @@ def test_compile_bigm_kernel_cached_per_device():
         dev=0,
     )
     assert k0 is k0_again and k0 is not k1
+
+
+def test_bigm_trace_pointer_is_bound_at_launch(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
+
+    _patch_bigm_cpu(monkeypatch, world_size=1)
+    stream = types.SimpleNamespace(cuda_stream=0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: stream)
+    monkeypatch.setattr(bc, "per_1x32_mx_quant", lambda *a, **kw: None)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=1,
+        model_dim=512,
+        inter_dim=256,
+        experts=33,
+        topk=4,
+        max_local_tokens=64,
+        comm_mode="ar",
+        act_dtype="fp8",
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
+    monkeypatch.setattr(bigm, "_sort_launch", lambda *a: (None, 0))
+    dispatched = []
+    monkeypatch.setattr(
+        bigm, "_run", lambda launch, args: dispatched.append((launch, args))
+    )
+    x = torch.zeros((64, 512), dtype=torch.bfloat16)
+    weights = torch.zeros((64, 4), dtype=torch.float32)
+    ids = torch.zeros((64, 4), dtype=torch.int32)
+
+    pointers = (4096, 8192, 0)
+    for ptr in pointers:
+        if ptr:
+            monkeypatch.setenv("AITER_BIGM_V2_TRACE_PTR", str(ptr))
+        else:
+            monkeypatch.delenv("AITER_BIGM_V2_TRACE_PTR")
+        bigm.moe(x, weights, ids, out=None, gather=True, full=(x, weights, ids))
+
+    fused = [(launch, args) for launch, args in dispatched if launch is not None]
+    assert tuple(args[-2] for _, args in fused) == pointers
+    assert fused[0][0] is fused[1][0] and fused[0][0] is not fused[2][0]

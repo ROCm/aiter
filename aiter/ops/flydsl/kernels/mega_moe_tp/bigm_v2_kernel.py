@@ -318,6 +318,7 @@ def compile_bigm_v2_kernel(
     max_tiles: int = 32768,
     grid: int = DEFAULT_GRID_OCC2,
     dev: int = 0,
+    trace_enabled: bool = False,
 ):
     """Compile the persistent ``512 x 256`` (``occ=2``) fused compute + SDMA comm kernel.
 
@@ -463,7 +464,6 @@ def compile_bigm_v2_kernel(
     OFF_ARGS = lds_layout.off_args
     PAGE_WORDS = ctrl_layout.page_words
 
-    trace_ptr = int(os.environ.get("AITER_BIGM_V2_TRACE_PTR", "0"))
     win_s = "x".join(str(w) for w in wins)
     lim_s = "inf" if swiglu_limit is None else _fb(swiglu_limit)
     situ_s = f"_b{_fb(situ_beta)}_{_fb(situ_linear_beta)}" if act == "situv2" else ""
@@ -477,7 +477,7 @@ def compile_bigm_v2_kernel(
         + ("_pbf16" if bf16_routes else "")
         + ("_iag" if (input_ag and tp > 1) else "")
         + f"_p{p_slots}_g{grid}"
-        + ("_tr" if trace_ptr else "")
+        + ("_tr" if trace_enabled else "")
         + f"_{_src_digest()}"
     )
 
@@ -516,6 +516,7 @@ def compile_bigm_v2_kernel(
         ctrl: fx.Int64,
         rank: fx.Int32,
         m: fx.Int32,
+        trace_ptr: fx.Int64,
     ):
         st = fx.SharedAllocator().allocate(Shared).peek()
         L = fx.Int32(fx.ptrtoint(st.raw.ptr))
@@ -573,6 +574,8 @@ def compile_bigm_v2_kernel(
             _lds_st_i64(L, OFF_ARGS + 35 * 8, w2h)
             _lds_st_i64(L, OFF_ARGS + 36 * 8, w2hs)
             lds_st(L, OFF_ARGS + 37 * 8, ep0)
+            if const_expr(trace_enabled):
+                _lds_st_i64(L, OFF_ARGS + 38 * 8, trace_ptr)
         wait_lgkm0()
         gpu.barrier()
 
@@ -2115,12 +2118,12 @@ def compile_bigm_v2_kernel(
                 )
 
         def tr_mark(slot_idx: int) -> None:
-            if const_expr(trace_ptr != 0):
+            if const_expr(trace_enabled):
                 t_tr = opaque_tid()
                 if t_tr == i32(0):
                     b_tr = i32(gpu.block_id("x"))
                     g_st_sys(
-                        fx.Int64(trace_ptr)
+                        arg_p64(38)
                         + fx.Int64((b_tr * i32(32) + i32(slot_idx)) * i32(4)),
                         fx.Int32(now()),
                     )
@@ -2383,6 +2386,7 @@ def compile_bigm_v2_kernel(
         ctrl: fx.Int64,
         rank: fx.Int32,
         m: fx.Int32,
+        trace_ptr: fx.Int64,
         stream: fx.Stream,
     ):
         kernel(
@@ -2419,6 +2423,7 @@ def compile_bigm_v2_kernel(
             ctrl,
             rank,
             m,
+            trace_ptr,
         ).launch(grid=(grid, 1, 1), block=(THREADS_PER_CTA, 1, 1), stream=stream)
 
     launch.compile_hints["waves_per_eu"] = 2

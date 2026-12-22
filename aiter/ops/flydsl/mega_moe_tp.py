@@ -73,7 +73,7 @@ the small engine cannot hold).
 act_dtype "bf16" (a16w4) is small-M only (<= 256 global tokens); "auto" runs it
 below min(a16_max_tokens, 257) global tokens and a4w4 above.
 
-Environment switches (read when a layer is built / a kernel is compiled):
+Environment switches:
   AITER_MEGAMOE_TP_SMALLM=0     fp4 / fp8 activations without a shared expert: the dynamic
                                 schedule instead of small-M (ignored by the formats only
                                 small-M runs)
@@ -85,8 +85,11 @@ Environment switches (read when a layer is built / a kernel is compiled):
   AITER_BIGM_YDC=0              (ar big-M, bf16 y rows) copy the gathered rows to out after
                                 the launch instead of inside the kernel
   AITER_BIGM_YQ                 (big-M tail) the q gather variant (default 2)
-  AITER_MEGAMOE_TP_TRACE_PTR / AITER_BIGM_TRACE_PTR  (debug) phase timestamps into a
+  AITER_MEGAMOE_TP_TRACE_PTR / AITER_BIGM_V2_TRACE_PTR  (debug) phase timestamps into a
                                 device buffer at this address
+BigM reads the trace address at dispatch. Change tracing mode (zero or nonzero)
+across all ranks together, before preparing or warming that mode. Trace buffers
+must outlive their in-flight launches and any captured graphs that replay them.
 The other AITER_BIGM_* names are the big-M tuned rows' options (the csv's opts column), not
 environment switches.
 
@@ -102,9 +105,9 @@ weight slices and returns this rank's
 partial output: there is no all-reduce inside, so the caller's next fused all-reduce (+ norm)
 sums the ranks. It leaves the GPU to other kernels and is CUDA-graph capturable.
 
-comm_dtype / ar_gather on the small engine: "int8" runs as "fp8" there (only the big-M
-kernel has the int8 wire), and with bf16 comm ar_gather="fp8" applies to the two-shot
-all-reduce only (ar, from 64 tokens; fewer tokens all-reduce in one shot, bf16).
+On the small engine, ``comm_dtype="int4"`` uses MXFP8 wire. With BF16 comm,
+``ar_gather="fp8"`` applies to the two-shot all-reduce only (AR from 64 tokens).
+The legacy ``comm_dtype="int8"`` is rejected. Choose ``"fp8"``, ``"bf16"``, or ``"int4"``.
 """
 
 from __future__ import annotations
@@ -121,6 +124,7 @@ from .kernels.mega_moe_tp import chain as _chain
 from .kernels.mega_moe_tp.bigm_compute import (
     MegaMoeTPBigM,
     _kcopy,
+    _resolve_wire_fmts,
     bigm_fits,
     bigm_p8_plan,
 )
@@ -200,9 +204,7 @@ class MegaMoeTPConfig:
     linear_beta: float | None = None
     swiglu_limit: float | None = None
     comm_mode: str = "ag_rs"
-    # "bf16" (default: lossless collectives; ar_gather "auto" then stays bf16), "fp8"
-    # (quantized wire: half the bytes) or "int8" (the big-M path's int8 reduce-scatter and
-    # y gather per its tuned rows; the small engine has no int8 wire: its batches run "fp8")
+    # "bf16" (default), "fp8" (MXFP8 wire), or "int4" (INT4 wire for big-M).
     comm_dtype: str = "bf16"
     ar_gather: str = "auto"
     schedule: str = "dynamic"
@@ -223,8 +225,7 @@ class MegaMoeTPConfig:
     # global tokens from which forward runs the big-M kernel (None: the batches the small
     # engine cannot hold, i.e. (its capacity + 1) * world_size; 0: never)
     bigm_min_tokens: int | None = None
-    # max_local_tokens is an upper bound: without a big-M path, lowered to what the small
-    # engine holds (MegaMoeTP.max_local_tokens) instead of raising
+    # Allow max_local_tokens to be lowered to the capacity reported by the layer.
     fit_max_local: bool = False
     # optional GEMM1->GEMM2 intermediate format for big-M ("auto"/None: match act_dtype;
     # "fp4" with act_dtype="fp8" quantizes the intermediate to MXFP4 for 16-cycle GEMM2)
@@ -263,6 +264,9 @@ class MegaMoeTP:
         act = cfg.activation.name.lower()
         if cfg.comm_mode not in COMM_MODES:
             raise ValueError(f"MegaMoeTP: unknown comm_mode {cfg.comm_mode!r}")
+        rs_fmt, _ = _resolve_wire_fmts(
+            cfg.comm_dtype, cfg.ar_gather, cfg.comm_mode == "ar"
+        )
         if cfg.h_dtype not in ("auto", None, "fp4", "fp8"):
             raise ValueError(f"MegaMoeTP: unknown h_dtype {cfg.h_dtype!r}")
         if cfg.h_dtype == "fp8" and cfg.act_dtype != "fp8":
@@ -294,7 +298,7 @@ class MegaMoeTP:
                 cfg.inter_dim,
                 cfg.act_dtype == "fp8",
                 h4=h4,
-                comm_dtype=cfg.comm_dtype,
+                comm_dtype=rs_fmt,
             )
         )
         self._bigm_max_local_tokens = cfg.max_local_tokens
@@ -373,10 +377,7 @@ class MegaMoeTP:
             ),
             "swiglu_limit": cfg.swiglu_limit,
             "comm_mode": cfg.comm_mode,
-            # ("int8" / "int4": big-M wire formats; small engine runs its 8-bit FP8 wire)
-            "comm_dtype": (
-                "fp8" if cfg.comm_dtype in ("int8", "int4") else cfg.comm_dtype
-            ),
+            "comm_dtype": "fp8" if cfg.comm_dtype == "int4" else cfg.comm_dtype,
             "ar_gather": cfg.ar_gather,
             "schedule": cfg.schedule,
             "act_dtype": "fp4" if cfg.act_dtype == "auto" else cfg.act_dtype,
@@ -399,6 +400,17 @@ class MegaMoeTP:
         if big_ok and bmin != 0 and self.engine.mmax < small_max:
             lim = self.engine.mmax + 1
             self.bigm_m = min(self.bigm_m, lim) if self.bigm_m else lim
+        if (
+            not cfg.fit_max_local
+            and self._big(cfg.max_local_tokens)
+            and self._bigm_max_local_tokens < cfg.max_local_tokens
+        ):
+            self.engine.arena.close()
+            raise ValueError(
+                f"MegaMoeTP: max_local_tokens={cfg.max_local_tokens} exceeds "
+                f"big-M capacity {self._bigm_max_local_tokens}; "
+                "set fit_max_local=True to allow a lower capacity"
+            )
         # (act_dtype "auto") the a16w4 small engine of the batches below a16_max_tokens
         # global tokens (its own buffers / arena: an engine's activation format is fixed)
         self.engine16 = None
@@ -630,7 +642,6 @@ class MegaMoeTP:
                 p_dtype=cfg.p_dtype,
                 comm_dtype=cfg.comm_dtype,
                 ar_gather=cfg.ar_gather,
-                comm_int8=cfg.comm_dtype == "int8",
                 situ=(
                     cfg.beta if cfg.beta is not None else 1.0,
                     cfg.linear_beta if cfg.linear_beta is not None else 1.0,
@@ -788,7 +799,7 @@ class MegaMoeTP:
             e = e | self.engine16.error_flag()
         if self._bigm is None:
             return e
-        return e | (self._bigm.error_flag() * ERR_BIGM)
+        return e | (self._bigm.error_flag().ne(0).to(e.dtype) * ERR_BIGM)
 
     def poll_errors(self) -> int:
         """Nonzero if a wait inside the kernel gave up (a peer never arrived)."""

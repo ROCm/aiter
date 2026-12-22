@@ -1100,6 +1100,8 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
         )
         try:
             layer_i4.prepare([m_lo], tail=False, tail_bf16=False)
+            int4_rtol = 0.10 if ag_rs else 0.13
+            int4_miss_lim = 0.10 if ag_rs else 0.20
             worst = max(
                 worst,
                 _bigm_graph_replay(
@@ -1111,8 +1113,8 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
                     m_lo * ctx.world,
                     a16_ref=True,
                     h4=True,
-                    rtol=0.10 if ag_rs else 0.13,
-                    miss_lim=0.10 if ag_rs else 0.20,
+                    rtol=int4_rtol,
+                    miss_lim=int4_miss_lim,
                     replays=4,
                 ),
             )
@@ -1128,6 +1130,10 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
                 h4=True,
             )
             y_i4 = call(layer_i4, c_i4)
+            worst = max(
+                worst,
+                _check_bigm(y_i4, c_i4, int4_rtol, "a8w4 int4 eager", int4_miss_lim),
+            )
             if not ag_rs and not identical_across_ranks(y_i4):
                 raise CaseFailure("a8w4 int4 ar: output differs across ranks")
         finally:
@@ -1867,7 +1873,6 @@ CASES = {
     "big-M": case_bigm,
     "big-M bf16 comm": lambda *a: case_bigm(*a, comm="bf16"),
     "big-M bf16 routes": lambda *a: case_bigm(*a, comm="bf16", p_dtype="bf16"),
-    "big-M int8 comm": lambda *a: case_bigm(*a, comm="int8"),
     "big-M graph": case_bigm_graph,
     "big-M a8w4": case_bigm_a8w4,
     "big-M frontend guards": case_bigm_frontend_guards,

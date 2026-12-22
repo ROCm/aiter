@@ -205,14 +205,12 @@ def _resolve_wire_fmts(
     if comm_dtype == "int4":
         ar_f = "bf16" if (ygather and ar_gather == "bf16") else "int4"
         return "int4", ar_f
-    if comm_dtype in ("fp8", "int8"):
-        ar_f = (
-            "fp8"
-            if (ygather and (comm_dtype == "int8" or ar_gather in ("auto", "fp8")))
-            else "bf16"
-        )
+    if comm_dtype == "fp8":
+        ar_f = "fp8" if ygather and ar_gather in ("auto", "fp8") else "bf16"
         return "fp8", ar_f
-    raise ValueError(f"MegaMoeTP big-M: unsupported comm_dtype={comm_dtype!r}")
+    raise ValueError(
+        f"MegaMoeTP: unsupported comm_dtype={comm_dtype!r}, choose from {VALID_WIRE_FMTS}"
+    )
 
 
 def bigm_region_sizes(
@@ -432,7 +430,6 @@ class MegaMoeTPBigM:
         h4=False,
         comm_dtype="fp8",
         ar_gather="auto",
-        comm_int8=False,
         p_dtype="fp8",
     ):
         self.sh8 = shared is not None
@@ -443,10 +440,7 @@ class MegaMoeTPBigM:
         if p_dtype not in ("fp8", "bf16"):
             raise ValueError(f"MegaMoeTP big-M: invalid p_dtype={p_dtype!r}")
         self.p_dtype = p_dtype
-        if comm_int8 and comm_dtype == "fp8":
-            comm_dtype = "int8"
         self.comm_dtype = str(comm_dtype)
-        self.comm_int8 = self.comm_dtype == "int8"
         self.ar_gather = str(ar_gather)
         self.ygather = bool(ygather)
         self.rs_fmt, self.ar_fmt = _resolve_wire_fmts(
@@ -847,7 +841,9 @@ class MegaMoeTPBigM:
             dev=self._dev_idx(),
         )
 
-    def _io_launch(self, m: int, tailq: int, xl: bool = False):
+    def _io_launch(
+        self, m: int, tailq: int, xl: bool = False, *, trace_enabled: bool = False
+    ):
         T = m * self.tp
         eps, gemma, lim = self.cfg
         launch, _, _ = compile_bigm_v2_kernel(
@@ -875,6 +871,7 @@ class MegaMoeTPBigM:
             max_tiles=self.ctrl_max_tiles,
             grid=self.grid,
             dev=self._dev_idx(),
+            trace_enabled=trace_enabled,
         )
         return launch
 
@@ -893,6 +890,7 @@ class MegaMoeTPBigM:
         """Collective: precompile front-end and fused kernels into the disk cache."""
         if not fenv.runtime.enable_cache:
             return
+        trace_enabled = bool(int(os.environ.get("AITER_BIGM_V2_TRACE_PTR", "0")))
         with torch.cuda.device(self.device):
             strm = torch.cuda.current_stream(self.device)
             if not xl:
@@ -902,7 +900,7 @@ class MegaMoeTPBigM:
                     _bigm_cached(ag_l, (0,) * (n - 1) + (strm,))
             mine = [m for i, m in enumerate(rows) if i % self.tp == self.rank]
             for m in mine:
-                launch = self._io_launch(m, tailq, xl=xl)
+                launch = self._io_launch(m, tailq, xl=xl, trace_enabled=trace_enabled)
                 if launch in self._ready:
                     continue
                 n = len(inspect.signature(launch.func).parameters)
@@ -976,11 +974,18 @@ class MegaMoeTPBigM:
                     raise ValueError("MegaMoeTP big-M: overlapping tail buffers")
         if mp == m:
             if gather:
-                aliases_x = out is not None and (
+                # The fused epilogue still reads replicated route masks as it writes out.
+                overlaps_input = out is not None and (
                     _storage_overlaps(out, x)
-                    or (full is not None and _storage_overlaps(out, full[0]))
+                    or (
+                        full is not None
+                        and (
+                            _storage_overlaps(out, full[0])
+                            or _storage_overlaps(out, full[2])
+                        )
+                    )
                 )
-                if out is not None and not aliases_x:
+                if out is not None and not overlaps_input:
                     return self._moe(
                         x, topk_weights, topk_ids, out, None, local, gather, full
                     )
@@ -1067,7 +1072,10 @@ class MegaMoeTPBigM:
 
         with torch.cuda.device(self.device):
             strm = torch.cuda.current_stream(self.device)
-            fused_launch = self._io_launch(m, tq, xl)
+            # Sample the debug address at dispatch. A captured graph retains
+            # that address, so its trace buffer must stay alive through replay.
+            trace_ptr = int(os.environ.get("AITER_BIGM_V2_TRACE_PTR", "0"))
+            fused_launch = self._io_launch(m, tq, xl, trace_enabled=bool(trace_ptr))
 
             xq_dt = torch.float8_e4m3fn if self.a8 else torch.uint8
             xq_cols = self.H if self.a8 else (self.H // 2)
@@ -1180,6 +1188,7 @@ class MegaMoeTPBigM:
                     self.ctrl.data_ptr(),
                     self.rank,
                     m,
+                    trace_ptr,
                     strm,
                 ),
             )

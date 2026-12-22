@@ -503,7 +503,11 @@ def _act_batch_fast(
     eff_lim = swiglu_limit
     if act == "swiglu" and eff_lim is None:
         eff_lim = 7.0
-    if eff_lim is not None and math.isfinite(float(eff_lim)):
+    if (
+        act in ("silu", "swiglu")
+        and eff_lim is not None
+        and math.isfinite(float(eff_lim))
+    ):
         lim = fx.Float32(float(eff_lim))
         nlim = fx.Float32(-float(eff_lim))
         gs = [fx.min(g, lim) for g in gs]
@@ -2213,7 +2217,7 @@ def build_bigm_v2_producers(
                             L,
                             i32(OFF_S8) + r_cl * i32(s8_pitch) + s8_c16 * i32(16),
                             V4I,
-                            16,
+                            4,  # The S8 LDS row pitch adds a dword to the aligned row size.
                         )
                     )
 

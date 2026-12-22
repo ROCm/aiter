@@ -11,6 +11,8 @@ import torch
 
 pytest.importorskip("flydsl")
 
+import flydsl.expr as fx
+
 from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import (
     CTRL_CUR_STRIDE,
     DEFAULT_GRID_OCC2,
@@ -34,6 +36,245 @@ def _has_gfx950() -> bool:
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     return get_gfx_runtime() == "gfx950"
+
+
+@pytest.mark.skipif(not _has_gfx950(), reason="requires gfx950 GPU")
+@pytest.mark.parametrize("fmt", ("bf16", "fp8", "int4"))
+def test_bigm_wire_codecs_gpu(fmt):
+    import flydsl.compiler as flyc
+    from flydsl.expr import const_expr, gpu, range_constexpr
+
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_wire import (
+        decode_wire_blk,
+        decode_wire_pair,
+        encode_wire_blk,
+        encode_wire_pair,
+        wire_row_bytes,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.common import (
+        V4F,
+        bld,
+        bst,
+        i32,
+        rsrc,
+        wait_vm,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    d_win = 1536 if fmt == "int4" else 1280
+    guard, sentinel = 16, 0xA5
+    stride = wire_row_bytes(d_win, fmt) + 2 * guard
+    payload_bytes = {
+        "bf16": 2 * d_win,
+        "fp8": d_win + d_win // 32,
+        "int4": d_win // 2 + d_win // 16 + d_win // 512,
+    }[fmt]
+    device = torch.device("cuda", torch.cuda.current_device())
+    col = torch.arange(d_win, device="cpu")
+    group = col // 16
+    # Vary lanes, scale groups and the INT4 block exponent with values that
+    # round-trip exactly in all three formats.
+    pattern = torch.ldexp(
+        ((col + group) % 16 - 8).float(), group % 3 + 2 * (col // 512)
+    )
+    pattern[group % 2 != 0] *= -1
+    expected = torch.stack((torch.zeros_like(pattern), pattern)).to(device)
+    paired = torch.full((2, stride), sentinel, dtype=torch.uint8, device=device)
+    blocked = torch.full_like(paired, sentinel)
+    outputs = torch.full(
+        (2, 2, *expected.shape), torch.nan, dtype=torch.float32, device=device
+    )
+
+    @flyc.kernel(name=f"test_bigm_wire_{fmt}", known_block_size=[64, 1, 1])
+    def kernel(x: fx.Int64, pair: fx.Int64, block: fx.Int64, out: fx.Int64):
+        lane = i32(gpu.thread_id("x"))
+        row = i32(gpu.block_id("x"))
+        row_off = row * i32(stride) + i32(guard)
+        rx = rsrc(x, expected.nbytes)
+        rout = rsrc(out, outputs.nbytes)
+
+        def load(col, count):
+            vals = []
+            for i in range_constexpr(count // 4):
+                vec = fx.Vector(bld(rx, (row * i32(d_win) + col) * i32(4), i * 16, V4F))
+                vals += [fx.Float32(vec[j]) for j in range(4)]
+            return vals
+
+        def store(vals, col, count, variant, decoded):
+            off = ((row + i32((2 * variant + decoded) * 2)) * i32(d_win) + col) * i32(4)
+            for i in range_constexpr(count // 4):
+                vec = fx.Vector.from_elements(vals[4 * i : 4 * i + 4], fx.Float32)
+                bst(vec, rout, off, i * 16)
+
+        for variant in range_constexpr(2):
+            wire = rsrc(pair if variant == 0 else block, paired.nbytes)
+            if const_expr(variant == 0):
+                col_pair = lane * i32(16)
+                vals = encode_wire_pair(
+                    load(col_pair, 16),
+                    lane,
+                    wire,
+                    row_off,
+                    0,
+                    d_win,
+                    fmt,
+                    0,
+                    return_rt=True,
+                )
+                store(vals, col_pair, 16, variant, 0)
+            for blk in range_constexpr(2 if variant == 0 else 0, 3):
+                half = blk == 2 and d_win == 1280
+                lane_c = lane & i32(31) if const_expr(half) else lane
+                col_blk = i32(blk * 512) + lane_c * i32(8)
+                vals = encode_wire_blk(
+                    load(col_blk, 8),
+                    lane,
+                    wire,
+                    row_off,
+                    blk,
+                    d_win,
+                    fmt,
+                    0,
+                    half_256=half,
+                    return_rt=True,
+                )
+                if not const_expr(half) or lane < i32(32):
+                    store(vals, col_blk, 8, variant, 0)
+            wait_vm(0)
+            if const_expr(variant == 0):
+                vals = decode_wire_pair(lane, wire, row_off, 0, d_win, fmt, 0)
+                store(vals, col_pair, 16, variant, 1)
+            for blk in range_constexpr(2 if variant == 0 else 0, 3):
+                half = blk == 2 and d_win == 1280
+                lane_c = lane & i32(31) if const_expr(half) else lane
+                col_blk = i32(blk * 512) + lane_c * i32(8)
+                vals = decode_wire_blk(
+                    lane, wire, row_off, blk, d_win, fmt, 0, half_256=half
+                )
+                if not const_expr(half) or lane < i32(32):
+                    store(vals, col_blk, 8, variant, 1)
+
+    @flyc.jit
+    def launch(
+        x: fx.Int64, pair: fx.Int64, block: fx.Int64, out: fx.Int64, stream: fx.Stream
+    ):
+        kernel(x, pair, block, out).launch(
+            grid=(2, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    _run_compiled(
+        launch,
+        expected.data_ptr(),
+        paired.data_ptr(),
+        blocked.data_ptr(),
+        outputs.data_ptr(),
+        torch.cuda.current_stream(device),
+    )
+    torch.testing.assert_close(outputs, expected.expand_as(outputs), rtol=0, atol=0)
+    assert torch.equal(paired, blocked), "paired and block wire bytes differ"
+    assert (paired[:, :guard] == sentinel).all(), "wire write before the row"
+    assert (
+        paired[:, guard + payload_bytes :] == sentinel
+    ).all(), "wire write past payload"
+
+
+@pytest.mark.skipif(not _has_gfx950(), reason="requires gfx950 GPU")
+def test_bigm_sort_exact_routes_gpu():
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import (
+        SORT_BLOCK_M,
+        max_sorted_tiles,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_sort import (
+        bigm_sort_launch,
+        bigm_sort_workspace_groups,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    experts, topk = 1025, 16
+    # Batches immediately before and after the two route chunk transitions.
+    sizes = (2048, 2112, 8192, 8256)
+    capacity = sizes[-1]
+    groups = bigm_sort_workspace_groups(capacity * topk)
+    tiles = max_sorted_tiles(capacity, experts, topk)
+    ids = torch.full((capacity, topk), -1, dtype=torch.int32, device=device)
+    weights = torch.empty_like(ids, dtype=torch.float32)
+    scratch = torch.empty((groups, experts), dtype=torch.int32, device=device)
+    totals = torch.empty(experts, dtype=torch.int32, device=device)
+    sorted_ids = torch.empty(tiles * SORT_BLOCK_M, dtype=torch.int32, device=device)
+    sorted_weights = torch.empty_like(sorted_ids, dtype=torch.float32)
+    tile_ids = torch.empty(tiles, dtype=torch.int32, device=device)
+    valid = torch.empty(2, dtype=torch.int32, device=device)
+    ptrs = tuple(
+        t.data_ptr()
+        for t in (
+            ids,
+            weights,
+            scratch,
+            totals,
+            sorted_ids,
+            sorted_weights,
+            tile_ids,
+            valid,
+        )
+    )
+    route_index = torch.arange(capacity * topk, device=device).view_as(ids)
+    expert_index = torch.arange(experts, device=device)
+
+    def check(tokens):
+        input_ids = ids[:tokens].flatten()
+        input_weights = weights[:tokens].flatten()
+        routes = (input_ids >= 0) & (input_ids < experts)
+        counts = torch.bincount(input_ids[routes].long(), minlength=experts)
+        blocks = (counts + SORT_BLOCK_M - 1) // SORT_BLOCK_M
+        expected_tiles = expert_index.repeat_interleave(blocks)
+        padded = expected_tiles.numel() * SORT_BLOCK_M
+        assert valid.tolist() == [padded, tokens]
+        assert torch.equal(tile_ids[: expected_tiles.numel()].long(), expected_tiles)
+
+        row_counts = blocks * SORT_BLOCK_M
+        starts = row_counts.cumsum(0) - row_counts
+        row = torch.arange(padded, device=device) - starts.repeat_interleave(row_counts)
+        live = row < counts.repeat_interleave(row_counts)
+        packed, result_weights = sorted_ids[:padded], sorted_weights[:padded]
+        assert (packed[~live] == (tokens | (topk << 24))).all().item()
+        assert (result_weights[~live] == 0).all().item()
+        out_tokens = (packed[live] & 0xFFFFFF).long()
+        out_slots = packed[live].long() >> 24
+        assert (
+            ((out_tokens < tokens) & (out_slots >= 0) & (out_slots < topk)).all().item()
+        )
+        flat = out_tokens * topk + out_slots
+        assert torch.equal(flat.sort().values, routes.nonzero().flatten())
+        assert torch.equal(
+            expected_tiles.repeat_interleave(SORT_BLOCK_M)[live], input_ids[flat]
+        )
+        assert torch.equal(result_weights[live], input_weights[flat])
+
+    def fill_routes(seed):
+        ids.copy_((route_index + seed) % (experts - 2))
+        ids[::17, :2] = experts - 1  # Repeated routes to the last expert.
+        ids[1::17, 0] = -1
+        ids[2::17, -1] = experts
+        weights.copy_(((route_index + seed) % 97 + 1) / 128)
+
+    stream = torch.cuda.current_stream(device)
+    for tokens in sizes:
+        launch, active_groups = bigm_sort_launch(tokens, experts, topk, device.index)
+        fill_routes(0)
+        _run_compiled(launch, *ptrs, tokens, active_groups, stream)
+        check(tokens)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _run_compiled(
+                launch, *ptrs, tokens, active_groups, torch.cuda.current_stream(device)
+            )
+        ids.fill_(-1)
+        graph.replay()
+        check(tokens)
+        fill_routes(1)
+        graph.replay()
+        check(tokens)
 
 
 # ---- CPU geometry & layout unit tests ----
@@ -206,7 +447,7 @@ def _fp32_act(
 ) -> torch.Tensor:
     g, u = gate.float(), up.float()
     lim = 7.0 if (act == "swiglu" and swiglu_limit is None) else swiglu_limit
-    if lim is not None and math.isfinite(float(lim)):
+    if act in ("silu", "swiglu") and lim is not None and math.isfinite(float(lim)):
         g = g.clamp(max=float(lim))
         u = u.clamp(min=-float(lim), max=float(lim))
     if act == "silu":
@@ -225,7 +466,7 @@ def _fp32_act(
     [
         (5120, 640, 32, 7, "fp8", "fp4", "silu", None, (1.0, 1.0), True, "fp8"),
         (5120, 640, 32, 7, "fp8", "fp8", "silu", None, (1.0, 1.0), False, "fp8"),
-        (3584, 384, 64, 16, "fp8", "fp4", "situv2", None, (4.0, 25.0), True, "fp8"),
+        (3584, 384, 64, 16, "fp8", "fp4", "situv2", 0.5, (4.0, 25.0), True, "fp8"),
         (3584, 384, 64, 16, "fp4", "fp4", "situv2", None, (4.0, 25.0), False, "fp8"),
         (6144, 768, 16, 5, "fp4", "fp4", "swiglu", 7.0, (1.0, 1.0), False, "fp8"),
         (6144, 512, 16, 8, "fp8", "fp4", "silu", None, (1.0, 1.0), False, "fp8"),
