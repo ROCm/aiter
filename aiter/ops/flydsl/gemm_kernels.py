@@ -294,6 +294,7 @@ def flydsl_hgemm(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    swiglu: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
@@ -329,8 +330,16 @@ def flydsl_hgemm(
     partials are summed in split order (deterministic).
     For both ring policies ``bpreshuffle=True`` reads AITER's
     ``shuffle_weight(w, (16, 16))`` layout in place; otherwise B is row-major.
+    ``swiglu=True`` (gfx950, ``policy="ht"``/``"hti"``) fuses the SwiGLU of a
+    gate-up linear into the epilogue: B's rows ``[0, N/2)`` are the gate and
+    ``[N/2, N)`` the up projection, and the output is
+    ``silu(gate) * up`` [M, N/2] in the input dtype, computed on the fp32
+    accumulators and rounded once. It requires split_k=1, no bias, and N/2 a
+    multiple of the tile's output store vector (4 or 8 elements).
     """
 
+    if not isinstance(swiglu, bool):
+        raise TypeError("swiglu must be a bool")
     if policy not in (
         "ft",
         "ht",
@@ -360,6 +369,15 @@ def flydsl_hgemm(
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
     if not flydsl_hgemm_policy_runs_on(policy, gfx):
         raise RuntimeError(f"FlyDSL HGEMM policy {policy!r} has no kernel for {gfx}")
+    if swiglu and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
+        # Apart from the type check, the checks above ignore swiglu. flydsl_hgemm
+        # owns the type, GPU and policy checks; ft, ht and hti go on to
+        # gemm_a16w16, which runs the checks of the call without swiglu, then its
+        # own (output shape, N/2) and its param builder's (half-tile kernel,
+        # split_k, bias, output dtype, B layout). Off gfx950 ft/ht/hti, this
+        # error comes before the policy's own checks, which sit beside its launch:
+        # a call that only those checks would reject gets this error instead.
+        raise ValueError("swiglu supports gfx950 ht/hti policies only")
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
@@ -594,6 +612,7 @@ def flydsl_hgemm(
         stream=launch_stream,
         layout="nt",
         out_dtype=out_dtype,
+        swiglu=swiglu,
     )
 
 

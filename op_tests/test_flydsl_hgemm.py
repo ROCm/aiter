@@ -969,6 +969,336 @@ def check_hgemm_memory_options():
     aiter.logger.info("hgemm memory-option names and rejection checks passed")
 
 
+# SwiGLU epilogue (gfx950 ht/hti): w is a gate-up linear's [N, K] weight, rows
+# [0, N/2) the gate and [N/2, N) the up projection. FLUX.3's feedforward gate-up
+# linear (K 3072, N 18432) at the row counts of a 2048x2048 image on 8 GPUs (CFG 2
+# x Ulysses 4); then N/2 = 200, whose last tile reads gate rows that run into the
+# up half and must mask them, and a small M.
+_SWIGLU_MNK = [
+    (4116, 18432, 3072),
+    (4096, 18432, 3072),
+    (1000, 400, 1024),
+    (40, 4096, 512),
+]
+_SWIGLU_TILE = {
+    "block_m": 256,
+    "block_n": 256,
+    "block_k": 64,
+    "stages": 2,
+    "m_waves": 2,
+    "n_waves": 4,
+    "k_waves": 1,
+    "group_m": 0,
+}
+# The tile above; the same with the memory options (K stagger, non-temporal B,
+# grouped M tiles); a 256 x 128 tile, whose half tiles are not square and whose
+# output store vector is 4 elements (the others store 8); flydsl_hgemm's default
+# 128 x 128 half-tile tile; and the first tile through gemm_a16w16 with a
+# column-major A (layout "tt"), which flydsl_hgemm never passes. gemm_a16w16's
+# DMA check takes a column-major A only for M a multiple of 8.
+_SWIGLU_CONFIGS = {
+    "t256": _SWIGLU_TILE,
+    "t256 opts": dict(_SWIGLU_TILE, k_stagger=1, b_non_temporal=True, group_m=4),
+    "t256x128": dict(_SWIGLU_TILE, block_n=128),
+    "t128": dict(_SWIGLU_TILE, block_m=128, block_n=128, n_waves=2),
+    "t256 tt": dict(_SWIGLU_TILE, layout="tt"),
+}
+
+
+def _swiglu_runs(m, config):
+    return m % 8 == 0 or "layout" not in _SWIGLU_CONFIGS[config]
+
+
+def run_torch_swiglu(a, w):
+    # Reference only: fp32 GEMM and SwiGLU, not rounded. Not timed, not in the table.
+    y = torch.mm(a.to(dtypes.fp32), w.t().to(dtypes.fp32))
+    gate, up = y.chunk(2, dim=-1)
+    return torch.nn.functional.silu(gate) * up
+
+
+@benchmark()
+def test_hgemm_swiglu(m, n, k, dtype, config):
+    """The fused SwiGLU epilogue against an fp32 reference, beside the unfused
+    chain it replaces: the same GEMM writing [M, N], then ``aiter.silu_and_mul``.
+
+    The fused output is filled with NaN, so an element the epilogue does not write
+    fails, and sits between sentinel guards: a tile of rows past M (or the last
+    row's columns past N/2) lands in the tail guard. Gate and up have different
+    scales, so a swapped pair order fails too. The call without ``out`` (the
+    wrapper allocates) must give the same output bitwise. Then 500 launches with a
+    copy on another stream must each equal the first output bitwise (no split-K:
+    the output is deterministic).
+    """
+    cfg = dict(_SWIGLU_CONFIGS[config])
+    layout = cfg.pop("layout", None)
+    torch.manual_seed(SEED)
+    a = torch.randn((m, k), dtype=dtype, device="cuda")
+    w = torch.randn((n, k), dtype=dtype, device="cuda") / k**0.5
+    w[: n // 2] *= 2.0  # the gate at twice the up projection's scale
+    ref = run_torch_swiglu(a, w)
+    n_out = n // 2
+    guard = torch.full(
+        (16 + m * n_out + cfg["block_m"] * n_out,), 8192, dtype=dtype, device="cuda"
+    )
+    out = guard[16 : 16 + m * n_out].view(m, n_out).fill_(float("nan"))
+    full = torch.empty((m, n), dtype=dtype, device="cuda")
+    act = torch.empty((m, n_out), dtype=dtype, device="cuda")
+
+    if layout is None:
+
+        def gemm(out, swiglu):
+            return flydsl_hgemm(a, w, out=out, policy="hti", swiglu=swiglu, **cfg)
+
+    else:
+        from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import gemm_a16w16
+
+        a_col = a.t().contiguous().t()  # the same values, column-major
+
+        def gemm(out, swiglu):
+            return gemm_a16w16(
+                a_col, w.t(), out=out, user_kwargs=cfg, layout=layout, swiglu=swiglu
+            )
+
+    def fused():
+        return gemm(out, True)
+
+    def unfused():
+        gemm(full, False)
+        aiter.silu_and_mul(act, full)
+        return act
+
+    def check_guard():
+        # Before the call without out, whose allocation has no guard around it.
+        assert torch.all(guard[:16] == 8192) and torch.all(
+            guard[16 + m * n_out :] == 8192
+        ), "swiglu output overrun"
+
+    # Rounding to bf16 (8 significant bits) changes a value by at most 2**-8
+    # relative, fp16 by 2**-11. The fused output is rounded once: 2**-7 relative,
+    # plus 2**-10 absolute near zero. The unfused chain rounds gate, up and the
+    # output. For a positive gate silu's slope amplifies the gate's rounding at
+    # most 1.28x, so the error stays within 3.28 * 2**-8 < 2**-6 relative. For a
+    # negative gate the excess over 2**-6 stays below 2.9e-4 * |up|, within 2**-8
+    # absolute for |up| < 13 (up is N(0, 1) here).
+    tols = {"fused": (2**-7, 2**-10), "unfused": (2**-6, 2**-8)}
+    flops = 2 * m * n * k
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in {"fused": fused, "unfused": unfused}.items():
+        rtol, atol = tols[name]
+        y, us = run_perftest(fn)
+        err = checkAllclose(
+            ref, y.to(dtypes.fp32), rtol=rtol, atol=atol, msg=f"{name}: swiglu"
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside tolerance"
+        # Bytes the op must move: A, W and its output ([M, N/2] fused; the unfused
+        # chain also writes and reads [M, N]).
+        nbytes = (m * k + n * k + m * n_out) * a.element_size()
+        if name == "unfused":
+            nbytes += 2 * m * n * a.element_size()
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+
+    check_guard()
+    golden = fused().clone()
+    allocated = gemm(None, True)
+    assert allocated.shape == (m, n_out) and allocated.dtype == dtype
+    assert torch.equal(allocated, golden), "swiglu without out differs"
+    side_stream = torch.cuda.Stream()
+    src = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    dst = torch.empty_like(src)
+    launches = 500
+    bad_launches = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(launches):
+        with torch.cuda.stream(side_stream):
+            dst.copy_(src)
+        out.fill_(float("nan"))
+        fused()
+        bad_launches += (out != golden).any()
+    torch.cuda.synchronize()
+    bad = bad_launches.item()
+    assert bad == 0, f"{bad} of {launches} launches differ from the first output"
+    check_guard()
+    ret["bad launches"] = f"{bad}/{launches}"
+    return ret
+
+
+def check_hgemm_swiglu_rejects():
+    """``swiglu=True`` on a call that is valid without it but that the epilogue does
+    not support raises a ValueError naming the reason, before launch (the launch
+    raises here). A call that fails without ``swiglu`` fails the same way with it.
+    A non-bool ``swiglu`` raises a TypeError before any other check."""
+    from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as hgemm_module
+
+    gemm_a16w16 = hgemm_module.gemm_a16w16
+
+    class Launched(Exception):
+        pass
+
+    def launch(*args, **kwargs):
+        raise Launched("the kernel launched")
+
+    def randn(*shape):
+        return torch.randn(shape, dtype=dtypes.bf16, device="cuda")
+
+    def empty(*shape, dtype=dtypes.bf16):
+        return torch.empty(shape, dtype=dtype, device="cuda")
+
+    def hgemm(a, w, **overrides):
+        kwargs = {**_SWIGLU_TILE, "policy": "hti", "swiglu": True, **overrides}
+        return lambda: flydsl_hgemm(a, w, **kwargs)
+
+    def direct(a, b, user_kwargs=None, swiglu=True, **kwargs):
+        user_kwargs = {**_SWIGLU_TILE, **(user_kwargs or {})}
+        return lambda: gemm_a16w16(
+            a, b, user_kwargs=user_kwargs, swiglu=swiglu, **kwargs
+        )
+
+    def raised(call):
+        try:
+            call()
+        except Exception as err:  # noqa: BLE001 - the exception is the result
+            return err
+        return None
+
+    a, w = randn(256, 512), randn(512, 512)
+    # Calls valid without swiglu, and policy bs, which has no epilogue and does not
+    # reach gemm_a16w16. One non-bool swiglu goes to each entry point, with an
+    # argument that fails without swiglu too. N/2 = 252 is no multiple of the
+    # 8-element output store of _SWIGLU_TILE, and N/2 = 254 none of the 4-element
+    # store of its 256 x 128 variant. An fp32 output needs the 128 x 128 tile: the
+    # LDS check rejects it at 256 x 256.
+    t128 = {"block_m": 128, "block_n": 128, "n_waves": 2}
+    rejects = {
+        "policy bs": (hgemm(a, w, policy="bs"), ValueError, "gfx950 ht/hti"),
+        "a non-bool swiglu with an unknown policy": (
+            hgemm(a, w, swiglu=1, policy="xx"),
+            TypeError,
+            "must be a bool",
+        ),
+        "a non-bool swiglu in gemm_a16w16 with an unknown layout": (
+            direct(a, w.t(), swiglu=1, layout="xx"),
+            TypeError,
+            "must be a bool",
+        ),
+        "policy ft": (hgemm(a, w, policy="ft"), ValueError, "half-tile interleaved"),
+        "the full-tile kernel in gemm_a16w16": (
+            direct(a, w.t(), user_kwargs={"use_half_tile_interleaved": False}),
+            ValueError,
+            "half-tile interleaved",
+        ),
+        "an untransposed B": (
+            direct(a, w.t().contiguous(), layout="nn"),
+            ValueError,
+            "a transposed B",
+        ),
+        "split_k=2": (hgemm(a, w, split_k=2), ValueError, "split_k=1"),
+        "a bias": (hgemm(a, w, bias=randn(512)), ValueError, "no bias"),
+        "an fp32 out_dtype": (
+            hgemm(a, w, out_dtype=dtypes.fp32, **t128),
+            ValueError,
+            "input dtype",
+        ),
+        "an fp32 out": (
+            hgemm(a, w, out=empty(256, 256, dtype=dtypes.fp32), **t128),
+            ValueError,
+            "input dtype",
+        ),
+        "an fp32 out in gemm_a16w16": (
+            direct(a, w.t(), user_kwargs=t128, out=empty(256, 256, dtype=dtypes.fp32)),
+            ValueError,
+            "input dtype",
+        ),
+        "an [M, N] out": (hgemm(a, w, out=empty(256, 512)), ValueError, "[M, N/2]"),
+        "an [M, N] out in gemm_a16w16": (
+            direct(a, w.t(), out=empty(256, 512)),
+            ValueError,
+            "[M, N/2]",
+        ),
+        "N/2 off an 8-element store": (hgemm(a, w[:504]), ValueError, "multiple of 8"),
+        "N/2 off a 4-element store": (
+            hgemm(a, w[:508], block_n=128),
+            ValueError,
+            "multiple of 4",
+        ),
+    }
+    # Calls that fail without swiglu: with it they must fail the same way. Each
+    # makes its out for the output width, N/2 with swiglu and N without, except
+    # the two [M, N] outs, which both calls get.
+    a_k192, w_k192 = randn(256, 192), randn(512, 192)  # 3 K tiles; 96 per split at 2
+    same_as_main = {
+        "a K tail at split_k=1": lambda sw: hgemm(a_k192, w_k192, swiglu=sw),
+        "a K tail at split_k=2": lambda sw: hgemm(a_k192, w_k192, swiglu=sw, split_k=2),
+        "stages=3": lambda sw: hgemm(a, w, swiglu=sw, stages=3),
+        "m_waves=1": lambda sw: hgemm(a, w, swiglu=sw, m_waves=1),
+        "k_waves=2": lambda sw: hgemm(a, w, swiglu=sw, k_waves=2),
+        "an [M, N] out with a K tail": lambda sw: hgemm(
+            a_k192, w_k192, swiglu=sw, out=empty(256, 512)
+        ),
+        "an [M, N] out with stages=3": lambda sw: hgemm(
+            a, w, swiglu=sw, stages=3, out=empty(256, 512)
+        ),
+        "a swiglu=True key in user_kwargs": lambda sw: direct(
+            a, w.t(), user_kwargs={"swiglu": True}, swiglu=sw
+        ),
+        "a swiglu=False key in user_kwargs": lambda sw: direct(
+            a, w.t(), user_kwargs={"swiglu": False}, swiglu=sw
+        ),
+        "a swiglu=True key in user_kwargs with a K tail": lambda sw: direct(
+            a_k192, w_k192.t(), user_kwargs={"swiglu": True}, swiglu=sw
+        ),
+        "policy tdm, with no gfx950 kernel": lambda sw: hgemm(
+            a, w, swiglu=sw, policy="tdm"
+        ),
+        "an odd N": lambda sw: hgemm(a, w[:511], swiglu=sw),
+        "N=0 with stages=3": lambda sw: hgemm(a, w[:0], swiglu=sw, stages=3),
+        "a bias of N/2": lambda sw: hgemm(a, w, swiglu=sw, bias=randn(256)),
+        "a non-contiguous out": lambda sw: hgemm(
+            a, w, swiglu=sw, out=empty(256, 1024)[:, : 256 if sw else 512]
+        ),
+        "a bf16 out with out_dtype=fp32": lambda sw: hgemm(
+            a, w, swiglu=sw, out=empty(256, 256 if sw else 512), out_dtype=dtypes.fp32
+        ),
+    }
+
+    # The swiglu argument selects the epilogue: a swiglu key in user_kwargs fails
+    # as an unknown key does in the same call.
+    def unknown_key(a, w):
+        return direct(a, w.t(), user_kwargs={"no_such_key": True}, swiglu=False)
+
+    key_cases = {
+        "a swiglu=True key in user_kwargs": unknown_key(a, w),
+        "a swiglu=False key in user_kwargs": unknown_key(a, w),
+        "a swiglu=True key in user_kwargs with a K tail": unknown_key(a_k192, w_k192),
+    }
+    with patch.object(hgemm_module, "_run_compiled", launch):
+        for reason, (call, expected, needle) in rejects.items():
+            err = raised(call)
+            assert type(err) is expected and needle in str(
+                err
+            ), f"{reason}: expected a {expected.__name__} naming {needle!r}, got {err!r}"
+        for reason, call in same_as_main.items():
+            main_err, err = raised(call(False)), raised(call(True))
+            assert main_err is not None and not isinstance(
+                main_err, Launched
+            ), f"{reason}: accepted without swiglu"
+            assert (type(err), str(err)) == (
+                type(main_err),
+                str(main_err),
+            ), f"{reason}: {err!r} with swiglu, {main_err!r} without"
+        for reason, unknown_call in key_cases.items():
+            err, unknown = raised(same_as_main[reason](False)), raised(unknown_call)
+            assert (type(err), str(err)) == (
+                type(unknown),
+                str(unknown),
+            ), f"{reason}: {err!r}, an unknown key: {unknown!r}"
+    aiter.logger.info(
+        f"hgemm swiglu rejects {len(rejects)} unsupported calls, and "
+        f"{len(same_as_main)} invalid calls fail as they do without swiglu"
+    )
+
+
 # Existing #7851 CSV keys (M is decode tokens, N=128, K=4096) and the
 # supplied short-K reference; all are ordinary --mnk sweep entries.
 _TDM_FP32_MNK = [
@@ -1832,6 +2162,7 @@ def main():
                 + _TUNED_MEMORY_MNK
                 + _BAND_MNK
                 + _PRESHUFFLE_MNK
+                + _SWIGLU_MNK
             )
         ),
         help="""Shape of mnk.
@@ -1986,6 +2317,16 @@ def main():
             )
         ],
     )
+    for dtype in args.dtype:
+        summarize(
+            f"flydsl_hgemm SwiGLU epilogue {dtype}",
+            [
+                test_hgemm_swiglu(m, n, k, dtype, config)
+                for (m, n, k), config in itertools.product(_SWIGLU_MNK, _SWIGLU_CONFIGS)
+                if (m, n, k) in wanted and _swiglu_runs(m, config)
+            ],
+        )
+    check_hgemm_swiglu_rejects()
     check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()
