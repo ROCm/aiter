@@ -748,6 +748,26 @@ def test_bf16_zero_and_dropped_routes():
 
 
 @_BF16_SKIP
+@pytest.mark.parametrize("two_stage", [False, True])
+def test_bf16_out_of_range_experts_are_dropped(monkeypatch, two_stage):
+    """The sort leaves out expert ids of E and above, so their routes are never
+    written: they must give the bits of a dropped route (-1), whatever the memory
+    the call is given held before."""
+    if two_stage:
+        _use_two_stage_launch(monkeypatch)
+    model_dim, _, E, topk = _BF16_SHAPE
+    for M in (1, 64, 300):
+        p = _bf16_problem(M, *_BF16_SHAPE)
+        p["topk_ids"][0, 3] = -1
+        want = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim).clone()
+        for expert in (E, 2 * E, 2**31 - 1):
+            p["topk_ids"][0, 3] = expert
+            _leave_nan_in_freed_memory(8 * M * topk * model_dim)
+            got = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim)
+            assert torch.equal(got, want), f"{M} tokens, expert id {expert}"
+
+
+@_BF16_SKIP
 @pytest.mark.parametrize("capacity,local", [(8, 0), (300, 129)])
 def test_bf16_num_local_tokens(capacity, local):
     """With num_local_tokens below the batch capacity, the local tokens match the

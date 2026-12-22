@@ -89,7 +89,7 @@ def _launchers(
         model_dim=model_dim,
         dtype_str="bf16",
         use_mask=False,
-        num_experts=0,
+        num_experts=experts,
         skip_dropped=True,
         out_dtype_str="bf16",
         use_weight=False,

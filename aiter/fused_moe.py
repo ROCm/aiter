@@ -442,7 +442,10 @@ def fused_moe(
       most 255, the input under 2 GiB and the per-route output under 4 GiB) on
       gfx942. The activations stay bf16 at every token count, so
       ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
-      the rows past the local count are zero.
+      the rows past the local count are zero. The tile height is chosen per
+      call, so ``block_size_M`` must be left unset. Routes with an expert id
+      outside ``[0, experts)`` are dropped. A token's other expert ids must be
+      distinct: a repeated one gives that token an undefined result.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
