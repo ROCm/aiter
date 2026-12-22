@@ -255,6 +255,7 @@ def dry_run(
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.ops import moe_sorting_opus
     from aiter.utility import graph_alloc
 
     _register_stream_stub()
@@ -358,6 +359,7 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        moe_sorting_opus._kept_workspace_bytes,
     )
     env = {
         "COMPILE_ONLY": "1",
