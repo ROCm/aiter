@@ -329,6 +329,7 @@ def test_skip_pad_fits_ascale_lds():
     the GEMM1 fold_tail's short rows, of model_dim / 32 bytes."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         A4W4_LARGE_M_TUNED_LAYOUTS,
+        A8W4_LARGE_M_TUNED_LAYOUTS,
         TUNED_LAYOUTS,
     )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
@@ -337,7 +338,9 @@ def test_skip_pad_fits_ascale_lds():
     )
 
     checked = 0
-    layouts = sorted(TUNED_LAYOUTS | A4W4_LARGE_M_TUNED_LAYOUTS)
+    layouts = sorted(
+        TUNED_LAYOUTS | A4W4_LARGE_M_TUNED_LAYOUTS | A8W4_LARGE_M_TUNED_LAYOUTS
+    )
     for world, model_dim, inter_dim, experts, topk in layouts:
         epr = experts // world
         shape = {"world_size": world, "model_dim": model_dim, "inter_dim": inter_dim}

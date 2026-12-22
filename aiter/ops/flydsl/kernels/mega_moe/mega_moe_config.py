@@ -170,6 +170,15 @@ TUNED_LAYOUTS = frozenset(
 A4W4_LARGE_M_TUNED_LAYOUTS = frozenset(
     {MUSE_SPARK_FUSED_LAYOUT, MUSE_SPARK_EP4_FUSED_LAYOUT}
 )
+# Amazon Ergo EP8: 256 experts, top-8, hidden 8192, gate-only ReLU2 experts of I=4096 (act "relu2"), A8W4. The
+# I=2048 unclamped-SiLU layout is its timing proxy: Ergo's GEMM1 FLOPs with half its GEMM2.
+ERGO_FUSED_LAYOUT = (8, 8192, 4096, 256, 8)
+ERGO_PROXY_FUSED_LAYOUT = (8, 8192, 2048, 256, 8)
+# Their (world_size, experts_per_rank, model_dim, inter_dim).
+ERGO_EP8_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
+# (world_size, model_dim, inter_dim, experts, topk) of the layouts whose A8W4 large-input configs alone are tuned
+# (_tune_ergo_ep8_large): Ergo and its proxy. Their other configs are the default ones.
+A8W4_LARGE_M_TUNED_LAYOUTS = frozenset({ERGO_FUSED_LAYOUT, ERGO_PROXY_FUSED_LAYOUT})
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
@@ -2323,6 +2332,31 @@ def _tune_a4w4_large(
     return config
 
 
+def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 Amazon Ergo large-input kernel (32 experts per rank, hidden 8192, top-8, A8W4) and its I=2048 proxy.
+
+    The EP8 hidden-7168 tune (_tune_ep8_h7168_large) without the knobs Ergo's BF16 combine rows exclude (the FP8
+    scale staging, the lean GEMM2 epilogue, int8 rows) and the 128-row GEMM2 units built on the staging. Measured on
+    gfx950 (8 ranks, MTPR 1024, relu2 with BF16 rows and the per-expert output norm, a layer alone), untuned ->
+    tuned: 699 -> 460 us at 64 rows a rank, 699 -> 480 at 128, 714 -> 545 at 256, 926 -> 633 at 512, 1331 -> 930 at
+    1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
+    takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
+    or slower.
+    """
+    config = _tune_ep8_h7168_large(config, 1)
+    return replace(
+        config,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            scale_stage=False,
+            epi_lean=False,
+            route_i8=False,
+            unit128=0,
+            unit128_a_look=0,
+        ),
+    )
+
+
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro A8W4 large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
     return replace(
@@ -2879,7 +2913,13 @@ def _layout_fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     )
     if fused_layout not in TUNED_LAYOUTS and not (
-        large and quant == "a4w4" and fused_layout in A4W4_LARGE_M_TUNED_LAYOUTS
+        large
+        and fused_layout
+        in (
+            A4W4_LARGE_M_TUNED_LAYOUTS
+            if quant == "a4w4"
+            else A8W4_LARGE_M_TUNED_LAYOUTS
+        )
     ):
         return _default_fused_config(
             bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
@@ -2932,6 +2972,8 @@ def _layout_fused_config(
             return _tune_v4_pro_narrow_large(config, layout, bucket)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        if layout in ERGO_EP8_LAYOUTS:
+            return _tune_ergo_ep8_large(config)
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
