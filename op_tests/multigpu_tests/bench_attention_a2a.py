@@ -66,7 +66,6 @@ _OUTPUT_SHAPES = {
     "small": (8192, 16, 128),
 }
 _OUTPUT_CODECS = ("e4m3", "e4m3_external_scale", "mxfp4", "mxfp6")
-_GFX950_OUTPUT_CODECS = {"e4m3_external_scale", "mxfp4", "mxfp6"}
 _ROTATIONS = 4  # distinct input sets cycled per iteration to defeat cache reuse
 _BF16_BYTES = 2
 
@@ -722,6 +721,7 @@ def _output_worker(rank, world, args):
     import torch
 
     from aiter.ops.flydsl.attention_output_a2a_intranode import (
+        ATTENTION_OUTPUT_A2A_ARCH_CODECS,
         AttentionOutputA2AIntraNodeOp,
     )
 
@@ -758,7 +758,7 @@ def _output_worker(rank, world, args):
                     )
                 )
             for codec in args.codecs:
-                if codec in _GFX950_OUTPUT_CODECS and gfx != "gfx950":
+                if codec not in ATTENTION_OUTPUT_A2A_ARCH_CODECS[gfx]:
                     continue
                 records.append(_run_output_codec(codec, shape_name, inputs, args, ctx))
             del inputs

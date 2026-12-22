@@ -11,8 +11,15 @@ accepts (`_VARIANTS`: all of them for a8w8_pt, `_GENERIC_VARIANTS` for the fp8 p
 blockscale and `per_1x32` paths). Where legacy raises, v2 must raise the same error,
 either running the call or declining it to legacy (the outcome is printed); for the
 variants in `_RAISES` both must raise the listed error, and v2 must run the call. These
-cases (`RAIS`) are counted at the end. A JIT build that fails is a problem unless its
-module is in `_KNOWN_BUILD_FAILS` (legacy modules that never build).
+cases (`RAIS`) are counted at the end. A case with the option "legacy" is a call the
+path leaves to legacy: the path must not claim it, for the reason given, and both runs
+must log the same lines and raise the same error or none. A case with "declined" is a
+call the path claims and declines (`known_declines`); legacy runs it. A case with
+"reference" is one legacy is not the oracle for (`intended_differences`): the path must
+run it, and its output must be within a quarter of the distance between the torch
+reference at the call's clamp and at the clamp legacy's kernels would apply (none for
+SiLU, Swiglu's 7.0) of the former. A JIT build that fails is a problem unless its module
+is in `_KNOWN_BUILD_FAILS` (legacy modules that never build).
 
 Kernels legacy does not repeat are listed in `differential._unrepeatable_stage1`: the
 integer tensors quantized from their output are compared within legacy's own spread
@@ -30,17 +37,29 @@ cannot be validated there.
     python tests/moe_dispatch/gpu_differential.py --path a8w8_pt
     python tests/moe_dispatch/gpu_differential.py --path a16w16 --synth-table
 
+`--path comm_fused` runs the TP8 tests/moe_dispatch/comm_fused_differential.py instead;
+`--path grouped_gfx1250` the GPU test of tests/test_moev2_grouped_gfx1250.py (gfx1250);
+`--path mega_moe_gfx1250` has none yet (multi-GPU gfx1250) and fails;
+`--path mega_moe_v2` the EP8 tests/moe_dispatch/mega_moe_v2_differential.py;
+`--path mega_moe_tp` the TP4 tests/moe_dispatch/mega_moe_tp_differential.py.
+
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
 gfx950 shapes). `--synth-table` adds the path's gfx942 CK rows, copied to the running
-arch, to the arch's own rows in a temporary AITER_CONFIG_FMOE, so the tuned CK branch
-runs on a gfx950 too. ASM and FlyDSL rows are not copied: their gfx942 configs give
-garbage on gfx950 (legacy and v2 alike). For a8w8_blockscale, whose shipped ASM stage-1
-rows are gfx942 only, the arch's own CK rows are also added with stage 1 swapped for the
-arch's ASM kernel of the same tile M (when it ships one), so that branch runs too, but
-not on gfx950, where legacy's ASM 1x128 stage 1 does not repeat itself (todo 5.128); for
-a8w8_pt, the gfx942 int8 rows whose ASM kernel the arch ships are copied as well. Copied
-rows the path does not claim (a format it does not take yet, e.g. per-token Swiglu
-before step 5.1l) are dropped, and listed, before the cases are counted.
+arch, to the arch's own rows in a temporary table, which legacy reads instead of the
+default table (`arch_sim.use_legacy_tables`) and v2 instead of its shipped tables (with
+the FHMoE table, `AITER_MOEV2_TUNED_TABLE` mode replace), so the tuned CK branch runs
+on a gfx950 too. ASM and FlyDSL rows are not copied: their gfx942 configs give garbage on
+gfx950 (legacy and v2 alike). For a8w8_blockscale, whose shipped ASM stage-1 rows are
+gfx942 only, the arch's own CK rows are also added with stage 1 swapped for the arch's
+ASM kernel of the same tile M (when it ships one), so that branch runs too, but not on
+gfx950, where legacy's ASM 1x128 stage 1 does not repeat itself (todo 5.128); for
+a8w8_pt, the gfx942 int8 rows whose ASM kernel the arch ships are copied as well; for
+a8w8_ptok, 1-stage rows are added for the formats only a tuned row runs on the arch
+(`asm.FMOE_1STAGE_TUNED_KEYS`); for the per-1x32 paths but a16w4 and a16wi4, the arch's
+own rows with a token-major FlyDSL stage 1 and a token-major FlyDSL, Opus or CK stage 2
+are copied with `doweight_stage1` (no shipped row has it). Copied rows the path does not
+claim (a format it does not take yet, e.g. per-token Swiglu before step 5.1l) are
+dropped, and listed, before the cases are counted.
 
 A case that does not fit in the free GPU memory is reported as skipped and fails the run
 (it was not compared).
@@ -69,16 +88,29 @@ from unittest import mock
 _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parents[1]
 
-# (token, model_dim, inter_dim, experts, topk, activation, doweight_stage1, out dtype, ep)
-# and optionally the weight format ("fp8" when absent, "i8", "i4": int4 in uint32,
+# (token, model_dim, inter_dim, experts, topk, activation, doweight_stage1, out dtype,
+# ep) and optionally the weight format ("fp8" when absent, "i8", "i4": int4 in uint32,
 # "fp4"/"fp4u": MXFP4, preshuffled or not, "wi4": `torch.int4` in 1x32 groups, or
-# "mxfp8": fp8 in 1x32 groups) and a dict of call options: "q_a" (the
-# `quant_dtype_a`: "fp4", "fp8", "bf16"), "bias" (fp32 per-expert bias1 and bias2),
-# "swiglu_limit", "g1u0" (gate-only w1), "interleave" (gate/up interleaved w1, a16w4,
-# a8w4 and mxfp8), "std_shuffle" (a16w4/a8w4 "fp4" and "mxfp8" weights shuffled as
-# a4w4's, untagged), "env" (environment variables set for the legacy and the v2 runs),
-# "variant" (one of `_VARIANTS`, an input `claims` accepts beyond the plain call).
+# "mxfp8": fp8 in 1x32 groups) and a dict of call options: "q_a" (the `quant_dtype_a`:
+# "fp4", "fp8", "bf16"), "bias" (fp32 per-expert bias1 and bias2), "swiglu_limit",
+# "g1u0" (gate-only w1), "interleave" (gate/up interleaved w1, a16w4, a8w4 and mxfp8;
+# for a4w4 the gate mode only), "std_shuffle" (a16w4/a8w4 "fp4" and "mxfp8" weights
+# shuffled as a4w4's, untagged), "env" (environment variables set for the legacy and the
+# v2 runs), "variant" (one of `_VARIANTS`, an input `claims` accepts beyond the plain
+# call), "legacy" (the start of the `why_not` reason the path leaves the call to legacy
+# for), "declined" (the path claims and declines it), "reference" (checked against the
+# torch reference, not legacy), "scale" (hidden states multiplied by it, so that a
+# Swiglu gate reaches its 7.0 clamp).
 _SWIGLU_0 = {"variant": "swiglu_limit_0"}
+_REF = {"reference": True}
+_REF_CLAMP = {"swiglu_limit": 0.5, "reference": True}
+_REF_SWIGLU_7 = {"swiglu_limit": 7.0, "reference": True, "scale": 10.0}
+_REF_SWIGLU_INF = {"swiglu_limit": float("inf"), "reference": True, "scale": 10.0}
+# Gate-only Relu2 (#9185): CK on gfx950 for fp8 weights; legacy raises for int8 (which
+# the path leaves to it) or on another arch.
+_RELU2 = {"g1u0": True}
+_RELU2_LEGACY = {"g1u0": True, "legacy": "Relu2 off gfx950"}
+_SWIGLU_GELUTANH = ("Swiglu", "GeluTanh")
 _A8W8_PT_DEFAULT = (
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 16, 64, 256, 1024, 4096)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False) for m in (1, 32, 512)),
@@ -90,18 +122,35 @@ _A8W8_PT_DEFAULT = (
       for v in ("num_local_tokens", "num_local_tokens_fp8_input")),
     *((m, 4096, 512, 64, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in ("a1_scale", "a1_a2_scales", "fp8_input", "output", "noncontiguous",
-                "block_m_32", "block_m_128", "swiglu_limit_0", "swiglu_limit_inf")
+                "block_m_32", "block_m_128", "swiglu_limit_0", "swiglu_limit_inf", "pads")
       for m in (16, 512)),
+    # A limit Gelu ignores, Swiglu at CK's fixed clamp, and a SiLU clamp CK applies
+    # (also against the torch reference).
+    (32, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", {"swiglu_limit": 3.0}),
+    (64, 7168, 256, 256, 8, "Swiglu", False, "bf16", False, "fp8", {"swiglu_limit": 7.0}),
+    (64, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
+    (64, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP),
     # Mixtral-8x7B (TP1) as vLLM calls it: swiglu_limit=0.0 on every call.
     *((m, 4096, 14336, 8, 2, "Silu", False, "bf16", False, "fp8", _SWIGLU_0) for m in (4, 256)),
     # vLLM passes swiglu_limit=0.0 with Gelu too; legacy leaves it unnormalized there.
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", _SWIGLU_0) for m in (32, 512)),
+    # A clamped SiLU: CK stage 1 gets the limit at launch, as in legacy.
+    (64, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
     # int8 (ASM stage 1 + CK stage 2), and the shape of the gfx942 cu80 int8 row.
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "i8") for m in (1, 64, 1024)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "i8") for m in (32,)),
     *((m, 2048, 256, 64, 6, "Silu", False, "fp16", False, "i8") for m in (5, 200)),
     *((m, 7168, 256, 64, 8, "Silu", False, "bf16", True, "i8") for m in (512,)),
     *((m, 6144, 4096, 8, 2, "Silu", False, "bf16", False, "i8") for m in (512,)),
+    # Swiglu and GeluTanh: CK stage 1 (ASM for int8), the CK module of the activation.
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, "Swiglu", True, "fp16", False) for m in (200,)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 512)),
+    # NemotronH-120B-A12B-FP8's shape, fewer experts.
+    *((m, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8", _RELU2) for m in (1, 64, 512)),
+    (64, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8",
+     {**_RELU2, "variant": "a1_a2_scales"}),
+    (64, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "i8", _RELU2_LEGACY),
 )  # fmt: skip
 
 _A8W8_PT_GFX942_CU80 = (
@@ -119,10 +168,40 @@ _A16W16_DEFAULT = (
     # Shapes with shipped gfx950 cu256 rows (tuned CK there, default elsewhere).
     *((m, 6144, 512, 192, 8, "Silu", False, "bf16", False) for m in (1, 512, 2048)),
     *((m, 4096, 384, 128, 8, "Silu", False, "bf16", False) for m in (64, 1024)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, a, False, "fp16", False) for a in _SWIGLU_GELUTANH for m in (5, 200)),
+    *((m, 7168, 256, 64, 8, "Swiglu", True, "bf16", True) for m in (16,)),
+    (16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": "pads"}),
+    (32, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", {"swiglu_limit": 3.0}),
+    # A clamp CK does not apply (SiLU, Swiglu other than 7.0): the untuned FlyDSL kernels
+    # at each token tier (also over the gfx950 cu256 CK row of 4096x384), against the
+    # torch reference; Swiglu at 7.0 on CK, which legacy reroutes to FlyDSL when the
+    # caller passes 7.0. Off the untuned kernels (fp16) a SiLU clamp is declined.
+    *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP)
+      for m in (16, 4096, 16384)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "fp8", ref)
+      for a, ref in (("Silu", _REF_CLAMP), ("Swiglu", _REF_CLAMP), ("Swiglu", _REF_SWIGLU_7),
+                     ("Swiglu", _REF_SWIGLU_INF))
+      for m in (64, 2048)),
+    (300, 4096, 512, 64, 4, "Swiglu", True, "bf16", False, "fp8", {"swiglu_limit": 7.0}),
+    (200, 2048, 256, 64, 6, "Silu", False, "fp16", False, "fp8",
+     {"swiglu_limit": 3.0, "declined": True}),
 )  # fmt: skip
 
 # Variants that do not depend on the quant format (no static per-tensor scales).
 _GENERIC_VARIANTS = ("output", "noncontiguous", "swiglu_limit_0", "swiglu_limit_inf")
+
+# The shipped gfx950-cu256 rows of this shape name a FlyDSL bf16 stage 1 and stage 2.
+_A16W16_GFX950_CU256 = (
+    *((m, 2048, 512, 257, 9, "Silu", False, "bf16", False) for m in (1, 8, 64, 512)),
+    *((m, 2048, 512, 257, 9, "Silu", False, "bf16", False, "fp8", {"variant": v})
+      for v in _GENERIC_VARIANTS for m in (8,)),
+    # A clamp runs on the FlyDSL row, whose kernels apply it.
+    *((m, 2048, 512, 257, 9, a, False, "bf16", False, "fp8", {"swiglu_limit": 3.0})
+      for a in ("Silu", "Swiglu") for m in (8,)),
+    # Both raise: a block size other than the selected kernel's tile.
+    (1, 2048, 512, 257, 9, "Silu", False, "bf16", False, "fp8", {"variant": "block_m_32"}),
+)  # fmt: skip
 
 # gfx950's default 1-stage ASM region is `token > 16 or inter_dim % 128` (bf16 output,
 # Silu or Gelu, Silu only with doweight_stage1); most cases are outside it.
@@ -163,11 +242,45 @@ _A8W8_PTOK_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (300, 4096, 512, 64, 4, "Gelu", True, "bf16", False, "fp8", _SWIGLU_0),
+    # Padding, on the 2-stage branch and on 1-stage ASM (which reads intermediate_pad).
+    *((m, 4096, 384, 128, 8, "Silu", False, "bf16", False, "fp8", {"variant": "pads"})
+      for m in (16, 64)),
+    (512, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", {"swiglu_limit": 3.0}),
+    # A SiLU clamp: CK stage 1 applies it, also where the default is 1-stage ASM (against
+    # the torch reference: legacy keeps that heuristic's block_m). At an inter_dim CK
+    # cannot clamp, both raise (v2 declines).
+    (8, 4096, 384, 128, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
+    (8, 4096, 384, 128, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP),
+    (512, 4096, 384, 128, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP),
+    (8, 4096, 320, 64, 4, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
+    # Swiglu and GeluTanh: no 1-stage kernel, so CK stage 1 (ASM for int8) at every
+    # token count; and the shape of the gfx942 cu80 MiniMax-M3 rows.
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 512)),
+    *((m, 6144, 384, 128, 4, "Swiglu", False, "bf16", False) for m in (16, 256)),
+    *((m, 4096, 512, 64, 4, "Swiglu", True, "bf16", False) for m in (8, 300)),
+    *((m, 7168, 256, 64, 8, "GeluTanh", False, "bf16", True) for m in (16,)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 64)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i4") for a in _SWIGLU_GELUTANH for m in (8, 512)),
 )  # fmt: skip
 
 # gfx950's default 1-stage ASM region is `token > 32` (bf16 output, no doweight_stage1,
 # `inter_dim % 128 == 0`, a kernel for the shape); token <= 32 runs CK with split-K.
 _XBF16 = {"env": {"AITER_XBFLOAT16": "1"}}
+# Shipped gfx942 rows name the FlyDSL per_1x128 whole graph (unverified on gfx942 here).
+_A8W8_BLOCKSCALE_GFX942_CU80 = (
+    *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 64)),
+    (16, 4096, 384, 128, 8, "Gelu", True, "bf16", False),
+    # EP: legacy runs the CK block-scale pair instead.
+    (16, 7168, 256, 256, 8, "Silu", False, "bf16", True),
+    # The Silu row, found through the activation-agnostic table: the default plan.
+    (16, 7168, 2048, 33, 10, "Gelu", False, "bf16", False),
+)  # fmt: skip
+# These rows keep the CK pair they replaced (`_tag` flydsl_fallback).
+_A8W8_BLOCKSCALE_GFX942_CU304 = (
+    (8, 6144, 768, 128, 4, "Silu", False, "bf16", False),
+    (64, 6144, 768, 128, 4, "Silu", False, "bf16", True),
+)  # fmt: skip
+
 _A8W8_BLOCKSCALE_DEFAULT = (
     # Default 1-stage ASM `fmoe_fp8_blockscale_g1u1`, also its xbf16 variant.
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (512,)),
@@ -195,10 +308,23 @@ _A8W8_BLOCKSCALE_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (2, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", _SWIGLU_0),
+    *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": "pads"})
+      for m in (16, 512)),
+    (256, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", {"swiglu_limit": 3.0}),
+    # A SiLU clamp: CK stage 1 without split-K, also where the default is 1-stage ASM
+    # (op_tests' test_blockscale_swiglu_limit shape at m=1).
+    (1, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 1.0}),
+    (16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
+    (256, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", _REF_CLAMP),
     # FLAT 1-stage rows (unsorted topk, in-kernel routing). Not with expert_mask, which
     # the FLAT kernels ignore (todo 5.25).
     *((m, 4096, 1024, 288, 8, "Silu", False, "bf16", False) for m in (4,)),
     *((m, 2048, 512, 512, 10, "Silu", False, "bf16", False) for m in (1,)),
+    # Swiglu and GeluTanh: no 1-stage kernel; the Swiglu module fails to build. At 1
+    # token CK split-K (ksplit 14), whose post-activation takes neither (both raise);
+    # at 16 the tiles fill the CUs (ksplit 0).
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 16, 512)),
+    *((m, 4096, 384, 128, 8, "Swiglu", True, "bf16", False) for m in (64,)),
 )  # fmt: skip
 
 # gfx950: shapes of each shipped cu256 row family, untuned shapes (the FlyDSL heuristic on
@@ -209,6 +335,8 @@ _BIAS = {"bias": True}
 _LIMIT = {"swiglu_limit": 7.0}
 _FP4_A_BIAS = {**_FP4_A, **_BIAS}
 _NO_FLYDSL = {"env": {"AITER_FLYDSL_FORCE": "0"}}
+_INTERLEAVE = {"interleave": True}
+_FP4_A_INTERLEAVE = {**_FP4_A, **_INTERLEAVE}
 _A4W4 = (
     # FlyDSL stage 1 + layout-v2 stage 2.
     *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4") for m in (1, 64, 1024)),
@@ -219,6 +347,18 @@ _A4W4 = (
     *((m, 5120, 640, 128, 3, "Silu", False, "bf16", False, "fp4") for m in (8, 64, 256)),
     (8, 5120, 640, 128, 3, "Silu", False, "bf16", False, "fp4", {"variant": "noncontiguous"}),
     *((m, 6144, 512, 257, 9, "Silu", False, "bf16", False, "fp4") for m in (2, 16)),
+    # `_unsorted` MXMOE rows: stage 1 routes the call itself, no sort; with strided
+    # routing tensors or expert_mask, the row runs after the sort.
+    *((m, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4") for m in (1, 2, 4)),
+    *((2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4", {"variant": v})
+      for v in ("output", "strided_routes")),
+    (2, 5120, 640, 384, 6, "Silu", False, "bf16", True, "fp4"),
+    # MXMOE rows on interleaved gate/up (only MXMOE stage 1 reads the mode), with fp4
+    # activations asked for (legacy picks bf16 for interleaved gate/up); inline-sort
+    # rows are left to legacy, which may only find out after logging that it cannot
+    # use them and falls back to kernels without a gate mode.
+    (16384, 7168, 256, 257, 9, "Silu", False, "bf16", False, "fp4", _FP4_A_INTERLEAVE),
+    (16384, 6144, 768, 129, 5, "Swiglu", False, "bf16", False, "fp4", _FP4_A_INTERLEAVE),
     # FlyDSL stage 1 + FlyDSL stage 2, and + CK stage 2.
     *((m, 4096, 1536, 16, 7, "Silu", False, "bf16", False, "fp4") for m in (16, 256)),
     *((m, 5120, 2304, 32, 2, "Silu", False, "bf16", False, "fp4") for m in (8,)),
@@ -238,15 +378,27 @@ _A4W4 = (
     *((m, 2048, 512, 64, 6, "Silu", False, "bf16", False, "fp4", {**_NO_FLYDSL, **_BIAS}) for m in (4,)),
     *((m, 3072, 384, 128, 8, "Silu", False, "bf16", True, "fp4") for m in (16, 512)),
     *((m, 5120, 640, 64, 3, "Silu", False, "bf16", True, "fp4") for m in (64,)),
-    # Not preshuffled: CK.
-    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u") for m in (16, 256)),
+    # Not preshuffled: CK, which launches for 256-multiple dims only (legacy raises
+    # elsewhere), also in place of the tuned FlyDSL row legacy runs (todo 5.158),
+    # against the torch reference. Legacy itself discards an MXMOE inline-sort row.
+    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u", {"declined": True})
+      for m in (16, 256)),
+    *((m, 4096, 2048, 37, 10, "Silu", False, "bf16", False, "fp4u", _REF) for m in (2,)),
+    *((m, 4096, 256, 288, 8, "Silu", False, "bf16", False, "fp4u") for m in (8,)),
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4u") for m in (5,)),
     # Bias on Silu: legacy and v2 ignore it.
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4", _BIAS) for m in (64,)),
-    # Silu with swiglu_limit: FlyDSL clamps; CK (no fp4 clamp) and CK-Tile stage 1 raise.
+    # Silu with swiglu_limit: FlyDSL clamps. CK and CK-Tile have no fp4 SiLU clamp
+    # (legacy raises): v2 runs the FlyDSL default on preshuffled weights, against the
+    # torch reference, and declines on unshuffled ones, also in place of the tuned
+    # FlyDSL row legacy runs there (todo 5.158).
     *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4", _LIMIT) for m in (64,)),
-    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u", _LIMIT) for m in (16,)),
-    *((m, 2048, 512, 64, 6, "Silu", False, "bf16", False, "fp4", {**_NO_FLYDSL, **_LIMIT}) for m in (4,)),
+    *((m, 3072, 384, 256, 8, "Silu", False, "bf16", False, "fp4u",
+       {**_LIMIT, "declined": True}) for m in (16,)),
+    *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4u", {"swiglu_limit": 0.5})
+      for m in (5,)),
+    *((m, 2048, 512, 64, 6, "Silu", False, "bf16", False, "fp4", {**_NO_FLYDSL, **_REF_CLAMP})
+      for m in (4,)),
     # Swiglu: fp4 activations from 256 tokens (below, with quant_dtype_a). Tuned FlyDSL
     # + layout-v2 and MXMOE rows; untuned, the FlyDSL heuristic (with the bias it adds
     # for Swiglu), with bias tensors and swiglu_limit.
@@ -276,7 +428,6 @@ _A4W4 = (
 )  # fmt: skip
 
 _G1U0 = {"g1u0": True}
-_INTERLEAVE = {"interleave": True}
 
 # gfx950, bf16 activations into MXFP4 weights: Swiglu below 256 tokens, SiTUv2, Relu2.
 _A16W4 = (
@@ -295,7 +446,12 @@ _A16W4 = (
     # (`inter_dim % 256`); not preshuffled, CK-Tile with split-K 2 (ROCM-25478); bias.
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "fp4") for m in (5, 128)),
     *((128, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "fp4", {"variant": v})
-      for v in _GENERIC_VARIANTS),
+      for v in _GENERIC_VARIANTS if v != "swiglu_limit_inf"),
+    # No clamp (inf), which CK-Tile does not run: FlyDSL, also over a tuned CK-Tile row,
+    # against the torch reference.
+    *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "fp4", _REF_SWIGLU_INF)
+      for m in (5, 128)),
+    (16, 3072, 512, 128, 4, "Swiglu", False, "bf16", False, "fp4", _REF_SWIGLU_INF),
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", True, "fp4") for m in (64,)),
     *((m, 4096, 384, 128, 8, "Swiglu", False, "bf16", False, "fp4") for m in (32,)),
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "fp4u") for m in (64,)),
@@ -327,6 +483,8 @@ _A16WI4 = (
     *((m, 2048, 768, 128, 8, "Silu", False, "fp16", False, "wi4") for m in (40,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", True, "wi4") for m in (64,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", False, "wi4", _BIAS) for m in (64,)),
+    # Routed weights in stage 1: the untuned fallback takes them.
+    *((m, 2048, 768, 128, 8, a, True, "bf16", False, "wi4") for a in ("Silu", "Situv2") for m in (64,)),
 )  # fmt: skip
 
 _FP8_A = {"q_a": "fp8"}
@@ -447,7 +605,12 @@ _CASES = {
     "fhmoe": _FHMOE,
 }
 # Cases for one (gfx, cu_num) only: the shipped rows they select exist only there.
-_ARCH_CASES = {("a8w8_pt", "gfx942", 80): _A8W8_PT_GFX942_CU80}
+_ARCH_CASES = {
+    ("a8w8_pt", "gfx942", 80): _A8W8_PT_GFX942_CU80,
+    ("a8w8_blockscale", "gfx942", 80): _A8W8_BLOCKSCALE_GFX942_CU80,
+    ("a8w8_blockscale", "gfx942", 304): _A8W8_BLOCKSCALE_GFX942_CU304,
+    ("a16w16", "gfx950", 256): _A16W16_GFX950_CU256,
+}
 # The dispatch key's quant type and weight dtype of each path's tuned rows.
 _ROWS = {
     "a8w8_pt": ("QuantType.per_Tensor", "float8"),
@@ -473,6 +636,135 @@ def _per_128x128_quant(weight, quant_dtype):
     qt = qt.view(E, dim1 // 128, dim2 // 128, 128, 128)
     qt = qt.permute(0, 1, 3, 2, 4).contiguous().view(E, dim1, dim2)
     return qt, scale.view(E, dim1 // 128, dim2 // 128)
+
+
+# The weights of a "reference" case before the shuffle, dequantized:
+# {True: w1, False: w2}.
+_REFERENCE_WEIGHTS = {}
+
+
+def _dequantized(qt, scale, quant_type):
+    from aiter import QuantType
+
+    w = qt.float()
+    if scale is None:
+        return w
+    if quant_type == QuantType.per_Tensor:
+        return (w.view(w.shape[0], -1) * scale.view(-1, 1)).view(w.shape)
+    if quant_type == QuantType.per_Token:
+        return w * scale.view(*w.shape[:2], 1)
+    return w * scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
+
+
+def _dequantized_mxfp4(qt, scale, shape):
+    from aiter.utility import fp4_utils
+
+    w = fp4_utils.mxfp4_to_f32(qt.view(-1, shape[-1] // 2))
+    s = fp4_utils.e8m0_to_f32(scale.view(w.shape[0], -1))
+    return (w.view(w.shape[0], -1, 32) * s.view(w.shape[0], -1, 1)).view(shape)
+
+
+def _reference(call, clamp):
+    """The torch reference output of `call` at activation clamp `clamp` (fp32)."""
+    import torch
+
+    from aiter.moev2.reference.torch_moe import torch_moe_stage1, torch_moe_stage2
+    from aiter.ops.moe_limits import caller_swiglu_limit
+
+    w1, w2 = _REFERENCE_WEIGHTS[True], _REFERENCE_WEIGHTS[False]
+    activation, doweight = call["activation"], call["doweight_stage1"]
+    routes = call["topk_weight"].float(), call["topk_ids"]
+    inter = torch_moe_stage1(
+        call["hidden_states"],
+        w1,
+        w2,
+        *routes,
+        dtype=torch.float32,
+        activation=activation,
+        doweight=doweight,
+        swiglu_limit=caller_swiglu_limit(activation, clamp),
+    )
+    return torch_moe_stage2(
+        inter, w1, w2, *routes, dtype=torch.float32, doweight=not doweight
+    )
+
+
+def _reference_bound(q_dtype_a):
+    """The relative error from the torch reference (of the dequantized weights) that
+    quantizing the activations to `q_dtype_a` allows: the runs measure about 0.005 for
+    bf16, 0.06 for fp8 and 0.27 for MXFP4."""
+    from aiter import dtypes
+
+    if q_dtype_a == dtypes.fp4x2:
+        return 0.4
+    if q_dtype_a in (dtypes.bf16, dtypes.fp16):
+        return 0.02
+    return 0.15
+
+
+def _reference_mismatch(out, want, away, q_dtype_a, clamp, other):
+    """Why `out` fails the torch reference `want` at clamp `clamp`, or None: its error
+    must be within `_reference_bound` and, where legacy's kernels would apply another
+    clamp `other`, well below the distance to `away`, the reference at it."""
+    norm = want.norm()
+    error = ((out - want).norm() / norm).item()
+    bound = _reference_bound(q_dtype_a)
+    print(f"     reference: error {error:.4f} (bound {bound} for {q_dtype_a})")
+    if not error < bound:
+        return (
+            f"{error=:.4f} from the torch reference at clamp {clamp}, above "
+            f"{bound} for {q_dtype_a} activations"
+        )
+    if away is None:
+        return None
+    apart = ((away - want).norm() / norm).item()
+    print(f"     clamp {other} is {apart:.4f} away")
+    if not error < apart / 4:
+        return (
+            f"{error=:.4f} from the torch reference at clamp {clamp}, "
+            f"which is {apart=:.4f} from the one at clamp {other}"
+        )
+    return None
+
+
+def _reference_case(path_name, case, call):
+    """Problem string or None for a "reference" case: the path runs it, and its output
+    matches the torch reference at the call's clamp (`_reference_mismatch`)."""
+    import aiter.fused_moe as fm
+    from aiter import ActivationType
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.moev2.policy import resolve_activation_dtype
+    from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, activation_clamp
+    from moe_dispatch.differential import moev2_mode
+
+    _clear_dispatch_caches()
+    outcome = _v2_outcome(path_name, call)
+    if outcome != "ran":
+        return f"{case}: expected {path_name} to run it; it {outcome}"
+    _clear_dispatch_caches()
+    with moev2_mode(path_name):
+        out = fm.fused_moe(**call).float()
+    activation = call["activation"]
+    clamp = activation_clamp(activation, call.get("swiglu_limit"))
+    other = None
+    if activation == ActivationType.Swiglu and clamp != SWIGLU_DEFAULT_LIMIT:
+        other = SWIGLU_DEFAULT_LIMIT
+    hidden, w1 = call["hidden_states"], call["w1"]
+    q_dtype_a = call.get("quant_dtype_a") or resolve_activation_dtype(
+        call["quant_type"],
+        w1.dtype,
+        activation=activation,
+        gate_mode=call.get("gate_mode", "separated"),
+        M=hidden.shape[0],
+        hidden_dtype=hidden.dtype,
+        has_a1_scale=call.get("a1_scale") is not None,
+        gfx=get_gfx_runtime(),
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+    )
+    want = _reference(call, clamp)
+    away = None if other == clamp else _reference(call, other)
+    mismatch = _reference_mismatch(out, want, away, q_dtype_a, clamp, other)
+    return None if mismatch is None else f"{case}: {mismatch}"
 
 
 def _make_call(path_name, case):
@@ -511,6 +803,8 @@ def _make_call(path_name, case):
     dtype = {"bf16": dtypes.bf16, "fp16": dtypes.fp16}[out]
     device = "cuda"
     hidden = torch.randn((token, model_dim), dtype=dtype, device=device)
+    if "scale" in options:
+        hidden *= options["scale"]
     quant_type = {
         "a8w8_pt": QuantType.per_Tensor,
         "a8w8_ptok": QuantType.per_Token,
@@ -569,6 +863,8 @@ def _make_call(path_name, case):
             qt, scale = aiter.get_torch_quant(quant_type)(w, quant_dtype=dtypes.fp4x2)
             qt = qt.view(*shape[:-1], shape[-1] // 2)
             del w
+            if options.get("reference"):
+                _REFERENCE_WEIGHTS[first] = _dequantized_mxfp4(qt, scale, shape)
             if (
                 weights == "fp4"
                 and path_name in ("a16w4", "a8w4")
@@ -593,6 +889,8 @@ def _make_call(path_name, case):
             qt, scale = w, None
         qt = qt.view(shape)
         del w
+        if options.get("reference"):
+            _REFERENCE_WEIGHTS[first] = _dequantized(qt, scale, quant_type)
         return shuffle_weight(qt, layout=(16, 16)), scale
 
     w1_qt, w1_scale = weight(
@@ -691,6 +989,16 @@ def _set_noncontiguous(call):
     call["hidden_states"] = wide[:, : hidden.shape[1]]
 
 
+def _set_strided_routes(call):
+    import torch
+
+    for name in ("topk_ids", "topk_weight"):
+        t = call[name]
+        wide = torch.zeros((t.shape[0], 2 * t.shape[1]), dtype=t.dtype, device="cuda")
+        wide[:, : t.shape[1]] = t
+        call[name] = wide[:, : t.shape[1]]
+
+
 def _set_num_local_tokens_fp8_input(call):
     _set_fp8_input(call)
     _set_num_local_tokens(call)
@@ -704,10 +1012,12 @@ _VARIANTS = {
     "num_local_tokens_fp8_input": _set_num_local_tokens_fp8_input,
     "output": _set_output,
     "noncontiguous": _set_noncontiguous,
+    "strided_routes": _set_strided_routes,
     "block_m_32": lambda call: call.update(block_size_M=32),
     "block_m_128": lambda call: call.update(block_size_M=128),
     "swiglu_limit_0": lambda call: call.update(swiglu_limit=0.0),
     "swiglu_limit_inf": lambda call: call.update(swiglu_limit=float("inf")),
+    "pads": lambda call: call.update(hidden_pad=128, intermediate_pad=128),
 }
 # Variants legacy raises on: v2 must run them and raise the same error. The 2-stage
 # path quantizes per tensor before GEMM2 (and before GEMM1 from bf16) with
@@ -814,16 +1124,23 @@ def _synth_rows(path_name, table_file, gfx, cu_num, limit):
         extra = _asm_blockscale_rows(df, gfx, cu_num)
     elif path_name == "a8w8_pt":
         extra = _asm_int8_rows(df, gfx, cu_num)
+    elif path_name == "a8w8_ptok":
+        extra = _asm_1stage_rows(df, gfx, cu_num)
+    elif path_name in _FLYDSL_DOWEIGHT and path_name not in _A16W_MIX:
+        extra = _flydsl_doweight_rows(own, path_name)
     sample = pd.concat([extra, sample])
     table = pd.concat([extra, own, src]).drop_duplicates(_KEY_COLUMNS)
     cases = []
     for r in sample.itertuples():
         act = str(r.act_type).split(".")[-1]
         out = "bf16" if "bfloat16" in str(r.dtype) else "fp16"
-        cases.append(
-            (int(r.token), int(r.model_dim), int(r.inter_dim), int(r.expert),
-             int(r.topk), act, bool(r.doweight_stage1), out, False, _weights(r))
+        case = (
+            int(r.token), int(r.model_dim), int(r.inter_dim), int(r.expert),
+            int(r.topk), act, bool(r.doweight_stage1), out, False, _weights(r),
         )  # fmt: skip
+        if path_name in _FLYDSL_DOWEIGHT and str(r.kernelName1).startswith("flydsl_"):
+            case = (*case[:9], *_FLYDSL_DOWEIGHT[path_name][2:])
+        cases.append(case)
     return table, cases
 
 
@@ -831,6 +1148,53 @@ def _weights(row):
     """The case weight format of a tuned row."""
     w = str(row.q_dtype_w)
     return "i8" if "int8" in w else "i4" if "uint32" in w or "int4" in w else "fp8"
+
+
+# Per path: the rows' q_dtype_a and q_dtype_w, and the case's weight format and options.
+_FLYDSL_DOWEIGHT = {
+    "a4w4": ("float4", "float4", "fp4", {"q_a": "fp4"}),
+    "a16w4": ("bfloat16", "float4", "fp4", {"q_a": "bf16"}),
+    "a16wi4": ("bfloat16", "int4", "wi4", {}),
+    "a8w4": ("float8", "float4", "fp4", {"q_a": "fp8"}),
+    "mxfp8": ("float8", "float8", "mxfp8", {}),
+}
+
+
+# The a16w-mix stages give garbage with doweight on legacy (todo 5.70): copies of their
+# rows do not repeat (a16wi4) or fault the device (a16w4), on legacy and v2 alike.
+_A16W_MIX = ("a16w4", "a16wi4")
+
+
+def _flydsl_doweight_rows(own, path_name):
+    """`own`'s 2-stage rows of the path with a token-major FlyDSL stage 1 (fused quant or
+    not) and a token-major FlyDSL, an Opus or a CK stage 2, copied with
+    `doweight_stage1`: per activation, stage 1 kind and stage 2 family, the rows at the
+    fewest and the median tokens. v2 declines the layout FlyDSL stage 2s with it, and
+    CK-Tile stage 2 faults when stage 1 applies the weights (todo 5.5)."""
+    q_a, q_w = _FLYDSL_DOWEIGHT[path_name][:2]
+    rows = own[
+        (own["q_type"] == "QuantType.per_1x32")
+        & own["q_dtype_a"].str.contains(q_a)
+        & own["q_dtype_w"].str.contains(q_w)
+        & (own["run_1stage"] == 0)
+        & (own["use_g1u1"] == 1)
+        & (own["doweight_stage1"] == 0)
+        & own["kernelName1"].str.startswith("flydsl_moe1_")
+        & own["kernelName2"].str.startswith(
+            ("flydsl_moe2_", "opus_moe2", "moe_ck2stages_gemm2_")
+        )
+        & ~own["kernelName2"].str.startswith("flydsl_moe2_layout_")
+    ].copy()
+    rows["doweight_stage1"] = 1
+    fused = rows["kernelName1"].str.split("_t").str[-1].str.extract(r"(_fp[48])")[0]
+    family = rows["kernelName2"].str.extract(
+        r"^(moe_ck2stages|[a-z]+_moe2(?:_layout)?)"
+    )[0]
+    picked = []
+    for _, group in rows.groupby([rows["act_type"], fused.fillna(""), family]):
+        group = group.sort_values("token")
+        picked += sorted({group.index[0], group.index[len(group) // 2]})
+    return rows.loc[picked]
 
 
 _KEY_COLUMNS = [
@@ -899,6 +1263,54 @@ def _asm_int8_rows(df, gfx, cu_num):
 def case_variant(case):
     """The `_VARIANTS` name a case applies, or None."""
     return case[10].get("variant") if len(case) > 10 else None
+
+
+_1STAGE_SHAPES = ((32, 4096, 512, 64, 8), (256, 7168, 256, 256, 8))
+
+
+def _asm_1stage_rows(df, gfx, cu_num):
+    """Per-token 1-stage rows for the formats only a tuned row runs on the arch
+    (`asm.FMOE_1STAGE_TUNED_KEYS`; no shipped table has them): a persistent kernel of
+    the format's table at each of `_1STAGE_SHAPES`, the smallest `subGU_n` at the first,
+    the largest at the second (the non-persistent 32x128 fp8 kernels give wrong results,
+    todo 5.54)."""
+    import pandas as pd
+    import torch
+
+    from aiter import QuantType
+    from aiter.moev2.segments import asm
+
+    fp8 = "torch.float8_e4m3fn" if gfx == "gfx950" else "torch.float8_e4m3fnuz"
+    rows = []
+    for key in sorted(asm.FMOE_1STAGE_TUNED_KEYS.get(gfx, ()), key=str):
+        act, q_type, _out, q_a, _q_w, _g1u1, doweight = key
+        if q_type != QuantType.per_Token:
+            continue
+        int8 = q_a == torch.int8
+        name = act.name.lower()
+        table = (
+            _REPO / "hsa" / gfx / "fmoe" / name
+            / f"fmoe_bf16_pertoken{'Int8' if int8 else 'Fp8'}_g1u1_{name}"
+            f"{'_tkw1' if doweight else ''}.csv"
+        )  # fmt: skip
+        kernels = pd.read_csv(table)
+        kernels = kernels[(kernels["ps"] == 1) & (kernels["smf"] == 0)]
+        for i, (token, model_dim, inter_dim, expert, topk) in enumerate(_1STAGE_SHAPES):
+            fits = kernels[inter_dim % kernels["subGU_n"] == 0].sort_values("subGU_n")
+            row = dict.fromkeys(df.columns)
+            row.update(
+                gfx=gfx, cu_num=cu_num, token=token, model_dim=model_dim,
+                inter_dim=inter_dim, expert=expert, topk=topk,
+                act_type=f"ActivationType.{act.name}", dtype="torch.bfloat16",
+                q_dtype_a="torch.int8" if int8 else fp8,
+                q_dtype_w="torch.int8" if int8 else fp8,
+                q_type="QuantType.per_Token", use_g1u1=1,
+                doweight_stage1=int(doweight), block_m=32, ksplit=0,
+                kernelName1=fits["knl_name"].iloc[0 if i == 0 else -1], kernelName2="Null",
+                run_1stage=1, xbf16=0, flat=0, nt=0,
+            )  # fmt: skip
+            rows.append({k: v for k, v in row.items() if k in df.columns})
+    return pd.DataFrame(rows, columns=df.columns)
 
 
 def cases(path_name, synth_cases=(), gfx=None, cu_num=None):
@@ -1031,9 +1443,23 @@ def _run_case(path_name, case):
     import torch
 
     import aiter.fused_moe as fm
-    from moe_dispatch.differential import captured_logs, moev2_mode, run_differential
+    from moe_dispatch.differential import (
+        _as_v2_logs,
+        captured_logs,
+        moev2_mode,
+        run_differential,
+    )
 
     call = _make_call(path_name, case)
+    options = case[10] if len(case) > 10 else {}
+    if options.get("reference"):
+        return _reference_case(path_name, case, call)
+    if options.get("declined"):
+        _clear_dispatch_caches()
+        outcome = _v2_outcome(path_name, call)
+        return (
+            None if outcome == "declined" else f"{case}: expected a decline; {outcome}"
+        )
     _clear_dispatch_caches()
     with moev2_mode("off"), captured_logs():
         legacy_error = _raised(lambda: fm.fused_moe(**call))  # warm-up: JIT logs here
@@ -1044,8 +1470,19 @@ def _run_case(path_name, case):
     _clear_dispatch_caches()
     with moev2_mode(path_name), captured_logs() as v2_logs:
         v2_error = _raised(lambda: fm.fused_moe(**call))
-    if _without_build_output(legacy_logs) != _without_build_output(v2_logs):
+    if _without_build_output(_as_v2_logs(legacy_logs)) != _without_build_output(
+        v2_logs
+    ):
         return f"{case}: log lines differ\n    legacy: {legacy_logs}\n    v2:     {v2_logs}"
+    left = case[10].get("legacy") if len(case) > 10 else None
+    if left is not None:
+        why = _why_not(path_name, case)
+        if why is None or not why.startswith(left):
+            return f"{case}: expected {path_name} to leave it to legacy ({left}...), got {why}"
+        if legacy_error != v2_error:
+            return f"{case}: legacy raises {legacy_error}; v2 raises {v2_error}"
+        print(f"     left to legacy ({why}): {legacy_error or 'runs'}"[:200])
+        return None
     expected = _RAISES.get(case_variant(case))
     if expected is not None and not (v2_error and expected in v2_error):
         return (
@@ -1088,17 +1525,26 @@ def _child(args):
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from moe_dispatch.differential import may_be_legacy_noise
 
+    synth_table = os.environ.get("_MOEV2_SYNTH_TABLE")
+    if synth_table:
+        from aiter.jit.core import AITER_CONFIGS
+        from moe_dispatch import arch_sim
+
+        fhmoe = AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE
+        arch_sim.use_legacy_tables({"fmoe": synth_table})
+        os.environ["AITER_MOEV2_TUNED_TABLE"] = os.pathsep.join((synth_table, fhmoe))
+        os.environ["AITER_MOEV2_TUNED_TABLE_MODE"] = "replace"
     synth_cases = [
         tuple(c) for c in json.loads(os.environ.get("_MOEV2_SYNTH_CASES", "[]"))
     ]
     gfx, cu_num = get_gfx_runtime(), get_cu_num()
-    unclaimed = {case: _why_not(args.path, case) for case in synth_cases}
-    unclaimed = {case: why for case, why in unclaimed.items() if why}
+    whys = [_why_not(args.path, case) for case in synth_cases]
+    unclaimed = [(case, why) for case, why in zip(synth_cases, whys) if why]
     if unclaimed:
         print(f"dropped {len(unclaimed)} synthesized cases {args.path} does not claim:")
-        for case, why in unclaimed.items():
+        for case, why in unclaimed:
             print(f"  {case}: {why}")
-    synth_cases = [case for case in synth_cases if case not in unclaimed]
+    synth_cases = [case for case, why in zip(synth_cases, whys) if not why]
     todo = cases(args.path, synth_cases, gfx=gfx, cu_num=cu_num)
     print(f"{gfx} cu{cu_num} torch {torch.__version__}: {len(todo)} cases")
     problems, skipped, flaky = [], [], []
@@ -1168,6 +1614,36 @@ def main(argv=None):
     front = [str(_HERE.parent), str(_HERE.parents[1])]
     sys.path[:] = front + [p for p in sys.path if p not in front]
     os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
+    if args.path == "comm_fused":
+        from moe_dispatch import comm_fused_differential
+
+        return comm_fused_differential.main()
+    if args.path == "mega_moe_gfx1250":
+        print(
+            "mega_moe_gfx1250: no multi-GPU gfx1250 differential yet; the CPU gate is "
+            "tests/test_moev2_mega_moe_gfx1250.py"
+        )
+        return 1
+    if args.path == "mega_moe_v2":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_v2_differential
+
+        return mega_moe_v2_differential.main()
+    if args.path == "mega_moe_tp":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_tp_differential
+
+        return mega_moe_tp_differential.main()
+    if args.path == "grouped_gfx1250":
+        test = _HERE.parent / "test_moev2_grouped_gfx1250.py"
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            f"{test}::test_gpu_outputs_match_legacy",
+        ]
+        return subprocess.run(cmd, cwd=_REPO, check=False).returncode
     if args.child or not args.synth_table:
         return _child(args)
 
@@ -1182,7 +1658,7 @@ def main(argv=None):
     rows.to_csv(table, index=False)
     print(f"synthesized {len(rows)} {args.path} rows for {gfx} cu{cu_num} in {table}")
     env = dict(
-        os.environ, AITER_CONFIG_FMOE=str(table), _MOEV2_SYNTH_CASES=json.dumps(synth)
+        os.environ, _MOEV2_SYNTH_TABLE=str(table), _MOEV2_SYNTH_CASES=json.dumps(synth)
     )
     cmd = [sys.executable, __file__, "--path", args.path, "--child"]
     return subprocess.run(cmd, env=env, cwd=_REPO, check=False).returncode

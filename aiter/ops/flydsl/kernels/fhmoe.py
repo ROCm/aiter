@@ -5,7 +5,7 @@
 
 import functools
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .mixed_moe_gemm_2stage_common import (

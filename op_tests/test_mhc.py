@@ -726,6 +726,23 @@ def test_mhc_post(m, hidden_size, hc_mult, dtype=dtypes.bf16, data_init="norm", 
         f"mhc_post m={m} hidden={hidden_size} {dtype}: {hip_err:.2%} of "
         "elements outside tolerance"
     )
+    out_flat = torch.empty((m * hc_mult, hidden_size), dtype=dtype, device=x.device)
+    aiter.mhc_post(out_flat, x, residual, post_layer_mix, comb_res_mix)
+    flat_out_err = checkAllclose(
+        out_ref.view(m * hc_mult, hidden_size), out_flat, msg="out_flat"
+    )
+    assert flat_out_err <= 0.05, (
+        f"mhc_post flat out m={m} hidden={hidden_size} {dtype}: "
+        f"{flat_out_err:.2%} of elements outside tolerance"
+    )
+    out_from_1d = torch.empty_like(residual)
+    post_1d = post_layer_mix.view(m * hc_mult).contiguous()
+    aiter.mhc_post(out_from_1d, x, residual, post_1d, comb_res_mix)
+    post_1d_err = checkAllclose(out_ref, out_from_1d, msg="out_from_1d")
+    assert post_1d_err <= 0.05, (
+        f"mhc_post 1-D post_layer_mix m={m} hidden={hidden_size} {dtype}: "
+        f"{post_1d_err:.2%} of elements outside tolerance"
+    )
     # The output must be rounded to nearest, not toward zero: truncation stays inside
     # the tolerance above but shrinks every output by half an ulp on average, which
     # compounds over the residual stream of a deep model. Signed error toward the
@@ -749,6 +766,8 @@ def test_mhc_post(m, hidden_size, hc_mult, dtype=dtypes.bf16, data_init="norm", 
         )
     ret = {}
     ret["hip_err"] = hip_err
+    ret["flat_out_err"] = flat_out_err
+    ret["post_1d_err"] = post_1d_err
     ret["round_bias"] = bias
     ret["hip_us"] = hip_us
     ret["TB/s"] = (

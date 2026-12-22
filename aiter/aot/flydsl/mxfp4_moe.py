@@ -104,6 +104,7 @@ def _job_key(job: dict) -> tuple:
             job["num_waves"],
             job["k_wave"],
             target_num_xcds(AOT_ARCH, job["cu_num"]),
+            job.get("unsorted", False),
             job["bf16_act_quant"],
         )
     return (
@@ -263,6 +264,7 @@ def parse_csv(
                                 "num_waves": p1.get("num_waves", 4),
                                 "k_wave": p1.get("k_wave", 1),
                                 "bf16_act_quant": p1["bf16_act_quant"],
+                                "unsorted": p1["unsorted"],
                             }
                         )
 
@@ -433,6 +435,12 @@ def _compile_stage1(job):
         k_wave=job["k_wave"],
         bf16_act_quant=job["bf16_act_quant"],
         num_xcds=target_num_xcds(AOT_ARCH, job["cu_num"]),
+        # A tensor here selects the unsorted-routes GEMM1, which alone reads
+        # the three after it.
+        topk_weights=d if job.get("unsorted") else None,
+        sorted_token_ids=d,
+        sorted_weights=d,
+        moe_buf=d,
         stream=0,
     )
 
