@@ -326,11 +326,13 @@ def check_ps16_two_streams():
         graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
         slots = [torch.empty((n,) + o0.shape, dtype=o0.dtype) for _ in (0, 1)]
         for k in (0, 1):
-            with torch.cuda.stream(st[k]):
-                with torch.cuda.graph(graphs[k], stream=st[k]):
-                    for i in range(n):
-                        calls[k]()
-                        slots[k][i].copy_(outs[k])
+            with (
+                torch.cuda.stream(st[k]),
+                torch.cuda.graph(graphs[k], stream=st[k]),
+            ):
+                for i in range(n):
+                    calls[k]()
+                    slots[k][i].copy_(outs[k])
         torch.cuda.synchronize()
         for _ in range(5):
             for k in (0, 1):
