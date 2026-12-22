@@ -2344,6 +2344,61 @@ def _zero4():
     return fx.Vector.filled(4, 0.0, fx.Float32)
 
 
+def _affine_on(co, n, min_nt):
+    """Whether the segmented dhu splits the sequences: the longest has at
+    least ``min_nt`` chunks (read from ``co``; ``n`` compile-time)."""
+    longest = fx.Int32(0)
+    prev = ldi(co, fx.Int32(0))
+    for i in range(n):
+        nxt = ldi(co, fx.Int32(i + 1))
+        longest = _sel(nxt - prev > longest, nxt - prev, longest)
+        prev = nxt
+    return longest >= fx.Int32(min_nt)
+
+
+def _affine_slot_span(cu, co, n, slots, j):
+    """Slot ``j`` of the segmented dhu: ``(row0, T_loc, boh, first, last,
+    later)``. A sequence of ``nt`` chunks (``NT`` in all) gets ``S = ceil(nt
+    / ceil(nt / c))`` non-empty slots of ``ceil(nt / c)`` chunks, ``c =
+    clamp(ceil(slots * nt / NT), 1, nt)`` (``compile_affine_seg_tables``'
+    split without its empty slots): at most ``slots + n`` in all, numbered
+    in sequence order. ``first`` / ``last`` (0 / 1) mark the sequence's
+    first / last slot, ``later`` counts the slots after ``j`` in it. Slots
+    past the used ones are empty. Integer-only, from ``cu`` / ``co``
+    (``n`` a compile-time constant), so graph replays follow the contents.
+    """
+    zero = fx.Int32(0)
+    one = fx.Int32(1)
+    total = ldi(co, fx.Int32(n))
+    div = _sel(total > zero, total, one)
+    row0, T_loc, boh = zero, zero, zero
+    first, last, later = one, zero, zero
+    start = zero
+    for i in range(n):
+        bos = ldi(cu, fx.Int32(i))
+        ln = ldi(cu, fx.Int32(i + 1)) - bos
+        c0 = ldi(co, fx.Int32(i))
+        nt = ldi(co, fx.Int32(i + 1)) - c0
+        cnt = (fx.Int32(slots) * nt + div - 1) // div
+        cnt = _min(_sel(cnt > one, cnt, one), _sel(nt > one, nt, one))
+        seg_len = (nt + cnt - 1) // cnt
+        seg_len = _sel(seg_len > zero, seg_len, one)
+        cnt = _sel(nt > zero, (nt + seg_len - 1) // seg_len, zero)
+        s = j - start
+        mine = (s >= zero) & (s < cnt)
+        cs = s * seg_len
+        ce = _min(cs + seg_len, nt)
+        tok0 = _min(cs * BT, ln)
+        row0 = _sel(mine, bos + tok0, row0)
+        T_loc = _sel(mine, _min(ce * BT, ln) - tok0, T_loc)
+        boh = _sel(mine, c0 + cs, boh)
+        first = _sel(mine, _sel(s == zero, one, zero), first)
+        last = _sel(mine, _sel(s == cnt - 1, one, zero), last)
+        later = _sel(mine, cnt - 1 - s, later)
+        start = start + cnt
+    return row0, T_loc, boh, first, last, later
+
+
 @functools.cache
 def compile_dhu_mfma(
     H: int,
@@ -2357,6 +2412,11 @@ def compile_dhu_mfma(
     num_xcds: int = 8,
     parts: bool = False,
     mixed: bool = False,
+    seg: str = "",
+    nseq: int = 0,
+    slots: int = 0,
+    min_nt: int = 0,
+    yield_nt: int = 0,
 ):
     """``compile_dhu`` with the per-chunk contractions on 16x16x32 bf16 MFMA.
 
@@ -2370,8 +2430,39 @@ def compile_dhu_mfma(
     ``num_xcds`` XCDs and share its L2 for their common kg / qg / w / g loads.
     ``parts=True`` returns ``(Smem, body)`` for the fused or mixed launcher.
     Only the mixed launcher supplies a precomputed per-CTA sequence span.
+
+    ``seg`` (varlen, ``parts``; for ``compile_dhu_affine``) runs program
+    ``slot * H + h`` on slot ``slot`` of ``_affine_slot_span`` (``nseq``
+    sequences cut into at most ``slots + nseq`` slots) instead of a whole
+    sequence. ``dh0`` is then the fp32 map buffer: ``A`` ``[NSH][K][K]``
+    row-major, then ``B^T`` ``[NSH][V][K]`` (``NSH = (slots + nseq) * H``)
+    of each slot's affine map ``dh_in = A dh_out + B`` of the reverse
+    recurrence. ``"b"`` walks from ``dh = 0`` with the real do / dv and
+    stores ``B``; ``"a"`` from ``dh = I`` with do = dv = 0 (the ``V``
+    columns stand for the K columns of ``A``) and stores ``A``; neither
+    stores dh / dv2, and the maps no later step reads (``A`` and ``B`` of a
+    sequence's first slot, ``A`` of its last) are skipped. ``"r"`` first
+    chains the maps of the slot's later slots into its entry dh (``E <- A
+    bf16(E) + B``, from 0 at the sequence's end), then walks the slot from
+    there as the plain kernel does, storing dh and dv2. Every ``seg`` program
+    runs no chunk unless ``_affine_on(co, nseq, min_nt)``. ``yield_nt``
+    (varlen, ``nseq`` sequences) makes the plain kernel run no chunk where
+    ``_affine_on(co, nseq, yield_nt)``, so it and ``compile_dhu_affine``
+    can both be launched and the device picks the one that walks.
     """
     assert bv in (16, 32, 64), bv
+    assert seg in ("", "a", "b", "r"), seg
+    assert not yield_nt or (varlen and not seg and not mixed and nseq > 0)
+    assert not seg or (
+        varlen
+        and parts
+        and not mixed
+        and nseq > 0
+        and not use_initial_state
+        and not use_final_state_gradient
+        and not transpose_state
+    )
+    NSH = (slots + nseq) * H
     NV = V // bv
     ldb = bv + 4
     KN = _num(k_dtype)
@@ -2380,7 +2471,7 @@ def compile_dhu_mfma(
     wave_local = (
         H == 12
         and varlen
-        and (not parts or mixed)
+        and (not parts or mixed or bool(seg))
         and bv in (16, 32)
         and KN is BF
         and VN is BF
@@ -2448,6 +2539,13 @@ def compile_dhu_mfma(
         tid = fx.thread_idx.x
         if const_expr(mixed):
             row0, T_loc, boh = span
+        elif const_expr(bool(seg)):
+            row0, T_loc, boh, s_first, s_last, s_later = _affine_slot_span(
+                _flat(cu, None), _flat(co, None), nseq, slots, b
+            )
+            seg_on = _affine_on(_flat(co, None), nseq, min_nt)
+            T_loc = _sel(seg_on, T_loc, fx.Int32(0))
+            s_later = _sel(seg_on, s_later, fx.Int32(0))
         elif const_expr(varlen):
             cu_v = _flat(cu, None)
             bos = ldi(cu_v, b)
@@ -2459,6 +2557,14 @@ def compile_dhu_mfma(
             boh = b * ((T + (BT - 1)) // BT)
             row0 = b * T
         NT = (T_loc + (BT - 1)) // BT
+        if const_expr(yield_nt > 0):
+            NT = _sel(_affine_on(_flat(co, None), nseq, yield_nt), fx.Int32(0), NT)
+        if const_expr(seg in ("a", "b")):
+            # A sequence's last slot is entered with dh = 0: only its B counts.
+            skip = s_first != 0
+            if const_expr(seg == "a"):
+                skip = skip | (s_last != 0)
+            NT = _sel(skip, fx.Int32(0), NT)
         if const_expr(varlen):
             # An empty sequence runs no chunk; its (unused) prologue prefetch
             # reads the input's first chunk instead, so it stays in range.
@@ -2505,8 +2611,56 @@ def compile_dhu_mfma(
             if const_expr(use_final_state_gradient):
                 kk, cc = cell(e)
                 init.append(ldg(state_v, state_idx(kk, v0 + cc), fx.Float32))
+            elif const_expr(seg == "a"):
+                kk, cc = cell(e)
+                init.append(_sel(kk == v0 + cc, fx.Float32(1.0), _zero()))
             else:
                 init.append(_zero())
+
+        if const_expr(seg == "r"):
+            # Entry dh of this slot: chain the maps of the later slots of the
+            # sequence, last first, on this workgroup's V columns.
+            NAV = 64 * K // 4 // threads
+            cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+            for t_s, e_st in range(0, s_later, 1, init=init):
+                i_q = (b + s_later - fx.Int32(t_s)) * H + h
+                gpu.barrier()
+                for e in range_constexpr(NE):
+                    kk, cc = cell(e)
+                    lds_st(s_dhT, cc * LDK + kk, e_st[e], BF)
+                b_q = _flat(dh0, fx.Int64(NSH * K * K) + fx.Int64(i_q) * (V * K))
+                e_new = []
+                for half in range_constexpr(2):
+                    if const_expr(half > 0):
+                        gpu.barrier()
+                    a3 = _view3(
+                        dh0,
+                        fx.Int64(i_q) * (K * K) + half * 64 * K,
+                        64,
+                        K,
+                        K,
+                        fx.Float32,
+                    )
+                    for e in range_constexpr(NAV):
+                        v_ = tid + e * threads
+                        r_ = v_ // (K // 4)
+                        c4 = v_ % (K // 4)
+                        vals = _load_vec(
+                            cpf4, fx.slice(a3, (r_, c4, None)), 4, fx.Float32
+                        )
+                        _lds_st_bf16(
+                            s_kg, r_ * LDQ + c4 * 4, [vals[p].to(BF) for p in range(4)]
+                        )
+                    gpu.barrier()
+                    acc_e = mma.acc(cq_tile)
+                    mma.gemm(acc_e, s_kg, LDQ, s_dhT, LDK, bv, K)
+                    for e in range_constexpr(NC):
+                        kk, cc = cell(half * NC + e)
+                        e_new.append(
+                            acc_e[e] + ldg(b_q, (v0 + cc) * K + kk, fx.Float32)
+                        )
+                res_s = yield e_new
+            init = _results(res_s, NE)
 
         # The kg / qg / w tiles of the next chunk (in time order, the previous
         # one) are loaded into registers while the current chunk computes, so
@@ -2659,7 +2813,16 @@ def compile_dhu_mfma(
                 fx.copy(cpv, fx.slice(vt_view(do, it_), (row, cv_, None)), frag)
             return [frag.load()]
 
+        # seg "a" (do = dv = 0) reads no qg / do / dv.
+        use_q = seg != "a"
+        NQT = NVT if use_q else 0
+        NDQ = NDV if use_q else 0
+
         def prefetch(it_):
+            if const_expr(not use_q):
+                return (
+                    tile_regs(kg, it_, False) + tile_regs(w, it_, True) + [gl_reg(it_)]
+                )
             return (
                 tile_regs(kg, it_, False)
                 + tile_regs(qg, it_, True)
@@ -2706,14 +2869,19 @@ def compile_dhu_mfma(
                 t_, cv_ = vt_coord(e)
                 ok = t_ < nvalid
                 cq = _lds_row(s_cq, t_ * ldb + cv_ * VEC, VEC, fx.Float32)
-                vals = fx.Vector(dv_r[e])
+                if const_expr(use_q):
+                    vals = fx.Vector(dv_r[e])
                 out = []
                 for p in range_constexpr(VEC):
-                    x = vals[p] if VN is fx.Float32 else vals[p].to(fx.Float32)
-                    val = _sel(ok, cq[p] + x, _zero())
+                    if const_expr(use_q):
+                        x = vals[p] if VN is fx.Float32 else vals[p].to(fx.Float32)
+                        val = _sel(ok, cq[p] + x, _zero())
+                    else:
+                        val = _sel(ok, cq[p], _zero())
                     lds_st(s_dv2T, (cv_ * VEC + p) * LDT + t_, val, BF)
                     out.append(val)
-                vt_store(dv2_3, t_, cv_, out)
+                if const_expr(seg in ("", "r")):
+                    vt_store(dv2_3, t_, cv_, out)
 
         def query_product(base_k):
             acc_q = mma.acc(cq_tile)
@@ -2728,7 +2896,7 @@ def compile_dhu_mfma(
             )
             return acc_q
 
-        NPF = 3 * NVT + (1 if teams else 2 * NDV) + 1
+        NPF = NVT + NQT + NVT + (1 if teams else 2 * NDQ) + 1
         it_first = _sel(NT > 0, NT - 1, fx.Int32(0))
         for i, st in range(0, NT, 1, init=init + prefetch(it_first)):
             it = NT - 1 - fx.Int32(i)
@@ -2737,18 +2905,21 @@ def compile_dhu_mfma(
             dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
             for e in range_constexpr(NE):
                 kk, cc = cell(e)
-                stg(dh_v, kk * V + v0 + cc, st[e], KN)
+                if const_expr(seg in ("", "r")):
+                    stg(dh_v, kk * V + v0 + cc, st[e], KN)
                 lds_st(s_dhT, cc * LDK + kk, st[e], BF)
             pf = st[NE:]
             tile_store(pf[0:NVT], it, s_kg, LDQ, False)
-            tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
-            tile_store(pf[2 * NVT : 3 * NVT], it, s_wT, LDT, True)
+            if const_expr(use_q):
+                tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
+            tile_store(pf[NVT + NQT : 2 * NVT + NQT], it, s_wT, LDT, True)
             # In team mode the same prefetch slot has dv or do by wave.
-            vt_r = pf[3 * NVT : 3 * NVT + NDV]
+            o_v = 2 * NVT + NQT
+            vt_r = pf[o_v : o_v + NDQ]
             if const_expr(teams):
                 if tid >= NUM_THREADS:
                     publish_do(vt_r, nvalid)
-            else:
+            elif const_expr(seg != "a"):
                 publish_do(vt_r, nvalid)
             if tid < K:
                 # All V columns use the same fp32 decay. Compute it before
@@ -2761,9 +2932,9 @@ def compile_dhu_mfma(
             # at the loop edge, and that copy waits for every load in flight.
             pf_next = (
                 tile_regs(kg, it_next, False, True)
-                + tile_regs(qg, it_next, True, True)
+                + (tile_regs(qg, it_next, True, True) if use_q else [])
                 + tile_regs(w, it_next, True, True)
-                + ([] if teams else vt_regs(do, it_next, True))
+                + ([] if teams or not use_q else vt_regs(do, it_next, True))
             )
             gl_next = gl_reg(it_next, True)
             gpu.barrier()
@@ -2775,8 +2946,11 @@ def compile_dhu_mfma(
                     produce_dv2(vt_r, t0, nvalid)
                 team_q = query_product(k_base)
                 dv_next = team_vt(it_next, True)
+            elif const_expr(not use_q):
+                produce_dv2(None, t0, nvalid)
+                dv_next = []
             else:
-                dv_r = pf[3 * NVT + NDV : 3 * NVT + 2 * NDV]
+                dv_r = pf[o_v + NDV : o_v + 2 * NDV]
                 produce_dv2(dv_r, t0, nvalid)
                 dv_next = vt_regs(dv, it_next, True)
             gpu.barrier()
@@ -2787,7 +2961,7 @@ def compile_dhu_mfma(
                 base_k = k_base if teams else half * 64
                 if const_expr(teams):
                     acc_q = team_q
-                else:
+                elif const_expr(seg != "a"):
                     acc_q = query_product(base_k)
                 acc_w = mma.acc(cq_tile)
                 mma.gemm(
@@ -2803,7 +2977,10 @@ def compile_dhu_mfma(
                     kk, _ = cell(half * NC + e)
                     gl_k = lds_ld(s_gl, kk)
                     decay = gl_k if wave_local else _decay(gl_k)
-                    upd = acc_q[e] * scale - acc_w[e]
+                    if const_expr(seg == "a"):
+                        upd = -acc_w[e]
+                    else:
+                        upd = acc_q[e] * scale - acc_w[e]
                     new_st.append(st[half * NC + e] * decay + upd)
             res = yield new_st + pf_next + dv_next + [gl_next]
         final = _results(res, NE + NPF)[:NE]
@@ -2811,6 +2988,18 @@ def compile_dhu_mfma(
             for e in range_constexpr(NE):
                 kk, cc = cell(e)
                 stg(h0_v, state_idx(kk, v0 + cc), final[e], fx.Float32)
+        if const_expr(seg == "a"):
+            # Also for the skipped slots: a sequence's last slot keeps A = I,
+            # which the replay's chain reads (its B is the real map).
+            a_v = _flat(dh0, fx.Int64(i_bh) * (K * K))
+            for e in range_constexpr(NE):
+                kk, cc = cell(e)
+                stg(a_v, kk * K + v0 + cc, final[e], fx.Float32)
+        if const_expr(seg == "b"):
+            b_v = _flat(dh0, fx.Int64(NSH * K * K) + fx.Int64(i_bh) * (V * K))
+            for e in range_constexpr(NE):
+                kk, cc = cell(e)
+                stg(b_v, (v0 + cc) * K + kk, final[e], fx.Float32)
 
     if parts:
         return Smem, body
@@ -3034,6 +3223,153 @@ def compile_dhu_mfma_skew(n: int):
         )
 
     return launch
+
+
+@functools.cache
+def compile_dhu_affine(
+    H: int, bv: int, nseq: int, slots: int, min_nt: int, num_xcds: int = 8
+):
+    """Segmented dhu for ``nseq`` packed sequences: ``(maps, replay)``.
+
+    Only where the longest sequence has at least ``min_nt`` chunks
+    (``_affine_on``, decided on the device); otherwise both return at once
+    and ``compile_dhu_mfma(yield_nt=min_nt)``, launched as well, walks.
+
+    The sequences are cut into at most ``NS = slots + nseq`` slots
+    (``_affine_slot_span``). ``maps`` builds every slot's affine map of the
+    reverse recurrence (the first ``NS * H * V // bv`` workgroups run
+    ``compile_dhu_mfma(seg="a")``, the rest ``seg="b"``) into ``ab``;
+    ``replay`` (``seg="r"``) chains each slot's entry dh from them and
+    walks the slots in parallel, writing dh and dv2 where the serial kernel
+    does. bf16 inputs, ``varlen`` tables ``cu`` / ``co``. Both launch as
+    ``(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale, stream)``; ``ab``
+    fp32 ``[NS * H * (K * K + V * K)]``.
+    """
+    bf = torch.bfloat16
+    NSH = (slots + nseq) * H
+    NV = V // bv
+    n_prog = NSH * NV
+    kw = {"parts": True, "nseq": nseq, "slots": slots, "min_nt": min_nt}
+    SA, body_a = compile_dhu_mfma(
+        H, bf, bf, False, False, False, True, bv, num_xcds, seg="a", **kw
+    )
+    SB, body_b = compile_dhu_mfma(
+        H, bf, bf, False, False, False, True, bv, num_xcds, seg="b", **kw
+    )
+    SR, body_r = compile_dhu_mfma(
+        H, bf, bf, False, False, False, True, bv, num_xcds, seg="r", **kw
+    )
+
+    @fx.union
+    class Smem:
+        a: SA
+        b: SB
+
+    @flyc.kernel(name="kda_bwd_dhu_affine_maps_flydsl")
+    def maps_kernel(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dh: fx.Tensor,
+        ab: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        pid = fx.Int32(fx.block_idx.x)
+        lds = fx.SharedAllocator().allocate(Smem)
+        args = (qg, kg, w, g, do, dv, dv, dh, ab, dv2, cu, co, T, scale, None)
+        if _affine_on(_flat(co, None), nseq, min_nt):
+            if pid < n_prog:
+                body_a(lambda: lds.a, fx.Int32(n_prog), pid, *args)
+            else:
+                body_b(lambda: lds.b, fx.Int32(n_prog), pid - n_prog, *args)
+
+    @flyc.kernel(name="kda_bwd_dhu_affine_replay_flydsl")
+    def replay_kernel(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dh: fx.Tensor,
+        ab: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        body_r(
+            lambda: fx.SharedAllocator().allocate(SR),
+            fx.Int32(n_prog),
+            fx.Int32(fx.block_idx.x),
+            qg,
+            kg,
+            w,
+            g,
+            do,
+            dv,
+            dv,
+            dh,
+            ab,
+            dv2,
+            cu,
+            co,
+            T,
+            scale,
+            None,
+        )
+
+    @flyc.jit
+    def maps(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dh: fx.Tensor,
+        ab: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        stream: fx.Stream,
+    ):
+        maps_kernel(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale).launch(
+            grid=(2 * n_prog, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream
+        )
+
+    @flyc.jit
+    def replay(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dh: fx.Tensor,
+        ab: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        stream: fx.Stream,
+    ):
+        replay_kernel(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale).launch(
+            grid=(n_prog, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream
+        )
+
+    return maps, replay
 
 
 @functools.cache

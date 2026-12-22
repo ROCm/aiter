@@ -48,6 +48,7 @@ from .kernels.kda_chunk_bwd import (
     compile_dav,
     compile_dav_mfma,
     compile_dhu,
+    compile_dhu_affine,
     compile_dhu_mfma,
     compile_dhu_mfma_skew,
     compile_dhu_mfma_wcol,
@@ -361,6 +362,83 @@ def _auto_dhu_bv(n_states: int, device) -> int:
         if (V_DIM // bv) * n_states <= _num_cus(device):
             return bv
     return DEFAULT_DHU_BV
+
+
+# Segmented ("affine") dhu for few long varlen states: AITER_KDA_BWD_DHU_AFFINE
+# "0" keeps the serial walk, "1" forces the segmented one, unset: the measured
+# rule of ``dhu_affine_slots``.
+_DHU_AFFINE = os.environ.get("AITER_KDA_BWD_DHU_AFFINE", "")
+# Longest sequence (chunks) from which the segmented dhu walks, by sequence
+# count; shorter, the serial walk does (both are launched, see
+# ``compile_dhu_affine``).
+_DHU_AFFINE_MIN_NT = {1: 192, 2: 320}
+_DHU_AFFINE_BV = 64
+
+
+def dhu_affine_slots(N, NT, H, device):
+    """``(P, bv, min_nt)`` of the segmented dhu, or ``(0, 0, 0)`` to keep
+    the serial walk.
+
+    The segmented route costs ~5 us per segment chunk for the maps (A and B
+    workgroups, two per CU) and ~4 for the replay (bv 64), plus ~40 us,
+    whatever the packing; the serial walk ~2.6 us per chunk of the longest
+    sequence. ``P + N`` slots of ``2 * 2 * H`` map workgroups fill two per CU
+    (H12, 256 CUs: P = 10 - N). With two sequences it wins once the longest
+    passes ~20K tokens (kernel trace, MI355X, H12, dhu us serial ->
+    segmented: [21.8K, 10.9K] 612 -> 526, [28.8K, 3.9K] 786 -> 549, [32.5K,
+    256] 871 -> 608, [17.8K, 15K] 521 -> 544, 2 x 16K 483 -> 575), with one
+    from ~12K (16K 437 -> 321, 32K 876 -> 571). The longest length is on the
+    device only: the host picks the route by the sequence count (``N <=
+    2``) and launches both the serial walk and the segmented pair; the
+    kernels check the length (``_DHU_AFFINE_MIN_NT``) and one of them exits
+    at once (a few us). ``min_nt`` 0 (forced) launches the pair only. No
+    host reads, so a captured call replays the same way. The caller routes
+    only training calls (``fwd_state`` given, so no concurrent fwd_h) without
+    initial state or ``dht`` and outside the wave-column dhu; forcing does
+    not widen that. Entry dh crosses a slot boundary in bf16 (``A`` and the
+    carried dh enter the MFMA in bf16), as on the forward affine route.
+    """
+    if _DHU_AFFINE == "0" or N > 2 or H != 12 or NT < 2:
+        return 0, 0, 0
+    if _DHU_AFFINE != "1" and _num_cus(device) < 256:
+        return 0, 0, 0
+    bv = _DHU_AFFINE_BV
+    P = max(1, 2 * _num_cus(device) // (2 * H * (V_DIM // bv)) - N)
+    return P, bv, 0 if _DHU_AFFINE == "1" else _DHU_AFFINE_MIN_NT[N]
+
+
+def _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, P, bv, min_nt):
+    """Segmented dhu (``compile_dhu_affine``), the outputs of the serial walk
+    (dh, dv2) at the same positions: one launch builds the slots' affine
+    maps, a second chains each slot's entry dh from them and replays the
+    slots in parallel."""
+    _, T, H, K = kg.shape
+    V = dv.shape[-1]
+    dev = kg.device
+    ab = torch.empty(
+        (P + sched.N) * H * (K * K + V * K), device=dev, dtype=torch.float32
+    )
+    maps, replay = compile_dhu_affine(H, bv, sched.N, P, min_nt, _NUM_XCDS)
+    stream = torch.cuda.current_stream()
+    for fn in (maps, replay):
+        _run_compiled(
+            fn,
+            qg,
+            kg,
+            w,
+            gc,
+            do,
+            dv,
+            dh,
+            ab,
+            dv2,
+            sched.cu,
+            sched.co,
+            T,
+            float(scale),
+            stream,
+            specialization_key=dev.index,
+        )
 
 
 def _side_stream(device):
@@ -948,6 +1026,20 @@ def chunk_kda_bwd_flydsl_full(
         or (_auto_dhu_bv(N * H, dev) if _DHU_AUTO_BV and _MFMA else DEFAULT_DHU_BV)
     )
     fwd_h_bv = fwd_h_bv or cfg.get("fwd_h_bv")
+    aff_p, aff_bv, aff_nt = (
+        dhu_affine_slots(N, NT, H, dev)
+        if (
+            varlen
+            and _MFMA
+            and fwd_state is not None
+            and initial_state is None
+            and dht is None
+            and K == V == 128
+            and q.dtype == v.dtype == torch.bfloat16
+            and not _dhu_wave_columns(N * H, dhu_bv, dev)
+        )
+        else (0, 0, 0)
+    )
     # With few states fwd_h and dhu each leave most CUs idle, and they are
     # independent (dhu reads dv, not v_new): after dav's dv part they run
     # side by side, as Triton's fused fwd_h_dhu launch does, and dav's dA part
@@ -1114,7 +1206,9 @@ def chunk_kda_bwd_flydsl_full(
         else None
     )
     dv2 = alloc(dv.shape, device=dev, dtype=dv.dtype)
-    if fused:
+    if aff_p and not aff_nt:
+        _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, aff_p, aff_bv, aff_nt)
+    elif fused:
         gk, h0 = _fwd_h_gate_state(gc, initial_state, state_v_first)
         _run_compiled(
             compile_fwd_h_dhu(
@@ -1179,15 +1273,22 @@ def chunk_kda_bwd_flydsl_full(
                 state_v_first,
                 varlen,
             )
-            dhu_launch = (
-                (
-                    compile_dhu_mfma_wcol
-                    if _dhu_wave_columns(N * H, dhu_bv, dev)
-                    else compile_dhu_mfma
-                )(*dhu_args, dhu_bv)
-                if _MFMA
-                else compile_dhu(*dhu_args)
-            )
+            if aff_p:
+                # The device decides: this walk runs no chunk where the
+                # segmented pair walks.
+                dhu_launch = compile_dhu_mfma(
+                    *dhu_args, dhu_bv, nseq=N, yield_nt=aff_nt
+                )
+            else:
+                dhu_launch = (
+                    (
+                        compile_dhu_mfma_wcol
+                        if _dhu_wave_columns(N * H, dhu_bv, dev)
+                        else compile_dhu_mfma
+                    )(*dhu_args, dhu_bv)
+                    if _MFMA
+                    else compile_dhu(*dhu_args)
+                )
         _run_compiled(
             dhu_launch,
             qg,
@@ -1208,6 +1309,10 @@ def chunk_kda_bwd_flydsl_full(
             stream,
             specialization_key=dev.index,
         )
+        if aff_p:
+            _dhu_affine(
+                qg, kg, w, gc, do, dv, dh, dv2, sched, scale, aff_p, aff_bv, aff_nt
+            )
     _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
     timer.mark("dhu")
     if conc or fused:

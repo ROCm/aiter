@@ -654,6 +654,42 @@ def test_chunk_bwd_contract_fwd_intermediates(varlen):
         _assert_grads_close(ref, got, tol=1e-3)
 
 
+@needs_flydsl
+@pytest.mark.parametrize(
+    "route,lengths",
+    [("1", [1300, 3700]), ("1", [5000]), ("", [16384]), ("", [21000, 3000])],
+)
+def test_flydsl_backward_dhu_affine(monkeypatch, route, lengths):
+    """The segmented dhu (forced, ``AITER_KDA_BWD_DHU_AFFINE=1``, and by the
+    auto rule on long sequences) matches the serial walk on a training call
+    (H 12, ``fwd_intermediates`` and ``fwd_state``). A slow gate keeps dh
+    alive across the slot boundaries."""
+    T = sum(lengths)
+    x, _ = _inputs(1, T, 12, 12, 128, 128, False, "none", precomputed_gate=False)
+    x["A_log"], x["dt_bias"] = x["A_log"].abs() + 1, x["dt_bias"] - 4
+    cu = torch.tensor(
+        [0] + list(itertools.accumulate(lengths)), dtype=torch.int32, device="cuda"
+    )
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    do = torch.randn(x["v"].shape, device="cuda", generator=gen).bfloat16()
+    k3 = {n: v for n, v in _FLASH.items() if n != "safe_gate"}
+    kw = dict(k3, A_log=x["A_log"], dt_bias=x["dt_bias"], cu_seqlens=cu)
+    args = (do, x["q"], x["k"], x["v"], x["g"], x["beta"], 128**-0.5, CHUNK)
+    inter = fb._triton_fwd_prepare(**_prepare_kw(args, kw, disable_recompute=True))
+    _, _, _, gc, w, u, _, kg, _, _ = inter
+    state = fb.kda_bwd_fwd_h_flydsl(kg, w, u, gc, None, False, cu)
+    extra = dict(kw, fwd_intermediates=inter, fwd_state=state)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", "0")
+    ref = fb.chunk_kda_bwd_flydsl(*args, **extra)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", route)
+    P, _, min_nt = fb.dhu_affine_slots(len(lengths), T // CHUNK, 12, do.device)
+    assert P > 0 and min_nt == (0 if route else fb._DHU_AFFINE_MIN_NT[len(lengths)])
+    got = fb.chunk_kda_bwd_flydsl(*args, **extra)
+    # Entry dh crosses a slot boundary in bf16: the routed walk differs a little.
+    assert not torch.equal(ref[1], got[1])
+    _assert_grads_close(ref, got)
+
+
 def _host_tables(cu, T, nt_bound):
     """``fb._bounded_tables`` built with torch from host values."""
     cu = cu.cpu().long().tolist()
