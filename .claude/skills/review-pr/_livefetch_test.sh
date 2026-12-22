@@ -60,7 +60,10 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
     # CUT: GitHub refuses the reviews, cutting a fetch short after it marked its run.
     [ -z "\${CUT:-}" ] || exit 1
     case "\$3 \$*" in
-      --paginate*) echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}]' ;;
+      # ODDREVIEW: one review, posted on a commit the clone does not have.
+      --paginate*) nodes=""
+        [ -z "\${ODDREVIEW:-}" ] || nodes='{"id":"R1","author":{"login":"other"},"commit":{"oid":"'"$(printf 'e%.0s' {1..40})"'"},"submittedAt":"2026-01-01T00:00:00Z","state":"COMMENTED","body":"looks fine","lastEditedAt":null,"editor":null}'
+        echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":['"\$nodes"']}}}}}]' ;;
       # The linked issue: none (jq prints nothing); NOISSUE, GitHub cannot be asked.
       *closingIssuesReferences*) [ -z "\${NOISSUE:-}" ] || { echo "HTTP 502" >&2; exit 1; } ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
@@ -89,6 +92,8 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
       15) echo "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)" >&2; exit 1 ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
+  # The reviewer's login, asked only when the PR has reviews (ODDREVIEW).
+  "api user") echo me ;;
   # The base branch's tip; NOBRANCH: GitHub cannot be asked.
   "api repos/x/y/branches/main")
     [ -z "\${NOBRANCH:-}" ] || { echo "HTTP 502" >&2; exit 1; }; echo "$BASE" ;;
@@ -251,6 +256,14 @@ chmod u+w "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 : > "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 check "one whose object git cannot read, GitHub has: no answer" \
   "$(has "$EMPTY" HELD=1)" "2"
+# A review's commit the clone could not fetch while GitHub holds it stops the fetch: read
+# as gone, it would widen the round and drop the open findings.
+WH="$T/work-held"; mkdir -p "$WH"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WH" ODDREVIEW=1 HELD=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-held" 2>&1 || rc=$?
+check "a review's commit GitHub holds but git could not fetch stops the fetch" \
+  "$rc:$(grep -c 'could not be fetched, and GitHub may hold it' "$T/out-held")" "1:1"
+check "and the run is not marked finished" "$([ -e "$WH/artifacts.txt" ] && echo yes || echo no)" "no"
 # Too old a git or Python is refused before anything is written: a git that names
 # itself 2.42 (every other call goes to the real one), a python3 whose version probe
 # fails; and render.sh refuses that python3 too.

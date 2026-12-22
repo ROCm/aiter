@@ -36,17 +36,28 @@ attr_source() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; sets ATTR_SOURCE
 }
 
 # git in the project with the attributes of ATTR_SOURCE, never the checkout's: every
-# attribute-sensitive git call here goes through it. As _scope.git_at: no inherited
-# GIT_* variable, no system or global config, and no attributes file of the clone's or
-# the user's (core.attributesFile), which --attr-source alone still reads -- a
-# `merge=union` there would merge a conflicting PR.
-git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
-  : "${ATTR_SOURCE:?no attribute source: run attr_source}"
+# attribute-sensitive git call here goes through it, as _scope.git_at runs git: no
+# inherited GIT_* variable (a GIT_DIR would point it at another repository), no system
+# or global config, and the clone's config pinned as _scope.PINNED_CONFIG pins it
+# (_applies_test.py holds the two lists equal). core.attributesFile among them: an
+# attributes file of the clone's or the user's, which --attr-source alone still reads,
+# would set a `merge=union` that merges a conflicting PR. ATTR_SOURCE is empty where
+# _scope.clone_refusal refuses the clone (attr_source), and git_attr then stops.
+GIT_ATTR_PINNED=(
+  -c core.quotePath=true -c core.abbrev=auto -c diff.suppressBlankEmpty=false
+  -c diff.renameLimit=1000 -c core.bigFileThreshold=512m -c core.attributesFile=/dev/null
+  -c diff.indentHeuristic=true
+)
+git_pinned() {  # reads PROJECT_ROOT; git in the project as git_attr runs it, no attr-source
   (
     for v in $(compgen -e); do [[ $v == GIT_* ]] && unset "$v"; done
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C exec git -C "$PROJECT_ROOT" \
-      --attr-source="$ATTR_SOURCE" -c core.attributesFile=/dev/null "$@"
+      "${GIT_ATTR_PINNED[@]}" "$@"
   )
+}
+git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
+  : "${ATTR_SOURCE:?no attribute source: run attr_source}"
+  git_pinned --attr-source="$ATTR_SOURCE" "$@"
 }
 
 # pr.diff: git's diff from the merge base of
@@ -111,21 +122,23 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA ATTR_SOURCE
   : > "$WORK/merge_tree.out"
   if [ -z "${ATTR_SOURCE:-}" ]; then
     echo "no attribute source (the PR's merge base) is known" > "$WORK/merge_tree.err"; rc=2
-  elif git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
-     && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
+  elif git_pinned cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
+     && git_pinned cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
     git_attr merge-tree --write-tree --name-only --no-messages -z \
       "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>"$WORK/merge_tree.err" || rc=$?
   else
     rc=2
   fi
   python3 -c '
-import json, subprocess, sys
+import json, os, subprocess, sys
 base, head, rc, out, root = sys.argv[1:6]
 tree = None
 if rc == "0":
     first = open(out, "rb").read().split(b"\0")[0].decode()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     kind = subprocess.run(["git", "-C", root, "cat-file", "-t", "--end-of-options", first],
-                          capture_output=True, text=True, check=False).stdout.strip()
+                          capture_output=True, text=True, check=False, env=env).stdout.strip()
     tree = first if kind == "tree" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
          "git_rc": int(rc), "merged_tree": tree}

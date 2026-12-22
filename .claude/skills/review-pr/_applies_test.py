@@ -121,3 +121,37 @@ def test_an_attributes_file_outside_the_merge_base_changes_nothing(tmp_path, rep
     subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
     facts = json.loads((work / "applies.json").read_text())
     assert facts["applies"] is False and facts["git_rc"] == 1
+
+
+def test_a_callers_git_dir_does_not_move_the_check(tmp_path, repo):
+    """A GIT_DIR the caller exported names another repository; applies_check still
+    answers for the project's (a conflict, rc 1), not git's 128 for the other one."""
+    r, mbase, base, _, clash = repo
+    other = tmp_path / "other"
+    other.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    step = (
+        f". {HERE / '_fetch_lib.sh'}\n"
+        f"WORK={work} PROJECT_ROOT={r} BASE_SHA={base} HEAD_SHA={clash} ATTR_SOURCE={mbase}\n"
+        "applies_check\n"
+    )
+    env = dict(ENV, GIT_DIR=str(other))
+    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    facts = json.loads((work / "applies.json").read_text())
+    assert facts["applies"] is False and facts["git_rc"] == 1
+
+
+def test_git_attr_pins_what_scope_pins():
+    """_fetch_lib.sh's git_attr pins the clone's config as _scope.PINNED_CONFIG does."""
+    import os
+    import re
+    import sys
+
+    sys.path.insert(0, str(HERE))
+    import _scope
+
+    text = (HERE / "_fetch_lib.sh").read_text()
+    block = re.search(r"GIT_ATTR_PINNED=\((.*?)\)", text, re.S)[1].split()
+    want = [a.replace(os.devnull, "/dev/null") for a in _scope.PINNED_CONFIG]
+    assert block == want
