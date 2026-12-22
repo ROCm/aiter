@@ -34,6 +34,8 @@ class TestBuildTargetArchitecture(unittest.TestCase):
             "gfx1103": [12],
             "gfx1150": [16, 12],
             "gfx1151": [40],
+            "gfx1170": [4],
+            "gfx1171": [4],
             "gfx1200": [32, 28],
             "gfx1201": [64],
         }
@@ -203,6 +205,83 @@ class TestRuntimeArchitecture(unittest.TestCase):
 
     def tearDown(self):
         self.chip_info.get_gfx_runtime.cache_clear()
+
+    def test_selected_device_ignores_build_targets_and_tracks_current_device(self):
+        current = 0
+        devices = []
+        architectures = ("gfx942:sramecc+", "GFX1250-strict:xnack-")
+
+        def properties(device):
+            devices.append(device)
+            index = (
+                device if isinstance(device, int) else getattr(device, "index", None)
+            )
+            index = current if index is None else index
+            return type("Properties", (), {"gcnArchName": architectures[index]})()
+
+        with (
+            mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx950"}),
+            mock.patch.object(self.torch.cuda, "get_device_properties", properties),
+            mock.patch.object(
+                self.chip_info,
+                "_detect_native",
+                side_effect=AssertionError("node probe"),
+            ),
+        ):
+            query = self.chip_info.get_gfx_runtime_for_device
+            self.assertEqual(query(1), "gfx1250-strict")
+            self.assertEqual(query(0), "gfx942")
+            for current in (0, 1, 0):
+                expected = ("gfx942", "gfx1250-strict")[current]
+                self.assertEqual(query(), expected)
+                self.assertEqual(query(self.torch.device("cuda")), expected)
+            device = self.torch.device("cuda:1")
+            self.assertEqual(query(device), "gfx1250-strict")
+        self.assertEqual(devices[:2], [1, 0])
+        self.assertEqual(devices[-1], device)
+
+    def test_selected_device_query_errors_propagate(self):
+        with (
+            mock.patch.object(
+                self.torch.cuda,
+                "get_device_properties",
+                side_effect=RuntimeError("device query failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "device query failed"),
+        ):
+            self.chip_info.get_gfx_runtime_for_device(1)
+
+    def test_runtime_arch_fullgraph_with_cold_and_warm_caches(self):
+        if not self.torch.cuda.is_available():
+            self.skipTest("requires a live GPU for runtime architecture detection")
+
+        torch, chip_info = self.torch, self.chip_info
+        probes = (
+            chip_info.get_gfx_runtime,
+            chip_info._detect_native,
+            chip_info._gpu_info_output,
+        )
+        for probe in probes:
+            self.addCleanup(probe.cache_clear)
+        self.addCleanup(torch._dynamo.reset)
+
+        def dispatch(x):
+            arch = chip_info.get_gfx_runtime()
+            return x + (1 if arch == "gfx950" else -1), arch
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                torch._dynamo.reset()
+                for probe in probes:
+                    probe.cache_clear()
+                if warm:
+                    chip_info.get_gfx_runtime()
+                compiled = torch.compile(dispatch, backend="eager", fullgraph=True)
+                x = torch.ones(1, device="cpu")
+                out, arch = compiled(x)
+                expected, expected_arch = dispatch(x)
+                self.assertEqual(arch, expected_arch)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     def test_native_detection_preserves_strict_identity(self):
         # Regression lock: _detect_native must return the exact ROCr-reported

@@ -4,12 +4,14 @@
 """Eight ranks: FlyDSL DCP mailbox LSE combine and query gather."""
 
 import os
+import random
 import time
 import warnings
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from flydsl.compiler.jit_function import JitFunction
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.dcp_mailbox import (
@@ -21,6 +23,7 @@ from aiter.ops.flydsl.dcp_mailbox import (
 )
 from aiter.ops.flydsl.dcp_mailbox.combine import peer_layout
 from aiter.ops.flydsl.dcp_mailbox.common import epoch_offset
+from aiter.ops.flydsl.ipc_heap import IpcHeap
 from aiter.ops.flydsl.kernels.communication_ops_utils import EPOCH_MASK
 
 
@@ -31,7 +34,7 @@ class _Group:
         self.world_size = world
 
 
-def _reference(parts, lses, base_e):
+def _reference(parts, lses, base_e, dtype=torch.bfloat16):
     stacked = torch.stack(parts, 0).float()
     lse = torch.stack(lses, 0).float()
     lse = torch.where(torch.isnan(lse) | torch.isposinf(lse), float("-inf"), lse)
@@ -41,7 +44,36 @@ def _reference(parts, lses, base_e):
     g = log(exp(lse - m).sum(0)) + m
     w = exp(lse - g)
     w = torch.where(torch.isnan(w), 0.0, w)
-    return (stacked * w[..., None]).sum(0).to(torch.bfloat16), g
+    return (stacked * w[..., None]).sum(0).to(dtype), g
+
+
+def _gathered_reference(out, lse, rank, world, hl, base_e, dtype=torch.bfloat16):
+    """This rank's expected combine of every rank's ``out`` / ``lse``."""
+    go = [torch.empty_like(out) for _ in range(world)]
+    gl = [torch.empty_like(lse) for _ in range(world)]
+    dist.all_gather(go, out)
+    dist.all_gather(gl, lse)
+    sl = slice(rank * hl, (rank + 1) * hl)
+    return _reference([g[:, sl] for g in go], [g[:, sl] for g in gl], base_e, dtype)
+
+
+def _assert_rounded_once(got, want):
+    """bf16 ``got`` is fp32 ``want`` rounded once: within half a bf16 ulp,
+    give or take the fp32 accumulation order."""
+    _, exponent = torch.frexp(want)
+    half_ulp = torch.ldexp(torch.ones_like(want), exponent - 9)
+    excess = (got.float() - want).abs() - (half_ulp * 1.001 + 1e-5)
+    assert excess.max().item() <= 0, f"{int((excess > 0).sum())} values off by more"
+
+
+def _assert_rearmed(ws, group):
+    """Every mailbox word a launch wrote was reset to the sentinel in it."""
+    torch.cuda.synchronize()
+    dist.barrier(group=group.cpu_group)
+    lay = peer_layout(ws.ranks, ws.max_tokens, ws.heads, ws.dim)
+    region = ws.peers.bytes[: epoch_offset(lay)]
+    stale = int((region != 0xFF).sum().item())
+    assert stale == 0, f"{stale} mailbox bytes were not reset to the sentinel"
 
 
 def _row_empty(tokens, seq_lens, qsl):
@@ -49,6 +81,88 @@ def _row_empty(tokens, seq_lens, qsl):
     rows = torch.arange(tokens, device=seq_lens.device)
     seq = torch.searchsorted(qsl[1:], rows, right=True).clamp(max=seq_lens.numel() - 1)
     return (rows >= qsl[-1]) | (seq_lens[seq] == 0)
+
+
+def _check_gated_combine(group, hl, dim, tokens, max_tokens, row_counts, gen):
+    """An output gate: the combined heads times sigmoid(gate), rounded to bf16
+    once, eager and replayed. The gate is a slice of a wider projection, as it
+    is in a model; the ungated build of the same workspace is left as it was."""
+    rank, world = group.rank_in_group, group.world_size
+    # row_counts masks only this rank's part of a row; every seventh row is
+    # masked on every rank too, so it has nothing to combine.
+    dead = torch.arange(tokens, device="cuda") % 7 == 0
+    row_counts = row_counts.masked_fill(dead, 0)
+    ws = CombineWorkspace(group, torch.device("cuda"), hl, dim, max_tokens)
+    out = torch.empty(tokens, world * hl, dim, device="cuda", dtype=torch.bfloat16)
+    lse = torch.randn(
+        tokens, world * hl, device="cuda", dtype=torch.float32, generator=gen
+    )
+    wide = torch.empty(tokens, hl * dim + 64, device="cuda", dtype=torch.bfloat16)
+    gate = wide[:, : hl * dim]
+    masked = lse.masked_fill((row_counts == 0)[:, None], float("-inf"))
+
+    def draw():
+        out.copy_(torch.randn(out.shape, device="cuda", generator=gen))
+        gate.copy_(2 * torch.randn(gate.shape, device="cuda", generator=gen))
+
+    def expected():
+        plain, _ = _gathered_reference(
+            out, masked, rank, world, hl, True, torch.float32
+        )
+        return plain * torch.sigmoid(gate.float()).view(tokens, hl, dim)
+
+    draw()
+    got = dcp_lse_combine(ws, out, lse, row_counts=row_counts, gate=gate)
+    torch.cuda.synchronize()
+    _assert_rounded_once(got, expected())
+    again = dcp_lse_combine(
+        ws, out, lse, row_counts=row_counts, gate=gate.view(tokens, hl, dim)
+    )
+    torch.testing.assert_close(again, got, rtol=0, atol=0)
+    # A head stride other than dim: each head's gate followed by another dim values.
+    per_head = torch.empty(tokens, hl, 2 * dim, device="cuda", dtype=torch.bfloat16)[
+        ..., :dim
+    ]
+    per_head.copy_(gate.view(tokens, hl, dim))
+    again = dcp_lse_combine(ws, out, lse, row_counts=row_counts, gate=per_head)
+    torch.testing.assert_close(again, got, rtol=0, atol=0)
+    # Rows with nothing to combine stay 0 even under a NaN gate.
+    nan_gate = gate.clone()
+    nan_gate[dead] = float("nan")
+    again = dcp_lse_combine(ws, out, lse, row_counts=row_counts, gate=nan_gate)
+    assert bool((again[dead] == 0).all()), "a row masked on every rank is not 0"
+    torch.testing.assert_close(again[~dead], got[~dead], rtol=0, atol=0)
+    plain = dcp_lse_combine(ws, out, lse, row_counts=row_counts)
+    exp, _ = _gathered_reference(out, masked, rank, world, hl, True)
+    torch.testing.assert_close(plain.float(), exp.float(), rtol=1e-2, atol=1e-2)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = dcp_lse_combine(ws, out, lse, row_counts=row_counts, gate=gate)
+    for _ in range(2):
+        draw()
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_rounded_once(captured, expected())
+    del graph
+    every_other = torch.empty(
+        tokens, 2 * hl * dim, device="cuda", dtype=torch.bfloat16
+    )[:, ::2]
+    for bad, why in (
+        (gate.float(), "bf16"),
+        (wide, "[tokens, heads * dim]"),
+        # the right shapes, but stride(-1) 2: only the dense-last-dim checks reject them
+        (every_other, "dense last dimension"),
+        (every_other.view(tokens, hl, dim), "dense last dimension"),
+        (wide[:, 1 : hl * dim + 1], "32-bit"),
+    ):
+        try:
+            dcp_lse_combine(ws, out, lse, gate=bad)
+        except ValueError as error:
+            assert why in str(error), error
+        else:
+            raise AssertionError(f"a gate that is not {why} must be rejected")
+    _assert_rearmed(ws, group)
+    ws.close()
 
 
 def worker(rank, world, tokens):
@@ -135,6 +249,7 @@ def worker(rank, world, tokens):
                     assert "output device" in str(error)
                 else:
                     raise AssertionError("CPU row_counts must be rejected")
+            _assert_rearmed(cws, group)
             cws.close()
 
         dim = 512
@@ -243,6 +358,126 @@ def worker(rank, world, tokens):
             raise AssertionError("BF16 dim 576 gather must be rejected")
         bad_gws.close()
 
+        # Payloads equal to the sentinel (a 0xFFFF bf16 half, an all-ones fp32
+        # LSE) must still land. The debug build turns a lost one into a timeout.
+        nan_ws = CombineWorkspace(
+            group, torch.device("cuda"), hl, 128, max_tokens, debug=True
+        )
+        nan_out = torch.randn(
+            tokens, world * hl, 128, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        nan_lse = torch.randn(
+            tokens, world * hl, device="cuda", dtype=torch.float32, generator=gen
+        )
+        nan_out.view(torch.int16)[0, :, 3] = -1
+        nan_out.view(torch.int16)[tokens - 1, ::2, 64:66] = -1
+        nan_lse.view(torch.int32)[tokens // 2, rank::world] = -1
+        for _ in range(3):
+            got = dcp_lse_combine(nan_ws, nan_out, nan_lse)
+            torch.cuda.synchronize()
+            exp, _ = _gathered_reference(nan_out, nan_lse, rank, world, hl, True)
+            torch.testing.assert_close(
+                got.float(), exp.float(), rtol=1e-2, atol=1e-2, equal_nan=True
+            )
+        _assert_rearmed(nan_ws, group)
+        nan_ws.close()
+
+        # One build serves every token count with the same tile, eager and in
+        # graphs replayed in any order, and leaves its mailbox all sentinel.
+        runtime_ws = CombineWorkspace(group, torch.device("cuda"), hl, 128, max_tokens)
+        counts = sorted({1, max(1, tokens // 3), tokens})
+        inputs = {
+            count: (
+                torch.randn(
+                    count,
+                    world * hl,
+                    128,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=gen,
+                ),
+                torch.randn(
+                    count,
+                    world * hl,
+                    device="cuda",
+                    dtype=torch.float32,
+                    generator=gen,
+                ),
+            )
+            for count in counts
+        }
+        expected = {
+            count: _gathered_reference(*inputs[count], rank, world, hl, True)[0]
+            for count in counts
+        }
+        for count in counts + counts[::-1]:
+            got = dcp_lse_combine(runtime_ws, *inputs[count])
+            torch.testing.assert_close(got, expected[count], rtol=1e-2, atol=1e-2)
+        # Once each build has run, an eager call reuses its compiled handle and
+        # does not trace the kernel again (a trace costs tens of ms on the host).
+        traces = []
+        trace = JitFunction._trace
+
+        def counted_trace(*a, **k):
+            traces.append(1)
+            return trace(*a, **k)
+
+        JitFunction._trace = counted_trace
+        try:
+            for count in counts:
+                got = dcp_lse_combine(runtime_ws, *inputs[count])
+                torch.testing.assert_close(got, expected[count], rtol=1e-2, atol=1e-2)
+        finally:
+            JitFunction._trace = trace
+        assert not traces, f"{len(traces)} eager combines traced the kernel again"
+        graphs, results = {}, {}
+        for count in counts:
+            graphs[count] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[count]):
+                results[count] = dcp_lse_combine(runtime_ws, *inputs[count])
+        for count in counts * 2 + counts[::-1]:
+            graphs[count].replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                results[count], expected[count], rtol=1e-2, atol=1e-2
+            )
+        _assert_rearmed(runtime_ws, group)
+
+        # Rank skew: one rank, the same on all of them, sleeps before each launch
+        # while its peers run ahead into the next parity. The debug build turns a
+        # rearm that a peer's next write overtook into a timeout, not a hang.
+        skew = random.Random(tokens)
+        skew_ws = CombineWorkspace(
+            group, torch.device("cuda"), hl, 128, max_tokens, debug=True
+        )
+        skew_in = inputs[counts[-1]]
+        for _ in range(8):
+            # Draw on every rank so all of them stay on the same sequence.
+            sleeper, cycles = skew.randrange(world), skew.choice((200_000, 2_000_000))
+            if rank == sleeper:
+                torch.cuda._sleep(cycles)
+            got = dcp_lse_combine(skew_ws, *skew_in)
+            torch.testing.assert_close(got, expected[counts[-1]], rtol=1e-2, atol=1e-2)
+        _assert_rearmed(skew_ws, group)
+        skew_ws.close()
+        for _ in range(8):
+            count = skew.choice(counts)
+            # Draw on every rank so all of them stay on the same sequence.
+            sleeper, cycles = skew.randrange(world), skew.choice((200_000, 2_000_000))
+            if rank == sleeper:
+                torch.cuda._sleep(cycles)
+            graphs[count].replay()
+        torch.cuda.synchronize()
+        for count in counts:
+            graphs[count].replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                results[count], expected[count], rtol=1e-2, atol=1e-2
+            )
+        _assert_rearmed(runtime_ws, group)
+        del graphs
+        runtime_ws.close()
+
         graph_ws = CombineWorkspace(
             group, torch.device("cuda"), hl, 128, max_tokens, debug=True
         )
@@ -320,6 +555,31 @@ def worker(rank, world, tokens):
                 raise AssertionError("timeout with an empty rank mask must raise")
         dist.barrier(group=group.cpu_group)
         ahead_ws.close()
+
+        # One rank failing to allocate must fail every rank at once, not leave
+        # the others waiting in the handle broadcast.
+        alloc = IpcHeap.__dict__["alloc_uncached"]
+
+        def failing_alloc(nbytes):
+            raise RuntimeError("hipExtMallocWithFlags failed: out of memory")
+
+        if rank == 1:
+            IpcHeap.alloc_uncached = staticmethod(failing_alloc)
+        start = time.monotonic()
+        try:
+            CombineWorkspace(group, torch.device("cuda"), hl, 128, max_tokens)
+        except RuntimeError as error:
+            side = "this" if rank == 1 else "another"
+            assert f"allocation failed on {side}" in str(error), error
+            assert time.monotonic() - start < 10
+        else:
+            raise AssertionError("a failed allocation on one rank must raise")
+        finally:
+            IpcHeap.alloc_uncached = alloc
+        dist.barrier(group=group.cpu_group)
+
+        for dim in (128, 512):
+            _check_gated_combine(group, hl, dim, tokens, max_tokens, row_counts, gen)
 
         if rank == 0:
             print("DCP_MAILBOX OK", flush=True)
