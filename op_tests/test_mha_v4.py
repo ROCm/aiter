@@ -4131,22 +4131,50 @@ _CAUSAL_SHAPES = [
 ]
 _MX_CAUSAL_ROW_COSINE = 0.8
 _MX_CAUSAL_LSE_NATS = 2.0
-# (head dimension, recipe) of every dense causal row.
+# gfx942's (row cosine, LSE nats) bounds: each recipe's dense error on these operands, with margin.
+_GFX942_CAUSAL_BOUNDS = {
+    "bf16": (0.999, 0.01),
+    "bf16fp8": (0.99, 0.1),
+    "fp8": (0.99, 0.5),
+    "i8fp8": (0.99, 0.2),
+}
+# (head dimension, recipe) of every dense causal row of this GPU.
 _CAUSAL_ROWS = [
-    *(
-        param(256, recipe, id=f"hd256-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8")
-    ),
-    *(
-        param(128, recipe, id=f"hd128-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
-    ),
+    param(head_dim, recipe, id=f"hd{head_dim}-{recipe}")
+    for head_dim, recipes in (
+        [(128, ("bf16", "bf16fp8", "fp8", "i8fp8"))]
+        if get_gfx() == "gfx942"
+        else [
+            (256, ("mxfp4", "mxfp6", "mxfp8")),
+            (128, ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")),
+        ]
+    )
+    for recipe in recipes
 ]
+
+
+def _causal_cases():
+    for row in _CAUSAL_ROWS:
+        head_dim, recipe = row.values
+        for shape in _CAUSAL_SHAPES:
+            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
+            skip = (
+                get_gfx() == "gfx942"
+                and recipe in ("fp8", "i8fp8")
+                and len(set(shape.values[0])) > 1
+            )
+            yield param(
+                head_dim, recipe, *shape.values, skip=skip, id=f"{row.id}-{shape.id}"
+            )
 
 
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    if recipe == "bf16fp8":
+        return (AttentionFormat.BF16, AttentionFormat.BF16, fp8), {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
@@ -4154,11 +4182,17 @@ def _causal_recipe_args(recipe):
     return _mx_recipe_args(recipe)
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
-@parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
-@parametrize(("lengths", "sequence_q", "heads_q", "heads_kv"), _CAUSAL_SHAPES)
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
+@parametrize(
+    ("head_dim", "recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
+    list(_causal_cases()),
+)
 @parametrize("block", [1, 100])
-@parametrize("kv_splits", [1, 3])
+# gfx942 only: 8 slices leave the first Q tile's slices one KV tile each.
+@parametrize(
+    "kv_splits",
+    [1, 3, *(param(n, skip=get_gfx() != "gfx942") for n in (8, "auto"))],
+)
 def test_mha_v4_causal_matches_attention(
     head_dim, recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
 ):
@@ -4190,14 +4224,19 @@ def test_mha_v4_causal_matches_attention(
     blind = borders == 0
     assert not out[blind].any(), "a query that sees no key must output 0"
     assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
+    min_cosine, max_lse = (
+        _GFX942_CAUSAL_BOUNDS[recipe]
+        if get_gfx() == "gfx942"
+        else (_MX_CAUSAL_ROW_COSINE, _MX_CAUSAL_LSE_NATS)
+    )
     cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
     worst = cosine[~blind].min().item()
-    assert worst > _MX_CAUSAL_ROW_COSINE, f"worst row cosine {worst:.4f}"
+    assert worst > min_cosine, f"worst row cosine {worst:.4f}"
     error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
-    assert error < _MX_CAUSAL_LSE_NATS, f"LSE off by {error:.3f} nats"
+    assert error < max_lse, f"LSE off by {error:.3f} nats"
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_block_past_the_keys_is_dense(head_dim, recipe):
     """A block holding every key hides none, so the causal row must give the dense one's
@@ -4216,7 +4255,7 @@ def test_mha_v4_causal_block_past_the_keys_is_dense(head_dim, recipe):
     assert torch.equal(dense, causal)
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_compile_parity(head_dim, recipe):
     torch._dynamo.reset()
@@ -4226,122 +4265,6 @@ def test_mha_v4_causal_compile_parity(head_dim, recipe):
     v = torch.randn_like(q)
     formats, scale_modes = _causal_recipe_args(recipe)
     kwargs = {"causal": True, "causal_block": 100, "return_lse": True, **scale_modes}
-
-    for kv_splits in (1, 2, "auto"):
-        eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
-        compiled = torch.compile(mha_v4, fullgraph=True)(
-            q, k, v, *formats, kv_splits=kv_splits, **kwargs
-        )
-        torch.cuda.synchronize()
-
-        assert torch.equal(eager[0], compiled[0])
-        assert torch.equal(eager[1], compiled[1])
-
-
-# The gfx942 hd128 causal rows: (Q and K format, V format), and each one's bounds against FP32
-# attention, the error its dense row has on these operands with some margin.
-_HD128_CAUSAL_RECIPES = {
-    "bf16": (AttentionFormat.BF16, AttentionFormat.BF16),
-    "bf16fp8": (AttentionFormat.BF16, native_fp8_format()),
-    "fp8": (native_fp8_format(), native_fp8_format()),
-    "i8fp8": (AttentionFormat.INT8, native_fp8_format()),
-}
-_HD128_CAUSAL_BOUNDS = {
-    "bf16": (0.999, 0.01),
-    "bf16fp8": (0.99, 0.1),
-    "fp8": (0.99, 0.5),
-    "i8fp8": (0.99, 0.2),
-}
-
-
-def _hd128_causal_cases():
-    for recipe, (qk, v) in _HD128_CAUSAL_RECIPES.items():
-        for shape in _CAUSAL_SHAPES:
-            lengths = shape.values[0]
-            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
-            if len(set(lengths)) > 1 and qk != AttentionFormat.BF16:
-                continue
-            yield param(recipe, *shape.values, id=f"{recipe}-{shape.id}")
-
-
-@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
-@parametrize(
-    ("recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
-    list(_hd128_causal_cases()),
-)
-@parametrize("block", [1, 100])
-# 8 slices leave the first Q tile's slices one KV tile each.
-@parametrize("kv_splits", [1, 3, 8, "auto"])
-def test_mha_v4_hd128_causal_matches_attention(
-    recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
-):
-    borders = _causal_borders(sequence_q, lengths, block)
-    q, k, v = _causal_operands(
-        borders, max(lengths), heads_q, heads_kv, seed=61, head_dim=128
-    )
-    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
-    seqlens_k = None
-    if len(set(lengths)) > 1:
-        seqlens_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
-
-    out, lse = mha_v4(
-        q,
-        k,
-        v,
-        qk_format,
-        qk_format,
-        v_format,
-        causal=True,
-        causal_block=block,
-        kv_splits=kv_splits,
-        seqlens_k=seqlens_k,
-        return_lse=True,
-    )
-    torch.cuda.synchronize()
-
-    borders = borders.cuda()
-    reference, reference_lse = _causal_reference(q, k, v, borders)
-    blind = borders == 0
-    assert not out[blind].any(), "a query that sees no key must output 0"
-    assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
-    min_cosine, max_lse = _HD128_CAUSAL_BOUNDS[recipe]
-    cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
-    worst = cosine[~blind].min().item()
-    assert worst > min_cosine, f"worst row cosine {worst:.4f}"
-    error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
-    assert error < max_lse, f"LSE off by {error:.3f} nats"
-
-
-@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
-@parametrize("recipe", list(_HD128_CAUSAL_RECIPES))
-def test_mha_v4_hd128_causal_block_past_the_keys_is_dense(recipe):
-    """A block holding every key hides none, so the causal row must give the dense one's
-    answer: the two objects share every phase but the mask."""
-    torch.manual_seed(62)
-    q = torch.randn((2, 600, 4, 128), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn((2, 1000, 2, 128), device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
-    formats = (qk_format, qk_format, v_format)
-
-    dense = mha_v4(q, k, v, *formats)
-    causal = mha_v4(q, k, v, *formats, causal=True, causal_block=1024)
-    torch.cuda.synchronize()
-
-    assert torch.equal(dense, causal)
-
-
-@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
-@parametrize("recipe", list(_HD128_CAUSAL_RECIPES))
-def test_mha_v4_hd128_causal_compile_parity(recipe):
-    torch._dynamo.reset()
-    torch.manual_seed(63)
-    q = torch.randn((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn_like(q)
-    v = torch.randn_like(q)
-    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
-    formats = (qk_format, qk_format, v_format)
-    kwargs = {"causal": True, "causal_block": 100, "return_lse": True}
 
     for kv_splits in (1, 2, "auto"):
         eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
