@@ -3,13 +3,17 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Self-test aiter_build_input_hash.py on a small repository.
 
-The hash must change with every input of the compiled modules and stay the
-same for code they do not depend on (FlyDSL Python, tests, docs).
+The hash must change with every tracked file outside EXCLUDED, with C/C++
+sources and with modules the prebuild imports anywhere, and stay the same for
+the excluded code (FlyDSL/Triton Python, tests, docs, CI configuration).
+--check-reads must reject a read of a tracked file that is not hashed.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,11 +47,22 @@ FILES = {
     ),
     "csrc/kernel.cu": "int k;\n",
     "csrc/gen/gen_instances.py": "from chip_info import x\nfrom helper import h\n",
-    "csrc/gen/helper.py": "from aiter.utility.genhelp import g\n",
+    "csrc/gen/helper.py": "from aiter.utility.genhelp import g\nimport aiter.ops.triton.used\n",
+    "aiter/ops/triton/__init__.py": "",
+    "aiter/ops/triton/used.py": "u = 1\n",
+    "aiter/ops/triton/other.py": "t = 1\n",
+    "aiter/ops/flydsl/kernel.h": "int h;\n",
+    "aiter/moev2/m.py": "",
+    "aiter/new_dir/new.py": "",
+    ".github/workflows/w.yaml": "",
+    ".github/scripts/s.sh": "",
+    "README.md": "",
     "csrc/tune/tune.py": "from aiter.utility.tuner import t\n",
     "aiter/ops/moe_nvfp4_common.py": "c = 1\n",
     "aiter/ops/moe_nvfp4_dispatch.py": "from .moe_nvfp4_common import c\n",
-    "aiter/ops/other_op.py": "o = 1\n",
+    "aiter/ops/other_op.py": "o = 1\n\ndef f():\n    from aiter.ops.flydsl import lazy\n",
+    "aiter/ops/flydsl/lazy.py": "",
+    "aiter/aot/flydsl/other.py": "",
     "hsa/codegen.py": "",
     "op_tests/test_x.py": "",
     "tests/test_y.py": "",
@@ -56,13 +71,23 @@ FILES = {
 
 # path -> whether editing it must change the hash
 CASES = {
-    "aiter/ops/flydsl/fly.py": False,
-    "aiter/aot/flydsl/common.py": False,
-    "aiter/utility/tuner.py": False,
+    "aiter/ops/flydsl/lazy.py": False,
+    "aiter/aot/flydsl/other.py": False,
+    "aiter/ops/triton/other.py": False,
+    "aiter/moev2/m.py": False,
     "op_tests/test_x.py": False,
     "tests/test_y.py": False,
     "docs/a.md": False,
-    "aiter/ops/other_op.py": False,
+    ".github/workflows/w.yaml": False,
+    "README.md": False,
+    "aiter/ops/triton/used.py": True,
+    "aiter/ops/flydsl/fly.py": True,
+    "aiter/aot/flydsl/common.py": True,
+    "aiter/ops/flydsl/kernel.h": True,
+    "aiter/ops/other_op.py": True,
+    "aiter/utility/tuner.py": True,
+    "aiter/new_dir/new.py": True,
+    ".github/scripts/s.sh": True,
     "csrc/kernel.cu": True,
     "aiter/ops/moe_nvfp4_common.py": True,
     "aiter/ops/moe_nvfp4_dispatch.py": True,
@@ -107,6 +132,86 @@ def commit(repo: Path, path: str, text: str) -> None:
     git(repo, "commit", "-qm", path)
 
 
+def check_reads(repo: Path, tmp: Path) -> None:
+    logs = tmp / "reads"
+
+    def check(*paths: str) -> int:
+        shutil.rmtree(logs, ignore_errors=True)
+        logs.mkdir()
+        (logs / "1.log").write_text("".join(f"{repo / p}\n" for p in paths))
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--repo",
+                str(repo),
+                "--check-reads",
+                str(logs),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+
+    expected = ("aiter/jit/core.py", "aiter/jit/optCompilerConfig.json")
+    if (
+        check(*expected, "csrc/kernel.cu", "aiter/ops/triton/used.py", "/etc/hostname")
+        != 0
+    ):
+        raise AssertionError("reads of hashed files were rejected")
+    if check(*expected, "aiter/ops/triton/other.py") == 0:
+        raise AssertionError("a read of an excluded file was not rejected")
+    if check("csrc/kernel.cu") == 0:
+        raise AssertionError("an incomplete read log was not rejected")
+
+    # The audit itself: imports, reads from threads and from a child process
+    # are logged; writes and files outside the root are not.
+    shutil.rmtree(logs, ignore_errors=True)
+    logs.mkdir()
+    child = (
+        f"import aiter_build_read_audit; open({str(repo / 'hsa/codegen.py')!r}).read()"
+    )
+    code = (
+        "import sys, threading, subprocess\n"
+        f"sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+        "import aiter_build_read_audit\n"
+        f"sys.path.insert(0, {str(repo)!r})\n"
+        "import aiter.ops.enum\n"
+        f"t = threading.Thread(target=lambda: open({str(repo / 'csrc/kernel.cu')!r}).read())\n"
+        "t.start(); t.join()\n"
+        f"open({str(repo / 'tests/written.txt')!r}, 'w').close()\n"
+        f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
+    )
+    env = dict(
+        os.environ,
+        AITER_CI_READ_LOG=str(logs),
+        AITER_CI_READ_ROOT=str(repo),
+        PYTHONPATH=str(SCRIPT.parent),
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        check=True,
+        cwd=tmp,
+    )
+    got = {
+        Path(line).resolve().relative_to(repo.resolve()).as_posix()
+        for log in logs.glob("*.log")
+        for line in log.read_text().splitlines()
+    }
+    for want in (
+        "aiter/ops/enum.py",
+        "aiter/__init__.py",
+        "csrc/kernel.cu",
+        "hsa/codegen.py",
+    ):
+        if want not in got:
+            raise AssertionError(f"the audit did not log {want}: {sorted(got)}")
+    if "tests/written.txt" in got:
+        raise AssertionError("the audit logged a write")
+    (repo / "tests/written.txt").unlink()
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -149,6 +254,7 @@ def main() -> int:
         (repo / "tests/scratch.py").write_text("")
         if run(repo, env).returncode != 0:
             raise AssertionError("an untracked non-input was rejected")
+        check_reads(repo, Path(tmp))
     print("aiter_build_input_hash selftest passed")
     return 0
 

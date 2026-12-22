@@ -499,6 +499,7 @@ jobs:
             -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
             -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
+            -e AITER_CI_AUDIT_READS=1 \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -v "${WORKSPACE}:/workspace" \
@@ -639,6 +640,17 @@ jobs:
               raise SystemExit(0)
           if reused:
               print("The build container matches the hashed one.")
+              raise SystemExit(0)
+          # The full build logged the repository files it read; all must be
+          # hashed (aiter_build_input_hash.py --check-reads).
+          if not Path(".aiter-build-reads.ok").is_file():
+              log = Path(".aiter-build-reads.txt")
+              detail = log.read_text().strip() if log.is_file() else "no read log"
+              print(
+                  "::warning::The build read files that are not build inputs, or the"
+                  " read log is missing. Not recording this wheel's build inputs."
+              )
+              print(detail)
               raise SystemExit(0)
 
           inputs = json.loads(Path(".aiter-build-input.json").read_text())
