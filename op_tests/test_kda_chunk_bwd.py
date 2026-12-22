@@ -657,13 +657,22 @@ def test_chunk_bwd_contract_fwd_intermediates(varlen):
 @needs_flydsl
 @pytest.mark.parametrize(
     "route,lengths",
-    [("1", [1300, 3700]), ("1", [5000]), ("", [16384]), ("", [21000, 3000])],
+    [
+        ("1", [1300, 3700]),
+        ("1", [5000]),
+        ("1", [2000, 900, 1500]),
+        ("", [16384]),
+        ("", [21000, 3000]),
+        ("", [20000, 3000, 1500]),
+    ],
 )
 def test_flydsl_backward_dhu_affine(monkeypatch, route, lengths):
     """The segmented dhu (forced, ``AITER_KDA_BWD_DHU_AFFINE=1``, and by the
     auto rule on long sequences) matches the serial walk on a training call
     (H 12, ``fwd_intermediates`` and ``fwd_state``). A slow gate keeps dh
     alive across the slot boundaries."""
+    if not route and fb._num_cus(torch.device("cuda")) < 256:
+        pytest.skip("the auto rule routes only on >= 256 CUs")
     T = sum(lengths)
     x, _ = _inputs(1, T, 12, 12, 128, 128, False, "none", precomputed_gate=False)
     x["A_log"], x["dt_bias"] = x["A_log"].abs() + 1, x["dt_bias"] - 4

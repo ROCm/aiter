@@ -371,7 +371,7 @@ _DHU_AFFINE = os.environ.get("AITER_KDA_BWD_DHU_AFFINE", "")
 # Longest sequence (chunks) from which the segmented dhu walks, by sequence
 # count; shorter, the serial walk does (both are launched, see
 # ``compile_dhu_affine``).
-_DHU_AFFINE_MIN_NT = {1: 192, 2: 320}
+_DHU_AFFINE_MIN_NT = {1: 192, 2: 320, 3: 304}
 _DHU_AFFINE_BV = 64
 
 
@@ -387,18 +387,22 @@ def dhu_affine_slots(N, NT, H, device):
     passes ~20K tokens (kernel trace, MI355X, H12, dhu us serial ->
     segmented: [21.8K, 10.9K] 612 -> 526, [28.8K, 3.9K] 786 -> 549, [32.5K,
     256] 871 -> 608, [17.8K, 15K] 521 -> 544, 2 x 16K 483 -> 575), with one
-    from ~12K (16K 437 -> 321, 32K 876 -> 571). The longest length is on the
-    device only: the host picks the route by the sequence count (``N <=
-    2``) and launches both the serial walk and the segmented pair; the
-    kernels check the length (``_DHU_AFFINE_MIN_NT``) and one of them exits
-    at once (a few us). ``min_nt`` 0 (forced) launches the pair only. No
-    host reads, so a captured call replays the same way. The caller routes
+    from ~12K (16K 437 -> 321, 32K 876 -> 571), with three from ~19.5K
+    against the skew kernel ([25.2K, 5.8K, 1.6K] 750 -> 606, [20.8K, 8.6K,
+    3.4K] 634 -> 593, [19.8K, 7.1K, 5.8K] 610 -> 570, [18.8K, 13.8K, 128]
+    580 -> 670); four sequences (at most ~15K here) always lose. The longest
+    length is on the device only: the host picks the route by the sequence
+    count (``N <= 3``) and launches both the serial walk (or the skew
+    kernel) and the segmented pair; the kernels check the length
+    (``_DHU_AFFINE_MIN_NT``) and one of them exits at once (a few us).
+    ``min_nt`` 0 (forced) launches the pair only. No host reads, so a
+    captured call replays the same way. The caller routes
     only training calls (``fwd_state`` given, so no concurrent fwd_h) without
     initial state or ``dht`` and outside the wave-column dhu; forcing does
     not widen that. Entry dh crosses a slot boundary in bf16 (``A`` and the
     carried dh enter the MFMA in bf16), as on the forward affine route.
     """
-    if _DHU_AFFINE == "0" or N > 2 or H != 12 or NT < 2:
+    if _DHU_AFFINE == "0" or N > 3 or H != 12 or NT < 2:
         return 0, 0, 0
     if _DHU_AFFINE != "1" and _num_cus(device) < 256:
         return 0, 0, 0
@@ -1261,8 +1265,9 @@ def chunk_kda_bwd_flydsl_full(
             and not state_v_first
             and kg.dtype == v.dtype == torch.bfloat16
             and (N + 1) * H * (V // dhu_bv) <= _num_cus(dev)
+            and not (aff_p and not aff_nt)
         ):
-            dhu_launch = compile_dhu_mfma_skew(N)
+            dhu_launch = compile_dhu_mfma_skew(N, aff_nt)
         else:
             dhu_args = (
                 H,

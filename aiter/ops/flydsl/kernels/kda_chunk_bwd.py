@@ -2606,6 +2606,10 @@ def compile_dhu_mfma(
                 return k_base + st_row[e], st_col[e]
             return 64 * (e // NC) + st_row[e % NC], st_col[e % NC]
 
+        # Cells come in fours: rows 4 * (lane // 16) + p of one column
+        # (_Mma's 16x16 C layout).
+        vec_dh = seg in ("a", "b") and not teams
+
         init = []
         for e in range_constexpr(NE):
             if const_expr(use_final_state_gradient):
@@ -2903,11 +2907,22 @@ def compile_dhu_mfma(
             t0, nvalid = _chunk(it, T_loc)
             gpu.barrier()
             dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
-            for e in range_constexpr(NE):
-                kk, cc = cell(e)
-                if const_expr(seg in ("", "r")):
-                    stg(dh_v, kk * V + v0 + cc, st[e], KN)
-                lds_st(s_dhT, cc * LDK + kk, st[e], BF)
+            if const_expr(vec_dh):
+                # The maps store no dh: each 4 cells (rows kk .. kk + 3 of one
+                # column) go to dh^T in one b64 write.
+                for g4 in range_constexpr(NE // 4):
+                    kk, cc = cell(4 * g4)
+                    _lds_st_bf16(
+                        s_dhT,
+                        cc * LDK + kk,
+                        [fx.Float32(st[4 * g4 + p]).to(BF) for p in range(4)],
+                    )
+            else:
+                for e in range_constexpr(NE):
+                    kk, cc = cell(e)
+                    if const_expr(seg in ("", "r")):
+                        stg(dh_v, kk * V + v0 + cc, st[e], KN)
+                    lds_st(s_dhT, cc * LDK + kk, st[e], BF)
             pf = st[NE:]
             tile_store(pf[0:NVT], it, s_kg, LDQ, False)
             if const_expr(use_q):
@@ -3112,11 +3127,13 @@ def _dhu_column_task(cu, n, pid):
 
 
 @functools.cache
-def compile_dhu_mfma_skew(n: int):
+def compile_dhu_mfma_skew(n: int, yield_nt: int = 0):
     """H12 saved-state training: split only the critical chain along V.
 
     One fixed-size grid for each N, including graph replays that change
     sequence lengths. No workgroup produces a state for another workgroup.
+    ``yield_nt``: no workgroup walks where ``_affine_on(co, n, yield_nt)``
+    (``compile_dhu_affine`` does), as ``compile_dhu_mfma``'s.
     """
     assert n in (3, 4)
     bf = torch.bfloat16
@@ -3154,6 +3171,10 @@ def compile_dhu_mfma_skew(n: int):
         limit, active, narrow_id, wide_id, span = _dhu_column_task(
             _flat(cu, None), n, pid
         )
+        if const_expr(yield_nt > 0):
+            off = _affine_on(_flat(co, None), n, yield_nt)
+            limit = _sel(off, fx.Int32(0), limit)
+            active = _sel(off, fx.Int32(0), active)
         lds = fx.SharedAllocator().allocate(Smem)
         if pid < limit:
             walk16(
