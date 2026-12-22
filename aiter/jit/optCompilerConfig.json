@@ -57,7 +57,8 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "'-ffast-math'",
-            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'"
+            "'-DCK_TILE_USE_BUFFER_ADDRESSING_BUILTIN=0'",
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -472,6 +473,7 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/opus_gemm_pybind.cu'",
             "f'{AITER_CSRC_DIR}/opus_gemm/opus_gemm.cu'",
+            "f'{AITER_CSRC_DIR}/opus_gemm/opus_gemm_grouped.cu'",
             "f'{AITER_CSRC_DIR}/opus_gemm/opus_bmm.cu'"
         ],
         "flags_extra_cc": [],
@@ -1079,23 +1081,6 @@
         ],
         "verbose": "False",
         "torch_exclude": "True",
-        "blob_gen_cmd": "''"
-    },
-    "module_smoothquant": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/py_itfs_ck/smoothquant_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/pybind/smoothquant_pybind.cu'",
-            "f'{CK_DIR}/example/ck_tile/12_smoothquant/instances'",
-            "f'{CK_DIR}/example/ck_tile/14_moe_smoothquant/instances'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{CK_DIR}/example/ck_tile/12_smoothquant'",
-            "f'{CK_DIR}/example/ck_tile/14_moe_smoothquant'"
-        ],
-        "verbose": "False",
         "blob_gen_cmd": "''"
     },
     "module_msa_sparse_attention": {
@@ -2504,6 +2489,19 @@
             "'-fno-slp-vectorize'",
             "'-mllvm -disable-machine-sink'"
         ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_fused_moe_router": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_moe_router_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_moe_router.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
