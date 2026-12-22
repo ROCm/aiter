@@ -286,10 +286,10 @@ def make_a_loader(
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
                              ``load`` applies the SAME swizzle on the read. gemm1 is
                              linear -- its DMA source is already conflict-free.
-      * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
-                             ``A_SLOT_BYTES`` and the per-call ``slot`` it selects the
-                             double-buffer ping/pong slot. None (gemm2) omits the term
-                             entirely -- stage2 has a single, unslotted A region.
+      * ``k_grp_base_bytes`` base of this wave's k_wave group (gemm1, and gemm2 with
+                             k_wave > 1). Combined with ``A_SLOT_BYTES`` and the
+                             per-call ``slot`` it selects the double-buffer ping/pong
+                             slot. None (k_wave = 1 in gemm2) omits the term.
       * ``a_load_threads``   threads cooperating on one tile (< 256 when k_wave > 1
                              splits the block into per-k-group loader sets).
       * ``dma_via_vgpr``     gfx942 staging fallback, see below.

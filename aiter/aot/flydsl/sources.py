@@ -115,7 +115,9 @@ _MX_MOE = (
     "kernels/layout_utils.py",
     "kernels/mfma_epilogues.py",
     "kernels/mfma_preshuffle_pipeline.py",
+    "kernels/quant_utils.py",
     "moe_common.py",
+    "../../utility/mx_types.py",
 )
 _GFX1250_GEMM = (
     "kernels/act.py",

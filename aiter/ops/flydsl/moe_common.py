@@ -70,7 +70,9 @@ class GateMode(str, Enum):
     MOCK_GATE_ONLY: Single B-tile stream over full [0, 2*inter_dim), simulates
                     gate-only by doubling grid X on top of SEPARATED layout.
                     Requires split-K (k_batch>1).  NOT true gate-only.
-    GATE_ONLY:      Reserved for future true gate-only implementation.
+    GATE_ONLY:      True gate-only stage1: W1 is [E, inter_dim, model_dim] (no up
+                    half), one B stream over [0, inter_dim); the activation is
+                    act(gate) alone (act="relu2": relu(gate)^2). a16w4 kernel only.
     INTERLEAVE:     Weight rows interleave gate/up (gate[0], up[0], gate[1], ...).
                     pack_N=2 routes even/odd N subtiles.  NOT tied to split-K.
     """
