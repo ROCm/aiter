@@ -137,7 +137,9 @@ def plan_split(kc):
             total = fx.Int32(live.select(total, fx.Int32(0)))
             load = load + tiles(total)
             ekey = fx.Int32(
-                live.select((total << fx.Int32(8)) + fx.Int32(EPR - 1) - expert, fx.Int32(0))
+                live.select(
+                    (total << fx.Int32(8)) + fx.Int32(EPR - 1) - expert, fx.Int32(0)
+                )
             )
             key = maximum(key, ekey)
         for j in range_constexpr(5):
@@ -206,9 +208,7 @@ def plan_split(kc):
         veto = veto | _uniform(ld(counts + fx.Int32((EPR + 1 + s) * 4)))
     if const_expr(kc.SPLIT_EPLB):
         active = (
-            (veto == fx.Int32(0))
-            & (peak + margin <= hi)
-            & (hi * fx.Int32(128) <= cap)
+            (veto == fx.Int32(0)) & (peak + margin <= hi) & (hi * fx.Int32(128) <= cap)
         )
     else:
         active = fx.Int32(0) != fx.Int32(0)
@@ -662,7 +662,7 @@ def produce(kc, n_mine, n_routes):
                 c_ = fx.Int32(comm_ops.load_i32_lds(fx.Int64(l_rc + e_ * fx.Int32(4))))
                 cnts.append(fx.Int32((e_ < fx.Int32(PLAN_EPR)).select(c_, fx.Int32(0))))
             lead_plan_lds(cnts)
-            if const_expr(SPLIT):  # noqa: SIM102 - preserve DSL staging
+            if const_expr(SPLIT):
                 # Replica word EPR+1 is padding and excluded from the scan.
                 cmd_e = EPR + 1
                 if lane == fx.Int32(cmd_e % WAVE):
