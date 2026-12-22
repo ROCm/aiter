@@ -1,0 +1,11 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_1": {
+        "BLOCK_SIZE_N": 2,
+        "NUM_KSPLIT": 1,
+        "num_warps": 2,
+        "num_stages": 1,
+        "waves_per_eu": 0,
+        "reduce_num_warps": 8
+    }
+}

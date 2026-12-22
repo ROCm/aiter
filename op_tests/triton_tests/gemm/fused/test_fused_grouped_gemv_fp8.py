@@ -60,9 +60,10 @@ def test_grouped_gemv_fp8_dense(groups, n, k):
 
 
 @pytest.mark.parametrize("case", ["zero", "split", "rounding", "dense"])
-def test_grouped_gemv_fp8_exact(case):
+@pytest.mark.parametrize("groups", [2, 3])
+def test_grouped_gemv_fp8_exact(case, groups):
     generator = torch.Generator(device="cuda").manual_seed(42)
-    x, weight = generate_grouped_gemv_inputs(generator)
+    x, weight = generate_grouped_gemv_inputs(generator, groups=groups)
     if case == "zero":
         x.zero_()
     elif case == "dense":

@@ -30,11 +30,12 @@ def _validate_config(config, n, k, width):
     block_n, splits = config["BLOCK_SIZE_N"], config["NUM_KSPLIT"]
     if n % block_n or k % splits:
         raise ValueError("BLOCK_SIZE_N and NUM_KSPLIT must divide N and K")
-    block_k = triton.next_power_of_2(k // splits)
+    split_k = compute_splitk_params({"NUM_KSPLIT": splits}, k)["SPLITK_BLOCK_SIZE"]
+    block_k = triton.next_power_of_2(split_k)
     block_width = triton.next_power_of_2(width)
     if max(block_n * block_k, splits * block_width) > TRITON_MAX_TENSOR_NUMEL:
         raise ValueError("GEMV or reduction tile exceeds the Triton tensor limit")
-    return block_k, block_width
+    return split_k, block_k, block_width
 
 
 def fused_grouped_gemv_fp8(
@@ -67,10 +68,9 @@ def fused_grouped_gemv_fp8(
             raise ValueError("Expected gfx942 for both the input GPU and Triton target")
         if config is None:
             config, _ = get_gemm_config("FUSED-GROUPED-GEMV-FP8", m, n, k, B=groups)
-        block_k, block_width = _validate_config(config, n, k, width)
+        split_k, block_k, block_width = _validate_config(config, n, k, width)
         block_n = config["BLOCK_SIZE_N"]
         splits = config["NUM_KSPLIT"]
-        split_k = compute_splitk_params({"NUM_KSPLIT": splits}, k)["SPLITK_BLOCK_SIZE"]
 
         partial = torch.empty((splits, m, width), dtype=torch.float32, device=x.device)
         out = torch.empty((m, width), dtype=torch.float8_e4m3fnuz, device=x.device)
@@ -88,11 +88,11 @@ def fused_grouped_gemv_fp8(
             k,
             *a.stride(),
             *b.stride(),
-            n,
-            n,
-            1,
-            width,
-            0,
+            stride_cb=n,
+            stride_cm=n,
+            stride_cn=1,
+            stride_ck=width,
+            stride_biasb=n,
             HAS_BIAS=False,
             BLOCK_SIZE_M=m,
             BLOCK_SIZE_N=block_n,
