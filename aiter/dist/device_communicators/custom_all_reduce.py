@@ -2488,10 +2488,17 @@ class CustomAllreduce:
                 # graphs), self._register_for_capturing is False and pull must
                 # decline every call instead of registering unexportable
                 # pointers, exactly like the registered path does.
+                # The fused prefill AR + AttnRes reads captured inputs in place
+                # the same way, under the same agreement.
                 fly_pull = getattr(self, "_fly_pull", None)
+                fly_attn_res = getattr(self, "_fly_attn_res", None)
                 with (
                     fly_pull.capture()
                     if fly_pull is not None and self._register_for_capturing
+                    else nullcontext()
+                ), (
+                    fly_attn_res.capture()
+                    if fly_attn_res is not None and self._register_for_capturing
                     else nullcontext()
                 ):
                     yield

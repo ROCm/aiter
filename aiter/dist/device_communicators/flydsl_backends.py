@@ -966,12 +966,13 @@ class FlyDSLAllReduceAttnRes:
         if top <= 0 or hidden % 512:
             return None
         entry = fly_policy.fused_attn_res_platform(**self._cell)[hidden]
-        rules = [
-            rule
+        modes = [
+            (mode, rule)
             for place in fly_policy.ATTN_RES_PLACES
             for mode in ("graph", "eager")
             for rule in entry.get(place, {}).get(mode, [])
         ]
+        rules = [rule for _, rule in modes]
         dmax = self._decode_max()
         decode = [
             (m, nvb)
@@ -992,7 +993,11 @@ class FlyDSLAllReduceAttnRes:
             ]
         # the largest prefill the policy fuses, rounded up to whole rows per rank
         max_tokens = -(-top // self.world_size) * self.world_size
-        return decode, cfg, prefill_nvbs, max_tokens
+        # a prefill fused under a graph capture also runs the in-place launch (no copy-in)
+        graph_prefill = bool(prefill_nvbs) and any(
+            mode == "graph" and r["max_tokens"] > dmax for mode, r in modes
+        )
+        return decode, cfg, prefill_nvbs, max_tokens, graph_prefill
 
     def _prepare(self, hidden: int, eps: tuple) -> bool:
         """Make (hidden, eps) ready on every rank, or on none of them."""
@@ -1024,7 +1029,10 @@ class FlyDSLAllReduceAttnRes:
         if plan is None:  # no rule fuses this width, on any rank (same policy)
             self._failed.add(key)
             return False
-        decode, cfg, prefill_nvbs, max_tokens = plan
+        decode, cfg, prefill_nvbs, max_tokens, graph_prefill = plan
+        pf_launches = [self._pf_launch(cfg, eps)]
+        if graph_prefill:
+            pf_launches.append(self._pf_launch(cfg, eps, graph=True))
         # 2. the engines, in steps that each end in an agreement every rank joins: a rank that fails in a local
         # step tells its peers there instead of leaving them waiting in the next collective
         #   a. local: the decode object and its kernel specs
@@ -1060,7 +1068,8 @@ class FlyDSLAllReduceAttnRes:
             for m, nvb in decode:
                 state["dec"].compile_only(m, nvb, eps)
             for nvb in prefill_nvbs:
-                state["pf"].compile_only(hidden, nvb, *self._pf_launch(cfg, eps))
+                for launch in pf_launches:
+                    state["pf"].compile_only(hidden, nvb, *launch)
 
         steps = []
         if decode:
@@ -1094,7 +1103,8 @@ class FlyDSLAllReduceAttnRes:
         for m, nvb, z in dec_zeros:
             dec.warm(m, nvb, eps, z)
         for nvb, z in pf_zeros:
-            pf.warm(hidden, nvb, *self._pf_launch(cfg, eps), zeros=z)
+            for launch in pf_launches:
+                pf.warm(hidden, nvb, *launch, zeros=z)
         torch.cuda.synchronize(self.device)
         self._ready.add(key)
         self._plans = getattr(self, "_plans", {})
@@ -1102,15 +1112,33 @@ class FlyDSLAllReduceAttnRes:
         return True
 
     @staticmethod
-    def _pf_launch(cfg, eps):
+    def _pf_launch(cfg, eps, graph=False):
+        """The prefill launch arguments; graph: the in-place launch a captured call runs (no copy-in)."""
+        from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
+            FlyQuickAllReduceAttnResPrefill as P,
+        )
+
+        knobs = P._knobs(cfg["knobs"])
         return (
             cfg["nwg"],
             cfg["nwaves"],
             eps[0],
             eps[1],
-            cfg["knobs"],
+            P.graph_knobs(knobs) if graph else cfg["knobs"],
             cfg["wpe"],
         )
+
+    def capture(self):
+        """Around every graph capture on every rank (when custom all-reduce registers graph inputs): the prefill
+        calls captured inside read the ranks' inputs in place, registered when it exits.
+        """
+        import contextlib
+
+        stack = contextlib.ExitStack()
+        if not self.disabled:
+            for hidden in sorted(self._prefill):
+                stack.enter_context(self._prefill[hidden].capture())
+        return stack
 
     def _step(self, key, what, fn) -> bool:
         """Run one local step or self-voting collective of _prepare, then agree on it; False (and the width's

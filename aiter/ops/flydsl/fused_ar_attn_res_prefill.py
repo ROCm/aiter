@@ -5,6 +5,7 @@ import flydsl.compiler as flyc
 import torch
 
 from aiter.ops.flydsl.ar_2stage import FlyAR2Stage
+from aiter.ops.flydsl.graph_inputs import GraphInputTable
 from aiter.ops.flydsl.kernels.comm.two_stage_allreduce_attn_res_prefill import (
     build,
     compile_hints,
@@ -13,6 +14,47 @@ from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
 class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
+    """Fused prefill all-reduce + AttnRes read on the exact two-stage transport.
+
+    Outside a graph capture the input is copied into this rank's registered buffer (in the kernel with the cpq
+    knob, else by the host). A call recorded inside ``capture()`` (every rank, the same captures in the same order)
+    instead reads every rank's input in place: its kernel takes a row of the graph input table, filled with the
+    ranks' input addresses when the capture ends, and runs without the copy (``graph_knobs``).
+    """
+
+    def _alloc_local(self):
+        self._graph = GraphInputTable(
+            self.group,
+            self.rank,
+            self.world,
+            self.device,
+        )
+
+    def capture(self):
+        """Around a graph capture on every rank: registers the captured calls' inputs when it exits."""
+        return self._graph.capture()
+
+    @staticmethod
+    def graph_knobs(knobs):
+        """The knobs of the in-place launch a captured call runs: no copy-in."""
+        return {k: v for k, v in (knobs or {}).items() if k not in ("cpq", "cpq_l")}
+
+    def reads_in_place(self, m):
+        """Whether a call of m tokens made now reads the ranks' inputs in place (inside capture(), on a stream
+        capture, M a multiple of the world size: the kernel reads whole padded parts, and a registered input has
+        no padding rows)."""
+        return (
+            self._graph.capturing
+            and torch.cuda.is_current_stream_capturing()
+            and m % self.world == 0
+            and not self._graph.full()
+        )
+
+    def close(self):
+        if getattr(self, "_graph", None) is not None:
+            self._graph.close()
+        super().close()
+
     def _launch_for(self, H, nvb, nwg, nwaves, kn, wpe, eps, out_eps):
         """(key, launch builder state) of one launch: one build per (H, nvb, launch); the token count M is a
         launch argument, so a new prompt length does not build again (the kernel reads only base addresses and
@@ -40,9 +82,9 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         )
         return key, gb
 
-    def _args(self, inp, prefix, bank, cw, ow, out, pout):
+    def _args(self, inp, prefix, bank, cw, ow, out, pout, in_tab=None):
         return (
-            self.in_tab,
+            self.in_tab if in_tab is None else in_tab,
             self.tmp_tab,
             self.flag_tab,
             prefix,
@@ -140,10 +182,14 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         H = inp.shape[1]
         n = inp.numel()
         kn = self._knobs(knobs)
-        if not kn.get("cpq"):  # cpq copies the input in the kernel
+        in_tab = self.in_tab
+        if self.reads_in_place(inp.shape[0]):
+            kn = self.graph_knobs(kn)
+            in_tab = self._graph.row(inp)
+        elif not kn.get("cpq"):  # cpq copies the input in the kernel
             self.inbuf[:n].copy_(inp.view(-1))
         key, gb = self._launch_for(H, bank.shape[1], nwg, nwaves, kn, wpe, eps, out_eps)
-        args = self._args(inp, prefix, bank, cw, ow, out, pout)
+        args = self._args(inp, prefix, bank, cw, ow, out, pout, in_tab)
         if (cf := self._launch.get(key)) is None:
             launch = self.__dict__.setdefault("_built", {}).get(key)
             if launch is None:

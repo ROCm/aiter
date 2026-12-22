@@ -393,6 +393,64 @@ def _worker(rank, world, init_method, hidden=H):
             got is None,
         )
     )
+    # Prefill under a graph capture (the policy fuses 2048-4095 tokens there), replayed on fresh inputs: a call of
+    # M % world == 0 reads the ranks' inputs in place (registered when the capture ends, no copy-in); another M
+    # copies its input in, inside the graph.
+    pf = ca._fly_attn_res._prefill.get(H) if ca._fly_attn_res is not None else None
+    for m in (2048, 2050):
+        calls = []
+        for nvb in (3, 8):
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            fresh(m, inp, residual, bank)
+            ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+            calls.append((nvb, inp, residual, bank))
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        rows0 = pf._graph._filled if pf is not None else 0
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with ca.capture(), torch.cuda.graph(graph, stream=stream):
+            outs = [
+                ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+                for nvb, inp, residual, bank in calls
+            ]
+        torch.cuda.current_stream().wait_stream(stream)
+        registered = (pf._graph._filled - rows0) if pf is not None else 0
+        mode = "in place" if m % world == 0 else "copy-in"
+        want = len(calls) if m % world == 0 else 0
+        rows.append(
+            (
+                f"M={m} prefill graph capture: {registered} inputs registered ({mode}, want {want})",
+                0.0,
+                True,
+                registered == want and all(o is not None for o in outs),
+            )
+        )
+        if not all(o is not None for o in outs):
+            continue
+        for replay in range(3):
+            sums = [fresh(m, inp, residual, bank) for _, inp, residual, bank in calls]
+            for got in outs:
+                got[0].fill_(float("nan"))
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            graph.replay()
+            torch.cuda.synchronize()
+            for (nvb, inp, residual, bank), got, s in zip(calls, outs, sums):
+                ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+                e_out = (got[0].double() - ref_out).abs().max().item()
+                exact = torch.equal(got[1], ref_prefix)
+                rows.append(
+                    (
+                        f"M={m} nvb={nvb} prefill graph replay {replay} ({mode})",
+                        e_out,
+                        exact,
+                        e_out <= TOL and exact,
+                    )
+                )
     for m in GRAPH_M:
         calls = []
         for nvb in GRAPH_NVB:

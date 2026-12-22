@@ -15,6 +15,7 @@ class FlyAR2Stage:
     ):
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
 
+        self.group = group
         self.rank = int(rank)
         self.device = device
         self.max_numel = int(max_numel)
@@ -51,6 +52,7 @@ class FlyAR2Stage:
             )
             self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
             self.flags.zero_()
+            self._alloc_local()
             torch.cuda.synchronize(device)
         except Exception as exc:  # noqa: BLE001
             error = exc
@@ -64,6 +66,9 @@ class FlyAR2Stage:
         self.in_tab = self.heap_data.p2p_table(self.inbuf)
         self.tmp_tab = self.heap_data.p2p_table(self.tmp)
         self.flag_tab = self.heap_flag.p2p_table(self.flags)
+
+    def _alloc_local(self):
+        """A subclass's own (local) allocations, made where a failure is voted with the heaps' publish."""
 
     def close(self):
         for h in self._heaps:
