@@ -95,7 +95,7 @@ class DualwaveSplitKCombineContext:
     def init_workspace(self):
         """One descriptor over the workspace rows this block reads.
 
-        Row (token, split, head) is [HEAD_DIM_V // 2 dwords of O, m, l, 2 pad] at
+        Row (token, split, head) is [HEAD_DIM_V // 2 dwords of O, m, l, marker, spare up to SPLITK_WS_ML_PAD] at
         ((token * splits + split) * Hq + head), token = cu_seqlens_q[b] + r, so the layout depends on total_q only.
         The descriptor starts at the block's first token (ws_tok_rel is relative to it), which keeps byte offsets
         small however large the workspace. Needs init_descriptors first.
@@ -189,7 +189,7 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         super().__init__(ctx)
 
     def load_marker(self):
-        """Runtime split count of this row: every live split writes it into pad dword ml+2, and split 0 is always
+        """Runtime split count of this row: every live split writes it into dword ml+2, and split 0 is always
         live. Rows outside the batch read nothing (masked load returns 0) and reduce nothing.
         """
         # The buffer_loads in this class are scalar runtime-offset loads into the split-KV workspace descriptor.
@@ -359,8 +359,8 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
 def dualwave_splitk_workspace_elems(total_q, num_heads, num_kv_splits, head_dim=128):
     """fp32 elements needed for the split-K workspace: one row per (token, split, head).
 
-    A row is the kernel-native 16-bit O partial (two columns per fp32 slot), then m, l and two pad
-    elements (pipeline._splitk_ws_row_dwords). total_q is the packed token count (q.shape[0], or
+    A row is the kernel-native 16-bit O partial (two columns per fp32 slot), then SPLITK_WS_ML_PAD elements (m, l, marker, spare)
+    (pipeline._splitk_ws_row_dwords). total_q is the packed token count (q.shape[0], or
     batch * seq_len when dense); max_seqlen_q does not enter, so the size is fixed across a graph's replays.
     """
     return total_q * num_kv_splits * num_heads * _splitk_ws_row_dwords(head_dim)

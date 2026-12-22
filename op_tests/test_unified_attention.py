@@ -1056,7 +1056,7 @@ def check_split_count_rule():
     ):
         got = kernels._split_plan(*args)[0]
         assert got == want, f"_split_plan{args}[0] = {got}, expected {want}"
-    # 528 B rows at head_dim 256: limit is 2**32 // 528 = 8,134,407 rows.
+    # 544 B rows at head_dim 256: limit is 2**32 // 544 = 7,895,160 rows.
     for args, want in (
         ((16, 24000, 24, 256), 8),  # s=16: 9.22M rows over; s=8: 4.61M
         ((16, 48000, 24, 256), 4),  # s=8: 9.22M rows over; s=4: 4.61M
