@@ -280,6 +280,9 @@ def bigm_need(cfg, *, device=None) -> MemoryNeed:
         BIGM_V2_NQ,
         BigMV2FusedCtrlLayout,
     )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_sort import (
+        bigm_sort_workspace_groups,
+    )
 
     tp, H, I, K1, NE = (
         cfg.world_size,
@@ -369,7 +372,7 @@ def bigm_need(cfg, *, device=None) -> MemoryNeed:
         + 3 * m * H * 2  # normed, resout, ybuf
         + m * n_wins * 4  # ss_part
         + (2 * T * H * 2 if ar else 0)  # _ar_out, _ar_pad
-        + bc.bigm_sort_scratch_words(T, NE, K1, dev, tp=tp) * 4  # sort_scratch
+        + (bigm_sort_workspace_groups(T * K1) + 1) * NE * 4  # sort scratch and totals
         + n_tiles_max * SORT_BLOCK_M * 4  # sorted_ids
         + n_tiles_max * SORT_BLOCK_M * 4  # sorted_weights
         + n_tiles_max * 4  # sorted_expert_ids

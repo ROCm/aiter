@@ -22,7 +22,6 @@ from flydsl.expr.typing import T
 
 from ..communication_ops_utils import fence_acquire, fence_release
 from ..kernels_common import ceildiv
-from ..tensor_shim import ptr_buf_tensor
 from .common import (
     AUX_SC1,
     AUX_SYS,
@@ -47,7 +46,6 @@ __all__ = [
     "AG_FLAG_BYTES",
     "SORT_BLOCK_M",
     "compile_bigm_v2_ag_ids_sdma",
-    "compile_bigm_v2_unpack_routes",
     "max_sorted_tiles",
 ]
 
@@ -76,39 +74,6 @@ def _src_digest() -> str:
     p = os.path.abspath(__file__)
     with open(p, "rb") as f:
         return hashlib.sha1(f.read(), usedforsecurity=False).hexdigest()[:8]
-
-
-@functools.cache
-def compile_bigm_v2_unpack_routes(topk: int, dev: int):
-    """Restore BigM's packed token/slot IDs after sorting flattened routes."""
-    del dev
-    block = 256
-    grid = 256
-
-    @flyc.kernel(
-        name=f"bigm_v2_unpack_routes_k{topk}_{_src_digest()}",
-        known_block_size=[block, 1, 1],
-    )
-    def kernel(sorted_ids: fx.Int64, num_valid_ids: fx.Int64):
-        ids = ptr_buf_tensor(sorted_ids)
-        nids = ptr_buf_tensor(num_valid_ids, n=2)
-        gid = i32(gpu.block_id("x")) * i32(block) + i32(gpu.thread_id("x"))
-        for row in range(gid, nids[i32(0)], i32(grid * block)):
-            pos = i32(row)
-            # Opus's padded ID is tokens * topk, which maps to the out-of-range
-            # token 'tokens' just as it does with its regular packed IDs.
-            flat = fx.Uint32(ids[pos] & i32(0xFFFFFF))
-            token = flat // fx.Uint32(topk)
-            slot = flat - token * fx.Uint32(topk)
-            ids[pos] = i32(token | (slot << fx.Uint32(24)))
-
-    @flyc.jit
-    def launch(sorted_ids: fx.Int64, num_valid_ids: fx.Int64, stream: fx.Stream):
-        kernel(sorted_ids, num_valid_ids).launch(
-            grid=(grid, 1, 1), block=(block, 1, 1), stream=stream
-        )
-
-    return launch
 
 
 @functools.cache

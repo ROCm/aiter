@@ -38,7 +38,6 @@ from .bigm_v2_frontend import (
     AG_FLAG_BYTES,
     SORT_BLOCK_M,
     compile_bigm_v2_ag_ids_sdma,
-    compile_bigm_v2_unpack_routes,
     max_sorted_tiles,
 )
 from .bigm_v2_gemm import (
@@ -58,6 +57,7 @@ from .bigm_v2_kernel import (
     BigMV2FusedCtrlLayout,
     compile_bigm_v2_kernel,
 )
+from .bigm_v2_sort import bigm_sort_launch, bigm_sort_workspace_groups
 from .bigm_v2_wire import VALID_WIRE_FMTS, wire_row_bytes
 from .common import (
     AUX_SYS,
@@ -119,34 +119,6 @@ def _storage_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
         * b.element_size()
     )
     return a0 < b1 and b0 < a1
-
-
-def bigm_sort_scratch_words(
-    T: int,
-    NE: int,
-    K1: int,
-    dev: torch.device | None = None,
-    *,
-    tp: int = 1,
-) -> int:
-    """Int32 scratch words for the flat-route Opus sort."""
-    base = 3 * ceildiv(int(NE), 64) * 64
-    if dev is None or dev.type != "cuda":
-        return base
-    import aiter
-
-    dev_i = dev.index if dev.index is not None else torch.cuda.current_device()
-    stride = PAD * tp
-    # Workspace drops at Opus's mesh-to-chunk transition. Size for every
-    # reachable padded global token count before preparing graphs.
-    ws_b = max(
-        (
-            aiter.moe_sorting_opus_get_workspace_size(t_p * K1, NE, 1, 0, dev_i)
-            for t_p in range(stride, T + 1, stride)
-        ),
-        default=0,
-    )
-    return max(base, ceildiv(ws_b, 4))
 
 
 def bigm_ctrl_max_tiles(n_tiles_max: int) -> int:
@@ -557,7 +529,6 @@ class MegaMoeTPBigM:
         # Output / partial buffers (pre-allocate _ar_out so AR graph capture with out=x never cold-allocs!)
         self.normed = torch.empty((m, H), dtype=bf, device=dev)
         self.resout = torch.empty((m, H), dtype=bf, device=dev)
-        self._sort_dummy = torch.empty((0, 0), dtype=bf, device=dev)
         self.ybuf = torch.empty((m, H), dtype=bf, device=dev)
         self.ss_part = torch.empty(
             (m * len(self.windows),), dtype=torch.float32, device=dev
@@ -569,11 +540,15 @@ class MegaMoeTPBigM:
             torch.empty((T, H), dtype=bf, device=dev) if self.ygather else None
         )
 
-        # Front-end Opus sort workspace
+        # The sorter rebuilds the active histogram and totals on every launch.
         self.n_tiles_max = max_sorted_tiles(T, self.NE, K1)
         self.ctrl_max_tiles = bigm_ctrl_max_tiles(self.n_tiles_max)
-        self.sort_scratch = torch.zeros(
-            bigm_sort_scratch_words(T, self.NE, K1, dev, tp=tp),
+        work_groups = bigm_sort_workspace_groups(T * K1)
+        self.sort_scratch = torch.empty(
+            (work_groups, self.NE), dtype=torch.int32, device=dev
+        )
+        self.sort_totals = torch.empty(
+            self.NE,
             dtype=torch.int32,
             device=dev,
         )
@@ -750,7 +725,6 @@ class MegaMoeTPBigM:
             self.sd.consumed[0].copy_(got)
             self.sd.consumed[1].copy_(got)
             self.ctrl.zero_()
-            self.sort_scratch.zero_()
             self.sd.view("agf", (AG_FLAG_BYTES // 4,), torch.int32).zero_()
             self.sd.view("bflag", (self.tp * 32,), torch.int32).zero_()
             torch.cuda.synchronize(self.device)
@@ -887,11 +861,15 @@ class MegaMoeTPBigM:
         )
         return launch
 
+    def _sort_launch(self, T: int):
+        return bigm_sort_launch(T, self.NE, self.K1, self._dev_idx())
+
     def io_rows_per_kernel(self, lo: int, hi: int) -> list[int]:
-        """One local row count per distinct compiled kernel in ``[lo, hi]``."""
+        """One local row count per distinct fused and sorter launcher pair."""
         reps = {}
         for m in range(-(-max(lo, 1) // PAD) * PAD, -(-hi // PAD) * PAD + 1, PAD):
-            reps.setdefault(self._io_launch(m, 0), m)
+            sort_launch, _ = self._sort_launch(m * self.tp)
+            reps.setdefault((self._io_launch(m, 0), sort_launch), m)
         return sorted(reps.values())
 
     def precompile(self, rows, tailq: int, xl: bool = False) -> None:
@@ -1133,31 +1111,23 @@ class MegaMoeTPBigM:
                 ids_t = self.sd.view("ids", (T, self.K1), torch.int32)
                 tw_t = self.sd.view("tw", (T, self.K1), torch.float32)
 
-            # Treat each route as a distinct token for Opus. Its per-token
-            # expert deduplication would otherwise discard repeated slots.
-            import aiter
-
-            aiter.moe_sorting_opus_fwd(
-                ids_t.view(-1, 1),
-                tw_t.view(-1, 1),
-                self.sorted_ids,
-                self.sorted_weights,
-                self.sorted_expert_ids,
-                self.num_valid_ids,
-                self._sort_dummy,
-                self.NE,
-                SORT_BLOCK_M,
-                workspace=self.sort_scratch.view(torch.uint8),
+            sort_launch, groups = self._sort_launch(T)
+            self._run(
+                sort_launch,
+                (
+                    ids_t.data_ptr(),
+                    tw_t.data_ptr(),
+                    self.sort_scratch.data_ptr(),
+                    self.sort_totals.data_ptr(),
+                    self.sorted_ids.data_ptr(),
+                    self.sorted_weights.data_ptr(),
+                    self.sorted_expert_ids.data_ptr(),
+                    self.num_valid_ids.data_ptr(),
+                    T,
+                    groups,
+                    strm,
+                ),
             )
-            if self.K1 > 1:
-                self._run(
-                    compile_bigm_v2_unpack_routes(self.K1, self._dev_idx()),
-                    (
-                        self.sorted_ids.data_ptr(),
-                        self.num_valid_ids.data_ptr(),
-                        strm,
-                    ),
-                )
 
             # 3. Persistent 512x256 occ=2 asymmetric D-band compute + MORI SDMA comm
             self._run(

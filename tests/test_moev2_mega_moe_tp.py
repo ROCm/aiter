@@ -996,27 +996,25 @@ def test_bigm_need_matches_bigm_allocations(
     w = torch.zeros(1, dtype=torch.uint8)
     bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
     assert (bigm.rs_fmt, bigm.ar_fmt, bigm.yg8) == (exp_rs, exp_ar, exp_yg8)
-    assert bigm_need(cfg) == MemoryNeed(
+    assert bigm_need(cfg, device=bigm.device) == MemoryNeed(
         device=_owned_device_bytes(bigm), symmetric=bigm.sd.storage.nbytes
     )
 
 
-def test_bigm_workspace_covers_intermediate_padded_batches(monkeypatch):
-    import aiter
-    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import (
-        bigm_sort_scratch_words,
+@pytest.mark.parametrize(
+    "capacity, peak_groups", [(32_832, 64), (131_136, 128), (2_097_216, 1024)]
+)
+def test_bigm_workspace_covers_intermediate_padded_batches(capacity, peak_groups):
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_sort import (
+        bigm_sort_launch,
+        bigm_sort_workspace_groups,
     )
 
-    def opus_workspace(tokens, experts, topk, policy, device):
-        assert (experts, topk, policy, device) == (385, 1, 0, 1)
-        assert tokens % (64 * 2 * 3) == 0 and 0 < tokens <= 4096 * 3
-        # 320 local rows at TP2 and three routes per row give 1920 Opus rows.
-        # The mesh workspace peaks here, just before chunked sorting at 2048.
-        return 740_864 if tokens == 1920 else 593_024
-
-    monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", opus_workspace)
-    words = bigm_sort_scratch_words(4096, 385, 3, torch.device("cuda", 1), tp=2)
-    assert words * torch.int32.itemsize == 740_864
+    # The next padded batch crosses the chunk boundary and reduces the live
+    # group count, while the workspace still covers the preceding batch.
+    assert bigm_sort_workspace_groups(capacity) == peak_groups
+    assert bigm_sort_launch(capacity - 64, 385, 1, 0)[1] == peak_groups
+    assert bigm_sort_launch(capacity, 385, 1, 0)[1] < peak_groups
 
 
 def test_bigm_p8_capacity_rebalances_before_clamping():
