@@ -93,10 +93,12 @@ class Layout:
     def __init__(self, H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         self.NBLK = 8 * NB
         rpe = W * MAXT  # rows one expert can receive (every source rank's tokens once)
-        # max row tiles per call: 128-row tiles, or (when they give fewer GEMM1 units than blocks) 64 / 32-row tiles,
-        # at most twice the 128-row count below 2 NBLK / NC1
+        # max row tiles per call: 128-row tiles, or (when they give fewer GEMM1 units than blocks, i.e. fewer than
+        # (NBLK - 1) // NC1 64-row tiles) 64 / 32-row tiles; 32-row tiles are up to 4x the 64-row ones (an expert with
+        # 97-127 rows is 1 tile of 64 rows, 4 of 32), so at most 4 ((NBLK - 1) // NC1)
         self.MT = max(
-            NL + (W * MAXT * TOPK + 127) // 128, 2 * self.NBLK // (INTER // 64) + 2
+            NL + (W * MAXT * TOPK + 127) // 128,
+            4 * ((self.NBLK - 1) // (INTER // 64)),
         )
         self._SIZES = {
             "recv_x": 2 * W * MAXT * H,
@@ -168,6 +170,8 @@ def supports(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         and INTER % 256 == 0
         and 512 <= INTER <= IMAX
         and INTER // 64 <= 24
+        # packed per-expert counts [NL][W / 2]: one P_CNT word (and thread) each
+        and W * NL // 2 <= 256
         and MAXT in (128, 512)
         and 1 <= NB <= 38
     )

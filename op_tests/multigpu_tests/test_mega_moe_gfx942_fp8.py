@@ -11,7 +11,8 @@ Per model:
              uniform, uneven, idle, all-idle and padded ranks, plus #6881's descending / broad-uneven rank loads with
              idle and padded variants (dec_*, c384_*: scaled to 128 rows per rank, and #6881's own up to 448 rows
              with --mtpr 512), two weight sets;
-  [EDGE]     empty ranks with rank-local -1 slots, skewed routes (hot experts, one rank, 1024 rows per expert);
+  [EDGE]     empty ranks with rank-local -1 slots, skewed routes (hot experts, one rank, 1024 rows per expert),
+             the most 32-row tiles one rank plans;
   [PADTAIL]  whole -1 rows exactly zero (13 rows, every row of every rank), real rows intact, graph replay identical;
   [BURST]    64 back-to-back calls with alternating inputs, no host sync in between;
   [SCEN]     skewed route switch (the hot source rank and its 5 hot experts move every launch, 16 rounds), Zipf
@@ -308,6 +309,39 @@ def _reference(x, w, ids, ws):
     return y
 
 
+def _max_tile_rows(world, nblk):
+    """rows each of rank 0's experts receives in the max_32row_tiles case (grid of nblk blocks): 97 for the first
+    k = min(NL, (nblk - 1) // NC1) experts, none for the rest. 97 rows are 1 tile of 128 or of 64 rows, so the 64-row
+    plan has k * NC1 < nblk GEMM1 units and the plan takes 32-row tiles, 4 per expert: 4 k, the most one rank plans
+    when NL allows (Qwen3.5-35B EP8 / EP4, Qwen3-Next EP8 at 128 tokens: 128 / 148 / 148 tiles, where the ag35 plan
+    was once sized for 96 / 96 / 144).
+    """
+    nl, nc1 = EXPERTS // world, INTER_DIM // 64
+    k = min(nl, (nblk - 1) // nc1)
+    return [97] * k + [0] * (nl - k)
+
+
+def _max_tile_tokens(world, nblk):
+    """tokens per rank the max_32row_tiles case needs: every row has TOPK slots, every expert's rows are distinct"""
+    rows = _max_tile_rows(world, nblk)
+    return max(-(-sum(rows) // (TOPK * world)), -(-max(rows) // world))
+
+
+def _max_tile_ids(world, per, device, nblk):
+    """[world * per, TOPK] global ids, distinct within a row: rank 0's local expert e gets _max_tile_rows(...)[e] rows
+    (filled column by column, so no row repeats an expert); the slots left over go to other ranks' experts.
+    """
+    rows, nl = _max_tile_rows(world, nblk), EXPERTS // world
+    n = world * per
+    flat = [e for e, r in enumerate(rows) for _ in range(r)]
+    assert max(rows) <= n and len(flat) <= n * TOPK and TOPK <= EXPERTS - nl
+    ids = torch.empty(n, TOPK, dtype=torch.int32)
+    for p in range(n * TOPK):
+        j, k = p % n, p // n
+        ids[j, k] = flat[p] if p < len(flat) else nl + (j * TOPK + k) % (EXPERTS - nl)
+    return ids.to(device)
+
+
 # ----------------------------------------------------------------------------- stock path (8 kernels a rank)
 class _Stock:
     """sglang's ROCm route: mori EP dispatch/combine + aiter fused_moe (1-stage ASM fp8 block-scale)."""
@@ -511,6 +545,11 @@ def run_model(args, model, rank, world, device):
                 ("repeated_ids", [min(64, mtpr)] * world, "repeat", False),
                 ("all_one_expert", [min(16, mtpr)] * world, "one", False),
             ]
+            # the most 32-row tiles one rank plans (regression: the plan once overran its counters and hung)
+            nblk = 8 * moe.geometry.nb
+            per_max = _max_tile_tokens(world, nblk)
+            if 0 < per_max <= mtpr:
+                edge.append(("max_32row_tiles", [per_max] * world, "max_tiles", False))
             for name, tpr, hot, mask_odd in edge:
                 xi, wi, ii, real = _case(
                     tpr, rank, x, w, ids, mask_odd=mask_odd, seed=args.seed
@@ -520,6 +559,10 @@ def run_model(args, model, rank, world, device):
                     ii[sel, TOPK // 2 :] = ii[sel, : TOPK - TOPK // 2]
                 elif hot == "one" and real:
                     ii[:] = ii[:, :1]
+                elif hot == "max_tiles":
+                    ii = _max_tile_ids(world, tpr[0], device, nblk)[
+                        rank * tpr[0] : (rank + 1) * tpr[0]
+                    ].contiguous()
                 elif hot is not None and real:
                     sel = (torch.arange(real, device=device) % 5) < hot[1]
                     ii[sel] = torch.arange(TOPK, dtype=ii.dtype, device=device) + hot[0]

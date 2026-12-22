@@ -41,6 +41,7 @@ out-of-range id rather than repeating one expert). topk_weights is fp32 [M, topk
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
 
 import torch
@@ -457,6 +458,14 @@ class MegaMoEGfx942Fp8:
             raise RuntimeError(
                 "MegaMoEGfx942Fp8 needs gfx942 with 8 XCDs (MI300X / MI325X / MI308X: one persistent block per CU)"
             )
+        # The cross-rank flags are relaxed system-scope atomics with no release / acquire fence (a system-scope
+        # release on gfx942 writes back the whole L2). That is correct only on mori's uncached heap (its default,
+        # MORI_SHMEM_HEAP_TYPE=uncached), where P2P stores and loads bypass L2: see ld_sys in
+        # kernels/mega_moe_gfx942_fp8.py.
+        if os.environ.get("MORI_SHMEM_HEAP_TYPE", "").lower() == "normal":
+            raise RuntimeError(
+                "MegaMoEGfx942Fp8 needs mori's uncached shmem heap: unset MORI_SHMEM_HEAP_TYPE=normal"
+            )
         # nb (CUs per XCD used by the launch) defaults to the device's; a smaller value is a test hook (it runs the
         # grid of a smaller part, e.g. 10 for MI308X)
         dev_nb = _nb()
@@ -483,7 +492,9 @@ class MegaMoEGfx942Fp8:
         dev = self.device = torch.device("cuda", torch.cuda.current_device())
         # The kernels need workgroups b and b' with b % 8 == b' % 8 to share an XCD (XCD-local L2 handoffs): the
         # dispatcher hands workgroups to the 8 XCDs round-robin. The first XCD depends on the launches before (the
-        # round-robin continues across kernels), so the check accepts any rotation of b % 8.
+        # round-robin continues across kernels), so the check accepts any rotation of b % 8. The mapping is set by the
+        # hardware and the compute partition mode, which do not change while the process runs, so one probe covers every
+        # launch; another mapping (e.g. a DPX partition's 4 XCDs) would hang the XCD-local joins and is refused here.
         nblk = 8 * nb
         xcc = torch.full((nblk,), -1, dtype=torch.int32, device=dev)
         _probe_xcc(xcc, nblk)
