@@ -301,6 +301,29 @@ def test_fused_gemm_a16w16_rope_cache_zero_row_strides():
     check_against_reference(inputs, (num_q_heads, num_kv_heads, head_size))
 
 
+def test_fused_gemm_a16w16_rope_cache_row_offsets_past_int32():
+    M = 18
+    K, num_q_heads, num_kv_heads, head_size, cache_dtype = GPT_OSS
+    inputs = list(
+        generate_fused_gemm_a16w16_rope_cache_inputs(
+            M,
+            K,
+            num_q_heads,
+            num_kv_heads,
+            head_size,
+            n_slots=M - 2,
+            pad=True,
+            cache_dtype=cache_dtype,
+        )
+    )
+    # With this row stride, rows 16 and 17 start 2**31 elements or more into x.
+    stride = 2**27
+    x = torch.empty(M * stride, dtype=torch.bfloat16, device="cuda")
+    inputs[0] = x.as_strided((M, K), (stride, 1))
+    inputs[0].copy_(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"))
+    check_against_reference(inputs, (num_q_heads, num_kv_heads, head_size))
+
+
 ARG_NAMES = (
     "x",
     "w",
@@ -413,11 +436,19 @@ def test_fused_gemm_a16w16_rope_cache_rejects_bad_args(change, match):
 
 
 @pytest.mark.parametrize(
-    "block_n, num_ksplit, match",
-    [(32, 2, "split-K"), (40, 1, "divide N"), (48, 1, "splits")],
+    "block_n, num_ksplit, N, num_kv_heads, head_size, match",
+    [
+        pytest.param(32, 2, 5120, 8, 64, "split-K", id="split-k"),
+        pytest.param(3, 1, 192, 1, 64, "divide N", id="odd-tile"),
+        pytest.param(10, 1, 192, 1, 64, "divide N", id="tile-not-dividing-N"),
+        # The K size is not a multiple of the tile's pairs.
+        pytest.param(128, 1, 256, 1, 64, "splits", id="tile-over-Q-K-boundary"),
+        # The tile's pairs do not divide the pairs of one head.
+        pytest.param(6, 1, 576, 3, 64, "splits", id="tile-over-pair-boundary"),
+    ],
 )
-def test_fused_gemm_a16w16_rope_cache_rejects_bad_tile(block_n, num_ksplit, match):
-    _, num_q_heads, num_kv_heads, head_size, _ = GQA
-    N = (num_q_heads + 2 * num_kv_heads) * head_size
+def test_fused_gemm_a16w16_rope_cache_rejects_bad_tile(
+    block_n, num_ksplit, N, num_kv_heads, head_size, match
+):
     with pytest.raises(ValueError, match=match):
-        _check_tile(block_n, num_ksplit, N, num_q_heads, num_kv_heads, head_size)
+        _check_tile(block_n, num_ksplit, N, num_kv_heads, head_size)

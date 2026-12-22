@@ -41,7 +41,7 @@ _TILE_KEYS = (
 )
 
 
-def _check_tile(block_n, num_ksplit, N, num_q_heads, num_kv_heads, head_size):
+def _check_tile(block_n, num_ksplit, N, num_kv_heads, head_size):
     """Raise ValueError unless each GEMM tile holds whole RoPE pairs of one region."""
     rot = head_size // 2
     half = block_n // 2
@@ -49,12 +49,9 @@ def _check_tile(block_n, num_ksplit, N, num_q_heads, num_kv_heads, head_size):
         raise ValueError(f"The gemm_a16w16 config uses split-K ({num_ksplit} splits).")
     if block_n % 2 or N % block_n:
         raise ValueError(f"BLOCK_SIZE_N={block_n} must be even and divide N={N}")
-    # Each tile holds `half` whole pairs of one region (Q, K or V).
-    if (
-        (num_q_heads * rot) % half
-        or (num_kv_heads * rot) % half
-        or (half < rot and rot % half)
-    ):
+    # Each tile holds `half` whole pairs of one region (Q, K or V). N and the K
+    # size put the Q size on a tile boundary too.
+    if (num_kv_heads * rot) % half or (half < rot and rot % half):
         raise ValueError(
             f"BLOCK_SIZE_N={block_n} splits a rotation pair or a Q/K/V boundary"
         )
@@ -165,9 +162,7 @@ def fused_gemm_a16w16_rope_cache(
 
     cfg, _ = _get_gemm_a16w16_config(M, N, K)
     block_n = cfg["BLOCK_SIZE_N"]
-    _check_tile(
-        block_n, cfg.get("NUM_KSPLIT", 1), N, num_q_heads, num_kv_heads, head_size
-    )
+    _check_tile(block_n, cfg.get("NUM_KSPLIT", 1), N, num_kv_heads, head_size)
 
     q_size = num_q_heads * head_size
     if q_out is None:
