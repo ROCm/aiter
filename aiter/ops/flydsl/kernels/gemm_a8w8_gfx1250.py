@@ -245,8 +245,8 @@ def launch_gemm_a8w8(
         tile_m, tile_n, tile_k, m_warp, n_warp, k_pipe, is_mxscale
     ):
         raise ValueError(
-            f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
-            f"at most tile_k/128={K_WS} K steps"
+            f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path, "
+            f"tile_k divisible by 128, and at most tile_k/128={K_WS} K steps"
         )
     use_ipf = INST_PREFETCH and use_cluster
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")

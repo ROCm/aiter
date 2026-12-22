@@ -218,6 +218,10 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                     "invalid k_pipe",
                 ),
                 (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x544_mw2_nw2_nb2_sk1_cm1_cn1_pd4",
+                    "invalid k_pipe",
+                ),
+                (
                     "flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb2_sk1_cm1_cn1_pd2",
                     "invalid k_pipe",
                 ),

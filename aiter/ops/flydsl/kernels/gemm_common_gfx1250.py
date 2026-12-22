@@ -520,7 +520,12 @@ def gemm_a8w8_k_pipe_valid(
     """Whether ``k_pipe`` is valid for ``launch_gemm_a8w8``'s mxscale row path."""
     if not k_pipe:
         return True
-    if not is_mxscale or k_pipe < 0 or min(tile_m, tile_n, tile_k, m_warp, n_warp) <= 0:
+    if (
+        not is_mxscale
+        or k_pipe < 0
+        or min(tile_m, tile_n, tile_k, m_warp, n_warp) <= 0
+        or tile_k % 128 != 0
+    ):
         return False
     wmma_m_rep = tile_m // (m_warp * 16)
     wmma_n_rep = tile_n // (n_warp * 16)

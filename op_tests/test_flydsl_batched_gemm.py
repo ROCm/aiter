@@ -207,6 +207,21 @@ COMPUTE_CASES = (
         4096,
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
     ),
+    # Exercise 192x128 nb3 drain_s == 2 (K=2048) and drain_s == 3 (K=3072).
+    (
+        8,
+        576,
+        1024,
+        2048,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
+    ),
+    (
+        8,
+        576,
+        1024,
+        3072,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
+    ),
     (
         1,
         576,
@@ -219,6 +234,14 @@ COMPUTE_CASES = (
         561,
         5120,
         8192,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn5_nm",
+    ),
+    # Exercise 128x128 nb4 long-K class 2 (K_TILES > 64).
+    (
+        1,
+        576,
+        5120,
+        8448,
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn5_nm",
     ),
     (
@@ -1143,6 +1166,13 @@ def test_m576_graph_replay():
         assert not torch.equal(out, first_out), kname
         ref_out = torch.empty_like(out)
         ref_ys = torch.empty_like(ys) if fq else None
+        # Fill with a sentinel distinct from out/ys (0x5A / NaN) so a region
+        # skipped by both launches cannot compare equal.
+        if fq:
+            ref_out.view(torch.uint8).fill_(0xA5)
+            ref_ys.fill_(0xA5)
+        else:
+            ref_out.fill_(float("nan"))
         run_bmm_a8w8_mxfp8(
             x2, w_shuf, xs2, ws8, ref_out, kernel_name=kname, y_scale_out=ref_ys
         )
