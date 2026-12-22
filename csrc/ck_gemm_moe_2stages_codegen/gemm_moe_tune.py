@@ -69,6 +69,7 @@ from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
+    _flydsl_stage2_fp8_enabled,
     get_flydsl_activation_name,
     resolve_swiglu_limit,
 )
@@ -5084,9 +5085,16 @@ class FmoeTuner(TunerCommon):
                 s2_ref_kwargs = {}
                 # A quantized intermediate is the one the kernel reads, so the
                 # reference shares its rounding and only the summation differs.
-                s2_compare_fn = (
-                    relative_l2_compare if s2_a_dtype_str in ("fp4", "fp8") else None
-                )
+                s2_compare_fn = None
+                if s2_a_dtype_str in ("fp4", "fp8"):
+                    # AITER_FLYDSL_STAGE2_FP8 makes the kernel quantize each
+                    # route's result before the reduce, which the reference
+                    # does not model; that keeps the cosine check.
+                    s2_compare_fn = (
+                        cosine_diff_compare
+                        if _flydsl_stage2_fp8_enabled()
+                        else relative_l2_compare
+                    )
                 if s2_a_dtype_str == "fp8":
                     s2_ref_args = (
                         [
@@ -5984,8 +5992,9 @@ class FmoeTuner(TunerCommon):
                 and q_type == QuantType.per_1x32
                 and q_dtype_w == dtypes.fp4x2
             ):
-                # The asm 1-stage kernels quantize the activation to MXFP4
-                # themselves, whatever fused_moe hands them.
+                # The MXFP4 asm 1-stage kernels quantize the activation to MXFP4
+                # themselves, whatever fused_moe hands them. The gfx942 MXFP4 x
+                # MXFP8 one reads MXFP8, which this reference does not model.
                 eff_q_dtype_a = dtypes.fp4x2
             shape_str = (
                 f"({token}, {model_dim}, {inter_dim}, E={expert}, topk={topk}, "
