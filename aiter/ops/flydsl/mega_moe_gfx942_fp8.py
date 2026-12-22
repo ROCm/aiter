@@ -40,6 +40,7 @@ out-of-range id rather than repeating one expert). topk_weights is fp32 [M, topk
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import os
 from dataclasses import dataclass
@@ -212,6 +213,38 @@ def _config(
             "known models: " + ", ".join(f"{m} {v}" for m, v in MODELS.items())
         )
     return cfg
+
+
+# hipExtMallocWithFlags(hipDeviceMallocUncached): how mori allocates its default (static, uncached) symmetric heap
+_HIP_DEVICE_MALLOC_UNCACHED = 0x3
+
+
+class _HipPointerAttribute(ctypes.Structure):  # hipPointerAttribute_t
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("device", ctypes.c_int),
+        ("devicePointer", ctypes.c_void_p),
+        ("hostPointer", ctypes.c_void_p),
+        ("isManaged", ctypes.c_int),
+        ("allocationFlags", ctypes.c_uint),
+    ]
+
+
+def _allocation_flags(ptr: int) -> int | None:
+    """hipExtMallocWithFlags flags of the allocation that holds ptr (hipPointerGetAttributes), None if HIP has no
+    record of it."""
+    from aiter.ops.flydsl.ipc_heap import IpcHeap
+
+    hip = IpcHeap._load_hip()  # the runtime torch loaded
+    hip.hipPointerGetAttributes.restype = ctypes.c_int
+    hip.hipPointerGetAttributes.argtypes = [
+        ctypes.POINTER(_HipPointerAttribute),
+        ctypes.c_void_p,
+    ]
+    attr = _HipPointerAttribute()
+    if hip.hipPointerGetAttributes(ctypes.byref(attr), ctypes.c_void_p(ptr)) != 0:
+        return None
+    return int(attr.allocationFlags)
 
 
 def _probe_xcc(out: torch.Tensor, n: int) -> None:
@@ -459,12 +492,16 @@ class MegaMoEGfx942Fp8:
                 "MegaMoEGfx942Fp8 needs gfx942 with 8 XCDs (MI300X / MI325X / MI308X: one persistent block per CU)"
             )
         # The cross-rank flags are relaxed system-scope atomics with no release / acquire fence (a system-scope
-        # release on gfx942 writes back the whole L2). That is correct only on mori's uncached heap (its default,
-        # MORI_SHMEM_HEAP_TYPE=uncached), where P2P stores and loads bypass L2: see ld_sys in
-        # kernels/mega_moe_gfx942_fp8.py.
-        if os.environ.get("MORI_SHMEM_HEAP_TYPE", "").lower() == "normal":
+        # release on gfx942 writes back the whole L2). That is correct only on an uncached symmetric heap, where P2P
+        # stores and loads bypass L2 (see ld_sys in kernels/mega_moe_gfx942_fp8.py): mori's default static heap.
+        # The settings that give another heap are refused here, before the first collective; the heap's own
+        # allocation flags are checked after shmem_malloc.
+        heap_type = os.environ.get("MORI_SHMEM_HEAP_TYPE", "").lower()
+        shmem_mode = os.environ.get("MORI_SHMEM_MODE", "").lower()
+        if heap_type == "normal" or shmem_mode in ("isolation", "vmm_heap"):
             raise RuntimeError(
-                "MegaMoEGfx942Fp8 needs mori's uncached shmem heap: unset MORI_SHMEM_HEAP_TYPE=normal"
+                "MegaMoEGfx942Fp8 needs mori's default uncached static heap, got "
+                f"MORI_SHMEM_HEAP_TYPE={heap_type or '(unset)'} MORI_SHMEM_MODE={shmem_mode or '(unset)'}"
             )
         # nb (CUs per XCD used by the launch) defaults to the device's; a smaller value is a test hook (it runs the
         # grid of a smaller part, e.g. 10 for MI308X)
@@ -510,6 +547,14 @@ class MegaMoEGfx942Fp8:
         if not self._heap_ptr:
             raise RuntimeError(
                 f"mori shmem_malloc({lay.HEAP_BYTES}) failed; raise MORI_SHMEM_HEAP_SIZE"
+            )
+        # Every rank checks its own heap, which its peers map: an uncached allocation is uncached in every mapping.
+        flags = _allocation_flags(self._heap_ptr)
+        if flags != _HIP_DEVICE_MALLOC_UNCACHED:
+            ms.shmem_free(self._heap_ptr)
+            raise RuntimeError(
+                "MegaMoEGfx942Fp8 needs mori's uncached symmetric heap (hipDeviceMallocUncached), got allocation "
+                f"flags {flags}: use mori's default static heap (unset MORI_SHMEM_MODE and MORI_SHMEM_HEAP_TYPE)"
             )
         self._heap = torch.as_tensor(
             ms.MoriShmemBuffer(self._heap_ptr, lay.HEAP_BYTES, torch.uint8), device=dev
