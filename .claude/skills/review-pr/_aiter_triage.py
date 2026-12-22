@@ -41,10 +41,8 @@ evidence (validation, which `triage.py validation` writes out).
 import fnmatch
 import pathlib
 import re
-import sys
 from typing import NamedTuple
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _panel
 
 # Prose, the allowlist: documentation anywhere, and plain text in a docs directory.
@@ -55,7 +53,7 @@ DOC_DIRS = ("docs", "doc")
 # package ships (the tuner and the multi-GPU helpers import them), so a `test_` file right
 # under aiter/ is product code.
 TEST_PATH = re.compile(
-    r"(^|/)(tests?|op_tests)/|^(?!aiter/test_[^/]*$)(.*/)?test_|_test\.(py|cpp|cu)$"
+    r"(^|/)(tests?|op_tests)/|^(?!aiter/test_[^/]*$)(.*/)?test_|_test\.(py|cpp|cu|sh)$"
 )
 # A requirements file, by pip's names for one: the environment every user installs.
 REQUIREMENTS = (

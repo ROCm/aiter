@@ -25,7 +25,6 @@ import sys
 from collections import OrderedDict
 from typing import NamedTuple
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _aiter_triage  # aiter-only: file type, areas, depth, tiers
 import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
 import _rules_data  # the rules, one record per id

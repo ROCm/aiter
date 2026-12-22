@@ -1,7 +1,6 @@
 import fcntl
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -1957,7 +1956,7 @@ class ValidateKernelPrTests(unittest.TestCase):
         # The process exit code used to be read back out of `--out` AFTER finish_report, so
         # `--out` was a fallback source of truth. A run that died before finish_report copied
         # its own report over the file left the PREVIOUS run's report sitting there, and the
-        # caller -- `review-pr`'s identity gate included -- read a stale `PASS` as this PR's
+        # caller read a stale `PASS` as this PR's
         # result. A run owns its output path.
         patch = self._axis_patch("stale-verdict.patch")
         report_path = self.fixture.root / "stale-report.json"

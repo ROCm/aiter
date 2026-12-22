@@ -37,8 +37,16 @@ jobs:
         with:
           python-version: "3.10"
 
+      # Pinned as pre-checks.yaml pins pytest and ruff; jsonschema is only this job's.
       - name: Install test deps
-        run: python3 -m pip install --quiet pytest jsonschema pyyaml
+        run: python3 -m pip install --quiet pytest==8.3.4 pyyaml==6.0.3 jsonschema==4.26.0 ruff==0.16.0
+
+      # pyproject.toml keeps .claude out of the repo-wide ruff, so the skills get it here:
+      # undefined names, unused imports and syntax errors, and bash -n on every script.
+      - name: Lint
+        run: |
+          ruff check --no-cache --no-force-exclude --select F,E9 .claude/skills/review-pr/ .claude/skills/validate-kernel-pr/
+          for f in .claude/skills/review-pr/*.sh .claude/skills/validate-kernel-pr/*.sh; do bash -n "$f"; done
 
       - name: fetch.sh against a local "GitHub"
         run: bash .claude/skills/review-pr/_livefetch_test.sh .claude/skills/review-pr

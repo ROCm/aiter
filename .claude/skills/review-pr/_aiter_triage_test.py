@@ -52,6 +52,7 @@ KINDS = [
     (".github/CODEOWNERS", "build"),
     ("tests/test_x.py", "test"),
     ("aiter/foo_test.py", "test"),
+    (".claude/skills/review-pr/_livefetch_test.sh", "test"),
     ("csrc/cpp_itfs/moe/test_asm_moe.py", "test"),
     # Shipped helpers the tuner and the multi-GPU tests import: product, not tests.
     ("aiter/test_common.py", "product"),

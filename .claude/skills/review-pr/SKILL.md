@@ -122,7 +122,7 @@ is this one, save one a rule asks of the base tip (K3).
 **Reachability is a call chain.** "Reachable", "unreachable", "never fires" and "dead" are claims about a call chain: write the chain from an entry point a user calls (a public `aiter.*` op, a binding a consumer imports) through the wrapper and its dispatch to the line, and check every arch, dtype and backend branch on it (a branch taken first can bypass the path entirely). A line reached only from a test is not reachable in production. Every rule that asks whether something is reachable asks this.
 
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
-- Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the sphinx docs) — do not treat it as a content failure.
+- Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only change is unrelated infra (those files do not feed the sphinx docs) — do not treat it as a content failure. Code does feed it: `docs/conf.py` puts the repo root on `sys.path` for `sphinx.ext.autodoc`, and `docs/api/*.rst` autodoc `aiter.*` functions, so on a code change read the log for an import or docstring error from a module the PR changed before calling it infra.
 - Compare against main: if main's runs of the same job (GitHub's public API, `https://api.github.com/repos/ROCm/aiter/actions/...`) fail in the same window, it is baseline/flaky, not a regression introduced here.
 - A `ci/failed-<id>.log` that is gh's `failed to get run log: HTTP 410` (GitHub's Gone: the log expired) or `failed to get run log: log not found` (404: GitHub has no log for it) is a log GitHub no longer serves: on an old run the failure is months-stale and meaningless against today's main — it is unread, never quoted (below), and where a check needed it the finding asks for a rebase + fresh run. A run whose conclusion is `action_required` (awaiting a maintainer's approval) or `startup_failure` (it never started) has no jobs and so no log by design, and fetch.sh reads none: it is not run, naming its conclusion, never a failed fetch. Only a `failure` or `timed_out` run whose log is missing, or holds any other gh error text, is a fetch that failed: it is unread, never expired or green. Either is said in the `why` of the ruling that reads it (K5's): a run not run has no finished job for `validation` to cite (a `NOT RUN` `why` may name it), and a failed job cited there shows only GitHub's conclusion; where a check needed that run, Step 5's "A check the run cannot finish" makes it a finding.
 
@@ -507,7 +507,7 @@ reporting.
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
 - Write only `card.json`, `steps.json` and `findings.jsonl`. `_panel.py` renders the card
-  from them and the vote; the `scope` gate adds the Scope line. Never type a Review,
+  from them and the vote; `_panel.py` adds the Scope line `fetch.sh` recorded (`_scope.py`). Never type a Review,
   Coverage, Scope or Panel line: the Review line's verdict and count are computed from
   what survived.
 - `what` is one sentence, written for a reviewer who hasn't read the diff.
@@ -785,7 +785,7 @@ refuses a `union.jsonl`,
 seat, and only when every check passes writes `verdict.json` and
 `card.md` with the Scope line `fetch.sh` recorded: every seat voted, a majority decided
 every finding, the scope is whole
-(GitHub's file list, git's diff and your `pr.diff` agree at the head) and the whole
+(`fetch.sh` read git's merge-base diff of the head; nothing compares it with GitHub's file list) and the whole
 card fits one review body (nothing is cut).
 Red, it writes neither: there is nothing to post.
 
@@ -805,7 +805,7 @@ Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEED
 **`[what]`**
 
 Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one pass, the advice to split]
-Scope: [the scope gate's, with the round and the range it read]
+Scope: [the line `fetch.sh` recorded, with the round and the range it read]
 Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...[, <k> more that did not pass][, ...][, <k> more that passed]][; <author's>[ (<finder>)]...[; <k> more author's report(s) every finder quotes]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]]
 Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <c> Nit(s) over the cap of <_panel.MAX_NITS> not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... superseded by a finding restating it]]
 [Round <N>: an Important defect the last round carried still holds -- reconsider the approach rather than patch it again.]

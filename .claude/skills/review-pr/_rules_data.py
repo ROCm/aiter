@@ -254,6 +254,8 @@ read on every call instead of once, a kwargs dict built per call, `triton.cdiv` 
 build key computed per call. A per-step figure is an estimate beside it (per-call cost ×
 calls per step), never the claim: where no added work is shown at a line and the only
 claim is a cost you estimated, it is an inferred nit asking for one same-GPU A/B (P6).
+The bar is `references/maintainer-lens.md` §3.4: an estimated per-call total of about
+1 µs or more on an op called every layer is a finding; ns-level work is not.
 → `⚠️ [file]:[line] [runs [work] every call (about [x] µs, estimated) / keeps [memory] / syncs [D2H]] on the default path — [decide it once / free it / drop the sync]`
 
 """,
