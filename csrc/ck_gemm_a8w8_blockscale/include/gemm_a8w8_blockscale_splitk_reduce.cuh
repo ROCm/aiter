@@ -16,10 +16,9 @@
 // order, so KBatch = 2 is deterministic and stays on it. With three or more,
 // the intermediate roundings depend on the arrival order.
 //
-// Only gfx950 uses these paths: the fused kernel and the store specialization
-// are compiled for gfx950 only, and the dispatch checks the device arch (the
-// host code is shared by all GPU_ARCHS targets). Other archs keep the atomic
-// path.
+// Keep the runtime check in sync with the gfx942/gfx950 guards on the fused
+// kernel and its store specialization. Host code is shared by all GPU_ARCHS
+// targets; other architectures keep the atomic path.
 //
 // The partials cross XCDs, whose L2 caches are not coherent with each other.
 // They are stored and loaded with device-scope (sc1) instructions, the ones
@@ -44,9 +43,13 @@
 
 namespace aiter_blockscale {
 
-inline bool splitk_deterministic_arch() { return get_device_gfx() == "gfx950"; }
+inline bool splitk_deterministic_arch()
+{
+    const auto gfx = get_device_gfx();
+    return gfx == "gfx942" || gfx == "gfx950";
+}
 
-// The K batch counts of the tuned split-K rows (splitK 2, 3) and 16.
+// The K batch counts of the tuned split-K rows (splitK 2, 3 or 4).
 inline bool use_splitk_fused(int KBatch)
 { return (KBatch == 4 || KBatch == 8 || KBatch == 16) && splitk_deterministic_arch(); }
 
