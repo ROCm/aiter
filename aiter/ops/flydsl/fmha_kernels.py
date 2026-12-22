@@ -5,8 +5,8 @@
 
 ``flydsl_flash_attn_batch_fwd`` / ``flydsl_flash_attn_varlen_fwd`` dispatch by
 arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
-m32x8 prefill kernel, anything else ``None`` so the caller falls through to
-CK/Triton.
+m32x8 prefill kernel, and supported packed varlen calls on gfx1100, gfx1101,
+gfx1150 and gfx1151. Unsupported calls fall through to CK/Triton.
 
 ``flydsl_mha_varlen_fwd`` is the gfx950 fallback after OPUS, mha_v4 THD and
 ASM v3. It launches ``kernels/varlen_fwd_gfx950.py`` for BF16/FP16 and
@@ -28,8 +28,7 @@ for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py
   - Non-causal cross-attention with independent Q and KV sequence lengths.
 On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``;
 ``flydsl_flash_attn_varlen_func`` and ``flydsl_flash_attn_varlen_qkv_rope_fwd`` are
-the gfx11 varlen and ViT entry points, explicit as well (the dispatch hooks above
-return None on gfx11).
+the explicit gfx11 varlen and ViT entry points.
 """
 
 from __future__ import annotations
@@ -626,12 +625,9 @@ def flydsl_flash_attn_varlen_func(
     a sequence sees keys up to ``r + seq_k - seq_q``), ``softmax_scale``,
     a non-overlapping ``out=`` and an optional fp32 LSE of ``[heads, total]``.
 
-    An explicit entry point, like ``flydsl_flash_attn_func``: the caller picks
-    it. aiter's generic ``flash_attn_varlen_func`` does not route to it
-    (``flydsl_flash_attn_varlen_fwd`` returns None on gfx11), and a call the
-    kernel does not take raises ValueError with the reason instead of falling
-    back. Other architectures raise. Returns ``out``, or ``(out, lse)`` with
-    ``return_lse``.
+    This explicit entry raises ValueError for unsupported calls. The generic
+    ``flash_attn_varlen_func`` can also select this kernel through the varlen
+    hook, which returns None for unsupported calls.
     """
     from ...jit.utils.chip_info import get_gfx_runtime
 
@@ -944,6 +940,40 @@ def flydsl_flash_attn_varlen_fwd(
             ),
         )
 
+    elif gfxip.startswith(("gfx110", "gfx115")) and q.is_cuda:
+        from ...jit.utils.chip_info import get_gfx_runtime_for_device
+
+        arch = get_gfx_runtime_for_device(q.device)
+        if arch not in ("gfx1100", "gfx1101", "gfx1150", "gfx1151"):
+            return None
+        if (
+            dropout_p != 0.0
+            or any(w >= 0 for w in window_size[:2])
+            or bias is not None
+            or alibi_slopes is not None
+            or sink is not None
+            or block_table is not None
+            or return_attn_probs
+            or any(d is not None for d in (q_descale, k_descale, v_descale))
+        ):
+            return None
+        from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_func_gfx11
+
+        return flash_attn_varlen_func_gfx11(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            out=out,
+            return_lse=return_lse,
+            arch=arch,
+            allow_fallback=True,
+        )
     return None
 
 

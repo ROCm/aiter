@@ -14,8 +14,8 @@ hands gfx11 devices here; its gfx1201 path is unchanged.
 ``cu_seqlens``, bottom-right causal, GQA, LSE) behind
 ``fmha_kernels.flydsl_flash_attn_varlen_func``, and
 ``flash_attn_varlen_qkv_rope_fwd_gfx11`` the ViT attention from the packed
-qkv projection with RoPE in the kernel. Both are explicit entry points:
-aiter's generic ``flash_attn_varlen_func`` does not route to them. gfx117x is not
+qkv projection with RoPE in the kernel. The generic varlen hook can also select
+the first kernel on a subset of gfx11 devices. gfx117x is not
 served: its WMMA operands follow the gfx12 layout although the target is
 gfx11.
 """
@@ -385,10 +385,8 @@ def flash_attn_func_gfx11(
 
 # ---------------------------------------------------------------------------
 # Varlen (packed THD + cu_seqlens) and the ViT qkv + RoPE + attention kernel.
-# Explicit entry points: aiter's generic flash_attn_varlen_func does not route
-# here (flydsl_flash_attn_varlen_fwd keeps returning None on gfx11); a caller
-# that wants these kernels calls flydsl_flash_attn_varlen_func /
-# flydsl_flash_attn_varlen_qkv_rope_fwd itself.
+# The generic hook can select varlen on supported gfx11 devices. Fused
+# QKV + RoPE remains an explicit entry point.
 # ---------------------------------------------------------------------------
 
 
@@ -707,9 +705,11 @@ def flash_attn_varlen_func_gfx11(
     out=None,
     return_lse=False,
     arch="",
+    allow_fallback=False,
 ):
     """``flydsl_flash_attn_varlen_func`` for a gfx11 device. Raises ValueError
-    with the reason for a call the kernel does not take. Returns ``out``
+    for unsupported calls unless the dispatch hook requests a None fallback.
+    Returns ``out``
     (``[total_q, H, D]``), or ``(out, lse)`` with ``return_lse`` (lse fp32
     ``[H, total_q]``, flash-attn's varlen convention)."""
     why = gfx11_varlen_unsupported_reason(
@@ -724,6 +724,8 @@ def flash_attn_varlen_func_gfx11(
         out=out,
     )
     if why is not None:
+        if allow_fallback:
+            return None
         raise ValueError(
             f"flydsl_flash_attn_varlen_func (gfx11) does not take this call: {why}"
         )
@@ -735,6 +737,8 @@ def flash_attn_varlen_func_gfx11(
     num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
         arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
     )
+    if allow_fallback and lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+        return None
     # Switching the current device costs several microseconds; a 208-token ViT
     # image takes 13. Only do it when q lives on another device.
     device_ctx = (
@@ -744,7 +748,6 @@ def flash_attn_varlen_func_gfx11(
     )
     with device_ctx:
         stream = torch.cuda.current_stream(q.device)
-
         def _readable(t):
             if _gfx11_thd_direct(t):
                 return t
@@ -767,6 +770,8 @@ def flash_attn_varlen_func_gfx11(
             # Per-sequence buffer descriptors address with 32-bit byte offsets.
             rows = (seq - 1) * tok + t.shape[1] * head_dim
             if rows * t.element_size() >= 2**31:
+                if allow_fallback:
+                    return None
                 raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
         write_in_place = (
             out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0

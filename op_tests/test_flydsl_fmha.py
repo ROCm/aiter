@@ -1614,10 +1614,7 @@ def test_flydsl_fmha_gfx11_rejects_gqa_head_ratio():
         flydsl_flash_attn_func(q, kv, kv.clone())
 
 
-# gfx11 varlen: packed THD + cu_seqlens through flydsl_flash_attn_varlen_func (an
-# explicit entry point; the flydsl_flash_attn_varlen_fwd hook stays None on gfx11), the
-# same kernel built with varlen=True. Lengths include the Qwen3.5 ViT call shapes
-# (16 heads, head_dim 64: 1-16 images of 208-2880 tokens).
+# gfx11 packed THD varlen attention, including Qwen3.5 ViT shapes.
 
 
 def _cu_seqlens(lens):
@@ -1787,16 +1784,21 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_varlen_hook_stays_none():
-    """aiter's generic flash_attn_varlen_func asks flydsl_flash_attn_varlen_fwd
-    first; on gfx11 it keeps returning None, so that path is unchanged and the
-    FlyDSL kernel runs only through the explicit op."""
+@pytest.mark.parametrize("causal", [False, True])
+def test_flydsl_fmha_gfx11_varlen_hook(causal):
+    """Compare the packed GQA forward and LSE with the per-sequence reference."""
     lens = [64, 128]
-    q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
+    q, k, v = _make_varlen_qkv(lens, lens, 4, 2, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
-    fwd = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd
-    assert fwd(q, k, v, cu, cu, 128, 128) is None
-    assert fwd(q, k, v, cu, cu, 128, 128, causal=True) is None
+    result = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+        q, k, v, cu, cu, 128, 128, causal=causal, return_lse=True
+    )
+    if get_gfx_runtime() not in ("gfx1100", "gfx1101", "gfx1150", "gfx1151"):
+        assert result is None
+        return
+    assert result is not None
+    out, lse = result
+    _check_varlen_gfx11(out, lse, q, k, v, lens, lens, causal, 1.0 / 8.0)
 
 
 @_gfx11_only
