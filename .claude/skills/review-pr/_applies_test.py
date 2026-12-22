@@ -95,3 +95,29 @@ def test_no_merge_base_is_no_answer(tmp_path, repo):
     facts, out = applies(tmp_path, r, base, clean, "")
     assert facts["applies"] is None and facts["git_rc"] == 2
     assert out.startswith("UNKNOWN:")
+
+
+@pytest.mark.parametrize("where", ["global", "clone"])
+def test_an_attributes_file_outside_the_merge_base_changes_nothing(tmp_path, repo, where):
+    """core.attributesFile, the user's or the clone's, is not the merge base's
+    .gitattributes: its `merge=union` does not make a conflicting PR apply."""
+    r, mbase, base, _, clash = repo
+    attrs = tmp_path / "attributes"
+    attrs.write_text("a.txt merge=union\n")
+    env = dict(ENV)
+    if where == "global":
+        cfg = tmp_path / "gitconfig"
+        cfg.write_text(f"[core]\n\tattributesFile = {attrs}\n")
+        env["GIT_CONFIG_GLOBAL"] = str(cfg)
+    else:
+        git(r, "config", "core.attributesFile", str(attrs))
+    work = tmp_path / "work"
+    work.mkdir()
+    step = (
+        f". {HERE / '_fetch_lib.sh'}\n"
+        f"WORK={work} PROJECT_ROOT={r} BASE_SHA={base} HEAD_SHA={clash} ATTR_SOURCE={mbase}\n"
+        "applies_check\n"
+    )
+    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    facts = json.loads((work / "applies.json").read_text())
+    assert facts["applies"] is False and facts["git_rc"] == 1

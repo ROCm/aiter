@@ -11,8 +11,8 @@ set -euo pipefail
 # The skill's Python is 3.10 or later: said here, before anything is written.
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
   echo "review-pr needs Python 3.10 or later as python3" >&2; exit 1; }
-# And git 2.43 or later: every git call passes --attr-source, which git 2.40 rejects, and
-# 2.43 is the oldest git this was run on. An older git would fail with the run half written.
+# And git 2.43 or later: every attribute-sensitive git call passes --attr-source (git_attr,
+# _scope.git_at), which git 2.40 rejects, and 2.43 is the oldest git this was run on. An older git would fail with the run half written.
 python3 - "$(git --version)" <<'PY' || { echo "review-pr needs git 2.43 or later ($(git --version))" >&2; exit 1; }
 import re, sys
 m = re.search(r"(\d+)\.(\d+)", sys.argv[1])
@@ -189,8 +189,8 @@ cat > "$WORK/how_to_confirm.txt" <<'CONFIRM'
       A shard's failure is read per test file and per GPU arch; the shard number is
       reassigned every run and identifies nothing.
   a new or changed op test         -> .claude/skills/aiter-op-test
-      CI collects only op_tests/*.py at the top level and op_tests/triton_tests/**;
-      a test elsewhere is never run.
+      CI runs op_tests/test_*.py and tests/test_*.py at the top level,
+      op_tests/triton_tests/** and what split_tests.sh lists; elsewhere is never run.
   a FlyDSL kernel                  -> .claude/skills/flydsl-kernel-authoring
       Compile and launch are one call; a compile-only check does not run the kernel.
   a tuned-config row               -> .claude/skills/aiter-config-shape

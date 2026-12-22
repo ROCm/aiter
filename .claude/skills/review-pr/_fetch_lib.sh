@@ -36,9 +36,17 @@ attr_source() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; sets ATTR_SOURCE
 }
 
 # git in the project with the attributes of ATTR_SOURCE, never the checkout's: every
-# attribute-sensitive git call here goes through it.
+# attribute-sensitive git call here goes through it. As _scope.git_at: no inherited
+# GIT_* variable, no system or global config, and no attributes file of the clone's or
+# the user's (core.attributesFile), which --attr-source alone still reads -- a
+# `merge=union` there would merge a conflicting PR.
 git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
-  git -C "$PROJECT_ROOT" --attr-source="${ATTR_SOURCE:?no attribute source: run attr_source}" "$@"
+  : "${ATTR_SOURCE:?no attribute source: run attr_source}"
+  (
+    for v in $(compgen -e); do [[ $v == GIT_* ]] && unset "$v"; done
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C exec git -C "$PROJECT_ROOT" \
+      --attr-source="$ATTR_SOURCE" -c core.attributesFile=/dev/null "$@"
+  )
 }
 
 # pr.diff: git's diff from the merge base of

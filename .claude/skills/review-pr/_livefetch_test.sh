@@ -251,6 +251,25 @@ chmod u+w "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 : > "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 check "one whose object git cannot read, GitHub has: no answer" \
   "$(has "$EMPTY" HELD=1)" "2"
+# Too old a git or Python is refused before anything is written: a git that names
+# itself 2.42 (every other call goes to the real one), a python3 whose version probe
+# fails; and render.sh refuses that python3 too.
+mkdir -p "$T/oldgit" "$T/oldpy"
+printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo "git version 2.42.0"; exit 0; }\nexec %s "$@"\n' \
+  "$(command -v git)" > "$T/oldgit/git"
+printf '#!/usr/bin/env bash\n[ "$1" = -c ] && exit 1\nexec %s "$@"\n' "$(command -v python3)" > "$T/oldpy/python3"
+chmod +x "$T/oldgit/git" "$T/oldpy/python3"
+for old in git:oldgit:"git 2.43" python:oldpy:"Python 3.10"; do
+  IFS=: read -r what dir want <<<"$old"
+  WV="$T/work-$dir"; mkdir -p "$WV"
+  rc=0; (cd "$P" && PATH="$T/$dir:$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WV" \
+    bash "$S/fetch.sh" 'x/y#1') > "$T/out-$dir" 2>&1 || rc=$?
+  check "too old a $what is refused" "$rc:$(grep -c "needs $want or later" "$T/out-$dir")" "1:1"
+  check "and nothing is written for it" "$(ls -A "$WV")" ""
+done
+rc=0; PATH="$T/oldpy:$PATH" bash "$S/render.sh" finder "$W" finder-a > "$T/out-render" 2>&1 || rc=$?
+check "render.sh refuses too old a Python" \
+  "$rc:$(grep -c 'needs Python 3.10 or later' "$T/out-render")" "1:1"
 git -C "$P" worktree remove --force --force "$W/merge-target" > /dev/null 2>&1
 git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 
