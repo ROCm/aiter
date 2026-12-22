@@ -295,6 +295,11 @@ class MegaMoEGfx1250:
         self.expert_mask[first_expert : first_expert + geometry.experts_per_rank] = 1
         self._config = config
         self._ep = _EpDispatcher(config, communicator)
+        # The arena and wire modes are now fixed: compile what a forward
+        # launches in this process (see ``warmup.warm_up``).
+        from .warmup import warm_up
+
+        warm_up(self)
 
     @property
     def compute(self) -> ExpertComputeConfig:

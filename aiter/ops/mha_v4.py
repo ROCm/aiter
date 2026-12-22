@@ -7,6 +7,9 @@ Raw BF16 BSHD operands are delegated to producers in :mod:`mha_v4_quant`.
 Format and scale-mode IDs are part of the launcher ABI. Optional block-sparse
 execution uses a boolean tile mask on the raw API and a ragged LUT triple on
 the packed API; the work table is built inside the sparse custom op.
+
+The quantized kernels implement Fused-Softmax Attention (arXiv 2611.09225,
+https://arxiv.org/abs/2611.09225); see ``mha_v4.md``.
 """
 
 import csv
@@ -3238,7 +3241,8 @@ def mha_v4(
     [0, (p // causal_block + 1) * causal_block): a query sees all of its own block, as
     block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
-    MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
+    MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8
+    at head dimension 128, on gfx950, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD, and a slice keeps at least one KV tile of the longest walk.
     """
