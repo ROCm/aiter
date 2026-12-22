@@ -1766,7 +1766,7 @@ def test_flydsl_fmha_gfx11_varlen_packed_qkv():
         sum(lens), 3, 8, 64, generator=g, dtype=torch.bfloat16, device="cuda"
     )
     q, k, v = qkv.unbind(1)
-    assert all(flydsl_fmha_gfx11._gfx11_thd_direct(t) for t in (q, k, v))
+    assert all(flydsl_fmha_gfx11._gfx11_direct(t) for t in (q, k, v))
     cu = _cu_seqlens(lens)
     with warnings.catch_warnings():
         warnings.simplefilter("error")

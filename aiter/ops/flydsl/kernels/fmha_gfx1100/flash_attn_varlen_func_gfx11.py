@@ -37,9 +37,7 @@ import math as host_math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .. import buffer_ops
@@ -53,18 +51,22 @@ from ..tensor_shim import (
     ptr_buf_tensor,
 )
 from .flash_attn_func_gfx11 import (
+    _LN2,
     LDS_LIMIT_BYTES,
     LDS_PAD,
+    NEG_BIG,
     WAVE_SIZE,
     WMMA_MNK,
+    _exp2,
+    _lds_barrier,
+    _log2,
+    _wmma,
     lds_bytes,
 )
 
 KERNEL_NAME = "flash_attn_varlen_func_gfx11_kernel"
 
-NEG_BIG = -1.0e30  # finite: NEG_BIG - m stays finite, exp2 of it is exactly 0
 POS_BIG = 1.0e30  # initial m of a causal row with no visible key: all its p are 0
-_LN2 = host_math.log(2.0)
 
 
 def build_flash_attn_varlen_func_module_gfx11(
@@ -212,32 +214,6 @@ def build_flash_attn_varlen_func_module_gfx11(
     @fx.struct
     class SharedStorage:
         kv: fx.Array[elem, BUF * NBUF, 16]
-
-    def _wmma(a, b, acc):
-        if const_expr(is_bf16):
-            return fx.rocdl.wmma_f32_16x16x16_bf16(
-                acc.type, a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc
-            ).result
-        return fx.rocdl.wmma_f32_16x16x16_f16(acc.type, a, b, acc).result
-
-    def _lds_barrier():
-        # Waits on LDS only. gpu.barrier() also drains vmcnt, which would block on
-        # the next tile's global prefetch issued at the top of the iteration.
-        _llvm.inline_asm(
-            res=None,
-            operands_=[],
-            asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
-            constraints="",
-            has_side_effects=True,
-        )
-
-    def _exp2(x):
-        # Arguments are <= 0 (<= -huge for masked keys); a flushed denormal is fine.
-        return fx.Float32(fx.rocdl.exp2(T.f32, fx.Float32(x).ir_value()))
-
-    def _log2(x):
-        # Only applied to the row sum, which is >= 1 unless the sequence has no keys.
-        return fx.Float32(fx.rocdl.log(T.f32, fx.Float32(x).ir_value()))
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def flash_attn_varlen_func_kernel(
@@ -607,7 +583,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             for c in range_constexpr(ND):
                 for kb in range_constexpr(NK):
                     a = lds_v16(cur + (kb * 16 + l16) * K_ROW + 16 * c)
-                    s_accs[kb] = _wmma(a, q_vecs[c], s_accs[kb])
+                    s_accs[kb] = _wmma(a, q_vecs[c], s_accs[kb], is_bf16)
 
             s_vals = []
             for kb in range_constexpr(NK):
@@ -665,7 +641,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
                 for dc in range_constexpr(ND):
                     a = lds_v16(cur + K_SIZE + (dc * 16 + l16) * V_ROW + kb * 16)
-                    o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
+                    o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc], is_bf16))
 
             if const_expr(double_buffer):
                 # The other buffer was last read in iteration j-1 and every wave has

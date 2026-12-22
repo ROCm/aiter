@@ -96,11 +96,18 @@ def _get_kernel_gfx11(
 def _gfx11_direct(t: torch.Tensor) -> bool:
     """True if the gfx11 kernel reads ``t`` in place: head_dim and heads packed
     (strides 1 and head_dim), token / batch strides multiples of 8 elements and a
-    16-byte aligned start. Covers plain BSHD and views of a packed tensor such as
+    16-byte aligned start. Covers THD, BSHD and views of a packed tensor such as
     ``qkv[:, :, i]`` of ``[B, S, 3, H, D]``. Strides of size-1 dims are ignored
     (PyTorch leaves them arbitrary, e.g. a ``[B, H, 1, D]`` transpose)."""
-    batch, seq, num_heads, head_dim = t.shape
-    s_b, s_t, s_h, s_d = t.stride()
+    if t.is_contiguous() and t.stride(-1) == 1:
+        return t.data_ptr() % 16 == 0
+    if t.ndim == 3:
+        seq, num_heads, head_dim = t.shape
+        s_t, s_h, s_d = t.stride()
+        batch, s_b = 1, 0
+    else:
+        batch, seq, num_heads, head_dim = t.shape
+        s_b, s_t, s_h, s_d = t.stride()
     return (
         s_d == 1
         and (num_heads == 1 or s_h == head_dim)
@@ -108,6 +115,14 @@ def _gfx11_direct(t: torch.Tensor) -> bool:
         and (batch == 1 or (s_b % 8 == 0 and 0 <= s_b < 2**31))
         and t.data_ptr() % 16 == 0
     )
+
+
+def _readable(t):
+    if _gfx11_direct(t):
+        return t
+    c = t.contiguous()
+    # A contiguous view can still start at a misaligned address.
+    return c if _gfx11_direct(c) else t.clone(memory_format=torch.contiguous_format)
 
 
 def _gfx11_strides(t: torch.Tensor) -> tuple[int, int]:
@@ -303,16 +318,6 @@ def flash_attn_func_gfx11(
             # Plain BSHD and packed views (e.g. qkv[:, :, i] of [B, S, 3, H, D])
             # are read in place; anything else is copied. .contiguous() returns
             # an already-contiguous tensor as is, so a misaligned one is cloned.
-            def _readable(t):
-                if _gfx11_direct(t):
-                    return t
-                c = t.contiguous()
-                return (
-                    c
-                    if _gfx11_direct(c)
-                    else t.clone(memory_format=torch.contiguous_format)
-                )
-
             q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
             strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
             # Per-batch buffer descriptors address with 32-bit byte offsets. The
@@ -601,19 +606,20 @@ def _gfx11_varlen_rope_config(
     return (16 if max_seqlen >= 3000 else 12), block_n
 
 
-def _gfx11_thd_direct(t: torch.Tensor) -> bool:
-    """THD counterpart of ``_gfx11_direct``: ``[total, heads, head_dim]`` is read
-    in place when head_dim and heads are packed, the token stride is a multiple
-    of 8 elements and at least one row, and the start is 16-byte aligned. Covers
-    plain THD and views of a packed ``[total, 3, H, D]`` tensor."""
-    total, num_heads, head_dim = t.shape
-    s_t, s_h, s_d = t.stride()
+def _valid_cu_seqlens(cu, device):
     return (
-        s_d == 1
-        and (num_heads == 1 or s_h == head_dim)
-        and (total == 1 or (s_t >= num_heads * head_dim and s_t % 8 == 0))
-        and t.data_ptr() % 16 == 0
+        torch.is_tensor(cu)
+        and cu.dtype == torch.int32
+        and cu.dim() == 1
+        and cu.numel() >= 2
+        and cu.device == device
     )
+
+
+def _varlen_output(out, shape, source):
+    if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0:
+        return out
+    return torch.empty(shape, dtype=source.dtype, device=source.device)
 
 
 def gfx11_varlen_unsupported_reason(
@@ -645,21 +651,18 @@ def gfx11_varlen_unsupported_reason(
         return f"dtype {q.dtype} (bf16 / f16 only)"
     if not (q.dtype == k.dtype == v.dtype):
         return f"q / k / v dtype must match: {q.dtype} / {k.dtype} / {v.dtype}"
-    num_heads, head_dim = q.shape[1], q.shape[2]
-    num_kv_heads = k.shape[1]
-    if head_dim != k.shape[2] or head_dim % 8 != 0 or head_dim == 0:
+    _, num_heads, head_dim = q.shape
+    _, num_kv_heads, kv_dim = k.shape
+    if head_dim != kv_dim or head_dim % 8 != 0 or head_dim == 0:
         return f"head_dim {head_dim} / {k.shape[2]} (must match and be a multiple of 8)"
     if num_kv_heads < 1 or num_heads % num_kv_heads != 0:
         return f"{num_heads} heads over {num_kv_heads} K/V heads"
-    for name, cu in (("cu_seqlens_q", cu_seqlens_q), ("cu_seqlens_k", cu_seqlens_k)):
-        if (
-            not torch.is_tensor(cu)
-            or cu.dtype != torch.int32
-            or cu.dim() != 1
-            or cu.numel() < 2
-            or cu.device != q.device
-        ):
-            return f"{name} must be a 1-D int32 tensor of 2+ entries on {q.device}"
+    if not _valid_cu_seqlens(cu_seqlens_q, q.device):
+        return f"cu_seqlens_q must be a 1-D int32 tensor of 2+ entries on {q.device}"
+    if cu_seqlens_k is not cu_seqlens_q and not _valid_cu_seqlens(
+        cu_seqlens_k, q.device
+    ):
+        return f"cu_seqlens_k must be a 1-D int32 tensor of 2+ entries on {q.device}"
     if cu_seqlens_q.numel() != cu_seqlens_k.numel():
         return "cu_seqlens_q / cu_seqlens_k lengths differ"
     try:
@@ -772,21 +775,13 @@ def flash_attn_varlen_func_gfx11(
     with device_ctx:
         stream = torch.cuda.current_stream(q.device)
         # Inputs may have been allocated on a different stream.
-        for tensor in (q, k, v, cu_seqlens_q, cu_seqlens_k):
+        for tensor in (q, k, v, cu_seqlens_q):
             tensor.record_stream(stream)
+        if cu_seqlens_k is not cu_seqlens_q:
+            cu_seqlens_k.record_stream(stream)
         if out is not None:
             out.record_stream(stream)
-        def _readable(t):
-            if _gfx11_thd_direct(t):
-                return t
-            c = t.contiguous()
-            return (
-                c
-                if _gfx11_thd_direct(c)
-                else t.clone(memory_format=torch.contiguous_format)
-            )
-
-        q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
+        q_c, k_c, v_c = _readable(q), _readable(k), _readable(v)
         cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
         token_strides = tuple(
             t.stride(0) if t.shape[0] > 1 else t.shape[1] * head_dim
@@ -801,14 +796,7 @@ def flash_attn_varlen_func_gfx11(
                 if allow_fallback:
                     return None
                 raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
-        write_in_place = (
-            out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0
-        )
-        o = (
-            out
-            if write_in_place
-            else torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        )
+        o = _varlen_output(out, q.shape, q)
         lse = (
             torch.empty(num_heads, total_q, dtype=torch.float32, device=q.device)
             if return_lse
@@ -830,7 +818,7 @@ def flash_attn_varlen_func_gfx11(
             return_lse=return_lse,
         )
         exe(q_c, k_c, v_c, o, cu_q, cu_k, batch, max_seqlen_q, stream=stream, lse=lse)
-        if out is not None and not write_in_place:
+        if out is not None and o is not out:
             out.copy_(o)
             o = out
     return (o, lse) if return_lse else o
@@ -895,13 +883,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             return None
     if cos.dtype != sin.dtype or cos.stride(0) != sin.stride(0):
         return None
-    if (
-        not torch.is_tensor(cu_seqlens)
-        or cu_seqlens.dtype != torch.int32
-        or cu_seqlens.dim() != 1
-        or cu_seqlens.numel() < 2
-        or cu_seqlens.device != qkv.device
-    ):
+    if not _valid_cu_seqlens(cu_seqlens, qkv.device):
         return None
     try:
         max_seqlen = int(max_seqlen)
@@ -936,15 +918,8 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         return None
     head_group = None
-    row = qkv.view(total, 3 * num_heads * head_dim) if qkv.dim() != 4 else None
-    if row is None:
-        q, k, v = qkv.unbind(1)
-    else:
-        part = num_heads * head_dim
-        q, k, v = (
-            row[:, i * part : (i + 1) * part].view(total, num_heads, head_dim)
-            for i in range(3)
-        )
+    # All three accepted layouts have the same contiguous inner projection.
+    q, k, v = qkv.view(total, 3, num_heads, head_dim).unbind(1)
     device_ctx = (
         nullcontext()
         if qkv.device.index == torch.cuda.current_device()
@@ -956,16 +931,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             tensor.record_stream(stream)
         if out is not None:
             out.record_stream(stream)
-        write_in_place = (
-            out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0
-        )
-        o = (
-            out
-            if write_in_place
-            else torch.empty(
-                total, num_heads, head_dim, dtype=qkv.dtype, device=qkv.device
-            )
-        )
+        o = _varlen_output(out, (total, num_heads, head_dim), qkv)
         exe = _get_varlen_kernel_gfx11(
             device_index=qkv.device.index,
             num_heads=num_heads,
@@ -998,7 +964,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             cos=cos,
             sin=sin,
         )
-        if out is not None and not write_in_place:
+        if out is not None and o is not out:
             out.copy_(o)
             o = out
     return o
