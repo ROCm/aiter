@@ -40,7 +40,6 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from .. import buffer_ops
 from ..kernels_common import LOG2E as _LOG2E
 from ..tensor_shim import (
     _run_compiled,
@@ -258,18 +257,15 @@ def build_flash_attn_varlen_func_module_gfx11(
         # bounds and descriptors below are uniform. The table descriptor is
         # bounded, so an index past it reads 0.
         def cu_pair(ptr, idx):
-            rsrc = buffer_ops.create_buffer_resource_from_addr(
+            table = ptr_buf_tensor(
                 buf_base_i64(ptr),
+                elem=fx.Int32,
+                unit_elems=1,
+                unit_stride=1,
                 num_records_bytes=(fx.Int64(batch_size) + 1) * 4,
             )
-            return tuple(
-                fx.Int32(
-                    buffer_ops.buffer_load(
-                        rsrc, fx.Int32(idx) + i, vec_width=1, is_scalar=True
-                    )
-                )
-                for i in range_constexpr(2)
-            )
+            pair = fx.rocdl.s_buffer_load(fx.get_iter(table), fx.Int32(idx), count=2)
+            return fx.Int32(pair[0]), fx.Int32(pair[1])
 
         q_start, q_end = cu_pair(CU_Q, bat)
         kv_start, kv_end = cu_pair(CU_K, bat)
