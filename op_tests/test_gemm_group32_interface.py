@@ -143,6 +143,10 @@ def test_public_native_group32_route(
 def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     calls = []
 
+    # The omitted argument must keep tuned dispatch even in a deterministic process.
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+
     def ck(x, w, xs, ws, out, **kwargs):
         calls.append(kwargs)
         return out
@@ -193,15 +197,38 @@ def test_blockscale_batch_invariant_dispatch(
         return out
 
     monkeypatch.setattr(
-        torch, "are_deterministic_algorithms_enabled", lambda: deterministic
+        torch, "are_deterministic_algorithms_enabled", lambda: not deterministic
     )
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", config)
     monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
     x = torch.empty((2048, 128), dtype=torch.float8_e4m3fn)
     w = torch.empty((128, 128), dtype=x.dtype)
-    gemm_op_a8w8.gemm_a8w8_blockscale(x, w, torch.empty(2048, 1), torch.empty(1, 1))
+    gemm_op_a8w8.gemm_a8w8_blockscale(
+        x, w, torch.empty(2048, 1), torch.empty(1, 1), deterministic=deterministic
+    )
     assert tuple(calls) == expected
+
+
+@pytest.mark.parametrize(
+    "n,k,threshold,anchor", [(2048, 3072, 144, 192), (5120, 2048, 64, 80)]
+)
+def test_batch_invariant_ck_tiles(monkeypatch, n, k, threshold, anchor):
+    small = gemm_op_a8w8._BLOCKSCALE_CK16
+    large = gemm_op_a8w8._BLOCKSCALE_CK32
+    rows = {
+        1: {"libtype": "ck", "kernelName": small},
+        anchor: {"libtype": "ck", "kernelName": large},
+    }
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", lambda m, *args: rows.get(m))
+    select = gemm_op_a8w8._batch_invariant_ck_kernel
+    assert select(threshold, n, k, None) == small
+    assert select(threshold + 1, n, k, None) == large
+    # A custom table must not silently substitute different arithmetic.
+    rows[anchor]["kernelName"] = "other"
+    assert select(2048, n, k, None) == small
+    del rows[anchor]
+    assert select(2048, n, k, None) == small
 
 
 @pytest.fixture

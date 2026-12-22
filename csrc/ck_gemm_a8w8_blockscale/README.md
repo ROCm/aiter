@@ -37,12 +37,20 @@ retain the original atomic path.
 
 Repeatability at a fixed M does not guarantee the same bits across M: the
 tuner may change both the number of partitions and the MFMA instruction shape.
-For batch-invariant `aiter.gemm_a8w8_blockscale` on gfx942, enable
-`torch.use_deterministic_algorithms(True)` before calling the op or capturing
-a graph. For plain weights, FP32 128x128 scales and BF16 output, this uses
-the M=1 CK kernel without splitting K for every M (the default CK kernel if
-the M=1 lookup misses or selects another backend). This can cost throughput
-at large M. With the setting off, normal M-dependent tuning applies.
+For batch-invariant execution on gfx942, pass the flag on the call itself:
+
+```python
+y = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, deterministic=True)
+```
+
+For plain weights, FP32 128x128 scales and BF16 output, this bypasses
+providers and uses unsplit CK. It starts with the M=1 kernel (the built-in
+default if that lookup misses or selects another backend). On MI300X, the
+validated 16x64x256 tile switches to 32x64x256 above M=144 for (N,K)=(2048,3072)
+and above M=64 for (5120,2048). Both use 16x16 MFMA and the same K order.
+If the tuning table does not contain the expected pair, the decode tile
+stays fixed. The default `deterministic=False` keeps normal M-dependent
+dispatch regardless of PyTorch's global deterministic setting.
 
 Run the split-K and batch-invariance checks without the benchmark sweep:
 `python3 op_tests/test_gemm_a8w8_blockscale.py -m`.

@@ -438,20 +438,16 @@ def test_blockscale_batch_invariance(n, k):
     weight, ws = quantize(n, 128)
 
     def run(m):
-        return aiter.gemm_a8w8_blockscale(x[:m], weight, xs[:m], ws, dtypes.bf16)
+        return aiter.gemm_a8w8_blockscale(
+            x[:m], weight, xs[:m], ws, dtypes.bf16, deterministic=True
+        )
 
-    # Compare the bits, including the sign of zero, across decode, padded
-    # lookups, MFMA tile changes and the large-M backend switch.
-    previous_mode = torch.get_deterministic_debug_mode()
-    try:
-        torch.use_deterministic_algorithms(True)
-        full = run(max_m)
-        for m in (1, 8, 16, 24, 64, 96, 128, 152, 256, 512, 1024, 2047):
-            assert torch.equal(
-                run(m).view(torch.int16), full[:m].view(torch.int16)
-            ), f"batch-dependent output: M={m} vs {max_m}, N={n}, K={k}"
-    finally:
-        torch.set_deterministic_debug_mode(previous_mode)
+    # Include both sides of the BM=16 -> 32 crossovers and partial tiles.
+    full = run(max_m)
+    for m in (1, 8, 16, 24, 64, 65, 96, 128, 144, 145, 152, 256, 512, 1024, 2047):
+        assert torch.equal(
+            run(m).view(torch.int16), full[:m].view(torch.int16)
+        ), f"batch-dependent output: M={m} vs {max_m}, N={n}, K={k}"
 
     # Compare to an independent FP64 reference, without first rounding to BF16.
     x64 = x.float().double() * xs.double().repeat_interleave(128, 1)

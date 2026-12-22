@@ -1626,6 +1626,7 @@ def gemm_a8w8_blockscale_fake(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled=False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     m = XQ.shape[0]
     n = WQ.shape[0]
@@ -1964,6 +1965,33 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# MI300X: (N, K) -> (last M using the decode tile, tuned M naming the
+# larger tile). Only this pair was validated with identical FP8 arithmetic:
+# 16x16 MFMA, BK=256, intrawave v1. Never infer compatibility from BM alone.
+_BLOCKSCALE_BM32 = {(2048, 3072): (144, 192), (5120, 2048): (64, 80)}
+_BLOCKSCALE_CK16 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
+_BLOCKSCALE_CK32 = "a8w8_blockscale_1x128x128_256x32x64x256_16x16_16x16_2x1_16x16x1_16x16x1_1x32x1x8_8_2x1_intrawave_v1"
+
+
+def _batch_invariant_ck_kernel(m, n, k, tuned_file):
+    decode = get_CKGEMM_config(1, n, k, tuned_file)
+    if not decode or decode["libtype"] != "ck":
+        return ""  # Built-in CK default at every M.
+    name = decode["kernelName"]
+    rule = _BLOCKSCALE_BM32.get((n, k))
+    if rule and m > rule[0] and name == _BLOCKSCALE_CK16:
+        # Custom tuning tables may not build the larger tile, or may replace
+        # it with a different MFMA/pipeline. Fall back to the decode tile.
+        prefill = get_CKGEMM_config(rule[1], n, k, tuned_file)
+        if (
+            prefill
+            and prefill["libtype"] == "ck"
+            and prefill["kernelName"] == _BLOCKSCALE_CK32
+        ):
+            return _BLOCKSCALE_CK32
+    return name
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -1973,6 +2001,7 @@ def _gemm_a8w8_blockscale_native(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
 
@@ -2031,18 +2060,13 @@ def _gemm_a8w8_blockscale_native(
         else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
     )
     if (
-        not is_group32
+        deterministic
+        and not is_group32
         and dtype == dtypes.bf16
-        and torch.are_deterministic_algorithms_enabled()
         and get_gfx() == "gfx942"
     ):
         # Ordered split-K makes a fixed launch repeatable, but changing either
         # the K partition or the MFMA shape with M can still change a row's bits.
-        # Use the decode CK tile for every M, including misses and large prefill
-        # batches that would otherwise switch to Triton. An empty name selects
-        # the same built-in CK tile for all M.
-        decode = get_CKGEMM_config(1, n, k, tuned_file)
-        name = decode["kernelName"] if decode and decode["libtype"] == "ck" else ""
         return gemm_a8w8_blockscale_ck(
             XQ,
             WQ,
@@ -2050,7 +2074,7 @@ def _gemm_a8w8_blockscale_native(
             w_scale,
             torch.empty((m, n), dtype=dtype, device=XQ.device),
             splitK=0,
-            kernelName=name,
+            kernelName=_batch_invariant_ck_kernel(m, n, k, tuned_file),
         )
     config = get_CKGEMM_config(m, n, k, tuned_file)
     if config is not None:
@@ -2111,6 +2135,29 @@ def _gemm_a8w8_blockscale_native(
 
 
 @_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
+def _gemm_a8w8_blockscale_routed(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = dtypes.bf16,
+    isBpreshuffled: bool = False,
+    split_k: int | None = None,
+) -> torch.Tensor:
+    """Block-scaled FP8 GEMM, the v1 provider contract.
+
+    Return a new [M, N] tensor of ``dtype`` from [M, K] activations and
+    [N, K] weights without modifying the inputs. ``isBpreshuffled`` selects
+    the shuffled weight layout. FP32 scales use 128x128 weight blocks;
+    native E8M0 group32 operands alone accept a ``split_k`` override.
+    See :func:`gemm_a8w8_blockscale` for layout details. Calls requesting
+    batch invariance bypass this contract.
+    """
+    return _gemm_a8w8_blockscale_native(
+        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
+    )
+
+
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
 def gemm_a8w8_blockscale(
     XQ: Tensor,
@@ -2120,6 +2167,7 @@ def gemm_a8w8_blockscale(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Blockscaled A8W8 GEMM with configuration-first backend dispatch.
 
@@ -2129,8 +2177,10 @@ def gemm_a8w8_blockscale(
     queried through get_CKGEMM_config before choosing a fallback. A split-K CK
     or CK-Tile row runs without split-K for output other than BF16. Group32
     currently supports libtype="triton", also its default on a config miss.
-    On gfx942, PyTorch deterministic algorithms pin plain BF16-output 128x128
-    GEMMs to the unsplit M=1 CK tile (or the default CK tile) across all M.
+    On gfx942, ``deterministic=True`` requests batch-invariant execution for
+    plain BF16-output 128x128 GEMMs. It keeps K unsplit and only varies the
+    workgroup tile within a validated CK family. This is independent of
+    PyTorch's global deterministic setting.
     Triton tile and split-K parameters come from its own tuning tables.
     For native group32 operands, split_k optionally overrides the positive
     partition count without changing configured backend selection.
@@ -2142,7 +2192,12 @@ def gemm_a8w8_blockscale(
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
     is the one that takes an ``out=``.
     """
-    return _gemm_a8w8_blockscale_native(
+    # The v1 plugin contract has no batch-invariance guarantee.
+    if deterministic:
+        return _gemm_a8w8_blockscale_native(
+            XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k, deterministic=True
+        )
+    return _gemm_a8w8_blockscale_routed(
         XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
     )
 
