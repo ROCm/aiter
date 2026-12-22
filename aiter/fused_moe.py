@@ -1652,6 +1652,10 @@ def _fused_moe_impl(
 
     if deterministic_bf16:
         metadata = _deterministic_bf16_metadata(M, topk, E, activation)
+        if _stage1_extra_args or _stage2_extra_args or _stage2_override is not None:
+            # A staged call replaces or extends a stage, which the whole-MoE
+            # launch has no place for.
+            metadata = replace(metadata, full_impl=None)
     elif deterministic:
         metadata = _deterministic_metadata(
             M, activation, dtype, quant_type, hidden_pad, intermediate_pad
@@ -2212,8 +2216,7 @@ def _fused_moe_impl(
             # Reuse the capability-validated row selected above. Re-looking it
             # up inside fused_moe_2stages could resurrect a tuned row that was
             # deliberately discarded before sorting.
-            _metadata_transform=None if deterministic_bf16 else lambda _: metadata,
-            _metadata=metadata if deterministic_bf16 else None,
+            _metadata_transform=lambda _: metadata,
             _metadata_config_file=_metadata_config_file,
             _stage1_extra_args=_stage1_extra_args,
             _stage2_extra_args=_stage2_extra_args,
@@ -3767,6 +3770,7 @@ def _deterministic_bf16_metadata(tokens, topk, experts, activation):
     reduction. Only the tile height grows with the token count; it repeats the
     MFMA rows of the tile, which does not change a row's reduction.
     """
+    from aiter.ops.flydsl.moe_bf16_deterministic import deterministic_bf16_moe
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_kernel_name,
         get_flydsl_kernel_params,
@@ -3798,6 +3802,12 @@ def _deterministic_bf16_metadata(tokens, topk, experts, activation):
         block_m,
         -1,  # no split-K
         False,
+        full_impl=functools.partial(
+            deterministic_bf16_moe,
+            kernel1=kn1,
+            kernel2=kn2,
+            act="silu" if activation == ActivationType.Silu else "swiglu",
+        ),
     )
 
 
