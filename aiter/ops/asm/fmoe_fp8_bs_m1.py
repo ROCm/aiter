@@ -6,8 +6,6 @@ import ctypes
 import functools
 import os
 
-import torch
-
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     current_raw_stream,
