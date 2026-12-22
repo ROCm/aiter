@@ -194,11 +194,10 @@ def _run_all_gather_lastdim_add_case(
         assert not ca.should_custom_ag_lastdim_add(x.view(-1)), msg
         empty = ca.all_gather_lastdim_add(x[:0], add_b[:0])
         assert empty.shape == (0, n * tp_size), msg
-        flat = torch.empty(add_b.numel() + 1, dtype=dtype, device="cuda")
-        misaligned = flat[1:].view(full)
+        # An unaligned operand is copied, not refused: every rank must take the
+        # kernel (test_custom_allreduce_rank_align.py).
         bad = {
             "alias": {"add_b": add_b, "out": add_b},
-            "misaligned out": {"add_b": add_b, "out": misaligned},
             "wrong shape": {"add_b": add_b[:, :-8]},
         }
         for tag, kw in bad.items():

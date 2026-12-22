@@ -390,6 +390,7 @@ def _lamport_aligned(t: torch.Tensor) -> torch.Tensor:
     another path than its peers and hang them. So such a rank copies the
     operand instead, which its peers never see. (The all-gather does the same
     in C++, into the registered pool, as that also covers an aliased input.)
+    all_reduce_add and all_gather_lastdim_add copy their operands the same way.
     """
     return t if t.data_ptr() % 16 == 0 else t.clone()
 
@@ -3408,7 +3409,9 @@ class CustomAllreduce:
         return out
 
     def should_custom_ag_lastdim_add(self, inp: torch.Tensor) -> bool:
-        """Whether all_gather_lastdim_add can run on this [rows, n] shard."""
+        """Whether all_gather_lastdim_add can run on this [rows, n] shard. Not
+        by its address, so every rank decides the same: all_gather_lastdim_add
+        copies an unaligned operand."""
         if self.disabled or self._ops_all_gather_lastdim_add is None:
             return False
         if self.world_size not in (2, 4, 8):
@@ -3419,7 +3422,7 @@ class CustomAllreduce:
             return False
         if inp.dim() != 2 or not inp.is_contiguous():
             return False
-        if inp.shape[1] % 8 != 0 or inp.data_ptr() % 16 != 0:
+        if inp.shape[1] % 8 != 0:
             return False
         return inp.numel() * inp.element_size() <= self.max_size
 
@@ -3434,7 +3437,9 @@ class CustomAllreduce:
         launch (the add3 double rounding), for 2D [rows, n] shards. Under graph
         capture with enable_register_for_capturing, inp is read in place
         (capture registers it); otherwise it is staged into the registered
-        input pool first."""
+        input pool first. The kernel moves 16B packs: an unaligned inp, add_b
+        or add_c is copied, and an unaligned out is written through an aligned
+        tensor and copied back."""
         if self.disabled or self._ops_all_gather_lastdim_add is None:
             raise RuntimeError(
                 "all_gather_lastdim_add is unavailable on this communicator; "
@@ -3457,24 +3462,28 @@ class CustomAllreduce:
             )
         if inp.numel() == 0:
             return out
-        for t in (inp, add_b, add_c, out):
-            assert (
-                t is None or t.data_ptr() % 16 == 0
-            ), "all_gather_lastdim_add expects 16-byte aligned tensors"
         assert out.data_ptr() not in (
             add_b.data_ptr(),
             add_c.data_ptr() if add_c is not None else None,
         ), "all_gather_lastdim_add does not support out aliasing add_b or add_c"
+        # Checked on the caller's inp: a copy made inside the capture is
+        # IPC-exportable, so the check would pass on a rank that copied and
+        # raise on its peers.
         registered = (
             self._IS_CAPTURING
             and torch.cuda.is_current_stream_capturing()
             and self._capture_registered(inp)
         )
+        inp, add_b = _lamport_aligned(inp), _lamport_aligned(add_b)
+        add_c = None if add_c is None else _lamport_aligned(add_c)
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
         reg = 0 if registered else self._pool["input"].data_ptr
         reg_bytes = 0 if registered else self._pool["input"].max_size
         self._ops_all_gather_lastdim_add(
-            self._ptr, inp, out, add_b, add_c, reg, reg_bytes
+            self._ptr, inp, dst, add_b, add_c, reg, reg_bytes
         )
+        if dst is not out:
+            out.copy_(dst)
         return out
 
     def all_gather_unreg(
