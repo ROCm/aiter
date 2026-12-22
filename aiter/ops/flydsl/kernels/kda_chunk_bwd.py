@@ -1815,6 +1815,19 @@ def compile_wy_dqkg_mfma(
 
         def mk(tid):
             """Staging closures for thread id ``tid`` (fetch: global -> registers, put: -> LDS)."""
+            HPACK = NHV == 4
+
+            def h_coord(e):
+                # 4 consecutive rows of one 8-column group per thread: a half
+                # wave covers 8 row groups x 4 column groups, so a load reads
+                # 8 rows of 128 contiguous bytes (as dhu's tile_coord).
+                if const_expr(HPACK):
+                    wv = tid // 64
+                    ln = tid % 64
+                    rg = (ln // 4) % 8 + 8 * (wv % 4)
+                    cg = ln % 4 + 4 * (ln // 32) + 8 * (wv // 4)
+                    return rg * 4 + e, cg
+                return _tcoord(tid + e * NTH, V, K // HVEC)
 
             def row_coord(e, cols, vec):
                 i = tid + e * NTH
@@ -1826,7 +1839,7 @@ def compile_wy_dqkg_mfma(
                 out = []
                 h3 = _view3(hs, it_["state"], V, K, K, HN)
                 for e in range_constexpr(NHV):
-                    t_, c_ = _tcoord(tid + e * NTH, V, K // HVEC)
+                    t_, c_ = h_coord(e)
                     out.append(_load_vec(cp_h, fx.slice(h3, (t_, c_, None)), HVEC, HN))
                 views = (
                     _view3(do, it_["hv"], BT, H * V, V, VN),
@@ -1881,13 +1894,27 @@ def compile_wy_dqkg_mfma(
             def put(pf, nvalid):
                 """Write ``fetch``'s registers to LDS (rows >= nvalid zeroed, Akk masked)."""
                 o = 0
-                for e in range_constexpr(NHV):
-                    t_, c_ = _tcoord(tid + e * NTH, V, K // HVEC)
-                    vals = fx.Vector(pf[o + e])
+                if const_expr(HPACK and HN is BF):
+                    t_, c_ = h_coord(0)
+                    vs = [fx.Vector(pf[o + e]) for e in range(NHV)]
+                    # The thread's 4 rows of each column: one b64 write each.
                     for p in range_constexpr(HVEC):
-                        lds_st(
-                            s_hd, (c_ * HVEC + p) * LDK + t_, _tof32(vals[p], HN), BF
+                        _lds_st_bf16(
+                            s_hd,
+                            (c_ * HVEC + p) * LDK + t_,
+                            [vs[e][p] for e in range(4)],
                         )
+                else:
+                    for e in range_constexpr(NHV):
+                        t_, c_ = h_coord(e)
+                        vals = fx.Vector(pf[o + e])
+                        for p in range_constexpr(HVEC):
+                            lds_st(
+                                s_hd,
+                                (c_ * HVEC + p) * LDK + t_,
+                                _tof32(vals[p], HN),
+                                BF,
+                            )
                 o += NHV
                 for dst in (s_do, s_vn):
                     for e in range_constexpr(NVV):
