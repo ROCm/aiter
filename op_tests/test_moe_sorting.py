@@ -1275,6 +1275,52 @@ def test_moe_sorting_flydsl_under_contention(
     )
 
 
+def test_moe_sort_mx_quant(tokens=300, model_dim=5120, experts=384, topk=6, bm=32):
+    """moe_sort_mx_quant (route sort + MXFP8 quant in one launch) is byte-exact
+    with moe_sorting + fused_dynamic_mxfp8_quant_moe_sort and zeroes moe_buf."""
+    from aiter.ops.moe_sort_mx_quant import moe_sort_mx_quant
+    from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    topk_ids = torch.multinomial(
+        torch.ones(tokens, experts), topk, replacement=False, generator=g
+    ).to(dtypes.i32)
+    topk_weights = torch.rand((tokens, topk), generator=g, dtype=dtypes.fp32)
+    gain = torch.rand((tokens, 1), generator=g) * 4
+    hidden = (torch.randn((tokens, model_dim), generator=g) * gain).to(dtypes.bf16)
+    hidden[0, :32] = 0  # an all-zero group takes the amax floor
+    ids, weights, eids, nv, _ = moe_sorting(
+        topk_ids, topk_weights, experts, model_dim, dtypes.bf16, bm
+    )
+    r_out, r_scale = fused_dynamic_mxfp8_quant_moe_sort(
+        hidden,
+        sorted_ids=ids,
+        num_valid_ids=nv,
+        token_num=tokens,
+        topk=topk,
+        block_size=bm,
+    )
+    moe_buf = torch.ones((tokens, model_dim), dtype=dtypes.bf16)
+    f_ids, f_w, f_e, f_nv, f_out, f_scale = moe_sort_mx_quant(
+        hidden, topk_ids, topk_weights, experts, bm, moe_buf
+    )
+    n = int(nv[0])
+    assert f_nv.tolist() == [n, tokens]
+    assert torch.equal(f_e[: n // bm], eids[: n // bm])
+    assert torch.equal(f_ids[:n], ids[:n]) and torch.equal(f_w[:n], weights[:n])
+    assert torch.equal(f_out.view(torch.uint8), r_out.view(torch.uint8))
+    # Scales: compare the sorted rows that hold a route (padding rows differ).
+    sn = model_dim // 32
+    x, y = torch.arange(n).view(-1, 1), torch.arange(sn).view(1, -1)
+    idx = (x // 32 * ((sn + 7) // 8 * 8)) * 32 + (y // 8) * 256 + (y % 4) * 64
+    idx += (x % 16) * 4 + (y % 8) // 4 * 2 + (x % 32) // 16
+    real = f_ids[:n] != ((topk << 24) | tokens)
+    f_s, r_s = (t.view(torch.uint8).view(-1)[idx][real] for t in (f_scale, r_scale))
+    assert torch.equal(f_s, r_s)
+    assert (moe_buf == 0).all()
+    aiter.logger.info("moe_sort_mx_quant: byte-exact (M=%d, E=%d)", tokens, experts)
+
+
 def test_moe_sorting_invalid_topk_ids():
     """Exercise every invalid-ID sorting path against the torch reference."""
     if get_gfx() not in SUPPORTED_GFX:
@@ -1596,6 +1642,7 @@ def main():
     test_moe_sorting_onewg()
     if get_gfx_runtime() == "gfx950":  # asserts the one-workgroup path is taken
         test_moe_sorting_onewg_table_boundary()
+        test_moe_sort_mx_quant()
     test_moe_slots_shared_reduce()
     test_moe_slots_shared_reduce_dropped_routes()
     test_moe_sorting_opus_workspace_uses_explicit_device()
