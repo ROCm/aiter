@@ -5082,10 +5082,12 @@ class FmoeTuner(TunerCommon):
                 s2_kname = kname if s2_tile_m == blockM else f"{kname}_sbm{blockM}"
 
                 s2_ref_kwargs = {}
-                s2_compare_fn = None
+                # A quantized intermediate is the one the kernel reads, so the
+                # reference shares its rounding and only the summation differs.
+                s2_compare_fn = (
+                    relative_l2_compare if s2_a_dtype_str in ("fp4", "fp8") else None
+                )
                 if s2_a_dtype_str == "fp8":
-                    # The reference reads the fp8 intermediate the kernel reads.
-                    s2_compare_fn = relative_l2_compare
                     s2_ref_args = (
                         [
                             "a2_qt",
