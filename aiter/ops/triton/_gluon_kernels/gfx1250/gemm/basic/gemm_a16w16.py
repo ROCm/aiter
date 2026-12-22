@@ -11,6 +11,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     cga_bases,
     cga_drop_k,
     cga_swap,
+    create_tdm_store_layout,
     enable_b2b_wmma,
     store_c_tile,
     tdm_load_pair,
@@ -428,8 +429,8 @@ def gemm_a16w16_gfx1250(
     if USE_ACTIVATION:
         acc = activation(acc)
 
-    # The padding interval of the TDM store is the row of the per-CTA tile.
-    shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_N // CTAS_N, 8]], [BLOCK_M, BLOCK_N], [1, 0], cga_c
+    c_elem_bits: gl.constexpr = c_ptr.type.element_ty.primitive_bitwidth
+    shared_c: gl.constexpr = create_tdm_store_layout(
+        BLOCK_M, BLOCK_N, CTAS_N, cga_c, c_elem_bits
     )
     store_c_tile(acc, c_ptr, M, N, stride_cm, stride_cn, pid_m, pid_n, BLOCK_M, BLOCK_N, REGISTER_STORE, shared_c, coalesced_store_layout)  # fmt: skip

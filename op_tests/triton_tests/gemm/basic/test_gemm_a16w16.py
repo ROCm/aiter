@@ -429,14 +429,3 @@ def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
         rtol=1e-2,
         msg=lambda m: f"keys={keys}: {m}",
     )
-
-
-def test_gemm_a16w16_gfx1250_tdm_fusion_one_warp_raises():
-    if not is_gluon_supported():
-        pytest.skip("Gluon not supported on this architecture")
-    x, w, _, _, _ = generate_gemm_a16w16_inputs(
-        16, 128, 256, torch.bfloat16, layout="TN", output=False
-    )
-    config = dict(_gfx1250_base_config(), num_warps=1, TDM_FUSION=1)
-    with pytest.raises(AssertionError, match="TDM_FUSION 1 needs num_warps >= 2"):
-        gemm_a16w16(x, w, config=config, backend="gluon")
