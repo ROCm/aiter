@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2083,6 +2085,167 @@ def test_kfd_link_weights_from_a_fake_tree(tmp_path):
     ]
     # A pair with no link at all: unknown.
     assert H.kfd_link_weights([2, 3, 5], root=tmp_path) is None
+
+
+def _kfd_tree(root, files):
+    """Write the KFD ``properties`` files *files* under *root*. A key is a
+    path below the nodes directory; a value is the file's text, or a link
+    as ``(node_from, node_to, type)``."""
+    for rel, text in files.items():
+        if isinstance(text, tuple):
+            src, dst, link_type = text
+            text = f"type {link_type}\nnode_from {src}\nnode_to {dst}\nweight 15\n"
+        path = root / rel / "properties"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def _unreadable(monkeypatch, root, errors):
+    """Make each read of ``root / rel / "properties"`` raise ``errors[rel]``.
+    amdkfd refuses a read with EPERM, and a removed node gives ENOENT. A
+    test may add to *errors* later."""
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path.name == "properties" and path.is_relative_to(root):
+            rel = path.parent.relative_to(root).as_posix()
+            if rel in errors:
+                raise errors[rel](f"{path}")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+
+
+# The MI325X case in miniature: a readable CPU link, then a GPU's link that
+# the container may not read, then an xGMI link it may. The refused file
+# holds an xGMI link too, so a reader that ignored the refusal would differ.
+_XGMI = (9, 9, 11)
+_REFUSED_BEFORE_XGMI = {
+    "0/io_links/0": (0, 1, 2),
+    "1/io_links/0": _XGMI,
+    "2/io_links/0": (2, 3, 11),
+}
+
+
+@pytest.mark.parametrize(
+    "files, errors, expected",
+    [
+        pytest.param(
+            _REFUSED_BEFORE_XGMI,
+            {"1/io_links/0": PermissionError},
+            True,
+            id="refused_then_xgmi",
+        ),
+        pytest.param(
+            _REFUSED_BEFORE_XGMI,
+            {"1/io_links/0": FileNotFoundError},
+            True,
+            id="vanished_then_xgmi",
+        ),
+        pytest.param(
+            {**_REFUSED_BEFORE_XGMI, "1/io_links/0": "type 2\nnode_to 2\n"},
+            {},
+            True,
+            id="no_node_from_then_xgmi",
+        ),
+        pytest.param(
+            {**_REFUSED_BEFORE_XGMI, "1/io_links/0": "type 2\nnode_from x\n"},
+            {},
+            True,
+            id="bad_node_from_then_xgmi",
+        ),
+        pytest.param(
+            {**_REFUSED_BEFORE_XGMI, "2/io_links/0": (2, 0, 2)},
+            {"1/io_links/0": PermissionError},
+            None,
+            id="refused_pcie_only",
+        ),
+        pytest.param(
+            {"1/io_links/0": _XGMI, "2/p2p_links/0": _XGMI},
+            {"1/io_links/0": PermissionError, "2/p2p_links/0": PermissionError},
+            None,
+            id="all_refused",
+        ),
+        pytest.param(
+            {"0/io_links/0": (0, 2, 2), "2/io_links/0": (2, 0, 2)},
+            {},
+            False,
+            id="all_readable_pcie",
+        ),
+        pytest.param({}, {}, None, id="no_files"),
+    ],
+)
+def test_kfd_probe_skips_unreadable_link_files(
+    tmp_path, monkeypatch, files, errors, expected
+):
+    """The probe reads every link file it can. One readable xGMI link gives
+    True. False needs every file read, since an unread one may be xGMI."""
+    _kfd_tree(tmp_path, files)
+    _unreadable(monkeypatch, tmp_path, errors)
+    monkeypatch.setattr(H, "kfd_links", functools.partial(H.kfd_links, tmp_path))
+    assert H.probe_xgmi_peer_links() is expected
+
+
+def test_detect_link_reads_past_refused_kfd_files(tmp_path, monkeypatch):
+    """With the xGMI link found past a refused file, ``detect_link`` needs no
+    ``AITER_FLY_AR_LINK``. It reads the variable only when the probe gives
+    None, so a set variable no longer decides."""
+    _kfd_tree(tmp_path, _REFUSED_BEFORE_XGMI)
+    _unreadable(monkeypatch, tmp_path, {"1/io_links/0": PermissionError})
+    monkeypatch.setattr(H, "kfd_links", functools.partial(H.kfd_links, tmp_path))
+    monkeypatch.delenv("AITER_FLY_AR_LINK", raising=False)
+    P._probe_link.cache_clear()
+    try:
+        assert P.detect_link() == "xgmi"
+        monkeypatch.setenv("AITER_FLY_AR_LINK", "pcie")
+        P._probe_link.cache_clear()
+        assert P.detect_link() == "xgmi"
+    finally:
+        P._probe_link.cache_clear()
+
+
+def test_kfd_node_of_device_skips_unreadable_nodes(tmp_path, monkeypatch):
+    """A node whose ``properties`` cannot be read is skipped, so the device's
+    node is found when a refused node is listed before it."""
+    device = SimpleNamespace(pci_bus_id=0xA3, pci_device_id=0, pci_domain_id=0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: device)
+    _kfd_tree(
+        tmp_path,
+        {
+            "1": f"location_id {0x93 << 8}\ndomain 0\n",
+            "2": f"location_id {0xA3 << 8}\ndomain 0\n",
+            "3": f"location_id {0xB3 << 8}\ndomain 0\n",
+        },
+    )
+    errors = {"1": PermissionError, "3": PermissionError}
+    _unreadable(monkeypatch, tmp_path, errors)
+    # The listing order of a directory is the file system's; sort it so that
+    # the refused node 1 comes first.
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda path: iter(sorted(iterdir(path))))
+    assert H.kfd_node_of_device(0, root=tmp_path) == 2
+    errors["2"] = PermissionError
+    assert H.kfd_node_of_device(0, root=tmp_path) is None
+    assert H.kfd_node_of_device(0, root=tmp_path / "absent") is None
+
+
+def test_kfd_link_weights_skip_unreadable_links(tmp_path, monkeypatch):
+    """An unreadable link outside *nodes* leaves the weights as they are. An
+    unreadable link between two of *nodes* leaves that pair without a weight,
+    so the answer is None."""
+    _kfd_tree(
+        tmp_path,
+        {
+            "1/io_links/0": (1, 2, 11),
+            "2/io_links/0": (2, 3, 11),
+            "3/io_links/0": (3, 2, 11),
+        },
+    )
+    errors = {"1/io_links/0": PermissionError}
+    _unreadable(monkeypatch, tmp_path, errors)
+    assert H.kfd_link_weights([2, 3], root=tmp_path) == [[0, 15], [15, 0]]
+    errors["3/io_links/0"] = PermissionError
+    assert H.kfd_link_weights([2, 3], root=tmp_path) is None
 
 
 def test_hier_rung_is_lamport_only_and_takes_no_knobs():
