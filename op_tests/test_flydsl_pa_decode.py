@@ -34,6 +34,65 @@ def device(monkeypatch):
     return torch.device("cuda")
 
 
+def test_pa_decode_gfx1250_window_bound_near_int32_limit(device):
+    """Extending a window past the newest token still leaves that row visible."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 score window bounds")
+    from aiter.ops.flydsl import pa_decode, plan_pa_decode
+
+    context_length, query_length, window = 2**31 - 256, 384, 383
+    page, dim, vector = 128, 64, 8
+    lengths = torch.tensor([context_length], dtype=torch.int32, device=device)
+    # Reuse one physical page so the long logical context needs only a block table.
+    table = torch.zeros((1, context_length // page), dtype=torch.int32, device=device)
+    query = torch.zeros((query_length, 1, dim), dtype=torch.bfloat16, device=device)
+    output = torch.full_like(query, float("nan"))
+    key = torch.zeros(
+        (1, 1, dim // vector, page, vector), dtype=query.dtype, device=device
+    )
+    value = torch.ones(
+        (1, 1, page // vector, dim, vector), dtype=query.dtype, device=device
+    )
+    plan = plan_pa_decode(
+        lengths, 1, max_partitions=1, query_length=query_length, sliding_window=window
+    )
+    pa_decode(
+        output,
+        query,
+        key,
+        value,
+        lengths,
+        table,
+        dim**-0.5,
+        query_length,
+        work_plan=plan,
+        max_context_length=context_length,
+        sliding_window=window,
+        causal=False,
+    )
+    _check_output(output, torch.ones_like(output, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e4m3fn])
+def test_pa_decode_rejects_noncausal_fp4_blocks(device, scale_dtype):
+    """The FP4 kernels apply a causal mask to multi-token blocks."""
+    from aiter.ops.flydsl import pa_decode, plan_pa_decode, prepare_pa_decode_plan
+
+    query = torch.empty((2, 1, 128), dtype=torch.bfloat16, device=device)
+    cache = torch.empty((1, 1, 128, 64), dtype=torch.uint8, device=device)
+    scale_width = 4 if scale_dtype == torch.uint8 else 8
+    scale = torch.empty((1, 1, 128, scale_width), dtype=scale_dtype, device=device)
+    lengths = torch.tensor([128], dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    args = (query, cache, cache, lengths, table, 128**-0.5, 2)
+    opts = {"key_scale": scale, "value_scale": scale, "causal": False}
+    plan = plan_pa_decode(lengths, 1, query_length=2)
+    with pytest.raises(NotImplementedError, match="FP4 KV requires causal masking"):
+        pa_decode(torch.empty_like(query), *args, work_plan=plan, **opts)
+    with pytest.raises(NotImplementedError, match="FP4 KV requires causal masking"):
+        prepare_pa_decode_plan(*args, **opts)
+
+
 @pytest.mark.parametrize(
     "batch,max_parts,budget,window,query_length,max_batch_size,bucket",
     [
@@ -77,10 +136,12 @@ def test_pa_decode_plan(
     calls = []
 
     def spy_compile(*args):
-        launch = compile_plan(*args)
+        # The planner launches the factory's lazy handle (AOT cache).
+        launch = compile_plan.lazy(*args)
         calls.append((args, launch))
         return launch
 
+    spy_compile.lazy = spy_compile
     monkeypatch.setattr(planner, "compile_pa_decode_plan", spy_compile)
 
     def check(plan, lengths):
@@ -238,7 +299,8 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
     split groups; sequences above 32 partitions take the LDS branch and match
     a float64 reference. Slots past the live tasks hold NaN. gfx950 splits only
     dual-mode CTAs (bounds above 64), and its single 32-partition dual rung
-    must match the register-only ladder bit for bit.
+    must match the register-only ladder bit for bit. On gfx1250 the same
+    kernels with the MXFP8 output store the same rows and their group-32 quant.
     """
     arch = get_gfx_runtime()
     if arch not in ("gfx950", "gfx1250"):
@@ -281,7 +343,7 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
     def pairs_for(partitions):
         return head_size % 128 == 0 if partitions > 32 else head_size in (128, 256)
 
-    def run(partitions, groups):
+    def run(partitions, groups, mxfp8=None):
         pairs = pairs_for(partitions)
         compiled = compile_pa_decode_ps_reduce(
             architecture=arch,
@@ -294,6 +356,7 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
             query_group_size=rows,
             pairs=pairs,
             parallel_groups=groups,
+            **({"quant_dtype": "mxfp8"} if mxfp8 else {}),
         )
         out = torch.full(
             (len(counts), 1, kv_heads, rows, head_size),
@@ -322,6 +385,11 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
             ptr_arg(reduce_info, fx.Int32),
             -(-(1 << 30) // rows),
             -(-(1 << 30) // (rows * kv_heads)),
+            *(
+                [ptr_arg(tensor, fx.Uint8) for tensor in mxfp8]
+                if mxfp8
+                else [flyc.from_c_void_p(fx.Uint8, 0)] * 2
+            ),
             torch.cuda.current_stream(),
         )
         return out
@@ -380,6 +448,28 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
             f"split_groups partitions={partitions} split={split}: "
             f"mismatch ratio={err}"
         )
+        if arch != "gfx1250":
+            continue
+        # The same kernels with the MXFP8 output store the same rows and their
+        # quant. The FP8 and scale buffers have the output's size, which bounds
+        # every offset the kernel forms, and are poisoned: unwritten bytes show.
+        for groups, plain in ((1, single), (split, grouped)):
+            fp8 = torch.empty_like(plain, dtype=dtypes.fp8)
+            scale = torch.empty(
+                len(counts),
+                plain[0].numel() // 32,
+                dtype=dtypes.fp8_e8m0,
+                device=device,
+            )
+            fp8.view(torch.uint8).fill_(0x7F)
+            scale.view(torch.uint8).fill_(0xFF)
+            out = run(partitions, groups, (fp8, scale))[bounded]
+            ref_fp8, ref_scale = _mxfp8_quant(out)
+            assert torch.equal(out.view(torch.int16), plain[bounded].view(torch.int16))
+            assert torch.equal(
+                fp8.view(torch.uint8)[bounded], ref_fp8.view(torch.uint8)
+            )
+            assert torch.equal(scale.view(torch.uint8)[bounded], ref_scale)
 
 
 @pytest.mark.parametrize(
@@ -670,7 +760,16 @@ def test_pa_decode_fp16_bf16_case_policy(
 
 
 def _reference(
-    query, key, value, table, lengths, query_length, window, sinks, dtype=torch.float32
+    query,
+    key,
+    value,
+    table,
+    lengths,
+    query_length,
+    window,
+    sinks,
+    causal=True,
+    dtype=torch.float32,
 ):
     """Attention over logical KV in ``dtype``, independent of kernel Q/P rounding."""
     batch = lengths.numel()
@@ -690,10 +789,12 @@ def _reference(
         keys = key[pages, :, offsets].to(dtype)
         values = value[pages, :, offsets].to(dtype)
         scores = torch.einsum("qhgd,khd->qhgk", queries[seq], keys) * dim**-0.5
-        visible = length - query_length + 1 + positions
-        masked = tokens[None, :] >= visible[:, None]
+        # Row i sits at key position length - query_length + i.
+        distance = (length - query_length + positions)[:, None] - tokens[None, :]
+        masked = distance < 0 if causal else torch.zeros_like(distance, dtype=bool)
         if window > 0:
-            masked |= tokens[None, :] < (visible - window)[:, None]
+            # A non-causal window is two-sided: |distance| < window.
+            masked |= (distance if causal else distance.abs()) >= window
         scores.masked_fill_(masked[:, None, None, :], float("-inf"))
         denominator = torch.logsumexp(scores, dim=-1, keepdim=True)
         if sinks is not None:
@@ -702,7 +803,7 @@ def _reference(
             )
         probs = torch.exp(scores - denominator)
         # Empty query rows have no attention mass, including with -inf sinks.
-        probs.masked_fill_(visible[:, None, None, None] <= 0, 0)
+        probs.masked_fill_(masked.all(dim=-1)[:, None, None, None], 0)
         output[seq] = torch.einsum("qhgk,khd->qhgd", probs, values)
     return output.reshape_as(query).float()
 
@@ -941,6 +1042,69 @@ def _short_bound_pool(*, device):
     )
 
 
+def _tail_pool(lengths, query_length, tail_page, *, device):
+    """K = 0 (uniform softmax), V = 1 only on logical pages ``tail_page`` and up:
+    each row's output is the share of those tokens it sees, 0 if they are dropped.
+    """
+    width = -(-max(lengths) // 128)
+    pages = len(lengths) * width
+    table = torch.randperm(pages, dtype=torch.int32, device=device)
+    table = table.reshape(len(lengths), width)
+    key_pool = torch.zeros(
+        pages, 1, 128 * 64 + 128 * 4, dtype=torch.uint8, device=device
+    )
+    value_pool = torch.zeros_like(key_pool)
+    key_pool[..., 128 * 64 :] = value_pool[..., 128 * 64 :] = 127
+    value_pool[table[:, tail_page:].reshape(-1).long(), :, : 128 * 64] = 0x22
+    query = torch.ones(
+        len(lengths) * query_length, 16, 128, dtype=torch.bfloat16, device=device
+    )
+    context = torch.tensor(lengths, dtype=torch.int32, device=device)
+    return (
+        query,
+        (key_pool, _mxfp4_dequant(key_pool)),
+        (value_pool, _mxfp4_dequant(value_pool)),
+        table,
+        context,
+    )
+
+
+def _window_head_pool(lengths, query_length, window, *, device):
+    """K = 0, V = 1, but tokens before every row's window start carry a 2**20
+    V scale. Counted in the running scale S_b, they would push the visible
+    V'' below E4M3's range; each visible row's output is 1.
+    """
+    width = -(-max(lengths) // 128)
+    pages = len(lengths) * width
+    table = torch.randperm(pages, dtype=torch.int32, device=device)
+    table = table.reshape(len(lengths), width)
+    key_pool = torch.zeros(
+        pages, 1, 128 * 64 + 128 * 4, dtype=torch.uint8, device=device
+    )
+    value_pool = torch.zeros_like(key_pool)
+    key_pool[..., 128 * 64 :] = 127
+    value_pool[..., : 128 * 64] = 0x22
+    scales = torch.full(
+        (len(lengths), width * 128), 127, dtype=torch.uint8, device=device
+    )
+    for seq, length in enumerate(lengths):
+        scales[seq, : max(0, length - query_length + 1 - window)] = 127 + 20
+    value_pool[table.reshape(-1).long(), 0, 128 * 64 :] = scales.reshape(
+        -1, 128
+    ).repeat_interleave(4, dim=1)
+    query = torch.ones(
+        len(lengths) * query_length, 16, 128, dtype=torch.bfloat16, device=device
+    )
+    context = torch.tensor(lengths, dtype=torch.int32, device=device)
+    return (
+        query,
+        (key_pool, _mxfp4_dequant(key_pool)),
+        (value_pool, _mxfp4_dequant(value_pool)),
+        table,
+        context,
+    )
+
+
 _COMMON_CASES = [
     ("decode", {"block_size": 16, "max_partitions": 1, "quant": "fused"}),
     (
@@ -1111,6 +1275,225 @@ _COMMON_CASES = [
         },
     ),
 ]
+# Non-causal blocks (e.g. DFlash draft blocks whose own keys are cached) let
+# every row see the whole context, so lengths below query_length leave no row
+# empty. FP8 P error over a handful of keys exceeds the tolerance, so random
+# FP8 cases keep lengths of 0, 1 or a few hundred; the FP8 one-hot case covers
+# short contexts exactly.
+_NONCAUSAL_CASES = [
+    (
+        "noncausal-q5-g4-d64",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 16,
+            "lengths": (0, 1, 255, 256, 257, 1029),
+            "max_partitions": 3,
+        },
+    ),
+    (
+        "noncausal-q7-page128",
+        {
+            "causal": False,
+            "query_length": 7,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 128,
+            "max_partitions": 5,
+            "sink_dtype": torch.float32,
+        },
+    ),
+    # Full and partial page-128 tiles at G16. FP8 per-token splits the rows
+    # across CTAs; gfx950 BF16 runs the fused BF16 multi-query tile.
+    (
+        "noncausal-q4-g16-tile-edge",
+        {
+            "causal": False,
+            "query_length": 4,
+            "group_size": 16,
+            "block_size": 128,
+            "lengths": (1, 256, 257, 259, 260, 515),
+            "max_partitions": 2,
+        },
+    ),
+    (
+        "noncausal-q5-mixed-np96",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 16,
+            "lengths": (97 * 256,) + (0, 1, 257, 1027) * 10,
+            "max_partitions": 96,
+            "budget": 4096,
+        },
+    ),
+    (
+        "noncausal-q5-g4-d64-page128",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 128,
+            "lengths": (0, 1, 255, 256, 257, 1029, 3000),
+            "max_partitions": 8,
+        },
+    ),
+    # One query row sees the same keys either way, so both modes share a kernel.
+    (
+        "noncausal-q1",
+        {"causal": False, "group_size": 8, "block_size": 64, "max_partitions": 2},
+    ),
+    (
+        "noncausal-q1-window",
+        {
+            "causal": False,
+            "group_size": 8,
+            "block_size": 64,
+            "window": 100,
+            "lengths": (0, 1, 99, 100, 101, 1027),
+            "max_partitions": 2,
+        },
+    ),
+    # Two-sided windows keep each row's causal left edge. Lengths straddle
+    # W + query_length - 1, where the oldest row first loses keys, and tile edges.
+    (
+        "noncausal-window-q5-g4-d64",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 16,
+            "window": 300,
+            "lengths": (0, 1, 255, 300, 304, 305, 557, 1029, 3000),
+            "max_partitions": 4,
+            "sink_dtype": torch.float32,
+        },
+    ),
+    # DFlash2 drafter geometry: GQA 4, head 128, window 2048, blocks of 8 and 16.
+    *[
+        (
+            f"noncausal-window2048-q{query_length}-page{page}",
+            {
+                "causal": False,
+                "query_length": query_length,
+                "kv_heads": 2,
+                "group_size": 4,
+                "block_size": page,
+                "window": 2048,
+                "lengths": tuple(
+                    length + query_length for length in (2047, 2048, 2303, 2304)
+                )
+                + (1, 9000),
+                "max_partitions": 8,
+            },
+        )
+        for query_length, page in ((8, 128), (16, 16))
+    ],
+]
+_FP8_NONCAUSAL_CASES = _NONCAUSAL_CASES + [
+    # One-hot tokens cover contexts shorter than the block exactly.
+    (
+        "noncausal-q5-short-one-hot",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 16,
+            "lengths": (0, 1, 2, 3, 4, 5, 6, 17),
+            "max_partitions": 2,
+            "pattern": "one_hot_token",
+        },
+    ),
+    # Full tiles of the fused gfx950 per-token MTP4 schedule skip the mask. A
+    # 66-tile row keeps the plan wide enough that the query rows stay fused.
+    (
+        "noncausal-q4-g16-mtp4-fused",
+        {
+            "causal": False,
+            "query_length": 4,
+            "group_size": 16,
+            "block_size": 128,
+            "lengths": (65 * 256 + 3, 1, 256, 257, 259, 515),
+            "max_partitions": 64,
+            "budget": 4096,
+            "mtp4_fused": True,
+        },
+    ),
+    # Two KV heads keep a windowed MTP4 plan's query rows fused.
+    (
+        "noncausal-window-q4-g16-mtp4-fused",
+        {
+            "causal": False,
+            "query_length": 4,
+            "kv_heads": 2,
+            "group_size": 16,
+            "block_size": 128,
+            "window": 300,
+            "lengths": (65 * 256 + 3, 1, 256, 257, 259, 515),
+            "max_partitions": 64,
+            "budget": 4096,
+            "mtp4_fused": True,
+        },
+    ),
+    # One-hot tokens mark the keys each row sees, so a window edge one token off,
+    # or one shared by the block, fails. Window 3 ends before the newest row.
+    *[
+        (
+            f"noncausal-window{window}-q5-one-hot",
+            {
+                "causal": False,
+                "query_length": 5,
+                "kv_heads": 2,
+                "group_size": 4,
+                "head_dim": 64,
+                "block_size": 16,
+                "window": window,
+                "lengths": lengths,
+                "max_partitions": 3,
+                "pattern": "one_hot_token",
+            },
+        )
+        for window, lengths in (
+            (3, (1, 2, 3, 5, 7, 17, 260)),
+            (300, (4, 5, 6, 298, 299, 303, 304, 305, 600, 1029)),
+        )
+    ],
+    # Random keys hide a few edge keys of a 2048-key window; one-hot ones do not.
+    (
+        "noncausal-window2048-q16-one-hot",
+        {
+            "causal": False,
+            "query_length": 16,
+            "kv_heads": 2,
+            "group_size": 4,
+            "block_size": 16,
+            "window": 2048,
+            "lengths": (2062, 2063, 2064, 2318, 2319, 2320, 4111),
+            "max_partitions": 8,
+            "pattern": "one_hot_token",
+        },
+    ),
+]
+# The mask does not depend on the query dtype or V layout: the per-tensor and
+# per-token (tuned gfx950) schedules in BF16, and the FP16 / plain-V path.
+_FP8_NONCAUSAL_VARIANTS = (
+    (torch.bfloat16, "per-tensor", True),
+    (torch.bfloat16, "per-token", True),
+    (torch.float16, "per-tensor", False),
+)
 _FP8_CASES = _COMMON_CASES + [
     # Page128 clusters under a length bound give each CTA a fixed run of
     # tiles: bound rows split evenly, shorter rows leave CTAs idle, and rows
@@ -1231,6 +1614,7 @@ _FP8_CASES = _COMMON_CASES + [
     ("mtp8-g8-page128", {"query_length": 8, "block_size": 128, "max_partitions": 7}),
 ]
 _BF16_CASES = _COMMON_CASES + [
+    *_NONCAUSAL_CASES,
     # Fixed runs of tiles, as for FP8; one-CTA grids stage two pages a step.
     (
         "cluster16-runs-page128",
@@ -1324,6 +1708,16 @@ _BF16_CASES = _COMMON_CASES + [
         )
         for length, dim, splits in ((4, 512, 2), (4, 1024, 4), (3, 1024, 3))
     ],
+    (
+        "noncausal-head512-mtp-split2",
+        {
+            "causal": False,
+            "query_length": 4,
+            "group_size": 16,
+            "head_dim": 512,
+            "max_partitions": 4,
+        },
+    ),
     # Four 16-row query tiles at D64/D128 over page128 caches: on gfx1250, wave
     # pairs share two tiles and split every page, in each output mode. One
     # task per sequence runs window-masked, unmasked and causal pages in turn;
@@ -1439,6 +1833,33 @@ _BF16_CASES = _COMMON_CASES + [
     ],
     ("graph-workspace", {"query_length": 4, "max_partitions": 7, "capture": True}),
     (
+        "noncausal-graph-workspace",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "max_partitions": 7,
+            "capture": True,
+        },
+    ),
+    # A window narrower than the block ends W - 1 keys after each row.
+    (
+        "noncausal-window3-q5",
+        {
+            "causal": False,
+            "query_length": 5,
+            "kv_heads": 2,
+            "group_size": 4,
+            "head_dim": 64,
+            "block_size": 16,
+            "window": 3,
+            "lengths": (1, 2, 5, 7, 260, 1029),
+            "max_partitions": 3,
+        },
+    ),
+    (
         "loose-bound",
         {
             "block_size": 16,
@@ -1536,6 +1957,51 @@ _PIPE_CASES = [
         )
         for partitions in (81, 130)
     ),
+    # Without the causal mask each row of the one-hot pattern sees every token.
+    (
+        "d256-page64-q4-noncausal",
+        {
+            **_PIPE_BASE,
+            "causal": False,
+            "query_length": 4,
+            "lengths": (0, 1, 3, 65, 257, 2049),
+            "max_partitions": 4,
+            "pattern": "one_hot_token",
+        },
+    ),
+    (
+        "d256-page64-q4-noncausal-window",
+        {
+            **_PIPE_BASE,
+            "causal": False,
+            "query_length": 4,
+            "window": 70,
+            "lengths": (0, 1, 3, 65, 72, 73, 257, 2049),
+            "max_partitions": 4,
+            "pattern": "one_hot_token",
+        },
+    ),
+    # NHD caches. Window 3 is narrower than the block, so each older row's
+    # window ends W - 1 keys past it, before the newest key.
+    *[
+        (
+            name,
+            {
+                **_NHD_BASE,
+                "causal": False,
+                "query_length": 4,
+                "window": window,
+                "lengths": (0, 1, 3, 5, 65, 66, 257, 2049),
+                "max_partitions": 8,
+                "pattern": "one_hot_token",
+                "nhd_bufs": 2,
+            },
+        )
+        for name, window in (
+            ("nhd-d256-page64-q4-noncausal", 0),
+            ("nhd-d256-page64-q4-noncausal-window3", 3),
+        )
+    ],
     # A head-major pool of 2**15 + 1 blocks puts KV head 2 past 2**31 bytes, so
     # the host must select wide addressing and widen the head term. 288 CTAs
     # exceed the CU count, which selects one V buffer. The long sequence gives
@@ -1624,6 +2090,18 @@ _PIPE_CASES = [
         },
     ),
     (
+        "d256-page64-q4-per-token-noncausal",
+        {
+            **_PIPE_BASE,
+            "scale_mode": "per-token",
+            "causal": False,
+            "query_length": 4,
+            "lengths": (0, 1, 65, 257, 2049),
+            "max_partitions": 4,
+            "pattern": "varied",
+        },
+    ),
+    (
         "nhd-d256-page64-per-token",
         {
             **_NHD_BASE,
@@ -1684,9 +2162,9 @@ _PIPE_CASES = [
         },
     ),
 ]
-# MXFP4 K/V on gfx950: head_dim 128, page 128, one query token a row, an e4m3 or a
-# bf16 query. Plan-free runs one task per row; unequal 32-element blocks make a
-# block/scale mix-up visible.
+# MXFP4 K/V on gfx950/gfx1250: head_dim 128, page 128, one query token a row, an
+# e4m3 or a bf16 query. Plan-free runs one task per row; unequal 32-element blocks
+# make a block/scale mix-up visible.
 _E4M3 = torch.float8_e4m3fn
 _MXFP4_SWEEP = (1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 511, 2047, 2048)
 _MXFP4_BASE = {
@@ -1746,6 +2224,31 @@ _MXFP4_CASES = [
             },
         )
         for partitions in (1, 2, 3, 8)
+    ],
+    # Default-plan decode of one M-tile: clusters that run in one round split
+    # their waves by dims (one and two tiles a CTA at 4k and 8k, a part-filled
+    # M-tile at G8); 64 tiles take one-tile tasks and the reducer.
+    *[
+        (
+            (
+                f"mxfp4-decode-g{group}-{length // 1024}k-"
+                f"{'dims' if cluster else 'reducer'}"
+            ),
+            {
+                **_MXFP4_BASE,
+                "group_size": group,
+                "query_dtype": torch.bfloat16,
+                "cluster": cluster,
+                "dims": bool(cluster),
+                "lengths": (length,),
+            },
+        )
+        for group, length, cluster in (
+            (16, 4096, 16),
+            (16, 8192, 16),
+            (8, 4096, 16),
+            (16, 16384, 0),
+        )
     ],
     *[
         (
@@ -1850,6 +2353,282 @@ _MXFP4_CASES = [
         for mode in ("reducer", "direct", "plan-free")
     ],
 ]
+# gfx1250 MXFP4 also takes MTP (a CTA keeps query positions / query_splits x heads
+# rows, at most 64), sliding windows and explicit query splits. Lengths below the
+# query length leave early positions without tokens; 0 is an empty sequence.
+_MXFP4_GFX1250_CASES = [
+    *[
+        (
+            f"mxfp4-mtp{query_length}-g{group}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": query_length,
+                "group_size": group,
+                "lengths": (0, 1, query_length, 255, 256, 257, 1027),
+            },
+        )
+        # MTP5 x G8 / G12: one split of 40 / 60 rows, the last M-tile part-filled.
+        for query_length, group in (
+            (2, 16),
+            (3, 16),
+            (4, 16),
+            (4, 8),
+            (3, 4),
+            (4, 1),
+            (5, 8),
+            (5, 12),
+        )
+    ],
+    *[
+        (
+            f"mxfp4-mtp4-e4m3-np{partitions}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": _E4M3,
+                "query_length": 4,
+                "max_partitions": partitions,
+                "lengths": (4, 300, 2049, 5000),
+            },
+        )
+        for partitions in (1, 3, 8)
+    ],
+    *[
+        (
+            f"mxfp4-window{window}-mtp{query_length}{'-plan-free' if free else ''}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": query_length,
+                "window": window,
+                "plan_free": free,
+                "max_partitions": None if free else 7,
+                "lengths": (0, 1, 255, 256, 257, 1027, 4097),
+            },
+        )
+        for window, query_length, free in (
+            (1, 1, False),
+            (64, 1, True),
+            (257, 1, False),
+            (257, 4, False),
+            (100, 4, True),
+            (1000, 2, False),
+        )
+    ],
+    *[
+        (
+            f"mxfp4-mtp4-qs{splits}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": 4,
+                "query_splits": splits,
+                "window": 300,
+                "max_partitions": 3,
+                "lengths": (4, 257, 1027, 4097),
+            },
+        )
+        for splits in (1, 2, 4)
+    ],
+    # Enough tiles that a CTA runs two plan slots (fuse_tasks), and more
+    # sequences than resident clusters: adjacent tiles of a sequence fuse,
+    # pairs across sequences (and empty ones) run apart. Over 40 rows the
+    # tasks run whole on wave pairs instead; G8 x MTP5 (40 rows) fuses.
+    *[
+        (
+            (
+                f"mxfp4-mtp{qlen}-g{group}-{'pairs' if pairs else 'fused'}"
+                f"{'-window' if window else ''}"
+            ),
+            {
+                **_MXFP4_BASE,
+                "group_size": group,
+                "query_dtype": torch.bfloat16,
+                "query_length": qlen,
+                "window": window,
+                "fused": not pairs,
+                "pairs": pairs,
+                "lengths": (0, 1, 4, 255, 256, 257, 1027, 513) * 32,
+            },
+        )
+        for qlen, group, pairs, windows in (
+            (4, 16, True, (0, 300)),
+            (5, 8, False, (0, 300)),
+            # Partly filled M-tiles on wave pairs: 48 rows leave the last
+            # pair's second M-tile empty, 60 rows fill it partly.
+            (3, 16, True, (0,)),
+            (5, 12, True, (0,)),
+        )
+        for window in windows
+    ],
+    # A table-capacity length bound (as ATOM passes) compiles the fusing
+    # kernel, but the plan's 56 live tasks fit one round, so each CTA runs one
+    # slot.
+    (
+        "mxfp4-mtp5-g8-fused-loose-bound",
+        {
+            **_MXFP4_BASE,
+            "group_size": 8,
+            "query_dtype": torch.bfloat16,
+            "query_length": 5,
+            "fused": True,
+            "pairs": False,
+            "lengths": (0, 1, 4, 255, 256, 257, 1027, 513) * 4,
+            "table_width": 1024,
+            "max_context": 1024 * 128,
+        },
+    ),
+    # Long contexts behind a window: the window bounds the tiles, so the call
+    # neither fuses nor launches the reducer.
+    (
+        "mxfp4-mtp4-window4096-long",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "query_length": 4,
+            "window": 4096,
+            "fused": False,
+            "cluster": 16,
+            "lengths": (32768, 30001, 4100),
+        },
+    ),
+    # Split-row MTP whose clusters give each CTA 8 tiles runs whole: one
+    # 4-M-tile CTA a sequence and KV head, 4-CTA clusters of 8k contexts.
+    (
+        "mxfp4-mtp4-whole-cluster",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "query_length": 4,
+            "kv_heads": 4,
+            "cluster": 4,
+            "splits": 1,
+            "lengths": (8192, 8000, 7937, 8192) * 4,
+        },
+    ),
+    # More than 64 rows never runs whole: G16 x MTP8 keeps four 32-row splits
+    # where MTP4 would take one CTA (it raised "at most 64 query rows").
+    (
+        "mxfp4-mtp8-whole-capped",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "query_length": 8,
+            "kv_heads": 4,
+            "splits": 4,
+            "lengths": (8192, 8000, 7937, 8192) * 4,
+        },
+    ),
+    # G16 x MTP6 (two 48-row splits) fuses its tasks; wave pairs take at most
+    # 64 rows (it raised "wave_pairs requires one split of 33-64 rows").
+    (
+        "mxfp4-mtp6-g16-fused",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "query_length": 6,
+            "fused": True,
+            "pairs": False,
+            "lengths": (0, 1, 4, 255, 256, 257, 1027, 513) * 32,
+        },
+    ),
+    # MTP clusters that shrink below the plan's tasks a sequence (a window,
+    # so no cluster runs) keep wave partials inside the scratch: 16 tasks a
+    # sequence in 8-CTA clusters wrote past it, or over the next KV head.
+    *[
+        (
+            f"mxfp4-mtp8-window4096-cluster-kv{kv_heads}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": 8,
+                "kv_heads": kv_heads,
+                "window": 4096,
+                "lengths": (4096,) * 10,
+            },
+        )
+        for kv_heads in (1, 2)
+    ],
+    # Cluster runs split a length bound below the context (16 one-tile runs
+    # of 4096 tokens): the cluster's last CTA also runs the tiles past the
+    # runs. Only tokens past 4096 carry V, so a dropped tail outputs 0.
+    *[
+        (
+            f"mxfp4-{mode}-runs-short-bound",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": query_length,
+                "max_context": 4096,
+                "pattern": "pool",
+                "pool": partial(_tail_pool, (8192, 6000, 4500), query_length, 32),
+                "cluster": 16,
+                "dims": query_length == 1,
+                "ref_mean_min": 0.1,
+            },
+        )
+        for mode, query_length in (("decode", 1), ("mtp4", 4))
+    ],
+    # Tokens of a masked tile before every row's window start are past the
+    # context for V: their 2**20 scales must not raise S_b, which would flush
+    # the visible V'' to 0. Wave dims (decode), the split CTAs (B1 MTP4) and
+    # wave pairs (256 MTP4 sequences) each mask their own V.
+    *[
+        (
+            f"mxfp4-window-head-scales-{name}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": query_length,
+                "window": window,
+                "pattern": "pool",
+                "pool": partial(_window_head_pool, lengths, query_length, window),
+                **pins,
+            },
+        )
+        for name, query_length, window, lengths, pins in (
+            ("decode-dims", 1, 4096, (8292,) * 3, {"dims": True}),
+            ("mtp4", 4, 300, (1027,), {}),
+            ("mtp4-pairs", 4, 300, (1027,) * 256, {"pairs": True}),
+        )
+    ],
+    # Decode clusters of more than 4 tiles a CTA keep per-wave partials rather
+    # than wave dims (an 8-partition plan over 16k: 8 tiles a CTA).
+    (
+        "mxfp4-decode-np8-long-cta",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "max_partitions": 8,
+            "cluster": 8,
+            "dims": False,
+            "lengths": (16384, 16000),
+        },
+    ),
+    (
+        "mxfp4-mtp4-graph",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": torch.bfloat16,
+            "query_length": 4,
+            "max_partitions": 7,
+            "capture": True,
+            "lengths": (2048, 700, 2048, 33),
+        },
+    ),
+    (
+        "mxfp4-mtp2-window-kv2",
+        {
+            **_MXFP4_BASE,
+            "query_dtype": _E4M3,
+            "kv_heads": 2,
+            "group_size": 8,
+            "query_length": 2,
+            "window": 300,
+            "lengths": (2, 299, 300, 301, 1025),
+        },
+    ),
+]
 _INVALID_CASES = [
     ("fp16-query", NotImplementedError, "BF16 KV requires bfloat16 queries"),
     ("plain-v", ValueError, "BF16 KV requires the vectorized 5D value_cache layout"),
@@ -1874,6 +2653,8 @@ _INVALID_CASES = [
     ("bf16-quantized-output", TypeError, "quantized_output must use OCP FP8"),
     ("rows-output-scale", ValueError, "output_scale shape"),
     ("fp16-output-scale", TypeError, "output_scale must be float32"),
+    # An E8M0 scale holds one byte per 32 elements of a row, not one per row.
+    ("e8m0-row-output-scale", ValueError, r"output_scale shape .* must be \(\d+, 32\)"),
 ]
 # FP8-output arguments pa_decode refuses before any kernel compiles.
 _QUANT_ARG_ERRORS = {
@@ -1888,6 +2669,7 @@ _QUANT_OPERAND_ERRORS = {
     "bf16-quantized-output": {"fp8": torch.bfloat16},
     "rows-output-scale": {"scale_tail": ()},
     "fp16-output-scale": {"scale": torch.float16},
+    "e8m0-row-output-scale": {"scale": dtypes.fp8_e8m0},
 }
 _MXFP4_INVALID_CASES = [
     ("fp16-output", TypeError, "bf16 output"),
@@ -1919,7 +2701,14 @@ _MXFP4_INVALID_CASES = [
     # A windowed plan is refused with one partition (served without it) and more.
     ("windowed-plan-1", ValueError, "sliding_window must match work_plan"),
     ("windowed-plan-2", ValueError, "sliding_window must match work_plan"),
+    # gfx1250 only: 5 positions x 16 heads exceed a CTA's 64 rows (5 has no split),
+    # and a windowed plan must match the query length.
+    ("rows-over-64", NotImplementedError, "at most 64 query rows"),
+    ("windowed-plan-query-length", ValueError, "query_length must match work_plan"),
 ]
+# MXFP4 refusals that hold on one architecture only.
+_MXFP4_GFX950_ONLY_INVALID = ("sliding-window", "query-length-2", "oversized-task")
+_MXFP4_GFX1250_ONLY_INVALID = ("rows-over-64", "windowed-plan-query-length")
 # name -> (arch FlyDSL reports, kv_dtype, query_dtype) of a PaDecodeSchedule.select call.
 _SELECT_INVALID = {
     "mxfp4-on-gfx942": ("gfx942", dtypes.fp4x2, torch.bfloat16),
@@ -1930,7 +2719,7 @@ _SELECT_INVALID = {
     "unmapped-kv": ("gfx950", torch.complex64, torch.bfloat16),
 }
 _SELECT_INVALID_CASES = [
-    ("mxfp4-on-gfx942", ValueError, "MXFP4 PA decode requires gfx950"),
+    ("mxfp4-on-gfx942", ValueError, "takes MXFP4 KV only on gfx950"),
     ("fp8-query-fp8-kv", ValueError, "An FP8 query needs MXFP4 KV"),
     ("fp8-query-bf16-kv", ValueError, "BF16 KV requires a BF16 query"),
     (
@@ -1943,9 +2732,14 @@ _SELECT_INVALID_CASES = [
 ]
 
 
-def _check_output(output, reference):
+def _check_output(output, reference, tol=5e-3):
     assert torch.isfinite(output).all()
-    torch.testing.assert_close(output.float(), reference, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(output.float(), reference, atol=tol, rtol=tol)
+
+
+# gfx1250 MXFP4 runs PV in FP8 with an E4M3 P (3 mantissa bits), as the FP8 KV
+# path does: rows with few tokens keep P's rounding (a 3-token row: 6-8%).
+_MXFP4_GFX1250_TOL = 1.5e-2
 
 
 def _check_unsupported_input(pa, arguments, options, plan, case, monkeypatch):
@@ -2086,6 +2880,15 @@ def _check_unsupported_mxfp4(invalid, error, match, device):
     elif invalid == "misaligned-scale":
         ks = ks.as_strided(ks.shape, ks.stride(), ks.storage_offset() - 1)
         options["key_scale"] = ks
+    elif invalid == "rows-over-64":
+        query_length = 5
+        query = query.repeat_interleave(5, 0)
+        output = torch.empty(query.shape, dtype=torch.bfloat16, device=device)
+    elif invalid == "windowed-plan-query-length":
+        options["sliding_window"] = 256
+        options["work_plan"] = pa.plan_pa_decode(
+            context, 1, sliding_window=256, query_length=2
+        )
     elif invalid.startswith("windowed-plan"):
         options["work_plan"] = pa.plan_pa_decode(
             context, 1, max_partitions=int(invalid[-1]), sliding_window=256
@@ -2183,14 +2986,23 @@ def _check_pipe_policy(pa, case, arch, compile_kwargs):
         assert compile_kwargs[-1]["cluster_steps"] == case["cluster_steps"]
     if case["cluster_runs"] is not None and arch == "gfx1250":
         assert compile_kwargs[-1]["cluster_runs"] == case["cluster_runs"]
+    schedule_kwargs = dict(compile_kwargs[-1])
+    schedule_kwargs.pop("architecture", None)
+    schedule_kwargs.pop("direct_output", None)
+    schedule_kwargs.pop("cluster_merge", None)
+    schedule_kwargs.pop("cluster_seqs", None)
+    schedule_kwargs.pop("cluster_steps", None)
+    schedule_kwargs.pop("cluster_runs", None)
+    if case["mtp4_fused"] is not None:
+        tuned = (
+            arch == "gfx950"
+            and case["scale_mode"] == "per-token"
+            and case["query_dtype"] == torch.bfloat16
+        )
+        schedule = PaDecodeSchedule.select(**schedule_kwargs)
+        fused = PaDecodeTraits.create(schedule).MTP4_FUSED
+        assert fused == (tuned and case["mtp4_fused"])
     if case["pipe"]:
-        schedule_kwargs = dict(compile_kwargs[-1])
-        schedule_kwargs.pop("architecture", None)
-        schedule_kwargs.pop("direct_output", None)
-        schedule_kwargs.pop("cluster_merge", None)
-        schedule_kwargs.pop("cluster_seqs", None)
-        schedule_kwargs.pop("cluster_steps", None)
-        schedule_kwargs.pop("cluster_runs", None)
         traits = PaDecodeTraits.create(PaDecodeSchedule.select(**schedule_kwargs))
         assert traits.D256_PIPE == (arch == "gfx950")
         if traits.D256_PIPE:
@@ -2244,9 +3056,24 @@ _PA_DECODE_CASES = [
             (False, True),
         )
     ],
+    *[
+        pytest.param(
+            dict(
+                geometry,
+                kv_dtype="fp8",
+                query_dtype=dtype,
+                scale_mode=scale_mode,
+                trans_v=trans_v,
+            ),
+            id=f"fp8-{dtype}-{scale_mode}-{'transposed' if trans_v else 'plain'}-v-{name}",
+        )
+        for name, geometry in _FP8_NONCAUSAL_CASES
+        for dtype, scale_mode, trans_v in _FP8_NONCAUSAL_VARIANTS
+    ],
     *[pytest.param(geometry, id=f"bf16-{name}") for name, geometry in _BF16_CASES],
     *[pytest.param(geometry, id=name) for name, geometry in _PIPE_CASES],
     *[pytest.param(geometry, id=name) for name, geometry in _MXFP4_CASES],
+    *[pytest.param(geometry, id=name) for name, geometry in _MXFP4_GFX1250_CASES],
     *[
         pytest.param(
             {
@@ -2353,16 +3180,34 @@ def _run_pa_decode_case(case, device, monkeypatch):
             "ref_mean_min": None,
             "variants": False,
             "cluster": None,
+            "query_splits": None,
+            "fused": None,
+            "pairs": None,
+            "dims": None,
+            "splits": None,
             "cluster_seqs": None,
             "cluster_steps": None,
             "cluster_runs": None,
             "quant": None,  # gfx1250 FP8 output path: "fused" or "fallback"
+            "causal": True,
+            "mtp4_fused": None,
         },
         **case,
     )
     arch = get_gfx_runtime()
-    if case["kv_dtype"] == "mxfp4" and arch != "gfx950":
-        pytest.skip("MXFP4 pa_decode runs on gfx950")
+    if case["kv_dtype"] == "mxfp4" and arch not in ("gfx950", "gfx1250"):
+        pytest.skip("MXFP4 pa_decode runs on gfx950 and gfx1250")
+    if case["invalid_kind"] == "mxfp4" and (
+        (arch == "gfx1250" and case["invalid_input"] in _MXFP4_GFX950_ONLY_INVALID)
+        or (arch == "gfx950" and case["invalid_input"] in _MXFP4_GFX1250_ONLY_INVALID)
+    ):
+        pytest.skip(f"MXFP4 on {arch} does not refuse {case['invalid_input']}")
+    if (
+        case["kv_dtype"] == "mxfp4"
+        and arch == "gfx950"
+        and (case["query_length"] > 1 or case["window"] or case["query_splits"])
+    ):
+        pytest.skip("gfx950 MXFP4 takes one query token without a window")
     if (
         arch != "gfx1250"
         and case["kv_dtype"] == "bf16"
@@ -2523,6 +3368,7 @@ def _run_pa_decode_case(case, device, monkeypatch):
         "value_scale": value_scale,
         "sinks": sinks,
         "sliding_window": window,
+        "causal": case["causal"],
         "max_context_length": (
             None
             if case["max_context"] is None
@@ -2550,6 +3396,8 @@ def _run_pa_decode_case(case, device, monkeypatch):
     compile_tile = pa.compile_pa_decode_tile
 
     def spy_tile(**kwargs):
+        if case["query_splits"]:
+            kwargs["query_splits"] = case["query_splits"]
         compile_kwargs.append(kwargs)
         return compile_tile(**kwargs)
 
@@ -2616,6 +3464,7 @@ def _run_pa_decode_case(case, device, monkeypatch):
             query_length,
             window,
             sinks,
+            case["causal"],
             # The long peaked cases are the accuracy check of the P shift: fp64.
             torch.float64 if case["pattern"].startswith("peaked") else torch.float32,
         )
@@ -2623,7 +3472,15 @@ def _run_pa_decode_case(case, device, monkeypatch):
             assert torch.isfinite(reference).all() and reference.abs().max() > 0.1
         if case["ref_mean_min"]:
             assert reference.mean() > case["ref_mean_min"]
-        _check_output(out, reference)
+        _check_output(
+            out,
+            reference,
+            (
+                _MXFP4_GFX1250_TOL
+                if case["kv_dtype"] == "mxfp4" and arch == "gfx1250"
+                else 5e-3
+            ),
+        )
 
     launch()
     check()
@@ -2667,10 +3524,48 @@ def _run_pa_decode_case(case, device, monkeypatch):
         assert (padded[:, query.shape[1] :] == 7.0).all()
     if case["kv_dtype"] != "mxfp4":
         _check_pipe_policy(pa, case, arch, compile_kwargs)
+    else:
+        # MXFP4 KV is per-token KV: its e8m0 bytes are each row's scales.
+        assert compile_kwargs and all(k["per_token_kv"] for k in compile_kwargs)
+        if case["fused"] is not None:
+            fused = any(k.get("fuse_tasks") == 2 for k in compile_kwargs)
+            assert fused == case["fused"], compile_kwargs[-1]
+        if case["pairs"] is not None and arch == "gfx1250":
+            pairs = any(k.get("wave_pairs") for k in compile_kwargs)
+            assert pairs == case["pairs"], compile_kwargs[-1]
+        if case["splits"] is not None and arch == "gfx1250":
+            assert compile_kwargs[-1]["query_splits"] == case["splits"]
+        if case["dims"] is not None and arch == "gfx1250":
+            dims = any(k.get("wave_dims") for k in compile_kwargs)
+            assert dims == case["dims"], compile_kwargs[-1]
+        if case["cluster"] is not None and arch == "gfx1250":
+            assert compile_kwargs[-1]["cluster_merge"] == case["cluster"]
     if case["nhd_contracts"]:
         _check_nhd_contracts(pa, output, arguments, options, plan, check)
     if case["quant"] and arch == "gfx1250":
         _check_quant_output(launch, query, output, compile_kwargs, case)
+        # FP8 and BF16 tiles leave the MXFP8 output to the reducer, whatever
+        # the V layout and the K/V scales: one of each checks it. Its plan may
+        # round differently from the plain call's, so the reference calls take
+        # it too, with an MXFP8 output of their own.
+        if case["trans_v"] and case["scale_mode"] != "per-token":
+            scratch = {
+                "quantized_output": torch.empty_like(output, dtype=dtypes.fp8),
+                "output_scale": torch.empty(
+                    output.shape[0],
+                    output[0].numel() // 32,
+                    dtype=dtypes.fp8_e8m0,
+                    device=device,
+                ),
+            }
+            _check_quant_output(
+                lambda **quant: launch(**{**scratch, **quant}),
+                query,
+                output,
+                compile_kwargs,
+                {**case, "quant": "fallback", "mx": True},
+            )
+            check()
     elif case["quant"]:
         with pytest.raises(NotImplementedError, match="requires gfx1250"):
             launch(
@@ -2782,24 +3677,43 @@ def test_pa_decode_softmax_scale_rejected(softmax_scale, device, monkeypatch):
             )
 
 
+def _mxfp8_quant(x):
+    """Group-32 MXFP8 of the rows of ``x`` as o_proj's split quant: E8M0 scale
+    ceil_pow2(max(amax, 1e-10) / 448), values clamped to +-448, RNE."""
+    groups = x.float().flatten(1).unflatten(-1, (-1, 32))
+    amax = groups.abs().amax(-1).clamp_min(1e-10)
+    bits = (amax * torch.tensor(1.0 / 448.0, device=x.device)).view(torch.int32)
+    code = (bits >> 23) + ((bits & 0x7FFFFF) != 0).int()
+    scaled = groups * ((254 - code).clamp_min(0) << 23).view(torch.float32)[..., None]
+    return scaled.clamp(-448.0, 448.0).to(dtypes.fp8).view(x.shape), code.byte()
+
+
 def _check_quant_output(launch, query, output, compile_kwargs, case, pad=3):
-    """The FP8 output equals PA's output and the standalone per-token quant bit
-    for bit, eagerly and in graph replays; poisoned outputs show every row is
-    written, padded rows included. ``case["quant"]`` pins the path: "fused"
-    quantizes in the tile epilogue, "fallback" runs the standalone quant after
-    the BF16 output, so a plan that silently stops fusing fails here.
+    """The FP8 output equals a separate quant of PA's output bit for bit (the
+    standalone per-token quant, or with ``case["mx"]`` the group-32 MXFP8 one),
+    eagerly and in graph replays; poisoned outputs show every row is written,
+    padded rows included. ``case["quant"]`` pins the path: "fused" quantizes in
+    the tile epilogue; "fallback" runs the standalone quant after the BF16
+    output, or leaves the MXFP8 output to the reducer, so a plan that silently
+    stops fusing fails here.
     """
-    fused = case["quant"] == "fused"
+    fused, mx = case["quant"] == "fused", case.get("mx", False)
+    tile_quant = ("mxfp8" if mx else "fp8") if fused else None
     rows = output.shape[0]
     fp8 = torch.empty(
         (rows + pad, *output.shape[1:]), dtype=dtypes.fp8, device=output.device
     )
-    scale = torch.empty(rows + pad, 1, device=output.device)
+    scale = torch.empty(
+        rows + pad,
+        output[0].numel() // 32 if mx else 1,
+        dtype=dtypes.fp8_e8m0 if mx else torch.float32,
+        device=output.device,
+    )
 
     def run(store_output):
         output.fill_(float("nan"))
         fp8.view(torch.uint8).fill_(0x7F)
-        scale.fill_(float("nan"))
+        scale.view(torch.uint8).fill_(0xFF)
         launch(
             quantized_output=fp8,
             output_scale=scale,
@@ -2810,20 +3724,25 @@ def _check_quant_output(launch, query, output, compile_kwargs, case, pad=3):
     def check(store_output):
         stored = output.clone()
         launch()
-        ref_fp8, ref_scale = torch.empty_like(fp8[:rows]), torch.empty_like(
-            scale[:rows]
-        )
-        dynamic_per_token_scaled_quant(
-            ref_fp8.view(rows, -1), output.view(rows, -1), ref_scale
-        )
+        if mx:
+            ref_fp8, ref_scale = _mxfp8_quant(output)
+        else:
+            ref_fp8, ref_scale = torch.empty_like(fp8[:rows]), torch.empty_like(
+                scale[:rows]
+            )
+            dynamic_per_token_scaled_quant(
+                ref_fp8.view(rows, -1), output.view(rows, -1), ref_scale
+            )
         assert torch.equal(stored, output) if store_output else stored.isnan().all()
         assert torch.equal(fp8[:rows].view(torch.uint8), ref_fp8.view(torch.uint8))
-        assert torch.equal(scale[:rows], ref_scale)
-        assert (fp8[rows:].view(torch.uint8) == 0).all() and (scale[rows:] == 1).all()
+        assert torch.equal(scale[:rows].view(torch.uint8), ref_scale.view(torch.uint8))
+        # Padded rows: FP8 zeros with a unit scale (E8M0 127).
+        ones = scale[rows:].view(torch.uint8) == 127 if mx else scale[rows:] == 1
+        assert (fp8[rows:].view(torch.uint8) == 0).all() and ones.all()
 
     for store_output in (True, False):
         run(store_output)
-        assert compile_kwargs[-1].get("quant_output", False) == fused
+        assert compile_kwargs[-1].get("quant_dtype") == tile_quant
         check(store_output)
     if case["capture"]:
         stream = torch.cuda.Stream()
@@ -2879,13 +3798,14 @@ def test_pa_decode_unowned_kv_rows(
     image); P is zero there but 0 * NaN is NaN in PV.
     ``mask_unowned_kv=False`` skips the masking and matches it on clean input.
     """
-    if get_gfx_runtime() == "gfx1250":
-        pytest.skip("gfx1250 pipelines still require finite unowned V rows")
+    if get_gfx_runtime() == "gfx1250" and kv != "mxfp4":
+        pytest.skip("gfx1250 FP8/BF16 pipelines still require finite unowned V rows")
     if kv == "mxfp4" and (
-        get_gfx_runtime() != "gfx950"
-        or (block_size, query_length, head_dim) != (128, 1, 128)
+        get_gfx_runtime() not in ("gfx950", "gfx1250")
+        or (block_size, head_dim) != (128, 128)
+        or (get_gfx_runtime() == "gfx950" and query_length != 1)
     ):
-        pytest.skip("MXFP4 pa_decode: gfx950, page 128, head_dim 128, one query token")
+        pytest.skip("MXFP4 pa_decode: page 128, head_dim 128; gfx950 one query token")
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
     torch.manual_seed(0)
     lengths = tuple(max(n, query_length) for n in (1, 17, 255, 257, 1000))
@@ -3038,3 +3958,234 @@ def test_pa_decode_nhd_partial_tile_zero_logits(device):
         atol=1e-2,
         rtol=1e-2,
     )
+
+
+# NVFP4 K/V (gfx1250 wave tile), the MiniMax-M3 sparse KV pool layout: per (page,
+# KV head) [128, D / 2] e2m1 bytes (element 2j in the low nibble) and [128, D / 16]
+# E4M3 scales. Every row is its own sequence over a compacted table of its top-16
+# pages, the partial tail page last, as ATOM builds it.
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _nvfp4_dequant(payload, scales):
+    codes = torch.stack([payload & 15, payload >> 4], -1).flatten(-2).long()
+    values = torch.tensor(_E2M1, device=payload.device)[codes & 7]
+    values = values * (1 - 2 * (codes >> 3)).float()
+    return (values.unflatten(-1, (-1, 16)) * scales.float()[..., None]).flatten(-2)
+
+
+def _nvfp4_inputs(
+    rows,
+    device,
+    dtype,
+    kv_heads=1,
+    group=16,
+    max_len=2048,
+    query_length=1,
+    window=0,
+    sinks=False,
+    interleave=False,
+):
+    """Query, (K, K scales, V, V scales), table, lengths, sinks and the fp32
+    reference over the dequantized cache. ``interleave`` stores a page's K and V
+    scales side by side, so both planes are strided views."""
+    g = torch.Generator(device=device).manual_seed(0)
+    seqs, pages = rows // query_length, rows // query_length * 16 + 8
+    shape = (2, pages, kv_heads, 128)
+    payload = torch.randint(0, 256, (*shape, 64), generator=g, device=device)
+    # K head rows spread over E4M3's range, as real activations are.
+    spread = torch.randint(-6, 4, (*shape, 1), generator=g, device=device)
+    spread[1] = -1
+    scales = torch.rand(*shape, 8, generator=g, device=device) * torch.exp2(spread)
+    payload, scales = payload.to(torch.uint8), scales.to(torch.float8_e4m3fn)
+    perm = torch.randperm(pages, generator=g, device=device)
+    table = perm[: seqs * 16].view(seqs, 16).int()
+    lengths = torch.randint(1, max_len + 1, (seqs,), generator=g, device=device)
+    lengths[::7], lengths[3::11] = max_len, 0
+    lengths[5::13] = lengths[5::13] % 128 + 1
+    # Nonempty MTP sequences hold their own query tokens.
+    lengths = torch.where(lengths > 0, lengths.clamp(min=query_length), lengths).int()
+    query = torch.randn(rows, kv_heads * group, 128, generator=g, device=device)
+    query[:, ::5] *= 8  # o_proj inputs of very different magnitude per head
+    query = query.to(dtype)
+    # Sinks as large as the scores' log-sum-exp, so that dropping them shows.
+    sink = torch.linspace(0, 40, kv_heads * group, device=device) if sinks else None
+    k, v = _nvfp4_dequant(payload, scales).unbind(0)
+    expected = _reference(query, k, v, table, lengths, query_length, window, sink)
+    if interleave:
+        ks, vs = scales.transpose(0, 1).contiguous().unbind(1)
+    else:
+        ks, vs = scales.unbind(0)
+    for seq, n in enumerate(lengths.tolist()):
+        if n % 128:  # never-written tail bytes must not be read
+            for plane in (ks, vs):
+                plane[table[seq, (n - 1) // 128], :, n % 128 :] = float("nan")
+    k, v = payload.unbind(0)
+    return query, (k, ks, v, vs), table, lengths, sink, expected
+
+
+def _nvfp4_mode(kwargs):
+    if kwargs.get("cluster_merge"):
+        shared = kwargs.get("cluster_seqs", 1)
+        return f"cluster{kwargs['cluster_merge']}" + (
+            f"x{shared}" if shared > 1 else ""
+        )
+    if kwargs.get("direct_output"):
+        return "direct" if kwargs["num_partitions"] == 1 else "merge"
+    return "reduce"
+
+
+# name: (rows, plan kwargs, input kwargs, output mode). M3.1 TP4 shapes (GQA 16,
+# D128, top-16 pages); MTP rows are flattened to one row each. Sequences of more
+# than 16 rows (query_length x GQA) split their query positions over CTAs.
+_NVFP4_CASES = {
+    "decode-c4": (4, {}, {}, "cluster8"),
+    "decode-c64": (64, {}, {}, "cluster8"),
+    "mtp8-c4": (32, {}, {}, "cluster8"),
+    "mtp8-c64": (512, {}, {}, "merge"),
+    "direct": (32, {"max_partitions": 1}, {}, "direct"),
+    "direct-prefill": (1024, {"max_partitions": 1}, {"max_len": 1024}, "direct"),
+    "cluster8-c64": (64, {"max_partitions": 8, "workgroup_budget": 512}, {}, "cluster8"),
+    "cluster4-short": (64, {"max_partitions": 8, "workgroup_budget": 512}, {"max_len": 1024}, "cluster4"),
+    "last-arriver-merge": (8, {"max_partitions": 8, "workgroup_budget": 1}, {}, "merge"),
+    "shared-cluster2": (512, {"max_partitions": 2, "workgroup_budget": 1024}, {}, "cluster2x4"),
+    "shared-cluster3": (512, {"max_partitions": 3, "workgroup_budget": 1536}, {}, "cluster3x4"),
+    "shared-cluster8": (300, {"max_partitions": 8, "workgroup_budget": 4096}, {}, "cluster8x2"),
+    "reducer": (600, {"max_partitions": 8, "workgroup_budget": 4800}, {}, "reduce"),
+    "short-rows": (96, {}, {"max_len": 200}, "reduce"),
+    "f16-query": (32, {"max_partitions": 1}, {"dtype": torch.float16}, "direct"),
+    "fp4x2-view": (16, {}, {"view": dtypes.fp4x2}, "cluster8"),
+    "gqa8-two-kv-heads": (32, {}, {"kv_heads": 2, "group": 8}, "cluster8"),
+    "mtp2-gqa8": (16, {}, {"group": 8, "query_length": 2}, "cluster8"),
+    "mtp2-two-kv-heads-reducer": (600, {"max_partitions": 8, "workgroup_budget": 4800}, {"kv_heads": 2, "group": 8, "query_length": 2}, "reduce"),
+    "mtp2-split2": (16, {}, {"query_length": 2}, "cluster8"),
+    "mtp2-split2-direct": (32, {"max_partitions": 1}, {"query_length": 2}, "direct"),
+    "mtp4-split4-merge": (32, {"max_partitions": 8, "workgroup_budget": 1}, {"query_length": 4}, "merge"),
+    "mtp4-gqa8-two-kv-heads-split2": (64, {}, {"kv_heads": 2, "group": 8, "query_length": 4}, "cluster8"),
+    "mtp3-split3": (12, {}, {"query_length": 3}, "cluster8"),
+    "mtp3-gqa8-split3-merge": (24, {"max_partitions": 8, "workgroup_budget": 1}, {"group": 8, "query_length": 3}, "merge"),
+    "mtp8-split8-direct": (64, {"max_partitions": 1}, {"query_length": 8}, "direct"),
+    "sinks": (32, {}, {"sinks": True}, "reduce"),
+    "mtp2-split2-sinks": (32, {}, {"query_length": 2, "sinks": True}, "reduce"),
+    "mtp5-gqa4-split5-sinks": (20, {}, {"group": 4, "query_length": 5, "sinks": True}, "reduce"),
+    "window-direct": (32, {"max_partitions": 1}, {"window": 300}, "direct"),
+    "window-mtp2-merge": (16, {"max_partitions": 8, "workgroup_budget": 1}, {"group": 8, "query_length": 2, "window": 300}, "merge"),
+    "window-mtp2-split2": (16, {}, {"query_length": 2, "window": 300}, "cluster3"),
+    "window-sinks": (32, {}, {"window": 77, "sinks": True}, "reduce"),
+    "interleaved-scales": (32, {}, {"interleave": True}, "cluster8"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_NVFP4_CASES))
+def test_pa_decode_nvfp4(case, device, monkeypatch):
+    """NVFP4 K/V against an fp32 reference over the dequantized cache, then the
+    per-token FP8 and the MXFP8 outputs bit for bit against separate quants of
+    the same call's output."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("NVFP4 pa_decode runs on gfx1250")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    rows, plan_kwargs, kwargs, mode = _NVFP4_CASES[case]
+    kwargs = dict(kwargs)
+    dtype, view = kwargs.pop("dtype", torch.bfloat16), kwargs.pop("view", torch.uint8)
+    query, (k, ks, v, vs), table, lengths, sinks, expected = _nvfp4_inputs(
+        rows, device, dtype, **kwargs
+    )
+    query_length, window = kwargs.get("query_length", 1), kwargs.get("window", 0)
+    plan = pa.plan_pa_decode(
+        lengths,
+        k.shape[1],
+        query_length=query_length,
+        sliding_window=window,
+        **plan_kwargs,
+    )
+    compiled = []
+    compile_tile = pa.compile_pa_decode_tile
+    monkeypatch.setattr(
+        pa,
+        "compile_pa_decode_tile",
+        lambda **kw: compiled.append(kw) or compile_tile(**kw),
+    )
+    output = torch.empty_like(query)
+    launch = partial(
+        pa.pa_decode, output, query, k.view(view), v.view(view), lengths, table,
+        128**-0.5, query_length, key_scale=ks, value_scale=vs, work_plan=plan,
+        max_context_length=kwargs.get("max_len", 2048), sinks=sinks,
+        sliding_window=window,
+    )  # fmt: skip
+    for _ in range(2):  # the second call takes the recorded-launch path
+        output.fill_(float("nan"))
+        launch()
+        assert torch.isfinite(output).all()
+        torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
+    assert compiled[-1]["kv_scale_dtype"] == torch.float8_e4m3fn
+    assert _nvfp4_mode(compiled[-1]) == mode
+    # Empty rows free slots, so merge plans split some row over several tasks.
+    assert mode != "merge" or (plan.reduce_info[:, 1] > 1).any()
+    # One KV head a CTA, or a cluster merging one sequence (a shared cluster's
+    # mode ends in its sequence count), holds whole tokens; query-split tiles
+    # do not.
+    fused = (
+        k.shape[1] == 1
+        and (mode == "direct" or (mode.startswith("cluster") and "x" not in mode))
+        and query_length * kwargs.get("group", 16) <= 16
+    )
+    quant = {"quant": "fused" if fused else "fallback", "capture": True}
+    _check_quant_output(launch, query, output, compiled, quant)
+    # MXFP8 groups lie in one head row: the tile writes them in every mode that
+    # writes final rows, query-split tiles included.
+    mx = {"quant": "fallback" if mode == "reduce" else "fused", "mx": True}
+    _check_quant_output(launch, query, output, compiled, {**mx, "capture": True})
+
+
+def test_pa_decode_nvfp4_rejects(device):
+    """Partial or unaligned scale planes, pages other than 128 tokens and more
+    than 16 query heads a KV head raise."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("NVFP4 pa_decode runs on gfx1250")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    query, (k, ks, v, vs), table, lengths, _, _ = _nvfp4_inputs(
+        6, device, torch.bfloat16
+    )
+    plan = pa.plan_pa_decode(lengths, 1)
+    call = partial(
+        pa.pa_decode, torch.empty_like(query), query, k, v, lengths, table, 0.1, 1,
+        work_plan=plan,
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="key_scale/value_scale must be"):
+        call(key_scale=ks[..., :4], value_scale=vs[..., :4])
+    shifted = torch.empty(ks.numel() + 16, dtype=ks.dtype, device=device)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        call(key_scale=shifted[8 : 8 + ks.numel()].view(ks.shape), value_scale=vs)
+    # The same storage as 64-token pages: every page id stays in bounds even
+    # for the page-128 tile this call must not reach.
+    short = lengths.clamp(max=16 * 64)
+    k64, v64, ks64, vs64 = (x.view(2 * x.shape[0], 1, 64, -1) for x in (k, v, ks, vs))
+    with pytest.raises(NotImplementedError, match="page 128"):
+        pa.pa_decode(
+            torch.empty_like(query),
+            query,
+            k64,
+            v64,
+            short,
+            table,
+            0.1,
+            1,
+            key_scale=ks64,
+            value_scale=vs64,
+            work_plan=pa.plan_pa_decode(short, 1),
+        )
+    wide = torch.cat([query, query], 1)  # 32 query heads over the one KV head
+    with pytest.raises(NotImplementedError, match="16 query rows"):
+        pa.pa_decode(
+            torch.empty_like(wide),
+            wide,
+            k,
+            v,
+            lengths,
+            table,
+            0.1,
+            1,
+            key_scale=ks,
+            value_scale=vs,
+            work_plan=plan,
+        )
