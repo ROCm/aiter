@@ -17,7 +17,7 @@ test target); nothing else classifies a path.
   listed (a `.csv` tuning table, a `.json` or `.yaml` config, an extensionless script,
   a `.toml`) is code. A wrong "prose" drops every code check; a wrong "code" costs a
   check that does not apply.
-- test: TEST_PATH (a tests/ or op_tests/ directory, a test_ or _test. name), outside
+- test: TEST_PATH (a tests/, op_tests/ or testdata/ directory, a test_ or _test. name), outside
   `.github/`: `.github/scripts/aiter_test.sh` is the CI's test runner, a build file.
 - build: code that builds or runs CI rather than ships: a Dockerfile, a CMake file, a
   `.patch` applied at build time, the packaging (pyproject.toml, setup.cfg,
@@ -54,7 +54,7 @@ DOC_DIRS = ("docs", "doc")
 # package ships (the tuner and the multi-GPU helpers import them), so a `test_` file right
 # under aiter/ is product code.
 TEST_PATH = re.compile(
-    r"(^|/)(tests?|op_tests)/|^(?!aiter/test_[^/]*$)(.*/)?test_|_test\.(py|cpp|cu|sh)$"
+    r"(^|/)(tests?|op_tests|testdata)/|^(?!aiter/test_[^/]*$)(.*/)?test_|_test\.(py|cpp|cu|sh)$"
 )
 # A requirements file, by pip's names for one: the environment every user installs.
 REQUIREMENTS = (

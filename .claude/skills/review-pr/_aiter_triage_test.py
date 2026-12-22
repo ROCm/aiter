@@ -56,6 +56,8 @@ KINDS = [
     # The CI's test runner is a CI file, as everything under .github/ is.
     (".github/scripts/aiter_test.sh", "build"),
     ("csrc/cpp_itfs/README.MD", "prose"),
+    # The skill's own test helper and fixtures.
+    (".claude/skills/review-pr/testdata/scoped_pr.py", "test"),
     ("csrc/cpp_itfs/moe/test_asm_moe.py", "test"),
     # Shipped helpers the tuner and the multi-GPU tests import: product, not tests.
     ("aiter/test_common.py", "product"),
