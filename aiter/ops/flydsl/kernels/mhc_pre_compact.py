@@ -16,6 +16,12 @@ from .mhc_pre_decode import _normalize_gate, _packed_mxfp8, _wait_wave_lds
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
+def _gate_exp(value):
+    # Native __expf uses a hardware base-two exponential. FlyDSL's typed exp2
+    # preserves NaN/Inf handling without exp's range-reduction fixups (r51 ISA).
+    return fx.exp2(value * fx.Float32(1.4426950408889634))
+
+
 @cache
 def build_mhc_compact128(
     device,
@@ -73,16 +79,16 @@ def build_mhc_compact128(
                 + g_base[4 + g_column]
             )
             g_pre[g_token, g_column] = (
-                _normalize_gate(fx.Float32(1.0), fx.exp(-g_before) + 1.0) + g_pre_eps
+                _normalize_gate(fx.Float32(1.0), _gate_exp(-g_before) + 1.0) + g_pre_eps
             )
             g_post[g_token, g_column] = _normalize_gate(
-                g_multiplier, fx.exp(-g_after) + 1.0
+                g_multiplier, _gate_exp(-g_after) + 1.0
             )
         g_projection = g_parts[g_local, 8 + g_lane]
         g_logit = g_projection * g_rms * g_scale[2] + g_base[8 + g_lane]
         g_peak = fx.maxnumf(g_logit, g_logit.shuffle_xor(1, 32))
         g_peak = fx.maxnumf(g_peak, g_peak.shuffle_xor(2, 32))
-        g_value = fx.exp(g_logit - g_peak)
+        g_value = _gate_exp(g_logit - g_peak)
         g_total = g_value + g_value.shuffle_xor(1, 32)
         g_total = g_total + g_total.shuffle_xor(2, 32)
         g_value = _normalize_gate(g_value, g_total) + g_sink_eps
