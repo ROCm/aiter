@@ -524,9 +524,7 @@ def gather_kv_b_proj_flydsl(
     if scale.dtype != torch.float32:
         scale = scale.to(torch.float32)
 
-    # get_num_xcds reads the current device; the launch uses k_buffer's.
-    with torch.cuda.device(k_buffer.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=k_buffer.device.index)
     head_tiles = _default_head_tiles(nope, v_dim)
     if block_m is None:
         block_m = _default_block_m(

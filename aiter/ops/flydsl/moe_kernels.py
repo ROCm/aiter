@@ -2183,9 +2183,7 @@ def _flydsl_moe_stage1_impl(
             _grid_y,
         )
 
-    # get_num_xcds reads the current device; the launch uses a's.
-    with torch.cuda.device(a.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=a.device.index)
     compile_kwargs = {
         "model_dim": model_dim,
         "inter_dim": inter_dim,
@@ -2772,9 +2770,7 @@ def _flydsl_moe_stage2_impl(
             m_blocks,
         )
 
-    # get_num_xcds reads the current device; the launch uses inter_states'.
-    with torch.cuda.device(inter_states.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=inter_states.device.index)
     exe = _compile_kernel(
         num_xcds=num_xcds,
         model_dim=model_dim,

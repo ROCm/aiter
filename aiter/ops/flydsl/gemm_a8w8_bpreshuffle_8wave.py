@@ -214,9 +214,7 @@ def flydsl_8wave_gemm_a8(
     sa = _as_1d_fp32(x_scale, M, "x_scale")
     sb = _as_1d_fp32(w_scale, N, "w_scale")
 
-    # get_num_xcds reads the current device; the launch uses XQ's.
-    with torch.cuda.device(XQ.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=XQ.device.index)
     exe = compile_8wave_gemm(
         K=K,
         block_m=int(block_m),

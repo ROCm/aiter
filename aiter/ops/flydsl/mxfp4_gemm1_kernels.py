@@ -285,9 +285,7 @@ def flydsl_mxfp4_gemm1(
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
 
     if num_xcds is None:
-        # get_num_xcds reads the current device; the launch uses a_quant's.
-        with torch.cuda.device(a_quant.device):
-            num_xcds = get_num_xcds()
+        num_xcds = get_num_xcds(device_index=a_quant.device.index)
     launch = _get_compiled_mxfp4_gemm1_port(
         BM,
         use_nt,

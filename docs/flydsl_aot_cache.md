@@ -743,22 +743,21 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 ### 5.2 gfx950: `run_gemm_a8w8_blockscale`
 
 ```python
-with torch.cuda.device(XQ.device):
-    num_xcds = get_num_xcds()
-    _run_compiled(
-        _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
-        ...
-    )
+num_xcds = get_num_xcds(device_index=XQ.device.index)
+_run_compiled(
+    _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
+    ...
+)
 ```
 
 `_compile_gemm` (an `aot_factory`) keeps one launcher per device, so the
 device is one of its arguments and so in `key`
 (memory only; the `.o` is shared). The kernel's workgroup remap is built for
 the device's XCD count, which the cache directory's fingerprint does not
-cover, so `num_xcds` is an argument too. `get_num_xcds()` reads the current
-HIP device, not a tensor's, so it is called with `XQ.device` current;
-otherwise a process using GPUs with different XCD counts could build or look
-up the entry for the wrong count. Validated compile-only on gfx942 under
+cover, so `num_xcds` is an argument too. It is read for `XQ`'s device, by
+index; without one, `get_num_xcds()` reads the current HIP device, and a
+process using GPUs with different XCD counts could build or look up the entry
+for the wrong count. Validated compile-only on gfx942 under
 `dry_run("gfx950", 256)` for the tuned kernel
 `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps0`, M=8192 N=768 K=7168, bf16
 and fp16 output:
@@ -1245,7 +1244,8 @@ module global), which an entry on disk would not reflect.
    can vary for one launcher, as `_run_compiled`'s `specialization_key`, as
    on the JIT path. Arch and CU count are in the fingerprint; the XCD count is
    not, so a kernel built for `num_xcds` takes it as a factory argument, read
-   under the launch's device (`get_num_xcds()` reads the current one). Declare
+   for the launch's device (`get_num_xcds(device_index=...)`; without an index
+   it reads the current one). Declare
    any other variable the kernel's files read in `env`. Tensor rank and unit-stride axis are covered by the
    disk digest.
 3. **Declare the sources.** Add the cache to `AOT_CACHES` in

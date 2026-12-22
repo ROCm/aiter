@@ -798,9 +798,7 @@ def flydsl_preshuffle_gemm_a8(
         Out.element_size(),
     )
 
-    # get_num_xcds reads the current device; the launch and its key use XQ's.
-    with torch.cuda.device(XQ.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=XQ.device.index)
     compile_kwargs = {
         "N": n,
         "K": k,

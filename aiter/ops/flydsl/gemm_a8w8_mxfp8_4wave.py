@@ -14,7 +14,6 @@ sub-tiles.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import re
 
@@ -231,13 +230,9 @@ def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **vari
 
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
-    # The grid and the XCD remap follow the launch device's CUs and dies; both reads
-    # take the current device, and a compile-only replay (no device) reads the target's.
-    with (
-        torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
-    ):
-        cus = get_cu_num()
-        num_xcds = get_num_xcds() if xcd_remap else 8
+    # A compile-only replay (no device index) reads the target's dies.
+    cus = get_cu_num()
+    num_xcds = get_num_xcds(device_index=device.index) if xcd_remap else 8
     stream = current_stream_arg(device)
     for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap, num_xcds):
         _run_compiled(

@@ -177,7 +177,7 @@ def run_gemm_a8w8_blockscale(
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()
-        num_xcds = get_num_xcds()
+        num_xcds = get_num_xcds(device_index=XQ.device.index)
         # Every tensor is contiguous and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The
         # device keeps one launcher per device on the JIT path; on disk the

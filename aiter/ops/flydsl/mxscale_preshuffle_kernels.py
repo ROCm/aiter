@@ -47,11 +47,8 @@ _GFX950_CUS_PER_XCD = 32
 
 
 def _device_num_xcds(device: torch.device) -> int:
-    """get_num_xcds for ``device``; on its own it reads the current device."""
-    if device.type != "cuda":
-        # A compile-only build passes CPU tensors and has no device to switch
-        # to; the current one is the target there (the AOT dry run sets it).
-        return get_num_xcds()
+    """get_num_xcds for ``device``; a compile-only build's CPU tensors have no
+    index and read the current device, which the AOT dry run sets to the target."""
     return get_num_xcds(device_index=device.index)
 
 

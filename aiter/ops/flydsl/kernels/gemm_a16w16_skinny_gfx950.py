@@ -505,8 +505,7 @@ def gemm_a16w16_skinny(
         raise ValueError(
             f"out must be a contiguous bf16 [{m}, {n}] tensor on {a.device}"
         )
-    with torch.cuda.device(a.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=a.device.index)
     exe = compile_gemm_a16w16_skinny_gfx950(
         int(n),
         int(k),

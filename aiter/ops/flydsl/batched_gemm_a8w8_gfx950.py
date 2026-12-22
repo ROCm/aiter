@@ -356,9 +356,7 @@ def _order_xcds(cfg, device: torch.device | None = None) -> int:
     dry run sets to the target."""
     if not cfg["xcd_order"] or cfg["splits"] > 1:
         return 8
-    if device is None:
-        return get_num_xcds()
-    return get_num_xcds(device_index=device.index)
+    return get_num_xcds(device_index=None if device is None else device.index)
 
 
 @aot_factory("bmm_a8w8_mxscale_gfx950")
