@@ -306,19 +306,16 @@ def _zero_do_kernels():
 
 
 def _trim_zero_do_tail(do, cu_seqlens):
-    import triton
-
     """``(cu_trim, cut)``, both on the device without a host read: the
     trailing sequences whose rows of ``do`` are all zero become empty
     (``cu_trim`` ends at ``cut``, the end of the last sequence with a nonzero
-    row, at least the first sequence's end)."""
+    row, at least the first sequence's end). ``do``: contiguous bf16 / fp16
+    with an even row width (checked by the caller)."""
+    import triton
+
     last_nonzero_row, _, trim_cu = _zero_do_kernels()
     T = do.shape[1]
-    if do.dtype not in (torch.bfloat16, torch.float16):
-        raise TypeError(f"do must be bf16 / fp16, got {do.dtype}")
     C = do[0, 0].numel()
-    if C % 2:
-        raise ValueError("do rows need an even element count")
     words = do.view(torch.int32).reshape(T, C // 2)
     BR = 8
     part = torch.empty(triton.cdiv(T, BR), device=do.device, dtype=torch.int32)
@@ -926,6 +923,8 @@ def chunk_kda_bwd_flydsl_full(
         and initial_state is None
         and dht is None
         and cu_seqlens.numel() > 2
+        and do.dtype in (torch.bfloat16, torch.float16)
+        and do[0, 0].numel() % 2 == 0
     ):
         do = do.contiguous()
         cu_seqlens, zero_cut = _trim_zero_do_tail(do, cu_seqlens)
