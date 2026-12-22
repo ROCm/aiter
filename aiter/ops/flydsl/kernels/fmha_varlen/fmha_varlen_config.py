@@ -23,9 +23,16 @@ _REGISTER_TILES = {
 }
 
 
-def gfx942_varlen_tiles(dtype, d, dv, max_q, max_k, causal, dropout, allow_register):
+def gfx942_varlen_tiles(
+    dtype, d, dv, max_q, max_k, causal, dropout, allow_register, num_heads, uneven_q
+):
     """Return tile shape, register steps, grid order and buffer eligibility."""
     tile = _REGISTER_TILES.get((d, dv))
+    vit_d80 = dtype == torch.bfloat16 and d == dv == 80 and not causal
+    if vit_d80:
+        # Four waves cover 128 queries. A 64-key tile keeps two blocks in LDS
+        # even with V rounded up to three 32-column MFMA fragments.
+        tile = (64, 80, 64)
     if not (allow_register and tile and min(max_q, max_k) >= 128):
         # Round K and V up to whole workgroup loads. Keep the smaller
         # tile when K/V alone would fill LDS, or Philox needs the space.
@@ -61,6 +68,11 @@ def gfx942_varlen_tiles(dtype, d, dv, max_q, max_k, causal, dropout, allow_regis
     sequence_tiles = (fp8_d128 and causal and max_len <= 512) or (
         fp16 and (d, dv) == (192, 128) and 512 < max_q <= 2048
     )
+    # At low head counts, interleaving uneven causal sequences leaves a
+    # long tail of partially occupied CUs. Run adjacent query tiles together.
+    sequence_tiles |= vit_d80 or (
+        bf16 and causal and d == dv == 256 and num_heads <= 8 and uneven_q
+    )
     if not causal and max_q >= 2048:
         sequence_tiles |= (
             (bf16 and d == dv and d in (64, 256))
@@ -69,7 +81,8 @@ def gfx942_varlen_tiles(dtype, d, dv, max_q, max_k, causal, dropout, allow_regis
         )
     # For long causal D64 the clamped global loads schedule better with PV.
     try_buffer = (
-        (d == dv == 64 and (fp16 or bf16) and not causal)
+        vit_d80
+        or (d == dv == 64 and (fp16 or bf16) and not causal)
         or (fp16 and d == dv == 64 and max_q <= 1024)
         or (fp16 and d == dv == 128)
     )
@@ -310,8 +323,10 @@ class RegisterPipelineGfx942(_VarlenPipeline):
         assert k_step % (2 * kd) == v_step % kd == 0
         # Split reductions alternate between two slots apiece.
         assert (k_step < d) == (v_step < bn)
-        slots = 2 if k_step < d else 1
-        return slots * bn * k_step, slots * v_step * dv
+        if k_step == d:
+            # Whole-tile loads round up to a multiple of the workgroup size.
+            return k_size, v_size
+        return 2 * bn * k_step, 2 * v_step * dv
 
     def _configure(self, bn, kv_load):
         self.buffer = kv_load == "buffer"
@@ -328,8 +343,11 @@ class RegisterPipelineGfx942(_VarlenPipeline):
         self.k_slot, self.v_slot = bn * k_step, v_step * dv
         self.chunks = k_step // self.vec
         self.k_xor = (self.chunks & -self.chunks) - 1
-        self.pack = min(self.vec, self.v_slot // (4 * threads))
-        assert self.k_slot % (threads * self.vec) == 0
+        # Each thread transposes four rows at a time. For D80 padded to 96,
+        # six columns per thread split into three pairs.
+        cols = self.v_slot // (4 * threads)
+        self.pack = min(self.vec, cols & -cols)
+        assert self.k_parts == 1 or self.k_slot % (threads * self.vec) == 0
         assert (
             self.pack >= self.vec // 4 and self.v_slot % (4 * threads * self.pack) == 0
         )
@@ -437,9 +455,13 @@ class RegisterPipelineGfx942(_VarlenPipeline):
 
     def _fetch_k(self, kv0, part=0):
         regs = []
-        for i in range(self.k_slot // (self.threads * self.vec)):
+        width = self.threads * self.vec
+        for i in range((self.k_slot + width - 1) // width):
             c = self.tid + i * self.threads
             r = c // self.chunks
+            if (i + 1) * width > self.k_slot:
+                # Extra lanes write only LDS padding. Keep their source in this tile.
+                r = r % (self.k_slot // self.k_step)
             col = ((c % self.chunks) ^ (r & self.k_xor)) * self.vec + part * self.k_step
             regs.append(
                 self._load_kv(
@@ -461,6 +483,10 @@ class RegisterPipelineGfx942(_VarlenPipeline):
     def _fetch_v(self, kv0):
         regs = []
         for group, col in self._v_groups():
+            if self.d == 80:
+                # The last 16 LDS columns are discarded by the output store.
+                # Repeat an in-range vector instead of crossing the head boundary.
+                col = fx.Int32((col < 80).select(col, 80 - self.pack))
             rows = []
             for j in range(4):
                 rows.append(

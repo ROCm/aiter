@@ -2016,6 +2016,8 @@ def flydsl_mha_varlen_fwd(
             right == 0,
             dropout_p,
             allow_register,
+            num_heads,
+            uneven_q=total_q < batch * max_seqlen_q,
         )
         if fp8 and not register_steps:
             # FNUZ is exact in BF16. Apply the separate descales in FP32 after QK and PV.

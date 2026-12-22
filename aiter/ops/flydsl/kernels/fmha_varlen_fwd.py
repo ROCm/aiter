@@ -70,7 +70,8 @@ def build_varlen_fwd(
     if kv_load == "buffer":
         assert not page_size and head_dim == head_dim_v
         assert head_dim in (64, 128, 256) or (
-            head_dim == 80 and block_m == 64 and block_n == 128
+            head_dim == 80
+            and ((block_m, block_n) == (64, 128) or register_steps is not None)
         )
     if num_splits > 1:
         assert head_dim_v in (64, 128, 256)
@@ -111,7 +112,8 @@ def build_varlen_fwd(
     assert BLOCK_N % KD == 0
     use_register = register_steps is not None
     if use_register:
-        assert M == 32 and KD == VEC and D == head_dim and DV == head_dim_v
+        assert M == 32 and KD == VEC and D == head_dim
+        assert DV == head_dim_v or (head_dim == head_dim_v == 80 and not fp8)
         assert not (
             page_size
             or dropout_p
