@@ -245,6 +245,8 @@ def check_gfx942_bf16_hip_decode():
         ([256] * 64, False),
         ([1] * 15 + [131057], True),
         ([20000, 300, 1] * 8, True),
+        ([1] * 11 + [18421], True),
+        ([2048] * 48, False),
     ]
     old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
     try:

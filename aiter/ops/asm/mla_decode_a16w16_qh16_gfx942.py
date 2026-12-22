@@ -54,7 +54,7 @@ def fwd(q, kv_buffer, qo_indptr, kv_indptr, kv_indices, sm_scale, num_kv_splits,
     args = (kv_buffer.data_ptr(), kv_indptr.data_ptr(), kv_indices.data_ptr(), q.data_ptr(), q.stride(0), kv_buffer.stride(0), logits.data_ptr(),
             attn_lse.data_ptr(), sm_scale, num_kv_splits)
     total_kv = kv_indices.shape[0]
-    if total_kv <= 1280 * num_kv_splits:
+    if total_kv <= 896 * num_kv_splits:
         co1, n1 = k[0]
         rows, a1 = num_kv_splits, _Stage1Args(*args)
     else:
