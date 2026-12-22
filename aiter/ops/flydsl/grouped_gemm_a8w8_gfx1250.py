@@ -30,18 +30,6 @@ _OUT_IS_F16 = {torch.bfloat16: 0, torch.float16: 1}
 _HAS_BIAS = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
 
 
-def contiguous_psum(expert_rows: Tensor, m_align: int) -> tuple[Tensor, int]:
-    """Host reference of the contiguous psum layout, for tests.
-
-    Returns the int32 ``[E]`` end row of each expert, when each expert starts on
-    a multiple of ``m_align``, and the padded row count.
-    """
-    counts = expert_rows.to(torch.int64)
-    padded = (counts + m_align - 1) // m_align * m_align
-    starts = torch.cumsum(padded, 0) - padded
-    return (starts + counts).to(torch.int32).contiguous(), int(padded.sum())
-
-
 def m16k4_scale_to_row_major(scale: Tensor, rows: int, k: int) -> Tensor:
     """Copy an M16K4 e8m0 scale ``[rows//16, k//128, 16, 4]`` to ``[rows, k//32]``."""
     s = scale.view(rows // 16, k // 128, 16, 4).permute(0, 2, 1, 3)
@@ -53,6 +41,12 @@ def grouped_a8w8_fuses_quant(
 ) -> bool:
     """True if the kernel of this tile quantizes its output to MXFP8."""
     return (m_warp, n_warp) != (2, 2) and tile_n % (64 if swiglu else 32) == 0
+
+
+def grouped_a8w8_num_buffers(num_buffers: int, K: int, tile_k: int = TILE_K) -> int:
+    """Largest buffer count, at most ``num_buffers``, that the generic kernel
+    can run on the K tiles of ``K``."""
+    return max(2, min(int(num_buffers), K // tile_k))
 
 
 def _check_operands(
@@ -164,6 +158,12 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         raise RuntimeError("[FlyDSL gfx1250 grouped mxfp8_32] M16K4 scale needs M % 16")
     if K % tile_k:
         raise RuntimeError(f"[FlyDSL gfx1250 grouped mxfp8_32] K {K} % tile_k {tile_k}")
+    min_k_tiles = 1 if num_buffers == 2 else num_buffers
+    if K // tile_k < min_k_tiles:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 grouped mxfp8_32] {num_buffers} buffers need "
+            f"{min_k_tiles} or more K tiles, got {K // tile_k}"
+        )
     if persistent_programs and (K // tile_k) % num_buffers:
         raise RuntimeError(
             "[FlyDSL gfx1250 grouped mxfp8_32] persistent programs need a whole "

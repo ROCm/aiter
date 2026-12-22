@@ -1379,9 +1379,100 @@ def test_grouped_a8w8_gate_names_what_a_call_does_not_meet():
     (silu,) = grouped_a8w8_gate_misses(dtypes.fp8, ActivationType.Silu, 512, 512)
     assert "need SwiGLU" in silu
     misses = grouped_a8w8_gate_misses(
-        dtypes.fp4x2, swiglu, 512, 512, True, True, True, True
+        dtypes.fp4x2, swiglu, 512, 512, True, True, True, True, True
     )
-    assert len(misses) == 5 and misses[0].endswith("need fp8")
+    assert len(misses) == 6 and misses[0].endswith("need fp8")
+    (weighted,) = grouped_a8w8_gate_misses(
+        dtypes.fp8, swiglu, 512, 512, has_doweight_stage1=True
+    )
+    assert weighted.startswith("doweight_stage1")
+
+
+def _a8w8_entry(monkeypatch, **overrides):
+    """Call the grouped entry with MXFP8 weights. Returns its result and the
+    arguments that the a8w8 gate got."""
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    gate_args = []
+    gate = gm.grouped_a8w8_gate_misses
+
+    def recorded(*args):
+        gate_args.append(args)
+        return gate(*args) or ("stop before the launch",)
+
+    monkeypatch.setattr(gm, "grouped_a8w8_gate_misses", recorded)
+    monkeypatch.setattr(gm, "_warn_a8w8_gate_miss", lambda reasons: None)
+    monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "1")
+    experts, dim, tokens, topk = 4, 128, 8, 2
+    fp8 = dtypes.fp8
+    kwargs = {
+        "E": experts,
+        "model_dim": dim,
+        "inter_dim": dim,
+        "dtype": torch.bfloat16,
+        "activation": ActivationType.Swiglu,
+        "quant_type": QuantType.per_1x32,
+        "q_dtype_a": fp8,
+        "q_dtype_w": fp8,
+        "isG1U1": True,
+        "doweight_stage1": False,
+        "w1_scale": torch.zeros((experts, 2 * dim, dim // 32), dtype=torch.uint8),
+        "w2_scale": torch.zeros((experts, dim, dim // 32), dtype=torch.uint8),
+        "expert_mask": None,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "bias1": None,
+        "bias2": None,
+    }
+    kwargs.update(overrides)
+    out = gm.grouped_gemm_gfx1250_a8w4(
+        torch.zeros((tokens, dim), dtype=torch.bfloat16),
+        torch.zeros((experts, 2 * dim, dim), dtype=fp8),
+        torch.zeros((experts, dim, dim), dtype=fp8),
+        torch.rand((tokens, topk), dtype=torch.float32),
+        torch.zeros((tokens, topk), dtype=torch.int32),
+        **kwargs,
+    )
+    return out, gate_args[0]
+
+
+def test_grouped_a8w8_gate_reads_the_context_of_the_call(monkeypatch):
+    """The gate gets the dispatch context that the pipeline uses. No GPU."""
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    has_context = 5  # position of has_dispatch_context
+    monkeypatch.setattr(gm._MEGA_DISPATCH_TLS, "ctx", None, raising=False)
+    out, args = _a8w8_entry(monkeypatch, dispatch_context=object())
+    assert out is None and args[has_context] is True
+    out, args = _a8w8_entry(monkeypatch)
+    assert out is None and args[has_context] is False
+    # A context of the thread: the default reads it, an explicit None does not.
+    monkeypatch.setattr(gm._MEGA_DISPATCH_TLS, "ctx", object(), raising=False)
+    assert _a8w8_entry(monkeypatch)[1][has_context] is True
+    assert _a8w8_entry(monkeypatch, dispatch_context=None)[1][has_context] is False
+
+
+def test_grouped_a8w8_gates_out_doweight_stage1(monkeypatch):
+    """GEMM1 does not apply route weights: the call leaves the a8w8 path. No GPU."""
+    out, args = _a8w8_entry(monkeypatch, doweight_stage1=True)
+    assert out is None and args[-1] is True
+    assert _a8w8_entry(monkeypatch)[1][-1] is False
+
+
+def test_grouped_a8w8_num_buffers_fit_the_k_tiles():
+    """No GPU."""
+    from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import grouped_a8w8_num_buffers
+
+    assert grouped_a8w8_num_buffers(3, 128) == 2
+    assert grouped_a8w8_num_buffers(4, 384) == 3
+    assert grouped_a8w8_num_buffers(4, 3072) == 4
+
+
+def test_grouped_a8w8_short_k_matches_torch_ref(monkeypatch):
+    """An untuned shape with one K tile in GEMM2 runs with two buffers."""
+    calls = _count_a8w8_gemms(monkeypatch, ("K", "num_buffers"))
+    run_moe("a8w8", experts=16, tokens=77, topk=4, model_dim=512, inter_dim=128)
+    assert calls == [(512, 3), (128, 2)]
 
 
 def test_grouped_a8w8_gptoss_row_mixes_kernels(monkeypatch):

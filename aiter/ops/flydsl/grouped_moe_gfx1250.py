@@ -956,6 +956,7 @@ def _grouped_a8w4_tdm_moe(
     from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import (
         flydsl_grouped_gemm_a8w8_masked,
         grouped_a8w8_fuses_quant,
+        grouped_a8w8_num_buffers,
     )
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
     from aiter.ops.flydsl.moe_kernels import (
@@ -1065,6 +1066,11 @@ def _grouped_a8w4_tdm_moe(
         # The a8w8 GEMMs read a row-major A scale, which is the layout of one
         # WMMA M repeat.
         wmma_rep = wmma_rep2 = 1
+        # A short K has fewer K tiles than the buffers of an untuned call.
+        if (m_warp, n_warp) != (2, 2):
+            num_buffers = grouped_a8w8_num_buffers(num_buffers, model_dim, tile_k)
+        if (m_warp2, n_warp2) != (2, 2):
+            num_buffers2 = grouped_a8w8_num_buffers(num_buffers2, inter_dim, tile_k2)
     _align_m = max(tile_m, tile_m2)
     # Handling for decode routing activating fewer experts than prefill.
     # Skips excess padding tiles to avoid computations treating padding as
@@ -2465,6 +2471,7 @@ def grouped_a8w8_gate_misses(
     has_dispatch_context: bool = False,
     has_herd_topk: bool = False,
     has_a1_scale: bool = False,
+    has_doweight_stage1: bool = False,
 ) -> tuple[str, ...]:
     """The conditions of the grouped a8w8 path that a call with MXFP8 weights
     does not meet. Empty: the call takes the a8w8 GEMMs."""
@@ -2478,9 +2485,10 @@ def grouped_a8w8_gate_misses(
             misses.append(f"{name} {dim} is not a multiple of 128")
     for name, present in (
         ("fused EP scatter (stage2_scatter)", has_stage2_scatter),
-        ("compact dispatch context", has_dispatch_context),
+        ("dispatch context", has_dispatch_context),
         ("herd_topk", has_herd_topk),
         ("caller-supplied a1_scale", has_a1_scale),
+        ("doweight_stage1 (route weights in GEMM1)", has_doweight_stage1),
     ):
         if present:
             misses.append(f"{name} is not supported")
@@ -2645,10 +2653,11 @@ def grouped_gemm_gfx1250_a8w4(
     is_grouped_a8w4 = q_dtype_a == dtypes.fp8 and w_is_mxfp4
     # MXFP8 weights (fp8 with a 1x32 e8m0 scale) take the a8w8 GEMM kernels. They
     # have SwiGLU only, need K and N in whole 128 blocks, and run on the plain
-    # layout: no compact dispatch context and no fused EP scatter.
+    # layout: no dispatch context and no fused EP scatter.
     w_is_mxfp8 = (
         q_dtype_w == dtypes.fp8 and w1.dtype == dtypes.fp8 and w2.dtype == dtypes.fp8
     )
+    _cctx = _dispatch_context_or_thread(dispatch_context)
     a8w8_misses = (
         grouped_a8w8_gate_misses(
             q_dtype_a,
@@ -2656,9 +2665,10 @@ def grouped_gemm_gfx1250_a8w4(
             model_dim,
             inter_dim,
             stage2_scatter is not None,
-            _flydsl_dispatch_context() is not None,
+            _cctx is not None,
             bool(herd_topk),
             a1_scale is not None,
+            bool(doweight_stage1),
         )
         if w_is_mxfp8
         else ()
@@ -2684,7 +2694,6 @@ def grouped_gemm_gfx1250_a8w4(
 
     device = hidden_states.device
     token_num, topk = topk_ids.shape
-    _cctx = _dispatch_context_or_thread(dispatch_context)
     if herd_topk:
         if _cctx is not None:
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
