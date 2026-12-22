@@ -102,6 +102,12 @@ class kernelInstance:
         )
 
 
+def kernel_runs_quant_dtype(ki, q_dtype: str) -> bool:
+    """Whether a candidate compiles for ``q_dtype``: the cross-tile A prefetch
+    (xtile) is FP8 only, so its variants are not offered to INT8 tuning."""
+    return q_dtype == "fp8" or getattr(ki, "xtile_prefetch", 0) == 0
+
+
 def kernel_name_for_quant_dtype(ki, q_dtype: str) -> str:
     """Return a replayable name matching the tensors used by the tune task."""
     if isinstance(ki, kernelInstance):

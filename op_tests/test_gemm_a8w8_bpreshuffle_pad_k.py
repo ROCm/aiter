@@ -12,7 +12,11 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.core import AITER_CONFIGS
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+
+# Runtime arch, as dispatch uses: a multi-arch build (GPU_ARCHS="gfx950;gfx942")
+# would otherwise report its last build target and skip the gfx950 tests.
+from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops import gemm_op_a8w8 as gemm_mod
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -582,6 +586,64 @@ def test_gfx950_k_not_multiple_of_128(monkeypatch, m, k, pad_k_to):
     assert torch.equal(out2, out)
 
 
+def test_int8_tuning_skips_xtile_candidates():
+    """xtile variants are FP8 only (compile_preshuffle_gemm rejects INT8), so
+    the shared gfx950 candidate list must not offer them to INT8 tuning."""
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+        kernel_runs_quant_dtype,
+        kernels_list_950,
+    )
+
+    xtile = [ki for ki in kernels_list_950.values() if ki.xtile_prefetch > 0]
+    assert xtile
+    assert all(kernel_runs_quant_dtype(ki, "fp8") for ki in xtile)
+    assert not any(kernel_runs_quant_dtype(ki, "int8") for ki in xtile)
+    plain = next(ki for ki in kernels_list_950.values() if ki.xtile_prefetch == 0)
+    assert kernel_runs_quant_dtype(plain, "int8")
+
+
+@pytest.mark.parametrize(
+    "tile, xtile, split_k",
+    [
+        ((128, 128, 128), (3, 6), 1),
+        ((160, 256, 128), (3, 12), 1),
+        ((128, 128, 128), (3, 6), 2),
+        ((96, 128, 256), (2, 6), 1),
+        ((80, 64, 256), (3, 3), 2),
+    ],
+    ids=["k128", "k128-160x256", "k128-ks2", "k256", "k256-ks2"],
+)
+def test_gfx950_xtile_matches_reference(tile, xtile, split_k):
+    """The cross-tile A prefetch pipeline against an FP32 reference on the
+    unshuffled weight, for tile_k 128 and 256, with and without split-K, at a
+    ragged M."""
+    if get_gfx() != "gfx950":
+        pytest.skip("the cross-tile A prefetch is a gfx950 FP8 pipeline")
+    from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
+
+    m, n, k = 300, 1024, 2048
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    out = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_preshuffle_gemm_a8(
+        xq,
+        shuffle_weight(wq, layout=(16, 16)),
+        x_scale,
+        w_scale,
+        out,
+        *tile,
+        1,
+        0,
+        0,
+        lds_stage=2,
+        split_k=split_k,
+        xtile_prefetch=xtile[0],
+        xtile_tail=xtile[1],
+    )
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+
+
 @pytest.mark.parametrize("k", [704, 768])
 def test_cktile_tune_needs_k_multiple_of_warp_tile_128(k):
     """The gfx950 tune candidates and tuned CKTile rows use warp-tile K 128.
@@ -924,7 +986,7 @@ if __name__ == "__main__":
                 __file__,
                 "-q",
                 "-k",
-                "falls_back or off_warp_tile or row_block or test_gfx950_",
+                "falls_back or off_warp_tile or row_block or int8_tuning or test_gfx950_",
             ]
         )
     )
