@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""fused_moe(deterministic=True) for MXFP4 MoE.
+"""fused_moe(deterministic=True) for MXFP4 MoE on gfx950 and BF16 MoE on gfx942.
 
 A token's output must be bitwise the same whatever the batch it is in and from
 run to run, including across the token counts where the default changes its
 kernels, tiles or activation dtype, and it must be as accurate as the
-default. The deterministic path takes gate/up-interleaved weights and MXFP8
+default. The MXFP4 path takes gate/up-interleaved weights and MXFP8
 activations, as the default does from 256 tokens. SwiGLU and SiLU experts are
 covered.
 
 Run (the checks, then a latency sweep of the default and the deterministic
-path that ends in a markdown table):
+path that ends in a markdown table; on gfx942 the checks only):
     python3 op_tests/test_moe_mxfp4_deterministic.py
     python3 op_tests/test_moe_mxfp4_deterministic.py -t 1 256 -s 3072,3072,128,4
     pytest op_tests/test_moe_mxfp4_deterministic.py -q
@@ -19,17 +19,30 @@ path that ends in a markdown table):
 import argparse
 import itertools
 import sys
+import types
 
 import pandas as pd
 import pytest
 import torch
+import torch.nn.functional as F
 
 import aiter
+import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
+from aiter.fused_moe import (
+    fused_moe,
+    fused_topk,
+    get_2stage_cfgs,
+    torch_moe_stage1,
+    torch_moe_stage2,
+)
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+from aiter.ops.shuffle import (
+    shuffle_scale_a16w4,
+    shuffle_weight,
+    shuffle_weight_a16w4,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = ["gfx950"]
@@ -392,6 +405,532 @@ def test_deterministic_rejects_unsupported():
             _run(q, slice(None), ActivationType.Swiglu, True)
 
 
+# bf16 weights (QuantType.No) on gfx942. The activations stay bf16, and every
+# element must be within rounding of a reference that rounds where the kernels
+# round (_bf16_oracle).
+_BF16_SKIP = pytest.mark.skipif(
+    get_gfx_runtime() != "gfx942",
+    reason="fused_moe(deterministic=True) with bf16 weights requires gfx942",
+)
+# Hidden, intermediate, experts, topk. One shape: each new one builds its own kernels.
+_BF16_SHAPE = (2048, 768, 128, 8)
+# Token counts on both sides of where the deterministic tile height grows (256 and
+# 512) and of the default's kernel switches.
+_BF16_PREFIXES = (
+    1, 2, 3, 16, 17, 31, 64, 127, 128, 255, 256, 257, 511, 512, 513, 1024, 2047,
+    2048, 2049,
+)  # fmt: skip
+_INF = float("inf")
+# One bf16 ulp, relative to the value it is next to.
+_ULP = 2.0**-7
+# See _bf16_oracle.
+_FLIP_SIGMAS = 1.0
+_NONE_FOUND = {"repeat": [], "batch": []}
+
+
+def _bf16_problem(M, model_dim, inter_dim, E, topk):
+    """Inputs, weights and routes: topk distinct experts per token with fp32
+    weights summing to one."""
+    torch.manual_seed(0)
+    torch.cuda.manual_seed(0)
+    inp = torch.randn((M, model_dim), device="cuda").to(dtypes.bf16)
+    # Gate/up projections of about 4 standard deviations, so clamps at 7 and 10
+    # bind on a few percent of the elements.
+    w1 = (
+        torch.randn((E, inter_dim * 2, model_dim), device="cuda")
+        * (4.0 / model_dim**0.5)
+    ).to(dtypes.bf16)
+    w2 = (torch.randn((E, model_dim, inter_dim), device="cuda") / inter_dim**0.5).to(
+        dtypes.bf16
+    )
+    topk_ids = torch.rand((M, E), device="cuda").argsort(dim=1)[:, :topk]
+    topk_weights = torch.rand((M, topk), device="cuda") + 0.1
+    return {
+        "inp": inp,
+        "w1_raw": w1,
+        "w2_raw": w2,
+        "w1": shuffle_weight(w1),
+        "w2": shuffle_weight(w2),
+        "topk_weights": topk_weights / topk_weights.sum(dim=1, keepdim=True),
+        "topk_ids": topk_ids.to(dtypes.i32),
+    }
+
+
+def _bf16_run(p, rows, deterministic, activation=ActivationType.Silu, **kwargs):
+    return fused_moe(
+        p["inp"][rows],
+        p["w1"],
+        p["w2"],
+        p["topk_weights"][rows],
+        p["topk_ids"][rows],
+        activation=activation,
+        quant_type=QuantType.No,
+        deterministic=deterministic,
+        **kwargs,
+    )
+
+
+def _bf16_bits(out, rows, model_dim):
+    """The bits of a result, once it is checked to be a contiguous bf16
+    [rows, model_dim] tensor (torch.equal on values would take -0 for +0)."""
+    assert out.dtype == dtypes.bf16, f"result dtype {out.dtype}"
+    assert tuple(out.shape) == (rows, model_dim), f"result shape {tuple(out.shape)}"
+    assert out.is_contiguous(), "result not contiguous"
+    return out.view(torch.int16)
+
+
+def _act_limit(activation, limit):
+    """The clamp a call asks for: None for an unclamped SiLU or SwiGLU."""
+    if activation == ActivationType.Swiglu:
+        return 7.0 if not limit else (None if limit == _INF else limit)
+    return None if not limit or limit == _INF else limit
+
+
+def _activation(gate, up, activation, limit):
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+    if activation == ActivationType.Swiglu:
+        return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    return F.silu(gate) * up
+
+
+def _bf16_oracle(p, activation, limit):
+    """fp32 MoE rounded to bf16 where the kernels round, and a tolerance for each
+    element; also the unrounded fp32 result.
+
+    The kernels accumulate both GEMMs in fp32 and round three times: the
+    activation h, each route's weighted output r_k = w_k * (h_k @ W2^T), and
+    the sum of the routes, added in slot order in fp32. ``staged`` rounds at the
+    same points, so it and the kernel differ only where their fp32 values
+    (accumulated in another order, or with another exp) land on different
+    sides of a rounding boundary, by one ulp, at most 2**-7 of the value:
+
+    * the sum, and each r_k: 2**-7 * (|out| + sum_k |r_k|);
+    * h: the elements that round the other way are few and their signs are
+      independent, so each output element moves by a few times
+      2**-7 * sum_k w_k * sqrt(sum_j (h_kj * W2_ij)**2), the standard
+      deviation of a one-ulp move of every h element; _FLIP_SIGMAS of them.
+
+    On MI300X the kernel stays within 0.37 of this tolerance (0.68 without the h
+    term), while a row 3% off exceeds it somewhere in every row (by 1.27x at
+    least; with 4 sigmas no row does).
+
+    A dropped route (id -1) contributes zero.
+    """
+    limit = _act_limit(activation, limit)
+    inp, w1, w2 = p["inp"], p["w1_raw"], p["w2_raw"]
+    ids, weights = p["topk_ids"], p["topk_weights"]
+    M, model_dim = inp.shape
+    topk = ids.shape[1]
+    routes = torch.zeros((M, topk, model_dim), device=inp.device)
+    flip = torch.zeros((M, model_dim), device=inp.device)
+    ref = torch.zeros((M, model_dim), device=inp.device)
+    for expert in range(w1.shape[0]):
+        rows, slots = torch.where(ids == expert)
+        if rows.numel() == 0:
+            continue
+        gate, up = F.linear(inp[rows].float(), w1[expert].float()).chunk(2, dim=-1)
+        hidden = _activation(gate, up, activation, limit)
+        w = weights[rows, slots, None].float()
+        down = w2[expert].float()
+        ref.index_add_(0, rows, F.linear(hidden, down) * w)
+        hidden = hidden.to(dtypes.bf16).float()
+        routes[rows, slots] = (F.linear(hidden, down) * w).to(dtypes.bf16).float()
+        flip.index_add_(0, rows, F.linear(hidden * hidden, down * down).sqrt() * w)
+    staged = torch.zeros((M, model_dim), device=inp.device)
+    for k in range(topk):
+        staged = staged + routes[:, k]
+    staged = staged.to(dtypes.bf16).float()
+    tol = _ULP * (staged.abs() + routes.abs().sum(dim=1) + _FLIP_SIGMAS * flip)
+    return {"staged": staged, "tol": tol, "ref": ref}
+
+
+def _beyond_rounding(out, oracle):
+    """Elements of ``out`` outside the oracle's tolerance (NaN included)."""
+    return ~((out.float() - oracle["staged"]).abs() <= oracle["tol"])
+
+
+def _assert_within_rounding(out, oracle, what=""):
+    bad = _beyond_rounding(out, oracle)
+    n = int(bad.sum())
+    if n:
+        r, c = bad.nonzero()[0].tolist()
+        raise AssertionError(
+            f"{what}{n} elements beyond rounding of the reference; first [{r}, {c}]: "
+            f"{out[r, c].item()} vs {oracle['staged'][r, c].item()} "
+            f"(tolerance {oracle['tol'][r, c].item():.3e})"
+        )
+
+
+def _check_accuracy(p, out, activation, limit):
+    """Within rounding of the reference with the clamp the call asks for, and
+    not of the unclamped one when there is a clamp."""
+    _assert_within_rounding(out, _bf16_oracle(p, activation, limit))
+    if _act_limit(activation, limit) is not None:
+        n = int(_beyond_rounding(out, _bf16_oracle(p, activation, _INF)).sum())
+        assert n >= 100, f"clamp not applied: {n} elements differ from no clamp"
+
+
+def _bf16_mismatches(
+    p, out, deterministic, prefixes=_BF16_PREFIXES, alone=(1000,), **kw
+):
+    """The calls whose bits differ from ``out``, the full batch's result:
+    "repeat" for repeats of the full batch, "batch" for leading slices of it
+    and tokens alone."""
+    M, model_dim = out.shape
+    want = _bf16_bits(out, M, model_dim)
+    found = {"repeat": [], "batch": []}
+    for i in range(2):
+        got = _bf16_bits(_bf16_run(p, slice(None), deterministic, **kw), M, model_dim)
+        if not torch.equal(got, want):
+            found["repeat"].append(f"call {i + 2}")
+    for k in prefixes:
+        got = _bf16_bits(_bf16_run(p, slice(0, k), deterministic, **kw), k, model_dim)
+        if not torch.equal(got, want[:k]):
+            found["batch"].append(f"first {k} tokens")
+    for i in alone:
+        got = _bf16_bits(
+            _bf16_run(p, slice(i, i + 1), deterministic, **kw), 1, model_dim
+        )
+        if not torch.equal(got, want[i : i + 1]):
+            found["batch"].append(f"token {i} alone")
+    return found
+
+
+@_BF16_SKIP
+@pytest.mark.parametrize("limit", [None, 7.0, 10.0])
+def test_bf16_silu(limit):
+    """SiLU without a clamp and with two clamps."""
+    p = _bf16_problem(_M, *_BF16_SHAPE)
+    kw = {"swiglu_limit": limit}
+    out = _bf16_run(p, slice(None), True, **kw)
+    _check_accuracy(p, out, ActivationType.Silu, limit)
+    assert _bf16_mismatches(p, out, True, **kw) == _NONE_FOUND
+
+
+@_BF16_SKIP
+def test_bf16_swiglu():
+    """SwiGLU at its default clamp, 7."""
+    p = _bf16_problem(_M, *_BF16_SHAPE)
+    out = _bf16_run(p, slice(None), True, activation=ActivationType.Swiglu)
+    _check_accuracy(p, out, ActivationType.Swiglu, None)
+    found = _bf16_mismatches(p, out, True, activation=ActivationType.Swiglu)
+    assert found == _NONE_FOUND
+
+
+@_BF16_SKIP
+def test_bf16_default_is_not_batch_invariant(monkeypatch):
+    """Negative control: the batch check finds tokens whose bits depend on the
+    batch with deterministic=False (untuned CK, atomic adds)."""
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    get_2stage_cfgs.cache_clear()
+    fused_moe_module._staged_2stage_cfgs.cache_clear()
+    try:
+        p = _bf16_problem(_M, *_BF16_SHAPE)
+        out = _bf16_run(p, slice(None), False)
+        found = _bf16_mismatches(p, out, False)
+    finally:
+        get_2stage_cfgs.cache_clear()
+        fused_moe_module._staged_2stage_cfgs.cache_clear()
+    assert found["batch"], f"no batch dependence found; repeats: {found['repeat']}"
+
+
+@_BF16_SKIP
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_bf16_sorted_intermediate_past_4gib(deterministic):
+    """Stage 1 stores past 4 GiB of sorted intermediate (66,000 tokens at
+    intermediate 4,096: 1.01 * 2**32 bytes), where a 32-bit store offset wraps.
+    The default path shares the stage-1 kernel, so it is checked too (its bf16
+    atomic adds are not staged, so against a loose fp32 bound)."""
+    M, model_dim = 66000, 2048
+    p = _bf16_problem(M, model_dim, 4096, 128, 8)
+    kw = {"swiglu_limit": 7.0}
+    out = _bf16_run(p, slice(None), deterministic, **kw)
+    for rows in (slice(0, 64), slice(M // 2, M // 2 + 64), slice(M - 64, M)):
+        sub = {
+            k: v[rows] if k in ("inp", "topk_ids", "topk_weights") else v
+            for k, v in p.items()
+        }
+        oracle = _bf16_oracle(sub, ActivationType.Silu, 7.0)
+        if deterministic:
+            _assert_within_rounding(out[rows], oracle, f"rows {rows}: ")
+            alone = _bf16_bits(_bf16_run(p, rows, True, **kw), 64, model_dim)
+            assert torch.equal(alone, _bf16_bits(out[rows], 64, model_dim)), f"{rows}"
+        else:
+            err = (out[rows].float() - oracle["ref"]).abs()
+            n = int((~(err <= oracle["tol"])).sum())
+            assert n == 0, f"rows {rows}: {n} elements off the fp32 reference"
+    del out
+    torch.cuda.empty_cache()
+
+
+@_BF16_SKIP
+def test_bf16_zero_and_dropped_routes():
+    """Routes with zero weight must not change a token's result: half the tokens
+    keep only their first route, which goes to expert 0. Dropped routes
+    (topk_ids -1) give the same bits as zero-weight ones whatever their weight,
+    and a token whose routes are all dropped gives zeros."""
+    M = 300
+    p = _bf16_problem(M, *_BF16_SHAPE)
+    model_dim, _, E, _ = _BF16_SHAPE
+    # The shift keeps a token's experts distinct.
+    p["topk_ids"] = (p["topk_ids"] - p["topk_ids"][:, :1]) % E
+    p["topk_weights"][::2, 1:] = 0
+    kw = {"swiglu_limit": 7.0}
+    out = _bf16_run(p, slice(None), True, **kw)
+    _check_accuracy(p, out, ActivationType.Silu, 7.0)
+    want = _bf16_bits(out, M, model_dim)
+    assert _bf16_mismatches(p, out, True, prefixes=(), alone=range(4), **kw) == (
+        _NONE_FOUND
+    )
+    p["topk_ids"][::2, 1:] = -1
+    got = _bf16_bits(_bf16_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got, want), "dropped routes differ from zero-weight routes"
+    p["topk_weights"][::2, 1:] = 0.5
+    got = _bf16_bits(_bf16_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got, want), "a dropped route's weight changes the result"
+    p["topk_ids"][-1] = -1
+    got = _bf16_bits(_bf16_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got[:-1], want[:-1]), "dropping a token changes others"
+    assert not got[-1].any().item(), "a token with every route dropped is not 0"
+
+
+@_BF16_SKIP
+@pytest.mark.parametrize("capacity,local", [(8, 0), (300, 129)])
+def test_bf16_num_local_tokens(capacity, local):
+    """With num_local_tokens below the batch capacity, the local tokens match the
+    same tokens run alone and the rest of the output is +0, whatever the memory
+    the call is given held before."""
+    model_dim, _, _, topk = _BF16_SHAPE
+    p = _bf16_problem(capacity, *_BF16_SHAPE)
+    n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
+    alone = _bf16_run(p, slice(0, local), True) if local else None
+    for _ in range(2):
+        # Leave NaN in the memory the call's allocations will reuse.
+        torch.full(
+            (8 * capacity * topk * model_dim,),
+            torch.nan,
+            dtype=dtypes.bf16,
+            device="cuda",
+        )
+        got = _bf16_bits(
+            _bf16_run(p, slice(None), True, num_local_tokens=n_local),
+            capacity,
+            model_dim,
+        )
+        if local:
+            assert torch.equal(got[:local], _bf16_bits(alone, local, model_dim))
+        assert not got[local:].any().item(), "rows past the local tokens are not +0"
+
+
+@_BF16_SKIP
+def test_bf16_topk_above_128():
+    """Route slots 128 and above (the sorted ids keep the slot in 8 bits), with
+    and without num_local_tokens, whose sort padding carries slot topk."""
+    model_dim, inter_dim, E, topk = 128, 128, 256, 130
+    M, local = 5, 3
+    p = _bf16_problem(M, model_dim, inter_dim, E, topk)
+    out = _bf16_run(p, slice(None), True)
+    _check_accuracy(p, out, ActivationType.Silu, None)
+    assert (
+        _bf16_mismatches(p, out, True, prefixes=(1, 3), alone=range(M)) == _NONE_FOUND
+    )
+    n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
+    got = _bf16_bits(
+        _bf16_run(p, slice(None), True, num_local_tokens=n_local), M, model_dim
+    )
+    assert torch.equal(got[:local], _bf16_bits(out, M, model_dim)[:local])
+    assert not got[local:].any().item(), "rows past the local tokens are not +0"
+
+
+@_BF16_SKIP
+def test_bf16_rejects_unsupported(monkeypatch):
+    """Configurations the deterministic path cannot run raise instead of running a
+    path whose results would depend on the batch or be wrong."""
+    E, model_dim, inter_dim = 4, 256, 128
+    p = _bf16_problem(8, model_dim, inter_dim, E, 2)
+
+    def call(w1=None, w2=None, inp=None, **kw):
+        args = {"deterministic": True, "quant_type": QuantType.No}
+        args.update(kw)
+        return fused_moe(
+            p["inp"] if inp is None else inp,
+            p["w1"] if w1 is None else w1,
+            p["w2"] if w2 is None else w2,
+            p["topk_weights"],
+            p["topk_ids"],
+            **args,
+        )
+
+    def rejects(match, **kw):
+        with pytest.raises(NotImplementedError, match=match):
+            call(**kw)
+
+    fp16 = {
+        "inp": p["inp"].half(),
+        "w1": shuffle_weight(p["w1_raw"].half()),
+        "w2": shuffle_weight(p["w2_raw"].half()),
+    }
+    rejects(r"weights torch.float16 \(bf16 only\)", **fp16)
+    rejects(r"output dtype torch.float16", dtype=dtypes.fp16)
+    rejects(r"activation dtype .* \(bf16 only\)", quant_dtype_a=dtypes.fp8)
+    rejects(r"stage-2 activation dtype", quant_dtype_a2=dtypes.fp8)
+    rejects("SwiGLU or SiLU only", activation=ActivationType.Gelu)
+    rejects("separated only", gate_mode=GateMode.INTERLEAVE.value)
+    rejects("not both preshuffled", w2=p["w2_raw"])
+    layout = r"not shuffled with shuffle_weight\(w, layout=\(16, 16\)\)"
+    rejects(layout, w2=shuffle_weight(p["w2_raw"], layout=(32, 16)))
+    rejects(
+        layout,
+        w1=shuffle_weight(p["w1_raw"], is_guinterleave=True, gate_up=True),
+    )
+    rejects("non-g1u1", w1=shuffle_weight(p["w1_raw"][:, :inter_dim].contiguous()))
+    rejects("doweight_stage1", doweight_stage1=True)
+    rejects(
+        "expert-parallel masking",
+        expert_mask=torch.ones(E, dtype=dtypes.i32, device="cuda"),
+    )
+    rejects(
+        "prequantized activations",
+        a1_scale=torch.ones(1, dtype=torch.float32, device="cuda"),
+    )
+    rejects(r"block_size_M=32 \(uses 16\)", block_size_M=32)
+    rejects("padding", hidden_pad=128)
+    rejects(
+        "per-expert bias",
+        bias1=torch.zeros((E, 2 * inter_dim), dtype=torch.float32, device="cuda"),
+    )
+    q = _bf16_problem(8, 192, inter_dim, E, 2)
+    rejects("hidden size 192", inp=q["inp"], w1=q["w1"], w2=q["w2"])
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    rejects("gfx942 only")
+
+
+def test_bf16_guard_limits(monkeypatch):
+    """The guard's bounds, without a GPU: top-k at most 255 (the sorted ids keep
+    the slot in 8 bits), the input under 2**31 bytes and the per-route output
+    under 2**32 (32-bit offsets), and weights in the (16, 16) layout unpadded."""
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    check = fused_moe_module._check_deterministic_bf16_supported
+    weight = types.SimpleNamespace(
+        is_shuffled=True,
+        aiter_shuffle_layout=(16, 16),
+        aiter_shuffle_is_guinterleave=False,
+    )
+    base = {
+        "dtype": dtypes.bf16,
+        "input_dtype": dtypes.bf16,
+        "q_dtype_w": dtypes.bf16,
+        "q_dtype_a": None,
+        "q_dtype_a2": None,
+        "activation": ActivationType.Silu,
+        "gate_mode": GateMode.SEPARATED,
+        "w1": weight,
+        "w2": weight,
+        "is_g1u1": True,
+        "doweight_stage1": False,
+        "expert_mask": None,
+        "stage2_scatter": None,
+        "a1_scale": None,
+        "a2_scale": None,
+        "block_size_M": None,
+        "tokens": 16,
+        "topk": 8,
+        "experts": 128,
+        "model_dim": 2048,
+        "inter_dim": 768,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "has_bias": False,
+    }
+
+    def rejects(match, **kw):
+        with pytest.raises(NotImplementedError, match=match):
+            check(**{**base, **kw})
+
+    check(**base)
+    # Untagged (legacy) shuffled weights are taken to be (16, 16).
+    check(**{**base, "w1": types.SimpleNamespace(is_shuffled=True)})
+    check(**{**base, "experts": 256, "topk": 255})
+    rejects(r"top-k 256 \(at most 255\)", experts=512, topk=256)
+    # Per-route output: tokens * 8 * 2048 * 2 bytes reaches 2**32 at 131,072.
+    check(**{**base, "tokens": 131071})
+    rejects(r"per-route output 4294967296 bytes", tokens=131072)
+    # The sorted intermediate has no limit (stage 1 stores it per m-block).
+    check(**{**base, "model_dim": 128, "inter_dim": 4096, "tokens": 66000})
+    # Input: tokens * 8192 * 2 bytes reaches 2**31 at 131,072 (binding at top-k 1).
+    wide = {"model_dim": 8192, "topk": 1}
+    check(**{**base, **wide, "tokens": 131071})
+    rejects(r"input 2147483648 bytes", **wide, tokens=131072)
+    for attrs in (
+        {"aiter_shuffle_layout": (32, 16)},
+        {"aiter_shuffle_is_guinterleave": True},
+        {"gate_up_interleave": True},
+        {"aiter_original_k": 2000, "aiter_padded_k": 2048},
+    ):
+        w = types.SimpleNamespace(**{**vars(weight), **attrs})
+        rejects("not shuffled with shuffle_weight", w2=w)
+    # pad_k_to that pads nothing keeps the layout.
+    w = types.SimpleNamespace(
+        **vars(weight), aiter_original_k=2048, aiter_padded_k=2048
+    )
+    check(**{**base, "w1": w})
+
+
+def test_stage2_compile_helper_builds_bf16_reduce(monkeypatch):
+    """compile_flydsl_moe_stage2 builds the reduce epilogue a registered bf16
+    reduce name asks for, as the runtime path does."""
+    from flydsl.runtime import device
+
+    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import gemm2
+
+    calls = []
+    monkeypatch.setattr(
+        gemm2, "compile_gemm2_a16w4_port", lambda **kw: calls.append(kw)
+    )
+    monkeypatch.setattr(device, "get_rocm_arch", lambda: "gfx942")
+    for mode in ("reduce", "atomic"):
+        moe_kernels.compile_flydsl_moe_stage2(
+            model_dim=2048,
+            inter_dim=768,
+            experts=128,
+            topk=8,
+            tile_m=16,
+            tile_n=128,
+            tile_k=128,
+            doweight_stage2=False,
+            a_dtype="bf16",
+            b_dtype="bf16",
+            out_dtype="bf16",
+            mode=mode,
+        )
+    assert [(c["epilog"], c["topk"], c["w_dtype"]) for c in calls] == [
+        ("reduce", 8, "bf16"),
+        ("atomic", 8, "bf16"),
+    ]
+
+
+def test_bf16_reduce_names_registered_but_not_searched():
+    """The a16w16 reduce names deterministic mode pins are registered; the list
+    the tuner and moev2 search stays atomic-only."""
+    from aiter.ops.flydsl.moe_kernels import (
+        get_flydsl_kernel_params,
+        get_flydsl_stage2_kernels_a16w16,
+    )
+
+    for tile_m in (16, 32, 64):
+        params = get_flydsl_kernel_params(
+            f"flydsl_moe2_abf16_wbf16_bf16_t{tile_m}x128x128_reduce"
+        )
+        assert params is not None and params["mode"] == "reduce"
+    for name in ("t128x128x128_reduce", "t32x128x256_reduce"):
+        assert get_flydsl_kernel_params(f"flydsl_moe2_abf16_wbf16_bf16_{name}") is None
+    searched = get_flydsl_stage2_kernels_a16w16("bf16")
+    assert searched and all(k["mode"] == "atomic" for k in searched.values())
+
+
 @benchmark()
 def test_fused_moe_mxfp4(token, model_dim, inter_dim, E, topk):
     """Latency of the default and the deterministic path (SwiGLU, clamp 7, biases),
@@ -437,6 +976,9 @@ test_fused_moe_mxfp4.__test__ = False
 
 
 def main():
+    if get_gfx_runtime() == "gfx942":
+        # The bf16 checks; the latency sweep below is for the MXFP4 path.
+        return int(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "fused_moe(deterministic=True) unsupported on %s; skipping",
