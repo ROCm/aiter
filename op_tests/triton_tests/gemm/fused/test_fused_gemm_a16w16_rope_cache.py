@@ -127,7 +127,7 @@ def run_reference(
 ):
     """The unfused chain: GEMM, split, RoPE, Q quant, K and V cache write."""
     M = x.shape[0]
-    qkv = gemm_a16w16(x.contiguous(), w, bias)
+    qkv = gemm_a16w16(x.contiguous(), w, bias, backend="triton")
     q, k, v = qkv.split(
         [num_q_heads * head_size, num_kv_heads * head_size, num_kv_heads * head_size],
         dim=-1,
@@ -183,7 +183,15 @@ def check_against_reference(inputs, heads, q_out=None):
     assert_fp8_close(out, q_ref, q_ref.numel())
     _, num_kv_heads, head_size = heads
     written = (inputs[5] >= 0).sum().item() * num_kv_heads * head_size
-    assert_fp8_close(_storage_bytes(key_cache), key_ref, written)
+    key_bytes = _storage_bytes(key_cache)
+    written_mask = torch.zeros_like(key_bytes, dtype=torch.bool)
+    cache_mask = torch.as_strided(
+        written_mask, key_cache.shape, key_cache.stride(), key_cache.storage_offset()
+    )
+    slots = inputs[5][inputs[5] >= 0]
+    cache_mask[slots // key_cache.shape[1], slots % key_cache.shape[1]] = True
+    assert torch.equal(key_bytes[~written_mask], key_ref[~written_mask])
+    assert_fp8_close(key_bytes[written_mask], key_ref[written_mask], written)
     assert torch.equal(_storage_bytes(value_cache), value_ref)
     return out
 

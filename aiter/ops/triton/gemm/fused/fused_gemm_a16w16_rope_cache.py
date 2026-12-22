@@ -169,9 +169,10 @@ def fused_gemm_a16w16_rope_cache(
         q_out.shape != (M, q_size)
         or q_out.dtype != torch.float8_e4m3fn
         or q_out.stride(1) != 1
+        or q_out.stride(0) < q_size
     ):
         raise ValueError(
-            f"q_out must be ({M}, {q_size}) float8_e4m3fn with unit last stride"
+            f"q_out must be ({M}, {q_size}) float8_e4m3fn with non-overlapping rows and unit last stride"
         )
 
     k_cache = key_cache.view(torch.float8_e4m3fn)

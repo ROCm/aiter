@@ -23,6 +23,9 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 _fused_gemm_a16w16_rope_cache_repr = make_kernel_repr(
     "_fused_gemm_a16w16_rope_cache_kernel",
     [
+        "NUM_Q_HEADS",
+        "NUM_KV_HEADS",
+        "HEAD_SIZE",
         "BLOCK_SIZE_M",
         "BLOCK_SIZE_N",
         "BLOCK_SIZE_K",
@@ -105,12 +108,12 @@ def _fused_gemm_a16w16_rope_cache_kernel(
 ):
     """A (M, K) is the activation, B (K, N) the transposed QKV weight."""
 
-    tl.assume(stride_am > 0)
+    tl.assume(stride_am >= 0)
     tl.assume(stride_ak > 0)
     tl.assume(stride_bk > 0)
     tl.assume(stride_bn > 0)
     tl.assume(stride_qm > 0)
-    tl.assume(stride_cs > 0)
+    tl.assume(stride_cs >= 0)
 
     ROT: tl.constexpr = HEAD_SIZE // 2
     HALF: tl.constexpr = BLOCK_SIZE_N // 2
@@ -134,8 +137,12 @@ def _fused_gemm_a16w16_rope_cache_kernel(
         offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     else:
         offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    a_ptrs = a_ptr + (
+        offs_am[:, None].to(tl.int64) * stride_am + offs_k[None, :] * stride_ak
+    )
+    b_ptrs = b_ptr + (
+        offs_k[:, None] * stride_bk + offs_bn[None, :].to(tl.int64) * stride_bn
+    )
 
     # The bias starts the accumulator, as in _gemm_a16_w16_kernel.
     accumulator = tl.load(bias_ptr + offs_bn).to(dtype=tl.float32)
