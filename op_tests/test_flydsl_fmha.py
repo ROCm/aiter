@@ -2026,7 +2026,7 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_matches_unfused():
     fused = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
         qkv, heads, cos, sin, cu, max(lens)
     )
-    assert (fused.float() - unfused.float()).abs().max().item() < 2e-2
+    assert (fused.float() - unfused.float()).abs().max().item() < 8e-3
 
 
 @_gfx11_only
