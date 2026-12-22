@@ -69,9 +69,11 @@ Declare the entry point so AITER can find it:
 mylib = "mylib.aiter_provider:MyProvider"
 ```
 
-The target may be a provider instance or a zero-argument factory. Anything with
-a `select` attribute is treated as an instance, so a class object is never
-called.
+The target may be a class (as above), a zero-argument factory, or a ready
+instance. A class is instantiated with no arguments, so give your provider an
+`__init__` that takes none — anything it needs to set up belongs in `select()`
+or behind a lazy import, since discovery happens before any framework has
+enabled you.
 
 Then a framework — not you, and not the environment — turns it on:
 
@@ -79,16 +81,34 @@ Then a framework — not you, and not the environment — turns it on:
 plugin.configure(source="vllm rocm defaults 2026.11", enable=["mylib"])
 ```
 
-`enable` is **preference order**. `source` is required provenance: every routing
-decision records who enabled it, which is why enablement cannot live in an
-environment variable.
+`enable` is authoritative preference order: the first provider that accepts the
+call serves. A framework may explicitly enable comparison of provider reports:
+
+```python
+plugin.configure(
+    source="vllm rocm defaults 2026.11",
+    enable=["mylib", "another_provider"],
+    selection_policy="reported_latency",
+)
+```
+
+`source` records who owns both decisions. Installing a provider never enables
+either one.
 
 ## What `select()` must honour
 
 - **Return, do not raise.** Raising is isolated and recorded, but it costs the
   call. `None` is the supported way to say no.
 - **Be pure.** `explain()` calls `select()` without running anything, so a
-  `select()` with side effects makes the dry run a lie.
+  `select()` with side effects makes the dry run a lie. `reported_latency` asks
+  every eligible provider; the default stops after the first offer.
+- **`run` must not call the public name that routes to it.** A provider wrapping
+  an AITER kernel reaches for the obvious spelling — `aiter.rms_norm` — and that
+  is the spelling dispatch came through, so the call re-enters routing, reaches
+  the provider again, and recurses until the stack ends. Call the binding below
+  the routed layer instead (`aiter.ops.rmsnorm.rms_norm_cu` for that example).
+  A provider shipping its own kernel never meets this; one built by wrapping
+  AITER, which is what a port tends to start as, meets it on the first call.
 - **Take the contract exactly.** AITER checks your `run` against the contract's
   arity before handing it the call, and refuses the candidate with
   `reason="contract-mismatch"` if it does not fit. That check compares argument
@@ -98,13 +118,42 @@ environment variable.
   retrying could repeat side effects or hide a broken kernel behind a correct
   result.
 
+## Check your provider before shipping it
+
+```python
+report = plugin.validate("mylib")
+if not report:
+    print(report.problems)   # and report.ops, per declared op
+```
+
+It runs no kernel. It answers the questions that have static answers: were you
+discovered and did you load, is your `api_versions` one this AITER accepts, is
+every name in `op_versions` an op AITER actually routes, is each declared
+version one that contract still accepts, is `select` callable. A name AITER
+does not route is the typo you cannot otherwise see — nothing raises, nothing
+is served, and the call looks exactly like a provider correctly declining.
+
+For the measurement fields:
+
+```python
+assert plugin.check_report(candidate) == ()
+```
+
+Empty means the report can participate in `reported_latency` selection. Under
+the default policy it remains provenance only.
+
+**What a passing report does not claim:** that `run` is correct, that `run`
+takes the contract (its arity is checked when a candidate is offered, since the
+callable is only known then), that a measurement is honest, or that `run` avoids
+calling the public name that routes to it.
+
 ## "I installed it and nothing happens"
 
 Four questions, four answers, none of which require running a kernel:
 
 ```python
 plugin.status()
-# {'enabled': (), 'providers': [...], 'skipped_providers': [...], 'routed_ops': [...]}
+# {'enabled': (), 'selection_policy': 'ordered', 'providers': [...], ...}
 ```
 
 - *Was I found?* → `providers`. If you are in `skipped_providers`, the reason is
@@ -132,6 +181,24 @@ plugin.on_decision(cb)   # called inline on every decision; for telemetry
 `last_decision()` returns `None` while nothing is enabled or under
 `AITER_PLUGINS=0` — in those states nothing is recorded, and a stale answer
 would be worse than none.
+
+## Inspecting providers from the shell
+
+The same three static questions, without writing Python:
+
+```bash
+python -m aiter.plugin list
+python -m aiter.plugin info mylib
+python -m aiter.plugin validate mylib
+```
+
+`list` prints every discovered provider with its declared ops, every skipped
+one with its reason, and the current `enabled` list. `info` prints one
+provider's full declared contract as JSON. `validate` runs the same static
+checks as `plugin.validate()` and exits non-zero if any problem is found — wire
+it into a provider's own CI as a cheap, no-GPU-required gate before a release.
+None of these run a kernel or change what is enabled; they are read-only over
+`status()`/`validate()`.
 
 ## Four things that have actually gone wrong
 
@@ -198,9 +265,10 @@ Three rules, and the first is the one that is easy to get wrong:
 - **no number is better than an extrapolated one.** With nothing for the shape
   in front of you, omit the field. `0`, a negative, `inf` and `nan` are refused
   at construction: each looks like data and carries none.
-- **it never influences routing.** Preference is the enable list, which names
-  an owner for that decision. A number a provider picks for itself must not be
-  able to outrank it.
+- **it does not influence default routing.** Under `ordered`, preference is the
+  framework's enable list and a number a provider reports cannot outrank it.
+  It influences routing only when the framework explicitly opts into
+  `reported_latency` and the full comparison report passes `check_report()`.
 
 If what you have is offline validation timing — a ratio against a baseline, on
 shapes your own harness picked — that is not this field. Put a reference to the
