@@ -328,11 +328,13 @@ def _constexprs(
     *scale_args,
     fuse_quant_out: bool = False,
     num_xcds: int = 8,
+    cu_num: int,
 ) -> tuple:
     """A kernel's Constexpr arguments in parameter order, the key of its
     compiled launcher together with the kernarg-preload flag (``_launch``).
     ``scale_args`` are the _SCALE_PARAMS values. A persistent config launches
-    one workgroup per CU of the current device (an AOT build's target)."""
+    one workgroup per CU: ``cu_num``, the launch device's (an AOT build's
+    target), is an argument so that it is part of the cache key."""
     cfg = _require_config(name)
     bound = inspect.signature(launch_bmm_a8w8_mxscale.func).bind(
         *(None,) * _RUNTIME_PARAMS,
@@ -343,7 +345,7 @@ def _constexprs(
         **dict(zip(_SCALE_PARAMS, scale_args)),
         fuse_quant_out=fuse_quant_out,
         num_xcds=num_xcds,
-        persist_wgs=get_cu_num() if cfg["persist"] else 0,
+        persist_wgs=cu_num if cfg["persist"] else 0,
     )
     bound.apply_defaults()
     return bound.args[_RUNTIME_PARAMS:]
@@ -445,6 +447,7 @@ def compile_bmm_a8w8_mxfp8_gfx950(
         w_scale_k,
         x_scale_transposed,
         num_xcds=_order_xcds(_require_config(kernel_name)),
+        cu_num=get_cu_num(),
     )
     placeholder = torch.empty(0, dtype=torch.uint8)
     _launch(
@@ -601,6 +604,7 @@ def run_bmm_a8w8_mxfp8_gfx950(
             *scale_args,
             fuse_quant_out=fuse,
             num_xcds=_order_xcds(cfg, XQ.device),
+            cu_num=get_cu_num(),
         ),
         preload,
     )
