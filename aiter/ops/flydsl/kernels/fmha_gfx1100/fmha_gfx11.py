@@ -898,9 +898,11 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
 
     batch = cu_seqlens.numel() - 1
     num_waves, block_n = _gfx11_varlen_rope_config(max_seqlen, num_heads, batch)
-    # The builder can disable double buffering, but one tile must fit.
+    # Wide heads can fit a single 32-key tile even when 64 keys exceed LDS.
     if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
-        return None
+        block_n = 32
+        if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+            return None
     head_group = None
     # All three accepted layouts have the same contiguous inner projection.
     q, k, v = qkv.view(total, 3, num_heads, head_dim).unbind(1)

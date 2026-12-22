@@ -2006,6 +2006,7 @@ def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
         ([600, 1024], 16, 80, "bf16", "bf16", "s_w"),  # Qwen2.5-VL head_dim
         ([500, 700], 8, 64, "f16", "f32", "s_w"),
         ([100, 0, 50], 4, 64, "bf16", "bf16", "s_w"),  # empty sequence
+        ([128] * 4, 4, 256, "bf16", "bf16", "s_w"),  # 64 keys exceed LDS
     ],
 )
 def test_flydsl_fmha_gfx11_varlen_qkv_rope(
@@ -2082,8 +2083,8 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_falls_through():
     alias = qkv.flatten()[: sum(lens) * 4 * 64].view(sum(lens), 4, 64)
     assert fwd(qkv, 4, cos, sin, cu, 128, out=alias) is None
     assert fwd(qkv[:1].expand_as(qkv), 4, cos, sin, cu, 128) is None
-    # At this batch size the 64-key tile needs 70,656 bytes of LDS.
-    _, wide, c, s = _rope_inputs(lens, 4, 256, torch.bfloat16, torch.bfloat16, "s_w")
+    # Even a single 32-key tile exceeds LDS at the next head size after 448.
+    _, wide, c, s = _rope_inputs(lens, 4, 464, torch.bfloat16, torch.bfloat16, "s_w")
     assert fwd(wide, 4, c, s, cu, 128) is None
     assert fwd(qkv, 4, cos, sin, cu.to(torch.int64), 128) is None
     assert (
