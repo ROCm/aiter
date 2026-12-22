@@ -752,16 +752,19 @@ def build_inverse_rope(device, width, pairs, cache_rows, heads_static=0, rows_st
     # Mirror main's GS=32, wave32 narrow-slice threshold for NaN groups.
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     native_nan_before = 256 if rows_static * 64 * 512 >= cus * 4 * 48 * 32 * 32 else 0
-    medium = 3072 < rows_static <= 4096
+    # Four heads keep the intermediate streaming tiles within one wave.
+    # Full-head tiles also avoid a second workgroup for each half-head.
     return _build_tdm_inverse_rope(
         device,
         width,
         pairs,
         cache_rows,
         elements=32,
-        heads_per_block=8 if 2048 < rows_static <= 3072 else 4,
-        passes=1 if medium else 2,
-        split=2 if medium else 1,
+        heads_per_block=8 if 2048 < rows_static < 2816 else 4,
+        passes=2,
+        split=1,
+        # Pointer stores save buffer descriptor setup in this row band.
+        buffer_io=not (2816 <= rows_static <= 3072),
         heads_static=heads_static,
         bf16_adjacent=True,
         bf16_integer_scale=True,
