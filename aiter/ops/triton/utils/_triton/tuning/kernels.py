@@ -80,6 +80,8 @@ class KernelSpec:
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
+    # True: the gluon wrapper lowers NUM_BUFFERS to the K tiles of one split, down to 1
+    clamps_num_buffers: bool = False
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
 
@@ -452,6 +454,7 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
     ),
     gluon_ignored_keys=("persistent",),
     cta_split=num_ctas_cta_split,
+    clamps_num_buffers=True,
 )
 def gemm_a16w16(shape, backend):
     import torch
