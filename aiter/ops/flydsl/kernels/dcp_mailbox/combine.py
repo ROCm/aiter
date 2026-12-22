@@ -5,13 +5,12 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from aiter.ops.flydsl.kernels.act import sigmoid_batch
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
     CACHE_DEVICE,
-    EPOCH_MASK,
-    TaggedMailbox,
     buffer_load_i32,
     load_i64_from_buffer,
     tagged_peer_address,
@@ -19,6 +18,9 @@ from aiter.ops.flydsl.kernels.communication_ops_utils import (
     wave_uniform_i32,
 )
 from aiter.ops.flydsl.kernels.dcp_mailbox.common import (
+    BF16,
+    F32,
+    SentinelMailbox,
     bf2_f32,
     bf16_pair,
     finish,
@@ -50,6 +52,7 @@ def _row_empty(row, seqs, seq_lens, query_start_loc):
 @flyc.jit
 def _poll_combine(
     poll,
+    rearm,
     own_lse,
     own_data,
     ranks,
@@ -65,17 +68,39 @@ def _poll_combine(
     result_stride_batch,
     result_stride_head,
     result_lse,
+    gated,
+    gate,
+    gate_stride_batch,
+    gate_stride_head,
 ):
-    """Poll one head from all ranks and store its LSE combine."""
+    """Poll one head from all ranks, store its LSE combine, and rearm the slots."""
     word = tid * 2
+    if const_expr(gated):
+        # Issued ahead of the poll, which hides its latency.
+        gate_words = buf_copy_load(
+            ptr_buf_tensor(gate, fx.Int32, unit_elems=2, unit_stride=1),
+            (row * gate_stride_batch + local_head * gate_stride_head) // 2 + word,
+            fx.Int32,
+            unit_elems=2,
+        )
     own_slot = [
         (source * max_tokens + row) * heads + local_head for source in range(ranks)
     ]
     got = poll(
-        [(own_lse, own_slot[source], 1) for source in range(ranks)]
-        + [(own_data, own_slot[source] * words + word, 2) for source in range(ranks)],
+        [(own_lse, own_slot[source], 1, F32) for source in range(ranks)]
+        + [
+            (own_data, own_slot[source] * words + word, 2, BF16)
+            for source in range(ranks)
+        ],
         batch=2 * ranks,
     )
+    # Every thread polled every source's LSE: rearm them only once all have.
+    for source in range_constexpr(ranks):
+        rearm(own_data, own_slot[source] * words + word, 2)
+    gpu.barrier()
+    for source in range_constexpr(ranks):
+        if tid == source:
+            rearm(own_lse, own_slot[source], 1)
     lse_values = []
     for source in range_constexpr(ranks):
         value = got[source][0].bitcast(fx.Float32)
@@ -111,6 +136,17 @@ def _poll_combine(
             accumulator[2 * index + 1] = accumulator[2 * index + 1] + zero.select(
                 fx.Float32(0.0), high * weights[source]
             )
+    if const_expr(gated):
+        gates = []
+        for index in range_constexpr(2):
+            low, high = bf2_f32(gate_words[index])
+            gates += [low, high]
+        factors = sigmoid_batch(gates)
+        for index in range_constexpr(4):
+            # A row with no live source stays exactly 0, whatever its gate holds.
+            accumulator[index] = live.select(
+                accumulator[index] * factors[index], fx.Float32(0.0)
+            )
     result_words = fx.Vector.from_elements(
         [
             bf16_pair(accumulator[0], accumulator[1]).bitcast(fx.Int32),
@@ -139,7 +175,7 @@ def _poll_combine(
             )
 
 
-def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
+def make_kernel(key, name, threads, layout, half_span, epoch_base):
     """Create the specialized DCP combine kernel."""
     ranks = key.ranks
     heads = key.heads
@@ -159,12 +195,17 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
         res_sb: Int32,
         res_sh: Int32,
         res_lse: Int64,
+        gate: Int64,
+        gate_sb: Int32,
+        gate_sh: Int32,
         seq_lens: Int64,
         qsl: Int64,
         row_counts: Int64,
         peers: Int64,
         rank: Int32,
         state: Int64,
+        tokens: Int32,
+        nblk: Int32,
     ):
         tid = fx.thread_idx.x
         block = fx.block_idx.x
@@ -183,14 +224,15 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
         ]
         if const_expr(key.debug):
             push_epoch(block, tid, epoch, epoch_targets)
-        mailbox = TaggedMailbox(
-            epoch & fx.Int32(EPOCH_MASK),
+        mailbox = SentinelMailbox(
             debug=key.debug,
             epoch_addresses=epoch_sources,
             expected_epoch=epoch + 1,
             diagnostic=state,
         )
-        put, put_words, poll = mailbox.put, mailbox.put_words, mailbox.poll
+        # Bound methods, not the object: the runtime row check below becomes an
+        # scf.if, which can carry callables but not an arbitrary Python object.
+        put, poll, rearm = mailbox.put, mailbox.poll, mailbox.rearm
         data_targets = [
             tagged_shift(tagged_peer_address(peer, layout["data"][0]), parity_offset)
             for peer in peer_bases
@@ -208,7 +250,7 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
         word = tid * 2
         for token_offset in range_constexpr(tile):
             row = first_row + token_offset
-            if row < key.tokens:
+            if row < tokens:
                 slot = (rank * max_tokens + row) * heads + local_head
                 out_buffer = ptr_buf_tensor(out, fx.Int32, unit_elems=2, unit_stride=1)
                 out_words = [
@@ -234,10 +276,11 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
                     for destination in range(ranks)
                 ]
                 for destination in range_constexpr(ranks):
-                    put_words(
+                    put(
                         data_targets[destination],
                         slot * words + word,
                         [out_words[destination][0], out_words[destination][1]],
+                        BF16,
                     )
                 if const_expr(key.seqs > 0):
                     empty = _row_empty(row, key.seqs, seq_lens, qsl)
@@ -256,10 +299,12 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
                         put(
                             lse_targets[destination],
                             slot,
-                            lse_values[destination],
+                            [lse_values[destination].bitcast(fx.Int32)],
+                            F32,
                         )
                 _poll_combine(
                     poll,
+                    rearm,
                     own_lse,
                     own_data,
                     ranks,
@@ -275,7 +320,11 @@ def make_kernel(key, name, block_count, threads, layout, half_span, epoch_base):
                     res_sb,
                     res_sh,
                     res_lse,
+                    key.gated,
+                    gate,
+                    gate_sb,
+                    gate_sh,
                 )
-        finish(tid, state, epoch, block_count)
+        finish(tid, state, epoch, nblk)
 
     return combine

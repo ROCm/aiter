@@ -64,11 +64,13 @@ __all__ = [
     "load_i64_global",
     "load_v4i32_nt",
     "memrealtime",
+    "spin_mailbox",
     "spin_until_eq_i32",
     "spin_until_ge_i32_agent",
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -138,6 +140,30 @@ def _spin_tagged_bounded(load_all, pending, on_timeout, initial_late):
     return values
 
 
+def spin_mailbox(load_all, pending, debug, epoch_addresses, expected_epoch, diagnostic):
+    """Spin ``load_all`` until ``pending`` is false. A debug build gives up after
+    a bounded wait and ORs the ranks whose epoch is behind into ``diagnostic``."""
+    if not (debug and epoch_addresses is not None):
+        return _spin_tagged(load_all, pending)
+
+    def on_timeout():
+        missing = fx.Int32(0)
+        for rank, address in enumerate(epoch_addresses):
+            seen = buffer_load_i32(address, 0, cache_modifier=CACHE_SYSTEM)
+            behind = ((expected_epoch - seen) & fx.Int32(EPOCH_MASK)) == 1
+            missing = missing | behind.select(1 << rank, 0)
+        atomic_or_global_at(
+            diagnostic + 8,
+            missing | fx.Int32(TIMEOUT_BIT),
+            syncscope=fx.rocdl.SyncScope.Agent,
+        )
+
+    initial_late = (
+        buffer_load_i32(diagnostic, 2, cache_modifier=CACHE_DEVICE) < 0
+    ).select(fx.Int32(1), fx.Int32(0))
+    return _spin_tagged_bounded(load_all, pending, on_timeout, initial_late)
+
+
 class TaggedMailbox:
     """Transfer naturally aligned 32-bit values with adjacent launch tags.
 
@@ -160,22 +186,6 @@ class TaggedMailbox:
         self.epoch_addresses = epoch_addresses
         self.expected_epoch = expected_epoch
         self.diagnostic = diagnostic
-
-    def put(self, address, index, value):
-        bits = (
-            value.bitcast(fx.Int32)
-            if isinstance(value, fx.Float32)
-            else fx.Int32(value)
-        )
-        values = fx.Vector.from_elements([bits, self.tag], fx.Int32)
-        buf_copy_store(
-            ptr_buf_tensor(address, fx.Int32, unit_elems=2, unit_stride=1),
-            index * 2,
-            values,
-            fx.Int32,
-            unit_elems=2,
-            cache_modifier=CACHE_SYSTEM,
-        )
 
     def put_words(self, address, index, words):
         values = []
@@ -221,26 +231,14 @@ class TaggedMailbox:
                 stale = stale | (values[index] != tag)
             return stale
 
-        if self.debug and self.epoch_addresses is not None:
-
-            def on_timeout():
-                missing = fx.Int32(0)
-                for rank, address in enumerate(self.epoch_addresses):
-                    seen = buffer_load_i32(address, 0, cache_modifier=CACHE_SYSTEM)
-                    behind = ((self.expected_epoch - seen) & fx.Int32(EPOCH_MASK)) == 1
-                    missing = missing | behind.select(1 << rank, 0)
-                atomic_or_global_at(
-                    self.diagnostic + 8,
-                    missing | fx.Int32(TIMEOUT_BIT),
-                    syncscope=fx.rocdl.SyncScope.Agent,
-                )
-
-            initial_late = (
-                buffer_load_i32(self.diagnostic, 2, cache_modifier=CACHE_DEVICE) < 0
-            ).select(fx.Int32(1), fx.Int32(0))
-            values = _spin_tagged_bounded(load_all, pending, on_timeout, initial_late)
-        else:
-            values = _spin_tagged(load_all, pending)
+        values = spin_mailbox(
+            load_all,
+            pending,
+            self.debug,
+            self.epoch_addresses,
+            self.expected_epoch,
+            self.diagnostic,
+        )
         out, index = [], 0
         for _, _, count in specs:
             out.append([values[index + 2 * item] for item in range(count)])
@@ -468,9 +466,30 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
 
 
 @flyc.jit
+def spin_until_reached_i32_agent(addr_i64, target):
+    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``, for a
+    counter that is never reset and wraps at 2**32 as ``target`` does: the wait compares
+    their difference, which stays within 2**31 of the target."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur - target < fx.Int32(0):
+        # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
+
+
+@flyc.jit
 def spin_until_eq_i32(addr_i64, val):
     """Spin until an i32 flag equals ``val``."""
     cur = fx.Int32(load_i32_acquire(addr_i64))
+    while cur != fx.Int32(val):
+        cur = fx.Int32(load_i32_acquire(addr_i64))
+    return cur
+
+
+@flyc.jit
+def spin_from_until_eq_i32(addr_i64, val, cur):
+    """spin_until_eq_i32 from a first read ``cur`` of the flag issued earlier."""
     while cur != fx.Int32(val):
         cur = fx.Int32(load_i32_acquire(addr_i64))
     return cur
@@ -524,6 +543,11 @@ def store_i64_global_system(addr_i64, val):
         memory_order=fx.AtomicOrdering.Release,
         syncscope="one-as",
     )
+
+
+def store_i32_global(addr_i64, val):
+    """Plain (non-atomic) global i32 store to ``addr_i64``."""
+    fx.ptr_store(fx.Int32(val), _to_ptr_global(addr_i64))
 
 
 def store_i64_global(addr_i64, val):
@@ -691,6 +715,23 @@ def atomic_add_agent_acq_rel_av_none(addr_i64, val):
         '#llvm.mmra_tag<"amdgcn-av":"none">'
     )
     return op.res
+
+
+def atomic_add_agent_acq_rel(addr_i64, val):
+    """Agent-scope acq_rel global fetch-and-add under the plain memory model.
+
+    For targets without the AV protocol (RDNA4): the release makes the caller's
+    earlier stores available at agent scope and the acquire makes later loads
+    see them. No stable ``fx`` atomic takes an ordering, hence the raw LLVM op.
+    """
+    return llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        _llvm_ptr_global(addr_i64),
+        arith.unwrap(val),
+        llvm.AtomicOrdering.acq_rel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
 
 
 def atomic_add_agent_one_as(addr_i64, val):

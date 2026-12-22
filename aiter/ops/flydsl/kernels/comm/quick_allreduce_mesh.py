@@ -1,25 +1,29 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942/gfx950 TP∈{2,4,8} INT4/INT5/INT6 **mesh** all-reduce.
+"""gfx942/gfx950 TP∈{2,4,8} INT4 **mesh** all-reduce.
 
 Topology of each lap: every rank pushes directly to all ``N-1`` peers, twice.
 
-INT4 nibble: [-8,+7], −1/8, 4 B/thread, 1152 B rank-tile. INT5 adds a 1-bit
-plane (1408 B) and INT6 a 2-bit plane (1664 B) at block=256. Scale is
+INT4 nibble: [-8,+7], −1/8, 4 B/thread, 1152 B rank-tile. Scale is
 group-16 signed E5M2 (bias 12) in the 128 B region. Super-tile ST∈{1,8}; host
 uses ST=1 when ``num_tiles ≤`` the occupancy-clamped persistent grid.
 Payload HBM is bf16; in-kernel math is packed fp16. Each rank owns
-``tile_atoms / world_size`` atoms of a tile (8 GPUs → 1, 4 → 2, 2 → 4 at
-the default 8 atoms).
+``ATOMS / world_size`` atoms of a tile (8 GPUs → 1, 4 → 2, 2 → 4); LDS
+stays ``ATOMS * rank_tile_bytes``.
 
-The geometry and the cache policy are in ``allreduce_shared``.
+The geometry and the cache policy are in ``transport``.
 The wire codec is in ``quick_allreduce_codec``.
+The Lamport receive and re-arm helpers are in ``quick_allreduce_lamport``.
 
 One tuning knob besides the super-tile: ``block``, threads per workgroup. It
-sets the tile (``block * tile_atoms * 16 B``), hence how many blocks a payload
-gets and how many flags it costs. ``tile_atoms`` is 8 except for the fused
-RMSNorm at a row width that needs the 12-atom tile (``tile_atoms_for``).
+sets the tile (``block * ATOMS * 16 B``), hence how many blocks a payload gets
+and how many flags it costs.
+
+The Lamport build also takes ``knobs`` (``MeshKnobs``): default-off levers on
+the fanout stripe, the poll, the receive order, the LDS staging and the wave
+priority. The defaults are the kernel as it was, and every
+other value is bit-identical to it; each lever's argument is at its code.
 
 A rank never round-trips through its own inbox: its reduce-scatter share is
 added from registers, and its reduced chunk is decoded from the same packet it
@@ -28,60 +32,24 @@ sends. That needs the rank at trace time, which costs one binary per rank.
 ``divisor`` defaults to ``DEFAULT_DIVISOR``. Loaded fp16 is divided by it
 before the first pack; the gathered sum is multiplied by it once, through
 the all-gather dequant scale, before the bf16 store. The second pack is
-left unchanged. Only a codec with a scale plane uses it, and the host allows
-a divisor other than 1 only with INT4.
+left unchanged. Only a codec with a scale plane (INT4) uses it, and the
+fused all-reduce + RMSNorm build does not take one.
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr import math as fmath
-from flydsl.expr.typing import (
-    Float32,
-    Int32,
-    Int64,
-    ReductionOp,
-    Stream,
-    T,
-    as_ir_value,
-)
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
 
-from ...allreduce_policy import SUPPORTED_ARCHS, SUPPORTED_WORLDS
-from .. import buffer_ops
-from ..quant_utils import emit_mx_e8m0_scale
-from .allreduce_shared import (
-    _INBOX_POLICY,
-    ATOMS,
-    BLOCK,
-    DEFAULT_GRID_CAP,
-    FLAG_I32_PER_LANE,
-    FLAG_LANES,
-    QUAD_LANES,
-    QUADS_PER_WAVE,
-    TILE_BYTES,
-    WAVE,
-    WORLD,
-    _acquire_inbox,
-    _buffer_load,
-    _buffer_ptr,
-    _color_io,
-    _i32_to_bytes,
-    _load_flag,
-    _load_peers,
-    _payload_io,
-    _release_inbox,
-    _store_flag_peer,
-    _store_v4i32_peer,
-    _to_sgpr_i64,
-    make_pack_norm_storage,
-    make_pack_storage,
+from ...allreduce_policy import (
+    DEFAULT_MESH_KNOBS,
+    MESH_CODECS,
+    SUPPORTED_WORLDS,
+    MeshKnobs,
+    mesh_super_tiles,
 )
 from .quick_allreduce_codec import (
     SCALE_CODEC_TAG,
-    SUPER_TILES,
-    SUPPORTED_BLOCKS,
-    _atom_bf16_to_f16,
-    _atom_f16_to_bf16,
     _clamp_fp16_overflow,
     _codec_dequant,
     _codec_load,
@@ -90,9 +58,53 @@ from .quick_allreduce_codec import (
     _i32,
     _scale_from_word,
     _splat_f16x2,
+    add_f16,
     codecs_for_block,
+    lamport_safe_plane_words,
     scale_slot_of,
     thread_lane,
+)
+from .quick_allreduce_epilogue import QuickReducePlainEpilogue
+from .quick_allreduce_fusions import check_fusion_args
+from .quick_allreduce_lamport import (
+    check_handshake,
+    lamport_addrs,
+    lamport_defers_rearm,
+    lamport_first_reads,
+    lamport_offsets,
+    lamport_packets,
+    lamport_poll,
+    lamport_pushed,
+    lamport_rearm_dwords,
+    lamport_rearm_modifier,
+    lamport_rearm_span,
+    lamport_spin,
+)
+from .quick_allreduce_rmsnorm import MeshRMSNormEpilogue
+from .transport import (
+    _INBOX_POLICY,
+    ATOMS,
+    FLAG_I32_PER_LANE,
+    FLAG_LANES,
+    LAMPORT_FILL_BYTE,
+    QUAD_LANES,
+    QUADS_PER_WAVE,
+    TILE_BYTES,
+    WORLD,
+    _acquire_inbox,
+    _buffer_load,
+    _buffer_ptr,
+    _color_io,
+    _i32_to_bytes,
+    _lds_free,
+    _load_flag,
+    _release_inbox,
+    _store_flag_peer,
+    fanout_striped,
+    fanout_stripes,
+    lds_write_packet,
+    make_pack_storage,
+    push_base,
 )
 
 # 1 keeps the undivided INT4 result; larger divisors are opt-in.
@@ -100,211 +112,118 @@ DEFAULT_DIVISOR = 1.0
 
 # Re-exported for the host, which imports its tile math from this module.
 __all__ = [
-    "DEFAULT_ATOMS",
     "DEFAULT_DIVISOR",
-    "DEFAULT_GRID_CAP",
-    "MESH_CODECS",
-    "SUPER_TILES",
-    "SUPPORTED_BLOCKS",
-    "SUPPORTED_WORLDS",
-    "TILE_ATOMS",
     "TILE_BYTES",
-    "WIDE_ATOMS",
     "WORLD",
-    "clamp_grid_cap",
-    "latency_max_tiles",
     "make_quick_allreduce_mesh_kernel",
-    "max_payload_bytes",
     "mesh_lds_bytes",
-    "mxfp4_scale_shape",
-    "tile_atoms_for",
 ]
 
 PHASES = 2
 PHASE_REDUCE_SCATTER = 0
 PHASE_ALL_GATHER = 1
 
-# (world_size, super_tile) → VGPR-limited workgroups per CU, measured on the
-# mesh kernel. Super-tile widens the live atom list, so residency falls as it
-# grows; world size narrows each rank's share of a tile, so it rises with N.
-_RESIDENT_WGS_PER_CU = {
-    (2, 1): 3,
-    (2, 8): 4,
-    (4, 1): 4,
-    (4, 8): 5,
-    (8, 1): 4,
-    (8, 8): 6,
-}
+# Inbox buffers of the Lamport handshake. A tile (or super-tile group) is two
+# rounds, its reduce-scatter and its all-gather, and round ``r`` uses buffer
+# ``r % 3`` for both laps. A peer is at most one round ahead: its all-gather of
+# group ``g`` needs our reduce-scatter of ``g``, and its reduce-scatter of
+# ``g + 1`` needs our all-gather of ``g``. So while we read round ``r``, a peer
+# writes ``r`` or ``r + 1``, and it writes ``r + 3`` -- our buffer of ``r``
+# again -- only after our push of ``r + 2``. Our re-arm of ``r`` is drained
+# before that push (``_lamport_recv``), so it is never on the critical path.
+LAMPORT_BUFFERS = 3
+
+# Inbox buffers of the Lamport handshake on a cacheable (fine-grained) inbox,
+# where the re-arm is deferred (``lamport_defers_rearm``). After our push of
+# round ``q`` we re-arm every slot of round ``q - 2`` (``_rearm_round``): by
+# then we hold every peer's packet of round ``q - 1``, which it pushed after
+# its release of round ``q - 2``. A peer writes the buffer of ``q - 2`` again
+# in round ``q + 2``, only after our push of ``q + 1``; the poll of round
+# ``q`` comes before that push, and its ``vmcnt(0)`` drains the re-arm, so it
+# stays off the critical path.
+LAMPORT_BUFFERS_DEFERRED = 4
 
 
-def _resident_wgs_per_cu(world_size: int, super_tile: int) -> int:
-    """VGPR-limited workgroups per CU at ``BLOCK`` threads, or the world's
-    smallest if the pair was not measured."""
-    key = (int(world_size), int(super_tile))
-    resident = _RESIDENT_WGS_PER_CU.get(key)
-    if resident is None:
-        for_world = [v for (w, _st), v in _RESIDENT_WGS_PER_CU.items() if w == key[0]]
-        if not for_world:
-            raise ValueError(
-                "quick_allreduce_mesh has no residency measurement for "
-                f"world_size={world_size}"
-            )
-        resident = min(for_world)
-    return resident
+class _LazyPolled:
+    """``polled`` of ``recv_order="per_source"``: ``{(src, k): (words, scale)}``
+    whose source is spun on at its first lookup, and re-armed once by ``finish``.
 
-
-# Workgroups per CU the low-latency fused-norm build keeps resident.
-NORM_LATENCY_WGS_PER_CU = 2
-
-
-def latency_max_tiles(cu_count: int) -> int:
-    """Largest launch the ``norm_latency`` build keeps fully resident."""
-    return NORM_LATENCY_WGS_PER_CU * int(cu_count)
-
-
-# Tile widths in atoms. A 12-atom tile holds a whole number of the rows that
-# never divide the default 8-atom one, e.g. four bf16 hidden-6144 rows at
-# block=256.
-DEFAULT_ATOMS = ATOMS
-WIDE_ATOMS = 12
-TILE_ATOMS = (DEFAULT_ATOMS, WIDE_ATOMS)
-SIGNED_SOFFSET_MAX = (1 << 31) - 1
-
-
-def tile_atoms_for(hidden: int, world_size: int, block: int = BLOCK) -> int | None:
-    """Tile width in atoms that keeps every bf16 row of hidden in one tile.
-
-    Fused RMSNorm reduces a row inside one workgroup, so a row must be a whole
-    number of atoms, a tile a whole number of rows, and the tile has to split
-    evenly across *world_size* ranks. ``None`` when no width fits.
+    Trace-time only. It holds no loop of its own: the spin is *fetch*, a kernel
+    closure the FlyDSL rewriter sees.
     """
-    row_bytes = int(hidden) * 2
-    atom_bytes = int(block) * 16
-    if row_bytes <= 0 or row_bytes % atom_bytes != 0:
-        return None
-    atoms_per_row = row_bytes // atom_bytes
-    for atoms in TILE_ATOMS:
-        if atoms % atoms_per_row == 0 and atoms % int(world_size) == 0:
-            return atoms
-    return None
+
+    def __init__(self, fetch, finish):
+        self._fetch, self._finish, self._got = fetch, finish, {}
+
+    def __getitem__(self, key):
+        if key not in self._got:
+            self._got.update(self._fetch(key[0]))
+        return self._got[key]
+
+    def finish(self):
+        self._finish()
 
 
-def max_payload_bytes(tile_atoms: int, block: int = BLOCK) -> int:
-    """Largest fused-RMSNorm payload whose last atom offset still fits the
-    signed 32-bit ``soffset``."""
-    atom_bytes = int(block) * 16
-    tile_bytes = int(tile_atoms) * atom_bytes
-    max_tiles = (SIGNED_SOFFSET_MAX - (tile_bytes - atom_bytes)) // tile_bytes + 1
-    return max_tiles * tile_bytes
+def mesh_fanout_quads(block: int, world_size: int, codec: str) -> tuple[int, int]:
+    """``(quads the block has, quads the mesh fanout needs)`` at this geometry.
 
-
-MXFP4_GROUP = 32
-
-
-def mxfp4_scale_shape(rows: int, hidden: int) -> tuple[int, int]:
-    """Shuffled e8m0 scale buffer of ``per_1x32_f4_quant_hip(shuffle=True)``."""
-    return (int(rows) + 255) // 256 * 256, (int(hidden) // MXFP4_GROUP + 7) // 8 * 8
-
-
-def clamp_grid_cap(
-    requested: int,
-    *,
-    arch: str,
-    world_size: int,
-    super_tile: int,
-    cu_count: int,
-    block: int = BLOCK,
-) -> int:
-    """Clamp a requested persistent grid to what actually fits on the device.
-
-    A persistent kernel deadlocks if it launches more workgroups than can be
-    co-resident, so the cap has to respect VGPR-limited occupancy.
-
-    Under-launching a persistent kernel is always safe (each block simply loops over more tiles)
-    whereas over-launching is the failure mode.
+    A rank-tile's sectors go out in stripes of up to 8, one quad per
+    ``(peer, sector)`` of a stripe, in a single pass. A block with fewer quads
+    than that would silently drop the sectors past the end.
     """
-    if requested < 1 or cu_count < 1:
-        raise ValueError("grid_cap and cu_count must be positive")
-    if block < 1:
-        raise ValueError("block must be positive")
-    if arch not in SUPPORTED_ARCHS:
-        raise ValueError(
-            f"quick_allreduce_mesh has no residency measurement for {arch!r}"
-        )
-    resident = _resident_wgs_per_cu(world_size, super_tile)
-    if block > BLOCK:
-        resident = max(1, (resident * BLOCK) // int(block))
-    return min(int(requested), resident * int(cu_count))
-
-
-# Wire formats the mesh can build.
-MESH_CODECS = ("int4", "int5", "int6", "fp16")
+    c = codecs_for_block(int(block))[codec]
+    stripes = [(b, min(8, c.n_sectors - b)) for b in range(0, c.n_sectors, 8)]
+    return int(block) // QUAD_LANES, max(int(world_size) * w for _, w in stripes)
 
 
 def mesh_lds_bytes(
-    *,
+    block: int,
     world_size: int,
-    block: int = BLOCK,
-    codec: str = "int4",
-    tile_atoms: int = DEFAULT_ATOMS,
-    fuse_norm: bool = False,
+    codec: str,
+    partial_floats: int = 0,
+    lds_bufs: int = 1,
 ) -> int:
     """LDS of one mesh workgroup: a packed rank-tile per (destination,
-    rank-atom), plus the fused RMSNorm's per-(wave, row) partial sums."""
-    c = codecs_for_block(block)[codec]
-    pack_rows = (int(world_size) - 1) * (int(tile_atoms) // int(world_size))
-    norm_red_bytes = (block // WAVE) * int(tile_atoms) * 4 if fuse_norm else 0
-    return pack_rows * c.rank_tile_bytes + norm_red_bytes
+    rank-atom), ``lds_bufs`` times over, then the epilogue's per-wave
+    partials, if any.
+
+    The wider codecs pack bigger rank-tiles, so from INT6 on LDS, not VGPRs,
+    can bound how many workgroups a CU holds (gfx942 TP8 ST=8).
+    """
+    c = codecs_for_block(int(block))[codec]
+    pack_rows = (int(world_size) - 1) * (ATOMS // int(world_size))
+    return int(lds_bufs) * pack_rows * c.rank_tile_bytes + int(partial_floats) * 4
+
+
+def mesh_fanout_fits(block: int, world_size: int, codec: str) -> bool:
+    """Whether the mesh fanout fits in *block*'s quads. For host-side gates."""
+    have, need = mesh_fanout_quads(block, world_size, codec)
+    return have >= need
 
 
 def make_quick_allreduce_mesh_kernel(
     *,
-    world_size: int = WORLD,
+    world_size: int,
     super_tile: int = 1,
     grid: int,
     inbox_memory: str,
     codec: str,
-    block: int = BLOCK,
+    fusion: str = "none",
+    hidden: int | None = None,
+    block: int | None = None,
+    h_pad: int | None = None,
+    mxfp4: bool = False,
+    low_latency: bool = False,
     rank: int,
-    norm_hidden: int | None = None,
-    gemma_norm: bool = False,
-    norm_latency: bool = False,
-    norm_mxfp4: bool = False,
-    tile_atoms: int | None = None,
+    handshake: str = "flag",
+    knobs: MeshKnobs = DEFAULT_MESH_KNOBS,
 ):
-    """Build the mesh all-reduce kernel.
-
-    ``tile_atoms`` (8 or 12) is the tile width in ``block * 16`` B atoms.
-    ``None`` takes the width ``tile_atoms_for`` gives ``norm_hidden``, else 8.
-    All ranks must build the same width.
-
-    With ``norm_hidden`` set, the all-gather epilogue fuses
-    ``residual_out = ar + residual`` and
-    ``out = rmsnorm(residual_out) * weight`` (``1 + weight`` with
-    ``gemma_norm``), the contract of vLLM's ``fused_add_rms_norm``. It needs
-    the INT4 codec and a ``hidden`` for which ``tile_atoms_for`` finds a tile
-    at ``world_size`` and ``block``. The RMSNorm epsilon is the runtime ``norm_eps``
-    argument, so one build serves every epsilon.
-
-    ``norm_mxfp4`` additionally quantizes the bf16 ``out`` to MXFP4 the way
-    ``per_1x32_f4_quant_hip(out, shuffle=True)`` does: packed fp4x2
-    ``(rows, hidden // 2)`` and shuffled e8m0 scales of
-    ``mxfp4_scale_shape(rows, hidden)``, the layout ``gemm_a4w4`` reads.
-
-    ``norm_latency`` (``super_tile=1``, ``block=BLOCK`` only) trades occupancy
-    for latency: two workgroups per CU instead of the persistent-grid
-    residency, so the host may only launch it with
-    ``num_tiles <= latency_max_tiles(cu)``.
-    """
-    fuse_norm = norm_hidden is not None
-    if norm_latency and (not fuse_norm or super_tile != 1 or block != BLOCK):
-        raise ValueError("norm_latency needs norm_hidden, super_tile=1 and block=BLOCK")
-    if norm_mxfp4 and not fuse_norm:
-        raise ValueError("norm_mxfp4 needs norm_hidden")
-    if fuse_norm and codec != "int4":
-        raise ValueError(f"fused RMSNorm needs codec='int4', got {codec!r}")
-    NORM_LATENCY = bool(norm_latency)
-    NORM_MXFP4 = bool(norm_mxfp4)
+    check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
+    lamport = check_handshake(handshake)
+    knobs = MeshKnobs.parse(knobs)
+    knobs.check(handshake=handshake, where="knobs")
+    if low_latency and (fusion == "none" or super_tile != 1):
+        raise ValueError("low_latency needs a fused build with super_tile=1")
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
             f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
@@ -315,27 +234,25 @@ def make_quick_allreduce_mesh_kernel(
         )
     if codec not in MESH_CODECS:
         raise ValueError(f"codec must be one of {MESH_CODECS}, got {codec!r}")
-    if block not in SUPPORTED_BLOCKS:
-        raise ValueError(f"block must be one of {SUPPORTED_BLOCKS}, got {block!r}")
     if not 0 <= int(rank) < world_size:
         raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
-    norm_atoms = tile_atoms_for(norm_hidden, world_size, block) if fuse_norm else None
-    if fuse_norm and norm_atoms is None:
-        raise ValueError(
-            f"fused RMSNorm at block={block} and world_size={world_size} does "
-            f"not support hidden={norm_hidden}"
+
+    if fusion == "none":
+        epilogue = QuickReducePlainEpilogue(block=block, world_size=world_size)
+    else:
+        epilogue = MeshRMSNormEpilogue(
+            hidden=hidden,
+            h_pad=h_pad,
+            block=block,
+            world_size=world_size,
+            mxfp4=mxfp4,
+            low_latency=low_latency,
         )
-    if tile_atoms is None:
-        tile_atoms = norm_atoms or DEFAULT_ATOMS
-    if tile_atoms not in TILE_ATOMS:
-        raise ValueError(f"tile_atoms must be one of {TILE_ATOMS}, got {tile_atoms}")
-    if fuse_norm and tile_atoms != norm_atoms:
-        raise ValueError(
-            f"hidden={norm_hidden} needs a {norm_atoms}-atom tile, got {tile_atoms}"
-        )
-    tile_atoms = int(tile_atoms)
+    block = epilogue.block
+    tile_i32 = block * ATOMS * 4
+    tile_bytes = tile_i32 * 4
+
     c = codecs_for_block(block)[codec]
-    tile_bytes = block * tile_atoms * 16
     quads_per_block = block // QUAD_LANES
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]
@@ -343,22 +260,28 @@ def make_quick_allreduce_mesh_kernel(
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
-    if tile_atoms % world_size != 0:
+    if ATOMS % world_size != 0:
+        raise ValueError(f"ATOMS={ATOMS} is not divisible by world_size={world_size}")
+    legal_super_tiles = mesh_super_tiles(handshake)
+    if super_tile not in legal_super_tiles:
         raise ValueError(
-            f"tile_atoms={tile_atoms} is not divisible by world_size={world_size}"
+            f"super_tile must be one of {legal_super_tiles} on handshake="
+            f"{handshake!r}, got {super_tile!r}"
         )
-    if super_tile not in SUPER_TILES:
-        raise ValueError(f"super_tile must be one of {SUPER_TILES}, got {super_tile!r}")
     if grid < 1:
         raise ValueError(f"grid must be positive, got {grid}")
-    # Each rank owns this many atoms of a tile (8 GPUs → 1, 4 → 2, 2 → 4 at
-    # the default 8 atoms).
-    rank_atoms = tile_atoms // world_size
+    # Each rank owns this many 16-byte atoms of a 32 KiB tile
+    # (8 GPUs → 1, 4 → 2, 2 → 4). LDS still holds all ATOMS atoms.
+    rank_atoms = ATOMS // world_size
     # Last-sector pad is ST * rank_atoms * rank_tile_i32 after the ST tiles.
     rank_payload_i32 = rank_atoms * c.rank_tile_i32
     release_i32_off = super_tile * rank_payload_i32
-    wire_tile_i32 = release_i32_off + 16
+    # A Lamport slot has no handshake sector.
+    wire_tile_i32 = release_i32_off + (0 if lamport else 16)
     wire_tile_bytes = wire_tile_i32 * 4
+    rearm_cm = lamport_rearm_modifier(inbox_memory)
+    # Re-arm a round late, whole slots, rather than each polled dword at once.
+    defer_rearm = lamport and lamport_defers_rearm(inbox_memory)
 
     # This rank's own index as a trace-time constant: its own slice of every
     # tile never leaves registers, and "all peers but me" is only expressible
@@ -370,75 +293,95 @@ def make_quick_allreduce_mesh_kernel(
     push_peers = [p for p in range(world_size) if p != self_rank]
     n_push = len(push_peers)
 
+    # One quad per (destination, sector) of a stripe, in a single pass -- unlike
+    # the ring, which loops rounds. A block narrower than the shipped 256 would
+    # run out of quads and silently drop the sectors past the end, so a fused
+    # build that lands there is rejected rather than built. (The plain path can
+    # still narrow ``stripe_width`` below; only fused derives its own block.)
+    if fusion != "none":
+        _, need_quads = mesh_fanout_quads(block, world_size, codec)
+        if quads_per_block < need_quads:
+            raise ValueError(
+                f"fused hidden={hidden} gives BLOCK={block} ({quads_per_block} "
+                f"quads), under the {need_quads} the {codec} fanout needs at "
+                f"world_size={world_size}; use a wider hidden or the ring schedule"
+            )
+
     # A rank-tile's sectors, in stripes of up to 8, one quad per (destination,
     # sector) of a stripe, in a single pass.
-    stripe_width = min(8, quads_per_block // n_push)
-    stripes = [
-        (b, min(stripe_width, c.n_sectors - b))
-        for b in range(0, c.n_sectors, stripe_width)
-    ]
-    sector_fastest = policy["fanout"] != "peer"
+    # ``stripe=full`` (Lamport tuning knob) lifts the cap of 8: any stripe
+    # width up to ``quads_per_block // n_push`` still gives every (destination,
+    # sector) of the stripe its own quad, so no sector is dropped or doubled;
+    # it only changes how many store instructions cover the rank-tile.
+    stripe_width = quads_per_block // n_push
+    if knobs.stripe == "cap8":
+        stripe_width = min(8, stripe_width)
+    stripes = fanout_stripes(c.n_sectors, stripe_width)
+    # ``fanout`` knob: either quad order is a bijection of the stripe's
+    # (destination, sector) pairs onto quads (see ``_fanout_nt``), so forcing
+    # one moves stores between lanes but not between addresses.
+    fanout_axis = policy["fanout"] if knobs.fanout == "policy" else knobs.fanout
+    sector_fastest = fanout_axis != "peer"
+    lds_bufs = knobs.lds_bufs
 
     # One pack row per (destination, rank-atom).
     pack_rows = n_push * rank_atoms
-    pack_i32 = pack_rows * c.rank_tile_i32
+    # ``lds_bufs`` copies of the pack staging, one after another.
+    pack_i32 = lds_bufs * pack_rows * c.rank_tile_i32
+    # The epilogue's per-wave LDS partials, if any, follow the pack staging.
     lds_bytes = mesh_lds_bytes(
-        world_size=world_size,
-        block=block,
-        codec=codec,
-        tile_atoms=tile_atoms,
-        fuse_norm=fuse_norm,
+        block, world_size, codec, epilogue.partial_floats, lds_bufs
     )
-    # One fp32 partial sum of squares per (wave, row) for the fused RMSNorm.
-    norm_red_f32 = (block // WAVE) * tile_atoms
-    if fuse_norm:
-        PackStorage = make_pack_norm_storage(pack_i32, norm_red_f32)
-        ATOMS_PER_ROW = (int(norm_hidden) * 2) // (block * 16)
-        ROWS_PER_TILE = tile_atoms // ATOMS_PER_ROW
-        SCALE_N = mxfp4_scale_shape(1, norm_hidden)[1]
-        INV_HIDDEN = 1.0 / float(norm_hidden)
-        # Atoms whose loads issue together. LLVM cannot hoist a load above
-        # the previous atom's store (in place, residual is residual_out), so
-        # this is the epilogue's memory-level parallelism; larger groups
-        # spill under the pinned residency budget.
-        NORM_GROUP = (
-            tile_atoms
-            if NORM_LATENCY
-            else 2 if (world_size, super_tile) == (8, 1) else 1
-        )
-    else:
-        PackStorage = make_pack_storage(pack_i32)
+    PackStorage = make_pack_storage(pack_i32)
 
     # flags_i32 is also the i32 offset of the wire area, so the flag prefix has
     # to be a whole number of 64 B sectors (16 i32s). At a smaller multiple every
     # rank-tile and release sector straddles two hardware sectors, so the 64 B
     # fanout stores and the last-sector release stop being one sector wide.
-    grid_multiple = 16 // (PHASES * world_size)
+    # A Lamport inbox has no flag prefix: its wire area starts at 0.
+    grid_multiple = 1 if lamport else 16 // (PHASES * world_size)
     if grid % grid_multiple != 0:
         raise ValueError(
             f"grid must be a multiple of {grid_multiple} at "
             f"world_size={world_size} to keep the wire area 64 B aligned, got "
             f"{grid}"
         )
-    flags_i32 = PHASES * grid * world_size
+    flags_i32 = 0 if lamport else PHASES * grid * world_size
+    if not lamport:
+        wire_buffers = PHASES
+    elif defer_rearm:
+        wire_buffers = LAMPORT_BUFFERS_DEFERRED
+    else:
+        wire_buffers = LAMPORT_BUFFERS
 
+    # One signature for both modes; the plain launcher below passes zeros for
+    # the fused operands, which a plain epilogue never reads. See the ring
+    # kernel for why the split is at the launcher and not here.
     @flyc.kernel(known_block_size=[block, 1, 1])
     def quick_allreduce_mesh(
-        rank: Int32,
-        nbytes: Int64,
-        num_tiles: Int32,
-        inp_ptr: Int64,
-        out_ptr: Int64,
-        peer_ptrs: Int64,
-        colors_ptr: Int64,
-        residual_ptr: Int64,
-        residual_out_ptr: Int64,
-        weight_ptr: Int64,
-        mxfp4_ptr: Int64,
-        mxfp4_scale_ptr: Int64,
-        norm_eps: Float32,
-        n_blocks: Int32,
-        divisor: Float32 = Float32(DEFAULT_DIVISOR),  # noqa: B008
+        rank: fx.Int32,
+        nbytes: fx.Int64,
+        num_tiles: fx.Int32,
+        inp_ptr: fx.Int64,
+        out_ptr: fx.Int64,
+        colors_ptr: fx.Int64,
+        n_blocks: fx.Int32,
+        res_in_ptr: fx.Int64,
+        res_out_ptr: fx.Int64,
+        w_ptr: fx.Int64,
+        eps: fx.Float32,
+        w_bias: fx.Float32,
+        q_ptr: fx.Int64,
+        q_scale_ptr: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
+        divisor: fx.Float32 = fx.Float32(DEFAULT_DIVISOR),  # noqa: B008
     ):
         _clamp_fp16_overflow()
         tid = fx.Int32(gpu.thread_id("x"))
@@ -449,14 +392,15 @@ def make_quick_allreduce_mesh_kernel(
         quad, lane_in_quad = fx.idx2crd(lane, quad_layout).unpack()
         quad_id = wave * fx.Int32(QUADS_PER_WAVE) + quad
 
-        pack_layout = fx.make_layout((pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1))
-        # 64 B NT sectors of one rank-tile: (sector, lane-in-quad) -> i32
-        # start of the dwordx4. Isolated NT store stays explicit.
-        nt_own_layout = fx.make_layout((c.n_sectors, QUAD_LANES), (16, 4))
+        pack_layout = fx.make_layout(
+            (lds_bufs * pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1)
+        )
         # Four group-16 scale bytes share the i32 slot eight threads already own.
         scale_slot, pair_in_slot = scale_slot_of(tid, block)
+        # The first mode is the lap on the flag handshake, the buffer on the
+        # Lamport one.
         wire_slot_layout = fx.make_layout(
-            (PHASES, grid, world_size, super_tile),
+            (wire_buffers, grid, world_size, super_tile),
             (
                 grid * world_size * wire_tile_i32,
                 world_size * wire_tile_i32,
@@ -465,63 +409,71 @@ def make_quick_allreduce_mesh_kernel(
             ),
         )
 
-        lds = fx.SharedAllocator().allocate(PackStorage).peek()
+        allocator = fx.SharedAllocator()
+        lds = allocator.allocate(PackStorage).peek()
         pack = lds.pack.view(pack_layout)
         smem_ptr = lds.pack.ptr
-
-        peers = _load_peers(peer_ptrs, world_size)
-        peer_vec = fx.Vector.from_elements(peers, dtype=fx.Int64)
-        inbox = _buffer_ptr(_to_sgpr_i64(peer_vec[rank]), T.i32, 4)
+        peers = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7][:world_size]
+        self_inbox = peers[self_rank]
+        inbox = _buffer_ptr(self_inbox, T.i32, 4)
 
         def _push_base(j):
-            """Inbox base of destination *j*, a lane-varying ``push_peers`` index."""
+            return push_base(peers, push_peers, j)
 
-            base = peers[push_peers[0]]
-            for i in range_constexpr(1, n_push):
-                base = (j == fx.Int32(i)).select(peers[push_peers[i]], base)
-            return base
-
-        _load_atom_raw, _store_atom = _payload_io(
-            inp_ptr,
-            out_ptr,
-            nbytes,
-            num_tiles,
-            tile_atoms,
-            block,
-            tid,
-            decode=_atom_bf16_to_f16,
-            encode=_atom_f16_to_bf16,
+        # Everything that touches HBM goes through the epilogue: the plain one
+        # moves whole tiles through ``_payload_io``, a fused one reaches the
+        # same rows as raw bf16 atoms. Its LDS, if any, comes from this kernel's
+        # one allocator, after the pack staging.
+        ep = epilogue.bind(
+            tid=tid,
+            nbytes=nbytes,
+            num_tiles=num_tiles,
+            inp_ptr=inp_ptr,
+            out_ptr=out_ptr,
+            res_in_ptr=res_in_ptr,
+            res_out_ptr=res_out_ptr,
+            w_ptr=w_ptr,
+            eps=eps,
+            w_bias=w_bias,
+            q_ptr=q_ptr,
+            q_scale_ptr=q_scale_ptr,
+            allocator=allocator,
         )
+        # Bare names, not ``ep.<hook>(...)``: the rewriter takes a method call
+        # inside a runtime loop or branch as a possible mutation of its base
+        # and would try to carry ``ep`` through the loop as an SSA value.
+        _load_atom_raw = ep.load_atom
+        _stash_own = ep.stash_own
+        _unstash_own = ep.unstash_own
+        _prefetch = ep.prefetch
+        _finish_tile = ep.finish_tile
         _load_color, _store_color = _color_io(colors_ptr, bid)
-        if const_expr(fuse_norm):
-            res_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                residual_ptr, num_records_bytes=nbytes
+
+        # One shared divisor. Every read of the input is scaled, so the group
+        # max and E4M3 byte of the first pack see the scaled values, and so
+        # does our own share, which stays in registers or is reloaded. The
+        # second pack's input is already a scaled sum, so it must not scale.
+        # A packed fp16 divide expands per element, so multiply by a
+        # reciprocal taken once.
+        inv_div_h = _splat_f16x2((fx.Float32(1.0) / divisor).to(fx.Float16))
+        div_h = _splat_f16x2(divisor.to(fx.Float16))
+
+        # The fused build keeps the divisor at 1, so it skips the scaling.
+        scaled = c.has_scale and not epilogue.takes_operands
+
+        def _load_atom(tile, atom):
+            raw = _load_atom_raw(tile, atom)
+            if const_expr(not scaled):
+                return raw
+            return fx.Vector.from_elements(
+                [_i32(_f16x2(raw[j]) * inv_div_h) for j in range_constexpr(4)],
+                fx.Int32,
             )
-            res_out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                residual_out_ptr, num_records_bytes=nbytes
-            )
-            out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                out_ptr, num_records_bytes=nbytes
-            )
-            weight_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                weight_ptr, num_records_bytes=int(norm_hidden) * 2
-            )
-            red_ptr = lds.red.ptr
-            lane_i32 = tid * 4
-        if const_expr(NORM_MXFP4):
-            mxfp4_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                mxfp4_ptr, num_records_bytes=nbytes // 4
-            )
-            n_rows = nbytes // fx.Int64(int(norm_hidden) * 2)
-            mxfp4_scale_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                mxfp4_scale_ptr,
-                num_records_bytes=(n_rows + 255) // 256 * fx.Int64(256 * SCALE_N),
-            )
-            # Lane part of the shuffled scale index for group ``tid // 4`` of
-            # an atom (see mx_scale_shuffle_idx); the atom's group base is a
-            # multiple of 8, so the row and atom parts fold into soffset.
-            g = tid // fx.Int32(MXFP4_GROUP // 8)
-            scale_lane = (g // 8) * 256 + (g % 4) * 64 + ((g % 8) // 4) * 2
+
+        def _ag_scale(scale):
+            """The all-gather dequant scale, with the divisor multiply folded in:
+            one packed multiply per packet instead of one per fp16 pair."""
+            return scale * div_h if const_expr(scaled) else scale
 
         def _pack_off(peer, i32_idx):
             return fx.get_scalar(fx.crd2idx((peer, i32_idx), pack_layout))
@@ -533,280 +485,27 @@ def make_quick_allreduce_mesh_kernel(
             return fx.Int32(flags_i32) + slot
 
         def _load_tile_atoms(tile):
-            return [_load_atom(tile, atom) for atom in range_constexpr(tile_atoms)]
-
-        # One shared divisor. Every read of the input is scaled, so the group
-        # max and scale byte of the first pack see the scaled values, and so
-        # does our own share, which stays in registers or is reloaded. The
-        # second pack's input is already a scaled sum, so _codec_quant must
-        # not scale. A packed fp16 divide expands per element, so multiply by
-        # a reciprocal taken once.
-        inv_div_h = _splat_f16x2((fx.Float32(1.0) / divisor).to(fx.Float16))
-        div_h = _splat_f16x2(divisor.to(fx.Float16))
-
-        def _load_atom(tile, atom):
-            raw = _load_atom_raw(tile, atom)
-            if const_expr(not c.has_scale):
-                return raw
-            return fx.Vector.from_elements(
-                [_i32(_f16x2(raw[j]) * inv_div_h) for j in range_constexpr(4)],
-                fx.Int32,
-            )
-
-        def _ag_scale(scale):
-            """The all-gather dequant scale, with the divisor multiply folded in:
-            one packed multiply per packet instead of one per fp16 pair."""
-            return scale * div_h if const_expr(c.has_scale) else scale
-
-        def _store_tile_atoms(tile, atoms):
-            """Store a gathered tile; ``None`` marks atoms already stored."""
-            for atom in range_constexpr(tile_atoms):
-                if const_expr(atoms[atom] is not None):
-                    _store_atom(tile, atom, atoms[atom])
+            return [_load_atom(tile, atom) for atom in range_constexpr(ATOMS)]
 
         def _own_atoms(atoms):
             """This rank's reduce-scatter share, out of a whole tile's atoms."""
             return atoms[self_rank * rank_atoms : (self_rank + 1) * rank_atoms]
 
-        def _add_f16(a, b):
-            """Packed fp16 ``a + b`` of two atoms -- the codec's own FP16 add."""
-            return fx.Vector.from_elements(
-                [_i32(_f16x2(a[i]) + _f16x2(b[i])) for i in range_constexpr(4)],
-                fx.Int32,
-            )
+        def _row_in(buf_row0, row):
+            """*row* of the pack staging, in the buffer at row *buf_row0*;
+            ``None`` is the first (and, at ``lds_bufs=1``, only) buffer."""
+            if const_expr(buf_row0 is None):
+                return row
+            return row + buf_row0
 
-        def _atom_soff(tile, atom):
-            return tile * fx.Int32(tile_bytes) + fx.Int32(atom * block * 16)
+        def _lds_write_packet(row, words, scale, is_leader):
+            lds_write_packet(pack, c, row, words, scale, is_leader, tid, scale_slot)
 
-        def _load_atom_bf16(rsrc, soff):
-            return fx.Vector(
-                buffer_ops.buffer_load(
-                    rsrc,
-                    lane_i32,
-                    vec_width=4,
-                    dtype=T.i32,
-                    mask=fx.Int64(soff) < nbytes,
-                    soffset_bytes=soff,
-                )
-            )
-
-        def _store_atom_bf16(rsrc, soff, packed):
-            buffer_ops.buffer_store(
-                packed,
-                rsrc,
-                lane_i32,
-                mask=fx.Int64(soff) < nbytes,
-                soffset_bytes=soff,
-            )
-
-        def _store_mxfp4_atom(tile, atom, yb):
-            """MXFP4-quantize one atom of bf16 ``out``.
-
-            The 32-element group spans four consecutive lanes. The round-up
-            e8m0 scale and the hardware scaled convert match
-            ``per_1x32_f4_quant_hip`` bit for bit.
-            """
-            amax = abs(yb.to(fx.Float32)).reduce(ReductionOp.MAX)
-            for off in range_constexpr(2):
-                amax = fx.maxnumf(amax, amax.shuffle_xor(1 << off, WAVE))
-            e8m0 = fx.Int32(emit_mx_e8m0_scale(amax))
-            scale = as_ir_value((e8m0 << 23).bitcast(fx.Float32))
-            words = yb.bitcast(fx.Int32)
-            pk = as_ir_value(fx.Int32(0))
-            for j in range_constexpr(4):
-                pk = rocdl.cvt_scalef32_pk_fp4_bf16(
-                    T.i32,
-                    pk,
-                    as_ir_value(
-                        fx.Vector.from_elements([words[j]], fx.Int32).bitcast(
-                            fx.BFloat16
-                        )
-                    ),
-                    scale,
-                    j,
-                )
-            live = fx.Int64(_atom_soff(tile, atom)) < nbytes
-            buffer_ops.buffer_store(
-                fx.Int32(pk),
-                mxfp4_rsrc,
-                tid,
-                mask=live,
-                soffset_bytes=tile * fx.Int32(tile_bytes // 4)
-                + fx.Int32(atom * block * 4),
-            )
-            # The group's four lanes store the same byte.
-            x = tile * fx.Int32(ROWS_PER_TILE) + fx.Int32(atom // ATOMS_PER_ROW)
-            scale_row = (
-                (x // fx.Int32(32)) * fx.Int32(32 * SCALE_N)
-                + (x % fx.Int32(16)) * fx.Int32(4)
-                + (x % fx.Int32(32)) // fx.Int32(16)
-            )
-            groups_per_atom = block * 8 // MXFP4_GROUP
-            buffer_ops.buffer_store(
-                arith.trunci(T.i8, as_ir_value(e8m0)),
-                mxfp4_scale_rsrc,
-                scale_lane,
-                mask=live,
-                soffset_bytes=scale_row
-                + fx.Int32((atom % ATOMS_PER_ROW) * groups_per_atom // 8 * 256),
-            )
-
-        def _prefetch_residual(tile):
-            return [
-                _load_atom_bf16(res_rsrc, _atom_soff(tile, atom))
-                for atom in range_constexpr(tile_atoms)
-            ]
-
-        def _norm_store_tile_atoms(tile, sub, res_pref, own):
-            """Fused add + RMSNorm epilogue over one reduced tile.
-
-            Atom *a* holds row ``a // ATOMS_PER_ROW`` of the tile, so the row
-            of every register is a compile-time constant. A row is a whole
-            number of atoms, so in the partial last tile each atom is either
-            live or past the payload; the uniform mask drops the dead ones.
-
-            The atom's byte offset goes in ``soffset`` (SGPR) and every lane
-            shares one ``tid * 16`` VGPR offset. Per-atom VGPR offsets would
-            be loop-invariant, so LLVM hoists them and keeps them live through
-            the reduce-scatter and all-gather phases.
-
-            Like vLLM ``fused_add_rms_norm``, the sum of squares uses the fp32
-            sum and the output normalizes the bf16 ``residual_out``.
-
-            The second pass re-reads ``residual_out`` instead of keeping the
-            tile in registers across the reduction barrier: each lane reads
-            back only the 16 B it stored, so program order makes it visible.
-
-            Each atom's all-gather packet is received inside the first pass.
-            Receiving the whole tile first, as the plain store does, keeps
-            all eight dequantized atoms live under the residual loads. Each
-            row's partial is reduced and parked in LDS as soon as the row is
-            complete, and its rstd is formed when the second pass reaches it,
-            so one row's state is live at a time.
-
-            Our own chunk is *own*, the registers it was decoded into, or
-            ``None`` where the reduce-scatter loop already stored it to
-            ``out``, which is read back here before the norm overwrites it.
-
-            The ``norm_latency`` build instead takes the residual prefetched
-            before the reduce-scatter (*res_pref*) and keeps the tile in
-            registers between the passes.
-            """
-            sq = fx.Float32(0.0)
-            xbs = []
-            for g in range_constexpr(0, tile_atoms, NORM_GROUP):
-                ars = []
-                ress = []
-                for atom in range_constexpr(g, g + NORM_GROUP):
-                    src, k = atom // rank_atoms, atom % rank_atoms
-                    if const_expr(src != self_rank):
-                        ars.append(
-                            _recv_quantized(PHASE_ALL_GATHER, fx.Int32(src), sub, k)
-                        )
-                    elif const_expr(own is not None):
-                        ars.append(own[k])
-                    else:
-                        ars.append(_load_atom_bf16(out_rsrc, _atom_soff(tile, atom)))
-                    if const_expr(NORM_LATENCY):
-                        ress.append(res_pref[atom])
-                    else:
-                        ress.append(_load_atom_bf16(res_rsrc, _atom_soff(tile, atom)))
-                for i in range_constexpr(NORM_GROUP):
-                    atom = g + i
-                    if const_expr(atom // rank_atoms != self_rank):
-                        words, scale = ars[i]
-                        ar = (
-                            fx.Vector(_codec_dequant(c, words, _ag_scale(scale), tid))
-                            .bitcast(fx.Float16)
-                            .to(fx.Float32)
-                        )
-                    elif const_expr(own is not None):
-                        ar = fx.Vector(ars[i]).bitcast(fx.Float16).to(fx.Float32)
-                    else:
-                        ar = ars[i].bitcast(fx.BFloat16).to(fx.Float32)
-                    x = ar + ress[i].bitcast(fx.BFloat16).to(fx.Float32)
-                    xb = x.to(fx.BFloat16).bitcast(fx.Int32)
-                    _store_atom_bf16(res_out_rsrc, _atom_soff(tile, atom), xb)
-                    if const_expr(NORM_LATENCY):
-                        xbs.append(xb)
-                    sq = sq + (x * x).reduce(ReductionOp.ADD)
-                    if const_expr((atom + 1) % ATOMS_PER_ROW == 0):
-                        row = atom // ATOMS_PER_ROW
-                        for off in range_constexpr(6):
-                            sq = sq + sq.shuffle_xor(1 << (5 - off), WAVE)
-                        if lane == 0:
-                            fx.ptr_store(
-                                sq,
-                                red_ptr + (wave * fx.Int32(tile_atoms) + fx.Int32(row)),
-                            )
-                        sq = fx.Float32(0.0)
-            gpu.barrier()
-
-            for g in range_constexpr(0, tile_atoms, NORM_GROUP):
-                xs = []
-                ws = []
-                for atom in range_constexpr(g, g + NORM_GROUP):
-                    if const_expr(NORM_LATENCY):
-                        xs.append(xbs[atom])
-                    else:
-                        xs.append(_load_atom_bf16(res_out_rsrc, _atom_soff(tile, atom)))
-                    # bf16 column (atom % ATOMS_PER_ROW) * block * 8 + tid * 8.
-                    ws.append(
-                        fx.Vector(
-                            buffer_ops.buffer_load(
-                                weight_rsrc,
-                                lane_i32,
-                                vec_width=4,
-                                dtype=T.i32,
-                                soffset_bytes=(atom % ATOMS_PER_ROW) * block * 16,
-                            )
-                        )
-                    )
-                for i in range_constexpr(NORM_GROUP):
-                    atom = g + i
-                    row = atom // ATOMS_PER_ROW
-                    if const_expr(atom % ATOMS_PER_ROW == 0):
-                        total = fx.Float32(fx.ptr_load(red_ptr + row))
-                        for w in range_constexpr(1, block // WAVE):
-                            total = total + fx.Float32(
-                                fx.ptr_load(red_ptr + (w * tile_atoms + row))
-                            )
-                        rstd = fmath.rsqrt(total * fx.Float32(INV_HIDDEN) + norm_eps)
-                    x = xs[i].bitcast(fx.BFloat16).to(fx.Float32)
-                    w = ws[i].bitcast(fx.BFloat16).to(fx.Float32)
-                    if const_expr(gemma_norm):
-                        w = w + fx.full(8, 1.0, fx.Float32)
-                    y = x * w * fx.full(8, rstd, fx.Float32)
-                    yb = y.to(fx.BFloat16)
-                    _store_atom_bf16(
-                        out_rsrc, _atom_soff(tile, atom), yb.bitcast(fx.Int32)
-                    )
-                    if const_expr(NORM_MXFP4):
-                        _store_mxfp4_atom(tile, atom, yb)
-            # The next tile's partials reuse ``red``.
-            gpu.barrier()
-
-        def _epilogue(tile, sub, res_pref=None, own=None):
-            if const_expr(fuse_norm):
-                _norm_store_tile_atoms(tile, sub, res_pref, own)
-            else:
-                _store_tile_atoms(tile, _recv_all_gather(sub, own))
-
-        def _lds_write_packet(slot, words, scale, is_leader):
-            for (off, pred), word in zip(c.plane_slots(tid), words):
-                if pred:
-                    fx.memref_store(word, pack, (slot, off))
-            if const_expr(c.has_scale):  # noqa: SIM102
-                if is_leader:
-                    fx.memref_store(
-                        scale, pack, (slot, fx.Int32(c.scale_i32_off) + scale_slot)
-                    )
-
-        def _pack_reduce_scatter(atoms):
+        def _pack_reduce_scatter(atoms, row0=None):
             """Quantize each destination's slice of this tile into LDS.
 
             *atoms* is this thread's share of the whole tile, as loaded by
-            ``_load_tile_atoms``: always ``tile_atoms`` 16 B atoms. Destination *d*
+            ``_load_tile_atoms``: always ``ATOMS`` (8) 16 B atoms. Destination *d*
             owns ``atoms[d * rank_atoms : (d+1) * rank_atoms]``. Those packets
             are later NT-stored into *d*'s reduce-scatter inbox. Our own
             slice is never packed: it stays in registers.
@@ -816,11 +515,16 @@ def make_quick_allreduce_mesh_kernel(
                     words, scale, is_leader = _codec_quant(
                         c, atoms[dest * rank_atoms + k], lane, tid
                     )
+                    if const_expr(lamport):
+                        words = lamport_safe_plane_words(c, words, tid)
                     _lds_write_packet(
-                        fx.Int32(j * rank_atoms + k), words, scale, is_leader
+                        _row_in(row0, fx.Int32(j * rank_atoms + k)),
+                        words,
+                        scale,
+                        is_leader,
                     )
 
-        def _pack_all_gather(accs):
+        def _pack_all_gather(accs, row0=None):
             """Quantize the reduced slice and replicate it for every peer.
 
             After reduce-scatter this rank holds ``rank_atoms`` reduced
@@ -831,9 +535,16 @@ def make_quick_allreduce_mesh_kernel(
             own = []
             for k in range_constexpr(rank_atoms):
                 words, scale, is_leader = _codec_quant(c, accs[k], lane, tid)
+                if const_expr(lamport):
+                    # Before our own decode below, so it decodes what the
+                    # peers do.
+                    words = lamport_safe_plane_words(c, words, tid)
                 for j in range_constexpr(n_push):
                     _lds_write_packet(
-                        fx.Int32(j * rank_atoms + k), words, scale, is_leader
+                        _row_in(row0, fx.Int32(j * rank_atoms + k)),
+                        words,
+                        scale,
+                        is_leader,
                     )
                 # The same scale arithmetic as a peer's decode of this packet,
                 # so every rank writes identical bits.
@@ -847,56 +558,33 @@ def make_quick_allreduce_mesh_kernel(
                 )
             return own
 
-        def _fanout_nt(phase, inbox_src, sub):
-            """NT-store one rank-tile from LDS to every destination's inbox.
+        def _fanout_nt(phase, inbox_src, sub, row0=None):
+            """NT-store one rank-tile from LDS to every destination's inbox
+            (``fanout_striped``), from the pack buffer at row *row0*."""
 
-            Lockstep stripes of up to 8 sectors cover the rank-tile: at the
-            default block INT4 is 8+8+2 (16 nibble sectors then the 2-sector
-            scale tail), fp16 is eight full stripes. ``sector_base`` is the first
-            sector of each stripe.
+            def _lds_ptr(j, k, vec_idx):
+                row = j
+                if const_expr(rank_atoms != 1):
+                    row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                return smem_ptr + _pack_off(_row_in(row0, row), vec_idx)
 
-            One quad per (destination, sector) of a stripe; leftover quads sit
-            idle. Which axis runs fastest across consecutive quads is a fabric
-            question.
-                - "sector": consecutive quads target consecutive peers of
-                  one sector, so a single store instruction hits every GPU
-                  -- ideal on xGMI, whose native packet is exactly the 64 B
-                  a quad writes.
-                - "peer": consecutive quads walk the sectors of one peer,
-                  giving each destination a ``64 * width`` B contiguous run
-                  -- ideal on PCIe.
-            """
-            for k in range_constexpr(rank_atoms):
-                for sector_base, width in stripes:
-                    n_quads = fx.Int32(n_push * width)
-                    safe = (quad_id < n_quads).select(quad_id, fx.Int32(0))
-                    if const_expr(sector_fastest):
-                        # sector fastest
-                        j = safe % fx.Int32(n_push)
-                        sector_in_stripe = safe // fx.Int32(n_push)
-                    else:
-                        # peer fastest
-                        j = safe // fx.Int32(width)
-                        sector_in_stripe = safe % fx.Int32(width)
-                    sector = fx.Int32(sector_base) + sector_in_stripe
-                    if quad_id < n_quads:
-                        vec_idx = fx.get_scalar(
-                            fx.crd2idx((sector, lane_in_quad), nt_own_layout)
-                        )
-                        pack_row = j
-                        wire_idx = vec_idx
-                        if const_expr(rank_atoms != 1):
-                            pack_row = j * fx.Int32(rank_atoms) + fx.Int32(k)
-                            wire_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
-                        # 4xi32 NT vector cannot go through the i32 pack view.
-                        v4 = fx.ptr_load(
-                            smem_ptr + _pack_off(pack_row, vec_idx),
-                            result_type=fx.Vector.make_type(4, fx.Int32),
-                        )
-                        byte_off = _i32_to_bytes(
-                            _sub_tile_i32(phase, inbox_src, sub) + wire_idx
-                        )
-                        _store_v4i32_peer(_push_base(j) + byte_off, v4, payload_policy)
+            def _wire_i32(k, vec_idx):
+                if const_expr(rank_atoms != 1):
+                    vec_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
+                return _sub_tile_i32(phase, inbox_src, sub) + vec_idx
+
+            fanout_striped(
+                stripes,
+                rank_atoms,
+                push_peers,
+                peers,
+                sector_fastest,
+                quad_id,
+                lane_in_quad,
+                _lds_ptr,
+                _wire_i32,
+                payload_policy,
+            )
 
         def _publish(phase, inbox_src, color):
             """Drain payload NT stores, then write *color* into every peer inbox.
@@ -957,7 +645,7 @@ def make_quick_allreduce_mesh_kernel(
                 elem = _sub_tile_i32(phase, spin_src, fx.Int32(0)) + fx.Int32(
                     release_i32_off
                 )
-                _wait_flag(peer_vec[rank] + _i32_to_bytes(elem), color)
+                _wait_flag(self_inbox + _i32_to_bytes(elem), color)
             gpu.barrier()
             # Unconditional and after the join. Only `tid < n_push` spun,
             # so scoping the acquire to the spin would leave the other waves
@@ -984,9 +672,12 @@ def make_quick_allreduce_mesh_kernel(
             words, word = _codec_load(c, _get, tid, scale_slot)
             return words, _scale_from_word(c, word, pair_in_slot)
 
-        def _reduce_scattered(sub, own):
+        def _reduce_scattered(sub, own, polled=None):
             """Dequant-accumulate every peer's reduce-scatter packet for *sub*,
-            and *own*, our share from registers, in rank order."""
+            and *own*, our share from registers, in rank order.
+
+            *polled* is ``_lamport_recv``'s result on the Lamport handshake;
+            on the flag handshake the packets are read here."""
             accs = [None] * rank_atoms
             for src in range_constexpr(world_size):
                 for k in range_constexpr(rank_atoms):
@@ -994,50 +685,300 @@ def make_quick_allreduce_mesh_kernel(
                         if const_expr(accs[k] is None):
                             accs[k] = own[k]
                         else:
-                            accs[k] = _add_f16(own[k], accs[k])
+                            accs[k] = add_f16(own[k], accs[k])
                     else:
-                        words, scale = _recv_quantized(
-                            PHASE_REDUCE_SCATTER, fx.Int32(src), sub, k
-                        )
+                        if const_expr(polled is None):
+                            words, scale = _recv_quantized(
+                                PHASE_REDUCE_SCATTER, fx.Int32(src), sub, k
+                            )
+                        else:
+                            words, scale = polled[(src, k)]
                         if const_expr(accs[k] is None):
                             accs[k] = _codec_dequant(c, words, scale, tid)
                         else:
                             accs[k] = _codec_dequant(c, words, scale, tid, accs[k])
+            if const_expr(isinstance(polled, _LazyPolled)):
+                polled.finish()
             return accs
 
-        def _recv_all_gather(sub, own=None):
+        def _recv_all_gather(sub, own, polled=None):
             """Dequantize every peer's all-gather packet back into full-tile atoms.
 
-            Our own chunk is *own*, or ``None`` where it has been stored already.
-            Both are already multiplied back by the divisor, which is folded into
-            each packet's group scale.
+            Our own chunk is *own*, with ``None`` for atoms stored already.
+            Both are already multiplied back by the divisor, which is folded
+            into each packet's group scale.
             """
             gathered = []
             for src in range_constexpr(world_size):
                 for k in range_constexpr(rank_atoms):
                     if const_expr(src == self_rank):
-                        gathered.append(None if own is None else own[k])
+                        gathered.append(own[k])
                     else:
-                        words, scale = _recv_quantized(
-                            PHASE_ALL_GATHER, fx.Int32(src), sub, k
-                        )
+                        if const_expr(polled is None):
+                            words, scale = _recv_quantized(
+                                PHASE_ALL_GATHER, fx.Int32(src), sub, k
+                            )
+                        else:
+                            words, scale = polled[(src, k)]
                         gathered.append(_codec_dequant(c, words, _ag_scale(scale), tid))
+            if const_expr(isinstance(polled, _LazyPolled)):
+                polled.finish()
             return gathered
+
+        def _prio(level):
+            """Raise (or reset, at 0) this wave's issue priority.
+
+            ``prio`` knob. ``s_setprio`` only reorders which ready wave the
+            scheduler picks; it orders no memory operation and no barrier, so
+            it cannot change a result or open a deadlock. FlyDSL has no typed
+            wave-priority API, hence the raw call; it is emitted only when the
+            knob is non-zero, and every raise is paired with a reset to 0 once
+            the poll it covers has finished.
+            """
+            if const_expr(knobs.prio != 0):
+                rocdl.s_setprio(level)
+
+        def _lamport_fanout(buf, sub, row0=None, keep_prio=False):
+            """Push one sub-tile into every peer's slot for this rank in *buf*.
+
+            No drain and no flag: the packet words are their own flag. On a
+            cacheable inbox each wave writes its stores back out of L2.
+
+            The ``prio`` knob raises the wave for the fanout; a caller that
+            polls next passes *keep_prio*, and the poll resets it.
+            """
+            _prio(knobs.prio)
+            _fanout_nt(buf, rank, sub, row0)
+            lamport_pushed(release_scope)
+            if const_expr(not keep_prio):
+                _prio(0)
+
+        def _lamport_rearm(rearm):
+            """``lamport_rearm_dwords``, then drop the ``prio`` boost that the
+            fanout and the poll shared. With the re-arm deferred
+            (``_rearm_round``) only ``vmcnt(0)``: it drains the round re-arm
+            issued before this poll (``LAMPORT_BUFFERS_DEFERRED``)."""
+            if const_expr(defer_rearm):
+                rocdl.s_waitcnt(vmcnt=0)
+            else:
+                lamport_rearm_dwords(inbox, rearm, rearm_cm)
+            _prio(0)
+
+        def _lamport_recv(buf, sub):
+            """Every peer's packet of *sub* in *buf*, ``{(src, k): (words,
+            scale)}``, once none of the dwords this thread reads is the
+            sentinel (``lamport_poll``, ``poll_sleep`` knob); then put the
+            sentinel back in them (``lamport_rearm_dwords``, ``LAMPORT_BUFFERS``),
+            or, deferred, leave that to ``_rearm_round``.
+
+            ``recv_order="per_source"`` keeps the first reads (all issued up
+            front, so the round trips still overlap) but tests and re-reads one
+            source's dwords at a time, and returns a ``_LazyPolled``: a
+            source's spin runs when the consumer first asks for it, so the
+            dequant of source ``s`` runs while the later sources' first reads
+            are still in flight. The consumer asks in rank order, which is the
+            accumulation order of the batch path, so the sum is bit-identical.
+            The re-arm and its ``vmcnt(0)`` run once, after the consumer's
+            last source (``_LazyPolled.finish``), so no re-arm store is issued
+            before a dword of this round has been decoded and every lane of a
+            wave has left every spin, which the shared-dword re-arm needs.
+            """
+            keys = [(src, k) for src in push_peers for k in range_constexpr(rank_atoms)]
+            offs, rearm = lamport_offsets(
+                c,
+                tid,
+                scale_slot,
+                (
+                    _sub_tile_i32(buf, fx.Int32(src), sub)
+                    + fx.Int32(k * c.rank_tile_i32)
+                    for src, k in keys
+                ),
+            )
+            if const_expr(knobs.recv_order == "per_source"):
+                first = lamport_first_reads(inbox, offs)
+                addrs = lamport_addrs(self_inbox, offs)
+                span = len(offs) // n_push
+
+                def _fetch(src):
+                    i = push_peers.index(src)
+                    lo, hi = i * span, (i + 1) * span
+                    got = lamport_spin(
+                        fx.Vector.from_elements(first[lo:hi], fx.Int32),
+                        addrs[lo:hi],
+                        knobs.poll_sleep,
+                    )
+                    return {
+                        (src, k): (words, _scale_from_word(c, word, pair_in_slot))
+                        for k, (words, word) in enumerate(
+                            lamport_packets(c, got, rank_atoms)
+                        )
+                    }
+
+                return _LazyPolled(_fetch, lambda: _lamport_rearm(rearm))
+            got = lamport_poll(inbox, self_inbox, offs, knobs.poll_sleep)
+            _lamport_rearm(rearm)
+            return {
+                key: (words, _scale_from_word(c, word, pair_in_slot))
+                for key, (words, word) in zip(keys, lamport_packets(c, got, len(keys)))
+            }
+
+        def _next_buf(buf):
+            nxt = buf + fx.Int32(1)
+            return (nxt >= fx.Int32(wire_buffers)).select(fx.Int32(0), nxt)
+
+        def _rearm_round(pushed_buf):
+            """Deferred re-arm, after our push of the round in *pushed_buf*:
+            every slot of this block in the buffer of two rounds before
+            (``LAMPORT_BUFFERS_DEFERRED``)."""
+            if const_expr(defer_rearm):
+                back = pushed_buf - fx.Int32(2)
+                back = (back < fx.Int32(0)).select(back + fx.Int32(wire_buffers), back)
+                lamport_rearm_span(
+                    inbox,
+                    _sub_tile_i32(back, fx.Int32(0), fx.Int32(0)),
+                    world_size * wire_tile_i32,
+                    tid,
+                    block,
+                    rearm_cm,
+                )
+
+        # ``lds_bufs`` knob: the packs of a group alternate between two LDS
+        # buffers by their running index p (ST=1: RS is 0, AG is 1; ST>1: RS
+        # sub-tile s is s, AG sub-tile s is n_this + s, and every group starts
+        # again at 0 -- its last pack is odd, so the first of the next group
+        # lands in the other buffer). Pack p+2 reuses the buffer of pack p. The
+        # reads of pack p's buffer are the fanout after its post-pack barrier,
+        # all issued before pack p+1's post-pack barrier (p+1's pack, then its
+        # barrier, come after p's fanout in program order). With ``lgkmcnt(0)``
+        # right before that barrier every wave's reads have landed, and no wave
+        # writes pack p+2 before it passes the barrier. So the join that
+        # ``_lds_free`` puts before each pack is redundant: the post-pack
+        # barrier does it, one pack later. The same holds across the group
+        # boundary and the poll, which touch no LDS.
+        def _stage_row0(p):
+            """First pack row of the buffer pack number *p* writes."""
+            if const_expr(lds_bufs == 1):
+                return None
+            return (p % fx.Int32(2)) * fx.Int32(pack_rows)
+
+        def _pack_free():
+            """Before a pack: with one buffer, wait until no wave still reads
+            the rows it is about to overwrite."""
+            if const_expr(lds_bufs == 1):
+                _lds_free()
+
+        def _pack_join():
+            """After a pack: every wave's pack is in LDS before any fanout
+            reads it. With two buffers it also lands this wave's LDS reads of
+            the previous pack's buffer (see above)."""
+            if const_expr(lds_bufs == 2):
+                rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+
+        # ST>1 carries nothing in registers between the three super-tile
+        # loops; these move our own share and reduced chunk instead.
+        def _load_own_share(tile, k):
+            """Our reduce-scatter share of *tile*, reloaded from the input."""
+            return _load_atom(tile, self_rank * rank_atoms + k)
+
+        def _unstash_own_chunk(tile):
+            """The own slot for ``_recv_all_gather`` in the third loop: what
+            ``_stash_own`` parked, or ``None`` per atom where that store was
+            already final."""
+            return [
+                _unstash_own(tile, self_rank * rank_atoms + k)
+                for k in range_constexpr(rank_atoms)
+            ]
 
         # Stride by the *launched* grid, not the compile-time cap. The host
         # launches fewer blocks than `grid` whenever it wants each block to own
-        # several tiles (see FlyQuickAllReduce._grid_x); striding by the cap instead would
-        # silently leave every tile above n_blocks unprocessed. `grid` still
-        # sizes the wire slots and colour array, so n_blocks <= grid always.
+        # several tiles (see FlyQuickAllReduce._grid_x); striding by the cap
+        # instead would silently leave every tile above n_blocks unprocessed.
+        # `grid` still sizes the wire slots and colour array, so
+        # n_blocks <= grid always.
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
+        # On the flag handshake the colour is the flag value; on the Lamport
+        # one it is the buffer of the next reduce-scatter round.
         color = _load_color()
-        if const_expr(super_tile == 1):
+
+        def _lamport_tile_st1(tile, atoms, pre, color):
+            """One ST=1 Lamport tile: both rounds. Returns the next colour."""
+            ag_buf = _next_buf(color)
+            rs_row0 = None  # pack 0 of the tile: the first buffer
+            ag_row0 = fx.Int32(pack_rows) if const_expr(lds_bufs == 2) else None
+            _pack_free()
+            _pack_reduce_scatter(atoms, rs_row0)
+            _pack_join()
+            _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
+            _rearm_round(color)
+            polled = _lamport_recv(color, fx.Int32(0))
+            acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms), polled)
+
+            _pack_free()
+            own_ag = _pack_all_gather(acc, ag_row0)
+            _pack_join()
+            _lamport_fanout(ag_buf, fx.Int32(0), ag_row0, keep_prio=True)
+            _rearm_round(ag_buf)
+            polled = _lamport_recv(ag_buf, fx.Int32(0))
+            gathered = _recv_all_gather(fx.Int32(0), own_ag, polled)
+            _finish_tile(tile, gathered, pre)
+            return _next_buf(ag_buf)
+
+        if const_expr(lamport and super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
-                res_pref = None
-                if const_expr(NORM_LATENCY):
-                    res_pref = _prefetch_residual(tile)
                 atoms = _load_tile_atoms(tile)
+                pre = _prefetch(tile)
+                color = _lamport_tile_st1(tile, atoms, pre, color)
+        elif const_expr(lamport):
+            st_i = fx.Int32(super_tile)
+            for i in range(fx.Int32(0), n_block_tiles, st_i):
+                remain = n_block_tiles - i
+                n_this = (remain < st_i).select(remain, st_i)
+                ag_buf = _next_buf(color)
+
+                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
+                    tile = bid + (i + s) * n_blocks
+                    atoms = _load_tile_atoms(tile)
+                    rs_row0 = _stage_row0(s)
+                    _pack_free()
+                    _pack_reduce_scatter(atoms, rs_row0)
+                    _pack_join()
+                    _lamport_fanout(color, s, rs_row0)
+                _rearm_round(color)
+
+                # Each sub-tile is reduced as soon as its own packets land,
+                # not once the whole group has.
+                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
+                    tile = bid + (i + s) * n_blocks
+                    own_rs = [
+                        _load_own_share(tile, k) for k in range_constexpr(rank_atoms)
+                    ]
+                    ag_row0 = _stage_row0(n_this + s)
+                    _prio(knobs.prio)
+                    polled = _lamport_recv(color, s)
+                    acc = _reduce_scattered(s, own_rs, polled)
+                    _pack_free()
+                    own_ag = _pack_all_gather(acc, ag_row0)
+                    for k in range_constexpr(rank_atoms):
+                        _stash_own(tile, self_rank * rank_atoms + k, own_ag[k])
+                    _pack_join()
+                    _lamport_fanout(ag_buf, s, ag_row0)
+                _rearm_round(ag_buf)
+
+                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
+                    tile = bid + (i + s) * n_blocks
+                    _prio(knobs.prio)
+                    polled = _lamport_recv(ag_buf, s)
+                    gathered = _recv_all_gather(s, _unstash_own_chunk(tile), polled)
+                    _finish_tile(tile, gathered, None)
+
+                color = _next_buf(ag_buf)
+        elif const_expr(super_tile == 1):
+            for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                tile = bid + i * n_blocks
+                atoms = _load_tile_atoms(tile)
+                pre = _prefetch(tile)
                 _pack_reduce_scatter(atoms)
                 gpu.barrier()
                 _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
@@ -1054,7 +995,8 @@ def make_quick_allreduce_mesh_kernel(
                 _publish(PHASE_ALL_GATHER, rank, color)
 
                 _wait_release(PHASE_ALL_GATHER, color)
-                _epilogue(tile, fx.Int32(0), res_pref, own_ag)
+                gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                _finish_tile(tile, gathered, pre)
 
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
@@ -1092,13 +1034,12 @@ def make_quick_allreduce_mesh_kernel(
                     # the all-gather publish below releases it.
                     tile = bid + (i + s) * n_blocks
                     own_rs = [
-                        _load_atom(tile, self_rank * rank_atoms + k)
-                        for k in range_constexpr(rank_atoms)
+                        _load_own_share(tile, k) for k in range_constexpr(rank_atoms)
                     ]
                     acc = _reduce_scattered(s, own_rs)
                     own_ag = _pack_all_gather(acc)
                     for k in range_constexpr(rank_atoms):
-                        _store_atom(tile, self_rank * rank_atoms + k, own_ag[k])
+                        _stash_own(tile, self_rank * rank_atoms + k, own_ag[k])
                     gpu.barrier()
                     _fanout_nt(PHASE_ALL_GATHER, rank, s)
                     if (s + fx.Int32(1)) < n_this:
@@ -1110,7 +1051,8 @@ def make_quick_allreduce_mesh_kernel(
 
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
-                    _epilogue(tile, s)
+                    gathered = _recv_all_gather(s, _unstash_own_chunk(tile))
+                    _finish_tile(tile, gathered, None)
 
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
@@ -1120,33 +1062,28 @@ def make_quick_allreduce_mesh_kernel(
         gpu.barrier()
 
     flat_wg = f"{block},{block}"
-    value_attrs = {"rocdl.flat_work_group_size": flat_wg}
-    if NORM_LATENCY:
-        value_attrs["rocdl.waves_per_eu"] = NORM_LATENCY_WGS_PER_CU
-    elif fuse_norm:
-        # The host sizes the persistent grid from the plain kernel's
-        # residency. One wave per SIMD per workgroup at BLOCK, so pin the
-        # fused epilogue to the same VGPR budget.
-        value_attrs["rocdl.waves_per_eu"] = _resident_wgs_per_cu(world_size, super_tile)
 
+    # Two launchers over one kernel: the plain one keeps the eight-argument
+    # signature the host builds today and passes zeros for the fused operands.
     @flyc.jit
     def launch_quick_allreduce_mesh(
-        rank: Int32,
-        nbytes: Int64,
-        num_tiles: Int32,
-        inp_ptr: Int64,
-        out_ptr: Int64,
-        peer_ptrs: Int64,
-        colors_ptr: Int64,
-        residual_ptr: Int64,
-        residual_out_ptr: Int64,
-        weight_ptr: Int64,
-        mxfp4_ptr: Int64,
-        mxfp4_scale_ptr: Int64,
-        norm_eps: Float32,
-        grid_x: Int32,
-        divisor: Float32 = DEFAULT_DIVISOR,
-        stream: Stream = Stream(None),  # noqa: B008
+        rank: fx.Int32,
+        nbytes: fx.Int64,
+        num_tiles: fx.Int32,
+        inp_ptr: fx.Int64,
+        out_ptr: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
+        colors_ptr: fx.Int64,
+        grid_x: fx.Int32,
+        divisor: fx.Float32 = fx.Float32(DEFAULT_DIVISOR),  # noqa: B008
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         quick_allreduce_mesh(
             rank,
@@ -1154,42 +1091,117 @@ def make_quick_allreduce_mesh_kernel(
             num_tiles,
             inp_ptr,
             out_ptr,
-            peer_ptrs,
             colors_ptr,
-            residual_ptr,
-            residual_out_ptr,
-            weight_ptr,
-            mxfp4_ptr,
-            mxfp4_scale_ptr,
-            norm_eps,
             grid_x,
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Float32(0.0),
+            fx.Float32(0.0),
+            fx.Int64(0),
+            fx.Int64(0),
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
             divisor,
-            value_attrs=value_attrs,
+            value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(
             grid=(grid_x, 1, 1),
             block=(block, 1, 1),
             stream=stream,
         )
 
+    @flyc.jit
+    def launch_quick_allreduce_mesh_fused(
+        rank: fx.Int32,
+        nbytes: fx.Int64,
+        num_tiles: fx.Int32,
+        inp_ptr: fx.Int64,
+        out_ptr: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
+        colors_ptr: fx.Int64,
+        grid_x: fx.Int32,
+        res_in_ptr: fx.Int64,
+        res_out_ptr: fx.Int64,
+        w_ptr: fx.Int64,
+        eps: fx.Float32,
+        w_bias: fx.Float32,
+        q_ptr: fx.Int64,
+        q_scale_ptr: fx.Int64,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        quick_allreduce_mesh(
+            rank,
+            nbytes,
+            num_tiles,
+            inp_ptr,
+            out_ptr,
+            colors_ptr,
+            grid_x,
+            res_in_ptr,
+            res_out_ptr,
+            w_ptr,
+            eps,
+            w_bias,
+            q_ptr,
+            q_scale_ptr,
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
+            fx.Float32(DEFAULT_DIVISOR),
+            value_attrs={"rocdl.flat_work_group_size": flat_wg},
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(block, 1, 1),
+            stream=stream,
+        )
+
+    # The inbox memory type and wire codec both change the emitted code, so
+    # both have to be part of the symbol name -- two variants that differ only
+    # in cache bits or wire format must not collide in the JIT cache.
     tag = f"{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_st{super_tile}_g{grid}"
-    tag += f"_{inbox_memory}_{codec}_b{block}"
-    if tile_atoms != DEFAULT_ATOMS:
-        tag += f"_a{tile_atoms}"
-    if fuse_norm:
-        tag += f"_rms{norm_hidden}{'g' if gemma_norm else ''}"
-        tag += f"{'_lat' if NORM_LATENCY else ''}{'_mxfp4' if NORM_MXFP4 else ''}"
-    launch_quick_allreduce_mesh.func.__name__ = f"launch_quick_allreduce_mesh_{tag}"
+    tag += f"_{inbox_memory}_{codec}_b{block}" + epilogue.tag
+    if lamport:
+        tag += "_lamport"
+    tag += knobs.tag()
+    launcher = (
+        launch_quick_allreduce_mesh_fused
+        if epilogue.takes_operands
+        else launch_quick_allreduce_mesh
+    )
+    launcher.func.__name__ = f"launch_quick_allreduce_mesh_{tag}"
     try:
         quick_allreduce_mesh.func.__name__ = f"quick_allreduce_mesh_{tag}"
     except AttributeError:
         pass
     return {
-        "launch": launch_quick_allreduce_mesh,
+        "launch": launcher,
         "flags_bytes": flags_i32 * 4,
-        "data_bytes": PHASES * grid * world_size * wire_tile_bytes,
+        "data_bytes": wire_buffers * grid * world_size * wire_tile_bytes,
         "lds_bytes": lds_bytes,
-        "tile_atoms": tile_atoms,
         "tile_bytes": tile_bytes,
+        # HBM bytes one tile spans, which is what a tile *count* has to come
+        # from. Equal to tile_bytes unless the build is padded, where the wire
+        # tile is rows_per_tile rows of h_pad but the footprint is
+        # rows_per_tile rows of hidden.
+        "hbm_tile_bytes": epilogue.hbm_tile_bytes,
         "tile_fp16": tile_bytes // 2,
         "rank_tile_bytes": c.rank_tile_bytes,
         "wire_tile_bytes": wire_tile_bytes,
@@ -1204,4 +1216,10 @@ def make_quick_allreduce_mesh_kernel(
         "grid": grid,
         "block": block,
         "rank": self_rank,
+        "handshake": handshake,
+        "knobs": knobs,
+        # Byte every inbox byte starts as: the Lamport sentinel, or 0.
+        "inbox_fill": LAMPORT_FILL_BYTE if lamport else 0,
+        "device_colors": True,
+        **epilogue.spec(),
     }
