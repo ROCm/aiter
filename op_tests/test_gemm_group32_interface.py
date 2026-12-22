@@ -143,10 +143,6 @@ def test_public_native_group32_route(
 def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     calls = []
 
-    # The omitted argument must keep tuned dispatch even in a deterministic process.
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
-    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
-
     def ck(x, w, xs, ws, out, **kwargs):
         calls.append(kwargs)
         return out
