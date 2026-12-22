@@ -2212,7 +2212,8 @@ def _fused_moe_impl(
             # Reuse the capability-validated row selected above. Re-looking it
             # up inside fused_moe_2stages could resurrect a tuned row that was
             # deliberately discarded before sorting.
-            _metadata_transform=lambda _: metadata,
+            _metadata_transform=None if deterministic_bf16 else lambda _: metadata,
+            _metadata=metadata if deterministic_bf16 else None,
             _metadata_config_file=_metadata_config_file,
             _stage1_extra_args=_stage1_extra_args,
             _stage2_extra_args=_stage2_extra_args,
@@ -3754,6 +3755,7 @@ def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
     return 16 if rows_per_expert < 16 else 32 if rows_per_expert < 32 else 64
 
 
+@functools.lru_cache(maxsize=2048)
 def _deterministic_bf16_metadata(tokens, topk, experts, activation):
     """FlyDSL a16w16 (bf16 x bf16) kernels with one K structure for every token count.
 
