@@ -668,9 +668,12 @@ def test_chunk_bwd_contract_fwd_intermediates(varlen):
 )
 def test_flydsl_backward_dhu_affine(monkeypatch, route, lengths):
     """The segmented dhu (forced, ``AITER_KDA_BWD_DHU_AFFINE=1``, and by the
-    auto rule on long sequences) matches the serial walk on a training call
+    auto rule on long sequences) matches the unsegmented dhu (the serial walk,
+    or the skew kernel for three sequences) on a training call
     (H 12, ``fwd_intermediates`` and ``fwd_state``). A slow gate keeps dh
     alive across the slot boundaries."""
+    if not fb._MFMA:
+        pytest.skip("the segmented dhu runs on the MFMA path only")
     if not route and fb._num_cus(torch.device("cuda")) < 256:
         pytest.skip("the auto rule routes only on >= 256 CUs")
     T = sum(lengths)

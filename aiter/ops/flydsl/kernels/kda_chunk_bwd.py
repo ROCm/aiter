@@ -2434,8 +2434,8 @@ def compile_dhu_mfma(
     ``seg`` (varlen, ``parts``; for ``compile_dhu_affine``) runs program
     ``slot * H + h`` on slot ``slot`` of ``_affine_slot_span`` (``nseq``
     sequences cut into at most ``slots + nseq`` slots) instead of a whole
-    sequence. ``dh0`` is then the fp32 map buffer: ``A`` ``[NSH][K][K]``
-    row-major, then ``B^T`` ``[NSH][V][K]`` (``NSH = (slots + nseq) * H``)
+    sequence. ``dh0`` then holds bf16 ``A`` ``[NSH][K][K]`` row-major and
+    ``dht`` fp32 ``B^T`` ``[NSH][V][K]`` (``NSH = (slots + nseq) * H``)
     of each slot's affine map ``dh_in = A dh_out + B`` of the reverse
     recurrence. ``"b"`` walks from ``dh = 0`` with the real do / dv and
     stores ``B``; ``"a"`` from ``dh = I`` with do = dv = 0 (the ``V``
@@ -2462,7 +2462,6 @@ def compile_dhu_mfma(
         and not use_final_state_gradient
         and not transpose_state
     )
-    NSH = (slots + nseq) * H
     NV = V // bv
     ldb = bv + 4
     KN = _num(k_dtype)
@@ -2624,15 +2623,26 @@ def compile_dhu_mfma(
         if const_expr(seg == "r"):
             # Entry dh of this slot: chain the maps of the later slots of the
             # sequence, last first, on this workgroup's V columns.
-            NAV = 64 * K // 4 // threads
+            NAV = 64 * K // 8 // threads
             cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+            cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
             for t_s, e_st in range(0, s_later, 1, init=init):
                 i_q = (b + s_later - fx.Int32(t_s)) * H + h
                 gpu.barrier()
                 for e in range_constexpr(NE):
                     kk, cc = cell(e)
                     lds_st(s_dhT, cc * LDK + kk, e_st[e], BF)
-                b_q = _flat(dh0, fx.Int64(NSH * K * K) + fx.Int64(i_q) * (V * K))
+                b3 = _bview(dht, fx.Int64(i_q) * (V * K), (V, K // 4, 4), (K, 4, 1))
+                # B^T rows: a lane's 4 cells are K rows kk .. kk + 3 of one
+                # column, contiguous in B^T; loaded before the products.
+                bq = []
+                for g4 in range_constexpr(NE // 4):
+                    kk, cc = cell(4 * g4)
+                    bq.append(
+                        _load_vec(
+                            cpf4, fx.slice(b3, (v0 + cc, kk // 4, None)), 4, fx.Float32
+                        )
+                    )
                 e_new = []
                 for half in range_constexpr(2):
                     if const_expr(half > 0):
@@ -2643,26 +2653,22 @@ def compile_dhu_mfma(
                         64,
                         K,
                         K,
-                        fx.Float32,
+                        fx.BFloat16,
                     )
                     for e in range_constexpr(NAV):
                         v_ = tid + e * threads
-                        r_ = v_ // (K // 4)
-                        c4 = v_ % (K // 4)
-                        vals = _load_vec(
-                            cpf4, fx.slice(a3, (r_, c4, None)), 4, fx.Float32
-                        )
+                        r_ = v_ // (K // 8)
+                        c8 = v_ % (K // 8)
+                        vals = _load_vec(cp8, fx.slice(a3, (r_, c8, None)), 8, BF)
                         _lds_st_bf16(
-                            s_kg, r_ * LDQ + c4 * 4, [vals[p].to(BF) for p in range(4)]
+                            s_kg, r_ * LDQ + c8 * 8, [vals[p] for p in range(8)]
                         )
                     gpu.barrier()
                     acc_e = mma.acc(cq_tile)
                     mma.gemm(acc_e, s_kg, LDQ, s_dhT, LDK, bv, K)
                     for e in range_constexpr(NC):
-                        kk, cc = cell(half * NC + e)
-                        e_new.append(
-                            acc_e[e] + ldg(b_q, (v0 + cc) * K + kk, fx.Float32)
-                        )
+                        g4 = (half * NC + e) // 4
+                        e_new.append(acc_e[e] + fx.Vector(bq[g4])[e % 4])
                 res_s = yield e_new
             init = _results(res_s, NE)
 
@@ -3006,15 +3012,25 @@ def compile_dhu_mfma(
         if const_expr(seg == "a"):
             # Also for the skipped slots: a sequence's last slot keeps A = I,
             # which the replay's chain reads (its B is the real map).
+            # bf16, as the replay's product reads it.
             a_v = _flat(dh0, fx.Int64(i_bh) * (K * K))
             for e in range_constexpr(NE):
                 kk, cc = cell(e)
-                stg(a_v, kk * K + v0 + cc, final[e], fx.Float32)
+                stg(a_v, kk * K + v0 + cc, final[e], BF)
         if const_expr(seg == "b"):
-            b_v = _flat(dh0, fx.Int64(NSH * K * K) + fx.Int64(i_bh) * (V * K))
-            for e in range_constexpr(NE):
-                kk, cc = cell(e)
-                stg(b_v, (v0 + cc) * K + kk, final[e], fx.Float32)
+            # B^T [V][K]: a lane's 4 cells are one b128 piece of a row.
+            cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+            b3 = _bview(dht, fx.Int64(i_bh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+            for g4 in range_constexpr(NE // 4):
+                kk, cc = cell(4 * g4)
+                frag = fx.make_rmem_tensor(4, fx.Float32)
+                frag.store(
+                    fx.Vector.from_elements(
+                        [fx.Float32(final[4 * g4 + p]) for p in range(4)],
+                        dtype=fx.Float32,
+                    )
+                )
+                fx.copy(cpf4, frag, fx.slice(b3, (v0 + cc, kk // 4, None)))
 
     if parts:
         return Smem, body
@@ -3263,8 +3279,9 @@ def compile_dhu_affine(
     ``replay`` (``seg="r"``) chains each slot's entry dh from them and
     walks the slots in parallel, writing dh and dv2 where the serial kernel
     does. bf16 inputs, ``varlen`` tables ``cu`` / ``co``. Both launch as
-    ``(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale, stream)``; ``ab``
-    fp32 ``[NS * H * (K * K + V * K)]``.
+    ``(qg, kg, w, g, do, dv, dh, ab, bb, dv2, cu, co, T, scale, stream)``:
+    ``ab`` bf16 ``[NS * H, K, K]`` (``A``), ``bb`` fp32 ``[NS * H, V, K]``
+    (``B^T``).
     """
     bf = torch.bfloat16
     NSH = (slots + nseq) * H
@@ -3296,6 +3313,7 @@ def compile_dhu_affine(
         dv: fx.Tensor,
         dh: fx.Tensor,
         ab: fx.Tensor,
+        bb: fx.Tensor,
         dv2: fx.Tensor,
         cu: fx.Tensor,
         co: fx.Tensor,
@@ -3304,7 +3322,7 @@ def compile_dhu_affine(
     ):
         pid = fx.Int32(fx.block_idx.x)
         lds = fx.SharedAllocator().allocate(Smem)
-        args = (qg, kg, w, g, do, dv, dv, dh, ab, dv2, cu, co, T, scale, None)
+        args = (qg, kg, w, g, do, dv, bb, dh, ab, dv2, cu, co, T, scale, None)
         if _affine_on(_flat(co, None), nseq, min_nt):
             if pid < n_prog:
                 body_a(lambda: lds.a, fx.Int32(n_prog), pid, *args)
@@ -3321,6 +3339,7 @@ def compile_dhu_affine(
         dv: fx.Tensor,
         dh: fx.Tensor,
         ab: fx.Tensor,
+        bb: fx.Tensor,
         dv2: fx.Tensor,
         cu: fx.Tensor,
         co: fx.Tensor,
@@ -3337,7 +3356,7 @@ def compile_dhu_affine(
             g,
             do,
             dv,
-            dv,
+            bb,
             dh,
             ab,
             dv2,
@@ -3358,6 +3377,7 @@ def compile_dhu_affine(
         dv: fx.Tensor,
         dh: fx.Tensor,
         ab: fx.Tensor,
+        bb: fx.Tensor,
         dv2: fx.Tensor,
         cu: fx.Tensor,
         co: fx.Tensor,
@@ -3365,7 +3385,7 @@ def compile_dhu_affine(
         scale: fx.Float32,
         stream: fx.Stream,
     ):
-        maps_kernel(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale).launch(
+        maps_kernel(qg, kg, w, g, do, dv, dh, ab, bb, dv2, cu, co, T, scale).launch(
             grid=(2 * n_prog, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream
         )
 
@@ -3379,6 +3399,7 @@ def compile_dhu_affine(
         dv: fx.Tensor,
         dh: fx.Tensor,
         ab: fx.Tensor,
+        bb: fx.Tensor,
         dv2: fx.Tensor,
         cu: fx.Tensor,
         co: fx.Tensor,
@@ -3386,7 +3407,7 @@ def compile_dhu_affine(
         scale: fx.Float32,
         stream: fx.Stream,
     ):
-        replay_kernel(qg, kg, w, g, do, dv, dh, ab, dv2, cu, co, T, scale).launch(
+        replay_kernel(qg, kg, w, g, do, dv, dh, ab, bb, dv2, cu, co, T, scale).launch(
             grid=(n_prog, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream
         )
 

@@ -422,9 +422,9 @@ def _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, P, bv, min_nt):
     _, T, H, K = kg.shape
     V = dv.shape[-1]
     dev = kg.device
-    ab = torch.empty(
-        (P + sched.N) * H * (K * K + V * K), device=dev, dtype=torch.float32
-    )
+    ns = (P + sched.N) * H
+    ab = torch.empty(ns * (K * K + 2 * V * K), device=dev, dtype=torch.bfloat16)
+    bb = ab[ns * K * K :].view(torch.float32)
     maps, replay = compile_dhu_affine(H, bv, sched.N, P, min_nt, _NUM_XCDS)
     stream = torch.cuda.current_stream()
     for fn in (maps, replay):
@@ -438,6 +438,7 @@ def _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, P, bv, min_nt):
             dv,
             dh,
             ab,
+            bb,
             dv2,
             sched.cu,
             sched.co,
