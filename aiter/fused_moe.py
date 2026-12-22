@@ -3693,95 +3693,54 @@ def _check_deterministic_bf16_supported(
         for name, nbytes, limit in buffer_limits
         if nbytes > limit
     ]
-    unsupported = [
-        why
-        for bad, why in (
-            (q_dtype_w != dtypes.bf16, f"weights {q_dtype_w} (bf16 only)"),
-            (input_dtype != dtypes.bf16, f"input dtype {input_dtype} (bf16 only)"),
-            (dtype != dtypes.bf16, f"output dtype {dtype} (bf16 only)"),
-            (
-                q_dtype_a not in (None, dtypes.bf16),
-                f"activation dtype {q_dtype_a} (bf16 only)",
-            ),
-            (
-                q_dtype_a2 not in (None, dtypes.bf16),
-                f"stage-2 activation dtype {q_dtype_a2} (bf16 only)",
-            ),
-            (
-                activation not in (ActivationType.Swiglu, ActivationType.Silu),
-                f"activation {activation!s} (SwiGLU or SiLU only)",
-            ),
-            (
-                gate_mode != GateMode.SEPARATED,
-                f"gate_mode={gate_mode.value!r} (separated only)",
-            ),
-            (
-                not (
-                    getattr(w1, "is_shuffled", False)
-                    and getattr(w2, "is_shuffled", False)
-                ),
-                "w1 and w2 not both preshuffled",
-            ),
-            (
-                # The a16w16 kernels read shuffle_weight's default (16, 16)
-                # layout; an untagged shuffled tensor is taken to have it.
-                not all(
-                    getattr(w, "aiter_shuffle_layout", (16, 16)) == (16, 16)
-                    and not getattr(w, "gate_up_interleave", False)
-                    and not getattr(w, "aiter_shuffle_is_guinterleave", False)
-                    and getattr(w, "aiter_original_k", None)
-                    == getattr(w, "aiter_padded_k", None)
-                    for w in (w1, w2)
-                ),
-                (
-                    "w1 or w2 not shuffled with shuffle_weight(w, layout=(16, 16)) "
-                    "unpadded"
-                ),
-            ),
-            (
-                not (is_g1u1 and not doweight_stage1),
-                "non-g1u1 weights or doweight_stage1=True",
-            ),
-            (expert_mask is not None, "expert-parallel masking"),
-            (stage2_scatter is not None, "stage2_scatter"),
-            (
-                a1_scale is not None or a2_scale is not None,
-                "prequantized activations",
-            ),
-            (
-                block_size_M is not None and int(block_size_M) != block_m,
-                f"block_size_M={block_size_M} (uses {block_m})",
-            ),
-            (
-                # The a16w16 tiles are 128 wide in both stages.
-                model_dim % 128 != 0 or inter_dim % 128 != 0,
-                (
-                    f"hidden size {model_dim} / intermediate size {inter_dim} "
-                    "(multiples of 128 only)"
-                ),
-            ),
-            (
-                hidden_pad > 0 or intermediate_pad > 0,
-                "hidden or intermediate padding",
-            ),
-            (has_bias, "per-expert bias"),
-            (
-                # The sorted ids keep the slot in 8 bits, and the sort's padding
-                # entries carry slot topk, which aliases slot 0 at 256.
-                topk > 255,
-                f"top-k {topk} (at most 255)",
-            ),
-            (
-                bool(over),
-                f"{tokens} tokens: {', '.join(over)} (32-bit addressing)",
-            ),
-            (
-                get_gfx_runtime() != "gfx942",
-                f"gfx={get_gfx_runtime()!r} (gfx942 only for bf16 weights)",
-            ),
+    # ``bad and why`` formats a reason only when it applies: every call runs this.
+    reasons = (
+        q_dtype_w != dtypes.bf16 and f"weights {q_dtype_w} (bf16 only)",
+        input_dtype != dtypes.bf16 and f"input dtype {input_dtype} (bf16 only)",
+        dtype != dtypes.bf16 and f"output dtype {dtype} (bf16 only)",
+        q_dtype_a not in (None, dtypes.bf16)
+        and f"activation dtype {q_dtype_a} (bf16 only)",
+        q_dtype_a2 not in (None, dtypes.bf16)
+        and f"stage-2 activation dtype {q_dtype_a2} (bf16 only)",
+        activation not in (ActivationType.Swiglu, ActivationType.Silu)
+        and f"activation {activation!s} (SwiGLU or SiLU only)",
+        gate_mode != GateMode.SEPARATED
+        and f"gate_mode={gate_mode.value!r} (separated only)",
+        not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False))
+        and "w1 and w2 not both preshuffled",
+        # The a16w16 kernels read shuffle_weight's default (16, 16) layout; an
+        # untagged shuffled tensor is taken to have it.
+        not all(
+            getattr(w, "aiter_shuffle_layout", (16, 16)) == (16, 16)
+            and not getattr(w, "gate_up_interleave", False)
+            and not getattr(w, "aiter_shuffle_is_guinterleave", False)
+            and getattr(w, "aiter_original_k", None)
+            == getattr(w, "aiter_padded_k", None)
+            for w in (w1, w2)
         )
-        if bad
-    ]
+        and "w1 or w2 not shuffled with shuffle_weight(w, layout=(16, 16)) unpadded",
+        not (is_g1u1 and not doweight_stage1)
+        and "non-g1u1 weights or doweight_stage1=True",
+        expert_mask is not None and "expert-parallel masking",
+        stage2_scatter is not None and "stage2_scatter",
+        (a1_scale is not None or a2_scale is not None) and "prequantized activations",
+        block_size_M is not None
+        and int(block_size_M) != block_m
+        and f"block_size_M={block_size_M} (uses {block_m})",
+        # The a16w16 tiles are 128 wide in both stages.
+        (model_dim % 128 != 0 or inter_dim % 128 != 0)
+        and f"hidden size {model_dim} / intermediate size {inter_dim} "
+        "(multiples of 128 only)",
+        (hidden_pad > 0 or intermediate_pad > 0) and "hidden or intermediate padding",
+        has_bias and "per-expert bias",
+        # The sorted ids keep the slot in 8 bits, and the sort's padding entries
+        # carry slot topk, which aliases slot 0 at 256.
+        topk > 255 and f"top-k {topk} (at most 255)",
+        over and f"{tokens} tokens: {', '.join(over)} (32-bit addressing)",
+        get_gfx_runtime() != "gfx942"
+        and f"gfx={get_gfx_runtime()!r} (gfx942 only for bf16 weights)",
+    )
+    unsupported = [why for why in reasons if why]
     if unsupported:
         raise NotImplementedError(
             "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
