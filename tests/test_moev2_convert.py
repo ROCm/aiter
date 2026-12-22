@@ -312,12 +312,25 @@ def _check_main_row(line, arch, cu_num, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(_ROWS))
 def test_a_converted_row_resolves_as_its_legacy_row(name, tmp_path, monkeypatch):
-    from aiter.moev2.segments import mxfp4
-
-    # `problem_of` keys fp8-activation rows as separated (the tables carry no
-    # gate_mode), while an Opus a8w4 row serves calls passing gate_mode="interleave".
-    monkeypatch.setattr(mxfp4, "_opus_a8w4_stage1_layout_mismatch", lambda *_: None)
     _check_main_row(_ROWS[name], "gfx950", 256, tmp_path, monkeypatch)
+
+
+def test_fp8_activation_mx_rows_key_gate_up_interleaved_on_gfx950():
+    """The main tables have no gate_mode column: on gfx950 a row of fp8 activations into
+    MXFP4 or MXFP8 weights keys the layout FlyDSL's fp8 stage 1 reads, for which legacy
+    raises separated; any other row keys separated."""
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    a8w4 = dict(zip(_MAIN_HEADER.split(","), _ROWS["opus_2stage"].split(",")))
+    mxfp8 = {**a8w4, "q_dtype_w": "torch.float8_e4m3fn"}
+    a16w4 = {**a8w4, "q_dtype_a": "torch.bfloat16"}
+    for row, arch, gate_mode in (
+        (a8w4, "gfx950", GateMode.INTERLEAVE),
+        (mxfp8, "gfx950", GateMode.INTERLEAVE),
+        (a16w4, "gfx950", GateMode.SEPARATED),
+        (a8w4, "gfx942", GateMode.SEPARATED),
+    ):
+        assert convert.problem_of(row, arch, 256).gate_mode == gate_mode
 
 
 def test_a_converted_impl_row_resolves_as_its_legacy_row(tmp_path, monkeypatch):
