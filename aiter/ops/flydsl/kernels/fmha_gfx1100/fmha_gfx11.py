@@ -734,9 +734,32 @@ def flash_attn_varlen_func_gfx11(
     causal = bool(causal)
     total_q, num_heads, head_dim = q.shape
     batch = cu_seqlens_q.numel() - 1
-    num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
-        arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
-    )
+    # Single-image BF16 ViT tiles measured on gfx1151. Keep packed views,
+    # conservative length bounds and the LSE build on the general rule.
+    if (
+        arch == "gfx1151"
+        and batch == 1
+        and not causal
+        and not return_lse
+        and (total_q == 264 or 512 <= total_q <= 768)
+        and total_q == max_seqlen_q == max_seqlen_k == k.shape[0]
+        and num_heads == k.shape[1] == 16
+        and head_dim == 64
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        if total_q == 264:
+            num_waves, block_n = 4, 16
+        else:
+            # At 512 the eight-wave tile loses to the previous rule.
+            num_waves, block_n = (7 if total_q == 512 else 8), 32
+        head_group, vt_rows = None, 2
+    else:
+        num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
+            arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
+        )
     if allow_fallback and lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         return None
     # Switching the current device costs several microseconds; a 208-token ViT

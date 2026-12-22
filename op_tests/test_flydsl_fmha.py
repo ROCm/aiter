@@ -1730,6 +1730,16 @@ def test_flydsl_fmha_gfx11_varlen(
 
 
 @_gfx11_only
+@pytest.mark.parametrize("length", [264, 512, 513, 768])
+def test_flydsl_fmha_gfx11_varlen_single_image(length):
+    lens = [length]
+    q, k, v = _make_varlen_qkv(lens, lens, 16, 16, 64, torch.bfloat16)
+    cu = _cu_seqlens(lens)
+    out = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, length, length)
+    _check_gfx11(out[None], q[None], k[None], v[None], False, 1 / 8)
+
+
+@_gfx11_only
 def test_flydsl_fmha_gfx11_varlen_matches_batched():
     """Equal lengths: the varlen build gives the batched kernel's output bitwise
     (same KV tile order), whatever query tile each picks."""
