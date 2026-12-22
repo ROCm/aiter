@@ -29,8 +29,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
-- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
-  and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
+- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, on GFX950 with
+  `seqlens_k` and `return_lse`: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4,
+  MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
@@ -182,14 +183,14 @@ of the keys (of each batch's `seqlens_k`, when given), so query `i` stands at ke
 `p = i + Sk - Sq` and sees keys `[0, (p // causal_block + 1) * causal_block)`. A query before the
 first key outputs 0 with an LSE of `-inf`. The manifest's `mode` 0 rows with `mask` 1 serve it.
 They start their heaviest query tiles first, and `kv_splits` slices each work-group's key walk
-inside the one launch on rows declaring `kv_range`: the operands are packed per tile, so key
-ranges cannot be folded into the batch as for the per-tensor recipes. The partials are BF16.
+inside the one launch on rows declaring `kv_range`, never folded into the batch as the dense
+per-tensor recipes' key ranges are: MX operands are packed per tile. The partials are BF16.
 
-Without `causal`, `kv_splits` slices a dense call of these operands the same way: on the causal
-row, under a block holding every key, which masks nothing. That needs `Sq <= Sk` and neither
-`seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not hold. A key length that is not
-whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call runs the
-exact one.
+Without `causal`, `kv_splits` slices a dense call of the head-dimension-256 MX operands the same
+way: on the causal row, under a block holding every key, which masks nothing. That needs `Sq <= Sk`
+and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not hold. A key length
+that is not whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call
+runs the exact one.
 
 ## Packed Layouts
 
