@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-import aiter.ops.triton.gemm.fused.fused_gemm_a16w16_rope_cache as wrapper
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_rope_cache import (
+    _check_tile,
     fused_gemm_a16w16_rope_cache,
 )
 from aiter.ops.triton.utils.types import e4m3_dtype
@@ -385,19 +385,11 @@ def test_fused_gemm_a16w16_rope_cache_rejects_bad_args(change, match):
 
 
 @pytest.mark.parametrize(
-    "config, match",
-    [
-        ({"NUM_KSPLIT": 2}, "split-K"),
-        ({"BLOCK_SIZE_N": 40}, "divide N"),
-        ({"BLOCK_SIZE_N": 48}, "splits"),
-    ],
+    "block_n, num_ksplit, match",
+    [(32, 2, "split-K"), (40, 1, "divide N"), (48, 1, "splits")],
 )
-def test_fused_gemm_a16w16_rope_cache_rejects_bad_config(monkeypatch, config, match):
-    get_config = wrapper._get_gemm_a16w16_config
-    monkeypatch.setattr(
-        wrapper,
-        "_get_gemm_a16w16_config",
-        lambda *args: ({**get_config(*args)[0], **config}, False),
-    )
+def test_fused_gemm_a16w16_rope_cache_rejects_bad_tile(block_n, num_ksplit, match):
+    _, num_q_heads, num_kv_heads, head_size, _ = GQA
+    N = (num_q_heads + 2 * num_kv_heads) * head_size
     with pytest.raises(ValueError, match=match):
-        fused_gemm_a16w16_rope_cache(**valid_args())
+        _check_tile(block_n, num_ksplit, N, num_q_heads, num_kv_heads, head_size)

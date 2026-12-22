@@ -41,6 +41,25 @@ _TILE_KEYS = (
 )
 
 
+def _check_tile(block_n, num_ksplit, N, num_q_heads, num_kv_heads, head_size):
+    """Raise ValueError unless each GEMM tile holds whole RoPE pairs of one region."""
+    rot = head_size // 2
+    half = block_n // 2
+    if num_ksplit != 1:
+        raise ValueError(f"The gemm_a16w16 config uses split-K ({num_ksplit} splits).")
+    if block_n % 2 or N % block_n:
+        raise ValueError(f"BLOCK_SIZE_N={block_n} must be even and divide N={N}")
+    # Each tile holds `half` whole pairs of one region (Q, K or V).
+    if (
+        (num_q_heads * rot) % half
+        or (num_kv_heads * rot) % half
+        or (half < rot and rot % half)
+    ):
+        raise ValueError(
+            f"BLOCK_SIZE_N={block_n} splits a rotation pair or a Q/K/V boundary"
+        )
+
+
 def fused_gemm_a16w16_rope_cache(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -82,7 +101,6 @@ def fused_gemm_a16w16_rope_cache(
         raise NotImplementedError("This op needs OCP FP8 E4M3 (gfx950).")
     M, K = x.shape
     N, K_w = w.shape
-    rot = head_size // 2
     if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
         raise ValueError(f"x and w must be bf16, got {x.dtype} and {w.dtype}")
     if K_w != K or x.stride(1) != 1 or not w.is_contiguous():
@@ -146,21 +164,10 @@ def fused_gemm_a16w16_rope_cache(
             raise ValueError(f"{name} must be one fp32 element")
 
     cfg, _ = _get_gemm_a16w16_config(M, N, K)
-    if cfg.get("NUM_KSPLIT", 1) != 1:
-        raise ValueError(f"The gemm_a16w16 config for M={M} N={N} K={K} uses split-K.")
     block_n = cfg["BLOCK_SIZE_N"]
-    half = block_n // 2
-    if block_n % 2 or N % block_n:
-        raise ValueError(f"BLOCK_SIZE_N={block_n} must be even and divide N={N}")
-    # Each tile holds `half` whole pairs of one region (Q, K or V).
-    if (
-        (num_q_heads * rot) % half
-        or (num_kv_heads * rot) % half
-        or (half < rot and rot % half)
-    ):
-        raise ValueError(
-            f"BLOCK_SIZE_N={block_n} splits a rotation pair or a Q/K/V boundary"
-        )
+    _check_tile(
+        block_n, cfg.get("NUM_KSPLIT", 1), N, num_q_heads, num_kv_heads, head_size
+    )
 
     q_size = num_q_heads * head_size
     if q_out is None:
