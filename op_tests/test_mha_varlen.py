@@ -999,7 +999,7 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
         )
 
     cus = torch.cuda.get_device_properties(q.device).multi_processor_count
-    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
+    if get_gfx_runtime() in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE:
         from aiter.ops.flydsl import fmha_kernels
 
         # The profiler can report a zero grid for FlyDSL. Record the split
@@ -3129,7 +3129,7 @@ def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
 
 def _can_test_varlen_sink_routing():
     gfx = get_gfx_runtime()
-    return (gfx == "gfx950" and mha_ops._FLYDSL_AVAILABLE) or (
+    return (gfx in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE) or (
         gfx == "gfx942" and mha_ops.ENABLE_CK
     )
 
@@ -3152,7 +3152,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     not exclude ASM on its own.
     """
     if not _can_test_varlen_sink_routing():
-        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
+        pytest.skip("requires FlyDSL on gfx942/gfx950 or CK on gfx942")
     monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     seqlens = [256, 192, 320]
     nheads, nheads_k, hdim = 8, 2, 128
@@ -3175,9 +3175,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
         else None
     )
 
-    fallback = (
-        "_gfx950_varlen_fwd" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"
-    )
+    fallback = "_flydsl_varlen_fwd" if mha_ops._FLYDSL_AVAILABLE else "mha_varlen_fwd"
     launch = getattr(mha_ops, fallback)
     calls = []
 
@@ -3204,7 +3202,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     if sink == "none":
         assert seen == ["fmha_v3_varlen_fwd"] and not calls
         return
-    assert seen == ["flydsl" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"]
+    assert seen == ["flydsl" if mha_ops._FLYDSL_AVAILABLE else "mha_varlen_fwd"]
     (fallback_args,) = calls
     assert fallback_args["window_size_left"] == -1
     assert fallback_args["sink_size"] == sink_size

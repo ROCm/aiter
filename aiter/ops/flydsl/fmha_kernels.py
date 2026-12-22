@@ -8,9 +8,9 @@ arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
 m32x8 prefill kernel, anything else ``None`` so the caller falls through to
 CK/Triton.
 
-``flydsl_mha_varlen_fwd`` is the gfx950 fallback after OPUS, mha_v4 THD and
-ASM v3. It launches ``kernels/varlen_fwd_gfx950.py`` for BF16/FP16 and
-``kernels/fp8_pertensor_fwd_gfx950.py`` for E4M3 with BF16 output.
+``flydsl_mha_varlen_fwd`` is the gfx942/gfx950 fallback after the specialized kernels.
+Both architectures use ``kernels/fmha_varlen_fwd.py`` with their own K/V pipeline.
+Native gfx950 E4M3 calls use ``kernels/fp8_pertensor_fwd_gfx950.py``.
 
 ``flydsl_mha_fwd`` implements the gfx950 batch-mode fallback, including
 direct calls to ``mha_fwd``, after the native, OPUS and ASM paths.
@@ -77,8 +77,12 @@ from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
 from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
     flash_attn_varlen_m32x8 as flash_attn_varlen_a16w16_gfx1250,
 )
+from .kernels.fmha_varlen.fmha_varlen_config import (
+    gfx942_varlen_tiles,
+    gfx950_varlen_tiles,
+)
+from .kernels.fmha_varlen_fwd import build_varlen_fwd
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
 
 __all__ = [
     "flydsl_flash_attn_batch_fwd",
@@ -742,7 +746,7 @@ def flydsl_flash_attn_varlen_fwd(
     from ...jit.utils.chip_info import get_gfx_runtime
 
     gfxip = get_gfx_runtime()
-    if gfxip == "gfx950" and q.dtype in _VARLEN_GFX950_DTYPES:
+    if gfxip == "gfx950" and q.dtype in _VARLEN_16BIT_DTYPES:
         return flydsl_mha_varlen_fwd(
             q,
             k,
@@ -1468,7 +1472,7 @@ def flydsl_mha_batch_prefill(
     return res
 
 
-_VARLEN_GFX950_DTYPES = (torch.bfloat16, torch.float16)
+_VARLEN_16BIT_DTYPES = (torch.bfloat16, torch.float16)
 
 
 @cache
@@ -1842,26 +1846,30 @@ def flydsl_mha_varlen_fwd(
     strict: bool = False,
     zero_tensors: bool = False,
 ):
-    """gfx950 varlen forward. The autograd entry needs all four CK outputs.
+    """Varlen forward on gfx942 and gfx950. The autograd entry needs all four CK outputs.
 
     The public fallback is strict. A direct eligibility probe can
     still return None when this kernel cannot serve the request.
     """
 
+    arch = chip_info.get_gfx_runtime()
+    gfx942 = arch == "gfx942"
+
     def reject(reason):
         if strict:
-            raise ValueError(f"gfx950 varlen forward: {reason}")
+            raise ValueError(f"{arch} varlen forward: {reason}")
 
     # Looked up per call, so a test can substitute the architecture.
-    if chip_info.get_gfx_runtime() != "gfx950":
+    if arch not in ("gfx942", "gfx950"):
         return None
     # Small calls are host bound: read each tensor attribute once (0.05-0.09 us a read).
     device, in_dtype = q.device, q.dtype
     q_shape, k_shape, v_shape = q.shape, k.shape, v.shape
-    fp8 = in_dtype == torch.float8_e4m3fn
+    fp8 = in_dtype == (torch.float8_e4m3fnuz if gfx942 else torch.float8_e4m3fn)
+    native_fp8 = fp8 and not gfx942
     paged = block_table is not None
     if (
-        (in_dtype not in _VARLEN_GFX950_DTYPES and not fp8)
+        (in_dtype not in _VARLEN_16BIT_DTYPES and not fp8)
         or device.type != "cuda"
         or len(q_shape) != 3
         or len(k_shape) != (4 if paged else 3)
@@ -1882,7 +1890,7 @@ def flydsl_mha_varlen_fwd(
     if not (
         dq > 0
         and dv > 0
-        and (fp8 or max(dq, dv) <= 256)
+        and (native_fp8 or max(dq, dv) <= 256)
         and num_heads
         and num_kv_heads
         and num_heads % num_kv_heads == 0
@@ -1924,7 +1932,7 @@ def flydsl_mha_varlen_fwd(
             return reject(
                 "cumulative lengths must be contiguous int32 arrays of size batch + 1 on the Q device"
             )
-    if paged and not fp8 and (dropout_p or bias is not None):
+    if paged and not (gfx942 or fp8) and (dropout_p or bias is not None):
         return reject("paged KV does not support dropout or bias")
     if paged and (
         block_table.device != device
@@ -1932,7 +1940,7 @@ def flydsl_mha_varlen_fwd(
         or block_table.ndim != 2
         or block_table.size(0) != batch
         or not k.size(1)
-        or (not fp8 and k.size(1) % 128)
+        or (not (gfx942 or fp8) and k.size(1) % 128)
         or cu_seqlens_q_padded is not None
         or cu_seqlens_k_padded is not None
     ):
@@ -1965,6 +1973,12 @@ def flydsl_mha_varlen_fwd(
     if not fp8 and any(x is not None for x in descales):
         return reject("descales require FP8 inputs")
 
+    cdna3_descales = fp8 and gfx942 and any(x is not None for x in descales)
+    scale_stride = 0
+    if cdna3_descales:
+        descales, (scale_stride, _) = _fp8_fwd_descales(
+            q, descales, batch, num_kv_heads
+        )
     left, right = int(window_size[0]), int(window_size[1])
     sink_size = int(window_size[2]) if len(window_size) > 2 else 0
     left = -1 if left >= max_seqlen_k else max(left, -1)
@@ -1974,11 +1988,46 @@ def flydsl_mha_varlen_fwd(
     if left < 0 or sink_size >= max_seqlen_k:
         sink_size = 0
     masked = left >= 0 or right >= 0
+    register_steps = None
+    sequence_tiles = True
+    if gfx942:
+        # Register prefetch uses signed i32 offsets relative to each KV head.
+        allow_register = (
+            not scale_stride
+            and not paged
+            and not dropout_p
+            and not softcap
+            and bias is None
+            and alibi_slopes is None
+            and sink_ptr is None
+            and cu_seqlens_q_padded is None
+            and cu_seqlens_k_padded is None
+            and window_size[0] < 0
+            and window_size[1] in (-1, 0)
+            and (len(window_size) < 3 or window_size[2] == 0)
+            and max_seqlen_k * max(k.stride(0), v.stride(0)) + max(dq, dv) <= _INT32_MAX
+        )
+        tiles, register_steps, sequence_tiles, try_buffer = gfx942_varlen_tiles(
+            in_dtype,
+            dq,
+            dv,
+            max_seqlen_q,
+            max_seqlen_k,
+            right == 0,
+            dropout_p,
+            allow_register,
+        )
+        if fp8 and not register_steps:
+            # FNUZ is exact in BF16. Apply the separate descales in FP32 after QK and PV.
+            q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+            if bias is not None:
+                bias = bias.float()
+
     # FP8 DMA reads at least 16 bytes per row and handles partial tiles.
     # The 16-bit kernel uses aligned 16-byte loads.
-    d = max(16, dq) if fp8 else (dq + 7) // 8 * 8
-    d_v = max(16, dv) if fp8 else (dv + 7) // 8 * 8
-    alignment = 1 if fp8 else 8
+    d = max(16, dq) if native_fp8 else (dq + 7) // 8 * 8
+    d_v = max(16, dv) if native_fp8 else (dv + 7) // 8 * 8
+    alignment = 1 if native_fp8 else 16 if register_steps and fp8 else 8
     q, q_st = _varlen_aligned(q, d, alignment)
     k, k_st = _varlen_aligned(k, d, alignment)
     v, v_st = _varlen_aligned(v, d_v, alignment)
@@ -2025,7 +2074,7 @@ def flydsl_mha_varlen_fwd(
         o.zero_()
         if return_lse:
             lse.fill_(float("inf"))
-    elif total_q and max_seqlen_q and fp8:
+    elif total_q and max_seqlen_q and native_fp8:
         _launch_fp8_varlen_fwd(
             q,
             k,
@@ -2054,47 +2103,24 @@ def flydsl_mha_varlen_fwd(
             dropout_p=dropout_p,
         )
     elif total_q and max_seqlen_q:
-        span = left + right + 1 if left >= 0 and right >= 0 else max_seqlen_k // 2
-
-        # A short query fits in one 64-row tile. Spend the spare LDS on a
-        # wider key tile for decode and short paged prefills with a long cache.
-        wide = max(d, d_v) <= 128 and (not masked or span >= 512)
-        short_q = wide and max_seqlen_q <= 64 and max_seqlen_k >= 512
-        block_m = 128 if wide and not short_q else 64
-        block_n = 128 if short_q or (wide and d >= 120) else 64
-        kv_load = "global"
-        if (
-            not paged
-            and min(max_seqlen_q, max_seqlen_k) >= 2048
-            and d == d_v
-            and d in (64, 80, 128, 256)
-            and (left < 0 or d == 64)
-            and right <= 0
-            and not sink_size
-            and bias is None
-            and sink_ptr is None
-            # The head-dim-80 buffer tiles below have 64 rows, so they read K/V twice
-            # as often as the 128x64 global-load tiles above. Past 512 query rows per
-            # CU the global tiles win: 0.80x of CK's time at 16 heads x 32k, not 1.24x.
-            and (d != 80 or total_q * num_heads <= 512 * _varlen_cus(device))
-        ):
-            if d == 80:
-                # Five 16-column MFMA tiles exactly cover V. 128 keys
-                # fill all 256 DMA lanes without reading an extra row.
-                block_m, block_n = 64, 128
-            elif dropout_p:
-                # Leave register space for the Philox words and probability mask.
-                block_m = 64
-            elif d == 64 and alibi_slopes is not None:
-                block_n = 128
-            elif d == 128:
-                # A small grid benefits more from extra groups than sharing KV.
-                cus = _varlen_cus(device)
-                if total_q * num_heads < cus * 128 or (
-                    masked and total_q * num_heads <= cus * 256
-                ):
-                    block_m = 64
-            kv_load = _varlen_kv_load(k, v, max_seqlen_k, block_n)
+        if not gfx942:
+            tiles, try_buffer = gfx950_varlen_tiles(
+                d,
+                d_v,
+                max_seqlen_q,
+                max_seqlen_k,
+                left,
+                right,
+                dropout_p,
+                alibi_slopes is not None,
+                not paged and not sink_size and bias is None and sink_ptr is None,
+                total_q * num_heads,
+                _varlen_cus(device),
+            )
+        block_m, block_n, waves = tiles
+        kv_load = (
+            _varlen_kv_load(k, v, max_seqlen_k, block_n) if try_buffer else "global"
+        )
         num_splits = 1
         if (
             (paged or max_seqlen_q <= 64)
@@ -2121,9 +2147,10 @@ def flydsl_mha_varlen_fwd(
             num_kv_heads,
             d,
             d_v,
-            dtype,
+            q.dtype,
             float(softmax_scale),
             masked=masked,
+            arch=arch,
             logits_soft_cap=softcap,
             has_sink=sink_ptr is not None,
             has_lse=bool(return_lse),
@@ -2138,6 +2165,20 @@ def flydsl_mha_varlen_fwd(
             store_rand=store_rand,
             kv_load=kv_load,
             num_splits=num_splits,
+            waves=waves,
+            register_steps=register_steps,
+            sequence_tiles=sequence_tiles,
+            relaxed_max=(
+                (register_steps is not None and not fp8 and max_seqlen_k >= 1024)
+                or (
+                    not gfx942
+                    and kv_load == "buffer"
+                    and alibi_slopes is None
+                    and not dropout_p
+                )
+            ),
+            has_descales=cdna3_descales,
+            fp32_bias=fp8 and bias is not None,
         )
         pos = bias if bias is not None else alibi_slopes
         o_st = o.stride()
@@ -2179,6 +2220,8 @@ def flydsl_mha_varlen_fwd(
             ptr(block_table),
             ptr_arg(rng) if dropout_p else p_o,
             ptr_arg(rand) if store_rand else p_o,
+            *(ptr(x) for x in (descales if cdna3_descales else (None,) * 3)),
+            scale_stride,
             q_st[0],
             q_st[1],
             k_st[-3],

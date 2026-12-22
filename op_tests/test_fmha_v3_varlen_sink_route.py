@@ -4,8 +4,8 @@
 
 fmha_v3_varlen_fwd has no sink argument and the launcher hardcodes a null
 sink. On gfx942/gfx950, hdim 128 and hdim 192 used to take that path and
-silently drop sink_ptr. Sink calls use CK on gfx942 and FlyDSL on gfx950,
-including asymmetric QK/V head sizes.
+silently drop sink_ptr. Sink calls use FlyDSL on both architectures,
+with CK as a fallback on gfx942 when FlyDSL is unavailable.
 Calls with no sink stay on v3, except gfx950 hdim 192, which the OPUS kernel
 claims first.
 """
@@ -47,7 +47,7 @@ def _ref_varlen(q, k, v, cu_q, cu_k, causal, sink, scale):
 
 def _expected_route(use_sink, hdim_q, gfx):
     if use_sink:
-        return "flydsl" if gfx == "gfx950" else "ck"
+        return "flydsl" if mha._FLYDSL_AVAILABLE else "ck"
     # gfx950 OPUS varlen claims hdim 192 before v3, and it rejects a sink.
     if hdim_q == 192 and gfx == "gfx950":
         return "opus"
@@ -77,8 +77,8 @@ def test_varlen_fmha_v3_sink_routing(
 
     if gfx == "gfx950" and not mha._FLYDSL_AVAILABLE:
         pytest.skip("gfx950 sink routing requires FlyDSL")
-    if gfx == "gfx942" and not mha.ENABLE_CK:
-        pytest.skip("gfx942 sink routing requires CK")
+    if gfx == "gfx942" and not (mha._FLYDSL_AVAILABLE or mha.ENABLE_CK):
+        pytest.skip("gfx942 sink routing requires FlyDSL or CK")
 
     monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
