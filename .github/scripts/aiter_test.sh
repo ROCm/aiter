@@ -68,7 +68,7 @@ else
 fi
 
 skip_tests=(
-    "op_tests/multigpu_tests/bench_mega_moe_v2.py"
+    "op_tests/multigpu_tests/bench_mega_moe_gfx942.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
@@ -77,8 +77,6 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
-    "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
@@ -98,6 +96,8 @@ skip_tests=(
     # CI one. Skipped until that is resolved; run it locally with the command in the
     # test_mega_moe_tp.py case below.
     "op_tests/multigpu_tests/test_mega_moe_tp.py"
+    # the rank harness the monokernel tests import, not a test
+    "op_tests/multigpu_tests/monokernel_rank_harness.py"
 )
 # Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
 # group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
@@ -277,7 +277,15 @@ for file in "${sharded_files[@]}"; do
             {
                 echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft, Muse Spark EP8 A4W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # --suite ci: one process, all production instances. Full runs (routes, size, norm) are by hand.
+            # One process (--suite ci): DEP8 decode steps of each production
+            # instance against the fp32 reference, uniform and skewed routing
+            # (V4-Pro concurrency 128 / 4096, V4.1-Flash 128 / 1024: the small-
+            # and large-input routes, V4.1-Flash A8W4 also with shared_in), layer
+            # rebinding and CUDA graph replay on V4-Pro, the draft MoE's BF16
+            # return, and Muse Spark's post-GEMM2 RMSNorm on the large-input
+            # route. --suite routes / size / norm are the full runs (every route
+            # and capacity, shared_in, edges, the norm), by hand. Needs an 8-XCD
+            # gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '

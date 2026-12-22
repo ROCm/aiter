@@ -1458,8 +1458,12 @@ class GroupCoordinator:
         ca_comm = dc.ca_comm if (use_custom and dc is not None) else None
         can_use_custom = (
             use_custom
-            # No custom all-gather kernel for this group size (6 ranks).
-            and (ca_comm is None or ca_comm._has_gather_scatter_kernel())
+            # The custom communicator is absent (no device communicator) or
+            # disabled (e.g. a cross-node group), or has no all-gather kernel
+            # for this group size (6 ranks): use the regular all-gather.
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm._has_gather_scatter_kernel()
             and (
                 dim == 0
                 or (is_last_dim and input_size[-1] * input_.element_size() % 16 == 0)

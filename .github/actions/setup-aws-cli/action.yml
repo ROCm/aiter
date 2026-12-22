@@ -1,0 +1,31 @@
+name: Setup AWS CLI
+
+description: Configure AWS credentials and install AWS CLI when it is not already available.
+
+inputs:
+  role-to-assume:
+    description: AWS IAM role ARN to assume through GitHub OIDC.
+    required: true
+  aws-region:
+    description: AWS region for AWS CLI and credential configuration.
+    required: false
+    default: us-east-1
+
+runs:
+  using: composite
+  steps:
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+      with:
+        aws-region: ${{ inputs.aws-region }}
+        role-to-assume: ${{ inputs.role-to-assume }}
+
+    - name: Install AWS CLI
+      shell: bash
+      run: |
+        if ! command -v aws &> /dev/null; then
+          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          unzip -q awscliv2.zip
+          sudo ./aws/install
+          rm -rf awscliv2.zip aws
+        fi

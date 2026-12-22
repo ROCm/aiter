@@ -324,12 +324,30 @@ _LAMPORT_AR_SPLIT_BYTES = {
     4: (4 * 1024 * 1024, 8 * 1024 * 1024),
     8: (0, 4 * 1024 * 1024),
 }
+# Above this many bytes per world size the fused one-shot loses to the Lamport
+# two-shot all-reduce followed by RMSNorm (and the quant), which sends about
+# half the bytes between the GPUs. The bound is the one-shot's of the plain
+# all-reduce (_LAMPORT_AR_1SHOT_MAX_BYTES). 4x gfx1250, CUDA graphs, bf16 out,
+# us, fused one-shot vs two-shot + RMSNorm: hidden 2048, 16.8 vs 19.3 at 1 MiB,
+# 30.6 vs 22.4 at 2 MiB; hidden 4096, 20.1 vs 15.1 at 1.3 MiB, 53.2 vs 33.0 at
+# 4 MiB; hidden 7168, 15.9 vs 18.4 at 0.9 MiB, 90.1 vs 68.6 at 7 MiB. At TP2 the
+# one-shot wins up to its 16 MiB cap, so other world sizes keep it.
+_LAMPORT_AR_RMS_1SHOT_MAX_BYTES = {4: 1280 * 1024}
 # Each rank owns 16B packs of whole waves of 32 (kLamportWave).
 _LAMPORT_AR_RMS_GRAIN = 512
-# hidden must be whole waves of 16B packs and a row at most one 1024-thread
-# block (kLamportRowMaxThreads), in elements of a 2-byte dtype.
-_LAMPORT_AR_RMS_HIDDEN_GRAIN = 256
+# hidden must be whole 16B packs and a row at most one 1024-thread block
+# (kLamportRowMaxThreads), in elements of a 2-byte dtype. A row whose packs are
+# not whole waves of 32 takes whole waves of inbox packs (_LAMPORT_AR_RMS_ROW_GRAIN).
+_LAMPORT_AR_RMS_HIDDEN_GRAIN = 8
+_LAMPORT_AR_RMS_ROW_GRAIN = 256
 _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
+
+
+def _lamport_ar_rms_inbox_bytes(inp: torch.Tensor, hidden: int) -> int:
+    """The inbox bytes of a Lamport AR + RMSNorm call: a row is whole waves of
+    packs."""
+    row = -(-hidden // _LAMPORT_AR_RMS_ROW_GRAIN) * _LAMPORT_AR_RMS_ROW_GRAIN
+    return inp.numel() * inp.element_size() // hidden * row
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -2697,14 +2715,14 @@ class CustomAllreduce:
             or inp.numel() * inp.element_size() > _GFX1250_LL_MAX_BYTES
         )
 
-    def should_lamport_ar_rms(
+    def can_lamport_ar_rms(
         self,
         inp: torch.Tensor,
         res_inp: torch.Tensor,
         w: torch.Tensor,
         out_hidden_dim: int,
     ) -> bool:
-        """Whether lamport_fused_ar_rms takes this call (gfx1250, IPC transport).
+        """Whether lamport_fused_ar_rms can run this call (gfx1250, IPC transport).
 
         Depends only on shapes, dtypes and the size cap, never the operands'
         addresses, so every rank decides the same; the kernel waits for its
@@ -2713,9 +2731,9 @@ class CustomAllreduce:
         if self.disabled or self._lamport_max_bytes <= 0:
             return False
         hidden = w.numel()
-        nbytes = inp.numel() * inp.element_size()
         return (
-            inp.dtype in (torch.float16, torch.bfloat16)
+            hidden > 0
+            and inp.dtype in (torch.float16, torch.bfloat16)
             and res_inp.dtype == w.dtype == inp.dtype
             and inp.is_contiguous()
             and res_inp.is_contiguous()
@@ -2724,8 +2742,52 @@ class CustomAllreduce:
             and res_inp.numel() == inp.numel()
             and hidden % _LAMPORT_AR_RMS_HIDDEN_GRAIN == 0
             and hidden <= _LAMPORT_AR_RMS_MAX_HIDDEN
-            and 0 < nbytes <= self._lamport_max_bytes
+            and 0 < _lamport_ar_rms_inbox_bytes(inp, hidden) <= self._lamport_max_bytes
         )
+
+    def should_lamport_ar_rms(
+        self,
+        inp: torch.Tensor,
+        res_inp: torch.Tensor,
+        w: torch.Tensor,
+        out_hidden_dim: int,
+    ) -> bool:
+        """Whether lamport_fused_ar_rms takes this call: it can run it
+        (can_lamport_ar_rms) and is the faster route. The same on every rank.
+
+        From 4 ranks, a row that is not whole waves of packs takes it only where
+        the plain all-reduce takes the one-shot, or past the LL range. Between
+        the two the all-reduce and the norm in two launches are faster: hidden
+        2880 at TP4, 256 rows, 20.6 vs 14.6 us. Past the LL range the other
+        route is the barrier kernel: 1024 rows, 77 vs 111 us.
+        """
+        if not self.can_lamport_ar_rms(inp, res_inp, w, out_hidden_dim):
+            return False
+        hidden = w.numel()
+        if hidden % _LAMPORT_AR_RMS_ROW_GRAIN == 0 or self.world_size < 4:
+            return True
+        if inp.numel() * inp.element_size() > _GFX1250_LL_MAX_BYTES:
+            return True
+        one_shot = _LAMPORT_AR_1SHOT_MAX_BYTES.get(
+            self.world_size, self._lamport_max_bytes
+        )
+        return _lamport_ar_rms_inbox_bytes(inp, hidden) <= one_shot
+
+    def lamport_ar_rms_two_shot(self, inp: torch.Tensor) -> bool:
+        """Whether a call that should_lamport_ar_rms accepts takes the Lamport
+        two-shot all-reduce and then RMSNorm instead of the fused one-shot
+        (_LAMPORT_AR_RMS_1SHOT_MAX_BYTES). Shapes and dtypes only, so every
+        rank decides the same."""
+        nbytes = inp.numel() * inp.element_size()
+        bound = _LAMPORT_AR_RMS_1SHOT_MAX_BYTES.get(self.world_size)
+        if bound is None or nbytes <= bound:
+            return False
+        # A row that is not whole waves of packs keeps the route that
+        # should_lamport_ar_rms measured for it.
+        if inp.shape[-1] % _LAMPORT_AR_RMS_ROW_GRAIN:
+            return False
+        route = self.select_lamport_ar(inp)
+        return route is not None and route[0]
 
     def lamport_fused_ar_rms(
         self,
@@ -2739,7 +2801,7 @@ class CustomAllreduce:
 
         Returns (out, residual_out), bit for bit those of fused_ar_rms. Needs
         no registered input, so it runs the same eager, in warmup and in a
-        captured graph. Check should_lamport_ar_rms first.
+        captured graph. Check can_lamport_ar_rms first.
         """
         out = torch.empty_like(inp)
         res_out = torch.empty_like(inp)
@@ -2778,7 +2840,7 @@ class CustomAllreduce:
         C++ entry picks the epilogue by the scale's layout, rejects other scales,
         and writes no bf16/fp16 output with it.
 
-        Check should_lamport_ar_rms first.
+        Check can_lamport_ar_rms first.
         """
         if quant is None:  # per-token: one FP32 scale a row
             out_dtype, scale_dtype = fp8, torch.float32
