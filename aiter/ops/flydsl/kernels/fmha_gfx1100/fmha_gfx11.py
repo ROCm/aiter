@@ -48,7 +48,6 @@ __all__ = [
     "flash_attn_func_gfx11",
     "flash_attn_varlen_func_gfx11",
     "flash_attn_varlen_qkv_rope_fwd_gfx11",
-    "gfx11_varlen_unsupported_reason",
 ]
 
 # The kernel masks causal / tail keys at -1e30 in raw score units and applies
@@ -571,7 +570,7 @@ def _varlen_output(out, shape, source):
     return torch.empty(shape, dtype=source.dtype, device=source.device)
 
 
-def gfx11_varlen_unsupported_reason(
+def _gfx11_varlen_unsupported_reason(
     q,
     k,
     v,
@@ -583,7 +582,7 @@ def gfx11_varlen_unsupported_reason(
     softmax_scale=None,
     out=None,
 ) -> str | None:
-    """None when the gfx11 varlen kernel takes the call, else why not. It takes
+    """Check the input contract before tile selection and buffer checks. Accept
     packed THD bf16 / f16 with ``head_dim % 8 == 0``, GQA by head ratio, int32
     ``cu_seqlens`` of equal length on the device, a float ``softmax_scale`` of at
     least 1e-28 and an ``out`` of q's shape, dtype and device. Causal takes
@@ -664,7 +663,7 @@ def flash_attn_varlen_func_gfx11(
     Returns ``out``
     (``[total_q, H, D]``), or ``(out, lse)`` with ``return_lse`` (lse fp32
     ``[H, total_q]``, flash-attn's varlen convention)."""
-    why = gfx11_varlen_unsupported_reason(
+    why = _gfx11_varlen_unsupported_reason(
         q,
         k,
         v,
