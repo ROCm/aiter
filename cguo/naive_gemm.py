@@ -8,10 +8,9 @@ GEMM2 both call gemm(): one 32- or 64-row M tile of MXFP8 activations times a fe
 Each wave computes four 16-row blocks in small_m's a16w4 layout. GEMM1
 pairs gate with up. GEMM2 pairs adjacent blocks of hidden columns.
 
-Three LDS stages hold activation tiles and E8M0 scales. The prologue issues
-two tiles, the main loop refills the released stage, and the epilogue drains
-the ring. The two 128-K steps in each tile use separate VGPR slots and share
-the packed weight scale dwords.
+Three LDS stages hold activation tiles. The prologue loads all activation
+scales into the LDS space after the ring, where they stay for the K loop.
+The two 128-K steps use separate VGPR slots and share the weight scale dwords.
 
 MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
 the activations as operand B (FP8), so one instruction is a 16 (weight rows) x
@@ -42,9 +41,9 @@ WAVE_COPY_BYTES = WAVE * 16
 W_CACHE = 3  # gfx950 sc0 nt for W1, W2 and the W1 scales
 
 
-def stage_bytes(tile_k):
-    """Reserve the full-height activation and scale ring for either BM."""
-    return LDS_STAGES * TILE_M * (tile_k + tile_k // 32)
+def stage_bytes(tile_k, k):
+    """Reserve the full-height A ring and one copy of the scales for all K."""
+    return TILE_M * (LDS_STAGES * tile_k + k // 32)
 
 
 def cat8(lo, hi):
@@ -56,10 +55,9 @@ def cat8(lo, hi):
 def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     """One M tile x this wave's weight rows, over all of K.
 
-    stage          LDS byte address of stage_bytes(tile_k) free bytes
+    stage          LDS byte address of at least stage_bytes(tile_k, k) free bytes
     a, a_scale     FP8 rows [*, k] and their E8M0 bytes [*, k / 32] (i64 addresses)
-    a_rows         LDS table: a_rows[r] is the row of ``a`` that is tile row r
-                   (an empty tile row may name any row; the caller drops its output)
+    a_rows         LDS table of gathered token rows (GEMM1) or contiguous A2 rows (GEMM2)
     w, w_scale     this expert's FP4 weights [N, k / 2] and E8M0 [N, k / 32]
     w_rows         first rows of two gate/up pairs (GEMM1) or four independent blocks (GEMM2)
     bm             compute height selected for this tile
@@ -75,9 +73,11 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     N_BLOCKS = 2 * len(w_rows) if gate_up else len(w_rows)
     ws_cache = W_CACHE if gate_up else 0
     pair_dwords = K_TILES * WAVE
-    STEP_BYTES = bm * (MFMA_K + 4)
+    STEP_BYTES = bm * MFMA_K
     STAGE_BYTES = K_STEPS * STEP_BYTES
-    SCALE_OFFSET = bm * MFMA_K
+    SC_BASE = LDS_STAGES * STAGE_BYTES
+    SC_ROW_BYTES = k // 32
+    assert not gate_up or SC_ROW_BYTES % 16 == 0  # gathered rows need whole 16-byte vectors
     AHEAD = min(K_TILES, LDS_STAGES - 1)
     STEADY = K_TILES - AHEAD
 
@@ -94,7 +94,6 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     a_t = fx.logical_divide(ptr_buf_tensor(a, fx.Int8), fx.make_layout(1, 1))
     as_t = fx.logical_divide(ptr_buf_tensor(a_scale, fx.Int8), fx.make_layout(1, 1))
     a_copy = fx.make_copy_atom(rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
-    scale_copy = fx.make_copy_atom(rocdl.cdna4.BufferLoadAsyncLDS32b(), 32)
     w_t = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
     ws_t = ptr_buf_tensor(w_scale)
     # opsel_a selects a byte of [even block0, even block1, odd block0, odd block1].
@@ -123,15 +122,25 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     # two chunks, one for each 64-K half of the lane's FP8 operand.
     chunks = [wave + WAVES * i for i in range_constexpr(M_BLOCKS * 2 // WAVES)]
     a_offsets = [a_rows[(chunk // 2) * 16 + row16] * k + (chunk % 2) * 64 + g * 16 for chunk in chunks]
-    scale_offset = a_rows[lane % bm] * (k // 32)
+
+    def issue_ascales():
+        vectors = bm * SC_ROW_BYTES // 16
+        for i in range_constexpr((vectors + BLOCK - 1) // BLOCK):
+            vec = i * BLOCK + tid
+            if vec < vectors:
+                if const_expr(gate_up):
+                    row, col = (vec * 16) // SC_ROW_BYTES, (vec * 16) % SC_ROW_BYTES
+                    src = a_rows[row] * SC_ROW_BYTES + col
+                else:  # A2 rows are contiguous, so a vector may span two rows.
+                    src = a_rows[0] * SC_ROW_BYTES + vec * 16
+                dst = SC_BASE + (i * WAVES + wave) * WAVE_COPY_BYTES
+                _dma(a_copy, as_t, src, lds, dst, 0)
 
     def issue(kt, lds_slot):
         for ks in range_constexpr(K_STEPS):
             base = lds_slot * STAGE_BYTES + ks * STEP_BYTES
             for chunk, offset in zip(chunks, a_offsets):
                 _dma(a_copy, a_t, offset, lds, base + chunk * WAVE_COPY_BYTES, kt * tile_k + ks * MFMA_K)
-            if tid < bm:  # one scale dword per computed row
-                _dma(scale_copy, as_t, scale_offset, lds, base + SCALE_OFFSET, kt * (tile_k // 32) + ks * 4)
         rocdl.asyncmark()
 
     def wait_oldest(newer_tiles):
@@ -161,7 +170,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
             off = base + 2 * m * WAVE_COPY_BYTES + lane * 16
             a_frag[m].store(cat8(ld128(stage, off), ld128(stage, off + WAVE_COPY_BYTES)))
             row = m * 16 + row16
-            a_scales[m].store(ld32(stage, base + SCALE_OFFSET + row * 4))
+            a_scales[m].store(ld32(stage, SC_BASE + row * SC_ROW_BYTES + step * 4))
 
     def scale_of(fragment):
         return (fx.Vector(fragment.load())[0] >> (g * 8)) & 0xFF
@@ -187,7 +196,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
         if const_expr(next_newer is not None):
             load_step(slots[0], kt + 1, 0, next_newer)
 
-    # Prologue: fill the first LDS stages and prepare the first MFMA operands.
+    # Prologue: the scale DMA shares the first tile's asyncmark and wait.
+    issue_ascales()
     for t in range_constexpr(AHEAD):
         issue(t, t)
     load_step(slots[0], 0, 0, AHEAD - 1)

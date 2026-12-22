@@ -45,6 +45,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.shmem as ms
 import torch
+from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, ktrace, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -140,7 +141,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
     N2 = D // G2_COLS  # GEMM2 N tiles (20)
     C1_PITCH = G1_COLS + 4  # fp32 of one LDS row of the C tile; +4 spreads the banks
     C2_PITCH = G2_COLS + 4
-    TILE_WORDS = max(stage_bytes(TILE_K), TILE_M * C2_PITCH * 4) // 4  # the C tile reuses the stage
+    TILE_WORDS = max(stage_bytes(TILE_K, max(D, I)), TILE_M * C2_PITCH * 4) // 4  # C reuses the A ring and scales
     SEGS = D // 1024  # dispatch: a row in 1024-value segments, 16 values a lane
     SC_DWORDS = D // 128  # E8M0 dwords of one row
     ROW_UNITS = D // 8  # 16-byte units of one bf16 row
@@ -160,6 +161,10 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         incl: fx.Array[fx.Int32, WAVE, 16]  # plan: M tiles of local experts 0..e
         before: fx.Array[fx.Int32, WAVE * npes, 16]  # plan: rows of expert e from source ranks < s
         word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
+
+    # The grid barrier requires both workgroups on each gfx950 CU to be resident.
+    lds_bytes = dsl_size_of(SharedStorage)
+    assert 2 * lds_bytes <= 160 * 1024, f"Two workgroups need {2 * lds_bytes} bytes of LDS per CU"
 
     name = f"naive_mega_moe_e{epr}x{npes}_k{topk}_d{D}_i{I}_t{mtpr}_g{grid}_r{reducers}"
     if local_gemms:

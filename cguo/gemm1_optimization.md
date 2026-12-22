@@ -42,7 +42,7 @@
 
 ### FP4 W1 读取次数不变，地址更连续
 
-[naive 的 load_step](naive_gemm.py#L142) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
+[naive 的 load_step](naive_gemm.py#L151) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
 
 ```python
 row16, g = lane % 16, lane // 16
@@ -76,7 +76,7 @@ GEMM1 共 40 个 K 步。原始版本每个 wave 读 160 次 W1 scale。预排�
 
 ### 在已预排的 BM64 上复测 `sc0 nt`
 
-以 `c6dea5297` 为基线，仅对 [W1 和 scale 的两处加载](naive_gemm.py#L150) 设置 `cache_modifier=3`。按 [AMD CDNA4 ISA 表 49](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf#page=93)，`sc0` 在 `sc1=0` 时选择工作组作用域，`nt` 提示数据短期复用少。这组读取绕过向量 L1，L2 按流式策略处理，仍可命中。地址、读取宽度和指令数均不变。
+以 `c6dea5297` 为基线，仅对 [W1 和 scale 的两处加载](naive_gemm.py#L159) 设置 `cache_modifier=3`。按 [AMD CDNA4 ISA 表 49](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf#page=93)，`sc0` 在 `sc1=0` 时选择工作组作用域，`nt` 提示数据短期复用少。这组读取绕过向量 L1，L2 按流式策略处理，仍可命中。地址、读取宽度和指令数均不变。
 
 GPU 4 上用相同权重和激活做 20 轮配对，两种执行顺序各 10 轮。GEMM1 中位数从 169.33 降至 160.68 µs，节省 8.65 µs（5.11%），20 轮均更快。两段有效输出逐位一致。GPU 2 上的独立 GEMM1 计数器实验显示，L2 命中率从 31.27% 降至 29.47%，等待 L2 返回数据的累计 stall 降低 24.4%。该计数器跨硬件单元累加，不能直接换算成阶段耗时。
 
@@ -117,8 +117,8 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 
 ## 建议实施顺序
 
-1. [bind_weights](naive_mega_moe.py#L634) 在绑定时预排 W1 和 scale。GEMM1 已对这两类读取启用 `sc0 nt`。
-2. 两段 GEMM 均在一个 256-K tile 内复用 W scale。已接入 BM32/BM64 自动选择，后续可单独评估 A scale 预载。
+1. [bind_weights](naive_mega_moe.py#L639) 在绑定时预排 W1 和 scale。GEMM1 已对这两类读取启用 `sc0 nt`。
+2. 两段 GEMM 均在一个 256-K tile 内复用 W scale。已接入 BM32/BM64 自动选择，两种高度均在序言预载 A scale。
 3. GEMM2 已接入 W2 和 scale 预排。单卡结果见下节，八卡跨 rank 写回仍需单独复核。
 
 ## GEMM2 预排与 NT
@@ -147,7 +147,7 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 
 ## 两段 GEMM 跨 K 复用 W scale
 
-以下数据来自 `TILE_K=128` 的跨步复用实验，对照 `f379817d6`，保持 A 的 DMA、BM64、工作分配和缓存策略不变。[load_step](naive_gemm.py#L142) 在偶数步为每对权重块取一个完整 dword，放在两个数据 slot 共享的寄存器中。奇数步无需重算 scale 地址或再次读取。[mma_step](naive_gemm.py#L169) 用编译期常量 `opsel_a = 2 * parity + side` 选择字节，GEMM1 保留 gate 在前的累加器顺序，GEMM2 保留相邻输出列的顺序。
+以下数据来自 `TILE_K=128` 的跨步复用实验，对照 `f379817d6`，保持 A 的 DMA、BM64、工作分配和缓存策略不变。[load_step](naive_gemm.py#L151) 在偶数步为每对权重块取一个完整 dword，放在两个数据 slot 共享的寄存器中。奇数步无需重算 scale 地址或再次读取。[mma_step](naive_gemm.py#L178) 用编译期常量 `opsel_a = 2 * parity + side` 选择字节，GEMM1 保留 gate 在前的累加器顺序，GEMM2 保留相邻输出列的顺序。
 
 | 指标 | 每步读取 | 跨步复用 |
 |---|---:|---:|
@@ -162,11 +162,11 @@ GPU 3 的 ATT 确认两段的 FP4 权重 load 仍为 160 和 72，MFMA 仍为 64
 
 ### 当前 256-K 流水线
 
-[入口](naive_mega_moe.py#L149) 要求两段 GEMM 的 K 都是 256 的正整数倍。[主循环](naive_gemm.py#L196) 每轮处理一个 tile，直接按 `kt` 寻址 W scale。每个 tile 的两步共用一份 scale，[compute](naive_gemm.py#L182) 依次给 `mma_step` 传入 `parity=0` 和 `parity=1`。DSv4 的 GEMM1 有 20 个完整 tile，GEMM2 有 9 个完整 tile。
+[入口](naive_mega_moe.py#L150) 要求两段 GEMM 的 K 都是 256 的正整数倍。[主循环](naive_gemm.py#L206) 每轮处理一个 tile，直接按 `kt` 寻址 W scale。每个 tile 的两步共用一份 scale，[compute](naive_gemm.py#L191) 依次给 `mma_step` 传入 `parity=0` 和 `parity=1`。DSv4 的 GEMM1 有 20 个完整 tile，GEMM2 有 9 个完整 tile。
 
 ### 按有效行数选择 BM32 或 BM64
 
-以 `82568da3c` 的固定 BM64 为基线。两版均使用 `TILE_K=256` 和两步共享的 W scale。[tile_rows](naive_mega_moe.py#L218) 按 small_m 的方式轮流分配路由。设专家有 `n` 行、`t = ceil(n / 64)` 个 tile，第 `j` 个 tile 的第 33 行对应专家内的序号 `j + 32 * t`（从 0 开始）。这个序号达到或超过 `n` 时，[run_tile](naive_mega_moe.py#L451) 选择 BM32，否则选择 BM64。空专家不产生 tile。
+以 `82568da3c` 的固定 BM64 为基线。两版均使用 `TILE_K=256` 和两步共享的 W scale。[tile_rows](naive_mega_moe.py#L223) 按 small_m 的方式轮流分配路由。设专家有 `n` 行、`t = ceil(n / 64)` 个 tile，第 `j` 个 tile 的第 33 行对应专家内的序号 `j + 32 * t`（从 0 开始）。这个序号达到或超过 `n` 时，[run_tile](naive_mega_moe.py#L456) 选择 BM32，否则选择 BM64。空专家不产生 tile。
 
 BALANCE 每个本地专家恰好 28 行，GEMM1 的 864 个单元和 GEMM2 的 960 个单元都走 BM32。单卡测试使用 ktrace 的 `compute_m` 标记检查 naive 的实际分支。两版使用相同的 512 个工作组，保留 64 行逻辑步长。BM32 减少 A 的搬运和 MFMA 次数，GEMM1 仅量化前 32 行，GEMM2 仅处理相应的行并按路由写回。
 
@@ -178,6 +178,53 @@ BALANCE 每个本地专家恰好 28 行，GEMM1 的 864 个单元和 GEMM2 的 9
 | 无打点单卡内核 | 222.512 | 210.103 | 5.58% |
 
 GPU 4 上 20 轮交替打点，GPU 2 上 36 轮无打点复测。两版有效输出逐位一致。单独验证了每专家 32、33、65 行等边界和同次调用中混合高度的路由。完整 EP8 编译时 VGPR 从 237 增至 255，没有 VGPR spill。静态 LDS 仍为 69,904 B，HIP 查询的驻留上限保持 2 WG/CU。未执行八卡通信。
+
+### BM32 在序言预载 A scale
+
+以 `eab42c1b0` 为基线，固定 `TILE_K=256`。两段 GEMM 的 BM32 路径在[序言](naive_gemm.py#L126)将整个 M tile 的 E8M0 scale 按 16 B 搬入 LDS，和第一个 A tile 共用一次异步标记与等待。A 的三阶段环占 24,576 B，后面单独存一份 scale。GEMM1 按 `a_rows` 收集 32 行，每行 160 B。GEMM2 的 32 行 A2 连续存放，将 32 × 72 B 当成连续区域搬运，允许向量跨行。这轮实验只改 BM32，BM64 仍逐步加载。
+
+| 单卡 BALANCE，单位 µs | 逐步搬运 | BM32 预载 | 同批 small_m barrier |
+|---|---:|---:|---:|
+| GEMM1 | 143.335 | 140.730 | 142.715 |
+| GEMM2 | 58.905 | 56.760 | 52.710 |
+| 两段总跨度 | 210.790 | 205.715 | 198.660 |
+| 无打点单卡内核 | 214.394 | 207.842 | 201.902 |
+
+GPU 4 上 20 轮交替打点，GPU 2 上 36 轮关闭打点复测。两版 naive 有效输出逐位一致。GPU 3 的 ATT 记录显示，每个工作组每单元的 A scale DMA 指令数，GEMM1 从 40 降至 5，GEMM2 从 18 降至 3，所有 scale DMA 都在首条 MFMA 前发出。完整 EP8 仅编译检查，使用 256 个 VGPR，无 VGPR spill，静态 LDS 仍为 69,904 B，HIP 查询仍可驻留 2 WG/CU。
+
+### BM64 也在序言预载 A scale
+
+以只预载 BM32 的版本为对照。原先用三阶段缓冲区的大小 50,688 B 判断是否能预载，漏算了 epilogue 复用的空间。[共享 tile 缓冲区](naive_mega_moe.py#L144) 实际有 66,560 B。BM64 的 A 三阶段环占 49,152 B，加上整块 scale 后，GEMM1 需要 59,392 B，GEMM2 需要 53,760 B。这轮实验按实际容量选择预载或逐步加载，无需增加 LDS 或同步。
+
+单卡 BALANCE 每个专家 33 行和 64 行时，全部单元都走 BM64。224 token 的原始用例只走 BM32，作为对照。每格为仅 BM32 预载 → 两种高度都预载的中位数，单位 µs。
+
+| 每 rank token | 每专家行数 | GEMM1 | GEMM2 | 两段总跨度 | 无打点单卡内核 |
+|---:|---:|---:|---:|---:|---:|
+| 224 | 28 | 138.395 → 139.305 | 57.425 → 56.460 | 203.660 → 204.185 | 208.573 → 207.411 |
+| 264 | 33 | 154.690 → 153.065 | 69.830 → 66.180 | 227.860 → 222.835 | 223.561 → 217.940 |
+| 512 | 64 | 176.910 → 170.585 | 71.930 → 69.500 | 251.280 → 242.350 | 251.516 → 235.187 |
+
+三组分别在 GPU 4、2、5 上做同卡交替对比，阶段打点 20 轮，关闭打点后用 HIP event 测 36 轮。两组 BM64 的无打点耗时分别下降 2.51% 和 6.49%，各 36 轮均更快。在 GPU 4 上依次复测全部输入，33 行和 64 行分别下降 2.64% 和 7.57%。28 行对照两次分别变化 −0.56% 和 +0.66%，未观察到稳定收益。
+
+三组两段输出均逐位一致。每专家行数边界、混合 BM 和 当时 GEMM2 恰好装满共享 tile 缓冲区（K=8704）及回退（K=8960）均通过精度检查。
+
+GPU 3 上 512 token 的 ATT 显示，每个工作组每单元的 A scale DMA 指令数，GEMM1 从 40 降至 10，GEMM2 从 18 降至 5。每个 lane 从搬 4 B 改为搬 16 B，所有 scale DMA 都在首条 MFMA 前发出。完整 EP8 仅编译检查，VGPR 从 256 降至 221，SGPR spill 计数从 17 增至 21，VGPR spill 和 scratch 仍为 0。静态 LDS 保持 69,904 B，HIP 查询的驻留上限仍为 2 WG/CU。
+
+### 在序言开头一次搬入 A scale
+
+两段 GEMM 的 BM32 和 BM64 都使用同一条路径。[序言开头](naive_gemm.py#L200)调用一次 [issue_ascales](naive_gemm.py#L126) 搬入整个 K 的 A scale，与第一个 A tile 共用异步标记和等待。[issue](naive_gemm.py#L139) 只搬 A。[load_step](naive_gemm.py#L173) 每步从 LDS 读取对应行的 4 B。每个 (M, N) 单元独立预载一次。
+
+[共享缓冲区](naive_mega_moe.py#L144)按两段 GEMM 中较大的 K 和 C tile 的空间需求取最大值。GEMM2 的 K=8960 时，单个工作组的静态 LDS 从 69,904 B 增至 70,416 B，仍能整块预载。若两组所需的 LDS 超过 160 KiB，[构建时检查](naive_mega_moe.py#L166)会拒绝该形状，避免网格同步时有工作组无法驻留。
+
+以已启用 BM32 和 BM64 预载的上一版为对照。两批测试对调初始化顺序，表中为改前 → 改后的单卡 BALANCE 中位数，单位 µs。阶段打点共 40 轮，无打点共 72 轮。
+
+| 每 rank token | BM | GEMM1 | GEMM2 | 无打点单卡内核 |
+|---:|---:|---:|---:|---:|
+| 224 | 32 | 139.895 → 140.885 | 57.065 → 57.200 | 209.473 → 209.002 |
+| 264 | 64 | 152.870 → 152.040 | 66.740 → 66.730 | 218.699 → 218.475 |
+| 512 | 64 | 169.470 → 169.305 | 69.355 → 69.410 | 232.757 → 233.912 |
+
+两段有效输出逐位一致。三组输入的单卡 ISA 在统一内核名后完全相同。完整 EP8 仅编译检查，ISA 也与上一版一致，仍为 221 个 VGPR、69,904 B 静态 LDS、2 WG/CU。DSv4 在上一版就已整块预载，此次简化没有改变其执行指令。
 
 ## 复现和原始数据
 
@@ -203,6 +250,9 @@ python3 static_xcd.py |& tee static.log
 
 归档目录下可按以下路径核对数据。
 
+- `issue-once-NtfSMyQO/` 的 `paired.csv` 汇总首次 `issue` 预载的两批数据，`isa.log` 记录 ISA 对照。
+- `bm64-asc-exPajbnB/` 的 `summary.csv` 汇总三组 BALANCE 对照，`repeat_gpu4/summary.csv` 保存同卡复测，`bs512/att_counts.csv` 保存 BM64 动态指令统计。
+- `bm32-asc-Qlt9XMpe/` 的 `timings.csv`、`events.csv` 和 `att_counts.csv` 保存 BM32 预载 A scale 的复测结果。
 - `auto-bm-s0rUyla6/` 的 `timings.csv`、`events.csv`、`edges.log` 和 `mixed.log` 保存自动选择 BM 的计时及边界验证。
 - `kpair-n9319Fnf/` 的 `timings.csv`、`events.csv` 和 `att_per_wave_unit.csv` 分别保存跨 K 复用的阶段时间、无打点时间和动态指令统计。
 - `w2-sc0nt-AwAsJVME/timings.csv` 和同目录的 `events.csv` 保存 W2 缓存策略对照。
