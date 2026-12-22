@@ -3,7 +3,7 @@
 """FlyDSL-side coverage for the a16w4 (bf16 A x MXFP4 W) SiTUv2 MoE kernel.
 
 Exercises the NEW shared a16w-mix a16w4 kernel
-(``aiter/ops/flydsl/kernels/moe_2stage_a16wmix``) through the production
+(``aiter/ops/flydsl/kernels/moe/fused_moe/moe_2stage_a16wmix``) through the production
 ``fused_moe`` a16w4 path (the standard 2-stage FlyDSL dispatch:
 ``get_2stage_cfgs`` -> ``fused_moe_2stages`` -> the a16w4 branches of
 ``_flydsl_moe_stage{1,2}_impl`` -> ``flydsl_a16w4_gemm{1,2}``, built via
@@ -43,7 +43,7 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
-from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
     flydsl_a16w4_gemm1,
     flydsl_a16w4_gemm2,
     flydsl_a16w4_moe,
@@ -73,7 +73,7 @@ _SKIP = pytest.mark.skipif(
 def test_packed_k_tile_rejected_before_stage_compile(
     monkeypatch, stage, weight_dtype, tile_k
 ):
-    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix as kernels
+    from aiter.ops.flydsl.kernels.moe.fused_moe import moe_2stage_a16wmix as kernels
 
     def unexpected_compile(**kwargs):
         raise AssertionError("unsupported K tile reached the compiler")
@@ -121,7 +121,7 @@ def test_packed_k_tile_rejected_before_stage_compile(
 @pytest.mark.parametrize("weight_dtype", ["fp4", "int4"])
 @pytest.mark.parametrize("tile_k", [-128, 0, 16, 32, 64, 96, 192, 128, 256])
 def test_packed_k_tile_compile_boundary(monkeypatch, stage, arch, weight_dtype, tile_k):
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import gemm1, gemm2
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import gemm1, gemm2
 
     module = gemm1 if stage == 1 else gemm2
 
@@ -194,7 +194,7 @@ def test_compile_stage1_forwards_activation_bf16(monkeypatch, activation_bf16):
     from flydsl.runtime import device
 
     from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import gemm1
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import gemm1
 
     monkeypatch.setattr(device, "get_rocm_arch", lambda: "gfx942")
     monkeypatch.setattr(gemm1, "compile_gemm1_a16w4_port", lambda **kwargs: kwargs)
@@ -261,7 +261,7 @@ def test_runtime_stage1_forwards_activation_bf16(
     monkeypatch, act, activation_bf16, limit
 ):
     from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix
+    from aiter.ops.flydsl.kernels.moe.fused_moe import moe_2stage_a16wmix
 
     captured = {}
 
@@ -461,7 +461,9 @@ def test_a16w4_policy_matches_full_shape_and_semantics(monkeypatch):
     "block_m,tile_n,required", [(128, 256, 131072), (256, 128, 131072)]
 )
 def test_stage2_rejects_oversized_lds(block_m, tile_n, required):
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm2_a16w4_port,
+    )
 
     with pytest.raises(NotImplementedError, match=f"requires {required} LDS bytes"):
         compile_gemm2_a16w4_port(
@@ -477,7 +479,7 @@ def test_stage2_rejects_oversized_lds(block_m, tile_n, required):
 
 
 def test_default_shared_tile_n_bounds():
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
         a16w4_default_shared_tile_n,
     )
 
@@ -494,7 +496,9 @@ def test_default_shared_tile_n_bounds():
 
 
 def test_stage1_shared_rejects_oversized_lds():
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm1_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm1_a16w4_port,
+    )
 
     # 1 K-wave x 2 stages x 256 rows x 512 K x 2 bytes.
     with pytest.raises(NotImplementedError, match="requires 524288 LDS bytes"):
@@ -515,7 +519,9 @@ def test_stage1_shared_rejects_oversized_lds():
 
 
 def test_stage2_shared_rejects_oversized_lds():
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm2_a16w4_port,
+    )
 
     # 256 x 256 bf16 A tile + 256 x 512 fp32 accumulator tile.
     with pytest.raises(NotImplementedError, match="requires 655360 LDS bytes"):
@@ -543,7 +549,9 @@ def test_stage2_shared_rejects_oversized_lds():
     ],
 )
 def test_stage2_reuse_rejects_unqualified_modes(arch, weight_dtype, epilog):
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm2_a16w4_port,
+    )
 
     with pytest.raises(NotImplementedError, match="gfx942 fp4 atomic"):
         compile_gemm2_a16w4_port(
@@ -566,7 +574,9 @@ def test_stage2_lds_variants_have_distinct_cache_keys():
     # a launch stopped at it (nothing is compiled or run).
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import identified_kernels
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm2_a16w4_port,
+    )
 
     keys = []
     with dry_run("gfx942", 304):
@@ -602,7 +612,9 @@ def test_stage2_reuse_lds_default(arch, epilog, shared_tile_n, reuse):
     # kernel name and its LDS allocation; nothing is compiled or run.
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import identified_kernels
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        compile_gemm2_a16w4_port,
+    )
 
     shared_args = () if shared_tile_n is None else (0, 0, 0)
 
@@ -833,7 +845,7 @@ def test_situv2_real_csv_preserves_compatible_rows(monkeypatch, token, inter_dim
 @pytest.mark.parametrize("situ_beta,situ_linear_beta", [(1.0, 1.0), (4.0, 25.0)])
 def test_situv2_runtime_betas_reach_a16w4(monkeypatch, situ_beta, situ_linear_beta):
     from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix
+    from aiter.ops.flydsl.kernels.moe.fused_moe import moe_2stage_a16wmix
 
     captured = {}
     monkeypatch.setattr(
@@ -1203,7 +1215,7 @@ def test_stage1_clamped_silu(token, activation_bf16):
     ],
 )
 def test_compile_stage1_prefetch_scope(prefetch, arch, weight_dtype):
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix.gemm1 import (
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix.gemm1 import (
         compile_gemm1_a16w4_port,
     )
 
@@ -1907,7 +1919,7 @@ def test_shared_tile_suffix_without_shared_weights(monkeypatch, stage):
     """
     from aiter.fused_moe import _flydsl_stage1_wrapper, _flydsl_stage2_wrapper
     from aiter.jit.utils import chip_info
-    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix as kernels
+    from aiter.ops.flydsl.kernels.moe.fused_moe import moe_2stage_a16wmix as kernels
 
     class Built(Exception):
         pass
@@ -2004,7 +2016,7 @@ def test_shared_tile_suffix_without_shared_weights(monkeypatch, stage):
 
 def test_shared_expert_rejects_unsupported_calls(monkeypatch):
     from aiter.jit.utils import chip_info
-    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix as kernels
+    from aiter.ops.flydsl.kernels.moe.fused_moe import moe_2stage_a16wmix as kernels
 
     monkeypatch.setattr(kernels, "get_rocm_arch", lambda: "gfx950")
     tokens, model_dim, inter_dim = 4, 256, 256

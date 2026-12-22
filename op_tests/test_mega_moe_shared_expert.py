@@ -32,9 +32,9 @@ import torch
 import aiter
 from aiter import dtypes, silu_and_mul
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe import shared_expert
-from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-from aiter.ops.flydsl.kernels.mega_moe.weights import block_major_shared_scales
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import shared_expert
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.quant import per_1x32_mx_quant
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import block_major_shared_scales
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 from aiter.ops.shuffle import shuffle_weight

@@ -61,7 +61,7 @@ from aiter.jit.core import (
     get_asm_dir,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
-from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
     GFX942_LDS_BYTES,
     a8w4_gfx942_stage1_lds_bytes,
 )
@@ -1845,7 +1845,9 @@ class FmoeTuner(TunerCommon):
         topk,
         kparams,
     ):
-        from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+        from aiter.ops.flydsl.kernels.moe.fused_moe.mxmoe_dispatcher import (
+            mxfp4_moe_gemm2,
+        )
 
         is_ep = expert_mask is not None
         token = ref2.shape[0]

@@ -749,7 +749,7 @@ class DeviceMoEPipeline:
             q1, gs1, q2, gs2, self.spec, self.EPR + self.n_shared
         )
 
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import (
             MegaMoEGeometry,
             MegaMoEGfx1250,
             MegaMoERecipe,
@@ -1634,7 +1634,7 @@ def main(argv=None):
 def _parse_args(argv=None):
     # Imported here, not at module scope: pulling in the mega package before
     # FLYDSL_GPU_ARCH is set below would hand flydsl the wrong arch.
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import read_dispatch_wire_env
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import read_dispatch_wire_env
 
     p = argparse.ArgumentParser(description="multi-layer EP MoE perf + accuracy")
     p.add_argument(
@@ -1780,7 +1780,7 @@ def _parse_args(argv=None):
     return args
 
 
-# gfx950: MegaMoEV2 (aiter.ops.flydsl.kernels.mega_moe) on its fused routes. The helpers of
+# gfx950: MegaMoEV2 (aiter.ops.flydsl.kernels.moe.mega_moe.v2) on its fused routes. The helpers of
 # test_mega_moe_v2.py (its networks, weights, fp32 reference and graph-replay timing) are shared.
 
 # (network, ranks) -> its recorded decode points (requests per rank), which join the uniform
@@ -1851,7 +1851,7 @@ def online_mori_launch_config(phase):
 def _v2_instance(T, args, net, rank, world, device):
     """This rank's MegaMoEV2 of ``net`` (random MXFP4 weights: the op streams them, its time does not
     depend on their values), its kernel weights and its fp32 reference weights."""
-    from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import MegaMoEV2
 
     w1, w1s, w2, w2s, *ref_w = T._quantize_weights(
         net["model_dim"], net["inter_dim"], net["experts"] // world, rank, 0, device
@@ -1878,7 +1878,7 @@ def _mori_vs_v2(T, args, net, rank, world, device):
 
     from aiter import QuantType
     from aiter.fused_moe import fused_moe
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import ROUTE_SMALL_M
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import ROUTE_SMALL_M
 
     if net.get("act", "silu") != "silu":
         raise ValueError(f"--mode mori compares SiLU networks, not {args.network}")

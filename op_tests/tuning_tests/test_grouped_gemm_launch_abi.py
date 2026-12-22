@@ -16,7 +16,7 @@ from flydsl.compiler.jit_function import _build_call_spec
 
 from aiter.ops.flydsl import grouped_gemm_mxfp4 as grouped
 from aiter.ops.flydsl.kernels import tensor_shim
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     launch_gemm_a8w4_tdm,
     launch_gemm_a8w4_tdm_ep,

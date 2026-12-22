@@ -176,7 +176,7 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -1245,7 +1245,9 @@ def _fused_moe_impl(
             raise ValueError(
                 "HERD routing requires unmasked routes and doweight_stage1=False"
             )
-        from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
+        from aiter.ops.flydsl.kernels.moe.moe_aux.moe_herd_route_psum import (
+            HERD_ROUTE_BLOCK,
+        )
 
         if M > HERD_ROUTE_BLOCK:
             raise ValueError(

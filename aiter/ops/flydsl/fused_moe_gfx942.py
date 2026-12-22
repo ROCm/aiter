@@ -13,17 +13,19 @@ from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
     flydsl_absmax,
     flydsl_quant_per_tensor,
     sorted_sum,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.common import (
     UNREAD_SCALE,
     launch_compiled,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.gemm2 import uses_k_outer
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.gemm2 import (
+    uses_k_outer,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
@@ -586,7 +588,9 @@ def _get_compiled_kernel(
     batch1_splitk_down=False,
     wide_output_offsets=False,
 ):
-    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import (
+        compile_gemm,
+    )
 
     return compile_gemm(
         N=N,
@@ -939,7 +943,7 @@ def _run_prefill(
         task_num,
     )
     if config.down_path == "8x1_compact":
-        from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.gemm2_8x1_compact import (
+        from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.gemm2_8x1_compact import (
             allocate_task_buffers,
         )
 

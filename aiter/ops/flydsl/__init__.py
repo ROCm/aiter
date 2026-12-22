@@ -250,43 +250,43 @@ _LAZY_IMPORTS = {
     # The MXFP4 MoE prefill chain with everything a caller plans it with: its
     # activation quant, block_m choice and token bounds.
     "minimax_m3_moe_prefill_flydsl": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "a4w4_prefill_moe",
     ),
     "minimax_m3_moe_prefill_flydsl_supported": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "supports_shapes",
     ),
     "minimax_m3_moe_prefill_flydsl_supported_arch": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "supports_arch",
     ),
     "minimax_m3_moe_prefill_max_tokens": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "max_prefill_tokens",
     ),
     "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "SWIGLU_LIMIT",
     ),
     "minimax_m3_moe_prefill_mxfp4_quant": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "mxfp4_quant",
     ),
     "minimax_m3_moe_prefill_block_m": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "block_m_for",
     ),
     "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "MIN_PREFILL_TOKENS",
     ),
     "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "MAX_PREFILL_TOKENS",
     ),
     "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.fused_moe.mxfp4_prefill_gfx950.moe_mxfp4.prefill",
         "BM256_FROM_TOKENS",
     ),
     "sparse_pa_nvfp4_decode": (

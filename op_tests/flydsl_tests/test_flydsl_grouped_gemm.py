@@ -985,7 +985,7 @@ def test_route_gives_minus_one_routes_no_row(valid):
     pointer: a route to expert -1 must not reach it, and takes
     DROPPED_ROUTE_ROW."""
     _require_gfx1250()
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import DROPPED_ROUTE_ROW
     from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
 
     experts, topk, tokens = 256, 6, 64
@@ -1198,7 +1198,7 @@ def test_kimi_tp_route_histogram_public_path(data_format, monkeypatch):
     """Wide expert dispatch changes only routing, through the real fused_moe API."""
     _require_gfx1250()
     from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         build_moe_topids_to_rows_module,
     )
 

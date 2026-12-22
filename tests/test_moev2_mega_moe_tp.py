@@ -30,7 +30,7 @@ from aiter.moev2.segments import mega_moe_tp as seg_mod
 from aiter.moev2.segments.base import MemoryNeed
 from aiter.moev2.segments.mega_moe_tp import MegaMoeTPBigM, MegaMoeTPSmall, bigm_need
 from aiter.ops.flydsl import mega_moe_tp as legacy
-from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp as legacy_engine
+from aiter.ops.flydsl.kernels.moe.mega_moe.tp import mega_moe_tp as legacy_engine
 
 H, INTER, E, K = 64, 128, 9, 3
 TAIL = path.TAIL

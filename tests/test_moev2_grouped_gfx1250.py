@@ -24,7 +24,7 @@ from aiter.moev2 import api, paths
 from aiter.moev2.migration import grouped_gfx1250 as path
 from aiter.moev2.segments.grouped_gfx1250 import GROUPED
 from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 
 _ENV = (
     "AITER_USE_GROUPED_GEMM",

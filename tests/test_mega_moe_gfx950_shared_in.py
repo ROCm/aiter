@@ -23,20 +23,20 @@ import torch
 
 from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_small_m as small
-from aiter.ops.flydsl.kernels.mega_moe import shared_expert
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_large_m as large
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_small_m as small
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import shared_expert
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     nearest_token_bucket,
     select_fused_config,
 )
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_large_m import LargeMRuntime
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
     DispatchSlot,
     SmallMRuntime,
 )
-from aiter.ops.flydsl.kernels.mega_moe.weights import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import (
     SharedExpertInput,
     block_major_shared_scales,
     shared_in_limit_violation,
@@ -760,7 +760,7 @@ def test_aot_caches_declare_the_shared_expert():
     # The shared expert reads no environment: it selects no kernel the AOT keys do not name.
     assert not aot_cache._env_reads(shared_expert.__file__)
     for name in ("mega_moe_small_m", "mega_moe_large_m"):
-        assert "kernels/mega_moe/shared_expert.py" in AOT_CACHES[name]["sources"]
+        assert "kernels/moe/mega_moe/v2/shared_expert.py" in AOT_CACHES[name]["sources"]
         assert not aot_cache._undeclared_env(
             [shared_expert.__file__], AOT_CACHES[name].get("env", ())
         )
@@ -770,8 +770,10 @@ def test_route_aware_preparation(monkeypatch):
     """An instance whose large-input route cannot compute shared_in (the SwiGLU-OAI shared expert of MiniMax-M3.1)
     prepares its small-input routes only and names the limit of a call the large-input route takes; an instance
     without a route that computes it refuses."""
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import instance_bundle_plan
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_v2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
+        instance_bundle_plan,
+    )
 
     class _Route:
         def __init__(self, violation):

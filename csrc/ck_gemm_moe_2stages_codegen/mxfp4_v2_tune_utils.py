@@ -5,7 +5,7 @@ bench and the fmoe tuner (csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py) can
 the same v2 gemm inputs:
 
   baseline = current vendored FlyDSL mixed_moe stage1 (aiter.ops.flydsl.flydsl_moe_stage1)
-  v2       = FlyDSL#753 "mxmoe v2" gemm1 (aiter.ops.flydsl.kernels.mxmoe_dispatcher.mxfp4_moe_gemm1)
+  v2       = FlyDSL#753 "mxmoe v2" gemm1 (aiter.ops.flydsl.kernels.moe.fused_moe.mxmoe_dispatcher.mxfp4_moe_gemm1)
 
 These functions cover: balanced routing, per-adtype a/w quant, torch reference
 stage1/stage2, baseline preshuffle, v2 CK a16w4 weight/scale shuffles, sorted/shuffled
@@ -20,7 +20,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_topk, moe_sorting, torch_moe_stage1, torch_moe_stage2
-from aiter.ops.flydsl.kernels.moe_sorting_kernel import moe_sorting_flydsl
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_sorting_kernel import moe_sorting_flydsl
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,

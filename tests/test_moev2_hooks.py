@@ -152,7 +152,9 @@ def test_the_a16w4_routing_sort_does_not_take_over_a_pending_addend(monkeypatch)
     import aiter.fused_moe as fm
     from aiter.jit.utils import chip_info
     from aiter.moev2.segments import sort
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_moe
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+        flydsl_a16w4_moe,
+    )
     from aiter.ops.flydsl.moe_a16w4_policy import A16W4Tiles
 
     class Sorted(Exception):

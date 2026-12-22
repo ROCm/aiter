@@ -31,7 +31,7 @@ from aiter.jit.utils.build_targets import base_gfx_arch
 # gfx1250-strict a4w4 fallback on another GPU and skip it on an MI450 A0. Same
 # aliasing as aiter/ops/gemm_op_a8w8.py and aiter/ops/gemm_op_a4w4.py.
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
     current_stream_arg,
@@ -601,7 +601,7 @@ def _row_major_min_tokens():
 
 def grouped_token_edges(topk, model_dim=None, cu_num=None):
     """Transitions inside a padded-M bucket, for both call and EP replay."""
-    from .kernels.moe_fused_route_quant_scatter import (
+    from .kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         _TOKEN_MULTIDEST_BLOCKS_PER_CU,
         _TOKEN_MULTIDEST_MAX_KSPLIT,
         BLOCK_THREADS,
@@ -639,7 +639,7 @@ def _use_fused_quant_preshuffle(
     The caller sizes token-indexed buffers on the answer, so it needs it up front
     rather than letting the launch decide.
     """
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         fused_quant_preshuffle_supported,
     )
     from aiter.ops.flydsl.moe_kernels import token_multidest_eligible
@@ -654,7 +654,9 @@ def _use_fused_quant_preshuffle(
 @functools.cache
 def _get_compiled_g2l_lut(max_experts: int = 512, clear_counter: bool = True):
     """Compile and cache the single-block FlyDSL g2l-LUT builder."""
-    from aiter.ops.flydsl.kernels.moe_g2l_lut import build_moe_g2l_lut_module
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_g2l_lut import (
+        build_moe_g2l_lut_module,
+    )
 
     return build_moe_g2l_lut_module(
         clear_counter=clear_counter, max_experts=max_experts
@@ -1116,7 +1118,7 @@ def _grouped_a8w4_tdm_moe(
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
     # g2l-LUT launch), and the apre scatter zeroes the route counter after the
     # psum remap, its last reader.
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         MAX_ROUTE_BUCKETS as _ROUTE_LDS_MAX_BUCKETS,
     )
 
@@ -2578,7 +2580,7 @@ def _get_compiled_gather_reduce(
     addend_scale: float | None = None,
 ):
     """Compile and cache the one-pass MoE gather-reduce kernel."""
-    from aiter.ops.flydsl.kernels.moe_gather_reduce import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_gather_reduce import (
         build_moe_gather_reduce_module,
     )
 
@@ -2602,7 +2604,9 @@ def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
 @functools.cache
 def _get_compiled_route_maps():
     """Compile and cache the atomic route -> grouped-row map kernel."""
-    from aiter.ops.flydsl.kernels.moe_route_maps import build_moe_route_maps_module
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
+        build_moe_route_maps_module,
+    )
 
     return build_moe_route_maps_module()
 
@@ -2610,7 +2614,7 @@ def _get_compiled_route_maps():
 @functools.cache
 def _get_compiled_contiguous_psum():
     """Compile and cache the contiguous M-tile prefix-sum kernel."""
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
         build_moe_contiguous_psum_module,
     )
 
@@ -2620,7 +2624,7 @@ def _get_compiled_contiguous_psum():
 @functools.cache
 def _get_compiled_contiguous_psum_remap(packed_expert_map: bool = False):
     """Compile and cache the contiguous prefix-sum + row-remap kernel."""
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_module,
     )
 
@@ -2631,7 +2635,7 @@ def _get_compiled_contiguous_psum_remap(packed_expert_map: bool = False):
 @functools.cache
 def _get_compiled_route_psum_fused(emit_aux: bool = True):
     """Compile and cache the single-TG fused route+atomic+psum+remap kernel."""
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
         build_moe_route_psum_fused_module,
     )
 
@@ -2739,7 +2743,7 @@ def contiguous_psum(masked_m: torch.Tensor, experts: int, tile_m: int):
 @functools.cache
 def _get_compiled_contiguous_psum_remap_ep():
     """psum + remap fused with the gemm2 EP ep_rowmap build."""
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_ep_module,
     )
 
@@ -2824,7 +2828,9 @@ def contiguous_psum_remap(
             current_stream_arg(),
         )
         return starts, psum, contiguous_m_t, None
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import MAX_REMAP_EXPERTS
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
+        MAX_REMAP_EXPERTS,
+    )
 
     assert experts <= MAX_REMAP_EXPERTS, (
         f"contiguous_psum_remap holds one start per expert in LDS: "
@@ -2986,7 +2992,7 @@ def flydsl_moe_gather_reduce(
 @functools.cache
 def _get_compiled_scatter_copy(row_bytes: int):
     """Compile and cache the one-pass row scatter-copy kernel (per row width)."""
-    from aiter.ops.flydsl.kernels.moe_scatter_copy_token import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_token import (
         build_moe_scatter_copy_token_module,
     )
 
@@ -3049,7 +3055,7 @@ def flydsl_moe_scatter_copy_token(
 @functools.cache
 def _get_compiled_compact_scatter_copy(row_bytes: int):
     """Compile the compact-wire row scatter once per copied row width."""
-    from aiter.ops.flydsl.kernels.moe_scatter_copy_token import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_token import (
         build_moe_scatter_copy_compact_module,
     )
 
@@ -3059,7 +3065,7 @@ def _get_compiled_compact_scatter_copy(row_bytes: int):
 @functools.cache
 def _get_compiled_compact_scatter_copy_pair(payload_bytes: int, scale_bytes: int):
     """Compile the paired payload + scale compact scatter once per shape."""
-    from aiter.ops.flydsl.kernels.moe_scatter_copy_token import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_token import (
         build_moe_scatter_copy_compact_pair_module,
     )
 
@@ -3190,7 +3196,7 @@ def _get_compiled_scatter_preshuffle_scale(
     row_bytes: int, wmma_rep: int, scale_k_per_tile: int, gather: bool = True
 ):
     """Compile and cache the WMMA-preshuffle scale kernel (with/without gather)."""
-    from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_preshuffle_scale import (
         build_moe_scatter_copy_preshuffle_scale_module,
     )
 

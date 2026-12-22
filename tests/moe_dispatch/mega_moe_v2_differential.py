@@ -270,7 +270,7 @@ def _weights(t, net, local_experts, rank, seed, device):
 def _session(t, rank, device):
     import torch
 
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_v2
 
     pro, flash = t.NETWORKS["v4_pro"], t.NETWORKS["v41_flash"]
     epr = pro["experts"] // WORLD
@@ -574,7 +574,9 @@ def _allocations():
     requested bytes, and the bytes and count of MORI symmetric tensors."""
     import torch
 
-    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+    from aiter.ops.flydsl.kernels.moe.mega_moe import (
+        flydsl_dispatch_combine_intranode_op as op,
+    )
 
     created = []
     create = op.mori_shmem_create_tensor

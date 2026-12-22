@@ -1797,7 +1797,7 @@ def run_ep16(
                 flush=True,
             )
 
-        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+        from aiter.ops.flydsl.kernels.moe.mega_moe.v2.quant import per_1x32_mx_quant
 
         quant_mode = "fp4" if quant == "a4w4" else "fp8"
         x_fp4, x_scale = per_1x32_mx_quant(x, quant_mode=quant_mode)

@@ -248,7 +248,7 @@ def test_flydsl_stage2_a8w4_gui(inter_dim, seed):
 )
 @_SKIP_GFX950_FLYDSL
 def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.fused_moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     torch.manual_seed(123)
     torch.cuda.manual_seed(123)
@@ -424,7 +424,7 @@ def test_flydsl_v2_stage2_scatter_ldspa(token, model_dim, inter_dim, tile_n, til
     The stage-2 output of the production wrapper is also the same, and it agrees
     with an fp32 reference."""
     from aiter.fused_moe import _mxfp4_a4w4_stage2_fw
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.fused_moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     E, topk = 16, 4
     d = _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed=7)

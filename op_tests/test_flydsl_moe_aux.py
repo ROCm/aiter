@@ -37,16 +37,18 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     _grouped_a8w4_preshuffle_e8m0_scale,
 )
 from aiter.ops.flydsl.herd_topk import herd_route_psum
-from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_contiguous_psum import (
     build_moe_contiguous_psum_module,
     build_moe_contiguous_psum_remap_ep_module,
     build_moe_contiguous_psum_remap_module,
     build_moe_route_psum_fused_module,
 )
-from aiter.ops.flydsl.kernels.moe_g2l_lut import build_moe_g2l_lut_module
-from aiter.ops.flydsl.kernels.moe_gather_reduce import build_moe_gather_reduce_module
-from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
-from aiter.ops.flydsl.kernels.moe_route_maps import (
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_g2l_lut import build_moe_g2l_lut_module
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_gather_reduce import (
+    build_moe_gather_reduce_module,
+)
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_herd_route_psum import HERD_ROUTE_BLOCK
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
     DROPPED_ROUTE_ROW,
     build_moe_route_g2l_fused_module,
     build_moe_route_g2l_lds_module,
@@ -54,10 +56,10 @@ from aiter.ops.flydsl.kernels.moe_route_maps import (
     build_moe_topids_to_rows_g2l_module,
     build_moe_topids_to_rows_module,
 )
-from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_preshuffle_scale import (
     build_moe_scatter_copy_preshuffle_scale_module,
 )
-from aiter.ops.flydsl.kernels.moe_scatter_copy_token import (
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_scatter_copy_token import (
     build_moe_scatter_copy_token_module,
 )
 from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import rmsnorm_flydsl_out
@@ -735,12 +737,12 @@ def test_gather_reduce(
 def test_mega_combine_post_rmsnorm(tokens, model_dim, topk, zero_centered=False):
     """Post-GEMM2 RMSNorm followed by MegaMoE's weighted slot reduction."""
     # Deferred because these gfx1250 modules import MORI
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.combine import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.combine import (
         CHUNK_ELEMS,
         _make_combine_fused_reduce,
     )
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import _WAVE_SIZE
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.config import _WAVE_SIZE
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.stages.combine_fused import (
         _combine_tile,
     )
 

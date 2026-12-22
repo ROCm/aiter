@@ -28,7 +28,7 @@ def flydsl_moe_sorting_herd(
     block_size,
     routed_scaling_factor,
 ):
-    from .kernels.moe_sorting_herd import build_moe_sorting_herd_module
+    from .kernels.moe.moe_aux.moe_sorting_herd import build_moe_sorting_herd_module
     from .kernels.tensor_shim import _run_compiled
 
     tokens, width = ids.shape
@@ -87,7 +87,7 @@ def flydsl_moe_sorting_fwd(
     expert_mask=None,
     num_local_tokens=None,
 ):
-    from .kernels.moe_sorting_kernel import (
+    from .kernels.moe.moe_aux.moe_sorting_kernel import (
         moe_sorting_flydsl,
         moe_sorting_get_workspace_size,
     )

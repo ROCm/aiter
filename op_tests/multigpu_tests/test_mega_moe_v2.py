@@ -117,8 +117,8 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import MegaMoEV2
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     BF16_RETURN_LAYOUTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MTPRS,
@@ -128,7 +128,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     fused_layout_supported,
     small_m_cu_supported,
 )
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
     _HOT_EXPERT_MIN_ROWS,
     _fp8_rows_min_rows,
@@ -1973,8 +1973,8 @@ def _shared_in_expert(device, seed, net):
     (``shared_in(x)``: its SharedExpertInput for the rows ``x``, ``dense(s)``: its dense launches on ``s`` (group-32
     MXFP8 GEMMs on the row-major scales, clamped SiLU-mul or SwiGLU-OAI))."""
     from aiter import silu_and_mul, swiglu_and_mul
-    from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-    from aiter.ops.flydsl.kernels.mega_moe.weights import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.quant import per_1x32_mx_quant
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import (
         SharedExpertInput,
         block_major_shared_scales,
     )
@@ -2085,7 +2085,7 @@ def _shared_in_exact(moe, n):
     split is one the tiles reproduce (shared_expert.dense_gate_up_ksplit) and its down kernel unsplit; never for
     the SwiGLU-OAI tiles (unsplit, the kernel's own rounding).
     """
-    from aiter.ops.flydsl.kernels.mega_moe.shared_expert import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.shared_expert import (
         SHARED_KSPLITS,
         dense_kernel_ksplit,
     )
@@ -2253,8 +2253,8 @@ def _check_m31_full_a4w4(ctx, args):
     """Full M3.1 A4W4: every supported balanced row count of the built capacities, from the BF16 rows and from
     pack_m31_routed_fp4's (the same output), with -1 slots carrying NaN weights, against the FP4 reference plus
     the dense shared expert."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import M31_A4_CAPACITY
-    from aiter.ops.flydsl.kernels.mega_moe.weights import pack_m31_routed_fp4
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import M31_A4_CAPACITY
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import pack_m31_routed_fp4
 
     moe = ctx.moe
     make_shared, dense = _shared_in_expert(ctx.device, args.seed + 5, ctx.net)

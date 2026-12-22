@@ -283,7 +283,7 @@ def _check_onewg(gen, topk, block_size, M, case):
     ref = run_torch_moe_sorting(topk_ids, topk_weights, E, block_size)
     # record what the public unordered branch itself returns (no separate launch)
     import aiter.moev2.segments.sort as sort_mod
-    from aiter.ops.flydsl.kernels.moe_sorting_onewg import onewg_supported
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_sorting_onewg import onewg_supported
 
     calls = []
     orig = sort_mod._flydsl_moe_sorting_onewg
@@ -422,7 +422,9 @@ def test_moe_sorting_onewg():
 def test_moe_slots_shared_reduce():
     """moe_slots_shared_reduce == fp32 sequential sum of the slots then the shared expert, rounded once to bf16
     (bitwise), against a torch reference."""
-    from aiter.ops.flydsl.kernels.moe_slots_shared_reduce import moe_slots_shared_reduce
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_slots_shared_reduce import (
+        moe_slots_shared_reduce,
+    )
 
     for M, topk, H in itertools.product((1, 7, 16, 33, 128, 512), (4, 6), (2048, 6144)):
         parts = (torch.randn(M, topk, H, device="cuda") * 3).bfloat16()
@@ -440,7 +442,9 @@ def test_moe_slots_shared_reduce():
 def test_moe_slots_shared_reduce_dropped_routes():
     """With ``topk_ids``, a slot whose id is outside [0, E) adds zero (even if its row holds NaN); valid slots keep
     the unmasked kernel's bits."""
-    from aiter.ops.flydsl.kernels.moe_slots_shared_reduce import moe_slots_shared_reduce
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_slots_shared_reduce import (
+        moe_slots_shared_reduce,
+    )
 
     E = 128
     for M, topk, H in itertools.product((1, 16, 128), (4,), (2048, 6144)):

@@ -27,9 +27,9 @@ Converted wrappers to copy from:
 | Factory takes the constexprs, launcher takes runtime arguments only | `gemm_kernels.py` (`_preshuffle_launcher`), `gemm_a8w8_blockscale.py` (`_compile_gemm`) |
 | Module-level `@flyc.jit` with constexpr launch arguments | `kernels/gemm_a16w16_gfx950.py` (`bind_aot` under key `()`, the config in `specialization_key`) |
 | Constexprs bound by a cached `@flyc.jit` wrapper | `mxscale_preshuffle_kernels.py` (`_bound_gemm_exe`), `batched_gemm_a8w8_gfx950.py` |
-| Launcher built inside a wrapper and kept in its own dict | `kernels/mxmoe_dispatcher.py` (`bind_aot` with `make_exe`) |
-| Factory argument the cache cannot key (a dataclass) | `kernels/mega_moe/mega_moe_large_m.py` (`large_m_kernel_specs`: the config's knobs as tuples of (name, value) pairs) |
-| Caller keeps the function `flyc.compile` returned | `kernels/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`) |
+| Launcher built inside a wrapper and kept in its own dict | `kernels/moe/fused_moe/mxmoe_dispatcher.py` (`bind_aot` with `make_exe`) |
+| Factory argument the cache cannot key (a dataclass) | `kernels/moe/mega_moe/v2/mega_moe_large_m.py` (`large_m_kernel_specs`: the config's knobs as tuples of (name, value) pairs) |
+| Caller keeps the function `flyc.compile` returned | `kernels/moe/mega_moe/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`) |
 
 ## The one rule
 

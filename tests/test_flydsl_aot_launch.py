@@ -39,9 +39,9 @@ ROOT = Path(__file__).resolve().parents[1]
 QUANTS = ("no", "per_tensor")
 CACHES = (
     "aiter.ops.flydsl.fused_moe_gfx942:_get_compiled_kernel.aot_cache",
-    "aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.moe_reduce:_SORTED_SUM_AOT_CACHE",
-    "aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.quant:_ABSMAX_AOT_CACHE",
-    "aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.quant:_QUANT_AOT_CACHE",
+    "aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.moe_reduce:_SORTED_SUM_AOT_CACHE",
+    "aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.quant:_ABSMAX_AOT_CACHE",
+    "aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.quant:_QUANT_AOT_CACHE",
 )
 
 
@@ -785,7 +785,7 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
     path again, and what that returns is not kept."""
     import torch
 
-    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import common
 
     calls, compiles = [], []
     exe, tensor = _Launcher(), torch.zeros(4)
@@ -824,7 +824,7 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
     import torch
 
     from aiter.ops.flydsl import fused_moe_gfx942
-    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import quant
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import quant
 
     made = []
     monkeypatch.setattr(fused_moe_gfx942, "_ones", lambda *key: made.append(key) or key)
@@ -1727,7 +1727,7 @@ def child():
 
     from aiter.aot.flydsl.aot_cache import _JitKernel
     from aiter.ops.flydsl.fused_moe_gfx942 import Config
-    from aiter.ops.flydsl.kernels.moe_gemm_2stage import gfx9_fp8
+    from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage import gfx9_fp8
 
     # The GEMM launchers launch lazily: a hit never builds one.
     factories = 0

@@ -628,7 +628,7 @@ def _flydsl_moe_sorting_onewg(topk_ids, topk_weights, num_experts, block_size):
 
     The order of the (token, slot) pairs inside one expert is unspecified; see ``moe_sorting(unordered=True)``.
     """
-    from aiter.ops.flydsl.kernels.moe_sorting_onewg import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_sorting_onewg import (
         moe_sorting_onewg,
         onewg_supported,
     )

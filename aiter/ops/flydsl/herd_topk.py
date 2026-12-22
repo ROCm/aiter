@@ -6,7 +6,10 @@
 import torch
 
 from .kernels.herd_topk import build_herd_finalize_module
-from .kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK, build_herd_route_psum_module
+from .kernels.moe.moe_aux.moe_herd_route_psum import (
+    HERD_ROUTE_BLOCK,
+    build_herd_route_psum_module,
+)
 from .kernels.tensor_shim import (
     _run_compiled,
     current_stream_arg,

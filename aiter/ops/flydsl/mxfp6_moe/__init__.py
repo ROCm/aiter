@@ -3,7 +3,7 @@
 
 """FlyDSL MXFP6 MoE (gfx950): the op (op), its launch wrappers (kernels), the host
 policy that picks its kernels (policy) and the MX quantization of its operands (quant).
-The kernels themselves are in aiter.ops.flydsl.kernels.mxfp6_moe."""
+The kernels themselves are in aiter.ops.flydsl.kernels.moe.fused_moe.mxfp6_moe."""
 
 from .op import (
     SUPPORTED_GFX,

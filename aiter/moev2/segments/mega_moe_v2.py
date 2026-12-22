@@ -3,7 +3,7 @@
 """Segment `mega_moe_v2`: `MegaMoEV2` (gfx950, EP), the whole layer from dispatch to
 combine in one segment.
 
-The kernels stay in `aiter.ops.flydsl.kernels.mega_moe`: one `MegaMoEV2` instance (its
+The kernels stay in `aiter.ops.flydsl.kernels.moe.mega_moe.v2`: one `MegaMoEV2` instance (its
 MORI symmetric-heap buffers, bundle plan and routes) per structure, owned by the
 segment, which adopts it or creates it at `prepare`. A call takes one of the instance's
 fused routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
@@ -36,13 +36,13 @@ from .mxfp4 import mxfp4
 
 
 def _mega():
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_v2
 
     return mega_moe_v2
 
 
 def _config():
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_config
 
     return mega_moe_config
 
@@ -145,7 +145,9 @@ def _counting_shmem(device, created: list):
     appended to `created`; peer addresses are the local ones, barriers do nothing."""
     import mori.shmem as ms
 
-    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+    from aiter.ops.flydsl.kernels.moe.mega_moe import (
+        flydsl_dispatch_combine_intranode_op as op,
+    )
 
     def create_tensor(shape, dtype):
         tensor = torch.empty(shape, dtype=dtype, device=device)

@@ -38,7 +38,7 @@ except Exception as e:  # noqa: BLE001
     _IMPORT_ERR = e
 
 try:
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.stages.dispatch_compact import (
         _compact_gemm_align_m,
     )
 except Exception:  # noqa: BLE001

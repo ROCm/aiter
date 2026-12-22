@@ -47,7 +47,7 @@ def compile_flydsl_fhmoe_stage1(
     clamp_shared: bool = True,
 ):
     """Compile the heterogeneous stage1 kernel."""
-    from .kernels.fhmoe import compile_mixed_fhmoe_gemm1
+    from .kernels.moe.fused_moe.fhmoe import compile_mixed_fhmoe_gemm1
     from .moe_common import GateMode
 
     if b_dtype not in ("fp4", "fp8"):
@@ -117,7 +117,7 @@ def compile_flydsl_fhmoe_stage2(
     use_global_a: bool = True,
 ):
     """Compile the heterogeneous stage2 kernel."""
-    from .kernels.fhmoe import compile_mixed_fhmoe_gemm2
+    from .kernels.moe.fused_moe.fhmoe import compile_mixed_fhmoe_gemm2
 
     if b_dtype not in ("fp4", "fp8"):
         raise ValueError(

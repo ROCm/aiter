@@ -20,8 +20,8 @@ import pytest
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 
-import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+import aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config as cfg
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
@@ -325,7 +325,7 @@ def test_knob_defaults_off():
 def test_direct_fixed_slot(mtpr):
     """The small-input kernel dispatches the draft layout into fixed slots, as the 48-expert one: any 1..256 experts a
     rank with a capacity of every source row."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
         _use_direct_fixed_slot,
     )
 

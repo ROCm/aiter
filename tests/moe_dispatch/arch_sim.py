@@ -202,7 +202,7 @@ def simulated_arch(name):
     import aiter.fused_moe as fm
     from aiter.jit.utils import chip_info
     from aiter.moev2 import paths
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import recipe as _mega_recipe
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import recipe as _mega_recipe
     from aiter.utility import dtypes
 
     # Built-in paths bind chip-info helpers at import time. Load them before the module

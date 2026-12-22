@@ -194,7 +194,7 @@ class _Ctx:
         )
 
     def recipe(self, **fields):
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import (
             ExpertComputeConfig,
             MegaMoERecipe,
         )
@@ -210,7 +210,7 @@ class _Ctx:
         )
 
     def geometry(self):
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGeometry
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import MegaMoEGeometry
 
         return MegaMoEGeometry(
             rank=self.rank,
@@ -223,7 +223,7 @@ class _Ctx:
         )
 
     def build(self, communicator=None, **fields):
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import MegaMoEGfx1250
 
         return MegaMoEGfx1250.from_recipe(
             self.recipe(**fields),
@@ -234,7 +234,7 @@ class _Ctx:
     def build_legacy(self, communicator=None, **overrides):
         """The deprecated keyword constructor; its warning is the caller's to
         check."""
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import MegaMoEGfx1250
 
         kw = {
             "communicator": self.comm if communicator is None else communicator,
@@ -353,7 +353,7 @@ def _check_unwind(ctx):
 
 def _check_zero_copy(ctx):
     """With mori's combine, fused_moe writes its rows straight into comb_inp."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as mm
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import mega_moe as mm
 
     mega = ctx.build(combine="mori")
     seen = {}
@@ -552,7 +552,7 @@ def _check_m_tile(ctx):
 
 def _check_vmm_bound(ctx):
     """required_vmm_bytes is the arena's allocation as cco rounds it."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import MegaMoEGfx1250
 
     granularity = 2 << 20
     for label, *pairing in PAIRINGS:

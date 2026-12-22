@@ -38,7 +38,7 @@ def _get_compiled_mxfp4_gemm1_port(
     bf16_act_quant=False,
     unsorted_topk=0,
 ):
-    from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
+    from .kernels.moe.fused_moe.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
     return compile_gemm1_a4w4_port(
         BM,
@@ -275,7 +275,7 @@ def flydsl_mxfp4_gemm1(
         native_scale_layout=native_scale_layout,
         k_wave=k_wave,
     )
-    from .kernels.mxfp4_gemm1 import gemm1_grid
+    from .kernels.moe.fused_moe.mxfp4_gemm1 import gemm1_grid
 
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()

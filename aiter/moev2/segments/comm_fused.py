@@ -102,7 +102,7 @@ def runner_config(params, shape, m: int):
 
 def runner_label(config) -> str:
     """The runner's kernel name (`config_name`), for plans and logs."""
-    from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4.config import (
         PipelineConfig,
     )
 

@@ -41,7 +41,7 @@ from aiter.ops.flydsl.comm_fused_moe_host import (
     create_runner,
     get_gpu_model,
 )
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4.config import (
     DirectConfig,
     MegakernelConfig,
     PipelineConfig,

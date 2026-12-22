@@ -622,7 +622,7 @@ _MAX_LDS_BYTES = 160 * 1024
 def _gemm1_lds_bytes(tile_m: int, tile_n: int, tile_k: int, k_wave: int) -> int:
     """LDS bytes ``compile_gemm1_a16w4_port`` allocates for this tile config.
 
-    Mirrors the ``lds_bytes`` computation in :mod:`kernels.moe_2stage_a16wmix.gemm1`:
+    Mirrors the ``lds_bytes`` computation in :mod:`kernels.moe.fused_moe.moe_2stage_a16wmix.gemm1`:
     a per-k-wave double-buffered ``BM x TILE_K`` bf16 A tile, and (``k_wave>1``) a
     slice-K reduce scratch that overlays it. ``K`` is not known here, so the A tile
     assumes the 2-stage (pipelined) case -- true for every real ``model_dim``.
@@ -990,7 +990,9 @@ def compile_flydsl_moe_stage1(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
-        from .kernels.moe_2stage_a16wmix.gemm1 import compile_gemm1_a16w4_port
+        from .kernels.moe.fused_moe.moe_2stage_a16wmix.gemm1 import (
+            compile_gemm1_a16w4_port,
+        )
 
         return compile_gemm1_a16w4_port(
             BM=tile_m,
@@ -1013,7 +1015,10 @@ def compile_flydsl_moe_stage1(
             rocm_arch=str(get_rocm_arch()),
         )
     if b_dtype in ("fp4", "fp8"):
-        from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
+        from .kernels.moe.fused_moe.mixed_moe_gemm_2stage import (
+            GateMode,
+            compile_mixed_moe_gemm1,
+        )
 
         return compile_mixed_moe_gemm1(
             model_dim=model_dim,
@@ -1081,7 +1086,9 @@ def compile_flydsl_moe_stage2(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
-        from .kernels.moe_2stage_a16wmix.gemm2 import compile_gemm2_a16w4_port
+        from .kernels.moe.fused_moe.moe_2stage_a16wmix.gemm2 import (
+            compile_gemm2_a16w4_port,
+        )
 
         return compile_gemm2_a16w4_port(
             BM=tile_m,
@@ -1101,7 +1108,7 @@ def compile_flydsl_moe_stage2(
             topk=topk,
         )
     if b_dtype in ("fp4", "fp8"):
-        from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
+        from .kernels.moe.fused_moe.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
 
         return compile_mixed_moe_gemm2(
             model_dim=model_dim,
@@ -1403,7 +1410,7 @@ def _run_moe_reduction(
         torch.sum(target.view(token_num, topk, model_dim), dim=1, out=out)
         return
 
-    from .kernels.moe_reduce import compile_moe_reduction
+    from .kernels.moe.moe_aux.moe_reduce import compile_moe_reduction
 
     # fp8 route-out: X is a flat uint8 [rows, model_dim + model_dim/8] buffer,
     # reduced (fp8 * e8m0) -> out.dtype. Dense dtypes reduce the contiguous
@@ -1904,7 +1911,9 @@ def _flydsl_moe_stage1_impl(
             f"stage-1 kernels, not a_dtype={a_dtype} b_dtype={b_dtype}"
         )
     if _is_a16w_port:
-        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm1
+        from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+            flydsl_a16w4_gemm1,
+        )
 
         _act = "situv2" if act in ("situv2", "situ") else act
         sorted_size = int(sorted_expert_ids.shape[0]) * int(tile_m)
@@ -1972,7 +1981,7 @@ def _flydsl_moe_stage1_impl(
                     "(in_dtype='a8w4_gfx942'), got a kernel for another arch"
                 )
         else:
-            from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+            from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
                 flydsl_a8w4_gemm1_gfx942,
             )
 
@@ -2521,7 +2530,9 @@ def _flydsl_moe_stage2_impl(
         # come from the kernelName (like
         # a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
         # (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) + (E,G//2,N,2) bf16 scale.
-        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
+        from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+            flydsl_a16w4_gemm2,
+        )
 
         E = w2.shape[0]
         model_dim = w2.shape[1]
@@ -2943,7 +2954,7 @@ def _get_compiled_fused_route_quant_scatter(
     weight_dtype: str = "bf16",
 ):
     """Compile and cache the fused route+quant+scatter+preshuffle kernel."""
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_fused_route_quant_scatter_module,
     )
 
@@ -2968,7 +2979,7 @@ def _get_compiled_fused_route_quant_scatter_st_ksplit(
     use_expert_row_base: bool = True,
     max_m: int = 0,
 ):
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_fused_route_quant_scatter_st_ksplit_module,
     )
 
@@ -2984,7 +2995,9 @@ def _get_compiled_fused_route_quant_scatter_st_ksplit(
 
 @functools.cache
 def _get_compiled_topids_to_rows():
-    from aiter.ops.flydsl.kernels.moe_route_maps import build_moe_topids_to_rows_module
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
+        build_moe_topids_to_rows_module,
+    )
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_topids_to_rows_module.lazy()
@@ -2992,7 +3005,7 @@ def _get_compiled_topids_to_rows():
 
 @functools.lru_cache(maxsize=128)
 def _get_compiled_topids_to_rows_lds(n_buckets: int):
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         build_moe_topids_to_rows_lds_module,
     )
 
@@ -3002,7 +3015,7 @@ def _get_compiled_topids_to_rows_lds(n_buckets: int):
 
 @functools.cache
 def _get_compiled_topids_to_rows_g2l(weight_dtype: str):
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         build_moe_topids_to_rows_g2l_module,
     )
 
@@ -3011,7 +3024,7 @@ def _get_compiled_topids_to_rows_g2l(weight_dtype: str):
 
 @functools.cache
 def _get_compiled_route_g2l_fused(weight_dtype: str):
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         build_moe_route_g2l_fused_module,
     )
 
@@ -3020,7 +3033,7 @@ def _get_compiled_route_g2l_fused(weight_dtype: str):
 
 @functools.cache
 def _get_compiled_route_g2l_lds(weight_dtype: str, direct_mask: bool = False):
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
         build_moe_route_g2l_lds_module,
     )
 
@@ -3133,7 +3146,9 @@ def flydsl_moe_topids_to_rows(
         # LDS two-level atomic reduction folds the per-route device atomics (which
         # serialize on bucket 0 under EP drops) into one per non-empty bucket per
         # block; plain device-atomic fallback for large E or when disabled.
-        from aiter.ops.flydsl.kernels.moe_route_maps import MAX_ROUTE_BUCKETS
+        from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
+            MAX_ROUTE_BUCKETS,
+        )
 
         _use_lds_reduce = (
             os.environ.get("AITER_FLYDSL_ROUTE_G2L_LDS", "1") in ("1", "true", "True")
@@ -3202,7 +3217,7 @@ def flydsl_moe_topids_to_rows(
     else:
         from aiter.jit.utils.build_targets import is_gfx1250_family
         from aiter.jit.utils.chip_info import get_gfx_runtime
-        from aiter.ops.flydsl.kernels.moe_route_maps import (
+        from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import (
             MAX_TP_ROUTE_BUCKETS,
             tp_route_min_routes,
         )
@@ -3475,7 +3490,7 @@ def _get_compiled_fused_route_psum_quant_scatter(
     src_scale_bytes_per_row: int = 0,
 ):
     """Compile and cache the fully-fused route+psum+quant+scatter kernel."""
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_fused_route_psum_quant_scatter_module,
     )
 
@@ -3695,7 +3710,7 @@ def _get_compiled_fused_quant_preshuffle(
     situ_beta: float = 1.0,
     situ_linear_beta: float = 1.0,
 ):
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_module,
     )
 
@@ -3744,7 +3759,7 @@ def _get_compiled_token_multidest_compact_quant(
     tdm_hidden_chunks: int = 4,
 ):
     """Compile and cache the compact-scale quant kernel (first of the pair)."""
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_token_multidest_compact_quant_module,
     )
 
@@ -3767,7 +3782,7 @@ def _get_compiled_token_multidest_quant(
     tdm_hidden_chunks: int = 4,
     ksplit: int = 1,
 ):
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_token_multidest_quant_module,
     )
 
@@ -3787,7 +3802,7 @@ def _get_compiled_apre_quant(
     feat_dim: int,
     wmma_rep: int,
 ):
-    from aiter.ops.flydsl.kernels.moe_apreshuffled_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_apreshuffled_quant_scatter import (
         build_moe_apre_quant_module,
     )
 
@@ -3804,7 +3819,7 @@ def _get_compiled_apre_scatter(
     wmma_rep: int,
     src_scale_stride_bytes: int = 0,
 ):
-    from aiter.ops.flydsl.kernels.moe_apreshuffled_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_apreshuffled_quant_scatter import (
         build_moe_apre_scatter_module,
     )
 
@@ -3830,7 +3845,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
 ):
-    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_route_ksplit_module,
     )
 
@@ -4004,7 +4019,7 @@ def flydsl_moe_fused_quant_preshuffle(
     if prequantized and quant_mode == "fp4":
         feat_dim *= 2
     if payload_preshuffled:
-        from aiter.ops.flydsl.kernels.moe_apreshuffled_quant_scatter import (
+        from aiter.ops.flydsl.kernels.moe.moe_aux.moe_apreshuffled_quant_scatter import (
             validate_apre_k,
         )
 
@@ -4094,7 +4109,7 @@ def flydsl_moe_fused_quant_preshuffle(
             in ("1", "true", "True")
         )
         if use_token_multidest and row_to_token is not None:
-            from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+            from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
                 token_multidest_tdm_chunks,
             )
 
@@ -4120,7 +4135,7 @@ def flydsl_moe_fused_quant_preshuffle(
             )
             return out_payload, out_scale
         if use_token_multidest:
-            from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+            from aiter.ops.flydsl.kernels.moe.moe_aux.moe_fused_route_quant_scatter import (
                 token_multidest_ksplit,
                 token_multidest_tdm_chunks,
             )

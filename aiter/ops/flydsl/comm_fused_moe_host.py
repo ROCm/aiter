@@ -23,18 +23,18 @@ import torch.distributed._symmetric_memory as symm_mem
 from aiter.dist.device_communicators.rocm_version import get_rocm_version
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4 import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4 import (
     direct,
     megakernel,
     producer,
     window,
 )
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.collectives import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4.collectives import (
     FLAT_VA_RANK_STRIDE,
     compile_epoch_barrier,
     compile_epoch_barrier_pair,
 )
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4.config import (
     DIRECT_GRID_CAP,
     SLOTS,
     DirectConfig,
