@@ -98,6 +98,16 @@ candidate_kernels_dict = {
     16:  KernelInstance(256,     1,   128,   128,    64,    64,   128,  16,  16,  32,   32,    1,    1,     [ 8, 32, 1],     [ 8, 32, 1],           1,           1,                   [1, 32, 1,  8],             [8],     "Intrawave",                  1,),
     17:  KernelInstance(256,     1,   128,   128,    64,   128,   256,  16,  16,  32,   32,    2,    1,     [16, 16, 1],     [16, 16, 1],           1,           1,                   [1, 32, 1,  8],             [8],     "Intrawave",                  1,),
     18:  KernelInstance(256,     1,   128,   128,    64,    64,   256,  16,  16,  32,   32,    1,    1,     [16, 16, 1],     [16, 16, 1],           1,           1,                   [1, 32, 1,  8],             [8],     "Intrawave",                  1,),
+    # Narrow output tiles expose more workgroups without adding K partitions.
+    # The deeper K tiles also cover unsplit winners on gfx942.
+    19:  KernelInstance(256,     1,   128,   128,    16,    64,   512,  16,  16,  16,   16,    1,    1,     [16, 16, 1],     [16, 16, 1],           1,           1,                   [1, 16, 1, 16],             [4],     "Intrawave",                  1,),
+    20:  KernelInstance( 64,     1,   128,   128,    16,    16,   256,  16,  16,  16,   16,    1,    1,     [ 4, 16, 1],     [ 4, 16, 1],           1,           1,                   [1, 16, 1,  4],             [4],     "Intrawave",                  1,),
+    21:  KernelInstance( 64,     1,   128,   128,    16,    16,   512,  16,  16,  16,   16,    1,    1,     [ 4, 16, 1],     [ 4, 16, 1],           1,           1,                   [1, 16, 1,  4],             [4],     "Intrawave",                  1,),
+    22:  KernelInstance(128,     1,   128,   128,    32,    16,   512,  16,  16,  16,   16,    1,    1,     [ 8, 16, 1],     [ 8, 16, 1],           1,           1,                   [1, 32, 1,  4],             [4],     "Intrawave",                  1,),
+    23:  KernelInstance(256,     1,   128,   128,    32,    32,   256,  16,  16,  16,   16,    1,    1,     [16, 16, 1],     [16, 16, 1],           1,           1,                   [1, 32, 1,  8],             [4],     "Intrawave",                  1,),
+    # Small M, N=256: one or two waves per workgroup increase grid coverage.
+    24:  KernelInstance( 64,     1,   128,   128,    16,    16,   128,  16,  16,  16,   16,    1,    1,     [ 4, 16, 1],     [ 4, 16, 1],           1,           1,                   [1, 16, 1,  4],             [4],     "Intrawave",                  3,),
+    25:  KernelInstance(128,     1,   128,   128,    16,    32,   256,  16,  16,  16,   16,    1,    1,     [ 8, 16, 1],     [16,  8, 1],           1,           1,                   [1, 16, 1,  8],             [4],     "Intrawave",                  1,),
 }
 
 
