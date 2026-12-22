@@ -305,7 +305,7 @@ class TestSkinnySmallMRowOperandLayout(unittest.TestCase):
             A = torch.zeros(M, K, dtype=bf16)
             W = torch.zeros(N, K, dtype=bf16)
 
-            def offset(elems):
+            def offset(elems, N=N):
                 return torch.zeros(M * N + elems, dtype=bf16)[elems:].view(M, N)
 
             cases = {
