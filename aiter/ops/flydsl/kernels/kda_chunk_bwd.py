@@ -1544,6 +1544,7 @@ def compile_wy_dqkg_mfma(
     h_dtype: torch.dtype,
     varlen: bool = False,
     bounded: bool = False,
+    mid_dtype: torch.dtype = torch.float32,
 ):
     """``compile_wy_dqkg`` with every contraction on 16x16x32 bf16 MFMA.
 
@@ -1564,6 +1565,7 @@ def compile_wy_dqkg_mfma(
     VN = _num(v_dtype)
     BN = _num(beta_dtype)
     AN = _num(a_dtype)
+    MN = _num(mid_dtype)  # dq / dk handed to intra
     HN = _num(h_dtype)
     BF = fx.BFloat16
     # 512 threads (8 waves): one workgroup per CU (157952 B LDS) still runs two
@@ -1992,7 +1994,7 @@ def compile_wy_dqkg_mfma(
             # dq is final here: store it now (in flight under the dA products)
             # and keep only q * dq for dg.
             if rv:
-                _stv(_view3(dq, hk, BT, H * K, K, fx.Float32), r, c0, b_dq, fx.Float32)
+                _stv(_view3(dq, hk, BT, H * K, K, MN), r, c0, b_dq, MN)
             qdq = [_sel(rv, q_row[e], _zero()) * b_dq[e] for e in range(CPT)]
             # Next item's staging loads, in flight from here through dAkk.
             pf_next = fetch(wi + NP)
@@ -2031,7 +2033,7 @@ def compile_wy_dqkg_mfma(
                 db_r = db_r + dkgb[e] * kg_r[e]
                 o_dk.append(b_dk[e] + dkgb[e] * gexp[e] * beta_r)
             if rv:
-                _stv(_view3(dk, hk, BT, H * K, K, fx.Float32), r, c0, o_dk, fx.Float32)
+                _stv(_view3(dk, hk, BT, H * K, K, MN), r, c0, o_dk, MN)
 
             is_last = r == last
             o_dg = []
@@ -3574,6 +3576,7 @@ def compile_intra_mfma(
     varlen: bool = False,
     safe_gate: bool = False,
     bounded: bool = False,
+    mid_dtype: torch.dtype = torch.float32,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -3590,6 +3593,7 @@ def compile_intra_mfma(
     RBN = _num(raw_beta_dtype)
     OKN = _num(out_k_dtype)
     OBN = _num(out_beta_dtype)
+    MN = _num(mid_dtype)  # dq / dk in
     assert varlen or not bounded
     EPS = 1e-6
     # 512 threads (8 waves, 2 per SIMD) with one workgroup per CU (134 KB LDS):
@@ -3761,7 +3765,7 @@ def compile_intra_mfma(
 
             # The epilogue's row inputs are issued up front: their latency hides
             # behind the sub-chunk products instead of stalling the tail.
-            dq_row = row_in(dq, f32)
+            dq_row = row_in(dq, MN)
             if const_expr(l2norm_qk):
                 qr_row = row_in(q_raw, RKN)
 
@@ -3996,7 +4000,7 @@ def compile_intra_mfma(
                 stg(_flat(db2, hb), r * H, db_r, OBN)
 
             # dk / dg / k_raw rows load under off_upper's products.
-            dk_row = row_in(dk, f32)
+            dk_row = row_in(dk, MN)
             dg_row = row_in(dg, f32)
             if const_expr(l2norm_qk):
                 kr_row = row_in(k_raw, RKN)

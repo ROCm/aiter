@@ -78,6 +78,7 @@ _CHECK = os.environ.get("AITER_KDA_FLYDSL_CHECK", "0") == "1"
 # AITER_KDA_FLYDSL_MFMA=0 selects the fp32-FMA stage kernels instead of their
 # MFMA versions (A/B and bisection aid).
 _MFMA = os.environ.get("AITER_KDA_FLYDSL_MFMA", "1") == "1"
+_MID_BF16 = os.environ.get("AITER_KDA_BWD_MID_BF16", "1") == "1"
 # AITER_KDA_FLYDSL_PROFILE=1 times every stage with CUDA events and logs it.
 _PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
 
@@ -1126,8 +1127,15 @@ def chunk_kda_bwd_flydsl_full(
             specialization_key=dev.index,
         )
 
-    dq = alloc(B, T, H, K, **f32)
-    dk = alloc(B, T, H, K, **f32)
+    # MFMA path: wy_dqkg hands dq / dk to intra in bf16, halving that traffic
+    # (AITER_KDA_BWD_MID_BF16=0 keeps fp32). intra adds them to its fp32 sums;
+    # dg is a sum of large cancelling terms and stays fp32.
+    mid = {
+        "device": dev,
+        "dtype": torch.bfloat16 if (_MID_BF16 and _MFMA) else torch.float32,
+    }
+    dq = alloc(B, T, H, K, **mid)
+    dk = alloc(B, T, H, K, **mid)
     dg = alloc(B, T, H, K, **f32)
     dv = alloc(v.shape, device=dev, dtype=v.dtype)
     db = alloc(B, T, H, **f32)
@@ -1135,7 +1143,15 @@ def chunk_kda_bwd_flydsl_full(
     _run_compiled(
         (
             compile_wy_dqkg_mfma(
-                H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen, bnd
+                H,
+                qn.dtype,
+                v.dtype,
+                bn.dtype,
+                Akk.dtype,
+                h.dtype,
+                varlen,
+                bnd,
+                mid_dtype=dq.dtype,
             )
             if _MFMA
             else compile_wy_dqkg(
@@ -1191,7 +1207,7 @@ def chunk_kda_bwd_flydsl_full(
         # The bounded (safe) gate lets the MFMA kernel put the diagonal
         # sub-chunk blocks on MFMA too, pivoted on the sub-chunk midpoint.
         (
-            compile_intra_mfma(*intra_args, bool(safe_gate), bnd)
+            compile_intra_mfma(*intra_args, bool(safe_gate), bnd, mid_dtype=dq.dtype)
             if _MFMA
             else compile_intra(*intra_args)
         ),
