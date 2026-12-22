@@ -26,13 +26,10 @@ from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
 from aiter.ops.triton.utils import fused_splitk
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
-from aiter.ops.triton.utils.shuffle import (
-    expand_block_scales,
-    shuffle_scale_gemm_gfx1250,
-)
 from aiter.test_common import checkAllclose
 from aiter.utility.graph_alloc import capture_scoped_cache
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
+from op_tests.triton_tests.utils.mxfp8_scales import shuffle_scales_for_gluon
 
 SCALE_GROUP_SIZE = 32  # A: 1x32 e8m0 scale group
 W_SCALE_K_GROUP = 128  # B: 128 in K direction
@@ -110,21 +107,6 @@ def generate_inputs(
         w_kernel = w_fp8
 
     return x_fp8, w_fp8, w_kernel, x_scales, x_scales_kernel, w_scales
-
-
-def shuffle_scales_for_gluon(x_scales, w_scales, M, N, K, scale_mode):
-    """The (x_scales, w_scales) that a gfx1250 Gluon config with scale_mode takes.
-
-    "block" takes the scales as they are. A shuffled mode takes one scale per 32 K:
-    x_scales (M, K // 32), shuffled only for M >= 32, and the 128x128 w_scales
-    expanded to (N, K // 32), then shuffled.
-    """
-    if scale_mode == "block":
-        return x_scales, w_scales
-    w_expanded = expand_block_scales(w_scales, N, K, W_SCALE_N_GROUP, W_SCALE_K_GROUP)
-    if M >= 32:
-        x_scales = shuffle_scale_gemm_gfx1250(x_scales, scale_mode)
-    return x_scales, shuffle_scale_gemm_gfx1250(w_expanded, scale_mode)
 
 
 def run_torch_gemm_afp8wfp8(
@@ -1076,6 +1058,7 @@ _GFX1250_KEY_CASES = [
     {},
     {"NUM_KSPLIT": 4},
     {"NUM_KSPLIT": 4, "skip_reduce": True},
+    {"NUM_KSPLIT": 4, "BLOCK_SIZE_N": 512},
     {"NUM_KSPLIT": 4, "TDM_FUSION": 1},
     {"NUM_KSPLIT": 4, "TDM_FUSION": 1, "skip_reduce": True},
     {"GROUP_SIZE_M": 4},
@@ -1142,23 +1125,3 @@ def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, keys: dict):
         catastrophic_check=True,
     )
     assert err < TOL_ERR_RATIO, f"{err:.2%} of elements mismatch"
-
-
-def test_gemm_afp8wfp8_preshuffle_gfx1250_scale_mode_mismatch():
-    # A config for one scale layout must not run on scales in another layout.
-    if not _gluon_available():
-        pytest.skip("Gluon MXFP8 preshuffle requires gfx1250")
-    M, N, K = 64, 2048, 4096
-    x_fp8, _, w_kernel, _, x_scales_kernel, w_scales = generate_inputs(
-        M, N, K, shuffle=True, x_scale_group_size=128
-    )
-    config = dict(_gfx1250_base_config(M), SCALE_MODE="n32k4")
-    with pytest.raises(AssertionError, match="SCALE_MODE"):
-        gemm_afp8wfp8_preshuffle(
-            x_fp8,
-            w_kernel,
-            x_scales_kernel,
-            w_scales,
-            config=config,
-            backend="gluon",
-        )

@@ -40,9 +40,7 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
-from op_tests.triton_tests.gemm.basic.test_gemm_afp8wfp8 import (
-    shuffle_scales_for_gluon,
-)
+from op_tests.triton_tests.utils.mxfp8_scales import shuffle_scales_for_gluon
 
 DTYPE_MAP = {
     "bf16": torch.bfloat16,

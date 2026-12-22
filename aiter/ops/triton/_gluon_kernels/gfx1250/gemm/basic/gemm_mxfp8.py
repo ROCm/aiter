@@ -8,6 +8,7 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+    create_tdm_store_layout,
     depreshuffle_b,
     depreshuffle_scales,
     enable_b2b_wmma,
@@ -860,9 +861,9 @@ def gemm_mxfp8_preshuffle_gfx1250(
 
     acc = gl.amd.gfx1250.wmma_scaled(cur_a, cur_as, "e4m3", cur_b, cur_bs, "e4m3", acc)
 
-    # With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N) slab of the partial tiles. The
-    # padding interval of the TDM store is the row of the per-CTA tile.
-    tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N // CTAS_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0], cga_c
+    # With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N) slab of the partial tiles.
+    c_elem_bits: gl.constexpr = c_ptr.type.element_ty.primitive_bitwidth
+    tdm_shared_c: gl.constexpr = create_tdm_store_layout(
+        BLOCK_SIZE_M, BLOCK_SIZE_N, CTAS_N, cga_c, c_elem_bits
     )
     store_c_tile(acc, c_ptr + pid_k * stride_ck, M, N, stride_cm, stride_cn, pid_m, pid_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, tdm_shared_c, coalesced_store_layout)  # fmt: skip
