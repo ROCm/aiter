@@ -29,6 +29,7 @@ try:
         aligned_destination,
         aligned_payload,
         check_disjoint,
+        check_fused_aliasing,
         eligible_payload_bytes,
         is_aligned,
         probe_peer_topology,
@@ -47,6 +48,7 @@ except Exception:  # noqa: BLE001
     aligned_destination = None
     aligned_payload = None
     check_disjoint = None
+    check_fused_aliasing = None
     check_groups = None
     eligible_payload_bytes = None
     is_aligned = None
@@ -753,14 +755,18 @@ class FlyDSLAllReduceRMSNorm:
         return True
 
     def should_fly_fused_ar_rms(self, inp, residual, weight) -> bool:
-        """Whether this path can and should handle this call. Never raises."""
+        """Whether this path can and should handle this call. Never raises.
+
+        Not by the operands' addresses, so every rank decides the same, and
+        every rank reaches the vote of a width's first call (``_prepare``):
+        :meth:`fly_fused_ar_rms` copies an unaligned operand."""
         if self.disabled:
             return False
         for t in (inp, residual, weight):
             if not isinstance(t, torch.Tensor) or t.dtype is not torch.bfloat16:
                 return False
             # Strictly contiguous: the engines reject weakly-contiguous views.
-            if not t.is_contiguous() or t.data_ptr() % 16:
+            if not t.is_contiguous():
                 return False
             if t.device.index != self.device.index:
                 return False
@@ -786,7 +792,9 @@ class FlyDSLAllReduceRMSNorm:
     def fly_fused_ar_rms(self, inp, residual, weight, eps, *, out=None, res_out=None):
         """``(out, residual_out)``. Only call when the predicate said yes.
 
-        *out*/*res_out* are for callers that already own the destinations.
+        *out*/*res_out* are for callers that already own the destinations. The
+        engines take 16-byte-aligned tensors: an unaligned operand is copied,
+        and an unaligned destination is written through an aligned one.
         """
         nbytes = inp.numel() * inp.element_size()
         family = self.family_for(nbytes)
@@ -799,10 +807,40 @@ class FlyDSLAllReduceRMSNorm:
                 f"{self._tag}: {family} at hidden={hidden} failed to build on "
                 "at least one rank. The failing rank logged the cause."
             )
+        if all(map(is_aligned, (inp, residual, weight, out, res_out))):
+            return eng.allreduce_rmsnorm(
+                inp, residual, weight, eps, out=out, residual_out=res_out
+            )
+        # The engine checks what it gets: a copy of each unaligned input and a
+        # fresh tensor for each unaligned destination, else the caller's tensor.
+        # These never overlap, and they can be contiguous where the caller's
+        # tensors are not: check the caller's tensors here, as the engine does
+        # on aligned ranks.
+        check_fused_aliasing(inp, residual, out, res_out, nbytes)
+        for name, t in (
+            ("inp", inp),
+            ("residual_in", residual),
+            ("weight", weight),
+            ("out", out),
+            ("residual_out", res_out),
+        ):
+            if t is not None and not t.is_contiguous():
+                raise ValueError(f"{name} must be contiguous")
+        dst = [aligned_destination(t) for t in (out, res_out)]
         got = eng.allreduce_rmsnorm(
-            inp, residual, weight, eps, out=out, residual_out=res_out
+            aligned_payload(inp),
+            aligned_payload(residual),
+            aligned_payload(weight),
+            eps,
+            out=dst[0],
+            residual_out=dst[1],
         )
-        return got
+        for mine, d in zip((out, res_out), dst):
+            if mine is not None and d is not mine:
+                mine.copy_(d)
+        return tuple(
+            g if mine is None else mine for mine, g in zip((out, res_out), got)
+        )
 
     def close(self):
         for eng in self._engines.values():

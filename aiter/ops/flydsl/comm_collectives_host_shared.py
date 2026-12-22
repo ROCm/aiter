@@ -232,7 +232,8 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
     """Raise unless the fused call's destinations are safe to write.
 
     ``out`` and ``residual_out`` are written, ``inp`` and ``residual_in`` are
-    only read. Two ways to overlap are allowed:
+    only read; a destination that is None is allocated by the engine and
+    skipped. Two ways to overlap are allowed:
 
     * ``inp`` with ``residual_in``: both are read-only.
     * ``residual_out`` is ``residual_in``: each thread reads
@@ -247,8 +248,12 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
         (a0, a1), (b0, b1) = span(a), span(b)
         return max(a0, b0) < min(a1, b1)
 
-    in_place = residual_out.data_ptr() == residual_in.data_ptr()
+    in_place = (
+        residual_out is not None and residual_out.data_ptr() == residual_in.data_ptr()
+    )
     for wname, w in (("out", out), ("residual_out", residual_out)):
+        if w is None:
+            continue
         for rname, r in (("inp", inp), ("residual_in", residual_in)):
             if in_place and wname == "residual_out" and rname == "residual_in":
                 continue
@@ -257,7 +262,7 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
                     f"{wname} overlaps {rname}; only residual_out aliasing "
                     "residual_in exactly is allowed"
                 )
-    if overlap(out, residual_out):
+    if out is not None and residual_out is not None and overlap(out, residual_out):
         raise ValueError("out and residual_out overlap")
 
 

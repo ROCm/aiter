@@ -1260,9 +1260,10 @@ def test_fused_backends_split_the_families():
 
 
 def test_fused_selector_rejects_what_the_engines_reject():
-    """The fused predicate declines a weakly-contiguous view, a misaligned
-    tensor, a non-bf16 one and a wrong-width weight: once dispatch picks
-    FlyDSL, the engine's exception replaces the fallback."""
+    """The fused predicate declines a weakly-contiguous view, a non-bf16
+    tensor and a wrong-width weight: once dispatch picks FlyDSL, the engine's
+    exception replaces the fallback. It takes a misaligned tensor, which
+    fly_fused_ar_rms copies, so every rank answers alike."""
     b = _fused_backend(False)
     hidden = 4096
     inp = torch.zeros(4, hidden, dtype=torch.bfloat16)
@@ -1278,7 +1279,7 @@ def test_fused_selector_rejects_what_the_engines_reject():
     flat = torch.zeros(4 * hidden + 1, dtype=torch.bfloat16)
     shifted = flat[1:].view(4, hidden)
     assert shifted.data_ptr() % 16
-    assert not b.should_fly_fused_ar_rms(shifted, res, w)
+    assert b.should_fly_fused_ar_rms(shifted, res, w)
     assert not b.should_fly_fused_ar_rms(inp.half(), res, w)
     assert not b.should_fly_fused_ar_rms(inp, res, w[:-64])
 
