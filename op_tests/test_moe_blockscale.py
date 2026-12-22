@@ -292,6 +292,34 @@ def test_fmoe(
     # gfx942 FlyDSL whole-MoE backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
     if get_gfx_runtime() != "gfx942" or dtype != dtypes.bf16:
         return
+    # bf16 input: the a16 kernel quantizes it per 128 itself (no other case reaches it)
+    if token <= 512:
+        ids, weights, experts, valid, out_a16 = moe_sorting(
+            topk_ids, topk_weights, E, model_dim, dtype, block_size=16
+        )
+        aiter.fmoe_fp8_blockscale_g1u1(
+            out_a16,
+            input,
+            shuffle_weight(w1_q, (16, 16)),
+            shuffle_weight(w2_q, (16, 16)),
+            ids,
+            weights,
+            experts,
+            valid,
+            topk,
+            torch.empty(0),
+            w1_scale,
+            w2_scale,
+            "_ZN5aiter55fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_pf3E",
+            scale_blk_n,
+            scale_blk_k,
+            None,
+            block_size_M=16,
+        )
+        out_a16, ref = out_a16.float(), out_ref.float()
+        err = ((out_a16 - ref).norm() / ref.norm()).item()
+        print(f"[a16 bf16 input] relative L2 error {err:.4f} ...... {token=}")
+        assert not out_a16.isnan().any() and err < 0.05, f"a16 bf16 input: {err=}"
     from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942 as flydsl_moe
 
     if flydsl_moe.shape_unsupported_reason(token, model_dim, inter_dim, topk, E):
