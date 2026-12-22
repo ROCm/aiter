@@ -31,7 +31,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m
-from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
+from aiter.ops.opus import _arch as _opus_arch
 from aiter.plugin import route as _route
 
 try:
@@ -673,14 +673,14 @@ def _gemm_a16w16(
             return out.view(shape)
         return torch.empty(shape, dtype=otype, device=A.device)
     try:
-        gfx, cu_num = _device_arch_and_cu(inp_view.device)
+        gfx, cu_num = _opus_arch._device_arch_and_cu(inp_view.device)
     except RuntimeError:
         # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
         if inp_view.is_cuda:
             raise
         config = {"libtype": "torch", "solidx": 0}
     else:
-        if gfx not in SUPPORTED_OPUS_ARCHES:
+        if gfx not in _opus_arch.SUPPORTED_OPUS_ARCHES:
             gfx = get_gfx_runtime()
             cu_num = get_cu_num()
         config = get_GEMM_A16W16_config(
