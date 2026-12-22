@@ -632,8 +632,17 @@ def _skip_unless_gfx1250_fp8():
         (24, 640, False, 1 << 16),
         (8, 500, True, 1 << 16),
         (512, 256, True, 1 << 13),
+        (96, 2048, False, 1 << 16),
+        (48, 2048, False, 1 << 16),
     ],
-    ids=["decode640", "decode24", "ragged500", "prefill"],
+    ids=[
+        "decode640",
+        "decode24",
+        "ragged500",
+        "prefill",
+        "decode2048",
+        "decode2048_48",
+    ],
 )
 @pytest.mark.parametrize(
     "opts",

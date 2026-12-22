@@ -732,11 +732,14 @@ def _sparse_mla_fwd_gfx950_fp8(
 
 
 def _gfx1250_plan(num_queries, head_blocks, avg_keys):
-    """(launch config, split count) for gfx1250's fp8 kernel, bucketed by the
-    programs one split launches."""
+    """(launch config, split count) for gfx1250's fp8 kernel. The config is
+    selected by the keys per query row (KV), then by the programs that one
+    split launches (M)."""
     cfg_dir = resolve_config_dir("attention", "SPARSE_MLA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/DEFAULT.json")["_sparse_mla_fp8"]
-    cfg = select_leq_config(configs, num_queries * head_blocks, prefix="M_LEQ_")
+    cfg = select_leq_config(
+        configs, axes=("KV", "M"), KV=avg_keys, M=num_queries * head_blocks
+    )
     tiles = max(1, math.ceil(avg_keys / cfg["BLOCK_K"]))
     return cfg, min(cfg.pop("KV_SPLITS"), tiles)
 

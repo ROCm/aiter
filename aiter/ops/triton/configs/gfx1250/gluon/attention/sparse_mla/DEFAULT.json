@@ -39,6 +39,54 @@
       "num_warps": 4,
       "KV_SPLITS": 1,
       "waves_per_eu": 4
+    },
+    "KV_GEQ_1024.M_LEQ_32": {
+      "BLOCK_K": 64,
+      "NUM_BUFFERS": 2,
+      "QK_N_WARPS": 1,
+      "num_warps": 4,
+      "KV_SPLITS": 16,
+      "waves_per_eu": 2
+    },
+    "KV_GEQ_1024.M_LEQ_64": {
+      "BLOCK_K": 256,
+      "NUM_BUFFERS": 1,
+      "QK_N_WARPS": 4,
+      "num_warps": 4,
+      "KV_SPLITS": 8,
+      "waves_per_eu": 0
+    },
+    "KV_GEQ_1024.M_LEQ_128": {
+      "BLOCK_K": 64,
+      "NUM_BUFFERS": 2,
+      "QK_N_WARPS": 4,
+      "num_warps": 4,
+      "KV_SPLITS": 8,
+      "waves_per_eu": 0
+    },
+    "KV_GEQ_1024.M_LEQ_256": {
+      "BLOCK_K": 64,
+      "NUM_BUFFERS": 2,
+      "QK_N_WARPS": 4,
+      "num_warps": 4,
+      "KV_SPLITS": 4,
+      "waves_per_eu": 4
+    },
+    "KV_GEQ_1024.M_LEQ_512": {
+      "BLOCK_K": 64,
+      "NUM_BUFFERS": 2,
+      "QK_N_WARPS": 4,
+      "num_warps": 4,
+      "KV_SPLITS": 2,
+      "waves_per_eu": 0
+    },
+    "KV_GEQ_1024": {
+      "BLOCK_K": 64,
+      "NUM_BUFFERS": 2,
+      "QK_N_WARPS": 4,
+      "num_warps": 4,
+      "KV_SPLITS": 1,
+      "waves_per_eu": 4
     }
   }
 }
