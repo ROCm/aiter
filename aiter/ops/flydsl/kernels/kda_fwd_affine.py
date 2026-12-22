@@ -119,10 +119,11 @@ def compile_seg_rec(
     last slot of each sequence (whose map only the final state needs) is
     skipped: its rows get the identity map.
 
-    ``pin_prefetch`` (the single-stage packed producer): a scheduling
-    barrier keeps the next tile's loads ahead of this chunk's MFMAs (the
-    compiler otherwise sinks them to the loop end, and the next iteration
-    opens on their full latency). Same products and order.
+    ``pin_prefetch`` applies only to the single-stage packed H12 producer
+    (the one shape where it was measured to win; others compile unchanged):
+    a scheduling barrier keeps the next tile's loads ahead of this chunk's
+    MFMAs (the compiler otherwise sinks them to the loop end, and the next
+    iteration opens on their full latency). Same products and order.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
@@ -135,6 +136,7 @@ def compile_seg_rec(
     # One LDS stage leaves space for both. The next tile waits in registers,
     # so we trade a second barrier for a shorter prefetch and more occupancy.
     single = AB and varlen and H == 12 and bv == 64
+    pin_prefetch = pin_prefetch and single
     NV = V // bv
     NW = bv // 16  # waves; each owns 16 V columns
     NTH = 64 * NW

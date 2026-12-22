@@ -1287,7 +1287,7 @@ def _affine_varlen_state(
             bv,
             varlen=True,
             store_last=bool(output_final_state),
-            pin_prefetch=_SEGAB_PF,
+            pin_prefetch=_SEGAB_PF and H == 12,
         ),
         kg,
         w,
@@ -1656,7 +1656,8 @@ _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 _RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
 # Off, rsolve 3 runs as 1.
 _A_BF16 = _truthy(os.environ.get("AITER_KDA_FWD_A_BF16", "1"))
-# Pin the packed seg_ab producer's next-tile loads ahead of its MFMAs; 0 = old.
+# Pin the packed H12 seg_ab producer's next-tile loads ahead of its MFMAs
+# (other head counts keep the old kernel); 0 = old everywhere.
 _SEGAB_PF = _truthy(os.environ.get("AITER_KDA_FWD_SEGAB_PF", "1"))
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 # rsolve 3 on the affine route (one dense sequence); off, it runs rsolve 0.
