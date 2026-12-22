@@ -704,6 +704,53 @@ def test_mha_int64_strides(
         logger.info("triton_dv: %s %s", triton_dv.shape, triton_dv.stride())
 
 
+def test_mha_varlen_backward_int64_doc_offset(FUSED: bool, dtype=torch.bfloat16):
+    """
+    Regression for the O/dO document offset in _bwd_preprocess. The test documents
+    start after filler documents, so q_start * stride_o_m >= 2**31 elements. Their
+    dQ/dK/dV from the big pack must match the same documents run on their own.
+    """
+    NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ = 16, 2, 128
+    FILL_LEN = 512
+    TEST_LENS = [512, 300]
+    stride_m = NUM_Q_HEADS * HEAD_SZ
+    num_fill = (2**31) // (stride_m * FILL_LEN) + 1
+    fill_tokens = num_fill * FILL_LEN
+    assert fill_tokens * stride_m >= 2**31
+
+    total_tokens = fill_tokens + sum(TEST_LENS)
+    need_bytes = total_tokens * (4 * NUM_Q_HEADS + 4 * NUM_K_HEADS) * HEAD_SZ * 2
+    if torch.cuda.get_device_properties(0).total_memory < 2 * need_bytes:
+        pytest.skip("not enough GPU memory for a >2**31 element varlen pack")
+
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+    mha_set_use_int64_strides(True)
+
+    def _run(q, k, v, do, lens):
+        q, k, v = [x.detach().requires_grad_(True) for x in (q, k, v)]
+        cu = torch.tensor([0] + lens, device="cuda").cumsum(0).to(torch.int32)
+        out = flash_attn_varlen_func(
+            q, k, v, cu, cu, max(lens), max(lens), causal=False
+        )
+        return torch.autograd.grad(out, (q, k, v), do)
+
+    q = torch.randn(total_tokens, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    k = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    v = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    do = torch.randn_like(q)
+    tail = [x[fill_tokens:].clone() for x in (q, k, v, do)]
+
+    big_lens = [FILL_LEN] * num_fill + TEST_LENS
+    big = [g[fill_tokens:].clone() for g in _run(q, k, v, do, big_lens)]
+    del q, k, v, do
+    torch.cuda.empty_cache()
+    small = _run(*tail, TEST_LENS)
+
+    for name, b, s in zip(("dq", "dk", "dv"), big, small):
+        torch.testing.assert_close(b, s, atol=2e-2, rtol=2e-2, msg=f"{name} mismatch")
+
+
 def _test_mha_varlen_impl(
     BATCH: int,
     SEQLEN_Q: int,

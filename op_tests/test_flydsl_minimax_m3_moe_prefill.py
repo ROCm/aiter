@@ -304,8 +304,10 @@ def test_a4w4_prefill_moe_non_current_device():
 
 def test_a4w4_prefill_moe_rejects_bad_inputs():
     from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+        MAX_PREFILL_TOKENS,
         MIN_PREFILL_TOKENS,
         a4w4_prefill_moe,
+        max_prefill_tokens,
         supports_shapes,
     )
 
@@ -322,6 +324,8 @@ def test_a4w4_prefill_moe_rejects_bad_inputs():
 
     # 31775 tokens at topk 11: the padding sentinel's partial row ends past 2^32 bytes
     m = 31775
+    assert max_prefill_tokens(HIDDEN, 11) == m - 1
+    assert max_prefill_tokens(HIDDEN, TOPK) == MAX_PREFILL_TOKENS
 
     good = {
         "x_quant": (zeros(n, HIDDEN // 2), zeros(n, HIDDEN // 32)),
