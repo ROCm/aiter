@@ -281,6 +281,26 @@ def test_fused_gemm_a16w16_rope_cache_strided_inputs():
     assert torch.equal(after[:, q_size:], before[:, q_size:])
 
 
+def test_fused_gemm_a16w16_rope_cache_zero_row_strides():
+    M = 16
+    K, num_q_heads, num_kv_heads, head_size, cache_dtype = GQA
+    inputs = list(
+        generate_fused_gemm_a16w16_rope_cache_inputs(
+            M,
+            K,
+            num_q_heads,
+            num_kv_heads,
+            head_size,
+            n_slots=M - 2,
+            pad=True,
+            cache_dtype=cache_dtype,
+        )
+    )
+    inputs[0] = inputs[0][:1].expand(M, -1)
+    inputs[4] = inputs[4][:1].expand(inputs[4].shape[0], -1)
+    check_against_reference(inputs, (num_q_heads, num_kv_heads, head_size))
+
+
 ARG_NAMES = (
     "x",
     "w",
@@ -357,6 +377,14 @@ BAD_ARGS = {
     "q-out-stride": (
         lambda a: {
             "q_out": torch.empty((1024, 16), dtype=e4m3_dtype, device="cuda").t()
+        },
+        "q_out must be",
+    ),
+    "q-out-overlap": (
+        lambda a: {
+            "q_out": torch.empty((1, 1024), dtype=e4m3_dtype, device="cuda").expand(
+                16, -1
+            )
         },
         "q_out must be",
     ),
