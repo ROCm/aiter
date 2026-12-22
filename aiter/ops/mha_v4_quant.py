@@ -11,12 +11,14 @@ from torch import Tensor
 
 from aiter import dtypes
 from aiter.jit.core import compile_ops
-from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
+from aiter.ops.mha_v4_quant_kernels import (
     mha_v4_per_tensor_amax_kernel,
     mha_v4_per_tensor_quant_kernel,
     mha_v4_per_tensor_scale_kernel,
-    sage_quant_v_amax_finalize_kernel,
-    sage_quant_v_amax_partial_kernel,
+    mha_v4_v_amax_finalize_kernel,
+    mha_v4_v_amax_partial_kernel,
+)
+from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
     sage_quant_v_kernel,
 )
 from aiter.ops.triton.quant.mxfp6_fmha_pack import (
@@ -646,7 +648,7 @@ def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
         (batch * heads, scale_blocks, head_dim), dtype=torch.float32
     )
     scale = input.new_empty((batch, heads, head_dim), dtype=torch.float32)
-    sage_quant_v_amax_partial_kernel[(batch * heads * scale_blocks,)](
+    mha_v4_v_amax_partial_kernel[(batch * heads * scale_blocks,)](
         input,
         partial,
         input.stride(0),
@@ -660,7 +662,7 @@ def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
         BLOCK_K=scale_block_k,
         num_warps=8,
     )
-    sage_quant_v_amax_finalize_kernel[(triton.cdiv(head_dim, 32), batch * heads)](
+    mha_v4_v_amax_finalize_kernel[(triton.cdiv(head_dim, 32), batch * heads)](
         partial,
         scale,
         scale_blocks,
