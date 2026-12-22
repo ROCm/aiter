@@ -47,8 +47,9 @@ the small-op baseline (quant + MORI dispatch + tuned fused_moe + MORI combine).
 the routed checks, checks forwards that pass a DeepSeek-V4.1-Flash-shaped FP8 shared
 expert (shared_fuse) byte for byte: h1, its scales and S against the sequential
 reference (unsplit-K AITER GEMMs, the activation's arithmetic in torch), output rows
-against BF16(routed + S); random and directed inputs, unequal / staggered rows,
-mixed shared and plain ranks, graphs, and the operator's off switch
+against BF16(routed + S); random and directed inputs (E8M0 code 0, K order, SwiGLU
+clamps), unequal / staggered rows, mixed shared and plain ranks, graphs, rejection
+of a misaligned weight view, and the operator's off switch
 (AITER_MEGAMOE_INTERNODE_SHARED_FUSE=0: same bytes, plain kernel); with that variable
 set to 0 for the whole run every shared check expects the off path. With --timing it
 also times (and with breakdown profiles) a full-row shared forward, with or without
@@ -1178,19 +1179,93 @@ def shared_expert_reference(xq, xs, weights, limit=10.0):
     return hq, hs, gemm(hq, hs, w2, s2)
 
 
-def shared_expert_directed(rows, device):
-    """Directed shared-expert inputs ``(xq, xs, (w13, s13, w2, s2), cases)``.
+_M7 = 2.0**-7
+# Directed shared-expert cases: (name, gate terms [(column, k offset, E4M3 value, block
+# exponent)], S exponent, up terms in the same form or None for up = 1 on every gate
+# column). See shared_expert_directed.
+SHARED_DIRECTED_SPECS = (
+    ("code0_pos", [(0, 0, 1.0, -118)], 120, None),
+    ("code0_neg", [(0, 0, -1.0, -118)], 120, None),
+    (
+        "code0_below_edge",
+        [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, -_M7, -118)],
+        120,
+        None,
+    ),
+    ("code0_edge", [(0, 0, 1.0, -118), (0, 1, 0.75, -118)], 120, None),
+    (
+        "code1_above_edge",
+        [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, _M7, -118)],
+        120,
+        None,
+    ),
+    (
+        "code0_multi_tiny",
+        [
+            (0, 0, 1.0, -120),
+            (1, 0, -0.5, -120),
+            (2, 0, 0.125, -120),
+            (3, 0, 0.0625, -120),
+        ],
+        122,
+        None,
+    ),
+    ("code0_tiny", [(0, 0, 1.0, -124)], 124, None),
+    ("code0_bf16_subnormal_130", [(0, 0, 2.0**-9, -120)], 127, None),
+    ("code0_bf16_subnormal_133", [(0, 0, 2.0**-9, -123)], 127, None),
+    ("zero_group", [], 120, None),
+    ("normal", [(0, 0, 1.0, -9)], 0, None),
+    (
+        "k_order_cancel",
+        [(0, 0, 1.0, -4), (0, 2560, -1.0, -4), (0, 2688, 1.0, -30)],
+        40,
+        None,
+    ),
+    # SwiGLU limit 10: gate 9, 10, 11, 448, 10 +- 2^-4 (the BF16 neighbours of 10; gate
+    # and up are BF16-rounded GEMM outputs), -11, -448 (only gate > 10 clamps), up 1.
+    (
+        "gate_clamp",
+        [(0, 0, 9.0, 0), (1, 0, 10.0, 0), (2, 0, 11.0, 0), (3, 0, 448.0, 0)]
+        + [(4, 0, 10.0, 0), (4, 32, 1.0, -4), (5, 0, 10.0, 0), (5, 32, -1.0, -4)]
+        + [(6, 0, -11.0, 0), (7, 0, -448.0, 0)],
+        0,
+        None,
+    ),
+    # gate 1, up 9, 10, 11, 448, -10, -11, -448, 10 + 2^-4, -10 - 2^-4.
+    (
+        "up_clamp",
+        [(c, 0, 1.0, 0) for c in range(9)],
+        0,
+        [(0, 0, 9.0, 0), (1, 0, 10.0, 0), (2, 0, 11.0, 0), (3, 0, 448.0, 0)]
+        + [(4, 0, -10.0, 0), (5, 0, -11.0, 0), (6, 0, -448.0, 0)]
+        + [(7, 0, 10.0, 0), (7, 32, 1.0, -4), (8, 0, -10.0, 0), (8, 32, -1.0, -4)],
+    ),
+    # Both clamped: (gate, up) = (448, 448), (11, -11), (-11, 11).
+    (
+        "gate_up_clamp",
+        [(0, 0, 448.0, 0), (1, 0, 11.0, 0), (2, 0, -11.0, 0)],
+        0,
+        [(0, 0, 448.0, 0), (1, 0, -11.0, 0), (2, 0, 11.0, 0)],
+    ),
+)
 
-    Case j uses x row j, h1 columns 32 j .. 32 j + 31 (one E8M0 group, its own
-    32-row weight blocks) and S column 32 j (W2 row 32 j is 1 over the group); every
-    x / weight value is an exact E4M3 value, magnitudes come from the E8M0 block
-    scales. Gate column 32 j + c sums terms x[j, k] W13[32 j + c, k] 2^e; up is 1.
+
+def shared_expert_directed(rows, device, first=0):
+    """Directed shared-expert inputs ``(xq, xs, (w13, s13, w2, s2), cases)`` for the
+    cases ``SHARED_DIRECTED_SPECS[first : first + rows]`` on rows ``0 ..``; rows past
+    the last case are zero.
+
+    Case j uses h1 columns 32 j .. 32 j + 31 (one E8M0 group, its own 32-row weight
+    blocks) and S column 32 j (W2 row 32 j is 1 over the group); every x / weight
+    value is an exact E4M3 value, magnitudes come from the E8M0 block scales. Gate
+    column 32 j + c sums terms x[j, k] W13[32 j + c, k] 2^e, up likewise or 1.
     Tiny gates give y = g / 2 (silu(g) = g / (1 + exp(-g)) in FP32). Cases: E8M0
     code 0 (y = +-2^-119, the 448 * 2^-127 boundary and its BF16 neighbours, several
     tiny values in one group, 2^-125, BF16-subnormal y 2^-130 / 2^-133), an all-zero
-    group, a normal value, and an FP32 K-order cancellation (K steps 11: 2^-4,
+    group, a normal value, an FP32 K-order cancellation (K steps 11: 2^-4,
     31: -2^-4, 32: 2^-30) that an unsplit accumulator keeps and two K halves
-    merged after rounding lose."""
+    merged after rounding lose, and gate / up values below, at, just past and far
+    past the SwiGLU limit on either side."""
     import torch
 
     hidden, inter = 5120, 2304
@@ -1201,53 +1276,18 @@ def shared_expert_directed(rows, device):
     s13 = torch.full((2 * inter // 32, hidden // 32), 127, dtype=torch.int32)
     w2 = torch.zeros(hidden, inter, **f32)
     s2 = torch.full((hidden // 32, inter // 32), 127, dtype=torch.int32)
-    m7 = 2.0**-7
-    # (name, gate terms [(column, k offset, E4M3 value, block exponent)], S exponent)
-    specs = [
-        ("code0_pos", [(0, 0, 1.0, -118)], 120),
-        ("code0_neg", [(0, 0, -1.0, -118)], 120),
-        (
-            "code0_below_edge",
-            [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, -m7, -118)],
-            120,
-        ),
-        ("code0_edge", [(0, 0, 1.0, -118), (0, 1, 0.75, -118)], 120),
-        (
-            "code1_above_edge",
-            [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, m7, -118)],
-            120,
-        ),
-        (
-            "code0_multi_tiny",
-            [
-                (0, 0, 1.0, -120),
-                (1, 0, -0.5, -120),
-                (2, 0, 0.125, -120),
-                (3, 0, 0.0625, -120),
-            ],
-            122,
-        ),
-        ("code0_tiny", [(0, 0, 1.0, -124)], 124),
-        ("code0_bf16_subnormal_130", [(0, 0, 2.0**-9, -120)], 127),
-        ("code0_bf16_subnormal_133", [(0, 0, 2.0**-9, -123)], 127),
-        ("zero_group", [], 120),
-        ("normal", [(0, 0, 1.0, -9)], 0),
-        (
-            "k_order_cancel",
-            [(0, 0, 1.0, -4), (0, 2560, -1.0, -4), (0, 2688, 1.0, -30)],
-            40,
-        ),
-    ]
-    assert rows >= len(specs)
-    for j, (_, terms, se) in enumerate(specs):
+    specs = SHARED_DIRECTED_SPECS[first : first + rows]
+    for r, (_, gate, se, up) in enumerate(specs):
+        j = first + r
         k0 = 128 * j
-        for c, dk, value, e in terms:
-            k = k0 + dk
-            x[j, k] = 1.0
-            w13[32 * j + c, k] = value
-            s13[j, k // 32] = 127 + e
-            x[j, k0] = 1.0
-            w13[inter + 32 * j + c, k0] = 1.0
+        if up is None:
+            up = [(c, 0, 1.0, 0) for c in sorted({t[0] for t in gate})]
+        for base, terms in ((32 * j, gate), (inter + 32 * j, up)):
+            for c, dk, value, e in terms:
+                k = k0 + dk
+                x[r, k] = 1.0
+                w13[base + c, k] = value
+                s13[base // 32, k // 32] = 127 + e
         w2[32 * j, 32 * j : 32 * j + 32] = 1.0
         s2[j, j] = 127 + se
     from aiter.ops.shuffle import shuffle_weight
@@ -2107,7 +2147,9 @@ class Runner:
         poisoned shared-expert buffer (h1, S: NaN), so a row the kernel leaves
         unwritten fails. Covered: random weights on full rows (eager,
         forward_prequant), directed inputs (shared_expert_directed: E8M0 code 0,
-        BF16-subnormal activations, K-order cancellation), unequal rank-local rows
+        BF16-subnormal activations, K-order cancellation, gate / up around the SwiGLU
+        limit; all cases, mtpr per forward), a misaligned weight view (rejected
+        before launch), unequal rank-local rows
         including 0, every rank empty, rows staggered between the two nodes, forwards
         in which a subset of ranks passes shared_fuse and the rest None (alternate
         ranks, either node, a per-node checkerboard), and graphs: live input changes
@@ -2126,7 +2168,34 @@ class Runner:
             return
         w = self._shared_weights()
         checks = res["checks"]
-        dx, dxs, dw, _ = shared_expert_directed(mtpr, device)
+        dcases = {}
+
+        def load_directed(first):
+            # mtpr directed cases from SHARED_DIRECTED_SPECS[first], one per row.
+            x, xs, dw, _ = shared_expert_directed(mtpr, device, first)
+            dcases.update(x=x, xs=xs, w=dw)
+
+        load_directed(0)
+
+        # A contiguous weight view off the kernels' 16-byte alignment is rejected
+        # before any launch, on every rank alike.
+        raw = torch.empty(w[0].numel() + 16, dtype=torch.uint8, device=device)
+        bad = raw[1 : 1 + w[0].numel()].view(w[0].dtype).view(w[0].shape)
+        xq0, xs0 = op.quantize(shared.x[:mtpr].clone())
+        try:
+            op.forward(
+                shared.x[:mtpr].clone(),
+                shared.route_weights[:mtpr].clone(),
+                shared.topk_ids[:mtpr].clone(),
+                shared_fuse=(xq0, xs0, bad, *w[1:]),
+            )
+            rejected = False
+        except ValueError:
+            rejected = True
+        checks.extend(
+            self._count_checks([("sf_misaligned_rejected", 0.0 if rejected else 1.0)])
+        )
+        del raw, bad
 
         def poison(out):
             out.fill_(float("nan"))
@@ -2137,7 +2206,8 @@ class Runner:
             weights = shared.route_weights[:n].clone()
             ids = shared.topk_ids[:n].clone()
             if directed:
-                return x, weights, ids, (dx[:n].clone(), dxs[:n].clone(), *dw)
+                dx, dxs = dcases["x"][:n].clone(), dcases["xs"][:n].clone()
+                return x, weights, ids, (dx, dxs, *dcases["w"])
             xq, xs = op.quantize(x)
             return x, weights, ids, (xq, xs, *w)
 
@@ -2176,7 +2246,14 @@ class Runner:
 
         node, local = self.rank // GPUS_PER_NODE, self.rank % GPUS_PER_NODE
         run("sf_full", mtpr)
-        run("sf_directed", mtpr, directed=True)
+        # Every directed case, on and with the off switch, mtpr cases per forward; the
+        # later directed calls use the first mtpr.
+        for first in range(0, len(SHARED_DIRECTED_SPECS), mtpr):
+            load_directed(first)
+            tag = f"@{first}" if first else ""
+            run(f"sf_directed{tag}", mtpr, directed=True)
+            run(f"sf_off_directed{tag}", mtpr, directed=True, dense=True)
+        load_directed(0)
         run("sf_prequant", mtpr, prequant=True)
         # Unequal rank-local rows, partial 64-row tiles and empty ranks.
         lengths = (0, 1, 63, 64, 65, max(0, mtpr - 1), mtpr // 2, mtpr)
@@ -2204,7 +2281,6 @@ class Runner:
         # The off switch (SHARED_FUSE_ENV=0): the plain kernel plus the dense chain,
         # the same bytes; on some ranks only (the others fused) in one forward too.
         run("sf_off_full", mtpr, dense=True)
-        run("sf_off_directed", mtpr, directed=True, dense=True)
         run("sf_off_prequant", mtpr, prequant=True, dense=True)
         run("sf_off_staggered", staggered, dense=True)
         run("sf_off_checker", mtpr, dense=checker)

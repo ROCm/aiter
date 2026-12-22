@@ -1157,7 +1157,8 @@ class MegaMoEInternode:
 
         ``shared_fuse`` (operator built with ``fuse_shared_expert=True``): the shared
         expert of these ``T`` rows as ``(xq, xq_scale, w13, w13_scale, w2, w2_scale)``,
-        all contiguous on this device:
+        all contiguous on this device, the two weight scales 4-byte and the rest
+        16-byte aligned (any row slice of a fresh allocation is):
 
         * ``xq`` E4M3 ``[T, 5120]`` and ``xq_scale`` E8M0 (``uint8`` or
           ``float8_e8m0fnu``) ``[T, 160]``: the MXFP8 activation with row-major 1x32
@@ -1279,18 +1280,23 @@ class MegaMoEInternode:
             raise ValueError("shared_fuse must be (xq, xq_scale, w13, w13_scale, w2, w2_scale)")
         e4m3, e8m0 = (torch.float8_e4m3fn,), (torch.uint8, torch.float8_e8m0fnu)
         H, inter = self.model_dim, self.inter_dim
+        # (name, dtypes, shape, byte alignment of the kernels' accesses: 16 B DMA of the
+        # activations and 16 B weight loads, dword weight-scale loads)
         want = (
-            ("xq", e4m3, (tokens, H)), ("xq_scale", e8m0, (tokens, H // 32)),
-            ("w13", e4m3, (2 * inter, H)), ("w13_scale", e8m0, (2 * inter // 32, H // 32)),
-            ("w2", e4m3, (H, inter)), ("w2_scale", e8m0, (H // 32, inter // 32)),
+            ("xq", e4m3, (tokens, H), 16), ("xq_scale", e8m0, (tokens, H // 32), 16),
+            ("w13", e4m3, (2 * inter, H), 16),
+            ("w13_scale", e8m0, (2 * inter // 32, H // 32), 4),
+            ("w2", e4m3, (H, inter), 16), ("w2_scale", e8m0, (H // 32, inter // 32), 4),
         )
-        for t, (name, dtypes, shape) in zip(sf, want):
+        for t, (name, dtypes, shape, align) in zip(sf, want):
             if (not isinstance(t, torch.Tensor) or t.dtype not in dtypes or not t.is_contiguous()
                     or tuple(t.shape) != shape):
                 raise ValueError(f"shared_fuse {name} must be contiguous {list(shape)} of "
                                  f"{' or '.join(str(d) for d in dtypes)}")
             if t.device != self.device:
                 raise ValueError(f"shared_fuse {name} is on {t.device}, expected {self.device}")
+            if t.data_ptr() % align:
+                raise ValueError(f"shared_fuse {name} must start {align}-byte aligned")
 
     @staticmethod
     def _fx_stream(stream):
