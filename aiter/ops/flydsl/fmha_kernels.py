@@ -613,6 +613,7 @@ def flydsl_flash_attn_varlen_func(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
+    *,
     softmax_scale: float | None = None,
     causal: bool = False,
     out: torch.Tensor | None = None,
