@@ -587,7 +587,9 @@ def flydsl_flash_attn_paged_prefill_func(
     single-element FP32 descales on the same GPU. Supported ``(Dqk, Dv)``
     pairs are ``(128, 128)``, ``(192, 128)`` and ``(192, 192)``. Page-1 KV
     caches use rank-3/4 linear layouts; pages 16/64/1024 use vectorized
-    rank-5 layouts. Hq must be divisible by Hkv.
+    rank-5 layouts. Page 64 also accepts the rank-4 NHD layout: K
+    ``[pages, 64, Hkv, Dqk]`` and V ``[pages, 64, Hkv, Dv]``. Hq must be
+    divisible by Hkv.
 
     Supply either a rectangular ``block_table`` and KV token ``seqlen_k``,
     or CSR ``kv_indptr``/``kv_page_indices`` with ``kv_last_page_lens`` for
