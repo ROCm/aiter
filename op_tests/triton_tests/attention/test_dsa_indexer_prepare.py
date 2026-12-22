@@ -275,8 +275,11 @@ def _check_cache(inp, before, ref):
     for i in range(4):
         touched[sidx[valid] + i] = True
     after = inp["kv_cache"].reshape(-1)
+    before = before.reshape(-1)
+    # torch.where, not a boolean index: with torch 2.10 on ROCm, indexing with a
+    # mask of 2**31 or more elements fails (the int64 cache test).
     assert torch.equal(
-        after[~touched], before.reshape(-1)[~touched]
+        torch.where(touched, before, after), before
     ), "bytes outside the written slots changed"
 
 
