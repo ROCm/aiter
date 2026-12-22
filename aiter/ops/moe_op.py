@@ -2,10 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import re
 
 import torch
 from torch import Tensor
 
+from .. import logger
 from ..jit.core import AITER_CSRC_DIR, compile_ops
 from ..jit.utils.moe_recipes import MOE_MODULE_ABI_TAG
 from ..utility import dtypes
@@ -695,6 +697,28 @@ def get_moe_stage_module(
     return md_name, blob_gen_cmd
 
 
+_CK_NAME_BLOCK = re.compile(r"moe_ck2stages_gemm[12]_\d+x(\d+)x")
+
+
+@functools.lru_cache(maxsize=1024)
+def _ck_name_for_block(kernel_name, block_m, quant_type):
+    """The CK 2-stage kernel name to launch on tokens sorted in blocks of `block_m`.
+
+    A named kernel ignores `block_m`. If its own block is another one, launch FP8
+    per_1x128 calls without a name, so that CK picks its kernel for `block_m`.
+    """
+    if quant_type not in (QuantType.per_1x128, QuantType.per_128x128):
+        return kernel_name
+    named = _CK_NAME_BLOCK.match(kernel_name or "")
+    if named is None or block_m is None or int(named[1]) == block_m:
+        return kernel_name
+    logger.warning(
+        f"[fused_moe] {kernel_name} runs blocks of {named[1]}, but the tokens are "
+        f"sorted in blocks of {block_m}; using CK's default kernel for {block_m}"
+    )
+    return ""
+
+
 def ck_moe_stage1_fwd(
     hidden_states: Tensor,
     w1: Tensor,
@@ -716,6 +740,7 @@ def ck_moe_stage1_fwd(
     dst_type: torch.dtype | None = None,
     swiglu_limit: float | None = None,
 ):
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
     if activation == ActivationType.Relu2:
         if sorted_weights is not None:
             raise ValueError(
@@ -790,6 +815,7 @@ def ck_moe_stage2_fwd(
     activation: ActivationType = ActivationType.Silu,
     use_non_temporal_load: bool | None = False,
 ):
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
     ck_moe_stage2(
         inter_states,
         w1,
