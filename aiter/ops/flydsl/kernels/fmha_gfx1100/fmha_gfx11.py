@@ -55,6 +55,7 @@ __all__ = [
 # softmax_scale afterwards; exp2 of their scaled, max-shifted score must be 0,
 # which needs 1e30 * scale * log2(e) >= 128. 1e-28 gives 144.
 _MIN_SOFTMAX_SCALE = 1e-28
+_BUFFER_LIMIT_BYTES = 2**31  # signed 32-bit offsets within a buffer descriptor
 
 
 @lru_cache(maxsize=64)
@@ -330,7 +331,7 @@ def flash_attn_func_gfx11(
                 (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
             ):
                 rows = (-(-seq // block) * block - 1) * tok + t.shape[2] * head_dim
-                if rows * t.element_size() >= 2**31:
+                if rows * t.element_size() >= _BUFFER_LIMIT_BYTES:
                     raise ValueError(
                         "one batch slice of q/k/v, padded to the kernel's query / "
                         "key block, must be smaller than 2 GiB"
@@ -736,6 +737,7 @@ def flash_attn_varlen_func_gfx11(
     softmax_scale = None if softmax_scale is None else float(softmax_scale)
     causal = bool(causal)
     total_q, num_heads, head_dim = q.shape
+    total_k, num_kv_heads, _ = k.shape
     batch = cu_seqlens_q.numel() - 1
     # Single-image BF16 ViT tiles measured on gfx1151. Keep packed views,
     # conservative length bounds and the LSE build on the general rule.
@@ -745,8 +747,8 @@ def flash_attn_varlen_func_gfx11(
         and not causal
         and not return_lse
         and (total_q == 264 or 512 <= total_q <= 768)
-        and total_q == max_seqlen_q == max_seqlen_k == k.shape[0]
-        and num_heads == k.shape[1] == 16
+        and total_q == max_seqlen_q == max_seqlen_k == total_k
+        and num_heads == num_kv_heads == 16
         and head_dim == 64
         and q.dtype == torch.bfloat16
         and q.is_contiguous()
@@ -783,19 +785,19 @@ def flash_attn_varlen_func_gfx11(
             out.record_stream(stream)
         q_c, k_c, v_c = _readable(q), _readable(k), _readable(v)
         cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
-        token_strides = tuple(
-            t.stride(0) if t.shape[0] > 1 else t.shape[1] * head_dim
-            for t in (q_c, k_c, v_c)
-        )
-        for t, seq, tok in zip(
-            (q_c, k_c, v_c), (max_seqlen_q, max_seqlen_k, max_seqlen_k), token_strides
-        ):
-            # Per-sequence buffer descriptors address with 32-bit byte offsets.
-            rows = (seq - 1) * tok + t.shape[1] * head_dim
-            if rows * t.element_size() >= 2**31:
-                if allow_fallback:
-                    return None
-                raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
+        # Size-one token dimensions can have arbitrary strides. K and V
+        # share a shape and dtype, but their packed row strides may differ.
+        q_width = num_heads * head_dim
+        kv_width = num_kv_heads * head_dim
+        q_stride = q_c.stride(0) if total_q > 1 else q_width
+        k_stride = k_c.stride(0) if total_k > 1 else kv_width
+        v_stride = v_c.stride(0) if total_k > 1 else kv_width
+        q_span = (max_seqlen_q - 1) * q_stride + q_width
+        kv_span = (max_seqlen_k - 1) * max(k_stride, v_stride) + kv_width
+        if max(q_span, kv_span) * q.element_size() >= _BUFFER_LIMIT_BYTES:
+            if allow_fallback:
+                return None
+            raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
         o = _varlen_output(out, q.shape, q)
         lse = (
             torch.empty(num_heads, total_q, dtype=torch.float32, device=q.device)
@@ -805,7 +807,7 @@ def flash_attn_varlen_func_gfx11(
         exe = _get_varlen_kernel_gfx11(
             device_index=q.device.index,
             num_heads=num_heads,
-            num_kv_heads=k.shape[1],
+            num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             causal=causal,
             dtype_str=_torch_dtype_to_str(q.dtype),
@@ -814,7 +816,7 @@ def flash_attn_varlen_func_gfx11(
             block_n=block_n,
             vt_rows=vt_rows,
             head_group=head_group,
-            token_strides=token_strides,
+            token_strides=(q_stride, k_stride, v_stride),
             return_lse=return_lse,
         )
         exe(q_c, k_c, v_c, o, cu_q, cu_k, batch, max_seqlen_q, stream=stream, lse=lse)
@@ -907,9 +909,11 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     ):
         return None
     # Per-sequence buffer descriptors address with 32-bit byte offsets.
-    if ((max_seqlen - 1) * tok + 3 * num_heads * head_dim) * 2 >= 2**31:
+    if ((max_seqlen - 1) * tok + 3 * num_heads * head_dim) * 2 >= _BUFFER_LIMIT_BYTES:
         return None
-    if ((max_seqlen - 1) * cos.stride(0) + head_dim // 2) * cos.element_size() >= 2**31:
+    if (
+        (max_seqlen - 1) * cos.stride(0) + head_dim // 2
+    ) * cos.element_size() >= _BUFFER_LIMIT_BYTES:
         return None
 
     batch = cu_seqlens.numel() - 1

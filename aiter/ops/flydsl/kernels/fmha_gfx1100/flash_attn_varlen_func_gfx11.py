@@ -63,7 +63,17 @@ from .flash_attn_func_gfx11 import (
     lds_bytes,
 )
 
+HALF_WAVE = WAVE_SIZE // 2
+VEC_ELEMS = 8  # 128-bit access to fp16 / bf16
+HALF_BITS = 16
+LOW_MASK, HIGH_MASK = 0xFFFF, -65536
+BF16_RNE_BIAS, BF16_TIE_BIT = 0x7FFF, 1
+# v_perm byte selectors for a pair of 32-bit words, in either lane order.
+PACK_LOW, PACK_LOW_REVERSED = 0x05040100, 0x01000504
+PACK_HIGH, PACK_HIGH_REVERSED = 0x07060302, 0x03020706
+OOB_HALF_OFFSET = 0x3FFFFFFF  # last half-word below 2 GiB, outside the descriptor
 MAX_I32 = 2**31 - 1  # layout extent for runtime token / block coordinates
+
 KERNEL_NAME = "flash_attn_varlen_func_gfx11_kernel"
 
 POS_BIG = 1.0e30  # initial m of a causal row with no visible key: all its p are 0
@@ -195,7 +205,7 @@ def build_flash_attn_varlen_func_module_gfx11(
     K_SIZE = BLOCK_N * K_ROW
     BUF = K_SIZE + DP * V_ROW
 
-    DBLKS = D // 8
+    DBLKS = D // VEC_ELEMS
     # K staging unit: one 8-element chunk per (key, d0); with rope a pair of
     # them, d0 and d0 + D/2, which the rotation combines.
     K_CHUNK_ELEMS = 2 if rope is not None else 1
@@ -240,8 +250,8 @@ def build_flash_attn_varlen_func_module_gfx11(
             return fx.make_view(p, fx.make_layout(n, 1))
 
         def lds_v16(off):
-            return Vec(lds_view(off, 8).load()).shuffle(
-                Vec(lds_view(off + 8, 8).load()), CONCAT16
+            return Vec(lds_view(off, VEC_ELEMS).load()).shuffle(
+                Vec(lds_view(off + VEC_ELEMS, VEC_ELEMS).load()), CONCAT16
             )
 
         tid = fx.thread_idx.x
@@ -289,8 +299,8 @@ def build_flash_attn_varlen_func_module_gfx11(
         qblk = rem // HEAD_GROUP
         wave = tid // WAVE_SIZE
         lane = tid % WAVE_SIZE
-        l16 = lane % 16
-        hh = lane // 16
+        l16 = lane % HALF_WAVE
+        hh = lane // HALF_WAVE
         is_h0 = hh == 0
 
         n_kv_tiles = (seq_kv + (BLOCK_N - 1)) // BLOCK_N
@@ -316,7 +326,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             return ptr_buf_tensor(
                 base,
                 elem=elem,
-                unit_elems=8,
+                unit_elems=VEC_ELEMS,
                 unit_stride=1,
                 num_records_bytes=slice_bytes,
             )
@@ -327,7 +337,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         o_buf = seq_buf(O, seq_q, TOK, TOK, fx.Int64(q_start) * TOK)
 
         def g_load8(buf, off):
-            return buf_copy_load(buf, off, elem=elem, unit_elems=8)
+            return buf_copy_load(buf, off, elem=elem, unit_elems=VEC_ELEMS)
 
         def tok_off(tok, stride=TOK):
             layout = fx.make_layout((MAX_I32, H), (stride, D))
@@ -367,7 +377,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 (kept narrow while a prefetch is in flight)."""
                 off = tok * cs_stride + d0
                 if const_expr(rope == "bf16"):
-                    return [buf_copy_load(buf, off, elem=cs_elem, unit_elems=8)]
+                    return [buf_copy_load(buf, off, elem=cs_elem, unit_elems=VEC_ELEMS)]
                 return [
                     buf_copy_load(buf, off + 4 * h, elem=cs_elem, unit_elems=4)
                     for h in range_constexpr(2)
@@ -389,7 +399,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 return (f1 * c - f2 * s).to(elem), (f2 * c + f1 * s).to(elem)
 
         # ---- Q -> VGPRs as WMMA B operands (zero past seq_q / past head_dim) ----
-        zero_e8 = Vec.filled(8, 0.0, elem)
+        zero_e8 = Vec.filled(VEC_ELEMS, 0.0, elem)
         q_rows = fx.make_layout((MAX_I32, num_waves, WMMA_MNK), (BLOCK_M, WMMA_MNK, 1))
         q_row = fx.get_scalar(q_rows(qblk, wave, l16))
         k_read = fx.make_layout((NK, WMMA_MNK, ND), (WMMA_MNK * K_ROW, K_ROW, WMMA_MNK))
@@ -400,7 +410,9 @@ def build_flash_attn_varlen_func_module_gfx11(
         q_base = tok_off(q_row, TOK_Q)
         if const_expr(rope is not None):
             # Rotated in registers: the lane holds its query row's whole head.
-            chunks = [g_load8(q_buf, q_base + 8 * g) for g in range_constexpr(DBLKS)]
+            chunks = [
+                g_load8(q_buf, q_base + VEC_ELEMS * g) for g in range_constexpr(DBLKS)
+            ]
             for g in range_constexpr(DBLKS // 2):
                 c = cs_load8(cos_buf, q_row, 8 * g)
                 s = cs_load8(sin_buf, q_row, 8 * g)
@@ -414,10 +426,10 @@ def build_flash_attn_varlen_func_module_gfx11(
             if const_expr(rope is not None):
                 lo, hi = chunks[2 * c], chunks[2 * c + 1]  # D % 16 == 0
             else:
-                if const_expr(16 * c < D):
-                    lo = g_load8(q_buf, q_base + 16 * c)
-                if const_expr(16 * c + 8 < D):
-                    hi = g_load8(q_buf, q_base + 16 * c + 8)
+                if const_expr(WMMA_MNK * c < D):
+                    lo = g_load8(q_buf, q_base + WMMA_MNK * c)
+                if const_expr(WMMA_MNK * c + VEC_ELEMS < D):
+                    hi = g_load8(q_buf, q_base + WMMA_MNK * c + VEC_ELEMS)
             q_vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
 
         if const_expr(causal):
@@ -513,8 +525,10 @@ def build_flash_attn_varlen_func_module_gfx11(
                     for pr in range_constexpr(vt_rows // 2):
                         a = fx.Int32(words[2 * pr][t])
                         b = fx.Int32(words[2 * pr + 1][t])
-                        lo_w.append((a & 0xFFFF) | (b << 16))
-                        hi_w.append(a.shrui(fx.Int32(16)) | (b & fx.Int32(-65536)))
+                        lo_w.append((a & LOW_MASK) | (b << HALF_BITS))
+                        hi_w.append(
+                            a.shrui(fx.Int32(HALF_BITS)) | (b & fx.Int32(HIGH_MASK))
+                        )
                     for half, ws in ((0, lo_w), (1, hi_w)):
                         dst = bb + K_SIZE + (d0 + 2 * t + half) * V_ROW + krow0
                         lds_view(dst, vt_rows).store(
@@ -530,7 +544,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 for b in range_constexpr(NBUF):
                     pad = fx.make_layout((BLOCK_N, K_ROW), (K_ROW, 1))
                     off = b * BUF + fx.get_scalar(pad(zrow, D))
-                    lds_view(off, 8).store(zero_e8)
+                    lds_view(off, VEC_ELEMS).store(zero_e8)
 
         # ---- P^T operand assembly ----
         def pack2(a, b):
@@ -540,9 +554,10 @@ def build_flash_attn_varlen_func_module_gfx11(
                 # gfx11 has no f32 -> bf16 convert instruction.
                 ra = a.bitcast(fx.Int32)
                 rb = b.bitcast(fx.Int32)
-                ra = ra + 0x7FFF + (ra.shrui(fx.Int32(16)) & 1)
-                rb = rb + 0x7FFF + (rb.shrui(fx.Int32(16)) & 1)
-                return fx.Int32(fx.rocdl.perm_b32(rb, ra, fx.Int32(0x07060302)))
+                ra = ra + BF16_RNE_BIAS + (ra.shrui(fx.Int32(HALF_BITS)) & BF16_TIE_BIT)
+                rb = rb + BF16_RNE_BIAS + (rb.shrui(fx.Int32(HALF_BITS)) & BF16_TIE_BIT)
+                # Select high bytes directly without a second bf16 conversion.
+                return fx.Int32(fx.rocdl.perm_b32(rb, ra, fx.Int32(PACK_HIGH)))
             return Vec.from_elements([a.to(elem), b.to(elem)], elem).bitcast(fx.Int32)[
                 0
             ]
@@ -550,8 +565,8 @@ def build_flash_attn_varlen_func_module_gfx11(
         # Lane L holds keys 2*si + L/16 of its query; the B operand wants all 16 keys
         # in order. After swapping packed pairs with lane L^16, one v_perm_b32 per
         # dword interleaves own/partner halves (selector depends on the lane half).
-        sel_even = is_h0.select(fx.Int32(0x05040100), fx.Int32(0x01000504))
-        sel_odd = is_h0.select(fx.Int32(0x07060302), fx.Int32(0x03020706))
+        sel_even = is_h0.select(fx.Int32(PACK_LOW), fx.Int32(PACK_LOW_REVERSED))
+        sel_odd = is_h0.select(fx.Int32(PACK_HIGH), fx.Int32(PACK_HIGH_REVERSED))
 
         zero8 = Vec.filled(8, 0.0, fx.Float32)
         m0 = fx.Float32(NEG_BIG)
@@ -613,7 +628,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 for si in range_constexpr(8):
                     if const_expr(kb != 0 or si != 0):
                         m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
-            m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(16, WAVE_SIZE))
+            m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(HALF_WAVE, WAVE_SIZE))
             m_new = fx.maxnumf(m_old, m_loc)
             alpha = _exp2((m_old - m_new) * SCALE_LOG2)
             neg_mc = m_new * (-SCALE_LOG2)
@@ -635,7 +650,8 @@ def build_flash_attn_varlen_func_module_gfx11(
                     pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
                 ]
                 partp = [
-                    ownp[j2].shuffle_xor(16, WAVE_SIZE) for j2 in range_constexpr(4)
+                    ownp[j2].shuffle_xor(HALF_WAVE, WAVE_SIZE)
+                    for j2 in range_constexpr(4)
                 ]
                 dwords = []
                 for j2 in range_constexpr(4):
@@ -676,32 +692,39 @@ def build_flash_attn_varlen_func_module_gfx11(
 
         # ---- epilogue: O = O^T / l, 128-bit stores ----
         l_fin = fx.Float32(results[1])
-        l_fin = l_fin + l_fin.shuffle_xor(16, WAVE_SIZE)
+        l_fin = l_fin + l_fin.shuffle_xor(HALF_WAVE, WAVE_SIZE)
         # l is 0 only when no key was seen (a sequence without keys): O = 0 then.
         inv = (l_fin > 0.0).select(fx.Float32(1.0) / l_fin, fx.Float32(0.0))
         # Recomputed rather than kept live across the main loop (VGPR pressure).
         q_base = tok_off(fx.get_scalar(q_rows(qblk, tid // WAVE_SIZE, tid % WMMA_MNK)))
         for dc in range_constexpr(ND):
-            if const_expr(dc * 16 < D):
+            if const_expr(dc * WMMA_MNK < D):
                 o = Vec(results[2 + dc])
                 # Lane L holds d = 16*dc + 2*si + L/16. After a swap with lane L^16
                 # both lanes see all 16 d of the query; lanes 0-15 store d 0..7 and
                 # lanes 16-31 store d 8..15.
                 own = [fx.Float32(o[si]) * inv for si in range_constexpr(8)]
-                part = [own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)]
+                part = [
+                    own[si].shuffle_xor(HALF_WAVE, WAVE_SIZE)
+                    for si in range_constexpr(8)
+                ]
                 ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
                 od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
                 out = []
                 for si in range_constexpr(4):
                     out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
                     out.append(is_h0.select(od[si], od[si + 4]).to(elem))
-                off = q_base + dc * 16 + hh * 8
-                if const_expr(dc * 16 + 8 >= D):
+                off = q_base + dc * WMMA_MNK + hh * VEC_ELEMS
+                if const_expr(dc * WMMA_MNK + VEC_ELEMS >= D):
                     # D % 16 == 8: the upper half is padding. Point it past the
                     # descriptor bound so the hardware drops the store.
-                    off = is_h0.select(off, 0x3FFFFFFF)
+                    off = is_h0.select(off, OOB_HALF_OFFSET)
                 buf_copy_store(
-                    o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
+                    o_buf,
+                    off,
+                    Vec.from_elements(out, elem),
+                    elem=elem,
+                    unit_elems=VEC_ELEMS,
                 )
 
         if const_expr(return_lse):
