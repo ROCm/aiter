@@ -3187,6 +3187,9 @@ class CustomAllreduce:
         return self._ops_all_reduce_add is not None
 
     def should_custom_ar_add(self, inp: torch.Tensor, addend: torch.Tensor) -> bool:
+        """Whether custom_all_reduce_add takes (inp, addend). Not by their
+        addresses, so every rank decides the same: all_reduce_add copies an
+        unaligned operand."""
         # The kernels index both inputs by flat offset, so their layouts must
         # match; weak contiguity would admit e.g. a transposed addend.
         return (
@@ -3196,8 +3199,6 @@ class CustomAllreduce:
             and addend.dtype == inp.dtype
             and inp.is_contiguous()
             and addend.is_contiguous()
-            and inp.data_ptr() % 16 == 0
-            and addend.data_ptr() % 16 == 0
         )
 
     def all_reduce_add(
@@ -3213,7 +3214,8 @@ class CustomAllreduce:
 
         Neither input needs to be IPC-registered: the small-message kernels
         read them locally, and the other paths stage the sum into the
-        pre-registered input buffer. inp, addend and out must be contiguous.
+        pre-registered input buffer. inp, addend and out must be contiguous;
+        an unaligned inp or addend is copied.
         """
         if out is None:
             out = torch.empty_like(inp, memory_format=torch.contiguous_format)
@@ -3226,8 +3228,8 @@ class CustomAllreduce:
             )
         self._ops_all_reduce_add(
             self._ptr,
-            inp,
-            addend,
+            _lamport_aligned(inp),
+            _lamport_aligned(addend),
             out,
             use_new,
             open_fp8_quant,
