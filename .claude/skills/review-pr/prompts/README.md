@@ -1,6 +1,7 @@
 # Prompt templates
 
-Placeholders: `{{PR}}` `{{SKILL}}` `{{PROJ}}`, `{{RUN}}` the run, `{{NAME}}` the finder or
+Placeholders: `{{PR}}` `{{SKILL}}` `{{PROJ}}`, `{{HEAD}}` the head commit, `{{PY}}` the
+Python render.sh checked, `{{RUN}}` the run, `{{NAME}}` the finder or
 seat the prompt is rendered for, `{{FINDER}}` its directory, and `{{WORK}}` the directory
 it works in (SKILL.md Step 0, Step 7.7). Each is rendered by name, never by a path:
 

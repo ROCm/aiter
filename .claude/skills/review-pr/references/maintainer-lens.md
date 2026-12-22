@@ -154,9 +154,11 @@ these is weighed against whether it is "worth it":
 - `atol` / `rtol` loosened with no stated reason.
 - A test that logs its verdict instead of asserting it (HK19), or logs its failure
   detail below WARNING, which CI pins (HK18).
-- A test placed where CI does not run it (K13): outside `op_tests/test_*.py` at the top
-  level and `op_tests/triton_tests/**`, in `op_tests/multigpu_tests/` without the
-  `ci:multi-gpu` label, or a file pytest collects nothing from (HK12b).
+- A test placed where CI does not run it (K13): outside what REVIEW.md's test placement
+  lists (`op_tests/test_*.py` and `tests/test_*.py` at the top level,
+  `op_tests/triton_tests/**`, the files `.github/scripts/split_tests.sh` names), in
+  `op_tests/multigpu_tests/` without the `ci:multi-gpu` label, or a file pytest collects
+  nothing from (HK12b).
 - A new op ships its unit test in aiter's op-test format (HK6).
 - Throwaway scripts, local perf runs and `test_local_*.py` do not belong in the PR (HK1).
 
