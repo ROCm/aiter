@@ -12,7 +12,7 @@ import aiter
 import aiter.ops.rmsnorm as rmsnorm_ops
 from aiter import dtypes
 from aiter.jit.utils import chip_info
-from aiter.test_common import checkAllclose, perftest
+from aiter.test_common import assertAllclose, checkAllclose, perftest
 
 
 @perftest()
@@ -76,8 +76,8 @@ def test_rmsnorm2d(dtype, m, n):
     (b, *_), avg_b = run_ck(input, weight, 1e-5)
     (c, *_), avg_c = run_cu(input, weight, 1e-5)
     msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, cu avg: {avg_c:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
-    checkAllclose(a, b, msg=msg)
-    checkAllclose(a, c, msg="cu")
+    assertAllclose(a, b, msg=msg)
+    assertAllclose(a, c, msg="cu")
 
 
 def test_rmsnorm2d_fuseAdd(dtype, m, n):
@@ -95,11 +95,11 @@ def test_rmsnorm2d_fuseAdd(dtype, m, n):
     (_d, _res_d, *_), _avg_d = run_cu(input, weight, 1e-5, residual=res)
 
     msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, cu avg: {avg_c:<8.2f} us,uplift: {avg_a/avg_b-1:<5.1%}"
-    checkAllclose(a, b, atol=0.03, msg=msg)
-    checkAllclose(res_a, res_b, msg="ck res check (NO_SPECIFIC_MODEL)")
+    assertAllclose(a, b, atol=0.03, msg=msg)
+    assertAllclose(res_a, res_b, msg="ck res check (NO_SPECIFIC_MODEL)")
 
-    checkAllclose(a, c, atol=0.03, msg=msg)
-    checkAllclose(res_a, res_c, msg="ck res check (T5_MODEL_LIKE)")
+    assertAllclose(a, c, atol=0.03, msg=msg)
+    assertAllclose(res_a, res_c, msg="ck res check (T5_MODEL_LIKE)")
     # checkAllclose(a, d, atol=0.03, msg='cu')
     # checkAllclose(res_a, res_d, atol=0.01, msg='cu res check')
 
@@ -111,8 +111,8 @@ def test_rmsnorm2d_fuseAdd(dtype, m, n):
     gres = torch.empty_like(gx)
     aiter.rmsnorm2d_fwd_with_add(gout, gx, gr, gres, weight, 1e-5, gemma_norm=True)
     (g, gres_ref, *_), _ = run_torch(gx, (weight + 1).to(dtype), 1e-5, residual=gr)
-    checkAllclose(g, gout, atol=0.03, msg="gemma out")
-    checkAllclose(gres_ref, gres, msg="gemma res check")
+    assertAllclose(g, gout, atol=0.03, msg="gemma out")
+    assertAllclose(gres_ref, gres, msg="gemma res check")
 
 
 def test_rmsnorm2d_row_tail(dtype, m, n):
