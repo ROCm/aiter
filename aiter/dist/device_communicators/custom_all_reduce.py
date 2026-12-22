@@ -52,12 +52,16 @@ from .rocm_version import get_rocm_version
 # checked at import time.
 try:
     from aiter.ops.flydsl import allreduce_policy as fly_policy
-    from aiter.ops.flydsl.comm_collectives_host_shared import eligible_payload_bytes
+    from aiter.ops.flydsl.comm_collectives_host_shared import (
+        aligned_payload,
+        eligible_payload_bytes,
+    )
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
 
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
     fly_policy = None
+    aligned_payload = None
     eligible_payload_bytes = None
     OneShotAllReduce = None
     _FLY_IMPORT_OK = False
@@ -2400,12 +2404,9 @@ class CustomAllreduce:
         # custom_all_reduce.cu), so fp16 with it is left to all_reduce
         if not use_new or (open_fp8_quant and inp.dtype == torch.float16):
             return False
-        # The FlyDSL gates look at the address. all_reduce would see the sum,
-        # a fresh 16B-aligned tensor, so they see one too.
-        probe = inp if inp.data_ptr() % 16 == 0 else torch.empty_like(inp)
         return (
-            self.should_custom_plain_ar(probe, prefill_support)
-            and not self._should_fly_oneshot(probe, use_new, open_fp8_quant)
+            self.should_custom_plain_ar(inp, prefill_support)
+            and not self._should_fly_oneshot(inp, use_new, open_fp8_quant)
             and ops.lamportKernel(self._ptr, inp.numel()) != 0
         )
 
@@ -2613,7 +2614,10 @@ class CustomAllreduce:
     def _should_fly_oneshot(
         self, inp: torch.Tensor, use_new: bool, open_fp8_quant: bool
     ) -> bool:
-        """Whether the FlyDSL one-shot should serve *inp*. Never raises."""
+        """Whether the FlyDSL one-shot should serve *inp*. Never raises.
+
+        Not by its address (eligible_payload_bytes), so every rank decides the
+        same; custom_all_reduce copies an unaligned input instead."""
 
         if self._fly_oneshot is None:
             return False
@@ -3152,7 +3156,7 @@ class CustomAllreduce:
             return self.lamport_all_reduce(input, *route)
         if self._should_fly_oneshot(input, use_new, open_fp8_quant):
             out = torch.empty_like(input)
-            self._fly_oneshot.allreduce(input, out)
+            self._fly_oneshot.allreduce(aligned_payload(input), out)
             return out
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():

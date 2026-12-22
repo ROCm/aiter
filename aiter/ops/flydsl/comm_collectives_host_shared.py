@@ -308,29 +308,68 @@ def check_payload(inp, out, *, device_index: int, owner: str) -> int:
         raise ValueError(f"byte size must be a multiple of {align} ({align // 2} bf16)")
     if int(out.numel()) * int(out.element_size()) != live_bytes:
         raise ValueError("inp/out byte size mismatch")
-    if max(inp_ptr, out_ptr) < min(inp_ptr + live_bytes, out_ptr + live_bytes):
-        raise ValueError(f"{owner} requires non-overlapping input/output")
+    check_disjoint(inp, out, owner=owner)
     return live_bytes
 
 
-def eligible_payload_bytes(inp, *, device: torch.device) -> int | None:
-    """The payload size of *inp* in bytes if ``check_payload`` accepts it as the
-    input of an all-reduce on *device*, otherwise None. Never raises.
+def check_disjoint(inp, out, *, owner: str) -> None:
+    """Raise if the bytes of *out* overlap those of *inp*.
 
-    The dispatchers call this before they pick a FlyDSL engine. The output
-    checks of ``check_payload`` do not apply: the dispatchers allocate ``out``.
+    A dispatcher that copies runs it on the caller's tensors first: a copy
+    never overlaps, so the engine's check would pass on a rank that copied and
+    raise on a rank that did not."""
+    i0, o0 = int(inp.data_ptr()), int(out.data_ptr())
+    i1 = i0 + int(inp.numel()) * int(inp.element_size())
+    o1 = o0 + int(out.numel()) * int(out.element_size())
+    if max(i0, o0) < min(i1, o1):
+        raise ValueError(f"{owner} requires non-overlapping input/output")
+
+
+def eligible_payload_bytes(inp, *, device: torch.device) -> int | None:
+    """The payload size of *inp* in bytes if ``check_payload`` accepts
+    ``aligned_payload(inp)`` as the input of an all-reduce on *device*,
+    otherwise None. Never raises.
+
+    The dispatchers call this before they pick a FlyDSL engine, and every rank
+    must pick the same one. So it reads the dtype, device, layout and size, but
+    not the address. The dispatchers pass ``aligned_payload(inp)`` to the
+    engine. The output checks of ``check_payload`` do not apply: the
+    dispatchers allocate ``out``.
     """
     align = PAYLOAD_ALIGN_BYTES
     if not isinstance(inp, torch.Tensor) or inp.dtype is not torch.bfloat16:
         return None
     if inp.device != device:
         return None
-    if not inp.is_contiguous() or int(inp.data_ptr()) % align:
+    if not inp.is_contiguous():
         return None
     nbytes = int(inp.numel()) * int(inp.element_size())
     if nbytes % align or nbytes > MAX_PAYLOAD_BYTES:
         return None
     return nbytes
+
+
+def is_aligned(t: torch.Tensor | None) -> bool:
+    """Whether *t* starts at a ``PAYLOAD_ALIGN_BYTES``-aligned address. None
+    counts as aligned."""
+    return t is None or int(t.data_ptr()) % PAYLOAD_ALIGN_BYTES == 0
+
+
+def aligned_payload(t: torch.Tensor) -> torch.Tensor:
+    """*t*, or a copy of it at a ``PAYLOAD_ALIGN_BYTES``-aligned address.
+
+    The FlyDSL kernels load whole 16-byte atoms, but the gates that choose
+    them may not test alignment: an unaligned rank would take another path
+    than its peers and hang them. So such a rank passes a copy instead.
+    """
+    return t if is_aligned(t) else t.clone()
+
+
+def aligned_destination(t: torch.Tensor | None) -> torch.Tensor | None:
+    """*t*, or an empty tensor like it at a ``PAYLOAD_ALIGN_BYTES``-aligned
+    address for the kernel to write, which the caller then copies into *t*:
+    ``aligned_payload`` for an output. None stays None."""
+    return t if is_aligned(t) else torch.empty_like(t)
 
 
 def _validate_ipc_process_group(

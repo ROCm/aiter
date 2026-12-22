@@ -26,7 +26,11 @@ try:
     from aiter.ops.flydsl import allreduce_policy as fly_policy
     from aiter.ops.flydsl.comm_collectives_host_shared import (
         _cuda_index,
+        aligned_destination,
+        aligned_payload,
+        check_disjoint,
         eligible_payload_bytes,
+        is_aligned,
         probe_peer_topology,
     )
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import check_groups
@@ -40,8 +44,12 @@ try:
 except Exception:  # noqa: BLE001
     fly_policy = None
     _cuda_index = None
+    aligned_destination = None
+    aligned_payload = None
+    check_disjoint = None
     check_groups = None
     eligible_payload_bytes = None
+    is_aligned = None
     probe_peer_topology = None
     OneShotAllReduceRMSNorm = None
     FlyQuickAllReduce = None
@@ -389,7 +397,10 @@ class FlyDSLQuickAllReduce:
         return alg if alg in self.engines else None
 
     def should_fly_ar(self, inp) -> bool:
-        """Whether this path can and should all-reduce *inp*. Never raises."""
+        """Whether this path can and should all-reduce *inp*. Never raises.
+
+        Not by its address, so every rank decides the same: :meth:`fly_ar`
+        copies an unaligned input instead."""
         if self.disabled:
             return False
         # bf16, strictly contiguous (the engines reject weakly-contiguous
@@ -401,11 +412,27 @@ class FlyDSLQuickAllReduce:
 
     def fly_ar(self, inp, *, out=None):
         """The all-reduce of *inp*, into *out* when given. Only call when
-        :meth:`should_fly_ar` said yes."""
+        :meth:`should_fly_ar` said yes. The engines take 16-byte-aligned
+        tensors: an unaligned *inp* is copied, and an unaligned *out* is
+        written through an aligned one."""
         if out is None:
             out = torch.empty_like(inp)
         alg = self.select(inp.numel() * inp.element_size())
-        self.engines[alg].allreduce(inp, out)
+        if is_aligned(inp) and is_aligned(out):
+            self.engines[alg].allreduce(inp, out)
+            return out
+        # The engine checks what it gets: a copy of each unaligned input and a
+        # fresh tensor for each unaligned destination, else the caller's tensor.
+        # These never overlap, and they can be contiguous where the caller's
+        # tensors are not: check the caller's tensors here, as the engine does
+        # on aligned ranks.
+        check_disjoint(inp, out, owner="FlyDSLQuickAllReduce")
+        if not inp.is_contiguous() or not out.is_contiguous():
+            raise ValueError("FlyDSLQuickAllReduce requires contiguous input/output")
+        dst = aligned_destination(out)
+        self.engines[alg].allreduce(aligned_payload(inp), dst)
+        if dst is not out:
+            out.copy_(dst)
         return out
 
     def close(self):

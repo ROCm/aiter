@@ -383,10 +383,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         qr_comm = self.qr_comm
         if qr_comm is None or qr_comm.disabled:
             return True
-        # quick reduce's FlyDSL gate looks at the address: ask about a fresh
-        # 16B-aligned tensor, as the sum would be
-        probe = input_ if input_.data_ptr() % 16 == 0 else torch.empty_like(input_)
-        return not qr_comm.should_quick_allreduce(probe)
+        return not qr_comm.should_quick_allreduce(input_)
 
     def all_reduce(
         self,

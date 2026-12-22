@@ -699,24 +699,39 @@ def test_quick_allreduce_int4_alias_matches_old_vllm_usage():
 
 
 def test_eligible_payload_bytes():
-    """The size of an input ``check_payload`` accepts, and None for each input
-    it rejects, without raising."""
+    """The size of an input ``check_payload`` accepts once aligned, and None for
+    each input it rejects, without raising. The address is not looked at: a
+    rank that declined an unaligned input alone would leave its peers waiting
+    in the engine (the dispatchers copy it, ``aligned_payload``)."""
     cpu = torch.device("cpu")
     x = torch.zeros(1024, dtype=torch.bfloat16)
     assert eligible_payload_bytes(x, device=cpu) == 2048
     assert eligible_payload_bytes(x[:0], device=cpu) == 0
+    assert x[1:9].data_ptr() % 16 and eligible_payload_bytes(x[1:9], device=cpu) == 16
     rejected = {
         "not a tensor": [0.0] * 8,
         "fp16": x.half(),
         "other device": x.to("meta"),
         "non-contiguous": x.view(32, 32).t(),
-        "misaligned address": x[1:9],
         "size not a multiple of 16 B": x[:7],
     }
     for name, inp in rejected.items():
         assert eligible_payload_bytes(inp, device=cpu) is None, name
     with mock.patch.object(H, "MAX_PAYLOAD_BYTES", 1024):
         assert eligible_payload_bytes(x, device=cpu) is None, "too large"
+
+
+def test_aligned_payload():
+    """An aligned tensor is passed as is; an unaligned one is copied to an
+    aligned address with the same values, the input that ``check_payload``
+    then accepts."""
+    x = torch.arange(1024, dtype=torch.bfloat16)
+    assert H.aligned_payload(x) is x
+    view = x[1:9]
+    assert view.data_ptr() % 16
+    got = H.aligned_payload(view)
+    assert got.data_ptr() % 16 == 0 and got.is_contiguous()
+    assert torch.equal(got, view)
 
 
 if __name__ == "__main__":
