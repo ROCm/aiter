@@ -837,8 +837,12 @@ def per_tensor_quant_hip(
     num_rows: torch.Tensor | None = None,
     num_rows_factor=1,
 ):
-    if num_rows is not None:
-        raise NotImplementedError("num_rows is not supported for per_tensor_quant_hip")
+    # A static scale is applied to each row on its own, so rows past num_rows
+    # cannot change the valid ones. A dynamic scale would be their max.
+    if num_rows is not None and scale is None:
+        raise NotImplementedError(
+            "num_rows is not supported for per_tensor_quant_hip with a dynamic scale"
+        )
     y = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     if quant_dtype in [dtypes.fp8, dtypes.i8]:
         if scale is None:

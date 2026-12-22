@@ -4107,6 +4107,44 @@ def test_plain_fp8_swiglu_limit(quant_type, token, swiglu_limit):
     return ret
 
 
+def test_static_per_tensor_fp8_num_local_tokens(token=128, valid=77):
+    model_dim, _, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
+    w = _plain_fp8_limit_weights(aiter.QuantType.per_Tensor)
+    hidden = torch.randn(token, model_dim, dtype=dtypes.bf16)
+    routes = torch.randint(experts, (token, 1)) + torch.arange(topk)
+    routes = (routes % experts).to(dtypes.i32)
+    # One weighted route per token: the valid rows can be compared bitwise.
+    weights = torch.eye(1, topk, dtype=dtypes.fp32).repeat(token, 1)
+
+    def valid_rows(padding, **kwargs):
+        hidden[valid:] = padding
+        return fused_moe(
+            hidden,
+            w["w1_sh"],
+            w["w2_sh"],
+            weights,
+            routes,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Tensor,
+            w1_scale=w["w1_scale"],
+            w2_scale=w["w2_scale"],
+            **kwargs,
+        )[:valid]
+
+    count = torch.tensor([valid], dtype=dtypes.i32)
+    scales = {"a1_scale": torch.tensor([0.02]), "a2_scale": torch.tensor([0.3])}
+    expected = valid_rows(0.0, **scales)
+    actual = valid_rows(float("nan"), num_local_tokens=count, **scales)
+    assert expected.any() and torch.equal(actual, expected)
+    # The stage-1 output is quantized too, so both scales have to be static.
+    for partial in ({}, {"a1_scale": scales["a1_scale"]}):
+        try:
+            valid_rows(float("nan"), num_local_tokens=count, **partial)
+        except NotImplementedError:
+            continue
+        raise AssertionError("a dynamic scale must not accept num_local_tokens")
+
+
 def test_plain_fp8_swiglu_limit_dispatch():
     model_dim, inter_dim, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
     fused_moe_mod = sys.modules["aiter.fused_moe"]
@@ -4239,6 +4277,7 @@ def run_plain_fp8_limit_cases():
         )
         return
     test_plain_fp8_swiglu_limit_dispatch()
+    test_static_per_tensor_fp8_num_local_tokens()
     # 64+ tokens select ASM 1-stage for per_Token without a limit.
     rows = [
         test_plain_fp8_swiglu_limit(q, token, limit)
