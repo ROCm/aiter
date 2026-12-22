@@ -9,7 +9,7 @@ import functools
 
 import torch
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 _compile_gemm_a16w16 = None
