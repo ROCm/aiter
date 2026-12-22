@@ -3934,6 +3934,7 @@ def compile_intra_mfma(
     safe_gate: bool = False,
     bounded: bool = False,
     mid_dtype: torch.dtype = torch.float32,
+    balance: bool = False,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -3943,6 +3944,10 @@ def compile_intra_mfma(
     exponents <= 0, which makes those terms fp32 16x16x4 MFMA products (fp32
     operands, as Triton keeps them). Pairs inside a sub-chunk stay elementwise,
     16 per row instead of 64.
+
+    ``balance`` gives each wave two sub-chunks (0 + 3 or 1 + 2) on half as many
+    K tiles, so the waves do equal MFMA work before each barrier; every
+    output is computed by the same operations as without it.
     """
     KN = _num(k_dtype)
     BN = _num(beta_dtype)
@@ -4122,9 +4127,10 @@ def compile_intra_mfma(
 
             # The epilogue's row inputs are issued up front: their latency hides
             # behind the sub-chunk products instead of stalling the tail.
-            dq_row = row_in(dq, MN)
-            if const_expr(l2norm_qk):
-                qr_row = row_in(q_raw, RKN)
+            if const_expr(not balance):
+                dq_row = row_in(dq, MN)
+                if const_expr(l2norm_qk):
+                    qr_row = row_in(q_raw, RKN)
 
             if const_expr(not safe_gate):
                 # Rows are read as b128: each thread owns CPT contiguous columns.
@@ -4150,17 +4156,35 @@ def compile_intra_mfma(
             # Triton's compiler contracts ``a * b + c`` into one FMA; doing the same
             # keeps the products bit-compatible.
             fma_ = fx.fma
-            # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
-            g_mid = _min(m0 + 8, nvalid - 1)
             pc16 = _pcol(n16)  # LDS column of dA column m0 + n16 (m0 % 16 == 0)
+            # Work units (sub-chunk, its first row, this lane's K column), one
+            # per 16-column K tile.
+            if const_expr(balance):
+                # A unit of sub-chunk s costs s + 1 blocks below the diagonal and
+                # 4 - s above it: waves 0-3 take sub-chunks 0 and 3, waves 4-7 1
+                # and 2, two K tiles each, so every wave does 10 blocks per pass
+                # (one sub-chunk per wave: 4 to 16).
+                # Wave-uniform in an SGPR: the units' row offsets then stay scalar.
+                wave_u = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, wave))
+                sa = wave_u // 4
+                units = []
+                for i in range_constexpr(K // 32):
+                    us = sa if i < 2 else 3 - sa
+                    units.append((us, us * 16, ((wave_u % 4) * 2 + i % 2) * 16 + n16))
+            else:
+                units = [
+                    (sub, m0, (kt0 + ktl) * 16 + n16)
+                    for ktl in range_constexpr(K // 32)
+                ]
 
-            def off_lower():
+            def off_lower(early=None):
                 """s_s[m] = sum over earlier sub-chunks of s_a[m, j] k[j] exp2(g[m] - g[j])
                 for s_a = dAqk, then dAkk. Both products share the decayed k operand,
                 which is built once per (j, c)."""
                 accs = []
-                for ktl in range_constexpr(K // 32):
-                    c = (kt0 + ktl) * 16 + n16
+                for sub, m0, c in units:
+                    # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
+                    g_mid = _min(m0 + 8, nvalid - 1)
                     gn = lds_ld(s_g, m0 * LDG + c)  # pivot: first row of the sub-chunk
                     acc_q = fx.Float32x4(0.0)
                     acc_k = fx.Float32x4(0.0)
@@ -4214,10 +4238,37 @@ def compile_intra_mfma(
                                 _decay(lds_ld(s_g, (m0 + kq4 + p) * LDG + c) - gn)
                             )
                             scl_d.append(_zero())
-                    accs.append((c, scl, scl_d, acc_q, acc_k, dq_d, dk_d))
+                    if const_expr(balance):
+                        # dq goes to s_s now and only dk's 4 sums stay live:
+                        # four units' accumulators would not fit in VGPRs.
+                        fin_k = []
+                        for p in range_constexpr(4):
+                            lds_st(
+                                s_s,
+                                (m0 + kq4 + p) * LDK + c,
+                                fma_(dq_d[p], scl_d[p], acc_q[p] * scl[p]),
+                            )
+                            fin_k.append(fma_(dk_d[p], scl_d[p], acc_k[p] * scl[p]))
+                        accs.append((m0, c, fin_k))
+                    else:
+                        accs.append((m0, c, scl, scl_d, acc_q, acc_k, dq_d, dk_d))
                 outs = []
+                if const_expr(balance):
+                    # The epilogue row loads go out once the dq sums have left
+                    # the VGPRs; they fly under the dk pass.
+                    pre = early()
+                    gpu.barrier()
+                    outs = _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
+                    gpu.barrier()
+                    for m0, c, fin_k in accs:
+                        for p in range_constexpr(4):
+                            lds_st(s_s, (m0 + kq4 + p) * LDK + c, fin_k[p])
+                    gpu.barrier()
+                    outs = outs + _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
+                    gpu.barrier()
+                    return outs, pre
                 for which in range_constexpr(2):
-                    for c, scl, scl_d, acc_q, acc_k, dq_d, dk_d in accs:
+                    for m0, c, scl, scl_d, acc_q, acc_k, dq_d, dk_d in accs:
                         acc = acc_q if which == 0 else acc_k
                         acc_d = dq_d if which == 0 else dk_d
                         for p in range_constexpr(4):
@@ -4234,11 +4285,10 @@ def compile_intra_mfma(
 
             def off_upper():
                 """s_s[m] = sum over later sub-chunks of (dAqk[j, m] q[j] + dAkk[j, m] beta[j] k[j]) exp2(g[j] - g[m])."""
-                g_row = _min(
-                    m0 + 15, nvalid - 1
-                )  # pivot: last valid row of the sub-chunk
-                for ktl in range_constexpr(K // 32):
-                    c = (kt0 + ktl) * 16 + n16
+                for sub, m0, c in units:
+                    g_mid = _min(m0 + 8, nvalid - 1)
+                    # pivot: last valid row of the sub-chunk
+                    g_row = _min(m0 + 15, nvalid - 1)
                     gn = lds_ld(s_g, g_row * LDG + c)
                     acc = fx.Float32x4(0.0)
                     for J in range_constexpr(1, BT // 16):
@@ -4309,12 +4359,29 @@ def compile_intra_mfma(
                 gpu.barrier()
                 return out
 
-            if const_expr(safe_gate):
+            if const_expr(balance):
+
+                def early():
+                    rows = [row_in(dq, MN), ldg(_flat(db, hb), rc * H, fx.Float32)]
+                    if const_expr(beta_sigmoid):
+                        rows.append(ldg(_flat(beta_raw, hb), rc * H, RBN))
+                    if const_expr(l2norm_qk):
+                        rows.append(row_in(q_raw, RKN))
+                    return rows
+
+                acc, pre = off_lower(early)
+                dq_row, db_in, braw_in = pre[0], pre[1], None
+                if const_expr(beta_sigmoid):
+                    braw_in = pre[2]
+                if const_expr(l2norm_qk):
+                    qr_row = pre[-1]
+            else:
                 acc = off_lower()
+            if const_expr(safe_gate):
                 b_dq2, b_dk2 = acc[:CPT], acc[CPT:]
             else:
                 jb = (r // 16) * 16
-                init = off_lower()
+                init = acc
                 # Pairs inside the row's own sub-chunk.
                 for jj, st in range(0, 16, 1, init=init):
                     jq = jb + fx.Int32(jj)
@@ -4342,6 +4409,19 @@ def compile_intra_mfma(
             db_r = _row_sum(db_r, RL)
             b_dk2 = [b_dk2[e] * beta_r for e in range_constexpr(CPT)]
 
+            def db_out(db_in, braw_in):
+                d = db_r + db_in
+                if const_expr(beta_sigmoid):
+                    sgm = _sigmoid(braw_in)
+                    d = d * sgm * (fx.Float32(1.0) - sgm)
+                if rv & (seg == 0):
+                    stg(_flat(db2, hb), r * H, d, OBN)
+
+            if const_expr(balance):
+                # Before the dq2 stores: a wait for db's load would also wait
+                # for them (stores count in vmcnt).
+                db_out(db_in, braw_in)
+
             b_dq2_pre = b_dq2
             b_dq2 = [b_dq2[e] + dq_row[e] for e in range_constexpr(CPT)]
             if const_expr(l2norm_qk):
@@ -4349,12 +4429,11 @@ def compile_intra_mfma(
             if rv:
                 row_out(dq2, b_dq2, OKN)
 
-            db_r = db_r + ldg(_flat(db, hb), rc * H, fx.Float32)
-            if const_expr(beta_sigmoid):
-                sgm = _sigmoid(ldg(_flat(beta_raw, hb), rc * H, RBN))
-                db_r = db_r * sgm * (fx.Float32(1.0) - sgm)
-            if rv & (seg == 0):
-                stg(_flat(db2, hb), r * H, db_r, OBN)
+            if const_expr(not balance):
+                db_in, braw_in = ldg(_flat(db, hb), rc * H, fx.Float32), None
+                if const_expr(beta_sigmoid):
+                    braw_in = ldg(_flat(beta_raw, hb), rc * H, RBN)
+                db_out(db_in, braw_in)
 
             # dk / dg / k_raw rows load under off_upper's products.
             dk_row = row_in(dk, MN)

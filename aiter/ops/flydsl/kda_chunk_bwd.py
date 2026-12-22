@@ -80,6 +80,9 @@ _CHECK = os.environ.get("AITER_KDA_FLYDSL_CHECK", "0") == "1"
 # MFMA versions (A/B and bisection aid).
 _MFMA = os.environ.get("AITER_KDA_FLYDSL_MFMA", "1") == "1"
 _MID_BF16 = os.environ.get("AITER_KDA_BWD_MID_BF16", "1") == "1"
+# AITER_KDA_BWD_INTRA_OPT=1 balances the backward intra MFMA kernel's waves
+# (same outputs bit for bit); 0 keeps the one-sub-chunk-per-wave split.
+_INTRA_OPT = os.environ.get("AITER_KDA_BWD_INTRA_OPT", "1") == "1"
 # AITER_KDA_FLYDSL_PROFILE=1 times every stage with CUDA events and logs it.
 _PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
 
@@ -1420,7 +1423,13 @@ def chunk_kda_bwd_flydsl_full(
         # The bounded (safe) gate lets the MFMA kernel put the diagonal
         # sub-chunk blocks on MFMA too, pivoted on the sub-chunk midpoint.
         (
-            compile_intra_mfma(*intra_args, bool(safe_gate), bnd, mid_dtype=dq.dtype)
+            compile_intra_mfma(
+                *intra_args,
+                bool(safe_gate),
+                bnd,
+                mid_dtype=dq.dtype,
+                balance=_INTRA_OPT,
+            )
             if _MFMA
             else compile_intra(*intra_args)
         ),
