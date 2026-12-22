@@ -332,8 +332,8 @@ They are for debugging and comparisons, not for deployment:
   structure and params:
   - **The structure**: of the feasible structures that contain every named segment, the
     one the default ranking (step e) picks, else the first. So naming a segment the
-    ranking never picks (`impl.whole_graph`, a `reach = "tuned"` variant) selects a
-    structure with it.
+    ranking does not pick (a `reach = "tuned"` variant, or `impl.whole_graph` outside
+    its one ranked region) selects a structure with it.
   - **Each segment's params**: the forced ones, then those every `param_space(p)`
     candidate with the forced values agrees on (a forced kernel brings its `block_m`),
     then its `default_params`. Each forced value must be some candidate's: forcing
@@ -1249,13 +1249,13 @@ What each part is for:
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
 - **Not a whole-graph implementation.** `WholeGraph` (`segments/whole_graph.py`) runs
-  the shipped `impl__flydsl_gfx942__*` rows as legacy does, and is deleted with the
-  legacy code. Do not register a new kernel in `aiter.fused_moe_registry`: a
-  whole-graph implementation picks its own algorithm and launches out of v2's sight
-  (one segment from the sort to the reduction), so the plan, the ranking and the tuner
-  cannot see its parts. Write a kernel of several launches as a chain of segments,
-  each covering its ops and declaring its boundary `Buf`s (a new arrangement is a new
-  `ROWS` or `SCALES` value), each with its `execute`
+  the shipped `impl__flydsl_gfx942__*` rows, and legacy's default one for a clamped
+  SiLU, as legacy does, and is deleted with the legacy code. Do not register a new
+  kernel in `aiter.fused_moe_registry`: a whole-graph implementation picks its own
+  algorithm and launches out of v2's sight (one segment from the sort to the reduction),
+  so the plan, the ranking and the tuner cannot see its parts. Write a kernel of several
+  launches as a chain of segments, each covering its ops and declaring its boundary
+  `Buf`s (a new arrangement is a new `ROWS` or `SCALES` value), each with its `execute`
   (above).
 
 ### 6.4 Add it to a path
