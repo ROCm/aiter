@@ -438,16 +438,18 @@ def fused_moe(
 
     On gfx942 it is also supported for FP8 weights with one scale per 128x128
     block (``QuantType.per_128x128`` / ``per_1x128``) or per output channel
-    (``QuantType.per_Token``, PTPC), preshuffled and separated, with SiLU or
-    SwiGLU and any ``swiglu_limit``, bf16 input and output, without expert
-    parallelism. Every token count runs the gfx942 FlyDSL prefill pipeline:
+    (``QuantType.per_Token``, PTPC), preshuffled in ``shuffle_weight``'s 16-row
+    blocks and separated, with SiLU or SwiGLU and any ``swiglu_limit``, bf16
+    input and output, without expert parallelism. Every token count runs the gfx942 FlyDSL prefill pipeline:
     each route's result is rounded to bf16 into a row of its own, and a token's
     top-k rows are added in slot order in fp32 and rounded to bf16 once, in
     place of the BF16 atomic adds of the default pipelines. Only the height of
     the pipeline's row blocks (16, 32 or 64 rows) follows the token count; it
     changes how many rows a workgroup computes, not a row's result. The
     activations are FP8 at every token count, so ``quant_dtype_a`` may be left
-    unset there.
+    unset there. A batch the pipeline cannot address is refused: the Gate/Up
+    output has 32-bit byte offsets (349,524 tokens at most at intermediate 768
+    and top-k 8) and a launch takes 65536 row blocks.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1367,6 +1369,8 @@ def _fused_moe_impl(
             gate_mode=gate_mode,
             is_shuffled=getattr(w1, "is_shuffled", False)
             and getattr(w2, "is_shuffled", False),
+            unreadable_shuffle=_deterministic_fp8_unreadable_shuffle(w1)
+            or _deterministic_fp8_unreadable_shuffle(w2),
             is_g1u1=isG1U1,
             doweight_stage1=doweight_stage1,
             expert_mask=expert_mask,
@@ -3732,6 +3736,52 @@ def _deterministic_fp8_config(tokens, model_dim, inter_dim, experts, topk, quant
     return None
 
 
+# The prefill Gate/Up kernels address their output with 32-bit byte offsets,
+# and a launch takes at most this many tile blocks.
+_DETERMINISTIC_FP8_GATEUP_BYTES = 1 << 32
+_DETERMINISTIC_FP8_MAX_BLOCKS = 65536
+
+
+def _deterministic_fp8_max_tokens(block_m, inter_dim, experts, topk, quant_type):
+    """Largest token count fused_moe(deterministic=True) runs on a tile of
+    ``block_m`` rows with FP8 weights. Measured on MI300X on both sides of
+    each limit, with both scale schemes.
+
+    Gate/Up writes [tokens, topk, inter_dim] in bf16, or in FP8 where it
+    quantizes its own output for the Down (block scales on the 16-row tile),
+    and the sort's padding routes address one row past it (token ``tokens``,
+    slot ``topk``). That row must end within 2^32 bytes: past them the stores
+    wrap into the first tokens' rows instead of being dropped.
+
+    The launch grid is the sort's block capacity, and the launch fails above
+    65536 blocks.
+    """
+    fused = quant_type == QuantType.per_1x128 and block_m == 16
+    rows = _DETERMINISTIC_FP8_GATEUP_BYTES // (inter_dim * (1 if fused else 2))
+    by_bytes = (rows - 1) // topk - 1
+    by_blocks = ((_DETERMINISTIC_FP8_MAX_BLOCKS - experts) * block_m + topk) // topk
+    return min(by_bytes, by_blocks)
+
+
+def _deterministic_fp8_unreadable_shuffle(weight):
+    """How a preshuffled weight was shuffled when the gfx942 FlyDSL prefill
+    kernels cannot read it, else None. They read shuffle_weight's blocks of 16
+    rows, as in its (16, 16) layout, with the gate rows before the up rows.
+    The layout's second number does not change the bytes of an FP8 weight,
+    except in shuffle_weight's is_guinterleave packing, where only (16, 16)
+    gives those bytes. A weight marked is_shuffled that carries no layout tag
+    is taken to be laid out so."""
+    if getattr(weight, "gate_up_interleave", False):
+        return "gate and up rows interleaved"
+    layout = getattr(weight, "aiter_shuffle_layout", None)
+    if layout is None:
+        return None
+    packed = getattr(weight, "aiter_shuffle_is_guinterleave", False)
+    if layout[0] != 16 or (packed and layout[1] != 16):
+        return f"layout {tuple(layout)}" + (", is_guinterleave" if packed else "")
+    return None
+
+
 def _check_deterministic_fp8_supported(
     *,
     dtype,
@@ -3742,6 +3792,7 @@ def _check_deterministic_fp8_supported(
     activation,
     gate_mode,
     is_shuffled,
+    unreadable_shuffle,
     is_g1u1,
     doweight_stage1,
     expert_mask,
@@ -3770,6 +3821,13 @@ def _check_deterministic_fp8_supported(
         else None
     )
     block_m = None if config is None else int(config.split("_", 1)[0])
+    max_tokens = (
+        None
+        if block_m is None
+        else _deterministic_fp8_max_tokens(
+            block_m, inter_dim, experts, topk, quant_type
+        )
+    )
     unsupported = [
         why
         for bad, why in (
@@ -3797,6 +3855,14 @@ def _check_deterministic_fp8_supported(
             ),
             (not is_shuffled, "w1 and w2 not both preshuffled"),
             (
+                unreadable_shuffle is not None,
+                (
+                    f"weights preshuffled with {unreadable_shuffle} (only "
+                    "shuffle_weight's 16-row blocks with the gate rows before "
+                    "the up rows, as in layout (16, 16))"
+                ),
+            ),
+            (
                 # The pipeline runs the routing weight in stage 1, but that
                 # has not been validated in this mode.
                 not (is_g1u1 and not doweight_stage1),
@@ -3820,6 +3886,16 @@ def _check_deterministic_fp8_supported(
                 (
                     f"block_size_M={block_size_M} (uses {block_m} at {tokens} "
                     "tokens; leave it unset)"
+                ),
+            ),
+            (
+                max_tokens is not None and tokens > max_tokens,
+                (
+                    f"{tokens} tokens (at most {max_tokens} at intermediate size "
+                    f"{inter_dim} with {experts} experts and top-k {topk}: the "
+                    "32-bit offsets of the Gate/Up output reach 2^32 bytes and a "
+                    f"launch takes {_DETERMINISTIC_FP8_MAX_BLOCKS} tile blocks; "
+                    "split the batch)"
                 ),
             ),
             (
