@@ -11,6 +11,10 @@ from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
     _attn_res_kernel,
     _attn_res_produce_kernel,
 )
+from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res_dense import (
+    _attn_res_direct,
+    _attn_res_pipeline,
+)
 from aiter.ops.triton.fusions import attn_res as _ar
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
@@ -440,6 +444,47 @@ def attn_res_consume(
     return out if scale is None else (out, scale)
 
 
+@functools.lru_cache(maxsize=1024)
+def _standalone_plan(device, T, depth):
+    """Choose a dense single-call kernel. Keep the original reduction geometry."""
+    cfg = _table()["standalone_bf16"]
+    # Direct entries give inclusive row bounds. Pipelines also specify CTAs/CU.
+    direct = cfg["direct"].get(str(depth))
+    pipe = cfg["pipeline"].get(str(depth))
+    use_direct = direct is not None and direct[0] <= T <= direct[1]
+    if not use_direct and not (pipe is not None and pipe[0] <= T <= pipe[1]):
+        return None
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    limit = triton.runtime.driver.active.utils.get_device_properties(device.index)[
+        "max_shared_mem"
+    ]
+    if cus != cfg["cu_count"] or limit < cfg["min_lds"]:
+        return None
+    base = _config(f"n{depth}b", T)
+    waves = base["num_warps"]
+    if waves != (4 if depth <= 2 else 8):
+        return None
+    if depth == 1:
+        if base["kernel"] != "produce" or base.get("ks", 1) != 1:
+            return None
+    elif base["kernel"] != "plain" or base["nslot"] != 2:
+        return None
+    nbp, bd, (ps, pw) = _block_tiles(depth, 7168, 7, 1024, limit)
+    params = {"DEPTH": depth, "NBP": nbp, "WAVES": waves}
+    if use_direct:
+        return _attn_res_direct, T, waves, params
+    slots = 1 if depth == 1 else 2
+    if 2 * slots * (2 * bd + nbp * sum(pw)) + 1024 > limit:
+        return None
+    grid = min(T, cus * pipe[2])
+    lo, hi = cfg["balance_deep"]
+    if depth > 4 and lo <= T <= hi:
+        # Keep the iteration count and distribute the last rows more evenly.
+        grid = triton.cdiv(T, triton.cdiv(T, grid))
+    params.update(PS=tuple(ps), PW=tuple(pw))
+    return _attn_res_pipeline, grid, waves, params
+
+
 def attn_res(
     prefix,
     delta,
@@ -464,6 +509,66 @@ def attn_res(
     if T == 0:
         out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
         return out if scale is None else (out, scale)
+    # Prepared schedules have their own replay ABI and one-block producer.
+    if (
+        _step is None
+        and quant_dtype is None
+        and not residual_added
+        and block_write_idx < 0
+        and store_prefix
+        and delta is not None
+        and H == 7168
+        and (plan := _standalone_plan(prefix.device, T, num_blocks)) is not None
+        and blocks.ndim == 3
+        and blocks.shape[1] == 8
+        and prefix.is_contiguous()
+        and delta.is_contiguous()
+        and blocks.is_contiguous()
+        and prefix.dtype == delta.dtype == blocks.dtype == torch.bfloat16
+        and norm_weight is not None
+        and qk_weight is not None
+        and output_norm_weight is not None
+        and norm_weight.dtype
+        == qk_weight.dtype
+        == output_norm_weight.dtype
+        == torch.bfloat16
+        and (
+            out is None
+            or (
+                out.shape == prefix.shape
+                and out.is_contiguous()
+                and out.dtype == prefix.dtype
+                and out.device == prefix.device
+            )
+        )
+    ):
+        weights = _check(
+            prefix,
+            delta,
+            blocks,
+            (norm_weight, qk_weight, output_norm_weight),
+            num_blocks,
+            block_write_idx,
+            quant_dtype,
+            residual_added,
+        )
+        out, _, _ = _out(prefix, None, out)
+        kernel, grid, waves, params = plan
+        _launch(
+            kernel,
+            grid,
+            waves,
+            prefix,
+            delta,
+            blocks,
+            *weights,
+            out,
+            T,
+            eps,
+            output_norm_eps,
+            **params,
+        )
+        return out
     dense = (
         _step is not None
         and num_blocks == 1

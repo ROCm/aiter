@@ -18,6 +18,10 @@ Usage (from the repository root):
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --backend gluon
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op inplace --backend gluon
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op inplace --backend gluon --prepare
+  python op_tests/op_benchmarks/triton/bench_attn_res.py --op standalone -N 7147 -L 9
+
+For standalone BF16, L counts the prefix and L-1 live blocks. Each call
+also reads a delta and writes back the updated prefix.
 
 Bandwidth uses the MINIMUM required traffic (read each residual once + write
 the output once) for every layout, so a faster configuration always reports a
@@ -55,7 +59,10 @@ from op_tests.triton_tests.fusions.test_attn_res import (
     generate_attn_res_gate_inputs,
     generate_attn_res_inputs,
 )
-from op_tests.triton_tests.fusions.test_attn_res_gfx1250 import _model
+from op_tests.triton_tests.fusions.test_attn_res_gfx1250 import (
+    _model,
+    generate_attn_res_standalone_inputs,
+)
 
 
 def _generate_attn_res_gate_pool_inputs(N, D, L, dtype, with_add, with_add2, onorm):
@@ -101,6 +108,10 @@ _DECODE_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128)
 
 def get_benchmark_shapes(args):
     """Return [(N, D, L), ...] for the current CLI args."""
+    if args.op == "standalone":
+        sizes = (args.N,) if args.N is not None else (240, 512, 1707, 1952, 3500, 7147)
+        candidates = (args.L,) if args.L is not None else (2, 3, 6, 7, 8, 9)
+        return [(n, 7168, count) for n in sizes for count in candidates]
     if args.N and args.D and args.L and args.op != "inplace":
         return [(args.N, args.D, args.L)]
     tokens = ()
@@ -176,7 +187,30 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
     # Minimum required traffic: every candidate read once + output written once.
     mem = (N * L * D + N * D) * elem_size
 
-    if args.op == "gate":
+    if args.op == "standalone":
+        mem += 2 * N * D * elem_size
+        bencher.build_pool(
+            [functools.partial(generate_attn_res_standalone_inputs, N)],
+            [["prefix", "delta", "blocks", "nw", "qkw", "onw"]],
+        )
+
+        def _run(prefix, delta, blocks, nw, qkw, onw):
+            return attn_res_inplace(
+                prefix,
+                delta,
+                blocks,
+                nw,
+                qkw,
+                onw,
+                L - 1,
+                -1,
+                args.eps,
+                args.out_eps,
+                backend=args.backend,
+            )
+
+        ms = bencher.bench(_run)
+    elif args.op == "gate":
         # L counts the prefix, so the packed block holds L - 1 rows.
         with_add = args.add_hidden or args.add_hidden2
         if args.add_hidden:
@@ -260,6 +294,8 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
 def run_benchmark(args):
     if args.op == "gate":
         layouts = ("packed",)  # the gate is packed-only
+    elif args.op == "standalone":
+        layouts = ("standalone",)
     elif args.op == "inplace":
         layouts = ("forward",)
     else:
@@ -303,10 +339,10 @@ def parse_args():
         "--op",
         type=str,
         default="fwd",
-        choices=["fwd", "gate", "inplace"],
+        choices=["fwd", "gate", "inplace", "standalone"],
         help=(
-            "attn_res_fwd (both layouts), attn_res_gate (packed, inference), or "
-            "inplace (a 187-call attn_res_inplace forward, ms per forward)"
+            "attn_res_fwd (both layouts), attn_res_gate (packed, inference), "
+            "inplace (a 187-call forward, ms per forward), or standalone (one dense BF16 call)"
         ),
     )
     parser.add_argument(
@@ -388,6 +424,13 @@ def main():
     args = parse_args()
     # --backend auto: the gfx1250 Gluon kernels where they exist, else Triton
     args.backend = args.backend or ("gluon" if get_arch() == "gfx1250" else "triton")
+    if args.op == "standalone" and (
+        args.dtype != "bf16"
+        or args.D not in (None, 7168)
+        or (args.L is not None and not 2 <= args.L <= 9)
+        or (args.N is not None and args.N < 1)
+    ):
+        raise ValueError("standalone requires BF16, D=7168, N >= 1 and 2 <= L <= 9")
     if args.prepare and (args.op != "inplace" or args.backend != "gluon"):
         raise ValueError("--prepare requires --op inplace --backend gluon")
     if args.print_vgpr:
