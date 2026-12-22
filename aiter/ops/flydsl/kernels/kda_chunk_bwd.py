@@ -1739,13 +1739,31 @@ def compile_wy_dqkg_mfma(
         total = NT_w * NBH
         n_iter = (total - pid + (NP - 1)) // NP
 
-        def item(wi):
+        def lookup(wi):
+            """``(t0, nvalid)`` of item ``wi``: varlen reads them from ci / cu
+            (two dependent loads), so the loop carries them a step ahead."""
+            wi = _min(wi, total - 1)
+            t0_, nv_ = _chunk_pos(wi % NT_w, T, cu, ci, varlen)
+            # Wave-uniform: keep them in SGPRs, off the 256-VGPR budget.
+            return (
+                fx.Int32(
+                    fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(t0_).ir_value())
+                ),
+                fx.Int32(
+                    fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(nv_).ir_value())
+                ),
+            )
+
+        def item(wi, pos=None):
             wi = _min(wi, total - 1)
             i_t = wi % NT_w
             i_bh = wi // NT_w
             b = i_bh // H
             h = i_bh % H
-            t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
+            if const_expr(pos is None):
+                t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
+            else:
+                t0, nvalid = pos
             tok = fx.Int64(b * T + t0)
             if const_expr(varlen):
                 i_c = i_t
@@ -1802,8 +1820,8 @@ def compile_wy_dqkg_mfma(
                 i = tid + e * NTH
                 return i // (cols // vec), i % (cols // vec)
 
-            def fetch(wi):
-                it_ = item(wi)
+            def fetch(wi, pos=None):
+                it_ = item(wi, pos)
                 nv_ = it_["nvalid"]
                 out = []
                 h3 = _view3(hs, it_["state"], V, K, K, HN)
@@ -1925,7 +1943,17 @@ def compile_wy_dqkg_mfma(
             return fetch, put
 
         fetch0, _ = mk(tid0)
-        for i_w, st in range(0, n_iter, 1, init=fetch0(pid)):
+        # Varlen: the (t0, nvalid) of the next two items ride in the loop
+        # state, looked up an iteration early, so neither this item's set-up
+        # nor the next item's prefetch waits on the ci -> cu loads.
+        CARRY = varlen
+        init0 = fetch0(pid)
+        if const_expr(CARRY):
+            p1 = lookup(pid)
+            p2 = lookup(pid + NP)
+            init0 = init0 + [p1[0], p1[1], p2[0], p2[1]]
+        NPF0 = len(init0) - (4 if CARRY else 0)
+        for i_w, st in range(0, n_iter, 1, init=init0):
             wi = pid + fx.Int32(i_w) * NP
             # tid made opaque per iteration (wi < total always): keeps the
             # tid-derived addresses inside the loop instead of hoisted and
@@ -1977,7 +2005,12 @@ def compile_wy_dqkg_mfma(
                 gpu.barrier()
                 return out
 
-            it_c = item(wi)
+            if const_expr(CARRY):
+                pos_c = (fx.Int32(st[NPF0]), fx.Int32(st[NPF0 + 1]))
+                pos_n = (fx.Int32(st[NPF0 + 2]), fx.Int32(st[NPF0 + 3]))
+                it_c = item(wi, pos_c)
+            else:
+                it_c = item(wi)
             h = it_c["h"]
             nvalid = it_c["nvalid"]
             tok = it_c["tok"]
@@ -1989,7 +2022,10 @@ def compile_wy_dqkg_mfma(
             rv = r < nvalid
             # The previous item's dAkk phase still reads s_do / s_vn / s_a.
             gpu.barrier()
-            put(list(st), nvalid)
+            put(list(st)[:NPF0], nvalid)
+            if const_expr(CARRY):
+                # Item wi + 2 NP's position, resolved under the products below.
+                pos_nn = lookup(wi + 2 * NP)
 
             # Prefetch dh and v into registers so their latency overlaps the
             # dq / dw products (one workgroup per CU: nothing else hides it).
@@ -2093,7 +2129,7 @@ def compile_wy_dqkg_mfma(
                 _stv(_view3(dq, hk, BT, H * K, K, MN), r, c0, b_dq, MN)
             qdq = [_sel(rv, q_row[e], _zero()) * b_dq[e] for e in range(CPT)]
             # Next item's staging loads, in flight from here through dAkk.
-            pf_next = fetch(wi + NP)
+            pf_next = fetch(wi + NP, pos_n if CARRY else None)
 
             # Reduce k * dk once per column, using the two existing barriers
             # around the kg/dw exchange. Keep the original wave tree and
@@ -2178,6 +2214,8 @@ def compile_wy_dqkg_mfma(
                     stg(
                         da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32
                     )
+            if const_expr(CARRY):
+                pf_next = pf_next + [pos_n[0], pos_n[1], pos_nn[0], pos_nn[1]]
             res = yield pf_next  # noqa: F841
 
     @flyc.jit
