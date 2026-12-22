@@ -283,7 +283,7 @@ def build_flash_attn_paged_fp8_module(
         kv_gmem_to_lds.load_v((t0 + 1) * BN, (t0 + 1) % NPF, page_id=page_t1)
         kv_gmem_to_lds.load_k((t0 + 2) * BN, (t0 + 2) % NPF, page_id=page_t2)
         kv_gmem_to_lds.load_k((t0 + 3) * BN, (t0 + 3) % NPF, page_id=page_t3)
-        if const_expr(traits.FP8_PV_SEGMENTED):
+        if const_expr(not traits.V_PACKETS_IN_REGS):
             kv_gmem_to_lds.load_v((t0 + 2) * BN, (t0 + 2) % NPF, page_id=page_t2)
             kv_gmem_to_lds.load_v((t0 + 3) * BN, (t0 + 3) % NPF, page_id=page_t3)
         else:
@@ -306,7 +306,7 @@ def build_flash_attn_paged_fp8_module(
             return (x >= NPF_I).select(x - NPF_I, x)
 
         init_args = [m_row, l_row] + v_o + [fx.Int64(t0) % NPF]
-        if const_expr(not traits.FP8_PV_SEGMENTED):
+        if const_expr(traits.V_PACKETS_IN_REGS):
             init_args += [next_v_a, next_v_b]
         loop_results = init_args
         next_v_arg_idx = 3 + D_CHUNKS
@@ -358,9 +358,6 @@ def build_flash_attn_paged_fp8_module(
                 m_row = m_new
                 next_args = [m_row, l_row] + v_o + [nn_a_buf]
             else:
-                next_v_a = loop_args[next_v_arg_idx]
-                next_v_b = loop_args[next_v_arg_idx + 1]
-
                 v_k_a = kv_lds_to_regs.load_k(a_buf)
                 v_k_b = kv_lds_to_regs.load_k(b_buf)
                 v_v_a = _load_v_first(a_buf)
@@ -368,17 +365,25 @@ def build_flash_attn_paged_fp8_module(
                 page_f_a, page_f_b = ctx.load_page_id_pair((j + 4) * BN)
                 kv_gmem_to_lds.load_k((j + 4) * BN, f_a_buf, page_id=page_f_a)
                 kv_gmem_to_lds.load_k((j + 5) * BN, f_b_buf, page_id=page_f_b)
+                if const_expr(not traits.V_PACKETS_IN_REGS):
+                    # DMA V straight to its slot; j+2/j+3 were staged a pair ago.
+                    kv_gmem_to_lds.load_v((j + 4) * BN, f_a_buf, page_id=page_f_a)
+                    kv_gmem_to_lds.load_v((j + 5) * BN, f_b_buf, page_id=page_f_b)
 
                 v_s_a = gemm_helper.qk(v_k_a, q_wide)
-                kv_gmem_to_lds.store_v_source(
-                    next_v_a, nn_a_buf, (j + 2) * BN, mask_padding=mask_v
-                )
-                v_f_a = kv_gmem_to_lds.load_v_source((j + 4) * BN, page_id=page_f_a)
-                v_f_b = kv_gmem_to_lds.load_v_source((j + 5) * BN, page_id=page_f_b)
+                if const_expr(traits.V_PACKETS_IN_REGS):
+                    next_v_a = loop_args[next_v_arg_idx]
+                    next_v_b = loop_args[next_v_arg_idx + 1]
+                    kv_gmem_to_lds.store_v_source(
+                        next_v_a, nn_a_buf, (j + 2) * BN, mask_padding=mask_v
+                    )
+                    v_f_a = kv_gmem_to_lds.load_v_source((j + 4) * BN, page_id=page_f_a)
+                    v_f_b = kv_gmem_to_lds.load_v_source((j + 5) * BN, page_id=page_f_b)
                 v_s_b = gemm_helper.qk(v_k_b, q_wide)
-                kv_gmem_to_lds.store_v_source(
-                    next_v_b, nn_b_buf, (j + 3) * BN, mask_padding=mask_v
-                )
+                if const_expr(traits.V_PACKETS_IN_REGS):
+                    kv_gmem_to_lds.store_v_source(
+                        next_v_b, nn_b_buf, (j + 3) * BN, mask_padding=mask_v
+                    )
                 if const_expr(do_mask):
                     v_s_a, v_s_b = softmax_helper.causal_mask_pair_if_needed(
                         v_s_a, v_s_b, j
@@ -397,7 +402,9 @@ def build_flash_attn_paged_fp8_module(
                 v_v_b = _load_v_first(b_buf)
                 v_o, l_row = _subtile_tail(v_s_b, v_v_b, v_o, l_row, m_new, b_buf)
                 m_row = m_new
-                next_args = [m_row, l_row] + v_o + [nn_a_buf, v_f_a, v_f_b]
+                next_args = [m_row, l_row] + v_o + [nn_a_buf]
+                if const_expr(traits.V_PACKETS_IN_REGS):
+                    next_args += [v_f_a, v_f_b]
 
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             rocdl.sched_barrier(0)

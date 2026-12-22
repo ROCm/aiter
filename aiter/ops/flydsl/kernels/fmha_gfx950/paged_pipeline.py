@@ -227,7 +227,7 @@ class PagedDualwaveSwpFp8Traits:
     def V_LOAD_LAYOUT(self):
         """Producer word order; the matching store and byte mask must agree."""
         if self.ROW_MAJOR_KV:
-            if self.PAGE_SIZE >= self.BLOCK_N and self.HEAD_DIM_V == 192:
+            if self.PAGE_SIZE >= self.BLOCK_N:
                 # One page per tile: DMA token rows, transpose on the LDS read.
                 return "dma_tr8"
             return (
@@ -242,6 +242,15 @@ class PagedDualwaveSwpFp8Traits:
         ):
             return "page_waves"
         return "lane_groups"
+
+    @property
+    def V_PACKETS_IN_REGS(self):
+        """V128 loads tiles j+4/j+5 into registers and stores them a pair later.
+
+        DMA-staged V has no register stop, so it uses the V192 schedule: the
+        prologue stages four V tiles and each pair DMAs j+4/j+5 to their slots.
+        """
+        return not self.FP8_PV_SEGMENTED and self.V_LOAD_LAYOUT != "dma_tr8"
 
     @property
     def SHARED_PAGE_ID_LAYOUT(self):

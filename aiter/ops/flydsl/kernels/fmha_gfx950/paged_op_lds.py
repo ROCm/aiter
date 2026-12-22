@@ -417,9 +417,6 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
         assert traits.V_LOAD_LAYOUT != "dma_tr8", "DMA-staged V has no register packet"
         if const_expr(traits.PAGE_SIZE < traits.BLOCK_N):
             return self._load_v_fp8_small_pages_source(tile_start, page_id=page_id)
-        if const_expr(traits.ROW_MAJOR_KV):
-            # NHD pages store token rows like page 1, so reuse its register transpose.
-            return self._load_v_fp8_page1_source(tile_start, page_id=page_id)
         if page_id is None:
             page_id = self.load_page_id(tile_start)
         src_div = self.make_page_view(self.v_base_iter, page_id, is_value=True)
@@ -488,11 +485,6 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
         byte_offset = (
             page_id * self.v_page_bytes + self.kv_head_idx * traits.HEAD_DIM_V + d_base
         )
-        if const_expr(traits.PAGE_SIZE > 1):
-            # NHD pages hold PAGE_SIZE token rows of NUM_HEADS_KV * HEAD_DIM_V bytes.
-            byte_offset += (
-                (token % traits.PAGE_SIZE) * traits.NUM_HEADS_KV * traits.HEAD_DIM_V
-            )
         valid = token < self.seqlen_kv_v
         prefix = self.global_load_fp8x16(
             self.v_base_iter, byte_offset, valid, is_value=True
@@ -517,8 +509,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
             return
         page16_scatter = self.traits.V_LOAD_LAYOUT == "page_waves"
 
-        # Row-major loads already zero invalid tokens; only 5D packets need masking.
-        if const_expr(mask_padding and not self.traits.ROW_MAJOR_KV):
+        if const_expr(mask_padding and self.traits.PAGE_SIZE != 1):
             group = self.wave_id_uni % 4 if page16_scatter else self.lane_in_warp // 16
             token = fx.Int64(tile_start) + fx.Int64(group) * 16
             src_i32x4 = self._mask_v_fp8_group(src_i32x4, token)
@@ -700,12 +691,14 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
             return self._load_v_fp8_tr8(buf_id)
         return self._load_v_fp8_vectorized_bankpad(buf_id)
 
-    def _load_v_fp8_tr8(self, buf_id):
+    def _load_v_fp8_tr8(self, buf_id, chunks=None):
         """Transpose-read DMA-staged V into the FP8 MFMA A fragment.
 
         Same read as the dense kernel's _load_v_fp8_block: each 16-lane group
         reads one 8-token x 16-channel chunk and lane l16 receives channel l16
         of those 8 tokens. Chunk group 2 * ks + lane_div_32 feeds pack ks.
+        ``chunks`` limits the read to those 32-channel chunks dc (default all);
+        the other ``packs[ks][dc]`` entries stay None.
         """
         traits = self.traits
         nbands = traits.HEAD_DIM_V // 16
@@ -726,7 +719,9 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
         tr8_atom = fx.make_copy_atom(rocdl.cdna4.LDSReadTrans8_64b(), fx.Int8)
         lane_bytes = fx.make_layout(8, 1)
         packs = [[None] * traits.D_CHUNKS for _ in range(4)]
-        for dc in range_constexpr(traits.D_CHUNKS):
+        if chunks is None:
+            chunks = range_constexpr(traits.D_CHUNKS)
+        for dc in chunks:
             for ks in range_constexpr(4):
                 chunk = (2 * ks * nbands + 2 * dc) * 128
                 src = fx.make_view(fx.add_offset(lane_ptr, chunk), lane_bytes)
@@ -747,6 +742,13 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
     def load_v_fragment(self, buf_id, dc):
         """Read one 32-channel V fragment in the retained MFMA byte order."""
         traits = self.traits
+        if const_expr(traits.V_LOAD_LAYOUT == "dma_tr8"):
+            # Same i32x8 operand as pv's _v_concat_i32x8: pack ks in words 2ks, 2ks+1.
+            packs = self._load_v_fp8_tr8(buf_id, chunks=(dc,))
+            fragment = Vec.from_elements(
+                [fx.Int64(packs[ks][dc]) for ks in range_constexpr(4)], fx.Int64
+            )
+            return fragment.bitcast(fx.Int32).ir_value()
         row_stride = traits.FP8_V_ROW_STRIDE
         v_tile_bytes = traits.HEAD_DIM_V * row_stride
         aligned_base = (
