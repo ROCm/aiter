@@ -20,7 +20,6 @@ class MXFP4W4A16Config:
     waves_per_group_n: int = 2
     traversal_group_m: int = 1
     split_k: int = 4
-    wave_groups_m: int = 1
     wave_groups_n: int = 1
     k_unroll: int = 8
     right_cache_modifier: int = 2
@@ -30,7 +29,6 @@ class MXFP4W4A16Config:
     b_lds_mode: str = "padding"
     lds_buffers: int = 1
     serpentine_traversal: bool = False
-    two_accumulator_reduction: bool = False
     b_decode_prefetch: bool = False
     b_scale_reuse4: bool = False
     shared_b_scale_table: bool = False
@@ -38,13 +36,9 @@ class MXFP4W4A16Config:
     fragment_major_lds: str = ""
     wmma_a_chunk: int = 0
     wmma_a_pipeline: bool = False
-    b_decode_interleave: bool = False
-    cooperative_direct_b: bool = False
-    b_channel_owner: str = ""
     hoist_b_scale_guard: bool = False
     split_m_tail: bool = False
     compact_m_partials: bool = False
-    vector_m_partials: bool = False
     column_shift_per_row: int = 0
     last_split_partial_bypass: bool = False
     fence_stage_loads: bool = False
@@ -58,11 +52,11 @@ class MXFP4W4A16Config:
         """Derive the kernel from the schedule."""
         if self.group_tile_m < 16:
             return "dot2"
-        if self.b_decode_interleave or self.last_split_partial_bypass:
+        if self.last_split_partial_bypass:
             return "general"
         if self.b_scale_reuse4:
             return "compact"
-        if self.b_decode_prefetch or self.b_decode_scale_reuse or self.b_channel_owner:
+        if self.b_decode_prefetch or self.b_decode_scale_reuse:
             return "pipeline"
         return "general"
 
@@ -88,24 +82,20 @@ class MXFP4W4A16Config:
         return rows, stride, stride
 
     @property
-    def wave_groups(self):
-        return self.wave_groups_m * self.wave_groups_n
-
-    @property
     def compute_threads(self):
         return 32 * self.waves_per_group_m * self.waves_per_group_n
 
     @property
     def threads(self):
-        return self.compute_threads * self.wave_groups
+        return self.compute_threads * self.wave_groups_n
 
     @property
     def lds_bytes(self):
         a_words = 0 if self.left_in_registers else self.group_tile_m * self._operand_stride("a")
         b_words = 0 if self.right_in_registers else self.group_tile_n * self._operand_stride("b")
-        staging = 2 * self.lds_buffers * self.wave_groups * (a_words + b_words)
+        staging = 2 * self.lds_buffers * self.wave_groups_n * (a_words + b_words)
         if self.split_k_in_workgroup:
-            partials = 4 * (self.split_k - 1) * self.group_tile_m * self.group_tile_n * self.wave_groups
+            partials = 4 * (self.split_k - 1) * self.group_tile_m * self.group_tile_n * self.wave_groups_n
             return staging * self.split_k + partials
         return staging
 
@@ -113,24 +103,35 @@ class MXFP4W4A16Config:
         """Positional launch arguments shared by runtime dispatch and prebuild."""
         if self.family == "dot2":
             return self.group_tile_n, self.split_k, self.k_unroll, self.right_cache_modifier
-        return (
-            self.group_tile_m,
-            self.group_tile_n,
-            self.stage_k,
-            self.waves_per_group_m,
-            self.waves_per_group_n,
-            self.wave_groups_m,
-            self.wave_groups_n,
-            self.k_unroll,
-            self.right_cache_modifier,
-            self.left_cache_modifier,
-            self.left_in_registers,
-            self.right_in_registers,
-            self.traversal_group_m,
+        tile = (self.group_tile_m, self.group_tile_n)
+        waves = (self.waves_per_group_m, self.waves_per_group_n)
+        staging = (
             self.split_k,
             self.lds_rows(self.group_tile_m, "a"),
             self.lds_rows(self.group_tile_n, "b"),
             self.lds_buffers,
+        )
+        if self.family == "compact":
+            return (
+                *tile, *waves, self.wave_groups_n, self.right_cache_modifier,
+                self.left_in_registers, *staging,
+                self.b_decode_prefetch, self.compact_m_partials,
+            )
+        if self.family == "pipeline":
+            return (
+                *tile, self.stage_k, *waves, self.k_unroll, self.right_cache_modifier,
+                self.left_in_registers, self.traversal_group_m, *staging,
+                self.serpentine_traversal, self.fragment_major_lds,
+                self.wmma_a_chunk, self.wmma_a_pipeline, self.xor_lds,
+            )
+        return (
+            *tile, self.stage_k, *waves, self.wave_groups_n, self.k_unroll,
+            self.right_cache_modifier, self.left_cache_modifier,
+            self.left_in_registers, self.right_in_registers, self.traversal_group_m,
+            *staging, self.column_shift_per_row, self.shared_b_scale_table,
+            self.compact_m_partials, self.fence_stage_loads, self.hoist_b_scale_guard,
+            self.split_k_in_workgroup, self.right_cache_hot_stages,
+            self.right_cache_phase_length, self.last_split_partial_bypass,
         )
 
 
@@ -157,8 +158,6 @@ def _can_share_b_scale_table(config):
         and not config.b_decode_prefetch
         and not config.b_decode_scale_reuse
         and not config.b_scale_reuse4
-        and not config.b_decode_interleave
-        and not config.b_channel_owner
     )
 
 
@@ -170,12 +169,12 @@ def _m_tile_quantum(config):
 
 
 def _smaller_m_tail(config, m):
-    block_m = config.group_tile_m * config.wave_groups_m
+    block_m = config.group_tile_m
     remainder = m % block_m
     if config.split_k != 1 or m <= block_m or remainder == 0:
         return None
     quantum = _m_tile_quantum(config)
-    smaller_tile = _ceildiv(remainder, quantum * config.wave_groups_m) * quantum
+    smaller_tile = _ceildiv(remainder, quantum) * quantum
     if smaller_tile >= config.group_tile_m:
         return None
     return m - remainder, replace(config, group_tile_m=smaller_tile, split_m_tail=False)
@@ -197,8 +196,7 @@ def validate_config(
     shift = config.column_shift_per_row
     if type(shift) is not int or shift < 0:
         raise ValueError("column_shift_per_row must be a nonnegative integer")
-    if shift and (config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
-                  or config.b_decode_interleave or config.b_channel_owner):
+    if shift and (config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse):
         raise ValueError("Column rotation requires the standard decoder")
     bm, bn, bk = config.group_tile_m, config.group_tile_n, config.stage_k
     if any(value <= 0 for value in (bm, bn, bk)):
@@ -232,8 +230,6 @@ def validate_config(
         or config.b_decode_prefetch
         or config.b_decode_scale_reuse
         or config.b_scale_reuse4
-        or config.b_decode_interleave
-        or config.b_channel_owner
         or config.shared_b_scale_table
         or config.compact_m_partials
         or config.column_shift_per_row
@@ -258,11 +254,9 @@ def validate_config(
         raise ValueError(
             "Group tile and stage_k must contain whole WMMA tiles and K fragments"
         )
-    if any(
-        value not in (1, 2, 4) for value in (config.wave_groups_m, config.wave_groups_n)
-    ):
-        raise ValueError("Each wave-group dimension must be 1, 2, or 4")
-    if config.wave_groups > 1 and config.compute_threads != 32:
+    if config.wave_groups_n not in (1, 2, 4):
+        raise ValueError("wave_groups_n must be 1, 2, or 4")
+    if config.wave_groups_n > 1 and config.compute_threads != 32:
         raise ValueError("Independent groups each contain exactly one wave32")
     if shift >= _ceildiv(n, bn * config.wave_groups_n):
         raise ValueError("Column rotation must be smaller than the output tile grid width")
@@ -274,8 +268,6 @@ def validate_config(
         raise ValueError("lds_buffers must be 1 or 2")
     if type(config.serpentine_traversal) is not bool:
         raise ValueError("serpentine_traversal must be a boolean")
-    if type(config.two_accumulator_reduction) is not bool:
-        raise ValueError("two_accumulator_reduction must be a boolean")
     if type(config.b_decode_prefetch) is not bool:
         raise ValueError("b_decode_prefetch must be a boolean")
     if type(config.split_k_in_workgroup) is not bool:
@@ -290,9 +282,8 @@ def validate_config(
         config.split_k < 2
         or config.threads * config.split_k > (512 if small_register_tile else 256)
         or config.b_decode_prefetch or config.b_scale_reuse4 or config.b_decode_scale_reuse
-        or config.b_decode_interleave or config.b_channel_owner or config.shared_b_scale_table
-        or config.compact_m_partials or config.vector_m_partials or config.last_split_partial_bypass
-        or config.two_accumulator_reduction
+        or config.shared_b_scale_table
+        or config.compact_m_partials or config.last_split_partial_bypass
     ):
         raise ValueError("Workgroup split-K requires a supported thread count and the standard decoder")
     if type(config.b_scale_reuse4) is not bool:
@@ -304,7 +295,7 @@ def validate_config(
     if config.xor_lds and (
         bk != 64 or not config.b_decode_scale_reuse
         or config.left_in_registers or config.right_in_registers
-        or config.lds_buffers != 1 or config.wave_groups != 1 or config.fragment_major_lds
+        or config.lds_buffers != 1 or config.wave_groups_n != 1 or config.fragment_major_lds
     ):
         raise ValueError("XOR layout requires a single K64 stage with both operands in LDS")
     if config.fragment_major_lds not in ("", "a", "b", "both"):
@@ -326,19 +317,6 @@ def validate_config(
         config.wmma_a_pipeline and not 0 < config.wmma_a_chunk < rows_per_wave
     ):
         raise ValueError("Pipelined WMMA A needs at least two row chunks")
-    if type(config.b_decode_interleave) is not bool:
-        raise ValueError("b_decode_interleave must be a boolean")
-    if type(config.cooperative_direct_b) is not bool:
-        raise ValueError("cooperative_direct_b must be a boolean")
-    if config.cooperative_direct_b and (
-        not config.b_decode_interleave
-        or not config.right_in_registers
-        or bk != 32
-        or config.waves_per_group_m != 1
-        or config.waves_per_group_n not in (1, 2)
-        or bn != 32 * config.waves_per_group_n
-    ):
-        raise ValueError("Cooperative direct B needs two columns per lane and a K32 stage")
     if config.shared_b_scale_table and not _can_share_b_scale_table(config):
         raise ValueError("A shared B scale table requires the channel-to-lane layout")
     hot_stages = config.right_cache_hot_stages
@@ -352,34 +330,26 @@ def validate_config(
         or bk != 32 or config.k_unroll % phase_length or config.last_split_partial_bypass
     ):
         raise ValueError("Cache phase selection requires shared B scales and a complete phase per unroll")
-    if config.b_decode_interleave and (
-        not config.right_in_registers or config.b_decode_prefetch
-        or config.b_decode_scale_reuse or config.b_scale_reuse4
-        or config.column_shift_per_row or config.last_split_partial_bypass
+    if config.serpentine_traversal and config.family != "pipeline":
+        raise ValueError("Serpentine traversal requires the pipeline kernel")
+    if config.family != "general" and config.left_cache_modifier:
+        raise ValueError("Only the general kernel supports A cache modifiers")
+    if config.family == "pipeline" and (
+        config.wave_groups_n != 1 or not config.b_decode_scale_reuse
     ):
-        raise ValueError("Interleaved decode needs word-major, register-resident B")
+        raise ValueError("Pipeline requires one wave group and two-word B scale reuse")
     if config.b_decode_scale_reuse and not _can_reuse_two_scale_words(config):
         raise ValueError("B scale reuse requires two words from the same channel and scale")
+    if config.b_scale_reuse4 and (config.k_unroll != 2 or config.traversal_group_m != 1):
+        raise ValueError("Compact requires k_unroll=2 and traversal_group_m=1")
     if config.b_scale_reuse4 and (
         bk != 32
         or bn != config.compute_threads
         or config.right_in_registers
     ):
         raise ValueError("Four-word B scale reuse requires one channel per lane and a K32 stage")
-    if config.b_channel_owner not in ("", "lower", "upper"):
-        raise ValueError("Unknown B channel ownership layout")
-    if config.b_channel_owner and (
-        bk != 32
-        or config.compute_threads != 2 * bn
-        or config.right_in_registers
-        or config.b_decode_scale_reuse
-        or config.b_scale_reuse4
-        or config.b_decode_interleave
-    ):
-        raise ValueError("Channel ownership requires a K32 stage and two lanes per B channel")
-    if config.hoist_b_scale_guard and not (config.b_channel_owner or config.b_scale_reuse4) and (
-        config.right_in_registers or config.b_decode_prefetch
-        or config.b_decode_scale_reuse or config.b_decode_interleave
+    if config.hoist_b_scale_guard and (
+        config.right_in_registers or config.family != "general"
         or config.last_split_partial_bypass or config.column_shift_per_row
     ):
         raise ValueError("The standard scale lookup requires complete K groups and ordinary staged B")
@@ -407,27 +377,14 @@ def validate_config(
         not 1 <= m <= 8
         or bm != 16
         or config.compute_threads != 32
-        or config.wave_groups_m != 1
         or config.split_k == 1
-        or config.two_accumulator_reduction
         or config.b_decode_prefetch
-        or config.b_decode_interleave
-        or config.b_channel_owner
     ):
         raise ValueError("Compact partials need a single-wave M16 split-K tile and tiny M")
-    if type(config.vector_m_partials) is not bool:
-        raise ValueError("vector_m_partials must be a boolean")
-    if config.vector_m_partials and (
-        not config.compact_m_partials or m not in (4, 8) or bn != 16 or config.b_scale_reuse4
-    ):
-        raise ValueError("Vector compact partials require four or eight rows, an N16 tile and the standard decoder")
     if type(config.fence_stage_loads) is not bool:
         raise ValueError("fence_stage_loads must be a boolean")
     if config.fence_stage_loads and (
-        (config.b_decode_prefetch and not config.b_scale_reuse4)
-        or config.b_decode_scale_reuse
-        or config.b_decode_interleave
-        or config.b_channel_owner
+        config.family != "general"
         or config.last_split_partial_bypass
     ):
         raise ValueError("The stage load fence requires the standard general decoder")

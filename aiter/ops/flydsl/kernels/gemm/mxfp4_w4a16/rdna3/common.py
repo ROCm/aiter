@@ -38,7 +38,7 @@ def _runtime_m_output_tile(tile, rows, columns, group_m, serpentine=False):
     return row, column
 
 
-def _copy_valid_columns(atom, source, destination, coordinates, extent, width, first=0):
+def _copy_valid_columns(atom, source, destination, coordinates, extent, width):
     """Guard the contiguous axis with one predicate per copy atom."""
     values = fx.size(coordinates.shape[0]).to_py_value()
     rest_rows = fx.size(coordinates.shape[1]).to_py_value()
@@ -57,39 +57,8 @@ def _copy_valid_columns(atom, source, destination, coordinates, extent, width, f
                 coordinate = coordinates[(x * width, y, z)]
                 column = fx.get_scalar(coordinate[1])
                 valid = column + width <= extent
-                if first:
-                    valid = (column >= first) & valid
                 predicate[(x, y, z)] = valid
     fx.copy(atom, source, destination, pred=predicate)
-
-
-def _tail_segments(extent):
-    """Decompose the suffix after the last eight-value chunk at trace time."""
-    column = extent // 8 * 8
-    segments = []
-    for width in (4, 2, 1):
-        if extent & width:
-            segments.append((column, width))
-            column += width
-    return tuple(segments)
-
-
-def _copy_tail_segments(
-    segments, cache_modifier, make_thread_copy, tile, coordinates, fragment
-):
-    # Each narrow plan retains the wide plan's lane ownership.
-    for index in fx.range_constexpr(len(segments)):
-        first, width = segments[index]
-        atom = fx.make_copy_atom(
-            fx.rocdl.BufferCopy(16 * width, cache_modifier), fx.BFloat16
-        )
-        thread_copy = make_thread_copy(atom)
-        source = thread_copy.partition_S(tile)
-        destination = thread_copy.retile(fragment)
-        thread_coordinates = thread_copy.partition_S(coordinates)
-        _copy_valid_columns(
-            atom, source, destination, thread_coordinates, first + width, width, first
-        )
 
 
 def _create_staging_views(
@@ -99,9 +68,7 @@ def _create_staging_views(
     STAGE_K,
     LEFT_IN_REGISTERS,
     RIGHT_IN_REGISTERS,
-    WAVE_GROUPS_M,
     WAVE_GROUPS_N,
-    group_row,
     group_col,
     A_ROW_LAYOUT,
     B_ROW_LAYOUT,
@@ -111,8 +78,7 @@ def _create_staging_views(
     split_id=0,
     shared=None,
 ):
-    WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
-    STAGE_COPIES = LDS_BUFFERS * WAVE_GROUPS * LDS_SPLITS
+    STAGE_COPIES = LDS_BUFFERS * WAVE_GROUPS_N * LDS_SPLITS
     A_LDS_STRIDE, B_LDS_STRIDE = A_ROW_LAYOUT[2], B_ROW_LAYOUT[2]
 
     @fx.struct
@@ -151,15 +117,15 @@ def _create_staging_views(
         group_size = rows * row_stride
         tiles = storage.view(
             fx.make_layout(
-                (WAVE_GROUPS_M, WAVE_GROUPS_N, row_shape, STAGE_K),
-                (WAVE_GROUPS_N * group_size, group_size, row_strides, 1),
+                (WAVE_GROUPS_N, row_shape, STAGE_K),
+                (group_size, row_strides, 1),
             ),
         )
         if fx.const_expr(LDS_SPLITS > 1):
             # Each local K partition reads and writes its own complete stage slots.
-            partition_offset = split_id * LDS_BUFFERS * WAVE_GROUPS * group_size
+            partition_offset = split_id * LDS_BUFFERS * WAVE_GROUPS_N * group_size
             tiles = fx.make_view(fx.get_iter(tiles) + partition_offset, tiles.layout)
-        return fx.slice(tiles, (group_row, group_col, None, None))
+        return fx.slice(tiles, (group_col, None, None))
 
     a_group_staging_view = a_group_global_view
     if fx.const_expr(not LEFT_IN_REGISTERS):
@@ -279,72 +245,6 @@ def _decode_mxfp4_word(split_word, scale_byte, destination):
         for value_id in fx.range_constexpr(8):
             destination[value_id] = values[value_id]
         scf.yield_([])
-
-
-def _create_staging_views_linear(
-    a_group_global_view,
-    GROUP_TILE_M,
-    GROUP_TILE_N,
-    STAGE_K,
-    LEFT_IN_REGISTERS,
-    RIGHT_IN_REGISTERS,
-    WAVE_GROUPS_M,
-    WAVE_GROUPS_N,
-    group_row,
-    group_col,
-    A_ROW_LAYOUT,
-    B_ROW_LAYOUT,
-    LDS_BUFFERS,
-):
-    WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
-    A_LDS_STRIDE, B_LDS_STRIDE = A_ROW_LAYOUT[2], B_ROW_LAYOUT[2]
-
-    @fx.struct
-    class BSharedStorage:
-        b: fx.Array[
-            fx.BFloat16, LDS_BUFFERS * WAVE_GROUPS * B_LDS_STRIDE * GROUP_TILE_N, 16
-        ]
-
-    @fx.struct
-    class BothSharedStorage:
-        a: fx.Array[
-            fx.BFloat16, LDS_BUFFERS * WAVE_GROUPS * GROUP_TILE_M * A_LDS_STRIDE, 16
-        ]
-        b: fx.Array[
-            fx.BFloat16, LDS_BUFFERS * WAVE_GROUPS * B_LDS_STRIDE * GROUP_TILE_N, 16
-        ]
-
-    @fx.struct
-    class ASharedStorage:
-        a: fx.Array[
-            fx.BFloat16, LDS_BUFFERS * WAVE_GROUPS * GROUP_TILE_M * A_LDS_STRIDE, 16
-        ]
-
-    if fx.const_expr(not LEFT_IN_REGISTERS and not RIGHT_IN_REGISTERS):
-        lds = fx.SharedAllocator().allocate(BothSharedStorage).peek()
-    elif fx.const_expr(not LEFT_IN_REGISTERS):
-        lds = fx.SharedAllocator().allocate(ASharedStorage).peek()
-    elif fx.const_expr(not RIGHT_IN_REGISTERS):
-        lds = fx.SharedAllocator().allocate(BSharedStorage).peek()
-
-    def operand_view(storage, rows, row_layout):
-        row_shape, row_strides, row_stride = row_layout
-        group_size = rows * row_stride
-        tiles = storage.view(
-            fx.make_layout(
-                (WAVE_GROUPS_M, WAVE_GROUPS_N, row_shape, STAGE_K),
-                (WAVE_GROUPS_N * group_size, group_size, row_strides, 1),
-            ),
-        )
-        return fx.slice(tiles, (group_row, group_col, None, None))
-
-    a_group_staging_view = a_group_global_view
-    if fx.const_expr(not LEFT_IN_REGISTERS):
-        a_group_staging_view = operand_view(lds.a, GROUP_TILE_M, A_ROW_LAYOUT)
-    b_group_staging_view = None
-    if fx.const_expr(not RIGHT_IN_REGISTERS):
-        b_group_staging_view = operand_view(lds.b, GROUP_TILE_N, B_ROW_LAYOUT)
-    return a_group_staging_view, b_group_staging_view
 
 
 def _decode_mxfp4_word_with_tables(split_word, scale_byte, destination, tables):

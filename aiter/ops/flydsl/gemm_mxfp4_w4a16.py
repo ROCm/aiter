@@ -19,12 +19,10 @@ from .gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from .kernels.gemm.mxfp4_w4a16.rdna3.common import MX_BLOCK_K, RUNTIME_M
-from .kernels.gemm.mxfp4_w4a16.rdna3.dispatch import (
-    launch_compact,
-    launch_mxfp4_w4a16,
-    launch_pipeline,
-)
+from .kernels.gemm.mxfp4_w4a16.rdna3.compact import launch_compact
 from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import launch_dot2
+from .kernels.gemm.mxfp4_w4a16.rdna3.general import launch_mxfp4_w4a16
+from .kernels.gemm.mxfp4_w4a16.rdna3.pipeline import launch_pipeline
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -87,12 +85,12 @@ def _split_nibble_words(words):
 
 def _allocate_workspace(device, shape, config):
     m, n, _ = shape
-    block_m = config.group_tile_m * config.wave_groups_m
+    block_m = config.group_tile_m
     block_n = config.group_tile_n * config.wave_groups_n
     tiles = (
         ((m + block_m - 1) // block_m)
         * ((n + block_n - 1) // block_n)
-        * config.wave_groups
+        * config.wave_groups_n
     )
     partial_count = tiles * config.split_k * config.group_tile_m * config.group_tile_n
     if partial_count >= 1 << 31:
@@ -128,7 +126,7 @@ def _check_output(out, a, prepared, shape):
 
 def _launch_rows(m, n, k, config, mode):
     if mode == "tiles":
-        block_m = config.group_tile_m * config.wave_groups_m
+        block_m = config.group_tile_m
         padded = ((m + block_m - 1) // block_m) * block_m
         if 2 * padded * max(n, k) < 1 << 31:
             # The launch grid and split-K workspace already cover full tiles.
@@ -137,39 +135,12 @@ def _launch_rows(m, n, k, config, mode):
     return RUNTIME_M if mode else m
 
 
-def _select_launch(config, stream):
-    if config.family == "dot2":
-        return launch_dot2, (stream,)
-    launch = launch_mxfp4_w4a16
-    launch_tail = (
-        stream,
-        config.serpentine_traversal,
-        config.two_accumulator_reduction,
-    )
-    if config.family == "pipeline":
-        launch = launch_pipeline
-        owner = config.b_channel_owner
-        launch_tail += (
-            config.b_decode_prefetch, config.b_decode_scale_reuse or bool(owner),
-            bool(owner), owner == "upper", config.hoist_b_scale_guard,
-            config.fragment_major_lds, config.wmma_a_chunk, config.wmma_a_pipeline, config.xor_lds,
-        )
-    elif config.family == "compact":
-        launch = launch_compact
-        launch_tail += (
-            config.b_decode_prefetch, True, config.compact_m_partials,
-            config.hoist_b_scale_guard, config.fence_stage_loads,
-        )
-    else:
-        compact_mode = 2 if config.vector_m_partials else (3 if config.compact_m_partials else 0)
-        launch_tail += (
-            config.column_shift_per_row, config.shared_b_scale_table, compact_mode,
-            config.fence_stage_loads, config.hoist_b_scale_guard,
-            config.split_k_in_workgroup, config.right_cache_hot_stages,
-            config.right_cache_phase_length, config.b_decode_interleave,
-            config.cooperative_direct_b, config.last_split_partial_bypass,
-        )
-    return launch, launch_tail
+_LAUNCHERS = {
+    "general": launch_mxfp4_w4a16,
+    "compact": launch_compact,
+    "pipeline": launch_pipeline,
+    "dot2": launch_dot2,
+}
 
 
 def flydsl_gemm_mxfp4_w4a16(
@@ -259,7 +230,8 @@ def flydsl_gemm_mxfp4_w4a16(
                 partials, counters = _eager_workspace(a.device, current, shape, config)
 
         # The validated tensors have fixed dtype, rank and layout for this key.
-        launch, launch_tail = _select_launch(config, current_stream_arg(a.device))
+        launch = _LAUNCHERS[config.family]
+        launch_stream = current_stream_arg(a.device)
         row_segments = ()
         if config.split_m_tail:
             main_rows, remainder = _smaller_m_tail(config, m)
@@ -271,7 +243,6 @@ def flydsl_gemm_mxfp4_w4a16(
             runtime_m
             and not config.compact_m_partials
             and not config.last_split_partial_bypass
-            and not config.b_channel_owner
         )
         row_mode = runtime_m if use_runtime_m else False
         if config.family == "dot2":
@@ -280,7 +251,7 @@ def flydsl_gemm_mxfp4_w4a16(
             aligned = a.data_ptr() % 16 == 0
             _run_compiled(
                 launch, a, prepared.packed, prepared.scales, out,
-                *shape, *config.kernel_args(), aligned, *launch_tail,
+                *shape, *config.kernel_args(), aligned, launch_stream,
                 specialization_key=(a.device, shape, config, aligned),
             )
         elif row_segments:
@@ -297,7 +268,7 @@ def flydsl_gemm_mxfp4_w4a16(
                     counters,
                     *sub_shape,
                     *row_config.kernel_args(),
-                    *launch_tail,
+                    launch_stream,
                     specialization_key=(a.device, key_shape, row_config, suffix),
                 )
         else:
@@ -312,7 +283,7 @@ def flydsl_gemm_mxfp4_w4a16(
                 counters,
                 *launch_shape,
                 *config.kernel_args(),
-                *launch_tail,
+                launch_stream,
                 specialization_key=(a.device, launch_shape, config),
             )
     if supplied_out:

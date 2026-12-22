@@ -15,8 +15,8 @@ from aiter.ops.flydsl import (
     prepare_gemm_mxfp4_w4a16_weight,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
+    _LAUNCHERS,
     RUNTIME_M,
-    launch_mxfp4_w4a16,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     B_LDS_MODES,
@@ -421,15 +421,22 @@ def test_split_k_graph_replays(k, lds_buffers):
 
 
 @_GFX1151
-@pytest.mark.parametrize("k", (384, 416))
+@pytest.mark.parametrize(
+    "k,schedule",
+    [
+        (384, {"stage_k": 64, "traversal_group_m": 3}),
+        (384, {"stage_k": 32, "b_scale_reuse4": True}),
+        (416, {"stage_k": 64, "traversal_group_m": 3, "serpentine_traversal": True,
+               "b_decode_prefetch": True, "b_decode_scale_reuse": True}),
+    ],
+)
 @pytest.mark.parametrize("row_mode", (True, "tiles"))
-def test_runtime_m_graph_replays(k, row_mode):
+def test_runtime_m_graph_replays(k, schedule, row_mode):
     n = 95
     a, prepared, reference = _inputs(97, n, k)
     cfg = MXFP4W4A16Config(
-        group_tile_m=16, group_tile_n=32, stage_k=64, waves_per_group_n=1,
-        traversal_group_m=3, split_k=3, k_unroll=2, left_in_registers=False,
-        serpentine_traversal=k == 416,
+        group_tile_m=16, group_tile_n=32, waves_per_group_n=1,
+        split_k=3, k_unroll=2, left_in_registers=False, **schedule,
     )
     options = {"config": cfg, "runtime_m": row_mode}
     graphs = []
@@ -441,7 +448,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
         kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
         key = (a.device, (kernel_rows, n, k), cfg)
-        handle = launch_mxfp4_w4a16._cf_by_specialization[key]
+        handle = _LAUNCHERS[cfg.family]._cf_by_specialization[key]
         assert handle is compiled.setdefault(kernel_rows, handle)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -483,7 +490,7 @@ def test_runtime_m_graph_replays(k, row_mode):
             {
                 "stage_k": 64,
                 "split_k": 4,
-                "wave_groups_m": 2,
+                "wave_groups_n": 2,
                 "last_split_partial_bypass": True,
             },
         ),
@@ -501,38 +508,16 @@ def test_runtime_m_graph_replays(k, row_mode):
         (
             (4, 67, 288),
             {"group_tile_n": 16, "wave_groups_n": 2, "split_k": 3, "compact_m_partials": True,
-             "vector_m_partials": True, "left_in_registers": False, "right_in_registers": True},
+             "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (8, 111, 352),
             {"group_tile_n": 16, "wave_groups_n": 4, "split_k": 5, "compact_m_partials": True,
-             "vector_m_partials": True, "left_in_registers": False, "right_in_registers": True},
+             "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (7, 273, 320),
             {"wave_groups_n": 4, "b_scale_reuse4": True, "compact_m_partials": True},
-        ),
-        (
-            (73, 155, 352),
-            {
-                "group_tile_m": 64,
-                "waves_per_group_n": 2,
-                "left_in_registers": False,
-                "b_channel_owner": "lower",
-            },
-        ),
-        (
-            (131, 297, 448),
-            {
-                "group_tile_m": 128,
-                "group_tile_n": 128,
-                "waves_per_group_m": 2,
-                "waves_per_group_n": 4,
-                "left_in_registers": False,
-                "b_channel_owner": "upper",
-                "hoist_b_scale_guard": True,
-                "b_decode_prefetch": True,
-            },
         ),
         (
             (129, 77, 320),
@@ -547,7 +532,7 @@ def test_runtime_m_graph_replays(k, row_mode):
         ((5, 29, 288), {"split_k": 9}),
         ((97, 155, 352), {"fence_stage_loads": True}),
         ((97, 155, 352), {"stage_k": 64, "fence_stage_loads": True}),
-        ((65, 131, 160), {"column_shift_per_row": 2, "traversal_group_m": 2, "serpentine_traversal": True}),
+        ((65, 131, 160), {"column_shift_per_row": 2, "traversal_group_m": 2}),
         ((95, 163, 192), {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
         (
             (97, 109, 288),
@@ -557,7 +542,8 @@ def test_runtime_m_graph_replays(k, row_mode):
         (
             (193, 147, 320),
             {"group_tile_m": 96, "group_tile_n": 96, "waves_per_group_m": 3, "waves_per_group_n": 2,
-             "left_in_registers": False, "b_decode_prefetch": True, "b_decode_scale_reuse": True},
+             "left_in_registers": False, "b_decode_prefetch": True, "b_decode_scale_reuse": True,
+             "serpentine_traversal": True, "traversal_group_m": 2, "lds_buffers": 2},
         ),
         (
             (83, 109, 160),
@@ -580,8 +566,7 @@ def test_runtime_m_graph_replays(k, row_mode):
              "left_in_registers": False, "b_decode_prefetch": True, "b_scale_reuse4": True},
         ),
         ((17, 67, 96), {"b_decode_prefetch": True, "b_decode_scale_reuse": True}),
-        ((19, 77, 160), {"right_in_registers": True, "b_decode_interleave": True}),
-        ((13, 273, 128), {"wave_groups_n": 2, "b_scale_reuse4": True}),
+        ((13, 273, 128), {"wave_groups_n": 2, "b_scale_reuse4": True, "lds_buffers": 2}),
         (
             (67, 155, 224),
             {
@@ -589,14 +574,6 @@ def test_runtime_m_graph_replays(k, row_mode):
                 "waves_per_group_n": 4,
                 "b_decode_prefetch": True,
                 "b_scale_reuse4": True,
-            },
-        ),
-        (
-            (19, 77, 160),
-            {
-                "right_in_registers": True,
-                "b_decode_interleave": True,
-                "cooperative_direct_b": True,
             },
         ),
     ],
@@ -620,19 +597,6 @@ def test_general_schedule_graph_replays(shape, schedule):
         torch.testing.assert_close(actual, sign * reference, rtol=0.016, atol=0.03125)
         if sign == -1:
             prepared.packed.bitwise_xor_(0x88)
-
-
-@_GFX1151
-@pytest.mark.parametrize("owner", ["lower", "upper"])
-def test_half_wave_channel_owner(owner):
-    a, prepared, reference = _inputs(112, 157, 320)
-    cfg = MXFP4W4A16Config(
-        group_tile_m=112, group_tile_n=112, stage_k=32, waves_per_group_m=7,
-        waves_per_group_n=1, split_k=1, k_unroll=1, b_channel_owner=owner,
-        b_decode_prefetch=True, b_lds_mode="padding_swizzle", right_cache_modifier=4,
-    )
-    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=cfg)
-    torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
 
 
 @_GFX1151
@@ -694,23 +658,12 @@ def test_repacked_register_layouts(left_in_registers, right_in_registers):
 
 
 def test_selected_kernel_families():
-    from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch, launch_dot2
-    from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import dispatch
-
-    launches = {
-        "dot2": launch_dot2,
-        "general": dispatch.launch_mxfp4_w4a16,
-        "compact": dispatch.launch_compact,
-        "pipeline": dispatch.launch_pipeline,
-    }
     seen = set()
     for n, k in _QWEN_PROJECTIONS:
         for m in _ROWS:
             config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-            launch, _ = _select_launch(config, None)
-            assert launch is launches[config.family]
             seen.add(config.family)
-    assert seen == set(launches)
+    assert seen == set(_LAUNCHERS)
 
 
 @_GFX1151
