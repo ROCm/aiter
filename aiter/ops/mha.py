@@ -5343,9 +5343,9 @@ def flash_attn_varlen_func(
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. On gfx942, plain BF16 D128
-            inference keeps eligible full attention on ASM and uses a fixed CK
-            tile for sliding windows and other CK fallbacks to keep prefill batch-invariant.
+            which is slightly slower and uses more memory. With CK enabled on gfx942,
+            plain BF16 D128 inference keeps eligible full attention on ASM and uses
+            a fixed CK tile for sliding windows and other CK fallbacks.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
