@@ -315,11 +315,12 @@ def _make_page_view(base_iter, page_id, page_byte_stride, page_nrec_bytes, page_
     return fx.logical_divide(fx.make_view(buf_ptr, page_layout), fx.make_layout(1, 1))
 
 
-# Split-K workspace row for (token, split, q head): HEAD_DIM_V // 2 dwords of 16-bit O pairs, then m, l and two
-# pad dwords that keep every row 16-byte aligned for the 128-bit stores. Rows run token-major ([total_q][splits][Hq]),
-# so a row's address needs the token (cu_seqlens_q[b] + r), never max_seqlen_q or total_q: the shape of a captured
-# graph's workspace is fixed by total_q alone.
-SPLITK_WS_ML_PAD = 4
+# Split-K workspace row for (token, split, q head): HEAD_DIM_V // 2 dwords of 16-bit O pairs, then SPLITK_WS_ML_PAD dwords holding
+# m, l, the split-count marker and spare dwords. Rows run token-major ([total_q][splits][Hq]), so a row's address needs the
+# token (cu_seqlens_q[b] + r), never max_seqlen_q or total_q: the shape of a captured graph's workspace is fixed by
+# total_q alone. The pad of 8 makes the row a 32 B multiple (544 B at D256, 288 B at D128): an odd multiple of 16 B
+# splits rows across 32 B sectors and defeats L2 write combining, which slowed the main kernel and combine.
+SPLITK_WS_ML_PAD = 8
 
 
 def _splitk_ws_row_dwords(head_dim_v):
