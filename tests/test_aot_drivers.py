@@ -154,12 +154,22 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         from aiter.aot.flydsl import mega_moe
 
         jobs = mega_moe.production_jobs()
-        ep4 = [job for job in jobs if job["world_size"] == 4 and job["topk"] == 6]
+        ep4 = [
+            job
+            for job in jobs
+            if job["world_size"] == 4
+            and job["topk"] == 6
+            and job["experts_per_rank"] == 96
+        ]
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
-        # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
-        # M3.1 EP4 (2 x 2); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 4)
+        # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4),
+        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each),
+        # M3.1 EP4 / EP8 (2 x 2 each), DeepSeek-R1 / V3 (3 MTPRs x 2 quants) and Muse Spark
+        # EP8 / EP4 (6 MTPRs each, a4w4); one job serves every rank.
+        self.assertEqual(
+            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 2 * 4 + 3 * 2 + 2 * 6
+        )
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -194,47 +204,81 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             },
             {8192, 16384, 32768},
         )
-        # A4W4 ships the staged, small-input and large-input routes: one job an MTPR, as A8W4.
+        # A4W4 ships the small-input and large-input routes: one job an MTPR, as A8W4.
         self.assertEqual(
             len(
                 [
                     job
                     for job in mega_moe.production_jobs(quants=("a4w4",))
-                    if job["world_size"] == 4 and job["topk"] == 6
+                    if job["world_size"] == 4
+                    and job["topk"] == 6
+                    and job["experts_per_rank"] == 96
                 ]
             ),
             4,
         )
 
-    def test_m31_ep4_profile(self):
+    def test_v41_flash_redundant_profiles(self):
+        from aiter.aot.flydsl import mega_moe
+
+        def redundant_jobs(**kwargs):
+            return sorted(
+                (job["world_size"], job["experts_per_rank"], job["quant"], job["mtpr"])
+                for job in mega_moe.production_jobs(**kwargs)
+                if job["model_dim"] == 5120 and job["experts_per_rank"] in (112, 208)
+            )
+
+        # ATOM's prefill recipe: EP4 R=64 (epr112) and EP2 R=32 (epr208), prefill MTPRs only.
+        self.assertEqual(
+            redundant_jobs(),
+            sorted(
+                (world, epr, quant, mtpr)
+                for world, epr in ((4, 112), (2, 208))
+                for quant in ("a8w4", "a4w4")
+                for mtpr in (8192, 16384, 32768)
+            ),
+        )
+        self.assertEqual(
+            {job[3] for job in redundant_jobs(v41_flash_redundant_mtprs=(16384,))},
+            {16384},
+        )
+
+    def test_m31_profiles(self):
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             fused_layout_supported,
         )
 
         m31 = [job for job in mega_moe.production_jobs() if job["model_dim"] == 6144]
-        # ATOM's M3.1 capacities: max_num_batched_tokens a rank, 512 and 16384.
+        # ATOM's M3.1 EP4 and EP8 capacities: max_num_batched_tokens a rank, 512 and 16384.
         self.assertEqual(
-            sorted((job["quant"], job["mtpr"]) for job in m31),
-            sorted((q, m) for q in ("a8w4", "a4w4") for m in (512, 16384)),
+            sorted((job["world_size"], job["quant"], job["mtpr"]) for job in m31),
+            sorted(
+                (world, quant, mtpr)
+                for world in (4, 8)
+                for quant in ("a8w4", "a4w4")
+                for mtpr in (512, 16384)
+            ),
         )
         for job in m31:
             self.assertEqual(
                 (
-                    job["world_size"],
-                    job["experts_per_rank"],
+                    job["world_size"] * job["experts_per_rank"],
                     job["topk"],
                     job["inter_dim"],
                     job["act"],
                     job["swiglu_limit"],
+                    job["combine_wire"],
                 ),
-                (4, 32, 4, 3072, "swigluoai", 7.0),
+                (128, 4, 3072, "swigluoai", 7.0, "bf16"),
             )
+            # The A8W4 calls pass shared_in (ATOM attaches the SwiGLU-OAI shared expert there).
+            self.assertEqual(job["shared_in"], job["quant"] == "a8w4")
             # The replay builds the fused small-input route, so its kernels are preloaded.
             self.assertTrue(
                 fused_layout_supported(
                     arch="gfx950",
-                    world_size=4,
+                    world_size=job["world_size"],
                     model_dim=6144,
                     inter_dim=3072,
                     experts=128,
@@ -245,6 +289,23 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 )
             )
 
+    def test_r1_v3_profile(self):
+        from aiter.aot.flydsl import mega_moe
+
+        # EP8 DeepSeek-R1 (a4w4) / V3 (a8w4): 32 experts a rank, top-8, d7168 / i2048, SiLU without a clamp.
+        keys = ("quant", "mtpr", "world_size", "topk", "inter_dim", "act")
+        r1 = [
+            (*(job[k] for k in keys), job["swiglu_limit"], job["combine_wire"])
+            for job in mega_moe.production_jobs()
+            if job["model_dim"] == 7168 and job["experts_per_rank"] == 32
+        ]
+        expected = [
+            (q, m, 8, 8, 2048, "silu", 0.0, "auto")
+            for q in ("a8w4", "a4w4")
+            for m in (8192, 16384, 32768)
+        ]
+        self.assertEqual(sorted(r1), sorted(expected))
+
     def test_v41_flash_ep2_profile(self):
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
@@ -252,7 +313,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         ep2 = [
             job
             for job in mega_moe.production_jobs()
-            if job["world_size"] == 2 and job["topk"] == 6
+            if job["world_size"] == 2
+            and job["topk"] == 6
+            and job["experts_per_rank"] == 192
         ]
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep2),
@@ -289,19 +352,20 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 [
                     job
                     for job in mega_moe.production_jobs(quants=("a4w4",))
-                    if job["world_size"] == 2 and job["topk"] == 6
+                    if job["world_size"] == 2
+                    and job["topk"] == 6
+                    and job["experts_per_rank"] == 192
                 ]
             ),
             4,
         )
 
     def test_v41_flash_draft_profiles(self):
-        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one is a small-input-only layout (no large-input kernel), the others take the staged route.
+        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs, each with a
+        large-input kernel there (BF16 rows).
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-            SMALL_M_ONLY_LAYOUTS,
             V41_FLASH_DRAFT_LAYOUTS,
         )
 
@@ -327,11 +391,25 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
-        self.assertEqual(
-            {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
-            & SMALL_M_ONLY_LAYOUTS,
-            {(8, 16, 5120, 2304)},
+
+    def test_fp8_wire_jobs(self):
+        """--combine-wire fp8 (MegaMoEV2's opt-in FP8 combine rows on the EP8 A4W4 draft's large-input route): the
+        draft jobs under kernel names of their own."""
+        from aiter.aot.flydsl import mega_moe
+
+        jobs = mega_moe.default_jobs(
+            mega_moe.V41_FLASH_DRAFT_MTPRS,
+            (16,),
+            world_size=8,
+            topk=mega_moe.V41_FLASH_DRAFT_TOPK,
+            model_dim=5120,
+            inter_dim=2304,
+            combine_wire="fp8",
         )
+        self.assertEqual({job["quant"] for job in jobs}, {"a8w4", "a4w4"})
+        for job in jobs:
+            self.assertEqual(job["combine_wire"], "fp8")
+            self.assertTrue(job["kernel_name"].endswith("_fp8wire"), job["kernel_name"])
 
     def test_v41_flash_ep8_profile(self):
         from aiter.aot.flydsl import mega_moe
@@ -340,7 +418,10 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         ep8 = [
             job
             for job in jobs
-            if job["model_dim"] == 5120 and job["world_size"] == 8 and job["topk"] == 6
+            if job["model_dim"] == 5120
+            and job["world_size"] == 8
+            and job["topk"] == 6
+            and job["experts_per_rank"] == 48
         ]
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep8),
@@ -367,3 +448,66 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 },
                 {8192, 16384, 32768},
             )
+
+    def test_muse_spark_profile(self):
+        """Muse Spark as vLLM builds its MoE layers: A4W4 with the zero-centered post-GEMM2
+        RMSNorm on separated gate/up W1 (AITER's 16x16 shuffle of [gate; up]), at every
+        large-input capacity of EP8 and EP4, and MegaMoEV2 built with them. No other profile
+        takes the norm or separated W1.
+        """
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            LARGE_M_MTPRS,
+            MUSE_SPARK_EP4_LAYOUT,
+            MUSE_SPARK_EP8_LAYOUT,
+        )
+
+        jobs = mega_moe.production_jobs()
+        muse = [job for job in jobs if job["post_gemm2_rmsnorm"]]
+        layouts = (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT)
+        self.assertEqual(
+            sorted(
+                (job["world_size"], job["experts_per_rank"], job["mtpr"])
+                for job in muse
+            ),
+            sorted((*layout[:2], mtpr) for layout in layouts for mtpr in LARGE_M_MTPRS),
+        )
+        self.assertEqual(len({job["kernel_name"] for job in muse}), len(muse))
+        for job in muse:
+            self.assertIn(
+                (
+                    job["world_size"],
+                    job["experts_per_rank"],
+                    job["model_dim"],
+                    job["inter_dim"],
+                ),
+                layouts,
+            )
+            self.assertEqual(
+                (job["topk"], job["quant"], job["swiglu_limit"], job["act"]),
+                (8, "a4w4", 0.0, "silu"),
+            )
+            kwargs = mega_moe._moe_kwargs(job)
+            self.assertEqual(
+                (
+                    kwargs["post_gemm2_rmsnorm"],
+                    kwargs["post_gemm2_rms_zero_centered"],
+                    kwargs["w1_gate_up"],
+                    kwargs["experts"],
+                    kwargs["max_tok_per_rank"],
+                ),
+                (True, True, "separated", 256, job["mtpr"]),
+            )
+        self.assertTrue(
+            all(
+                job["w1_gate_up"] == "interleaved"
+                for job in jobs
+                if not job["post_gemm2_rmsnorm"]
+            )
+        )
+        self.assertFalse(
+            any(
+                job["post_gemm2_rmsnorm"]
+                for job in mega_moe.production_jobs(quants=("a8w4",))
+            )
+        )

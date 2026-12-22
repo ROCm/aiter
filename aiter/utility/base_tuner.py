@@ -1160,7 +1160,7 @@ class TunerCommon:
         return old_val, old_rebuild
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
-        """Restore the config env var and AITER_REBUILD to original values."""
+        """Restore the config env and invalidate the temporary config lookups."""
         self._substituted_config = None
         if env_name is None:
             return
@@ -1172,6 +1172,8 @@ class TunerCommon:
             from aiter.jit import core as jit_core
 
             jit_core.AITER_REBUILD = old_rebuild
+            jit_core.AITER_CONFIGS.get_config_file.cache_clear()
+            self._clear_op_caches()
         except ImportError:
             pass
 
@@ -2104,12 +2106,10 @@ class TunerCommon:
                         batch_header,
                         "Pre-tune",
                         report_file=compare_report_file,
-                        # A probe verifies the row the tuned CSV holds.
+                        # Compare against the table being updated, including
+                        # tuners without a selection probe.
                         config_file=(
-                            output_file
-                            if self.SELECTION_PROBE_MODULE
-                            and os.path.exists(output_file)
-                            else None
+                            output_file if os.path.exists(output_file) else None
                         ),
                         print_results=args.verbose,
                     )

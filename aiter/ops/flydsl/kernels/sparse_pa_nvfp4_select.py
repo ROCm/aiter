@@ -148,7 +148,25 @@ def _pinned_key(bits, col, init_blocks, local_start, pins):
     return key
 
 
-def first_window(tx, score_row, width):
+def _load(srs, col, ro):
+    """Block ``col``'s score word; ``ro``: the row is in split4's rank-owned order
+    (block 64 c + 4 j + r at word 64 c + 16 r + j; a Python bool)."""
+    if ro:
+        col = fx.Int32(col)
+        low = col & 63
+        col = (col - low) + ((low & 3) << 4) + (low >> 2)
+    return fx.Int32(buf_copy_load(srs, col))
+
+
+def _live_end(nlive, width, ro):
+    """Words holding a row's live blocks (rank-owned: up to the last chunk's end)."""
+    if not ro:
+        return nlive
+    end = ((nlive + 63) // 64) * 64
+    return (end < width).select(end, width)
+
+
+def first_window(tx, score_row, width, ro=False):
     """The first window's raw score words, issued before the row's length is loaded (it
     only masks them). ``score_row``: the row's i64 address; ``width``: readable columns.
     """
@@ -158,7 +176,7 @@ def first_window(tx, score_row, width):
         score_row, fx.Int32, unit_elems=1, num_records_bytes=span.to(fx.Int64) * 4
     )
     return [
-        fx.Int32(buf_copy_load(srs, (j * 4 + wave) * 64 + lane))
+        _load(srs, (j * 4 + wave) * 64 + lane, ro)
         for j in range_constexpr(SELECT_STRIPS)
     ]
 
@@ -290,7 +308,7 @@ def _select_window(tx, nblk, init_blocks, local_blocks, pre, cand, tmp, pins):
 
 @ASTRewriter.transform
 def _select_loop(
-    tx, score_row, width, nblk, init_blocks, local_blocks, pins, pre, cand, sel, tmp
+    tx, score_row, width, nblk, init_blocks, local_blocks, pins, pre, cand, sel, tmp, ro
 ):
     """Rows of more than SELECT_BLOCKS live blocks: windows of 4 waves x 7 strips x 64
     blocks, each narrowed as ``_select_window`` does and merged with the running top 16 in
@@ -300,7 +318,10 @@ def _select_loop(
     nlive = (nblk < width).select(nblk, width)
     local_start = (nblk > local_blocks).select(nblk - local_blocks, fx.Int32(0))
     srs = ptr_buf_tensor(
-        score_row, fx.Int32, unit_elems=1, num_records_bytes=nlive.to(fx.Int64) * 4
+        score_row,
+        fx.Int32,
+        unit_elems=1,
+        num_records_bytes=_live_end(nlive, width, ro).to(fx.Int64) * 4,
     )
 
     def sync():
@@ -344,7 +365,7 @@ def _select_loop(
             col = wbase + (j * 4 + wave) * 64 + lane
             raw = pre[j]
             if wbase != 0:
-                raw = fx.Int32(buf_copy_load(srs, col))
+                raw = _load(srs, col, ro)
             keys.append(
                 (col < nlive).select(
                     _pinned_key(raw, col, init_blocks, local_start, pins),
@@ -442,7 +463,7 @@ def _select_loop(
 
 
 @ASTRewriter.transform
-def _select_exact(tx, score_row, width, nblk, init_blocks, local_blocks, pins, tmp):
+def _select_exact(tx, score_row, width, nblk, init_blocks, local_blocks, pins, tmp, ro):
     """The rare path (fewer than 16 live blocks, or more than 64 candidates at the bound):
     every live block counts the blocks ordered above it, reading the row from memory, so
     O(live) per block. The ids (-1 filled) end up in ``tmp[0..15]``."""
@@ -460,17 +481,13 @@ def _select_exact(tx, score_row, width, nblk, init_blocks, local_blocks, pins, t
         c = tx + step * 256
         if c < live:
             mw = _comp(
-                _pinned_key(
-                    fx.Int32(buf_copy_load(srs, c)), c, init_blocks, local_start, pins
-                ),
+                _pinned_key(_load(srs, c, ro), c, init_blocks, local_start, pins),
                 c,
             )
             rank = fx.Int32(0)
             for j in range(live):
                 jj = fx.Int32(j)
-                kj = _pinned_key(
-                    fx.Int32(buf_copy_load(srs, jj)), jj, init_blocks, local_start, pins
-                )
+                kj = _pinned_key(_load(srs, jj, ro), jj, init_blocks, local_start, pins)
                 rank = rank + _one(_comp(kj, jj) > mw)
             if rank < TOPK:
                 tmp[rank] = c
@@ -492,6 +509,7 @@ def row_top16_prologue(
     sel,
     tmp,
     out_row,
+    ro=False,
 ):
     """The top-16 of one decode row, run by every thread of a 256-thread workgroup before
     its own work. The ids (-1 past the live count) are in ``tmp[0..15]`` behind this
@@ -504,7 +522,7 @@ def row_top16_prologue(
     caller issues before it knows the row's length; ``nblk``: the row's live blocks,
     ``ceil((seq - ql + row_in_req + 1) / 128)``; ``cand`` (CAND_DWORDS), ``sel``
     (SEL_DWORDS) and ``tmp`` (TMP_DWORDS): LDS the caller leaves alone until it has read
-    the ids."""
+    the ids. ``ro``: the row is in split4's rank-owned order (``width`` % 64 == 0)."""
     bad = fx.Int32(0)
     if nblk <= SELECT_BLOCKS:
         bad = _select_window(tx, nblk, init_blocks, local_blocks, pre, cand, tmp, pins)
@@ -521,9 +539,12 @@ def row_top16_prologue(
             cand,
             sel,
             tmp,
+            ro,
         )
     if bad != 0:
-        _select_exact(tx, score_row, width, nblk, init_blocks, local_blocks, pins, tmp)
+        _select_exact(
+            tx, score_row, width, nblk, init_blocks, local_blocks, pins, tmp, ro
+        )
     if tx < TOPK:
         outr = ptr_buf_tensor(
             out_row, fx.Int32, unit_elems=1, num_records_bytes=fx.Int64(TOPK * 4)
