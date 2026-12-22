@@ -704,9 +704,9 @@ def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights)
     """Activations and routes of one case; the weights are passed in."""
     import torch
 
-    # rank-balanced-hot is bench_mega_moe_v2.py's own generator.
+    # rank-balanced-hot is bench_mega_moe.py's own generator.
     from aiter.ops.quant import per_1x32_f4_quant
-    from op_tests.multigpu_tests.bench_mega_moe_v2 import make_inputs
+    from op_tests.multigpu_tests.bench_mega_moe import make_inputs
 
     if route_pattern not in ROUTE_PATTERNS:
         raise ValueError(f"unsupported route pattern {route_pattern!r}")
