@@ -257,6 +257,7 @@ def build_gemm_a8w4_tdm_task(
     ds_first_n=-1,  # -1: per-shape HYPER_PARAMS default
     mma_prio=0,
     out_preshuffled=None,
+    fold_m128=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -353,6 +354,13 @@ def build_gemm_a8w4_tdm_task(
     WMMA_N = 32 if a_is_fp4 else 16
     WMMA_K = 128
     WAVE = 32
+    if fold_m128:
+        if planar_lds_on or split_f4_wmma:
+            raise ValueError("fold_m128 requires non-planar LDS and native FP4 WMMA")
+        assert a_is_fp4 and persistent_workers and 0 < n_experts < WAVE
+        assert lds_base is not None and not (explicit_tile or enable_ep_scatter)
+        assert (tile_m, tile_n, m_warp, n_warp) in ((256, 256, 2, 2), (128, 512, 1, 4))
+        assert not (defer_c_wait or defer_output_store_wait or raw_drain)
     PACK_TK = tile_k // 2
     KWS = tile_k // WMMA_K
     # K may end on half a k128 (K % 128 == 64, e.g. 576 = 4 x 128 + 64): the
@@ -420,14 +428,16 @@ def build_gemm_a8w4_tdm_task(
     _pin_slot = wmma_m_rep * (8 if a_is_fp4 else 16) + wmma_n_rep * (WMMA_N // 2)
     USE_EXPLICIT_VGPR_PARTITION = bool(
         is_prefill
+        and not fold_m128
         and callable(sched_vgpr)
         and m_warp == n_warp == 2
         and _pin_slot <= 128
         and n_acc * (WMMA_N // 2) <= 512
     )
-    # Only fixed high-VGPR placement needs the relaxed occupancy target.
-    # Attach it per kernel; a launcher-wide hint also changes ordinary tiles.
-    kernel_attrs = {"rocdl.waves_per_eu": "1"} if USE_EXPLICIT_VGPR_PARTITION else {}
+    # Both folded bodies run one wave per SIMD. Let LLVM place their registers:
+    # pinning the M256 body leaves no room for the live route prefixes.
+    one_wave = USE_EXPLICIT_VGPR_PARTITION or fold_m128
+    kernel_attrs = {"rocdl.waves_per_eu": "1"} if one_wave else {}
     hyper_params = HYPER_PARAMS["a4w4" if a_is_fp4 else "a8w4"][
         "prefill" if is_prefill else "default"
     ]
@@ -617,8 +627,11 @@ def build_gemm_a8w4_tdm_task(
     _lds_row_bytes = _lds_pitch(C_ROW_BYTES)
     c_lds_pad_elems = (_lds_row_bytes - C_ROW_BYTES) // 2 if enable_ep_scatter else 0
     store_pad = c_lds_pad_elems if enable_ep_scatter else 16
+    # Spread the folded FP4 epilogue's 64/128-byte rows over LDS banks.
+    # Only the LDS box has padding; STORE_N remains the global row width.
+    quant_pad = 16 if fold_m128 and stage1_quant_out else 0
     C_LDS_ROW_BYTES = (
-        tile_n // (4 if a_is_fp4 else 2)
+        tile_n // (4 if a_is_fp4 else 2) + quant_pad
         if stage1_act and stage1_quant_out
         else (
             tile_n
@@ -748,6 +761,7 @@ def build_gemm_a8w4_tdm_task(
         "_deferstorewait" if persistent_workers and defer_output_store_wait else ""
     )
     _direct_expert_map = f"_demap{expert_tile_m}" if direct_expert_map else ""
+    _fold = "_fold_m128" if fold_m128 else ""
     _malign += "_dcw" if (defer_c_wait and enable_ep_scatter) else ""
     _kname = (
         f"mxfp4_tdm_{_afp}{_a_layout}"
@@ -764,7 +778,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_prefence}_earlyacc"
         f"{_defer_output_store_wait}"
         f"{_packed_expert_map}"
-        f"{_direct_expert_map}{_malign}{_kwaves}"
+        f"{_direct_expert_map}{_malign}{_kwaves}{_fold}"
         f"{'_ipf' if INST_PREFETCH else ''}"
     )
 
@@ -781,6 +795,7 @@ def build_gemm_a8w4_tdm_task(
     # The direct expert map is a kernel argument only when it is read, so the
     # default kernel ABI (and its preloaded kernarg prefix) is unchanged.
     expert_map_arg_type = fx.Pointer if direct_expert_map else Constexpr[int]
+    prefix_type = fx.Int32 if fold_m128 else Constexpr[int]
     # N is compiled in for the grouped launcher; the S1F stage-1 kernel
     # (explicit_tile) passes a traced width, as on main.
     n_arg_type = fx.Int32 if explicit_tile else Constexpr[int]
@@ -809,6 +824,9 @@ def build_gemm_a8w4_tdm_task(
         schedule_rows: task_index_type,
         needs_persistent_fence: task_flag_type = 0,
         arg_m_expert_tile_map: expert_map_arg_type = 0,
+        lane_end: prefix_type = 0,
+        tile_limit: prefix_type = 0,
+        odd_mask: prefix_type = 0,
     ):
         # A persistent task runs inside a kernel that has already prefetched.
         if const_expr(INST_PREFETCH and not persistent_workers):
@@ -889,6 +907,23 @@ def build_gemm_a8w4_tdm_task(
             # (expert, valid rows); no psum read on the item's critical path.
             has_work = True
             expert = fx.Int32(tile_meta[0][0])
+        elif const_expr(fold_m128):
+            # Each subgrid has its own dense M ordinal. Equal prefixes skip
+            # empty experts. FlyDSL 0.6 has no typed ballot or dynamic readlane.
+            ended = (lane < n_experts) & (tile_limit <= m_tile)
+            mask = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(ended)))
+            expert = fx.Int32(fx.ctpop(mask))
+            has_work = expert < n_experts
+            expert_end = fx.Int32(
+                rocdl.readlane(T.i32, fx.as_ir_value(lane_end), fx.as_ir_value(expert))
+            )
+            if const_expr(tile_m == 256):
+                # Add back the single blocks removed from earlier experts.
+                prior = fx.Int32(fx.ctpop(odd_mask & ((fx.Int32(1) << expert) - 1)))
+                blk_m = (2 * m_tile + prior) * 128
+            else:
+                blk_m = ((expert_end - 1) // 128) * 128
+            blk_m64 = fx.Int64(blk_m)
         else:
             valid_rows = tile_map[n_experts - 1]
             has_work = blk_m < valid_rows
@@ -975,7 +1010,7 @@ def build_gemm_a8w4_tdm_task(
             # min(tile_m, end - blk_m): every use compares a row < tile_m with
             # it or clamps a TDM extent to the tile, so the clip is exact.
             mn_oob = fx.Int32(tile_meta[0][1])
-        elif const_expr(direct_expert_map and packed_expert_map):
+        elif const_expr(fold_m128 or (direct_expert_map and packed_expert_map)):
             mn_oob = expert_end - blk_m
         else:
             mn_oob = (
@@ -1339,7 +1374,7 @@ def build_gemm_a8w4_tdm_task(
                 gSA_base,
                 blk_m64 * SA_GROW,
                 SA_GROW,
-                None,
+                mn_oob if fold_m128 else None,
                 SA_KDW,
                 tile_m,
                 on_i32=True,
@@ -1370,7 +1405,7 @@ def build_gemm_a8w4_tdm_task(
                 gSA_base,
                 (blk_m64 // (wmma_m_rep * 16)) * AS_FULL_INNER,
                 AS_FULL_INNER,
-                None,
+                (mn_oob + 127) // 128 if fold_m128 else None,
                 AS_INNER,
                 AS_SUPERS,
                 on_i32=True,
@@ -2499,7 +2534,7 @@ def build_gemm_a8w4_tdm_task(
             STORE_PAD = (
                 c_lds_pad_elems
                 if const_expr(enable_ep_scatter)
-                else (16 if not stage1_act else 0)
+                else (16 if not stage1_act else quant_pad)
             )
             STORE_PITCH = STORE_N + STORE_PAD
             neg_limit = fx.Float32(0.0) - f32_swiglu_limit
@@ -2575,7 +2610,7 @@ def build_gemm_a8w4_tdm_task(
                             + (row % 16) * 16
                             + col % 16
                         )
-                    return row * STORE_N + col
+                    return row * STORE_PITCH + col
 
                 for wm in range_constexpr(wmma_m_rep):
                     # A 16-row block entirely past this expert's valid rows has its
@@ -2591,7 +2626,7 @@ def build_gemm_a8w4_tdm_task(
                         # for configurations whose GEMM1/GEMM2 row shapes differ.
                         scale_tile = (
                             m_tile * m_warp + wave_m
-                            if QUANT_ROWS_PER_TILE == warp_tile_m
+                            if QUANT_ROWS_PER_TILE == warp_tile_m and not fold_m128
                             else row_i32 // QUANT_ROWS_PER_TILE
                         )
                         row_in_tile = (
@@ -3136,6 +3171,28 @@ def build_gemm_a8w4_tdm_task(
     return gemm_task, block, _kname, cluster_m, layout
 
 
+def _build_tasks(fold_m128, **config):
+    """The two mutually exclusive tile bodies share a single LDS allocation."""
+    if not fold_m128:
+        return (*build_gemm_a8w4_tdm_task(**config), None, None)
+
+    from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+
+    holder = [None]
+    config.update(fold_m128=True, lds_base=holder)
+    pair, block, name, cm, layout = build_gemm_a8w4_tdm_task(
+        **dict(config, tile_m=256, m_warp=2, n_warp=2)
+    )
+    single, tail_block, _, _, tail_layout = build_gemm_a8w4_tdm_task(
+        **dict(config, tile_n=512)
+    )
+    assert block == tail_block and layout["kernel_attrs"] == tail_layout["kernel_attrs"]
+    arena = max(layout["arena"], tail_layout["arena"])
+    if arena > get_lds_capacity_bytes("gfx1250"):
+        raise ValueError(f"fold_m128 requires {arena} bytes of LDS")
+    return pair, block, name, cm, dict(layout, arena=arena), single, holder
+
+
 @flyc.jit
 def launch_gemm_a8w4_tdm(
     arg_c: fx.Pointer,
@@ -3199,6 +3256,7 @@ def launch_gemm_a8w4_tdm(
     defer_output_store_wait: Constexpr[int] = 0,
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
+    fold_m128: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3226,7 +3284,8 @@ def launch_gemm_a8w4_tdm(
        check -- so the callers that choose cluster_n enforce it
        (batched_gemm_mxfp4._pick_cluster_n and its assert).
     """
-    gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
+    gemm_task, block, _kname, cluster_m, layout, single_task, holder = _build_tasks(
+        fold_m128,
         K=K,
         tile_m=tile_m,
         tile_n=tile_n,
@@ -3296,10 +3355,17 @@ def launch_gemm_a8w4_tdm(
         if const_expr(INST_PREFETCH):
             prefetch_kernel_code(block // 32)
 
-        def run_task(task_id, rows, needs_persistent_fence):
+        if const_expr(fold_m128):
+            smem = fx.SharedAllocator(static=True)
+            holder[0] = smem.allocate(layout["arena"])._ptr
+
+        def run_task(
+            task_id, rows, needs_persistent_fence, end=0, limit=0, odd=0, single=False
+        ):
             # i32_m remains the allocation capacity: the scale buffer's
             # descriptor must include the padding in its shuffled layout.
-            gemm_task(
+            body = single_task if single else gemm_task
+            body(
                 arg_c,
                 arg_a,
                 arg_b,
@@ -3318,6 +3384,9 @@ def launch_gemm_a8w4_tdm(
                 rows,
                 needs_persistent_fence,
                 arg_m_expert_tile_map if direct_expert_map else 0,
+                end,
+                limit,
+                odd,
             )
 
         if const_expr(persistent_workers > 0):
@@ -3330,8 +3399,54 @@ def launch_gemm_a8w4_tdm(
                 alignment=4,
             )
             tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-            rows = tile_map[n_experts - 1]
-            tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
+            if const_expr(fold_m128):
+                # Rebuild from the live ends on every graph replay. Adjacent
+                # prefix parities differ iff this expert has an odd block count.
+                lane = fx.thread_idx.x % 32
+                slot = (lane < n_experts).select(lane, n_experts - 1)
+                end = fx.Int32(tile_map[slot])
+                blocks = (end + 127) // 128
+                odd_end = (blocks & 1) != 0
+                # FlyDSL 0.6 has no typed wave ballot or scalar readlane.
+                parity = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(odd_end)))
+                odd = (parity ^ (parity << fx.Int32(1))) & ((1 << n_experts) - 1)
+                prior = fx.Int32(fx.ctpop(odd & ((fx.Int32(1) << slot) - 1)))
+                # blocks - prior = 2 * pairs through this lane + its odd bit.
+                pair_limit = (blocks - prior) // 2
+                single_limit = blocks - 2 * pair_limit
+                pairs = fx.Int32(
+                    rocdl.readlane(
+                        T.i32,
+                        fx.as_ir_value(pair_limit),
+                        fx.as_ir_value(fx.Int32(n_experts - 1)),
+                    )
+                )
+                singles = fx.Int32(fx.ctpop(odd))
+                pair_jobs = pairs * (i32_n // 256)
+                single_jobs = singles * (i32_n // 512)
+                total = pair_jobs + single_jobs
+                # Give workers with an extra iteration a tail at the start.
+                rem = total % persistent_workers
+                shift = (rem < single_jobs).select(rem, single_jobs)
+                for tid in range(fx.block_idx.x, total, persistent_workers):
+                    q = (tid < shift).select(tid + total, tid) - shift
+                    # CTA-uniform. Both bodies drain stores and end in a
+                    # workgroup barrier before the next use of the arena.
+                    if q < pair_jobs:
+                        run_task(q, pairs * 256, 0, end, pair_limit, odd)
+                    else:
+                        run_task(
+                            q - pair_jobs,
+                            singles * 128,
+                            0,
+                            end,
+                            single_limit,
+                            odd,
+                            True,
+                        )
+            else:
+                rows = tile_map[n_experts - 1]
+                tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
             if const_expr(persistent_contiguous_chunks):
                 assert cluster_m == 1 and cluster_n == 1
                 tasks_per_worker = tasks // persistent_workers
@@ -3347,7 +3462,7 @@ def launch_gemm_a8w4_tdm(
                     run_task(task_id, rows, task_id != worker_start)
                 if const_expr(defer_output_store_wait_on):
                     tdm_ops.tensor_wait(0)
-            else:
+            elif const_expr(not fold_m128):
                 for task_id in range(fx.block_idx.x, tasks, persistent_workers):
                     run_task(task_id, rows, task_id != fx.block_idx.x)
                 if const_expr(defer_output_store_wait_on):

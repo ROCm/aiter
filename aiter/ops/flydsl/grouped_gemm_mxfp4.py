@@ -170,6 +170,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     m_expert_tile_map=None,
     expert_tile_m=0,
     packed_expert_map=0,
+    fold_m128: bool = False,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -177,6 +178,13 @@ def flydsl_grouped_gemm_a8w4_masked(
     buffer capacity. Workers traverse the live device-side tile range.
     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
     innermost 32 FP4 values packed into 16 bytes.
+
+    ``fold_m128`` opts local gfx1250 A4W4 prefill into a persistent mixed
+    grid. Pass the physical M128 x N256 x K256, 1x4 wave configuration.
+    ``m_tile_map`` contains the valid end of each expert; the next expert
+    starts at that end rounded up to 128, including for empty experts.
+    Pairs use M256 x N256 and each unpaired block uses M128 x N512. The
+    input, intermediate scales and output keep their M128 layout.
     """
     if a_preshuffled and row_major_ascale:
         raise ValueError("A-preshuffled GEMM requires M16K4 activation scales")
@@ -286,6 +294,70 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"tdm_as_in_prologue={tdm_as_in_prologue}"
         )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
+    tdm_as_in_prologue = _select_bool_env(
+        "AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue
+    )
+    if fold_m128:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if get_gfx_runtime() != "gfx1250":
+            raise ValueError("fold_m128 requires native gfx1250 FP4 WMMA")
+        if (
+            not a_is_fp4
+            or a_preshuffled
+            or out_is_f16
+            or has_bias
+            or stage2_scatter is not None
+            or (tile_m, tile_n, tile_k, m_warp, n_warp) != (128, 256, 256, 1, 4)
+            or not persistent_workers
+            or num_buffers != 3
+            or waves_per_tensor_tdm != 4
+            or N <= 0
+            or N % 512
+            or K % 256
+            or not (1 <= n_experts < 32)
+        ):
+            raise ValueError("fold_m128 needs local persistent A4W4 M128 prefill")
+        if (
+            m_tile_map is None
+            or m_tile_map.dtype != torch.int32
+            or not m_tile_map.is_contiguous()
+            or m_tile_map.numel() < n_experts
+            or m_tile_map.device != a.device
+            or contiguous_m <= 0
+            or contiguous_m % 128
+            or contiguous_m >= 2**31
+            or (contiguous_m // 128) * (N // 512) >= 2**31
+        ):
+            raise ValueError("fold_m128 needs int32 expert ends and M128 capacity")
+        if (
+            m_expert_tile_map is not None
+            or packed_expert_map
+            or m_align
+            or persistent_contiguous_chunks
+            or reuse_resident_b
+            or defer_output_store_wait
+            or tdm_as_in_prologue
+            or lds_soa_load_interleave
+            or cluster_m != 1
+            or cluster_n != 1
+            or k_waves != 1
+        ):
+            raise ValueError("fold_m128 requires an unclustered expert-end schedule")
+        if stage == 1:
+            if (
+                stage1_act != 1
+                or not stage1_quant_out
+                or quant_scale is None
+                or quant_wmma_rep != 8
+                or not row_major_ascale
+                or contiguous_m * (N // 64) >= 2**32
+            ):
+                raise ValueError(
+                    "fold_m128 GEMM1 needs row-major scales and SiLU + FP4"
+                )
+        elif stage1_act or stage1_quant_out or row_major_ascale:
+            raise ValueError("fold_m128 GEMM2 needs M128 scales and BF16 output")
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
         raise ValueError("rolled_drain must be 0 or 1")
@@ -330,7 +402,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(cluster_m),
         int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
         int(waves_per_tensor_tdm),
-        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        int(tdm_as_in_prologue),
         int(_select_tdm_b_th(tdm_b_th)),
     )
     ep_spec = (
@@ -366,6 +438,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         defer_output_store_wait,
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
+        int(fold_m128),
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
@@ -393,6 +466,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         expert_tile_map_ptr,
         *moe_spec,
         specialization_key=(
+            int(N),
             gemm_spec,
             route_spec,
             quant_spec,

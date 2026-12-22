@@ -229,3 +229,54 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
         )
     assert len(compiled) == 2
     assert len(launches) == 3
+
+
+def test_fold_m128_specialization_and_guards(dispatch, monkeypatch):
+    """The schedule and N are static, while the expert ends are live pointers."""
+    from aiter.jit.utils import chip_info
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    compiled, launches = dispatch
+    data = torch.empty((512, 512), dtype=torch.uint8, device="meta")
+    ends = torch.empty(5, dtype=torch.int32, device="meta")
+    kwargs = {
+        "n_experts": 5,
+        "contiguous_m": 512,
+        "N": 1024,
+        "K": 1024,
+        "tile_m": 128,
+        "a_is_fp4": 1,
+        "persistent_workers": 8,
+        "waves_per_tensor_tdm": 4,
+        "stream": 0,
+        "fold_m128": True,
+    }
+
+    def launch(**changes):
+        opts = {**kwargs, **changes}
+        out = torch.empty((512, opts["N"]), dtype=torch.bfloat16, device="meta")
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            out, data, data, data, data, ends, **opts
+        )
+
+    launch(fold_m128=False)
+    launch()
+    launch()
+    launch(N=1536)
+    assert len(compiled) == 3
+    assert len(launches) == 4
+    for invalid in (
+        {"N": 768},
+        {"contiguous_m": 513},
+        {"n_experts": 32},
+        {"persistent_workers": 0},
+        {"cluster_n": 2},
+        {"m_expert_tile_map": ends},
+        {"defer_output_store_wait": 1},
+    ):
+        with pytest.raises(ValueError, match="fold_m128"):
+            launch(**invalid)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250-strict")
+    with pytest.raises(ValueError, match="native gfx1250"):
+        launch()
+    assert len(launches) == 4
