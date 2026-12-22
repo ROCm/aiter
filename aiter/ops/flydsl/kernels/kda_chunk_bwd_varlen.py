@@ -34,8 +34,9 @@ from .kda_chunk_bwd import (
     stg,
 )
 
-# Partial rows each gate-sum step loads before adding them in order.
-SUM_ROWS = 16
+# Partial rows each gate-sum step loads before adding them in order (kernel
+# trace, MI355X, H12, ~510 rows: 16 -> 21.5 us, 32 -> 18.5 us, 64 the same).
+SUM_ROWS = 32
 
 
 def sti(view, i, val):

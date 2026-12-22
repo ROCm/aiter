@@ -1151,9 +1151,36 @@ def compile_gate_cumsum(
     varlen: bool = False,
     bounded: bool = False,
 ):
+    """Reverse chunk-local cumsum of ``s`` (``dg``), then the gate activation
+    backward, with per-chunk ``dA_log`` / ``dt_bias`` partials.
+
+    Each thread walks ``CW`` adjacent columns of one head down the chunk's
+    rows, one serial sum per column in row order (the same adds as one thread
+    per column), with ``CW``-wide row loads and stores; a workgroup takes
+    ``HPW`` heads of one chunk. Rows go in blocks of ``RB`` (a runtime loop:
+    unrolled, the 64 rows spill), the next block's loads issued before the
+    current block's math.
+    """
     assert varlen or not bounded
     GN = _num(g_dtype)
     ON = _num(out_dtype)
+    # Kernel trace, MI355X, H12, us per call: one column a thread (64-row
+    # unroll) 89; 4 columns 80-83; 2 columns, 4 heads, 8-row blocks 76-81.
+    CW = 2  # columns per thread
+    TPH = K // CW  # threads per head
+    HPW = 4 if H % 4 == 0 else (2 if H % 2 == 0 else 1)
+    RB = 8  # rows per block
+    NB = BT // RB
+
+    def atom(num):
+        return fx.make_copy_atom(
+            (
+                fx.rocdl.BufferCopy32b()
+                if num is fx.BFloat16
+                else fx.rocdl.BufferCopy64b()
+            ),
+            num,
+        )
 
     @flyc.kernel(name="kda_bwd_gate_cumsum_flydsl")
     def kernel(
@@ -1171,63 +1198,132 @@ def compile_gate_cumsum(
         NBH: fx.Int32,
     ):
         i_t = fx.block_idx.x
-        i_bh = fx.block_idx.y
+        tid = fx.thread_idx.x
+        i_bh = fx.Int32(fx.block_idx.y) * HPW + tid // TPH
         b = i_bh // H
         h = i_bh % H
-        kk = fx.thread_idx.x
+        c0 = (tid % TPH) * CW
         t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
 
         def body():
             tok = fx.Int64(b * T + t0)
             hk = (tok * H + fx.Int64(h)) * K
-            s_v = _flat(s, hk)
-            g_v = _flat(g, hk)
-            o_v = _flat(o, hk)
-            part = (fx.Int64(i_t) * fx.Int64(NBH) + fx.Int64(i_bh)) * K
+            s3 = _bview(s, hk, (BT, K // CW, CW), (H * K, CW, 1))
+            g3 = _bview(g, hk, (BT, K // CW, CW), (H * K, CW, 1))
+            o3 = _bview(o, hk, (BT, K // CW, CW), (H * K, CW, 1))
+            part = (fx.Int64(i_t) * fx.Int64(NBH) + fx.Int64(i_bh)) * K + fx.Int64(c0)
+            cpf = atom(fx.Float32)
             if const_expr(use_gate):
-                a_raw = ldg(_flat(A_log, None), h, fx.Float32)
-                a = fx.exp(a_raw)
-                bias = _zero()
+                a = fx.exp(ldg(_flat(A_log, None), h, fx.Float32))
+                bias = [_zero()] * CW
                 if const_expr(has_bias):
-                    bias = ldg(_flat(dt_bias, None), h * K + kk, fx.Float32)
+                    bv_ = _load_vec(
+                        cpf,
+                        fx.slice(
+                            _bview(
+                                dt_bias, fx.Int64(h * K + c0), (1, 1, CW), (CW, CW, 1)
+                            ),
+                            (0, 0, None),
+                        ),
+                        CW,
+                        fx.Float32,
+                    )
+                    bias = [bv_[p] for p in range(CW)]
 
-            # Reverse chunk-local cumsum, then the gate activation backward. Fully
-            # unrolled with every load issued first: a runtime loop would wait on
-            # one global load per step.
-            s_in, g_in = [], []
-            for t in range_constexpr(BT):
-                tc = _sel(fx.Int32(t) < nvalid, fx.Int32(t), 0)
-                s_in.append(ldg(s_v, tc * (H * K) + kk, fx.Float32))
-                if const_expr(use_gate):
-                    g_in.append(ldg(g_v, tc * (H * K) + kk, GN))
-            run, da, dbias = _zero(), _zero(), _zero()
-            for i in range_constexpr(BT):
-                t = BT - 1 - i
-                ok = fx.Int32(t) < nvalid
-                run = run + _sel(ok, s_in[t], _zero())
-                out = run
-                if const_expr(use_gate):
-                    z = g_in[t] + bias
-                    if const_expr(use_lower_bound):
-                        sgm = _sigmoid(a * z)
-                        dgz = run * (lower_bound * sgm * (fx.Float32(1.0) - sgm)) * a
-                        da = da + _sel(ok, dgz * z, _zero())
-                    else:
-                        sp = _sel(
-                            z > fx.Float32(20.0),
-                            z,
-                            fx.log(fx.Float32(1.0) + fx.exp(z)),
+            def load(blk):
+                # Block blk holds rows BT - RB * (blk + 1) .. BT - RB * blk - 1.
+                out = []
+                for e in range_constexpr(RB):
+                    t = fx.Int32(BT - 1 - e) - blk * RB
+                    tc = _sel(t < nvalid, t, fx.Int32(0))
+                    out.append(
+                        _load_vec(
+                            cpf, fx.slice(s3, (tc, c0 // CW, None)), CW, fx.Float32
                         )
-                        dgz = -a * (run * _sigmoid(z))
-                        da = da + _sel(ok, run * (-a * sp), _zero())
-                    dbias = dbias + _sel(ok, dgz, _zero())
-                    out = dgz
-                if ok:
-                    stg(o_v, fx.Int32(t * (H * K)) + kk, out, ON)
+                    )
+                    if const_expr(use_gate):
+                        out.append(
+                            _load_vec(
+                                atom(GN), fx.slice(g3, (tc, c0 // CW, None)), CW, GN
+                            )
+                        )
+                return out
+
+            NL = RB * (2 if use_gate else 1)
+            init = [_zero()] * (3 * CW) + load(fx.Int32(0))
+            for blk, st in range(0, NB, 1, init=init):
+                bi = fx.Int32(blk)
+                run = list(st[0:CW])
+                da = list(st[CW : 2 * CW])
+                dbias = list(st[2 * CW : 3 * CW])
+                cur = st[3 * CW :]
+                nxt = load(_min(bi + 1, fx.Int32(NB - 1)))
+                for e in range_constexpr(RB):
+                    t = fx.Int32(BT - 1 - e) - bi * RB
+                    ok = t < nvalid
+                    if const_expr(use_gate):
+                        sv = fx.Vector(cur[2 * e])
+                        gv = fx.Vector(cur[2 * e + 1])
+                    else:
+                        sv = fx.Vector(cur[e])
+                    outs = []
+                    for p in range_constexpr(CW):
+                        run[p] = run[p] + _sel(ok, sv[p], _zero())
+                        out = run[p]
+                        if const_expr(use_gate):
+                            gz = gv[p] if GN is fx.Float32 else gv[p].to(fx.Float32)
+                            z = gz + bias[p]
+                            if const_expr(use_lower_bound):
+                                sgm = _sigmoid(a * z)
+                                dgz = (
+                                    run[p]
+                                    * (lower_bound * sgm * (fx.Float32(1.0) - sgm))
+                                    * a
+                                )
+                                da[p] = da[p] + _sel(ok, dgz * z, _zero())
+                            else:
+                                sp = _sel(
+                                    z > fx.Float32(20.0),
+                                    z,
+                                    fx.log(fx.Float32(1.0) + fx.exp(z)),
+                                )
+                                dgz = -a * (run[p] * _sigmoid(z))
+                                da[p] = da[p] + _sel(ok, run[p] * (-a * sp), _zero())
+                            dbias[p] = dbias[p] + _sel(ok, dgz, _zero())
+                            out = dgz
+                        outs.append(out)
+                    if ok:
+                        frag = fx.make_rmem_tensor(CW, ON)
+                        frag.store(
+                            fx.Vector.from_elements(
+                                [
+                                    x if ON is fx.Float32 else fx.Float32(x).to(ON)
+                                    for x in outs
+                                ],
+                                dtype=ON,
+                            )
+                        )
+                        fx.copy(atom(ON), frag, fx.slice(o3, (t, c0 // CW, None)))
+                res = yield run + da + dbias + nxt
+            fin = _results(res, 3 * CW + NL)
+            da = fin[CW : 2 * CW]
+            dbias = fin[2 * CW : 3 * CW]
             if const_expr(use_gate):
-                stg(_flat(dA_part, part), kk, da, fx.Float32)
-                if const_expr(has_bias):
-                    stg(_flat(db_part, part), kk, dbias, fx.Float32)
+                for part_t, vals, on in (
+                    (dA_part, da, True),
+                    (db_part, dbias, has_bias),
+                ):
+                    if const_expr(on):
+                        frag = fx.make_rmem_tensor(CW, fx.Float32)
+                        frag.store(fx.Vector.from_elements(vals, dtype=fx.Float32))
+                        fx.copy(
+                            cpf,
+                            frag,
+                            fx.slice(
+                                _bview(part_t, part, (1, 1, CW), (CW, CW, 1)),
+                                (0, 0, None),
+                            ),
+                        )
 
         if const_expr(bounded):
             # Bounded (captured) schedule: padding chunks do nothing.
@@ -1255,7 +1351,7 @@ def compile_gate_cumsum(
     ):
         kernel(
             s, g, A_log, dt_bias, o, dA_part, db_part, cu, ci, T, lower_bound, NBH
-        ).launch(grid=(NT, NBH, 1), block=(K, 1, 1), stream=stream)
+        ).launch(grid=(NT, NBH // HPW, 1), block=(TPH * HPW, 1, 1), stream=stream)
 
     return launch
 
