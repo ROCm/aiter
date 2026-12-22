@@ -414,8 +414,17 @@ def _attn_fwd_inner(
 
         # scale and subtract max
         # Handle the case where all values are -inf
+        if IS_FP8 and not FP8_P_DESCALE:
+            # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
+            # 2**-10 (fn) to zero. Carry p = 128 * P through the block instead, 128
+            # being the largest power of two under both FP8 maxima (240 and 448):
+            # subtract a row maximum lowered by ln(128), and divide the factor out of
+            # l_ij, the stored scores and the dot below.
+            m_sub = m_ij - 4.852030263919617
+        else:
+            m_sub = m_ij
         q_shifted = tl.where(
-            m_ij[:, None] == float("-inf"), float("-inf"), qk_scaled - m_ij[:, None]
+            m_ij[:, None] == float("-inf"), float("-inf"), qk_scaled - m_sub[:, None]
         )
 
         # Compute scaled QK and softmax probabilities
@@ -426,6 +435,8 @@ def _attn_fwd_inner(
 
         # CAVEAT: Must update l_ij before applying dropout
         l_ij = tl.sum(p, 1)
+        if IS_FP8 and not FP8_P_DESCALE:
+            l_ij = l_ij * (1.0 / 128.0)
         if ENABLE_DROPOUT:
             # Compute pointers for this block
             # The random numbers are indexed by the logical position, not by the score
@@ -451,6 +462,8 @@ def _attn_fwd_inner(
             sd_mask_value = p
 
         if RETURN_SCORES:
+            if IS_FP8 and not FP8_P_DESCALE:
+                sd_mask_value = sd_mask_value * (1.0 / 128.0)
             sd_mask_base = sd_mask + off_z * stride_sz + off_h_q * stride_sh
             sd_mask_ptrs = (
                 sd_mask_base
@@ -495,7 +508,8 @@ def _attn_fwd_inner(
                     * v_descale
                 )
             else:
-                acc += tl.dot(p.to(v.type.element_ty), v) * v_descale
+                # p is 128 * P here
+                acc += tl.dot(p.to(v.type.element_ty), v) * (v_descale * (1.0 / 128.0))
         else:
             acc = tl.dot(p.to(v.type.element_ty), v, acc=acc)
 

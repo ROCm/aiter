@@ -18,6 +18,7 @@ from aiter.ops.triton.attention.mha_v3 import (
     flash_attn_with_kvcache,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref as _mha_common_attention_ref,
 )
@@ -908,6 +909,68 @@ def test_mha_fp8(
     torch_out, _, _ = _mha_common_attention_ref(q, k, v, causal=CAUSAL)
 
     fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))
+
+
+@pytest.mark.parametrize("PATH", ["prefill", "kvcache"])
+@pytest.mark.parametrize("SEQLEN_K", [4096, 4117])
+@pytest.mark.parametrize("PEAK", ["first", "last"])
+@pytest.mark.parametrize("CONSTANT_V", [False, True])
+def test_mha_fp8_small_probabilities(
+    PATH: str, SEQLEN_K: int, PEAK: str, CONSTANT_V: bool
+):
+    """Many small probabilities must survive the FP8 cast of P (#6137).
+
+    Each query has one score of 0 and SEQLEN_K - 1 scores of -8. exp(-8) is below
+    half the smallest e4m3 subnormal, so an unscaled cast drops every one of them
+    from the numerator, and together they outweigh the peak. With V = 0 at the peak
+    and 1 elsewhere the output is the tail's share, tail / (1 + tail); with a
+    constant V it is 1. Every operand is exact in FP8, so no quantizer is involved.
+
+    PEAK "first" puts the small probabilities after the row maximum, where the cast
+    must keep exp(-8); "last" puts SEQLEN_K - 1 probabilities of 1 before it, which
+    the scaled cast must not overflow.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    fp8 = get_fp8_e4m3_dtype()
+    # 32 heads: the kvcache path then runs 256 keys per split; each split has its own
+    # running maximum, so only the peak's split can lose its small probabilities.
+    heads, seqlen_q = 32, 96
+    peak = 0 if PEAK == "first" else SEQLEN_K - 1
+    q = torch.zeros((1, seqlen_q, heads, 128), device="cuda")
+    k = torch.zeros((1, SEQLEN_K, heads, 128), device="cuda")
+    v = torch.ones((1, SEQLEN_K, heads, 128), device="cuda")
+    q[..., 0] = 1.0
+    k[..., 0] = -1.0
+    k[:, peak] = 0.0
+    if not CONSTANT_V:
+        v[:, peak] = 0.0
+    # score = q8 . k8 * q_descale * k_descale * softmax_scale = -8 off the peak.
+    # softmax_scale = ln 2 keeps Q exact in the kvcache kernel, which multiplies the
+    # FP8 Q by softmax_scale * log2(e) before the dot.
+    q_descale = torch.full((1, heads), 8.0 / math.log(2.0), device="cuda")
+    ones = torch.ones((1, heads), device="cuda")
+    scales = {
+        "softmax_scale": math.log(2.0),
+        "q_descale": q_descale,
+        "k_descale": ones,
+        "v_descale": ones,
+    }
+    q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
+
+    if PATH == "prefill":
+        out = flash_attn_func(q, k, v, causal=False, **scales)
+    else:
+        out = flash_attn_with_kvcache(
+            q, k, v, cache_seqlens=SEQLEN_K, causal=False, **scales
+        )
+
+    tail = (SEQLEN_K - 1) * math.exp(-8.0)
+    expected = 1.0 if CONSTANT_V else tail / (1.0 + tail)
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out.float(), expected), atol=0.01, rtol=0.0
+    )
 
 
 @pytest.mark.parametrize("BATCH", [1, 4])

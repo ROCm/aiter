@@ -247,18 +247,30 @@ def _attn_fwd_inner(
     alpha = tl.where(valid, tl.math.exp2(m_i - m_i_new), 0.0)
 
     # subtract the row max only on valid rows
-    qk = tl.where(valid[:, None], qk - m_i_new[:, None], float("-inf"))
+    if IS_FP8:
+        # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
+        # 2**-10 (fn) to zero. Carry p = 128 * P instead, 128 being the largest power
+        # of two under both FP8 maxima (240 and 448): subtract a row maximum lowered
+        # by log2(128), and divide the factor out of l_i and the dot below.
+        m_sub = m_i_new - 7.0
+    else:
+        m_sub = m_i_new
+    qk = tl.where(valid[:, None], qk - m_sub[:, None], float("-inf"))
     p = tl.math.exp2(qk)
 
     # -- update m_i and l_i --
-    l_i = l_i * alpha + tl.sum(p, 1)
+    l_ij = tl.sum(p, 1)
+    if IS_FP8:
+        l_ij = l_ij * (1.0 / 128.0)
+    l_i = l_i * alpha + l_ij
     m_i = m_i_new
     p = p.to(q.dtype)
 
     # -- scale and update acc --
     acc *= alpha[:, None]
     if IS_FP8:
-        acc += tl.dot(p.to(v.dtype), v) * v_descale  # Apply FP8 scaling for V
+        # p is 128 * P here; v_descale applies the FP8 scaling for V
+        acc += tl.dot(p.to(v.dtype), v) * (v_descale * (1.0 / 128.0))
     else:
         acc = tl.dot(p.to(v.dtype), v, acc=acc)
 
