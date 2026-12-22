@@ -761,7 +761,7 @@ class FlyObjCache:
 
 def asm_mark(mark: str):
     caller_frame = inspect.currentframe().f_back
-    filename = caller_frame.f_code.co_filename
+    filename = os.path.basename(caller_frame.f_code.co_filename)
     lineno = caller_frame.f_lineno
 
     fx.rocdl.sched_barrier(0)

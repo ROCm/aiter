@@ -919,7 +919,7 @@ def _can_use_bf16_g1u1_small_m_direct(
 # them would serve an NVFP4 call as MXFP4, so v1 is not superseded.
 # Version 3: adds the post_gemm2_rms_* arguments; a v2 provider would skip
 # the post-GEMM2 RMSNorm, so v2 is not superseded either.
-@torch_compile_guard(gen_fake=fused_moe_fake)
+@torch_compile_guard(gen_fake=fused_moe_fake, direct_eager=True)
 # The entry of this op's real execution: under torch.compile it is all of a
 # fused_moe call that runs (the public wrapper is traced away), and a caller
 # of the op itself has no other. Inside the fused_moe entry it notes nothing.

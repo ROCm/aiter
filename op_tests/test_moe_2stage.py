@@ -2667,16 +2667,30 @@ def test_bm16_tiled_scale_boundary():
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = old_moe_bound
 
 
-# gfx950 A8W4 rows, each with an intermediate_pad at which a stage 1 given the full
-# pad leaves columns unwritten that its stage 2 reads (#6565); get_2stage_cfgs
-# gives it only the columns stage 2 skips (_stage1_inter_dim_pad, and for an Opus
-# stage 1 _opus_stage1_inter_dim_pad): (model_dim, inter_dim, intermediate_pad, row).
-# Each runs as a call of _PADDED_STAGE1_CALL (token, E, topk).
+# gfx950 A8W4 rows for padding (#6565) and incomplete XCD groups (#10030).
+# get_2stage_cfgs limits the stage-1 pad to the columns stage 2 skips.
+# Cases are ((token, E, topk), model_dim, inter_dim, intermediate_pad, row).
 _PADDED_STAGE1_CALL = (2, 16, 4)
 _PADDED_STAGE1_CASES = (
-    # #6565's pair, dsv41_fp8_tuned_fmoe.csv: a tile_n 64 FlyDSL stage 1, which with
-    # the pad leaves trailing columns unwritten, before the v2 layout stage 2.
+    # #10030: one token routes to three distinct experts. Both XCD grids have
+    # a remainder (10 x 3 and 5 x 3), and the last M group is short.
     (
+        (1, 16, 3),
+        1280,
+        640,
+        64,
+        {
+            "block_m": 64,
+            "ksplit": 0,
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w4_bnt0_gui_xcd4_fp8",
+            "kernelName2": "flydsl_moe2_afp8_wfp4_bf16_t64x256x128_atomic_xcd4",
+            "run_1stage": False,
+        },
+    ),
+    # #6565's pair from dsv41_fp8_tuned_fmoe.csv. The v2 layout stage 2
+    # reads all 640 columns, including the final 32-column gate/up tile.
+    (
+        _PADDED_STAGE1_CALL,
         5120,
         640,
         64,
@@ -2691,6 +2705,7 @@ _PADDED_STAGE1_CASES = (
     # dsv41_fp8fp4_tuned_fmoe.csv: an Opus stage 1 of 192-column tiles, which with the
     # pad writes 2112 of the 2304 columns, before the v2 layout stage 2.
     (
+        _PADDED_STAGE1_CALL,
         5120,
         2304,
         192,
@@ -2704,9 +2719,10 @@ _PADDED_STAGE1_CASES = (
     ),
     # The pairing of a dsv4_fp8fp4_tuned_fmoe.csv row (there at inter_dim 2048): a
     # tile_n 64 FlyDSL stage 1 before CK-Tile, whose a8w4 pipeline takes no
-    # k_pad_zeros and reads all 768 columns. With pad 192 stage 1 writes 608, with
-    # 128 640; it gets 0.
+    # k_pad_zeros and reads all 768 columns. A pad of 192 would let stage 1
+    # stop at 640 columns, so it gets 0.
     (
+        _PADDED_STAGE1_CALL,
         4096,
         768,
         192,
@@ -2721,6 +2737,7 @@ _PADDED_STAGE1_CASES = (
     # An Opus stage 1 of 192-column tiles, which no tuned table pairs this way, before
     # CK-Tile: with pad 192 it writes 576 of the 768 columns CK-Tile reads; it gets 0.
     (
+        _PADDED_STAGE1_CALL,
         4096,
         768,
         192,
@@ -2736,6 +2753,7 @@ _PADDED_STAGE1_CASES = (
     # block and reads 640 columns: with pad 192 it writes 576, and its host check
     # rejects 128 (640 is no whole number of tiles); it gets 0 and writes all 768.
     (
+        _PADDED_STAGE1_CALL,
         4096,
         768,
         192,
@@ -2824,9 +2842,8 @@ def test_padded_stage1_regression():
     global fused_moe
     fm = aiter.fused_moe
     real_fused_moe, real_cfgs = fused_moe, fm.cfg_2stages
-    token, E, topk = _PADDED_STAGE1_CALL
     failures = []
-    for model_dim, inter_dim, pad, row in _PADDED_STAGE1_CASES:
+    for (token, E, topk), model_dim, inter_dim, pad, row in _PADDED_STAGE1_CASES:
         key = (
             get_gfx_runtime(),
             get_cu_num(),
