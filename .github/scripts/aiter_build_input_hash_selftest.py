@@ -52,6 +52,9 @@ FILES = {
     "aiter/ops/triton/used.py": "u = 1\n",
     "aiter/ops/triton/other.py": "t = 1\n",
     "aiter/ops/flydsl/kernel.h": "int h;\n",
+    "aiter/ops/flydsl/blob.bin": "b\n",
+    "aiter/ops/triton/configs/c.json": "{}\n",
+    "tests/run.sh": "",
     "aiter/moev2/m.py": "",
     "aiter/new_dir/new.py": "",
     ".github/workflows/w.yaml": "",
@@ -80,6 +83,9 @@ CASES = {
     "docs/a.md": False,
     ".github/workflows/w.yaml": False,
     "README.md": False,
+    "aiter/ops/triton/configs/c.json": False,
+    "aiter/ops/flydsl/blob.bin": True,
+    "tests/run.sh": True,
     "aiter/ops/triton/used.py": True,
     "aiter/ops/flydsl/fly.py": True,
     "aiter/aot/flydsl/common.py": True,
@@ -135,10 +141,18 @@ def commit(repo: Path, path: str, text: str) -> None:
 def check_reads(repo: Path, tmp: Path) -> None:
     logs = tmp / "reads"
 
-    def check(*paths: str) -> int:
+    def check(*paths: str, err: bool = False) -> int:
+        # "D:<dir>" is a listed directory, anything else a read file.
         shutil.rmtree(logs, ignore_errors=True)
         logs.mkdir()
-        (logs / "1.log").write_text("".join(f"{repo / p}\n" for p in paths))
+        (logs / "1.log").write_text(
+            "".join(
+                f"D {repo / p[2:]}\n" if p.startswith("D:") else f"F {repo / p}\n"
+                for p in paths
+            )
+        )
+        if err:
+            (logs / "2.err").write_text("open 'x': OSError()\n")
         return subprocess.run(
             [
                 sys.executable,
@@ -159,56 +173,78 @@ def check_reads(repo: Path, tmp: Path) -> None:
         != 0
     ):
         raise AssertionError("reads of hashed files were rejected")
-    if check(*expected, "aiter/ops/triton/other.py") == 0:
-        raise AssertionError("a read of an excluded file was not rejected")
+    ok = (
+        "csrc/kernel.cu",
+        "aiter/ops/triton/used.py",
+        "aiter/ops/triton/__pycache__/used.cpython-312.pyc",
+        "aiter/jit/build/generated.cpp",
+        "D:csrc",
+        "D:aiter/ops",
+    )
+    if check(*expected, *ok) != 0:
+        raise AssertionError("reads of hashed or generated files were rejected")
+    for bad in (
+        "aiter/ops/triton/other.py",
+        "aiter/ops/triton/__pycache__/other.cpython-312.pyc",
+        "aiter/ops/triton/missing.py",
+        "D:aiter/ops/triton",
+        "D:aiter/ops/triton/configs",
+    ):
+        if check(*expected, bad) == 0:
+            raise AssertionError(f"a read of excluded {bad} was not rejected")
     if check("csrc/kernel.cu") == 0:
         raise AssertionError("an incomplete read log was not rejected")
+    if check(*expected, err=True) == 0:
+        raise AssertionError("a read the audit could not log was not rejected")
 
-    # The audit itself: imports, reads from threads and from a child process
-    # are logged; writes and files outside the root are not.
+    # The audit itself, loaded through a .pth file as aiter_wheel_build.sh
+    # does: imports, reads from threads, listed directories and a child
+    # process with an empty environment are logged; writes are not; a Python
+    # child without site is an error.
     shutil.rmtree(logs, ignore_errors=True)
     logs.mkdir()
-    child = (
-        f"import aiter_build_read_audit; open({str(repo / 'hsa/codegen.py')!r}).read()"
+    site_dir = tmp / "site"
+    site_dir.mkdir(exist_ok=True)
+    (site_dir / "aiter_build_read_audit.pth").write_text(
+        f"import sys; sys.path.append({str(SCRIPT.parent)!r}); import"
+        f" aiter_build_read_audit as a; a.start({str(logs)!r}, {str(repo)!r})\n"
     )
+    load = f"import site; site.addsitedir({str(site_dir)!r})"
+    child = f"{load}; open({str(repo / 'hsa/codegen.py')!r}).read()"
     code = (
-        "import sys, threading, subprocess\n"
-        f"sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
-        "import aiter_build_read_audit\n"
+        f"{load}\n"
+        "import os, sys, threading, subprocess\n"
         f"sys.path.insert(0, {str(repo)!r})\n"
         "import aiter.ops.enum\n"
         f"t = threading.Thread(target=lambda: open({str(repo / 'csrc/kernel.cu')!r}).read())\n"
         "t.start(); t.join()\n"
+        f"os.listdir({str(repo / 'aiter/ops/triton')!r})\n"
         f"open({str(repo / 'tests/written.txt')!r}, 'w').close()\n"
-        f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
+        f"subprocess.run([sys.executable, '-c', {child!r}], env={{}}, check=True)\n"
+        "subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n"
     )
-    env = dict(
-        os.environ,
-        AITER_CI_READ_LOG=str(logs),
-        AITER_CI_READ_ROOT=str(repo),
-        PYTHONPATH=str(SCRIPT.parent),
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        check=True,
-        cwd=tmp,
-    )
-    got = {
-        Path(line).resolve().relative_to(repo.resolve()).as_posix()
-        for log in logs.glob("*.log")
-        for line in log.read_text().splitlines()
-    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AITER_CI_READ")}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True, cwd=tmp)
+    got = set()
+    for log in logs.glob("*.log"):
+        for line in log.read_text().splitlines():
+            kind, _, path = line.partition(" ")
+            rel = Path(path).resolve().relative_to(repo.resolve()).as_posix()
+            got.add(f"{kind} {rel}")
     for want in (
-        "aiter/ops/enum.py",
-        "aiter/__init__.py",
-        "csrc/kernel.cu",
-        "hsa/codegen.py",
+        "F aiter/ops/enum.py",
+        "F aiter/__init__.py",
+        "F csrc/kernel.cu",
+        "F hsa/codegen.py",
+        "D aiter/ops/triton",
     ):
         if want not in got:
             raise AssertionError(f"the audit did not log {want}: {sorted(got)}")
-    if "tests/written.txt" in got:
+    if "F tests/written.txt" in got:
         raise AssertionError("the audit logged a write")
+    errs = "".join(e.read_text() for e in logs.glob("*.err"))
+    if "without site" not in errs:
+        raise AssertionError(f"a Python child without site was not reported: {errs!r}")
     (repo / "tests/written.txt").unlink()
 
 
@@ -251,9 +287,28 @@ def main() -> int:
         if run(repo, env).returncode == 0:
             raise AssertionError("an untracked input was not rejected")
         (repo / "csrc/new.cu").unlink()
-        (repo / "tests/scratch.py").write_text("")
+        for path in (".github/scripts/new.sh", "pkg/__init__.py", "tests/scratch.py"):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("")
+            if run(repo, env).returncode == 0:
+                raise AssertionError(f"untracked {path} was not rejected")
+            (repo / path).unlink()
+        (repo / ".aiter-build-env.json").write_text("{}")
         if run(repo, env).returncode != 0:
-            raise AssertionError("an untracked non-input was rejected")
+            raise AssertionError("an untracked CI scratch file was rejected")
+        worktree = [
+            sys.executable,
+            str(SCRIPT),
+            "--repo",
+            str(repo),
+            "--check-worktree",
+        ]
+        if subprocess.run(worktree, capture_output=True, check=False).returncode != 0:
+            raise AssertionError("--check-worktree rejected a clean tree")
+        (repo / "aiter/jit/core.py").write_text("patched = 1\n")
+        if subprocess.run(worktree, capture_output=True, check=False).returncode == 0:
+            raise AssertionError("--check-worktree accepted a modified input")
+        git(repo, "checkout", "--", "aiter/jit/core.py")
         check_reads(repo, Path(tmp))
     print("aiter_build_input_hash selftest passed")
     return 0

@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Log the repository files Python reads during the aiter prebuild.
+"""Log the repository files and directories Python reads during the aiter
+prebuild.
 
 aiter_wheel_build.sh loads this module into every Python process of a full
-build through a .pth file. With AITER_CI_READ_LOG set, each process appends
-the files under AITER_CI_READ_ROOT that it opens for reading, imports
-included, to AITER_CI_READ_LOG/<pid>.log. aiter_build_input_hash.py
---check-reads then fails if one of them is tracked but not hashed.
+build through a .pth file that calls start(log_dir, root), so it does not
+depend on the environment a child process gets. Each process appends to
+<log_dir>/<pid>.log:
+  * F <path>  a file under ``root`` opened for reading, imports included,
+              whether or not it exists;
+  * D <path>  a directory under ``root`` listed (os.listdir, os.scandir,
+              glob.glob) by code other than the import system.
+aiter_build_input_hash.py --check-reads then fails if one of them is not
+hashed. A read that cannot be logged, or a Python child started with another
+interpreter or without site (-S), is written to <log_dir>/<pid>.err, which
+also fails the check.
 
 setuptools, distutils and wheel copying package files into the wheel are not
 logged: packaging does not change the compiled modules.
@@ -15,29 +23,33 @@ logged: packaging does not change the compiled modules.
 import os
 import sys
 
-_LOG_DIR = os.environ.get("AITER_CI_READ_LOG")
-_ROOT = os.environ.get("AITER_CI_READ_ROOT")
+_started = False
 
 
-def _install():
+def start(log_dir, root):
+    global _started
+    if _started:
+        return
+    _started = True
+
     import sysconfig
     import threading
 
-    root = os.path.realpath(_ROOT) + os.sep
+    root = os.path.realpath(root)
+    root_sep = root + os.sep
+    paths = sysconfig.get_paths()
     stdlib = tuple(
-        {
-            os.path.realpath(sysconfig.get_paths()[k]) + os.sep
-            for k in ("stdlib", "platstdlib")
-        }
+        {os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}
     )
-    packaging = (
-        os.sep + "setuptools" + os.sep,
-        os.sep + "distutils" + os.sep,
-        os.sep + "_distutils" + os.sep,
-        os.sep + "wheel" + os.sep,
-        os.sep + "pkg_resources" + os.sep,
-    )
-    write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    site_dirs = {os.path.realpath(paths[k]) for k in ("purelib", "platlib")}
+    packaging = tuple(
+        os.path.join(d, name) + os.sep
+        for d in site_dirs
+        for name in ("setuptools", "_distutils_hack", "wheel", "pkg_resources")
+    ) + tuple(os.path.join(s, "distutils") for s in stdlib)
+    executable = os.path.realpath(sys.executable)
+    this_file = os.path.realpath(__file__)
+    write_flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_TRUNC
     state = {"pid": None, "fd": None}
     # Per thread: setup.py builds modules from a thread pool.
     local = threading.local()
@@ -51,42 +63,56 @@ def _install():
                 kind = "import"
             else:
                 real = os.path.realpath(filename)
-                if real.startswith(stdlib) and "site-packages" not in real:
-                    kind = "stdlib"
-                elif any(p in real for p in packaging):
+                if real == this_file:
+                    kind = "stdlib"  # skipped like the standard library
+                elif real.startswith(packaging):
                     kind = "packaging"
+                elif real.startswith(stdlib) and not any(
+                    real.startswith(d + os.sep) for d in site_dirs
+                ):
+                    kind = "stdlib"
                 else:
                     kind = "code"
             kinds[filename] = kind
         return kind
 
-    def by_packaging():
-        f = sys._getframe(2)
+    def caller():
+        """The kind of the innermost frame outside the standard library."""
+        f = sys._getframe(1)
         while f is not None:
             kind = frame_kind(f.f_code.co_filename)
             if kind != "stdlib":
-                return kind == "packaging"
+                return kind
             f = f.f_back
-        return False
+        return "stdlib"
 
-    def write(path):
+    def write(line):
         pid = os.getpid()
         if state["pid"] != pid:
             seen.clear()
             state["pid"] = pid
             state["fd"] = os.open(
-                os.path.join(_LOG_DIR, f"{pid}.log"),
+                os.path.join(log_dir, f"{pid}.log"),
                 os.O_WRONLY | os.O_APPEND | os.O_CREAT,
                 0o644,
             )
-        if path in seen:
+        if line in seen:
             return
-        seen.add(path)
-        os.write(state["fd"], (path + "\n").encode(errors="surrogateescape"))
+        seen.add(line)
+        os.write(state["fd"], (line + "\n").encode(errors="surrogateescape"))
 
-    def hook(event, args):
-        if event != "open" or getattr(local, "busy", False):
-            return
+    def error(msg):
+        with open(os.path.join(log_dir, f"{os.getpid()}.err"), "a") as f:
+            f.write(msg + "\n")
+
+    def under_root(path):
+        path = os.fsdecode(path)
+        if not os.path.isabs(path):
+            path = os.path.join(os.getcwd(), path)
+        path = os.path.realpath(path)
+        return path if path == root or path.startswith(root_sep) else None
+
+    def on_open(args):
         path, mode, flags = args
         if path is None or isinstance(path, int):
             return
@@ -95,22 +121,74 @@ def _install():
                 return
         elif isinstance(flags, int) and flags & write_flags and not flags & os.O_RDWR:
             return
+        path = under_root(path)
+        if path is None or os.path.isdir(path) or caller() == "packaging":
+            return
+        write(f"F {path}")
+
+    def on_list(path):
+        if path is None or isinstance(path, int):
+            path = "."
+        path = under_root(path)
+        # The import system lists package directories to cache them; what
+        # it then imports is logged as a read.
+        if path is None or caller() in ("packaging", "import"):
+            return
+        write(f"D {path}")
+
+    def on_glob(pattern):
+        pattern = os.fsdecode(pattern)
+        # The directory part before the first wildcard is listed.
+        head = []
+        for part in pattern.split(os.sep):
+            if any(c in part for c in "*?["):
+                break
+            head.append(part)
+        on_list(os.sep.join(head) or ".")
+
+    def on_popen(args):
+        argv = args[1]
+        if isinstance(argv, (str, bytes)):
+            argv = [argv]
+        argv = [os.fsdecode(a) for a in (argv or [])]
+        exe = os.fsdecode(args[0]) if args[0] is not None else (argv or [""])[0]
+        if not os.path.basename(exe).startswith("python"):
+            return
+        import shutil
+
+        found = shutil.which(exe) or exe
+        if os.path.realpath(found) != executable:
+            error(f"Python child with another interpreter: {argv!r}")
+        else:
+            for a in argv[1:]:
+                if not a.startswith("-") or a.startswith("--"):
+                    break
+                if "S" in a[1:].split("c")[0].split("m")[0]:
+                    error(f"Python child without site: {argv!r}")
+                    break
+                if "c" in a or "m" in a:
+                    break
+
+    def hook(event, args):
+        if getattr(local, "busy", False):
+            return
+        if event == "open":
+            handler, arg = on_open, args
+        elif event in ("os.listdir", "os.scandir"):
+            handler, arg = on_list, args[0]
+        elif event == "glob.glob":
+            handler, arg = on_glob, args[0]
+        elif event == "subprocess.Popen":
+            handler, arg = on_popen, args
+        else:
+            return
         local.busy = True
         try:
-            path = os.fsdecode(path)
-            if not os.path.isabs(path):
-                path = os.path.join(os.getcwd(), path)
-            path = os.path.realpath(path)
-            if not path.startswith(root) or os.path.isdir(path):
-                return
-            if by_packaging():
-                return
-            write(path)
+            handler(arg)
         except Exception as e:  # noqa: BLE001 - never break the build
             # A read that could not be logged fails --check-reads.
             try:
-                with open(os.path.join(_LOG_DIR, f"{os.getpid()}.err"), "a") as f:
-                    f.write(f"{path!r}: {e!r}\n")
+                error(f"{event} {args!r}: {e!r}")
             except Exception:  # noqa: BLE001, S110
                 pass
         finally:
@@ -119,5 +197,6 @@ def _install():
     sys.addaudithook(hook)
 
 
-if _LOG_DIR and _ROOT:
-    _install()
+# Tests load the module with the environment instead of the .pth call.
+if os.environ.get("AITER_CI_READ_LOG") and os.environ.get("AITER_CI_READ_ROOT"):
+    start(os.environ["AITER_CI_READ_LOG"], os.environ["AITER_CI_READ_ROOT"])

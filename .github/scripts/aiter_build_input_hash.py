@@ -10,17 +10,21 @@ compiled modules instead of running the prebuild (see aiter-test.yaml).
 The hash fails closed: it covers every tracked file except the ones listed in
 EXCLUDED, which the prebuild does not read. A new file or directory is
 hashed unless it is added there. On top of that:
-  * C/C++/assembly sources and headers are hashed even inside EXCLUDED, since
-    hipcc may include them;
+  * under EXCLUDED only Python, documentation and data files are left out;
+    anything else (headers, assembly, binaries, scripts) is hashed, since
+    hipcc or a shell may read it;
   * the modules imported, transitively, by the Python the prebuild runs are
     hashed even inside EXCLUDED: every import of setup.py, aiter/jit, the code
     generators in optCompilerConfig.json and their helper scripts, and the
     module-level imports of the aiter modules these reach (aiter/__init__.py
     included). A function-level import in an aiter module only runs when the
     function is called; --check-reads catches one the build does run;
-  * main's full builds log every repository file Python opens during the
-    build (aiter_build_read_audit.py) and publish no record when one of them
-    is not hashed (--check-reads).
+  * full builds log every repository file Python opens and every directory
+    it lists (aiter_build_read_audit.py); main publishes no record when one
+    of them is not hashed, or is a path under EXCLUDED that does not exist
+    yet (--check-reads);
+  * the work tree is checked against HEAD both when hashing and right before
+    the build (--check-worktree).
 The build environment written by aiter_build_env.py inside the build
 container is hashed too: the image ID, Python, torch, ROCm/hipcc, compiler,
 pip build dependencies and the environment variables.
@@ -33,8 +37,10 @@ Usage:
                             [--out record.json] [--list]
       Print the hash. Exit non-zero if an input is modified in the work tree.
   aiter_build_input_hash.py --check-reads DIR [--repo .] [--rev HEAD]
-      Exit non-zero if a file logged in DIR by aiter_build_read_audit.py is
-      tracked but not hashed, or if the log looks incomplete.
+      Exit non-zero if a file or directory logged in DIR by
+      aiter_build_read_audit.py is not hashed, or if the log looks incomplete.
+  aiter_build_input_hash.py --check-worktree [--repo .]
+      Exit non-zero if the work tree differs from HEAD.
 """
 
 import argparse
@@ -82,29 +88,25 @@ EXCLUDED = (
 # Hashed even though they are under EXCLUDED.
 NOT_EXCLUDED = (".github/scripts",)
 
-# Hashed wherever they are: hipcc may include them.
-SOURCE_SUFFIXES = {
-    ".S",
-    ".c",
-    ".cc",
-    ".cl",
-    ".cmake",
-    ".co",
-    ".cpp",
-    ".cu",
-    ".cuh",
-    ".cxx",
-    ".h",
-    ".hh",
-    ".hip",
-    ".hpp",
-    ".hsaco",
-    ".hxx",
-    ".inc",
-    ".inl",
-    ".ipp",
-    ".ll",
-    ".s",
+# Under an EXCLUDED directory only files of these types are left out: Python
+# and documentation or data. Any other file there (a header, an assembly or
+# binary file, a script) is hashed, since hipcc or a shell may read it.
+EXCLUDED_SUFFIXES = {
+    ".csv",
+    ".gif",
+    ".ipynb",
+    ".jpeg",
+    ".jpg",
+    ".json",
+    ".md",
+    ".png",
+    ".py",
+    ".pyi",
+    ".rst",
+    ".svg",
+    ".txt",
+    ".yaml",
+    ".yml",
 }
 
 # The Python the prebuild runs: setup.py, aiter/jit and the code generators
@@ -119,9 +121,16 @@ PREFIXES = {
     "{AITER_GRADLIB_DIR}": "gradlib",
 }
 
-# Untracked files here make the work tree differ from the hashed commit.
-# Other untracked files (CI scratch files at the top level, tests) do not.
-UNTRACKED_CHECKED = ("3rdparty", "aiter", "csrc", "gradlib", "hsa")
+# Untracked files the CI writes into the checkout around the build. Any other
+# untracked (and not ignored) file makes the work tree differ from the hashed
+# commit.
+UNTRACKED_ALLOWED = (
+    ".aiter-",  # a prefix: .aiter-build-env.json, .aiter-build-reads/, ...
+    "aiter_build_record/",
+    "aiter_wheels/",
+    "build-inputs/",
+    "build-inputs-out/",
+)
 
 # Files every full prebuild reads; their absence means the read log is
 # incomplete.
@@ -154,12 +163,16 @@ def under(path, prefix):
     return path == prefix or path.startswith(prefix + "/")
 
 
-def excluded(path):
+def excluded(path, directory=False):
+    """Whether ``path`` (a file, or a directory if ``directory``) is left out
+    of the hash."""
     if any(under(path, p) for p in NOT_EXCLUDED):
         return False
-    if Path(path).suffix in SOURCE_SUFFIXES:
+    if path in EXCLUDED:
+        return True
+    if not any(path.startswith(p + "/") for p in EXCLUDED):
         return False
-    return any(under(path, p) for p in EXCLUDED)
+    return directory or Path(path).suffix in EXCLUDED_SUFFIXES
 
 
 def module_files(name, entries):
@@ -277,11 +290,7 @@ def check_worktree(repo, inputs):
         if rec[:1] in b"RC":  # a rename or copy: the source path follows
             changed.append(next(fields, b"").decode(errors="replace"))
         if rec[:2] == b"??":
-            bad = any(
-                any(under(p, r) for r in UNTRACKED_CHECKED)
-                or ("/" not in p and p.endswith(".py"))
-                for p in changed
-            )
+            bad = any(not p.startswith(UNTRACKED_ALLOWED) for p in changed)
         else:
             bad = any(p in inputs for p in changed)
         if bad:
@@ -294,20 +303,31 @@ def check_worktree(repo, inputs):
 
 
 def check_reads(repo, entries, paths, log_dir):
-    """Exit non-zero if the build read a tracked file that is not hashed."""
+    """Exit non-zero if the build read a file or listed a directory that is
+    not hashed."""
     inputs = set(paths)
     gitlinks = [p for p in inputs if entries[p][1] == "commit"]
     root = os.path.realpath(repo)
     reads = set()
+    listed = set()
     logs = sorted(Path(log_dir).glob("*.log"))
     for log in logs:
         for line in log.read_text(errors="replace").splitlines():
-            if not line:
+            kind, _, path = line.partition(" ")
+            if kind not in ("F", "D") or not path:
                 continue
-            real = os.path.realpath(line)
-            if real == root or not real.startswith(root + os.sep):
+            real = os.path.realpath(path)
+            if real != root and not real.startswith(root + os.sep):
                 continue
-            reads.add(Path(os.path.relpath(real, root)).as_posix())
+            rel = Path(os.path.relpath(real, root)).as_posix()
+            if kind == "D":
+                listed.add(rel)
+                continue
+            # A cached module stands for its source.
+            if rel.endswith(".pyc") and ("/" + rel).count("/__pycache__/"):
+                head, name = rel.rsplit("__pycache__/", 1)
+                rel = head + name.split(".", 1)[0] + ".py"
+            reads.add(rel)
     errors = sorted(Path(log_dir).glob("*.err"))
     if errors:
         sys.exit(
@@ -320,20 +340,24 @@ def check_reads(repo, entries, paths, log_dir):
             f"The read log in {log_dir} ({len(logs)} files, {len(reads)} paths)"
             f" is incomplete: no read of {missing}."
         )
+    # A tracked file that is not hashed, or a path under EXCLUDED, tracked or
+    # not: a PR adding a file the build looked for would not change the hash.
     unhashed = sorted(
         p
         for p in reads
-        if p in entries and p not in inputs and not any(under(p, g) for g in gitlinks)
+        if not any(under(p, g) for g in gitlinks)
+        and ((p in entries and p not in inputs) or (p not in entries and excluded(p)))
     )
+    unhashed += sorted(f"{p}/ (listed)" for p in listed if excluded(p, directory=True))
     if unhashed:
         sys.exit(
-            "The build read tracked files that are not build inputs. Remove"
-            " their directory from EXCLUDED in aiter_build_input_hash.py:\n"
-            + "\n".join(unhashed[:50])
+            "The build read files or listed directories that are not build"
+            " inputs. Remove their directory from EXCLUDED in"
+            " aiter_build_input_hash.py:\n" + "\n".join(unhashed[:50])
         )
     print(
-        f"All {len(reads)} repository files the build read are hashed"
-        f" ({len(logs)} processes logged)."
+        f"All {len(reads)} repository files the build read and {len(listed)}"
+        f" directories it listed are hashed ({len(logs)} processes logged)."
     )
 
 
@@ -349,6 +373,11 @@ def main():
         metavar="DIR",
         help="check the files logged by aiter_build_read_audit.py instead",
     )
+    ap.add_argument(
+        "--check-worktree",
+        action="store_true",
+        help="only check that the work tree is HEAD (right before the build)",
+    )
     args = ap.parse_args()
 
     repo = Path(args.repo)
@@ -357,6 +386,9 @@ def main():
 
     if args.check_reads:
         check_reads(repo, entries, paths, args.check_reads)
+        return
+    if args.check_worktree:
+        check_worktree(repo, set(paths))
         return
     if not args.env:
         ap.error("--env is required")

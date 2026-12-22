@@ -30,20 +30,35 @@ if [ -n "${AITER_CI_IMAGE_ID:-}" ]; then
     --out .aiter-build-env.build.json > /dev/null ||
     echo "::warning::Could not record the build environment"
 fi
-audit_pth=""
+# The hash names the committed tree: nothing may have changed it since.
+worktree_ok=1
+if ! python3 .github/scripts/aiter_build_input_hash.py --check-worktree; then
+  if [ "${AITER_CI_PREBUILD_KERNELS}" = 0 ]; then
+    echo "::error::The work tree differs from the commit whose compiled modules were reused"
+    exit 1
+  fi
+  worktree_ok=0
+fi
+audit_pths=()
 if [ "${AITER_CI_AUDIT_READS:-0}" = 1 ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
   # Load the read audit into every Python process of the build (setup.py,
-  # the code generators and their children) through a .pth file.
+  # the code generators and their children) through a .pth file. The .pth
+  # passes the log directory itself, so a child with a trimmed environment
+  # is audited too.
   audit_dir="$(mktemp -d)"
   cp .github/scripts/aiter_build_read_audit.py "${audit_dir}/"
-  audit_pth="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/aiter_build_read_audit.pth"
-  if echo "import sys; sys.path.append('${audit_dir}'); import aiter_build_read_audit" > "${audit_pth}"; then
-    mkdir -p .aiter-build-reads
-    export AITER_CI_READ_LOG=/workspace/.aiter-build-reads AITER_CI_READ_ROOT=/workspace
-  else
-    echo "::warning::Could not install the read audit"
-    audit_pth=""
-  fi
+  mkdir -p .aiter-build-reads
+  for py in python python3; do
+    command -v "${py}" > /dev/null || continue
+    pth="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/aiter_build_read_audit.pth"
+    case " ${audit_pths[*]} " in *" ${pth} "*) continue ;; esac
+    if echo "import sys; sys.path.append('${audit_dir}'); import aiter_build_read_audit as a; a.start('/workspace/.aiter-build-reads', '/workspace')" > "${pth}"; then
+      audit_pths+=("${pth}")
+    else
+      echo "::warning::Could not install the read audit for ${py}"
+      worktree_ok=0
+    fi
+  done
 fi
 echo "Prebuilding kernels with GPU_ARCHS: ${GPU_ARCHS}, PREBUILD_KERNELS: ${AITER_CI_PREBUILD_KERNELS}, and MAX_JOBS: ${AITER_PREBUILD_MAX_JOBS}"
 export PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}"
@@ -60,14 +75,13 @@ prebuild_end=$(date +%s)
   echo "PREBUILD_START=${prebuild_start}"
   echo "PREBUILD_END=${prebuild_end}"
 } > .aiter-prebuild.env
-if [ -n "${audit_pth}" ]; then
-  rm -f "${audit_pth}"
-  unset AITER_CI_READ_LOG AITER_CI_READ_ROOT
+if [ "${#audit_pths[@]}" -gt 0 ]; then
+  rm -f "${audit_pths[@]}"
 fi
 if [ "${build_status}" -ne 0 ]; then
   exit "${build_status}"
 fi
-if [ -n "${audit_pth}" ]; then
+if [ "${#audit_pths[@]}" -gt 0 ] && [ "${worktree_ok}" = 1 ]; then
   if python3 .github/scripts/aiter_build_input_hash.py --check-reads .aiter-build-reads > .aiter-build-reads.txt 2>&1; then
     touch .aiter-build-reads.ok
   fi
