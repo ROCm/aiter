@@ -380,6 +380,8 @@ jobs:
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           PYTHON_VERSION: ${{ matrix.python_version }}
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
         run: |
           set -euo pipefail
           if compgen -G "aiter/jit/*.so" > /dev/null; then
@@ -396,6 +398,54 @@ jobs:
             "${AITER_MAIN_WHEEL_INDEX}/build-inputs/${BUILD_INPUT_HASH}.json" || true)"
           if [ "${code}" != "200" ]; then
             echo "::notice::No main wheel built from these inputs (${BUILD_INPUT_HASH}, HTTP ${code}); running the full prebuild"
+            exit 1
+          fi
+
+          # Do not trust the record alone: it must name a commit on main whose
+          # tree, hashed with the record's own build environment, gives these
+          # build inputs. That checks the commit, the environment and the hash
+          # rules together.
+          python3 - "${reuse_dir}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          reuse_dir = Path(sys.argv[1])
+          record = json.loads((reuse_dir / "record.json").read_text())
+          commit = str(record.get("commit", ""))
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not isinstance(record.get("env"), dict):
+              raise SystemExit(f"Record has no valid commit or build environment: {commit!r}")
+          (reuse_dir / "record-commit").write_text(commit)
+          (reuse_dir / "record-env.json").write_text(json.dumps(record["env"]))
+          PY
+          record_commit="$(cat "${reuse_dir}/record-commit")"
+          status="$(curl -sS --fail --retry 2 --max-time 60 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${record_commit}...main" |
+            python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')" || status=""
+          # compare/<record commit>...main: main is ahead of, or at, the commit.
+          if [ "${status}" != ahead ] && [ "${status}" != identical ]; then
+            echo "::warning::The record's commit ${record_commit} is not on main (${status:-unknown}); running the full prebuild"
+            exit 1
+          fi
+          if ! git fetch -q --no-tags --depth=1 origin "${record_commit}"; then
+            echo "::warning::Could not fetch ${record_commit}; running the full prebuild"
+            exit 1
+          fi
+          # With the build image's Python, as in 'Record build inputs'.
+          cp "${reuse_dir}/record-env.json" .aiter-record-env.json
+          rm -f .aiter-record-rehash
+          docker run --rm --pull=never --network=none \
+            -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace "${DOCKER_IMAGE}" \
+            bash -lc 'git config --global --add safe.directory "*" &&
+              python3 .github/scripts/aiter_build_input_hash.py --rev "$1" \
+                --env .aiter-record-env.json > .aiter-record-rehash' \
+            _ "${record_commit}" || true
+          rehash="$(cat .aiter-record-rehash 2> /dev/null || true)"
+          rm -f .aiter-record-env.json .aiter-record-rehash
+          if [ "${rehash}" != "${BUILD_INPUT_HASH}" ]; then
+            echo "::warning::${record_commit} hashes to '${rehash}', not ${BUILD_INPUT_HASH}; running the full prebuild"
             exit 1
           fi
 

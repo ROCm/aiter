@@ -132,6 +132,11 @@ UNTRACKED_ALLOWED = (
     "build-inputs-out/",
 )
 
+# The ninja files of the prebuilt modules, and the copy of the sources they
+# compile (setup.py prepare_packaging).
+NINJA_FILES = "aiter/jit/build/*/build/build.ninja"
+META = "aiter_meta"
+
 # Files every full prebuild reads; their absence means the read log is
 # incomplete.
 EXPECTED_READS = ("aiter/jit/core.py", CONFIG)
@@ -311,23 +316,37 @@ def check_reads(repo, entries, paths, log_dir):
     reads = set()
     listed = set()
     logs = sorted(Path(log_dir).glob("*.log"))
-    for log in logs:
-        for line in log.read_text(errors="replace").splitlines():
-            kind, _, path = line.partition(" ")
-            if kind not in ("F", "D") or not path:
-                continue
-            real = os.path.realpath(path)
-            if real != root and not real.startswith(root + os.sep):
-                continue
-            rel = Path(os.path.relpath(real, root)).as_posix()
-            if kind == "D":
-                listed.add(rel)
-                continue
-            # A cached module stands for its source.
-            if rel.endswith(".pyc") and ("/" + rel).count("/__pycache__/"):
-                head, name = rel.rsplit("__pycache__/", 1)
-                rel = head + name.split(".", 1)[0] + ".py"
-            reads.add(rel)
+    lines = [
+        line for log in logs for line in log.read_text(errors="replace").splitlines()
+    ]
+    # hipcc runs under ninja, outside Python: take the paths on the compile
+    # command lines too (include directories, sources).
+    for ninja in sorted(Path(repo).glob(NINJA_FILES)):
+        for token in ninja.read_text(errors="replace").split():
+            token = token.split("=", 1)[-1]
+            if token.startswith("-") and len(token) > 2:
+                token = token[2:]
+            if token.startswith(root + os.sep):
+                lines.append(f"{'D' if os.path.isdir(token) else 'F'} {token}")
+    for line in lines:
+        kind, _, path = line.partition(" ")
+        if kind not in ("F", "D") or not path:
+            continue
+        real = os.path.realpath(path)
+        if real != root and not real.startswith(root + os.sep):
+            continue
+        rel = Path(os.path.relpath(real, root)).as_posix()
+        # setup.py builds from a copy of csrc, hsa, gradlib and 3rdparty.
+        if rel.startswith(META + "/"):
+            rel = rel[len(META) + 1 :]
+        if kind == "D":
+            listed.add(rel)
+            continue
+        # A cached module stands for its source.
+        if rel.endswith(".pyc") and ("/" + rel).count("/__pycache__/"):
+            head, name = rel.rsplit("__pycache__/", 1)
+            rel = head + name.split(".", 1)[0] + ".py"
+        reads.add(rel)
     errors = sorted(Path(log_dir).glob("*.err"))
     if errors:
         sys.exit(

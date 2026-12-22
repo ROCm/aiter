@@ -196,6 +196,21 @@ def check_reads(repo: Path, tmp: Path) -> None:
         raise AssertionError("an incomplete read log was not rejected")
     if check(*expected, err=True) == 0:
         raise AssertionError("a read the audit could not log was not rejected")
+    if check(*expected, "aiter_meta/csrc/kernel.cu", "D:aiter_meta/csrc") != 0:
+        raise AssertionError("a read of the aiter_meta copy of csrc was rejected")
+
+    # Paths on the ninja compile lines count as reads.
+    ninja = repo / "aiter/jit/build/module_m/build/build.ninja"
+    ninja.parent.mkdir(parents=True)
+    ninja.write_text(f"cuda_cflags = -I{repo}/aiter_meta/csrc -DX=1\n")
+    if check(*expected) != 0:
+        raise AssertionError("a hashed include directory in build.ninja was rejected")
+    ninja.write_text(f"cuda_cflags = -I{repo}/aiter/ops/triton\n")
+    if check(*expected) == 0:
+        raise AssertionError(
+            "an excluded include directory in build.ninja was not rejected"
+        )
+    shutil.rmtree(repo / "aiter/jit/build")
 
     # The audit itself, loaded through a .pth file as aiter_wheel_build.sh
     # does: imports, reads from threads, listed directories and a child
@@ -222,6 +237,9 @@ def check_reads(repo: Path, tmp: Path) -> None:
         f"open({str(repo / 'tests/written.txt')!r}, 'w').close()\n"
         f"subprocess.run([sys.executable, '-c', {child!r}], env={{}}, check=True)\n"
         "subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n"
+        "subprocess.run(['true', '-Iaiter/ops/flydsl', 'aiter/ops/triton/other.py'],"
+        f" cwd={str(repo)!r}, check=True)\n"
+        f"os.system('true {repo}/tests/test_y.py')\n"
     )
     env = {k: v for k, v in os.environ.items() if not k.startswith("AITER_CI_READ")}
     subprocess.run([sys.executable, "-c", code], env=env, check=True, cwd=tmp)
@@ -237,6 +255,9 @@ def check_reads(repo: Path, tmp: Path) -> None:
         "F csrc/kernel.cu",
         "F hsa/codegen.py",
         "D aiter/ops/triton",
+        "D aiter/ops/flydsl",
+        "F aiter/ops/triton/other.py",
+        "F tests/test_y.py",
     ):
         if want not in got:
             raise AssertionError(f"the audit did not log {want}: {sorted(got)}")

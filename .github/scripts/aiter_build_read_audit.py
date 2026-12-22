@@ -94,7 +94,7 @@ def start(log_dir, root):
             state["fd"] = os.open(
                 os.path.join(log_dir, f"{pid}.log"),
                 os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                0o644,
+                0o600,
             )
         if line in seen:
             return
@@ -146,28 +146,50 @@ def start(log_dir, root):
             head.append(part)
         on_list(os.sep.join(head) or ".")
 
-    def on_popen(args):
-        argv = args[1]
+    def on_child(args):
+        """A child process: check a Python child, and log the repository
+        paths on any child's command line, since a compiler or shell script
+        reads them where this hook cannot see."""
+        exe, argv, cwd = args
         if isinstance(argv, (str, bytes)):
-            argv = [argv]
+            # A shell command line.
+            argv = os.fsdecode(argv).split()
         argv = [os.fsdecode(a) for a in (argv or [])]
-        exe = os.fsdecode(args[0]) if args[0] is not None else (argv or [""])[0]
-        if not os.path.basename(exe).startswith("python"):
+        exe = os.fsdecode(exe) if exe is not None else (argv or [""])[0]
+        if caller() == "packaging":
             return
+        if os.path.basename(exe).startswith("python"):
+            check_python_child(exe, argv)
+        cwd = os.fsdecode(cwd) if cwd is not None else os.getcwd()
+        for token in argv[1:]:
+            token = token.strip("'\"")
+            if token.startswith("-"):
+                # -I/path, -L/path, --flag=path
+                token = token.split("=", 1)[1] if "=" in token else token[2:]
+            elif "=" in token:
+                token = token.split("=", 1)[1]
+            if "/" not in token or any(c in token for c in "*?$`"):
+                continue
+            path = token if os.path.isabs(token) else os.path.join(cwd, token)
+            path = under_root(path)
+            if path is not None:
+                write(f"{'D' if os.path.isdir(path) else 'F'} {path}")
+
+    def check_python_child(exe, argv):
         import shutil
 
         found = shutil.which(exe) or exe
         if os.path.realpath(found) != executable:
             error(f"Python child with another interpreter: {argv!r}")
-        else:
-            for a in argv[1:]:
-                if not a.startswith("-") or a.startswith("--"):
-                    break
-                if "S" in a[1:].split("c")[0].split("m")[0]:
-                    error(f"Python child without site: {argv!r}")
-                    break
-                if "c" in a or "m" in a:
-                    break
+            return
+        for a in argv[1:]:
+            if not a.startswith("-") or a.startswith("--"):
+                break
+            if "S" in a[1:].split("c")[0].split("m")[0]:
+                error(f"Python child without site: {argv!r}")
+                break
+            if "c" in a or "m" in a:
+                break
 
     def hook(event, args):
         if getattr(local, "busy", False):
@@ -179,7 +201,11 @@ def start(log_dir, root):
         elif event == "glob.glob":
             handler, arg = on_glob, args[0]
         elif event == "subprocess.Popen":
-            handler, arg = on_popen, args
+            handler, arg = on_child, (args[0], args[1], args[2])
+        elif event in ("os.exec", "os.posix_spawn"):
+            handler, arg = on_child, (args[0], args[1], None)
+        elif event == "os.system":
+            handler, arg = on_child, (None, args[0], None)
         else:
             return
         local.busy = True
