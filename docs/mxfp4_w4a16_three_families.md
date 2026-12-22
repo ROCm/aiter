@@ -3,6 +3,10 @@
 Prepare packed E2M1 weights and E8M0 scales once per layer. For each input,
 pass the prepared weights and contiguous BF16 activations to the GEMM.
 
+If a runtime stores the prepared tensors as separate layer parameters,
+use `PreparedMXFP4Weight.from_packed(packed, scales)` to wrap them without
+copying or repacking. This expects the two tensors returned by preparation.
+
 ```python
 from aiter.ops.flydsl import (
     flydsl_gemm_mxfp4_w4a16,

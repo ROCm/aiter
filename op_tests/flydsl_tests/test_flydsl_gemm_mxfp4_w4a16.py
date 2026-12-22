@@ -11,6 +11,7 @@ pytest.importorskip("flydsl")
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.flydsl import (
+    PreparedMXFP4Weight,
     flydsl_gemm_mxfp4_w4a16,
     prepare_gemm_mxfp4_w4a16_weight,
 )
@@ -252,6 +253,10 @@ def test_prepare_odd_n():
     packed.zero_()
     scales.zero_()
     assert (prepared.n, prepared.k) == (3, 32)
+    restored = PreparedMXFP4Weight.from_packed(prepared.packed, prepared.scales)
+    assert (restored.n, restored.k) == (3, 32)
+    assert restored.packed is prepared.packed
+    assert restored.scales is prepared.scales
     assert prepared.packed.tolist() == [[[0x11] * 4, [0x22] * 4, [0x33] * 4]] * 4
     assert prepared.scales.tolist() == [[1, 2, 3]]
 

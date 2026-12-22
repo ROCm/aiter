@@ -46,6 +46,14 @@ class PreparedMXFP4Weight:
     n: int
     k: int
 
+    @classmethod
+    def from_packed(
+        cls, packed: torch.Tensor, scales: torch.Tensor
+    ) -> "PreparedMXFP4Weight":
+        """Wrap previously prepared tensors stored as separate layer parameters."""
+        blocks, n = scales.shape
+        return cls(packed, scales, n, blocks * MX_BLOCK_K)
+
 
 def prepare_gemm_mxfp4_w4a16_weight(
     weight: torch.Tensor, scale: torch.Tensor
@@ -68,11 +76,9 @@ def prepare_gemm_mxfp4_w4a16_weight(
     if n * k >= 1 << 31:
         raise ValueError("Packed weight offsets must fit in signed 32 bits")
     words = _split_nibble_words(weight.reshape(n, k // 8, 4))
-    return PreparedMXFP4Weight(
+    return PreparedMXFP4Weight.from_packed(
         words.transpose(0, 1).clone(memory_format=torch.contiguous_format),
         scale.T.clone(memory_format=torch.contiguous_format),
-        n,
-        k,
     )
 
 
