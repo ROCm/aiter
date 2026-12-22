@@ -41,6 +41,7 @@ def l2norm_fwd_kernel1(
     Y,
     Rstd,
     eps,
+    stride_x,
     D,
     BD: tl.constexpr,
     STORE_RSTD: tl.constexpr,
@@ -55,7 +56,7 @@ def l2norm_fwd_kernel1(
     """
     # int64 row index: T * D can pass 2**31 for long flattened inputs.
     i_t = tl.program_id(0).to(tl.int64)
-    X += i_t * D
+    X += i_t * stride_x
     Y += i_t * D
     cols = tl.arange(0, BD)
     mask = cols < D
@@ -82,13 +83,15 @@ def l2norm_bwd_kernel1(
     dy,
     dx,
     eps,
+    stride_y,
+    stride_dy,
     D,
     BD: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64)
-    y += i_t * D
+    y += i_t * stride_y
     dx += i_t * D
-    dy += i_t * D
+    dy += i_t * stride_dy
 
     cols = tl.arange(0, BD)
     mask = cols < D
@@ -106,6 +109,7 @@ def l2norm_fwd_kernel(
     Rstd,
     eps,
     T,
+    stride_x,
     D: tl.constexpr,
     BD: tl.constexpr,
     BT: tl.constexpr,
@@ -130,7 +134,7 @@ def l2norm_fwd_kernel(
     col_idx = tl.arange(0, BD)[None, :]
     cmask = col_idx < D
     mask = xmask & cmask
-    x = tl.load(X + col_idx + D * row_idx, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(X + col_idx + stride_x * row_idx, mask=mask, other=0.0).to(tl.float32)
     sumsq = tl.sum(tl.where(xmask, x * x, 0.0), axis=1)
     rstd = tl.rsqrt(sumsq + eps)
     y = x * rstd[:, None]
@@ -159,6 +163,8 @@ def l2norm_bwd_kernel(
     dy,
     dx,
     eps,
+    stride_y,
+    stride_dy,
     T: tl.constexpr,
     D: tl.constexpr,
     BD: tl.constexpr,
@@ -170,7 +176,7 @@ def l2norm_bwd_kernel(
     _p_y_0 = (i_t * BT) + tl.arange(0, BT)
     _p_y_1 = (0) + tl.arange(0, BD)
     b_y = tl.load(
-        y + _p_y_0[:, None] * (D) + _p_y_1[None, :] * (1),
+        y + _p_y_0[:, None] * (stride_y) + _p_y_1[None, :] * (1),
         mask=(_p_y_0[:, None] < (T)) & (_p_y_1[None, :] < (D)),
         other=0.0,
     ).to(tl.float32)
@@ -181,7 +187,7 @@ def l2norm_bwd_kernel(
     _p_dy_0 = (i_t * BT) + tl.arange(0, BT)
     _p_dy_1 = (0) + tl.arange(0, BD)
     b_dy = tl.load(
-        dy + _p_dy_0[:, None] * (D) + _p_dy_1[None, :] * (1),
+        dy + _p_dy_0[:, None] * (stride_dy) + _p_dy_1[None, :] * (1),
         mask=(_p_dy_0[:, None] < (T)) & (_p_dy_1[None, :] < (D)),
         other=0.0,
     ).to(tl.float32)
@@ -208,7 +214,7 @@ def l2norm_fwd(
     Forward pass for L2 normalization.
 
     Args:
-        x: Input tensor of shape ``[..., D]``.
+        x: Input tensor of shape ``[..., D]``. The last dim must have stride 1.
         eps: Numerical-stability constant. Default ``1e-6``.
         output_dtype: Output dtype. ``None`` (default) keeps input dtype.
         need_rstd: If ``True``, also allocate and return the per-row
@@ -232,14 +238,15 @@ def l2norm_fwd(
         which already pass the right flag.
     """
     x_shape_og = x.shape
-    # The kernels assume row stride D. Pack strided or expanded views.
-    x = x.reshape(-1, x.shape[-1]).contiguous()
-    if output_dtype is None:
-        y = torch.empty_like(x)
-    else:
-        y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
+    # The kernels take the row stride of x, so strided views need no copy.
+    x = x.reshape(-1, x.shape[-1])
+    assert x.stride(-1) == 1, "l2norm_fwd expects a unit stride on the last dim"
     T, D = x.shape[0], x.shape[-1]
+    y = torch.empty(
+        (T, D),
+        dtype=x.dtype if output_dtype is None else output_dtype,
+        device=x.device,
+    )
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
@@ -261,6 +268,7 @@ def l2norm_fwd(
             rstd,
             eps,
             T,
+            x.stride(0),
             D,
             BD,
             BT,
@@ -273,6 +281,7 @@ def l2norm_fwd(
             y,
             rstd,
             eps,
+            x.stride(0),
             D,
             BD,
             STORE_RSTD=need_rstd,
@@ -293,7 +302,8 @@ def l2norm_bwd(
     Backward pass for L2 normalization.
 
     Args:
-        y (torch.Tensor): Normalized output from forward pass.
+        y (torch.Tensor): Normalized output from forward pass. y and dy
+            must have stride 1 on the last dim.
         rstd (torch.Tensor): Reciprocal of standard deviation from forward pass.
         dy (torch.Tensor): Gradient w.r.t. output.
         eps (float): Small epsilon for numerical stability. Default: 1e-6.
@@ -302,13 +312,16 @@ def l2norm_bwd(
         torch.Tensor: Gradient w.r.t. input, same shape as y.
     """
     y_shape_og = y.shape
-    # The kernels assume row stride D. Pack strided or expanded views.
-    y = y.reshape(-1, dy.shape[-1]).contiguous()
-    dy = dy.reshape(-1, dy.shape[-1]).contiguous()
+    # The kernels take the row strides of y and dy, so strided views need no copy.
+    y = y.reshape(-1, dy.shape[-1])
+    dy = dy.reshape(-1, dy.shape[-1])
     assert dy.shape == y.shape
-    # allocate output
-    dx = torch.empty_like(y)
+    assert (
+        y.stride(-1) == 1 and dy.stride(-1) == 1
+    ), "l2norm_bwd expects a unit stride on the last dim"
     T, D = y.shape[0], y.shape[-1]
+    # allocate output
+    dx = torch.empty((T, D), dtype=y.dtype, device=y.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // y.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
@@ -327,6 +340,8 @@ def l2norm_bwd(
             dy=dy,
             dx=dx,
             eps=eps,
+            stride_y=y.stride(0),
+            stride_dy=dy.stride(0),
             T=T,
             D=D,
             BD=BD,
@@ -339,6 +354,8 @@ def l2norm_bwd(
             dy=dy,
             dx=dx,
             eps=eps,
+            stride_y=y.stride(0),
+            stride_dy=dy.stride(0),
             D=D,
             BD=BD,
         )
