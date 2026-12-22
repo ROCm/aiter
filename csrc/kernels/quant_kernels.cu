@@ -3480,7 +3480,7 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
             const int tg_step = 4 * cu_num;                                                                            \
             const int row_step = 7 * cu_num;                                                                           \
             const int min_steps = (THREAD_DATA) <= 8 ? 2 : 3;                                                          \
-            const int steps = (rows + row_step - 1) / row_step;                                                        \
+            const int steps = (static_cast<int64_t>(rows) + row_step - 1) / row_step;                                  \
             grid_size = std::min(grid_size, std::max(steps, min_steps) * tg_step);                                     \
         }                                                                                                              \
         /* The kernel splits its rows over num_tg groups: groups past the row count get no row, so do */               \
