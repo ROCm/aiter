@@ -62,7 +62,6 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _panel
 
 RECORD = "scope.json"

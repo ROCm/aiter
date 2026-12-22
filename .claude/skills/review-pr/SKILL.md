@@ -26,7 +26,7 @@ it wrote is cited like any author's report of a run (Step 7.6a).
 ## Step 0 — Fetch, once per review
 
 Whoever starts the review runs this once, before any finder. The scripts need Python 3.10
-or later as `python3`. `fetch.sh` runs from anywhere inside the repository (it moves to
+or later as `python3` and git 2.43 or later (`fetch.sh` checks both before it writes anything). `fetch.sh` runs from anywhere inside the repository (it moves to
 the top level itself); the paths below are from the top level.
 
 ```bash

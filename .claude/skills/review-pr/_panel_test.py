@@ -2104,6 +2104,16 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     assert gate(work) == 0
 
 
+def test_findings_and_no_seat_is_a_panel_not_voted(work, capsys):
+    """A union with findings and no reader seated is a vote that never happened, not a
+    split one more reader settles."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "red", "K3")])])
+    assert gate(work) == 1 and nothing_to_post(work)
+    out = capsys.readouterr().out
+    assert "PANEL NOT VOTED: 1 finding(s) and no verifier ballot" in out
+    assert "NO MAJORITY" not in out
+
+
 def test_an_open_finding_no_majority_decides_stops_the_gate(work, capsys):
     scope(work, 2, prior=PRIOR[:1])
     no_findings(work, {"r1.1.1": "fixed"})

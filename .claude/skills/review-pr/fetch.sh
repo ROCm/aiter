@@ -11,6 +11,13 @@ set -euo pipefail
 # The skill's Python is 3.10 or later: said here, before anything is written.
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
   echo "review-pr needs Python 3.10 or later as python3" >&2; exit 1; }
+# And git 2.43 or later: every git call passes --attr-source, which git 2.40 rejects, and
+# 2.43 is the oldest git this was run on. An older git would fail with the run half written.
+python3 - "$(git --version)" <<'PY' || { echo "review-pr needs git 2.43 or later ($(git --version))" >&2; exit 1; }
+import re, sys
+m = re.search(r"(\d+)\.(\d+)", sys.argv[1])
+sys.exit(not m or (int(m[1]), int(m[2])) < (2, 43))
+PY
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
 # caller may make it and name it (REVIEW_WORK, an empty directory it just made: SKILL.md
