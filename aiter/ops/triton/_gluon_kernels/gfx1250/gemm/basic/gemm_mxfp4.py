@@ -6,6 +6,7 @@ from triton.experimental import gluon
 
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     create_store_layout,
+    create_tdm_store_layout,
     depreshuffle_b,
     store_tile_from_registers,
 )
@@ -40,20 +41,20 @@ def scale_layout_shape(SCALE_MODE):
 
 
 def get_gemm_afp4wfp4_preshuffle_layouts(
-    num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE
+    num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE, C_ELEM_BITS
 ):
     # Building the layouts costs ~1 ms of Python per call and depends only on
     # these values: build once per config, return a copy (callers may mutate it).
     return dict(
         _build_gemm_afp4wfp4_preshuffle_layouts(
-            num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE
+            num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE, C_ELEM_BITS
         )
     )
 
 
 @functools.cache
 def _build_gemm_afp4wfp4_preshuffle_layouts(
-    num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE
+    num_warps, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas, SCALE_MODE, C_ELEM_BITS
 ):
     # each CTA computes BLOCK_M // CTAS_M x BLOCK_N // CTAS_N of it.
     CTAS_M, CTAS_N = cluster_shape(num_ctas, BLOCK_M, BLOCK_N)
@@ -129,9 +130,9 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
             vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_b
         )
 
-    # Output staging layout for the TDM store (acc -> LDS -> HBM)
-    shared_C = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_N // CTAS_N, 8]], [BLOCK_M, BLOCK_N], [1, 0], cga_layout
+    # Output staging layout for the TDM store (acc -> LDS -> HBM).
+    shared_C = create_tdm_store_layout(
+        BLOCK_M, BLOCK_N, CTAS_N, cga_layout, C_ELEM_BITS
     )
 
     # Register layouts for WMMA scale operands
@@ -150,7 +151,9 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
         "shared_AS": shared_AS,
         "shared_BS": shared_BS,
         "shared_C": shared_C,
-        "coalesced_store_layout": create_store_layout(BLOCK_N, num_warps),
+        "coalesced_store_layout": create_store_layout(
+            BLOCK_N, num_warps, elem_bits=C_ELEM_BITS
+        ),
         "dot_a_layout": dot_a,
         "dot_b_layout": dot_b,
         "a_scale_layout": scale_a,

@@ -613,7 +613,13 @@ def _gemm_mxfp4_preshuffle_gfx1250(
         config["NUM_BUFFERS"], splitk_block_size // block_k, prefetch_all=True
     )
     layouts = get_gemm_afp4wfp4_preshuffle_layouts(
-        num_warps, block_m, block_n, block_k, num_ctas, scale_mode
+        num_warps,
+        block_m,
+        block_n,
+        block_k,
+        num_ctas,
+        scale_mode,
+        c.element_size() * 8,
     )
     _LOGGER.info(
         "GEMM_MXFP4_PRESHUFFLE_GFX1250: M=%d N=%d K=%d config=%s",
