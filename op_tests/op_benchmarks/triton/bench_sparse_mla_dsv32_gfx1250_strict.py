@@ -1,118 +1,104 @@
 # SPDX-License-Identifier: MIT
-"""Warm-graph packed FP8 sparse MLA latency for K3.1 Pro TP4 shapes on A0."""
+"""Rotating-buffer packed FP8 sparse MLA latency for K3.1 Pro TP4 on A0."""
 
-import json
-import statistics
+import argparse
+from functools import partial
 
 import torch
+import triton.testing
 
 from aiter.ops.triton.attention.sparse_mla import (
     is_gfx1250_strict_fp8_dsv32_mla_supported,
     sparse_mla_fwd,
 )
+from op_tests.op_benchmarks.triton.utils.argparse import (
+    get_do_bench_graph_kwargs,
+    get_parser,
+    get_rot_bufs_kwargs,
+)
+from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
+    get_shape_benchmark_object,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import RotatingBufferBench
+from op_tests.triton_tests.attention.test_gfx1250_fp8_sparse_mla import (
+    SCALE,
+    make_packed_qkv,
+)
 
 HEADS = 24
 CONTEXT = 8192
-CALLS_PER_GRAPH = 10
-SAMPLES = 21
 CASES = (
-    # phase, query rows, active requests, attended slots per query
-    ("decode", 1, 1, 512),
-    ("decode", 1, 1, 2048),
-    ("decode", 8, 8, 2048),
-    ("decode", 32, 32, 512),
-    ("decode", 32, 32, 2048),
-    ("decode", 128, 128, 2048),
-    ("prefill", 256, 1, 2048),
-    ("prefill", 1024, 1, 2048),
-    ("prefill", 4096, 4, 2048),
+    # Query rows, active requests, attended slots per query.
+    (1, 1, 512),
+    (1, 1, 2048),
+    (8, 8, 2048),
+    (32, 32, 512),
+    (32, 32, 2048),
+    (128, 128, 2048),
+    (256, 1, 2048),
+    (1024, 1, 2048),
+    (4096, 4, 2048),
 )
 
 
-def bench(phase, rows, requests, selected):
+def make_inputs(rows, requests, topk):
     device = "cuda"
-    q = torch.randn((rows, HEADS, 576), device=device, dtype=torch.bfloat16)
+    context = topk if topk < 2048 else max(topk, CONTEXT)
+    q, kv = make_packed_qkv(rows, HEADS, requests * context, device=device)
     out = torch.empty((rows, HEADS, 512), device=device, dtype=torch.bfloat16)
-    # Each request owns distinct physical slots. Its query rows share a KV pool.
-    # One packed slot per block matches the shape seen by the operator in vLLM.
-    context = selected if selected < 2048 else CONTEXT
-    kv = torch.empty((requests * context, 1, 656), device=device, dtype=torch.uint8)
-    kv[..., :512].random_(0, 127)  # finite, positive E4M3FN codes
-    kv[..., 512:528].view(torch.float32).fill_(1 / 128)
-    kv[..., 528:].view(torch.bfloat16).normal_()
-    rng = torch.Generator().manual_seed(7)
-    if selected == context:
-        ids = torch.arange(context, dtype=torch.int32).expand(rows, -1)
+    columns = torch.arange(topk, device=device, dtype=torch.int32)
+    if topk == context:
+        ids = columns.expand(rows, -1)
     else:
-        ids = torch.stack(
-            [torch.randperm(context, generator=rng)[:selected] for _ in range(rows)]
-        ).to(torch.int32)
-    offsets = torch.arange(rows, dtype=torch.int32) // (rows // requests) * context
-    indices = (ids + offsets[:, None]).flatten().to(device)
-    indptr = torch.arange(rows + 1, device=device, dtype=torch.int32) * selected
-
-    def call():
-        sparse_mla_fwd(q, kv, indptr, indices, 576**-0.5, out=out)
-
-    for _ in range(5):
-        call()
-    torch.cuda.synchronize()
-    if not torch.isfinite(out).all().item():
-        raise RuntimeError("sparse MLA returned non-finite output")
-
-    # Measure the complete GPU operator, including the split-K merge when used,
-    # without including CPU dispatch, capture, or CSR construction.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(CALLS_PER_GRAPH):
-            call()
-    for _ in range(5):
-        graph.replay()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    samples = []
-    for _ in range(SAMPLES):
-        start.record()
-        graph.replay()
-        end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end) * 1000 / CALLS_PER_GRAPH)
-    deciles = statistics.quantiles(samples, n=10)
-    return {
-        "phase": phase,
-        "rows": rows,
-        "requests": requests,
-        "attended_slots": selected,
-        "kv_slots_per_request": context,
-        "median_us": round(statistics.median(samples), 2),
-        "p10_us": round(deciles[0], 2),
-        "p90_us": round(deciles[-1], 2),
-    }
+        # A window into a shuffled pool gives each query distinct sparse slots.
+        slots = torch.randperm(context, device=device, dtype=torch.int32)
+        starts = torch.randint(context, (rows, 1), device=device, dtype=torch.int32)
+        ids = slots[(starts + columns) % context]
+    request_base = torch.arange(rows, device=device, dtype=torch.int32)
+    request_base = request_base // (rows // requests) * context
+    indices = (ids + request_base[:, None]).flatten()
+    indptr = torch.arange(rows + 1, device=device, dtype=torch.int32) * topk
+    return q, kv, indptr, indices, out
 
 
 def main():
+    parser = get_parser(kernel_name="gfx1250-strict packed FP8 sparse MLA")
+    parser.set_defaults(metric="time", graph_kernels_per_graph=10)
+    parser.epilog = "Use --shape QUERY_ROWS REQUESTS TOPK to override the TP4 sweep."
+    args = parser.parse_args()
+    if args.metric != "time":
+        parser.error("this benchmark reports --metric time only")
+    shapes = [args.shape] if args.shape is not None else CASES
+    for shape in shapes:
+        if len(shape) != 3 or min(shape) <= 0 or shape[0] % shape[1]:
+            parser.error(
+                "--shape requires positive ROWS REQUESTS TOPK; "
+                "ROWS must be divisible by REQUESTS"
+            )
     if not torch.cuda.is_available() or not is_gfx1250_strict_fp8_dsv32_mla_supported():
         raise SystemExit("Requires a gfx1250-strict GPU")
     torch.manual_seed(7)
-    print(
-        json.dumps(
-            {
-                "gpu": torch.cuda.get_device_name(),
-                "runtime_target": torch.cuda.get_device_properties(
-                    torch.cuda.current_device()
-                ).gcnArchName,
-                "hip": torch.version.hip,
-                "torch": torch.__version__,
-                "heads": HEADS,
-                "calls_per_graph": CALLS_PER_GRAPH,
-                "samples": SAMPLES,
-            }
-        ),
-        flush=True,
+    config = get_shape_benchmark_object(
+        "sparse_mla_dsv32_gfx1250_strict",
+        argparse.Namespace(**(vars(args) | {"shape": shapes[0]})),
+        x_names=["rows", "requests", "topk"],
     )
-    for case in CASES:
-        print(json.dumps(bench(*case)), flush=True)
+    config.x_vals = shapes
+    bencher = RotatingBufferBench.from_dict(
+        get_rot_bufs_kwargs(args) | get_do_bench_graph_kwargs(args)
+    )
+    op = partial(sparse_mla_fwd, softmax_scale=SCALE)
+
+    @triton.testing.perf_report(config)
+    def benchmark(rows, requests, topk, unit, metric):
+        bencher.build_pool(
+            [partial(make_inputs, rows, requests, topk)],
+            [["q", "kv_buffer", "kv_indptr", "kv_indices", "out"]],
+        )
+        # One timed call includes attention and the split-K merge, if selected.
+        return bencher.bench(op)
+
+    benchmark.run(print_data=True)
 
 
 if __name__ == "__main__":

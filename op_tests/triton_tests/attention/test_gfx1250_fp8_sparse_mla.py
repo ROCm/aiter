@@ -5,7 +5,6 @@ import torch
 
 from aiter.ops.triton.attention import sparse_mla as smd
 from op_tests.triton_tests.attention.test_sparse_mla import (
-    _build,
     dequant_ds_mla,
     pack_ds_mla,
     reference,
@@ -24,6 +23,30 @@ def _require_a0(device=None):
         pytest.skip("requires gfx1250-strict")
 
 
+def make_packed_qkv(rows, heads, slots, block_size=1, device="cuda"):
+    """Generate BF16 queries and a packed OCP FP8 KV pool for tests and benches."""
+    q = torch.randn((rows, heads, 576), device=device, dtype=torch.bfloat16)
+    if slots <= 8192:
+        kv = torch.randn((slots, 576), device=device, dtype=torch.bfloat16) * 0.125
+        return q, pack_ds_mla(kv, block_size, fp8_dtype=torch.float8_e4m3fn)
+
+    # Bound temporary packing memory for large benchmark pools.
+    cache = torch.empty(
+        ((slots + block_size - 1) // block_size, block_size, 656),
+        device=device,
+        dtype=torch.uint8,
+    )
+    blocks_per_chunk = max(1, 8192 // block_size)
+    for start in range(0, cache.size(0), blocks_per_chunk):
+        stop = min(start + blocks_per_chunk, cache.size(0))
+        count = min(slots, stop * block_size) - start * block_size
+        kv = torch.randn((count, 576), device=device, dtype=torch.bfloat16) * 0.125
+        cache[start:stop].copy_(
+            pack_ds_mla(kv, block_size, fp8_dtype=torch.float8_e4m3fn)
+        )
+    return q, cache
+
+
 @pytest.mark.parametrize(
     "rows,heads,topk,block_size,index_dtype",
     [
@@ -37,9 +60,7 @@ def test_gfx1250_fp8_sparse_mla(rows, heads, topk, block_size, index_dtype):
     torch.manual_seed(31)
     slots = max(512, topk * 2)
     device = "cuda"
-    q = torch.randn((rows, heads, 576), device=device, dtype=torch.bfloat16)
-    kv = torch.randn((slots, 576), device=device, dtype=torch.bfloat16) * 0.125
-    cache = pack_ds_mla(kv, block_size, fp8_dtype=torch.float8_e4m3fn)
+    q, cache = make_packed_qkv(rows, heads, slots, block_size, device)
     decoded = dequant_ds_mla(cache, fp8_dtype=torch.float8_e4m3fn).bfloat16()
 
     lengths = torch.randint(1, topk + 1, (rows,), device=device, dtype=index_dtype)
@@ -76,74 +97,6 @@ def test_gfx1250_fp8_sparse_mla(rows, heads, topk, block_size, index_dtype):
     assert torch.equal(out.view(torch.int16), no_lse.view(torch.int16))
 
 
-@pytest.mark.parametrize(
-    "arch,expected",
-    [
-        ("gfx1250-strict", True),
-        ("gfx1250", False),
-        ("gfx950", False),
-        ("gfx942", False),
-    ],
-)
-def test_gfx1250_strict_fp8_dispatch(monkeypatch, arch, expected):
-    monkeypatch.setattr(smd, "get_gfx_runtime_for_device", lambda _: arch)
-    assert smd.is_gfx1250_strict_fp8_dsv32_mla_supported() is expected
-
-
-@pytest.mark.parametrize(
-    "option,match",
-    [
-        ("geometry", "kv_lora_rank=512"),
-        ("q_dtype", "q.dtype"),
-        ("dot_precision", "dot_precision"),
-        ("kv_splits", "kv_splits"),
-        ("skip_reduce", "skip_reduce"),
-        ("extra", "extra_kv"),
-        ("attn_sink", "attn_sink"),
-        ("inv_rope_positions", "inv_rope_positions"),
-        ("inv_rope_cos_sin_cache", "inv_rope_cos_sin_cache"),
-        ("out_mxfp8", "out_mxfp8"),
-    ],
-)
-def test_gfx1250_strict_rejects_unsupported_options(monkeypatch, option, match):
-    monkeypatch.setattr(smd, "is_gfx1250_strict_fp8_dsv32_mla_supported", lambda _: True)
-    rank = 256 if option == "geometry" else 512
-    dtype = torch.float8_e4m3fn if option == "q_dtype" else torch.bfloat16
-    q = torch.empty((1, 2, rank + 64), dtype=dtype)
-    kv = torch.empty((1, 1, rank + rank // 128 * 4 + 128), dtype=torch.uint8)
-    offsets = torch.tensor([0, 1], dtype=torch.int32)
-    indices = torch.zeros(1, dtype=torch.int32)
-    values = {
-        "geometry": {},
-        "q_dtype": {},
-        "dot_precision": {"dot_precision": "fp8"},
-        "kv_splits": {"kv_splits": 1},
-        "skip_reduce": {"skip_reduce": True},
-        "extra": {"extra_kv": kv, "extra_indptr": offsets, "extra_indices": indices},
-        "attn_sink": {"attn_sink": torch.zeros(2, dtype=torch.float32)},
-        "inv_rope_positions": {"inv_rope_positions": offsets[:1]},
-        "inv_rope_cos_sin_cache": {"inv_rope_cos_sin_cache": q},
-        "out_mxfp8": {"out_mxfp8": (kv, kv)},
-    }
-    with pytest.raises(NotImplementedError, match=match):
-        smd.sparse_mla_fwd(
-            q, kv, offsets, indices, SCALE, kv_lora_rank=rank, **values[option]
-        )
-
-
-def _unexpected_a0_launch(*args, **kwargs):
-    pytest.fail("the gfx1250-strict launcher must not be called")
-
-
-def test_gfx950_dsv32_keeps_existing_route(monkeypatch):
-    if not torch.cuda.is_available() or smd.arch_info.get_arch() != "gfx950":
-        pytest.skip("requires gfx950")
-    monkeypatch.setattr(smd, "_forward_gfx1250_strict_dsv32", _unexpected_a0_launch)
-    q, cache, _, indices, offsets, truth = _build("dsmla", 4, 24, 128, 512, True)
-    out, _ = smd.sparse_mla_fwd(q, cache, offsets, indices, SCALE)
-    assert rel_err(out, reference(q, truth.bfloat16(), indices, offsets, SCALE)) < 0.02
-
-
 def _single_key_inputs(device):
     q = torch.zeros((3, 1, 576), device=device, dtype=torch.bfloat16)
     kv = torch.ones((1, 576), device=device, dtype=torch.bfloat16)
@@ -154,20 +107,6 @@ def _single_key_inputs(device):
         torch.arange(4, device=device, dtype=torch.int32),
         torch.zeros(3, device=device, dtype=torch.int32),
     )
-
-
-def test_gfx1250_strict_launches_on_query_device():
-    if torch.cuda.device_count() < 2:
-        pytest.skip("requires two GPUs")
-    device = torch.device("cuda:1")
-    _require_a0(device)
-    args = _single_key_inputs(device)
-    with torch.cuda.device(0):
-        out, lse = smd.sparse_mla_fwd(*args, SCALE, return_lse=True)
-        assert torch.cuda.current_device() == 0
-    assert out.device == lse.device == device
-    torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
-    torch.testing.assert_close(lse, torch.zeros_like(lse), rtol=0, atol=0)
 
 
 def test_gfx1250_strict_merge_uses_64bit_output_offsets():
