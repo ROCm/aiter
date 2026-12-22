@@ -3422,6 +3422,8 @@ def large_m_kernel_specs(
         assert k1.skew_min_tiles > 0 and k1.big_tokens > 0 and k1.parallel_plan
         g2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(k2.early_p_base or k2.early_p))
             + ((int(k1.skew_den),) if k1.skew_den else ())),)
+        if k1.plan_tokens:
+            g2_spec += (("gate_plan_tokens", int(k1.plan_tokens)),)
         if k1.order_tokens_sh:
             assert k1.order_tokens_max > 0
             g2_spec += (("gate_order_tokens", (int(k1.order_tokens_sh), int(k1.order_tokens_max))),)
@@ -3637,7 +3639,7 @@ def compile_mega_moe_large_m(
             "g1_fold_tail", "plan_par", "g1_epi_vec", "g1_dedup", "g1_team", "g1_pair_k", "g1_a_look", "g1_fa_align", "g1_rows_batch", "g1_srcmap_uni", "g1_claim_batch",
             "g1_w_early", "g1_fresh", "g1_under", "g1_as_wide", "g1_trim", "g1_xcd_n", "disp_merge_rel",
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
-            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
+            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
             "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre")
@@ -3740,6 +3742,8 @@ def compile_mega_moe_large_m(
         # ordered-send choice below big_tokens (the plan keeps big_tokens alone).
         _got = tuple(_g2.get("gate_order_tokens", (0, 0))) if SH else (0, 0)
         GATE_ORDER_TOKENS = (int(_got[0]), int(_got[1]), GATE_BIG_TOKENS) if _got[0] else GATE_BIG_TOKENS
+        # gate_plan_tokens: the plan's own token threshold (the senders keep big_tokens).
+        GATE_PLAN_TOKENS = int(_g2.get("gate_plan_tokens", GATE_BIG_TOKENS))
     # disp_pmb_small: (blocks, routes): a rank with at most that many routes gives each destination at least blocks
     # payload producers instead of payload_min_blocks.
     # disp_early_presend (early_counts, the skew gate's presend-all choice): the consumers presend from the epoch gate.
@@ -4672,7 +4676,7 @@ def compile_mega_moe_large_m(
                 g2_skip_bm=G2_BM if G2_SKIP_PAD else 0, g2_fold_mark=G2_FOLD, lean_plan=PLAN_LEAN, tag_counts=PLAN_TAG,
                 bucket_pairs=DISP_BUCKET, ordered_rows=DISP_ORDERED, ordered_claim=G1_ORD_CLAIM,
                 sched_gate=None if SCHED_GATE is None else (
-                    GATE_MIN_TILES, GATE_BIG_TOKENS * fz_k, G2_EARLY_SHARD * 16, GATE_DEN),
+                    GATE_MIN_TILES, GATE_PLAN_TOKENS * fz_k, G2_EARLY_SHARD * 16, GATE_DEN),
                 early_counts=PLAN_EARLY_COUNTS, src_plan=DISP_SRC_PLAN, count_parity=DISP_FREE_LAUNCH,
                 keep_group_done=bool(DISP_FAST_GATE),
                 exact_chunks=DISP_EXACT_CHUNKS,

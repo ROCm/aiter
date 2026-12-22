@@ -540,6 +540,10 @@ class Gemm1Knobs:
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
+    # With skew_gate: the plan takes the skewed GEMM1 schedule (claims by XCD and n-tile) from plan_tokens tokens a
+    # rank (its received rows from plan_tokens * top-k) instead of big_tokens; the senders keep big_tokens for their
+    # ordered rows (0: big_tokens for both). Rank-local.
+    plan_tokens: int = 0
     # With skew_gate, in the kernels that compute the shared expert: a launch of order_tokens_sh to order_tokens_max
     # tokens also takes the ordered senders (and what follows their choice: shared_fused_skew); the plan's schedule
     # keeps big_tokens alone (0: off).
@@ -2403,6 +2407,29 @@ def _fit_skip_pad(config: MegaMoEConfig, layouts, mtpr: int) -> MegaMoEConfig:
     return replace(config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False))
 
 
+def _with_v4_pro_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A4W4 large-input knobs on top of the A8W4 tune it takes (outputs unchanged bit for bit),
+    measured on gfx950 (8 ranks, MTPR 2048..32768, uniform and zipf routing, against the A8W4 tune in the same
+    process). The FP4 GEMM1 is shorter than the FP8 one:
+    - the plan takes the skewed GEMM1 schedule from 1024 tokens a rank (plan_tokens; A8W4: 3072): uniform routing
+      at 1280..2048 tokens 0.91-0.96x the time, neutral elsewhere;
+    - the senders order their rows from 6144 tokens (big_tokens; A8W4: 3072): uniform routing at 3072..4096 tokens
+      0.97-0.99x;
+    - the GEMM2 epilogue decodes its rows once per unit (epi_vec): 0.98-1.0x, most on zipf routing;
+    - from the 2048 token bucket the early GEMM2 CTAs leave GEMM1 after 3/16 of its work instead of 7/16 (1-3.5%
+      faster, uniform and zipf; neutral at 1024).
+    """
+    return replace(
+        config,
+        gemm1_knobs=replace(config.gemm1_knobs, plan_tokens=1024, big_tokens=6144),
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            epi_vec=True,
+            early_p=3 if bucket >= 2048 else config.gemm2_knobs.early_p,
+        ),
+    )
+
+
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
     the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
@@ -2929,12 +2956,8 @@ def _layout_fused_config(
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
-                if quant == "a4w4" and bucket >= 2048:
-                    # The FP4 GEMM1 ends sooner: the early GEMM2 CTAs leave it after 3/16 of its work instead of
-                    # 7/16 (measured on gfx950 from 2048 tokens: 1-3.5% faster, uniform and zipf; neutral at 1024).
-                    config = replace(
-                        config, gemm2_knobs=replace(config.gemm2_knobs, early_p=3)
-                    )
+                if quant == "a4w4":
+                    config = _with_v4_pro_a4w4_large(config, bucket)
             return config
         if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
             return _tune_v4_pro_narrow_large(config, layout, bucket)
