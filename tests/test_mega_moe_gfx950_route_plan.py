@@ -1104,9 +1104,9 @@ def _shape_of(net):
 
 @pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
 def test_borrowed_tune_layouts(name):
-    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused without
-    skip_pad at A4W4 MTPR 32768: _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another top-k is untuned: fused on the
-    default configs."""
+    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused at A4W4
+    MTPR 32768: V4-Pro's former A4W4 tune without skip_pad, _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another
+    top-k is untuned: fused on the default configs."""
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
@@ -1141,10 +1141,20 @@ def test_borrowed_tune_layouts(name):
                         gemm2=replace(expected.gemm2, block_m=block_m),
                     )
                 elif (name, quant) == ("v4_pro_shared", "a4w4") and mtpr > 16384:
-                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there.
+                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there, which the A8W4
+                    # tune's 128-row GEMM2 units need: V4-Pro's former A4W4 tune without skip_pad, with the default
+                    # shared expert plan.
+                    former = cfg._fit_skip_pad(
+                        cfg._tune_v4_pro_large(cfg._large_m_config(1), bucket),
+                        (cfg.V4_PRO_SHARED_FUSED_LAYOUT,),
+                        mtpr,
+                    )
                     expected = replace(
-                        expected,
-                        gemm2_knobs=replace(expected.gemm2_knobs, skip_pad=False),
+                        former,
+                        gemm1_knobs=replace(
+                            former.gemm1_knobs,
+                            shared_fused=cfg._default_shared_fused(former),
+                        ),
                     )
                 assert (
                     select_fused_config(
@@ -2260,7 +2270,7 @@ _DIGEST_LARGE_MTPRS = {
     "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "99e79009208f15ca624957bb9dfb35d47b382017be5cb4c3a12871b5207ca6fe",
+    "v4_pro_ep8": "9ad22737a67fe7e6fc4a5cd8f9f82b1ec56bb3f99d71ea523b5ac74299499cec",
     "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
@@ -3001,3 +3011,55 @@ def test_norm_reaches_the_large_input_route(monkeypatch):
     moe._forward_route(route, x, wts, ids, max_tokens=2048)
     assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
     assert "post_norm" not in large.forward.calls[1][1]
+
+
+# The large-input knobs that schedule a hot expert's rows (_tune_ep8_h7168_large): GEMM1 claims by XCD and n-tile
+# (xcd_n / xcd_n2) on dedup rows sent in the order their destination consumes them (ordered_rows), the skew gate
+# (skew_gate, big_tokens), plan spreading, histogram wave groups, GEMM1 tail folds and the early GEMM2 CTAs' XCD
+# schedule. Without them a hot expert's m-tiles fill only when the dispatch is nearly over: EP8 V4-Pro A4W4 took
+# 1.7-2.2x the A8W4 time on Zipf routes until its large-input route took the A8W4 tune.
+_HOT_EXPERT_LARGE_KNOBS = {
+    "gemm1_knobs": (
+        "xcd_n",
+        "xcd_n2",
+        "ordered_rows",
+        "skew_gate",
+        "plan_spread",
+        "hist_wave_groups",
+        "fold_tail",
+        "short_tail_rows",
+        "dedup_rows",
+    ),
+    "gemm2_knobs": ("early_p_base", "early_xcd", "xcd_chunk", "m_group"),
+}
+# EP8 hidden-7168-tune layouts whose A4W4 large-input route keeps the A8W4 hot-expert schedule (V4-Pro, and V4-Pro
+# with EPLB r32 / r64, which takes its tune).
+_HOT_EXPERT_LAYOUTS = {
+    "v4_pro_ep8": _ROUTED_LAYOUTS["v4_pro_ep8"],
+    **{
+        f"v4_pro_ep8_r{r}": dict(
+            _ROUTED_LAYOUTS["v4_pro_ep8"], experts_per_rank=(384 + r) // 8
+        )
+        for r in (32, 64)
+    },
+}
+
+
+@pytest.mark.parametrize("layout", sorted(_HOT_EXPERT_LAYOUTS))
+def test_a4w4_large_m_keeps_the_a8w4_hot_expert_schedule(layout):
+    """An A4W4 large-input config schedules a hot expert as its layout's A8W4 config does, at every capacity and
+    bucket, and that schedule is on (xcd_n with ordered_rows and the skew gate)."""
+    shape = _HOT_EXPERT_LAYOUTS[layout]
+    for mtpr in LARGE_M_MTPRS:
+        if not large_m_layout_mtpr(mtpr, **shape):
+            continue
+        for bucket in large_m_buckets(mtpr):
+            a8 = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            a4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            assert a8.gemm1_knobs.xcd_n and a8.gemm1_knobs.ordered_rows
+            assert a8.gemm1_knobs.skew_gate, (mtpr, bucket)
+            for group, names in _HOT_EXPERT_LARGE_KNOBS.items():
+                for name in names:
+                    assert getattr(getattr(a4, group), name) == getattr(
+                        getattr(a8, group), name
+                    ), (mtpr, bucket, group, name)

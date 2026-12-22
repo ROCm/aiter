@@ -2343,8 +2343,9 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
-    takes _tune_ep8_h7168_large."""
+    """EP8 DeepSeek-V4-Pro A4W4 large-input kernel where the A8W4 tune it takes does not fit (above a borrowing
+    layout's _SKIP_PAD_MAX_MTPR capacity), measured on gfx950 (8 ranks, MTPR 16384, routes suite); EP8 Kimi-K2.6
+    A4W4, MiniMax-M3.1 and Muse Spark build on it."""
     # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
     # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
@@ -2910,7 +2911,14 @@ def _layout_fused_config(
                     config, gemm2_knobs=replace(config.gemm2_knobs, early_p=8)
                 )
             return config
-        if quant == "a4w4":
+        # EP8 DeepSeek-V4-Pro A4W4 takes the A8W4 tune unchanged (outputs equal bit for bit to its former
+        # EP4-V4.1-Flash-based tune; measured on gfx950 at MTPR 16384: 1.2x uniform, 1.7-2.1x faster on zipf routes,
+        # whose hot experts the xcd_n / ordered_rows / skew_gate schedule spreads). Above a borrowing layout's
+        # _SKIP_PAD_MAX_MTPR capacity it keeps that former tune: the A8W4 tune's 128-row GEMM2 units need skip_pad.
+        if quant == "a4w4" and (
+            layout != V4_PRO_EP8_LAYOUT
+            or mtpr > _SKIP_PAD_MAX_MTPR.get(fused_layout, mtpr)
+        ):
             return _fit_skip_pad(
                 _tune_a4w4_large(config, layout, bucket, mtpr),
                 (layout, fused_layout),
@@ -2920,6 +2928,12 @@ def _layout_fused_config(
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
+                if quant == "a4w4" and bucket >= 2048:
+                    # The FP4 GEMM1 ends sooner: the early GEMM2 CTAs leave it after 3/16 of its work instead of
+                    # 7/16 (measured on gfx950 from 2048 tokens: 1-3.5% faster, uniform and zipf; neutral at 1024).
+                    config = replace(
+                        config, gemm2_knobs=replace(config.gemm2_knobs, early_p=3)
+                    )
             return config
         if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
             return _tune_v4_pro_narrow_large(config, layout, bucket)
