@@ -3754,10 +3754,10 @@ def _check_deterministic_bf16_supported(
 
 
 def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
-    # A taller tile reads each expert's weights fewer times; it pays once the
-    # experts average 16 rows.
+    # A taller tile reads each expert's weights fewer times. Measured on MI300X, it
+    # pays before the experts' average rows fill the shorter one.
     rows_per_expert = tokens * topk / experts
-    return 16 if rows_per_expert < 16 else 32 if rows_per_expert < 32 else 64
+    return 16 if rows_per_expert < 12 else 32 if rows_per_expert < 30 else 64
 
 
 @functools.lru_cache(maxsize=2048)

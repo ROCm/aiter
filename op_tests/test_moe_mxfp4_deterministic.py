@@ -415,12 +415,11 @@ _BF16_SKIP = pytest.mark.skipif(
 )
 # Hidden, intermediate, experts, topk. One shape: each new one builds its own kernels.
 _BF16_SHAPE = (2048, 768, 128, 8)
-# Token counts on both sides of where the deterministic tile height grows (256 and
-# 512), where the sort changes kernels (9, 512 and 2,048) and of the default's
-# kernel switch at 2,048.
+# Token counts on both sides of where the deterministic tile height grows (192 and
+# 480) and where the sort changes kernels (9, 512 and 2,048).
 _BF16_PREFIXES = (
-    1, 2, 3, 8, 9, 16, 17, 31, 64, 127, 128, 255, 256, 257, 511, 512, 513, 1024,
-    2047, 2048, 2049,
+    1, 2, 3, 8, 9, 16, 17, 31, 64, 128, 191, 192, 193, 256, 479, 480, 481, 511, 512,
+    513, 1024, 2047, 2048, 2049,
 )  # fmt: skip
 _INF = float("inf")
 # One bf16 ulp, relative to the value it is next to.
