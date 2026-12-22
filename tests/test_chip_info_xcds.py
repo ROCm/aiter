@@ -3,6 +3,7 @@
 """CPU-only regression tests for HIP topology queries and their caches."""
 
 import ctypes
+import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,6 +253,24 @@ def test_loader_does_not_probe_loaded_runtimes_on_windows(fresh_loader, monkeypa
     monkeypatch.setattr(hip_runtime.ctypes, "CDLL", cdll)
     assert hip_runtime.load_hip_runtime() == "dll"
     cdll.assert_called_once_with("amdhip64_7.dll")
+
+
+def test_code_object_launcher_binds_to_the_runtime_torch_calls(monkeypatch, tmp_path):
+    source = Path(__file__).resolve().parents[1] / "aiter/ops/asm/asm_utils.py"
+    spec = importlib.util.spec_from_file_location("asm_utils", source)
+    asm_utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(asm_utils)
+    torch_hip, second = tmp_path / "lib/libtorch_hip.so", tmp_path / "libamdhip64.so"
+    torch_hip.parent.mkdir()
+    torch_hip.touch()
+    second.touch()
+    maps = mock.mock_open(read_data=f"7f00-7f01 r-xp 0 00:00 0 {second}\n")
+    monkeypatch.setattr(asm_utils, "open", maps, raising=False)
+    monkeypatch.setattr(asm_utils.torch, "__file__", str(tmp_path / "__init__.py"))
+    monkeypatch.setattr(asm_utils.ctypes, "CDLL", str)
+    assert asm_utils.load_hip() == str(torch_hip)
+    torch_hip.unlink()
+    assert asm_utils.load_hip() == str(second)
 
 
 @pytest.mark.parametrize(
