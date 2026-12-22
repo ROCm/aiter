@@ -2346,10 +2346,13 @@ def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
     Four waves a combine token (each a quarter of the row's norm sums and reduce): a token's per-expert norm reads
     its 8 routes twice, one wave's serial chain; on Ergo serving routes 426 -> 374 us a layer at 128 rows a rank
     (-12%), -10% at 256, -7% at 512, -2% at 1024.
+    K-half-major GEMM1 steps (no second W1 buffer: 33 instead of 57 spilled VGPRs, no W1 drain at the K-loop head):
+    -2.5% at 128 rows, -1.2% at 256, -0.7% at 512, -0.6% at 1024.
     """
     config = _tune_ep8_h7168_large(config, 1)
     return replace(
         config,
+        gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True),
         gemm2_knobs=replace(
             config.gemm2_knobs,
             scale_stage=False,

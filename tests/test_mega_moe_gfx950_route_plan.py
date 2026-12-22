@@ -306,6 +306,7 @@ def test_ergo_large_m_bf16_rows_specs(inter_dim):
             assert config.gemm1_knobs.dedup_rows, (mtpr, config)
             # Four combine waves a token: the per-expert norm's waves add their parts' sums of squares.
             assert config.gemm2_knobs.comb_split == 4, (mtpr, config)
+            assert config.gemm1_knobs.khalf_pipe, (mtpr, config)
             for per_expert in (True, False):
                 _, c_spec = large_m_kernel_specs(
                     config,
