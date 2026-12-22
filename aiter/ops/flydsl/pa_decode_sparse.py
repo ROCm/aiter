@@ -24,11 +24,19 @@ __all__ = [
 ]
 
 _PACKED_ROW_BYTES = TOKEN_BYTES + 8  # 584: 448 fp8 NoPE + 128 bf16 RoPE + 8 scale/pad
+# Kernel computes per-key byte offsets inside each cache as unsigned 32-bit ints.
+_MAX_CACHE_SPAN_BYTES = 1 << 32
 
 
 def _tensor_spec(t: torch.Tensor) -> tuple:
     """Cache-key fragment capturing dtype, rank, and which axes are unit-stride."""
     return (t.dtype, t.ndim, tuple(s == 1 for s in t.stride()))
+
+
+def _cache_span_bytes(cache: torch.Tensor) -> int:
+    if cache.shape[0] == 0:
+        return 0
+    return (cache.shape[0] - 1) * cache.stride(0) + cache.shape[1] * cache.shape[2]
 
 
 def _valid_packed_cache(cache: torch.Tensor) -> bool:
@@ -39,7 +47,9 @@ def _valid_packed_cache(cache: torch.Tensor) -> bool:
     if cache.stride(1) != _PACKED_ROW_BYTES:
         return False
     block = cache.shape[1]
-    return block > 0 and (block & (block - 1)) == 0
+    if block <= 0 or (block & (block - 1)) != 0:
+        return False
+    return _cache_span_bytes(cache) < _MAX_CACHE_SPAN_BYTES
 
 
 def flydsl_pa_decode_sparse_supported(
@@ -65,43 +75,60 @@ def flydsl_pa_decode_sparse_supported(
         return False
     if not q.is_cuda or q.ndim != 3 or q.dtype != torch.bfloat16:
         return False
-    if q.shape[1] != HEADS or q.shape[2] != D or q.stride(2) != 1:
+    rows, num_heads, head_dim = q.shape
+    if num_heads != HEADS or head_dim != D or q.stride(2) != 1:
         return False
     if kv_scales is not None or skip_reduce:
         return False
     if kv_splits is not None and not (1 <= int(kv_splits) <= 8):
         return False
-    if not _valid_packed_cache(unified_kv):
+    if not _valid_packed_cache(unified_kv) or unified_kv.device != q.device:
         return False
     if (
-        kv_indices.dtype != torch.int32
-        or kv_indices.stride(-1) != 1
+        kv_indices.device != q.device
+        or kv_indices.dtype != torch.int32
+        or kv_indices.ndim != 1
+        or kv_indices.stride(0) != 1
+        or kv_indptr.device != q.device
         or kv_indptr.dtype != torch.int32
+        or kv_indptr.shape != (rows + 1,)
         or kv_indptr.stride(0) != 1
+    ):
+        return False
+    if attn_sink is not None and (
+        attn_sink.device != q.device or attn_sink.shape != (HEADS,)
     ):
         return False
     _extra = (extra_cache, extra_indices, extra_indptr)
     if any(x is not None for x in _extra):
         if any(x is None for x in _extra):
             return False
-        if not _valid_packed_cache(extra_cache):
+        if not _valid_packed_cache(extra_cache) or extra_cache.device != q.device:
             return False
         if (
-            extra_indices.dtype != torch.int32
-            or extra_indices.stride(-1) != 1
+            extra_indices.device != q.device
+            or extra_indices.dtype != torch.int32
+            or extra_indices.ndim != 1
+            or extra_indices.stride(0) != 1
+            or extra_indptr.device != q.device
             or extra_indptr.dtype != torch.int32
+            or extra_indptr.shape != (rows + 1,)
             or extra_indptr.stride(0) != 1
         ):
             return False
     if (inv_rope_positions is None) != (inv_rope_cos_sin_cache is None):
         return False
     if inv_rope_positions is not None:
-        if inv_rope_positions.dtype not in (torch.int32, torch.int64):
-            return False
-        if inv_rope_positions.ndim != 1 or inv_rope_positions.stride(0) != 1:
+        if (
+            inv_rope_positions.device != q.device
+            or inv_rope_positions.dtype not in (torch.int32, torch.int64)
+            or inv_rope_positions.shape != (rows,)
+            or inv_rope_positions.stride(0) != 1
+        ):
             return False
         if (
-            inv_rope_cos_sin_cache.dtype != torch.float32
+            inv_rope_cos_sin_cache.device != q.device
+            or inv_rope_cos_sin_cache.dtype != torch.float32
             or inv_rope_cos_sin_cache.ndim != 2
             or inv_rope_cos_sin_cache.shape[1] != 64
             or inv_rope_cos_sin_cache.stride(1) != 1
@@ -112,14 +139,23 @@ def flydsl_pa_decode_sparse_supported(
             return False
         out_data, out_scale = out_mxfp8
         if (
-            out_data.dtype != torch.float8_e4m3fn
+            out_data.device != q.device
+            or out_scale.device != q.device
+            or out_data.dtype != torch.float8_e4m3fn
             or out_scale.dtype != torch.uint8
+            or out_data.shape != (rows, HEADS * D)
+            or out_scale.shape != (rows, HEADS * D // 32)
             or out_data.stride(-1) != 1
             or out_scale.stride(-1) != 1
         ):
             return False
     elif out is not None:
-        if out.dtype != torch.bfloat16 or out.stride(2) != 1:
+        if (
+            out.device != q.device
+            or out.dtype != torch.bfloat16
+            or out.shape != q.shape
+            or out.stride(2) != 1
+        ):
             return False
     return True
 
@@ -264,18 +300,15 @@ def flydsl_pa_decode_sparse(
         wide = rows * split > 2 * cus
 
     spans = [
-        (
-            c_.data_ptr(),
-            c_.data_ptr()
-            + max(c_.shape[0] - 1, 0) * c_.stride(0)
-            + c_.shape[1] * c_.shape[2],
-        )
+        (c_.data_ptr(), c_.data_ptr() + _cache_span_bytes(c_))
         for c_ in (unified_kv, extra_cache)
     ]
     lo_ = min(a for a, _ in spans)
     buf = max(b for _, b in spans) - lo_ < (1 << 32) - 4096
-    out_bytes = out_view.numel() * out_view.element_size()
-    nt_out = out_bytes < (1 << 31) - 4096
+    out_span_bytes = (
+        (rows - 1) * out_view.stride(0) + (HEADS - 1) * out_view.stride(1) + D
+    ) * out_view.element_size()
+    nt_out = out_span_bytes < (1 << 31) - 4096
     wpe = None if rows > 2 * cus else 2
 
     launcher = build_pa_decode_sparse_fp8_gfx950(

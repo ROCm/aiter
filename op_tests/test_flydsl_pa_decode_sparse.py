@@ -370,6 +370,19 @@ def test_edge_cases():
     err = checkAllclose(ref, deq_out, rtol=0.07, atol=1e-2, msg="int32 pos + out_mxfp8")
     assert err == 0, f"int32 pos + out_mxfp8 failed: {err:.2%}"
 
+    # Gate checks: reject >4 GiB cache span and mismatched indptr / out shapes
+    big_cache = torch.empty(
+        (230000, 32, PACKED_ROW_BYTES), dtype=torch.uint8, device=device
+    )
+    assert not flydsl_pa_decode_sparse_supported(q, big_cache, idx, ptr)
+    del big_cache
+    bad_ptr = torch.zeros((rows,), dtype=torch.int32, device=device)
+    assert not flydsl_pa_decode_sparse_supported(q, kv, idx, bad_ptr)
+    bad_out = torch.empty(
+        (rows + 1, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device
+    )
+    assert not flydsl_pa_decode_sparse_supported(q, kv, idx, ptr, out=bad_out)
+
 
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:

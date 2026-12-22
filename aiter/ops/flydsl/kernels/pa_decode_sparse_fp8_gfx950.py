@@ -23,6 +23,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.quant_utils import emit_mxfp8_quant_bf16_words
 
 NOPE, ROPE, D = 448, 64, 512
@@ -35,10 +36,9 @@ BLOCK_THREADS = NUM_WAVES * WAVE
 BLOCK_K = 32
 D_HALF = D // 2
 KEYS_PER_WAVE = BLOCK_K // NUM_WAVES
-# Eight bf16 of row padding spread the reads of QK and PV, which cross rows, over
-# the LDS banks.
+# Sixteen bf16 of row padding spread the reads of QK and PV, which cross rows,
+# over the LDS banks.
 LD_KV = D + 16
-LOG2E = 1.4426950408889634
 NEG = -1.0e30
 
 # LDS map in bytes
@@ -48,8 +48,6 @@ _SRED_BYTES = NUM_WAVES * WAVE * 8 * 4
 _VALID_OFF = _SRED_OFF + _SRED_BYTES
 _Q_OFF = _VALID_OFF + BLOCK_K * 4
 _Q_FRAG_BYTES = WAVE * 16
-# CU count of a gfx950 for the builds on CPU placeholders
-_GFX950_CUS = 256
 
 
 def _gptr(elem, addr, align):
@@ -78,6 +76,8 @@ _FLAGS = 0x00020000
 
 
 def _rsrc(base):
+    # raw llvm/rocdl: dynamic base address (pool_lo) shared across main/extra caches
+    # with per-access scalar offset soff; make_buffer_tensor binds a single tensor.
     p = _llvm.inttoptr(_llvm.PointerType.get(1), fx.Int64(base).ir_value())
     return rocdl.make_buffer_rsrc(
         _llvm.PointerType.get(8),
@@ -89,6 +89,7 @@ def _rsrc(base):
 
 
 def _bload(elem, n, rsrc, voff, soff, aux=1):
+    # raw rocdl: per-lane gather with dynamic soff and aux=1 (GLC/NT) cache policy.
     ty = elem if n == 1 else T.vec(n, elem)
     return rocdl.raw_ptr_buffer_load(
         ty,
@@ -127,6 +128,8 @@ def _readfirstlane(v):
 
 
 def _mfma(a, b, c):
+    # raw rocdl: SSA-returning 16x16x32 bf16 MFMA on register vectors without memref
+    # staging; preserves exact scheduling with sched_group_barrier in QK/PV loops.
     return Vec(
         rocdl.mfma_f32_16x16x32_bf16(
             T.vec(4, T.f32),
@@ -153,6 +156,7 @@ def _fmaxf(a, b):
 def _swap_pair(x, wide32):
     """permlane16/32 swap of x with itself: the two results hold both rows of each
     row pair, so their max (or sum) is the xor-16 (xor-32) reduce with no select."""
+    # raw llvm/rocdl: FlyDSL has no typed permlane16/32_swap wrapper.
     xi = fx.Float32(x).bitcast(fx.Int32).ir_value()
     st = _llvm.StructType.get_literal([T.i32, T.i32])
     op = rocdl.permlane32_swap if wide32 else rocdl.permlane16_swap
@@ -166,13 +170,6 @@ def _xor_maxf(x):
     for wide32 in (False, True):
         a, b = _swap_pair(x, wide32)
         x = _fmaxf(a, b)
-    return x
-
-
-def _xor_max(x):
-    """Max over the 4 lane groups of 16 (lanes xor 16 and xor 32)."""
-    for sh in (16, 32):
-        x = _fmax(x, x.shuffle_xor(fx.Int32(sh), fx.Int32(WAVE)))
     return x
 
 
@@ -208,9 +205,6 @@ def build_pa_decode_sparse_fp8_gfx950(
     the 8 Q fragments in registers and loads one trailer dword per lane. The narrow
     build keeps all Q fragments in LDS and a trailer dword per key.
     """
-    # window-only build: epilogue loads go out before the output stores
-    early_epi = not has_extra
-    gate_max = True
     pre_epi = split == 1
     main_shift = main_block.bit_length() - 1
     extra_shift = extra_block.bit_length() - 1
@@ -528,15 +522,6 @@ def build_pa_decode_sparse_fp8_gfx950(
                     raw = data[it]
                     if const_expr(wide):
                         scale = scales[it]
-                    elif const_expr(False):
-                        # the exponent byte lands on bits 23..30 of the high dword;
-                        # the scaled convert reads only the exponent field
-                        w_hi = fx.Int64(_readlane(trailer[0], it + KEYS_PER_WAVE))
-                        w_lo = fx.Int64(_readlane(trailer[0], it)) & 0xFFFFFFFF
-                        w64 = (w_hi << fx.Int64(32)) | w_lo
-                        scale = fx.Int32((w64 << grp_up64) >> fx.Int64(32)).bitcast(
-                            fx.Float32
-                        )
                     else:
                         word = trailer[it]
                         e = (word >> e_shift) & 0xFF
@@ -545,6 +530,7 @@ def build_pa_decode_sparse_fp8_gfx950(
                     for wd in range_constexpr(2):
                         w_ = fx.Int32(raw[wd]).ir_value()
                         for hi in (False, True):
+                            # raw rocdl: no typed scaled fp8 -> bf16 packed convert in FlyDSL
                             pk = Vec(
                                 rocdl.cvt_scalef32_pk_bf16_fp8(
                                     T.vec(2, T.bf16), w_, scale.ir_value(), hi
@@ -564,37 +550,10 @@ def build_pa_decode_sparse_fp8_gfx950(
                         16,
                     )
 
-                def raw_store(it):
-                    t = warp * KEYS_PER_WAVE + it
-                    raw = data[it]
-                    words = [fx.Int32(raw[k]) for k in range(4)]
-                    if const_expr(masked):
-                        words = [key_ok(t).select(w_, fx.Int32(0)) for w_ in words]
-                    _lstore(
-                        Vec.from_elements(words, fx.Int32),
-                        T.i32,
-                        kv_lds + t * (LD_KV * 2) + lane * 16,
-                        16,
-                    )
-
+                for it in range_constexpr(KEYS_PER_WAVE):
+                    dequant_store(it, not rope_apart)
+                # rope after the keys' stores: it overwrites lanes 56..63's words
                 if const_expr(rope_apart):
-                    for it in range_constexpr(KEYS_PER_WAVE):
-                        dequant_store(it)
-                elif const_expr(True):
-                    for it in range_constexpr(KEYS_PER_WAVE):
-                        dequant_store(it, True)
-                else:
-                    n_f8 = is_fp8.select(fx.Int32(1), fx.Int32(0))
-                    for _a in range(fx.Int32(0), n_f8, fx.Int32(1)):
-                        for it in range_constexpr(KEYS_PER_WAVE):
-                            dequant_store(it)
-                    for _b in range(fx.Int32(0), fx.Int32(1) - n_f8, fx.Int32(1)):
-                        for it in range_constexpr(KEYS_PER_WAVE):
-                            raw_store(it)
-                if const_expr(True):
-                    # rope after the keys' stores: it overwrites lanes 56..63's words
-                    if const_expr(not rope_apart):
-                        return
                     rope = data[KEYS_PER_WAVE]
                     rt = warp * KEYS_PER_WAVE + r_key
                     rw = []
@@ -612,12 +571,9 @@ def build_pa_decode_sparse_fp8_gfx950(
                         16,
                     )
 
-            if const_expr(True):
-                for _f in range(fx.Int32(0), n_fast, fx.Int32(1)):
-                    emit(False)
-                for _f in range(fx.Int32(0), fx.Int32(1) - n_fast, fx.Int32(1)):
-                    emit(True)
-            else:
+            for _f in range(fx.Int32(0), n_fast, fx.Int32(1)):
+                emit(False)
+            for _f in range(fx.Int32(0), fx.Int32(1) - n_fast, fx.Int32(1)):
                 emit(True)
             rocdl.s_setprio(0)
             # lanes l and l + 32 of every wave write the same flag of key l % 32;
@@ -765,55 +721,34 @@ def build_pa_decode_sparse_fp8_gfx950(
                 x = fx.Float32(x_fin[j])
                 xs.append(x)
                 tmax = _fmaxf(tmax, x)
-            if const_expr(not gate_max):
-                tmax = _xor_maxf(tmax)
-                m_cand = _fmaxf(m_old, tmax * qk_scale)
+            # each lane tests its own max; the row max is taken only when some
+            # lane of the wave crosses the threshold (the same rows then rescale)
+            own = _fmaxf(m_old, tmax * qk_scale)
+            hit = (own - m_old) > fx.Float32(16.0)
+            anyb = fx.Int64(rocdl.ballot(T.i64, hit.ir_value()))
+            n_rs = (anyb != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
+            for _r, rs in range(
+                fx.Int32(0),
+                n_rs,
+                fx.Int32(1),
+                init=list(acc) + [m_old, fx.Float32(1.0)],
+            ):
+                tm = _xor_maxf(tmax)
+                m_cand = _fmaxf(m_old, tm * qk_scale)
                 need = (m_cand - m_old) > fx.Float32(16.0)
-                m_new = need.select(m_cand, m_old)
-                alpha = _exp2(m_old - m_new)
-                n_rs = need.select(fx.Int32(1), fx.Int32(0))
-                for _r, rs in range(fx.Int32(0), n_rs, fx.Int32(1), init=acc):
-                    acc_r = [
-                        Vec.from_elements(
-                            [fx.Float32(Vec(rs[b])[i]) * alpha for i in range(4)],
-                            fx.Float32,
-                        )
-                        for b in range(n_acc)
-                    ]
-                    acc_s = yield acc_r
-                acc = [Vec(acc_s[b]) for b in range(n_acc)]
-            elif const_expr(True):
-                # each lane tests its own max; the row max is taken only when some
-                # lane of the wave crosses the threshold (the same rows then rescale)
-                own = _fmaxf(m_old, tmax * qk_scale)
-                hit = (own - m_old) > fx.Float32(16.0)
-                anyb = fx.Int64(rocdl.ballot(T.i64, hit.ir_value()))
-                n_rs = (anyb != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                for _r, rs in range(
-                    fx.Int32(0),
-                    n_rs,
-                    fx.Int32(1),
-                    init=list(acc) + [m_old, fx.Float32(1.0)],
-                ):
-                    tm = _xor_maxf(tmax)
-                    m_cand = _fmaxf(m_old, tm * qk_scale)
-                    need = (m_cand - m_old) > fx.Float32(16.0)
-                    m_r = need.select(m_cand, m_old)
-                    al = _exp2(m_old - m_r)
-                    acc_r = [
-                        Vec.from_elements(
-                            [fx.Float32(Vec(rs[b])[i]) * al for i in range(4)],
-                            fx.Float32,
-                        )
-                        for b in range(n_acc)
-                    ]
-                    acc_s = yield acc_r + [m_r, al]
-                acc = [Vec(acc_s[b]) for b in range(n_acc)]
-                m_new = fx.Float32(acc_s[n_acc])
-                alpha = fx.Float32(acc_s[n_acc + 1])
-            else:
-                m_new = _fmaxf(m_old, _xor_maxf(tmax) * qk_scale)
-                alpha = _exp2(m_old - m_new)
+                m_r = need.select(m_cand, m_old)
+                al = _exp2(m_old - m_r)
+                acc_r = [
+                    Vec.from_elements(
+                        [fx.Float32(Vec(rs[b])[i]) * al for i in range(4)],
+                        fx.Float32,
+                    )
+                    for b in range(n_acc)
+                ]
+                acc_s = yield acc_r + [m_r, al]
+            acc = [Vec(acc_s[b]) for b in range(n_acc)]
+            m_new = fx.Float32(acc_s[n_acc])
+            alpha = fx.Float32(acc_s[n_acc + 1])
             ps = [_exp2(fx.fma(xs[j], qk_scale, -m_new)) for j in range(8)]
             psum = fx.Float32(0.0)
             for p in ps:
@@ -834,6 +769,7 @@ def build_pa_decode_sparse_fp8_gfx950(
                 for b in range_constexpr(4 * b4, 4 * b4 + 4):
                     halves = [
                         Vec(
+                            # raw rocdl: no typed ds_read_tr16_b64 transpose LDS load in FlyDSL
                             rocdl.ds_read_tr16_b64(
                                 T.vec(4, T.bf16),
                                 fx.to_llvm_ptr(
@@ -847,15 +783,7 @@ def build_pa_decode_sparse_fp8_gfx950(
                     ]
                     vs.append(halves[0].shuffle(halves[1], list(range(8))))
                 for b in range_constexpr(4 * b4, 4 * b4 + 4):
-                    v = vs[b - 4 * b4]
-                    if const_expr(True):
-                        acc[b] = _mfma(v, p_b, acc[b])
-                    else:
-                        acc_b = Vec.from_elements(
-                            [fx.Float32(acc[b][i]) * alpha for i in range(4)],
-                            fx.Float32,
-                        )
-                        acc[b] = _mfma(v, p_b, acc_b)
+                    acc[b] = _mfma(vs[b - 4 * b4], p_b, acc[b])
 
             rocdl.sched_group_barrier(0x100, 6, 0)
             for _i in range_constexpr(13):
@@ -867,10 +795,6 @@ def build_pa_decode_sparse_fp8_gfx950(
             gpu.barrier()
             fin = yield [m_new, l_new] + acc + data_n + trailer_n + [slots_n, slots_nn]
 
-        if const_expr(split == 1 and has_sink and early_epi and not pre_epi):
-            sink_raw = fx.Float32(_gload(T.f32, 1, _base(SINK) + fx.Int64(head) * 4, 4))
-        if const_expr(split == 1 and inv_rope and early_epi and not pre_epi):
-            pos = _load_pos(POS, row, pos_i64)
         m_fin = fx.Float32(fin[0])
         l_tot = _xor_sum(fx.Float32(fin[1]))
         acc = [Vec(fin[2 + i]) for i in range(n_acc)]
@@ -894,10 +818,6 @@ def build_pa_decode_sparse_fp8_gfx950(
             )
             return
         if const_expr(has_sink):
-            if const_expr(not early_epi and not pre_epi):
-                sink_raw = fx.Float32(
-                    _gload(T.f32, 1, _base(SINK) + fx.Int64(head) * 4, 4)
-                )
             sink2 = sink_raw * LOG2E
             m_all = _fmax(m_fin, sink2)
             alpha = _exp2(m_fin - m_all)
@@ -909,25 +829,14 @@ def build_pa_decode_sparse_fp8_gfx950(
         inv = alpha / denom
 
         if const_expr(inv_rope):
-            if const_expr(not early_epi and not pre_epi):
-                pos = _load_pos(POS, row, pos_i64)
-            cs_row = _base(COS_SIN) + fx.Int64(pos) * fx.Int64(cs_stride) * 4
             rope_wave = dh == 1
             cs_all = {}
             for b in range_constexpr(D_HALF // 16):
-                if const_expr(pre_cs and 16 * b >= NOPE - D_HALF):
+                if const_expr(16 * b >= NOPE - D_HALF):
                     k0 = 8 * (b - (NOPE - D_HALF) // 16) + 2 * g
                     cs_all[b] = (
                         Vec(_lload(T.f32, 2, lbase + cs_off + k0 * 4, 8)),
                         Vec(_lload(T.f32, 2, lbase + cs_off + (ROPE // 2 + k0) * 4, 8)),
-                    )
-                elif const_expr(early_epi and 16 * b >= NOPE - D_HALF):
-                    k0 = 8 * (b - (NOPE - D_HALF) // 16) + 2 * g
-                    cs_all[b] = (
-                        Vec(_gload(T.f32, 2, cs_row + fx.Int64(k0 * 4), 8)),
-                        Vec(
-                            _gload(T.f32, 2, cs_row + fx.Int64((ROPE // 2 + k0) * 4), 8)
-                        ),
                     )
         if const_expr(nt_out and split == 1):
             out_base = _base(OUT)
@@ -948,14 +857,7 @@ def build_pa_decode_sparse_fp8_gfx950(
         for b in range_constexpr(D_HALF // 16):
             v = [fx.Float32(acc[b][i]) * inv for i in range(4)]
             if const_expr(inv_rope and 16 * b >= NOPE - D_HALF):
-                if const_expr(early_epi or pre_cs):
-                    cs, sn = cs_all[b]
-                else:
-                    k0 = 8 * (b - (NOPE - D_HALF) // 16) + 2 * g
-                    cs = Vec(_gload(T.f32, 2, cs_row + fx.Int64(k0 * 4), 8))
-                    sn = Vec(
-                        _gload(T.f32, 2, cs_row + fx.Int64((ROPE // 2 + k0) * 4), 8)
-                    )
+                cs, sn = cs_all[b]
                 rot = []
                 for pr in range_constexpr(2):
                     c = fx.Float32(cs[pr])
