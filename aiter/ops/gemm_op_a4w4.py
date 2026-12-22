@@ -629,13 +629,6 @@ def gemm_a4w4(
             )
             if result is not None:
                 return result
-        # ASM writes bf16 only: an fp16 call an OPUS row declined runs CK's default kernel.
-        if dtype == dtypes.fp16 and str(ck_config["kernelName"]).startswith("opus_"):
-            if AITER_LOG_TUNED_CONFIG:
-                _log_a4w4_fallback(
-                    m, n, k, dtype, ck_config["kernelName"], "default CK"
-                )
-            return gemm_a4w4_blockscale(A.view(m, k // 2), B, A_scale, B_scale, out)[:m]
         fallback = _a4w4_fallback_config(ck_config)
         if AITER_LOG_TUNED_CONFIG:
             _log_a4w4_fallback(

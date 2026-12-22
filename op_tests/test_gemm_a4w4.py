@@ -1321,7 +1321,7 @@ def tuned_shapes():
 
 # gfx950 (M, N, K) for gemm_a4w4(dtype=fp16): the tuned row of (16, 512, 7168) is
 # an OPUS kernel that replaced a CK kernel, and M=15 pads up to that row. OPUS
-# writes FP16 itself; a call it declines (a bias) must run CK's default kernel.
+# writes FP16 itself; a call it declines (a bias) goes to ASM, which rejects FP16.
 FP16_FALLBACK_SHAPES = [(16, 512, 7168), (15, 512, 7168)]
 # Share of elements allowed outside rtol / atol 1e-2 of the fp32 reference.
 FP16_FALLBACK_ERR_MAX = 0.01
@@ -1360,11 +1360,10 @@ def a4w4_table(path):
         reset()
 
 
-def _fp16_kernel(M, N, K, declined=False):
+def _fp16_kernel(M, N, K):
     """(tuned row gemm_a4w4 finds for this shape, the kernel an fp16 call of it
-    runs): a CK or OPUS row itself, CK's default kernel for an OPUS row that
-    declines the call, or the CK fallback of a Triton / FlyDSL row. None when
-    that is no such kernel, where fp16 is unsupported."""
+    runs): a CK or OPUS row itself, or the CK fallback of a Triton / FlyDSL row.
+    None when that is no such kernel, where fp16 is unsupported."""
     from aiter.ops.gemm_op_a4w4 import _a4w4_fallback_config, get_GEMM_config
 
     config = get_GEMM_config(M, N, K)
@@ -1372,7 +1371,7 @@ def _fp16_kernel(M, N, K, declined=False):
         return None, None
     kernel = config
     if str(config["kernelName"]).startswith("opus_"):
-        return config, {"kernelName": "CK default"} if declined else config
+        return config, config
     if str(config["kernelName"]).startswith(_A4W4_PRESHUFFLE_PREFIXES):
         kernel = _a4w4_fallback_config(config)
     name = str(kernel["kernelName"])
@@ -1407,17 +1406,16 @@ def fp16_fallback_shapes():
 
 
 @benchmark()
-def test_gemm_fp16_fallback(table, M, N, K, declined=False):
+def test_gemm_fp16_fallback(table, M, N, K):
     """gfx950: the public gemm_a4w4(dtype=fp16) returns the FP16 result of the
     shape's tuned row: an OPUS kernel writes it itself, a Triton / FlyDSL kernel
-    runs its CK fallback. ``declined``: the call carries a (zero) bias, which an
-    OPUS row declines; CK's default kernel then runs. ``table`` is a key of
-    FP16_TABLES."""
+    runs its CK fallback. An OPUS row rejects the same call with a bias.
+    ``table`` is a key of FP16_TABLES."""
     with a4w4_table(FP16_TABLES[table]):
-        return _gemm_fp16_fallback(M, N, K, declined)
+        return _gemm_fp16_fallback(M, N, K)
 
 
-def _gemm_fp16_fallback(M, N, K, declined):
+def _gemm_fp16_fallback(M, N, K):
     quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
     x = torch.randn((M, K), dtype=dtypes.bf16)
     w = torch.randn((N, K), dtype=dtypes.bf16)
@@ -1429,10 +1427,22 @@ def _gemm_fp16_fallback(M, N, K, declined):
     ref = run_torch(
         x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtypes.fp16
     )
-    config, kernel = _fp16_kernel(M, N, K, declined)
+    config, kernel = _fp16_kernel(M, N, K)
     row = f"{config['kernelName']} keeps" if config else "no tuned row, so"
     assert kernel, f"a4w4 M={M} N={N} K={K}: {row} no kernel for fp16"
-    bias = torch.zeros((1, N), dtype=dtypes.fp32) if declined else None
+    if str(config["kernelName"]).startswith("opus_"):
+        # A bias is a call OPUS declines: it goes to ASM, which writes BF16 only.
+        _raises(
+            "only support BFloat16 output",
+            gemm_a4w4,
+            x,
+            wshuffle,
+            x_scales_shuffle,
+            w_scales_shuffle,
+            torch.ones((1, N), dtype=dtypes.fp32),
+            dtype=dtypes.fp16,
+            beta=1.0,
+        )
     ret = {
         "gfx": get_gfx(),
         "configured kernel": config["kernelName"],
@@ -1440,7 +1450,7 @@ def _gemm_fp16_fallback(M, N, K, declined):
     }
     out, us = run_perftest(
         lambda: gemm_a4w4(
-            x, wshuffle, x_scales_shuffle, w_scales_shuffle, bias, dtype=dtypes.fp16
+            x, wshuffle, x_scales_shuffle, w_scales_shuffle, dtype=dtypes.fp16
         )
     )
     assert out.dtype == dtypes.fp16 and tuple(out.shape) == (
@@ -2079,8 +2089,8 @@ def main():
         nargs="*",
         default=FP16_FALLBACK_SHAPES,
         help="""gfx950 shapes of mnk for an fp16 output, each with a tuned row that is a CK
-    or OPUS kernel or keeps a CK kernel; each also runs with a bias, which an OPUS row
-    declines. The default also runs every tuned row with a CK fallback.
+    or OPUS kernel or keeps a CK kernel; an OPUS row also rejects the call with a
+    bias. The default also runs every tuned row with a CK fallback.
     e.g. --shape_fp16 16,512,7168""",
     )
     args = parser.parse_args()
@@ -2153,11 +2163,6 @@ def main():
                         dict.fromkeys([*fp16_shapes, *fp16_fallback_shapes()])
                     )
             rows += [test_gemm_fp16_fallback(table, *shape) for shape in fp16_shapes]
-            # The same call with a bias, which an OPUS row declines.
-            rows += [
-                test_gemm_fp16_fallback(table, *shape, declined=True)
-                for shape in args.shape_fp16
-            ]
         df = pd.DataFrame(rows)
         aiter.logger.info(
             "gemm_a4w4 fp16 fallback summary (markdown):\n%s",
