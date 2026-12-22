@@ -1025,50 +1025,54 @@ class FlyDSLAllReduceAttnRes:
             self._failed.add(key)
             return False
         decode, cfg, prefill_nvbs, max_tokens = plan
-        # 2. the engines (collectives that vote their own failures, so all ranks
-        # raise together) and every launch compiled without running it (local);
-        # one agreement on both, which every rank joins
-        dec = pf = None
-        try:
-            if decode:
-                dec = self._decode.get(hidden)
-                if dec is None:
-                    dec = self._decode[hidden] = OneShotAllReduceAttnRes(
-                        group=self.group,
-                        device=self.device,
-                        rank=self.rank,
-                        world_size=self.world_size,
-                        hidden=hidden,
-                        link=self._cell["link"],
-                    )
-                for m in sorted({m for m, _ in decode}):
-                    dec.rows(m, eps)
-            if prefill_nvbs:
-                pf = self._prefill.get(hidden)
-                if pf is None:
-                    pf = self._prefill[hidden] = FlyQuickAllReduceAttnResPrefill(
-                        self.group,
-                        self.device,
-                        self.rank,
-                        max_tokens * hidden,
-                        world=self.world_size,
-                        data_mem=cfg["data_mem"],
-                    )
+        # 2. the engines, in steps that each end in an agreement every rank joins: a rank that fails in a local
+        # step tells its peers there instead of leaving them waiting in the next collective
+        #   a. local: the decode object and its kernel specs
+        #   b. collectives (each votes its own setup failure and raises on every rank together): the decode
+        #      engines, then the prefill heaps
+        #   c. local: every launch compiled without running it
+        state = {"dec": self._decode.get(hidden), "pf": self._prefill.get(hidden)}
+
+        def decode_specs():
+            if state["dec"] is None:
+                state["dec"] = self._decode[hidden] = OneShotAllReduceAttnRes(
+                    group=self.group,
+                    device=self.device,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    hidden=hidden,
+                    link=self._cell["link"],
+                )
+            state["dec"].specs()
+
+        def prefill_heaps():
+            if state["pf"] is None:
+                state["pf"] = self._prefill[hidden] = FlyQuickAllReduceAttnResPrefill(
+                    self.group,
+                    self.device,
+                    self.rank,
+                    max_tokens * hidden,
+                    world=self.world_size,
+                    data_mem=cfg["data_mem"],
+                )
+
+        def compile_all():
             for m, nvb in decode:
-                dec.compile_only(m, nvb, eps)
+                state["dec"].compile_only(m, nvb, eps)
             for nvb in prefill_nvbs:
-                pf.compile_only(hidden, nvb, *self._pf_launch(cfg, eps))
-        except Exception:
-            logger.warning(
-                "%s: could not build or compile hidden=%d.",
-                self._tag,
-                hidden,
-                exc_info=True,
-            )
-            ok = False
-        if not all_ranks_agree(ok, self.group):
-            self._close_width(hidden)
-            return self._fail(key, ok)
+                state["pf"].compile_only(hidden, nvb, *self._pf_launch(cfg, eps))
+
+        steps = []
+        if decode:
+            steps += [("decode kernels", decode_specs)]
+            steps += [("decode engines", lambda: state["dec"].engines())]
+        if prefill_nvbs:
+            steps += [("prefill heaps", prefill_heaps)]
+        steps += [("compile", compile_all)]
+        for what, fn in steps:
+            if not self._step(key, what, fn):
+                return False
+        dec, pf = state["dec"], state["pf"]
         # 3. every rank compiled everything: one call per launch on zeros keeps
         # the handles, so calls inside a capture only launch. The zeros are
         # allocated first and agreed on, so no rank fails between the peers'
@@ -1086,8 +1090,7 @@ class FlyDSLAllReduceAttnRes:
             )
             ok = False
         if not all_ranks_agree(ok, self.group):
-            self._close_width(hidden)
-            return self._fail(key, ok)
+            return self._abort(key, ok)
         for m, nvb, z in dec_zeros:
             dec.warm(m, nvb, eps, z)
         for nvb, z in pf_zeros:
@@ -1109,6 +1112,30 @@ class FlyDSLAllReduceAttnRes:
             cfg["wpe"],
         )
 
+    def _step(self, key, what, fn) -> bool:
+        """Run one local step or self-voting collective of _prepare, then agree on it; False (and the width's
+        new engines released) if it failed on any rank."""
+        ok = True
+        try:
+            fn()
+        except Exception:
+            logger.warning(
+                "%s: %s failed for hidden=%d.", self._tag, what, key[0], exc_info=True
+            )
+            ok = False
+        if all_ranks_agree(ok, self.group):
+            return True
+        return self._abort(key, ok)
+
+    def _abort(self, key, ok_here) -> bool:
+        """A failed _prepare of key: release the width's engines unless another eps of the width is ready and
+        serving (it shares them; the failed key only added local compiled launches), then decline key.
+        """
+        hidden = key[0]
+        if not any(k[0] == hidden for k in self._ready):
+            self._close_width(hidden)
+        return self._fail(key, ok_here)
+
     def _fail(self, key, ok_here) -> bool:
         self._failed.add(key)
         logger.warning(
@@ -1121,7 +1148,8 @@ class FlyDSLAllReduceAttnRes:
         return False
 
     def _close_width(self, hidden):
-        """Release a width's engines on every rank (all of them are here)."""
+        """Release a width's engines on every rank (all of them are here). Every eps of the width leaves _ready."""
+        self._ready = {k for k in self._ready if k[0] != hidden}
         for engines in (self._decode, self._prefill):
             eng = engines.pop(hidden, None)
             if eng is not None:

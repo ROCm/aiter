@@ -890,8 +890,8 @@ class OneShotAllReduceAttnRes:
 
     It fuses up to ``max_fused_tokens`` tokens (and 1 <= nvb <= 8, H = 1024 x a supported split, gfx950); elsewhere it
     returns None and the caller runs its own all-reduce and read. ``fuses()`` gives the same answer without a call.
-    One engine (an IPC inbox: a collective) per nvb, all created by ``rows`` (every rank, outside graph capture, as
-    the warm-up pass does); ``compile_only`` then only compiles (local, so a failing rank can tell its peers before
+    One engine (an IPC inbox: a collective) per nvb: ``specs`` builds the kernels (local), then ``engines`` creates
+    them (every rank, outside graph capture, as the warm-up pass does); ``compile_only`` then only compiles (local, so a failing rank can tell its peers before
     any of them waits in the kernel).
     """
 
@@ -928,6 +928,7 @@ class OneShotAllReduceAttnRes:
         self.split = self.hidden // (_ATTN_RES_BLOCK * 8)
         # gfx950-only instructions in the epilogue (permlane swaps, 16x16x32 bf16 MFMA)
         self._fused_arch = get_gfx_runtime() == "gfx950"
+        self._specs = {}  # nvb -> kernel spec
         self._eng = {}  # nvb -> (engine, spec)
 
     def fuses(self, num_tokens, nvb):
@@ -940,13 +941,10 @@ class OneShotAllReduceAttnRes:
             and self.split in SUPPORTED_SPLITS
         )
 
-    def _engine(self, nvb):
-        if (got := self._eng.get(nvb)) is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"OneShotAllReduceAttnRes: nvb={nvb} was not warmed up before graph capture"
-                )
-            spec = make_one_shot_allreduce_kernel(
+    def _spec(self, nvb):
+        """nvb's kernel spec (local: no collective)."""
+        if (spec := self._specs.get(nvb)) is None:
+            spec = self._specs[nvb] = make_one_shot_allreduce_kernel(
                 world_size=self.world_size,
                 atoms=1,
                 grid=self.max_fused_tokens * self.split,
@@ -959,6 +957,15 @@ class OneShotAllReduceAttnRes:
                 split=self.split,
                 nvb=nvb,
             )
+        return spec
+
+    def _engine(self, nvb):
+        if (got := self._eng.get(nvb)) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"OneShotAllReduceAttnRes: nvb={nvb} was not warmed up before graph capture"
+                )
+            spec = self._spec(nvb)
             with torch.cuda.device(self._device_index):
                 eng = _StEngine(
                     spec=spec,
@@ -1001,22 +1008,24 @@ class OneShotAllReduceAttnRes:
             Stream(torch.cuda.current_stream(self._device_index)),
         )
 
-    def rows(self, m, eps=(1e-6, 1e-6)):
-        """Create the engines for every nvb (collectives, once). Kept under the old per-M decode op's name, which
-        its callers use for the collective setup step."""
-        if not 1 <= int(m) <= self.max_fused_tokens:
-            raise ValueError(
-                f"OneShotAllReduceAttnRes: M={m} outside [1, {self.max_fused_tokens}]"
-            )
+    def specs(self):
+        """Build the kernel spec of every nvb (local: a failing rank can tell its peers before any collective)."""
+        for nvb in range(1, ATTN_RES_MAX_NVB + 1):
+            self._spec(nvb)
+        return self
+
+    def engines(self):
+        """Create the engine of every nvb (collectives, once, after ``specs`` on every rank). Each engine votes
+        its own setup failure, so it raises on every rank together."""
         for nvb in range(1, ATTN_RES_MAX_NVB + 1):
             self._engine(nvb)
         return self
 
     def compile_only(self, m, nvb, eps=(1e-6, 1e-6)):
-        """Compile and load nvb's launch without launching (after ``rows``: local, no collective)."""
+        """Compile and load nvb's launch without launching (after ``engines``: local, no collective)."""
         if nvb not in self._eng:
             raise RuntimeError(
-                f"OneShotAllReduceAttnRes: rows() first, nvb={nvb} has no engine"
+                f"OneShotAllReduceAttnRes: engines() first, nvb={nvb} has no engine"
             )
         eng, _ = self._eng[nvb]
         p = int(eng._xchg)

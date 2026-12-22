@@ -308,6 +308,7 @@ def _worker(rank, world, init_method, hidden=H):
             raise RuntimeError("injected failure on rank 1")
 
         for what, owner, name in (
+            ("kernel build (local, before the engines' collectives)", dec_cls, "_spec"),
             ("compile", dec_cls, "compile_only"),
             ("IPC allocation", IpcSymmetricHeap, "create_tensor"),
         ):
@@ -336,6 +337,39 @@ def _worker(rank, world, init_method, hidden=H):
                     declined,
                 )
             )
+        # A second eps pair of a width failing on rank 1 must not release the engines the first pair is serving:
+        # the first pair stays ready and correct (decode and prefill).
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        backend = FlyDSLAllReduceAttnRes(group=group, device=dev)
+        primed_a = backend.prime(H)
+        orig = dec_cls.compile_only
+        if rank == 1:
+            dec_cls.compile_only = boom
+        try:
+            primed_b = backend.prime(H, 1e-5, 1e-5)
+        finally:
+            dec_cls.compile_only = orig
+        for m, nvb in ((8, 8), (2048, 8)):
+            tag = (
+                f"hidden={H} eps B fails on rank 1, eps A still serves M={m} nvb={nvb}"
+            )
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            s = fresh(m, inp, residual, bank)
+            if not (primed_a and not primed_b and backend.ready(H)):
+                rows.append(
+                    (tag + f": primed A {primed_a} B {primed_b}", 0.0, False, False)
+                )
+                continue
+            got = backend.run(inp, residual, bank, nvb, cw, ow, 1e-6, 1e-6)
+            torch.cuda.synchronize()
+            ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+            e_out = (got[0].double() - ref_out).abs().max().item()
+            exact = torch.equal(got[1], ref_prefix)
+            rows.append((tag, e_out, exact, e_out <= TOL and exact))
+        backend.close()
     # Under CUDA graph capture the policy keeps the separate path from 9 to 2047 tokens (only GPU time counts there):
     # a decode batch of 64 requests captured into a graph gets None, while the same call eagerly fuses.
     m, nvb = 64, 8
