@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Correctness of the fused all-reduce + AttnRes read on one node: the decode kernel (FlyQuickAllReduceAttnResDecode) directly, and
+"""Correctness of the fused all-reduce + AttnRes read on one node: the decode op (OneShotAllReduceAttnRes: the one-shot all-reduce with the AttnRes epilogue) directly, and
 both kernels through the entry point CustomAllreduce.fused_allreduce_attn_res and its policy.
 
 The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns None and the caller keeps its own
@@ -75,10 +75,10 @@ def _worker(rank, world, init_method, hidden=H):
     from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
     from aiter.jit.utils.chip_info import get_gfx
     from aiter.ops.flydsl import allreduce_policy as policy
-    from aiter.ops.flydsl.fused_ar_attn_res import (
-        FUSED_MAX_TOKENS,
-        FlyQuickAllReduceAttnResDecode,
+    from aiter.ops.flydsl.one_shot_allreduce import (
+        ATTN_RES_MAX_TOKENS as FUSED_MAX_TOKENS,
     )
+    from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduceAttnRes
 
     def policy_fuses(place, m, nvb):
         return policy.fused_attn_res_takes(
@@ -93,7 +93,7 @@ def _worker(rank, world, init_method, hidden=H):
         )
 
     ca = CustomAllreduce(group, dev)
-    op = FlyQuickAllReduceAttnResDecode(
+    op = OneShotAllReduceAttnRes(
         group=group,
         device=dev,
         rank=rank,
@@ -299,14 +299,16 @@ def _worker(rank, world, init_method, hidden=H):
         from aiter.dist.device_communicators.flydsl_backends import (
             FlyDSLAllReduceAttnRes,
         )
-        from aiter.ops.flydsl import fused_ar_attn_res as dec_mod
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
+        from aiter.ops.flydsl.one_shot_allreduce import (
+            OneShotAllReduceAttnRes as dec_cls,
+        )
 
         def boom(*a, **k):
             raise RuntimeError("injected failure on rank 1")
 
         for what, owner, name in (
-            ("compile", dec_mod._FusedRows, "compile_only"),
+            ("compile", dec_cls, "compile_only"),
             ("IPC allocation", IpcSymmetricHeap, "create_tensor"),
         ):
             torch.cuda.synchronize()

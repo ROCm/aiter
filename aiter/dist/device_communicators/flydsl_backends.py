@@ -796,7 +796,7 @@ class FlyDSLAllReduceRMSNorm:
 
 class FlyDSLAllReduceAttnRes:
     """FlyDSL all-reduce with the attention-residual (AttnRes) read fused on:
-    ``FlyQuickAllReduceAttnResDecode`` up to ``FUSED_MAX_TOKENS`` tokens,
+    ``OneShotAllReduceAttnRes`` up to ``FUSED_MAX_TOKENS`` tokens,
     ``FlyQuickAllReduceAttnResPrefill`` above, where the measured policy
     (``allreduce_policy.fused_attn_res_takes``) says it pays.
 
@@ -941,9 +941,9 @@ class FlyDSLAllReduceAttnRes:
 
     @staticmethod
     def _decode_max():
-        from aiter.ops.flydsl.fused_ar_attn_res import FUSED_MAX_TOKENS
+        from aiter.ops.flydsl.one_shot_allreduce import ATTN_RES_MAX_TOKENS
 
-        return FUSED_MAX_TOKENS
+        return ATTN_RES_MAX_TOKENS
 
     def prime(
         self, hidden: int, score_eps: float = 1e-6, out_eps: float = 1e-6
@@ -958,7 +958,9 @@ class FlyDSLAllReduceAttnRes:
         """What _prepare builds for *hidden*, from the policy alone: the decode
         (m, nvb) launches, the prefill launch config, its nvbs and the largest
         prefill it takes. None when no rule fuses this width."""
-        from aiter.ops.flydsl.fused_ar_attn_res import MAX_NVB
+        from aiter.ops.flydsl.one_shot_allreduce import (
+            ATTN_RES_MAX_NVB as MAX_NVB,
+        )
 
         top = fly_policy.fused_attn_res_max_tokens(hidden=hidden, **self._cell)
         if top <= 0 or hidden % 512:
@@ -1004,11 +1006,11 @@ class FlyDSLAllReduceAttnRes:
         # 1. local: the plan and the imports, agreed before any collective
         ok, plan = True, None
         try:
-            from aiter.ops.flydsl.fused_ar_attn_res import (
-                FlyQuickAllReduceAttnResDecode,
-            )
             from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
                 FlyQuickAllReduceAttnResPrefill,
+            )
+            from aiter.ops.flydsl.one_shot_allreduce import (
+                OneShotAllReduceAttnRes,
             )
 
             plan = self._plan(hidden)
@@ -1031,12 +1033,13 @@ class FlyDSLAllReduceAttnRes:
             if decode:
                 dec = self._decode.get(hidden)
                 if dec is None:
-                    dec = self._decode[hidden] = FlyQuickAllReduceAttnResDecode(
+                    dec = self._decode[hidden] = OneShotAllReduceAttnRes(
                         group=self.group,
                         device=self.device,
                         rank=self.rank,
                         world_size=self.world_size,
                         hidden=hidden,
+                        link=self._cell["link"],
                     )
                 for m in sorted({m for m, _ in decode}):
                     dec.rows(m, eps)

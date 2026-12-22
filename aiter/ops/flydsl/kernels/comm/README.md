@@ -493,11 +493,12 @@ adds it to the residual and runs the attention-residual (AttnRes) read of the re
 caller then runs its own all-reduce and read. The point of the fusion: the read needs the summed row the all-reduce
 has just written, so fused it stays on chip instead of a second pass over HBM.
 
-- **Decode, up to 8 tokens** (`fused_ar_attn_res.py` here, host class `FlyQuickAllReduceAttnResDecode` in
-  `aiter/ops/flydsl/fused_ar_attn_res.py`). The all-reduce is the Lamport one-shot of `one_shot_allreduce.py`: every
-  rank pushes its 16 B atoms to every peer and sums the received ones in rank order. A row is split over 8
-  workgroups, placed by XCD, and the read runs in the same kernel: the scores of the nvb + 1 candidates come from their
-  Gram matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
+- **Decode, up to 8 tokens**: the one-shot all-reduce of `one_shot_allreduce.py` with the AttnRes epilogue
+  (`one_shot_allreduce_attn_res.py` here, the exchange and finish in `attn_res_read.py`; host class
+  `OneShotAllReduceAttnRes` in `aiter/ops/flydsl/one_shot_allreduce.py`, beside the RMSNorm fusion). Every rank pushes
+  its 16 B atoms to every peer and sums the received ones in rank order; a row is split over H / 1024 workgroups
+  (a split build), and each runs the read on its slice: the scores of the nvb + 1 candidates come from their Gram
+  matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
   between its workgroups as epoch-tagged words instead of through a grid barrier.
 - **Prefill, above 8 tokens** (`fused_ar_attn_res_prefill.py` with the flag layout in `fused_attn_res_layout.py` here, host classes
   `FlyQuickAllReduceAttnResPrefill` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage

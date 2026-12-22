@@ -225,7 +225,7 @@ def make_one_shot_allreduce_kernel(
 
     if fusion == "none":
         epilogue = _PlainEpilogue(block=block, atoms=atoms)
-    elif fusion == "attn_res":  # research prototype
+    elif fusion == "attn_res":
         from .one_shot_allreduce_attn_res import OneShotAttnResEpilogue
 
         epilogue = OneShotAttnResEpilogue(
@@ -292,6 +292,10 @@ def make_one_shot_allreduce_kernel(
         w_ptr: fx.Int64,
         eps: fx.Float32,
         xchg_ptr: fx.Int64,
+        ext0: fx.Int64,
+        ext1: fx.Int64,
+        ext2: fx.Int64,
+        ext3: fx.Int64,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         bid = fx.Int32(gpu.block_id("x"))
@@ -342,6 +346,7 @@ def make_one_shot_allreduce_kernel(
             wrap=_wrap,
             out_ptr=out_ptr,
             nbytes=nbytes,
+            ext=(ext0, ext1, ext2, ext3),
         )
         # Bare names, not ``ep.<hook>(...)``: the rewriter takes a method call
         # inside a runtime loop or branch as a possible mutation of its base
@@ -515,8 +520,11 @@ def make_one_shot_allreduce_kernel(
         # first tile, and its input is read before the colour: the two loads are
         # then in flight together rather than one after the other.
         first_atoms = _load_tile(bid)
-        # the colour before the epilogue's prefetch: the push waits on it, and loads retire in order, so behind the
-        # prefetch it would hold the push until every prefetched load landed (EXPERIMENT, attn_res epilogue branch)
+        # The colour before the epilogue's prefetch: the push waits on it, and
+        # vector loads retire in order, so behind the prefetch it would hold the
+        # push until every prefetched load had landed (the AttnRes epilogue
+        # prefetches nvb bank rows; measured 0.3-0.7 us of decode). The plain
+        # build's prefetch is empty, so its order does not change.
         color = _load_color()
         first_x = _prefetch(bid)
         state = ep.init_state(color)
@@ -563,6 +571,10 @@ def make_one_shot_allreduce_kernel(
         w_ptr: fx.Int64,
         eps: fx.Float32,
         xchg_ptr: fx.Int64,
+        ext0: fx.Int64,
+        ext1: fx.Int64,
+        ext2: fx.Int64,
+        ext3: fx.Int64,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         one_shot_allreduce(
@@ -579,6 +591,10 @@ def make_one_shot_allreduce_kernel(
             w_ptr,
             eps,
             xchg_ptr,
+            ext0,
+            ext1,
+            ext2,
+            ext3,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(grid=(grid_x, 1, 1), block=(block, 1, 1), stream=stream)
 

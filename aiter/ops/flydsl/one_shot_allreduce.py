@@ -85,6 +85,11 @@ def resolve_fused_oneshot_max_bytes(
     return 0 if window is None else window.inclusive_range()[1]
 
 
+# The schedule's four extra epilogue operands (ext0..ext3): zero for the plain and RMSNorm builds, which never read
+# them; the AttnRes epilogue takes the bank, ow and the bank strides there.
+_NO_EXT = (Int64(0), Int64(0), Int64(0), Int64(0))
+
+
 class OneShotAllReduce:
     """IPC inbox + launch wrapper for ``one_shot_allreduce``.
 
@@ -240,6 +245,7 @@ class OneShotAllReduce:
             Int64(0),
             Float32(0.0),
             Int64(0),
+            *_NO_EXT,
             stream,
         )
 
@@ -713,6 +719,7 @@ class OneShotAllReduceRMSNorm:
             Int64(w_ptr),
             Float32(float(eps)),
             Int64(int(eng._xchg)),
+            *_NO_EXT,
             stream,
         )
 
@@ -864,3 +871,232 @@ class OneShotAllReduceRMSNorm:
         except Exception:  # noqa: BLE001
             # Destructors must not raise, especially during interpreter shutdown.
             return
+
+
+# The decode AttnRes read fused into the one-shot all-reduce (Kimi-K3): up to this many tokens, up to this many blocks.
+ATTN_RES_MAX_TOKENS = 8
+ATTN_RES_MAX_NVB = 8
+_ATTN_RES_BLOCK = 128  # threads per workgroup; one 8-element atom per thread, so a tile is 1024 elements
+
+
+class OneShotAllReduceAttnRes:
+    """The decode all-reduce of a TP group followed by the attention-residual read, as one one-shot launch with the
+    AttnRes epilogue (``kernels/comm/one_shot_allreduce_attn_res.py``).
+
+    ``__call__(inp, residual, bank, nvb, cw, ow)`` takes this rank's partial ``inp`` [M, H] bf16, the running
+    residual [M, H] bf16, the blocks ``bank`` [M, NB, H] bf16 (rows ``0..nvb`` valid), and the fp32 [H] score weight
+    ``cw`` and output-norm weight ``ow``. It returns ``(out, prefix)``: the normed read and the new residual
+    ``residual + all_reduce(inp)``. Each token row is split over ``H / 1024`` workgroups (a split build).
+
+    It fuses up to ``max_fused_tokens`` tokens (and 1 <= nvb <= 8, H = 1024 x a supported split, gfx950); elsewhere it
+    returns None and the caller runs its own all-reduce and read. ``fuses()`` gives the same answer without a call.
+    One engine (an IPC inbox: a collective) per nvb, all created by ``rows`` (every rank, outside graph capture, as
+    the warm-up pass does); ``compile_only`` then only compiles (local, so a failing rank can tell its peers before
+    any of them waits in the kernel).
+    """
+
+    def __init__(
+        self,
+        *,
+        group,
+        device,
+        rank,
+        world_size,
+        hidden,
+        inbox_memory="auto",
+        link=None,
+        max_fused_tokens=ATTN_RES_MAX_TOKENS,
+    ):
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if not 0 <= int(max_fused_tokens) <= ATTN_RES_MAX_TOKENS:
+            raise ValueError(
+                f"OneShotAllReduceAttnRes: max_fused_tokens must be in [0, {ATTN_RES_MAX_TOKENS}], "
+                f"got {max_fused_tokens}"
+            )
+        self.group, self.device = group, device
+        self.rank, self.world_size, self.hidden = (
+            int(rank),
+            int(world_size),
+            int(hidden),
+        )
+        self.max_fused_tokens = int(max_fused_tokens)
+        self._device_index = _cuda_index(device, owner="OneShotAllReduceAttnRes")
+        self.inbox_flags, self.inbox_memory = resolve_inbox_flags(
+            inbox_memory, self.world_size, resolve_link(link)
+        )
+        self.split = self.hidden // (_ATTN_RES_BLOCK * 8)
+        # gfx950-only instructions in the epilogue (permlane swaps, 16x16x32 bf16 MFMA)
+        self._fused_arch = get_gfx_runtime() == "gfx950"
+        self._eng = {}  # nvb -> (engine, spec)
+
+    def fuses(self, num_tokens, nvb):
+        """Whether a call with these shapes runs the fused kernel (the same answer on every rank)."""
+        return (
+            self._fused_arch
+            and 1 <= num_tokens <= self.max_fused_tokens
+            and 1 <= nvb <= ATTN_RES_MAX_NVB
+            and self.hidden == self.split * _ATTN_RES_BLOCK * 8
+            and self.split in SUPPORTED_SPLITS
+        )
+
+    def _engine(self, nvb):
+        if (got := self._eng.get(nvb)) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"OneShotAllReduceAttnRes: nvb={nvb} was not warmed up before graph capture"
+                )
+            spec = make_one_shot_allreduce_kernel(
+                world_size=self.world_size,
+                atoms=1,
+                grid=self.max_fused_tokens * self.split,
+                inbox_memory=self.inbox_memory,
+                fanout="peer",
+                rank=self.rank,
+                block=_ATTN_RES_BLOCK,
+                fusion="attn_res",
+                hidden=self.hidden,
+                split=self.split,
+                nvb=nvb,
+            )
+            with torch.cuda.device(self._device_index):
+                eng = _StEngine(
+                    spec=spec,
+                    group=self.group,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    inbox_flags=self.inbox_flags,
+                )
+            got = self._eng[nvb] = (eng, spec)
+        return got
+
+    def _args(
+        self, eng, m, inp, out, prefix, residual, bank, bank_strides, cw, ow, eps
+    ):
+        score_eps, out_eps = (float(e) for e in eps)
+        tiles = m * self.split
+        out_eps_bits = (
+            int(torch.tensor([out_eps], dtype=torch.float32).view(torch.int32).item())
+            & 0xFFFFFFFF
+        )
+        stride_t, stride_b = bank_strides
+        return (
+            Int32(self.rank),
+            Int64(m * self.hidden * 2),
+            Int32(tiles),
+            Int64(inp),
+            Int64(out),
+            Int64(int(eng._gpu_peer_ptrs)),
+            Int64(int(eng._colors)),
+            Int32(tiles),  # one tile per workgroup
+            Int64(residual),
+            Int64(prefix),
+            Int64(cw),
+            Float32(score_eps),
+            Int64(int(eng._xchg)),
+            Int64(ow),
+            Int64(bank),
+            Int64((int(stride_t) << 32) | int(stride_b)),
+            Int64(out_eps_bits),
+            Stream(torch.cuda.current_stream(self._device_index)),
+        )
+
+    def rows(self, m, eps=(1e-6, 1e-6)):
+        """Create the engines for every nvb (collectives, once). Kept under the old per-M decode op's name, which
+        its callers use for the collective setup step."""
+        if not 1 <= int(m) <= self.max_fused_tokens:
+            raise ValueError(
+                f"OneShotAllReduceAttnRes: M={m} outside [1, {self.max_fused_tokens}]"
+            )
+        for nvb in range(1, ATTN_RES_MAX_NVB + 1):
+            self._engine(nvb)
+        return self
+
+    def compile_only(self, m, nvb, eps=(1e-6, 1e-6)):
+        """Compile and load nvb's launch without launching (after ``rows``: local, no collective)."""
+        if nvb not in self._eng:
+            raise RuntimeError(
+                f"OneShotAllReduceAttnRes: rows() first, nvb={nvb} has no engine"
+            )
+        eng, _ = self._eng[nvb]
+        p = int(eng._xchg)
+        with torch.cuda.device(self._device_index):
+            preload_launcher(
+                eng.launch, *self._args(eng, m, p, p, p, p, p, (0, 0), p, p, eps)
+            )
+
+    def zeros(self, m, nvb):
+        """The inputs of warm(m, nvb): inp / residual, bank and the weights, all zeros."""
+        h = self.hidden
+        z = torch.zeros((m, h), dtype=torch.bfloat16, device=self.device)
+        bank = torch.zeros((m, nvb, h), dtype=torch.bfloat16, device=self.device)
+        w = torch.zeros(h, dtype=torch.float32, device=self.device)
+        return z, bank, w
+
+    def warm(self, m, nvb, eps=(1e-6, 1e-6), zeros=None):
+        """One call on zeros at (m, nvb, eps), after compile_only on every rank. A collective, like every call."""
+        z, bank, w = self.zeros(m, nvb) if zeros is None else zeros
+        self(z, z, bank, nvb, w, w, *eps)
+
+    def __call__(self, inp, residual, bank, nvb, cw, ow, score_eps=1e-6, out_eps=1e-6):
+        m = inp.shape[0]
+        if not self.fuses(m, nvb):
+            return None
+        self._check(inp, residual, bank, nvb, cw, ow)
+        eng, _ = self._engine(nvb)
+        out2 = torch.empty((2, m, self.hidden), dtype=inp.dtype, device=inp.device)
+        args = self._args(
+            eng,
+            m,
+            inp.data_ptr(),
+            out2[0].data_ptr(),
+            out2[1].data_ptr(),
+            residual.data_ptr(),
+            bank.data_ptr(),
+            (bank.stride(0), bank.stride(1)),
+            cw.data_ptr(),
+            ow.data_ptr(),
+            (score_eps, out_eps),
+        )
+        with torch.cuda.device(self._device_index):
+            _run_compiled(eng.launch, *args)
+        return out2[0], out2[1]
+
+    def _check(self, inp, residual, bank, nvb, cw, ow):
+        """Host-only metadata checks (graph-safe): the kernel takes raw pointers, so a wrong dtype, layout or
+        device would read garbage without an error."""
+        m, h = inp.shape[0], self.hidden
+        bf16, f32 = torch.bfloat16, torch.float32
+        for name, t, dtype, shape in (
+            ("inp", inp, bf16, (m, h)),
+            ("residual", residual, bf16, (m, h)),
+            ("cw", cw, f32, (h,)),
+            ("ow", ow, f32, (h,)),
+        ):
+            if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"OneShotAllReduceAttnRes: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
+                )
+            if t.device != inp.device:
+                raise ValueError(
+                    f"OneShotAllReduceAttnRes: {name} is on {t.device}, inp on {inp.device}"
+                )
+        if (
+            bank.dtype != bf16
+            or bank.dim() != 3
+            or bank.shape[0] < m
+            or bank.shape[1] < nvb
+            or bank.shape[2] != h
+            or bank.stride(2) != 1
+            or bank.device != inp.device
+        ):
+            raise ValueError(
+                f"OneShotAllReduceAttnRes: bank must be bf16 [>= {m}, >= {nvb}, {h}] with unit stride on H and on "
+                f"{inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
+            )
+
+    def close(self):
+        for eng, _ in self._eng.values():
+            eng.close()
+        self._eng.clear()

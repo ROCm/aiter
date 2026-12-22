@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: MIT
-"""RESEARCH PROTOTYPE (branch attn_res_oneshot_epilogue_SILOTIGER-1277, not for merge): the Kimi-K3 decode
-AttnRes read as an epilogue of the one-shot all-reduce schedule (Ville's review of #7157, item 2).
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Kimi-K3 decode: the AttnRes read as an epilogue of the one-shot all-reduce schedule (one_shot_allreduce.py).
 
 The schedule hands each workgroup the fp32 sum S of its tile -- a 1/split slice of one token row (split build) --
 and this epilogue does, per slice:
 
     prefix  = bf16(residual + bf16(S))                     -> residual_out
     B_k     = bank[t, k] (k < nvb), B_nvb = prefix          (the candidates, one 8-element atom per thread)
-    partials: dot_k = sum B_k * cw, G_ij = sum B_i * B_j    (NV = N + N(N+1)/2 values, N = nvb + 1)
+    partials: dot_k = sum B_k * cw, G_ij = sum B_i * B_j    (on the matrix core)
 
-then sums the partials over the workgroup (wave DPP sums + LDS), exchanges them with the row's other split - 1
-workgroups as epoch-tagged fp32 words (the decode kernel's exchange; the one-shot's _xchg_join carries one
-non-negative fixed-point value, these are 54 signed values at nvb 8), and finishes the read:
+then exchanges the partials with the row's other split - 1 workgroups as epoch-tagged fp32 words (attn_res_read.py;
+the schedule's _xchg_join carries one non-negative fixed-point value, these are up to 54 signed values) and
+finishes the read:
 
-    score_k = dot_k * rsqrt(G_kk / H + eps), w = softmax(score), mix = sum_k w_k B_k,
-    out     = bf16(mix * rsqrt(w^T G w / H + eps) * ow)
+    score_k = dot_k * rsqrt(G_kk / H + score_eps), w = softmax(score), mix = sum_k w_k B_k,
+    out     = bf16(mix * rsqrt(w^T G w / H + out_eps) * ow)
 
-Operands (the schedule has one kernel signature for every build): ``res_out_ptr`` carries the bank pointer (it changes
-per call, also inside a graph capture), the prefix goes to ``out_ptr + nbytes`` (out is [2, M, H]: out, prefix), and
-a parameter block at ``w_ptr`` holds [cw_ptr, ow_ptr, unused, bank_stride_t, bank_stride_b] as i64 words (stable per
-layer, written once outside capture). One tile per workgroup and launch (the host
-launches grid = tokens * split); geometry split 7, block 128, 1 atom per thread at H 7168.
+Operands: residual in ``res_in_ptr``, the prefix out to ``res_out_ptr``, cw (fp32 [H]) at ``w_ptr``, score_eps in
+``eps``, and the schedule's extra operands: ``ext0`` ow (fp32 [H]), ``ext1`` the bank (bf16 [M, NB, H]), ``ext2`` the
+bank's strides in elements (token stride << 32 | block stride), ``ext3`` out_eps as fp32 bits. One tile per workgroup:
+the host launches tokens * split workgroups. Geometry at H 7168: split 7, block 128, one atom per thread.
 """
 
 import flydsl.compiler as flyc
@@ -31,7 +30,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
-from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
+from aiter.ops.flydsl.kernels.comm.attn_res_read import (
     _any_missing,
     _finish,
     _finish_idx,
@@ -46,20 +45,14 @@ from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
 from aiter.ops.flydsl.kernels.comm.transport import (
     _buffer_load,
     _buffer_ptr,
-    _global_ptr,
     _to_sgpr_i64,
     atom_bf16_to_f32,
     atom_f32_to_bf16,
 )
 
 WAVE = 64
-MAX_ROWS = 64  # prototype token cap of the exchange slots
 ATOM_ELEMS = 8
 ATOM_I32 = 4
-
-
-def pairs(n_cand):
-    return [(i, j) for i in range(n_cand) for j in range(i, n_cand)]
 
 
 @flyc.jit
@@ -77,7 +70,7 @@ class OneShotAttnResEpilogue:
 
     def __init__(self, *, hidden, nvb, split, atoms, block, grid, n_colors):
         if atoms != 1:
-            raise ValueError("prototype: one atom per thread")
+            raise ValueError("the AttnRes epilogue takes one atom per thread")
         if hidden % (split * block * ATOM_ELEMS):
             raise ValueError(
                 f"hidden {hidden} is not split {split} x block {block} x 8"
@@ -99,9 +92,9 @@ class OneShotAttnResEpilogue:
         self.slice = self.hidden // self.split
         # the schedule views (M, hidden) as (M*split, hidden/split)
         self.row_stride_i32 = self.slice // 2
-        # one epoch-tagged NV-word slot per (row, part) and its mirror; rows up to the grid's token count
-        # a workgroup may take several tiles (grid below tokens * split), so size the slots by the token cap
-        self.max_rows = max(self.grid // self.split, MAX_ROWS)
+        # one epoch-tagged NV-word slot per (row, part) and its mirror; one tile per workgroup, so at most
+        # grid / split rows
+        self.max_rows = self.grid // self.split
         self.xchg_bytes = self.max_rows * 2 * self.split * self.nv * 8
         self.ncol = (
             self.n_cand + 2
@@ -143,8 +136,7 @@ class OneShotAttnResEpilogue:
         eps,
         xchg_ptr,
         wrap,
-        out_ptr,
-        nbytes,
+        ext,
         **_unused,
     ):
         return _BoundAttnRes(
@@ -153,11 +145,11 @@ class OneShotAttnResEpilogue:
             io=io,
             out_buf=out_buf,
             res_in_ptr=res_in_ptr,
-            pre_ptr=fx.Int64(out_ptr) + fx.Int64(nbytes),
-            bank_ptr=res_out_ptr,
-            w_ptr=w_ptr,
+            pre_ptr=res_out_ptr,
+            cw_ptr=w_ptr,
             eps=eps,
             xchg_ptr=xchg_ptr,
+            ext=ext,
         )
 
 
@@ -171,10 +163,10 @@ class _BoundAttnRes:
         out_buf,
         res_in_ptr,
         pre_ptr,
-        bank_ptr,
-        w_ptr,
+        cw_ptr,
         eps,
         xchg_ptr,
+        ext,
     ):
         self.epi = epi
         self.tid = tid
@@ -184,12 +176,17 @@ class _BoundAttnRes:
         self.xchg_ptr = xchg_ptr
         self.res_in_buf = io.operand(res_in_ptr)
         self.res_out_buf = io.operand(pre_ptr)
-        prm = _global_ptr(fx.Int64(w_ptr), T.i64, 8)
-        self.cw_ptr = fx.Int64(fx.generic_load(prm, dtype=fx.Int64))
-        self.ow_ptr = fx.Int64(fx.generic_load(prm + fx.Int64(1), dtype=fx.Int64))
+        ow_ptr, bank_ptr, strides, out_eps_bits = ext
+        self.cw_ptr = fx.Int64(cw_ptr)
+        self.ow_ptr = fx.Int64(ow_ptr)
         self.bank_ptr = fx.Int64(bank_ptr)
-        self.stride_t = fx.Int64(fx.generic_load(prm + fx.Int64(3), dtype=fx.Int64))
-        self.stride_b = fx.Int64(fx.generic_load(prm + fx.Int64(4), dtype=fx.Int64))
+        st = fx.Vector.from_elements([fx.Int64(strides)], fx.Int64).bitcast(fx.Int32)
+        self.stride_b = fx.Int64(st[0])  # low dword
+        self.stride_t = fx.Int64(st[1])  # high dword
+        oe = fx.Vector.from_elements([fx.Int64(out_eps_bits)], fx.Int64).bitcast(
+            fx.Int32
+        )
+        self.out_eps = fx.Vector.from_elements([oe[0]], fx.Int32).bitcast(fx.Float32)[0]
         sh = fx.SharedAllocator().allocate(epi._shared).peek()
         self.part = sh.part.ptr
         self.tot = sh.tot.ptr
@@ -364,7 +361,7 @@ class _BoundAttnRes:
             epi.perm,
             self.fin_idx,
             self.eps,
-            self.eps,
+            self.out_eps,
         )
         fgpu.barrier()
         # w_k already carries the output scale
