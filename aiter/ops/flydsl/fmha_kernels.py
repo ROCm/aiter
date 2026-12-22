@@ -28,7 +28,9 @@ for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py
   - Non-causal cross-attention with independent Q and KV sequence lengths.
 On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``;
 ``flydsl_flash_attn_varlen_func`` and ``flydsl_flash_attn_varlen_qkv_rope_fwd`` are
-the explicit gfx11 varlen and ViT entry points.
+the explicit gfx11 varlen and ViT entry points. Like the dense gfx11 op, they
+JIT-compile each new tile in the calling process. To warm up before graph
+capture, run the expected packed shapes and layouts once on the target device.
 """
 
 from __future__ import annotations
