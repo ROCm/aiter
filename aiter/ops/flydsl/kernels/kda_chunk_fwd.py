@@ -1893,9 +1893,10 @@ def compile_recurrence(
 
     Launch: ``(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, cu, co, T, scale,
     NBH, stream)``; token-major ``[B, T, H, *]`` inputs, gk fp32 log2 (only
-    each chunk's last row is read), Aqk fp32 or (``a_dtype``) the compact
-    intra's bf16 with its tiles above the diagonal unwritten: entries past the
-    diagonal then read as 0; ``h0`` / ``fs`` fp32 ``[N, H, V, K]``; with
+    each chunk's last row is read), Aqk fp32 or (``a_dtype``) bf16: the
+    training intra's (tiles above the diagonal written as 0) or the compact
+    intra's (those tiles unwritten; entries past the diagonal then read as
+    0); ``h0`` / ``fs`` fp32 ``[N, H, V, K]``; with
     ``cu`` / ``co`` the varlen ``cu_seqlens`` and K5 ``chunk_offsets`` (B = 1).
 
     ``rsolve`` takes the ``rsolve`` intra's outputs: ``w`` is

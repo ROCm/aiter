@@ -102,6 +102,7 @@ def compile_seg_rec(
     num_xcds: int = 8,
     varlen: bool = False,
     store_last: bool = True,
+    pin_prefetch: bool = False,
 ):
     """Segment recurrence (see the module docstring); dense ``[B, T, H, *]``.
 
@@ -117,6 +118,11 @@ def compile_seg_rec(
     and ``NBH`` = slots * H; rows ``[slot][h]``. Without ``store_last`` the
     last slot of each sequence (whose map only the final state needs) is
     skipped: its rows get the identity map.
+
+    ``pin_prefetch`` (the single-stage packed producer): a scheduling
+    barrier keeps the next tile's loads ahead of this chunk's MFMAs (the
+    compiler otherwise sinks them to the loop end, and the next iteration
+    opens on their full latency). Same products and order.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
@@ -472,6 +478,8 @@ def compile_seg_rec(
                 tile_store(tr, buf)
                 gpu.barrier()
                 nxt = tile_regs(chunk + 1)
+                if const_expr(pin_prefetch):
+                    rocdl.sched_barrier(0)
             a_u = buf + U_OFF + (col % bv * LT + l4 * 4) * 2
             uf = []
             for mt in range_constexpr(MT):
@@ -561,6 +569,10 @@ def compile_seg_rec(
             kg, w, u, gk, h0, hs, vn, a_out, b_out, seg_cu, seg_last, T, L, n_seg
         ).launch(grid=(NV, n_seg * NBH, 1), block=(NTH, 1, 1), stream=stream)
 
+    if pin_prefetch:
+        # The early tile loads lengthen their registers' lives: keep the
+        # unpinned kernel's two waves per SIMD (<= 256 registers).
+        launch.compile_hints["waves_per_eu"] = 2
     return launch
 
 
