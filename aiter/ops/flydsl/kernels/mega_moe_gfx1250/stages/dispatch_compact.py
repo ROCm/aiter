@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _preload_compiled, _run_compiled
+from ...tensor_shim import _preload_compiled, _run_compiled, preload_launches
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -504,7 +504,7 @@ class _CompactDispatch(_Dispatch):
                         tok_map=False,
                         quant_blocks=_QUANT_FUSE_BLOCKS,
                     )
-        self._precompile_s1f_plans()
+        self._precompile_plans()
         self._kernels = self._build_kernels()
         # Width in whatever recv_dtype counts: bytes on both quantizing wires.
         width = (
@@ -609,6 +609,26 @@ class _CompactDispatch(_Dispatch):
                     route_parallel=route_parallel,
                 )
             kernels[spec] = built[geom]
+        # The schedule picks a different dispatch for prefill. Its only
+        # runtime inputs are addresses, integers and a stream.
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
+
+        def preload():
+            with preload_launches():
+                for kernel in built.values():
+                    _run_compiled(
+                        kernel,
+                        arena.handle,
+                        *(0,) * 13,
+                        config.rank,
+                        1,
+                        fx.Stream(torch.cuda.current_stream()),
+                    )
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE dispatch", preload)
         return kernels
 
     def prepare_step(self, recv_token_bound: int | None) -> None:
@@ -832,32 +852,50 @@ class _CompactDispatch(_Dispatch):
         writes (``step_geometry``'s ``align_m``)."""
         return self.step_geometry(recv_token_bound).align_m
 
-    def _precompile_s1f_plans(self) -> None:
-        """Compile every stage-1 plan variant before serving.
-
-        With S1F on (the default) the plan is keyed by (align_m, slot, waves,
-        blocks, tok_map, fused quant), and waves/blocks follow the step's token
-        count, so eager steps (prefill, or any width the warmup never ran)
-        reached the JIT inside the serving loop (the first ~100 s of a c512
-        run had 250-470 ms prefill steps). This walks every recv bound a
-        fused step can have (<= the S1F max recv), takes the
-        alignments they map to, and one token count per distinct
-        (waves, blocks), and compiles all variants (compile only, no launch).
+    def _precompile_plans(self) -> None:
+        """The S1F plans, required before graph capture as on main, then,
+        with the warm-up on, the plain plans of the recv bounds above the S1F
+        cutoff (or of every bound with S1F off). The latter only save a
+        first-launch compile: a failure there is logged once and its plans
+        compile at their first launch; ``AITER_FLYDSL_AOT_STRICT=1`` raises.
         """
-        if not self.fusion.enabled:
-            return
-        from ..compact_plan import compact_plan_blocks
-        from ..s1f_ctl import _QUANT_FUSE_BLOCKS as _qfb
+        from aiter.aot.flydsl.call_warm_up import _enabled
 
+        self._precompile_s1f_plans(fused=True)
+        if _enabled():
+            from ..warmup import try_preload
+
+            try_preload(
+                "the gfx1250 MegaMoE dispatch plans",
+                self._precompile_s1f_plans,
+                False,
+            )
+
+    def _precompile_s1f_plans(self, fused: bool = True) -> None:
+        """Compile the plans of one side of the S1F cutoff, even at alignments
+        the other side shares.
+
+        ``fused``: the recv bounds a fused step can have (S1F on only); else
+        the bounds above them. A plain plan uses (alignment, slot). Below the
+        cutoff even a tile ineligible for S1F has a width-dependent plan.
+        Resolve widths with the corresponding step installed, never the arena
+        capacity step.
+        """
+        from ..compact_plan import compact_plan_blocks
+        from ..warmup import recv_bounds
+
+        if fused and not self.fusion.enabled:
+            return
         config = self.config
-        limit = min(int(config.max_recv), self.fusion.max_recv())
         saved = self._step
-        bounds = sorted(set(range(16, limit + 1, 16)) | {1, limit})
         steps = {}
-        for b in bounds:
+        limit = self.fusion.max_recv() if self.fusion.enabled else 0
+        for b in recv_bounds(config):
+            if (b <= limit) != fused:
+                continue
             st = self._step_for(b)
-            steps.setdefault(int(st.align_m), st)
-            if not self.fusion.step_reasons(st):
+            steps.setdefault(st.align_m, st)
+            if fused and not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
                     (
                         int(st.align_m),
@@ -866,24 +904,30 @@ class _CompactDispatch(_Dispatch):
                         int(st.g1_tdm_as_in_prologue),
                     )
                 )
-        max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}
-        for tok in range(1, max_tok + 1):
-            routes = tok * int(config.topk)
-            wb = (self._plan_waves_for(tok), compact_plan_blocks(routes))
-            widths.setdefault(wb, tok)
+        if fused and steps:
+            for tok in range(1, int(config.max_tokens_per_rank) + 1):
+                wb = (
+                    self._plan_waves_for(tok),
+                    compact_plan_blocks(tok * int(config.topk)),
+                )
+                widths.setdefault(wb, tok)
         try:
-            for align_m, st in sorted(steps.items()):
+            for align_m, st in steps.items():
                 self._step = st
-                if not self.fusion.plan_mode(align_m):
-                    continue
-                for tok in sorted(widths.values()):
+                for tok in widths.values() if fused else (None,):
                     for slot in range(self._PLAN_SLOTS):
                         self._plan_for(align_m, slot, tok)
+                        if not fused or not self.fusion.plan_mode(align_m):
+                            continue
                         self._plan_for(align_m, slot, tok, tok_map=False)
-                        if _qfb:
+                        if _QUANT_FUSE_BLOCKS:
                             self._plan_for(
-                                align_m, slot, tok, tok_map=False, quant_blocks=_qfb
+                                align_m,
+                                slot,
+                                tok,
+                                tok_map=False,
+                                quant_blocks=_QUANT_FUSE_BLOCKS,
                             )
         finally:
             self._step = saved

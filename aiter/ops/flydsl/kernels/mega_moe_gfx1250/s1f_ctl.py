@@ -165,15 +165,19 @@ def _s1f_gemm_opts(config, tile_m: int) -> dict:
     return opts
 
 
+def s1f_prefill_min_recv(config) -> int:
+    env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
+    shape = (int(config.world_size), int(config.topk), int(config.hidden_dim))
+    return int(env) if env else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get(shape, 0)
+
+
 def s1f_prefill_tile(config, recv_bound: int) -> int:
     """GEMM1 tile_m the stage-1 kernel runs for this recv bound instead of the
     CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off).
     Never widens a shape whose packed A does not fit."""
     if not read_s1f_mode() or not _s1f_packed_a_ok(config):
         return 0
-    env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
-    shape = (int(config.world_size), int(config.topk), int(config.hidden_dim))
-    lo = int(env) if env else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get(shape, 0)
+    lo = s1f_prefill_min_recv(config)
     return 256 if lo > 0 and int(recv_bound) >= lo else 0
 
 
@@ -722,12 +726,104 @@ class _Stage1Fusion:
             ).view(torch.int32)
         return self._packed_sc
 
+    def _variant_tokens(self):
+        """One token count per distinct launch, in the same order for startup
+        and the first collective: the producer variant and, for a placed W1,
+        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+        reps = {}
+        for n in range(self.d.config.max_tokens_per_rank + 1):
+            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            reps.setdefault(key, n)
+        return sorted(reps.values())
+
+    def _w1_placed_guess(self) -> int:
+        """The domain group a W1 of this geometry gets from
+        ``moe_shuffle_weight_scale`` when placement is on and the shape has a
+        placed layout, else 0. Only ``preload`` guesses: the weights come
+        later, and a wrong guess compiles at the first eager call."""
+        from aiter.ops.flydsl import iod_locality as il
+
+        config = self.d.config
+        n, k = 2 * int(config.geometry.inter_dim), int(config.hidden_dim)
+        e = int(config.experts_per_rank)
+        placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
+        return il.GROUP if placed else 0
+
+    def preload(self):
+        """Compile each reachable launch locally, without touching peer memory.
+
+        The first eager collective still runs on every rank. Keeping it separate
+        prevents a local compilation failure from changing the barrier order.
+        """
+        from ..tensor_shim import _compile_only
+
+        act = self.d.config.recipe.compute.activation
+        if (
+            not self.enabled
+            or not self.launch_keys
+            or gemm1_requant_disabled()
+            or act not in (ActivationType.Silu, ActivationType.Swiglu)
+        ):
+            return
+        # The launcher only takes the iterators of its layout-dynamic tensors.
+        # Use the actual scale view and small buffers of matching rank and dtype.
+        data = torch.empty((2, 2, 16), device=self.ctl.device, dtype=torch.uint8)
+        scales = self.d.recv_scales.view(torch.int32)
+        loc = self._w1_placed_guess()
+        args = (
+            data,
+            ptr_arg(self.d.recv_x),
+            ptr_arg(data),
+            scales,
+            data.view(torch.int32).flatten(),
+            data,
+            # The placed W1's phase table (int32), else quant_scale again.
+            data.view(torch.int32).flatten() if loc else data,
+            ptr_arg(self.ctl),
+            self.d.res.arena.handle,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            self.ctl.data_ptr(),
+            1,
+            0,
+            7.0,
+            fx.Stream(torch.cuda.current_stream()),
+        )
+        spec = self._spec(args)
+        tokens = self._variant_tokens()
+        for tile, q, b, ap in sorted(self.launch_keys):
+            for tok in tokens:
+                launch = self._launcher(
+                    tile_m=tile,
+                    tokens=tok,
+                    group_m=_S1F_GROUP_M,
+                    stage1_act=2 if act == ActivationType.Swiglu else 1,
+                    quant_wmma_rep=q,
+                    tdm_b_th=b,
+                    tdm_as_in_prologue=ap,
+                    iod_loc=loc,
+                )
+                # _launcher owns each JitFunction for this dispatch and device.
+                cache = vars(launch).setdefault("_cf_by_specialization", {})
+                if spec not in cache:
+                    compiled = _compile_only(launch, *args)
+                    if compiled is not None:
+                        cache[spec] = compiled
+
+    @staticmethod
+    def _spec(args):
+        return tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+
     @staticmethod
     def _run(launch, args) -> None:
         # Calling the @flyc.jit launcher rebuilds its cache key on every launch
         # (~110 us/layer of host time in eager prefill). Its tensor arguments
         # are layout-dynamic, so only their dtype and rank pick the artifact.
-        spec = tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+        spec = _Stage1Fusion._spec(args)
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
@@ -762,7 +858,7 @@ class _Stage1Fusion:
             max(1, config.experts_per_rank), dtype=torch.int32, device=dev
         )
         seen = set()
-        for tok in (1, 129, 1025, 2049):
+        for tok in self._variant_tokens():
             launch = self._launcher(
                 tile_m=tile_m,
                 tokens=tok,
@@ -925,7 +1021,6 @@ class _Stage1Fusion:
             not torch.cuda.is_current_stream_capturing()
         ):
             for t, act, q, b, ap, lg in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b, ap, lg))
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -936,6 +1031,7 @@ class _Stage1Fusion:
                     tdm_as_in_prologue=ap,
                     iod_loc=lg,
                 )
+                self.precompiled.add((t, act, q, b, ap, lg))
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
