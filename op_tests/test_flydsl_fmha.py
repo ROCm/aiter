@@ -1690,7 +1690,14 @@ def _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype):
     "lens_q,lens_k,num_heads,num_kv_heads,head_dim,causal,dtype_str",
     [
         ([572] * 8, [572] * 8, 16, 16, 64, False, "bf16"),  # 192-row tile
-        ([208], [208], 16, 16, 64, False, "bf16"),  # 256-row tile
+        ([208], [208], 16, 16, 64, False, "bf16"),  # 128-row tile
+        ([900], [900], 16, 16, 64, False, "bf16"),  # 192 rows, 64 keys
+        ([1000], [1000], 16, 16, 64, False, "bf16"),  # 256 rows, 64 keys
+        ([924], [924], 16, 16, 72, False, "bf16"),
+        ([1156], [1156], 16, 16, 72, False, "bf16"),
+        ([4096], [4096], 12, 12, 128, False, "bf16"),  # grouped heads on gfx1151
+        ([512], [4096], 8, 2, 128, True, "bf16"),  # 256-row causal chunk
+        ([300, 20], [50, 0], 4, 1, 64, True, "bf16"),  # MQA, fully masked blocks
         ([432, 1080, 2880], [432, 1080, 2880], 16, 16, 64, False, "bf16"),  # 128
         ([572] * 8 + [952] * 8, [572] * 8 + [952] * 8, 16, 16, 64, False, "bf16"),
         ([100, 200, 7], [300, 50, 1], 4, 4, 64, False, "bf16"),  # cross lengths
@@ -1785,8 +1792,10 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
     out = storage[: sum(lens)]
     if not contiguous:
         out = out.view(4, sum(lens), 64).transpose(0, 1)
+        # A strided head dimension forces a copy. A loose bound adds idle blocks.
+        q, k, v = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, v))
     res = flydsl_flash_attn_varlen_func(
-        q, k, v, cu, cu, 300, 300, out=out, softmax_scale=0.05
+        q, k, v, cu, cu, 512, 512, out=out, softmax_scale=0.05
     )
     assert res is out
     assert torch.isnan(storage[sum(lens) :]).all()
@@ -1984,6 +1993,7 @@ def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
 @pytest.mark.parametrize(
     "lens,num_heads,head_dim,dtype_str,cs_dtype_str,layout",
     [
+        ([3100], 4, 64, "bf16", "bf16", "s_w"),  # 256-row tile
         ([2400] * 3, 16, 64, "bf16", "bf16", "s_1_w"),  # vLLM's qkv as given
         ([480] * 3 + [8160] * 3, 16, 64, "bf16", "bf16", "s_1_w"),  # 512-row tile
         ([576] * 6, 16, 64, "bf16", "bf16", "s_w"),  # 192-row tile
@@ -2037,14 +2047,19 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_matches_unfused():
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_varlen_qkv_rope_out():
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_flydsl_fmha_gfx11_varlen_qkv_rope_out(contiguous):
     lens = [100, 300]
     x, qkv, cos, sin = _rope_inputs(lens, 4, 64, torch.bfloat16, torch.bfloat16, "s_w")
     cu = _cu_seqlens(lens)
     storage = x.new_full((sum(lens) + 128, 4, 64), float("nan"))
     out = storage[: sum(lens)]
+    if not contiguous:
+        out = out.view(4, sum(lens), 64).transpose(0, 1)
+        # Tables share a padded row, as in a packed rotary cache.
+        cos, sin = torch.cat((cos, sin), dim=1).chunk(2, dim=1)
     res = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
-        qkv, 4, cos, sin, cu, 300, softmax_scale=0.05, out=out
+        qkv, 4, cos, sin, cu, 512, softmax_scale=0.05, out=out
     )
     assert res is out
     assert torch.isnan(storage[sum(lens) :]).all()
