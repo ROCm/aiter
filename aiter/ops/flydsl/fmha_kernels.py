@@ -145,8 +145,8 @@ def _validate_gfx1201_launch_limits(
     num_heads: int,
     head_dim: int,
     fp8: bool,
-) -> None:
-    """Validate integer arguments and signed-Int32 V# buffer indices."""
+) -> bool:
+    """Validate launch limits and return whether an extra V tile fits 32-bit offsets."""
     for name, value in (
         ("query sequence length", seq_len),
         ("KV sequence length", seq_len_kv),
@@ -160,7 +160,8 @@ def _validate_gfx1201_launch_limits(
     # offsets must not wrap back into the batch buffer, or OOB rows load
     # in-bounds data instead of zero-filling.
     seq_len_kv_tiled = -(-seq_len_kv // block_n) * block_n
-    kv_tiled_batch_bytes = seq_len_kv_tiled * num_heads * head_dim * (1 if fp8 else 2)
+    row_bytes = num_heads * head_dim * (1 if fp8 else 2)
+    kv_tiled_batch_bytes = seq_len_kv_tiled * row_bytes
     if kv_tiled_batch_bytes >= _GFX1201_BUFFER_MAX_BYTES:
         kind = "FP8" if fp8 else "BF16/F16"
         raise ValueError(
@@ -181,6 +182,8 @@ def _validate_gfx1201_launch_limits(
                     f"{name} requires {elements} elements, exceeding the gfx1201 "
                     f"FP8 buffer-index Int32 limit ({_GFX1201_KERNEL_INT32_MAX})"
                 )
+    # Non-causal BF16/F16 prefetches one tile beyond the last data tile.
+    return kv_tiled_batch_bytes + block_n * row_bytes <= _GFX1201_BUFFER_MAX_BYTES
 
 
 @lru_cache(maxsize=64)
@@ -198,6 +201,7 @@ def _get_kernel(
     tail_mask: bool,
     cross_attn: bool,
     lds_vec_width: int,
+    prefetch_v: bool,
 ):
     # device_index intentionally participates in the cache key; the builder
     # observes the active device selected by the caller's device context.
@@ -215,6 +219,7 @@ def _get_kernel(
         tail_mask=tail_mask,
         cross_attn=cross_attn,
         lds_vec_width=lds_vec_width,
+        prefetch_v=prefetch_v,
     )
 
 
@@ -428,7 +433,7 @@ def flydsl_flash_attn_func(
     # Q rows are guarded and batch-bounded K/V loads zero-fill partial tiles.
     # Keep the true sequence lengths instead of copying tensors to tile sizes.
     tail_mask = seq_len_kv_real % block_n != 0
-    _validate_gfx1201_launch_limits(
+    v_prefetch_fits = _validate_gfx1201_launch_limits(
         batch=batch,
         seq_len=seq_len_real,
         seq_len_kv=seq_len_kv_real,
@@ -504,6 +509,7 @@ def flydsl_flash_attn_func(
                     softmax_scale=softmax_scale,
                     tail_mask=tail_mask,
                     cross_attn=is_cross,
+                    prefetch_v=not causal and v_prefetch_fits,
                     lds_vec_width=(
                         16
                         if os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_LDS_VEC16", "1")

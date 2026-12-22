@@ -949,7 +949,7 @@ def test_flydsl_fmha_rejects_dtype_mismatch():
 
 
 def _check_gfx1201_launch_limits_allow_large_bf16_batch():
-    _validate_gfx1201_launch_limits(
+    assert _validate_gfx1201_launch_limits(
         batch=16,
         seq_len=32768,
         seq_len_kv=32768,
@@ -958,6 +958,18 @@ def _check_gfx1201_launch_limits_allow_large_bf16_batch():
         head_dim=128,
         fp8=False,
     )
+    # The last data tile fits in every case. Only the extra V tile can wrap.
+    for seq_len_kv, expected in ((699_008, True), (699_039, False), (699_040, False)):
+        prefetch_fits = _validate_gfx1201_launch_limits(
+            batch=1,
+            seq_len=128,
+            seq_len_kv=seq_len_kv,
+            block_n=32,
+            num_heads=24,
+            head_dim=128,
+            fp8=False,
+        )
+        assert prefetch_fits is expected
     # A partial final KV tile whose BLOCK_N-rounded span reaches 2^32 bytes
     # would wrap 32-bit buffer offsets, although the raw batch is small.
     for fp8, num_heads in ((False, 532_611), (True, 1_065_222)):

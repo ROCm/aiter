@@ -52,6 +52,7 @@ def build_flash_attn_func_module(
     unsafe_fp_math=True,
     fast_fp_math=True,
     daz=True,
+    prefetch_v=False,
 ):
     """Build the gfx1201 Flash Attention kernel."""
 
@@ -462,9 +463,8 @@ def build_flash_attn_func_module(
             # TAIL_MASK excludes its invalid columns. No padded copy is needed.
             kv_upper = seq_len_kv_real_v
 
-        # Non-causal carries prefetched V across iterations; causal avoids the
-        # extra VGPR lifetime and loads V in the current iteration.
-        PREFETCH_V_ACROSS_ITERS = not CAUSAL
+        # Causal and near-4-GiB batches load V in the current iteration.
+        PREFETCH_V_ACROSS_ITERS = prefetch_v
 
         if const_expr(PREFETCH_V_ACROSS_ITERS):
             _v_vecs_init = coop_load_v_global(fx.Int64(0))
