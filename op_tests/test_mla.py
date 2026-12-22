@@ -243,6 +243,8 @@ def check_gfx942_bf16_hip_decode():
         ([4096] * 3, False),
         ([8193] * 64, True),
         ([256] * 64, False),
+        ([1] * 15 + [131057], True),
+        ([20000, 300, 1] * 8, True),
     ]
     old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
     try:
@@ -304,6 +306,36 @@ def check_gfx942_bf16_hip_decode():
                     f"batch {batch_size}, splits {num_kv_splits}: "
                     f"{num_diff} partial values differ from the asm kernel"
                 )
+        # One recorded call replayed with new queries: the kernels may not depend on
+        # what an earlier replay left in the scratch buffer.
+        kv_lens = [1] * 15 + [131057]
+        kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+        kv_indices = torch.randint(0, num_kv, (int(kv_indptr[-1]),)).int()
+        q = torch.empty((16, nhead, qk_head_dim), dtype=torch.bfloat16)
+        out = torch.empty((16, nhead, kv_lora_rank), dtype=torch.bfloat16)
+        args = (
+            kv_buffer.view(-1, 1, 1, qk_head_dim),
+            out,
+            torch.arange(17).int(),
+            kv_indptr,
+            kv_indices,
+            torch.ones(16, dtype=torch.int),
+            1,
+        )
+        q.normal_(0, 0.5)
+        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "1"
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
+        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "0"
+        for replay in range(4):
+            q.normal_(0, 0.5)
+            graph.replay()
+            torch.cuda.synchronize()
+            got = out.view(torch.int16).clone()
+            aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
+            num_diff = int((out.view(torch.int16) != got).sum())
+            assert num_diff == 0, f"replay {replay}: {num_diff} output values differ"
     finally:
         sel.fwd = hip_fwd
         if old is None:
