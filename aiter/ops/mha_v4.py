@@ -7,6 +7,9 @@ Raw BF16 BSHD operands are delegated to producers in :mod:`mha_v4_quant`.
 Format and scale-mode IDs are part of the launcher ABI. Optional block-sparse
 execution uses a boolean tile mask on the raw API and a ragged LUT triple on
 the packed API; the work table is built inside the sparse custom op.
+
+The quantized kernels implement Fused-Softmax Attention (arXiv 2611.09225,
+https://arxiv.org/abs/2611.09225); see ``mha_v4.md``.
 """
 
 import csv
