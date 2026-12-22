@@ -62,6 +62,7 @@ from .common import (
     lds_st,
     mfma,
     now,
+    pack_bf16x2,
     rsrc,
     swap16,
     swap32,
@@ -584,6 +585,7 @@ def build_bigm_v2_producers(
     windows: tuple[int, ...],
     a_dtype: str = "fp8",
     h_dtype: str = "fp4",
+    p_dtype: str = "fp8",
     act: str = "silu",
     swiglu_limit: float | None = None,
     situ_beta: float = 1.0,
@@ -604,6 +606,8 @@ def build_bigm_v2_producers(
         raise ValueError(f"a_dtype={a_dtype!r} not in {VALID_DTYPES}")
     if h_dtype not in VALID_DTYPES:
         raise ValueError(f"h_dtype={h_dtype!r} not in {VALID_DTYPES}")
+    if p_dtype not in ("fp8", "bf16"):
+        raise ValueError(f"p_dtype={p_dtype!r} must be fp8 or bf16")
     if act not in VALID_ACTS:
         raise ValueError(f"act={act!r} not in {VALID_ACTS}")
     if sum(windows) != model_dim or any(w <= 0 or w % G2_TURN_N != 0 for w in windows):
@@ -613,6 +617,7 @@ def build_bigm_v2_producers(
         )
 
     is_fp8_a = a_dtype == "fp8"
+    is_p8 = p_dtype == "fp8"
     is_fp8_h = h_dtype == "fp8"
     n_steps = model_dim // STEP_K
     ch1 = model_dim // STEP_K
@@ -1504,7 +1509,8 @@ def build_bigm_v2_producers(
                 gpu.barrier()
 
             # Initialize S8 padding if s8_str > d_win // 32 (only odd multiples of 256)
-            init_s8_pad(L, tid, d_win)
+            if const_expr(is_p8):
+                init_s8_pad(L, tid, d_win)
 
             rids = rsrc(ids_ptr)
             rrw = rsrc(rw_ptr)
@@ -1538,14 +1544,30 @@ def build_bigm_v2_producers(
                 fx.Int64(hss_ptr) + fx.Int64(tile) * fx.Int64(hss_tbytes),
                 hss_tbytes,
             )
-            rp8 = rsrc(p8_ptr, fx.Int64(tokens * topk) * fx.Int64(d_win))
-            rs8 = rsrc(s8_ptr, fx.Int64(tokens * topk) * fx.Int64(s8_str))
+            p_elem_bytes = 1 if is_p8 else 2
+            rp8 = rsrc(p8_ptr, fx.Int64(tokens * topk) * fx.Int64(d_win * p_elem_bytes))
+            if const_expr(is_p8):
+                rs8 = rsrc(s8_ptr, fx.Int64(tokens * topk) * fx.Int64(s8_str))
 
             # ---- Load tile metadata: sorted_ids -> P8 voffsets, routing weights, H scales ----
             tile_id_base = tile * i32(TILE_M * 4)
-            merge_sid = i32(
-                bld(rids, tile_id_base + (w * i32(16) + l16) * i32(4), 0, T.i32)
-            )
+            if const_expr(is_p8):
+                merge_sid = i32(
+                    bld(rids, tile_id_base + (w * i32(16) + l16) * i32(4), 0, T.i32)
+                )
+            else:
+                # Each half-wave drains one route row at a time.
+                rows_per_store = THREADS_PER_CTA // 32
+                row0 = tid.shrui(i32(5))
+                store_rows = []
+                for rr in range_constexpr(TILE_M // rows_per_store):
+                    row = row0 + i32(rr * rows_per_store)
+                    sid = i32(bld(rids, tile_id_base + row * i32(4), 0, T.i32))
+                    tok = sid & i32(0xFFFFFF)
+                    route = tok * i32(topk) + sid.shrui(i32(24))
+                    store_rows.append(
+                        (tok < tokens).select(route * i32(d_win * 2), i32(DROP_OFF))
+                    )
 
             # H scales: direct from LDS OFF_HSS when h_from_lds, else global h_ss
             hs_regs = []
@@ -1716,17 +1738,18 @@ def build_bigm_v2_producers(
                         )
 
             # P8 global voffsets for the 4 merged row quads of this wave (via ds_bpermute)
-            m_tok = merge_sid & i32(0xFFFFFF)
-            m_slot = merge_sid.shrui(i32(24))
-            m_ok = fx.Uint32(m_tok) < fx.Uint32(tokens)
-            m_row_off = m_ok.select(
-                (m_tok * i32(topk) + m_slot) * i32(d_win), i32(DROP_OFF)
-            )
-            v_p8_voff = []
-            for m in range_constexpr(4):
-                src_lane_b = (i32(m * 4) + kgrp) * i32(4)
-                r_off = i32(rocdl.ds_bpermute(T.i32, src_lane_b, m_row_off))
-                v_p8_voff.append(r_off + l16 * i32(16))
+            if const_expr(is_p8):
+                m_tok = merge_sid & i32(0xFFFFFF)
+                m_slot = merge_sid.shrui(i32(24))
+                m_ok = fx.Uint32(m_tok) < fx.Uint32(tokens)
+                m_row_off = m_ok.select(
+                    (m_tok * i32(topk) + m_slot) * i32(d_win), i32(DROP_OFF)
+                )
+                v_p8_voff = []
+                for m in range_constexpr(4):
+                    src_lane_b = (i32(m * 4) + kgrp) * i32(4)
+                    r_off = i32(rocdl.ds_bpermute(T.i32, src_lane_b, m_row_off))
+                    v_p8_voff.append(r_off + l16 * i32(16))
 
             # Relay read/write & S8 write lane offsets
             if const_expr(relay_swizzle):
@@ -1785,7 +1808,7 @@ def build_bigm_v2_producers(
                     # turn (~768 cy prefetch shadow); pace next turn's W2+ws2 across gi=0..1,
                     # then merge-store previous turn's 4 P8 quads in gi=2..3 (2 at a time!).
                     rocdl.sched_barrier(0)
-                    wait_vm(4 if has_prev else 0)
+                    wait_vm(4 if has_prev and is_p8 else 0)
                     th_ft = []
                     if const_expr(has_next):
                         nxt_t = t_i32 + i32(1)
@@ -1811,7 +1834,7 @@ def build_bigm_v2_producers(
                     m_idx = 0
                     for gi in range_constexpr(N_M_GROUPS):
                         st_pair = None
-                        if const_expr(has_prev and gi >= 2):
+                        if const_expr(has_prev and is_p8 and gi >= 2):
                             m_lo = (gi - 2) * 2
                             st_pair = [
                                 lds_ld(
@@ -1848,7 +1871,7 @@ def build_bigm_v2_producers(
                                             out_ft[s_i] = th_ft[s_i]()
                                             rocdl.sched_vmem(1)
                                 m_idx += 1
-                        if const_expr(has_prev and gi >= 2):
+                        if const_expr(has_prev and is_p8 and gi >= 2):
                             m_lo = (gi - 2) * 2
                             wait_lgkm0()
                             for dm in range_constexpr(2):
@@ -1867,7 +1890,7 @@ def build_bigm_v2_producers(
                     for kb in range_constexpr(n_kb):
                         # Wait for current kb's W2/H (leaving previous turn's 4 P8 stores in flight on kb==1)
                         rocdl.sched_barrier(0)
-                        wait_vm(4 if (kb == 1 and has_prev) else 0)
+                        wait_vm(4 if (kb == 1 and has_prev and is_p8) else 0)
 
                         # Build next kb (or next turn's kb=0) load thunks
                         has_nxt_kb = (kb + 1 < n_kb) or has_next
@@ -1950,7 +1973,7 @@ def build_bigm_v2_producers(
                         h_use = h_pinned[kb] if const_expr(pin_h_regs) else h_c
 
                         for gi in range_constexpr(N_M_GROUPS):
-                            if const_expr(kb == 0 and has_prev and gi == 3):
+                            if const_expr(kb == 0 and has_prev and is_p8 and gi == 3):
                                 st_frags = [
                                     lds_ld(
                                         L,
@@ -1986,7 +2009,7 @@ def build_bigm_v2_producers(
                                             rocdl.sched_vmem(1)
                                 m_idx += 1
 
-                            if const_expr(kb == 0 and has_prev and gi == 3):
+                            if const_expr(kb == 0 and has_prev and is_p8 and gi == 3):
                                 wait_lgkm0()
                                 for m in range_constexpr(4):
                                     bst(
@@ -2025,44 +2048,88 @@ def build_bigm_v2_producers(
                                 else:
                                     h_c = out_v[o_v : o_v + N_M_GROUPS]
 
-                # ---- Turn epilogue: routing-weight multiply + 1x32 MXFP8 quant -> Relay & S8 ----
-                s8_t_off = s8_wr_base + t_i32 * i32(8)
-                for q_i in range_constexpr(n_q):
-                    scaled_q = []
-                    ams = []
+                if const_expr(is_p8):
+                    # ---- Turn epilogue: routing-weight multiply + 1x32 MXFP8 quant -> Relay & S8 ----
+                    s8_t_off = s8_wr_base + t_i32 * i32(8)
+                    for q_i in range_constexpr(n_q):
+                        scaled_q = []
+                        ams = []
+                        for gi in range_constexpr(N_M_GROUPS):
+                            rw_g = rw_vals[gi]
+                            v0 = fx.Vector(y_acc[(2 * q_i) * N_M_GROUPS + gi])
+                            v1 = fx.Vector(y_acc[(2 * q_i + 1) * N_M_GROUPS + gi])
+                            f8 = [fx.Float32(v0[i_]) * rw_g for i_ in range(4)] + [
+                                fx.Float32(v1[i_]) * rw_g for i_ in range(4)
+                            ]
+                            scaled_q.append(f8)
+                            ams.append(amax(f8))
+
+                        ams = _group32_amax_4(ams)
+
+                        for gi in range_constexpr(N_M_GROUPS):
+                            e8, qscale = _safe_e8m0_from_amax(ams[gi], max_norm=448.0)
+                            if kgrp == i32(0):
+                                lds_st(
+                                    L,
+                                    s8_t_off + i32(gi * 16 * s8_pitch + q_i),
+                                    fx.Int8(e8),
+                                    align=1,
+                                )
+                            f8 = scaled_q[gi]
+                            for jj in range_constexpr(2):
+                                pk32 = fp8x4_pack(f8[4 * jj : 4 * jj + 4], qscale)
+                                lds_st(
+                                    L,
+                                    rel_wr_lds(gi, q_i, jj, cur_rel_off),
+                                    pk32,
+                                    align=4,
+                                )
+
+                    wait_lgkm0()
+                    gpu.barrier()
+                else:
+                    # Coalesce BF16 stores by using both MXFP8 relay slots for a
+                    # single 64x256 BF16 turn. XOR 16-byte column groups by row.
+                    relay_row_bytes = G2_TURN_N * 2
                     for gi in range_constexpr(N_M_GROUPS):
-                        rw_g = rw_vals[gi]
-                        v0 = fx.Vector(y_acc[(2 * q_i) * N_M_GROUPS + gi])
-                        v1 = fx.Vector(y_acc[(2 * q_i + 1) * N_M_GROUPS + gi])
-                        f8 = [fx.Float32(v0[i_]) * rw_g for i_ in range(4)] + [
-                            fx.Float32(v1[i_]) * rw_g for i_ in range(4)
-                        ]
-                        scaled_q.append(f8)
-                        ams.append(amax(f8))
-
-                    ams = _group32_amax_4(ams)
-
-                    for gi in range_constexpr(N_M_GROUPS):
-                        e8, qscale = _safe_e8m0_from_amax(ams[gi], max_norm=448.0)
-                        if kgrp == i32(0):
-                            lds_st(
-                                L,
-                                s8_t_off + i32(gi * 16 * s8_pitch + q_i),
-                                fx.Int8(e8),
-                                align=1,
+                        row = i32(gi * 16) + l16
+                        rw = rw_vals[gi]
+                        for tt in range_constexpr(n_t):
+                            a = fx.Vector(y_acc[tt * N_M_GROUPS + gi])
+                            values = [fx.Float32(a[j]) * rw for j in range(4)]
+                            packed = fx.Vector.from_elements(
+                                [
+                                    pack_bf16x2(values[0], values[1]),
+                                    pack_bf16x2(values[2], values[3]),
+                                ],
+                                fx.Int32,
                             )
-                        f8 = scaled_q[gi]
-                        for jj in range_constexpr(2):
-                            pk32 = fp8x4_pack(f8[4 * jj : 4 * jj + 4], qscale)
-                            lds_st(
-                                L,
-                                rel_wr_lds(gi, q_i, jj, cur_rel_off),
-                                pk32,
-                                align=4,
+                            group = w * i32(8) + i32(tt * 2) + kgrp.shrui(i32(1))
+                            swizzled = group ^ l16
+                            addr = (
+                                i32(OFF_RELAY)
+                                + row * i32(relay_row_bytes)
+                                + swizzled * i32(16)
+                                + (kgrp & i32(1)) * i32(8)
                             )
+                            lds_st(L, addr, packed, align=8)
+                    wait_lgkm0()
+                    gpu.barrier()
 
-                wait_lgkm0()
-                gpu.barrier()
+                    col_vec = tid & i32(31)
+                    row0 = tid.shrui(i32(5))
+                    col_bytes = t_i32 * i32(relay_row_bytes) + col_vec * i32(16)
+                    for rr in range_constexpr(TILE_M // rows_per_store):
+                        row = row0 + i32(rr * rows_per_store)
+                        addr = (
+                            i32(OFF_RELAY)
+                            + row * i32(relay_row_bytes)
+                            + (col_vec ^ (row & i32(15))) * i32(16)
+                        )
+                        packed = lds_ld(L, addr, V4I, 16)
+                        bst(packed, rp8, store_rows[rr] + col_bytes, 0, p8_aux)
+                    wait_lgkm0()
+                    gpu.barrier()
                 return w2_c, ws2_c, h_c
 
             # Turn 0 (has_prev=False)
@@ -2113,58 +2180,63 @@ def build_bigm_v2_producers(
 
             # ---- Final turn P8 merge stores + tile-batched 128-bit S8 stores ----
             wait_vm(0)
-            fin_rel_off = i32(((n_turns - 1) & 1) * RELAY_SLOT)
-            fin_p8_soff = i32((n_turns - 1) * G2_TURN_N)
-            fin_st = [
-                lds_ld(
-                    L,
-                    rel_rd_lds(m, fin_rel_off),
-                    V4I,
-                    16,
-                )
-                for m in range(4)
-            ]
-
-            lanes_per_row = s8_str // 16
-            rows_per_iter = min(TILE_M, THREADS_PER_CTA // lanes_per_row)
-            n_s8_iters = ceildiv(TILE_M, rows_per_iter)
-            s8_r0 = tid // i32(lanes_per_row)
-            s8_c16 = tid - s8_r0 * i32(lanes_per_row)
-
-            # Prefetch S8 sorted_ids & OFF_S8 128-bit vectors before issuing final P8 stores
-            s8_sids = []
-            s8_vecs = []
-            for it_s in range_constexpr(n_s8_iters):
-                r_raw = s8_r0 + i32(it_s * rows_per_iter)
-                r_cl = fx.min(r_raw, i32(TILE_M - 1))
-                s8_sids.append(i32(bld(rids, tile_id_base + r_cl * i32(4), 0, T.i32)))
-                s8_vecs.append(
+            if const_expr(is_p8):
+                fin_rel_off = i32(((n_turns - 1) & 1) * RELAY_SLOT)
+                fin_p8_soff = i32((n_turns - 1) * G2_TURN_N)
+                fin_st = [
                     lds_ld(
                         L,
-                        i32(OFF_S8) + r_cl * i32(s8_pitch) + s8_c16 * i32(16),
+                        rel_rd_lds(m, fin_rel_off),
                         V4I,
                         16,
                     )
-                )
+                    for m in range(4)
+                ]
 
-            wait_lgkm0()
-            for m in range_constexpr(4):
-                bst(fin_st[m], rp8, v_p8_voff[m], fin_p8_soff, p8_aux)
+                lanes_per_row = s8_str // 16
+                rows_per_iter = min(TILE_M, THREADS_PER_CTA // lanes_per_row)
+                n_s8_iters = ceildiv(TILE_M, rows_per_iter)
+                s8_r0 = tid // i32(lanes_per_row)
+                s8_c16 = tid - s8_r0 * i32(lanes_per_row)
 
-            # Wait only for sorted_ids loads while leaving final 4 P8 stores in flight
-            wait_vm(4)
-            for it_s in range_constexpr(n_s8_iters):
-                rem_rows = min(rows_per_iter, TILE_M - it_s * rows_per_iter)
-                iter_active = rem_rows * lanes_per_row
-                sid_s = s8_sids[it_s]
-                tok_s = sid_s & i32(0xFFFFFF)
-                slot_s = sid_s.shrui(i32(24))
-                ok_s = (fx.Uint32(tok_s) < fx.Uint32(tokens)) & (tid < i32(iter_active))
-                voff_s = ok_s.select(
-                    (tok_s * i32(topk) + slot_s) * i32(s8_str) + s8_c16 * i32(16),
-                    i32(DROP_OFF),
-                )
-                bst(s8_vecs[it_s], rs8, voff_s, 0, p8_aux)
+                # Prefetch S8 sorted_ids & OFF_S8 128-bit vectors before issuing final P8 stores
+                s8_sids = []
+                s8_vecs = []
+                for it_s in range_constexpr(n_s8_iters):
+                    r_raw = s8_r0 + i32(it_s * rows_per_iter)
+                    r_cl = fx.min(r_raw, i32(TILE_M - 1))
+                    s8_sids.append(
+                        i32(bld(rids, tile_id_base + r_cl * i32(4), 0, T.i32))
+                    )
+                    s8_vecs.append(
+                        lds_ld(
+                            L,
+                            i32(OFF_S8) + r_cl * i32(s8_pitch) + s8_c16 * i32(16),
+                            V4I,
+                            16,
+                        )
+                    )
+
+                wait_lgkm0()
+                for m in range_constexpr(4):
+                    bst(fin_st[m], rp8, v_p8_voff[m], fin_p8_soff, p8_aux)
+
+                # Wait only for sorted_ids loads while leaving final 4 P8 stores in flight
+                wait_vm(4)
+                for it_s in range_constexpr(n_s8_iters):
+                    rem_rows = min(rows_per_iter, TILE_M - it_s * rows_per_iter)
+                    iter_active = rem_rows * lanes_per_row
+                    sid_s = s8_sids[it_s]
+                    tok_s = sid_s & i32(0xFFFFFF)
+                    slot_s = sid_s.shrui(i32(24))
+                    ok_s = (fx.Uint32(tok_s) < fx.Uint32(tokens)) & (
+                        tid < i32(iter_active)
+                    )
+                    voff_s = ok_s.select(
+                        (tok_s * i32(topk) + slot_s) * i32(s8_str) + s8_c16 * i32(16),
+                        i32(DROP_OFF),
+                    )
+                    bst(s8_vecs[it_s], rs8, voff_s, 0, p8_aux)
 
             gpu.barrier()
 
@@ -2222,6 +2294,7 @@ def compile_bigm_v2_compute(
     windows: tuple[int, ...] | None = None,
     a_dtype: str = "fp8",
     h_dtype: str = "fp4",
+    p_dtype: str = "fp8",
     act: str = "silu",
     swiglu_limit: float | None = None,
     situ_beta: float = 1.0,
@@ -2264,6 +2337,7 @@ def compile_bigm_v2_compute(
         a_dtype=a_dtype,
         h_dtype=h_dtype,
         act=act,
+        p_dtype=p_dtype,
         swiglu_limit=swiglu_limit,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
@@ -2294,7 +2368,7 @@ def compile_bigm_v2_compute(
     situ_s = f"_b{_fb(situ_beta)}_{_fb(situ_linear_beta)}" if act == "situv2" else ""
     kname = (
         f"bigm_v2_compute_d{model_dim}_i{inter_dim}_k{topk}_w{win_s}"
-        f"_{a_dtype}_{h_dtype}_{act}_{lim_s}{situ_s}"
+        f"_{a_dtype}_{h_dtype}_{p_dtype}_{act}_{lim_s}{situ_s}"
         f"_g{grid}{'_gs' if grid_sync_p1 else ''}_{_src_digest()}"
     )
 

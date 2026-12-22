@@ -951,6 +951,7 @@ def _owned_device_bytes(bigm) -> int:
     return total
 
 
+@pytest.mark.parametrize("p_dtype", ("fp8", "bf16"))
 @pytest.mark.parametrize(
     "mode, comm_dtype, ar_gather, act_dtype, h_dtype, inter_dim, exp_rs, exp_ar, exp_yg8",
     [
@@ -976,6 +977,7 @@ def test_bigm_need_matches_bigm_allocations(
     exp_rs,
     exp_ar,
     exp_yg8,
+    p_dtype,
 ):
     _patch_bigm_cpu(monkeypatch)
     cfg = legacy.MegaMoeTPConfig(
@@ -992,6 +994,7 @@ def test_bigm_need_matches_bigm_allocations(
         ar_gather=ar_gather,
         act_dtype=act_dtype,
         h_dtype=h_dtype,
+        p_dtype=p_dtype,
     )
     w = torch.zeros(1, dtype=torch.uint8)
     bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
@@ -1032,6 +1035,12 @@ def test_bigm_p8_capacity_rebalances_before_clamping():
     assert sum(widths) == 3584 and all(width % 512 == 0 for width in widths)
     assert capacity * 16 * max(widths) < DROP_OFF
     assert (capacity + step) * 16 * max(widths) >= DROP_OFF
+
+    capacity, widths = bigm_p8_plan(3584, 8192 * 8, 16, 8, p_dtype="bf16")
+    assert capacity == 43008
+    assert sum(widths) == 3584
+    assert capacity * 16 * max(widths) * 2 < DROP_OFF
+    assert (capacity + step) * 16 * max(widths) * 2 >= DROP_OFF
 
 
 def test_bigm_capacity_also_limits_bf16_row_offsets():
@@ -1327,10 +1336,9 @@ def test_bigm_h_dtype_validation_and_lds(monkeypatch):
 
     _patch_bigm_cpu(monkeypatch, world_size=4)
     w = torch.zeros(1, dtype=torch.uint8)
-    # h_dtype must sit at the end of MegaMoeTPConfig (default "auto") so positional callers
-    # passing a16_max_tokens keep working.
+    # The precision options follow the existing positional arguments.
     fields = [f.name for f in dataclasses.fields(legacy.MegaMoeTPConfig)]
-    assert fields[-1] == "h_dtype"
+    assert fields[-2:] == ["h_dtype", "p_dtype"]
     pos_cfg = legacy.MegaMoeTPConfig(
         0,
         4,
@@ -1351,6 +1359,10 @@ def test_bigm_h_dtype_validation_and_lds(monkeypatch):
         512,
     )
     assert pos_cfg.a16_max_tokens == 512 and pos_cfg.h_dtype == "auto"
+    assert pos_cfg.p_dtype == "fp8"
+    bad_cfg = dataclasses.replace(pos_cfg, p_dtype="fp16")
+    with pytest.raises(ValueError, match="p_dtype"):
+        legacy.MegaMoeTP(bad_cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
     for bad_h, act in (("fp16", "fp8"), ("fp8", "fp4")):
         cfg = legacy.MegaMoeTPConfig(
             rank=0,

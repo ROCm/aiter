@@ -302,6 +302,7 @@ def compile_bigm_v2_kernel(
     windows: tuple[int, ...] | None = None,
     a_dtype: str = "fp8",
     h_dtype: str = "fp4",
+    p_dtype: str = "fp8",
     rs_fmt: str = "fp8",
     ar_fmt: str = "fp8",
     act: str = "silu",
@@ -375,6 +376,7 @@ def compile_bigm_v2_kernel(
         a_dtype=a_dtype,
         h_dtype=h_dtype,
         act=act,
+        p_dtype=p_dtype,
         swiglu_limit=swiglu_limit,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
@@ -395,6 +397,7 @@ def compile_bigm_v2_kernel(
     tail_gather = tailq == 1
     ne = int(num_experts)
     sh_expert_id = ne - 1
+    bf16_routes = p_dtype == "bf16"
 
     # Cumulative wire row bytes per window (runtime offset = m * tp * prefix_rb[w])
     rs_rbs = tuple(wire_row_bytes(w, rs_fmt) for w in wins)
@@ -471,6 +474,7 @@ def compile_bigm_v2_kernel(
         + (f"_ar{ar_fmt}" if is_ar else "")
         + f"_{act}_{lim_s}{situ_s}_t{tailq}{tail_s}"
         + ("_sh8" if sh8 else "")
+        + ("_pbf16" if bf16_routes else "")
         + ("_iag" if (input_ag and tp > 1) else "")
         + f"_p{p_slots}_g{grid}"
         + ("_tr" if trace_ptr else "")
@@ -720,6 +724,7 @@ def compile_bigm_v2_kernel(
             d_win = wins[w_idx]
             col_off = win_col_offs[w_idx]
             s8_str = s8_row_stride(d_win)
+            route_row_bytes = topk * d_win * (2 if bf16_routes else 1)
             rb_w = rs_rbs[w_idx]
             pref_rb = rs_prefix[w_idx]
             n_pair = d_win // 1024
@@ -770,6 +775,37 @@ def compile_bigm_v2_kernel(
                         )
                     )
 
+                    def _ksum_bf16(col, n_vec: int, _r=r, _vmask=vmask, _rp=rp8_p):
+                        def load_route(slot: int):
+                            valid = (
+                                (_vmask >> fx.Int64(slot)) & fx.Int64(1)
+                            ) != fx.Int64(0)
+                            row = _r * i32(topk) + i32(slot)
+                            off = valid.select(
+                                (row * i32(d_win) + col) * i32(2), i32(DROP_OFF)
+                            )
+                            return [
+                                bld(_rp, off, i32(j * 16), V4I, AUX_SC1_NT)
+                                for j in range(n_vec)
+                            ]
+
+                        ring = [load_route(slot) for slot in range(pipe)]
+                        acc = [fx.Float32(0.0)] * (n_vec * 8)
+                        for slot in range_constexpr(topk):
+                            if const_expr(slot + pipe < topk):
+                                ring.append(load_route(slot + pipe))
+                            values = []
+                            for j in range_constexpr(n_vec):
+                                values.extend(bf16x8_to_f32(ring[slot][j]))
+                            if const_expr(slot == 0):
+                                acc = values
+                            else:
+                                acc = [
+                                    acc[j] + values[j]
+                                    for j in range_constexpr(n_vec * 8)
+                                ]
+                        return acc
+
                     def _ksum_encode_pair(
                         pair_i: int,
                         _r=r,
@@ -779,63 +815,68 @@ def compile_bigm_v2_kernel(
                         _is_own=is_own,
                         _r_rs=r_rs_p,
                     ):
-                        # Batched S8 scale loads: 8 routes/load (8 lanes/route x 4 B = 32 B = 1024 cols),
-                        # SC1 without NT so scale rows stay L2-resident (1-2 loads vs 14-32!).
-                        s8_batches = []
-                        dw_idx = lane & i32(7)
-                        r_in_grp = lane.shrui(i32(3))
-                        for b_i in range_constexpr(n_s8_b1024):
-                            s_idx = i32(b_i * 8) + r_in_grp
-                            v_s8 = (s_idx < i32(topk)) & (
-                                ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
-                                != fx.Int64(0)
-                            )
-                            so = v_s8.select(
-                                (_r * i32(topk) + s_idx) * i32(s8_str)
-                                + i32(pair_i * 32)
-                                + dw_idx * i32(4),
-                                i32(DROP_OFF),
-                            )
-                            s8_batches.append(i32(bld(_rs8, so, 0, T.i32, AUX_SC1)))
-
-                        def _ld_p8_pair(s_i: int):
-                            v_s = ((_vmask >> fx.Int64(s_i)) & fx.Int64(1)) != fx.Int64(
-                                0
-                            )
-                            rt_i = _r * i32(topk) + i32(s_i)
-                            po = v_s.select(
-                                rt_i * i32(d_win) + i32(pair_i * 1024) + lane * i32(16),
-                                i32(DROP_OFF),
-                            )
-                            return bld(_rp8, po, 0, V4I, AUX_SC1_NT)
-
-                        p_ring = [_ld_p8_pair(s_i) for s_i in range(pipe)]
-                        acc = [fx.Float32(0.0)] * 16
-                        b_sh = ((lane.shrui(i32(1))) & i32(3)) * i32(8)
-                        lane_dw = lane.shrui(i32(3))
-                        for s_i in range_constexpr(topk):
-                            if const_expr(s_i + pipe < topk):
-                                p_ring.append(_ld_p8_pair(s_i + pipe))
-                            sw = i32(
-                                rocdl.ds_bpermute(
-                                    T.i32,
-                                    (i32((s_i % 8) * 8) + lane_dw) * i32(4),
-                                    s8_batches[s_i // 8],
+                        if const_expr(bf16_routes):
+                            acc = _ksum_bf16(i32(pair_i * 1024) + lane * i32(16), 2)
+                        else:
+                            # Batched S8 scale loads: 8 routes/load (8 lanes/route x 4 B = 32 B = 1024 cols),
+                            # SC1 without NT so scale rows stay L2-resident (1-2 loads vs 14-32!).
+                            s8_batches = []
+                            dw_idx = lane & i32(7)
+                            r_in_grp = lane.shrui(i32(3))
+                            for b_i in range_constexpr(n_s8_b1024):
+                                s_idx = i32(b_i * 8) + r_in_grp
+                                v_s8 = (s_idx < i32(topk)) & (
+                                    ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
+                                    != fx.Int64(0)
                                 )
-                            )
-                            sc = e8_scale(sw.shrui(b_sh))
-                            dv_v = fx.Vector(p_ring[s_i])
-                            f16 = (
-                                fp8x4_unpack(i32(dv_v[0]), sc)
-                                + fp8x4_unpack(i32(dv_v[1]), sc)
-                                + fp8x4_unpack(i32(dv_v[2]), sc)
-                                + fp8x4_unpack(i32(dv_v[3]), sc)
-                            )
-                            # OOB-dropped invalid routes return 0 data + 0 scale -> +0.0 (no v_cndmask!)
-                            if const_expr(s_i == 0):
-                                acc = f16
-                            else:
-                                acc = [acc[u] + f16[u] for u in range_constexpr(16)]
+                                so = v_s8.select(
+                                    (_r * i32(topk) + s_idx) * i32(s8_str)
+                                    + i32(pair_i * 32)
+                                    + dw_idx * i32(4),
+                                    i32(DROP_OFF),
+                                )
+                                s8_batches.append(i32(bld(_rs8, so, 0, T.i32, AUX_SC1)))
+
+                            def _ld_p8_pair(s_i: int):
+                                v_s = (
+                                    (_vmask >> fx.Int64(s_i)) & fx.Int64(1)
+                                ) != fx.Int64(0)
+                                rt_i = _r * i32(topk) + i32(s_i)
+                                po = v_s.select(
+                                    rt_i * i32(d_win)
+                                    + i32(pair_i * 1024)
+                                    + lane * i32(16),
+                                    i32(DROP_OFF),
+                                )
+                                return bld(_rp8, po, 0, V4I, AUX_SC1_NT)
+
+                            p_ring = [_ld_p8_pair(s_i) for s_i in range(pipe)]
+                            acc = [fx.Float32(0.0)] * 16
+                            b_sh = ((lane.shrui(i32(1))) & i32(3)) * i32(8)
+                            lane_dw = lane.shrui(i32(3))
+                            for s_i in range_constexpr(topk):
+                                if const_expr(s_i + pipe < topk):
+                                    p_ring.append(_ld_p8_pair(s_i + pipe))
+                                sw = i32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        (i32((s_i % 8) * 8) + lane_dw) * i32(4),
+                                        s8_batches[s_i // 8],
+                                    )
+                                )
+                                sc = e8_scale(sw.shrui(b_sh))
+                                dv_v = fx.Vector(p_ring[s_i])
+                                f16 = (
+                                    fp8x4_unpack(i32(dv_v[0]), sc)
+                                    + fp8x4_unpack(i32(dv_v[1]), sc)
+                                    + fp8x4_unpack(i32(dv_v[2]), sc)
+                                    + fp8x4_unpack(i32(dv_v[3]), sc)
+                                )
+                                # OOB-dropped invalid routes return 0 data + 0 scale -> +0.0 (no v_cndmask!)
+                                if const_expr(s_i == 0):
+                                    acc = f16
+                                else:
+                                    acc = [acc[u] + f16[u] for u in range_constexpr(16)]
 
                         if _is_own:
                             yb0 = pack_bf16x8(acc[0:8])
@@ -869,72 +910,79 @@ def compile_bigm_v2_kernel(
                     ):
                         lane_c = (lane & i32(31)) if const_expr(half_256) else lane
 
-                        if const_expr(not half_256):
-                            # 512-col remainder: 16 routes/load (4 lanes/route x 4 B = 16 B)
-                            s8_b512 = []
-                            dw4 = lane & i32(3)
-                            r_in16 = lane.shrui(i32(2))
-                            for b_i in range_constexpr(n_s8_b512):
-                                s_idx = i32(b_i * 16) + r_in16
-                                v_s8 = (s_idx < i32(topk)) & (
-                                    ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
-                                    != fx.Int64(0)
-                                )
-                                so = v_s8.select(
-                                    (_r * i32(topk) + s_idx) * i32(s8_str)
-                                    + i32(blk_i * 16)
-                                    + dw4 * i32(4),
+                        if const_expr(bf16_routes):
+                            acc = _ksum_bf16(i32(blk_i * 512) + lane_c * i32(8), 1)
+                        else:
+                            if const_expr(not half_256):
+                                # 512-col remainder: 16 routes/load (4 lanes/route x 4 B = 16 B)
+                                s8_b512 = []
+                                dw4 = lane & i32(3)
+                                r_in16 = lane.shrui(i32(2))
+                                for b_i in range_constexpr(n_s8_b512):
+                                    s_idx = i32(b_i * 16) + r_in16
+                                    v_s8 = (s_idx < i32(topk)) & (
+                                        ((_vmask >> fx.Int64(s_idx)) & fx.Int64(1))
+                                        != fx.Int64(0)
+                                    )
+                                    so = v_s8.select(
+                                        (_r * i32(topk) + s_idx) * i32(s8_str)
+                                        + i32(blk_i * 16)
+                                        + dw4 * i32(4),
+                                        i32(DROP_OFF),
+                                    )
+                                    s8_b512.append(
+                                        i32(bld(_rs8, so, 0, T.i32, AUX_SC1))
+                                    )
+
+                            def _ld_slot(s_i: int):
+                                v_s = (
+                                    (_vmask >> fx.Int64(s_i)) & fx.Int64(1)
+                                ) != fx.Int64(0)
+                                rt_i = _r * i32(topk) + i32(s_i)
+                                po = v_s.select(
+                                    rt_i * i32(d_win)
+                                    + i32(blk_i * 512)
+                                    + lane_c * i32(8),
                                     i32(DROP_OFF),
                                 )
-                                s8_b512.append(i32(bld(_rs8, so, 0, T.i32, AUX_SC1)))
-
-                        def _ld_slot(s_i: int):
-                            v_s = ((_vmask >> fx.Int64(s_i)) & fx.Int64(1)) != fx.Int64(
-                                0
-                            )
-                            rt_i = _r * i32(topk) + i32(s_i)
-                            po = v_s.select(
-                                rt_i * i32(d_win) + i32(blk_i * 512) + lane_c * i32(8),
-                                i32(DROP_OFF),
-                            )
-                            if const_expr(not half_256):
-                                return bld(_rp8, po, 0, V2I, AUX_SC1_NT), i32(0)
-                            so = v_s.select(
-                                rt_i * i32(s8_str)
-                                + i32(blk_i * 16)
-                                + lane_c.shrui(i32(4)) * i32(4),
-                                i32(DROP_OFF),
-                            )
-                            return (
-                                bld(_rp8, po, 0, V2I, AUX_SC1_NT),
-                                i32(bld(_rs8, so, 0, T.i32, AUX_SC1)),
-                            )
-
-                        ring = [_ld_slot(s_i) for s_i in range(pipe)]
-                        acc = [fx.Float32(0.0)] * 8
-                        b_sh = ((lane_c.shrui(i32(2))) & i32(3)) * i32(8)
-                        lane_dw4 = lane_c.shrui(i32(4))
-                        for s_i in range_constexpr(topk):
-                            if const_expr(s_i + pipe < topk):
-                                ring.append(_ld_slot(s_i + pipe))
-                            dv, sw = ring[s_i]
-                            if const_expr(not half_256):
-                                sw = i32(
-                                    rocdl.ds_bpermute(
-                                        T.i32,
-                                        (i32((s_i % 16) * 4) + lane_dw4) * i32(4),
-                                        s8_b512[s_i // 16],
-                                    )
+                                if const_expr(not half_256):
+                                    return bld(_rp8, po, 0, V2I, AUX_SC1_NT), i32(0)
+                                so = v_s.select(
+                                    rt_i * i32(s8_str)
+                                    + i32(blk_i * 16)
+                                    + lane_c.shrui(i32(4)) * i32(4),
+                                    i32(DROP_OFF),
                                 )
-                            sc = e8_scale(sw.shrui(b_sh))
-                            dv_v = fx.Vector(dv)
-                            f8 = fp8x4_unpack(i32(dv_v[0]), sc) + fp8x4_unpack(
-                                i32(dv_v[1]), sc
-                            )
-                            if const_expr(s_i == 0):
-                                acc = f8
-                            else:
-                                acc = [acc[u] + f8[u] for u in range_constexpr(8)]
+                                return (
+                                    bld(_rp8, po, 0, V2I, AUX_SC1_NT),
+                                    i32(bld(_rs8, so, 0, T.i32, AUX_SC1)),
+                                )
+
+                            ring = [_ld_slot(s_i) for s_i in range(pipe)]
+                            acc = [fx.Float32(0.0)] * 8
+                            b_sh = ((lane_c.shrui(i32(2))) & i32(3)) * i32(8)
+                            lane_dw4 = lane_c.shrui(i32(4))
+                            for s_i in range_constexpr(topk):
+                                if const_expr(s_i + pipe < topk):
+                                    ring.append(_ld_slot(s_i + pipe))
+                                dv, sw = ring[s_i]
+                                if const_expr(not half_256):
+                                    sw = i32(
+                                        rocdl.ds_bpermute(
+                                            T.i32,
+                                            (i32((s_i % 16) * 4) + lane_dw4) * i32(4),
+                                            s8_b512[s_i // 16],
+                                        )
+                                    )
+                                sc = e8_scale(sw.shrui(b_sh))
+                                dv_v = fx.Vector(dv)
+                                f8 = fp8x4_unpack(i32(dv_v[0]), sc) + fp8x4_unpack(
+                                    i32(dv_v[1]), sc
+                                )
+                                if const_expr(s_i == 0):
+                                    acc = f8
+                                else:
+                                    acc = [acc[u] + f8[u] for u in range_constexpr(8)]
 
                         if _is_own:
                             yb = pack_bf16x8(acc)
@@ -1046,17 +1094,19 @@ def compile_bigm_v2_kernel(
                             is_own = p == rk
                             p_tok_base = p * m_loc
                             p8_p_ptr = p8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
-                                topk * d_win
-                            )
-                            s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
-                                topk * s8_str
+                                route_row_bytes
                             )
                             rp8_p = rsrc(
-                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * d_win)
+                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(route_row_bytes)
                             )
-                            rs8_p = rsrc(
-                                s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
-                            )
+                            rs8_p = rp8_p
+                            if const_expr(not bf16_routes):
+                                s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                    topk * s8_str
+                                )
+                                rs8_p = rsrc(
+                                    s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
+                                )
                             rids_p = rsrc(
                                 ids_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * 4),
                                 fx.Int64(m_loc) * fx.Int64(topk * 4),
@@ -1096,17 +1146,19 @@ def compile_bigm_v2_kernel(
                         if cur_id < n_chunks:
                             p_tok_base = p * m_loc
                             p8_p_ptr = p8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
-                                topk * d_win
-                            )
-                            s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
-                                topk * s8_str
+                                route_row_bytes
                             )
                             rp8_p = rsrc(
-                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * d_win)
+                                p8_p_ptr, fx.Int64(m_loc) * fx.Int64(route_row_bytes)
                             )
-                            rs8_p = rsrc(
-                                s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
-                            )
+                            rs8_p = rp8_p
+                            if const_expr(not bf16_routes):
+                                s8_p_ptr = s8_w_ptr + fx.Int64(p_tok_base) * fx.Int64(
+                                    topk * s8_str
+                                )
+                                rs8_p = rsrc(
+                                    s8_p_ptr, fx.Int64(m_loc) * fx.Int64(topk * s8_str)
+                                )
                             rids_p = rsrc(
                                 ids_ptr + fx.Int64(p_tok_base) * fx.Int64(topk * 4),
                                 fx.Int64(m_loc) * fx.Int64(topk * 4),

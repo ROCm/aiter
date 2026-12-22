@@ -221,14 +221,15 @@ def _fp32_act(
 
 @pytest.mark.skipif(not _has_gfx950(), reason="requires gfx950 GPU")
 @pytest.mark.parametrize(
-    "model_dim,inter_dim,experts,topk,a_dtype,h_dtype,act,swiglu_limit,situ,grid_sync",
+    "model_dim,inter_dim,experts,topk,a_dtype,h_dtype,act,swiglu_limit,situ,grid_sync,p_dtype",
     [
-        (5120, 640, 32, 7, "fp8", "fp4", "silu", None, (1.0, 1.0), True),
-        (5120, 640, 32, 7, "fp8", "fp8", "silu", None, (1.0, 1.0), False),
-        (3584, 384, 64, 16, "fp8", "fp4", "situv2", None, (4.0, 25.0), True),
-        (3584, 384, 64, 16, "fp4", "fp4", "situv2", None, (4.0, 25.0), False),
-        (6144, 768, 16, 5, "fp4", "fp4", "swiglu", 7.0, (1.0, 1.0), False),
-        (6144, 512, 16, 8, "fp8", "fp4", "silu", None, (1.0, 1.0), False),
+        (5120, 640, 32, 7, "fp8", "fp4", "silu", None, (1.0, 1.0), True, "fp8"),
+        (5120, 640, 32, 7, "fp8", "fp8", "silu", None, (1.0, 1.0), False, "fp8"),
+        (3584, 384, 64, 16, "fp8", "fp4", "situv2", None, (4.0, 25.0), True, "fp8"),
+        (3584, 384, 64, 16, "fp4", "fp4", "situv2", None, (4.0, 25.0), False, "fp8"),
+        (6144, 768, 16, 5, "fp4", "fp4", "swiglu", 7.0, (1.0, 1.0), False, "fp8"),
+        (6144, 512, 16, 8, "fp8", "fp4", "silu", None, (1.0, 1.0), False, "fp8"),
+        (3584, 384, 32, 7, "fp8", "fp8", "silu", None, (1.0, 1.0), True, "bf16"),
     ],
 )
 def test_bigm_v2_compute_fp32_oracle_gpu(
@@ -242,6 +243,7 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
     swiglu_limit: float | None,
     situ: tuple[float, float],
     grid_sync: bool,
+    p_dtype: str,
 ) -> None:
     from flydsl.compiler.kernel_function import CompilationContext
 
@@ -340,22 +342,36 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
     hss = torch.empty(
         (n_tiles, hss_tile_bytes(inter_dim)), dtype=torch.uint8, device=device
     )
-    p8_w = [
-        # 0x7f decodes to NaN in E4M3FN. Each real route must overwrite it.
-        torch.full((tokens * topk, dw), 0x7F, dtype=torch.uint8, device=device)
-        for dw in wins
-    ]
-    s8_w = [
-        torch.full(
-            (tokens * topk, s8_row_stride(dw)), 0xFF, dtype=torch.uint8, device=device
-        )
-        for dw in wins
-    ]
+    # Each real route must overwrite its NaN sentinel.
+    if p_dtype == "bf16":
+        p8_w = [
+            torch.full(
+                (tokens * topk, dw), float("nan"), dtype=torch.bfloat16, device=device
+            )
+            for dw in wins
+        ]
+        s8_w = []
+    else:
+        p8_w = [
+            torch.full((tokens * topk, dw), 0x7F, dtype=torch.uint8, device=device)
+            for dw in wins
+        ]
+        s8_w = [
+            torch.full(
+                (tokens * topk, s8_row_stride(dw)),
+                0xFF,
+                dtype=torch.uint8,
+                device=device,
+            )
+            for dw in wins
+        ]
     p8_ptrs = torch.tensor(
         [t.data_ptr() for t in p8_w], dtype=torch.int64, device=device
     )
     s8_ptrs = torch.tensor(
-        [t.data_ptr() for t in s8_w], dtype=torch.int64, device=device
+        [t.data_ptr() for t in s8_w] or [0] * len(wins),
+        dtype=torch.int64,
+        device=device,
     )
 
     launch, _, ctrl_lay = compile_bigm_v2_compute(
@@ -365,6 +381,7 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
         windows=wins,
         a_dtype=a_dtype,
         h_dtype=h_dtype,
+        p_dtype=p_dtype,
         act=act,
         swiglu_limit=swiglu_limit,
         situ_beta=situ[0],
@@ -404,16 +421,21 @@ def test_bigm_v2_compute_fp32_oracle_gpu(
         assert int(ctrl[ctrl_lay.win_ready_base + w_i].item()) == n_tiles
 
     # Reconstruct token-summed output from windowed P8 + S8
-    parts = []
-    for p8, s8, dw in zip(p8_w, s8_w, wins):
-        fp = p8.view(torch.float8_e4m3fn).float().view(tokens * topk, dw // 32, 32)
-        e = s8[:, : dw // 32].view(torch.uint8).to(torch.int32)
-        assert torch.isfinite(
-            fp
-        ).all(), f"unwritten route payload in {dw}-column window"
-        assert (e != 0xFF).all(), f"unwritten route scale in {dw}-column window"
-        sc = torch.ldexp(torch.ones_like(e, dtype=torch.float32), e - 127).unsqueeze(-1)
-        parts.append((fp * sc).reshape(tokens, topk, dw))
+    if p_dtype == "bf16":
+        parts = [p.float().view(tokens, topk, dw) for p, dw in zip(p8_w, wins)]
+    else:
+        parts = []
+        for p8, s8, dw in zip(p8_w, s8_w, wins):
+            fp = p8.view(torch.float8_e4m3fn).float().view(tokens * topk, dw // 32, 32)
+            e = s8[:, : dw // 32].view(torch.uint8).to(torch.int32)
+            assert torch.isfinite(
+                fp
+            ).all(), f"unwritten route payload in {dw}-column window"
+            assert (e != 0xFF).all(), f"unwritten route scale in {dw}-column window"
+            sc = torch.ldexp(
+                torch.ones_like(e, dtype=torch.float32), e - 127
+            ).unsqueeze(-1)
+            parts.append((fp * sc).reshape(tokens, topk, dw))
     actual = torch.cat(parts, dim=-1).sum(dim=1)
     assert torch.isfinite(actual).all()
 

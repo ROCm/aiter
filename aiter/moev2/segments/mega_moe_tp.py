@@ -296,9 +296,10 @@ def bigm_need(cfg, *, device=None) -> MemoryNeed:
     a8 = cfg.act_dtype == "fp8"
     h4 = a8 and cfg.h_dtype == "fp4"
     h_dtype = "fp4" if (not a8 or h4) else "fp8"
+    p_dtype = cfg.p_dtype
     rs_fmt, ar_fmt = bc._resolve_wire_fmts(cfg.comm_dtype, cfg.ar_gather, ar)
     if H >= 512 and H % 256 == 0:
-        T, wins = bc.bigm_p8_plan(H, T, K1, tp)
+        T, wins = bc.bigm_p8_plan(H, T, K1, tp, p_dtype=p_dtype)
         regions = bc.bigm_region_sizes(
             H, T, K1, tp, rs_fmt=rs_fmt, ar_fmt=ar_fmt, ygather=ar, a8=a8, windows=wins
         ).values()
@@ -379,11 +380,15 @@ def bigm_need(cfg, *, device=None) -> MemoryNeed:
         + 2 * 4  # num_valid_ids
         + n_tiles_max * hq_tile_bytes(I, h_dtype)  # h_q
         + n_tiles_max * hss_tile_bytes(I)  # h_ss
-        + sum(T * K1 * d_w for d_w in wins)  # p8_wins
-        + sum(
-            T * K1 * (s8_row_stride(d_w) if d_w >= 256 and d_w % 256 == 0 else 16)
-            for d_w in wins
-        )  # s8_wins
+        + T * K1 * sum(wins) * (2 if p_dtype == "bf16" else 1)  # route payloads
+        + (
+            sum(
+                T * K1 * (s8_row_stride(d_w) if d_w >= 256 and d_w % 256 == 0 else 16)
+                for d_w in wins
+            )
+            if p_dtype == "fp8"
+            else 0
+        )  # route scales
         + 2 * n_wins * 8  # p8_ptrs, s8_ptrs
         + ctrl_lay.total_words * 4  # ctrl
         + m * H * 2

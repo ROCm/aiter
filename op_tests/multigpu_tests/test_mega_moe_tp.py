@@ -567,7 +567,7 @@ def case_out(shape, wt, ctx, S, mode):
     return check(keep, c1, RTOL)
 
 
-def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
+def case_bigm(shape, wt, ctx, S, mode, comm="fp8", p_dtype="fp8"):
     pad = 64
     if max_local(mode, shape, wt) < pad:
         return "skipped (max_local_tokens < 64)"
@@ -579,10 +579,16 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
         max_local(mode, shape, wt),
         comm,
         bigm_min_tokens=pad * ctx.world,
+        p_dtype=p_dtype,
     )
     if not layer.bigm_m:
         return "skipped (no big-M path)"
     worst = 0.0
+    if p_dtype == "bf16":
+        layer.prepare([pad])
+        worst = _bigm_graph_replay(
+            layer, shape, wt, ctx, mode, pad * ctx.world, replays=3
+        )
     tokens = [(pad - 1) * ctx.world, pad * ctx.world]
     if mode == "ar":
         tokens.append(pad * ctx.world + 1)
@@ -1860,6 +1866,7 @@ CASES = {
     "out=": case_out,
     "big-M": case_bigm,
     "big-M bf16 comm": lambda *a: case_bigm(*a, comm="bf16"),
+    "big-M bf16 routes": lambda *a: case_bigm(*a, comm="bf16", p_dtype="bf16"),
     "big-M int8 comm": lambda *a: case_bigm(*a, comm="int8"),
     "big-M graph": case_bigm_graph,
     "big-M a8w4": case_bigm_a8w4,

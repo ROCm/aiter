@@ -43,6 +43,8 @@ and warm-ups) so big-M batches are CUDA-graph capturable as well.
 ``error_flag()`` carries ``ERR_BIGM`` for a big-M timeout; ``close()`` frees the IPC memory
 and the SDMA queues. In the ar mode each rank runs its 1 / tp of the replicated rows through
 it (ag_rs) and the kernel gathers every rank's output rows (no fused tail there).
+Set ``p_dtype="bf16"`` to round weighted big-M routes to BF16 before summing in FP32.
+``comm_dtype="bf16"`` separately selects BF16 for the output collectives.
 
 Schedules (planned in the kernel from the routing): up to 256 global tokens the dynamic
 one, from ``lb_min`` (default 256) global tokens up the large-batch (LB) one; its row tile
@@ -227,6 +229,8 @@ class MegaMoeTPConfig:
     # optional GEMM1->GEMM2 intermediate format for big-M ("auto"/None: match act_dtype;
     # "fp4" with act_dtype="fp8" quantizes the intermediate to MXFP4 for 16-cycle GEMM2)
     h_dtype: str = "auto"
+    # BigM GEMM2 route storage before the FP32 top-k sum, independent of comm_dtype.
+    p_dtype: str = "fp8"
 
 
 class MegaMoeTP:
@@ -265,6 +269,10 @@ class MegaMoeTP:
             raise ValueError(
                 f"MegaMoeTP: h_dtype='fp8' requires act_dtype='fp8', got {cfg.act_dtype!r}"
             )
+        if cfg.p_dtype not in ("fp8", "bf16"):
+            raise ValueError(
+                f"MegaMoeTP: p_dtype must be fp8 or bf16, got {cfg.p_dtype!r}"
+            )
         h4 = cfg.act_dtype == "fp8" and cfg.h_dtype == "fp4"
         situ = act == "situv2"
         self.cfg = cfg
@@ -292,7 +300,9 @@ class MegaMoeTP:
         self._bigm_max_local_tokens = cfg.max_local_tokens
         if big_ok and bmin != 0:
             padded = -(-cfg.max_local_tokens // PAD) * PAD * cfg.world_size
-            capacity, _ = bigm_p8_plan(cfg.model_dim, padded, cfg.topk, cfg.world_size)
+            capacity, _ = bigm_p8_plan(
+                cfg.model_dim, padded, cfg.topk, cfg.world_size, p_dtype=cfg.p_dtype
+            )
             self._bigm_max_local_tokens = min(
                 cfg.max_local_tokens, capacity // cfg.world_size
             )
@@ -617,6 +627,7 @@ class MegaMoeTP:
                 shared=self.shared,
                 a8=cfg.act_dtype == "fp8",
                 h4=cfg.act_dtype == "fp8" and cfg.h_dtype == "fp4",
+                p_dtype=cfg.p_dtype,
                 comm_dtype=cfg.comm_dtype,
                 ar_gather=cfg.ar_gather,
                 comm_int8=cfg.comm_dtype == "int8",

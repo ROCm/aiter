@@ -162,26 +162,31 @@ def bigm_fits(
 
 
 @functools.cache
-def bigm_p8_plan(H: int, T: int, K1: int, tp: int) -> tuple[int, tuple[int, ...]]:
-    """Bound full-row buffer offsets and keep P8 voffsets below DROP_OFF."""
+def bigm_p8_plan(
+    H: int, T: int, K1: int, tp: int, *, p_dtype: str = "fp8"
+) -> tuple[int, tuple[int, ...]]:
+    """Bound full-row and per-window route-buffer offsets."""
     windows = default_d_windows(H)
     step = tp * PAD
+    bytes_per_col = K1 * (2 if p_dtype == "bf16" else 1)
     # A BF16 row is wider than the quantized activation rows.
     row_limit = ((1 << 31) - 1) // (2 * H) // step * step
     if T > 0 and row_limit == 0:
         raise ValueError("MegaMoeTP big-M: row offsets cannot address one padded batch")
     T = min(T, row_limit)
-    if T * K1 * max(windows) < DROP_OFF:
+    if T * bytes_per_col * max(windows) < DROP_OFF:
         return T, windows
 
     align = 512 if H % 512 == 0 else 256
     smallest_widest_window = ceildiv(H // align, len(windows)) * align
-    token_limit = (DROP_OFF - 1) // (K1 * smallest_widest_window)
+    token_limit = (DROP_OFF - 1) // (bytes_per_col * smallest_widest_window)
     T = min(T, token_limit // step * step)
     if T == 0:
-        raise ValueError("MegaMoeTP big-M: P8 offsets cannot address one padded batch")
+        raise ValueError(
+            "MegaMoeTP big-M: route offsets cannot address one padded batch"
+        )
 
-    max_cols = (DROP_OFF - 1) // (T * K1) // align * align
+    max_cols = (DROP_OFF - 1) // (T * bytes_per_col) // align * align
     widths = [min(w, max_cols) for w in windows]
     remaining = H - sum(widths)
     for i, width in enumerate(widths):
@@ -428,12 +433,16 @@ class MegaMoeTPBigM:
         comm_dtype="fp8",
         ar_gather="auto",
         comm_int8=False,
+        p_dtype="fp8",
     ):
         self.sh8 = shared is not None
         self.a8 = bool(a8)
         self.h4 = bool(a8 and h4)
         self.a_dtype = "fp8" if self.a8 else "fp4"
         self.h_dtype = "fp4" if (not self.a8 or self.h4) else "fp8"
+        if p_dtype not in ("fp8", "bf16"):
+            raise ValueError(f"MegaMoeTP big-M: invalid p_dtype={p_dtype!r}")
+        self.p_dtype = p_dtype
         if comm_int8 and comm_dtype == "fp8":
             comm_dtype = "int8"
         self.comm_dtype = str(comm_dtype)
@@ -472,7 +481,7 @@ class MegaMoeTPBigM:
             )
 
         H, I, K1, tp = self.H, self.I, self.K1, self.tp
-        T, self.windows = bigm_p8_plan(H, int(max_tokens), K1, tp)
+        T, self.windows = bigm_p8_plan(H, int(max_tokens), K1, tp, p_dtype=p_dtype)
         self.Tmax = T
         self.w = (
             w1.view(torch.uint8),
@@ -563,7 +572,7 @@ class MegaMoeTPBigM:
         )
         self.num_valid_ids = torch.zeros(2, dtype=torch.int32, device=dev)
 
-        # Intermediate H and windowed P8 + S8 buffers
+        # Intermediate H and windowed GEMM2 route payloads and scales.
         self.h_q = torch.empty(
             self.n_tiles_max * hq_tile_bytes(I, self.h_dtype),
             dtype=torch.uint8,
@@ -574,19 +583,26 @@ class MegaMoeTPBigM:
             dtype=torch.uint8,
             device=dev,
         )
+        p_elem_bytes = 2 if p_dtype == "bf16" else 1
         self.p8_wins = tuple(
-            torch.empty(T * K1 * d_w, dtype=torch.uint8, device=dev)
+            torch.empty(T * K1 * d_w * p_elem_bytes, dtype=torch.uint8, device=dev)
             for d_w in self.windows
         )
-        self.s8_wins = tuple(
-            torch.empty(T * K1 * s8_row_stride(d_w), dtype=torch.uint8, device=dev)
-            for d_w in self.windows
+        self.s8_wins = (
+            tuple(
+                torch.empty(T * K1 * s8_row_stride(d_w), dtype=torch.uint8, device=dev)
+                for d_w in self.windows
+            )
+            if p_dtype == "fp8"
+            else ()
         )
         self.p8_ptrs = torch.tensor(
             [t.data_ptr() for t in self.p8_wins], dtype=torch.int64, device=dev
         )
         self.s8_ptrs = torch.tensor(
-            [t.data_ptr() for t in self.s8_wins], dtype=torch.int64, device=dev
+            [t.data_ptr() for t in self.s8_wins] or [0] * len(self.windows),
+            dtype=torch.int64,
+            device=dev,
         )
 
         # 2-page device-cleared control buffer + persistent tail
@@ -843,6 +859,7 @@ class MegaMoeTPBigM:
             windows=self.windows,
             a_dtype=self.a_dtype,
             h_dtype=self.h_dtype,
+            p_dtype=self.p_dtype,
             rs_fmt=self.rs_fmt,
             ar_fmt=self.ar_fmt,
             act=self.act,
