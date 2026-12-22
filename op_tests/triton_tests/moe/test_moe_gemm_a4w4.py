@@ -338,15 +338,15 @@ def test_op_out_mx_quant(
 
     torch.manual_seed(0)
     weight_dtype = dtype_str_to_torch("float4_e2m1")
-    m, rdata, gindx, _ = init_routing_data(
-        m, n_expts_tot, n_expts_act, do_gather, False, device=device
+    m, rdata, gindx, sindx = init_routing_data(
+        m, n_expts_tot, n_expts_act, do_gather, True, device=device
     )
     x, w, bias, _ = init_compute_data(
         m,
         n,
         k,
         gindx,
-        None,
+        sindx,
         n_expts_tot,
         n_expts_act,
         torch.bfloat16,
@@ -355,6 +355,7 @@ def test_op_out_mx_quant(
         device=device,
     )
     w, w_scale = downcast_to_mxfp(w, weight_dtype, axis=1)
+    w_ref = upcast_from_mxfp(w, w_scale, torch.bfloat16, axis=1)
     w_scale = preshuffle_moe_wscale(w_scale)
     if preshuffle_weights:
         w = preshuffle_moe_weight(w)
@@ -395,3 +396,51 @@ def test_op_out_mx_quant(
         f"{bad_rows[:8].tolist()}"
     )
     assert_close(ref, fused)
+
+    # The whole MLP in one call (moe1 + swiglu + MXFP4 requant + moe2 + reduce)
+    # must equal moe_gemm_torch(moe1) -> mxfp4 -> moe_gemm_torch(moe2). GEMM1 gathers,
+    # so this needs gathered rows; the decode shapes run the fused gluon kernel,
+    # every other shape runs the same math as two launches.
+    if not do_gather:
+        return
+    n_out, n2 = n // 2, k  # GEMM2 maps the post-swiglu width back to the hidden size
+    w2 = alloc_rand((n_expts_tot, n_out, n2), device=device, dtype=torch.bfloat16)
+    bias2 = alloc_rand((n_expts_tot, n2), device=device, dtype=torch.float32)
+    gammas = 2 ** torch.randint(
+        -5, 0, (m * n_expts_act,), device=device, dtype=torch.float32
+    )
+    w2, w2_scale = downcast_to_mxfp(w2, weight_dtype, axis=1)
+    w2_ref = upcast_from_mxfp(w2, w2_scale, torch.bfloat16, axis=1)
+    w2_scale = preshuffle_moe_wscale(w2_scale)
+    if preshuffle_weights:
+        w2 = preshuffle_moe_weight(w2)
+    x_ref = upcast_from_mxfp(x, x_scale, torch.bfloat16, axis=-1)
+    y1_ref = moe_gemm_torch(
+        x_ref, w_ref, bias, rdata, gindx, None, None, True, alpha, limit, add_residual
+    )
+    x2_q, x2_scale = mxfp4_quant(y1_ref)
+    x2_ref = upcast_from_mxfp(x2_q, x2_scale, torch.bfloat16, axis=-1)
+    ref_mlp = moe_gemm_torch(x2_ref, w2_ref, bias2, rdata, None, sindx, gammas, False)
+    tri_mlp = moe_gemm_a4w4(
+        x,
+        w,
+        x_scale,
+        w_scale,
+        bias,
+        rdata,
+        gather_indx=gindx,
+        scatter_indx=sindx,
+        gammas=gammas,
+        swizzle_mx_scale="GFX1250_SCALE",
+        preshuffle_weights=preshuffle_weights,
+        apply_swiglu=True,
+        alpha=alpha,
+        limit=limit,
+        swiglu_add_residual=add_residual,
+        backend="gluon",
+        w2=w2,
+        w2_scales=w2_scale,
+        bias2=bias2,
+        swizzle_mx_scale2="GFX1250_SCALE",
+    )
+    assert_close(ref_mlp, tri_mlp)
