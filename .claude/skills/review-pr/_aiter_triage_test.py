@@ -53,6 +53,8 @@ KINDS = [
     ("tests/test_x.py", "test"),
     ("aiter/foo_test.py", "test"),
     (".claude/skills/review-pr/_livefetch_test.sh", "test"),
+    # The CI's test runner is a CI file, as everything under .github/ is.
+    (".github/scripts/aiter_test.sh", "build"),
     ("csrc/cpp_itfs/moe/test_asm_moe.py", "test"),
     # Shipped helpers the tuner and the multi-GPU tests import: product, not tests.
     ("aiter/test_common.py", "product"),
@@ -222,6 +224,9 @@ DATA_DEPTH = [
     # Declared data inside a Deep area (triton, kernel): the area does not make it code.
     ("aiter/ops/triton/configs/gemm/gfx950-GEMM-A8W8.json", "b\n", "Standard"),
     ("hsa/gfx950/fmoe/x.csv", "b\n", "Standard"),
+    ("docs/images/pipeline.jpeg", "\0b\n", "Standard"),
+    ("aiter/configs/x.tsv", "b\n", "Standard"),
+    ("aiter/data/x.jsonl.gz", "\0b\n", "Standard"),
     ("gradlib/csrc/g.cu", "b\n", "Deep"),
     # git reads it as binary (numstat's `-`) but nothing declares it data: unread, Deep.
     ("aiter/data/frame.dat", "\0b\n", "Deep"),

@@ -6,18 +6,14 @@ tests/moe_dispatch/golden/*.jsonl.gz diff=gzip
 # code it cannot parse (Deep). Read from the PR's merge base, so a PR does not declare
 # its own files data.
 *.csv review-depth=data
+*.tsv review-depth=data
+*.gz review-depth=data
 *.json review-depth=data
-*.jsonl review-depth=data
 *.yaml review-depth=data
 *.yml review-depth=data
-*.yml.in review-depth=data
 *.toml review-depth=data
-*.lock review-depth=data
 *.png review-depth=data
-*.svg review-depth=data
+*.jpeg review-depth=data
 LICENSE review-depth=data
-LICENSE-APACHE review-depth=data
-NOTICE review-depth=data
 .gitignore review-depth=data
-.dockerignore review-depth=data
 .gitkeep review-depth=data

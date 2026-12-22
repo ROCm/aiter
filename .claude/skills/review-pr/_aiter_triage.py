@@ -17,7 +17,8 @@ test target); nothing else classifies a path.
   listed (a `.csv` tuning table, a `.json` or `.yaml` config, an extensionless script,
   a `.toml`) is code. A wrong "prose" drops every code check; a wrong "code" costs a
   check that does not apply.
-- test: TEST_PATH (a tests/ or op_tests/ directory, a test_ or _test. name).
+- test: TEST_PATH (a tests/ or op_tests/ directory, a test_ or _test. name), outside
+  `.github/`: `.github/scripts/aiter_test.sh` is the CI's test runner, a build file.
 - build: code that builds or runs CI rather than ships: a Dockerfile, a CMake file, a
   `.patch` applied at build time, the packaging (pyproject.toml, setup.cfg,
   MANIFEST.in, requirements files) and everything under `.github/`. A name matches
@@ -177,7 +178,7 @@ def is_prose(path):
 
 
 def is_test(path):
-    return bool(TEST_PATH.search(path))
+    return not path.startswith(CI_DIR) and bool(TEST_PATH.search(path))
 
 
 def is_build(path):
