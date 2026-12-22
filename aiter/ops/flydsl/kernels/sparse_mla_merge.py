@@ -134,6 +134,8 @@ def build_aligned(width, heads, splits, groups=None, per_head=128):
     vector = width // per_head
     copies = width // (per_head * vector)
     assert copies in (1, 2)
+    small = (build_aligned(width, heads, splits, groups, per_head=256)
+             if splits == 8 and groups == 2 and per_head == 128 else None)
 
     @flyc.kernel(known_block_size=(threads, 1, 1))
     def sparse_mla_merge_interleaved(partials: fx.Tensor, output: fx.Tensor, tokens: fx.Int32):
@@ -181,8 +183,17 @@ def build_aligned(width, heads, splits, groups=None, per_head=128):
 
     @flyc.jit
     def launch(partials: fx.Tensor, output: fx.Tensor, tokens: fx.Int32, stream: fx.Stream):
-        sparse_mla_merge_interleaved(partials, output, tokens).launch(
-            grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
+        if fx.const_expr(small is not None):
+            # The real N8/S8/G2 graph uses two FP32 values per lane.
+            # Larger calls keep their existing reduction geometry.
+            if tokens == 8:
+                small(partials, output, tokens, stream)
+            else:
+                sparse_mla_merge_interleaved(partials, output, tokens).launch(
+                    grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
+        else:
+            sparse_mla_merge_interleaved(partials, output, tokens).launch(
+                grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
 
     return launch
 

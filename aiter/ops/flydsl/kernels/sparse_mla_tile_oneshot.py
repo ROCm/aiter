@@ -14,6 +14,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 
 from .mega_moe_gfx1250.tdm_gather_shim import make_tensor_gather_descriptor
 from .sparse_mla_csr_wmma import _registers, _pair, _exp2
+from .tensor_shim import buf_copy_atom
 
 @flyc.jit
 def stage_query_tdm(query: fx.Tensor, tile: fx.Tensor, first: fx.Int32,
@@ -66,12 +67,66 @@ def _tree(values, maximum=False):
     return values[0]
 
 
+def _merge_buffer(tensor, vector):
+    checked = fx.rocdl.make_buffer_tensor(tensor, max_size=False)
+    return fx.Tensor(fx.make_view(fx.get_iter(checked),
+        fx.make_layout((0x1FFFFFF, vector), (1, 1))))
+
+
+def _merge_load(buffer, offset, vector):
+    fragment = fx.make_rmem_tensor(vector, fx.BFloat16)
+    fx.copy(buf_copy_atom(vector * 2, fx.BFloat16),
+            fx.slice(buffer, (offset, None)), fragment)
+    return fx.Vector(fragment.load())
+
+
 @cache
 def build_oneshot_merge(width, heads, splits, partial_bf16=True, groups=4):
     assert width == 512 and heads == 64 and 1 < splits <= 32
     assert groups in (1, 2, 4, 8)
     per_head, vector = 64, 8
     threads, stride = per_head * groups, width + (8 if partial_bf16 else 4)
+
+    @flyc.kernel(known_block_size=(threads, 1, 1))
+    def sparse_mla_oneshot_merge_buffer(partials: fx.Tensor, output: fx.Tensor):
+        thread = fx.thread_idx.x
+        lane = thread % 32
+        head = fx.block_idx.y * groups + thread // per_head
+        column = thread % per_head * vector
+        record = fx.block_idx.x * heads + head
+        base = record * splits * stride
+        stats = _merge_buffer(partials, 4)
+        values = _merge_buffer(partials, vector)
+        target = _merge_buffer(output, vector)
+        slot = (lane < splits).select(lane, fx.Int32(0))
+        pair = _merge_load(stats, base + slot * stride + width, 4).bitcast(fx.Float32)
+        peak = (lane < splits).select(pair[0], fx.Float32(float("-inf")))
+        total = (lane < splits).select(pair[1], fx.Float32(0.0))
+        maximum = peak
+        # S5 fits in an eight-lane reduction. Only the first five lanes are
+        # broadcast below; the other eight-lane groups never supply a factor.
+        for offset in (4, 2, 1):
+            maximum = fx.maxnumf(maximum, maximum.shuffle_xor(offset, 32))
+        weight = _exp2((peak - maximum) * fx.Float32(1.4426950408889634))
+        weight = (lane < splits).select(weight, fx.Float32(0.0))
+        denominator = weight * total
+        for offset in (4, 2, 1):
+            denominator = denominator + denominator.shuffle_xor(offset, 32)
+        denominator = (denominator > 0.0).select(denominator, fx.Float32(1.0))
+        # Match the existing merge's native reciprocal rather than adding
+        # fx division's additional reciprocal refinements.
+        inverse = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
+        weight = weight * inverse
+        accumulators = [fx.Vector.filled(vector, 0.0, fx.Float32) for _ in range(2)]
+        for split in fx.range_constexpr(splits):
+            factor = fx.Float32(fx.gpu.shuffle_idx(weight, split, 32))
+            value = _merge_load(values, base + split * stride + column, vector).to(fx.Float32)
+            accumulators[split % 2] = fx.fma(value, fx.Vector.filled(vector, factor, fx.Float32),
+                                          accumulators[split % 2])
+        fragment = fx.make_rmem_tensor(vector, fx.BFloat16)
+        fragment.store((accumulators[0] + accumulators[1]).to(fx.BFloat16))
+        fx.copy(buf_copy_atom(vector * 2, fx.BFloat16), fragment,
+                fx.slice(target, (record * width + column, None)))
 
     @flyc.kernel(known_block_size=(threads, 1, 1))
     def sparse_mla_oneshot_merge(partials: fx.Tensor, output: fx.Tensor):
@@ -111,8 +166,19 @@ def build_oneshot_merge(width, heads, splits, partial_bf16=True, groups=4):
 
     @flyc.jit
     def launch(partials: fx.Tensor, output: fx.Tensor, tokens: fx.Int32, stream: fx.Stream):
-        sparse_mla_oneshot_merge(partials, output).launch(
-            grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
+        if fx.const_expr(partial_bf16 and splits == 5 and groups == 4):
+            # The real N16/32/48 S5/BF16/G4 inputs use at most
+            # 48 * 64 * 5 * 520 * 2 = 15,974,400 input bytes. All offsets fit
+            # signed i32; larger or other callers retain the original path.
+            if (tokens == 16) | (tokens == 32) | (tokens == 48):
+                sparse_mla_oneshot_merge_buffer(partials, output).launch(
+                    grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
+            else:
+                sparse_mla_oneshot_merge(partials, output).launch(
+                    grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
+        else:
+            sparse_mla_oneshot_merge(partials, output).launch(
+                grid=(tokens, heads // groups, 1), block=(threads, 1, 1), stream=stream)
 
     return launch
 
