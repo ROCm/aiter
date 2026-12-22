@@ -809,6 +809,27 @@ def test_bf16_topk_above_128():
 
 
 @_BF16_SKIP
+def test_bf16_route_views():
+    """A column slice of topk_ids or topk_weight, which the sort would read as if it
+    were dense, is refused; its contiguous copy and a row slice are not."""
+    M, first = 64, 8
+    model_dim, _, _, topk = _BF16_SHAPE
+    p = _bf16_problem(M, *_BF16_SHAPE)
+    want = _bf16_bits(_bf16_run(p, slice(None), True), M, model_dim)
+    for key, name in (("topk_ids", "topk_ids"), ("topk_weights", "topk_weight")):
+        view = torch.cat([p[key], p[key]], dim=1)[:, :topk]
+        assert not view.is_contiguous()
+        with pytest.raises(NotImplementedError, match=f"non-contiguous {name}"):
+            _bf16_run({**p, key: view}, slice(None), True)
+        out = _bf16_run({**p, key: view.contiguous()}, slice(None), True)
+        assert torch.equal(_bf16_bits(out, M, model_dim), want), name
+    rows = slice(first, M)
+    assert p["topk_ids"][rows].is_contiguous()
+    got = _bf16_bits(_bf16_run(p, rows, True), M - first, model_dim)
+    assert torch.equal(got, want[first:]), "a row slice differs"
+
+
+@_BF16_SKIP
 def test_bf16_rejects_unsupported(monkeypatch):
     """Configurations the deterministic path cannot run raise instead of running a
     path whose results would depend on the batch or be wrong."""
@@ -900,6 +921,8 @@ def test_bf16_guard_limits(monkeypatch):
         "a1_scale": None,
         "a2_scale": None,
         "block_size_M": None,
+        "topk_ids": torch.zeros((16, 8), dtype=dtypes.i32),
+        "topk_weight": torch.zeros((16, 8)),
         "tokens": 16,
         "topk": 8,
         "model_dim": 2048,

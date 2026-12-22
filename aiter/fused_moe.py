@@ -443,7 +443,8 @@ def fused_moe(
       gfx942. The activations stay bf16 at every token count, so
       ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
       the rows past the local count are zero. The tile height is chosen per
-      call, so ``block_size_M`` must be left unset. Routes with an expert id
+      call, so ``block_size_M`` must be left unset. ``topk_ids`` and
+      ``topk_weight`` must be contiguous. Routes with an expert id
       outside ``[0, experts)`` are dropped. A token's other expert ids must be
       distinct: a repeated one gives that token an undefined result.
 
@@ -1366,6 +1367,8 @@ def _fused_moe_impl(
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             block_size_M=block_size_M,
+            topk_ids=topk_ids,
+            topk_weight=topk_weight,
             tokens=M,
             topk=topk,
             model_dim=model_dim,
@@ -3675,6 +3678,8 @@ def _check_deterministic_bf16_supported(
     a1_scale,
     a2_scale,
     block_size_M,
+    topk_ids,
+    topk_weight,
     tokens,
     topk,
     model_dim,
@@ -3733,6 +3738,9 @@ def _check_deterministic_bf16_supported(
         block_size_M is not None
         and f"block_size_M={block_size_M} (leave it unset: the tile is chosen "
         "per call)",
+        # The sort reads both as dense [tokens, topk] rows.
+        not topk_ids.is_contiguous() and "non-contiguous topk_ids",
+        not topk_weight.is_contiguous() and "non-contiguous topk_weight",
         # The a16w16 tiles are 128 wide in both stages.
         (model_dim % 128 != 0 or inter_dim % 128 != 0)
         and f"hidden size {model_dim} / intermediate size {inter_dim} "
