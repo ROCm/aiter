@@ -64,6 +64,24 @@ from .gemm import gemm2_compute_v2, issue_a_load_lds_dt, kStages
 from .gemm2_pipe import gemm2_compute_pipe
 from .layout import MAX_FUSED_MODEL_DIM
 from .mega_moe_internode_config import GEMM2_BNS
+from .shared_gemm import (
+    CM_SYS,
+    CTL_DN_DONE,
+    CTL_DN_EMPTY,
+    CTL_DN_HEAD,
+    DOWN_UNITS,
+    TILE_M,
+    SharedDown,
+    SharedFuseLayout,
+    claim_tile,
+    ctl_addr,
+    down_tile,
+)
+
+# The fused shared expert's down tile (single kernel, fuse_shared_expert) and the LDS
+# byte of its two broadcast words, past the tile's LDS (single_kernel.py sizes the LDS).
+SF_DOWN = SharedDown(pf=1, nbuf=3)
+SF_DOWN_MBOX = SF_DOWN.lds_bytes
 
 # Keep constexpr and runtime guards separate (local SIM102/SIM114 exemptions).
 # Raw loads/atomics preserve system scope, ordering and element-offset units;
@@ -1892,7 +1910,18 @@ def compile_stage2_node_combine(
         grid: fx.Int32,
         part=0,
         gen_value=None,
+        sf_buf=None,
+        sf_w2=None,
+        sf_s2=None,
+        sf_rows=None,
+        sf_lds=None,
     ):
+        # sf_* (single kernel, fuse_shared_expert; parts 0 and 2): the operator's
+        # shared-expert buffer, W2 and its scales, the call's own rows, the kernel's LDS.
+        # The down tiles run before Phase 3 and Phase 3 adds S to the routed row.
+        shared_fuse = sf_buf is not None
+        if const_expr(shared_fuse and (part == 1 or sf_lds is None or sf_rows is None)):
+            raise ValueError("the fused shared expert's down needs Phase 3 and the LDS")
         if const_expr(sdma and part not in (1, 2)):
             raise ValueError("sdma kernel2 runs only as the fused parts 1 and 2")
         tx = fx.Int32(gpu.thread_id("x"))
@@ -1939,6 +1968,13 @@ def compile_stage2_node_combine(
             accum_ptr, num_records_bytes=fx.Int32(accumulator_bytes))
         rx_rsrc = buffer_ops.create_buffer_resource_from_addr(
             rx_ptr, num_records_bytes=fx.Int32(rx_bytes))
+        if const_expr(shared_fuse):
+            sf_lay = SharedFuseLayout(MAX_TOKENS)
+            # S of the call's rows; rows past them (capacity padding) load 0.
+            sf_s_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                sf_buf + fx.Int64(sf_lay.s),
+                num_records_bytes=sf_rows * fx.Int32(HIDDEN * 2),
+            )
         out_rsrc = buffer_ops.create_buffer_resource_from_addr(
             arg_output_bf16, num_records_bytes=fx.Int32(MAX_TOKENS * HIDDEN * 2))
 
@@ -2406,6 +2442,53 @@ def compile_stage2_node_combine(
                       * fx.Int64(8), generation)
               _ridx_rx = (_s2_local(arena_ptr, "rail_idx", RIDX_OFF, RIDX_PLANE, _par)
                           + fx.Int64(MAX_TOKENS * 4))
+          if const_expr(shared_fuse):
+              # Down tiles of the fused shared expert, one at a time while this CTA's
+              # first chunk is not ready (an input of it has not arrived). A down tile
+              # waits only for gate_up tiles, which Stage1 finishes without waiting on
+              # Stage2, so no wait here depends on another rank.
+              def _sf_box(k):
+                  return fx.add_offset(fx.recast_iter(fx.Int32, sf_lds), SF_DOWN_MBOX // 4 + k)
+
+              def _sf_claim():
+                  return claim_tile(sf_buf, sf_rows, ctl=sf_lay.ctl, head=CTL_DN_HEAD,
+                                    empty=CTL_DN_EMPTY, units=DOWN_UNITS)
+
+              def _sf_run(sf_t):
+                  down_tile(SF_DOWN, sf_t, sf_rows, lds_ptr=sf_lds, w=sf_w2, sw=sf_s2,
+                            buf=sf_buf, lay=sf_lay)
+                  fx.rocdl.s_waitcnt(vmcnt=0)
+                  gpu.barrier()
+                  if tx == fx.Int32(0):
+                      comm.atomic_add_agent(ctl_addr(sf_buf, sf_lay, CTL_DN_DONE), fx.Int32(1))
+
+              sf_ck = is_worker.select(wbx % total_chunks, total_chunks)
+              sf_go = fx.Int32(1)
+              while sf_go != fx.Int32(0):
+                  gpu.barrier()
+                  if tx == fx.Int32(0):
+                      sf_miss = fx.Int32(0)
+                      if sf_ck < total_chunks:
+                          if const_expr(not TRC):
+                              sf_miss = sf_miss | (fx.Int64(comm.load_i64_global_system_relaxed(
+                                  ready_ptr + fx.Int64(fx.Int32(local_plane * MAX_TOKENS)
+                                                       + sf_ck * fx.Int32(CHUNK))
+                                  * fx.Int64(8))) < generation).select(fx.Int32(1), fx.Int32(0))
+                          for _sf_p in range_constexpr(NODES - 1):
+                              sf_miss = sf_miss | (fx.Int64(comm.load_i64_global_system_relaxed(
+                                  group_ready_ptr + fx.Int64(_sf_p * GROUP_PEER_BYTES)
+                                  + fx.Int64(sf_ck) * fx.Int64(8))) < return_generation).select(
+                                      fx.Int32(1), fx.Int32(0))
+                      sf_t = fx.Int32(-1)
+                      if sf_miss != fx.Int32(0):
+                          sf_t = _sf_claim()
+                      fx.ptr_store(fx.Vector.from_elements([sf_t], fx.Int32), _sf_box(0))
+                  gpu.barrier()
+                  sf_t2 = fx.Int32(rocdl.readfirstlane(
+                      T.i32, fx.Int32(fx.Vector(fx.make_view(_sf_box(0), fx.make_layout(1, 1)).load())[0])))
+                  sf_go = (sf_t2 >= fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                  if sf_t2 >= fx.Int32(0):
+                      _sf_run(sf_t2)
           for ck in range(is_worker.select(wbx % total_chunks, total_chunks), total_chunks, wgrid):
             ck_first = ck * fx.Int32(CHUNK)
             ck_tok = _min_rt(fx.Int32(CHUNK), local_tokens - ck_first)
@@ -2443,6 +2526,30 @@ def compile_stage2_node_combine(
                                 arena_ptr, region_indices[1, "forward_status"], fx.Int64(0)
                             )
                         comm.store_i32_global_system_relaxed(status_ptr, fx.Int32(1))
+            if const_expr(shared_fuse):
+                # S is complete once every down tile is. Until then this CTA runs the
+                # unclaimed ones itself, else waits for those in progress on other CTAs.
+                sf_go = fx.Int32(1)
+                while sf_go != fx.Int32(0):
+                    gpu.barrier()
+                    if tx == fx.Int32(0):
+                        sf_need = ((sf_rows + fx.Int32(TILE_M - 1)) // fx.Int32(TILE_M)
+                                   * fx.Int32(DOWN_UNITS))
+                        sf_left = (fx.Int32(comm.load_i32_global_system_relaxed(
+                            ctl_addr(sf_buf, sf_lay, CTL_DN_DONE))) < sf_need).select(
+                                fx.Int32(1), fx.Int32(0))
+                        sf_t = fx.Int32(-1)
+                        if sf_left != fx.Int32(0):
+                            sf_t = _sf_claim()
+                            if sf_t < fx.Int32(0):
+                                fx.rocdl.s_sleep(2)
+                        fx.ptr_store(fx.Vector.from_elements([sf_t, sf_left], fx.Int32), _sf_box(0))
+                    gpu.barrier()
+                    sf_w = fx.Vector(fx.make_view(_sf_box(0), fx.make_layout(2, 1)).load())
+                    sf_t2 = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(sf_w[0])))
+                    sf_go = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(sf_w[1])))
+                    if sf_t2 >= fx.Int32(0):
+                        _sf_run(sf_t2)
             n_cta = (wgrid - ck + total_chunks - fx.Int32(1)) // total_chunks
             sub = wbx // total_chunks
             for u in range(sub * fx.Int32(WAVES) + wave,
@@ -2460,6 +2567,12 @@ def compile_stage2_node_combine(
                 local_index = ((fx.Int32(local_plane * MAX_TOKENS) + token)
                                * fx.Int32(HIDDEN) + col)
                 out_index = token * fx.Int32(HIDDEN) + col
+                if const_expr(shared_fuse):
+                    # Issued first: it does not wait on the node partials. S was stored
+                    # write-through by other CTAs of this launch: system-scope load.
+                    sf_packed = buffer_ops.buffer_load(
+                        sf_s_rsrc, out_index // fx.Int32(2), vec_width=4, dtype=T.i32,
+                        cache_modifier=CM_SYS)
                 # FP8 mode decodes both node partials before summing; only
                 # the remote partial crossed the rail.
                 if const_expr(RAIL_FP8):
@@ -2521,6 +2634,14 @@ def compile_stage2_node_combine(
                     totals = [totals[i] + fx.Float32(remote_values[i])
                               for i in range_constexpr(VEC)]
                 result = fx.Vector.from_elements(totals, Float32).to(BFloat16).bitcast(fx.Int32)
+                if const_expr(shared_fuse):
+                    # torch's BF16 routed + shared: the routed row rounded to BF16 as above,
+                    # one FP32 add of the shared row, one more rounding.
+                    sf_routed = result.bitcast(BFloat16).to(Float32)
+                    sf_shared = fx.Vector(sf_packed).bitcast(BFloat16).to(Float32)
+                    result = fx.Vector.from_elements(
+                        [fx.Float32(sf_routed[i]) + fx.Float32(sf_shared[i])
+                         for i in range_constexpr(VEC)], Float32).to(BFloat16).bitcast(fx.Int32)
                 buffer_ops.buffer_store(
                     result, out_rsrc, out_index // fx.Int32(2))
             # Increment once per CTA/chunk. FINAL_DONE is local to this GPU, read by CTA0

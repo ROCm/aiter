@@ -59,6 +59,18 @@ from .gemm import (
     _gemm1_body,
 )
 from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout
+from .shared_gemm import (
+    CM_SYS,
+    CTL_GU_DONE,
+    CTL_GU_EMPTY,
+    CTL_GU_HEAD,
+    GATE_UP_UNITS,
+    SharedFuseLayout,
+    SharedGateUp,
+    claim_tile,
+    ctl_addr,
+    gate_up_tile,
+)
 
 BK = 256
 CCO_TICKET = 0
@@ -357,6 +369,16 @@ def _compile_stage1(
     assert lds_bytes % 16 == 0
     NC_MBOX_DW = lds_bytes // 4  # Ready-queue job broadcast after all GEMM1 LDS.
     lds_alloc_bytes = lds_bytes + 16
+    # The fused shared expert's gate_up tile (single kernel, fuse_shared_expert): the
+    # deepest ring that fits GEMM1's LDS, below the ready-queue mailbox.
+    SF_GATE_UP = next(
+        (
+            cfg
+            for cfg in (SharedGateUp(pf=1, nbuf=3), SharedGateUp(pf=1, nbuf=2))
+            if cfg.lds_bytes <= lds_bytes
+        ),
+        None,
+    )
     # h1_output_q at mtpr > 4096 passes the i32 byte range: GMM1 then puts each
     # m-block's row offset into the 64-bit base (sizes <= 4096 keep the old ISA).
     H1_ROW_BASE = layout.region("h1_output_q").nbytes // layout.parity_depth >= 1 << 31
@@ -489,8 +511,25 @@ def _compile_stage1(
         w1scale: fx.Int64,
         ntokens: fx.Int32,
         lds_raw=None,
+        sf_x=None,
+        sf_xs=None,
+        sf_w13=None,
+        sf_s13=None,
+        sf_buf=None,
+        sf_rows=None,
     ):
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
+        # sf_* (single kernel, fuse_shared_expert): the shared expert's MXFP8 input rows and
+        # scales, W13 and its scales, the operator's shared-expert buffer and the row count;
+        # the compute CTAs run its gate_up tiles (see the GMM1 consumers below).
+        shared_fuse = sf_x is not None
+        if const_expr(shared_fuse and not (group_ready and lds_raw is not None)):
+            raise ValueError("the fused shared expert runs only in the single kernel")
+        if const_expr(shared_fuse and SF_GATE_UP is None):
+            raise ValueError(
+                f"no shared gate_up tile fits GEMM1's {lds_bytes} B of LDS"
+            )
+        sf_lay = SharedFuseLayout(MAX_TOKENS) if shared_fuse else None
         gen_lds = group_ready and lds_raw is not None
         if const_expr(lds_raw is None):
             lds_raw = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
@@ -830,6 +869,19 @@ def _compile_stage1(
                                 ),
                                 tr_e,
                             )
+            if const_expr(shared_fuse):
+                # The shared expert's claim heads and counts (shared_gemm.py), before
+                # launch_ready: every CTA claims or counts only after it. _sf_buf is
+                # ordinary device memory, not the CCO window: store write-through at
+                # system scope, so the zeros are in memory (vmcnt(0) below) before the
+                # release, whatever that release flushes (CCO_UNCACHED_WINDOW).
+                sf_ctl = buffer_ops.create_buffer_resource_from_addr(
+                    ctl_addr(sf_buf, sf_lay, fx.Int32(0))
+                )
+                for sf_i in range(tx, fx.Int32(sf_lay.ctl_words), fx.Int32(THREADS)):
+                    buffer_ops.buffer_store(
+                        fx.Int32(0), sf_ctl, sf_i, cache_modifier=CM_SYS
+                    )
             if const_expr(not tile_ready):
                 # Clear group arrivals before launch_ready; dispatch waits for it before atomics.
                 rq_done = buffer_ops.create_buffer_resource_from_addr(
@@ -2347,10 +2399,116 @@ def _compile_stage1(
             rq_ha = local_addr("gmm1_job_head") + fx.Int64(9 * 4)
             rq_go = fx.Int32(1) == fx.Int32(1)
 
+            if const_expr(shared_fuse):
+                # Mailbox words 1..3 after the job word (free in this section; the
+                # fanout's F2_DYN word ended with it): the shared tile to run, this
+                # CTA's "gate_up queues empty" flag, the routed job claimed.
+                def _sf_box(k):
+                    return fx.add_offset(
+                        fx.recast_iter(fx.Int32, lds_raw), NC_MBOX_DW + k
+                    )
+
+                def _sf_ld(k):
+                    return fx.Int32(
+                        Vec(fx.make_view(_sf_box(k), fx.make_layout(1, 1)).load())[0]
+                    )
+
+                def _sf_st(k, v):
+                    fx.ptr_store(Vec.from_elements([fx.Int32(v)], fx.Int32), _sf_box(k))
+
+                if tx == fx.Int32(0):
+                    _sf_st(2, fx.Int32(0))
+
+                def _sf_next(want):
+                    """Thread 0: a gate_up tile into word 1 when ``want`` and the queues
+                    were not seen empty, else -1."""
+                    sf_t = fx.Int32(-1)
+                    if want & (_sf_ld(2) == fx.Int32(0)):
+                        sf_t = claim_tile(
+                            sf_buf,
+                            sf_rows,
+                            ctl=sf_lay.ctl,
+                            head=CTL_GU_HEAD,
+                            empty=CTL_GU_EMPTY,
+                            units=GATE_UP_UNITS,
+                        )
+                        if sf_t < fx.Int32(0):
+                            _sf_st(2, fx.Int32(1))
+                    _sf_st(1, sf_t)
+
+                def _sf_run():
+                    """CTA: the gate_up tile of word 1, if any; h1 is stored write-through,
+                    then the tile counts at its m tile. Returns whether one ran."""
+                    gpu.barrier()
+                    sf_t = fx.Int32(rocdl.readfirstlane(T.i32, _sf_ld(1)))
+                    sf_has = sf_t >= fx.Int32(0)
+                    if sf_has:
+                        sf_m = gate_up_tile(
+                            SF_GATE_UP,
+                            sf_t,
+                            sf_rows,
+                            lds_ptr=lds_raw,
+                            x=sf_x,
+                            xs=sf_xs,
+                            w=sf_w13,
+                            sw=sf_s13,
+                            buf=sf_buf,
+                            lay=sf_lay,
+                        )
+                        fx.rocdl.s_waitcnt(vmcnt=0)
+                        gpu.barrier()
+                        if tx == fx.Int32(0):
+                            comm.atomic_add_agent(
+                                ctl_addr(sf_buf, sf_lay, sf_m + fx.Int32(CTL_GU_DONE)),
+                                fx.Int32(1),
+                            )
+                    return sf_has
+
+                def _sf_claim_wait():
+                    """Claim the next routed job, as _rq_claim does, into word 3; while it
+                    is unpublished (and the queues were not seen empty) run gate_up tiles.
+                    _rq_claim then waits for it as before."""
+                    if tx == fx.Int32(0):
+                        _sf_st(3, fx.Int32(comm.atomic_add_agent(rq_ha, fx.Int32(1))))
+                        if fx.Int32(
+                            comm.load_i32_global_system_relaxed(
+                                ctl_addr(sf_buf, sf_lay, CTL_GU_EMPTY)
+                            )
+                        ) != fx.Int32(0):
+                            _sf_st(2, fx.Int32(1))
+                    sf_go = fx.Int32(1) == fx.Int32(1)
+                    while sf_go:
+                        gpu.barrier()
+                        if tx == fx.Int32(0):
+                            sf_q = _sf_ld(3) // fx.Int32(GNB)
+                            sf_valid = sf_q < fx.Int32(GR_N)
+                            sf_v = _rq_entry(
+                                rq_qa
+                                + fx.Int64(sf_valid.select(sf_q, fx.Int32(0)))
+                                * fx.Int64(8),
+                                sf_valid,
+                            )
+                            sf_e = fx.Int64(
+                                comm.load_i64_global_system_relaxed(
+                                    local_addr("h1_queue_eos")
+                                )
+                            )
+                            _sf_next(
+                                ((sf_v >> fx.Int64(32)) != fx.Int64(generation))
+                                & (sf_e < fx.Int64(generation))
+                            )
+                        sf_go = _sf_run()
+
             def _rq_claim():
                 gpu.barrier()
+                if const_expr(shared_fuse):
+                    _sf_claim_wait()
+                    gpu.barrier()
                 if tx == fx.Int32(0):
-                    rq_j = fx.Int32(comm.atomic_add_agent(rq_ha, fx.Int32(1)))
+                    if const_expr(shared_fuse):
+                        rq_j = _sf_ld(3)
+                    else:
+                        rq_j = fx.Int32(comm.atomic_add_agent(rq_ha, fx.Int32(1)))
                     rq_q = rq_j // fx.Int32(GNB)
                     rq_valid = rq_q < fx.Int32(GR_N)
                     rq_safe_q = rq_valid.select(rq_q, fx.Int32(0))
@@ -2425,6 +2583,16 @@ def _compile_stage1(
                 if rq_has:
                     _run_gemm1_job(rq_job)
                 rq_go = rq_has
+            if const_expr(shared_fuse):
+                # No routed job left for this CTA: drain the gate_up queues, so h1 is
+                # complete once every compute CTA has left this loop (Stage2's down
+                # tiles wait for it).
+                sf_more = fx.Int32(1) == fx.Int32(1)
+                while sf_more:
+                    gpu.barrier()
+                    if tx == fx.Int32(0):
+                        _sf_next(fx.Int32(1) == fx.Int32(1))
+                    sf_more = _sf_run()
             if tx == fx.Int32(0):
                 # In the fused path, 248 CTAs wait here after fanout for global sealing.
                 # Back off polling to avoid competing with active fanout and credit CTAs for memory.

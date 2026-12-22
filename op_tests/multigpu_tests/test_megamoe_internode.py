@@ -41,6 +41,18 @@ the small-op baseline (quant + MORI dispatch + tuned fused_moe + MORI combine).
   --network dsv4 --tpr-list 512 --paths smallop --timing total
   --network kimi_k3 --tpr-list 128,512 --fixtures permuted --timing none
   --network dsv41_flash --tpr-list 128 --fixtures hot-rank0,zipf-1.0,zipf-1.2
+  --network dsv41_flash --tpr-list 512,128 --fused-quant a8w4 --shared-expert
+
+--shared-expert builds the fused operator with fuse_shared_expert=True and, after
+the routed checks, checks forwards that pass a DeepSeek-V4.1-Flash-shaped FP8 shared
+expert (shared_fuse) byte for byte: h1, its scales and S against the sequential
+reference (unsplit-K AITER GEMMs, the activation's arithmetic in torch), output rows
+against BF16(routed + S); random and directed inputs, unequal / staggered rows,
+mixed shared and plain ranks, graphs, and the operator's off switch
+(AITER_MEGAMOE_INTERNODE_SHARED_FUSE=0: same bytes, plain kernel); with that variable
+set to 0 for the whole run every shared check expects the off path. With --timing it
+also times (and with breakdown profiles) a full-row shared forward, with or without
+--no-check.
 
 Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
@@ -63,6 +75,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -219,6 +232,12 @@ def parse_args(argv=None):
         help="explicit fused receive-route capacity; overflow aborts the GPU launch",
     )
     p.add_argument("--fmoe-csv", help="fused_moe tune table for the small-op baseline")
+    p.add_argument(
+        "--shared-expert",
+        action="store_true",
+        help="build MegaMoEInternode with fuse_shared_expert=True and check forwards "
+        "that run a random FP8 shared expert in the kernel (dsv41_flash, a8w4)",
+    )
     p.add_argument(
         "--allow-tune-miss",
         action="store_true",
@@ -988,6 +1007,278 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
     return problems
 
 
+def shared_expert_guard(
+    routed_names,
+    shared_names,
+    shared_kernel,
+    profiled=False,
+    profile_error=None,
+    switch_on=True,
+):
+    """Kernel-name guard of the fused shared expert: the shared forwards launch the
+    operator's ``_sf`` single kernel and nothing else of the operator (with the off
+    switch, ``switch_on=False``: the routed forward's single kernel), the routed
+    forwards never launch it. Names come from the profiler (None without it);
+    ``profiled``: the breakdown ran, so missing shared names are a failure."""
+    problems = []
+    if profiled and shared_names is None:
+        problems.append(
+            "breakdown requested but the shared forward has no profiled kernel names"
+            + (f" ({profile_error})" if profile_error else "")
+        )
+    # The profiler reports the kernel symbols, which carry ".kd".
+    strip = lambda names: (
+        None if names is None else [n.removesuffix(".kd") for n in names]
+    )
+    routed_names, shared_names = strip(routed_names), strip(shared_names)
+    if routed_names is not None:
+        sf = [n for n in routed_names if n.endswith("_sf")]
+        if sf:
+            problems.append(f"routed forward launched the _sf kernel: {sf[0][:90]}")
+    if shared_names is not None:
+        ones = [n for n in shared_names if n.startswith("megamoe_one_")]
+        if not switch_on:
+            plain = [n for n in (routed_names or []) if n.startswith("megamoe_one_")]
+            if not ones or ones != plain[:1] or ones[0].endswith("_sf"):
+                problems.append(
+                    f"off switch: shared forward kernels {[n[-24:] for n in ones]}, want "
+                    f"the routed forward's single kernel {[n[-24:] for n in plain]}"
+                )
+        elif ones != [shared_kernel]:
+            problems.append(
+                f"shared forward kernels {[n[:60] + '..' + n[-12:] for n in ones]}, "
+                f"want the _sf kernel {shared_kernel[:60]}..{shared_kernel[-12:]}"
+            )
+    if not shared_kernel.endswith("_sf"):
+        problems.append(
+            f"operator's shared kernel is not the _sf variant: {shared_kernel}"
+        )
+    return problems
+
+
+def shared_expert_weights(rank, device, seed):
+    """Random DeepSeek-V4.1-Flash-shaped FP8 shared expert, laid out as an MXFP8
+    linear holds it: E4M3 ``[gate | up]`` [4608, 5120] and down [5120, 2304] after
+    ``shuffle_weight(w, (16, 16))``, row-major E8M0 32x32-block scales."""
+    import torch
+
+    from aiter.ops.shuffle import shuffle_weight
+
+    gen = torch.Generator(device=device).manual_seed(seed + 7700 + rank)
+
+    def quant(n, k):
+        b = (torch.randn(n, k, device=device, generator=gen) * 0.02).view(
+            n // 32, 32, k // 32, 32
+        )
+        amax = b.abs().amax(dim=(1, 3)).clamp_min(torch.finfo(torch.float32).tiny)
+        e = (torch.ceil(torch.log2(amax / 448.0)) + 127).clamp(0, 254)
+        w = (b / torch.exp2(e - 127)[:, None, :, None]).view(n, k)
+        return (
+            shuffle_weight(w.to(torch.float8_e4m3fn), (16, 16)).contiguous(),
+            e.to(torch.uint8).contiguous(),
+        )
+
+    return (*quant(4608, 5120), *quant(5120, 2304))
+
+
+# The operator's emergency off switch of the fused shared expert (default "1"): "0" runs
+# shared_fuse calls as the plain kernel plus the dense chain, read per call.
+SHARED_FUSE_ENV = "AITER_MEGAMOE_INTERNODE_SHARED_FUSE"
+
+
+def shared_fuse_switch_on():
+    """The off switch as the operator reads it (default on)."""
+    return os.environ.get(SHARED_FUSE_ENV, "1") != "0"
+
+
+@contextmanager
+def _env(name, value):
+    """``name`` set to ``value`` inside the block, restored (or unset) after it."""
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
+# The unsplit-K AITER MXFP8 GEMM the strict reference forces for both shared-expert
+# GEMMs: one FP32 accumulator per output, K ascending, as the fused tiles.
+SHARED_SEQ_KERNEL = "flydsl_mxpsh_64x128x256_F8_F8_B16_w0_x4_sk1_pf"
+
+
+def shared_reference_unavailable():
+    """Why the sequential reference cannot run here (None when it can): it needs
+    AITER's run_gemm_a8w8_mxfp8_gfx950 and SHARED_SEQ_KERNEL parsing as an
+    unsplit-K mxpsh kernel."""
+    try:
+        from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+            parse_kernel_name,
+        )
+        from aiter.ops.flydsl.mxscale_preshuffle_kernels import (  # noqa: F401
+            run_gemm_a8w8_mxfp8_gfx950,
+        )
+    except ImportError as exc:
+        return f"AITER's mxpsh MXFP8 GEMM entry is unavailable ({exc})"
+    p = parse_kernel_name(SHARED_SEQ_KERNEL)
+    if p is None or p["split_k"] != 1:
+        return f"{SHARED_SEQ_KERNEL} does not parse as an unsplit-K mxpsh kernel"
+    return None
+
+
+def shared_expert_reference(xq, xs, weights, limit=10.0):
+    """The fused shared expert's sequential reference, ``(h1, h1_scale, S)``: AITER's
+    group-32 MXFP8 GEMM forced to the unsplit-K kernel ``SHARED_SEQ_KERNEL``
+    (run_gemm_a8w8_mxfp8_gfx950) for gate_up and down, and between them vLLM's
+    silu_and_mul_mxfp8 arithmetic in torch FP32: gate / up from BF16, y =
+    bf16(g / (1 + exp(-g)) * u) with g = min(gate, L), u = clamp(up, -L, L), amax
+    per 32 columns floored at FLT_MIN, E8M0 = clamp(ceil(log2(amax / 448)) + 127,
+    0, 254), h1 = e4m3(y * 2^(127 - E8M0)). The fused kernel matches this byte for
+    byte (h1, its scales, S). A service's tuned GEMM may split K and then round
+    differently; this reference does not."""
+    import torch
+
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    e8m0 = torch.float8_e8m0fnu
+    w13, s13, w2, s2 = weights
+    n, inter, hidden = xq.shape[0], w13.shape[0] // 2, w2.shape[0]
+    if n == 0:
+        return (
+            torch.zeros((0, inter), dtype=torch.float8_e4m3fn, device=xq.device),
+            torch.zeros((0, inter // 32), dtype=torch.uint8, device=xq.device),
+            torch.zeros((0, hidden), dtype=torch.bfloat16, device=xq.device),
+        )
+
+    def gemm(a, a_scale, w, w_scale):
+        out = torch.empty(a.shape[0], w.shape[0], dtype=torch.bfloat16, device=a.device)
+        run_gemm_a8w8_mxfp8_gfx950(
+            a,
+            w,
+            a_scale.view(e8m0),
+            w_scale.view(e8m0),
+            out,
+            SHARED_SEQ_KERNEL,
+            "32x32",
+        )
+        return out
+
+    gu = gemm(xq, xs, w13, s13).float()
+    g = gu[:, :inter].clamp(max=limit)
+    u = gu[:, inter:].clamp(-limit, limit)
+    y = (g / (1.0 + torch.exp(-g)) * u).to(torch.bfloat16).float().view(n, -1, 32)
+    amax = y.abs().amax(-1).clamp_min(torch.finfo(torch.float32).tiny)
+    code = (torch.ceil(torch.log2(amax / 448.0)) + 127.0).clamp(0.0, 254.0)
+    hq = (y * torch.exp2(127.0 - code).unsqueeze(-1)).view(n, inter)
+    hq = hq.to(torch.float8_e4m3fn)
+    hs = code.to(torch.uint8)
+    return hq, hs, gemm(hq, hs, w2, s2)
+
+
+def shared_expert_directed(rows, device):
+    """Directed shared-expert inputs ``(xq, xs, (w13, s13, w2, s2), cases)``.
+
+    Case j uses x row j, h1 columns 32 j .. 32 j + 31 (one E8M0 group, its own
+    32-row weight blocks) and S column 32 j (W2 row 32 j is 1 over the group); every
+    x / weight value is an exact E4M3 value, magnitudes come from the E8M0 block
+    scales. Gate column 32 j + c sums terms x[j, k] W13[32 j + c, k] 2^e; up is 1.
+    Tiny gates give y = g / 2 (silu(g) = g / (1 + exp(-g)) in FP32). Cases: E8M0
+    code 0 (y = +-2^-119, the 448 * 2^-127 boundary and its BF16 neighbours, several
+    tiny values in one group, 2^-125, BF16-subnormal y 2^-130 / 2^-133), an all-zero
+    group, a normal value, and an FP32 K-order cancellation (K steps 11: 2^-4,
+    31: -2^-4, 32: 2^-30) that an unsplit accumulator keeps and two K halves
+    merged after rounding lose."""
+    import torch
+
+    hidden, inter = 5120, 2304
+    f32 = {"dtype": torch.float32, "device": device}
+    x = torch.zeros(rows, hidden, **f32)
+    xs = torch.full((rows, hidden // 32), 127, dtype=torch.uint8, device=device)
+    w13 = torch.zeros(2 * inter, hidden, **f32)
+    s13 = torch.full((2 * inter // 32, hidden // 32), 127, dtype=torch.int32)
+    w2 = torch.zeros(hidden, inter, **f32)
+    s2 = torch.full((hidden // 32, inter // 32), 127, dtype=torch.int32)
+    m7 = 2.0**-7
+    # (name, gate terms [(column, k offset, E4M3 value, block exponent)], S exponent)
+    specs = [
+        ("code0_pos", [(0, 0, 1.0, -118)], 120),
+        ("code0_neg", [(0, 0, -1.0, -118)], 120),
+        (
+            "code0_below_edge",
+            [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, -m7, -118)],
+            120,
+        ),
+        ("code0_edge", [(0, 0, 1.0, -118), (0, 1, 0.75, -118)], 120),
+        (
+            "code1_above_edge",
+            [(0, 0, 1.0, -118), (0, 1, 0.75, -118), (0, 2, m7, -118)],
+            120,
+        ),
+        (
+            "code0_multi_tiny",
+            [
+                (0, 0, 1.0, -120),
+                (1, 0, -0.5, -120),
+                (2, 0, 0.125, -120),
+                (3, 0, 0.0625, -120),
+            ],
+            122,
+        ),
+        ("code0_tiny", [(0, 0, 1.0, -124)], 124),
+        ("code0_bf16_subnormal_130", [(0, 0, 2.0**-9, -120)], 127),
+        ("code0_bf16_subnormal_133", [(0, 0, 2.0**-9, -123)], 127),
+        ("zero_group", [], 120),
+        ("normal", [(0, 0, 1.0, -9)], 0),
+        (
+            "k_order_cancel",
+            [(0, 0, 1.0, -4), (0, 2560, -1.0, -4), (0, 2688, 1.0, -30)],
+            40,
+        ),
+    ]
+    assert rows >= len(specs)
+    for j, (_, terms, se) in enumerate(specs):
+        k0 = 128 * j
+        for c, dk, value, e in terms:
+            k = k0 + dk
+            x[j, k] = 1.0
+            w13[32 * j + c, k] = value
+            s13[j, k // 32] = 127 + e
+            x[j, k0] = 1.0
+            w13[inter + 32 * j + c, k0] = 1.0
+        w2[32 * j, 32 * j : 32 * j + 32] = 1.0
+        s2[j, j] = 127 + se
+    from aiter.ops.shuffle import shuffle_weight
+
+    e4m3 = torch.float8_e4m3fn
+    w13q, w2q = w13.to(e4m3), w2.to(e4m3)
+    assert torch.equal(w13q.float(), w13) and torch.equal(w2q.float(), w2)
+    weights = (
+        shuffle_weight(w13q, (16, 16)).contiguous(),
+        s13.to(torch.uint8).to(device).contiguous(),
+        shuffle_weight(w2q, (16, 16)).contiguous(),
+        s2.to(torch.uint8).to(device).contiguous(),
+    )
+    return x.to(e4m3).contiguous(), xs.contiguous(), weights, [s[0] for s in specs]
+
+
+def shared_expert_readback(op, n):
+    """The operator's last shared-expert results for rows ``[0, n)``: ``(h1,
+    h1_scale, S)`` decoded from ``op._sf_buf`` (shared_gemm.SharedFuseLayout: h1 and
+    its scales in the down tile's fragment order, S row-major BF16)."""
+    lay, buf = op._sf_layout, op._sf_buf
+    inter, hidden = 2304, 5120
+    r16 = -(-n // 16) * 16
+    h = buf[lay.h : lay.h + r16 * inter].view(r16 // 16, inter // 128, 2, 4, 16, 16)
+    h = h.permute(0, 4, 1, 2, 3, 5).reshape(r16, inter)[:n]
+    hs = buf[lay.hs : lay.hs + r16 * inter // 32].view(r16 // 16, inter // 128, 16, 4)
+    hs = hs.permute(0, 2, 1, 3).reshape(r16, inter // 32)[:n]
+    s = buf[lay.s : lay.s + n * hidden * 2].view(-1).view(op._output.dtype)
+    return h, hs, s.view(n, hidden)
+
+
 class TuneLog(logging.Handler):
     """Collect fused_moe 2-stage config selections ('using 2stage ...')."""
 
@@ -1723,6 +2014,308 @@ class Runner:
             "ok": value < threshold,
         }
 
+    def _rank_max(self, value):
+        worst = self.torch.tensor(float(value), dtype=self.torch.float64)
+        self.dist.all_reduce(worst, op=self.dist.ReduceOp.MAX)
+        return float(worst.item())
+
+    def full_checks(self, label, expected, actual, tokens):
+        """A slice_output=False output poisoned (NaN) before the call: valid rows vs
+        expected (relL2 < 1e-2 and FP32 checkAllclose(rtol=atol=1e-2) with no element
+        outside it, so one wrong row fails), every row finite, pad rows exactly 0.
+        Each value is the maximum over ranks, so every rank gets the same verdict."""
+        from aiter.test_common import checkAllclose
+
+        torch = self.torch
+        exp, act = expected[:tokens].float(), actual[:tokens].float()
+        finite = bool(torch.isfinite(actual.float()).all())
+        rel = float((act - exp).norm() / exp.norm().clamp_min(1e-12)) if tokens else 0.0
+        frac = (
+            float(checkAllclose(exp, act, rtol=1e-2, atol=1e-2, printLog=False))
+            if tokens and finite
+            else (0.0 if finite else 1.0)
+        )
+        pad = actual[tokens:].float()
+        pad_max = float(pad.abs().max()) if pad.numel() else 0.0
+        bad = float((~torch.isfinite(actual.float())).sum())
+        out = []
+        for name, value, limit, strict in (
+            (label, rel if finite else float("inf"), 1e-2, False),
+            (f"{label}_allclose", frac, 0.0, True),
+            (f"{label}_finite", bad, 0.0, True),
+            (f"{label}_pad_zero", pad_max if finite else float("inf"), 0.0, True),
+        ):
+            v = self._rank_max(value)
+            ok = v == 0.0 if strict else v < limit
+            out.append({"label": name, "rel_l2": v, "threshold": limit, "ok": ok})
+        return out
+
+    def _shared_weights(self):
+        if not hasattr(self, "_sf_weights"):
+            self._sf_weights = shared_expert_weights(
+                self.rank, self.device, self.args.seed
+            )
+        return self._sf_weights
+
+    def _count_checks(self, counts):
+        """Mismatch counts (rank maximum), each required to be 0."""
+        out = []
+        for label, count in counts:
+            v = self._rank_max(count)
+            out.append({"label": label, "rel_l2": v, "threshold": 0.0, "ok": v == 0.0})
+        return out
+
+    def shared_strict(self, label, op, n, ref, routed, out, dense=False):
+        """Byte-level checks of one shared forward on this rank's ``n`` rows: h1, its
+        E8M0 scales and S (read back from the operator's buffer) against the
+        sequential reference, output rows against BF16(routed + S) and pad rows 0.
+        ``ref`` None: a plain forward on this rank, every output row equals routed.
+        ``dense``: the call ran with the off switch: output rows and pads as above, and
+        the poisoned shared-expert buffer untouched (the _sf kernel did not run).
+        Every rank returns the same labels (each count is a collective rank maximum)."""
+        torch = self.torch
+        bits = lambda t: t.contiguous().view(torch.int16)
+        c = dict.fromkeys(
+            ("out_bits", "h1_bytes", "h1_scale_bytes", "S_bits", "sf_buf_written"), 0
+        )
+        c["pad_nonzero"] = 0
+        if ref is None:
+            c["out_bits"] = int((bits(out) != bits(routed)).sum())
+        elif dense:
+            exp = (routed[:n].float() + ref[2].float()).to(out.dtype)
+            c["out_bits"] = int((bits(out[:n]) != bits(exp)).sum())
+            c["sf_buf_written"] = int((op._sf_buf != 0xFF).sum())
+            c["pad_nonzero"] = int((out[n:] != 0).sum())
+        else:
+            hq, hs, s = ref
+            h_k, hs_k, s_k = shared_expert_readback(op, n)
+            exp = (routed[:n].float() + s.float()).to(out.dtype)
+            c["out_bits"] = int((bits(out[:n]) != bits(exp)).sum())
+            c["h1_bytes"] = int((h_k != hq.view(torch.uint8)).sum())
+            c["h1_scale_bytes"] = int((hs_k != hs).sum())
+            c["S_bits"] = int((bits(s_k) != bits(s)).sum())
+            c["pad_nonzero"] = int((out[n:] != 0).sum())
+        return [(f"{label}_{k}", v) for k, v in c.items()]
+
+    def check_shared_expert(self, op, shared, res):
+        """forward(..., shared_fuse=...) byte for byte against the sequential reference.
+
+        Expected per rank: h1, h1 scales and S of shared_expert_reference (unsplit-K
+        GEMMs, the activation's arithmetic in torch) on the call's own MXFP8 input, and
+        output rows BF16(routed + S), routed being the operator's forward without
+        shared_fuse on the same rows. Every call writes into a poisoned output and a
+        poisoned shared-expert buffer (h1, S: NaN), so a row the kernel leaves
+        unwritten fails. Covered: random weights on full rows (eager,
+        forward_prequant), directed inputs (shared_expert_directed: E8M0 code 0,
+        BF16-subnormal activations, K-order cancellation), unequal rank-local rows
+        including 0, every rank empty, rows staggered between the two nodes, forwards
+        in which a subset of ranks passes shared_fuse and the rest None (alternate
+        ranks, either node, a per-node checkerboard), and graphs: live input changes
+        and interleaved replays of a shared, a directed staggered-row and a plain
+        graph. The operator's off switch (SHARED_FUSE_ENV=0, per call or for the whole
+        run) must give the same output bytes from the plain kernel plus the dense chain
+        and leave the shared-expert buffer untouched; a graph keeps the switch's value
+        at capture."""
+        torch, device = self.torch, self.device
+        mtpr = op.mtpr
+        rec = res.setdefault("shared_expert", {"kernel": op.shared_fuse_kernel_name})
+        reason = shared_reference_unavailable()
+        if reason is not None:
+            rec["checks_skipped"] = reason
+            self.log(f"[SHARED_CHECK] cannot run: {reason}")
+            return
+        w = self._shared_weights()
+        checks = res["checks"]
+        dx, dxs, dw, _ = shared_expert_directed(mtpr, device)
+
+        def poison(out):
+            out.fill_(float("nan"))
+            op._sf_buf.fill_(0xFF)  # h1 / S as NaN; the kernel clears its counters
+
+        def inputs(n, directed):
+            x = shared.x[:n].clone()
+            weights = shared.route_weights[:n].clone()
+            ids = shared.topk_ids[:n].clone()
+            if directed:
+                return x, weights, ids, (dx[:n].clone(), dxs[:n].clone(), *dw)
+            xq, xs = op.quantize(x)
+            return x, weights, ids, (xq, xs, *w)
+
+        def forward(x, weights, ids, sf, prequant=False):
+            if prequant:
+                q, sc = op.quantize(x)
+                return op.forward_prequant(
+                    q, sc, weights, ids, slice_output=False, shared_fuse=sf
+                )
+            return op.forward(x, weights, ids, slice_output=False, shared_fuse=sf)
+
+        def expected(x, weights, ids, sf, use_shared):
+            routed = op.forward(x, weights, ids, slice_output=False).clone()
+            ref = shared_expert_reference(sf[0], sf[1], sf[2:]) if use_shared else None
+            torch.cuda.synchronize(device)
+            return routed, ref
+
+        def run(
+            label, n, *, prequant=False, use_shared=True, directed=False, dense=False
+        ):
+            x, weights, ids, sf = inputs(n, directed)
+            routed, ref = expected(x, weights, ids, sf, use_shared)
+            poison(op._output)
+            if dense:
+                with _env(SHARED_FUSE_ENV, "0"):
+                    out = forward(x, weights, ids, sf if use_shared else None, prequant)
+            else:
+                out = forward(x, weights, ids, sf if use_shared else None, prequant)
+            torch.cuda.synchronize(device)
+            dense = dense or not shared_fuse_switch_on()
+            checks.extend(
+                self._count_checks(
+                    self.shared_strict(label, op, n, ref, routed, out, dense=dense)
+                )
+            )
+
+        node, local = self.rank // GPUS_PER_NODE, self.rank % GPUS_PER_NODE
+        run("sf_full", mtpr)
+        run("sf_directed", mtpr, directed=True)
+        run("sf_prequant", mtpr, prequant=True)
+        # Unequal rank-local rows, partial 64-row tiles and empty ranks.
+        lengths = (0, 1, 63, 64, 65, max(0, mtpr - 1), mtpr // 2, mtpr)
+        run("sf_variable_rows", min(mtpr, lengths[self.rank % len(lengths)]))
+        # Rows staggered between the nodes: local rank i runs pair i's first count on
+        # node 0 and its second on node 1.
+        pairs = ((0, 65), (0, mtpr), (65, 0), (mtpr, 0), (1, 63), (64, mtpr - 1))
+        pairs += ((mtpr // 2, mtpr), (mtpr, mtpr))
+        staggered = min(mtpr, pairs[local % len(pairs)][node % 2])
+        run("sf_staggered_rows", staggered)
+        run("sf_staggered_directed", staggered, directed=True)
+        run("sf_all_empty", 0)
+        # Forwards in which some ranks pass shared_fuse (the _sf kernel) and the rest
+        # None (the plain kernel): both kernels keep the same cross-rank protocol, so
+        # the generation completes and each rank's output is its own.
+        checker = (node + self.rank) % 2 == 0
+        for label, use in (
+            ("sf_mixed_even_ranks", self.rank % 2 == 0),
+            ("sf_mixed_node0", node == 0),
+            ("sf_mixed_node1", node == 1),
+            ("sf_mixed_checker", checker),
+        ):
+            run(label, mtpr, use_shared=use)
+        run("sf_mixed_checker_staggered", staggered, use_shared=checker)
+        # The off switch (SHARED_FUSE_ENV=0): the plain kernel plus the dense chain,
+        # the same bytes; on some ranks only (the others fused) in one forward too.
+        run("sf_off_full", mtpr, dense=True)
+        run("sf_off_directed", mtpr, directed=True, dense=True)
+        run("sf_off_prequant", mtpr, prequant=True, dense=True)
+        run("sf_off_staggered", staggered, dense=True)
+        run("sf_off_checker", mtpr, dense=checker)
+        # Under a graph the switch's value at capture time holds.
+        xo, weights_o, ids_o, sf_o = inputs(mtpr, True)
+        exp_o = expected(xo, weights_o, ids_o, sf_o, True)
+        with _env(SHARED_FUSE_ENV, "0"):
+            graph_o, gout_o = capture_graph(
+                torch, self.dist, lambda: forward(xo, weights_o, ids_o, sf_o), device
+            )
+        counts = {}
+        for _ in range(2):
+            poison(gout_o)
+            with _env(SHARED_FUSE_ENV, "1"):
+                graph_o.replay()
+            torch.cuda.synchronize(device)
+            for label, count in self.shared_strict(
+                "sf_off_graph", op, mtpr, exp_o[1], exp_o[0], gout_o, dense=True
+            ):
+                counts[label] = counts.get(label, 0) + count
+        checks.extend(self._count_checks(sorted(counts.items())))
+        del graph_o
+
+        # Graphs: replays read the live inputs and write every row again. They keep the
+        # switch's value at capture: the process's own (the default, or a run with the
+        # switch off).
+        switch_off = not shared_fuse_switch_on()
+        x, weights, ids, sf = inputs(mtpr, False)
+        xq, xs = sf[0], sf[1]
+        routed, ref = expected(x, weights, ids, sf, True)
+        graph, gout = capture_graph(
+            torch, self.dist, lambda: forward(x, weights, ids, sf), device
+        )
+        base = (routed, ref)
+        for label, change in (
+            ("sf_replay0", None),
+            ("sf_replay1", None),
+            ("sf_changed_input", -0.75),
+            ("sf_restored_input", None),
+        ):
+            if change is not None:
+                x.mul_(change)
+            elif label == "sf_restored_input":
+                x.copy_(shared.x[:mtpr])
+            if change is not None or label == "sf_restored_input":
+                q2, s2 = op.quantize(x)
+                xq.copy_(q2)
+                xs.copy_(s2)
+            cur = expected(x, weights, ids, sf, True) if change is not None else base
+            poison(gout)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            checks.extend(
+                self._count_checks(
+                    self.shared_strict(
+                        label, op, mtpr, cur[1], cur[0], gout, dense=switch_off
+                    )
+                )
+            )
+        # Interleaved replays of three graphs on one operator: the shared graph above,
+        # a directed one on the staggered rows, and a plain one on full rows.
+        x2, weights2, ids2, sf2 = inputs(staggered, True)
+        exp2 = expected(x2, weights2, ids2, sf2, True)
+        graph2, gout2 = capture_graph(
+            torch, self.dist, lambda: forward(x2, weights2, ids2, sf2), device
+        )
+        x3, weights3, ids3, _ = inputs(mtpr, False)
+        exp3 = expected(x3, weights3, ids3, None, False)
+        graph3, gout3 = capture_graph(
+            torch, self.dist, lambda: forward(x3, weights3, ids3, None), device
+        )
+        plan = {
+            "shared": (graph, gout, mtpr, base),
+            "directed": (graph2, gout2, staggered, exp2),
+            "plain": (graph3, gout3, mtpr, exp3),
+        }
+        counts = {}
+        for name in ("directed", "shared", "plain", "directed", "plain", "shared"):
+            g, gout_, n, (routed_, ref_) = plan[name]
+            poison(gout_)
+            g.replay()
+            torch.cuda.synchronize(device)
+            for label, count in self.shared_strict(
+                f"sf_interleaved_{name}", op, n, ref_, routed_, gout_, dense=switch_off
+            ):
+                counts[label] = counts.get(label, 0) + count
+        checks.extend(self._count_checks(sorted(counts.items())))
+        del graph, graph2, graph3
+
+    def bench_shared_expert(self, op, shared, res):
+        """GPU-event total (and, with --timing breakdown, the profiler breakdown) of a
+        full-row shared forward graph; independent of the checks (also --no-check)."""
+        torch = self.torch
+        w = self._shared_weights()
+        mtpr = op.mtpr
+        rec = res.setdefault("shared_expert", {"kernel": op.shared_fuse_kernel_name})
+        rec["switch_on"] = shared_fuse_switch_on()
+        x = shared.x[:mtpr].clone()
+        weights = shared.route_weights[:mtpr].clone()
+        ids = shared.topk_ids[:mtpr].clone()
+        xq, xs = op.quantize(x)
+        sf = (xq, xs, *w)
+        graph, _ = capture_graph(
+            torch,
+            self.dist,
+            lambda: op.forward(x, weights, ids, slice_output=False, shared_fuse=sf),
+            self.device,
+        )
+        self.time_path(rec, graph, f"fused_sf_t{mtpr}")
+        del graph
+
     def check_routes(self, shape, shared, fixture, cap):
         torch, epr = self.torch, shape.local_experts
         ids = shared.topk_ids.long()
@@ -1885,6 +2478,7 @@ class Runner:
                 comm_quant=args.comm_quant,
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                **({"fuse_shared_expert": True} if args.shared_expert else {}),
             )
             need = MegaMoEInternode.required_vmm_bytes(
                 **vmm_args, max_tok_per_rank=shape.tokens
@@ -2013,7 +2607,13 @@ class Runner:
                 if do_check:
                     replay_vs("after_timing", eager, 1e-2)
                     self.check_variable_rows(op, shared, res)
-                    ok = all(c["ok"] for c in checks)
+                    if args.shared_expert:
+                        self.check_shared_expert(op, shared, res)
+                if args.shared_expert and {"total", "breakdown"} & set(args.timing):
+                    self.log("[FUSED_CHECK] shared-expert timing begin")
+                    self.bench_shared_expert(op, shared, res)
+                    self.log("[FUSED_CHECK] shared-expert timing done")
+                ok = all(c["ok"] for c in checks)
             res["ok"] = ok
             if self.rank == 0 and self.guard:
                 res["config_problems"] = check_fused_config(
@@ -2023,6 +2623,16 @@ class Runner:
                     res["stage1_tile"],
                     res["stage2_tile"],
                 )
+                if args.shared_expert:
+                    sfr = res.get("shared_expert") or {}
+                    res["config_problems"] += shared_expert_guard(
+                        res.get("kernel_names"),
+                        sfr.get("kernel_names"),
+                        op.shared_fuse_kernel_name,
+                        profiled="breakdown" in args.timing and res.get("ok", False),
+                        profile_error=sfr.get("breakdown_error"),
+                        switch_on=sfr.get("switch_on", True),
+                    )
         except RuntimeError as exc:
             exit_on_fatal_device_error(exc, self.rank)
             raise
@@ -2285,6 +2895,36 @@ def print_case(net, args, rec):
                     for c in fused["checks"]
                 )
             )
+        sfr = fused.get("shared_expert")
+        if sfr:
+            st = sfr.get("total") or {}
+            p(
+                f"  shared    kernel ...{sfr['kernel'][-48:]}"
+                + (
+                    ""
+                    if sfr.get("switch_on", True)
+                    else f" (off: {SHARED_FUSE_ENV}=0, plain kernel + dense chain)"
+                )
+                + f"  GPU total (us, routed + shared expert) min/mean "
+                f"{fmt(st.get('min'))} / {fmt(st.get('mean'))}"
+                f"  max-rank p50 {fmt(st.get('max_rank_p50'))}"
+            )
+            if sfr.get("breakdown"):
+                p(
+                    "  shared    breakdown (us) "
+                    + "  ".join(
+                        f"{k}={v:.1f}" for k, v in sorted(sfr["breakdown"].items())
+                    )
+                )
+            if sfr.get("checks_skipped"):
+                # --shared-expert asks for these checks and their reference lives in
+                # this repository: a missing reference fails the run, not passes it.
+                p(
+                    f"  shared    checks FAILED, reference unavailable: {sfr['checks_skipped']}"
+                )
+                failed = True
+            if sfr.get("breakdown_error"):
+                p(f"  shared    breakdown unavailable: {sfr['breakdown_error']}")
         for problem in fused.get("config_problems", []):
             p(f"  GUARD FAIL {problem}")
         failed |= not fused["ok"] or bool(fused.get("config_problems"))

@@ -67,6 +67,10 @@ from .mega_moe_internode_config import (
     select_stage2_waves,
 )
 from .quant import get_rail_record_quant
+from .shared_gemm import HIDDEN as _SF_HIDDEN
+from .shared_gemm import INTER as _SF_INTER
+from .shared_gemm import SWIGLU_LIMIT as _SF_SWIGLU_LIMIT
+from .shared_gemm import SharedFuseLayout, shared_expert_dense, shared_fuse_enabled
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
 from .stage2 import (
@@ -266,7 +270,10 @@ class MegaMoEInternode:
     Optional: ``FLYDSL_RUNTIME_ENABLE_CACHE=1`` enables the compilation cache.
     ``AITER_CONFIG_MEGAMOE_INTERNODE`` overrides the paired tune CSV; without
     it, the operator loads ``aiter/configs/mega_moe_internode_tuned.csv``.
-    Internal features use constructor arguments, tuning or built-in rules.
+    Internal features use constructor arguments, tuning or built-in rules. The
+    one exception is the fused shared expert's emergency off switch
+    ``AITER_MEGAMOE_INTERNODE_SHARED_FUSE`` (default ``1``; see
+    ``fuse_shared_expert`` below), which only selects kernels.
     The CCO path sizes its own memory from the configured capacity and does
     not require ``MORI_SHMEM_HEAP_SIZE`` or dispatch/combine environment flags.
 
@@ -307,6 +314,39 @@ class MegaMoEInternode:
     issued on one stream (they share the records and the window), on the
     device the operator was constructed on.
 
+    ``fuse_shared_expert`` (default ``False``): also compile the ``_sf`` variant of
+    the kernel, which runs a DeepSeek-V4.1-Flash FP8 shared expert inside the
+    launch when a forward passes ``shared_fuse`` (see :meth:`forward`) and returns
+    ``routed + shared``. It allocates one operator buffer for the shared expert's
+    intermediate (MXFP8 ``[mtpr, 2304]``), its output ``S`` (BF16 ``[mtpr, 5120]``)
+    and its work counters. Only the validated configuration is accepted, else
+    ``NotImplementedError``: ``model_dim`` 5120, ``inter_dim`` 2304, ``topk`` 6,
+    ``quant="a8w4"``, ``act="silu"`` with ``swiglu_limit`` 10, ``comm_quant="fp8"``,
+    ``world_size`` 16 (two nodes of 8 GPUs) and ``max_tok_per_rank`` <= 2048. Pass
+    the same value on every rank, like the other constructor arguments (the
+    configuration validated). The shared expert works on each rank's own rows
+    only: the ``_sf`` kernel adds local work and local counters but keeps the
+    dispatch / combine protocol, its generation and its cross-rank counters, so
+    in one forward some ranks may pass ``shared_fuse`` and others not. With the
+    flag off (or ``shared_fuse=None``) the launched kernel, its name and its
+    output are those of the operator without the flag. ``shared_fuse`` is chosen
+    per forward: on two nodes of MI355X the fused shared expert paid off against
+    the routed forward plus the separate shared expert at 128..512 rows per rank
+    (384 rows: about 33 us less per layer), but cost more at <= 64 rows and was
+    routing-dependent at >= 1024 rows. Pass it where it pays off and run the shared
+    expert separately elsewhere.
+
+    ``AITER_MEGAMOE_INTERNODE_SHARED_FUSE`` (default ``"1"``; ``"0"`` turns the
+    fusion off), as MegaMoEV2's ``AITER_MEGA_SHARED_IN``: read on every forward
+    that passes ``shared_fuse``. ``"0"`` launches the plain kernel and then runs
+    the shared expert as separate launches on the same stream (AITER's MXFP8 GEMM
+    forced to an unsplit-K kernel, the activation and MXFP8 quant in torch, a BF16
+    add into the routed rows): the same return value, byte for byte, more launches
+    and slower. Under CUDA graphs the value at capture time is what the graph
+    keeps. It selects kernels and changes none; without ``fuse_shared_expert`` it
+    has no effect, and ranks may differ in it (the plain and the ``_sf`` kernel
+    keep the same cross-rank protocol).
+
     ``mega_scheme`` and ``fanout_masks`` are accepted for MegaMoEV2
     compatibility; the internode dispatch has a single scheme and no fanout
     masks.
@@ -323,7 +363,7 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE):
+        gpus_per_node: int = GPUS_PER_NODE, fuse_shared_expert: bool = False):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -342,6 +382,12 @@ class MegaMoEInternode:
             max_recv_routes_per_rank=max_recv_routes_per_rank,
             situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
         )
+        self._fuse_shared = bool(fuse_shared_expert)
+        if self._fuse_shared:
+            self._validate_shared_fuse(
+                world_size=world_size, gpus_per_node=gpus_per_node, model_dim=model_dim,
+                inter_dim=inter_dim, topk=topk, quant=quant, max_tok_per_rank=max_tok_per_rank,
+                activation=activation, swiglu_limit=swiglu_limit, comm_quant=comm_quant)
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before MegaMoEInternode")
         if dist.get_world_size() != int(world_size) or dist.get_rank() != int(rank):
@@ -440,6 +486,13 @@ class MegaMoEInternode:
             )
             self._output = torch.empty(
                 (self.mtpr, self.model_dim), dtype=torch.bfloat16, device=self.device)
+            self._sf_layout = SharedFuseLayout(self.mtpr) if self._fuse_shared else None
+            # h1 | h1 scales | work counters | S (shared_gemm.SharedFuseLayout); the
+            # kernel clears the counters at the start of every launch.
+            self._sf_buf = (
+                torch.zeros(self._sf_layout.nbytes, dtype=torch.uint8, device=self.device)
+                if self._fuse_shared else None
+            )
             self._init_input_records()
             # One kernel for Stage1 + fused Stage2 when both run 8-wave CTAs;
             # Stage1 then publishes per-group GMM1 completion for GEMM2.
@@ -582,6 +635,29 @@ class MegaMoEInternode:
             raise ValueError("fanout_masks are not supported by the internode dispatch")
         if str(comm_quant) not in _COMM_QUANT:
             raise ValueError(f"comm_quant must be one of {sorted(_COMM_QUANT)}, got {comm_quant!r}")
+
+    @staticmethod
+    def _validate_shared_fuse(*, world_size, gpus_per_node, model_dim, inter_dim, topk, quant,
+                              max_tok_per_rank, activation, swiglu_limit, comm_quant) -> None:
+        """The configuration the fused shared expert was validated on."""
+        got = {
+            "model_dim": int(model_dim), "inter_dim": int(inter_dim), "topk": int(topk),
+            "quant": str(quant).lower(), "act": str(activation),
+            "swiglu_limit": float(swiglu_limit), "comm_quant": str(comm_quant),
+            "world_size": int(world_size), "gpus_per_node": int(gpus_per_node),
+        }
+        want = {
+            "model_dim": _SF_HIDDEN, "inter_dim": _SF_INTER, "topk": 6, "quant": "a8w4",
+            "act": "silu", "swiglu_limit": _SF_SWIGLU_LIMIT, "comm_quant": "fp8",
+            "world_size": 16, "gpus_per_node": 8,
+        }
+        bad = [f"{k}={got[k]!r} (want {want[k]!r})" for k in want if got[k] != want[k]]
+        if int(max_tok_per_rank) > 2048:
+            bad.append(f"max_tok_per_rank={int(max_tok_per_rank)} (want <= 2048)")
+        if bad:
+            raise NotImplementedError(
+                "fuse_shared_expert supports only the DeepSeek-V4.1-Flash EP16 configuration: "
+                + ", ".join(bad))
 
     @staticmethod
     def prepare_weights(w1, w1_scale, w2, w2_scale):
@@ -1032,6 +1108,11 @@ class MegaMoEInternode:
             # plane-parallel Phase 1 wants several CTAs per (plane, chunk).
             int(self._stage1.grid)
         )
+        if self._fuse_shared:
+            self._launchers["single_sf"] = compile_single_kernel(
+                self._stage1, self._k1_compile, self._k2_compile, int(self._stage1.grid),
+                shared_fuse=True)
+            self.shared_fuse_kernel_name = self._launchers["single_sf"].kernel_name
 
     def _compile_launcher(self, name, args) -> None:
         """Compile and execute once, or only compile during preload.
@@ -1070,8 +1151,30 @@ class MegaMoEInternode:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._activation_dtype)
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None):
+    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
+                shared_fuse=None):
         """Return this rank's BF16 output for ``[T, H]``, with ``0 <= T <= mtpr``.
+
+        ``shared_fuse`` (operator built with ``fuse_shared_expert=True``): the shared
+        expert of these ``T`` rows as ``(xq, xq_scale, w13, w13_scale, w2, w2_scale)``,
+        all contiguous on this device:
+
+        * ``xq`` E4M3 ``[T, 5120]`` and ``xq_scale`` E8M0 (``uint8`` or
+          ``float8_e8m0fnu``) ``[T, 160]``: the MXFP8 activation with row-major 1x32
+          scales, e.g. ``per_1x32_mx_quant(x, "fp8")`` or a linear's pre-quantized input;
+        * ``w13`` E4M3 ``[4608, 5120]`` (gate rows 0..2303, then up rows) and ``w2``
+          E4M3 ``[5120, 2304]`` after ``aiter.ops.shuffle.shuffle_weight(w, (16, 16))``,
+          as an MXFP8 linear holds them, read in place;
+        * ``w13_scale`` ``[144, 160]`` and ``w2_scale`` ``[160, 72]``: row-major E8M0
+          scales of 32x32 weight blocks.
+
+        The return value is then ``routed + S`` in BF16 (torch's ``a + b`` of the two
+        BF16 tensors), ``S = down(silu(min(g, 10)) * clamp(u, -10, 10))`` with the
+        quantization points of AITER's group-32 MXFP8 GEMMs and vLLM's
+        ``silu_and_mul_mxfp8``; capacity pad rows stay zero. ``S`` equals that chain
+        with unsplit-K GEMM kernels byte for byte; a split-K tuned GEMM may round
+        differently (``shared_gemm`` module docstring). Optional per call, and per rank (see the class docstring for
+        the row counts where it pays off).
 
         Every rank still participates at the compiled communication capacity.
         ``slice_output=False`` exposes the full capacity, including zero pad rows.
@@ -1082,6 +1185,7 @@ class MegaMoEInternode:
             raise ValueError("x_bf16 must be contiguous bfloat16")
         tokens = self._input_rows(x_bf16, self.model_dim)
         self._check_routing(x_bf16, wts, topk_ids, stream, mask_invalid_slots)
+        self._check_shared_fuse(shared_fuse, tokens)
         launch_stream = self._fx_stream(stream)
         # One launch quantizes x and packs it with ids/weights into the records.
         args = (
@@ -1094,11 +1198,11 @@ class MegaMoEInternode:
             self._compile_launcher(name, args)
         else:
             compiled(*args)
-        out = self._run(wts, topk_ids, launch_stream, slice_output)
+        out = self._run(wts, topk_ids, launch_stream, slice_output, shared_fuse, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
-                         mask_invalid_slots=None):
+                         mask_invalid_slots=None, shared_fuse=None):
         """Same as :meth:`forward` for input already quantized by :meth:`quantize`."""
         payload_dtype = (torch.float8_e4m3fn,) if self.quant == "a8w4" else _FP4_DTYPES
         payload_cols = self.layout.stage1.wire.payload_bytes
@@ -1111,6 +1215,7 @@ class MegaMoEInternode:
         if scales.device != self.device:
             raise ValueError(f"scales is on {scales.device}, expected {self.device}")
         self._check_routing(x_q, wts, topk_ids, stream, mask_invalid_slots)
+        self._check_shared_fuse(shared_fuse, tokens)
         if stream is not None and not isinstance(stream, torch.cuda.Stream):
             raise ValueError("forward_prequant needs stream=None or a torch.cuda.Stream")
         # The copies into the records must be ordered before stage1 on the same stream.
@@ -1125,7 +1230,7 @@ class MegaMoEInternode:
                 self._rec_scale[tokens:].fill_(127)
                 self._rec_ids[tokens:].fill_(-1)
                 self._rec_weights[tokens:].zero_()
-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
+        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output, shared_fuse, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     forward_bf16 = forward
@@ -1165,6 +1270,28 @@ class MegaMoEInternode:
             if tensor.device != self.device:
                 raise ValueError(f"{name} is on {tensor.device}, expected {self.device}")
 
+    def _check_shared_fuse(self, sf, tokens) -> None:
+        if sf is None:
+            return
+        if not self._fuse_shared:
+            raise ValueError("shared_fuse needs an operator built with fuse_shared_expert=True")
+        if not isinstance(sf, (tuple, list)) or len(sf) != 6:
+            raise ValueError("shared_fuse must be (xq, xq_scale, w13, w13_scale, w2, w2_scale)")
+        e4m3, e8m0 = (torch.float8_e4m3fn,), (torch.uint8, torch.float8_e8m0fnu)
+        H, inter = self.model_dim, self.inter_dim
+        want = (
+            ("xq", e4m3, (tokens, H)), ("xq_scale", e8m0, (tokens, H // 32)),
+            ("w13", e4m3, (2 * inter, H)), ("w13_scale", e8m0, (2 * inter // 32, H // 32)),
+            ("w2", e4m3, (H, inter)), ("w2_scale", e8m0, (H // 32, inter // 32)),
+        )
+        for t, (name, dtypes, shape) in zip(sf, want):
+            if (not isinstance(t, torch.Tensor) or t.dtype not in dtypes or not t.is_contiguous()
+                    or tuple(t.shape) != shape):
+                raise ValueError(f"shared_fuse {name} must be contiguous {list(shape)} of "
+                                 f"{' or '.join(str(d) for d in dtypes)}")
+            if t.device != self.device:
+                raise ValueError(f"shared_fuse {name} is on {t.device}, expected {self.device}")
+
     @staticmethod
     def _fx_stream(stream):
         import flydsl.expr as fx
@@ -1192,9 +1319,23 @@ class MegaMoEInternode:
                 for weight in weights:
                     weight.record_stream(stream)
 
-    def _run(self, wts, topk_ids, stream, slice_output):
+    def _run(self, wts, topk_ids, stream, slice_output, sf=None, tokens=0):
         torch_stream = self._torch_stream(stream)
         self._record_weight_usage(torch_stream)
+        if sf is not None:
+            # Raw pointers: as for the routed weights, the shared weights stay alive as
+            # long as a captured graph; eager launches record every tensor on the stream.
+            with torch.cuda.stream(torch_stream):
+                if torch.cuda.is_current_stream_capturing():
+                    self._graph_weights.update((t.data_ptr(), t) for t in sf[2:])
+                else:
+                    for t in sf:
+                        t.record_stream(torch_stream)
+        # AITER_MEGAMOE_INTERNODE_SHARED_FUSE=0: the plain kernel, then the shared expert as
+        # the dense chain added to the routed rows (same bytes as the _sf kernel).
+        sf_dense = None
+        if sf is not None and not shared_fuse_enabled():
+            sf_dense, sf = sf, None
         runtime = self._runtime
         window = runtime.window
         arena_handle = window.handle if window is not None else 0
@@ -1221,6 +1362,10 @@ class MegaMoEInternode:
             stream,
         )
         launches = (("single", (*s1_args, *gemm2_args, *output_args, *extra_args)),)
+        if sf is not None:
+            sf_args = (*(t.data_ptr() for t in sf), self._sf_buf.data_ptr(), int(tokens))
+            launches = (("single_sf", (*s1_args, *gemm2_args, *output_args, *extra_args[:-1],
+                                       *sf_args, extra_args[-1])),)
         for name, args in launches:
             compiled = self._compiled.get(name)
             if compiled is None or env.compile.compile_only:
@@ -1236,6 +1381,9 @@ class MegaMoEInternode:
                     self._forward_status == 0,
                     "MegaMoE receive capacity exceeded; all peers completed the failed forward",
                 )
+        if sf_dense is not None and tokens:
+            with torch.cuda.stream(torch_stream):
+                self._output[:tokens] += shared_expert_dense(*sf_dense)
         return self._output[: self.mtpr] if slice_output else self._output
     def close(self) -> None:
         if self._closed:
@@ -1273,7 +1421,7 @@ class MegaMoEInternode:
                 "_rec_q", "_rec_scale", "_rec_ids", "_rec_weights",
                 "_k1_trb", "_k1_arrival_count", "_k1_peer_table", "_k2_scratch",
                 "_sd_send", "_sd_tile_base", "_sd_plan", "_sd_cdone",
-                "_tr_mcnt", "_tr_sdprog",
+                "_tr_mcnt", "_tr_sdprog", "_sf_buf",
             ):
                 self.__dict__.pop(name, None)
             for name in ("_compiled", "_launchers", "_k1_ptrs"):
