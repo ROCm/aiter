@@ -160,6 +160,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         rows: fx.Array[fx.Int32, WAVE, 16]  # plan: rows of local expert e
         incl: fx.Array[fx.Int32, WAVE, 16]  # plan: M tiles of local experts 0..e
         before: fx.Array[fx.Int32, WAVE * npes, 16]  # plan: rows of expert e from source ranks < s
+        peer_base: fx.Array[fx.Int64, npes, 16]  # GEMM2 scatter: comb_inp address on each source rank
         word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
 
     # The grid barrier requires both workgroups on each gfx950 CU to be resident.
@@ -205,6 +206,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         stage = fx.Int32(fx.ptrtoint(lds.tile.ptr))  # byte address, for the 16-byte LDS copies
         a_rows, route, route_wt = lds.a_rows.ptr, lds.route.ptr, lds.route_wt.ptr
+        peer_base = lds.peer_base.ptr
         rows, incl, before, word = lds.rows.ptr, lds.incl.ptr, lds.before.ptr, lds.word.ptr
         ld128, st128 = make_lds_copy_ops(128)
         addr = buf_base_i64  # i64 address of a pointer argument
@@ -337,7 +339,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                             comm.store_i32_system(addr(disp_flag) + delta_t[lane], rank, epoch)
             ktrace.mark("p1_sent")
 
-        def plan(rows, incl, before, word):
+        def plan(rows, incl, before, word, peer_base):
             # Wave 0 waits for every source rank's flag, reads counts[half][e][s] (lane e: local expert e)
             # and builds in LDS: rows[e], before[e][s] (rows of e from ranks < s) and incl[e], the M tiles
             # of experts 0..e. M tiles go by expert: expert e owns [incl[e] - tiles(e), incl[e]).
@@ -363,6 +365,9 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 incl[lane] = e_ok.select(tiles_incl, 1 << 30)
                 if lane == 0:
                     word[0] = _lane(tiles_incl, epr - 1)
+            # Wave 1 caches the scatter destinations while wave 0 builds the plan.
+            if (wave == 1) & (lane < npes):
+                peer_base[lane] = addr(comb_inp) + delta_t[lane]
             fx.barrier()
             num_tiles = _uniform(word[0])
             ktrace.mark("p2_plan")
@@ -394,7 +399,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                                    unit_elems=4)  # fmt: skip
                 a2s_t[a2_row * (I // 32) + col // 32] = e8m0.to(fx.Int8)
 
-        def scatter_bf16(acc, bm, n_tile, route, route_wt, comb_inp):
+        def scatter_bf16(acc, bm, n_tile, route, route_wt):
             for j in range_constexpr(4):
                 for m in range_constexpr(bm // 16):
                     r = m * 16 + row16
@@ -414,10 +419,10 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     src = src_row // mtpr
                     dst_row = (src_row % mtpr) * topk + (info >> 24)
                     col = n_tile * G2_COLS + q * 8
-                    dst = addr(comb_inp) + delta_t[src] + (fx.Int64(dst_row) * D + fx.Int64(col)) * 2
+                    dst = peer_base[src] + (fx.Int64(dst_row) * D + fx.Int64(col)) * 2
                     _store_global_128(dst, bf8.bitcast(fx.Int32))
 
-        def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s, comb_inp):
+        def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s):
             # Each workgroup takes the same round-robin walk over (M tile, N tile).
             # Specialize the inputs and epilogue for the two GEMM stages.
             if const_expr(use_a2):
@@ -463,7 +468,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                         w_rows, k=k, tile_k=TILE_K, bm=bm,
                     )  # fmt: skip
                     if const_expr(use_a2):
-                        scatter_bf16(acc, bm, n_tile, route, route_wt, comb_inp)
+                        scatter_bf16(acc, bm, n_tile, route, route_wt)
                     else:
                         store_a2_mxfp8(acc, bm, m_tile, n_tile, a2_t, a2s_t)
 
@@ -553,10 +558,10 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         # FlyDSL emits these stages into one kernel.
         if const_expr(not local_gemms):
             dispatch()
-        num_tiles = plan(rows, incl, before, word)
-        run_gemm(num_tiles, False, a_rows, route, route_wt, a2, a2s, comb_inp)
+        num_tiles = plan(rows, incl, before, word, peer_base)
+        run_gemm(num_tiles, False, a_rows, route, route_wt, a2, a2s)
         wait_for_gemm1()
-        run_gemm(num_tiles, True, a_rows, route, route_wt, a2, a2s, comb_inp)
+        run_gemm(num_tiles, True, a_rows, route, route_wt, a2, a2s)
         if const_expr(local_gemms):
             # The grid barrier above ensures every workgroup has read the old epoch.
             if (bid == 0) & (tid == 0):
