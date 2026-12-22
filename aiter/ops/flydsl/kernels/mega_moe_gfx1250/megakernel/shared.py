@@ -88,7 +88,34 @@ SH_MIN_TILE_M = min(64, SH_ENV_TILE[0]) if SH_ENV_TILE is not None else 64
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
 #: its plan is pending. Debug: AITER_DMK_SH_CTAS.
-SH_CTAS = int(os.environ.get("AITER_DMK_SH_CTAS", "128"))
+_ENV_CTAS = os.environ.get("AITER_DMK_SH_CTAS")
+SH_CTAS = int(_ENV_CTAS) if _ENV_CTAS is not None else 128
+#: slots' shared CTA set by (hidden, inter, world): the tokens up to which a
+#: step sizes it to its gate/up items and its CTAs take shared items by
+#: place: one whose place in its
+#: XCC group (0, 1, ... from the first CTA of the set) is below the group's
+#: gate/up item count runs gate/up items, then the down ones; the others
+#: start on the GEMM items at once. In the plain set every CTA claims, so
+#: as many CTAs as there are gate/up items take a down item first and wait
+#: out the gate/up tiles (a down tile needs all of its m-tile's): at 128
+#: tokens 24 of the 48 held CTAs ran nothing for ~55 us, and a rank whose
+#: GEMM items just fit three rounds on the other CTAs needed a fourth
+#: (~22 us an item). The set is the gate/up items of the step (the
+#: 128 x 256 tile: 24 CTAs per 128 tokens): a member past them has no
+#: static GEMM item, which costs once there are many (uniform, a set of 128
+#: with places: +3..6 us), and a smaller set queues the gate/up items (32
+#: CTAs at 192 tokens: +30 us).
+#: MiniMax-M3.1 EP4, FP8 shared, SwiGLU-OAI, --routing zipf --zipf_s 0.8, us a
+#: layer, the plain set of 128 -> this one: 64 tokens per rank 141.7 ->
+#: 138.4, 128 163.6 -> 157.7, 192 188.4 -> 180.7. Uniform (another node,
+#: clamped SiLU, a 48-CTA set): 64 127.4 -> 128.7, 128 135.2 -> 135.2, 192
+#: 144.0 -> 145.7. At 256 tokens it was 199.9 -> 202.7 (zipf), so it stops
+#: at 192.
+SH_SLOTS_SET = {
+    (6144, 3072, 4): 192,  # MiniMax-M3.1, EP4
+}
+#: Debug: AITER_DMK_SH_PLACE=0/1 forces the places off / on for every shape.
+_ENV_PLACE = os.environ.get("AITER_DMK_SH_PLACE")
 #: AITER_DMK_NOTRAP site of a down tile's wait on its gate/up tiles.
 SH_SITE = 8
 #: LDS broadcast word of a claim (protocol's bc block).
@@ -120,6 +147,34 @@ def shared_tile(
         return tile
     tn = 256 if (hidden % 256 == 0 and (2 * inter) % 256 == 0) else 128
     return (128, tn, 128, 3, 2)
+
+
+def shared_set(
+    hidden: int,
+    inter: int,
+    world: int,
+    slots_tokens: int = 0,
+    experts: int = 1,
+    tile: tuple = (),
+) -> tuple:
+    """(CTAs of the shared set, whether they take shared items by place) for
+    a slots step of ``slots_tokens`` tokens (0: not slots) running
+    ``experts`` shared FFNs on ``tile``: SH_SLOTS_SET's (the step's gate/up
+    items, a multiple of NXCC) where it applies and fits SH_CTAS, else the
+    plain set of SH_CTAS."""
+    ctas, place = SH_CTAS, False
+    hi = SH_SLOTS_SET.get((int(hidden), int(inter), int(world)), 0)
+    if 0 < int(slots_tokens) <= hi and len(tile) >= 2:
+        items = int(experts) * (2 * int(inter) // int(tile[1]))
+        items *= -(-int(slots_tokens) // int(tile[0]))
+        need = -(-items // NXCC) * NXCC
+        if need <= SH_CTAS:
+            place = True
+            if _ENV_CTAS is None:
+                ctas = need
+    if _ENV_PLACE is not None:
+        place = _ENV_PLACE != "0"
+    return ctas, bool(place and ctas > 0)
 
 
 def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_MIN_TILE_M) -> int:
@@ -245,11 +300,19 @@ def bind(kc):
             )
         return fx.Int32((cur == gen).select(fx.Int32(1), fx.Int32(0)))
 
-    def claim(check):
+    def claim(check, first=False):
         """The CTA's next item; -1 (``check``) once its plan is out. One
-        thread decides, so every wave takes the same branch."""
+        thread decides, so every wave takes the same branch. ``first``
+        (SH_PLACE): no claim, and no item, for a CTA of the set placed past
+        its group's gate/up items (the set starts at once, so the claim head
+        would read 0 on every CTA: the place decides)."""
         if is_t0:
-            if const_expr(check and not STREAM):
+            if const_expr(first and kc.SH_PLACE and not check):
+                v = total
+                place = (bid - fx.Int32(int(kc.G) - int(kc.SH_CTAS))) // fx.Int32(NXCC)
+                if place < n_up:
+                    v = fx.Int32(comm_ops.atomic_add_agent(head_va, fx.Int32(1)))
+            elif const_expr(check and not STREAM):
                 v = fx.Int32(-1)
                 if plan_out() == fx.Int32(0):
                     v = fx.Int32(comm_ops.atomic_add_agent(head_va, fx.Int32(1)))
@@ -357,7 +420,7 @@ def bind(kc):
         """Claim and run shared items until none is left (or, ``pre``, the
         plan is out); returns 1 if it stopped for the plan."""
         n_items = fx.Int32(0)
-        c = claim(pre)
+        c = claim(pre, first=True)
         while (c >= fx.Int32(0)) & (c < total):
             n_items = n_items + fx.Int32(1)
             is_up, q, n = decode(c)

@@ -254,7 +254,14 @@ SLOTS_TILE_M32_ROWS = {
 #: / 75.2 / 88.3, 128 71.3 / 91.7 / 98.5; EP4 (-e 128, 0.15 rows) 8 85.1 / 80.9
 #: / 78.0, 32 96.6 / 91.2 / 88.9, 64 95.6 / 91.7 / 90.2, 128 96.8 / 92.7 /
 #: 104.4, 192 99.0 / 95.2 / 131.7, 256 100.8 / 114.5 / 155.3. The 16 -> 32
-#: switch is at about 13 rows an expert, 32 -> 64 at about 23.
+#: switch is at about 13 rows an expert, 32 -> 64 at about 23. Those are
+#: uniform routes; a served decode's are skewed (AgentX, EP4: Zipf ~0.8 over
+#: the experts) and its hot experts hold several 16-row m-tiles while the
+#: step's mean is still below 13 rows. EP4, --routing zipf --zipf_s 0.8,
+#: us a layer, 16 / 32-row tile: 48 tokens per rank 128.3 / 131.2, 64 130.6
+#: / 131.5, 80 136.8 / 132.7, 96 145.7 / 133.6, 112 149.1 / 134.7; uniform
+#: 80 130.1 / 132.0, 96 129.0 / 132.4, 112 132.9 / 132.2. EP4 switches at 9
+#: rows an expert (72 tokens per rank).
 #: DSV4.1 Flash (by_shape): a real instance caps slots at SLOTS_RECV (512
 #: tokens per rank at EP4, 1024 at EP2), so its one tile was the 64-row one at
 #: every step. EP4, uniform, MoE alone, us a layer, the step's own tile
@@ -266,6 +273,7 @@ SLOTS_TILE_M32_ROWS = {
 #: 512-wide n tiles.
 SLOTS_TILE_STEPS = {
     (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
+    (6144, 3072, 4): ((9, 16), (23, 32), (None, 64)),  # MiniMax-M3.1, EP4
     (5120, 2304, 2): ((8, 16), (16, 32), (None, 64)),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
     (5120, 2304, 8): ((8, 16), (24, 32), (None, 64)),  # DSV4.1 Flash, EP8

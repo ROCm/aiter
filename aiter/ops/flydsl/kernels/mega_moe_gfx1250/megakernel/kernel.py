@@ -334,6 +334,11 @@ def make_megakernel(
     SE, SI = (int(v) for v in shared_experts[:2]) if shared_experts else (0, 0)
     SH_LIMIT = float(shared_experts[2]) if len(shared_experts or ()) > 2 else 0.0
     SH_OAI = bool(shared_experts[4]) if len(shared_experts or ()) > 4 else False
+    # The shared CTA set and whether it claims by place (shared.shared_set).
+    SH_NCTA = (
+        int(shared_experts[5]) if len(shared_experts or ()) > 5 else shared.SH_CTAS
+    )
+    SH_PLACE = bool(shared_experts[6]) if len(shared_experts or ()) > 6 else False
     SH_TILE = (
         tuple(int(v) for v in shared_experts[3])
         if len(shared_experts or ()) > 3
@@ -352,12 +357,13 @@ def make_megakernel(
             SH_WORDS=shared.shared_ctl_words(
                 max_tok_per_rank=max_tok_per_rank, tile_m=SH_TM
             ),
-            SH_CTAS=shared.SH_CTAS,
+            SH_CTAS=SH_NCTA,
+            SH_PLACE=SH_PLACE,
         )
         P_ = int(producers) if (bool(stream) and COMPACT) else 0
-        if shared.SH_CTAS % shared.NXCC or shared.SH_CTAS > G - P_ - 2:
+        if SH_NCTA % shared.NXCC or SH_NCTA > G - P_ - 2:
             raise ValueError(
-                f"SH_CTAS={shared.SH_CTAS} must be a multiple of {shared.NXCC} "
+                f"SH_CTAS={SH_NCTA} must be a multiple of {shared.NXCC} "
                 "leaving CTA 0 and the producers out"
             )
         if SE * int(max_tok_per_rank) * H * 2 >= 1 << 31:
@@ -885,7 +891,7 @@ def make_megakernel(
                 swiglu_limit=SH_LIMIT,
                 swiglu_oai=SH_OAI,
             )
-            sh_sfx += f"c{shared.SH_CTAS}"
+            sh_sfx += f"c{SH_NCTA}" + ("p" if SH_PLACE else "")
             ARENA_LDS = max(ARENA_LDS, sh_arena)
         if int(ctas_per_cu) * (((ARENA_LDS + CTRL_B) + 2047) // 2048 * 2048) > 327680:
             raise ValueError(
@@ -1094,10 +1100,10 @@ def make_megakernel(
             if const_expr(SE):
                 sh_work = kc.sh_work
                 planned = fx.Int32(0)
-                if const_expr(shared.SH_CTAS):
+                if const_expr(SH_NCTA):
                     # The shared CTA set runs them first, beside the GEMM
                     # items of the others.
-                    if bid >= fx.Int32(G - shared.SH_CTAS):
+                    if bid >= fx.Int32(G - SH_NCTA):
                         sh_work(False)
                         planned = fx.Int32(1)
                 else:
