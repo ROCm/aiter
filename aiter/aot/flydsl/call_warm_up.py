@@ -838,6 +838,22 @@ def replayed_instance(name: str, **declared):
     return wrap
 
 
+def note_instance_state(instance, **state) -> None:
+    """Record ``state`` (name=value pairs) of an instance entry's instance:
+    a replay of its signature passes them to the entry's ``load``, so the
+    replay builds what the instance launches in that state. A new state is a
+    new signature, warmed up at the next launch inside the instance that
+    misses; an unchanged one, or an instance not being warmed up (none
+    captured, or a replay's own), changes nothing."""
+    pending = getattr(instance, "_flydsl_call", None)
+    if type(pending) is not _Pending:
+        return
+    signature = pending.signature
+    merged = tuple(sorted({**dict(signature.state), **state}.items()))
+    if merged != signature.state:
+        pending.signature = dataclasses.replace(signature, state=merged)
+
+
 def target_of(name: str):
     """What a replay of the entry ``name`` calls."""
     return _wrapped[name]
