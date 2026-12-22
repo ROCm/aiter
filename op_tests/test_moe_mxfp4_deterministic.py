@@ -34,7 +34,6 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     fused_moe,
     fused_topk,
-    get_2stage_cfgs,
     torch_moe_stage1,
     torch_moe_stage2,
 )
@@ -482,6 +481,29 @@ def _bf16_bits(out, rows, model_dim):
     return out.view(torch.int16)
 
 
+def _leave_nan_in_freed_memory(elements):
+    """Fill memory that the next call's allocations will reuse with bf16 NaN."""
+    torch.full((elements,), torch.nan, dtype=dtypes.bf16, device="cuda")
+
+
+def _use_two_stage_launch(monkeypatch, stage1_name=None):
+    """Run bf16 deterministic calls on the generic two-stage path. stage1_name maps
+    a token count to another stage-1 kernel, or to None to keep the pinned one.
+    Returns the list the calls' token counts are added to."""
+    metadata = fused_moe_module._deterministic_bf16_metadata
+    used = []
+
+    def two_stage(tokens, *args):
+        used.append(tokens)
+        m = metadata(tokens, *args)
+        name = stage1_name(tokens) if stage1_name else None
+        stage1 = functools.partial(m.stage1, kernelName=name) if name else m.stage1
+        return dataclasses.replace(m, stage1=stage1, full_impl=None)
+
+    monkeypatch.setattr(fused_moe_module, "_deterministic_bf16_metadata", two_stage)
+    return used
+
+
 def _act_limit(activation, limit):
     """The clamp a call asks for: None for an unclamped SiLU or SwiGLU."""
     if activation == ActivationType.Swiglu:
@@ -624,40 +646,26 @@ def test_bf16_swiglu():
 
 
 @_BF16_SKIP
-@pytest.mark.parametrize("limit", [None, 7.0])
-def test_bf16_default_is_not_batch_invariant(monkeypatch, limit):
-    """Negative control: the batch check finds tokens whose bits depend on the
-    batch with deterministic=False, on untuned CK without a clamp and on the
-    FlyDSL atomic kernels with one."""
-    from aiter.ops.flydsl import moe_kernels
-
-    stage2, modes = moe_kernels.flydsl_moe_stage2, set()
-
-    def spy(*args, **kwargs):
-        modes.add(kwargs["mode"])
-        return stage2(*args, **kwargs)
-
-    monkeypatch.setattr(moe_kernels, "flydsl_moe_stage2", spy)
-    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
-    get_2stage_cfgs.cache_clear()
-    fused_moe_module._staged_2stage_cfgs.cache_clear()
-    try:
-        p = _bf16_problem(_M, *_BF16_SHAPE)
-        out = _bf16_run(p, slice(None), False, swiglu_limit=limit)
-        found = _bf16_mismatches(p, out, False, swiglu_limit=limit)
-    finally:
-        get_2stage_cfgs.cache_clear()
-        fused_moe_module._staged_2stage_cfgs.cache_clear()
-    assert modes == (set() if limit is None else {"atomic"}), modes
-    assert found["batch"], f"no batch dependence found; repeats: {found['repeat']}"
+def test_bf16_batch_check_finds_batch_dependence(monkeypatch):
+    """Negative control: with another stage-1 K structure from 512 tokens, calls
+    repeat exactly but a token's bits depend on the batch, and the batch check
+    finds it. The default path cannot show this: it does not repeat either."""
+    kw2 = "flydsl_moe1_abf16_wbf16_bf16_t64x32x128_bnt0_kw2"
+    _use_two_stage_launch(monkeypatch, lambda tokens: kw2 if tokens >= 512 else None)
+    p = _bf16_problem(_M, *_BF16_SHAPE)
+    out = _bf16_run(p, slice(None), True)
+    found = _bf16_mismatches(p, out, True)
+    assert found["repeat"] == [], "the control does not repeat"
+    assert found["batch"], "the batch check missed a batch-dependent kernel choice"
 
 
 @_BF16_SKIP
 @pytest.mark.parametrize("limit", [None, 7.0])
 def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
     """The whole-MoE launch gives the bits of the generic two-stage path with the
-    same kernels, also into a caller's output and with num_local_tokens."""
-    capacity, local = 300, 129
+    same kernels, also into a caller's output and with num_local_tokens. The token
+    counts reach every tile height (16, 32 and 64 rows)."""
+    capacity, local = 600, 129
     model_dim = _BF16_SHAPE[0]
     p = _bf16_problem(capacity, *_BF16_SHAPE)
     n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
@@ -665,21 +673,14 @@ def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
     def results():
         buf = torch.empty((capacity, model_dim), dtype=dtypes.bf16, device="cuda")
         kw = {"swiglu_limit": limit}
-        outs = [_bf16_run(p, slice(0, k), True, **kw) for k in (1, 64, capacity)]
+        outs = [_bf16_run(p, slice(0, k), True, **kw) for k in (1, 64, 300, capacity)]
         outs.append(_bf16_run(p, slice(None), True, output=buf, **kw))
         assert outs[-1].data_ptr() == buf.data_ptr(), "output= not used"
         outs.append(_bf16_run(p, slice(None), True, num_local_tokens=n_local, **kw))
         return [_bf16_bits(o, o.shape[0], model_dim) for o in outs]
 
     direct = results()
-    metadata = fused_moe_module._deterministic_bf16_metadata
-    used = []
-
-    def two_stage(*args):
-        used.append(args)
-        return dataclasses.replace(metadata(*args), full_impl=None)
-
-    monkeypatch.setattr(fused_moe_module, "_deterministic_bf16_metadata", two_stage)
+    used = _use_two_stage_launch(monkeypatch)
     generic = results()
     assert len(used) == len(generic)
     for i, (a, b) in enumerate(zip(direct, generic)):
@@ -757,13 +758,7 @@ def test_bf16_num_local_tokens(capacity, local):
     n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
     alone = _bf16_run(p, slice(0, local), True) if local else None
     for _ in range(2):
-        # Leave NaN in the memory the call's allocations will reuse.
-        torch.full(
-            (8 * capacity * topk * model_dim,),
-            torch.nan,
-            dtype=dtypes.bf16,
-            device="cuda",
-        )
+        _leave_nan_in_freed_memory(8 * capacity * topk * model_dim)
         got = _bf16_bits(
             _bf16_run(p, slice(None), True, num_local_tokens=n_local),
             capacity,
