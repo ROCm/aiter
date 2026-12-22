@@ -404,6 +404,49 @@ def _compiler_cleanup_work_group(
 class TestPoolCompilerCleanup(unittest.TestCase):
     """Two real workers/build scopes, without GPU allocations or kernels."""
 
+    def test_compiler_forked_after_process_snapshot(self):
+        from aiter.utility import mp_tuner as tuner
+
+        # Simulate Ninja starting a new process group *after* the first
+        # snapshot, but before cleanup delivers the first kill.
+        script = """
+import os, sys, time
+if sys.stdin.readline() and os.fork() == 0:
+    os.setpgrp()
+    print(os.getpid(), flush=True)
+time.sleep(60)
+"""
+        with _deadline(15), subprocess.Popen(
+            [sys.executable, "-c", script],
+            start_new_session=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as ninja:
+            compiler = None
+            process_iter = psutil.process_iter
+
+            def snapshot():
+                nonlocal compiler
+                processes = list(process_iter())
+                if compiler is None:
+                    print("fork", file=ninja.stdin, flush=True)
+                    compiler = psutil.Process(int(ninja.stdout.readline()))
+                    self.assertEqual(os.getpgid(compiler.pid), compiler.pid)
+                return iter(processes)
+
+            try:
+                with patch.object(psutil, "process_iter", snapshot):
+                    tuner._kill_worker_sessions({ninja.pid})
+                self.assertIsNotNone(compiler)
+                self.assertFalse(_running(ninja.pid))
+                self.assertFalse(_running(compiler.pid))
+            finally:
+                ninja.kill()
+                if compiler is not None:
+                    with contextlib.suppress(psutil.NoSuchProcess):
+                        compiler.kill()
+
     def test_restart_cleans_compilers_of_every_interrupted_worker(self):
         from aiter.utility import mp_tuner as tuner
 

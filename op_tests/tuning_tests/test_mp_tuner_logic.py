@@ -915,6 +915,25 @@ class TestMpTunerResubmission(unittest.TestCase):
         self.managers_started = start.call_count
         return results, [[t[0][1] for t in group] for group in submissions]
 
+    @unittest.skipUnless(os.name == "posix", "POSIX worker sessions")
+    def test_stuck_compiler_aborts_recovery_before_resubmission(self):
+        from unittest.mock import Mock
+
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        compiler = Mock(pid=123)
+        run_group = Mock(wraps=_faulting_work_group)
+
+        with (
+            patch.object(tuner.psutil, "process_iter", return_value=[compiler]),
+            patch.object(tuner.os, "getsid", return_value=os.getpid()),
+            patch.object(tuner.psutil, "pid_exists", return_value=False),
+            patch.object(tuner.time, "monotonic", side_effect=range(100)),
+            self.assertRaisesRegex(RuntimeError, "Cannot safely reuse"),
+        ):
+            self.run_tuner(["fault", "retry"], work_group=run_group)
+        self.assertGreater(compiler.kill.call_count, 1)
+        run_group.assert_called_once()
+
     def test_a_manager_starts_only_for_a_multi_candidate_group(self):
         for names, started in ((["a"], 0), (["a", "b"], 1)):
             with self.subTest(names=names):

@@ -73,8 +73,10 @@ Each build has its own limit instead, `AITER_TUNE_BUILD_TIMEOUT` (default
 the build lock cannot stall the run. A build past it fails its candidate; the
 pool stops and all interrupted workers' compiler processes are killed before
 tasks are resubmitted, including on fault-driven restarts. On POSIX each
-worker has its own process group, so compilers remain reachable after their
-worker exits; Pool itself still owns worker termination and reaping. Compilation
+worker has its own session. After Pool reaps the workers, the tuner repeatedly
+checks their sessions for live processes, including compilers that Ninja starts
+in separate process groups during shutdown. If any remain after five seconds,
+tuning stops with an error to prevent concurrent writes on retry. Compilation
 performed outside AITER's `build_module` (for example Triton compilation) is
 not excluded from the execution budget. Dead workers are detected and
 recovered even if they died during a build.

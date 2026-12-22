@@ -4,7 +4,6 @@ import gc
 import math
 import multiprocessing as mp
 import os
-import signal
 import time
 from contextlib import contextmanager, suppress
 from functools import partial
@@ -154,6 +153,39 @@ def _elapsed_since_build_start(task_start_times, task_index, now=None):
     return current_time + started_at
 
 
+def _kill_worker_sessions(sessions, timeout=5.0):
+    """Drain reaped workers' sessions before reusing their build directories."""
+    deadline = time.monotonic() + timeout
+    was_empty = False
+    while sessions:
+        live = []
+        for proc in psutil.process_iter():
+            with suppress(ProcessLookupError, psutil.NoSuchProcess):
+                if os.getsid(proc.pid) not in sessions:
+                    continue
+                # An orphan may remain a zombie until init reaps it.
+                if proc.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                live.append(proc.pid)
+                # Kill spawners as well as compilers. Process.kill checks PID
+                # reuse and works across Ninja's separate process groups.
+                proc.kill()
+        # A launcher can exit between the PID snapshot and getsid(), leaving
+        # only its newly forked child. Confirm an empty scan with a fresh one.
+        if not live and was_empty:
+            return
+        was_empty = not live
+        # SIGKILL is asynchronous. A spawner can also fork after process_iter
+        # took its snapshot, so waiting for just the known PIDs is insufficient.
+        if live and time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Cannot safely reuse JIT build directories: "
+                f"worker session processes still alive after {timeout}s: {live}"
+            )
+        if live:
+            time.sleep(0.01)
+
+
 def _terminate_pool(pool, task_pids):
     """Stop all workers and their compilers before any task is resubmitted.
 
@@ -172,13 +204,9 @@ def _terminate_pool(pool, task_pids):
         # Read after termination: a worker can start another queued task while
         # the pool is shutting down. Workers call setsid(), so each tracked PID
         # is a session ID. Ninja gives each compile its own process group inside
-        # that session, so kill every group, not just the worker's. A surviving
-        # PID is no longer a reaped worker; skip it in case it was reused.
+        # that session. Skip a reaped worker's PID if it has been reused.
         dead = {pid for pid in set(task_pids) - {0} if not psutil.pid_exists(pid)}
-        for proc in psutil.process_iter():
-            with suppress(psutil.Error, OSError):
-                if os.getsid(proc.pid) in dead:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        _kill_worker_sessions(dead)
     else:
         for child in children:
             with suppress(psutil.NoSuchProcess):
@@ -1062,8 +1090,14 @@ def mp_tuner(
                     print(f"Remaining tasks: {len(remaining_tasks)}", flush=True)
                     print(f"{'=' * 60}\n", flush=True)
 
-                # Terminate old pool
-                _terminate_pool(pool, task_pids)
+                # A failed cleanup must abort recovery, not start another pool
+                # or retry the same shutdown in the outer finally.
+                try:
+                    _terminate_pool(pool, task_pids)
+                except Exception:
+                    pool = None
+                    raise
+                pool = None
                 # Groups the restart interrupted resume after what they measured.
                 remaining_tasks = [
                     (k, ar) for k, ar in remaining_tasks if not settle_measured(k)
@@ -1117,7 +1151,8 @@ def mp_tuner(
         # Interrupts and unexpected parent errors must not leave compilers
         # running in the worker sessions either.
         try:
-            _terminate_pool(pool, task_pids)
+            if pool is not None:
+                _terminate_pool(pool, task_pids)
         finally:
             if manager is not None:
                 manager.shutdown()
