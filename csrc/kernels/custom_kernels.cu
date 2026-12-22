@@ -2512,13 +2512,12 @@ template <int K, int C>
 __global__ void __launch_bounds__(small_m_waves(K) * 64)
     gemm_a8w8_blockscale_small_m_kernel(const uint8_t* __restrict__ xq,
                                         const float* __restrict__ x_scale,
-                                        int64_t xs_row,
-                                        int64_t xs_col,
                                         const uint8_t* __restrict__ wq,
                                         const float* __restrict__ w_scale,
                                         uint16_t* __restrict__ y,
                                         int M,
-                                        int N)
+                                        int N,
+                                        int wq_row)
 {
 #if defined(__HIP__MI300__)
     constexpr int KB = K / 128, W = small_m_waves(K), S = KB / W, NR = 4;
@@ -2531,9 +2530,9 @@ __global__ void __launch_bounds__(small_m_waves(K) * 64)
     const int rr = l & 15, g = l >> 4;
     const int n0 = blockIdx.x * C;
     __amdgpu_buffer_rsrc_t xr = __builtin_amdgcn_make_buffer_rsrc((void*)xq, (short)0, M * K, 0x00020000);
-    __amdgpu_buffer_rsrc_t wr = __builtin_amdgcn_make_buffer_rsrc((void*)wq, (short)0, N * K, 0x00020000);
+    __amdgpu_buffer_rsrc_t wr = __builtin_amdgcn_make_buffer_rsrc((void*)wq, (short)0, N * wq_row, 0x00020000);
     const uint32_t xo = rr < M ? (uint32_t)(rr * K + g * 16) : 0x80000000u;
-    const uint32_t wo = rr < C ? (uint32_t)((n0 + rr) * K + g * 16) : 0x80000000u;
+    const uint32_t wo = rr < C ? (uint32_t)((n0 + rr) * wq_row + g * 16) : 0x80000000u;
 
     u32x4 ra[S][2], rb[S][2];
 #pragma unroll
@@ -2548,7 +2547,7 @@ __global__ void __launch_bounds__(small_m_waves(K) * 64)
     for(int v = threadIdx.x; v < 16 * KB; v += W * 64)
     {
         const int r = v / KB, kb = v % KB;
-        sas[r][kb] = x_scale[(int64_t)min(r, M - 1) * xs_row + (int64_t)kb * xs_col];
+        sas[r][kb] = x_scale[min(r, M - 1) * KB + kb];
     }
     if(threadIdx.x < KB)
         sbs[threadIdx.x] = w_scale[(int64_t)(n0 / 128) * KB + threadIdx.x];
@@ -2597,13 +2596,12 @@ template <int K, int BM>
 __global__ void __launch_bounds__(BM / 16 * (kM64Cols / 16) * 64)
     gemm_a8w8_blockscale_m64_kernel(const uint8_t* __restrict__ xq,
                                     const float* __restrict__ x_scale,
-                                    int64_t xs_row,
-                                    int64_t xs_col,
                                     const uint8_t* __restrict__ wq,
                                     const float* __restrict__ w_scale,
                                     uint16_t* __restrict__ y,
                                     int M,
-                                    int N)
+                                    int N,
+                                    int wq_row)
 {
 #if defined(__HIP__MI300__)
     constexpr int KB = K / 128, BN = kM64Cols, CR = BM + BN, NT = BM / 16 * (BN / 16) * 64;
@@ -2625,7 +2623,7 @@ __global__ void __launch_bounds__(BM / 16 * (kM64Cols / 16) * 64)
         for(int i = 0; i < CPT; ++i)
         {
             const int c = threadIdx.x + i * NT, r = c >> 3, ch = c & 7;
-            const uint8_t* src = r < BM ? xq + (int64_t)min(m0 + r, M - 1) * K : wq + (int64_t)(n0 + r - BM) * K;
+            const uint8_t* src = r < BM ? xq + (int64_t)min(m0 + r, M - 1) * K : wq + (int64_t)(n0 + r - BM) * wq_row;
             stg[d][i] = *(const u32x4*)(src + kb * 128 + ch * 16);
         }
     };
@@ -2661,7 +2659,7 @@ __global__ void __launch_bounds__(BM / 16 * (kM64Cols / 16) * 64)
     for(int i = 0; i < NV; ++i)
     {
         const int v = min((int)threadIdx.x + i * NT, BM * KB - 1), r = v / KB, kb = v % KB;
-        tv[i] = x_scale[(int64_t)min(m0 + r, M - 1) * xs_row + (int64_t)kb * xs_col];
+        tv[i] = x_scale[min(m0 + r, M - 1) * KB + kb];
     }
 #pragma unroll
     for(int i = 0; i < NV; ++i)
@@ -2731,48 +2729,46 @@ __global__ void __launch_bounds__(BM / 16 * (kM64Cols / 16) * 64)
 template <int K>
 void launch(const void* xq,
             const float* x_scale,
-            int64_t xs_row,
-            int64_t xs_col,
             const void* wq,
             const float* w_scale,
             void* y,
             int M,
             int N,
+            int wq_row,
             hipStream_t stream)
 {
     const dim3 small(small_m_waves(K) * 64);
     if(M <= 16 && N / 8 <= 256)
         gemm_a8w8_blockscale_small_m_kernel<K, 8><<<dim3(N / 8), small, 0, stream>>>(
-            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+            (const uint8_t*)xq, x_scale, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N, wq_row);
     else if(M <= 16 && N / 16 <= 256)
         gemm_a8w8_blockscale_small_m_kernel<K, 16><<<dim3(N / 16), small, 0, stream>>>(
-            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+            (const uint8_t*)xq, x_scale, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N, wq_row);
     else if((N / kM64Cols) * ((M + 15) / 16) <= 256)
         gemm_a8w8_blockscale_m64_kernel<K, 16><<<dim3((N / kM64Cols) * ((M + 15) / 16)), dim3(2 * 64), 0, stream>>>(
-            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+            (const uint8_t*)xq, x_scale, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N, wq_row);
     else
         gemm_a8w8_blockscale_m64_kernel<K, 32><<<dim3((N / kM64Cols) * ((M + 31) / 32)), dim3(4 * 64), 0, stream>>>(
-            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+            (const uint8_t*)xq, x_scale, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N, wq_row);
 }
 }
 
 void gemm_a8w8_blockscale_small_m_(const void* xq,
                                    const float* x_scale,
-                                   int64_t xs_row,
-                                   int64_t xs_col,
                                    const void* wq,
                                    const float* w_scale,
                                    void* y,
                                    const int M,
                                    const int N,
                                    const int K,
+                                   int64_t wq_row,
                                    hipStream_t stream)
 {
     switch(K)
     {
-    case 4096: a8w8_bs_small_m::launch<4096>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
-    case 1536: a8w8_bs_small_m::launch<1536>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
-    case 3072: a8w8_bs_small_m::launch<3072>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
+    case 4096: a8w8_bs_small_m::launch<4096>(xq, x_scale, wq, w_scale, y, M, N, (int)wq_row, stream); break;
+    case 1536: a8w8_bs_small_m::launch<1536>(xq, x_scale, wq, w_scale, y, M, N, (int)wq_row, stream); break;
+    case 3072: a8w8_bs_small_m::launch<3072>(xq, x_scale, wq, w_scale, y, M, N, (int)wq_row, stream); break;
     default: throw std::runtime_error("gemm_a8w8_blockscale_small_m: unsupported K " + std::to_string(K));
     }
     hipError_t err = hipGetLastError();
