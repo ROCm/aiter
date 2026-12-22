@@ -1026,7 +1026,7 @@ class TestRunConfigDeviceRows(unittest.TestCase):
 
     def test_no_rows_for_device_warns(self):
         with self.assertLogs("aiter", level="WARNING") as logs:
-            rows, runs = self._run("gfx,cu_num,M,N,K,us\ngfx950,256.0,1,1,1,1.0\n", 128)
+            rows, runs = self._run("gfx,cu_num,M,N,K,us\ngfx950,256,1,1,1,1.0\n", 128)
         self.assertEqual((len(rows), runs), (0, 0))
         self.assertEqual(
             [r.getMessage() for r in logs.records if "run_config" in r.getMessage()],

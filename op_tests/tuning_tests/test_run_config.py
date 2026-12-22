@@ -8,8 +8,8 @@ For each tuner family, discovers all tuned CSVs (default + model_configs),
 merges them via pathsep, and runs --run_config to benchmark every shape.
 Any shape that errors (us=-1 or exception) is reported as a test failure.
 
-The tuner only benchmarks rows whose gfx and cu_num match the live device,
-so a family with no rows for this device is skipped rather than passed.
+A family whose run reports no results is skipped when none of its tuned rows
+is for the live device's gfx and cu_num, and fails otherwise.
 
 Run:
     python3 -m unittest op_tests.tuning_tests.test_run_config -v
@@ -87,11 +87,11 @@ def _merge_config_paths(csv_list):
     return os.pathsep.join(csv_list)
 
 
-def _rows_for_device(config_csv):
+def _count_rows_for_device(config_csv):
     """Count the tuned rows run_config benchmarks on the live device.
 
-    Loads each CSV the way the tuner does and applies the tuner's own device
-    filter. Returns ``(count, per_target)``, per_target counting the rows for
+    Loads each CSV with the tuner's base normalization and applies its device
+    filter; a family that drops rows after loading can count more. Returns ``(count, per_target)``, per_target counting the rows for
     every target present.
     """
     import pandas as pd
@@ -110,7 +110,7 @@ def _rows_for_device(config_csv):
 def _skip_or_fail_when_nothing_ran(testcase, name, config_csv, all_results):
     if all_results:
         return
-    count, per_target = _rows_for_device(config_csv)
+    count, per_target = _count_rows_for_device(config_csv)
     if count == 0:
         testcase.skipTest(
             f"{name}: no tuned rows for this device; rows per target: {per_target}"
@@ -408,13 +408,16 @@ class TestNothingRan(unittest.TestCase):
     device_gfx = "gfx950"
     device_cu_num = 256
 
-    def _check(self, csv_text, all_results=()):
+    def _check(self, *csv_texts, all_results=()):
         from aiter.utility.base_tuner import TunerCommon
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "tuned.csv")
-            with open(path, "w") as f:
-                f.write(csv_text)
+            paths = []
+            for i, csv_text in enumerate(csv_texts):
+                paths.append(os.path.join(tmp, f"tuned{i}.csv"))
+                with open(paths[-1], "w") as f:
+                    f.write(csv_text)
+            path = _merge_config_paths(paths)
             with mock.patch.object(
                 TunerCommon, "get_gfx", return_value=self.device_gfx
             ), mock.patch.object(
@@ -423,8 +426,12 @@ class TestNothingRan(unittest.TestCase):
                 _skip_or_fail_when_nothing_ran(self, "fam", path, list(all_results))
 
     def test_skips_without_rows_for_the_device(self):
-        with self.assertRaises(unittest.SkipTest):
-            self._check("gfx,cu_num,M\ngfx950,128,1\ngfx942,304,1\n")
+        for csv_text in (
+            "gfx,cu_num,M\ngfx950,128,1\ngfx942,304,1\n",
+            "gfx,cu_num,M\ngfx950,,1\ngfx942,304,1\n",
+        ):
+            with self.subTest(csv_text=csv_text), self.assertRaises(unittest.SkipTest):
+                self._check(csv_text)
 
     def test_fails_with_normalized_rows_for_the_device(self):
         # A legacy row without gfx (gfx950 from cu_num 256) and a cu_num
@@ -438,8 +445,15 @@ class TestNothingRan(unittest.TestCase):
             ):
                 self._check(csv_text)
 
+    def test_fails_with_the_device_row_in_a_later_csv(self):
+        with self.assertRaises(self.failureException):
+            self._check(
+                "gfx,cu_num,M\ngfx942,304,1\n",
+                "gfx,cu_num,M\n,256,1\ngfx942,304,2\n",
+            )
+
     def test_passes_with_results(self):
-        self._check("gfx,cu_num,M\ngfx950,128,1\n", [{"us": 1.0}])
+        self._check("gfx,cu_num,M\ngfx950,128,1\n", all_results=[{"us": 1.0}])
 
 
 @unittest.skipUnless(_gpu_available(), "No GPU available")

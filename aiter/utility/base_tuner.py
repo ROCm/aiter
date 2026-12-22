@@ -668,8 +668,6 @@ class TunerCommon:
         cols = [c for c in ("gfx", "cu_num") if c in tunedf.columns]
         if not cols:
             return {}
-        if "cu_num" in cols:
-            tunedf = tunedf.assign(cu_num=tunedf["cu_num"].astype("Int64"))
         counts = tunedf.groupby(cols, dropna=False).size()
         return counts.sort_values(ascending=False).to_dict()
 
