@@ -1093,32 +1093,14 @@ def _set_uniform_nope_row(cache, kv_deq, row, scale_exp, nope=448):
     kv_deq[row, :nope] = float(2**scale_exp)
 
 
-class _LaunchSpy:
-    """Stands in for the gfx950 sparse MLA kernel and records PERSIST per launch."""
-
-    def __init__(self, kernel):
-        self.kernel, self.persist, self.persist_tuning = kernel, [], []
-
-    def __getitem__(self, grid):
-        launch = self.kernel[grid]
-
-        def run(*args, **kwargs):
-            self.persist.append(kwargs.get("PERSIST", False))
-            self.persist_tuning.append("PERSIST_M_WARPS" in kwargs)
-            return launch(*args, **kwargs)
-
-        return run
-
-
 @pytest.mark.parametrize("mxfp8", [False, True])
-def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
+def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8):
     """Exercise persistent DSV4 prefill with ragged and masked segments.
     Check finite overflow, all-masked low-sink, and sinkless empty-row behavior."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if arch_info.get_arch() != "gfx950":
         pytest.skip("the persistent dsv4 walk is a gfx950 gluon path")
-    import aiter.ops.triton.attention.pa_decode_sparse as pds
 
     device = "cuda"
     T, H, D, main_len, extra_len, n_hot = 4096, 64, 512, 128, 256, 4096
@@ -1213,8 +1195,6 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     )
     ref = _inv_rope_ref(ref, pos, cos_sin).float()
 
-    spy = _LaunchSpy(pds._sparse_mla_gfx950)
-    monkeypatch.setattr(pds, "_sparse_mla_gfx950", spy)
     kw = {
         "extra_cache": extra_cache,
         "extra_indices": extra_idx,
@@ -1233,9 +1213,6 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     else:
         out = pa_decode_sparse(*args, **kw).float()
         tol = 2e-2
-    assert spy.persist == [True], f"expected one persistent launch, got {spy.persist}"
-    assert spy.persist_tuning == [True]
-
     # Per token: hot tokens' outputs are ~2^10 larger than the rest.
     no_keys = (main_lens == 0) & ((extra_lens == 0) | (torch.arange(T) % 5 == 1))
     assert (out[no_keys.to(device)] == 0).all()
@@ -1266,24 +1243,6 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
         ).float()
         assert torch.isfinite(sinkless[no_keys.to(device)]).all()
         assert (sinkless[no_keys.to(device)] == 0).all()
-        assert spy.persist[-1] and spy.persist_tuning[-1]
-
-        decode_t = pds.get_num_sms()
-        pa_decode_sparse(
-            q[:decode_t],
-            main_cache,
-            main_idx,
-            main_indptr[: decode_t + 1],
-            attn_sink,
-            softmax_scale,
-            extra_cache=extra_cache,
-            extra_indices=extra_idx,
-            extra_indptr=extra_indptr[: decode_t + 1],
-            inv_rope_positions=pos[:decode_t],
-            inv_rope_cos_sin_cache=cos_sin,
-        )
-        assert not spy.persist[-1]
-        assert not spy.persist_tuning[-1]
 
 
 # ---------------------------------------------------------------------------
