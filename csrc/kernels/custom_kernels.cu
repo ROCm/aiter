@@ -2494,7 +2494,7 @@ __device__ __forceinline__ uint16_t to_bf16(float f)
 
 template <int N, int K, int BN, int P, int D>
 __global__ void __launch_bounds__(P * 64) kp(const uint8_t* __restrict__ xq, const float* __restrict__ xs, int xs_row, int xs_col,
-                                              const uint8_t* __restrict__ wq, const float* __restrict__ ws, uint16_t* __restrict__ y, int M)
+                                              const uint8_t* __restrict__ wq, const float* __restrict__ ws, uint16_t* __restrict__ y, int M, int wq_row)
 {
 #if defined(__HIP__MI300__)
     constexpr int KB = K / 128, KBP = KB / P, T = BN / 16, DD = D < KBP ? D : KBP;
@@ -2539,7 +2539,7 @@ __global__ void __launch_bounds__(P * 64) kp(const uint8_t* __restrict__ xq, con
     for(int jn = 0; jn < T; ++jn)
 #pragma unroll
         for(int h = 0; h < 2; ++h)
-            pb[jn][h] = wq + (int64_t)(n0 + jn * 16 + crow + 8 * h) * K + cch * 16;
+            pb[jn][h] = wq + (int64_t)(n0 + jn * 16 + crow + 8 * h) * wq_row + cch * 16;
 
     u32x4 ra[DD][2], rb[DD][T][2];
     auto ld = [&](int d, int kb) {
@@ -2626,25 +2626,25 @@ __global__ void __launch_bounds__(P * 64) kp(const uint8_t* __restrict__ xq, con
 }
 
 template <int N, int K, int BN, int P, int D>
-void launch(const void* xq, const float* xs, int64_t xs_row, int64_t xs_col, const void* wq, const float* ws, void* y, int M, hipStream_t stream)
+void launch(const void* xq, const float* xs, int64_t xs_row, int64_t xs_col, const void* wq, const float* ws, void* y, int M, int wq_row, hipStream_t stream)
 {
     const int NT = (N / BN) * ((M + 15) / 16);
     kp<N, K, BN, P, D><<<dim3(8 * ((NT + 7) / 8)), dim3(P * 64), 0, stream>>>(
-        (const uint8_t*)xq, xs, (int)xs_row, (int)xs_col, (const uint8_t*)wq, ws, (uint16_t*)y, M);
+        (const uint8_t*)xq, xs, (int)xs_row, (int)xs_col, (const uint8_t*)wq, ws, (uint16_t*)y, M, wq_row);
 }
 
 }
 
 bool gemm_a8w8_blockscale_skinny_(const void* xq, const float* xs, int64_t xs_row, int64_t xs_col, const void* wq,
-                                         const float* ws, void* y, int M, int N, int K, hipStream_t stream)
+                                         const float* ws, void* y, int M, int N, int K, int64_t wq_row, hipStream_t stream)
 {
     using namespace aiter_bs_skinny;
     if(N == 7168 && K == 2048 && M >= 1 && M <= 16)
-        launch<7168, 2048, 32, 8, 2>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+        launch<7168, 2048, 32, 8, 2>(xq, xs, xs_row, xs_col, wq, ws, y, M, (int)wq_row, stream);
     else if(N == 3072 && K == 1536 && M >= 1 && M <= 16)
-        launch<3072, 1536, 16, 12, 1>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+        launch<3072, 1536, 16, 12, 1>(xq, xs, xs_row, xs_col, wq, ws, y, M, (int)wq_row, stream);
     else if(N == 3072 && K == 1536 && M >= 17 && M <= 32)
-        launch<3072, 1536, 32, 4, 3>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+        launch<3072, 1536, 32, 4, 3>(xq, xs, xs_row, xs_col, wq, ws, y, M, (int)wq_row, stream);
     else
         return false;
     return true;

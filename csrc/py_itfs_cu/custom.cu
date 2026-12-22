@@ -252,6 +252,7 @@ bool gemm_a8w8_blockscale_skinny_(const void* xq,
                                   int M,
                                   int N,
                                   int K,
+                                  int64_t wq_row,
                                   hipStream_t stream);
 void gemm_a8w8_blockscale_skinny(aiter_tensor_t& XQ,
                                  aiter_tensor_t& WQ,
@@ -265,8 +266,10 @@ void gemm_a8w8_blockscale_skinny(aiter_tensor_t& XQ,
     AITER_CHECK(x_scale.dtype() == AITER_DTYPE_fp32 && w_scale.dtype() == AITER_DTYPE_fp32,
                 "x_scale, w_scale must be fp32");
     AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16, "Y must be bf16");
-    AITER_CHECK(WQ.size(1) == K && XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(),
-                "XQ [M, K], WQ [N, K], Y must be contiguous");
+    AITER_CHECK(WQ.size(1) == K && XQ.is_contiguous() && Y.is_contiguous(),
+                "WQ must be [N, K], XQ [M, K] and Y must be contiguous");
+    AITER_CHECK(WQ.stride(1) == 1 && WQ.stride(0) >= K && WQ.stride(0) * N < (int64_t(1) << 31),
+                "WQ must be row-major with a row stride >= K and stride * N < 2^31");
     AITER_CHECK(Y.size(0) == M && Y.size(1) == N, "Y must be [M, N]");
     AITER_CHECK(x_scale.is_contiguous() && x_scale.size(0) == M && x_scale.size(1) == K / 128,
                 "x_scale must be contiguous [M, K / 128]");
@@ -283,6 +286,7 @@ void gemm_a8w8_blockscale_skinny(aiter_tensor_t& XQ,
                                                  (int)M,
                                                  (int)N,
                                                  (int)K,
+                                                 WQ.stride(0),
                                                  aiter::getCurrentHIPStream());
     AITER_CHECK(ok, "gemm_a8w8_blockscale_skinny: no instance for this (N, K, M)");
     const hipError_t err = hipGetLastError();
