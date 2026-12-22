@@ -66,7 +66,9 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
         [ -z "\${ODDREVIEW:-}" ] || nodes='{"id":"R1","author":{"login":"other"},"commit":{"oid":"'"$(printf 'e%.0s' {1..40})"'"},"submittedAt":"2026-01-01T00:00:00Z","state":"COMMENTED","body":"looks fine","lastEditedAt":null,"editor":null}'
         echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":['"\$nodes"']}}}}}]' ;;
       # The linked issue: none (jq prints nothing); NOISSUE, GitHub cannot be asked.
-      *closingIssuesReferences*) [ -z "\${NOISSUE:-}" ] || { echo "HTTP 502" >&2; exit 1; } ;;
+      # ISSUE: the PR links one (printed as the jq filter leaves it).
+      *closingIssuesReferences*) [ -z "\${NOISSUE:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+        [ -z "\${ISSUE:-}" ] || echo '{"number":5,"title":"crash","body":"steps"}' ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
   "api --paginate")
@@ -282,6 +284,26 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WE" HEADOID=
 check "a head with no diff from the merge base stops the fetch" \
   "$rc:$(grep -c 'no diff between the merge base and the head' "$T/out-empty")" "1:1"
 check "and that run is not marked finished" "$([ -e "$WE/artifacts.txt" ] && echo yes || echo no)" "no"
+# A linked issue is a fact the run keeps; the first fetch above linked none and kept none.
+WI="$T/work-issue"; mkdir -p "$WI"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WI" ISSUE=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-issue" 2>&1 || rc=$?
+check "a linked issue is fetched into pr_issue.json" \
+  "$rc:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["number"])' "$WI/pr_issue.json" 2>&1)" "0:5"
+check "and listed as a fact" "$(grep -c ' pr_issue.json' "$WI/artifacts.txt")" "1"
+check "no linked issue, no pr_issue.json" "$([ -e "$W/pr_issue.json" ] && echo yes || echo no)" "no"
+git -C "$P" worktree remove --force --force "$WI/merge-target" > /dev/null 2>&1
+# A merge target git cannot check out (here a git whose `worktree add` fails) is said so,
+# and the fetch still finishes: base files are read with git show.
+mkdir -p "$T/nowt"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = worktree ] && exit 1; done\nexec %s "$@"\n' \
+  "$(command -v git)" > "$T/nowt/git"
+chmod +x "$T/nowt/git"
+WT="$T/work-nowt"; mkdir -p "$WT"
+rc=0; (cd "$P" && PATH="$T/nowt:$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WT" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-nowt" 2>&1 || rc=$?
+check "a merge target git cannot check out is said unavailable, and the fetch finishes" \
+  "$rc:$(grep -c '^MERGE TARGET: unavailable' "$WT/merge_target.txt"):$([ -f "$WT/artifacts.txt" ] && echo done)" "0:1:done"
 # Too old a git or Python is refused before anything is written: a git that names
 # itself 2.42 (every other call goes to the real one), a python3 whose version probe
 # fails; and render.sh refuses that python3 too.

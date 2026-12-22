@@ -66,7 +66,7 @@ selected, and states the test configuration and results it read.
   downstream that imports aiter. A name, signature, binding, tensor layout or version pin
   the PR changes or removes is still used on the base it merges into -- its branch's
   current tip -- or by ATOM, SGLang or vLLM, whose CI runs on an aiter PR only with the
-  `ci:atom`, `ci:sglang`, `ci:vllm` or `ci:all` label. (K3)
+  `ci:atom`, `ci:atom_full`, `ci:sglang`, `ci:vllm` or `ci:all` label. (K3)
 - **Lint and format**: it silences a check instead of passing it. A new `# noqa`,
   `# type: ignore`, `# fmt: off` / `# fmt: skip`, or `pyproject.toml` exclude entry added
   so black or ruff pass is a finding; the code changes until black and ruff pass on it.

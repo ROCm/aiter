@@ -142,7 +142,7 @@ these is weighed against whether it is "worth it":
   version, GPU), base vs head (P1-P3, P6).
 - Correctness: the op test for the changed path at this head, on the archs and dtypes it
   changes; for a change a downstream consumes, the downstream CI (`ci:atom`,
-  `ci:sglang`, `ci:vllm`, `ci:all`), which is skipped by default (E4).
+  `ci:atom_full`, `ci:sglang`, `ci:vllm`, `ci:all`), which is skipped by default (E4).
 - Check the experiment exercised the new path: a test on a shape the new branch never
   takes, a benchmark on the old kernel, a run on an arch the change does not reach.
 - The description describes the diff. Doubt an implausible claim and ask for the source.

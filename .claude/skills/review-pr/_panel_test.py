@@ -4465,3 +4465,12 @@ def test_the_values_a_finder_or_reader_is_told_are_named_not_copied(constant):
 def test_a_name_the_docs_give_is_the_codes(name, phrase):
     """A ballot's parts and the card's words a doc spells out are the code's own."""
     assert phrase in doc_text(name)
+
+
+@pytest.mark.parametrize("name", ["../outside", "/etc/passwd", "ci/../../x"])
+def test_a_fact_named_outside_the_run_is_refused(tmp_path, name):
+    """artifacts.txt names the run's facts, each a path in the run: one that climbs out
+    or is absolute is refused before any seat copies it."""
+    (tmp_path / _panel.ARTIFACTS).write_text(f"artifacts: pr.diff {name}\n", "utf-8")
+    with pytest.raises(_panel.PanelError, match="no path in the run"):
+        _panel.seat_facts(tmp_path)
