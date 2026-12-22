@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+import ctypes
+import functools
+import math
+import os
+from typing import NamedTuple
+
+import torch
+
+from aiter.jit.core import AITER_ASM_DIR
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.asm.asm_utils import (
+    current_raw_stream,
+    device_guard,
+    get_function,
+    launch_co,
+)
+
+_DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_w4a16")
+_HIDDEN = 7168
+_TOPK = 6
+_EXPERTS = 384
+_SPREAD_MIN_ROWS = {384: 12288, 768: 12288, 3072: 6144}
+
+
+class _Set(NamedTuple):
+    max_tokens: float
+    name: str
+    groups: int
+    threads: int
+    rows: int
+    up: int
+    down: int
+
+
+_SETS = {
+    inter: (
+        _Set(few, "xs", 304, 512, 16, 2 * up, narrow),
+        _Set(512, "s", 608, 512, 16, 2 * up, narrow),
+        _Set(2048, "m", 304, 768, 64, up, down),
+        _Set(math.inf, "l", 304, 768, 128, up, down),
+    )
+    for inter, few, up, down, narrow in (
+        (384, 8, 3, 7, 28),
+        (768, 8, 6, 28, 56),
+        (3072, 3, 24, 28, 56),
+    )
+}
+
+
+def moe_w4a16_supports(
+    hidden: int, inter: int, topk: int, experts: int, act_limit: float | None
+) -> bool:
+    return (
+        hidden == _HIDDEN
+        and inter in _SETS
+        and topk == _TOPK
+        and experts == _EXPERTS
+        and act_limit == 10.0
+        and get_gfx_runtime() == "gfx942"
+        and get_cu_num() == 304
+    )
+
+
+def _pack_codes(w: torch.Tensor) -> torch.Tensor:
+    b = [w[..., i].clone() for i in range(4)]
+    v = [b[i // 2] >> 4 if i % 2 else b[i // 2] & 15 for i in range(8)]
+    v = [t * ((t & 7) != 0) for t in v]
+    for i in range(4):
+        w[..., i] = (
+            (v[i] & 7)
+            | ((v[i] >> 3) << 7)
+            | ((v[4 + i] & 7) << 4)
+            | ((v[4 + (i + 3) % 4] >> 3) << 3)
+        )
+    return w
+
+
+def _pack_scales(s: torch.Tensor) -> torch.Tensor:
+    d = [252 - s[..., i] for i in range(4)]
+    for i, (a, b) in enumerate(((3, 0), (0, 2), (2, 1), (1, 3))):
+        s[..., i] = (d[a] >> 1) | ((d[b] & 1) << 7)
+    return s
+
+
+def _layout_up(w: torch.Tensor, s: torch.Tensor):
+    e, n, k = w.shape[0], w.shape[1], w.shape[2] * 2
+    b, c = n // 32, k // 128
+    w = w.reshape(e, 2, b // 8, 8, 16, c, 4, 2, 4, 2)
+    s = s.reshape(e, 2, b, 16, c, 4)
+    return (
+        _pack_codes(w.permute(0, 2, 5, 3, 1, 8, 4, 6, 7, 9).reshape(e, -1, 4)),
+        _pack_scales(s.permute(0, 2, 4, 3, 1, 5).contiguous()),
+    )
+
+
+def _layout_down_narrow(w: torch.Tensor, s: torch.Tensor):
+    e, n, k = w.shape[0], w.shape[1], w.shape[2] * 2
+    c = k // 128
+    w = w.reshape(e, n // 32, 2, 16, c, 4, 2, 4, 2)
+    s = s.reshape(e, n // 32, 2, 16, c, 4)
+    return (
+        _pack_codes(w.permute(0, 1, 4, 2, 7, 3, 5, 6, 8).reshape(e, -1, 4)),
+        _pack_scales(s.permute(0, 1, 4, 3, 2, 5).contiguous()),
+    )
+
+
+def _layout_down_wide(w: torch.Tensor, s: torch.Tensor):
+    def split(t):
+        e, n, k = t.shape
+        t = t.reshape(e, n // 32, 4, 2, 4, k).permute(0, 3, 1, 2, 4, 5)
+        return t.reshape(e, n, k)
+
+    return _layout_up(split(w), split(s))
+
+
+def moe_w4a16_prepare(
+    w1: torch.Tensor, w2: torch.Tensor, w1_scale: torch.Tensor, w2_scale: torch.Tensor
+) -> bool:
+    pairs = ((w1, w1_scale), (w2, w2_scale))
+    scales = []
+    for w, s in pairs:
+        empty = [((t & 0x77) == 0).view(*s.shape[1:], 16).all(-1) for t in w]
+        s = s.masked_fill(torch.stack(empty), 127)
+        if bool(((s < 2) | (s > 252)).any()):
+            return False
+        scales.append(s)
+    down = _layout_down_narrow if w2.shape[2] * 2 == 384 else _layout_down_wide
+    for (w, dst), s, layout in zip(pairs, scales, (_layout_up, down)):
+        for i in range(0, w.shape[0], 8):
+            part = slice(i, i + 8)
+            a, b = layout(w[part], s[part])
+            w[part] = a.reshape(w[part].shape)
+            dst[part] = b.reshape(dst[part].shape)
+    return True
+
+
+@functools.cache
+def _args_type(sig: str):
+    kinds = {"p": ctypes.c_void_p, "i": ctypes.c_int32}
+    fields = [(f"a{i}", kinds[c]) for i, c in enumerate(sig)]
+    return type("_Args", (ctypes.Structure,), {"_fields_": fields})
+
+
+def _launch(co: str, name: str, groups: int, threads: int, *args):
+    dev = args[0].device.index
+    sig = "".join("i" if isinstance(a, int) else "p" for a in args)
+    vals = [a.data_ptr() if isinstance(a, torch.Tensor) else a for a in args]
+    launch_co(
+        get_function(os.path.join(_DIR, co), f"moe_w4a16_{name}", dev),
+        (groups, 1, 1),
+        (threads, 1, 1),
+        _args_type(sig)(*vals),
+        stream=current_raw_stream(dev),
+    )
+
+
+_main = functools.partial(_launch, "moe_w4a16.co")
+_aux = functools.partial(_launch, "moe_w4a16_aux.co")
+
+
+def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
+    m, e, n = x.shape[0], w1.shape[0], 2 * w2.shape[2]
+    want = [(t, (m, _HIDDEN), torch.bfloat16) for t in (x, out)]
+    for w, s, rows, cols in (
+        (w1, w1_scale, 2 * n, _HIDDEN),
+        (w2, w2_scale, _HIDDEN, n),
+    ):
+        want += [(w, (e, rows, cols // 2), torch.uint8)]
+        want += [(s, (e, rows, cols // 32), torch.uint8)]
+    ok = all(
+        t.shape == shape
+        and t.dtype == dtype
+        and t.device == x.device
+        and t.is_contiguous()
+        and t.data_ptr() % 4 == 0
+        for t, shape, dtype in want
+    )
+    ok &= ids.shape == gates.shape == (m, _TOPK)
+    ok &= (e,) == (_EXPERTS,) if expert_map is None else expert_map.shape == (_EXPERTS,)
+    if not (ok and moe_w4a16_supports(_HIDDEN, n, _TOPK, _EXPERTS, 10.0)):
+        raise ValueError("moe_w4a16: operand shape, dtype or layout not supported")
+
+
+def moe_w4a16(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """MXFP4 experts on BF16 tokens, weights rewritten by `moe_w4a16_prepare`."""
+    out = torch.empty_like(x) if out is None else out
+    _check_operands(
+        x, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids, expert_map, out
+    )
+    m, hidden = x.shape
+    inter = w2.shape[2] * 2
+    kset = next(k for k in _SETS[inter] if m <= k.max_tokens)
+    slots = m * _TOPK
+    ids = topk_ids.to(torch.int32).contiguous()
+    gates = topk_weights.to(torch.float32).contiguous()
+    emap = None if expert_map is None else expert_map.to(torch.int32)
+
+    def buf(*shape, dtype=torch.int32):
+        return torch.empty(shape, dtype=dtype, device=x.device)
+
+    blocks = 2 * (_EXPERTS + slots // kset.rows) + 64
+    row_token = buf(slots + 144)
+    row_gate = buf(slots + 144, dtype=torch.float32)
+    slot_row = buf(slots)
+    up = buf(blocks * kset.up, 4)
+    down = buf(blocks * kset.down, 4)
+    ends = buf(32)
+    rows = (row_token, row_gate, slot_row)
+    mid = buf(slots, inter, dtype=x.dtype)
+    parts = buf(slots, hidden, dtype=x.dtype)
+    spread = slots * w1.shape[0] >= _SPREAD_MIN_ROWS[inter] * _EXPERTS
+    grid = (kset.groups, kset.threads)
+    with device_guard(x.device.index):
+        if kset.name == "l" or (kset.name == "m" and spread):
+            segs = 16 * ((slots + 65535) // 65536)
+            seg = ((slots + segs - 1) // segs + 1023) // 1024 * 1024
+            hist = buf(_EXPERTS * segs)
+            tail = (segs, kset.rows // 16, kset.up, kset.down, 0)
+            _aux("count", segs, 256, ids, emap, hist, m, segs, seg)
+            _aux("plan", 1, 512, hist, up, down, ends, *tail)
+            _aux("place", segs, 256, ids, gates, emap, hist, *rows, m, segs, seg)
+        else:
+            route = ("route_few", 1, 256) if m <= 16 else ("route", 1, 1024)
+            tail = (m, kset.rows, kset.up, kset.down)
+            _aux(*route, ids, gates, emap, *rows, up, down, ends, *tail)
+        name = f"up_i{inter}_{kset.name}"
+        _main(name, *grid, x, w1, w1_scale, up, row_token, mid, ends, 0)
+        name = f"down_i{inter}_{kset.name}"
+        _main(name, *grid, mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
+        _aux("sum", (7 * m + 1) // 2, 256, parts, slot_row, gates, out, m, 0)
+    return out
