@@ -18,7 +18,7 @@ swept when the routing in ``aiter/ops/mha.py`` + ``aiter/ops/flydsl/fmha_kernels
 lands on the FlyDSL m32x8 kernel; anything else would be testing CK/ASM/Triton.
 
 Usage:
-    python op_tests/test_flydsl_mha_fwd.py
+    python -m op_tests.flydsl_tests.test_flydsl_mha_fwd
 """
 
 import argparse
@@ -27,10 +27,6 @@ import math
 import os
 import random
 from unittest.mock import patch
-
-# This test exists to exercise the FlyDSL m32x8 kernel, so take every shape it can
-# serve away from ASM/CK. Read live by both dispatchers, so setting it here is enough.
-os.environ["AITER_ENABLE_EXPERIMENTAL"] = "1"
 
 import pandas as pd
 import torch
@@ -47,7 +43,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import 
     supports_gqa_ratio,
 )
 from aiter.ops.mha import flash_attn_func, flash_attn_varlen_func
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 from aiter.test_mha_common import ck_randval_to_dropout_mask
 from aiter.utility import dtypes
 
@@ -260,7 +256,7 @@ def _nbytes(tot_q, tot_k, H_q, H_kv, d_qk, d_v, elem_size, out_elem_size, return
 def _flydsl_serves(d_qk, d_v):
     """True when the FlyDSL m32x8 kernel serves this (d_qk, d_v).
 
-    AITER_ENABLE_EXPERIMENTAL is forced on at import, so both routers hand us every
+    AITER_ENABLE_EXPERIMENTAL is forced on for the sweep, so both routers hand us every
     pair we support regardless of what ASM or CK would otherwise claim; the pair is
     the only thing left to filter on.
     """
@@ -434,7 +430,7 @@ def test_flydsl_mha_fwd_paged(
     ret["flydsl us"] = us
     ret["flydsl TFLOPS"] = flops / us / 1e6
     ret["flydsl TB/s"] = nbytes / us / 1e6
-    err = checkAllclose(
+    err = assertAllclose(
         ref.to(dtypes.fp32),
         out.to(dtypes.fp32),
         rtol=1e-2,
@@ -451,7 +447,7 @@ def test_flydsl_mha_fwd_paged(
         for b in range(len(seqs_q)):
             err = max(
                 err,
-                checkAllclose(
+                assertAllclose(
                     ref_lses[b],
                     out_lse[:, cu_q[b] : cu_q[b + 1]],
                     rtol=1e-2,
@@ -528,7 +524,7 @@ def test_flydsl_mha_fwd_descale(seqs_q, seqs_k, H_q, H_kv, d_qk, d_v, dtype, cau
     ret["flydsl us"] = us
     ret["flydsl TFLOPS"] = flops / us / 1e6
     ret["flydsl TB/s"] = nbytes / us / 1e6
-    ret["flydsl err"] = checkAllclose(
+    ret["flydsl err"] = assertAllclose(
         ref.to(dtypes.fp32),
         out.to(dtypes.fp32),
         rtol=1e-2,
@@ -550,6 +546,7 @@ def test_flydsl_mha_fwd_descale(seqs_q, seqs_k, H_q, H_kv, d_qk, d_v, dtype, cau
     ret["qk_fold_ok"] = bool(
         torch.equal(base, _run(_d(2.0), _d(2.0), one, sc=scale / 4))
     )
+    assert ret["identity"] and ret["v_scale_ok"] and ret["qk_fold_ok"], ret
     return ret
 
 
@@ -634,7 +631,7 @@ def test_flydsl_mha_fwd_paged_descale(
     ret["flydsl us"] = us
     ret["flydsl TFLOPS"] = flops / us / 1e6
     ret["flydsl TB/s"] = nbytes / us / 1e6
-    ret["flydsl err"] = checkAllclose(
+    ret["flydsl err"] = assertAllclose(
         ref.to(dtypes.fp32),
         out.to(dtypes.fp32),
         rtol=1e-2,
@@ -643,7 +640,7 @@ def test_flydsl_mha_fwd_paged_descale(
     )
 
     # the paged fold against the thd fold, same descales over the dense K/V
-    ret["vs thd err"] = checkAllclose(
+    ret["vs thd err"] = assertAllclose(
         flash_attn_varlen_func(
             q,
             k_dense,
@@ -675,6 +672,7 @@ def test_flydsl_mha_fwd_paged_descale(
     ret["qk_fold_ok"] = bool(
         torch.equal(base, _run(_d(2.0), _d(2.0), one, sc=scale / 4))
     )
+    assert ret["identity"] and ret["v_scale_ok"] and ret["qk_fold_ok"], ret
     return ret
 
 
@@ -778,7 +776,7 @@ def test_flydsl_mha_fwd_varlen(
             H_q,
             d_v,
         ), f"{name}: bad out shape {tuple(out.shape)}"
-        err = checkAllclose(
+        err = assertAllclose(
             ref,
             out.float(),
             rtol=1e-2,
@@ -809,7 +807,7 @@ def test_flydsl_mha_fwd_varlen(
                     exp_lse = ref_lses[b]
                 err = max(
                     err,
-                    checkAllclose(
+                    assertAllclose(
                         exp_lse,
                         got,
                         rtol=1e-2,
@@ -883,7 +881,9 @@ def test_flydsl_mha_fwd_batch(
         H_q,
         d_v,
     ), f"bad out shape {tuple(out.shape)}"
-    err = checkAllclose(ref, out.float(), rtol=1e-2, atol=1e-2, msg="flydsl bshd out: ")
+    err = assertAllclose(
+        ref, out.float(), rtol=1e-2, atol=1e-2, msg="flydsl bshd out: "
+    )
     if lse is not None:
         # Kernel LSE is fp32 [B, nheads_q, sq], the layout test_mha.py asserts.
         assert lse.dtype == torch.float32, f"lse dtype {lse.dtype}"
@@ -894,7 +894,7 @@ def test_flydsl_mha_fwd_batch(
         ), f"bad bshd lse shape {tuple(lse.shape)}"
         err = max(
             err,
-            checkAllclose(ref_lse, lse, rtol=1e-2, atol=1e-2, msg="flydsl bshd lse: "),
+            assertAllclose(ref_lse, lse, rtol=1e-2, atol=1e-2, msg="flydsl bshd lse: "),
         )
 
     ret["flydsl us"] = us
@@ -1450,6 +1450,8 @@ def check_dense_inference():
     summarize("Dense forward on gfx950", rows)
 
 
+# Opt into the m32x8 route for this sweep. Both dispatchers read the flag live.
+@patch.dict(os.environ, {"AITER_ENABLE_EXPERIMENTAL": "1"})
 def main():
     arch = get_gfx_runtime()
     if arch not in SUPPORTED_GFX:

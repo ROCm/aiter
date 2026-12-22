@@ -8,8 +8,8 @@
 reference built on ``F.conv1d``.
 
 Usage:
-    python op_tests/test_flydsl_causal_conv1d_prefill.py
-    pytest -sv op_tests/test_flydsl_causal_conv1d_prefill.py
+    python op_tests/flydsl_tests/test_flydsl_causal_conv1d_prefill.py
+    pytest -sv op_tests/flydsl_tests/test_flydsl_causal_conv1d_prefill.py
 """
 
 import argparse
@@ -22,19 +22,17 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.causal_conv1d_flydsl import causal_conv1d_prefill_flydsl_fn
 from aiter.ops.flydsl.kernels.causal_conv1d_prefill import (
     create_causal_conv1d_prefill_kernel,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-torch.set_default_device("cuda")
-
 # The kernel is tuned and validated on gfx950 only.
 SUPPORTED_GFX = ["gfx950"]
 pytestmark = pytest.mark.skipif(
-    get_gfx() not in SUPPORTED_GFX,
+    get_gfx_runtime() not in SUPPORTED_GFX,
     reason="FlyDSL causal conv1d prefill is validated on gfx950 only",
 )
 PAD_SLOT_ID = -1
@@ -187,7 +185,7 @@ def test_causal_conv1d_prefill(
     elements = 2 * tokens * dim + dim * width + 2 * batch * dim * (width - 1)
     nbytes = elements * inputs["x"].element_size()
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
         err = check_against_reference(inputs, name)
         assert err <= _TOL_ERR_RATIO, f"{name}: mismatch ratio {err:.3e}"
@@ -301,10 +299,17 @@ def test_rejects_unsupported_width():
         causal_conv1d_prefill_flydsl_fn(**inputs)
 
 
+@pytest.fixture(autouse=True)
+def cuda_default_device():
+    with torch.device("cuda"):
+        yield
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "FlyDSL causal conv1d prefill unsupported on %s; skipping", get_gfx()
+            "FlyDSL causal conv1d prefill unsupported on %s; skipping",
+            get_gfx_runtime(),
         )
         return
 
@@ -369,4 +374,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with torch.device("cuda"):
+        main()

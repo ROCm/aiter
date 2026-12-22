@@ -17,7 +17,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.causal_conv1d_update_kernels import (
     _SGLANG_WIDTHS,
     _SUPPORTED_DTYPES,
@@ -30,7 +30,7 @@ from aiter.ops.flydsl.causal_conv1d_update_kernels import (
 from aiter.ops.triton.conv.causal_conv1d import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, run_perftest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -46,7 +46,7 @@ DTYPE = torch.bfloat16
 
 SUPPORTED_GFX = ("gfx942", "gfx950")
 pytestmark = pytest.mark.skipif(
-    get_gfx() not in SUPPORTED_GFX,
+    get_gfx_runtime() not in SUPPORTED_GFX,
     reason="FlyDSL causal_conv1d update requires gfx942 or gfx950",
 )
 
@@ -909,7 +909,7 @@ def test_causal_conv1d_update_perf(
     flops = 2 * width * tokens * dim
     nbytes = _bench_bytes(t, batch, dim, seqlen, width)
 
-    ret = {"gfx": get_gfx(), "dtype": _DTYPE_NAME[dtype]}
+    ret = {"gfx": get_gfx_runtime(), "dtype": _DTYPE_NAME[dtype]}
     for name, (fn, extra) in candidates.items():
         out, _ = run_perftest(
             fn,
@@ -923,7 +923,7 @@ def test_causal_conv1d_update_perf(
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
-        ret[f"{name} err"] = checkAllclose(
+        ret[f"{name} err"] = assertAllclose(
             ref.to(dtypes.fp32),
             out.to(dtypes.fp32),
             rtol=1e-2,
@@ -937,7 +937,7 @@ test_causal_conv1d_update_perf.__test__ = False
 
 
 def main():
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     if gfx not in SUPPORTED_GFX:
         aiter.logger.warning(
             "flydsl causal_conv1d_update is unsupported on %s; skipping", gfx
@@ -1002,4 +1002,13 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    status = main()
+    if status:
+        sys.exit(status)
+    if len(sys.argv) == 1 and get_gfx_runtime() == "gfx950":
+        from op_tests.flydsl_tests.test_flydsl_causal_conv1d_prefill import (
+            main as main_prefill,
+        )
+
+        with torch.device("cuda"):
+            main_prefill()

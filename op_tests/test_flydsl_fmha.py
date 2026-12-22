@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL flash attention: gfx11 bf16/f16, gfx1201 bf16/f16 and gfx950 fp8 correctness and timing sweeps.
+"""FlyDSL flash attention correctness and timing sweeps.
+
+The default script covers gfx11 and gfx1201 BF16/FP16 and gfx950 FP8. It
+also runs the public dense (gfx950) and m32x8 prefill (gfx1250) forward suites.
 
 Timings use warm, fixed buffers; TB/s is logical traffic, not measured HBM bandwidth.
 The fp8 reference dequantizes the same e4m3fn tensors the kernel reads, so the error
@@ -35,7 +38,7 @@ from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
 from aiter.ops.flydsl.kernels.fmha_gfx1100 import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.quant import per_tensor_quant
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_REL_ERR = {dtypes.bf16: 8e-2, dtypes.fp16: 7.6e-2}
@@ -2403,7 +2406,7 @@ def test_fp8_softmax_scale_rejects_invalid(scale):
 )
 def test_fp8_softmax_scale_cpu_dispatch_contract(monkeypatch, varlen, scale, valid):
     """Exercise both public APIs with fake tensors; no GPU or compilation."""
-    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from torch._subclasses.fake_tensor import FakeTensorMode
 
     from aiter.jit.utils import chip_info
     from aiter.ops.flydsl import fmha_kernels as dispatch
@@ -2418,14 +2421,10 @@ def test_fp8_softmax_scale_cpu_dispatch_contract(monkeypatch, varlen, scale, val
     monkeypatch.setattr(
         fa, "_build_fp8", lambda **kw: lambda *args, **kw: launches.append(kw)
     )
-    with FakeTensorMode() as mode:
+    with FakeTensorMode():
 
         def fake(shape, dtype=torch.float8_e4m3fn):
-            return FakeTensor(
-                mode,
-                torch.empty(shape, dtype=dtype, device="meta"),
-                torch.device("cuda:0"),
-            )
+            return torch.empty(shape, dtype=dtype, device="cuda:0")
 
         shape = (70, 12, 192) if varlen else (1, 70, 12, 192)
         q, k, v = fake(shape), fake(shape), fake((*shape[:-1], 128))
@@ -3712,7 +3711,7 @@ def run_flydsl_fmha_optest(
     for name, fn in candidates.items():
         result, us = run_perftest(fn)
         assert result.data_ptr() == out.data_ptr(), f"{name} did not use out buffer"
-        err = checkAllclose(
+        err = assertAllclose(
             ref.to(dtypes.fp32),
             result.to(dtypes.fp32),
             rtol=2e-1 if is_fp8 else 2e-2,
@@ -3793,3 +3792,7 @@ if __name__ == "__main__":
         )
         sys.exit(int(status))
     main()
+    if len(sys.argv) == 1 and get_gfx_runtime() in ("gfx950", "gfx1250"):
+        from op_tests.flydsl_tests.test_flydsl_mha_fwd import main as main_prefill
+
+        main_prefill()
