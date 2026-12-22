@@ -106,9 +106,9 @@ __all__ = ["LargeMRuntime"]
 from .quant import _get_launcher as _get_quant_launcher
 from .quant import per_1x32_mx_quant
 from .shared_expert import (
-    dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
+    shared_gate_up_ksplit,
     shared_ksplits,
     shared_lds_bytes,
 )
@@ -120,9 +120,8 @@ from .weights import (
     weight_spec,
 )
 
-# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each a model_dim takes, shared_ksplits):
-# the dense tuned gate_up kernels' splits the tiles reproduce (the decode split-K GEMM's 2, 4 and 5 up to 512 rows
-# too); another runs unsplit.
+# GEMM1 K splits the large-input kernel's shared expert builds (its preload builds each a model_dim takes,
+# shared_ksplits); shared_gate_up_ksplit picks one a call.
 LARGE_SHARED_KSPLITS = (1, 2, 4, 5)
 
 
@@ -7202,22 +7201,23 @@ class LargeMRuntime:
             post_norm=post_norm)
 
     def _shared_fused_split(self, config, tokens: int) -> int:
-        """The GEMM1 K split (LARGE_SHARED_KSPLITS, dense_gate_up_ksplit) with which ``config``'s kernel computes the
-        shared expert of a ``tokens``-row call (Gemm1Knobs.shared_fused); 0: the config runs the dense launches."""
+        """The GEMM1 K split (shared_gate_up_ksplit) with which ``config``'s kernel computes the shared expert of a
+        ``tokens``-row call (Gemm1Knobs.shared_fused); 0: the config runs the dense launches."""
         if not config.gemm1_knobs.shared_fused:
             return 0
-        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS)
+        return shared_gate_up_ksplit(tokens, self.model_dim, self.inter_dim, self._g1_num_cu)
 
     def _shared_kernel_rows(self, config, tokens: int, split: int) -> int:
         """The first rows of a ``tokens``-row shared_in call whose shared expert the kernel computes (whole m-tiles,
-        Gemm1Knobs.shared_kernel_16ths of the call); the dense launches compute the others, in the same
-        summation order (else the kernel takes every row)."""
+        Gemm1Knobs.shared_kernel_16ths of the call); the dense launches compute the others where the table gives
+        their row count the kernel's split (shared_gate_up_ksplit: the dense launches' own order while the table
+        mirrors dense), else the kernel takes every row."""
         part = int(config.gemm1_knobs.shared_kernel_16ths)
         tile = int(config.gemm1_knobs.shared_fused[0])
         rows = (tokens * part // 16) // tile * tile
         if part >= 16 or rows <= 0:
             return tokens
-        if dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS) != split:
+        if shared_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim, self._g1_num_cu) != split:
             return tokens
         return rows
 

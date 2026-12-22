@@ -6,6 +6,8 @@ import torch
 
 from aiter.utility import dtypes
 
+from .shared_expert import shared_layout_violation
+
 WEIGHT_NAMES = ("w1", "w1_scale", "w2", "w2_scale")
 
 
@@ -131,6 +133,9 @@ def shared_in_limit_violation(
             "act='swigluoai': the SwiGLU-OAI shared tiles run beside MXFP8 payload rows (quant 'a8w4') or the "
             "m31_full_a4w4 protocol only"
         )
+    layout = shared_layout_violation(model_dim, inter_dim)
+    if layout is not None:
+        return layout
     if weights is None:
         return None
     rows = shared_scale_rows(act)

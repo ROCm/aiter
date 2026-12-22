@@ -77,6 +77,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_a16w16_tuned_config_lookup.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
+                "tests/test_mega_moe_gfx950_shared_in.py" \
                 "tests/test_mha_recipes.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
