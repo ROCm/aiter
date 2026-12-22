@@ -1517,7 +1517,10 @@ class GroupCoordinator:
         contiguous matrices, scatter_dim 0, gather_dim 0 or last, 16-byte rows;
         anything else uses NCCL. Every rank must pass the same shapes and
         flags. With `registered=True` the inputs are not copied: they are views
-        from `all_to_all_buffer` (written by the producer, right before the call).
+        from `all_to_all_buffer` (written by the producer, right before the call)
+        at the same 16-byte-aligned offset on every rank. That is a
+        precondition: a rank whose view breaks it raises ValueError while its
+        peers launch and wait for it.
         """
         world_size = self.world_size
         if world_size == 1:

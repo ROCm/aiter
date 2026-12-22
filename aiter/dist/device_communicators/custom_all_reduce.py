@@ -390,7 +390,8 @@ def _lamport_aligned(t: torch.Tensor) -> torch.Tensor:
     another path than its peers and hang them. So such a rank copies the
     operand instead, which its peers never see. (The all-gather does the same
     in C++, into the registered pool, as that also covers an aliased input.)
-    all_reduce_add and all_gather_lastdim_add copy their operands the same way.
+    all_reduce_add, all_gather_lastdim_add and the captured custom_all_to_all
+    copy their operands the same way.
     """
     return t if t.data_ptr() % 16 == 0 else t.clone()
 
@@ -3591,7 +3592,13 @@ class CustomAllreduce:
         """True iff `custom_all_to_all` can take (inp, scales): contiguous 2D
         matrices of the same row count, a multiple of world_size, with 16-byte
         rows, that fit the registered pool (staged one after the other at 16-byte
-        boundaries)."""
+        boundaries).
+
+        With `registered=True`, inputs that start at a 16-byte boundary instead.
+        That is the caller's precondition: peers read the inputs in place at the
+        same pool offset on every rank (`input_buffer`), so they cannot be
+        copied. A rank whose input breaks it answers False while its peers
+        answer True."""
         if not self._a2a_transport_ok():
             return False
         mats = [inp] if scales is None else [inp, scales]
@@ -3653,7 +3660,9 @@ class CustomAllreduce:
                            shape [rows, world_size * C].
         gather_last=False: out[r * rows + row, c], shape [world_size * rows, C].
         `registered=True`: the inputs are views from `input_buffer` (or other
-        registered tensors) and are not copied.
+        registered tensors) at the same 16-byte-aligned offset on every rank.
+        Peers read them in place, so they are not copied. A rank whose input
+        breaks that precondition gets None while its peers launch.
         """
         if not self.should_custom_a2a(inp, scales, registered):
             return None
@@ -3674,10 +3683,19 @@ class CustomAllreduce:
         ):
             # Peers read the input in place if capture() agreed on the
             # registered path; otherwise it is staged in the pre-registered pool.
+            # The check reads the caller's tensors: a copy made inside the
+            # capture is IPC-exportable, so the check would pass on a rank that
+            # copied and raise on its peers.
             stage = not (
                 self._capture_registered(inp)
                 and (scales is None or self._capture_registered(scales))
             )
+            # In place, the C++ entry takes 16-byte-aligned inputs only, so a
+            # rank copies an unaligned one; the copy is captured and registered
+            # in its place.
+            if not stage:
+                inp = _lamport_aligned(inp)
+                scales = None if scales is None else _lamport_aligned(scales)
         pool = self._pool["input"]
 
         # The kernel moves raw bytes (16-byte uint4 packs; the dtype only enters
