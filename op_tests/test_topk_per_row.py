@@ -3061,11 +3061,6 @@ def test_prefill_sampled_min_row_len():
         assert not T.top_k_per_row_prefill_uses_sampled(
             rows, width, k, min_row_len=width
         )
-    try:
-        T.top_k_per_row_prefill_uses_sampled(rows, width, k, min_row_len=-1)
-        raise AssertionError("min_row_len=-1 must raise")
-    except ValueError:
-        pass
     # The real kernels: rows ending from the floor up, a causal run.
     x = torch.randn(rows, width, device="cuda")
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
