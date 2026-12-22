@@ -52,6 +52,7 @@ from .mfma_preshuffle_pipeline import (
     make_preshuffle_scale_layout,
     swizzle_xor16,
     tile_chunk_coord_i32,
+    xcd_remap_grid,
 )
 from .tensor_shim import ptr_rsrc
 
@@ -117,6 +118,20 @@ def _expert_w_rsrc(arg_w, expert_idx, per_expert_w_bytes):
         ).ir_value(),
         num_records_bytes=per_expert_w_bytes,
     )
+
+
+def _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, gate_mode):
+    # Dispatch limits the pad to what the consumer skips. For direct launches
+    # retain a partial 128-column stage-2 K step, including its scales.
+    skip = inter_dim_pad
+    if gate_mode is not GateMode.GATE_ONLY:
+        skip = inter_dim_pad // 128 * 128
+    # Gate and up occupy two W1 rows per intermediate column. Separated
+    # kernels process a tile of each in the same workgroup.
+    rows_per_block = tile_n
+    if gate_mode not in (GateMode.MOCK_GATE_ONLY, GateMode.INTERLEAVE):
+        rows_per_block *= 2
+    return (w1_rows - 2 * skip + rows_per_block - 1) // rows_per_block
 
 
 def compile_mixed_moe_gemm1_common(
@@ -220,7 +235,6 @@ def compile_mixed_moe_gemm1_common(
 
     mock_gate_only = gate_mode is GateMode.MOCK_GATE_ONLY
     gate_up_interleave = gate_mode is GateMode.INTERLEAVE
-    gate_only = gate_mode is GateMode.GATE_ONLY
 
     is_splitk = k_batch > 1
     if mock_gate_only and not is_splitk:
@@ -466,7 +480,6 @@ def compile_mixed_moe_gemm1_common(
         ):
 
             tokens_in = fx.Index(i32_tokens_in)
-            n_in = fx.Index(i32_n_in)
             k_in = fx.Index(i32_k_in)
             size_expert_ids_in = fx.Index(i32_size_expert_ids_in)
             # Runtime clamp bound for the activation.  Host passes the configured
@@ -523,39 +536,13 @@ def compile_mixed_moe_gemm1_common(
             bx_persist = gpu.block_id("y")
 
             if const_expr(xcd_swizzle > 0):
-                num_xcds = 8
-                one = 1
-                tile_n_idx = tile_n
-                inter_pad_idx = 2 * inter_dim_pad
-                if const_expr(mock_gate_only or gate_up_interleave):
-                    grid_x = (n_in - inter_pad_idx + tile_n_idx - one) // tile_n_idx
-                else:
-                    two = 2
-                    grid_x = (
-                        (n_in - inter_pad_idx + two * tile_n_idx - one)
-                        // tile_n_idx
-                        // two
-                    )
-                persist_m_idx = persist_m
-                grid_y = (size_expert_ids_in + persist_m_idx - one) // persist_m_idx
-                linear_id = bx_persist * grid_x + by
-                num_workgroups = grid_x * grid_y
-                num_xcds_idx = num_xcds
-                workgroups_per_xcd = num_workgroups // num_xcds_idx
-                workgroup_id = (linear_id % num_xcds_idx) * workgroups_per_xcd + (
-                    linear_id // num_xcds_idx
+                bx_persist, by = xcd_remap_grid(
+                    fx.Index(bx_persist),
+                    fx.Index(by),
+                    fx.Index(gpu.grid_dim.y),
+                    fx.Index(gpu.grid_dim.x),
+                    fx.Index(xcd_swizzle),
                 )
-                group_m = xcd_swizzle
-                workgroups_per_group = group_m * grid_x
-                group_id = workgroup_id // workgroups_per_group
-                first_m = group_id * group_m
-                remaining_m = grid_y - first_m
-                group_size_m = (fx.Index(remaining_m) < group_m).select(
-                    remaining_m, group_m
-                )
-                workgroup_in_group = workgroup_id % workgroups_per_group
-                bx_persist = first_m + (workgroup_in_group % group_size_m)
-                by = workgroup_in_group // group_size_m
 
             by_n = by * tile_n
 
@@ -2816,26 +2803,7 @@ def compile_mixed_moe_gemm1_common(
         # manual finalize is needed.
         ctx = CompilationContext.get_current()
 
-        inter_dim_pad_total = 2 * inter_dim_pad
-        tile2_pad = 0
-        if const_expr(not gate_only):
-            tile_k_stage2 = tile_k // 2
-            tile2_pad = (
-                tile_k_stage2 - (inter_dim - inter_dim_pad) % tile_k_stage2
-            ) % tile_k_stage2
-
-        inter_in = fx.Int64(i32_inter_in)
-        tile_n_index = tile_n
-        if const_expr(mock_gate_only or gate_up_interleave):
-            gx = (
-                inter_in - inter_dim_pad_total + tile2_pad + tile_n_index - 1
-            ) // tile_n_index
-        else:
-            gx = (
-                (inter_in - inter_dim_pad_total + tile2_pad + 2 * tile_n_index - 1)
-                // tile_n_index
-                // 2
-            )
+        gx = _stage1_grid_x(fx.Int64(i32_inter_in), inter_dim_pad, tile_n, gate_mode)
 
         c_pm_l = persist_m
         gy = (fx.Int64(i32_size_expert_ids_in) + c_pm_l - 1) // c_pm_l
@@ -3305,34 +3273,13 @@ def compile_mixed_moe_gemm2_common(
             bx_persist = gpu.block_id("y")
 
             if const_expr(xcd_swizzle > 0):
-                num_xcds = 8
-                one = 1
-                tile_n_idx = tile_n
-                model_pad_idx = model_dim_pad
-                grid_x = (n_in - model_pad_idx + tile_n_idx - one) // tile_n_idx
-                if const_expr(persistent):
-                    grid_y = cu_num
-                else:
-                    persist_m_idx = persist_m
-                    grid_y = (size_expert_ids_in + persist_m_idx - one) // persist_m_idx
-                linear_id = bx_persist * grid_x + by_outer
-                num_workgroups = grid_x * grid_y
-                num_xcds_idx = num_xcds
-                workgroups_per_xcd = num_workgroups // num_xcds_idx
-                workgroup_id = (linear_id % num_xcds_idx) * workgroups_per_xcd + (
-                    linear_id // num_xcds_idx
+                bx_persist, by_outer = xcd_remap_grid(
+                    fx.Index(bx_persist),
+                    fx.Index(by_outer),
+                    fx.Index(gpu.grid_dim.y),
+                    fx.Index(gpu.grid_dim.x),
+                    fx.Index(xcd_swizzle),
                 )
-                group_m = xcd_swizzle
-                workgroups_per_group = group_m * grid_x
-                group_id = workgroup_id // workgroups_per_group
-                first_m = group_id * group_m
-                remaining_m = grid_y - first_m
-                group_size_m = (fx.Index(remaining_m) < group_m).select(
-                    remaining_m, group_m
-                )
-                workgroup_in_group = workgroup_id % workgroups_per_group
-                bx_persist = first_m + (workgroup_in_group % group_size_m)
-                by_outer = workgroup_in_group // group_size_m
 
             by = by_outer
 
