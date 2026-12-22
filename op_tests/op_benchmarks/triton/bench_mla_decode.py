@@ -5,7 +5,7 @@ import triton
 
 from aiter.ops.triton.attention.mla_decode_rope import decode_attention_fwd_grouped_rope
 from aiter.ops.triton.utils.types import str_to_torch_dtype
-from op_tests.op_benchmarks.triton.utils.argparse import get_parser
+from op_tests.op_benchmarks.triton.utils.argparse import get_parser, positive_int
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
     get_caller_name_no_ext,
     get_model_configs,
@@ -185,9 +185,11 @@ def benchmark(args):
 
 
 def parse_args(args: list[str] | None = None) -> argparse.Namespace:
-    parser = get_parser(kernel_name="MLA Prefill")
+    parser = get_parser(kernel_name="MLA Decode")
     parser.add_argument("-b", type=int, default=0, help="Batch size")
-    parser.add_argument("--seqlen", type=int, default=0, help="Sequence length")
+    parser.add_argument(
+        "--seqlen", type=positive_int, default=1024, help="Maximum sequence length"
+    )
     parser.add_argument(
         "-equal_seqlens",
         action="store_true",
