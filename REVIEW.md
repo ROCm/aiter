@@ -57,8 +57,10 @@ selected, and states the test configuration and results it read.
   `.github/scripts/split_tests.sh` lists from other subdirectories (`op_tests/flydsl_tests/`
   among them); `op_tests/multigpu_tests/` runs only
   with the `ci:multi-gpu` label (the labeler adds it to a PR that changes a file there),
-  and a test pytest collects nothing from (a `main()` script
-  with no `test_` function) runs nowhere. A test does not skip because a GPU or an arch
+  and a file must run its cases the way CI runs it: the sweep executes `op_tests/test_*.py`
+  with `python3` (unless `.github/scripts/aiter_test.sh` lists it for pytest), so one
+  written only as `def test_` functions with no `__main__` imports and runs no case, while
+  `tests/test_*.py` runs under pytest, which fails a file it collects nothing from. A test does not skip because a GPU or an arch
   feature is missing where CI has one: an arch-bound test asserts the capability. (K13)
 - **Callers and consumers**: it breaks code that landed after the PR branched, or a
   downstream that imports aiter. A name, signature, binding, tensor layout or version pin

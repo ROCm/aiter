@@ -142,6 +142,26 @@ def test_a_callers_git_dir_does_not_move_the_check(tmp_path, repo):
     assert facts["applies"] is False and facts["git_rc"] == 1
 
 
+def test_a_callers_git_dir_does_not_lose_the_merged_tree(tmp_path, repo):
+    """With GIT_DIR exported to another repository, a clean merge still applies and
+    keeps merge-tree's tree: the tree-type check runs in the project, too."""
+    r, mbase, base, clean, _ = repo
+    other = tmp_path / "other"
+    other.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    step = (
+        f". {HERE / '_fetch_lib.sh'}\n"
+        f"WORK={work} PROJECT_ROOT={r} BASE_SHA={base} HEAD_SHA={clean} ATTR_SOURCE={mbase}\n"
+        "applies_check\n"
+    )
+    env = dict(ENV, GIT_DIR=str(other))
+    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    facts = json.loads((work / "applies.json").read_text())
+    want = git(r, "merge-tree", "--write-tree", base, clean).splitlines()[0]
+    assert facts["applies"] is True and facts["merged_tree"] == want
+
+
 def test_git_attr_pins_what_scope_pins():
     """_fetch_lib.sh's git_attr pins the clone's config as _scope.PINNED_CONFIG does."""
     import os

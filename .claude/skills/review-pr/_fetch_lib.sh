@@ -129,21 +129,19 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA ATTR_SOURCE
   else
     rc=2
   fi
+  # The merged tree: merge-tree's first field, kept only where git names it a tree.
+  local first="" kind=""
+  if [ "$rc" -eq 0 ]; then
+    first=$(head -z -n1 "$WORK/merge_tree.out" | tr -d '\0')
+    kind=$(git_pinned cat-file -t --end-of-options "$first" 2>/dev/null) || kind=""
+  fi
   python3 -c '
-import json, os, subprocess, sys
-base, head, rc, out, root = sys.argv[1:6]
-tree = None
-if rc == "0":
-    first = open(out, "rb").read().split(b"\0")[0].decode()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    kind = subprocess.run(["git", "-C", root, "cat-file", "-t", "--end-of-options", first],
-                          capture_output=True, text=True, check=False, env=env).stdout.strip()
-    tree = first if kind == "tree" else None
+import json, sys
+base, head, rc, first, kind = sys.argv[1:6]
+tree = first if rc == "0" and kind == "tree" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
          "git_rc": int(rc), "merged_tree": tree}
-print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" \
-    "$WORK/merge_tree.out" "$PROJECT_ROOT" > "$WORK/applies.json"
+print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "$first" "$kind" > "$WORK/applies.json"
   case "$rc" in
     0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
     1) echo "STALE: the PR's head $HEAD_SHA conflicts with merge target $BASE_SHA (git merge-tree) -- the PR needs a rebase,"

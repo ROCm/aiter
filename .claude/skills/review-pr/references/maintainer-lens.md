@@ -157,8 +157,9 @@ these is weighed against whether it is "worth it":
 - A test placed where CI does not run it (K13): outside what REVIEW.md's test placement
   lists (`op_tests/test_*.py` and `tests/test_*.py` at the top level,
   `op_tests/triton_tests/**`, the files `.github/scripts/split_tests.sh` names), in
-  `op_tests/multigpu_tests/` without the `ci:multi-gpu` label, or a file pytest collects
-  nothing from (HK12b).
+  `op_tests/multigpu_tests/` without the `ci:multi-gpu` label, or a file that runs no case
+  the way CI runs it (an `op_tests/test_*.py` of `def test_` functions with no `__main__`,
+  which the sweep executes with `python3`; HK12b where pytest is what runs it).
 - A new op ships its unit test in aiter's op-test format (HK6).
 - Throwaway scripts, local perf runs and `test_local_*.py` do not belong in the PR (HK1).
 

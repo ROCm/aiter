@@ -385,7 +385,9 @@ a subdirectory the sweep does not descend into and no list names, a name not mat
 `test_*.py`, an entry in a skip list -- is the finding, unless the PR says the code is run
 by hand and how. A `test_*.py` written as a `main()` script with no `def test_` / `class
 Test` runs in the sweep (it executes the file) but pytest collects nothing from it
-(HK12b). No test skips because this GPU, this ROCm or this aiter build lacks a feature
+(HK12b). The reverse holds too: an `op_tests/test_*.py` of `def test_` functions with no
+`if __name__ == "__main__"`, which `aiter_test.sh` does not list for pytest, is executed
+with `python3`, imports, and runs no case -- green with nothing tested. No test skips because this GPU, this ROCm or this aiter build lacks a feature
 the code under test claims: `importorskip` of aiter / triton / flydsl submodules, a
 `hasattr(aiter, ...)` probe, an arch probe (`get_gfx_runtime()`, `gcnArchName`) that
 returns early, a `skipif(not torch.cuda.is_available())` in a GPU suite. On the archs the
