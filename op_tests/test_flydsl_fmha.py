@@ -1869,11 +1869,7 @@ def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
 
 
 def test_flydsl_fmha_gfx11_varlen_config():
-    """Non-causal, head_dim 64: 128-row blocks with 2-key transpose writes and
-    32 keys at 193-511 tokens, 64 keys at 640-767 and from 1024; the first
-    rule's padding-least tile elsewhere. Causal: 128-row blocks; keys and
-    transpose width by head_dim, 64 keys for a chunk over a longer prefix, 256
-    rows for long chunks and long prefills."""
+    """ViT bands for D <= 64 and D = 72, dense fallback and causal tiles."""
     config = flydsl_fmha_gfx11._gfx11_varlen_config
     # ViT (16 heads, head_dim 64), from 1024 tokens and at 640-767: 128 / 64
     assert config("gfx1151", 2880, 2880, 16, 64, 1, False) == (8, 64, None, 2)
