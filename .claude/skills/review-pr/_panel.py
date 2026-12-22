@@ -842,9 +842,12 @@ class Round:
     def line_count(self, path, side):
         """site's answer, asked of git: the lines of the file `side`'s tree lists at
         `path`, or None where it lists no file there. A symbolic link is a file with
-        no lines: its text is a path, no source, so a finding there names no line."""
+        no lines: its text is a path, no source, so a finding there names no line. So is
+        a submodule's gitlink (a `commit` entry): a pin bump's place is the path alone."""
         try:
             found = tree_entry(self.root, self.trees[side], path)
+            if found is not None and found[1] == "commit":
+                return 0
             if found is None or found[1] != "blob":
                 return None
             if found[0] == SYMLINK:

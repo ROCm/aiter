@@ -132,6 +132,28 @@ def test_head_images_without_a_file_list_is_not_a_write_error(pr):
     assert _scope.main(["head-images", str(work), str(dest)]) == _scope.NO_FILES != 1
 
 
+def test_head_images_passes_over_a_submodule_pin(pr):
+    """A PR that bumps a submodule pin lists its gitlink among its files: no blob to
+    write, so head-images writes nothing for it and goes on (exit 0)."""
+    root, work = pr
+    scope(root, work)
+
+    def g(*args, stdin=None):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], input=stdin, check=True, capture_output=True
+        ).stdout.decode().strip()
+
+    tree = g("mktree", stdin=f"160000 commit {'1' * 40}\tsub\n".encode())
+    head = g("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "pin")
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    pin = {"status": "M", "additions": 1, "deletions": 1, "from": None}
+    kept.update(head=head, files={"sub": pin})
+    (work / _scope.RECORD).write_text(json.dumps(kept), "utf-8")
+    dest = work / "head"
+    assert _scope.main(["head-images", str(work), str(dest)]) == 0
+    assert not (dest / "sub").exists()
+
+
 def test_scope_json_carries_gits_file_list(pr):
     """The run's one list of the PR's files: git's, status and counts, as triage.py
     and _panel.py read it; None when git cannot name them."""

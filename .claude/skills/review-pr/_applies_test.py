@@ -162,6 +162,28 @@ def test_a_callers_git_dir_does_not_lose_the_merged_tree(tmp_path, repo):
     assert facts["applies"] is True and facts["merged_tree"] == want
 
 
+def test_the_merged_tree_needs_no_gnu_head(tmp_path, repo):
+    """A `head` that knows no -z (BSD's, macOS's) changes nothing: the merged tree is
+    read by bash itself."""
+    r, mbase, base, clean, _ = repo
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "head").write_text("#!/bin/sh\necho 'head: illegal option -- z' >&2\nexit 1\n")
+    (shim / "head").chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    step = (
+        f". {HERE / '_fetch_lib.sh'}\n"
+        f"WORK={work} PROJECT_ROOT={r} BASE_SHA={base} HEAD_SHA={clean} ATTR_SOURCE={mbase}\n"
+        "applies_check\n"
+    )
+    env = dict(ENV, PATH=f"{shim}:{ENV['PATH']}")
+    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    facts = json.loads((work / "applies.json").read_text())
+    want = git(r, "merge-tree", "--write-tree", base, clean).splitlines()[0]
+    assert facts["applies"] is True and facts["merged_tree"] == want
+
+
 def test_git_attr_pins_what_scope_pins():
     """_fetch_lib.sh's git_attr pins the clone's config as _scope.PINNED_CONFIG does."""
     import os

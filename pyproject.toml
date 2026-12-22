@@ -94,8 +94,8 @@ filterwarnings = [
 ]
 
 [tool.black]
-# Same reason as ruff's `.claude` exclude above: narrowing .gitignore made the bot's tooling
-# visible to the formatter for the first time, and reformatting it is not this change.
+# Same reason as ruff's `.claude` exclude above: Claude Code skills, not package code, which
+# the formatter had never seen; the review-pr skill has its own check.
 extend-exclude = '''
 /\.claude/
 '''

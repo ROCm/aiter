@@ -82,7 +82,9 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
   "run list")
     case "\$*" in
       *--status*|*--jq*) echo "\$*" >> "$T/refused"; exit 1 ;;
-      *) echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"},{"databaseId":17,"conclusion":"action_required"},{"databaseId":18,"conclusion":"startup_failure"}]' ;;
+      # NORUNS: GitHub refuses the head's runs.
+      *) [ -z "\${NORUNS:-}" ] || exit 1
+         echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"},{"databaseId":17,"conclusion":"action_required"},{"databaseId":18,"conclusion":"startup_failure"}]' ;;
     esac ;;
   "run view")
     case "\$3" in
@@ -191,6 +193,13 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W4" NOJOBS=1
 check "a fetch whose CI jobs could not be listed fails, and is not marked finished" \
   "$([ "$rc" -ne 0 ] && [ ! -e "$W4/artifacts.txt" ] && grep -q 'jobs could not be listed' "$T/out8" && echo yes || echo no)" "yes"
 git -C "$P" worktree remove --force --force "$W4/merge-target" > /dev/null 2>&1
+# And one whose head's runs GitHub refuses: no run a finder could cite either.
+W5="$T/noruns"; mkdir -p "$W5"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W5" NORUNS=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out9" 2>&1 || rc=$?
+check "a fetch whose CI runs could not be listed fails, and is not marked finished" \
+  "$([ "$rc" -ne 0 ] && [ ! -e "$W5/artifacts.txt" ] && grep -q 'CI runs could not be listed' "$T/out9" && echo yes || echo no)" "yes"
+git -C "$P" worktree remove --force --force "$W5/merge-target" > /dev/null 2>&1
 # A fetch cut short (here: GitHub refuses the reviews, after the run was marked and its
 # metadata written) leaves a run no later step takes, and fetch.sh says so on a retry.
 W3="$T/cut"; mkdir -p "$W3"

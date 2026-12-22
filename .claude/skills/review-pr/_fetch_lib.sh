@@ -132,7 +132,8 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA ATTR_SOURCE
   # The merged tree: merge-tree's first field, kept only where git names it a tree.
   local first="" kind=""
   if [ "$rc" -eq 0 ]; then
-    first=$(head -z -n1 "$WORK/merge_tree.out" | tr -d '\0')
+    # bash's own read, to the first NUL: `head -z` is GNU's alone.
+    IFS= read -r -d '' first < "$WORK/merge_tree.out" || :
     kind=$(git_pinned cat-file -t --end-of-options "$first" 2>/dev/null) || kind=""
   fi
   python3 -c '

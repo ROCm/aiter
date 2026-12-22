@@ -479,6 +479,21 @@ def test_a_link_is_a_file_with_no_lines(work, line, why):
     assert _panel.place_problem("cfg.py", "head", line, _panel.Round(work)) == why
 
 
+@pytest.mark.parametrize(
+    "line, why", [(None, []), (1, ["line 1 is not a line of sub at the head"])]
+)
+def test_a_submodule_pin_is_a_place_with_no_lines(work, line, why):
+    """A gitlink the head holds (a submodule pin, the only path of a pin-bump PR) is a
+    place: a finding there names the path, never a line."""
+    repo = REPO[work][0]
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub")
+    git(repo, "commit", "-q", "-m", "pin")
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["headRefOid"] = git(repo, "rev-parse", "HEAD")
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert _panel.place_problem("sub", "head", line, _panel.Round(work)) == why
+
+
 @pytest.mark.parametrize("field", ["what", "validation"])
 def test_a_newline_in_the_card_drops_the_finder_and_the_gate_refuses(
     work, field, capsys
