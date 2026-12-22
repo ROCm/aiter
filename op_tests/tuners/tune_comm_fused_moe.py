@@ -55,6 +55,9 @@ from aiter.ops.quant import (
 )
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
+# Candidate configs are not worth keeping in the FlyDSL AOT cache.
+os.environ.setdefault("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+
 
 @dataclass
 class _Stage2Case:
