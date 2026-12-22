@@ -12,8 +12,8 @@ from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx950_utils import (
@@ -27,6 +27,7 @@ from .gemm_a16w16_gfx950_utils import (
     make_transposed_lds_layout,
     swizzled_col_idx,
     transposed_contiguous_idx,
+    wait_lds_and_barrier,
     wait_vmcnt_and_barrier,
 )
 from .kernels_common import set_slp_vectorize_once_used
@@ -216,8 +217,9 @@ def make_gemm_a16w16_gfx950_param(
             f"ldg_y_threads={ldg_y_threads}, ldg_x_threads={ldg_x_threads}, "
             f"block_threads={block_threads}"
         )
-    ldg_a_iters = (block_m * block_k) // (block_threads * async_load_vec_size)
-    ldg_b_iters = (block_n * block_k) // (block_threads * async_load_vec_size)
+    load_elems_per_iter = block_threads * async_load_vec_size
+    ldg_a_iters = (block_m * block_k + load_elems_per_iter - 1) // load_elems_per_iter
+    ldg_b_iters = (block_n * block_k + load_elems_per_iter - 1) // load_elems_per_iter
     if use_half_tile_interleaved:
         half_ldg_a_iters = ((block_m // 2) * block_k) // (
             block_threads * async_load_vec_size
@@ -245,22 +247,22 @@ def make_gemm_a16w16_gfx950_param(
                 f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
                 f"half_ldg_b_iters={half_ldg_b_iters}"
             )
-    if ldg_a_iters * block_threads * async_load_vec_size != block_m * block_k:
+    if ldg_a_iters * load_elems_per_iter < block_m * block_k:
         raise ValueError(
-            "A async load tile must be exactly covered by whole-thread vector loads: "
+            "A async load tile is not covered by whole-thread vector loads: "
             f"block_m={block_m}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_a_iters={ldg_a_iters}, "
-            f"covered={ldg_a_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_a_iters * load_elems_per_iter}, "
             f"required={block_m * block_k}"
         )
-    if ldg_b_iters * block_threads * async_load_vec_size != block_n * block_k:
+    if ldg_b_iters * load_elems_per_iter < block_n * block_k:
         raise ValueError(
-            "B async load tile must be exactly covered by whole-thread vector loads: "
+            "B async load tile is not covered by whole-thread vector loads: "
             f"block_n={block_n}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_b_iters={ldg_b_iters}, "
-            f"covered={ldg_b_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_b_iters * load_elems_per_iter}, "
             f"required={block_n * block_k}"
         )
     assert (stages - 2) * (ldg_a_iters + ldg_b_iters) < 63
@@ -406,6 +408,7 @@ def make_gemm_ab_load_context(
     )
 
 
+@flyc.jit
 def async_load_to_lds(
     tile: AsyncLoadTile,
     context: GemmABLoadContext,
@@ -421,8 +424,34 @@ def async_load_to_lds(
     elem_bytes = tile.src_base.dtype.width // 8
     lds_ptr = tile.lds_base + fx.Int32(context.wave_offset) // elem_bytes
     g2s_copy_layout = fx.make_layout(async_load_vec_size, 1)
+    tile_elems = tile.outer_tile_size * block_k
+
+    def emit_load(lds_ptr, global_offset):
+        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
+        dst = fx.make_view(lds_ptr, g2s_copy_layout)
+        rocdl.sched_barrier(0)
+        if const_expr(tile.non_temporal):
+            # The async copy atom has no cache-policy operand. Keep the raw
+            # load async too, so the existing asyncmark/wait_asyncmark groups
+            # still track its completion. src_base is the buffer origin;
+            # lds_ptr is wave-uniform and hardware adds the lane offset.
+            rocdl.raw_ptr_buffer_load_async_lds(
+                fx.rocdl.get_buffer_rsrc(tile.src_base),
+                fx.to_llvm_ptr(lds_ptr),
+                fx.Int32(GFX950_DMA_BYTES).ir_value(),
+                fx.Int32(global_offset * elem_bytes).ir_value(),
+                fx.Int32(0).ir_value(),
+                fx.Int32(0).ir_value(),
+                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
+            )
+        else:
+            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
+        rocdl.sched_barrier(0)
+
     for i in range_constexpr(load_iters):
         global_tid = block_threads * i + tid
+        # Only an iteration that reaches past the tile needs the per-thread check.
+        all_threads_load = block_threads * (i + 1) * async_load_vec_size <= tile_elems
         if const_expr(tile.bpreshuffle):
             outer_local_idx = global_tid % 16 + global_tid // (block_k * 2) * 16
             k_local_idx = (
@@ -469,26 +498,10 @@ def async_load_to_lds(
                 + row % 16 * 8
                 + col % 8
             )
-        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
-        dst = fx.make_view(lds_ptr, g2s_copy_layout)
-        rocdl.sched_barrier(0)
-        if const_expr(tile.non_temporal):
-            # The async copy atom has no cache-policy operand. Keep the raw
-            # load async too, so the existing asyncmark/wait_asyncmark groups
-            # still track its completion. src_base is the buffer origin;
-            # lds_ptr is wave-uniform and hardware adds the lane offset.
-            rocdl.raw_ptr_buffer_load_async_lds(
-                fx.rocdl.get_buffer_rsrc(tile.src_base),
-                fx.to_llvm_ptr(lds_ptr),
-                fx.Int32(GFX950_DMA_BYTES).ir_value(),
-                fx.Int32(global_offset * elem_bytes).ir_value(),
-                fx.Int32(0).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
-            )
-        else:
-            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
-        rocdl.sched_barrier(0)
+        if const_expr(all_threads_load):  # noqa: SIM114
+            emit_load(lds_ptr, global_offset)
+        elif global_tid * async_load_vec_size < tile_elems:
+            emit_load(lds_ptr, global_offset)
         if i < load_iters - 1:
             lds_ptr = lds_ptr + block_threads * async_load_vec_size
 
@@ -607,7 +620,10 @@ def gemm_a16w16_gfx950_kernel(
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCDS=8,
+        NUM_PIDS_THRESHOLD=256,
+        GROUP_M=param.group_m,
+        GROUP_M_ON_ALL_GRIDS=True,
     )
     bid_m, bid_n = block_swizzle.swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     ks_idx = fx.block_idx.y
@@ -797,13 +813,22 @@ def gemm_a16w16_gfx950_kernel(
                 thr_sA_s2r[None, None, block_k_iter],
                 frag_A_retile[None, None, block_k_iter],
             )
+            # Each call selects one K chunk. KNM is N-fast for these fragments.
+            m_fast = (
+                block_n in (192, 224)
+                and (block_m, block_n)
+                not in ((160, 192), (192, 192), (192, 224), (224, 192))
+                and not param.is_split_k
+            )
             fx.gemm(
                 tiled_mma,
                 frag_C,
                 frag_A_chunk,
                 frag_B[None, None, block_k_iter],
                 frag_C,
-                traversal_order=fx.GemmTraversalOrder.KNM,
+                traversal_order=(
+                    fx.GemmTraversalOrder.MKN if m_fast else fx.GemmTraversalOrder.KNM
+                ),
             )
 
         for k_slice in range_constexpr(k_waves):
@@ -811,6 +836,27 @@ def gemm_a16w16_gfx950_kernel(
                 for block_k_iter in range_constexpr(k_mma_iters_per_wave):
                     k_iter = k_slice * k_mma_iters_per_wave + block_k_iter
                     compute_k_chunk(k_iter)
+        # Keep the default schedule for existing 256-wide kernels.
+        if const_expr(
+            block_n in (192, 224, 320)
+            and block_k == 64
+            and k_waves == 1
+            and not is_split_k
+        ):
+            mma_m_repeat = block_m // param.m_waves // param.mma_m
+            mma_n_repeat = block_n // param.n_waves // param.mma_n
+            ds_reads_per_k = mma_m_repeat + mma_n_repeat
+            mfmas_per_k = mma_m_repeat * mma_n_repeat
+            mfmas_per_read = mfmas_per_k // ds_reads_per_k
+            mfma_remainder = mfmas_per_k - mfmas_per_read * ds_reads_per_k
+            rocdl.sched_dsrd(ds_reads_per_k)
+            if const_expr(mfma_remainder > 0):
+                rocdl.sched_mfma(mfma_remainder)
+            for _ in range_constexpr(ds_reads_per_k):
+                rocdl.sched_dsrd(1)
+                rocdl.sched_mfma(mfmas_per_read)
+            rocdl.sched_mfma(mfmas_per_k)
+            rocdl.sched_barrier(0)
 
     # Prime the staged LDS pipeline: preload the first `stages - 1` K tiles
     # before entering the main loop that overlaps async loads with compute.
@@ -929,7 +975,8 @@ def gemm_a16w16_gfx950_kernel(
                         ),
                     )
                     c_vec = c_vec + peer_c_vec
-                global_offset = global_row * n + global_col
+                # A contiguous output can exceed 2^31 elements.
+                global_offset = fx.Int64(global_row) * n + global_col
                 write_cshuffle_vec_to_global(
                     out,
                     out_buf,
@@ -1195,12 +1242,21 @@ def gemm_a16w16_hti_gfx950_kernel(
     def store_half_tile_to_global(m_part, n_part):
         sC_base = half_c_base(m_part, n_part)
         cshuffle_r2g_x_threads = half_block_n // cshuffle_r2g_vec_size
-        cshuffle_vectors = half_block_m * half_block_n // cshuffle_r2g_vec_size
-        cshuffle_iters = (cshuffle_vectors + block_threads - 1) // block_threads
+        # The M wave groups run one barrier apart, so a group stores only the rows
+        # that its own waves wrote to LDS.
+        group_threads = block_threads // param.m_waves
+        group = tid // group_threads
+        cshuffle_vectors = (
+            half_block_m // param.m_waves * half_block_n // cshuffle_r2g_vec_size
+        )
+        cshuffle_iters = (cshuffle_vectors + group_threads - 1) // group_threads
         for i in range_constexpr(cshuffle_iters):
-            vector_idx = block_threads * i + tid
+            vector_idx = group_threads * i + tid % group_threads
             if vector_idx < cshuffle_vectors:
-                local_row = vector_idx // cshuffle_r2g_x_threads
+                group_row = vector_idx // cshuffle_r2g_x_threads
+                local_row = (
+                    group_row // param.mma_m * param.m_waves + group
+                ) * param.mma_m + group_row % param.mma_m
                 local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
                 global_row = block_m_offset + m_part * half_block_m + local_row
                 global_col = block_n_offset + n_part * half_block_n + local_col
@@ -1211,7 +1267,7 @@ def gemm_a16w16_hti_gfx950_kernel(
                             cshuffle_r2g_vec_size, global_output_dtype
                         ),
                     )
-                    global_offset = global_row * n + global_col
+                    global_offset = fx.Int64(global_row) * n + global_col
                     write_cshuffle_vec_to_global(
                         out,
                         out_buf,
@@ -1280,7 +1336,9 @@ def gemm_a16w16_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0)
         a0 = load_a_fragment(0, 0)
         async_load_a_to_lds(1, k_tile + 1, 1)
-        rocdl.s_barrier()
+        # After this barrier the other group starts the next load to the LDS bytes
+        # of the stage 0 B half 0, so the reads of this wave must be complete.
+        wait_lds_and_barrier()
         consume(c00, a0, b0, True)
         rocdl.s_barrier()
         b1 = load_b_fragment(1, 0)
@@ -1445,7 +1503,7 @@ def gemm_a16w16_gfx950(
     )
     gemm_a16w16_kernel_impl._known_block_size = [param.block_threads, 1, 1]
     gemm_a16w16_kernel_impl._func.__name__ = make_gemm_a16w16_gfx950_kernel_name(param)
-    gemm_a16w16_kernel_impl(
+    kernel_call = gemm_a16w16_kernel_impl(
         out,
         a,
         b,
@@ -1461,7 +1519,8 @@ def gemm_a16w16_gfx950(
         b_leading_stride,
         tiled_mma,
         param,
-    ).launch(
+    )
+    kernel_call.launch(
         grid=(num_pid_m * num_pid_n, split_k, 1),
         block=(param.block_threads, 1, 1),
         stream=stream,
@@ -1530,6 +1589,37 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
             or result.block_m * result.block_n % c_elements_per_iteration != 0
         ):
             return None
+    return result
+
+
+def validate_gemm_a16w16_candidate(m, n, k, kwargs):
+    """Return a launchable and catalog-safe gfx950 A16W16 configuration."""
+    result = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
+    if result is None:
+        return None
+
+    # Do not generate HTI atomic split-K candidates.
+    if result.use_half_tile_interleaved and result.is_split_k:
+        return None
+
+    # The small-M HTI load layout does not mask a ragged second N half.
+    if result.use_half_tile_interleaved and result.block_m < 128 and n % result.block_n:
+        return None
+
+    # HTI BN256 needs four N waves to cover both halves safely.
+    if (
+        result.use_half_tile_interleaved
+        and result.block_n == 256
+        and result.n_waves < 4
+    ):
+        return None
+
+    # Larger per-wave accumulator grids spill heavily and include configurations
+    # that fail LLVM machine verification before launch.
+    mma_m_steps = result.block_m // (result.m_waves * result.mma_m)
+    mma_n_steps = result.block_n // (result.n_waves * result.mma_n)
+    if mma_m_steps * mma_n_steps > 64:
+        return None
     return result
 
 
