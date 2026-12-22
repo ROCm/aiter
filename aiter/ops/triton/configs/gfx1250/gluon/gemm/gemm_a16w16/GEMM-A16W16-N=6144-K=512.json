@@ -42,14 +42,14 @@
         "BLOCK_M": 64,
         "BLOCK_N": 64,
         "BLOCK_K": 128,
-        "NUM_BUFFERS": 3,
+        "NUM_BUFFERS": 4,
         "num_warps": 8,
         "waves_per_eu": 4,
         "READ_AHEAD": 0,
-        "REGISTER_STORE": 2,
+        "REGISTER_STORE": 0,
         "num_ctas": 1,
         "TDM_FUSION": 0,
-        "B2B_WMMA": 1
+        "B2B_WMMA": 0
     },
     "M_LEQ_256": {
         "BLOCK_M": 128,
