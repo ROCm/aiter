@@ -440,16 +440,17 @@ def fused_moe(
     block (``QuantType.per_128x128`` / ``per_1x128``) or per output channel
     (``QuantType.per_Token``, PTPC), preshuffled in ``shuffle_weight``'s 16-row
     blocks and separated, with SiLU or SwiGLU and any ``swiglu_limit``, bf16
-    input and output, without expert parallelism. Every token count runs the gfx942 FlyDSL prefill pipeline:
-    each route's result is rounded to bf16 into a row of its own, and a token's
-    top-k rows are added in slot order in fp32 and rounded to bf16 once, in
-    place of the BF16 atomic adds of the default pipelines. Only the height of
-    the pipeline's row blocks (16, 32 or 64 rows) follows the token count; it
-    changes how many rows a workgroup computes, not a row's result. The
-    activations are FP8 at every token count, so ``quant_dtype_a`` may be left
-    unset there. A batch the pipeline cannot address is refused: the Gate/Up
-    output has 32-bit byte offsets (349,524 tokens at most at intermediate 768
-    and top-k 8) and a launch takes 65536 row blocks.
+    input and output, without expert parallelism. Every token count runs the
+    gfx942 FlyDSL prefill pipeline: each route's result is rounded to bf16 into
+    a row of its own, and a token's top-k rows are added in slot order in fp32
+    and rounded to bf16 once, in place of the BF16 atomic adds of the default
+    pipelines. Only the height of the pipeline's row blocks (16, 32 or 64 rows)
+    follows the token count; it changes how many rows a workgroup computes, not
+    a row's result, and ``block_size_M`` must be left unset. The activations
+    are FP8 at every token count, so ``quant_dtype_a`` may be left unset there.
+    A batch the pipeline cannot address is refused: the Gate/Up output has
+    32-bit byte offsets (349,524 tokens at most at intermediate 768 and top-k
+    8) and a launch takes 65536 row blocks.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -3880,12 +3881,13 @@ def _check_deterministic_fp8_supported(
                 "hidden / intermediate padding",
             ),
             (
-                block_m is not None
-                and block_size_M is not None
-                and int(block_size_M) != block_m,
+                # The token count picks the tile. A value that names a tile
+                # would be accepted at the token counts that run it and
+                # refused at the others.
+                block_size_M is not None,
                 (
-                    f"block_size_M={block_size_M} (uses {block_m} at {tokens} "
-                    "tokens; leave it unset)"
+                    f"block_size_M={block_size_M} (the token count picks the "
+                    "tile; leave it unset)"
                 ),
             ),
             (

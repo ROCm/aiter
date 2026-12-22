@@ -533,9 +533,7 @@ def _fp8_problem(quant, model_dim, inter_dim, E, topk):
         "w1": torch.randn((E, 2 * inter_dim, model_dim), **kw) * (8.0 / model_dim**0.5),
         "w2": torch.randn((E, model_dim, inter_dim), **kw) / inter_dim**0.5,
     }
-    # "dequant" holds the float64 weights of the reference; copies share it.
     p = {"quant": quant, "shape": (model_dim, inter_dim, E, topk), "ref": {}}
-    p["dequant"] = {}
     for name, value in dense.items():
         if _fp8_is_block(quant):
             q, scale = _fp8_quant_blockscale_weight(value)
@@ -553,14 +551,15 @@ def _fp8_problem(quant, model_dim, inter_dim, E, topk):
     return p
 
 
-def _fp8_dequant(p, name):
-    """What the kernels multiply with, exactly: [E, N, K] in float64."""
-    if name not in p["dequant"]:
-        scale = p[f"{name}_scale"]
-        if _fp8_is_block(p["quant"]):
-            scale = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
-        p["dequant"][name] = (p[f"{name}_qt"].double() * scale.double()).cpu()
-    return p["dequant"][name]
+def _fp8_dequant(p, name, e):
+    """What the kernels multiply with for expert e, exactly: [N, K] in float64
+    on the host. Made for one expert at a time and dropped after use: float64
+    copies of every expert's weights are 4.8 GB for each scheme at the North
+    Mini Code shape."""
+    scale = p[f"{name}_scale"][e]
+    if _fp8_is_block(p["quant"]):
+        scale = scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return (p[f"{name}_qt"][e].double() * scale.double()).cpu()
 
 
 def _fp8_rows(p, rows):
@@ -615,12 +614,11 @@ def _fp8_hip_requant(v, block):
     return (q * scale.double().view(v.shape[0], groups, 1)).view_as(v).cpu()
 
 
-def _fp8_run_torch(
-    x, w1, w2, weights, ids, block, activation, swiglu_limit, clamp_first=True
-):
-    """float64 CPU reference of the layer: x [T, D], dequantized w1 [E, 2*I, D]
-    (gate rows, then up rows) and w2 [E, D, I], routing weights and ids
-    [T, topk]; routes with id -1 are dropped.
+def _fp8_run_torch(p, x, weights, ids, activation, swiglu_limit, clamp_first=True):
+    """float64 CPU reference of the layer of problem p for tokens x [T, D] with
+    routing weights and ids [T, topk]; routes with id -1 are dropped. The
+    weights are p's, dequantized one expert at a time: w1 [2*I, D] (gate
+    rows, then up rows) and w2 [D, I].
 
     The two GEMMs, the clamp, the activation and the routing sum are exact,
     and the activations are quantized where aiter's own FP8 quantizer puts
@@ -634,7 +632,8 @@ def _fp8_run_torch(
     as the pipeline stores it.
     """
     tokens, topk = ids.shape
-    inter_dim = w2.shape[2]
+    model_dim, inter_dim = p["shape"][:2]
+    block = _fp8_is_block(p["quant"])
     if activation == ActivationType.Swiglu:
         limit = SWIGLU_DEFAULT_LIMIT if not swiglu_limit else float(swiglu_limit)
         limit = None if math.isinf(limit) else limit
@@ -647,7 +646,7 @@ def _fp8_run_torch(
         (e, *(ids == e).nonzero(as_tuple=True)) for e in ids.unique().tolist() if e >= 0
     ]
     for e, t, k in routes:
-        gate, up = (a1[t] @ w1[e].t()).chunk(2, dim=-1)
+        gate, up = (a1[t] @ _fp8_dequant(p, "w1", e).t()).chunk(2, dim=-1)
         if limit is not None:
             up = up.clamp(-limit, limit)
             if clamp_first:
@@ -661,9 +660,10 @@ def _fp8_run_torch(
             act[t, k] = gate * up
     act = act.to(dtypes.bf16).double()
     a2 = _fp8_hip_requant(act.view(tokens * topk, inter_dim), block).view_as(act)
-    out = torch.zeros((tokens, w2.shape[1]), dtype=torch.float64, device="cpu")
+    out = torch.zeros((tokens, model_dim), dtype=torch.float64, device="cpu")
     for e, t, k in routes:
-        out.index_add_(0, t, weights[t, k, None] * (a2[t, k] @ w2[e].t()))
+        w2 = _fp8_dequant(p, "w2", e)
+        out.index_add_(0, t, weights[t, k, None] * (a2[t, k] @ w2.t()))
     return out
 
 
@@ -676,12 +676,10 @@ def _fp8_reference(
     key = (rows, swiglu_limit, activation, *sorted(kw.items()))
     if key not in p["ref"]:
         p["ref"][key] = _fp8_run_torch(
+            p,
             p["x"][:rows].double().cpu(),
-            _fp8_dequant(p, "w1"),
-            _fp8_dequant(p, "w2"),
             p["weights"][:rows].double().cpu(),
             p["ids"][:rows].long().cpu(),
-            _fp8_is_block(p["quant"]),
             activation,
             swiglu_limit,
             **kw,
@@ -753,8 +751,9 @@ def _fp8_check_batch_invariant(p, out, **kw):
 
 
 def _fp8_launched_kernels(fn):
-    """The result of one call and the names of the GPU kernels it launches, in
-    launch order."""
+    """The result of one call and the names of the GPU kernels the profiler
+    saw it launch, in launch order, without the ".kd" suffix some stacks give
+    them."""
     with tpf.profile(
         activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA]
     ) as prof:
@@ -764,9 +763,10 @@ def _fp8_launched_kernels(fn):
     for event in prof.events():
         if str(event.device_type).split(".")[-1] != "CUDA":
             continue
-        if event.name.startswith("Mem") or event.name in names:
+        name = event.name.removesuffix(".kd")
+        if name.startswith("Mem") or name in names:
             continue
-        names.append(event.name)
+        names.append(name)
     return result, names
 
 
@@ -1131,10 +1131,18 @@ def test_fp8_deterministic_runs_one_pipeline(quant, monkeypatch):
     with pytest.raises(AssertionError, match="tuned dispatch"):
         _fp8_run(p, slice(0, 8), False)
 
-    # The first profile of a process has been seen without a call's first
-    # launches (the sort, the quantizer and Gate/Up); this one is not read.
+    # A profile can miss kernels of a call: the first profile of a process has
+    # been seen without the call's first launches, and on torch 2.15 with ROCm
+    # 10.2 some calls show no kernel or only Gate/Up. So no call may show a
+    # kernel outside the pipeline, and each of its kernels must show in some
+    # call. The first profile is not read.
     _fp8_launched_kernels(functools.partial(_fp8_run, p, slice(0, 1), True))
-    pipelines = set()
+    expected = {
+        "moe_2stage_gateup_prefill_1x4_0",
+        "moe_2stage_down_prefill_1x4_0",
+        "sorted_sum_kernel_0",
+    }
+    seen = set()
     for token in (1, 3, 16, 17, 33, 64, 160, 161, 257, 512, 513, 1024, _M):
         result, names = _fp8_launched_kernels(
             functools.partial(_fp8_run, p, slice(0, token), True)
@@ -1145,14 +1153,10 @@ def test_fp8_deterministic_runs_one_pipeline(quant, monkeypatch):
         assert "moe_ck2stages" not in text and "blockscale" not in text.lower(), names
         # Sorting and the activation quantizer are shared with the default.
         shared = ("moe_sorting", "scaled_quant")
-        pipelines.add(tuple(n for n in names if not any(s in n for s in shared)))
-    assert pipelines == {
-        (
-            "moe_2stage_gateup_prefill_1x4_0",
-            "moe_2stage_down_prefill_1x4_0",
-            "sorted_sum_kernel_0",
-        )
-    }, pipelines
+        pipeline = {n for n in names if not any(s in n for s in shared)}
+        assert pipeline <= expected, f"{token} tokens: {names}"
+        seen |= pipeline
+    assert seen == expected, seen
 
 
 @_SKIP_FP8
@@ -1233,13 +1237,20 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
             {"bias2": torch.zeros((E, 1024), dtype=dtypes.fp32, device=_CUDA)},
         ),
         ("padding", {"hidden_pad": 128}),
-        # 8 tokens of this shape run the 16-row tile.
-        (r"block_size_M=32 \(uses 16 at 8 tokens", {"block_size_M": 32}),
+        # The token count picks the tile: any block_size_M is refused, also the
+        # 16 rows that the mode itself runs 8 tokens of this shape on.
+        (r"block_size_M=16 \(the token count picks", {"block_size_M": 16}),
+        (r"block_size_M=32 \(the token count picks", {"block_size_M": 32}),
+        (r"block_size_M=64 \(the token count picks", {"block_size_M": 64}),
     )
+    assert fused_moe_module._deterministic_fp8_config(
+        8, 1024, 256, E, topk, QuantType.per_Token
+    ).startswith("16_")
     for match, kw in cases:
         with pytest.raises(NotImplementedError, match=match):
             call(**kw)
-    assert _fp8_same_bits(call(block_size_M=16), call())
+    # -1 is fused_moe's own value for an unset block_size_M.
+    assert _fp8_same_bits(call(block_size_M=-1), call())
     # Shuffles with the bytes of layout (16, 16): the layout's second number
     # does not change them, nor does is_guinterleave without gate_up.
     for kw in ({"layout": (16, 32)}, {"is_guinterleave": True}):
