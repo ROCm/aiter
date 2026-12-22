@@ -1094,11 +1094,9 @@ class SiluQuantEpilogue:
         # Without out_tensor, out_rsrc is the whole output in that store's width:
         # Int16 elements for 2, Int32 x2 units for 8.
         assert evec in (2, 8)
-        # FP4 output is only implemented in the evec==2 store branch; the evec==8
-        # vectorized store (_store_quant_vec8) is FP8-only.  Force evec=2 for FP4
-        # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
-        # write FP8 words into the Int8 FP4 buffer).
-        self._evec = 2 if self._is_fp4 else evec
+        # FP4 output is supported in evec==2 and fused evec==8 (_store_quant_vec8_fused);
+        # the standalone evec==8 store (_store_quant_vec8) is FP8-only.
+        self._evec = 2 if (self._is_fp4 and not fused_v8) else evec
         # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
         # lean (fused_v8 only): bit 0 = that pass without serial waits, bit 1 = fast SiLU.
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
@@ -1394,17 +1392,25 @@ class SiluQuantEpilogue:
         assert self._tile_rows % rows_per_iter == 0
         mlane = tx // fx.Int32(NLANE)
         nlane = tx % fx.Int32(NLANE)
-        # 8-byte groups of the tile's output rows.
+        # 8-byte groups (FP8) or 4-byte groups (packed FP4) of the tile's output rows.
         tile_iter = fx.add_offset(
             fx.get_iter(self._out_tensor),
-            fx.Int64(tile_i32) * fx.Int64(self._sort_block_m * self._inter_dim),
+            fx.Int64(tile_i32) * fx.Int64(self._sort_block_m * self._out_row_bytes),
         )
-        out_vec = ptr_buf_tensor(
-            tile_iter,
-            fx.Int32,
-            unit_elems=2,
-            num_records_bytes=fx.Int32(self._sort_block_m * self._inter_dim),
-        )
+        if const_expr(self._is_fp4):
+            out_vec = ptr_buf_tensor(
+                tile_iter,
+                fx.Int32,
+                unit_elems=1,
+                num_records_bytes=fx.Int32(self._sort_block_m * self._out_row_bytes),
+            )
+        else:
+            out_vec = ptr_buf_tensor(
+                tile_iter,
+                fx.Int32,
+                unit_elems=2,
+                num_records_bytes=fx.Int32(self._sort_block_m * self._out_row_bytes),
+            )
         col0 = nlane * fx.Int32(8)
         gcol = n_tile_base_i32 // fx.Int32(2) - cbase + col0
         col_s = gcol >> fx.Int32(5)
@@ -1437,17 +1443,42 @@ class SiluQuantEpilogue:
                         m = m.maximumf(fx.Float32(dpp_xor_f32(m, off)))
                     else:
                         m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
-            e8m0_v, quant_scale = _e8m0_scale(m)
-            words = []
-            for w in range_constexpr(2):
-                q0 = v[4 * w] * quant_scale
-                seed = q0.bitcast(fx.Int32) if const_expr(self._tight) else fx.Int32(0)
-                lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, v[4 * w + 1] * quant_scale, seed, False)
-                words.append(fx.Int32(rocdl.cvt_pk_fp8_f32(
-                    T.i32, v[4 * w + 2] * quant_scale, v[4 * w + 3] * quant_scale, lo, True)))
-            out_byte = row * fx.Int32(self._inter_dim) + gcol
-            buf_copy_store(out_vec, out_byte // fx.Int32(8), Vec.from_elements(words, fx.Int32), fx.Int32,
-                unit_elems=2, cache_modifier=self._out_cache_modifier)
+            if const_expr(self._is_fp4):
+                # OCP MXFP4 RoundUp E8M0 scale: ceil_pow2(amax / 6.0), clamped to [0, 254].
+                # Avoid passing 0.0 as dequant_scale to cvt_scalef32_pk_fp4_f32 on all-zero groups.
+                working_bits = (m * fx.Int32(0x3E2AAAAB).bitcast(fx.Float32)).bitcast(fx.Uint32)
+                e8m0_u = (working_bits + fx.Uint32(0x7FFFFF)) >> fx.Uint32(23)
+                e8m0_v = (e8m0_u < fx.Uint32(254)).select(e8m0_u, fx.Uint32(254)).bitcast(fx.Int32)
+                dequant_exp = (e8m0_v > fx.Int32(0)).select(e8m0_v, fx.Int32(1))
+                dequant_scale = (dequant_exp << fx.Int32(23)).bitcast(fx.Float32)
+                packed = fx.Int32(0)
+                for p in range_constexpr(4):
+                    packed = fx.Int32(
+                        rocdl.cvt_scalef32_pk_fp4_f32(
+                            T.i32, packed, v[2 * p], v[2 * p + 1], dequant_scale, p
+                        )
+                    )
+                out_byte = row * fx.Int32(self._out_row_bytes) + (gcol >> fx.Int32(1))
+                buf_copy_store(
+                    out_vec,
+                    out_byte >> fx.Int32(2),
+                    packed,
+                    fx.Int32,
+                    unit_elems=1,
+                    cache_modifier=self._out_cache_modifier,
+                )
+            else:
+                e8m0_v, quant_scale = _e8m0_scale(m)
+                words = []
+                for w in range_constexpr(2):
+                    q0 = v[4 * w] * quant_scale
+                    seed = q0.bitcast(fx.Int32) if const_expr(self._tight) else fx.Int32(0)
+                    lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, v[4 * w + 1] * quant_scale, seed, False)
+                    words.append(fx.Int32(rocdl.cvt_pk_fp8_f32(
+                        T.i32, v[4 * w + 2] * quant_scale, v[4 * w + 3] * quant_scale, lo, True)))
+                out_byte = row * fx.Int32(self._inter_dim) + gcol
+                buf_copy_store(out_vec, out_byte // fx.Int32(8), Vec.from_elements(words, fx.Int32), fx.Int32,
+                    unit_elems=2, cache_modifier=self._out_cache_modifier)
             d0 = row_g >> fx.Int32(5)
             d1 = (row_g >> fx.Int32(4)) & fx.Int32(1)
             d2 = row_g & fx.Int32(15)

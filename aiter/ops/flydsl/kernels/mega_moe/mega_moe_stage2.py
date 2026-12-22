@@ -445,7 +445,8 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
     row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
-    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False):
+    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False,
+    fp8_combine_always=False):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -841,7 +842,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
         def scatter_rows():
             # FP8 launches keep the per-wave rows (their BF16 head rows included); BF16 launches store every
             # row with all lanes of the workgroup.
-            if fp8_rows != fx.Int32(0):
+            if const_expr(fp8_combine_always) or fp8_rows != fx.Int32(0):
                 if const_expr(wide_fp8):
                     _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
                         topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,

@@ -1239,6 +1239,35 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                             for k in range_constexpr(topk):
                                 store_at(Vec.filled(4, _ROW_POISON, fx.Int32), inp_rsrc,
                                     src + fx.Int32(k * row_i32))
+                elif fp8_tok == fx.Int32((1 << npes) - 1 if npes <= 30 else -1):
+                    # Single-format all-FP8 return: every peer sent FP8 rows, so load only 8 B FP8 + 4 B scale.
+                    acc = Vec.filled(8, 0.0, fx.Float32)
+                    sc_byte = col // fx.Int32(16)
+                    fp8_vals = [
+                        (
+                            load_at(inp_rsrc, src - col + fx.Int32(k * row_i32) + col // fx.Int32(2), fx.Int32, 2, 2),
+                            load_at(inp_rsrc, src - col + fx.Int32(k * row_i32) + fx.Int32(N_OUT // 4) + sc_byte // fx.Int32(4), fx.Int32, 1, 2),
+                        )
+                        for k in range_constexpr(topk)
+                    ]
+                    for k in range_constexpr(topk):
+                        valid = (eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))
+                        flat_fp8, flat_sc = fp8_vals[k]
+                        flat_scale = ((
+                            (flat_sc >> ((sc_byte & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+                        ) << fx.Int32(23)).bitcast(fx.Float32)
+                        flat_quads = [
+                            cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=fx.Vector(flat_fp8)[w], word_sel=False).shuffle(
+                                cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=fx.Vector(flat_fp8)[w], word_sel=True),
+                                [0, 1, 2, 3]) * flat_scale
+                            for w in range_constexpr(2)
+                        ]
+                        from_fp8 = flat_quads[0].shuffle(flat_quads[1], [0, 1, 2, 3, 4, 5, 6, 7])
+                        contrib = fx.Vector.from_elements(
+                            [valid.select(from_fp8[i], fx.Float32(0.0)) for i in range_constexpr(8)], fx.Float32
+                        )
+                        acc = acc + contrib
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
                 else:
                     # Some peer sent FP8 rows: the lane's 8 values are 2 i32 of its FP8 row (byte col * 2) plus the
                     # scale byte of their 32-value block.
@@ -1329,7 +1358,7 @@ def compile_mega_moe_stage1(
     *, model_dim: int, inter_dim: int, experts_per_rank: int, fuse_npes: int, fuse_topk: int,
     fuse_cap: int, fuse_mtpr: int, fuse_scale_dim: int, fused: tuple, sort_block_m: int = 64,
     tile_n: int = 256, num_waves: int = 4, grid_mult: int = 2, waves_per_eu_hint: int = 2, num_cu: int = 256,
-    bf16_rows_always: bool = False, en_order: int = 0,
+    bf16_rows_always: bool = False, fp8_combine_always: bool = False, en_order: int = 0,
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
@@ -1765,7 +1794,7 @@ def compile_mega_moe_stage1(
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
         f"{'_td' if tok_done else ''}"
-        f"{'_b16ra' if bf16_rows_always else ''}{f'_en{en_order}' if en_order else ''}"
+        f"{'_b16ra' if bf16_rows_always else ''}{'_f8ca' if fp8_combine_always else ''}{f'_en{en_order}' if en_order else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
@@ -2812,9 +2841,13 @@ def compile_mega_moe_stage1(
             g2_head = g2_head + fx.Int64(12)
             g2_fetch = fx.Int32(1)
             g2_claim_base = fx.Int32(0)
+        assert not (bf16_rows_always and fp8_combine_always)
+        assert not (tok_done and fp8_combine_always)
         # A rank that receives many rows sends its GEMM2 rows as FP8: they halve the traffic it would otherwise
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)
+        if const_expr(fp8_combine_always):
+            fp8_rows = fx.Int32(1)
         if const_expr(tok_done or bf16_rows_always):
             # bf16_rows_always: every rank returns BF16 rows (the layout's staged route's return).
             fp8_rows = fx.Int32(0)
@@ -2873,6 +2906,7 @@ def compile_mega_moe_stage1(
                 lean=g2_epi_lean, tok_off=tok_off if const_expr(tok_done) else None,
                 bf16_head_tokens=bf16_head_tokens, wide_bf16=not g2_epi_lean and not tok_done, acc_t=True,
                 wide_fp8=g2_wide_fp8, wide_spread=bool(g2_spread), wide_tight=bool(epi_tight & 8),
+                fp8_combine_always=bool(fp8_combine_always),
                 **({"m31_unweighted": True} if FA4 else {}))
             # fmt: on
 
@@ -3194,6 +3228,7 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
         # (Passed only when set: the other configs keep their kernels' cache keys.)
         **({"g2_steal": True} if k1.g2_steal else {}),
         **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
+        **({"fp8_combine_always": True} if k1.fp8_combine_always else {}),
         **({"en_order": k1.en_order} if k1.en_order else {}),
         **({"arrive": True} if k1.arrive else {}),
         **({"pair_gate": k1.pair_gate} if k1.pair_gate else {}),
@@ -3363,7 +3398,12 @@ class SmallMRuntime:
         }
         if bf16_wire:
             self._configs = {
-                bucket: replace(config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True))
+                bucket: replace(
+                    config,
+                    fused_stage1=replace(
+                        config.fused_stage1, bf16_rows_always=True, fp8_combine_always=False
+                    ),
+                )
                 for bucket, config in self._configs.items()
             }
         protocols = {

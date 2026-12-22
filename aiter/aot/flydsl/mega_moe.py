@@ -124,6 +124,14 @@ MUSE_SPARK_MODEL_DIM = 4096
 MUSE_SPARK_INTER_DIM = 4096
 MUSE_SPARK_QUANTS = ("a4w4",)
 MUSE_SPARK_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# Generic D=4608, I=2304, E=384, top-8, SiTUv2 profiles (EP8 and EP4, both quants).
+H4608_PROFILES = ((8, 48), (4, 96))
+H4608_TOPK = 8
+H4608_MODEL_DIM = 4608
+H4608_INTER_DIM = 2304
+H4608_ACT = "situv2"
+H4608_SITU_BETA = 4.0
+H4608_SITU_LINEAR_BETA = 25.0
 # DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
@@ -334,6 +342,20 @@ def production_jobs(
             post_gemm2_rmsnorm=True,
             post_gemm2_rms_zero_centered=True,
             w1_gate_up="separated",
+        )
+    for h4608_world_size, h4608_experts_per_rank in H4608_PROFILES:
+        jobs += default_jobs(
+            mtprs,
+            (h4608_experts_per_rank,),
+            quants=quants,
+            world_size=h4608_world_size,
+            topk=H4608_TOPK,
+            model_dim=H4608_MODEL_DIM,
+            inter_dim=H4608_INTER_DIM,
+            swiglu_limit=0.0,
+            act=H4608_ACT,
+            situ_beta=H4608_SITU_BETA,
+            situ_linear_beta=H4608_SITU_LINEAR_BETA,
         )
     return jobs
 

@@ -82,7 +82,7 @@ class MegaMoEV2:
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
-        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
+        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = (), g2_a4: bool = False):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -99,9 +99,18 @@ class MegaMoEV2:
         including the intermediate activation. The shared expert stays MXFP8.
         ``m31_rank_xor`` optionally sets a fixed placement: load both routed
         matrices and scales in ``weights.m31_ep8_expert_order`` order, but
-        keep the router IDs logical. The default placement is identity."""
+        keep the router IDs logical. The default placement is identity.
+
+        ``g2_a4`` (opt-in, ``quant="a4w4"`` only): quantize the large-input route's
+        GEMM1 intermediate activation to 1x32 MXFP4 (instead of MXFP8) and run GEMM2
+        with 16-cycle FP4xFP4 scaled MFMAs."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        if g2_a4 and quant != "a4w4":
+            raise ValueError(
+                f"MegaMoEV2 g2_a4=True requires quant='a4w4', got quant={quant!r}"
+            )
+        self.g2_a4 = bool(g2_a4)
         self._m31_full_a4w4 = bool(m31_full_a4w4)
         if self._m31_full_a4w4:
             if not (quant == "a4w4" and routed and combine_wire in ("auto", "bf16")
@@ -257,6 +266,8 @@ class MegaMoEV2:
                 else ()
             ),
             large_m=large_m and not self.large_m_dropped,
+            combine_wire=self.combine_wire,
+            topk=self.topk,
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
@@ -329,6 +340,7 @@ class MegaMoEV2:
                 act=self.act,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
+                g2_a4=self.g2_a4,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -390,11 +402,34 @@ class MegaMoEV2:
         """
         if not self._small_m_runtimes:
             raise RuntimeError("this instance has no small-input route")
-        if int(max_tokens) > self.small_m_mtpr:
+        max_tokens = int(max_tokens)
+        run_tokens = int(x_bf16.shape[0])
+        if max_tokens > self.small_m_mtpr:
             raise ValueError(f"{max_tokens} tokens exceed the largest small-input mtpr {self.small_m_mtpr}")
-        return self.forward(
-            x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
-            mask_invalid_slots=True, max_tokens=max_tokens,
+        if not run_tokens <= max_tokens <= self.mtpr:
+            raise ValueError(
+                f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
+            )
+        if max_tokens <= self._bundle_plan.small_m_max_tokens:
+            return self.forward(
+                x_bf16,
+                wts,
+                topk_ids,
+                stream=stream,
+                slice_output=slice_output,
+                mask_invalid_slots=True,
+                max_tokens=max_tokens,
+            )
+        capacity = next(c for c in self._bundle_plan.small_m_mtprs if max_tokens <= c)
+        return self._forward_route(
+            (ROUTE_SMALL_M, capacity),
+            x_bf16,
+            wts,
+            topk_ids,
+            stream=stream,
+            slice_output=slice_output,
+            mask_invalid_slots=True,
+            max_tokens=max_tokens,
         )
 
     @property
@@ -625,7 +660,7 @@ class MegaMoEV2:
             from .mega_moe_large_m import LargeMRuntime
 
             capacity = LargeMRuntime.payload_capacity(max_tok_per_rank=self.mtpr, **fused)
-            route_outputs.append((capacity[0], "fp8"))
+            route_outputs.append((capacity[0], "fp4" if self.g2_a4 else "fp8"))
             self._large_m_shares_payload = LargeMRuntime.ends_all_ranks(
                 max_tok_per_rank=self.mtpr, **fused
             )
