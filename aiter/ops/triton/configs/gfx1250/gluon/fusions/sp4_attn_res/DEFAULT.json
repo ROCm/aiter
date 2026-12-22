@@ -1,0 +1,17 @@
+{
+    "send": {"block": 1024, "num_warps": 4},
+    "reduce": {"block": 2048, "num_warps": 4},
+    "receive": {
+        "shallow": {"num_warps": 4, "nslot": 1, "early": 1, "cpc": 0},
+        "deep": {"num_warps": 8, "nslot": 1, "early": 1, "cpc": 0},
+        "dense_depths": [5, 8]
+    },
+    "publish": {
+        "0": {"num_warps": 4, "nslot": 2, "early": 0, "cpc": 0},
+        "1": {"num_warps": 4, "nslot": 1, "early": 1, "cpc": 3},
+        "2": {"num_warps": 4, "nslot": 2, "early": 0, "cpc": 0},
+        "3": {"num_warps": 4, "nslot": 1, "early": 1, "cpc": 2},
+        "4": {"num_warps": 4, "nslot": 1, "early": 1, "cpc": 2},
+        "deep": {"num_warps": 8, "nslot": 2, "early": 0, "cpc": 0}
+    }
+}
