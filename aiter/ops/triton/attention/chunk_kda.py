@@ -166,6 +166,9 @@ def chunk_kda_walk(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-5,
     config: dict | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Chunk recurrence and output from the chunk_kda_prepare workspace; see chunk_kda."""
     assert _ARCH in (
@@ -179,7 +182,23 @@ def chunk_kda_walk(
     NT = kg_t.shape[0]
     paged = state_cache is not None
     fuse_norm = out_gate is not None
+    checkpoint = checkpoint_offsets is not None
     _check_index("cu_seqlens", cu_seqlens, (N + 1,))
+    if checkpoint:
+        assert _ARCH in (
+            "gfx1250",
+            "gfx1250-strict",
+        ), "the prefill checkpoint needs gfx1250"
+        assert checkpoint_state is not None, "checkpoint_offsets needs checkpoint_state"
+        _check_index("checkpoint_offsets", checkpoint_offsets, (N,))
+        if checkpoint_state_indices is None:
+            assert checkpoint_state.shape[0] >= N, "checkpoint_state needs N rows"
+        else:
+            _check_index("checkpoint_state_indices", checkpoint_state_indices, (N,))
+    else:
+        assert (
+            checkpoint_state is None and checkpoint_state_indices is None
+        ), "checkpoint_state and checkpoint_state_indices need checkpoint_offsets"
     for name, x, shape in (
         ("qg", qg, (1, T, H, K)),
         ("w", w, (1, T, H, K)),
@@ -237,7 +256,7 @@ def chunk_kda_walk(
         )
         num_slots = N
     state_dtypes = (torch.float32, torch.bfloat16)
-    for s in (state_in, state_out):
+    for s in (state_in, state_out, checkpoint_state):
         if s is not None:
             assert (
                 s.dtype in state_dtypes and s.shape[1:] == state_shape
@@ -288,11 +307,17 @@ def chunk_kda_walk(
         args["state_indices_ptr"] = state_indices.contiguous()
     walk.chunk_kda_walk_kernel[(N * H * (V // config["BV"]),)](
         **args,
+        checkpoint_ptr=checkpoint_state,
+        checkpoint_offsets_ptr=checkpoint_offsets,
+        checkpoint_state_indices_ptr=checkpoint_state_indices,
+        stride_checkpoint_n=checkpoint_state.stride(0) if checkpoint else 0,
+        num_checkpoint_rows=checkpoint_state.shape[0] if checkpoint else 0,
         BV=config["BV"],
         NUM_WARPS=config["num_warps"],
         NUM_STAGES=config["num_stages"],
         USE_INITIAL_STATE=state_in is not None,
         STORE_FINAL_STATE=state_out is not None,
+        STORE_CHECKPOINT=checkpoint,
         num_warps=config["num_warps"],
         waves_per_eu=config["waves_per_eu"],
     )
@@ -385,6 +410,9 @@ def chunk_kda(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-5,
     config: dict | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Chunked KDA prefill from raw projections: chunk_kda_prepare, then chunk_kda_walk.
 
@@ -416,6 +444,16 @@ def chunk_kda(
         out_gate, norm_weight, norm_eps: fused output norm,
             o = rmsnorm(o) * norm_weight * sigmoid(out_gate).
         config: overrides of the tuned walk config.
+        checkpoint_state: [rows, H, V, K] fp32 or bf16, gfx1250 only. For each sequence
+            n with a checkpoint, receives the state after the first
+            checkpoint_offsets[n] tokens of that sequence, in its dtype. The
+            destination row is n, or checkpoint_state_indices[n]. It can be the
+            state_cache itself, but no destination row can be a state row of the call.
+        checkpoint_offsets: int32 / int64 [N]; 0 for no checkpoint. Only a multiple of
+            64 that is less than the sequence length is stored. The kernel skips other
+            values without an error, so the caller must filter them.
+        checkpoint_state_indices: int32 / int64 [N] destination rows; a row outside
+            [0, rows) is not written.
 
     Returns:
         (o, final_state); final_state is None unless output_final_state is set without
@@ -425,6 +463,11 @@ def chunk_kda(
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         assert out_gate is None, "the fused output norm needs the Gluon path"
+        assert (
+            checkpoint_state is None
+            and checkpoint_offsets is None
+            and checkpoint_state_indices is None
+        ), "the prefill checkpoint needs gfx1250"
         if state_cache is not None:
             out = v.new_empty(v.shape) if out is None else out
             state_indices = state_indices.int()
@@ -485,4 +528,7 @@ def chunk_kda(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         config=config,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
+        checkpoint_state_indices=checkpoint_state_indices,
     )
