@@ -118,8 +118,9 @@ def flydsl_pa_mqa_logits_mxfp4_supported(
     calc_block_scores: bool = False,
 ) -> bool:
     """Return whether the gfx950 FlyDSL MXFP4 MQA logits kernel handles this call."""
-    del next_n
     if get_gfx_runtime() != "gfx950":
+        return False
+    if max_model_len < 0 or (next_n is not None and next_n <= 0):
         return False
     if (
         query_start_loc is None
@@ -155,6 +156,7 @@ def flydsl_pa_mqa_logits_mxfp4_supported(
     if (
         kv_cache.device != q.device
         or kv_cache.dtype != torch.uint8
+        or kv_cache.shape[0] <= 0
         or kv_cache.numel() >= _MAX_KV_BYTES
     ):
         return False
@@ -196,6 +198,7 @@ def flydsl_pa_mqa_logits_mxfp4_supported(
         or block_table.dtype != torch.int32
         or block_table.ndim != 2
         or block_table.shape[0] != batch
+        or block_table.shape[1] == 0
         or block_table.stride(1) != 1
     ):
         return False
@@ -290,7 +293,7 @@ def flydsl_pa_mqa_logits_mxfp4(
     num_kv_splits = _kv_splits(units, max_model_len, target_wgs, flat_work)
     s1, s2, share = _two_phase(units, num_kv_splits, target_wgs)
     num_kv_splits = s1 + s2
-    plan = s1 | (share << 8)
+    plan = share | (s1 << 8)
 
     launcher = compile_pa_mqa_logits_mxfp4_gfx950(block_m, page_size, WAVES_PER_EU)
     spec_key = (

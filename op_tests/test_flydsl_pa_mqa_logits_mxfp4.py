@@ -74,14 +74,15 @@ def run_torch(
     )
     qf = _dequant_mxfp4(q, q_scales)
     kf = _dequant_mxfp4(k_natural, k_scales_natural)
+    page_size = k_natural.shape[1]
     for b in range(batch):
         r0, r1 = int(query_start_loc[b]), int(query_start_loc[b + 1])
         if r1 <= r0:
             continue
         max_end = int(row_ends[r0:r1].max().item())
-        n_pages = (max_end + PAGE_SIZE - 1) // PAGE_SIZE
+        n_pages = (max_end + page_size - 1) // page_size
         pages = block_table[b, :n_pages].long()
-        k_seq = kf[pages].reshape(n_pages * PAGE_SIZE, HEAD_SIZE)[:max_end]
+        k_seq = kf[pages].reshape(n_pages * page_size, HEAD_SIZE)[:max_end]
         for r in range(r0, r1):
             end = int(row_ends[r].item())
             if end <= 0:
@@ -96,6 +97,7 @@ def _make_inputs(
     prefixes: list[int],
     device: torch.device,
     seed: int = 0,
+    page_size: int = PAGE_SIZE,
 ):
     torch.manual_seed(seed)
     batch = len(seq_lens)
@@ -114,8 +116,8 @@ def _make_inputs(
     row_ends = torch.tensor(row_ends_list, dtype=torch.int32, device=device)
     context_lens = torch.tensor(ctx_list, dtype=torch.int32, device=device)
     max_model_len = max(ctx_list) if ctx_list else 0
-    max_blocks = max((c + PAGE_SIZE - 1) // PAGE_SIZE for c in ctx_list)
-    total_pages = max(sum((c + PAGE_SIZE - 1) // PAGE_SIZE for c in ctx_list), 1)
+    max_blocks = max(max((c + page_size - 1) // page_size for c in ctx_list), 1)
+    total_pages = max(sum((c + page_size - 1) // page_size for c in ctx_list), 1)
 
     q = torch.randint(
         0, 256, (total_rows, NUM_HEADS, HEAD_BYTES), dtype=torch.uint8, device=device
@@ -124,20 +126,20 @@ def _make_inputs(
         123, 131, (total_rows, NUM_HEADS, NUM_SCALES), dtype=torch.uint8, device=device
     )
     k_nat = torch.randint(
-        0, 256, (total_pages, PAGE_SIZE, HEAD_BYTES), dtype=torch.uint8, device=device
+        0, 256, (total_pages, page_size, HEAD_BYTES), dtype=torch.uint8, device=device
     )
     ks_nat = torch.randint(
-        123, 131, (total_pages, PAGE_SIZE, NUM_SCALES), dtype=torch.uint8, device=device
+        123, 131, (total_pages, page_size, NUM_SCALES), dtype=torch.uint8, device=device
     )
     k_shuf, ks_shuf = preshuffle_cache(k_nat, ks_nat, NUM_HEADS, HEAD_SIZE)
     kv_cache = pack_cache(k_shuf, ks_shuf)
     weights = torch.randn((total_rows, NUM_HEADS), dtype=torch.float32, device=device)
 
     perm = torch.randperm(total_pages, dtype=torch.int32, device=device)
-    block_table = torch.zeros((batch, max_blocks), dtype=torch.int32, device=device)
+    block_table = torch.full((batch, max_blocks), -1, dtype=torch.int32, device=device)
     offset = 0
     for b, c in enumerate(ctx_list):
-        np_b = (c + PAGE_SIZE - 1) // PAGE_SIZE
+        np_b = (c + page_size - 1) // page_size
         block_table[b, :np_b] = perm[offset : offset + np_b]
         offset += np_b
     return (
@@ -172,7 +174,12 @@ def test_pa_mqa_logits_mxfp4(rows: int, prefix: int):
         max_model_len,
     ) = _make_inputs([rows], [prefix], device, seed=0)
 
-    out_buf = torch.empty((rows, max_model_len), dtype=torch.float32, device=device)
+    out_gluon = torch.full(
+        (rows, max_model_len), float("nan"), dtype=torch.float32, device=device
+    )
+    out_flydsl = torch.full(
+        (rows, max_model_len), float("nan"), dtype=torch.float32, device=device
+    )
     assert flydsl_pa_mqa_logits_mxfp4_supported(
         q,
         q_scales,
@@ -181,7 +188,7 @@ def test_pa_mqa_logits_mxfp4(rows: int, prefix: int):
         context_lens,
         block_table,
         max_model_len,
-        out_logits=out_buf,
+        out_logits=out_flydsl,
         clean_logits=False,
         row_ends=row_ends,
         query_start_loc=qsl,
@@ -196,7 +203,7 @@ def test_pa_mqa_logits_mxfp4(rows: int, prefix: int):
             context_lens,
             block_table,
             max_model_len,
-            out_logits=out_buf,
+            out_logits=out_gluon,
             clean_logits=False,
             row_ends=row_ends,
             query_start_loc=qsl,
@@ -209,7 +216,7 @@ def test_pa_mqa_logits_mxfp4(rows: int, prefix: int):
             context_lens,
             block_table,
             max_model_len,
-            out_logits=out_buf,
+            out_logits=out_flydsl,
             clean_logits=False,
             row_ends=row_ends,
             query_start_loc=qsl,
@@ -263,7 +270,17 @@ def test_pa_mqa_logits_mxfp4(rows: int, prefix: int):
 def test_edge_cases():
     """Verify FP32 reference accuracy on varlen/odd shapes and predicate rejections."""
     device = torch.device("cuda")
-    for seq_lens, prefixes in (([600], [20001]), ([700, 400], [0, 5000])):
+    # Covers block_m=1 ([4]), block_m=4 ([128]), block_m=3 ([600], [700, 400]),
+    # empty leading varlen sequence with -1 block_table ([0, 64]), and page_size=128.
+    cases = [
+        ([4], [256], 64, False),
+        ([128], [1024], 64, True),
+        ([600], [20001], 64, False),
+        ([700, 400], [0, 5000], 64, False),
+        ([0, 64], [0, 200], 64, True),
+        ([64], [512], 128, False),
+    ]
+    for seq_lens, prefixes, page_size, clean_logits in cases:
         (
             q,
             q_scales,
@@ -276,7 +293,7 @@ def test_edge_cases():
             qsl,
             row_ends,
             max_model_len,
-        ) = _make_inputs(seq_lens, prefixes, device, seed=1)
+        ) = _make_inputs(seq_lens, prefixes, device, seed=1, page_size=page_size)
         ref = run_torch(
             q,
             q_scales,
@@ -296,7 +313,7 @@ def test_edge_cases():
             context_lens,
             block_table,
             max_model_len,
-            clean_logits=False,
+            clean_logits=clean_logits,
             row_ends=row_ends,
             query_start_loc=qsl,
         )
@@ -306,11 +323,66 @@ def test_edge_cases():
             out[valid],
             rtol=1e-5,
             atol=0.125,
-            msg=f"varlen {seq_lens} vs fp32 ref",
+            msg=f"varlen {seq_lens} ps={page_size} vs fp32 ref",
         )
-        assert err == 0, f"varlen {seq_lens} failed: {err:.2%}"
+        assert err == 0, f"varlen {seq_lens} ps={page_size} failed: {err:.2%}"
+        if clean_logits:
+            assert torch.all(out[~valid] == float("-inf")), (
+                f"clean_logits=True did not leave invalid tail columns at -inf for {seq_lens}"
+            )
 
-    # Gate checks: clean_logits=True with caller out_logits must be rejected.
+    # Regression test for s1 >= 256 (8-bit plan packing overflow): small units + long context.
+    (
+        q_s,
+        qs_s,
+        kv_s,
+        _kn_s,
+        _ksn_s,
+        w_s,
+        ctx_s,
+        bt_s,
+        qsl_s,
+        re_s,
+        mml_s,
+    ) = _make_inputs([32], [262144], device, seed=2)
+    out_s = torch.full((32, mml_s), float("nan"), dtype=torch.float32, device=device)
+    flydsl_pa_mqa_logits_mxfp4(
+        q_s,
+        qs_s,
+        kv_s,
+        w_s,
+        ctx_s,
+        bt_s,
+        mml_s,
+        out_logits=out_s,
+        clean_logits=False,
+        row_ends=re_s,
+        query_start_loc=qsl_s,
+    )
+    gluon_s = paged_mxfp4_mqa_logits(
+        q_s,
+        qs_s,
+        kv_s,
+        w_s,
+        ctx_s,
+        bt_s,
+        mml_s,
+        clean_logits=False,
+        row_ends=re_s,
+        query_start_loc=qsl_s,
+    )
+    valid_s = torch.arange(mml_s, device=device).unsqueeze(0) < re_s.unsqueeze(1)
+    err_s = checkAllclose(
+        gluon_s[valid_s],
+        out_s[valid_s],
+        rtol=1e-4,
+        atol=1e-1,
+        msg="s1>=256 vs gluon",
+    )
+    assert err_s == 0, f"s1>=256 failed: {err_s:.2%}"
+
+    # Gate checks: clean_logits=True with caller out_logits, preshuffle=0,
+    # negative max_model_len, non-positive next_n, and 0-column block_table.
     out_buf = torch.empty(
         (q.shape[0], max_model_len), dtype=torch.float32, device=device
     )
@@ -337,6 +409,44 @@ def test_edge_cases():
         max_model_len,
         clean_logits=False,
         preshuffle=0,
+        row_ends=row_ends,
+        query_start_loc=qsl,
+    )
+    assert not flydsl_pa_mqa_logits_mxfp4_supported(
+        q,
+        q_scales,
+        kv_cache,
+        weights,
+        context_lens,
+        block_table,
+        -1,
+        clean_logits=False,
+        row_ends=row_ends,
+        query_start_loc=qsl,
+    )
+    assert not flydsl_pa_mqa_logits_mxfp4_supported(
+        q,
+        q_scales,
+        kv_cache,
+        weights,
+        context_lens,
+        block_table,
+        max_model_len,
+        clean_logits=False,
+        row_ends=row_ends,
+        query_start_loc=qsl,
+        next_n=0,
+    )
+    empty_bt = torch.empty((block_table.shape[0], 0), dtype=torch.int32, device=device)
+    assert not flydsl_pa_mqa_logits_mxfp4_supported(
+        q,
+        q_scales,
+        kv_cache,
+        weights,
+        context_lens,
+        empty_bt,
+        max_model_len,
+        clean_logits=False,
         row_ends=row_ends,
         query_start_loc=qsl,
     )

@@ -366,6 +366,8 @@ __all__ = [
     "flydsl_pa_mqa_logits_fp4_prefill",
     "flydsl_pa_mqa_logits_fp4_rowgroup",
     "flydsl_pa_mqa_logits_fp4_varqlen",
+    "flydsl_pa_mqa_logits_mxfp4",
+    "flydsl_pa_mqa_logits_mxfp4_supported",
     "flydsl_preshuffle_gemm_a8",
     "flydsl_qk_norm_rope_quant",
     "flydsl_rot_quant",

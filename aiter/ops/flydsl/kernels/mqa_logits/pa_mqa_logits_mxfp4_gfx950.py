@@ -57,12 +57,13 @@ def _buffer(tensor, width, dtype=None, byte_offset=None, num_records_bytes=None)
     )
 
 
-def _scalars(tensor):
+def _scalars(tensor, num_records_bytes=None):
     """Build a buffer pointer for wave-uniform scalar 32-bit loads."""
     start = fx.get_iter(tensor)
-    return fx.rocdl.make_buffer_ptr(
-        fx.recast_iter(fx.PointerType.get(T.i32, start.memspace, 4), start)
-    )
+    ptr = fx.recast_iter(fx.PointerType.get(T.i32, start.memspace, 4), start)
+    if num_records_bytes is None:
+        return fx.rocdl.make_buffer_ptr(ptr)
+    return fx.rocdl.make_buffer_ptr(ptr, num_records_bytes=num_records_bytes)
 
 
 def _scalar(pointer, word):
@@ -130,8 +131,9 @@ def compile_pa_mqa_logits_mxfp4_gfx950(
         )
         # Two-phase split: first s1 splits walk the leading share/64 tiles in
         # long pieces, then the remaining splits walk the tail in short pieces.
-        s1 = plan & fx.Int32(255)
-        share = plan >> fx.Int32(8)
+        # share is in [0, 64] (low 8 bits); s1 occupies the upper bits.
+        share = plan & fx.Int32(255)
+        s1 = plan >> fx.Int32(8)
         phase_b = flat >= units * s1
         local = phase_b.select(flat - units * s1, flat)
         split = local // units
@@ -162,8 +164,11 @@ def compile_pa_mqa_logits_mxfp4_gfx950(
         q_parts, q_scale_parts = [], []
         weight_regs = [[] for _ in range(block_m)]
         for r in range_constexpr(block_m):
-            row = q_start + fx.min(n0 + fx.Int32(r), rows - fx.Int32(1))
-            end = _scalar(ends_pointer, row)
+            row = fx.max(
+                q_start + fx.min(n0 + fx.Int32(r), rows - fx.Int32(1)),
+                fx.Int32(0),
+            )
+            end = fx.min(_scalar(ends_pointer, row), context_len)
             ends.append((live & (n0 + fx.Int32(r) < rows)).select(end, fx.Int32(0)))
             row_ids.append(row)
             q_parts.append(
@@ -236,7 +241,13 @@ def compile_pa_mqa_logits_mxfp4_gfx950(
             T.f32, fx.LayoutType.get(1, 1), fx.AddressSpace.Register
         )
 
-        table = _scalars(block_table)
+        table = _scalars(
+            block_table,
+            num_records_bytes=(
+                (batch - fx.Int32(1)) * stride_block_table + max_blocks
+            )
+            * fx.Int32(4),
+        )
         kv_buffer = _buffer(kv_cache, 4)
         kv_scale_buffer = _buffer(kv_cache, 1)
         mfmas = [
@@ -371,7 +382,7 @@ def compile_pa_mqa_logits_mxfp4_gfx950(
             pick = fx.Int32(quad[0])
             for j in range_constexpr(1, k + 1):
                 pick = (index == fx.Int32(j)).select(fx.Int32(quad[j]), pick)
-            first_pages.append(pick)
+            first_pages.append(fx.max(pick, fx.Int32(0)))
         state0 = (
             load_tile(tile_lo, first_pages[0])
             + load_tile(tile_lo + fx.Int32(1), first_pages[1])
