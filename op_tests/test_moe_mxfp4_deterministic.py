@@ -840,7 +840,8 @@ def test_bf16_rejects_unsupported(monkeypatch):
         "prequantized activations",
         a1_scale=torch.ones(1, dtype=torch.float32, device="cuda"),
     )
-    rejects(r"block_size_M=32 \(uses 16\)", block_size_M=32)
+    for block_m in (16, 32):  # 16 is the tile this call uses
+        rejects(f"block_size_M={block_m} .leave it unset", block_size_M=block_m)
     rejects("padding", hidden_pad=128)
     rejects(
         "per-expert bias",
@@ -882,7 +883,6 @@ def test_bf16_guard_limits(monkeypatch):
         "block_size_M": None,
         "tokens": 16,
         "topk": 8,
-        "experts": 128,
         "model_dim": 2048,
         "inter_dim": 768,
         "hidden_pad": 0,
@@ -897,8 +897,8 @@ def test_bf16_guard_limits(monkeypatch):
     check(**base)
     # Untagged (legacy) shuffled weights are taken to be (16, 16).
     check(**{**base, "w1": types.SimpleNamespace(is_shuffled=True)})
-    check(**{**base, "experts": 256, "topk": 255})
-    rejects(r"top-k 256 \(at most 255\)", experts=512, topk=256)
+    check(**{**base, "topk": 255})
+    rejects(r"top-k 256 \(at most 255\)", topk=256)
     # Per-route output: tokens * 8 * 2048 * 2 bytes reaches 2**32 at 131,072.
     check(**{**base, "tokens": 131071})
     rejects(r"per-route output 4294967296 bytes", tokens=131072)

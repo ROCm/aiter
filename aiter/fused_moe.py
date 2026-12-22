@@ -1365,7 +1365,6 @@ def _fused_moe_impl(
             block_size_M=block_size_M,
             tokens=M,
             topk=topk,
-            experts=E,
             model_dim=model_dim,
             inter_dim=inter_dim,
             hidden_pad=hidden_pad,
@@ -3675,7 +3674,6 @@ def _check_deterministic_bf16_supported(
     block_size_M,
     tokens,
     topk,
-    experts,
     model_dim,
     inter_dim,
     hidden_pad,
@@ -3684,7 +3682,6 @@ def _check_deterministic_bf16_supported(
 ):
     """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
     run with unquantized (QuantType.No) weights."""
-    block_m = _deterministic_bf16_block_m(tokens, topk, experts)
     # Byte limits of the buffers the kernels address with 32-bit offsets.
     # Stage 1 offsets input rows in Int32 bytes (see moe_2stage_a16wmix/gemm1.py);
     # the per-route output is indexed in Int32 bf16 elements through a 4 GiB buffer.
@@ -3728,9 +3725,11 @@ def _check_deterministic_bf16_supported(
         expert_mask is not None and "expert-parallel masking",
         stage2_scatter is not None and "stage2_scatter",
         (a1_scale is not None or a2_scale is not None) and "prequantized activations",
+        # The tile grows with the token count, so a value that matches it for one
+        # batch would not for another.
         block_size_M is not None
-        and int(block_size_M) != block_m
-        and f"block_size_M={block_size_M} (uses {block_m})",
+        and f"block_size_M={block_size_M} (leave it unset: the tile is chosen "
+        "per call)",
         # The a16w16 tiles are 128 wide in both stages.
         (model_dim % 128 != 0 or inter_dim % 128 != 0)
         and f"hidden size {model_dim} / intermediate size {inter_dim} "
