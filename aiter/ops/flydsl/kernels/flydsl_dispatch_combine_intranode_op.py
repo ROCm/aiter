@@ -16,7 +16,6 @@ import torch
 import torch.distributed as dist
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from ..communication_ops_host_utils import IpcSymmetricHeap, MoriSymmetricHeap
@@ -38,9 +37,6 @@ _SUPPORTED_TOK_DTYPES = (
 )
 
 _SUPPORTED_QUANT_TYPES = ("none", "fp8_direct_cast")
-# "fp8_blockwise_1x32" is what the gfx1250 path calls combine_quant="mxfp8"
-# (mega_moe_gfx1250/recipe.py).
-_SUPPORTED_STAGE2_P2P_QUANT_TYPES = ("none", "fp8_blockwise_1x32")
 
 _MAX_INTRANODE_NPES = 8
 # Widest per-row scales the token-major dispatch moves (one i32 per lane).
@@ -76,22 +72,6 @@ def _zeroed_sym(shape, dtype):
     t = mori_shmem_create_tensor(shape, dtype)
     t.zero_()
     return t
-
-
-@aot_factory("mega_moe_combine")
-@functools.cache
-def _fused_combine_launcher(**kwargs):
-    return make_combine_jit(**kwargs)
-
-
-def _make_combine_jit(**kwargs):
-    """``make_combine_jit(**kwargs)``. A combine after the fused GEMM2
-    (``skip_stage1``: MegaMoE's, which ``aiter.aot.flydsl.mega_moe``
-    prebuilds) is its AOT cache's launch handle instead: pass it to
-    ``_compile_and_keep`` or ``_preload_compiled`` only."""
-    if kwargs["skip_stage1"]:
-        return _fused_combine_launcher.lazy(**kwargs)
-    return make_combine_jit(**kwargs)
 
 
 # Launch-geometry tuned CSV lives under ``aiter/configs/`` and is resolved via
@@ -307,7 +287,6 @@ class FlyDSLDispatchCombineConfig:
     dispatch_dtype: torch.dtype | None = None
     combine_dtype: torch.dtype | None = None
     combine_quant_type: str | None = None
-    stage2_p2p_quant: str = "none"
     enable_group_major: bool = False
     gm_unit_size: int = 0
     gm_scheme: str = "fixedslot"
@@ -478,16 +457,10 @@ class _DispatchKey(NamedTuple):
 class _CombineVariant(NamedTuple):
     """What a combine JIT is specialised on, besides its launch geometry."""
 
-    dtype: torch.dtype  # the launch dtype (fp8 for a pre-cast fused input)
+    dtype: torch.dtype  # the launch dtype
     enable_weights: bool
     fp8_direct_cast: bool
-    blockwise_fp8: bool
-    skip_stage1: bool
-    mask_topk_ids: bool
     fast_path: bool
-    # The post-GEMM2 RMSNorm (fused-upstream combine only; see ``combine_no_stage1``).
-    post_norm: bool = False
-    post_norm_zero_centered: bool = False
 
 
 class _CombineKey(NamedTuple):
@@ -560,7 +533,7 @@ class GroupMajorPayloadArena:
 
 
 class FlyDSLDispatchGroupMajorOp:
-    """Own expert-major dispatch buffers and metadata for fused stage1."""
+    """Own expert-major dispatch buffers and metadata for the fused MegaMoE routes."""
 
     def __init__(
         self,
@@ -693,7 +666,7 @@ class FlyDSLDispatchGroupMajorOp:
             self.max_blocks, dtype=torch.int32, device=self._dev
         )
         self.num_valid = torch.zeros(2, dtype=torch.int32, device=self._dev)
-        # Fused dispatch writes the distinct receive count consumed by stage2.
+        # The dispatch accumulates the distinct receive count; the combine reads it.
         self.total_recv = torch.zeros(
             1, dtype=torch.int32, device=self._dev
         )  # local; kernel accumulates
@@ -963,8 +936,8 @@ class FlyDSLDispatchCombineIntraNodeOp:
             # Fused dispatch and combine share one receive-count buffer.
             self._gm.total_recv = self.total_recv
         else:
-            # Group-major ops (MegaMoE) run the fused paths and preload those
-            # themselves (preload_combine_no_stage1).
+            # Group-major ops (MegaMoE) combine in their own fused kernels, so
+            # only the plain path preloads this op's.
             self._preload_geometries(
                 [(config.dispatch_dtype, config.scale_bytes > 0)],
                 [self._default_variant()],
@@ -1100,18 +1073,12 @@ class FlyDSLDispatchCombineIntraNodeOp:
         *,
         enable_weights,
         fp8_direct_cast,
-        blockwise_fp8,
-        skip_stage1,
-        mask_topk_ids,
-        post_norm=False,
-        post_norm_zero_centered=False,
     ):
         cfg = self.cfg
         # The plain combine of bf16 / fp32 rows (Stage 1 run here, no cast, no
         # StdMoE) copies whole rows and reduces in 16-byte vectors.
         fast_path = (
             not cfg.zero_copy
-            and not skip_stage1
             and not cfg.enable_std_moe
             and not fp8_direct_cast
             and dtype in (torch.bfloat16, torch.float32)
@@ -1120,12 +1087,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
             dtype,
             bool(enable_weights),
             bool(fp8_direct_cast),
-            bool(blockwise_fp8),
-            bool(skip_stage1),
-            bool(mask_topk_ids),
             fast_path,
-            bool(post_norm),
-            bool(post_norm) and bool(post_norm_zero_centered),
         )
 
     def _default_variant(self):
@@ -1137,16 +1099,13 @@ class FlyDSLDispatchCombineIntraNodeOp:
             enable_weights=cfg.enable_std_moe,
             fp8_direct_cast=cfg.combine_quant_type == "fp8_direct_cast"
             and cfg.combine_dtype == torch.bfloat16,
-            blockwise_fp8=False,
-            skip_stage1=False,
-            mask_topk_ids=False,
         )
 
     def _get_combine_jit(self, key):
         fn = self._comb_jit_cache.get(key)
         if fn is None:
             cfg, v = self.cfg, key.variant
-            fn = _make_combine_jit(
+            fn = make_combine_jit(
                 npes=cfg.world_size,
                 experts_per_token=cfg.num_experts_per_token,
                 hidden_dim=cfg.hidden_dim,
@@ -1157,15 +1116,10 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 enable_weights=v.enable_weights,
                 enable_std_moe=bool(cfg.enable_std_moe),
                 zero_copy=bool(cfg.zero_copy),
-                skip_stage1=v.skip_stage1,
                 fp8_direct_cast=v.fp8_direct_cast,
-                blockwise_fp8_transport=v.blockwise_fp8,
                 # Must match dispatch's encoding stride so tok_map decode lines up.
                 max_recv=self._effective_max_recv,
-                mask_topk_ids=v.mask_topk_ids,
                 fast_path=v.fast_path,
-                post_norm=v.post_norm,
-                post_norm_zero_centered=v.post_norm_zero_centered,
             )
             self._comb_jit_cache[key] = fn
         return fn
@@ -1177,22 +1131,16 @@ class FlyDSLDispatchCombineIntraNodeOp:
         prx,
         cur_tok,
         stream,
-        tok_map=None,
         ptr=int,
-        route_wts=0,
-        norm_gain=0,
-        norm_eps=0.0,
     ):
-        """Combine launcher arguments; *ptr* as in ``_dispatch_args``. The last
-        three are the post-GEMM2 RMSNorm's route weights, gain and epsilon (unused,
-        zero, without it)."""
+        """Combine launcher arguments; *ptr* as in ``_dispatch_args``."""
         return (
             ptr(inp),
             self._fx_comb_inp,
             self._fx_comb_out,
             self._fx_xdb_mem,
             self._fx_xdev_flag,
-            self._fx_tok_map if tok_map is None else tok_map,
+            self._fx_tok_map,
             self._fx_comb_bar,
             self._fx_trecv,
             self._fx_out_shmem_tok_id_to_src,
@@ -1207,9 +1155,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
             self._fx_disp_out_wts,
             cur_tok,
             self._fx_rank,
-            ptr(route_wts),
-            ptr(norm_gain),
-            fx.Float32(norm_eps),
             stream,
         )
 
@@ -1225,55 +1170,19 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
         self._loaded.add(key)
 
-    def _launch_combine_kernel(
-        self,
-        key,
-        inp,
-        wts,
-        prx,
-        cur_tok,
-        stream,
-        tok_map,
-        route_wts_ptr=0,
-        norm_gain_ptr=0,
-        norm_eps=0.0,
-    ):
+    def _launch_combine_kernel(self, key, inp, wts, prx, cur_tok, stream):
         compiled = self._comb_compiled_cache.get(key)
         if compiled is not None:
-            compiled(
-                *self._combine_args(
-                    inp,
-                    wts,
-                    prx,
-                    cur_tok,
-                    stream,
-                    tok_map,
-                    route_wts=route_wts_ptr,
-                    norm_gain=norm_gain_ptr,
-                    norm_eps=norm_eps,
-                )
-            )
+            compiled(*self._combine_args(inp, wts, prx, cur_tok, stream))
             return
         if key not in self._loaded:
             # The first call of a variant: compile it for every launch geometry.
             self._preload_geometries([], [key.variant])
             self._preload_combine(key)  # a geometry the config pins
-        # Launches the compiled kernel and returns its fast launch handle (the
-        # AOT cache's entry for a fused combine, if it has one).
+        # Launches the compiled kernel and returns its fast launch handle.
         self._comb_compiled_cache[key] = _compile_and_keep(
             self._get_combine_jit(key),
-            *self._combine_args(
-                inp,
-                wts,
-                prx,
-                cur_tok,
-                stream,
-                tok_map,
-                ptr=fx.Int64,
-                route_wts=route_wts_ptr,
-                norm_gain=norm_gain_ptr,
-                norm_eps=norm_eps,
-            ),
+            *self._combine_args(inp, wts, prx, cur_tok, stream, ptr=fx.Int64),
         )
 
     @staticmethod
@@ -1437,17 +1346,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
         if cfg.combine_quant_type not in _SUPPORTED_QUANT_TYPES:
             raise ValueError(
                 f"combine_quant_type={cfg.combine_quant_type!r} not supported. Supported: {_SUPPORTED_QUANT_TYPES}"
-            )
-        if cfg.stage2_p2p_quant not in _SUPPORTED_STAGE2_P2P_QUANT_TYPES:
-            raise ValueError(
-                f"stage2_p2p_quant={cfg.stage2_p2p_quant!r} not supported. "
-                f"Supported: {_SUPPORTED_STAGE2_P2P_QUANT_TYPES}"
-            )
-        if cfg.stage2_p2p_quant != "none" and cfg.combine_dtype != torch.bfloat16:
-            raise ValueError("stage2_p2p_quant requires combine_dtype=torch.bfloat16")
-        if cfg.stage2_p2p_quant != "none" and cfg.combine_quant_type != "none":
-            raise ValueError(
-                "stage2_p2p_quant and combine_quant_type are mutually exclusive"
             )
         if (
             cfg.combine_quant_type == "fp8_direct_cast"
@@ -1643,9 +1541,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                     f"num_experts_per_rank * max_recv = {expected_rows}"
                 )
 
-    def _check_combine_inputs(
-        self, input, weights, indices, packed_recv_x, strict_input_dtype: bool = True
-    ):
+    def _check_combine_inputs(self, input, weights, indices, packed_recv_x):
         cfg = self.cfg
         self._check_tensor_device("input", input)
 
@@ -1653,18 +1549,16 @@ class FlyDSLDispatchCombineIntraNodeOp:
             raise ValueError(
                 f"combine input must be 2-D, got shape {tuple(input.shape)}"
             )
-        # The fused skip-stage1 path treats input as a placeholder.
-        if strict_input_dtype and input.dtype != cfg.combine_dtype:
+        if input.dtype != cfg.combine_dtype:
             raise ValueError(
                 f"combine input.dtype={input.dtype} != cfg.combine_dtype="
                 f"{cfg.combine_dtype}; buffers are sized for the pinned combine dtype"
             )
-        view_dtype = input.dtype if strict_input_dtype else cfg.combine_dtype
-        expected_hdim = _token_view_dim_for(view_dtype, cfg.hidden_dim)
+        expected_hdim = _token_view_dim_for(input.dtype, cfg.hidden_dim)
         if input.shape[1] != expected_hdim:
             raise ValueError(
                 f"combine input.shape[1]={input.shape[1]} != expected "
-                f"{expected_hdim} (hidden_dim={cfg.hidden_dim}, dtype={view_dtype})"
+                f"{expected_hdim} (hidden_dim={cfg.hidden_dim}, dtype={input.dtype})"
             )
         if input.shape[0] > cfg.max_recv:
             raise ValueError(
@@ -1829,68 +1723,29 @@ class FlyDSLDispatchCombineIntraNodeOp:
         packed_recv_x,
         cur_tok,
         enable_weights,
-        skip_stage1,
-        stage2_p2p_quant=None,
-        post_norm=None,
-        post_norm_zero_centered=False,
     ):
-        """Launch regular or skip-stage1 combine."""
+        """Launch the combine."""
         cfg = self.cfg
         stream = torch.cuda.current_stream()
-        # skip_stage1 treats input as a placeholder -> relax the dtype check.
-        self._check_combine_inputs(
-            input, weights, indices, packed_recv_x, strict_input_dtype=not skip_stage1
-        )
-        norm = post_norm is not None
-        zero_centered = norm and bool(post_norm_zero_centered)
-        if norm:
-            norm_weight, norm_eps, route_wts = post_norm
-            self._check_post_norm(
-                norm_weight, norm_eps, route_wts, skip_stage1, cur_tok
-            )
+        self._check_combine_inputs(input, weights, indices, packed_recv_x)
 
         # fp8_direct_cast fires only when cfg asks AND launch dtype is bf16.
         fp8_dc = (
             cfg.combine_quant_type == "fp8_direct_cast"
             and input.dtype == torch.bfloat16
         )
-        p2p_quant = (
-            cfg.stage2_p2p_quant if stage2_p2p_quant is None else stage2_p2p_quant
-        )
-        if p2p_quant not in _SUPPORTED_STAGE2_P2P_QUANT_TYPES:
+        # Zero-copy contract: peers read shmem_comb_inp_tok; any other pointer is a bug.
+        if cfg.zero_copy and input.data_ptr() != self.shmem_comb_inp_tok.data_ptr():
             raise ValueError(
-                f"stage2_p2p_quant={p2p_quant!r} not supported. "
-                f"Supported: {_SUPPORTED_STAGE2_P2P_QUANT_TYPES}"
+                "zero_copy mode requires the caller to write into the buffer "
+                "returned by op.get_registered_combine_input_buffer(combine_dtype). "
+                f"Got input.data_ptr()={input.data_ptr():#x} but "
+                f"shmem_comb_inp_tok.data_ptr()={self.shmem_comb_inp_tok.data_ptr():#x}."
             )
-        blockwise_fp8 = skip_stage1 and p2p_quant == "fp8_blockwise_1x32"
-        # Fused-upstream combine: top-k ids mask never-dispatched (-1) slots.
-        mask_topk_ids = skip_stage1 and indices is not None and not cfg.zero_copy
-        if mask_topk_ids and (
-            indices.dtype != torch.int32 or not indices.is_contiguous()
-        ):
-            raise ValueError("combine_no_stage1 indices must be contiguous int32")
-        if skip_stage1:
-            # placeholder input: pre-cast to fp8 so the kernel dtype + out view match.
-            if fp8_dc and input.dtype != torch.float8_e4m3fn:
-                inp_c = input.to(torch.float8_e4m3fn).contiguous()
-            else:
-                inp_c = input if input.is_contiguous() else input.contiguous()
-            c_dtype = torch.float8_e4m3fn if fp8_dc else input.dtype
-        else:
-            # Zero-copy contract: peers read shmem_comb_inp_tok; any other pointer is a bug.
-            if cfg.zero_copy and input.data_ptr() != self.shmem_comb_inp_tok.data_ptr():
-                raise ValueError(
-                    "zero_copy mode requires the caller to write into the buffer "
-                    "returned by op.get_registered_combine_input_buffer(combine_dtype). "
-                    f"Got input.data_ptr()={input.data_ptr():#x} but "
-                    f"shmem_comb_inp_tok.data_ptr()={self.shmem_comb_inp_tok.data_ptr():#x}."
-                )
-            inp_c = input if input.is_contiguous() else input.contiguous()
-            c_dtype = input.dtype
+        inp_c = input if input.is_contiguous() else input.contiguous()
+        c_dtype = input.dtype
 
-        _cur_tok = self._resolve_cur_tok(
-            cur_tok, "combine_no_stage1()" if skip_stage1 else "combine()"
-        )
+        _cur_tok = self._resolve_cur_tok(cur_tok, "combine()")
 
         # Resolve geometry on cur_tok, not input.shape[0] (ws*M under zero_copy).
         bn, wpb = _resolve_launch_geometry(
@@ -1924,11 +1779,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
             c_dtype,
             enable_weights=enable_weights,
             fp8_direct_cast=fp8_dc,
-            blockwise_fp8=blockwise_fp8,
-            skip_stage1=skip_stage1,
-            mask_topk_ids=mask_topk_ids,
-            post_norm=norm,
-            post_norm_zero_centered=zero_centered,
         )
         if variant.fast_path:
             prx_ptr = self._zero_row.data_ptr()
@@ -1939,11 +1789,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
             prx_ptr,
             _cur_tok,
             stream,
-            # Masking reads the caller's top-k ids in place of the dispatch tok_map.
-            tok_map=fx.Int64(indices.data_ptr()) if mask_topk_ids else None,
-            route_wts_ptr=route_wts.data_ptr() if norm else 0,
-            norm_gain_ptr=norm_weight.data_ptr() if norm else 0,
-            norm_eps=float(norm_eps) if norm else 0.0,
         )
 
         mt = cfg.max_num_inp_token_per_rank
@@ -1980,135 +1825,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
             packed_recv_x,
             cur_tok,
             enable_weights=weights is not None or self.cfg.enable_std_moe,
-            skip_stage1=False,
         )
-
-    # Gated reserved API: only the fused GEMM2+combine path is contract-safe.
-    _ENABLE_COMBINE_NO_STAGE1 = False
-
-    def combine_no_stage1(
-        self,
-        input,
-        weights,
-        indices,
-        packed_recv_x=None,
-        cur_tok=None,
-        enable_weights: bool = True,
-        stage2_p2p_quant=None,
-        post_norm=None,
-        post_norm_zero_centered=False,
-    ):
-        """Run combine after fused GEMM2 has populated the P2P input.
-
-        ``indices``: optional int32 [cur_tok, topk] top-k ids; slots with id -1
-        (never dispatched) are skipped instead of summing a stale partial.
-
-        ``post_norm``: optional ``(weight, eps, topk_weights)`` for routes
-        written unweighted: the output is ``sum_k w_k * rms_norm(g * y_k)``
-        with ``topk_weights`` this rank's f32 ``[cur_tok, topk]`` router
-        weights and ``g`` the bf16 ``[hidden_dim]`` ``weight`` (``1 + weight``
-        with ``post_norm_zero_centered``).
-        """
-        if not type(self)._ENABLE_COMBINE_NO_STAGE1:
-            raise NotImplementedError(
-                "combine_no_stage1 is reserved for the fused GEMM2+combine "
-                "path. Use combine(...) instead, or set "
-                "FlyDSLDispatchCombineIntraNodeOp._ENABLE_COMBINE_NO_STAGE1=True "
-                "after auditing the upstream IPC-ordering contract."
-            )
-        return self._launch_combine(
-            input,
-            weights,
-            indices,
-            packed_recv_x,
-            cur_tok,
-            enable_weights=enable_weights,
-            skip_stage1=True,
-            stage2_p2p_quant=stage2_p2p_quant,
-            post_norm=post_norm,
-            post_norm_zero_centered=post_norm_zero_centered,
-        )
-
-    def _check_post_norm(self, weight, eps, topk_weights, skip_stage1, cur_tok):
-        cfg = self.cfg
-        if not skip_stage1 or cfg.zero_copy:
-            raise ValueError("post_norm needs combine_no_stage1 without zero_copy")
-        if cfg.combine_dtype != torch.bfloat16:
-            raise ValueError("post_norm needs combine_dtype=torch.bfloat16")
-        if not eps > 0:
-            raise ValueError("post_norm eps must be positive")
-        rows = self._resolve_cur_tok(cur_tok, "combine_no_stage1()")
-        k = cfg.num_experts_per_token
-        for name, t, shape, dtype in (
-            ("topk_weights", topk_weights, (rows, k), torch.float32),
-            ("weight", weight, (cfg.hidden_dim,), torch.bfloat16),
-        ):
-            self._check_tensor_device(name, t)
-            if t.dtype != dtype or not t.is_contiguous():
-                raise ValueError(f"post_norm {name} must be contiguous {dtype}")
-            if (
-                t.dim() != len(shape)
-                or t.shape[0] < shape[0]
-                or t.shape[1:] != shape[1:]
-            ):
-                raise ValueError(
-                    f"post_norm {name} shape {tuple(t.shape)} does not cover {shape}"
-                )
-
-    def preload_combine_no_stage1(
-        self,
-        input,
-        *,
-        cur_tok,
-        enable_weights: bool = False,
-        stage2_p2p_quant=None,
-        mask_topk_ids: bool = False,
-        post_norm: bool = False,
-        post_norm_zero_centered: bool = False,
-    ):
-        """Compile one fused-Stage2 combine geometry without launching
-        it; returns the key ``combine_no_stage1()`` launches it under.
-        ``post_norm`` selects the post-GEMM2 RMSNorm kernel."""
-        if not type(self)._ENABLE_COMBINE_NO_STAGE1:
-            raise NotImplementedError("combine_no_stage1 preload is not enabled")
-        cfg = self.cfg
-        self._check_combine_inputs(input, None, None, None, strict_input_dtype=False)
-        p2p_quant = (
-            cfg.stage2_p2p_quant if stage2_p2p_quant is None else stage2_p2p_quant
-        )
-        if p2p_quant not in _SUPPORTED_STAGE2_P2P_QUANT_TYPES:
-            raise ValueError(f"unsupported stage2_p2p_quant={p2p_quant!r}")
-        fp8_dc = (
-            cfg.combine_quant_type == "fp8_direct_cast"
-            and input.dtype == torch.bfloat16
-        )
-        blockwise_fp8 = p2p_quant == "fp8_blockwise_1x32"
-        c_dtype = torch.float8_e4m3fn if fp8_dc else input.dtype
-        _cur_tok = self._resolve_cur_tok(cur_tok, "preload_combine_no_stage1()")
-        block_num, warp_num = _resolve_launch_geometry(
-            "combine",
-            cfg.combine_block_num,
-            cfg.combine_warp_num_per_block,
-            cfg.tuning_table,
-            _cur_tok,
-            _DEFAULT_COMBINE_BLOCK_NUM,
-            _DEFAULT_COMBINE_WARP_NUM,
-        )
-        _check_block_num_resident("combine", block_num)
-        variant = self._combine_variant(
-            c_dtype,
-            enable_weights=enable_weights,
-            fp8_direct_cast=fp8_dc,
-            blockwise_fp8=blockwise_fp8,
-            skip_stage1=True,
-            mask_topk_ids=mask_topk_ids,
-            post_norm=bool(post_norm),
-            post_norm_zero_centered=bool(post_norm_zero_centered),
-        )
-        # The key combine_no_stage1() looks up for the same call.
-        key = _CombineKey(variant, block_num, warp_num)
-        self._preload_combine(key)
-        return key
 
     def get_dispatch_src_token_pos(self):
         torch.cuda.synchronize()

@@ -418,6 +418,29 @@ def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
     return None
 
 
+def _fp4_shape_unsupported(p) -> bool:
+    """The CK fp4 x fp4 instances on weights not preshuffled launch only for
+    `model_dim` and `inter_dim` multiples of 256 (elsewhere they raise)."""
+    return (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and bool(p.shape.model_dim % 256 or p.shape.inter_dim % 256)
+    )
+
+
+def _fp4_shape_rejection(p, name) -> RowRejection | None:
+    """A tuned CK row at a shape `_fp4_shape_unsupported` (its default params decline
+    it too)."""
+    if not _fp4_shape_unsupported(p):
+        return None
+    return RowRejection(
+        f"[fused_moe] discarding tuned config {name!r} for {p.log_keys()}: the CK "
+        "fp4 x fp4 instances on weights not preshuffled need model_dim and inter_dim "
+        "multiples of 256; using default heuristics"
+    )
+
+
 class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
@@ -464,6 +487,9 @@ class CkGemm1(Stage1):
 
     def check_row(self, p, row, kernel_name1=""):
         name = str(row.get("kernelName1", "") or "")
+        rejection = _fp4_shape_rejection(p, name)
+        if rejection is not None:
+            return rejection
         reason = _silu_clamp_unsupported(p, name, int(row.get("ksplit", 0) or 0))
         if reason is None:
             return None
@@ -480,7 +506,7 @@ class CkGemm1(Stage1):
         return Buf("inter", ScaleSpec(p.out_dtype))
 
     def default_params(self, p):
-        if _silu_clamp_unsupported(p) is not None:
+        if _silu_clamp_unsupported(p) is not None or _fp4_shape_unsupported(p):
             return None
         params = default_stage1_params(p)
         if _silu_clamp(p) is None:
@@ -525,7 +551,10 @@ class CkGemm2(Stage2):
         return Buf("out", ScaleSpec(p.out_dtype))
 
     def default_params(self, p):
-        return Params(kernel="")
+        return None if _fp4_shape_unsupported(p) else Params(kernel="")
+
+    def check_row(self, p, row, kernel_name1=""):
+        return _fp4_shape_rejection(p, str(row.get("kernelName2", "") or ""))
 
     def build(self, p, params):
         return functools.partial(

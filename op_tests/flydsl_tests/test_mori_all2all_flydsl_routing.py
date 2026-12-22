@@ -415,13 +415,10 @@ def test_every_tuned_geometry_is_preloaded(monkeypatch):
     assert op._launch_geometries("combine") == [(80, 8)]
 
 
-def test_fused_combine_preload_key_is_the_launch_key(monkeypatch):
-    """preload_combine_no_stage1() compiles the kernel under the key that
-    combine_no_stage1() launches for the same call, so MegaMoE's preload is
-    what the first live call runs (nothing is compiled there)."""
-    monkeypatch.setattr(
-        op_mod.FlyDSLDispatchCombineIntraNodeOp, "_ENABLE_COMBINE_NO_STAGE1", True
-    )
+def test_combine_launches_the_preloaded_variant(monkeypatch):
+    """combine(x, None, ids), the call ATOM makes, launches the combine variant
+    the op preloads (``_default_variant``) under a key the preload built, so
+    the first live call compiles nothing while its peers wait."""
     op = _bare_op(monkeypatch, combine_dtype=torch.bfloat16)
     op.cfg.tuning_table = None
     op._dev = torch.device("cpu")
@@ -430,6 +427,7 @@ def test_fused_combine_preload_key_is_the_launch_key(monkeypatch):
     op.shmem_disp_out_wts = torch.zeros(8 * mt * k)
     op.shmem_comb_out_tok = torch.zeros(mt * h, dtype=torch.int16)
     op.shmem_comb_out_wts = torch.zeros(mt * k)
+    op._zero_row = torch.zeros(h, dtype=torch.bfloat16)
     op._combine_args = lambda *a, **kw: ()
     op._get_combine_jit = lambda key: key
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
@@ -440,101 +438,15 @@ def test_fused_combine_preload_key_is_the_launch_key(monkeypatch):
         "compile",
         lambda fn, *a: launches.append(fn) or (lambda *b: launches.append(fn)),
     )
+    variant = op._default_variant()
+    assert variant.fast_path
+    op._preload_geometries([], [variant])
+    assert [key.variant for key in preloads] == [variant]
     x = torch.zeros(16, h, dtype=torch.bfloat16)
-    keys = []
-    for quant in ("none", "fp8_blockwise_1x32"):
-        keys.append(
-            op.preload_combine_no_stage1(
-                x, cur_tok=16, enable_weights=False, stage2_p2p_quant=quant
-            )
-        )
-        assert preloads == keys
-        op.combine_no_stage1(
-            x, None, None, cur_tok=16, enable_weights=False, stage2_p2p_quant=quant
-        )
-        op.combine_no_stage1(
-            x, None, None, cur_tok=16, enable_weights=False, stage2_p2p_quant=quant
-        )
-    # each call launched its preloaded key and compiled nothing more
-    assert preloads == keys and len(set(keys)) == 2
-    assert launches == [keys[0], keys[0], keys[1], keys[1]]
-
-
-def test_fused_combine_post_norm_is_a_variant_and_reaches_the_launch(monkeypatch):
-    """The post-GEMM2 RMSNorm is a combine variant of its own: the preload
-    compiles it under the key combine_no_stage1(post_norm=...) launches, and
-    the launch hands the kernel the route weights, the gain and epsilon (zero
-    without it)."""
-    monkeypatch.setattr(
-        op_mod.FlyDSLDispatchCombineIntraNodeOp, "_ENABLE_COMBINE_NO_STAGE1", True
-    )
-    op = _bare_op(monkeypatch, combine_dtype=torch.bfloat16)
-    op.cfg.tuning_table = None
-    op._dev = torch.device("cpu")
-    op._check_tensor_device = lambda name, t: None  # CPU tensors stand in
-    mt, h, k = 64, 2048, 4
-    op.shmem_disp_out_wts = torch.zeros(8 * mt * k)
-    op.shmem_comb_out_tok = torch.zeros(mt * h, dtype=torch.int16)
-    op.shmem_comb_out_wts = torch.zeros(mt * k)
-    launch_args = []
-    op._combine_args = lambda *a, **kw: launch_args.append(kw) or ()
-    op._get_combine_jit = lambda key: key
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
-    preloads, launches = [], []
-    monkeypatch.setattr(op_mod, "_preload_compiled", lambda fn, *a: preloads.append(fn))
-    monkeypatch.setattr(
-        op_mod.flyc,
-        "compile",
-        lambda fn, *a: launches.append(fn) or (lambda *b: launches.append(fn)),
-    )
-    x = torch.zeros(16, h, dtype=torch.bfloat16)
-    gain = torch.ones(h, dtype=torch.bfloat16)
-    route = torch.full((16, k), 0.25)
-    plain = op.preload_combine_no_stage1(x, cur_tok=16, enable_weights=False)
-    assert not plain.variant.post_norm and not plain.variant.post_norm_zero_centered
-    for zero_centered in (False, True):
-        key = op.preload_combine_no_stage1(
-            x,
-            cur_tok=16,
-            enable_weights=False,
-            post_norm=True,
-            post_norm_zero_centered=zero_centered,
-        )
-        assert key != plain and not key.variant.fast_path
-        assert key.variant.post_norm
-        assert key.variant.post_norm_zero_centered == zero_centered
-        assert preloads[-1] == key
-        launches.clear(), launch_args.clear()
-        for _ in range(2):
-            op.combine_no_stage1(
-                x,
-                None,
-                None,
-                cur_tok=16,
-                enable_weights=False,
-                post_norm=(gain, 1e-6, route),
-                post_norm_zero_centered=zero_centered,
-            )
-        # the preloaded key was launched, and nothing else compiled
-        assert launches == [key, key]
-        for args in launch_args:
-            assert args["route_wts"] == route.data_ptr()
-            assert args["norm_gain"] == gain.data_ptr()
-            assert args["norm_eps"] == 1e-6
-    launches.clear(), launch_args.clear()
-    op.combine_no_stage1(x, None, None, cur_tok=16, enable_weights=False)
-    assert launches == [plain]
-    assert launch_args[0]["route_wts"] == 0 and launch_args[0]["norm_gain"] == 0
-    assert launch_args[0]["norm_eps"] == 0.0
-    with pytest.raises(ValueError, match="eps must be positive"):
-        op.combine_no_stage1(
-            x,
-            None,
-            None,
-            cur_tok=16,
-            enable_weights=False,
-            post_norm=(gain, 0.0, route),
-        )
+    for _ in range(2):
+        op.combine(x, None, None, cur_tok=16)
+    # the live calls launched the preloaded key, and nothing else compiled
+    assert launches == preloads * 2 and len(preloads) == 1
 
 
 @pytest.mark.parametrize("shared", ["gm_payload_arena", "combine_input"])

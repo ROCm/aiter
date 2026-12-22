@@ -25,6 +25,11 @@ from .kernels.attention_output_a2a_intranode_kernel import (
 from .kernels.tensor_shim import _run_compiled
 
 ATTENTION_OUTPUT_A2A_CODECS = ("e4m3", "e4m3_external_scale", "mxfp4", "mxfp6")
+# The MX layouts feed MX GEMMs, which gfx942 does not have.
+ATTENTION_OUTPUT_A2A_ARCH_CODECS = {
+    "gfx942": ("e4m3", "e4m3_external_scale"),
+    "gfx950": ATTENTION_OUTPUT_A2A_CODECS,
+}
 
 _DEFAULT_BLOCK_NUM = 128
 _DEFAULT_WARP_NUM_PER_BLOCK = 8
@@ -83,8 +88,9 @@ class AttentionOutputA2AIntraNodeOp:
       FP32 descale per destination rank, as TorchAO's dynamic per-tensor
       activation quantization does: ``payload = clamp(x / destination_scales[dst])``
       cast to FP8, and the result scale is ``destination_scales[rank]``. A NaN
-      input becomes an FP8 NaN, though not always with TorchAO's sign bit. It
-      is not aiter's static_per_tensor_quant, which multiplies by the hardware
+      input becomes an FP8 NaN: E4M3FNUZ's single NaN on gfx942, and on gfx950
+      an E4M3FN NaN, though not always with TorchAO's sign bit. It is not
+      aiter's static_per_tensor_quant, which multiplies by the hardware
       reciprocal of the scale and so rounds a few values differently.
     - ``mxfp4``: the A4W4 activation layout of aiter's per_1x32 quantizer: a
       row-major E2M1 payload and E8M0 per-1x32 scales shuffled by
@@ -92,6 +98,11 @@ class AttentionOutputA2AIntraNodeOp:
       A6W4 uses for weights, which has the same dtype and shape.
     - ``mxfp6``: the activation tiles of the A6W6 packer
       (``quant_mxfp6_gemm_out``), which the A6W6 and A6W4 GEMMs both read.
+
+    Both E4M3 codecs write the device's native FP8: E4M3FNUZ, saturating at 240,
+    on gfx942 and OCP E4M3FN, saturating at 448, on gfx950. The MX codecs
+    require gfx950; ``ATTENTION_OUTPUT_A2A_ARCH_CODECS`` lists the codecs each
+    architecture serves.
 
     ``e4m3_external_scale`` applies no scaling policy and performs no reduction,
     and it checks only the dtype, shape, device and contiguity of
@@ -168,12 +179,18 @@ class AttentionOutputA2AIntraNodeOp:
 
         device = torch.device("cuda", torch.cuda.current_device())
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
-        if arch not in {"gfx942", "gfx950"}:
-            raise RuntimeError(
-                f"attention output A2A requires gfx942 or gfx950, got {arch}"
+        if arch not in ATTENTION_OUTPUT_A2A_ARCH_CODECS:
+            served = " or ".join(sorted(ATTENTION_OUTPUT_A2A_ARCH_CODECS))
+            raise RuntimeError(f"attention output A2A requires {served}, got {arch}")
+        if codec not in ATTENTION_OUTPUT_A2A_ARCH_CODECS[arch]:
+            serving = " or ".join(
+                sorted(
+                    name
+                    for name, codecs in ATTENTION_OUTPUT_A2A_ARCH_CODECS.items()
+                    if codec in codecs
+                )
             )
-        if codec in {"e4m3_external_scale", "mxfp4", "mxfp6"} and arch != "gfx950":
-            raise RuntimeError(f"{codec} attention output requires gfx950")
+            raise RuntimeError(f"{codec} attention output requires {serving}")
         self.arch = arch
         self.fp8_fnuz = arch == "gfx942"
         self.codec = codec

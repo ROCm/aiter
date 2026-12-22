@@ -362,6 +362,11 @@ def get_cu_num():
     return cu_num
 
 
+def is_mi308x() -> bool:
+    """Whether the live device is an MI308X: gfx942 binned to 80 CUs."""
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
+
+
 _CDNA4_CUS_PER_XCD = 32
 _CDNA4_MAX_XCDS = 8
 
@@ -403,6 +408,12 @@ def get_cu_num_device(device_index: int) -> int:
     )
     cu_num = int(os.getenv("CU_NUM", "0"))
     return min(cu_num, physical) if cu_num > 0 else physical
+
+
+@functools.cache
+def get_gfx_runtime_device(device_index: int) -> str:
+    """get_gfx_runtime_for_device, cached per device index for per-call gates."""
+    return get_gfx_runtime_for_device(device_index)
 
 
 def get_build_targets() -> list[tuple[str, int]]:

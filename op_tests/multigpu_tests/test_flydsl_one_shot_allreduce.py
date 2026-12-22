@@ -53,10 +53,13 @@ a round ahead and the group hangs. The colour store must wait for every wave of
 the block; without that barrier, a late wave hangs the group. It runs under
 ``--full`` only.
 
-``--extended`` adds what production does not run: spot checks of pinned
-configurations no shipped rung uses, at each world size run, and the spot-check
-shapes on the production engine too. For the fused one-shot it adds the pinned
-split builds and a large ``eps``.
+``--full`` adds what production does not run: spot checks of pinned
+configurations no shipped rung uses, at every world size, and the spot-check
+shapes on the production engine too, and the production dispatch with one rank
+skewed (``AITER_FLY_AR=0`` on the last rank). For the fused one-shot it adds the
+pinned split builds, a large ``eps`` and the INT4 regime of the production
+dispatch (the quantized backend is the quick all-reduce's, which has its own
+test).
 
 ``--operation`` picks the kernel: ``ar`` the plain all-reduce, ``ar_rmsnorm``
 the fused one. verify runs both unless one is named. The fused suites
@@ -130,9 +133,10 @@ ladder, graded like ``test_one_shot_allreduce``, and every shipped fused
 one-shot instance with split off, graded like
 ``test_one_shot_allreduce_rmsnorm_shipped``.
 ``--full`` runs every verify sweep above, plain and fused, at every world size
-in {2, 4, 8} that fits on the visible GPUs; so do ``--extended``, ``-s`` and a
-pinned ``--atoms`` / ``--grid-cap`` / ``--fanout`` / ``--block``. ``--tp``
-names world sizes instead; one that is named but cannot run is an error.
+in {2, 4, 8} that fits on the visible GPUs, and adds what production does not
+run (above); ``-s`` and a pinned ``--atoms`` / ``--grid-cap`` / ``--fanout`` /
+``--block`` also leave the default run for the sweeps, at the default world
+size. ``--tp`` names world sizes instead; one that is named but cannot run is an error.
 
     python3 test_flydsl_one_shot_allreduce.py              # TP8, bf16, kernel cases
     python3 test_flydsl_one_shot_allreduce.py --full       # TP 2, 4, 8, every sweep
@@ -301,7 +305,7 @@ def _fused_applies(knobs: dict, hidden: int) -> bool:
     )
 
 
-# (tp, knobs): pinned configurations that ``--extended`` spot-checks next to
+# (tp, knobs): pinned configurations that ``--full`` spot-checks next to
 # the shipped ladder, for widths no shipped rung uses yet. It runs each at every
 # world size; the tp is the one each was written for. Block 512 is the widest
 # workgroup; at atoms=4 it is a 32 KiB tile, so every spot shape is a single
@@ -571,6 +575,7 @@ def _init_dist(rank: int, tp: int, init_method: str, stock: bool):
     ``CustomAllreduce`` is built only if *stock* is set: its IPC pool is
     large, and only the bench scenario runs its kernels.
     """
+    _check_shared_tp_flags(stock=stock)
     # This test builds its own FlyDSL engine. The dispatcher must not build a
     # second one into ``CustomAllreduce``, which would then send the ``cdr``
     # payloads to FlyDSL.
@@ -633,6 +638,9 @@ def _teardown(eng, group) -> None:
     torch.cuda.synchronize()
     dist.barrier(group=group)
     eng.close()
+    if _PERSISTENT:
+        # A shared worker keeps its groups for the next job.
+        return
     destroy_model_parallel()
     destroy_distributed_environment()
 
@@ -643,25 +651,25 @@ def _run_rank(
     init_method: str,
     engine_kw: dict,
     cases: list[tuple],
-    timing: tuple[int, int],
     window: tuple[int, int] | None = None,
     extras: bool = True,
+    *,
+    timing: tuple[int, int] | None = None,
 ) -> dict:
     """One rank of one verify spawn: every case, then (with *extras*) the
     run-ahead loop and the fresh inputs.
 
     A case is ``(tokens, hidden)``. The engine is built once, so every case
     shares its compiled rungs and IPC inboxes. *timing* is ``(reps, rounds)``
-    for ``fab.time_graphs``. *window* is the payload range production dispatch
-    routes to this engine, if any; the result then carries the rungs the
-    engine itself says that range selects.
+    for ``fab.time_graphs``; None times nothing. *window* is the payload range
+    production dispatch routes to this engine, if any; the result then carries
+    the rungs the engine itself says that range selects.
     """
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     cpu_group = _init_dist(rank, tp, init_method, stock=False).cpu_group
     eng = _engine(rank, tp, cpu_group, device, engine_kw)
     production_cfgs = None if window is None else eng.cfgs_for(*window)
-    reps, rounds = timing
 
     rows = []
     try:
@@ -684,9 +692,11 @@ def _run_rank(
                 torch.cuda.synchronize()
                 res = _worst(res, _metrics(out, ref, tp, cpu_group, exact))
             nbytes = inp.numel() * inp.element_size()
-            res["us"] = fab.time_graphs(
-                {"flydsl": g}, cpu_group, reps=reps, rounds=rounds
-            )["flydsl"]
+            if timing is not None:
+                reps, rounds = timing
+                res["us"] = fab.time_graphs(
+                    {"flydsl": g}, cpu_group, reps=reps, rounds=rounds
+                )["flydsl"]
             res["variant"] = eng.variant(nbytes)
             res["cfg"] = eng._pick_cfg(nbytes)
             del g
@@ -1179,10 +1189,17 @@ def _late_rank(rank: int, tp: int, init_method: str, calls: int) -> dict:
     return {"calls": calls, "mismatches": mismatches}
 
 
+# The spawn targets that only need an engine, and so may run on shared workers.
+# Defined once every one of them exists, ahead of ``_spawn``'s first call.
+_SHARED_TARGETS = (_run_rank, _zero_bytes_rank)
+
+
 def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> list:
     """*target* on every rank of a new spawn, with *kwds* and the rendezvous."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(f"unsupported world_size={world_size}")
+    if target in _SHARED_TARGETS:
+        return _shared(world_size, target, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = Pool(processes=world_size)
     try:
@@ -1212,6 +1229,72 @@ def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> 
     finally:
         pool.join()
     return ranks
+
+
+# ---------------------------------------------------------------------------
+# Shared rank workers (see ``flydsl_allreduce_bench``)
+# ---------------------------------------------------------------------------
+# The spawns that only need an engine (``_SHARED_TARGETS`` and the fused
+# ``_fused_spawn`` modes) run as jobs on one long-lived process per rank and
+# world size. True inside such a worker: ``_teardown`` then keeps the groups.
+_PERSISTENT = False
+
+# The ``_init_dist`` flags of the first job in a shared worker. That job builds
+# the TP group and later jobs reuse it as built, so one that asked for other
+# flags would silently run without what they build.
+_SHARED_TP_FLAGS = None
+
+
+def _check_shared_tp_flags(**flags) -> None:
+    """In a shared worker, raise if *flags* differ from those its TP group was
+    built with. A fresh spawn builds its own group, so any flags go there."""
+    global _SHARED_TP_FLAGS
+    if not _PERSISTENT:
+        return
+    if _SHARED_TP_FLAGS is None:
+        _SHARED_TP_FLAGS = flags
+    elif flags != _SHARED_TP_FLAGS:
+        raise RuntimeError(
+            f"this shared worker's TP group was built with {_SHARED_TP_FLAGS}, "
+            f"not {flags}: run the job in a fresh spawn"
+        )
+
+
+def _shared_setup(rank: int, tp: int, init_method: str) -> None:
+    """Join a gloo world once: the fused jobs' ``WORLD``. The jobs that go
+    through ``aiter.dist`` add their own NCCL groups on top of it."""
+    import torch.distributed as dist
+
+    global _PERSISTENT
+    torch.cuda.set_device(torch.device(f"cuda:{rank}"))
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, world_size=tp, rank=rank
+    )
+    _PERSISTENT = True
+
+
+def _shared_teardown(rank: int, tp: int) -> None:
+    destroy_model_parallel()
+    destroy_distributed_environment()
+
+
+def _shared(world_size: int, fn, kwds: dict, timeout, env_extra=None) -> list:
+    return fab.rank_server(
+        world_size,
+        _shared_setup,
+        _shared_teardown,
+        lambda: get_distributed_init_method(get_ip(), get_open_port()),
+    ).run(fn, kwds, _spawn_timeout(timeout), env_extra)
+
+
+# ``fused_capture_ready`` asserts that a capture after a one-rung warmup loads and
+# compiles nothing. Kernels another job already ran in the same process would
+# hide that, so it keeps a process of its own.
+_COLD_FUSED_MODES = ("fused_capture_ready",)
+
+
+def _spawn_timeout(timeout) -> float:
+    return float(os.environ.get("FLYDSL_QR_TIMEOUT", str(timeout or SPAWN_TIMEOUT_S)))
 
 
 # Rows are registered up front, grouped by engine, so each engine is built by
@@ -1368,21 +1451,23 @@ def test_one_shot_allreduce(
                 "the rank-order reference"
             )
     _check(f"tp={tp} {tokens}x{hidden} {engine_kw}", fails)
-    nbytes = tokens * hidden * 2
-    # (tp - 1) adds per element.
-    flops = tokens * hidden * (tp - 1)
-    # The slowest rank is when the collective finishes.
-    us = max(r["us"] for r in rows)
-    return {
+    out = {
         "gfx": ARCH,
         "variant": rows[0]["variant"],
         "sqnr_db": min(r["sqnr_db"] for r in rows),
         "bit_identical": not any(r["lanes_differing"] for r in rows),
-        "flydsl us": us,
-        "flydsl TFLOPS": flops / us / 1e6,
-        "flydsl TB/s": nbytes / us / 1e6,
-        "flydsl err": max(r["err"] for r in rows),
     }
+    if "us" in rows[0]:
+        nbytes = tokens * hidden * 2
+        # (tp - 1) adds per element.
+        flops = tokens * hidden * (tp - 1)
+        # The slowest rank is when the collective finishes.
+        us = max(r["us"] for r in rows)
+        out["flydsl us"] = us
+        out["flydsl TFLOPS"] = flops / us / 1e6
+        out["flydsl TB/s"] = nbytes / us / 1e6
+    out["flydsl err"] = max(r["err"] for r in rows)
+    return out
 
 
 @benchmark()
@@ -2219,6 +2304,27 @@ def _fused_spawn(
         raise RuntimeError(
             f"OneShotAllReduceRMSNorm needs {world_size} GPUs, have {n_gpu}"
         )
+    if mode not in _COLD_FUSED_MODES and split is None:
+        gathered = _shared(
+            world_size,
+            _fused_job,
+            {
+                "pairs": list(pairs),
+                "atoms": atoms,
+                "grid_cap": grid_cap,
+                "fanout": fanout,
+                "block": block,
+                "mode": mode,
+                "iters": iters,
+                "split": split,
+                "input_scale": input_scale,
+                "repeat": repeat,
+                "eps": eps,
+            },
+            None,
+            env_extra={"FLYDSL_GPU_ARCH": ARCH} if ARCH is not None else None,
+        )
+        return gathered[0]  # every rank returns the same gathered list
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     out_path = os.path.join(
         tempfile.mkdtemp(prefix="flydsl_one_shot_fused_"), "rank0.json"
@@ -2322,7 +2428,25 @@ def _fused_spawn(
     return ranks
 
 
-def _run_rank_fused(args, rank, device, dist) -> None:
+def _fused_job(rank, tp, init_method, *, pairs, **knobs):
+    """``_run_rank_fused`` as a shared-worker job: the arguments the ``--rank``
+    command line of ``_fused_spawn`` would carry, and the gathered failure lists
+    as the result."""
+    import torch.distributed as dist
+
+    args = argparse.Namespace(
+        tp=tp,
+        tokens=[t for t, _ in pairs],
+        hiddens=[h for _, h in pairs],
+        out=None,
+        persist=True,
+        **knobs,
+    )
+    gathered, _us = _run_rank_fused(args, rank, torch.device(f"cuda:{rank}"), dist)
+    return gathered
+
+
+def _run_rank_fused(args, rank, device, dist):
     """``OneShotAllReduceRMSNorm``: the same three questions as the plain kernel,
     plus one the plain kernel cannot ask.
 
@@ -3305,7 +3429,7 @@ def _ci_rank(
         fused = _run_rank_fused(args, rank, device, dist)
     plain = None
     if cases:
-        plain = _run_rank(rank, tp, init_method, {}, cases, timing, extras=False)
+        plain = _run_rank(rank, tp, init_method, {}, cases, extras=False, timing=timing)
     else:
         destroy_model_parallel()
         destroy_distributed_environment()
@@ -3383,15 +3507,15 @@ def _verify(args, tps, dts, configs, given, link) -> None:
     for tp, knobs in itertools.product(tps, configs):
         payloads, window = _production_payloads(tp, link)
         shapes = given or [(nbytes // _ROW_BYTES, ROW) for nbytes in payloads]
-        if given is None and args.extended:
+        if given is None and args.full:
             shapes += [s for s in SPOT_SHAPES if s not in shapes]
         spawns.append((tp, knobs, shapes))
         if ladder and given is None:
             _WINDOWS[_key(tp, {})] = window
             coverage.append((tp, f"{window[0]}..{window[1]} B"))
-    # Nothing pinned on the command line: with --extended, spot checks of the
+    # Nothing pinned on the command line: with --full, spot checks of the
     # widths the shipped ladder does not use, next to it.
-    if ladder and args.extended:
+    if ladder and args.full:
         spot = [(tp, knobs) for tp in tps for _tp, knobs in SPOT_CONFIGS]
         spawns += [(tp, dict(knobs), given or SPOT_SHAPES) for tp, knobs in spot]
     rows = []
@@ -3432,10 +3556,11 @@ def _verify(args, tps, dts, configs, given, link) -> None:
             "flydsl one-shot allreduce production dispatch",
             [test_one_shot_allreduce_dispatch(tp) for tp in tps],
         )
-        _summarize(
-            "flydsl one-shot allreduce dispatch with one rank skewed",
-            [test_one_shot_allreduce_dispatch_skewed_rank(tp) for tp in tps],
-        )
+        if args.full:
+            _summarize(
+                "flydsl one-shot allreduce dispatch with one rank skewed",
+                [test_one_shot_allreduce_dispatch_skewed_rank(tp) for tp in tps],
+            )
         _summarize(
             "flydsl one-shot allreduce first call in capture",
             [test_one_shot_allreduce_first_call_in_capture(tp) for tp in tps],
@@ -3452,10 +3577,10 @@ def _verify(args, tps, dts, configs, given, link) -> None:
         )
 
 
-def _verify_fused(tps, extended: bool) -> None:
+def _verify_fused(tps, full: bool) -> None:
     """The fused verify sweep: the host-side checks once, then every GPU case
     at each world size. The shipped instances come from the ladder file
-    (``test_one_shot_allreduce_rmsnorm_shipped``, with and without split); ``--extended``
+    (``test_one_shot_allreduce_rmsnorm_shipped``, with and without split); ``--full``
     adds the pinned split builds."""
     _summarize(
         "fused host-side checks",
@@ -3471,7 +3596,7 @@ def _verify_fused(tps, extended: bool) -> None:
                 test_one_shot_allreduce_rmsnorm_split_host_resolution(),
                 test_one_shot_allreduce_rmsnorm_split_exchange_word(),
             ]
-            if extended
+            if full
             else []
         ),
     )
@@ -3488,7 +3613,7 @@ def _verify_fused(tps, extended: bool) -> None:
             + [
                 test_one_shot_allreduce_rmsnorm_fresh_inputs(split, tp)
                 for split in FUSED_FRESH_SPLITS
-                if extended or split is None
+                if full or split is None
             ]
             + [test_one_shot_allreduce_rmsnorm_run_ahead(tp)]
             + [test_one_shot_allreduce_rmsnorm_alias(tp)]
@@ -3496,7 +3621,7 @@ def _verify_fused(tps, extended: bool) -> None:
             + [test_fused_allreduce_rmsnorm_capture_ready(tp)]
             + [test_fused_allreduce_rmsnorm_prepare_fails(tp)]
         )
-        if extended:
+        if full:
             rows += (
                 [
                     test_one_shot_allreduce_rmsnorm_split(split, h, tp)
@@ -3519,7 +3644,7 @@ def _verify_fused(tps, extended: bool) -> None:
         [
             test_fused_allreduce_rmsnorm_dispatch(tp, regime)
             for tp in tps
-            for regime in ("NONE", "INT4")
+            for regime in (("NONE", "INT4") if full else ("NONE",))
         ],
     )
 
@@ -3668,8 +3793,8 @@ def _use_1stage(tp: int, nbytes: int) -> bool:
     override = CudaCommunicator._ar_1stage_override
     if override is not None:
         return override
-    max_kb = CudaCommunicator._ar_1stage_max_kb
-    limit = max_kb if max_kb >= 0 else 128 * 7168 * 2 // tp
+    max_bytes = CudaCommunicator._ar_1stage_max_bytes
+    limit = max_bytes if max_bytes >= 0 else 128 * 7168 * 2 // tp
     return nbytes <= limit
 
 
@@ -3988,13 +4113,6 @@ def main():
         choices=(*SUPPORTED_BLOCKS, None),
     )
     parser.add_argument(
-        "--extended",
-        action="store_true",
-        help="verify: also run what production does not: the spot-check\n"
-        "configurations at each world size run, and the spot-check shapes on the\n"
-        "shipped ladder.",
-    )
-    parser.add_argument(
         "--operation",
         choices=OPERATIONS,
         default=None,
@@ -4044,19 +4162,15 @@ def main():
         if dts:
             _bench(args, tps, configs, given, link)
     else:
-        sweeps = (
-            args.full
-            or args.extended
-            or given is not None
-            or configs != [dict.fromkeys(KNOBS)]
-        )
+        sweeps = args.full or given is not None or configs != [dict.fromkeys(KNOBS)]
         if not sweeps:
             _verify_ci(args, tps, dts, link)
         else:
             if args.operation in (None, "ar"):
                 _verify(args, tps, dts, configs, given, link)
             if args.operation in (None, "ar_rmsnorm"):
-                _verify_fused(tps, args.extended)
+                _verify_fused(tps, args.full)
+    _FAILURES.extend(fab.close_rank_servers())
 
     if _FAILURES:
         raise SystemExit(

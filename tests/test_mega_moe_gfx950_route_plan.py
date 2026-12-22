@@ -5,9 +5,9 @@
 Every EP rank must take the same route for a call, so the plan's choice may
 depend only on EP-wide inputs (the plan and the call's max_tokens). The
 multi-GPU behaviour of each route (EP8 DeepSeek-V4-Pro, EP8 / EP4 / EP2 DeepSeek-V4.1-Flash)
-lives in op_tests/multigpu_tests/test_mega_moe_v2.py: --suite size for the
-pinned staged and large-input routes, --suite routes for the instance that
-serves all three.
+lives in op_tests/multigpu_tests/test_mega_moe_v2.py: --suite size for an
+instance per capacity (or the large-input route alone), --suite routes for the
+instance that serves both.
 """
 
 import pytest
@@ -19,30 +19,26 @@ install_mori_stand_in()
 import hashlib
 import types
 from dataclasses import astuple, fields, replace
+from itertools import pairwise
 
+from aiter.aot.flydsl import mega_moe as aot
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
-    FUSED_LAYOUTS,
     FUSED_QUANTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
-    MAX_MTPR_CLASS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
-    ROUTE_STAGED,
-    SMALL_M_ONLY_LAYOUTS,
-    TOKEN_BUCKETS,
-    FusedStage1Knobs,
-    FusedStage2Knobs,
-    build_mega_moe_bundle_plan,
+    Gemm1Knobs,
+    Gemm2Knobs,
     fused_layout_supported,
+    fused_limit_violation,
+    instance_bundle_plan,
     large_m_buckets,
     large_m_layout_mtpr,
     nearest_token_bucket,
-    post_norm_supported,
     select_fused_config,
-    select_mega_moe_config,
     small_m_cu_supported,
     small_m_mtprs_for,
 )
@@ -88,12 +84,11 @@ KIMI_K26_SHAPE = {
     "experts_per_rank": 48,
     "model_dim": 7168,
     "inter_dim": 2048,
+    "topk": 8,
 }
 # EP8 DeepSeek-R1 (A4W4) / DeepSeek-V3 (A8W4): 32 experts a rank, K2.6's dims and top-8, SiLU without a clamp.
-R1_V3 = dict(KIMI_K26, experts=256)
 R1_V3_SHAPE = dict(KIMI_K26_SHAPE, experts_per_rank=32)
-
-# EP8 / EP4 Muse Spark: 32 / 64 experts a rank, top-8, unclamped SwiGLU; A4W4 and the large-input kernel only.
+# EP8 / EP4 Muse Spark: 32 / 64 experts a rank, top-8, unclamped SwiGLU; its A4W4 large-input route is tuned.
 MUSE_SPARK = dict(
     V4_PRO,
     model_dim=4096,
@@ -112,116 +107,115 @@ def _muse_spark_shape(world):
         "experts_per_rank": 256 // world,
         "model_dim": 4096,
         "inter_dim": 4096,
+        "topk": 8,
     }
 
 
-MTPRS = tuple(b for b in TOKEN_BUCKETS if b >= 16)
+MTPRS = tuple(b for b in FUSED_TOKEN_BUCKETS if b >= 16)
 
 
-def _plan(mtpr, *, small=DEFAULT_SMALL_M_MTPRS, large=None):
-    return build_mega_moe_bundle_plan(
-        mtpr,
-        small_m_mtprs=small,
-        large_m=mtpr in LARGE_M_MTPRS if large is None else large,
-    )
+def _plan(mtpr, layout=V4_PRO, *, small=None):
+    """The routes of an instance of ``layout`` at capacity ``mtpr`` on 256 CUs (``small``: pinned small-input
+    capacities)."""
+    return instance_bundle_plan(mtpr, num_cu=256, small_m_mtprs=small, **layout)
 
 
-def test_m31_fused_layout():
-    """EP4 MiniMax-M3.1: fused with its SwiGLU-OAI at 7 only, both quants, no large-input route, BF16 rows on every rank."""
+@pytest.mark.parametrize("world, epr", ((4, 32), (8, 16)))
+def test_m31_fused_layout(world, epr):
+    """EP4 / EP8 MiniMax-M3.1: fused with its SwiGLU-OAI at 7, both quants, the large-input route past the
+    small-input capacities, BF16 rows on every rank."""
     m31 = dict(
-        V4_PRO, world_size=4, model_dim=6144, inter_dim=3072, experts=128, topk=4
+        V4_PRO, world_size=world, model_dim=6144, inter_dim=3072, experts=128, topk=4
     )
     m31.update(act="swigluoai", swiglu_limit=7.0)
     for quant in ("a8w4", "a4w4"):
         assert fused_layout_supported(**{**m31, "quant": quant})
-    assert not fused_layout_supported(**{**m31, "act": "silu"})
-    assert not fused_layout_supported(**{**m31, "swiglu_limit": 10.0})
-    assert not fused_layout_supported(**{**V41_FLASH_EP4, "act": "swigluoai"})
     shape = {
-        "world_size": 4,
-        "experts_per_rank": 32,
+        "world_size": world,
+        "experts_per_rank": epr,
         "model_dim": 6144,
         "inter_dim": 3072,
     }
-    assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
-    assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
-    assert not any(
-        large_m_layout_mtpr(mtpr, **shape, quant=quant)
-        for mtpr in LARGE_M_MTPRS
-        for quant in ("a8w4", "a4w4")
-    )
+    assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
-            for tokens in (1, 104, mtpr):
-                config = select_fused_config(tokens, mtpr, **shape, quant=quant)
-                assert config.fused_stage1.bf16_rows_always
-
-
-def test_bf16_wire_drops_aligned_pair_stage2():
-    """p2p_quant="none" (combine_wire="bf16") takes the plain Stage2 where "auto" tunes the FP8-only aligned pair."""
-    hits = 0
-    for epr, dim, inter, world in (
-        (48, 7168, 3072, 8),
-        (96, 5120, 2304, 4),
-        (32, 7168, 2048, 8),
-    ):
-        shape = {
-            "experts_per_rank": epr,
-            "model_dim": dim,
-            "inter_dim": inter,
-            "world_size": world,
-        }
-        for mtpr in LARGE_M_MTPRS:
-            for bucket in (b for b in TOKEN_BUCKETS if b <= mtpr):
-                auto = select_mega_moe_config(bucket, mtpr, **shape)
-                bf16 = select_mega_moe_config(bucket, mtpr, p2p_quant="none", **shape)
-                assert bf16.p2p_quant == "none" and not bf16.stage2.aligned_pair
-                hits += auto.stage2.aligned_pair
-    assert hits, "no aligned-pair config left to exercise"
+            for tokens in (b for b in (*FUSED_TOKEN_BUCKETS, 104, 384) if b <= mtpr):
+                config = select_fused_config(tokens, mtpr, **shape, topk=4, quant=quant)
+                assert config.gemm1_knobs.bf16_rows_always
+                # Uneven and idle ranks can select different buckets in the same launch.
+                assert config.gemm1_knobs.arrive == (quant == "a8w4")
 
 
 def test_fused_layout_gate():
-    assert fused_layout_supported(**V4_PRO)
-    assert fused_layout_supported(**V41_FLASH_EP4)
-    assert fused_layout_supported(**V41_FLASH_EP2)
-    assert fused_layout_supported(**V41_FLASH_EP8)
-    assert not fused_layout_supported(**{**V41_FLASH_EP2, "experts": 192})
-    # Each layout is supported whole: no mix of the shapes.
-    assert not fused_layout_supported(**{**V41_FLASH_EP4, "experts": 768})
-    assert not fused_layout_supported(**{**V41_FLASH_EP8, "experts": 768})
-    assert not fused_layout_supported(**{**V41_FLASH_EP4, "inter_dim": 3072})
-    assert not fused_layout_supported(**{**V41_FLASH_EP8, "inter_dim": 3072})
-    assert not fused_layout_supported(**{**V41_FLASH_EP8, "model_dim": 7168})
-    # A4W4 takes both fused kernels (small- and large-input) on every layout, like A8W4.
+    """The fused routes serve every layout within the kernels' hard limits (fused_limit_violation), tuned or not
+    (an untuned layout runs the default configs); a layout past one is refused with a message naming the limit.
+    """
     for layout in (V4_PRO, V41_FLASH_EP4, V41_FLASH_EP2, V41_FLASH_EP8):
-        assert fused_layout_supported(**{**layout, "quant": "a4w4"})
+        for quant in ("a8w4", "a4w4"):
+            assert fused_layout_supported(**{**layout, "quant": quant})
+    # Mixes of the tuned shapes, other world sizes, clamps, acts and top-k: untuned layouts, still fused.
     for field, value in (
-        ("arch", "gfx942"),
         ("world_size", 4),
+        ("world_size", 2),
         ("model_dim", 6144),
+        ("model_dim", 3584),
         ("inter_dim", 2048),
-        ("experts", 416),
+        ("inter_dim", 1536),
+        ("experts", 424),
+        ("experts", 2048),
         ("topk", 8),
-        ("quant", "a8w8"),
+        ("topk", 16),
         ("swiglu_limit", 0.0),
+        ("act", "situv2"),
     ):
-        assert not fused_layout_supported(**{**V4_PRO, field: value}), field
-    assert not fused_layout_supported(**V4_PRO, act="situv2")
-    assert not fused_layout_supported(**V4_PRO, fanout_masks=(3,) * 8)
+        layout = {**V4_PRO, field: value}
+        assert fused_layout_supported(**layout), field
+        assert fused_limit_violation(**layout) is None, field
+    for field, value, limit in (
+        ("arch", "gfx942", "gfx950"),
+        ("world_size", 16, "world_size=16"),
+        ("world_size", 6, "world_size=6"),
+        ("experts", 388, "experts=388"),
+        ("experts", 8 * 257, "experts=2056"),
+        ("topk", 0, "topk=0"),
+        ("topk", 17, "topk=17"),
+        ("model_dim", 7168 + 256, "model_dim=7424"),
+        ("model_dim", 8192 + 512, "model_dim=8704"),
+        ("inter_dim", 3072 + 128, "inter_dim=3200"),
+        ("quant", "a8w8", "quant='a8w8'"),
+        ("act", "gelu", "act='gelu'"),
+        ("swiglu_limit", -1.0, "swiglu_limit=-1.0"),
+    ):
+        layout = {**V4_PRO, field: value}
+        assert not fused_layout_supported(**layout), field
+        assert limit in fused_limit_violation(**layout), field
+    assert "swigluoai" in fused_limit_violation(
+        **{**V4_PRO, "act": "swigluoai", "swiglu_limit": 0.0}
+    )
+    for mtpr in (1, 2, 256, 512, *LARGE_M_MTPRS):
+        assert fused_limit_violation(**V4_PRO, mtpr=mtpr) is None, mtpr
+    for mtpr in (0, 3, 2 * LARGE_M_MTPRS[-1]):
+        assert "max_tok_per_rank" in fused_limit_violation(**V4_PRO, mtpr=mtpr), mtpr
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_fused_layout(world):
-    """Muse Spark: large-input A4W4, no SwiGLU clamp only."""
+    """Muse Spark is within the fused limits with either quant; its A4W4 large-input route alone is tuned
+    (A4W4_LARGE_M_TUNED_LAYOUTS: the GEMM1 fold_tail), A8W4 runs the default large-input configs.
+    """
     muse = dict(MUSE_SPARK, world_size=world)
     assert fused_layout_supported(**muse)
-    assert not fused_layout_supported(**dict(muse, quant="a8w4"))
-    assert not fused_layout_supported(**dict(muse, swiglu_limit=10.0))
-    for mtpr in (256, 512):
-        with pytest.raises(ValueError, match="large-input-only"):
-            select_fused_config(mtpr, mtpr, quant="a4w4", **_muse_spark_shape(world))
-    assert not fused_layout_supported(**dict(MUSE_SPARK, world_size=2))
+    assert fused_layout_supported(**dict(muse, quant="a8w4"))
+    assert not _tuned(muse)
+    shape = _muse_spark_shape(world)
+    for mtpr in LARGE_M_MTPRS:
+        assert _plan(mtpr, muse).large_m, mtpr
+        for bucket in large_m_buckets(mtpr):
+            a4w4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            a8w4 = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            folds = (a4w4.gemm1_knobs.fold_tail, a8w4.gemm1_knobs.fold_tail)
+            assert folds == (16, 0), (mtpr, bucket)
 
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
@@ -254,20 +248,16 @@ def test_muse_spark_large_m_specs(world):
             "experts_per_rank": 256 // world,
             "num_valid_max": num_valid_max,
         }
-        s2_spec, c_spec = large_m_kernel_specs(config, **kw)
-        s2 = dict(s2_spec)
-        assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
-        assert bool(s2.get("g2_skip_pad")) == (world == 4 or mtpr < 32768), mtpr
+        g2_spec, c_spec = large_m_kernel_specs(config, **kw)
+        g2 = dict(g2_spec)
+        assert g2["comb_inp_nbytes"] < 1 << 31, mtpr
+        assert bool(g2.get("g2_skip_pad")) == (world == 4 or mtpr < 32768), mtpr
         assert "post_norm" not in dict(c_spec)
-        s2_norm, c_norm = large_m_kernel_specs(
+        g2_norm, c_norm = large_m_kernel_specs(
             config, **kw, post_norm=True, post_norm_zero_centered=True
         )
-        assert s2_norm == s2_spec
+        assert g2_norm == g2_spec
         assert dict(c_norm)["post_norm"] and dict(c_norm)["post_norm_zero_centered"]
-        for knobs in ({"comb_split": 2}, {"ret_merge": 2}):
-            split = replace(config, fused_stage2=replace(config.fused_stage2, **knobs))
-            with pytest.raises(ValueError, match="post_norm excludes"):
-                large_m_kernel_specs(split, **kw, post_norm=True)
 
 
 def _w1_scale_kinds():
@@ -290,12 +280,12 @@ def _w1_scale_kinds():
     return {
         "w1 interleaved": shuffle_weight_a16w4(w, 16, True),
         "w1 a16w4 ggu": shuffle_weight_a16w4(w, 16, False),
-        "w1 staged": shuffle_weight(w, (16, 16)),
+        "w1 16x16": shuffle_weight(w, (16, 16)),
         "w1 untagged": w.clone(),
         "scale interleaved": shuffle_scale_a16w4(s, 2, True),
         "scale gate_up=False": shuffle_scale_a16w4(s, 2, False),
-        "scale staged": shuffle_scale(s),
-        "w1 staged .data": data(shuffle_weight(w, (16, 16))),
+        "scale 16x16": shuffle_scale(s),
+        "w1 16x16 .data": data(shuffle_weight(w, (16, 16))),
         "scale interleaved .data": data(shuffle_scale_a16w4(s, 2, True)),
     }
 
@@ -305,16 +295,17 @@ def _w1_scale_kinds():
     [
         # "interleaved" (the default): what every caller passes, tagged or not.
         (False, "w1 interleaved", "scale interleaved", None),
-        (False, "w1 untagged", "scale staged", None),
-        (False, "w1 staged", "scale interleaved", "w1 is separated"),
+        (False, "w1 untagged", "scale 16x16", None),
+        (False, "w1 16x16", "scale interleaved", "w1 is separated"),
         (False, "w1 a16w4 ggu", "scale interleaved", "w1 is separated"),
         (False, "w1 interleaved", "scale gate_up=False", "w1_scale must be"),
-        # "separated" (the staged MoE's W1): contradicting tags are refused; absent tags are taken as declared.
-        (True, "w1 staged", "scale interleaved", None),
+        # "separated" (AITER's 16x16 shuffle_weight W1): contradicting tags are refused; absent tags are taken as
+        # declared.
+        (True, "w1 16x16", "scale interleaved", None),
         (True, "w1 interleaved", "scale interleaved", "w1 is interleaved"),
-        (True, "w1 staged .data", "scale interleaved .data", None),
-        (True, "w1 untagged", "scale staged", None),
-        (True, "w1 staged", "scale gate_up=False", "w1_scale must be"),
+        (True, "w1 16x16 .data", "scale interleaved .data", None),
+        (True, "w1 untagged", "scale 16x16", None),
+        (True, "w1 16x16", "scale gate_up=False", "w1_scale must be"),
     ],
 )
 def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match):
@@ -332,36 +323,27 @@ def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match
 
 
 def test_skip_pad_fits_ascale_lds():
-    """Every large-input config with g2_skip_pad, on every fused layout, quant, capacity and
-    bucket, keeps one claim byte a GEMM2 m-block after 32 bytes of the A-scale LDS bytes
-    (asserted where the kernel compiles): SBM rows, plus the GEMM1 fold_tail's short rows, of
-    model_dim / 32 bytes."""
+    """Every large-input config with g2_skip_pad, on every tuned layout, quant, capacity and
+    bucket, keeps its class bytes after 32 bytes of the A-scale LDS bytes (asserted where the
+    kernel compiles): one a GEMM2 m-block, or an m-tile with ungated g2_u128, in SBM rows, plus
+    the GEMM1 fold_tail's short rows, of model_dim / 32 bytes."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        A4W4_LARGE_M_TUNED_LAYOUTS,
+        TUNED_LAYOUTS,
+    )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
 
     checked = 0
-    for world, model_dim, inter_dim, experts, topk in sorted(FUSED_LAYOUTS):
+    layouts = sorted(TUNED_LAYOUTS | A4W4_LARGE_M_TUNED_LAYOUTS)
+    for world, model_dim, inter_dim, experts, topk in layouts:
         epr = experts // world
         shape = {"world_size": world, "model_dim": model_dim, "inter_dim": inter_dim}
         for quant in FUSED_QUANTS:
-            if not any(
-                fused_layout_supported(
-                    arch=V4_PRO["arch"],
-                    experts=experts,
-                    topk=topk,
-                    quant=quant,
-                    swiglu_limit=limit,
-                    **shape,
-                )
-                for limit in (0.0, 10.0)
-            ):
-                continue
             for mtpr in LARGE_M_MTPRS:
-                if not large_m_layout_mtpr(
-                    mtpr, experts_per_rank=epr, quant=quant, **shape
-                ):
+                if not large_m_layout_mtpr(mtpr, experts_per_rank=epr, **shape):
                     continue
                 num_valid_max = LargeMRuntime.payload_capacity(
                     experts=experts,
@@ -372,9 +354,14 @@ def test_skip_pad_fits_ascale_lds():
                 )[0]
                 for bucket in large_m_buckets(mtpr):
                     config = select_fused_config(
-                        bucket, mtpr, experts_per_rank=epr, quant=quant, **shape
+                        bucket,
+                        mtpr,
+                        experts_per_rank=epr,
+                        topk=topk,
+                        quant=quant,
+                        **shape,
                     )
-                    s2_spec, _ = large_m_kernel_specs(
+                    g2_spec, _ = large_m_kernel_specs(
                         config,
                         model_dim=model_dim,
                         inter_dim=inter_dim,
@@ -384,13 +371,17 @@ def test_skip_pad_fits_ascale_lds():
                         experts_per_rank=epr,
                         num_valid_max=num_valid_max,
                     )
-                    s2 = dict(s2_spec)
-                    if not s2.get("g2_skip_pad"):
+                    g2 = dict(g2_spec)
+                    if not g2.get("g2_skip_pad"):
                         continue
-                    rows = s2["SBM"] + (
-                        s2["g1_short_rows"] if s2.get("g1_fold_tail") else 0
+                    u128 = g2.get("g2_u128")
+                    gated = bool(u128) and u128[0] == 2 and bool(u128[3])
+                    blocks = g2["max_g2_m_blocks"]
+                    class_bytes = -(-blocks // 2) if u128 and not gated else blocks
+                    rows = g2["SBM"] + (
+                        g2["g1_short_rows"] if g2.get("g1_fold_tail") else 0
                     )
-                    assert 32 + s2["max_g2_m_blocks"] <= rows * model_dim // 32, (
+                    assert 32 + class_bytes <= rows * model_dim // 32, (
                         world,
                         epr,
                         model_dim,
@@ -402,7 +393,7 @@ def test_skip_pad_fits_ascale_lds():
     assert checked
 
 
-# DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts the fused routes serve.
+# DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts of ATOM's profiles.
 V41_FLASH_REDUNDANT = {8: (8, 16, 32), 4: (8, 16, 32, 64), 2: (8, 16, 32)}
 _V41_FLASH = {
     8: (V41_FLASH_EP8, V41_FLASH_EP8_SHAPE),
@@ -415,30 +406,46 @@ def _v41_flash_shape(world, redundant):
     return dict(_V41_FLASH[world][1], experts_per_rank=(384 + redundant) // world)
 
 
-@pytest.mark.parametrize("world", (8, 4, 2))
-def test_v41_flash_redundant_experts(world):
-    """384 + R experts take the fused routes for the served R only, with the R=0 layout's configs."""
+@pytest.mark.parametrize(
+    "world, net", ((8, "v41"), (4, "v41"), (2, "v41"), (8, "v4_pro"))
+)
+def test_redundant_experts(world, net):
+    """V4.1-Flash / EP8 V4-Pro with 384 + R experts take the fused routes for every R the world size divides, the
+    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs.
+    """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
+        TUNED_LAYOUTS,
+        V4_PRO_FUSED_REDUNDANT,
+        fused_base_layout,
         v41_flash_base_layout,
     )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
         _use_direct_fixed_slot,
     )
 
-    layout, base = _V41_FLASH[world]
-    served = {0, *V41_FLASH_REDUNDANT[world]}
+    if net == "v41":
+        (layout, base), served = _V41_FLASH[world], set(range(0, 65, world))
+        # V4-Pro EP8 epr52 (its own EPLB profile, 416 experts like V4.1-Flash R=32) is not in the family.
+        assert v41_flash_base_layout(8, 52, 7168, 3072) is None
+    else:
+        layout, base = V4_PRO, _ROUTED_LAYOUTS["v4_pro_ep8"]
+        served = set(V4_PRO_FUSED_REDUNDANT)
+    layout_dims = (layout["model_dim"], layout["inter_dim"])
     for redundant in range(-8, 80):
         for quant in FUSED_QUANTS:
             kwargs = {**layout, "experts": 384 + redundant, "quant": quant}
             supported = fused_layout_supported(**kwargs)
-            assert supported == (redundant in served), (redundant, quant)
-    # V4-Pro EP8 epr52 (its own EPLB profile, 416 experts like V4.1-Flash R=32) is not in the family.
-    assert v41_flash_base_layout(8, 52, 7168, 3072) is None
+            assert supported == ((384 + redundant) % world == 0), (redundant, quant)
+            tuned = (world, *layout_dims, 384 + redundant, 6) in TUNED_LAYOUTS
+            assert tuned == (redundant in served), (redundant, quant)
     for redundant in served - {0}:
-        shape = _v41_flash_shape(world, redundant)
-        epr = shape["experts_per_rank"]
-        assert _use_direct_fixed_slot(world, epr, 512, world * 512, 64)
+        epr = (384 + redundant) // world
+        shape = dict(base, experts_per_rank=epr)
+        if net == "v41":
+            assert _use_direct_fixed_slot(world, epr, 512, world * 512, 64)
+        else:
+            assert fused_base_layout(8, epr, 7168, 3072) == (8, 48, 7168, 3072)
         for mtpr in (128, 256, 512, *LARGE_M_MTPRS):
             for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
                 for quant in FUSED_QUANTS:
@@ -447,8 +454,8 @@ def test_v41_flash_redundant_experts(world):
                         bucket, mtpr, quant=quant, **base
                     ), (redundant, mtpr, bucket, quant)
                     # The large-input plan's waves each take at most 64 of the (now more) local experts.
-                    if config.fused_stage1.bucket_pairs:
-                        assert -(-epr // (config.stage1.num_waves - 1)) <= 64
+                    if config.gemm1_knobs.bucket_pairs:
+                        assert -(-epr // (config.gemm1.num_waves - 1)) <= 64
 
 
 def test_small_m_capacities_pruned_to_reachable():
@@ -463,29 +470,6 @@ def test_small_m_capacities_pruned_to_reachable():
         small_m_mtprs_for(8192, (384,))
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_route_for_every_max_tokens(mtpr):
-    plan = _plan(mtpr)
-    small = plan.small_m_mtprs
-    for max_tokens in sorted(
-        {0, 1, 2, 3, 255, 256, 257, 511, 512, 513, 1023, 1024, mtpr - 1, mtpr}
-    ):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if small and max_tokens <= small[-1]:
-            assert route == ROUTE_SMALL_M
-            assert capacity == min(m for m in small if m >= max_tokens)
-        elif plan.large_m:
-            assert (route, capacity) == (ROUTE_LARGE_M, mtpr)
-        else:
-            assert (route, capacity) == (ROUTE_STAGED, mtpr)
-    with pytest.raises(ValueError):
-        plan.route_for(mtpr + 1)
-    with pytest.raises(ValueError):
-        plan.route_for(-1)
-
-
 def test_small_route_max_tokens():
     """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -494,18 +478,10 @@ def test_small_route_max_tokens():
     )
 
     assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
-    world, epr, model_dim, inter_dim = V41_FLASH_EP8_LAYOUT
-    shape = {
-        "world_size": world,
-        "experts_per_rank": epr,
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-    }
+    assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
-    def plan(mtpr, large=True, **kw):
-        return build_mega_moe_bundle_plan(
-            mtpr, small_m_mtprs=DEFAULT_SMALL_M_MTPRS, large_m=large, **{**shape, **kw}
-        )
+    def plan(mtpr, epr=48):
+        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr))
 
     flash = plan(1024)
     assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
@@ -515,10 +491,10 @@ def test_small_route_max_tokens():
     # Other capacities, other layouts and an instance without the large-input kernel keep 512.
     assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
     for epr in (49, 50, 52):
-        eplb = plan(1024, experts_per_rank=epr)
+        eplb = plan(1024, epr)
         assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
         assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert plan(1024, large=False).route_for(512) == (ROUTE_SMALL_M, 512)
+    assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
 
 
@@ -526,29 +502,28 @@ def test_route_exclusions():
     plan = _plan(8192)
     assert plan.route_for(100) == (ROUTE_SMALL_M, 256)
     # A call the small-input route cannot take goes to the large-input route, whatever its rows.
-    assert plan.route_for(100, small_m=False) == (ROUTE_LARGE_M, 8192)
-    assert plan.route_for(0, small_m=False) == (ROUTE_LARGE_M, 8192)
     assert _plan(8192, small=(256,)).route_for(300) == (ROUTE_LARGE_M, 8192)
     assert _plan(8192, small=()).route_for(1) == (ROUTE_LARGE_M, 8192)
     assert plan.route_for(4096) == (ROUTE_LARGE_M, 8192)
-    # MegaMoEV2 itself takes the staged route when a call passes no max_tokens.
     assert plan.route_for(plan.mtpr) == (ROUTE_LARGE_M, 8192)
-    staged_only = _plan(8192, small=(), large=False)
-    assert all(
-        staged_only.route_for(t) == (ROUTE_STAGED, 8192) for t in (0, 1, 512, 8192)
-    )
+    # Small-input capacities that end below the capacity: the large-input kernel takes the rest at its first
+    # capacity.
+    short = _plan(512, small=(256,))
+    assert short.large_m_mtpr == LARGE_M_MTPRS[0]
+    assert short.route_for(256) == (ROUTE_SMALL_M, 256)
+    assert short.route_for(300) == (ROUTE_LARGE_M, LARGE_M_MTPRS[0])
 
 
 def _no_fresh(config):
     """The config without the knobs set per measured bucket (unit_fresh; epi_lean bit 4 and epi_vec)."""
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             unit_fresh=False,
-            epi_lean=config.fused_stage1.epi_lean & ~16,
+            epi_lean=config.gemm1_knobs.epi_lean & ~16,
         ),
-        fused_stage2=replace(config.fused_stage2, unit_fresh=False, epi_vec=False),
+        gemm2_knobs=replace(config.gemm2_knobs, unit_fresh=False, epi_vec=False),
     )
 
 
@@ -566,30 +541,39 @@ def test_unit_fresh_buckets(layout, quant):
                 "v41_flash_ep4": bucket == 4096,
                 "v41_flash_ep2": bucket in (4096, 16384),
             }[layout]
-            assert config.fused_stage1.unit_fresh == fresh, (mtpr, bucket)
-            assert config.fused_stage2.unit_fresh == fresh, (mtpr, bucket)
+            assert config.gemm1_knobs.unit_fresh == fresh, (mtpr, bucket)
+            assert config.gemm2_knobs.unit_fresh == fresh, (mtpr, bucket)
             tight = bucket <= 1024 and layout == "v41_flash_ep8"
-            assert config.fused_stage2.epi_vec == tight, (mtpr, bucket)
-            assert bool(config.fused_stage1.epi_lean & 16) == tight, (mtpr, bucket)
+            assert config.gemm2_knobs.epi_vec == tight, (mtpr, bucket)
+            assert bool(config.gemm1_knobs.epi_lean & 16) == tight, (mtpr, bucket)
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
     "layout",
-    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
+    (
+        "v4_pro_ep8",
+        "v41_flash_ep8",
+        "v41_flash_ep4",
+        "v41_flash_ep2",
+        "r1_v3_ep8",
+        "kimi_k3_ep8",
+    ),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
-    the symmetric heap.
+    the symmetric heap. EP8 Kimi-K3 (both quants) takes _tune_ep8_h7168_large with xcd_n2 (A4W4 also khalf_pipe);
+    at 32768 it runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime
+    knobs; the digests pin the rest).
     """
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
-            if mtpr == MAX_MTPR_CLASS:
-                assert config.fused_stage1.dedup_rows, bucket
+            if mtpr == LARGE_M_MTPRS[-1]:
+                assert config.gemm1_knobs.dedup_rows, bucket
             tuned = min(bucket, 16384)
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             decode = layout == "v41_flash_ep8" and bucket <= 1024
@@ -598,12 +582,12 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 # Decode buckets take the A4W4 tune, with epi_lean bit 3 and ordered senders.
                 a4w4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
                 senders = max(48, mtpr // 64) if mtpr <= 4096 else 0
-                assert config.fused_stage1.epi_lean == a4w4.fused_stage1.epi_lean | 8
+                assert config.gemm1_knobs.epi_lean == a4w4.gemm1_knobs.epi_lean | 8
                 assert config == replace(
                     a4w4,
-                    fused_stage1=replace(
-                        a4w4.fused_stage1,
-                        epi_lean=config.fused_stage1.epi_lean,
+                    gemm1_knobs=replace(
+                        a4w4.gemm1_knobs,
+                        epi_lean=config.gemm1_knobs.epi_lean,
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
                         shared_fused=(
@@ -625,10 +609,10 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     ),
                     # ... and its early workgroups leave GEMM1 after 5/16 of it at every capacity, on the base
                     # schedule at its end (the A4W4 capacity of 1024 leaves earlier there).
-                    fused_stage2=replace(
-                        a4w4.fused_stage2,
+                    gemm2_knobs=replace(
+                        a4w4.gemm2_knobs,
                         early_p=5,
-                        early_p_base=reference.fused_stage2.early_p_base,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -638,8 +622,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 senders = max(40, mtpr // 64) if mtpr <= 4096 else 0
                 assert config == replace(
                     small,
-                    fused_stage1=replace(
-                        small.fused_stage1,
+                    gemm1_knobs=replace(
+                        small.gemm1_knobs,
                         free_launch=False,
                         early_counts=False,
                         fast_gate=False,
@@ -650,28 +634,28 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         order_tokens_sh=0,
                         order_tokens_max=0,
                     ),
-                    fused_stage2=replace(
-                        small.fused_stage2,
+                    gemm2_knobs=replace(
+                        small.gemm2_knobs,
                         comb_tok_wait=False,
                         comb_split=2,
                         early_p=5,
-                        early_p_base=reference.fused_stage2.early_p_base,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
                     ),
                 ), (mtpr, bucket)
                 continue
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a4w4":
                 reference = replace(
                     reference,
-                    fused_stage1=replace(
-                        reference.fused_stage1,
+                    gemm1_knobs=replace(
+                        reference.gemm1_knobs,
                         exact_chunks=False,
                         shared_fused=(),
                         presend_order=(),
                         unit_fresh=False,
                         claim_under=0,
                     ),
-                    fused_stage2=replace(
-                        reference.fused_stage2,
+                    gemm2_knobs=replace(
+                        reference.gemm2_knobs,
                         comb_split=1,
                         unit128=0,
                         unit128_a_look=0,
@@ -680,24 +664,27 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         early_p=7,
                     ),
                 )
-                # The 1024 capacity: per-token combine, no handshake or count round.
-                assert config.fused_stage1.presend_order == (40, 2, 8)
+                # The smallest capacity alone starts its combine per token (its own payload is MiBs there), with
+                # two waves a token, and launches without the handshake and the count round; a rank on the skewed
+                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier, and its rows leave
+                # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
+                # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
+                assert config.gemm1_knobs.presend_order == (40, 2, 8)
                 # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
                 assert (
-                    config.fused_stage2.early_p == config.fused_stage2.early_p_base == 4
+                    config.gemm2_knobs.early_p == config.gemm2_knobs.early_p_base == 4
                 )
-                assert config.fused_stage2.comb_tok_wait
-                assert not reference.fused_stage2.comb_tok_wait
-                assert config.fused_stage1.free_launch
-                assert not reference.fused_stage1.free_launch
+                assert config.gemm2_knobs.comb_tok_wait
+                assert not reference.gemm2_knobs.comb_tok_wait
+                assert config.gemm1_knobs.free_launch
+                assert not reference.gemm1_knobs.free_launch
                 assert (
-                    config.fused_stage1.fast_gate
-                    and not reference.fused_stage1.fast_gate
+                    config.gemm1_knobs.fast_gate and not reference.gemm1_knobs.fast_gate
                 )
                 config = replace(
                     config,
-                    fused_stage1=replace(
-                        config.fused_stage1,
+                    gemm1_knobs=replace(
+                        config.gemm1_knobs,
                         fast_gate=False,
                         free_launch=False,
                         early_counts=False,
@@ -711,36 +698,45 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit_fresh=False,
                         claim_under=0,
                     ),
-                    fused_stage2=replace(
-                        config.fused_stage2,
+                    gemm2_knobs=replace(
+                        config.gemm2_knobs,
                         comb_tok_wait=False,
                         comb_split=1,
                         unit128=0,
                         unit128_a_look=0,
                         unit128_gate=False,
                         unit_fresh=False,
-                        early_p=reference.fused_stage2.early_p,
-                        early_p_base=reference.fused_stage2.early_p_base,
+                        early_p=reference.gemm2_knobs.early_p,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
                     ),
                 )
-            if layout == "v41_flash_ep2" and bucket == MAX_MTPR_CLASS:
+            if layout == "v41_flash_ep2" and bucket == LARGE_M_MTPRS[-1]:
                 # EP2's 32768-token bucket has its own in-kernel shared expert plan (A4W4: the dense launches).
-                plan = config.fused_stage1.shared_fused
-                assert plan != reference.fused_stage1.shared_fused
+                plan = config.gemm1_knobs.shared_fused
+                assert plan != reference.gemm1_knobs.shared_fused
                 assert bool(plan) == (quant == "a8w4")
                 config = replace(
                     config,
-                    fused_stage1=replace(
-                        config.fused_stage1,
-                        shared_fused=reference.fused_stage1.shared_fused,
-                        shared_kernel_16ths=reference.fused_stage1.shared_kernel_16ths,
+                    gemm1_knobs=replace(
+                        config.gemm1_knobs,
+                        shared_fused=reference.gemm1_knobs.shared_fused,
+                        shared_kernel_16ths=reference.gemm1_knobs.shared_kernel_16ths,
                     ),
                 )
+            if layout == "kimi_k3_ep8":
+                k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+                assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
+                assert k1.khalf_pipe == (quant == "a4w4")
+                if mtpr == LARGE_M_MTPRS[-1]:
+                    assert not k2.skip_pad and not k2.unit128, bucket
+                    config = replace(config, gemm2_knobs=reference.gemm2_knobs)
+                else:
+                    assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
             assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
         select_fused_config(
-            2 * MAX_MTPR_CLASS, 2 * MAX_MTPR_CLASS, quant=quant, **shape
+            2 * LARGE_M_MTPRS[-1], 2 * LARGE_M_MTPRS[-1], quant=quant, **shape
         )
 
 
@@ -767,33 +763,9 @@ def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
                 ), (mtpr, tokens)
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_ep4_route_for_every_max_tokens(mtpr):
-    """EP4 V4.1-Flash: small-input up to 512 rows a rank, large-input beyond at every large capacity."""
-    plan = build_mega_moe_bundle_plan(
-        mtpr,
-        experts_per_rank=96,
-        model_dim=5120,
-        inter_dim=2304,
-        world_size=4,
-        small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
-        large_m=mtpr in LARGE_M_MTPRS,
-    )
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 768, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= plan.small_m_mtprs[-1]:
-            assert route == ROUTE_SMALL_M, max_tokens
-        elif plan.large_m:
-            assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
-        else:
-            assert (route, capacity) == (ROUTE_STAGED, mtpr), max_tokens
-
-
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32")
+    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32", "k3")
 )
 def test_large_m_buffers_fit_32bit_offsets(layout, quant):
     """Every large-input capacity keeps its buffer-resource views inside 32-bit offsets and its encodings in
@@ -813,7 +785,10 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         "ep8r32": (8, 52, 5120, 2304),
         "ep4r64": (4, 112, 5120, 2304),
         "ep2r32": (2, 208, 5120, 2304),
+        # EP8 Kimi-K3, top-16.
+        "k3": (8, 112, 3584, 3072),
     }[layout]
+    topk = 16 if layout == "k3" else 6
     a_dtype = "fp4" if quant == "a4w4" else "fp8"
     # Packed FP4 payload rows hold two values a byte.
     row_bytes = model_dim // 2 if a_dtype == "fp4" else model_dim
@@ -833,37 +808,40 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 experts=world_size * epr,
-                topk=6,
+                topk=topk,
                 max_tok_per_rank=mtpr,
                 a_dtype=a_dtype,
             )
         )
         assert payload_row_bytes == row_bytes, (layout, mtpr)
         # dedup_rows writes and GEMM1 reads payload rows [0, world_size * mtpr) only: one row a source token.
-        if config.fused_stage1.dedup_rows:
+        if config.gemm1_knobs.dedup_rows:
             assert payload_rows == world_size * mtpr + 1, (layout, mtpr)
             assert world_size * mtpr * row_bytes < 1 << 31, (layout, mtpr)
         else:
             assert payload_rows == num_valid_max, (layout, mtpr)
-        s2_spec, _ = large_m_kernel_specs(
+        g2_spec, _ = large_m_kernel_specs(
             config,
             model_dim=model_dim,
             inter_dim=inter_dim,
-            topk=6,
+            topk=topk,
             npes=world_size,
             mtpr=mtpr,
             experts_per_rank=epr,
             num_valid_max=num_valid_max,
         )
-        spec = dict(s2_spec)
+        spec = dict(g2_spec)
         assert spec["comb_inp_nbytes"] < 1 << 31, (layout, mtpr)
+        if layout == "k3" and mtpr == LARGE_M_MTPRS[-1]:
+            # The closest to the ABI of any layout (derive_gemm2_unit_constants).
+            assert spec["comb_inp_nbytes"] == 1_946_157_056
         assert world_size * mtpr <= 1 << 24, (layout, mtpr)
-        k1, k2 = config.fused_stage1, config.fused_stage2
+        k1, k2 = config.gemm1_knobs, config.gemm2_knobs
         if k1.tag_counts:
             assert mtpr < 1 << 16
         scale_cols = (inter_dim // 32 + 7) // 8 * 8
         assert num_valid_max * scale_cols + 8192 < 1 << 31, (layout, mtpr)
-        assert config.stage1.use_tile_resource or num_valid_max * inter_dim < 1 << 31
+        assert config.gemm1.use_tile_resource or num_valid_max * inter_dim < 1 << 31
         if k1.bucket_pairs:
             assert world_size * epr * mtpr * 4 < 1 << 31, (layout, mtpr)
         if k2.scale_stage:
@@ -872,44 +850,22 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
             )
             assert nbytes < 1 << 31, (layout, mtpr)
         if k2.skip_pad:
-            # GEMM2's claim-outcome bytes (one an m-block) fit in the A-scale LDS; m-blocks grow with the experts.
+            # GEMM2's claim-outcome bytes (one a claimed m-block, an m-tile with ungated 128-row units: the
+            # kernel's G2_CLASS_N) fit in the A-scale LDS; m-blocks grow with the experts.
             short_rows = spec.get("g1_short_rows", 0) if spec.get("g1_fold_tail") else 0
-            scale_bytes = (config.stage1.sort_block_m + short_rows) * (model_dim // 32)
-            assert 32 + spec["max_g2_m_blocks"] <= scale_bytes, (layout, mtpr)
-
-
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_v41ep8_route_for_every_max_tokens(mtpr):
-    """EP8 V4.1-Flash: small-input up to 512 rows a rank (408 at capacity 1024), large-input beyond at every large
-    capacity."""
-    plan = build_mega_moe_bundle_plan(
-        mtpr,
-        experts_per_rank=48,
-        model_dim=5120,
-        inter_dim=2304,
-        world_size=8,
-        small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
-        large_m=mtpr in LARGE_M_MTPRS,
-    )
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 768, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= min(plan.small_m_mtprs[-1], plan.small_m_max_tokens):
-            assert route == ROUTE_SMALL_M, max_tokens
-        elif plan.large_m:
-            assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
-        else:
-            assert (route, capacity) == (ROUTE_STAGED, mtpr), max_tokens
+            scale_bytes = (config.gemm1.sort_block_m + short_rows) * (model_dim // 32)
+            u128 = spec.get("g2_u128")
+            class_n = spec["max_g2_m_blocks"]
+            if u128 and not (int(u128[0]) == 2 and bool(u128[3])):
+                class_n = -(-class_n // 2)
+            assert 32 + class_n <= scale_bytes, (layout, mtpr)
 
 
 def test_large_m_capacity_validated():
+    """The large-input kernel runs at a LARGE_M_MTPRS capacity: the instance's, else its first one."""
     for mtpr in MTPRS:
-        if mtpr in LARGE_M_MTPRS:
-            assert _plan(mtpr).large_m
-        else:
-            with pytest.raises(ValueError):
-                _plan(mtpr, large=True)
+        large = mtpr if mtpr in LARGE_M_MTPRS else LARGE_M_MTPRS[0]
+        assert _plan(mtpr, small=()).large_m_mtpr == large, mtpr
 
 
 # Every EP8 V4-Pro A8W4 fused launch config (the untuned small-input configs and
@@ -949,7 +905,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "5467b3295abc920a9fa0ad48950d9de80cb45f0ed949f74fb75dff10a33eabcd"
+_FUSED_DIGEST = "4f1c26b105fad750ac1d5148eda3e4532b1748a3a0419aa8414173ae6e3b33b5"
 
 
 def test_fused_configs_unchanged():
@@ -957,51 +913,34 @@ def test_fused_configs_unchanged():
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         table[(mtpr, tokens)] = (
-            astuple(config.stage1),
-            astuple(config.stage2),
+            astuple(config.gemm1),
+            astuple(config.gemm2),
             config.p2p_quant,
         )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _FUSED_DIGEST, table
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_no_hint_takes_staged(mtpr):
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    moe = object.__new__(MegaMoEV2)  # _route needs only the plan and the capacity
-    moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr)
-    for rows in sorted({0, 1, min(128, mtpr), mtpr}):
-        assert moe._route(rows, None) == (ROUTE_STAGED, mtpr)
-        assert moe._route(rows, None, small_m=False) == (ROUTE_STAGED, mtpr)
-
-
 def test_max_tokens_is_the_route_switch():
-    """A call of a routed instance without max_tokens keeps main's staged route; with it, the fused route of route_for."""
+    """forward() requires max_tokens, the call's rows on its largest EP rank; it picks the fused route of route_for
+    and must cover this rank's rows within the capacity."""
+    import inspect
+
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-    moe = object.__new__(MegaMoEV2)
+    param = inspect.signature(MegaMoEV2.forward).parameters["max_tokens"]
+    assert param.kind is param.KEYWORD_ONLY and param.default is param.empty
+    moe = object.__new__(MegaMoEV2)  # _route needs only the plan and the capacity
     moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
-    assert moe._route(7, None) == (ROUTE_STAGED, 8192)
-    assert moe._route(7, None, small_m=False) == (ROUTE_STAGED, 8192)
     assert moe._route(7, 300) == (ROUTE_SMALL_M, 512)
-    assert moe._route(7, 300, small_m=False) == (ROUTE_LARGE_M, 8192)
+    assert moe._route(0, 0) == (ROUTE_SMALL_M, 256)
     assert moe._route(4096, 4096) == (ROUTE_LARGE_M, 8192)
+    for rows, max_tokens in ((8, 7), (1, 8193)):
+        with pytest.raises(ValueError, match="max_tokens"):
+            moe._route(rows, max_tokens)
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_staged_m_tile_follows_rank_rows(mtpr):
-    """On the staged route m_tile() is the sort_block_m of the config of the rank's rows (an idle rank's: 1 row)."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    moe = object.__new__(MegaMoEV2)
-    moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr, small=(), large=False)
-    for rows in sorted({0, 1, 3, min(48, mtpr), mtpr}):
-        expected = select_mega_moe_config(max(rows, 1), mtpr).stage1.sort_block_m
-        assert moe.m_tile(mtpr, rows) == expected, rows
-
-
-def test_ep8_h7168_fused_configs():
+def test_ep8_h7168_fused_configs(monkeypatch):
     """EP8 V4-Pro A8W4 and Kimi-K2.6 small-input kernels take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime), with their own tables; at every capacity their large-input kernels take one
@@ -1009,29 +948,27 @@ def test_ep8_h7168_fused_configs():
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
-    k26_table = cfg._K26_EP8_SMALL_KNOBS
+    # Without K2.6's own table (test_ep8_h7168_small_m_bucket_knobs covers it); the finally below clears the cache.
+    monkeypatch.setattr(cfg, "_K26_EP8_SMALL_KNOBS", {})
+    cfg._fused_config.cache_clear()
+    k26_cases = {
+        (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+        for mtpr, tokens in _FUSED_CASES
+    }
     table = cfg._V41_FLASH_EP8_SMALL_KNOBS
     decode = (
         cfg._tune_v41_flash_ep8_a8w4_small,
         cfg._tune_v41_flash_ep8_small_256_of_512,
         cfg._tune_v41_flash_ep8_small_512,
     )
-    # Without K2.6's own table (test_kimi_k26_small_m_bucket_knobs covers it).
-    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
+    cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
     cfg._fused_config.cache_clear()
     try:
-        k26_cases = {
-            (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
-            for mtpr, tokens in _FUSED_CASES
-        }
-        cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
-        cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
-        cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
-        cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
-        cfg._fused_config.cache_clear()
         _check_ep8_h7168_fused_configs(k26_cases)
     finally:
-        cfg._K26_EP8_SMALL_KNOBS = k26_table
         cfg._V41_FLASH_EP8_SMALL_KNOBS = table
         (
             cfg._tune_v41_flash_ep8_a8w4_small,
@@ -1075,8 +1012,8 @@ def test_ep8_h7168_small_m_bucket_knobs(name, shape, quant):
                 "tok_done",
                 "bf16_head_tokens",
             ):
-                assert getattr(config.fused_stage1, field) == getattr(
-                    plain.fused_stage1, field
+                assert getattr(config.gemm1_knobs, field) == getattr(
+                    plain.gemm1_knobs, field
                 ), (mtpr, b, field)
     finally:
         setattr(cfg, name, table)
@@ -1088,38 +1025,45 @@ def _check_ep8_h7168_fused_configs(k26_cases):
 
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
-        knobs = (config.fused_stage1, config.fused_stage2)
+        knobs = (config.gemm1_knobs, config.gemm2_knobs)
         k26 = k26_cases[(mtpr, tokens)]
         assert k26 == select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
             v4 = cfg._with_v4_pro_a8w4_gemm_pipe(k26)
-            assert knobs == (v4.fused_stage1, v4.fused_stage2), (mtpr, tokens)
-            assert config.fused_stage1.dedup_rows, (mtpr, tokens)
+            assert knobs == (v4.gemm1_knobs, v4.gemm2_knobs), (mtpr, tokens)
+            assert config.gemm1_knobs.dedup_rows, (mtpr, tokens)
         else:
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
-            assert (k26.fused_stage1, k26.fused_stage2) == (
-                flash.fused_stage1,
-                flash.fused_stage2,
+            assert (k26.gemm1_knobs, k26.gemm2_knobs) == (
+                flash.gemm1_knobs,
+                flash.gemm2_knobs,
             ), (mtpr, tokens)
             bucket = nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)
             table = cfg._V4_PRO_EP8_SMALL_KNOBS.get(bucket, {})
             assert knobs == (
-                replace(flash.fused_stage1, **table.get("fused_stage1", {})),
-                replace(flash.fused_stage2, **table.get("fused_stage2", {})),
+                replace(flash.gemm1_knobs, **table.get("gemm1_knobs", {})),
+                replace(flash.gemm2_knobs, **table.get("gemm2_knobs", {})),
             ), (mtpr, tokens)
 
 
+def _tuned(net):
+    """Whether the layout of ``net`` (V4_PRO's keys) has a tune (TUNED_LAYOUTS)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import TUNED_LAYOUTS
+
+    keys = ("world_size", "model_dim", "inter_dim", "experts", "topk")
+    return tuple(net[k] for k in keys) in TUNED_LAYOUTS
+
+
 def test_kimi_k26_fused_layout():
-    """EP8 Kimi-K2.6 takes the fused routes with A8W4 and no SwiGLU clamp only."""
+    """EP8 Kimi-K2.6 takes the fused routes on its tune with both quants, whatever its SwiGLU clamp."""
     assert fused_layout_supported(**KIMI_K26)
-    assert not fused_layout_supported(**dict(KIMI_K26, quant="a4w4"))
-    assert not fused_layout_supported(**dict(KIMI_K26, swiglu_limit=10.0))
-    assert not fused_layout_supported(**dict(V4_PRO, swiglu_limit=0.0))
+    assert fused_layout_supported(**dict(KIMI_K26, quant="a4w4"))
+    assert _tuned(KIMI_K26) and _tuned(dict(KIMI_K26, swiglu_limit=10.0))
 
 
 def test_kimi_k26_large_m_capacities():
     """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there,
-    MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad keeps one class byte an m-tile, which fits at top-8.
+    32768 included: with unit128 GEMM2 skip_pad keeps one class byte an m-tile, which fits at top-8.
     """
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
@@ -1127,11 +1071,87 @@ def test_kimi_k26_large_m_capacities():
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant="a8w4", **KIMI_K26_SHAPE
             )
-            if mtpr == MAX_MTPR_CLASS:
-                assert config.fused_stage1.dedup_rows, bucket
-            k2 = config.fused_stage2
+            if mtpr == LARGE_M_MTPRS[-1]:
+                assert config.gemm1_knobs.dedup_rows, bucket
+            k2 = config.gemm2_knobs
             assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             assert config == tuned, (mtpr, bucket)
+
+
+# EP8 / EP4 GLM-5.2 (256 experts, top-8, SiLU without a clamp) on the EP8 Kimi-K2.6 tune, and EP8
+# V4-Pro with its shared expert fused (392 experts, top-7) on the EP8 V4-Pro tune: (network, the tune's shape).
+_BORROWED_TUNES = {
+    "glm52": (dict(KIMI_K26, experts=256, model_dim=6144), KIMI_K26_SHAPE),
+    "glm52_ep4": (
+        dict(KIMI_K26, experts=256, model_dim=6144, world_size=4),
+        KIMI_K26_SHAPE,
+    ),
+    "v4_pro_shared": (
+        dict(V4_PRO, experts=392, topk=7),
+        dict(KIMI_K26_SHAPE, inter_dim=3072, topk=6),
+    ),
+}
+
+
+def _shape_of(net):
+    return {
+        "world_size": net["world_size"],
+        "experts_per_rank": net["experts"] // net["world_size"],
+        "model_dim": net["model_dim"],
+        "inter_dim": net["inter_dim"],
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
+def test_borrowed_tune_layouts(name):
+    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused without
+    skip_pad at A4W4 MTPR 32768: _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another top-k is untuned: fused on the
+    default configs."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        FUSED_QUANTS,
+        fused_base_layout,
+    )
+
+    net, base = _BORROWED_TUNES[name]
+    shape = _shape_of(net)
+    for quant in FUSED_QUANTS:
+        assert fused_layout_supported(**{**net, "quant": quant})
+    assert _tuned(net)
+    for other in ({**net, "world_size": 2}, {**net, "topk": net["topk"] - 1}):
+        assert fused_layout_supported(**other) and not _tuned(other)
+    assert fused_base_layout(*shape.values()) == tuple(base.values())[:4]
+    for mtpr in (256, 512, *LARGE_M_MTPRS):
+        large = mtpr in LARGE_M_MTPRS
+        assert large_m_layout_mtpr(mtpr, **shape) == large
+        buckets = (
+            large_m_buckets(mtpr)
+            if large
+            else [b for b in FUSED_TOKEN_BUCKETS if b <= mtpr]
+        )
+        for bucket in buckets:
+            for quant in FUSED_QUANTS:
+                expected = select_fused_config(bucket, mtpr, quant=quant, **base)
+                if not large:
+                    # The small-input m-tile follows the EP group's rows (_small_m_block_m).
+                    block_m = cfg._small_m_block_m(bucket, shape["world_size"])
+                    expected = replace(
+                        expected,
+                        gemm1=replace(expected.gemm1, sort_block_m=block_m),
+                        gemm2=replace(expected.gemm2, block_m=block_m),
+                    )
+                elif (name, quant) == ("v4_pro_shared", "a4w4") and mtpr > 16384:
+                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there.
+                    expected = replace(
+                        expected,
+                        gemm2_knobs=replace(expected.gemm2_knobs, skip_pad=False),
+                    )
+                assert (
+                    select_fused_config(
+                        bucket, mtpr, quant=quant, topk=net["topk"], **shape
+                    )
+                    == expected
+                ), (mtpr, bucket, quant)
 
 
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune; the large-input
@@ -1181,25 +1201,38 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "xcd_n2",
+    "arrive",
+    "pair_gate",
+    "sh_g2_pre",
+    "routed_ring",
+    "w_reuse",
+    "half_trim",
+    "tile16",
+    "xcd_seam",
+    "sh_shard",
+    "sh_g1_map",
+    "shared_in_only",
+    "m31_rows",
+    "m31_prepacked",
 )
 
 
 def _knob_table(config):
     return (
-        astuple(config.stage1),
-        astuple(config.stage2),
+        astuple(config.gemm1),
+        astuple(config.gemm2),
         config.p2p_quant,
         tuple(
-            (f.name, getattr(config.fused_stage1, f.name))
-            for f in fields(FusedStage1Knobs)
+            (f.name, getattr(config.gemm1_knobs, f.name))
+            for f in fields(Gemm1Knobs)
             if f.name not in _LATE_KNOBS
-            or getattr(config.fused_stage1, f.name) != f.default
+            or getattr(config.gemm1_knobs, f.name) != f.default
         ),
         tuple(
-            (f.name, getattr(config.fused_stage2, f.name))
-            for f in fields(FusedStage2Knobs)
+            (f.name, getattr(config.gemm2_knobs, f.name))
+            for f in fields(Gemm2Knobs)
             if f.name not in _LATE_KNOBS
-            or getattr(config.fused_stage2, f.name) != f.default
+            or getattr(config.gemm2_knobs, f.name) != f.default
         ),
     )
 
@@ -1207,7 +1240,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
 # (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
-_EP4_FUSED_DIGEST = "ba1439794b21d96ea2fe63f5babb3d8a7e5f233431c10b35fecc631fcd9be238"
+_EP4_FUSED_DIGEST = "6b1c680090870acfadcb76643b18054299ca2bf12153ef8a52c2f441fb06fb47"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -1230,7 +1263,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
         k = select_fused_config(
             bucket, mtpr, quant=quant, **V41_FLASH_EP4_SHAPE
-        ).fused_stage1
+        ).gemm1_knobs
         protocols.add(
             (
                 bool(k.direct_done),
@@ -1244,19 +1277,19 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
     # A tok_done bucket (1 and 4 tokens) and one without it run on the same counters.
     assert select_fused_config(
         1, mtpr, quant=quant, **V41_FLASH_EP4_SHAPE
-    ).fused_stage1.tok_done
+    ).gemm1_knobs.tok_done
     assert not select_fused_config(
         16, mtpr, quant=quant, **V41_FLASH_EP4_SHAPE
-    ).fused_stage1.tok_done
+    ).gemm1_knobs.tok_done
     # A tok_done reducer waits for valid routes x its own GEMM2 n-blocks, which every tok_done sender counts.
     tok_done_block_n = {
-        config.stage2.block_n
+        config.gemm2.block_n
         for config in (
             select_fused_config(b, mtpr, quant=quant, **V41_FLASH_EP4_SHAPE)
             for b in FUSED_TOKEN_BUCKETS
             if b <= mtpr
         )
-        if config.fused_stage1.tok_done
+        if config.gemm1_knobs.tok_done
     }
     assert tok_done_block_n == {256}
 
@@ -1265,7 +1298,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "e6ceda2e47588213a46d4896eb5e5ca7be4fe48dce3f5fbaf2596afceaa20e54"
+    "14b81126f99a7eca934f08ebfb9f7550a654cb2b4823c79c41c0207e9ffe32f8"
 )
 
 
@@ -1281,6 +1314,127 @@ def test_v41ep8_fused_configs_unchanged():
     assert digest == _V41EP8_FUSED_DIGEST, table
 
 
+# The EP4 / EP8 MiniMax-M3.1 fused configs (_tune_m31_ep4_small / _tune_m31_ep8_small, with the per-bucket tables
+# _M31_A8W4_SMALL_KNOBS and, EP8 A4W4, _M31_EP8_A4W4_SMALL_KNOBS), both quants, every small-input bucket at MTPR 256
+# and 512. On a mismatch the assertion shows the current table.
+_M31_FUSED_DIGEST = "9bd031e51de8331bf9a0ea94ebc0f3ff425856c7c0f490b5e84a3a9edda3ee3a"
+
+
+def test_m31_fused_configs_unchanged():
+    table = {}
+    for world in (4, 8):
+        shape = {
+            "world_size": world,
+            "experts_per_rank": 128 // world,
+            "model_dim": 6144,
+            "inter_dim": 3072,
+        }
+        for quant in ("a8w4", "a4w4"):
+            for mtpr in (256, 512):
+                for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                    table[(world, quant, mtpr, bucket)] = _knob_table(
+                        select_fused_config(bucket, mtpr, topk=4, quant=quant, **shape)
+                    )
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert digest == _M31_FUSED_DIGEST, table
+
+
+@pytest.mark.parametrize("rows", (64, 128, 192, 256, 320, 384, 512))
+def test_m31_full_a4w4_schedules(rows):
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        M31_A4_CAPACITY,
+        m31_a4_config,
+    )
+
+    cap = 256 if rows <= 256 else 512
+    assert M31_A4_CAPACITY[rows] == cap
+    base = select_fused_config(
+        rows,
+        cap,
+        world_size=8,
+        experts_per_rank=16,
+        model_dim=6144,
+        inter_dim=3072,
+        topk=4,
+    )
+    for packed in (False, True):
+        cfg = m31_a4_config(base, rows, prepacked=packed)
+        k = cfg.gemm1_knobs
+        assert (k.m31_rows, k.m31_prepacked) == (rows, packed)
+        assert k.arrive and k.bf16_rows_always and k.tok_counters and k.w_reuse
+        assert not (k.tok_done or k.bf16_head_tokens or cfg.gemm2_knobs.wide_fp8)
+        if rows < 192:
+            assert (cfg.gemm1.sort_block_m, cfg.gemm2.block_n) == (64, 256)
+        else:
+            assert (cfg.gemm1.sort_block_m, cfg.gemm2.block_n) == (128, 128)
+            assert k.sh_g1_map == 2 and k.sh_g2_pre and not cfg.gemm2_knobs.early_k
+            assert k.shared_dispatch_cu == (96 if rows == 512 else 128)
+    assert not base.gemm1_knobs.m31_rows
+    with pytest.raises(ValueError):
+        m31_a4_config(base, rows + 1)
+
+
+def test_m31_expert_placement():
+    from aiter.ops.flydsl.kernels.mega_moe.weights import m31_ep8_expert_order
+
+    assert m31_ep8_expert_order((0, 0)) == tuple(range(128))
+    order = m31_ep8_expert_order((0x76543210, 0x01234567))
+    for e in range(128):
+        offset = e % 16 if e % 16 < 8 else 15 - e % 16
+        assert order[e] == (e ^ (offset << 4)) and order[order[e]] == e
+    for bad in ((-1, 0), (0, 8), (0, 1 << 32), (1,), (0, 0, 0)):
+        with pytest.raises(ValueError):
+            m31_ep8_expert_order(bad)
+
+
+def test_m31_full_a4w4_never_falls_back():
+    from types import SimpleNamespace
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    op = MegaMoEV2.__new__(MegaMoEV2)
+    op._m31_full_a4w4 = True
+    op.post_gemm2_rmsnorm = False
+    op._route = lambda rows, bound: (ROUTE_SMALL_M, 512)
+    for rows, bound in ((384, 512), (384, None), (383, 383), (384, 384)):
+        with pytest.raises(ValueError, match="full M3.1 A4W4"):
+            op.forward(
+                SimpleNamespace(shape=(rows, 6144)), None, None, max_tokens=bound
+            )
+
+
+def test_m31_prepacked_input_contract():
+    from types import SimpleNamespace
+
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    rt = SimpleNamespace(_m31_full_a4w4=True, dev=torch.device("cpu"))
+    cfg = SimpleNamespace(gemm1_knobs=SimpleNamespace(m31_prepacked=True))
+    data = torch.empty(64, 3264, dtype=torch.uint8, device="cpu")
+
+    def ptr(rows):
+        return SmallMRuntime._routed_fp4_ptr(
+            rt, cfg, 64, SimpleNamespace(routed_fp4=rows), 1, False
+        )
+
+    assert ptr(data) == data.data_ptr()
+    misaligned = data.new_empty(data.numel() + 1)[1:].view_as(data)
+    for bad in (
+        None,
+        data[:63],
+        data[:, :-1].contiguous(),
+        data.to(torch.int8),
+        misaligned,
+        data[:1].expand_as(data),
+    ):
+        with pytest.raises(ValueError, match="routed_fp4"):
+            ptr(bad)
+    cfg.gemm1_knobs.m31_prepacked = False
+    assert ptr(None) is None
+
+
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("mtpr", (256, 512))
 def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
@@ -1288,7 +1442,7 @@ def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
     protocols = set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
         config = select_fused_config(bucket, mtpr, quant=quant, **V41_FLASH_EP8_SHAPE)
-        k = config.fused_stage1
+        k = config.gemm1_knobs
         protocols.add(
             (
                 bool(k.direct_done),
@@ -1297,7 +1451,7 @@ def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
                 k.local_counts,
             )
         )
-        assert not k.tok_done or (k.tok_counters and config.stage2.block_n == 256)
+        assert not k.tok_done or (k.tok_counters and config.gemm2.block_n == 256)
     # The 512-token runtime takes its route slots from rank-local counters, in every bucket.
     assert protocols == {(True, True, 4, mtpr == 512)}
 
@@ -1312,7 +1466,7 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
     """
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
         a4 = select_fused_config(bucket, mtpr, quant="a4w4", **V41_FLASH_EP8_SHAPE)
-        k1, k2 = a4.fused_stage1, a4.fused_stage2
+        k1, k2 = a4.gemm1_knobs, a4.gemm2_knobs
         on = bucket in (256, 512)
         knobs = (k1.n_major, k2.comb_fp8_flat, k2.wide_fp8)
         assert knobs == ((2, True, True) if on else (0, False, False)), bucket
@@ -1342,16 +1496,16 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
         assert k1.g1_cache_follow == (mtpr == 512 and bucket in (256, 512))
         assert k2.g2_spread == (mtpr == 512)
         a8 = select_fused_config(bucket, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE)
-        k1, k2 = a8.fused_stage1, a8.fused_stage2
+        k1, k2 = a8.gemm1_knobs, a8.gemm2_knobs
         on = bucket == 512 or (bucket, mtpr) == (256, 512)
         if (bucket, mtpr) == (256, 512):
             # ... with the bucket's own unit order (its per-bucket table entry) for the ranks without a hot expert.
             top = select_fused_config(512, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE)
-            assert (k1.en_order, top.fused_stage1.en_order) == (7, 0)
+            assert (k1.en_order, top.gemm1_knobs.en_order) == (7, 0)
             assert a8 == replace(
                 top,
-                fused_stage1=replace(
-                    top.fused_stage1,
+                gemm1_knobs=replace(
+                    top.gemm1_knobs,
                     en_order=k1.en_order,
                     g1_pair=False,
                     g1_pair_first=False,
@@ -1396,12 +1550,15 @@ def test_small_m_ring_geometry(shape, quant):
     for mtpr in (256, 512):
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
-            s1, s2 = config.stage1, config.stage2
+            gemm1, gemm2 = config.gemm1, config.gemm2
             block_m = 32 if bucket * world_size <= 128 else 64
-            assert s1.sort_block_m == s2.block_m == block_m, (mtpr, bucket)
-            assert s1.tile_n == 64 * s1.num_waves and s2.block_n == 256, (mtpr, bucket)
-            grid_mult = min(s1.grid_mult, 2)
-            assert grid_mult == 1 or s1.waves_per_eu_hint >= 2, (mtpr, bucket)
+            assert gemm1.sort_block_m == gemm2.block_m == block_m, (mtpr, bucket)
+            assert gemm1.tile_n == 64 * gemm1.num_waves and gemm2.block_n == 256, (
+                mtpr,
+                bucket,
+            )
+            grid_mult = min(gemm1.grid_mult, 2)
+            assert grid_mult == 1 or gemm1.waves_per_eu_hint >= 2, (mtpr, bucket)
 
 
 def test_ep4_dispatch_cus_cover_two_expert_waves():
@@ -1416,15 +1573,15 @@ def test_ep4_dispatch_cus_cover_two_expert_waves():
         ep8 = _fixed_dispatch_cu(tokens)
         ep4 = select_fused_config(
             tokens, 512, **V41_FLASH_EP4_SHAPE
-        ).stage1.num_dispatch_cu
-        table = _V41_FLASH_EP4_SMALL_KNOBS.get(tokens, {}).get("stage1", {})
+        ).gemm1.num_dispatch_cu
+        table = _V41_FLASH_EP4_SMALL_KNOBS.get(tokens, {}).get("gemm1", {})
         assert ep4 == table.get("num_dispatch_cu", min(224, 2 * ep8)), tokens
     # 96 from the 4096 bucket (recorded prefill routing).
     for tokens, cus in ((2048, 192), (4096, 96), (8192, 96), (16384, 96)):
         assert (
             select_fused_config(
                 tokens, 16384, **V41_FLASH_EP4_SHAPE
-            ).stage1.num_dispatch_cu
+            ).gemm1.num_dispatch_cu
             == cus
         )
 
@@ -1506,7 +1663,7 @@ def test_ep2_small_m_buckets_share_one_protocol(mtpr, quant):
     protocols, tok_done_block_n = set(), set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
         config = select_fused_config(bucket, mtpr, quant=quant, **V41_FLASH_EP2_SHAPE)
-        k = config.fused_stage1
+        k = config.gemm1_knobs
         protocols.add(
             (
                 bool(k.direct_done),
@@ -1516,10 +1673,10 @@ def test_ep2_small_m_buckets_share_one_protocol(mtpr, quant):
         )
         assert not k.tok_done or k.tok_counters
         # Producers are split evenly over the 2 destinations and leave consumers.
-        assert 0 < config.stage1.num_dispatch_cu < 256, bucket
-        assert config.stage1.num_dispatch_cu % 2 == 0, bucket
+        assert 0 < config.gemm1.num_dispatch_cu < 256, bucket
+        assert config.gemm1.num_dispatch_cu % 2 == 0, bucket
         if k.tok_done:
-            tok_done_block_n.add(config.stage2.block_n)
+            tok_done_block_n.add(config.gemm2.block_n)
     assert protocols == {(True, True, 4)}
     assert len(tok_done_block_n) == 1
 
@@ -1530,14 +1687,14 @@ def test_ep2_large_m_config():
     """
     for mtpr in LARGE_M_MTPRS:
         config = select_fused_config(mtpr, mtpr, **V41_FLASH_EP2_SHAPE)
-        assert 0 < config.stage1.num_dispatch_cu < 256
-        assert config.stage1.num_dispatch_cu % 2 == 0
-        assert config.fused_stage1.batch_rows
+        assert 0 < config.gemm1.num_dispatch_cu < 256
+        assert config.gemm1.num_dispatch_cu % 2 == 0
+        assert config.gemm1_knobs.batch_rows
     # EP4 and EP8 V4.1-Flash (whose tune builds on EP4's) and the EP8 hidden-7168 tune batch their rows too, so their
     # reads are bounded as well (batched reads always are).
     for shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP8_SHAPE, KIMI_K26_SHAPE):
         for mtpr in LARGE_M_MTPRS:
-            knobs = select_fused_config(mtpr, mtpr, **shape).fused_stage1
+            knobs = select_fused_config(mtpr, mtpr, **shape).gemm1_knobs
             assert knobs.batch_rows
 
 
@@ -1578,33 +1735,9 @@ def test_ep2_routes_keep_their_own_payload():
         assert not LargeMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep2)
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_ep2_route_for_every_max_tokens(mtpr):
-    """EP2 V4.1-Flash: small-input up to 512 rows a rank, large-input beyond at every large capacity."""
-    plan = build_mega_moe_bundle_plan(
-        mtpr,
-        experts_per_rank=192,
-        model_dim=5120,
-        inter_dim=2304,
-        world_size=2,
-        small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
-        large_m=mtpr in LARGE_M_MTPRS,
-    )
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= plan.small_m_mtprs[-1]:
-            assert route == ROUTE_SMALL_M, max_tokens
-        elif plan.large_m:
-            assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
-        else:
-            assert (route, capacity) == (ROUTE_STAGED, mtpr), max_tokens
-
-
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "cd91845b8b5b79418e851bbd05b44383006ea8a28fbedd3d38712d9143e3a6d0"
+_EP2_FUSED_DIGEST = "423238167b9dc4aa00ac384acc75df354747c583be36f60669f2d2e131f55bbe"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1641,60 +1774,97 @@ _ROUTED_LAYOUTS = {
         for redundant in redundants
     },
     "r1_v3_ep8": R1_V3_SHAPE,
+    # EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072 (_ROUTED_INSTANCE_KW: SiTUv2).
+    "kimi_k3_ep8": {
+        "world_size": 8,
+        "experts_per_rank": 112,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+        "topk": 16,
+    },
 }
-# (topk, swiglu_limit) a routed instance of the layout is built with; (6, 10.0) unless listed.
-_ROUTED_TOPK_CLAMP = {"r1_v3_ep8": (R1_V3["topk"], R1_V3["swiglu_limit"])}
+# The MegaMoEV2 arguments besides the shape a routed layout's instance takes: top-6 with SwiGLU clamped at 10 unless
+# listed; EP8 DeepSeek-R1 / V3 runs top-8 without a clamp, EP8 Kimi-K3 top-16 with SiTUv2 (the K3 checkpoint's
+# constants) without a clamp.
+_ROUTED_INSTANCE_KW = {
+    "r1_v3_ep8": {
+        "topk": R1_V3_SHAPE["topk"],
+        "swiglu_limit": KIMI_K26["swiglu_limit"],
+    },
+    "kimi_k3_ep8": {
+        "topk": 16,
+        "swiglu_limit": 0.0,
+        "act": aot.K3_ACT,
+        "situ_beta": aot.K3_SITU_BETA,
+        "situ_linear_beta": aot.K3_SITU_LINEAR_BETA,
+    },
+}
+
+
+def _routed_instance_kw(layout):
+    return _ROUTED_INSTANCE_KW.get(layout, {"topk": 6, "swiglu_limit": 10.0})
+
+
+def _offline_moe(world, epr, model_dim, inter_dim, num_cu=256, **kw):
+    """A MegaMoEV2 instance built offline, as the AOT replay builds it, on a part of ``num_cu`` CUs."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    job = {
+        "experts_per_rank": epr,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "w1_gate_up": kw.get("w1_gate_up", "interleaved"),
+    }
+    device = torch.device("cuda", 0)
+    with dry_run(aot.ARCH, num_cu, name=aot.DEVICE_NAME), aot._fake_shmem(
+        device, world
+    ):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        return MegaMoEV2(
+            rank=0,
+            world_size=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=world * epr,
+            **kw,
+            **aot._weights(job, device),
+        )
 
 
 @pytest.mark.parametrize("mtpr", (128, 1024, 4096, 8192, 16384, 32768))
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
 def test_routed_instance_routes(layout, quant, mtpr):
-    """A routed instance (built offline, as the AOT replay does) serves up to 512 rows a rank through the
-    small-input route and, at a large-input capacity, every other call through the large-input route, for both
-    quants. The A4W4 fused routes send FP4 payload rows and write an FP8 GEMM1 output, which the shared
-    GEMM1-output arena must hold (the staged A4W4 route writes FP4)."""
+    """An instance (built offline, as the AOT replay does) serves up to 512 rows a rank through the small-input
+    route and, at a large-input capacity, every other call through the large-input route, for both quants. The
+    A4W4 fused routes send FP4 payload rows and write an FP8 GEMM1 output, which the shared GEMM1-output arena
+    holds. A SiTUv2 layout (EP8 Kimi-K3) passes its act and constants to both fused runtimes.
+    """
     import torch
 
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-    from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
-        group_major_capacity,
-    )
+    from aiter.ops.flydsl.kernels.mega_moe.dispatch import gemm1_output_nbytes
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_stage1 import stage1_output_nbytes
 
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
-    job = {
-        "experts_per_rank": epr,
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-        "w1_gate_up": "interleaved",
-    }
-    topk, swiglu_limit = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
-    device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(
-        device, world
-    ):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-        moe = MegaMoEV2(
-            rank=0,
-            world_size=world,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=world * epr,
-            topk=topk,
-            quant=quant,
-            max_tok_per_rank=mtpr,
-            swiglu_limit=swiglu_limit,
-            routed=True,
-            **aot._weights(job, device),
-        )
+    inst = _routed_instance_kw(layout)
+    topk = inst["topk"]
+    moe = _offline_moe(
+        world, epr, model_dim, inter_dim, quant=quant, max_tok_per_rank=mtpr, **inst
+    )
     plan = moe._bundle_plan
+    if inst.get("act") == "situv2":
+        situ = {k: inst[k] for k in ("situ_beta", "situ_linear_beta")}
+        if moe._large_m is not None:
+            assert moe._large_m._act_kw == {"act": "situv2", **situ}
+        for runtime in moe._small_m_runtimes:
+            assert runtime.act == "situv2" and runtime._situ_kw == situ
     small = small_m_mtprs_for(mtpr)
     assert plan.small_m_mtprs == small
     large = mtpr in LARGE_M_MTPRS
@@ -1705,40 +1875,25 @@ def test_routed_instance_routes(layout, quant, mtpr):
     if large:
         runtime = moe._large_m
         assert runtime._a_dtype == a_dtype
-        assert runtime._s1_op.row_bytes == row_bytes
-        assert runtime._s1_rx.shape[1] == row_bytes
-        # The large-input route quantizes into the staged route's buffers, as bytes for FP4.
+        assert runtime._g1_op.row_bytes == row_bytes
+        assert runtime._g1_rx.shape[1] == row_bytes
+        # The large-input route quantizes into its own buffers, as bytes for FP4.
         assert runtime._quant_x.shape == (mtpr, row_bytes)
         assert runtime._quant_x.dtype == (
             torch.uint8 if quant == "a4w4" else torch.float8_e4m3fn
         )
         assert (
-            stage1_output_nbytes(runtime._s1_nvm, inter_dim, "fp8")[0]
-            <= moe._s1_output_arena[0].numel()
+            gemm1_output_nbytes(runtime._g1_nvm, inter_dim)[0]
+            <= moe._g1_output_arena[0].numel()
         )
     for runtime in moe._small_m_runtimes:
-        assert runtime._s1_op.row_bytes == row_bytes
-        assert runtime._s1_rx.shape[1] == row_bytes
+        assert runtime._g1_op.row_bytes == row_bytes
+        assert runtime._g1_rx.shape[1] == row_bytes
         assert (
-            stage1_output_nbytes(runtime._s1_nvm, inter_dim, "fp8")[0]
-            <= moe._s1_output_arena[0].numel()
+            gemm1_output_nbytes(runtime._g1_nvm, inter_dim)[0]
+            <= moe._g1_output_arena[0].numel()
         )
-    # The shared payload arena holds exactly the largest of the routes that share it.
-    cfg = moe.comb_cfg
-    staged = group_major_capacity(
-        world_size=world,
-        hidden_dim=model_dim,
-        max_tok_per_rank=mtpr,
-        experts_per_rank=epr,
-        topk=topk,
-        data_type=cfg.dispatch_dtype,
-        unit_size=cfg.gm_unit_size,
-        scale_dim=cfg.scale_dim,
-        scale_type_size=cfg.scale_type_size,
-        compact=cfg.gm_compact,
-        indexed_payload=cfg.gm_indexed_payload,
-    )
-    assert staged[2] == row_bytes
+    # The shared payload arena holds exactly the largest of the routes that share it (none: no arena).
     fused = {
         "world_size": world,
         "model_dim": model_dim,
@@ -1746,7 +1901,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "experts": world * epr,
         "topk": topk,
     }
-    shared = [staged] + [
+    shared = [
         SmallMRuntime.payload_capacity(max_tok_per_rank=m, a_dtype=a_dtype, **fused)
         for m in moe._small_m_shared
     ]
@@ -1756,7 +1911,12 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 max_tok_per_rank=mtpr, a_dtype=a_dtype, **fused
             )
         )
-    assert moe._payload_arena.rx_bytes == max(rows * rb for _, rows, rb, _ in shared)
+    if shared:
+        assert moe._payload_arena.rx_bytes == max(
+            rows * rb for _, rows, rb, _ in shared
+        )
+    else:
+        assert moe._payload_arena is None
     for max_tokens in (0, 1, 128, 129, 256, 257, 512, 513, 4096, mtpr):
         if max_tokens > mtpr:
             continue
@@ -1779,61 +1939,109 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 experts_per_rank=epr,
                 model_dim=model_dim,
                 inter_dim=inter_dim,
+                topk=topk,
                 quant=quant,
             )
-            assert moe.m_tile(max_tokens, rows) == config.stage1.sort_block_m, (
+            assert moe.m_tile(max_tokens, rows) == config.gemm1.sort_block_m, (
                 max_tokens,
                 rows,
             )
-        if large:
-            assert moe._route(min(max_tokens, 1), max_tokens, small_m=False) == (
-                ROUTE_LARGE_M,
-                mtpr,
-            )
 
 
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-@pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
-def test_routed_calls_never_stage(layout, quant):
-    """On a fused layout every call of a routed instance (both fused routes built) at a power-of-two capacity up to
-    32768 that passes max_tokens takes a fused route: the small-input route up to 512 rows a rank, the large-input
-    route for the rest, launching a config its runtime builds. Without the small-input route (prequantized input, or
-    a part without 256 CUs) the large-input route takes every call from capacity 1024; below it such a call stages.
+def test_every_call_takes_a_built_route():
+    """Every production profile (aiter.aot.flydsl.mega_moe), borrowed-tune, routed and untuned layout, routed as ATOM
+    builds it at every power-of-two capacity up to 32768: each call takes a route the instance built -- the small-input
+    route up to its capacities (and small_m_max_tokens), the large-input route for the rest -- launching a config its
+    kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call (at its first
+    capacity on an instance of a smaller one). Route and token bucket change only at the probed edges.
     """
-    shape = _ROUTED_LAYOUTS[layout]
-    for log2 in range(16):
-        mtpr = 1 << log2
-        plan = build_mega_moe_bundle_plan(
-            mtpr,
-            a_dtype="fp4" if quant == "a4w4" else "fp8",
-            small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
-            large_m=mtpr in LARGE_M_MTPRS,
-            **shape,
+    from aiter.aot.flydsl import mega_moe as aot
+
+    keys = ("world_size", "model_dim", "inter_dim", "topk", "quant", "swiglu_limit")
+    profiles = {
+        (
+            *(job[k] for k in keys),
+            job["act"],
+            job["world_size"] * job["experts_per_rank"],
         )
-        no_small = build_mega_moe_bundle_plan(
-            mtpr,
-            a_dtype="fp4" if quant == "a4w4" else "fp8",
-            large_m=mtpr in LARGE_M_MTPRS,
-            **shape,
-        )
-        built = large_m_buckets(mtpr)
-        for max_tokens in range(mtpr + 1):
-            route, _ = plan.route_for(max_tokens)
-            assert route != ROUTE_STAGED, (mtpr, max_tokens)
-            if route == ROUTE_LARGE_M:
-                bucket = nearest_token_bucket(
-                    max(max_tokens, LARGE_M_MIN_TOKENS), FUSED_TOKEN_BUCKETS
-                )
-                assert bucket in built, (mtpr, max_tokens)
-            for other in (
-                plan.route_for(max_tokens, small_m=False),
-                no_small.route_for(max_tokens),
-            ):
-                assert other == (
-                    (ROUTE_LARGE_M, mtpr)
-                    if mtpr in LARGE_M_MTPRS
-                    else (ROUTE_STAGED, mtpr)
-                ), (mtpr, max_tokens)
+        for job in aot.production_jobs()
+    }
+    nets = [
+        dict(zip((*keys, "act", "experts"), p), arch=aot.ARCH) for p in sorted(profiles)
+    ]
+    untuned = []
+    for quant in ("a8w4", "a4w4"):
+        nets += [{**net, "quant": quant} for net, _ in _BORROWED_TUNES.values()]
+        for layout, shape in _ROUTED_LAYOUTS.items():
+            inst = _routed_instance_kw(layout)
+            world, epr = shape["world_size"], shape["experts_per_rank"]
+            dims = {"model_dim": shape["model_dim"], "inter_dim": shape["inter_dim"]}
+            nets.append(
+                {
+                    **V4_PRO,
+                    **dims,
+                    "quant": quant,
+                    "world_size": world,
+                    "experts": world * epr,
+                    "topk": inst["topk"],
+                    "swiglu_limit": inst["swiglu_limit"],
+                    "act": inst.get("act", "silu"),
+                }
+            )
+        untuned += [_untuned(*layout, quant) for layout in _UNTUNED_LAYOUTS]
+    buckets = FUSED_TOKEN_BUCKETS
+    edges = {
+        *buckets,
+        *((a + b) // 2 for a, b in pairwise(buckets)),
+        LARGE_M_MIN_TOKENS,
+    }
+    for net in nets + untuned:
+        shape = {
+            k: net[k] for k in ("world_size", "model_dim", "inter_dim", "topk", "quant")
+        }
+        shape["experts_per_rank"] = net["experts"] // net["world_size"]
+        for mtpr in _ALL_MTPRS:
+            try:
+                plan = instance_bundle_plan(mtpr, num_cu=256, **net)
+            except ValueError:
+                # The untuned refusals: test_untuned_layouts_take_the_fused_routes.
+                if net in untuned:
+                    continue
+                raise
+            small = plan.small_m_mtprs
+            probes = {
+                e + d
+                for e in (*edges, *small, plan.small_m_max_tokens, mtpr)
+                for d in (-1, 0, 1)
+            }
+            probes = sorted(p for p in probes if 0 <= p <= mtpr)
+            launched = set()
+            for t in probes:
+                route = plan.route_for(t)
+                if (
+                    small
+                    and t <= small[-1]
+                    and (t <= plan.small_m_max_tokens or not plan.large_m)
+                ):
+                    capacity = min(m for m in small if m >= t)
+                    assert route == (ROUTE_SMALL_M, capacity), (net, mtpr, t)
+                    launched.add((capacity, nearest_token_bucket(max(t, 1))))
+                else:
+                    assert plan.large_m, (net, mtpr, t)
+                    assert route == (ROUTE_LARGE_M, plan.large_m_mtpr), (net, mtpr, t)
+                    bucket = nearest_token_bucket(max(t, LARGE_M_MIN_TOKENS))
+                    assert bucket in large_m_buckets(plan.large_m_mtpr), (net, mtpr, t)
+                    launched.add((plan.large_m_mtpr, bucket))
+            for capacity, bucket in launched:
+                select_fused_config(bucket, capacity, **shape)
+            for t in (-1, mtpr + 1):
+                with pytest.raises(ValueError):
+                    plan.route_for(t)
+            no_small = instance_bundle_plan(mtpr, num_cu=256, small_m_mtprs=(), **net)
+            assert no_small.small_m_mtprs == () and no_small.large_m
+            assert {no_small.route_for(t) for t in probes} == {
+                (ROUTE_LARGE_M, no_small.large_m_mtpr)
+            }
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
@@ -1846,13 +2054,14 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
+        _row_block_split,
         large_m_kernel_specs,
     )
 
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
-    topk, _ = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
+    topk = _routed_instance_kw(layout)["topk"]
     fused = {
         "world_size": world,
         "model_dim": model_dim,
@@ -1869,7 +2078,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         select_fused_config(mtpr, mtpr, **shape)
     ):
         assert (fp4[0], fp4[1], fp4[3]) == (fp8[0], fp8[1], fp8[3])
-    s2_spec, _ = large_m_kernel_specs(
+    g2_spec, _ = large_m_kernel_specs(
         config,
         model_dim=model_dim,
         inter_dim=inter_dim,
@@ -1880,15 +2089,21 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         num_valid_max=fp4[0],
     )
     # GEMM2 reads the FP8 GEMM1 output for both quants.
-    assert dict(s2_spec)["a_dtype"] == "fp8"
-    # The dispatch copies a token row in 64-lane column blocks of 1024 values: a dwordx4 a lane for FP8, a dwordx2
-    # for FP4, so the row must tile by 1024 values.
-    assert model_dim % 1024 == 0
+    assert dict(g2_spec)["a_dtype"] == "fp8"
+    # The dispatch copies a token row in 64-lane column blocks of 1024 values (a dwordx4 a lane for FP8, a dwordx2
+    # for FP4), then a partial block: 512 values of Kimi-K3's 3584 (_row_block_split). The payload producer's
+    # wave_tasks copies whole blocks only (it asserts there is no tail), so no config of a row with a tail takes it.
     for unit_i32, row_bytes in ((4, model_dim), (2, model_dim // 2)):
-        assert (model_dim // 1024) * 64 * unit_i32 * 4 == row_bytes
+        tiling = (model_dim // 1024, model_dim % 1024 // 16)
+        assert _row_block_split(row_bytes // 4, unit_i32) == tiling
+    if model_dim % 1024:
+        for quant in ("a8w4", "a4w4"):
+            for bucket in large_m_buckets(mtpr):
+                tuned = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                assert not tuned.gemm1_knobs.wave_tasks, (quant, bucket)
     # The GEMM1 tiles copy whole 64-chunk waves of 16-byte A chunks (FP4 K-steps are 128 bytes).
-    k1 = config.fused_stage1
-    sbm = config.stage1.sort_block_m
+    k1 = config.gemm1_knobs
+    sbm = config.gemm1.sort_block_m
     rows = [sbm]
     if k1.short_tail_rows:
         rows.append(k1.short_tail_rows)
@@ -1919,7 +2134,7 @@ def test_large_m_buckets():
     assert large_m_buckets(32768) == (512, 1024, 2048, 4096, 8192, 16384, 32768)
 
 
-_EP4_PREFILL_STAGE1 = (
+_EP4_PREFILL_GEMM1 = (
     "hist_wave_groups",
     "plan_spread",
     "ordered_senders",
@@ -1935,7 +2150,7 @@ _EP4_PREFILL_STAGE1 = (
     "shared_fused",
     "shared_kernel_16ths",
 )
-_EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
+_EP4_PREFILL_GEMM2 = ("unit128", "unit128_a_look", "ret_merge")
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -1944,8 +2159,8 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
     per capacity but EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
-    tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt,
-    fused_stage2.m_group) and which
+    tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (gemm1.b_nt,
+    gemm2_knobs.m_group) and which
     take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
     in-kernel shared expert at the 4096 / 8192 buckets (EP4: 96 producers there; EP2: early_p 5 from 8192).
     """
@@ -1958,32 +2173,32 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             if quant == "a8w4":
                 if shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE):
-                    k1, k2 = capacity.fused_stage1, capacity.fused_stage2
+                    k1, k2 = capacity.gemm1_knobs, capacity.gemm2_knobs
                     same = replace(
                         config,
-                        stage1=replace(
-                            config.stage1,
-                            b_nt=capacity.stage1.b_nt,
-                            num_dispatch_cu=capacity.stage1.num_dispatch_cu,
+                        gemm1=replace(
+                            config.gemm1,
+                            b_nt=capacity.gemm1.b_nt,
+                            num_dispatch_cu=capacity.gemm1.num_dispatch_cu,
                         ),
-                        fused_stage1=replace(
-                            config.fused_stage1,
-                            **{name: getattr(k1, name) for name in _EP4_PREFILL_STAGE1},
+                        gemm1_knobs=replace(
+                            config.gemm1_knobs,
+                            **{name: getattr(k1, name) for name in _EP4_PREFILL_GEMM1},
                         ),
-                        fused_stage2=replace(
-                            config.fused_stage2,
+                        gemm2_knobs=replace(
+                            config.gemm2_knobs,
                             m_group=k2.m_group,
                             early_p=k2.early_p,
-                            **{name: getattr(k2, name) for name in _EP4_PREFILL_STAGE2},
+                            **{name: getattr(k2, name) for name in _EP4_PREFILL_GEMM2},
                         ),
                     )
                     assert _no_fresh(same) == _no_fresh(capacity), (mtpr, bucket)
                     rows = 3 if shape == V41_FLASH_EP4_SHAPE else 5
-                    assert config.fused_stage2.ret_merge == (
+                    assert config.gemm2_knobs.ret_merge == (
                         rows if bucket >= 4096 else 0
                     )
                     if shape == V41_FLASH_EP2_SHAPE:
-                        assert config.fused_stage2.early_p == (
+                        assert config.gemm2_knobs.early_p == (
                             5 if bucket >= 8192 else 7
                         )
                 elif shape == V41_FLASH_EP8_SHAPE and bucket <= 1024:
@@ -1994,24 +2209,24 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         1024, mtpr, quant=quant, **shape
                     ), bucket
                     free = mtpr == 1024
-                    assert config.fused_stage1.shared_fused[:4] == (
+                    assert config.gemm1_knobs.shared_fused[:4] == (
                         128,
                         128,
                         256,
                         111 if free else 159,
                     )
-                    assert config.fused_stage1.shared_fused_skew == (
+                    assert config.gemm1_knobs.shared_fused_skew == (
                         (0, 0) if free else ()
                     )
-                    assert config.fused_stage2.unit128_gate
+                    assert config.gemm2_knobs.unit128_gate
                 elif shape == V41_FLASH_EP8_SHAPE:
                     # shared_in: the kernel computes the shared expert at 2048 / 4096 / 8192 tokens (wide units).
                     prefill = True
-                    plan = config.fused_stage1.shared_fused
+                    plan = config.gemm1_knobs.shared_fused
                     assert bool(plan) == (bucket in (2048, 4096, 8192)), bucket
                     assert not plan or plan[:4] == (64, 256, 512, 96)
                     # At 8192 the dense launches compute 12/16 of the rows.
-                    assert config.fused_stage1.shared_kernel_16ths == (
+                    assert config.gemm1_knobs.shared_kernel_16ths == (
                         4 if bucket == 8192 else 16
                     )
                     reference = select_fused_config(
@@ -2020,37 +2235,46 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     assert _no_fresh(
                         replace(
                             config,
-                            fused_stage1=replace(
-                                config.fused_stage1,
-                                shared_fused=reference.fused_stage1.shared_fused,
+                            gemm1_knobs=replace(
+                                config.gemm1_knobs,
+                                shared_fused=reference.gemm1_knobs.shared_fused,
                                 shared_kernel_16ths=16,
                             ),
                         )
                     ) == _no_fresh(reference), (mtpr, bucket)
-                    assert config.fused_stage1.plan_spread == prefill
-                    assert config.fused_stage2.unit128 == (2 if prefill else 0)
-                    assert not config.fused_stage2.ret_merge
+                    assert config.gemm1_knobs.plan_spread == prefill
+                    assert config.gemm2_knobs.unit128 == (2 if prefill else 0)
+                    assert not config.gemm2_knobs.ret_merge
                 else:
                     assert config == capacity, (mtpr, bucket)
 
 
-# The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune): every small-input bucket
-# at MTPR 256 and 512, and every large-input capacity pinned with them (_A4W4_DIGEST_LARGE_MTPRS; the others launch
-# the configs of 16384, test_large_m_capacities_share_one_tune) at each of its token buckets. On a mismatch the
-# assertion shows the current table.
-_A4W4_DIGEST_LARGE_MTPRS = {
+# The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune), and both quants of EP8
+# Kimi-K3: every small-input bucket at MTPR 256 and 512, and every large-input capacity pinned with them
+# (_DIGEST_LARGE_MTPRS; the others launch the configs of 16384, test_large_m_capacities_share_one_tune) at each of
+# its token buckets. On a mismatch the assertion shows the current table.
+_DIGEST_LARGE_MTPRS = {
     "v4_pro_ep8": (1024, 2048, 4096, 8192, 16384),
     "v41_flash_ep8": (1024, 2048, 4096, 8192, 16384),
     "v41_flash_ep4": (8192, 16384),
     "v41_flash_ep2": (8192, 16384),
     "r1_v3_ep8": (1024, 2048, 4096, 8192, 16384, 32768),
+    "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "fea2bba619ecfae76780f3e010d470f26b4b2bd514b19a778404a85384de03f8",
-    "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
-    "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
-    "r1_v3_ep8": "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95",
+    "v4_pro_ep8": "99e79009208f15ca624957bb9dfb35d47b382017be5cb4c3a12871b5207ca6fe",
+    "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
+    "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
+    "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
+    "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
+    "kimi_k3_ep8": "af86d264ad8dc04a31d7d697ec2545f1aaa84c83a4804fa378b1948be077eec2",
+}
+_A8W4_FUSED_DIGESTS = {
+    "kimi_k3_ep8": "a752d62a2ae2e467d252fccfd2449fb6e2a53731523c60cee7e038a4c89ebeca",
+}
+_ROUTED_FUSED_DIGESTS = {
+    **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
+    **{(layout, "a8w4"): d for layout, d in _A8W4_FUSED_DIGESTS.items()},
 }
 
 
@@ -2062,7 +2286,7 @@ def _fused_digest_table(layout, quant):
             table[(mtpr, bucket)] = _knob_table(
                 select_fused_config(bucket, mtpr, quant=quant, **shape)
             )
-    for mtpr in _A4W4_DIGEST_LARGE_MTPRS[layout]:
+    for mtpr in _DIGEST_LARGE_MTPRS[layout]:
         for bucket in large_m_buckets(mtpr):
             table[(mtpr, bucket)] = _knob_table(
                 select_fused_config(bucket, mtpr, quant=quant, **shape)
@@ -2070,11 +2294,11 @@ def _fused_digest_table(layout, quant):
     return table
 
 
-@pytest.mark.parametrize("layout", sorted(_A4W4_FUSED_DIGESTS))
-def test_a4w4_fused_configs_unchanged(layout):
-    table = _fused_digest_table(layout, "a4w4")
+@pytest.mark.parametrize("layout, quant", sorted(_ROUTED_FUSED_DIGESTS))
+def test_routed_fused_configs_unchanged(layout, quant):
+    table = _fused_digest_table(layout, quant)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
-    assert digest == _A4W4_FUSED_DIGESTS[layout], table
+    assert digest == _ROUTED_FUSED_DIGESTS[(layout, quant)], table
 
 
 def test_r1_v3_quants_take_one_tune():
@@ -2084,10 +2308,27 @@ def test_r1_v3_quants_take_one_tune():
     )
 
 
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_r1_v3_large_m_configs(quant):
+    """EP8 R1 / V3 large-input kernels (both quants) send a token row to a destination once and take the 128-row
+    GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues (epi_lean bit 4, epi_vec) at every
+    capacity (32768 included: with unit128 GEMM2 skip_pad fits there).
+    """
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
+            k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+            assert k1.dedup_rows, (mtpr, bucket)
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+            assert k2.unit128_a_look == 1, (mtpr, bucket)
+            assert k1.khalf_pipe, (mtpr, bucket)
+            assert k1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
+
+
 # Muse Spark's large-input A4W4 configs at every capacity and bucket.
 _MUSE_SPARK_FUSED_DIGESTS = {
-    8: "1d337c05c01383beb14ff6f7ffa7043a51769a0141301e3ecbbcdb70a15ba0dd",
-    4: "7a7a10573882de932eeb6e7224172f63c8f371f8e096ba7597def618d08e98f5",
+    8: "1836a28b4a69754a9964050fd784ed019dea76b16c254a13035008eaf1cad94f",
+    4: "7386a15a85998088c7471ada1e44168c1fb9656da4438e462d615800f0f4bb78",
 }
 
 
@@ -2116,15 +2357,15 @@ def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
     shape = _ROUTED_LAYOUTS[layout]
     for bucket in large_m_buckets(1024):
         config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
-        assert (config.fused_stage2.early_p, config.fused_stage2.early_p_base) == (
+        assert (config.gemm2_knobs.early_p, config.gemm2_knobs.early_p_base) == (
             4,
             4,
         ), bucket
         a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
-        assert (a8w4.fused_stage2.early_p, a8w4.fused_stage2.early_p_base) == (5, 16)
+        assert (a8w4.gemm2_knobs.early_p, a8w4.gemm2_knobs.early_p_base) == (5, 16)
         for mtpr in (2048, 16384):
             other = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
-            assert (other.fused_stage2.early_p, other.fused_stage2.early_p_base) == (
+            assert (other.gemm2_knobs.early_p, other.gemm2_knobs.early_p_base) == (
                 5,
                 16,
             )
@@ -2141,20 +2382,18 @@ def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
             table[(mtpr, bucket)] = _knob_table(
                 select_fused_config(bucket, mtpr, quant="a4w4", **shape)
             )
-    for mtpr in _A4W4_DIGEST_LARGE_MTPRS["v41_flash_ep8"]:
+    for mtpr in _DIGEST_LARGE_MTPRS["v41_flash_ep8"]:
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
             if mtpr == 1024:
                 config = replace(
                     config,
-                    fused_stage2=replace(
-                        config.fused_stage2, early_p=3, early_p_base=16
-                    ),
+                    gemm2_knobs=replace(config.gemm2_knobs, early_p=3, early_p_base=16),
                 )
             table[(mtpr, bucket)] = _knob_table(config)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert (
-        digest == "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d"
+        digest == "6c385e5661d893e71f4a2ce08c78c03d956b6bc3619485729bff537f0bb24912"
     ), table
 
 
@@ -2166,76 +2405,197 @@ def test_v41ep8_a4w4_small_buckets_skew_knobs(mtpr):
     for bucket in large_m_buckets(mtpr):
         a4 = select_fused_config(
             bucket, mtpr, quant="a4w4", **V41_FLASH_EP8_SHAPE
-        ).fused_stage1
+        ).gemm1_knobs
         expected = (1024, True) if bucket <= 1024 else (0, False)
         assert (a4.presend_all_tokens, a4.multi_tile_cached_w) == expected, bucket
         a8 = select_fused_config(
             bucket, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE
-        ).fused_stage1
+        ).gemm1_knobs
         assert (a8.presend_all_tokens, a8.multi_tile_cached_w) == expected, bucket
 
 
-def test_m_tile_without_max_tokens_is_the_staged_route():
-    """m_tile(None, rows) describes forward(max_tokens=None): the staged route's config of the rank's rows."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    moe = object.__new__(MegaMoEV2)
-    moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
-    for rows in (1, 7, 300, 8192):
-        expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
-        assert moe.m_tile(None, rows) == expected, rows
-    assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+# EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+KIMI_K3 = dict(
+    V4_PRO, model_dim=3584, inter_dim=3072, experts=896, topk=16, swiglu_limit=0.0
+)
 
 
-def test_r1_v3_fused_layout():
-    """EP8 DeepSeek-R1 / V3 take the fused routes with A4W4 (R1) and A8W4 (V3), SiLU and no SwiGLU clamp only."""
-    for quant in ("a8w4", "a4w4"):
-        assert fused_layout_supported(**dict(R1_V3, quant=quant))
-        assert not fused_layout_supported(**dict(R1_V3, quant=quant, swiglu_limit=10.0))
-        assert not fused_layout_supported(**dict(R1_V3, quant=quant), act="situv2")
-    assert not fused_layout_supported(**dict(R1_V3, topk=6))
-    assert not fused_layout_supported(**dict(R1_V3, world_size=4))
-    assert not fused_layout_supported(**dict(R1_V3, inter_dim=3072))
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_r1_v3_large_m_configs(quant):
-    """EP8 R1 / V3 large-input kernels (both quants) send a token row to a destination once and take the 128-row
-    GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues (epi_lean bit 4, epi_vec) at every
-    capacity (MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad fits there).
+def test_kimi_k3_fused_layout():
+    """EP8 Kimi-K3 takes the fused routes on its tune with A8W4 and A4W4 (SiTUv2 without a clamp): the large-input
+    route at every capacity past the small-input ones, one payload row a token and destination (dedup_rows), and
+    GEMM2 without skip_pad at 32768 only, where the class bytes of its top-16 m-tiles do not fit.
     """
-    for mtpr in LARGE_M_MTPRS:
-        for bucket in large_m_buckets(mtpr):
-            config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
-            assert config.fused_stage1.dedup_rows, (mtpr, bucket)
-            k2 = config.fused_stage2
-            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
-            assert k2.unit128_a_look == 1, (mtpr, bucket)
-            assert config.fused_stage1.khalf_pipe, (mtpr, bucket)
-            assert config.fused_stage1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**dict(KIMI_K3, quant=quant), act="situv2")
+    assert _tuned(KIMI_K3)
+    shape = {
+        "world_size": 8,
+        "experts_per_rank": 112,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+    }
+    assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in large_m_buckets(mtpr):
+                config = select_fused_config(
+                    bucket, mtpr, **shape, topk=16, quant=quant
+                )
+                assert config.gemm1_knobs.dedup_rows
+                assert config.gemm2_knobs.skip_pad == (mtpr < LARGE_M_MTPRS[-1])
+
+
+# Layouts without a tune (world_size, experts, topk, model_dim, inter_dim): one a world size, top-1 .. top-16, model
+# dims that end on a half 1024-column chunk (3584, 2560, 6656), and the refusal edges: 8 x 32768 FP8 token rows of
+# 8192 bytes and the 512-token small-input payload pass 2^31 (8, 768, ...), and the large-input combine rows do at
+# 32768 (8, 512, ...).
+_UNTUNED_LAYOUTS = (
+    (1, 64, 1, 4096, 1536),
+    (2, 512, 16, 3584, 2560),
+    (4, 256, 4, 2560, 768),
+    (8, 512, 12, 6656, 3328),
+    (8, 768, 2, 8192, 4096),
+)
+_ALL_MTPRS = tuple(1 << b for b in range(16))
+
+
+def _untuned(world, experts, topk, model_dim, inter_dim, quant):
+    return {
+        "arch": "gfx950:sramecc+:xnack-",
+        "world_size": world,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "experts": experts,
+        "topk": topk,
+        "quant": quant,
+        "swiglu_limit": 0.0,
+    }
+
+
+def _token_rows_refused(world, model_dim, quant, mtpr):
+    """Whether world x mtpr dispatched token rows pass the 32-bit buffer offsets GEMM1 reads them through."""
+    return world * mtpr * (model_dim // 2 if quant == "a4w4" else model_dim) >= 1 << 31
+
+
+def _small_fits(world, experts, topk, model_dim, inter_dim, quant):
+    """Default small-input capacities whose runtime payload (fixed slots, then token rows) ends within the 32-bit
+    buffer offsets."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    def payload_bytes(capacity):
+        _, rows, row_bytes, _ = SmallMRuntime.payload_capacity(
+            world_size=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            max_tok_per_rank=capacity,
+            a_dtype="fp4" if quant == "a4w4" else "fp8",
+        )
+        return rows * row_bytes
+
+    return tuple(
+        capacity
+        for capacity in DEFAULT_SMALL_M_MTPRS
+        if payload_bytes(capacity) <= (1 << 31) - (1 << 16)
+    )
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_r1_v3_small_m_hot_buckets(quant):
-    """EP8 R1 / V3 256- and 512-token small-input knobs, both quants and capacities: n_major 2 with the flat FP8
-    combine loads and wide FP8 stores; at 512 also GEMM1 pair units with column halves, GEMM2 stealing, 512
-    hot-combine reducers and early GEMM2 CTAs."""
-    for mtpr, bucket in ((256, 256), (512, 256), (512, 512)):
-        config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
-        k1, k2 = config.fused_stage1, config.fused_stage2
-        assert (k1.en_order, k1.n_major, k2.comb_fp8_flat, k2.wide_fp8) == (
-            7,
-            2,
-            True,
-            True,
-        ), (mtpr, bucket)
-        pair = bucket == 512
-        assert (k1.g1_pair, k1.n_major_halves, k1.g2_steal) == (pair,) * 3, (
-            mtpr,
-            bucket,
+@pytest.mark.parametrize("layout", _UNTUNED_LAYOUTS, ids=str)
+def test_untuned_layouts_take_the_fused_routes(layout, quant):
+    """A layout without a tune takes the fused routes at every power-of-two capacity on the default configs (its calls:
+    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol and tok_done up to top-8, the
+    large-input ones send a token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
+    without skip_pad or the top-k / expert-bound knobs, with token rows within the 32-bit buffer offsets; a capacity past
+    them is refused naming the dispatched token rows. A capacity below LARGE_M_MTPRS past the small-input capacities
+    whose payload fits builds the large-input kernel at its first capacity.
+    """
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
+
+    world, experts, topk, model_dim, inter_dim = layout
+    net = _untuned(*layout, quant)
+    assert fused_layout_supported(**net) and not _tuned(net)
+    shape = {
+        "world_size": world,
+        "experts_per_rank": experts // world,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "topk": topk,
+        "quant": quant,
+    }
+    fits = _small_fits(*layout, quant)
+    for mtpr in _ALL_MTPRS:
+        small = small_m_mtprs_for(mtpr, fits) if fits else ()
+        if _token_rows_refused(world, model_dim, quant, mtpr):
+            with pytest.raises(
+                ValueError, match=f"max_tok_per_rank={mtpr}: the dispatched token rows"
+            ):
+                instance_bundle_plan(mtpr, num_cu=256, **net)
+            continue
+        plan = instance_bundle_plan(mtpr, num_cu=256, **net)
+        large = mtpr
+        if mtpr not in LARGE_M_MTPRS:
+            large = 0 if max(small, default=0) >= mtpr else LARGE_M_MTPRS[0]
+        assert plan.large_m_mtpr == large, mtpr
+        assert plan.small_m_mtprs == small, mtpr
+        for capacity in plan.small_m_mtprs:
+            configs = [
+                cfg.select_fused_config(b, capacity, **shape)
+                for b in FUSED_TOKEN_BUCKETS
+                if b <= capacity
+            ]
+            protocols = {
+                (k.direct_done, k.tok_counters, k.bf16_head_tokens, k.local_counts)
+                for k in (c.gemm1_knobs for c in configs)
+            }
+            assert len(protocols) == 1, (mtpr, capacity)
+            for config in configs:
+                gemm1 = config.gemm1
+                assert topk <= 8 or not config.gemm1_knobs.tok_done
+                assert gemm1.num_dispatch_cu % world == 0
+                assert 0 < gemm1.num_dispatch_cu < 256 * gemm1.grid_mult - 1
+        if not large:
+            continue
+        configs = [
+            cfg.select_fused_config(b, large, **shape) for b in large_m_buckets(large)
+        ]
+        knobs = {cfg.large_m_runtime_knobs(c) for c in configs}
+        assert len(knobs) == 1, mtpr
+        _, payload_rows, row_bytes, _ = LargeMRuntime.payload_capacity(
+            world_size=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            max_tok_per_rank=large,
+            a_dtype="fp4" if quant == "a4w4" else "fp8",
         )
-        if pair:
-            assert (k2.comb_hot_reducers, k2.early_k, k2.early_p) == (512, 2, 12)
+        assert payload_rows == world * large + 1, mtpr
+        assert world * large * row_bytes < 1 << 31, mtpr
+        for config in configs:
+            k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+            assert k1.dedup_rows and k1.batch_rows, mtpr
+            assert not (k2.skip_pad or k2.ret_merge or k1.early_counts), mtpr
+            assert config.gemm1.num_dispatch_cu % world == 0, mtpr
+
+
+@pytest.mark.parametrize("mtpr, refused", ((1024, False), (32768, True)))
+def test_untuned_routed_instance(mtpr, refused):
+    """An instance of an untuned layout, built offline as the AOT replay does, takes both fused routes (its calls:
+    test_every_call_takes_a_built_route), or, where the default config's large-input combine rows pass the 32-bit
+    buffer offsets, the capacity is refused at construction."""
+    kw = {"topk": 12, "quant": "a8w4", "max_tok_per_rank": mtpr}
+    if refused:
+        with pytest.raises(ValueError, match="32-bit buffer-resource ABI"):
+            _offline_moe(8, 64, 6656, 3328, **kw)
+        return
+    moe = _offline_moe(8, 64, 6656, 3328, **kw)
+    assert moe._large_m is not None
+    assert (
+        moe._route(1, 1)[0] == ROUTE_SMALL_M and moe._route(1, 513)[0] == ROUTE_LARGE_M
+    )
 
 
 # MegaMoEV2's post-GEMM2 norm and w1_gate_up.
@@ -2303,44 +2663,38 @@ def test_norm_and_separated_w1_refuse_small_input_capacities(dry, overrides, mat
 
 
 def test_norm_instance_shape(dry):
-    """A norm instance builds no small-input route."""
-    import torch
-
+    """A norm instance builds the large-input route alone, with the norm and W1 order."""
     moe = _build_muse(dry)
     assert moe._bundle_plan.small_m_mtprs == ()
     assert moe._small_m_runtimes == []
     assert moe._bundle_plan.large_m and moe._large_m is not None
-    assert moe._unit_wts.shape == (moe.mtpr, moe.topk)
-    assert moe._unit_wts.dtype == torch.float32
-    assert (
-        moe.comb_cfg.combine_block_num
-        == torch.cuda.get_device_properties(moe.dev).multi_processor_count
-    )
-    assert moe.comb_cfg.combine_warp_num_per_block == 8
+    assert moe._large_m.post_gemm2_rmsnorm and moe._large_m.w1_gate_up_separated
+
+
+def test_norm_instance_takes_bf16_combine_rows(dry):
+    """The norm takes each route's RMS over its BF16 row as over its FP8 one: combine_wire="bf16" builds."""
+    moe = _build_muse(dry, combine_wire="bf16")
+    assert moe._large_m.post_gemm2_rmsnorm
+    assert {c.p2p_quant for c in moe._large_m._bucket_configs} == {"none"}
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
-def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
-    """V4.1-Flash large-input tunes split columns or merge rows, which the norm excludes."""
+def test_post_norm_configs_drop_ret_merge(layout, quant):
+    """Under the norm a large-input config returns each route on its own row: the return merge of the V4.1-Flash EP4 /
+    EP2 tunes goes, every other knob (a split Combine too) stays."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_post_norm
+
     shape = _ROUTED_LAYOUTS[layout]
-    unsupported = {
-        (mtpr, bucket)
-        for mtpr in LARGE_M_MTPRS
-        for bucket in large_m_buckets(mtpr)
-        if not post_norm_supported(
-            select_fused_config(bucket, mtpr, quant=quant, **shape)
-        )
-    }
-    assert bool(unsupported) == layout.startswith("v41_flash"), unsupported
-    for world in MUSE_SPARK_WORLDS:
-        for mtpr in LARGE_M_MTPRS:
-            for bucket in large_m_buckets(mtpr):
-                assert post_norm_supported(
-                    select_fused_config(
-                        bucket, mtpr, quant="a4w4", **_muse_spark_shape(world)
-                    )
-                )
+    merged = False
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+            k2 = config.gemm2_knobs
+            merged |= bool(k2.ret_merge)
+            normed = replace(config, gemm2_knobs=replace(k2, ret_merge=0))
+            assert large_m_post_norm(config) == normed, (mtpr, bucket)
+    assert merged == (shape["world_size"] < 8), layout
 
 
 @pytest.mark.parametrize(
@@ -2352,9 +2706,10 @@ def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
     ],
     ids=["ep8", "ep4", "ep2"],
 )
-def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
-    """A norm instance with a comb_split / ret_merge bucket is refused at construction."""
+def test_norm_instance_builds_a_v41_flash_layout(dry, shape, mtpr):
+    """A norm instance of a V4.1-Flash layout builds its tune's large-input configs without the return merge."""
     from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_post_norm
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     job = next(
@@ -2366,12 +2721,169 @@ def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mt
     )
     kwargs = aot._moe_kwargs(job)
     with aot._fake_shmem(dry, job["world_size"]):  # this layout's world, not 8
-        with pytest.raises(
-            ValueError, match="post_gemm2_rmsnorm: the large-input config"
-        ):
-            MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
-        # The same instance without the norm builds.
-        MegaMoEV2(**kwargs, **aot._weights(job, dry))
+        norm = MegaMoEV2(
+            **dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry)
+        )
+        plain = MegaMoEV2(**kwargs, **aot._weights(job, dry))
+        configs = plain._large_m._bucket_configs
+        assert norm._large_m._bucket_configs == tuple(
+            dict.fromkeys(large_m_post_norm(c) for c in configs)
+        )
+
+
+def _large_m_kernels(moe):
+    """What the large-input kernels of an instance are compiled for: the runtime's capacity and payload, each bucket's
+    config and its GEMM2 / Combine specs."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
+
+    rt = moe._large_m
+    specs = [
+        large_m_kernel_specs(
+            config,
+            model_dim=rt.model_dim,
+            inter_dim=rt.inter_dim,
+            topk=rt.topk,
+            npes=rt.world_size,
+            mtpr=rt.mtpr,
+            experts_per_rank=rt.epr,
+            num_valid_max=int(rt._g1_nvm),
+            post_norm=rt.post_gemm2_rmsnorm,
+            post_norm_zero_centered=rt.post_gemm2_rms_zero_centered,
+        )
+        for config in rt._bucket_configs
+    ]
+    return rt.mtpr, rt._g1_cap, rt._bucket_configs, specs
+
+
+def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
+    """An instance whose small-input capacities (none with the norm or separated W1) end below its capacity builds the
+    large-input kernel at the layout's first capacity: the kernels an instance of that capacity
+    compiles."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    muse = _build_muse(dry, max_tok_per_rank=256)
+    assert muse._bundle_plan.large_m_mtpr == 1024 and muse._small_m_runtimes == []
+    assert _large_m_kernels(muse) == _large_m_kernels(
+        _build_muse(dry, max_tok_per_rank=1024)
+    )
+    job = next(
+        job
+        for job in aot.production_jobs(quants=("a8w4",))
+        if (job["world_size"], job["experts_per_rank"], job["topk"]) == (8, 16, 3)
+    )
+    kwargs = dict(aot._moe_kwargs(job), post_gemm2_rmsnorm=True)
+    drafts = [
+        MegaMoEV2(**dict(kwargs, max_tok_per_rank=m), **aot._weights(job, dry))
+        for m in (1024, 2048)
+    ]
+    assert _large_m_kernels(drafts[0]) == _large_m_kernels(drafts[1])
+
+
+def _cu_fit_violations(config, num_cu, mtpr, shape):
+    """What large_m_cu_fit breaks of the large-input ``config`` on a part of ``num_cu`` CUs: a knob that is not a
+    count of workgroups, a runtime knob, or an assert on counts of workgroups of
+    compile_mega_moe_large_m."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_cu_fit,
+        large_m_runtime_knobs,
+    )
+
+    world_size, inter_dim = shape["world_size"], shape["inter_dim"]
+    fit = large_m_cu_fit(
+        config, num_cu=num_cu, world_size=world_size, inter_dim=inter_dim, mtpr=mtpr
+    )
+    g1, k1, k2 = fit.gemm1, fit.gemm1_knobs, fit.gemm2_knobs
+    counts = ("ordered_senders", "presend_order", "shared_fused", "shared_fused_skew")
+    restored = replace(
+        fit,
+        gemm1=replace(g1, num_dispatch_cu=config.gemm1.num_dispatch_cu),
+        gemm1_knobs=replace(k1, **{f: getattr(config.gemm1_knobs, f) for f in counts}),
+    )
+    grid, producers = num_cu * g1.grid_mult, g1.num_dispatch_cu
+    consumers = grid - 1 - producers
+    sh, skew = k1.shared_fused, k1.shared_fused_skew
+    checks = {
+        "counts only": restored == config,
+        "runtime knobs": large_m_runtime_knobs(fit) == large_m_runtime_knobs(config),
+        "producers": 0 < producers < num_cu and not producers % world_size,
+        "consumers": consumers > 0,
+        "early_counts": not (k1.early_counts or k1.exact_chunks) or producers > 32,
+        "early_xcd": not k2.early_xcd or not grid % (8 * k2.early_k * g1.work_shards),
+        "team": not k1.team or grid == 256,
+        "fast_gate": not k1.fast_gate
+        or mtpr * shape["topk"] <= (producers - 1) * g1.num_waves * 64,
+        "presend_order": not k1.presend_order
+        or mtpr * world_size <= k1.presend_order[0] * g1.num_waves * 64
+        and k1.presend_order[0] <= consumers,
+        "ordered": not k1.ordered_rows or 0 < k1.ordered_senders < grid,
+    }
+    if sh:
+        units = -(-k1.order_tokens_max // sh[0]) * (inter_dim // sh[1])
+        checks["shared"] = (
+            (not k1.fast_gate or sh[6] <= producers - 1)
+            and (not skew or (skew[0] <= sh[6] and skew[1] <= sh[8]))
+            and (sh[10] != 4 or units <= sh[3] * sh[4])
+            and max(sh[3], sh[8]) <= consumers
+        )
+    return [name for name, ok in checks.items() if not ok]
+
+
+def test_large_m_cu_fit():
+    """On a gfx950 partition (128 or 64 CUs) an instance builds no small-input route, and the large-input configs of
+    every layout, capacity and bucket keep every knob but their counts of workgroups (and an ordered presend the
+    partition cannot hold), which fit the kernel's asserts. 32 CUs are too few."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_bf16_wire,
+        large_m_cu_fit,
+    )
+
+    for num_cu in (128, 64):
+        for mtpr in (512, 4096):
+            moe = _offline_moe(
+                8, 48, 7168, 3072, num_cu=num_cu, topk=6, quant="a8w4",
+                max_tok_per_rank=mtpr, swiglu_limit=10.0,
+            )  # fmt: skip
+            assert moe._small_m_runtimes == [] and moe._large_m._g1_num_cu == num_cu
+        muse = _offline_moe(
+            8, 32, 4096, 4096, num_cu=num_cu, topk=8, quant="a4w4", max_tok_per_rank=512,
+            post_gemm2_rmsnorm=True, post_gemm2_rms_zero_centered=True, w1_gate_up="separated",
+        )  # fmt: skip
+        assert muse._bundle_plan.small_m_mtprs == () and muse._large_m.mtpr == 1024
+    keys = ("world_size", "experts_per_rank", "model_dim", "inter_dim", "topk", "quant")
+    layouts = {tuple(job[k] for k in keys) for job in aot.production_jobs()}
+    layouts |= {
+        (
+            s["world_size"],
+            s["experts_per_rank"],
+            s["model_dim"],
+            s["inter_dim"],
+            _routed_instance_kw(name)["topk"],
+            q,
+        )
+        for name, s in _ROUTED_LAYOUTS.items()
+        for q in FUSED_QUANTS
+    }
+    for layout in sorted(layouts):
+        shape = dict(zip(keys, layout))
+        for mtpr in LARGE_M_MTPRS:
+            if not large_m_layout_mtpr(mtpr, **{k: shape[k] for k in keys[:4]}):
+                continue
+            for bucket in large_m_buckets(mtpr):
+                plain = select_fused_config(bucket, mtpr, **shape)
+                for config in (plain, large_m_bf16_wire(plain)):
+                    for num_cu in (128, 64):
+                        violations = _cu_fit_violations(config, num_cu, mtpr, shape)
+                        assert not violations, (layout, mtpr, bucket, num_cu)
+                    with pytest.raises(ValueError, match="32 CUs"):
+                        large_m_cu_fit(
+                            config,
+                            num_cu=32,
+                            world_size=shape["world_size"],
+                            inter_dim=shape["inter_dim"],
+                            mtpr=mtpr,
+                        )
 
 
 def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
@@ -2461,10 +2973,10 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe._m31_full_a4w4 = False
     moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
     moe.dev = torch.device("cpu")
-    moe._unit_wts = torch.ones(mtpr, topk)
-    moe._bundle_plan = _plan(mtpr, small=(), large=True)
+    moe._bundle_plan = _plan(mtpr, small=())
     return moe
 
 
@@ -2504,28 +3016,6 @@ def test_post_norm_arguments_are_checked_before_any_launch():
         moe._post_norm(weight, 1e-6)
 
 
-def test_staged_post_norm_sends_unit_weights_and_combines_with_the_routers():
-    import torch
-
-    moe = _norm_stub()
-    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
-    wts = torch.rand(5, moe.topk)
-    sent, norm = moe._staged_post_norm(wts, 5, (weight, 1e-5))
-    assert sent.shape == (5, moe.topk) and bool((sent == 1).all())
-    assert sent.data_ptr() == moe._unit_wts.data_ptr()
-    assert norm[0] is weight and norm[1] == 1e-5 and norm[2] is wts
-    # Without the norm the router weights are the dispatch weights.
-    assert moe._staged_post_norm(wts, 5, None) == (wts, None)
-    for bad in (
-        wts.double(),
-        torch.rand(5, 2 * moe.topk)[:, ::2],
-        torch.rand(4, moe.topk),
-        torch.rand(5, moe.topk, device="meta"),
-    ):
-        with pytest.raises(ValueError):
-            moe._staged_post_norm(bad, 5, (weight, 1e-5))
-
-
 class _Recorder:
     """Records the calls of the method it replaces."""
 
@@ -2537,8 +3027,9 @@ class _Recorder:
         return self.result
 
 
-def test_norm_reaches_every_route(monkeypatch):
-    """forward() hands (weight, eps) to the route it picks; without a weight it refuses before any launch."""
+def test_norm_reaches_the_large_input_route(monkeypatch):
+    """forward() hands (weight, eps) to the large-input route, with shared_in too; without a weight it refuses
+    before any launch."""
     import contextlib
 
     import torch
@@ -2551,61 +3042,36 @@ def test_norm_reaches_every_route(monkeypatch):
     weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
     rows = 5
     x = torch.zeros(rows, moe.model_dim, dtype=torch.bfloat16)
-    x_q, scales = torch.zeros(rows, moe.model_dim // 2, dtype=torch.uint8), None
     wts = torch.rand(rows, moe.topk)
     ids = torch.zeros(rows, moe.topk, dtype=torch.int32)
     norm = {"post_gemm2_rms_weight": weight, "post_gemm2_rms_eps": 1e-5}
 
-    # forward(): the route picked by max_tokens, with _post_norm()'s tuple.
+    # forward(): the route max_tokens picks, with _post_norm()'s tuple (and shared_in, whose rows the kernel's
+    # combine adds to the normalized sum).
     moe._forward_route = forward_route = _Recorder()
-    for max_tokens, route in ((None, ROUTE_STAGED), (2048, ROUTE_LARGE_M)):
-        forward_route.calls.clear()
-        assert moe.forward(x, wts, ids, max_tokens=max_tokens, **norm) == "out"
-        ((args, kwargs),) = forward_route.calls
-        assert args[0] == (route, 2048) and kwargs["post_norm"] == (weight, 1e-5)
-    # shared_in: the dense path adds its rows to the routed ones, the norm still on the routed call.
-    shared = torch.ones(rows, moe.model_dim, dtype=torch.bfloat16)
-    moe._large_m = types.SimpleNamespace(shared_in_ready=lambda *_: False)
-    forward_route.result = torch.zeros(moe.mtpr, moe.model_dim, dtype=torch.bfloat16)
-    forward_route.calls.clear()
-    out = moe.forward(
-        x,
-        wts,
-        ids,
-        max_tokens=2048,
-        shared_in=types.SimpleNamespace(dense=lambda: shared),
-        **norm,
+    moe._large_m = types.SimpleNamespace(
+        prepare_shared_in=lambda: None, shared_in_violation=lambda: None
     )
-    assert forward_route.calls[0][1]["post_norm"] == (weight, 1e-5)
-    assert bool((out[:rows] == 1).all()) and not bool(out[rows:].any())
+    shared = object()
+    for shared_in in (None, shared):
+        forward_route.calls.clear()
+        out = moe.forward(x, wts, ids, max_tokens=2048, shared_in=shared_in, **norm)
+        assert out == "out"
+        ((args, kwargs),) = forward_route.calls
+        assert args[0] == (ROUTE_LARGE_M, 2048)
+        assert kwargs["post_norm"] == (weight, 1e-5)
+        assert kwargs["shared_in"] is shared_in
     # A norm instance's calls need a weight; nothing launches without one.
     forward_route.calls.clear()
     with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
         moe.forward(x, wts, ids, max_tokens=2048)
-    with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
-        moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048)
     assert not forward_route.calls
+    del moe._forward_route
 
-    # _launch_route(): the large-input route's keyword is there with the norm and absent without it.
+    # _forward_route(): the large-input route's keyword is there with the norm and absent without it.
     moe._large_m = large = types.SimpleNamespace(forward=_Recorder())
-    moe._launch_route(
-        (ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, (weight, 1e-5)
-    )
-    moe._launch_route((ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, None)
+    route = (ROUTE_LARGE_M, 2048)
+    moe._forward_route(route, x, wts, ids, max_tokens=2048, post_norm=(weight, 1e-5))
+    moe._forward_route(route, x, wts, ids, max_tokens=2048)
     assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
     assert "post_norm" not in large.forward.calls[1][1]
-
-    # forward_prequant(): staged through _run_joint, large-input as the keyword.
-    moe._run_joint = run_joint = _Recorder()
-    assert moe.forward_prequant(x_q, scales, wts, ids, **norm) == "out"
-    ((args, kwargs),) = run_joint.calls
-    sent = args[2]
-    assert sent.data_ptr() == moe._unit_wts.data_ptr() and sent.shape == (
-        rows,
-        moe.topk,
-    )
-    assert kwargs["post_norm"][:2] == (weight, 1e-5) and kwargs["post_norm"][2] is wts
-    moe._large_m = types.SimpleNamespace(forward_prequant=_Recorder())
-    assert moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048, **norm) == "out"
-    ((args, kwargs),) = moe._large_m.forward_prequant.calls
-    assert kwargs["post_norm"] == (weight, 1e-5)
