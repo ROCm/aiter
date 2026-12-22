@@ -18,6 +18,10 @@ from aiter.ops.triton._triton_kernels.normalization.rmsnorm import (
     _rmsnorm_kernel_large_m_small_n,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.common_utils import (
+    get_row_scale_stride,
+    prepare_smoothquant_xscale,
+)
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -474,6 +478,8 @@ def rmsnorm2d_fwd_with_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
+    xscale = prepare_smoothquant_xscale(xscale, input.shape[1])
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
     blk_size = block_size(input)
@@ -505,6 +511,7 @@ def rmsnorm2d_fwd_with_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        yscale_row_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -546,6 +553,7 @@ def rmsnorm2d_fwd_with_dynamicquant(
         tuple(weight.shape),
         tuple(yscale.shape),
     )
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
     blk_size = block_size(input)
@@ -577,6 +585,7 @@ def rmsnorm2d_fwd_with_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        yscale_row_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -626,6 +635,8 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
+    xscale = prepare_smoothquant_xscale(xscale, input.shape[1])
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
     blk_size = block_size(input)
@@ -653,6 +664,7 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        yscale_row_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -692,6 +704,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         residual_in.shape,
         yscale.shape,
     )
+    yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
     blk_size = block_size(input)
@@ -720,6 +733,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        yscale_row_stride,
         n_rows,
         n_cols,
         epsilon,
