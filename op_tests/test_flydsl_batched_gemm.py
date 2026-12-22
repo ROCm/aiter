@@ -44,6 +44,7 @@ Run:
 import argparse
 import functools
 import itertools
+import re
 import sys
 
 import pandas as pd
@@ -523,19 +524,46 @@ def bmm_dequant_reference(x8, xs8, w8, ws8):
     )
 
 
-def check_batches(out, ref, msg):
+def _kernel_tile_m(kernel_name: str | None) -> int | None:
+    if not kernel_name:
+        return None
+    match = re.search(r"_t(\d+)x\d+x\d+", kernel_name)
+    return int(match.group(1)) if match else None
+
+
+def check_batches(out, ref, msg, tile_m: int | None = None):
     """Every batch of ``out`` must be finite and match its own slice of ``ref``;
-    returns the worst mismatch ratio."""
+    returns the worst mismatch ratio. For a partial last M tile, also checks
+    that tail tile and its last row on their own so a corrupted row fails."""
     assert torch.isfinite(out).all(), f"{msg}: unwritten or non-finite output"
-    return max(
-        assertAllclose(
-            ref[:, i],
-            out[:, i].to(dtypes.fp32),
-            tol_err_ratio=0.01,
-            msg=f"{msg} batch {i}",
+    m = ref.shape[0]
+    tail = m % tile_m if tile_m else 0
+    worst = 0.0
+    for i in range(ref.shape[1]):
+        out_f32 = out[:, i].to(dtypes.fp32)
+        worst = max(
+            worst,
+            assertAllclose(
+                ref[:, i], out_f32, tol_err_ratio=0.01, msg=f"{msg} batch {i}"
+            ),
         )
-        for i in range(ref.shape[1])
-    )
+        if tail:
+            worst = max(
+                worst,
+                assertAllclose(
+                    ref[m - tail :, i],
+                    out_f32[m - tail :],
+                    tol_err_ratio=0.01,
+                    msg=f"{msg} batch {i} M-tail",
+                ),
+                assertAllclose(
+                    ref[-1:, i],
+                    out_f32[-1:],
+                    tol_err_ratio=0.01,
+                    msg=f"{msg} batch {i} last row",
+                ),
+            )
+    return worst
 
 
 @benchmark()
@@ -564,6 +592,7 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
         out,
         bmm_dequant_reference(x8, xs8, w8, ws8),
         f"{kernel_name} B={b} M={m} N={n} K={k}",
+        tile_m=_kernel_tile_m(kernel_name),
     )
     nbytes = (
         m * b * k
@@ -918,18 +947,12 @@ def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="3
         x8.to(dtypes.fp32) * x_scale,
         w8.to(dtypes.fp32) * w_dequant_scale,
     )
-    gemm_errors = []
-    for batch in range(b):
-        err = checkAllclose(
-            ref[:, batch],
-            y_bf16[:, batch].to(dtypes.fp32),
-            rtol=1e-2,
-            atol=1e-2,
-            tol_err_ratio=0.01,
-            msg=f"fused tuned M={m} batch {batch} GEMM",
-        )
-        assert err <= 0.01, f"batch {batch} GEMM mismatch ratio {err}"
-        gemm_errors.append(err)
+    gemm_err = check_batches(
+        y_bf16,
+        ref,
+        f"fused tuned M={m} GEMM",
+        tile_m=_kernel_tile_m(kernel_name),
+    )
     qref, sref = atom_quantize_fp8(y_bf16.view(m, b * n))
 
     cfg = {"libtype": "flydsl", "kernelName": kernel_name}
@@ -979,7 +1002,7 @@ def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="3
         "fused us": us,
         "fused TFLOPS": 2 * b * m * n * k / us / 1e6,
         "fused TB/s": nbytes / us / 1e6,
-        "GEMM err": max(gemm_errors),
+        "GEMM err": gemm_err,
         "FP8 err": errors["fp8"],
         "scale err": errors["scale"],
     }

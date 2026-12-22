@@ -21,7 +21,7 @@ from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 
-from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import cluster_dims_valid, compute_kernel_k_pair
 
 _run_compiled = None
 _ptr_arg = None
@@ -358,9 +358,12 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     split_k = int(split_k)
     cluster_m = int(cluster_m)
     cluster_n = int(cluster_n)
-    if split_k < 1 or not (1 <= cluster_m < 16 and 1 <= cluster_n < 16):
+    if split_k < 1:
+        raise RuntimeError("split_k must be positive")
+    if not cluster_dims_valid(cluster_m, cluster_n):
         raise RuntimeError(
-            "split_k must be positive and cluster dimensions must be 1..15"
+            f"[FlyDSL gfx1250 mxfp8] cluster dimensions must be 1..15 with "
+            f"cluster_m*cluster_n <= 16, got {cluster_m}x{cluster_n}"
         )
     if min(M, N, K, tile_m, tile_n, tile_k) < 1:
         raise RuntimeError("GEMM dimensions and tiles must be positive")
@@ -369,11 +372,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] N/K must be multiples of "
             f"{_BLOCK_N}/{BLOCK_K}, got N={N}, K={K}"
-        )
-    if cluster_m * cluster_n > 16:
-        raise RuntimeError(
-            f"[FlyDSL gfx1250 mxfp8] a gfx1250 cluster holds at most 16 "
-            f"workgroups, got {cluster_m}x{cluster_n}"
         )
     if N % (tile_n * cluster_n) != 0 and not cluster_n_pads(
         N,
@@ -781,6 +779,7 @@ def cluster_n_pads(
     )
 
 
+@functools.lru_cache(maxsize=1024)
 def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
     """The tuned cluster_m if it tiles M, else the largest power of two that does."""
     for cm in range(max(1, int(cluster_m)), 0, -1):

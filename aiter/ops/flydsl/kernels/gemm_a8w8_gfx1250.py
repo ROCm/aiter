@@ -15,8 +15,10 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    DS_WAIT_LIMIT,
     INST_PREFETCH,
     flush_lds_store,
+    gemm_a8w8_k_pipe_valid,
     get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
@@ -239,7 +241,9 @@ def launch_gemm_a8w8(
             f"limit is {lds_cap} bytes"
         )
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
-    if k_pipe and (use_quadrant or not is_mxscale or k_pipe > K_WS):
+    if not gemm_a8w8_k_pipe_valid(
+        tile_m, tile_n, tile_k, m_warp, n_warp, k_pipe, is_mxscale
+    ):
         raise ValueError(
             f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
             f"at most tile_k/128={K_WS} K steps"
@@ -762,13 +766,11 @@ def launch_gemm_a8w8(
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
             return _load_state(buf, sbuf, nxt_ks)
 
-        L_STEP = LDS_LOAD_B128 * (wmma_m_rep + wmma_n_rep) + sb_loads + sa_loads
+        L_STEP = _BS_DS + wmma_m_rep * LDS_LOAD_B128
 
         def _load_step_all(buf, sbuf, ks):
             act = [_rmem(16, load_a(buf, wm, ks)) for wm in range_constexpr(wmma_m_rep)]
-            wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
-            sb_k = [load_sb(buf, sbuf, wn, ks) for wn in range_constexpr(sb_loads)]
-            sa_k = [load_sa(buf, sbuf, wm, ks) for wm in range_constexpr(sa_loads)]
+            wt, sb_k, sa_k = _load_state(buf, sbuf, ks)
             return act, wt, sb_k, sa_k
 
         def compute_ktile_row_pipelined(buf, sbuf, prefetch_kt):
@@ -778,7 +780,7 @@ def launch_gemm_a8w8(
                 rocdl.sched_barrier(0)
             for ks in range_constexpr(K_WS):
                 n_after = min(ks + k_pipe, K_WS) - (ks + 1)
-                rocdl.s_wait_dscnt(min(n_after * L_STEP, 63))
+                rocdl.s_wait_dscnt(min(n_after * L_STEP, DS_WAIT_LIMIT))
                 rocdl.sched_barrier(0)
                 act, wt, sb_k, sa_k = q.pop(0)
                 _mma_rows(list(range(wmma_m_rep)), act, wt, sa_k, sb_k)
@@ -793,21 +795,23 @@ def launch_gemm_a8w8(
         def compute_ktile_row(buf, sbuf, prefetch_kt):
             if const_expr(k_pipe):
                 compute_ktile_row_pipelined(buf, sbuf, prefetch_kt)
-                return
-            state = _load_state(buf, sbuf, 0)
-            for ks in range_constexpr(K_WS):
-                nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
-                pk = prefetch_kt if const_expr(ks == 0) else None
-                state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
-            _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
-            for _ks in range_constexpr(K_WS):
-                rocdl.sched_dsrd((_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128)
-                rocdl.sched_mfma(_fr)
-                rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
-                rocdl.sched_mfma(_bk)
-                if const_expr(_ks < K_WS - 1):
-                    rocdl.sched_dsrd(_BS_DS)
-            rocdl.sched_barrier(0)
+            else:
+                state = _load_state(buf, sbuf, 0)
+                for ks in range_constexpr(K_WS):
+                    nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
+                    pk = prefetch_kt if const_expr(ks == 0) else None
+                    state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
+                _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
+                for _ks in range_constexpr(K_WS):
+                    rocdl.sched_dsrd(
+                        (_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128
+                    )
+                    rocdl.sched_mfma(_fr)
+                    rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
+                    rocdl.sched_mfma(_bk)
+                    if const_expr(_ks < K_WS - 1):
+                        rocdl.sched_dsrd(_BS_DS)
+                rocdl.sched_barrier(0)
 
         HALF_M, HALF_N = wmma_m_rep // 2, wmma_n_rep // 2
         _NXT_DS = HALF_N * LDS_LOAD_B128 + (sb_loads + sa_loads if is_mxscale else 0)

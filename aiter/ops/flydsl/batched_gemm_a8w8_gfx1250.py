@@ -36,7 +36,11 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
 
-from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import (
+    cluster_dims_valid,
+    compute_kernel_k_pair,
+    gemm_a8w8_k_pipe_valid,
+)
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
     MX32_COMPUTE_WMMA_NAME_PREFIX,
@@ -103,10 +107,12 @@ def parse_bmm_kernel_name(name: str) -> dict[str, int] | None:
 
 
 @functools.lru_cache(maxsize=1024)
-def _parse_bmm_mx32_kernel_name_cached(name: str) -> dict[str, int] | None:
+def _parse_bmm_mx32_kernel_name_cached(
+    name: str,
+) -> tuple[dict[str, int] | None, str | None]:
     match = _BMM_MX32_KERNEL_NAME_RE.fullmatch(name)
     if match is None:
-        return None
+        return None, f"[FlyDSL gfx1250 bmm] unrecognised kernelName: {name!r}"
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
@@ -114,7 +120,49 @@ def _parse_bmm_mx32_kernel_name_cached(name: str) -> dict[str, int] | None:
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
-    return cfg
+    if cfg["split_k"] != 1:
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] split-K is not supported on the batched path, "
+                f"got {name!r}"
+            ),
+        )
+    if not cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"]):
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] invalid cluster "
+                f"({cfg['cluster_m']}x{cfg['cluster_n']}) in {name!r}"
+            ),
+        )
+    if (
+        min(
+            cfg["tile_m"],
+            cfg["tile_n"],
+            cfg["tile_k"],
+            cfg["m_warp"],
+            cfg["n_warp"],
+        )
+        <= 0
+    ):
+        return (
+            cfg,
+            f"[FlyDSL gfx1250 bmm] non-positive tile/warp dimensions in {name!r}",
+        )
+    if not gemm_a8w8_k_pipe_valid(
+        cfg["tile_m"],
+        cfg["tile_n"],
+        cfg["tile_k"],
+        cfg["m_warp"],
+        cfg["n_warp"],
+        cfg["k_pipe"],
+    ):
+        return (
+            cfg,
+            f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
+        )
+    return cfg, None
 
 
 def parse_bmm_mx32_kernel_name(name: str) -> dict[str, int] | None:
@@ -122,7 +170,7 @@ def parse_bmm_mx32_kernel_name(name: str) -> dict[str, int] | None:
 
     Every launch parses its kernel name, so the regex result is cached per name;
     each caller gets its own copy of the dict."""
-    cfg = _parse_bmm_mx32_kernel_name_cached(name)
+    cfg, _ = _parse_bmm_mx32_kernel_name_cached(name)
     return None if cfg is None else dict(cfg)
 
 
@@ -499,53 +547,25 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
-def _cluster_valid(cm: int, cn: int) -> bool:
-    return 1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16
-
-
-def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
-    if cfg is None or cfg["split_k"] != 1:
-        return False
-    if not _cluster_valid(cfg["cluster_m"], cfg["cluster_n"]):
-        return False
-    if (
-        min(
-            cfg["tile_m"],
-            cfg["tile_n"],
-            cfg["tile_k"],
-            cfg["m_warp"],
-            cfg["n_warp"],
-        )
-        <= 0
-    ):
-        return False
-    if cfg["k_pipe"]:
-        wm = cfg["tile_m"] // (cfg["m_warp"] * 16)
-        wn = cfg["tile_n"] // (cfg["n_warp"] * 16)
-        use_quadrant = (wm % 2 == 0) and (wn % 2 == 0) and (wm * wn >= 8)
-        if use_quadrant or cfg["k_pipe"] > cfg["tile_k"] // 128:
-            return False
-    return True
-
-
 def fused_quant_kernel_ok(name: str) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
-    the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
-    mxfp8_32 compute kernel with one K split, no persistent tiles and no A /
-    A-scale preshuffle."""
+    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
+    mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
+    no A / A-scale preshuffle, no _xcd, and no _nm."""
     if is_compute_wmma_kernel_name(name):
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
             cfg is not None
             and cfg["split_k"] == 1
-            and _cluster_valid(cfg["cluster_m"], cfg["cluster_n"])
+            and cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"])
             and cfg["persistent_n_tiles"] == 1
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
         )
-    return _bmm_mx32_cfg_valid(parse_bmm_mx32_kernel_name(name))
+    _, err = _parse_bmm_mx32_kernel_name_cached(name)
+    return err is None
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -609,8 +629,9 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         if fused and not fused_quant_kernel_ok(name):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
-                "epilogue (it needs split_k 1, no persistent tiles and row-major "
-                "A); drop y_scale_out or pick another kernel"
+                "epilogue (see fused_quant_kernel_ok: needs split_k 1, valid "
+                "cluster, no persistent tiles, row-major A/A-scale, and no "
+                "_xcd/_nm); drop y_scale_out or pick another kernel"
             )
         if m:
             from aiter.utility import dtypes
@@ -627,20 +648,11 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
                 y_scale_out=y_scale_out,
             )
         return Out
-    cfg = parse_bmm_mx32_kernel_name(name)
-    if cfg is None:
-        raise ValueError(f"[FlyDSL gfx1250 bmm] unrecognised kernelName: {name!r}")
-    if cfg["split_k"] != 1:
-        raise ValueError(
-            f"[FlyDSL gfx1250 bmm] split-K is not supported on the "
-            f"batched path, got {name!r}"
-        )
+    cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
+    if err is not None:
+        raise ValueError(err)
     tile_m, tile_n, tile_k = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
     cm, cn = cfg["cluster_m"], cfg["cluster_n"]
-    if not _cluster_valid(cm, cn):
-        raise ValueError(
-            f"[FlyDSL gfx1250 bmm] invalid cluster ({cm}x{cn}) in {name!r}"
-        )
     if m > 0 and cm > 1:
         cm = resolve_cluster_m(m, tile_m, cm) or 1
     k_tail = k % tile_k != 0

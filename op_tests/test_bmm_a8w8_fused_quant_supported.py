@@ -208,17 +208,52 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                         run_bmm_a8w8_mxfp8_32_gfx1250(
                             bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
                         )
-        for bad_bmm in (
-            "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
-            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5",
-            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw0_nw2_nb4_sk1_cm1_cn4_pd2",
-            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw0_nb4_sk1_cm1_cn4_pd2",
+            for bad_bmm, pattern in (
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
+                    "split-K",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5",
+                    "invalid k_pipe",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb2_sk1_cm1_cn1_pd2",
+                    "invalid k_pipe",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw0_nw2_nb4_sk1_cm1_cn4_pd2",
+                    "non-positive",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw0_nb4_sk1_cm1_cn4_pd2",
+                    "non-positive",
+                ),
+            ):
+                with self.subTest(bad_bmm=bad_bmm):
+                    self.assertFalse(fused_quant_kernel_ok(bad_bmm))
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        run_bmm_a8w8_mxfp8_32_gfx1250(
+                            bx,
+                            bw,
+                            bxs,
+                            bws,
+                            bo,
+                            kernel_name=bad_bmm,
+                            w_scale_32x32=True,
+                        )
+        self.assertTrue(
+            fused_quant_kernel_ok(
+                "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4"
+            )
+        )
+        for bad_compute in (
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm1_cn16",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm4_cn5",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm0_cn1",
         ):
-            with self.subTest(bad_bmm=bad_bmm):
-                self.assertFalse(fused_quant_kernel_ok(bad_bmm))
+            with self.subTest(bad_compute=bad_compute):
+                self.assertFalse(fused_quant_kernel_ok(bad_compute))
 
 
 if __name__ == "__main__":
