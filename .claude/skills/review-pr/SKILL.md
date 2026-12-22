@@ -159,8 +159,9 @@ both post.
 - Round 1, a round whose last reviewed head is gone, or one whose newest card's block
   is no valid one (corrupt, edited, or of a review-pr before blocks named their base
   tip; an edited review carries no block and is no round; the Scope line names the
-  reason; review it at Deep): review the whole diff, and name each bug's class (K8) so
-  the author fixes every instance in one round.
+  reason): review the whole diff, at the depth `rules.txt` gives (the round does not
+  change it), and name each bug's class (K8) so the author fixes every instance in one
+  round.
 - Later rounds: review the whole diff again, `range_diff.txt` (`git range-diff` from
   the last reviewed head, rebase-safe) showing what changed since, and re-check each
   finding in `prior.jsonl` at head. `steps.json`'s
@@ -264,8 +265,10 @@ vote on.
 JIT build and module loader, and the package's import. Tier 2 implements an op or a
 dispatch shared across models and consumers, where a correctness bug silently gives
 every user of it wrong results. A header under `csrc/include/` that ten or more
-translation units include is Tier 2 too: assess it in Step 4 as one, though triage's
-lists do not name it. Everything else is Tier 3; an `aiter/ops/*.py` wrapper is Tier 3 by
+translation units include is shared code too (REVIEW.md, K7): read its includers as you
+would a Tier 2 file's callers, but it is on no tier list, so Step 4 has no `core_files`
+entry for it (`_panel.py check` refuses one it did not ask for); what is wrong in it is
+a finding. Everything else is Tier 3; an `aiter/ops/*.py` wrapper is Tier 3 by
 blast radius (one op), but its consumers see an API break at once (K3, B6). Triage's
 lists are `_aiter_triage.py`'s `TIER1` / `TIER2`, and the table below is them, row for
 row (a test keeps the two equal): a row whose File column ends in `/` covers every file

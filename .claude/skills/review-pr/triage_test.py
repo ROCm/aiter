@@ -899,6 +899,30 @@ def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):
     assert "  not checked: aiter/sub2.py: a submodule" in symbols
 
 
+def test_a_missing_name_beside_a_submodule_is_still_unresolved(tmp_path):
+    """`from aiter import sub, nope`: sub is in a gitlink and not checked, but nope is
+    bound nowhere and is UNRESOLVED-IMPORT, as it is on its own."""
+    root = tmp_path / "repo"
+    scoped_pr.git(tmp_path, "init", "-q", str(root))
+    base = scoped_pr.commit(root, {"aiter/a.py": "a = 1\n"}, "base")
+    scoped_pr.write_tree(root, {"aiter/a.py": "from aiter import sub, nope\n"})
+    scoped_pr.git(root, "add", "-A")
+    scoped_pr.git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},aiter/sub")
+    scoped_pr.git(root, "commit", "-q", "-m", "head")
+    head = scoped_pr.git(root, "rev-parse", "HEAD").decode().strip()
+    tree = scoped_pr.git(root, "rev-parse", "HEAD^{tree}").decode().strip()
+    change = {"status": "A", "additions": 1, "deletions": 0, "from": None}
+    scope = {
+        "root": str(root),
+        "head": head,
+        "merge_base": base,
+        "files": {"aiter/a.py": dict(change, status="M"), "aiter/sub": change},
+    }
+    symbols = triage.render_symbols(scope, {"merged_tree": tree})
+    assert "UNRESOLVED-IMPORT" in symbols and "'nope' is bound neither" in symbols, symbols
+    assert "'sub' is bound" not in symbols
+
+
 @pytest.mark.parametrize(
     "path, family, want",
     [

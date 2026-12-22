@@ -55,6 +55,7 @@ KINDS = [
     (".claude/skills/review-pr/_livefetch_test.sh", "test"),
     # The CI's test runner is a CI file, as everything under .github/ is.
     (".github/scripts/aiter_test.sh", "build"),
+    ("csrc/cpp_itfs/README.MD", "prose"),
     ("csrc/cpp_itfs/moe/test_asm_moe.py", "test"),
     # Shipped helpers the tuner and the multi-GPU tests import: product, not tests.
     ("aiter/test_common.py", "product"),

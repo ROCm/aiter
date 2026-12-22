@@ -682,13 +682,16 @@ def check_import(path, node, merged):
         n for n in names if n not in defined and merged.module(f"{mod}.{n}") is None
     ]
     subs = [s for s in (merged.submodule(f"{mod}.{n}") for n in missing) if s]
-    if subs:
-        return f"not checked: in the submodule {', '.join(subs)}", []
-    return "checked", [
+    # As the Import branch: a name in a submodule is not checked, the others still are.
+    whys = [
         f"'{n}' is bound neither in {where or mod.replace('.', '/') + '/'} "
         "nor as its submodule"
         for n in missing
+        if not merged.submodule(f"{mod}.{n}")
     ]
+    if subs:
+        return f"not checked: in the submodule {', '.join(subs)}", whys
+    return "checked", whys
 
 
 def sweep(scope, merged_tree):

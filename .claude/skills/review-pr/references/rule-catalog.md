@@ -65,9 +65,11 @@ A file is **Tier 1** when every op goes through it: `aiter/jit/core.py` (the JIT
 and module loader) and `aiter/__init__.py` (every `import aiter`). **Tier 2** holds the
 dispatch or public API of an op shared across models and consumers, where a bug silently
 corrupts all of them (`fused_moe.py` and its rewrite `moev2/`, `ops/mha.py`, `ops/attention.py`,
-`ops/gemm_op_a8w8.py`, `mla.py`, `tuned_gemm.py`, `ops/moe_op.py`, `ops/quant.py`), and a
-header under `csrc/include/` that ten or more translation units include
-(`rocm_ops.hpp`, the op registry that changes by mechanical append, excepted). An
+`ops/gemm_op_a8w8.py`, `mla.py`, `tuned_gemm.py`, `ops/moe_op.py`, `ops/quant.py`).
+These are `_aiter_triage.py`'s `TIER1` / `TIER2`, the only tier lists. A header under
+`csrc/include/` that ten or more translation units include (`rocm_ops.hpp`, the op
+registry that changes by mechanical append, excepted) is on neither, but it is shared
+code all the same: its includers are read as a Tier 2 file's callers are. An
 `aiter/ops/*.py` wrapper is Tier 3: its blast radius is its own op.
 
 When a Tier 1 file changes:

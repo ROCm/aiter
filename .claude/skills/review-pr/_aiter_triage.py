@@ -172,9 +172,10 @@ def is_prose(path):
     p = pathlib.PurePosixPath(path)
     if _named(path, (), REQUIREMENTS):
         return False
-    if p.suffix in PROSE_TYPES:
+    # By the suffix's letters, not its case: csrc/cpp_itfs/README.MD is Markdown.
+    if p.suffix.lower() in PROSE_TYPES:
         return True
-    return p.suffix == DOC_TEXT_TYPE and any(d in DOC_DIRS for d in p.parts[:-1])
+    return p.suffix.lower() == DOC_TEXT_TYPE and any(d in DOC_DIRS for d in p.parts[:-1])
 
 
 def is_test(path):
