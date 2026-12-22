@@ -40,7 +40,7 @@ def _cache_span_bytes(cache: torch.Tensor) -> int:
 
 
 def _valid_packed_cache(cache: torch.Tensor) -> bool:
-    if cache.dtype != torch.uint8 or cache.ndim != 3:
+    if cache.dtype != torch.uint8 or cache.ndim != 3 or cache.shape[0] <= 0:
         return False
     if cache.shape[2] != _PACKED_ROW_BYTES or cache.stride(2) != 1:
         return False
@@ -48,6 +48,10 @@ def _valid_packed_cache(cache: torch.Tensor) -> bool:
         return False
     block = cache.shape[1]
     if block <= 0 or (block & (block - 1)) != 0:
+        return False
+    if cache.shape[0] > 1 and (
+        cache.stride(0) < block * _PACKED_ROW_BYTES or cache.stride(0) % 4 != 0
+    ):
         return False
     return _cache_span_bytes(cache) < _MAX_CACHE_SPAN_BYTES
 
@@ -76,7 +80,13 @@ def flydsl_pa_decode_sparse_supported(
     if not q.is_cuda or q.ndim != 3 or q.dtype != torch.bfloat16:
         return False
     rows, num_heads, head_dim = q.shape
-    if num_heads != HEADS or head_dim != D or q.stride(2) != 1:
+    if (
+        num_heads != HEADS
+        or head_dim != D
+        or q.stride(2) != 1
+        or q.stride(0) % 2 != 0
+        or q.stride(1) % 2 != 0
+    ):
         return False
     if kv_scales is not None or skip_reduce:
         return False
@@ -146,6 +156,7 @@ def flydsl_pa_decode_sparse_supported(
             or out_data.shape != (rows, HEADS * D)
             or out_scale.shape != (rows, HEADS * D // 32)
             or out_data.stride(-1) != 1
+            or out_data.stride(0) % 4 != 0
             or out_scale.stride(-1) != 1
         ):
             return False
@@ -155,6 +166,8 @@ def flydsl_pa_decode_sparse_supported(
             or out.dtype != torch.bfloat16
             or out.shape != q.shape
             or out.stride(2) != 1
+            or out.stride(0) % 2 != 0
+            or out.stride(1) % 2 != 0
         ):
             return False
     return True
@@ -202,56 +215,39 @@ def flydsl_pa_decode_sparse(
         raise NotImplementedError(
             "flydsl_pa_decode_sparse serves the packed fp8_ds_mla path without skip_reduce"
         )
-    rows, num_heads, head_dim = q.shape
-    if q.dtype != torch.bfloat16 or num_heads != HEADS or head_dim != D:
+    if not flydsl_pa_decode_sparse_supported(
+        q,
+        unified_kv,
+        kv_indices,
+        kv_indptr,
+        attn_sink=attn_sink,
+        kv_scales=kv_scales,
+        kv_splits=kv_splits,
+        skip_reduce=skip_reduce,
+        extra_cache=extra_cache,
+        extra_indices=extra_indices,
+        extra_indptr=extra_indptr,
+        out=out,
+        inv_rope_positions=inv_rope_positions,
+        inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
+        out_mxfp8=out_mxfp8,
+    ):
         raise ValueError(
-            f"expected bf16 q [rows, {HEADS}, {D}], got {q.dtype} {tuple(q.shape)}"
+            "flydsl_pa_decode_sparse received unsupported arguments, strides, or arch"
         )
-    if q.stride(2) != 1:
-        raise ValueError("q must be contiguous along the head dimension")
 
+    rows, num_heads, head_dim = q.shape
     has_extra = extra_cache is not None
     if not has_extra:
         extra_cache, extra_indices, extra_indptr = unified_kv, kv_indices, kv_indptr
-    for name, cache_ in (("unified_kv", unified_kv), ("extra_cache", extra_cache)):
-        if not _valid_packed_cache(cache_):
-            raise ValueError(
-                f"{name} must be [blocks, pow2_block, {_PACKED_ROW_BYTES}] uint8"
-            )
-        if cache_.device != q.device:
-            raise ValueError(f"{name} must be on the same device as q")
 
     use_mxfp8 = out_mxfp8 is not None
     if use_mxfp8:
-        if out is not None:
-            raise ValueError("out and out_mxfp8 are mutually exclusive")
         out_data, out_scale = out_mxfp8
-        if (
-            out_data.dtype != torch.float8_e4m3fn
-            or out_scale.dtype != torch.uint8
-            or out_data.shape != (rows, num_heads * head_dim)
-            or out_scale.shape != (rows, num_heads * head_dim // 32)
-            or out_data.stride(-1) != 1
-            or out_scale.stride(-1) != 1
-        ):
-            raise ValueError("invalid out_mxfp8 tensor shapes, dtypes, or strides")
-        if out_data.device != q.device or out_scale.device != q.device:
-            raise ValueError("out_mxfp8 tensors must be on the same device as q")
         out_view = out_data.view(rows, num_heads, head_dim)
         os_stride0 = int(out_scale.stride(0))
     else:
-        if out is None:
-            out_view = torch.empty_like(q)
-        else:
-            if (
-                out.dtype != torch.bfloat16
-                or out.shape != q.shape
-                or out.stride(2) != 1
-            ):
-                raise ValueError("out must be bf16 [rows, 32, 512] with stride(-1)==1")
-            if out.device != q.device:
-                raise ValueError("out must be on the same device as q")
-            out_view = out
+        out_view = torch.empty_like(q) if out is None else out
         out_scale = out_view
         os_stride0 = 0
 
@@ -260,8 +256,6 @@ def flydsl_pa_decode_sparse(
 
     has_sink = attn_sink is not None
     if has_sink:
-        if attn_sink.device != q.device:
-            raise ValueError("attn_sink must be on the same device as q")
         sink = (
             attn_sink.contiguous()
             if attn_sink.dtype == torch.float32
@@ -271,16 +265,7 @@ def flydsl_pa_decode_sparse(
         sink = q
 
     inv_rope = inv_rope_positions is not None
-    if inv_rope != (inv_rope_cos_sin_cache is not None):
-        raise ValueError("inv_rope_positions and inv_rope_cos_sin_cache go together")
     if inv_rope:
-        if inv_rope_positions.dtype not in (torch.int32, torch.int64):
-            raise ValueError("inv_rope_positions must be int32 or int64")
-        if (
-            inv_rope_positions.device != q.device
-            or inv_rope_cos_sin_cache.device != q.device
-        ):
-            raise ValueError("inv_rope tensors must be on the same device as q")
         pos_i64 = inv_rope_positions.dtype == torch.int64
         positions, cos_sin = inv_rope_positions, inv_rope_cos_sin_cache
     else:
@@ -290,8 +275,6 @@ def flydsl_pa_decode_sparse(
     cus = int(get_cu_num())
     if kv_splits is not None:
         split = int(kv_splits)
-        if not (1 <= split <= 8):
-            raise ValueError(f"kv_splits must be in [1, 8], got {split}")
         wide = rows * split > 2 * cus
     elif rows > cus:
         split, wide = 1, True

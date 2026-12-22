@@ -370,12 +370,46 @@ def test_edge_cases():
     err = checkAllclose(ref, deq_out, rtol=0.07, atol=1e-2, msg="int32 pos + out_mxfp8")
     assert err == 0, f"int32 pos + out_mxfp8 failed: {err:.2%}"
 
-    # Gate checks: reject >4 GiB cache span and mismatched indptr / out shapes
+    # Ragged non-multiple-of-32 lengths, all-(-1) non-empty row, and no sink / no inv_rope.
+    rag_lens = [0, 17, 35, 99, 13]
+    rag_rows = len(rag_lens)
+    q_rag = (
+        torch.randn((rag_rows, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        * 0.125
+    )
+    kv_rag, deq_rag = make_fp8_dsv4_cache(256, 32, device)
+    ptr_rag = torch.tensor(
+        [0, 0, 17, 52, 151, 164], dtype=torch.int32, device=device
+    )
+    idx_rag = torch.randint(0, 256, (164,), dtype=torch.int32, device=device)
+    idx_rag[151:164] = -1  # non-empty row with all -1 sentinels
+    ref_rag = run_torch(q_rag, deq_rag, idx_rag, ptr_rag, None, softmax_scale)
+    out_rag = flydsl_pa_decode_sparse(q_rag, kv_rag, idx_rag, ptr_rag, None, softmax_scale)
+    err_rag = checkAllclose(
+        ref_rag,
+        out_rag.float(),
+        rtol=1e-2,
+        atol=1e-2,
+        msg="ragged + all-(-1) + no-sink",
+    )
+    assert err_rag == 0, f"ragged + all-(-1) + no-sink failed: {err_rag:.2%}"
+
+    # Gate checks: reject >4 GiB cache span, 0-block cache, bad cos_sin dtype, and mismatched shapes
     big_cache = torch.empty(
         (230000, 32, PACKED_ROW_BYTES), dtype=torch.uint8, device=device
     )
     assert not flydsl_pa_decode_sparse_supported(q, big_cache, idx, ptr)
     del big_cache
+    zero_cache = torch.empty((0, 32, PACKED_ROW_BYTES), dtype=torch.uint8, device=device)
+    assert not flydsl_pa_decode_sparse_supported(q, zero_cache, idx, ptr)
+    assert not flydsl_pa_decode_sparse_supported(
+        q,
+        kv,
+        idx,
+        ptr,
+        inv_rope_positions=pos32,
+        inv_rope_cos_sin_cache=cos_sin.to(torch.bfloat16),
+    )
     bad_ptr = torch.zeros((rows,), dtype=torch.int32, device=device)
     assert not flydsl_pa_decode_sparse_supported(q, kv, idx, bad_ptr)
     bad_out = torch.empty(
@@ -397,7 +431,7 @@ def main():
         "--rows",
         type=int,
         nargs="+",
-        default=[4, 64, 384, 2048],
+        default=[4, 64, 128, 384, 2048],
         help="Query row counts to test.",
     )
     parser.add_argument(

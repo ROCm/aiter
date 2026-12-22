@@ -359,6 +359,8 @@ __all__ = [
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
     "flydsl_mxfp6_moe",
+    "flydsl_pa_decode_sparse",
+    "flydsl_pa_decode_sparse_supported",
     "flydsl_pa_mqa_logits_fp4",
     "flydsl_pa_mqa_logits_fp4_prefill",
     "flydsl_pa_mqa_logits_fp4_rowgroup",
