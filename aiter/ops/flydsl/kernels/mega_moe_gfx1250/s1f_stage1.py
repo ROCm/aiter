@@ -532,6 +532,8 @@ def s1f_produce(pc):
         pc.OP_STORES,
     )
     PAY_ITERS, R, RBK, S = pc.PAY_ITERS, pc.R, pc.RBK, pc.S
+    # Read below inside dynamic ifs, where R itself is traced as Int32.
+    R_SH = int(R).bit_length() - 1
     SC_CHUNKS, SC_ITERS, ST_CAP, WAIT_STEPS = (
         pc.SC_CHUNKS,
         pc.SC_ITERS,
@@ -1162,7 +1164,7 @@ def s1f_produce(pc):
                             num_records_bytes=compact_cap * scale_bytes,
                         )
                         p_r = lane & fx.Int32(R - 1)
-                        p_c = lane >> fx.Int32(R.bit_length() - 1)
+                        p_c = lane >> fx.Int32(R_SH)
                         p_row = row0_s + p_r
                         p_ok = p_r < n
                         p_off = (p_row >> fx.Int32(4)) * fx.Int32(
