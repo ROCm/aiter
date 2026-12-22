@@ -88,15 +88,22 @@ def _gemm_splitk_reduce_kernel(
         y = tl.reshape(c, (BLOCK_SIZE_N,)).to(tl.bfloat16).to(tl.float32)
         amax = tl.max(tl.abs(y), axis=0)
         scale = amax * (1.0 / FP8_MAX)
+        # A subnormal scale can overflow on reciprocal. Rescale both
+        # operands by 2^16 so even the smallest BF16 peak (2^-133)
+        # gives a normal denominator. Keep the original scale for output.
+        denom = scale
+        if scale < 2.0**-126:
+            y = y * 65536.0
+            denom = tl.where(amax > 0.0, amax * (65536.0 / FP8_MAX), 1.0)
         inv_scale = tl.inline_asm_elementwise(
             "v_rcp_f32 $0, $1",
             constraints="=v,v",
-            args=[scale],
+            args=[denom],
             dtype=tl.float32,
             is_pure=True,
             pack=1,
         )
-        q = tl.where(amax > 0.0, y * inv_scale, 0.0)
+        q = y * inv_scale
         c = tl.minimum(tl.maximum(q, -FP8_MAX), FP8_MAX)[None, :]
         tl.store(scale_ptr + pid_m, scale)
 

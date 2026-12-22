@@ -91,3 +91,21 @@ def test_grouped_gemv_fp8_exact(case, groups):
     ref_q, ref_scale = _torch_quantize_row(_torch_grouped_gemv(x, weight))
     torch.testing.assert_close(scale, ref_scale, atol=0, rtol=0)
     torch.testing.assert_close(out.view(torch.uint8), ref_q.view(torch.uint8))
+
+
+@pytest.mark.parametrize("groups", [2, 3])
+@pytest.mark.parametrize("amax", [2.0**-121, 2.0**-131])
+def test_grouped_gemv_fp8_tiny_row(groups, amax):
+    # The scale fits in FP32, but its reciprocal overflows.
+    x = torch.zeros((1, groups, 4096), dtype=torch.bfloat16, device="cuda")
+    weight = x.new_zeros((groups, 1024, 4096))
+    x[0, 0, 0] = amax
+    weight[0, :3, 0] = x.new_tensor([1.0, -0.5, 0.25])
+
+    out, scale = fused_grouped_gemv_fp8(x, weight)
+    expected = torch.zeros_like(out, dtype=torch.float32)
+    expected[0, :3] = expected.new_tensor([240.0, -120.0, 60.0])
+    torch.testing.assert_close(out.float(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        scale.cpu(), torch.tensor([[amax / 240.0]]), atol=0, rtol=0
+    )
