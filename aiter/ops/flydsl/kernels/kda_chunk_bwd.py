@@ -4087,6 +4087,7 @@ def compile_intra_mfma(
     mid_dtype: torch.dtype = torch.float32,
     balance: bool = False,
     persist: bool = False,
+    prio: bool = False,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -4105,6 +4106,10 @@ def compile_intra_mfma(
     a stride of the grid, the next tile's loads in flight under the current
     tile's products (also across what were workgroup boundaries); same
     per-tile operations.
+
+    ``prio`` raises a wave's issue priority (s_setprio) while it has more
+    off-diagonal work units left, so the waves that fall behind on a SIMD
+    catch up before the barrier; instruction order only.
     """
     KN = _num(k_dtype)
     BN = _num(beta_dtype)
@@ -4338,12 +4343,20 @@ def compile_intra_mfma(
                     for ktl in range_constexpr(K // 32)
                 ]
 
+            def unit_prio(ui):
+                """Issue priority before work unit ``ui`` (0 after the last): a
+                wave with more units left goes first on its SIMD."""
+                if const_expr(prio):
+                    # s_setprio takes 0..3.
+                    fx.rocdl.s_setprio(max(0, min(3, len(units) - 1 - ui)))
+
             def off_lower(early=None):
                 """s_s[m] = sum over earlier sub-chunks of s_a[m, j] k[j] exp2(g[m] - g[j])
                 for s_a = dAqk, then dAkk. Both products share the decayed k operand,
                 which is built once per (j, c)."""
                 accs = []
-                for sub, m0, c in units:
+                for ui, (sub, m0, c) in enumerate(units):
+                    unit_prio(ui)
                     # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
                     g_mid = _min(m0 + 8, nvalid - 1)
                     gn = lds_ld(s_g, m0 * LDG + c)  # pivot: first row of the sub-chunk
@@ -4413,6 +4426,7 @@ def compile_intra_mfma(
                         accs.append((m0, c, fin_k))
                     else:
                         accs.append((m0, c, scl, scl_d, acc_q, acc_k, dq_d, dk_d))
+                unit_prio(len(units))
                 outs = []
                 if const_expr(balance):
                     # The epilogue row loads go out once the dq sums have left
@@ -4446,7 +4460,8 @@ def compile_intra_mfma(
 
             def off_upper():
                 """s_s[m] = sum over later sub-chunks of (dAqk[j, m] q[j] + dAkk[j, m] beta[j] k[j]) exp2(g[j] - g[m])."""
-                for sub, m0, c in units:
+                for ui, (sub, m0, c) in enumerate(units):
+                    unit_prio(ui)
                     g_mid = _min(m0 + 8, nvalid - 1)
                     # pivot: last valid row of the sub-chunk
                     g_row = _min(m0 + 15, nvalid - 1)
@@ -4515,6 +4530,7 @@ def compile_intra_mfma(
                                 m * LDK + c,
                                 acc[p] * _decay(gn - lds_ld(s_g, m * LDG + c)),
                             )
+                unit_prio(len(units))
                 gpu.barrier()
                 out = _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
                 gpu.barrier()

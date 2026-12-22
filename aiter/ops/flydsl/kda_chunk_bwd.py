@@ -86,6 +86,9 @@ _INTRA_OPT = os.environ.get("AITER_KDA_BWD_INTRA_OPT", "1") == "1"
 # AITER_KDA_BWD_INTRA_PERSIST=1 runs it persistent (one workgroup per CU, the
 # next tile's loads under the current one; same outputs).
 _INTRA_PERSIST = os.environ.get("AITER_KDA_BWD_INTRA_PERSIST", "1") == "1"
+# AITER_KDA_BWD_INTRA_PRIO=1 sets per-wave issue priorities in its off-diagonal
+# products (instruction order only; same outputs).
+_INTRA_PRIO = os.environ.get("AITER_KDA_BWD_INTRA_PRIO", "1") == "1"
 # AITER_KDA_FLYDSL_PROFILE=1 times every stage with CUDA events and logs it.
 _PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
 
@@ -1434,6 +1437,7 @@ def chunk_kda_bwd_flydsl_full(
                 mid_dtype=dq.dtype,
                 balance=_INTRA_OPT,
                 persist=_INTRA_PERSIST,
+                prio=_INTRA_PRIO,
             )
             if _MFMA
             else compile_intra(*intra_args)
