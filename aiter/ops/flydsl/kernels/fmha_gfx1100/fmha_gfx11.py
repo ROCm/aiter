@@ -771,6 +771,11 @@ def flash_attn_varlen_func_gfx11(
     )
     with device_ctx:
         stream = torch.cuda.current_stream(q.device)
+        # Inputs may have been allocated on a different stream.
+        for tensor in (q, k, v, cu_seqlens_q, cu_seqlens_k):
+            tensor.record_stream(stream)
+        if out is not None:
+            out.record_stream(stream)
         def _readable(t):
             if _gfx11_thd_direct(t):
                 return t
@@ -946,6 +951,11 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
         else torch.cuda.device(qkv.device.index)
     )
     with device_ctx:
+        stream = torch.cuda.current_stream(qkv.device)
+        for tensor in (qkv, cu_seqlens, cos, sin):
+            tensor.record_stream(stream)
+        if out is not None:
+            out.record_stream(stream)
         write_in_place = (
             out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0
         )
@@ -984,7 +994,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             cu,
             batch,
             max_seqlen,
-            stream=torch.cuda.current_stream(qkv.device),
+            stream=stream,
             cos=cos,
             sin=sin,
         )
