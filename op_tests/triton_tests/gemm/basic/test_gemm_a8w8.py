@@ -18,6 +18,7 @@ from aiter.ops.triton.utils.gemm_config_utils import (
     get_gemm_config,
 )
 from aiter.ops.triton.utils.types import get_fp8_dtypes, str_to_torch_dtype
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 DEVICE_ARCH = arch_info.get_arch()
 
@@ -48,38 +49,6 @@ dtype_max = {
         torch.int8,
     ]
 }
-
-
-def get_x_vals():
-    x_vals = [(1, 1, 1)]  # minimal case
-    x_vals += [(3, 5, 2)]  # irregular shape
-    x_vals += [(1024 * v, 1024 * v, 1024 * v) for v in (1, 2, 4, 5, 8)]
-    x_vals += [(v, 106496, 16384) for v in (190, 256, 4096)]  # LL3 405B FC1
-    x_vals += [
-        (v, 10240, 8192) for v in (256, 4096, 8000)
-    ]  # LL3 70B QKV input projection
-    return x_vals
-
-
-def get_splitk_x_vals():
-    return [
-        (1, 1280, 8192),
-        (32, 1280, 8192),
-        (64, 1280, 8192),
-        (128, 1280, 8192),
-        (256, 1280, 8192),
-        (1, 8192, 1024),
-        (32, 8192, 1024),
-        (64, 8192, 1024),
-        (128, 8192, 1024),
-        (256, 8192, 1024),
-        (1024, 1024, 1000),
-        (1024, 1024, 1024),
-        (1024, 1024, 4096),
-        (1024, 4096, 4096),
-        (2048, 2048, 2048),
-        (4096, 4096, 4096),
-    ]
 
 
 def generate_gemm_a8w8_inputs(
@@ -137,20 +106,12 @@ def generate_gemm_a8w8_inputs(
     return x, weight, weight_shuffled, x_scale, w_scale, bias, y
 
 
-def get_fewer_x_vals():
-    x_vals = [(16, 1024, 1024)]
-    x_vals += [(128, 8192, 512)]
-    x_vals += [(256, 512, 8192)]
-    x_vals += [(1024 * v, 1024 * v, 1024 * v) for v in (1, 5, 8)]
-    return x_vals
-
-
 @pytest.mark.parametrize(
     "in_dtype, m, n, k",
     [
         (in_dtype, *shape)
         for in_dtype in ["fp8e4m3", "fp8e5m2"]
-        for shape in get_x_vals()
+        for shape in get_shapes()
     ],
 )
 @pytest.mark.parametrize(
@@ -175,6 +136,8 @@ def test_gemm_fp8(in_dtype, m, n, k, impl: str):
         pytest.skip(
             "For preshuffle, N must be multiple of 16 and K must be multiple of 32."
         )
+    if impl == "gluon_shuffle" and k % 256 != 0:
+        pytest.skip("Gluon preshuffle needs K to be a multiple of BLOCK_SIZE_K (256).")
 
     in_dtype = str_to_torch_dtype[in_dtype]
     out_dtype = str_to_torch_dtype["bf16"]
@@ -210,7 +173,7 @@ def test_gemm_fp8(in_dtype, m, n, k, impl: str):
     [
         (out_dtype, *shape, layout, output)
         for out_dtype in ["fp16", "fp32", "int32"]
-        for shape in get_fewer_x_vals()
+        for shape in get_shapes(max_size=8192 * 8192 * 8192)
         for layout in ["TN", "TT", "NN", "NT"]
         for output in [True, False]
     ],
@@ -239,6 +202,8 @@ def test_gemm_int8(out_dtype, m, n, k, layout, output, impl: str):
         pytest.skip(
             "For preshuffle, N must be multiple of 16 and K must be multiple of 32."
         )
+    if impl == "gluon_shuffle" and k % 256 != 0:
+        pytest.skip("Gluon preshuffle needs K to be a multiple of BLOCK_SIZE_K (256).")
 
     in_dtype = str_to_torch_dtype["int8"]
     out_dtype = str_to_torch_dtype[out_dtype]
@@ -278,7 +243,7 @@ def test_gemm_int8(out_dtype, m, n, k, layout, output, impl: str):
         (in_dtype, out_dtype, *shape)
         for in_dtype in ["fp8e4m3", "fp8e5m2", "int8"]
         for out_dtype in ["bf16", "fp32"]
-        for shape in get_splitk_x_vals()
+        for shape in get_shapes(max_size=4096 * 4096 * 4096)
     ],
 )
 @pytest.mark.parametrize("num_ksplit", [2, 4, 8])
@@ -412,3 +377,93 @@ def test_legacy_gluon_import_path_warns():
         mod = importlib.import_module(legacy)
 
     assert mod.gemm_a8w8.__module__ == "aiter.ops.triton.gemm.basic.gemm_a8w8"
+
+
+@pytest.mark.parametrize(
+    "scale_mode",
+    [
+        "scalar_0d",
+        "m1_scalar",
+        "broadcast_expand",
+        "non_contiguous_slice",
+    ],
+)
+@pytest.mark.parametrize(
+    "impl",
+    [
+        "triton",
+        "gluon",
+        "gluon_shuffle",
+        "triton_shuffle",
+    ],
+)
+def test_gemm_a8w8_scale_layouts(scale_mode: str, impl: str):
+    """Verify scalar, broadcast, and strided scales match PyTorch without OOB reads."""
+    if impl in ("gluon", "gluon_shuffle") and DEVICE_ARCH != "gfx950":
+        pytest.skip(
+            "Gluon implementation is not supported on this device (requires gfx950)."
+        )
+
+    m = 1 if scale_mode == "m1_scalar" else 64
+    n, k = 256, 256
+    preshuffle = "_shuffle" in impl
+    if impl == "triton_shuffle":
+        try:
+            get_gemm_config("GEMM-A8W8_PRESHUFFLED", m, n, k)
+        except AssertionError:
+            pytest.skip(f"No GEMM-A8W8_PRESHUFFLED default config for {DEVICE_ARCH}.")
+    elif impl in ("gluon", "gluon_shuffle"):
+        try:
+            get_gemm_config("GEMM-A8W8", m, n, k, backend="gluon")
+        except AssertionError:
+            pytest.skip(f"No Gluon GEMM-A8W8 default config for {DEVICE_ARCH}.")
+
+    torch.manual_seed(0)
+    x = (torch.randn((m, k), dtype=torch.float32, device="cuda") * 0.5).to(e4m3_type)
+    weight = (torch.randn((n, k), dtype=torch.float32, device="cuda") * 0.5).to(
+        e4m3_type
+    )
+    if preshuffle:
+        weight_in = shuffle_weight(weight, (16, 16)).reshape(n // 16, k * 16)
+    else:
+        weight_in = weight
+
+    if impl == "triton":
+        fn = triton_gemm_a8w8
+    elif impl == "gluon":
+        fn = functools.partial(triton_gemm_a8w8, backend="gluon")
+    elif impl == "triton_shuffle":
+        fn = gemm_a8w8_preshuffle
+    elif impl == "gluon_shuffle":
+        fn = functools.partial(gemm_a8w8_preshuffle, backend="gluon")
+    else:
+        raise ValueError(f"Unknown implementation: {impl}")
+
+    # Adjacent large sentinel values expose silent unit-stride OOB reads deterministically.
+    poison_x = torch.full((max(m, 16) * 4,), 1e4, dtype=torch.float32, device="cuda")
+    poison_x[0] = 0.25
+    poison_w = torch.full((n * 4,), 1e4, dtype=torch.float32, device="cuda")
+    poison_w[0] = 0.5
+
+    if scale_mode in ("scalar_0d", "m1_scalar"):
+        x_scale = poison_x[0]
+        w_scale = poison_w[0]
+        ref_scale = x_scale * w_scale
+    elif scale_mode == "broadcast_expand":
+        x_scale = poison_x[:1].expand(m)
+        w_scale = poison_w[:1].expand(n)
+        ref_scale = poison_x[0] * poison_w[0]
+    else:
+        x_buf = torch.empty((m, 2), dtype=torch.float32, device="cuda")
+        x_buf[:, 0] = torch.linspace(0.1, 0.5, m, dtype=torch.float32, device="cuda")
+        x_buf[:, 1] = 1e4
+        x_scale = x_buf[:, 0]
+        w_buf = torch.empty((n, 2), dtype=torch.float32, device="cuda")
+        w_buf[:, 0] = torch.linspace(0.2, 0.6, n, dtype=torch.float32, device="cuda")
+        w_buf[:, 1] = 1e4
+        w_scale = w_buf[:, 0]
+        ref_scale = x_scale[:, None] * w_scale[None, :]
+
+    expected = (F.linear(x.float(), weight.float()) * ref_scale).to(torch.bfloat16)
+    actual = fn(x, weight_in, x_scale, w_scale, dtype=torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=1e-2)

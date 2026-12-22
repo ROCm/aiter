@@ -4,11 +4,10 @@ Keep helper naming consistent with other kernel helpers (e.g. `mfma_preshuffle_p
 but this module is intentionally small and MLIR-dialect facing.
 """
 
-from collections.abc import Callable
-from threading import Lock
-from typing import Any
+import functools
 
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import builtin
 from flydsl._mlir.dialects import gpu as _gpu
@@ -21,6 +20,25 @@ LOG2E = 1.4426950408889634
 def ceildiv(numer, denom):
     """Ceiling division preserving Python-int or DSL-scalar operand types."""
     return (numer + denom - 1) // denom
+
+
+def per_device_cache(fn):
+    """``functools.cache`` that also keys on the current device.
+
+    FlyDSL loads a compiled kernel into the device that first runs it and keeps it on
+    the launcher, so a process that drives several GPUs needs a launcher per device.
+    """
+
+    @functools.cache
+    def cached(device, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return cached(torch.cuda.current_device(), *args, **kwargs)
+
+    wrapper.cache_clear = cached.cache_clear
+    return wrapper
 
 
 def format_kernel_name(name: str) -> str:
@@ -107,6 +125,22 @@ def atomic_max_i32(memref, val, offset, syncscope):
     are served, so a reduction built on this is reproducible.
     """
     return _atomic_rmw_i32(fx.atomic_max, memref, val, offset, syncscope)
+
+
+def pin_i32(value, *deps):
+    """`value`, out of an empty asm that also reads each of `deps`.
+
+    Pinned FlyDSL 0.5.0 has no public opaque identity with dependency operands:
+    ``llvm.fake.use`` returns no value and the experimental scheduling hints
+    only choose registers. Keep the raw dialect access localized here. Behind
+    the asm, `value` and what is derived from it cannot be hoisted above the
+    `deps`' definitions, so loop-local values do not stay live and spill across
+    every iteration.
+    """
+    from flydsl._mlir.dialects import llvm
+
+    operands = [fx.Int32(v).ir_value() for v in (value, *deps)]
+    return fx.Int32(llvm.inline_asm(T.i32, operands, "", "=v,0" + ",v" * len(deps)))
 
 
 def get_warp_size(arch=None):
@@ -198,44 +232,6 @@ def stream_ptr_to_async_token(stream_ptr_value, loc=None, ip=None):
         [async_token_type], [stream_llvm_ptr], loc=loc, ip=ip
     )
     return cast_op.results[0]
-
-
-_compiled_cache_lock = Lock()
-
-
-def run_cached(
-    jit_func: Any,
-    *compile_args: Any,
-    constexpr_param: Any,
-    compiler: Callable[..., Any],
-    dispatch_args: tuple[Any, ...],
-) -> Any:
-    """Cache a layout-dynamic FlyDSL dispatcher by constexpr param."""
-    cache_key = constexpr_param.__cache_signature__()
-    compiled_cache = getattr(jit_func, "_compiled_cache", None)
-    if compiled_cache is not None:
-        compiled = compiled_cache.get(cache_key)
-        if compiled is not None:
-            compiled(*dispatch_args)
-            return compiled
-
-    dispatch_after_wait = False
-    with _compiled_cache_lock:
-        compiled_cache = getattr(jit_func, "_compiled_cache", None)
-        if compiled_cache is None:
-            compiled_cache = {}
-            jit_func._compiled_cache = compiled_cache
-
-        compiled = compiled_cache.get(cache_key)
-        if compiled is None:
-            compiled = compiler(jit_func, *compile_args)
-            compiled_cache[cache_key] = compiled
-        else:
-            dispatch_after_wait = True
-
-    if dispatch_after_wait:
-        compiled(*dispatch_args)
-    return compiled
 
 
 _SLP_VECTORIZE_ONCE_USED = "slp-vectorize-once-used"
