@@ -99,6 +99,7 @@ def build_flash_attn_varlen_func_module_gfx11(
     num_kv_heads=None,
     return_lse=False,
     rope=None,
+    guard_idle=True,
 ):
     """Build the gfx11 Flash Attention varlen forward kernel.
 
@@ -109,6 +110,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             queries over a longer key range (chunked prefill, prefix caching,
             speculative decode) sees its whole prefix. Equal lengths give the
             usual diagonal; a row with no keys gets O = 0 and LSE = -inf.
+        guard_idle: skip the first K/V load in blocks with no visible keys.
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
@@ -448,7 +450,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         def k_chunk(i):
             chunk = tid + i * THREADS
             if const_expr(K_PER_THR * THREADS > K_CHUNKS):
-                # Surplus threads redo the last chunk: same data, same address.
+                # Clamp surplus lanes to identical data at the last valid index.
                 chunk = (chunk < K_CHUNKS).select(chunk, K_CHUNKS - 1)
             return chunk
 
@@ -493,26 +495,30 @@ def build_flash_attn_varlen_func_module_gfx11(
 
         def store_tile(regs, bb):
             kregs, vregs = regs
-            for i in range_constexpr(K_PER_THR):
-                chunk = k_chunk(i)
+
+            # When a plain K tile is smaller than one workgroup, predicating
+            # the stores costs more than repeating the last unit on gfx1151.
+            guard = rope is not None or K_CHUNKS > THREADS
+
+            def store_k(i, chunk):
                 dst = bb + (chunk // K_DBLKS) * K_ROW + (chunk % K_DBLKS) * 8
                 if const_expr(rope is not None):
                     k1, k2, c, s = kregs[i]
-                    if const_expr(K_PER_THR * THREADS > K_CHUNKS):
-                        # The rotation costs ~200 VALU per unit; the waves past
-                        # the last unit (they would redo it) skip it instead of
-                        # competing for the SIMDs.
-                        if tid + i * THREADS < K_CHUNKS:
-                            r1, r2 = rotate(k1, k2, cs_f32(c), cs_f32(s))
-                            lds_view(dst, 8).store(Vec(r1))
-                            lds_view(dst + HALF, 8).store(Vec(r2))
-                    else:
-                        r1, r2 = rotate(k1, k2, cs_f32(c), cs_f32(s))
-                        lds_view(dst, 8).store(Vec(r1))
-                        lds_view(dst + HALF, 8).store(Vec(r2))
+                    r1, r2 = rotate(k1, k2, cs_f32(c), cs_f32(s))
+                    lds_view(dst, 8).store(Vec(r1))
+                    lds_view(dst + HALF, 8).store(Vec(r2))
                 else:
                     lds_view(dst, 8).store(Vec(kregs[i]))
-            for i in range_constexpr(V_PER_THR):
+
+            for i in range_constexpr(K_PER_THR):
+                chunk = tid + i * THREADS
+                if const_expr(guard and K_PER_THR * THREADS > K_CHUNKS):
+                    if chunk < K_CHUNKS:
+                        store_k(i, chunk)
+                else:
+                    store_k(i, k_chunk(i))
+
+            def store_v(i):
                 blk = v_block(i)
                 krow0 = (blk // DBLKS) * vt_rows
                 d0 = (blk % DBLKS) * 8
@@ -534,6 +540,13 @@ def build_flash_attn_varlen_func_module_gfx11(
                         lds_view(dst, vt_rows).store(
                             Vec.from_elements(ws, fx.Int32).bitcast(elem)
                         )
+
+            for i in range_constexpr(V_PER_THR):
+                if const_expr(guard and V_PER_THR * THREADS > V_BLOCKS):
+                    if tid + i * THREADS < V_BLOCKS:
+                        store_v(i)
+                else:
+                    store_v(i)
 
         if const_expr(DP != D):
             # K pad columns [D, DP) feed the S^T WMMA but are never loaded. LDS is
@@ -579,7 +592,13 @@ def build_flash_attn_varlen_func_module_gfx11(
             m0 = (q_lim < 0).select(fx.Float32(POS_BIG), m0)
         init = [m0, fx.Float32(0.0)] + [zero8 for _ in range_constexpr(ND)]
 
-        store_tile(gload_tile(fx.Int32(0)), 0)
+        # Keep the first load unconditional on uniform batches. Even a
+        # block-uniform branch costs time on short single-image launches.
+        if const_expr(guard_idle):
+            if n_tiles > 0:
+                store_tile(gload_tile(fx.Int32(0)), 0)
+        else:
+            store_tile(gload_tile(fx.Int32(0)), 0)
         _lds_barrier()
 
         def tile_step(j32, state, mask_tail):

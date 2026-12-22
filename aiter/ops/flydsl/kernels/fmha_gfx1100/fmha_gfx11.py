@@ -411,11 +411,13 @@ def _get_varlen_kernel_gfx11(
     head_group: int | None,
     token_strides: tuple[int, int, int],
     return_lse: bool,
+    guard_idle: bool,
     rope: str | None = None,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_varlen_func_module_gfx11(
         rope=rope,
+        guard_idle=guard_idle,
         num_heads=num_heads,
         head_dim=head_dim,
         causal=causal,
@@ -787,6 +789,13 @@ def flash_attn_varlen_func_gfx11(
             block_n=block_n,
             vt_rows=vt_rows,
             head_group=head_group,
+            # Skip idle blocks when padding accounts for most of the grid.
+            # Causal blocks may have no visible keys even with little padding.
+            guard_idle=(
+                total_q < batch * max_seqlen_q
+                if causal
+                else 2 * total_q < batch * max_seqlen_q
+            ),
             token_strides=(q_stride, k_stride, v_stride),
             return_lse=return_lse,
         )
@@ -921,6 +930,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             # faster than 4 at 64 keys (see _gfx11_varlen_rope_config).
             vt_rows=2,
             head_group=head_group,
+            guard_idle=2 * total < batch * max_seqlen,
             token_strides=(tok, tok, tok),
             return_lse=False,
             rope="bf16" if cos.dtype == torch.bfloat16 else "f32",
