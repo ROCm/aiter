@@ -74,8 +74,6 @@ PACK_HIGH, PACK_HIGH_REVERSED = 0x07060302, 0x03020706
 OOB_HALF_OFFSET = 0x3FFFFFFF  # last half-word below 2 GiB, outside the descriptor
 MAX_I32 = 2**31 - 1  # layout extent for runtime token / block coordinates
 
-KERNEL_NAME = "flash_attn_varlen_func_gfx11_kernel"
-
 POS_BIG = 1.0e30  # initial m of a causal row with no visible key: all its p are 0
 
 
@@ -88,11 +86,7 @@ def build_flash_attn_varlen_func_module_gfx11(
     num_waves=16,
     block_n=32,
     vt_rows=2,
-    double_buffer=True,
     head_group=None,
-    waves_per_eu=None,
-    unsafe_fp_math=True,
-    fast_fp_math=True,
     q_token_stride=None,
     k_token_stride=None,
     v_token_stride=None,
@@ -114,11 +108,8 @@ def build_flash_attn_varlen_func_module_gfx11(
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
-        double_buffer: ping-pong the K/V^T tile in LDS (one barrier per tile).
-            Dropped automatically when two buffers do not fit in LDS.
         head_group: heads walked fastest in the block order (``None`` = all of
             them, 1 = one head at a time). See the block mapping in the kernel.
-        waves_per_eu: ``rocdl.waves_per_eu`` occupancy hint.
         q_token_stride, k_token_stride, v_token_stride: elements between
             consecutive tokens of Q / K / V (``None`` = plain THD: ``num_heads *
             head_dim`` for Q, ``num_kv_heads * head_dim`` for K / V). Larger
@@ -199,7 +190,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         raise ValueError(
             f"head_dim={D}, block_n={BLOCK_N} exceeds {LDS_LIMIT_BYTES} B of LDS"
         )
-    double_buffer = double_buffer and lds_bytes(D, BLOCK_N, True) <= LDS_LIMIT_BYTES
+    double_buffer = lds_bytes(D, BLOCK_N, True) <= LDS_LIMIT_BYTES
     NBUF = 2 if double_buffer else 1
 
     K_ROW = DP + LDS_PAD
@@ -809,18 +800,11 @@ def build_flash_attn_varlen_func_module_gfx11(
             n_qblk,
             lse_stride,
             cs_stride,
-            value_attrs={
-                "rocdl.waves_per_eu": (
-                    int(waves_per_eu)
-                    if const_expr(waves_per_eu is not None and int(waves_per_eu) >= 1)
-                    else None
-                ),
-            },
         ).launch(grid=(n_qblk * H, 1, batch_size), block=(THREADS, 1, 1), stream=stream)
 
     launch_flash_attn_varlen_func.compile_hints = {
-        "fast_fp_math": fast_fp_math,
-        "unsafe_fp_math": unsafe_fp_math,
+        "fast_fp_math": True,
+        "unsafe_fp_math": True,
     }
 
     def _launch(
@@ -865,8 +849,4 @@ def build_flash_attn_varlen_func_module_gfx11(
             fx.Stream(None) if stream is None else stream,
         )
 
-    _launch.block_m = BLOCK_M
-    _launch.block_n = BLOCK_N
-    _launch.double_buffer = double_buffer
-    _launch.rope = rope
     return _launch
