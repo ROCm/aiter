@@ -39,6 +39,7 @@ from .shared import (
     SH_FALLBACK_TILES,
     SH_MAX_EXPERTS,
     shared_ctl_words,
+    shared_set,
     shared_tile,
 )
 
@@ -214,9 +215,10 @@ class MegaKernel:
 
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
-        tile, swiglu_oai), or (). A tile that does not fit the CU's LDS beside this
-        kernel's arena falls back to the first of ``SH_FALLBACK_TILES`` that
-        does."""
+        tile, swiglu_oai, set CTAs, by place), or (). A tile that does not
+        fit the CU's LDS beside this kernel's arena falls back to the first of
+        ``SH_FALLBACK_TILES`` that does, on the plain shared set (the set was
+        sized for the tuned tile's items)."""
         key = (stage1_act, placed, shared, self._rung)
         if key not in self._launches:
             tiles = [tuple(shared[3])] if shared else [None]
@@ -226,7 +228,15 @@ class MegaKernel:
                     self._launches[key] = self._build(
                         stage1_act,
                         placed,
-                        (*shared[:3], tile, *shared[4:]) if shared else (),
+                        (
+                            (
+                                (*shared[:3], tile, *shared[4:])
+                                if i == 0
+                                else (*shared[:3], tile, shared[4])
+                            )
+                            if shared
+                            else ()
+                        ),
                     )
                     break
                 except ValueError as err:
@@ -491,12 +501,21 @@ class MegaKernel:
                 )
             inter = int(se.a2.shape[-1])
             sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
+            sh_tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
             shared = (
                 int(n_sh),
                 inter,
                 sh_limit,
-                self._shared_tile(self.config.hidden_dim, inter, tokens),
+                sh_tile,
                 sh_oai,
+                *shared_set(
+                    self.config.hidden_dim,
+                    inter,
+                    self.config.world_size,
+                    0 if self.layout == "compact" else max(1, int(tokens)),
+                    int(n_sh),
+                    sh_tile,
+                ),
             )
             sh_ptrs = [
                 t.data_ptr()
