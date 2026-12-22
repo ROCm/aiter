@@ -41,6 +41,8 @@ def _gemm_a8w8_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: gl.constexpr,
     BLOCK_SIZE_M: gl.constexpr,
@@ -65,8 +67,8 @@ def _gemm_a8w8_kernel(
     - A: Matrix A with shape (M, K).
     - B: Matrix B with shape (K, N).
     - C: Matrix C with shape (M, N).
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -165,12 +167,12 @@ def _gemm_a8w8_kernel(
     )
     a_scale = gl.amd.cdna4.buffer_load(
         ptr=a_scale_ptr,
-        offsets=offs_a_scale,
+        offsets=offs_a_scale * stride_as,
         mask=offs_a_scale < M,
     )
     b_scale = gl.amd.cdna4.buffer_load(
         ptr=b_scale_ptr,
-        offsets=offs_b_scale,
+        offsets=offs_b_scale * stride_bs,
         mask=offs_b_scale < N,
     )
 
@@ -318,6 +320,8 @@ def _gemm_a8w8_preshuffled_kernel(
     stride_bk,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: gl.constexpr,
     BLOCK_SIZE_M: gl.constexpr,
@@ -341,8 +345,8 @@ def _gemm_a8w8_preshuffled_kernel(
     - A: Matrix A with shape (M, K).
     - B: Matrix B (preshuffled) with shape (N//16, K*16).
     - C: Matrix C with shape (M, N).
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -429,12 +433,12 @@ def _gemm_a8w8_preshuffled_kernel(
     )
     a_scale = gl.amd.cdna4.buffer_load(
         ptr=a_scale_ptr,
-        offsets=offs_a_scale,
+        offsets=offs_a_scale * stride_as,
         mask=offs_a_scale < M,
     )
     b_scale = gl.amd.cdna4.buffer_load(
         ptr=b_scale_ptr,
-        offsets=offs_b_scale,
+        offsets=offs_b_scale * stride_bs,
         mask=offs_b_scale < N,
     )
 

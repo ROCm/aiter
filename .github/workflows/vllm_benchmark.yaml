@@ -89,11 +89,15 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull vLLM base image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
+
       - name: Build Aiter wheel in vLLM base image
         run: |
           set -euo pipefail
-          bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
-          docker run --rm \
+          docker run --rm --pull=never \
             --network=host \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
@@ -187,6 +191,7 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
+            .github/actions/pull-docker-image
             .github/scripts
 
       - name: Download Aiter wheel artifact
@@ -216,8 +221,9 @@ jobs:
           exit 0
 
       - name: Download the vLLM base image
-        run: |
-          bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
     
       - name: Run benchmarks
         run: |
@@ -246,7 +252,7 @@ jobs:
             GPU_FLAG="--device=/dev/kfd --device=/dev/dri --group-add video"
           fi
 
-          docker run --rm ${GPU_FLAG} \
+          docker run --rm --pull=never ${GPU_FLAG} \
               --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit stack=67108864 --cap-add=SYS_PTRACE \
               --network=host --security-opt seccomp=unconfined --shm-size=16G \
               $MODEL_MOUNT \
