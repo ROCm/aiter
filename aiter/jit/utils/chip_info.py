@@ -872,8 +872,10 @@ def _warn_xcd_fallback(reason: str, default: int) -> None:
     )
 
 
-def get_num_xcds(default: int | None = 8) -> int:
-    """XCD (accelerator die) count of the device this thread is bound to.
+def get_num_xcds(default: int | None = 8, device_index: int | None = None) -> int:
+    """XCD (accelerator die) count of ``device_index``, or of the device this
+    thread is bound to. A per-launch caller that knows its device passes the
+    index, which skips the current-device query.
 
     Only the first successful lookup per device id is cached; a failed one is
     retried on the next call. On failure, the default is returned and the
@@ -888,7 +890,7 @@ def get_num_xcds(default: int | None = 8) -> int:
     if faked:
         return int(faked)
     try:
-        device_id = get_current_hip_device()
+        device_id = get_current_hip_device() if device_index is None else device_index
         if device_id is None:
             raise RuntimeError(
                 "hipGetDevice failed, so there is no current device to read the "

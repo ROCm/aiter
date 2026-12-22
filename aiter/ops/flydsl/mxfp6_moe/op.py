@@ -451,8 +451,7 @@ def flydsl_mxfp6_moe(
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     if config is None:
-        with torch.cuda.device(x.device):
-            num_xcds = get_num_xcds()
+        num_xcds = get_num_xcds(device_index=x.device.index)
         config = default_config(
             tokens=T,
             topk=K,

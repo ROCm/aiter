@@ -358,8 +358,7 @@ def _order_xcds(cfg, device: torch.device | None = None) -> int:
         return 8
     if device is None:
         return get_num_xcds()
-    with torch.cuda.device(device):
-        return get_num_xcds()
+    return get_num_xcds(device_index=device.index)
 
 
 @aot_factory("bmm_a8w8_mxscale_gfx950")

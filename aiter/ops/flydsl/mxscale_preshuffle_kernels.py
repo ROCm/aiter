@@ -52,8 +52,7 @@ def _device_num_xcds(device: torch.device) -> int:
         # A compile-only build passes CPU tensors and has no device to switch
         # to; the current one is the target there (the AOT dry run sets it).
         return get_num_xcds()
-    with torch.cuda.device(device):
-        return get_num_xcds()
+    return get_num_xcds(device_index=device.index)
 
 
 @functools.cache

@@ -335,8 +335,7 @@ def _launch_gemm(
     dev = _device_index(out)
     stream = current_stream_arg(out.device)
     pad = config.pad_rows
-    with torch.cuda.device(out.device):
-        num_xcds = get_num_xcds()
+    num_xcds = get_num_xcds(device_index=dev)
     exe = _get_compiled_gemm(
         N,
         K,

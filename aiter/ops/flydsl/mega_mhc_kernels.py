@@ -333,8 +333,7 @@ def _cu_num(device) -> int:
 
 
 def _num_xcds(device) -> int:
-    with torch.cuda.device(device):
-        return get_num_xcds()
+    return get_num_xcds(device_index=device.index)
 
 
 def _arch(device) -> str:
