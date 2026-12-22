@@ -79,9 +79,11 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
-        # MegaMoEGfx942Fp8's init refuses mori's cached heap ("normal"), on which
-        # its kernels' unfenced cross-rank flags would be wrong: a host check.
+        # MegaMoEGfx942Fp8's init refuses mori heaps that are not uncached (heap
+        # type "normal", isolation / VMM mode), on which its kernels' unfenced
+        # cross-rank flags would be wrong: a host check.
         "MORI_SHMEM_HEAP_TYPE",
+        "MORI_SHMEM_MODE",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",

@@ -21,7 +21,8 @@ Per model:
              boundary, rank-balanced-hot) at 1 / 8 / 64 / 128 (/ --mtpr) rows per rank, vs reference and stock,
              repeatable;
   [CONTRACT] refused bindings leave the bound layer unchanged, inputs on another GPU and a non-SiLU activation are
-             refused, explicit / default streams, the two layers give different outputs;
+             refused, explicit / default streams, the two layers give different outputs; the symmetric heap is
+             uncached (and a plain allocation reads as cached), a cached heap is refused (mori settings / flags);
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
   [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical to the first call;
   [WRAP]     zero rows on every rank, then launches across the 32-bit epoch wraps, bit-identical;
@@ -648,6 +649,52 @@ def run_model(args, model, rank, world, device):
                 wrong.append("gelu")
             except ValueError:
                 refused.append("gelu")
+            # the kernels' unfenced cross-rank flags need an uncached heap: this one is, a plain allocation is not,
+            # and mori settings that give a cached heap, or a heap whose allocation flags are not uncached, are refused
+            import aiter.ops.flydsl.mega_moe_gfx942_fp8 as mm
+
+            same = {  # this instance's configuration
+                "rank": rank,
+                "world_size": world,
+                "model_dim": MODEL_DIM,
+                "inter_dim": INTER_DIM,
+                "experts": EXPERTS,
+                "topk": TOPK,
+                "max_tok_per_rank": mtpr,
+                "nb": args.nb,
+                "kernel": args.kernel,
+            }
+            plain = torch.empty(1 << 20, dtype=torch.uint8, device=device)
+            heap_ok = (
+                mm._allocation_flags(moe._heap_ptr) == mm._HIP_DEVICE_MALLOC_UNCACHED
+                and mm._allocation_flags(plain.data_ptr()) == 0
+            )
+            for var, val in (
+                ("MORI_SHMEM_HEAP_TYPE", "normal"),
+                ("MORI_SHMEM_MODE", "isolation"),
+                ("MORI_SHMEM_MODE", "vmm_heap"),
+            ):
+                old = os.environ.get(var)
+                os.environ[var] = val
+                try:
+                    MegaMoEGfx942Fp8(**same)
+                    wrong.append(f"{var}={val}")
+                except RuntimeError:
+                    refused.append(f"{var}={val}")
+                finally:
+                    if old is None:
+                        del os.environ[var]
+                    else:
+                        os.environ[var] = old
+            flags_of = mm._allocation_flags
+            mm._allocation_flags = lambda ptr: 0  # a heap that reads as cached
+            try:
+                MegaMoEGfx942Fp8(**same)
+                wrong.append("cached heap")
+            except RuntimeError:
+                refused.append("cached heap")
+            finally:
+                mm._allocation_flags = flags_of
             mism = _mismatched_rows(
                 moe(xi, wi, ii)[:real], expect[:real]
             )  # still the w0 binding
@@ -672,11 +719,11 @@ def run_model(args, model, rank, world, device):
                 _mismatched_rows(moe(xi, wi, ii)[:real], expect[:real]) == real
                 or real == 0
             )
-            ok = not wrong and _all_true(mism == 0 and differ, device)
+            ok = not wrong and _all_true(mism == 0 and differ and heap_ok, device)
             if rank == 0:
                 print(
                     f"[CONTRACT] refused={len(refused)}/{len(refused) + len(wrong)} accepted_bad={wrong} "
-                    f"binding_kept+streams_mismatched_rows={mism} layers_differ={differ} "
+                    f"binding_kept+streams_mismatched_rows={mism} layers_differ={differ} heap_uncached={heap_ok} "
                     f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
