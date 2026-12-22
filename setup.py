@@ -24,7 +24,7 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 OPT_COMPILER_CONFIG = os.path.join(this_dir, "aiter", "jit", "optCompilerConfig.json")
 PACKAGE_NAME = "amd-aiter"
 
-FLYDSL_VERSION = "flydsl==0.5.5"
+FLYDSL_VERSION = "flydsl==0.6.0"
 
 BUILD_TARGET = os.environ.get("BUILD_TARGET", "auto")
 PREBUILD_KERNELS = int(os.environ.get("PREBUILD_KERNELS", "0"))
@@ -422,11 +422,10 @@ if PREBUILD_KERNELS != 0:
             get_worker_count(), len(all_opts_args_build)
         )
 
-        # --- FlyDSL AOT pre-compilation (MoE and MegaMoE, before CK) ---
-        # The tuned GEMM tables are not replayed here: the runtime builds the
-        # FlyDSL kernels of a GEMM shape on the device, the first time a
-        # process looks the shape up (aiter/aot/flydsl/aot_warm_up.py).
-        # AITER_FLYDSL_AOT_PREBUILD_GEMM=1 replays them here too.
+        # --- FlyDSL AOT pre-compilation (opt-in, before CK) ---
+        # By default the runtime replays GEMM / MoE / MegaMoE calls on first
+        # use (aiter/aot/flydsl/call_warm_up.py); AITER_FLYDSL_AOT_PREBUILD_
+        # {MEGA_MOE,MOE,GEMM}=1 replay them here.
         if not IS_WINDOWS:
             _prev_aot_import = os.environ.get("AITER_AOT_IMPORT")
             os.environ["AITER_AOT_IMPORT"] = "1"

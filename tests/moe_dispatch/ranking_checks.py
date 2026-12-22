@@ -10,6 +10,8 @@ is feasible (or that hands it to the legacy code), and every region is reached b
 key; without a tuned row, `resolver.default_plan` of the structure the ranking picks
 runs what `resolve` runs, or raises what it raises.
 
+The architectures run in separate processes. Pass `--jobs 1` to run serially.
+
     python tests/moe_dispatch/ranking_checks.py --check [--arch gfx950]
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
@@ -24,6 +26,8 @@ import argparse
 import pathlib
 import sys
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
 _HERE = pathlib.Path(__file__).resolve().parent
 
@@ -80,10 +84,6 @@ def default_plan_problems(problems, paths):
                     resolved, raised = None, str(error)
                 if resolved is not None and resolved.plan is None:
                     continue
-                if resolved is not None and resolved.metadata.full_impl is not None:
-                    # The FlyDSL whole graph of a clamped SiLU: picked before the
-                    # ranking, which has no entry for it.
-                    continue
                 plans = ranking.rankable(resolver.feasible_plans(p, path.segments)[0])
                 _, structure, _ = ranking.best(p, plans)
                 if structure is None:
@@ -109,32 +109,60 @@ def default_plan_problems(problems, paths):
     return checked, errors
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", required=True)
-    parser.add_argument("--arch", action="append", help="simulated arch (default: all)")
-    args = parser.parse_args(argv)
+def _check_arch(arch):
+    from aiter.moev2.dispatch import ranking
+    from moe_dispatch import arch_sim
+    from moe_dispatch.differential import captured_logs
 
+    served = ranked_paths()
+    with arch_sim.simulated_arch(arch), captured_logs():
+        grid_errors, arch_hits = ranking.check_problems(grid_problems(arch), served)
+        checked, default_errors = default_plan_problems(grid_problems(arch), served)
+    return arch, grid_errors, arch_hits, checked, default_errors
+
+
+def _check_arches(arches, jobs):
+    if jobs == 1:
+        yield from map(_check_arch, arches)
+        return
+
+    from moe_dispatch import snapshot
+
+    # Each process sets up frozen tables and simulates an architecture without
+    # mutating another worker's environment, dtype aliases or dispatch caches.
+    with ProcessPoolExecutor(
+        max_workers=jobs, mp_context=get_context("spawn"), initializer=snapshot._setup
+    ) as pool:
+        yield from pool.map(_check_arch, arches)
+
+
+def main(argv=None):
     # `tests` so `moe_dispatch` imports, and the repository root so `aiter` is
     # this checkout rather than an installed copy, even one earlier on the path.
     front = [str(_HERE.parent), str(_HERE.parents[1])]
     sys.path[:] = front + [p for p in sys.path if p not in front]
-    from moe_dispatch import snapshot
+    from aiter_worker_limits import JOBS_CLI_HELP, get_worker_count_for
+    from moe_dispatch import arch_sim, snapshot
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", required=True)
+    parser.add_argument("--arch", action="append", help="simulated arch (default: all)")
+    parser.add_argument("--jobs", type=int, help=JOBS_CLI_HELP)
+    args = parser.parse_args(argv)
+    arches = args.arch or list(arch_sim.ARCHS)
+    jobs = get_worker_count_for(len(arches), args.jobs)
 
     snapshot._setup()
     from aiter.moev2.dispatch import ranking, ranking_table
-    from moe_dispatch import arch_sim
-    from moe_dispatch.differential import captured_logs
 
     served = ranked_paths()
     segments = [s for p in served for s in p.segments]
     errors = ranking.check_table(ranking_table.RANKING, segments)
     print(f"static: {len(ranking_table.RANKING)} entries, {len(errors)} problems")
     hits = Counter()
-    for arch in args.arch or list(arch_sim.ARCHS):
-        with arch_sim.simulated_arch(arch), captured_logs():
-            grid_errors, arch_hits = ranking.check_problems(grid_problems(arch), served)
-            checked, default_errors = default_plan_problems(grid_problems(arch), served)
+    for arch, grid_errors, arch_hits, checked, default_errors in _check_arches(
+        arches, jobs
+    ):
         print(
             f"{arch}: {sum(arch_hits.values())} ranked keys, {len(grid_errors)} problems"
         )

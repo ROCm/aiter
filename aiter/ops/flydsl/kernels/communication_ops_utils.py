@@ -70,6 +70,7 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -465,6 +466,19 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
 
 
 @flyc.jit
+def spin_until_reached_i32_agent(addr_i64, target):
+    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``, for a
+    counter that is never reset and wraps at 2**32 as ``target`` does: the wait compares
+    their difference, which stays within 2**31 of the target."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur - target < fx.Int32(0):
+        # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
+
+
+@flyc.jit
 def spin_until_eq_i32(addr_i64, val):
     """Spin until an i32 flag equals ``val``."""
     cur = fx.Int32(load_i32_acquire(addr_i64))
@@ -556,7 +570,14 @@ def hw_xcc_id():
 
 
 def invalidate_l1():
-    """Invalidate this CU's vector L1 only (the XCD's L2 is untouched)."""
+    """``buffer_inv sc0``: a work-group-scope invalidate; the XCD's L2 is untouched.
+
+    On gfx950 it does not drop a line this CU already holds, so a plain load after it
+    can still return a value cached before another work-group or GPU overwrote the
+    word. It suffices only when the CU first reads the guarded data after the wait;
+    otherwise use an agent/system acquire (``buffer_inv sc1`` / ``sc0 sc1``) or loads
+    with sc0 | sc1.
+    """
     llvm.InlineAsmOp(
         None, [], "buffer_inv sc0\ns_waitcnt vmcnt(0)", "", has_side_effects=True
     )
