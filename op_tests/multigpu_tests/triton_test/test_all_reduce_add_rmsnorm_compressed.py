@@ -3,9 +3,10 @@
 
 """Test exact and compressed TlLamport2RMSNorm accuracy on gfx950.
 
-Cover eager execution, HIP graph replay, uneven tiles, and timeout recovery.
+Use --full to add every row list and timeout recovery to the default single-group run.
 """
 
+import argparse
 import multiprocessing as mp
 
 import pytest
@@ -15,12 +16,18 @@ import torch.distributed as dist
 from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method, ranks_differ
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    ranks_differ,
+    resolve_multigpu_args,
+)
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
+WORLD_SIZES = (4, 8)
 CASES = [
     (world, rows_idx, hidden)
-    for world in (4, 8)
+    for world in WORLD_SIZES
     for rows_idx, hidden in ((0, H), (1, H), (2, 512))
 ]
 
@@ -270,12 +277,23 @@ def test_all_reduce_add_rmsnorm_compressed(world, rows_idx, hidden):
 
 
 if __name__ == "__main__":
-    if SKIP:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_multigpu_args(
+        parser, tp_choices=WORLD_SIZES, dtypes=None, tp_flags=("-t", "--world-size")
+    )
+    args = parser.parse_args()
+    if args.tp and not set(args.tp).issubset(WORLD_SIZES):
+        parser.error(f"supported world sizes are {WORLD_SIZES}")
+    tps, _ = resolve_multigpu_args(args)
+    if SKIP or not tps:
         logger.warning(
-            "test_all_reduce_add_rmsnorm_compressed skipped: needs gfx950 GPUs"
+            "test_all_reduce_add_rmsnorm_compressed skipped: needs at least 4 gfx950 GPUs"
         )
     else:
-        for world, rows_idx, hidden in CASES:
+        cases = (
+            [c for c in CASES if c[0] in tps] if args.full else [(w, 0, H) for w in tps]
+        )
+        for world, rows_idx, hidden in cases:
             if torch.cuda.device_count() < world:
                 logger.warning(
                     "test_all_reduce_add_rmsnorm_compressed: %d GPUs skipped, "
@@ -291,6 +309,6 @@ if __name__ == "__main__":
                 rows_idx,
                 hidden,
             )
-        if torch.cuda.device_count() >= 4:
+        if args.full and 4 in tps and torch.cuda.device_count() >= 4:
             test_all_reduce_add_rmsnorm_compressed_timeout()
             logger.info("test_all_reduce_add_rmsnorm_compressed_timeout passed")
