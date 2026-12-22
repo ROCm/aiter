@@ -524,10 +524,10 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
 
 
 def test_persist_dispatch():
-    """A _pst<p> name launches persistent exactly where every one of 256 CUs
-    gets p whole tiles of a batch-1 bf16 GEMM, and its one-tile config
-    elsewhere (another M through a padded lookup, batch 2, fused quant, a
-    different CU count). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
+    """A _pst<p> name launches persistent exactly where every CU gets p whole
+    tiles of a batch-1 bf16 GEMM, and its one-tile config elsewhere (another M
+    through a padded lookup, batch 2, fused quant, a CU count that gives each
+    CU another number of tiles). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
     preload) on both."""
     from aiter.jit.utils.chip_info import get_cu_num
     from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm_gfx950

@@ -33,11 +33,10 @@ from torch import Tensor
 
 from aiter import logger
 from aiter.aot.flydsl.aot_launch import aot_factory
-from aiter.jit.utils.chip_info import get_gfx, get_num_xcds
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .kernels.bmm_a8w8_mxscale_gfx950 import (
-    PERSIST_WGS,
     SCALE_BLOCKS,
     W_SCALE_ROWS,
     bmm_config_name,
@@ -332,16 +331,19 @@ def _constexprs(
 ) -> tuple:
     """A kernel's Constexpr arguments in parameter order, the key of its
     compiled launcher together with the kernarg-preload flag (``_launch``).
-    ``scale_args`` are the _SCALE_PARAMS values."""
+    ``scale_args`` are the _SCALE_PARAMS values. A persistent config launches
+    one workgroup per CU of the current device (an AOT build's target)."""
+    cfg = _require_config(name)
     bound = inspect.signature(launch_bmm_a8w8_mxscale.func).bind(
         *(None,) * _RUNTIME_PARAMS,
         n,
         k,
         b,
-        **_require_config(name),
+        **cfg,
         **dict(zip(_SCALE_PARAMS, scale_args)),
         fuse_quant_out=fuse_quant_out,
         num_xcds=num_xcds,
+        persist_wgs=get_cu_num() if cfg["persist"] else 0,
     )
     bound.apply_defaults()
     return bound.args[_RUNTIME_PARAMS:]
@@ -610,14 +612,13 @@ def run_bmm_a8w8_mxfp8_gfx950(
 
 def _persist_tiles(cfg, b: int, m: int, n: int) -> int:
     """Tiles per workgroup of cfg's persistent launch at this shape, or 0 where
-    its grid is not whole: batch 1 and PERSIST_WGS (= cu_num) workgroups of
-    the same number of tiles each."""
-    from aiter.jit.utils.chip_info import get_cu_num
-
+    its grid is not whole: batch 1 and one workgroup per CU, each with the same
+    number of tiles."""
     tiles = ceildiv(m, cfg["tile_m"]) * (n // cfg["tile_n"]) * b
-    if b != 1 or get_cu_num() != PERSIST_WGS or tiles % PERSIST_WGS:
+    cus = get_cu_num()
+    if b != 1 or tiles % cus:
         return 0
-    return tiles // PERSIST_WGS
+    return tiles // cus
 
 
 def _persist_fallback(name: str, b: int, m: int, n: int, fuse: bool) -> str:

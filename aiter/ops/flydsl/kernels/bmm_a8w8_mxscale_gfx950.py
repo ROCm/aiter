@@ -60,8 +60,6 @@ SCALE_GROUP = 32  # K per MFMA scale operand
 SCALE_BLOCKS = (32, 128)
 W_SCALE_ROWS = (1, *SCALE_BLOCKS)  # w_scale_n: a 1x32 block scales every B row
 _LDS_BYTES = get_lds_capacity_bytes("gfx950")
-# Workgroups of a persistent (_pst) launch: one per CU of a 256-CU MI355X.
-PERSIST_WGS = 256
 
 
 class _LdsLayout(NamedTuple):
@@ -390,7 +388,7 @@ def launch_bmm_a8w8_mxscale(
     fuse_quant_out: Constexpr[bool] = False,
     num_xcds: Constexpr[int] = 8,
     persist: Constexpr[int] = 0,
-    persist_wgs: Constexpr[int] = PERSIST_WGS,
+    persist_wgs: Constexpr[int] = 0,
 ):
     """persist > 0: a 1-D grid of persist_wgs workgroups, each running persist
     whole tiles back to back (the host launches it only where the tile count is
@@ -444,7 +442,8 @@ def launch_bmm_a8w8_mxscale(
     k_tiles = k_span // tile_k  # K tiles per split
     if persist:  # check_bmm_config rules out the rest
         assert not fuse_quant_out, "persist: bf16 C"
-        assert persist_wgs % 8 == 0, "persist: whole XCD groups"
+        assert persist_wgs > 0, "persist: persist_wgs workgroups"
+        assert persist_wgs % num_xcds == 0, "persist: whole XCD groups"
     warp_tile_m = tile_m // m_warp
     warp_tile_n = tile_n // n_warp
     m_rep = warp_tile_m // MFMA_M
@@ -1394,10 +1393,10 @@ def launch_bmm_a8w8_mxscale(
                         fx.ptr_store(fx.Int32(0), counter)
 
         if const_expr(persist):
-            # logical workgroup w (an XCD-contiguous run, pid % 8 is the XCD) runs
-            # tiles [w persist, (w + 1) persist), M fastest
+            # logical workgroup w (an XCD-contiguous run, pid % num_xcds is the
+            # XCD) runs tiles [w persist, (w + 1) persist), M fastest
             pid = fx.Int32(bid_x)
-            w = pid % 8 * (persist_wgs // 8) + pid // 8
+            w = pid % num_xcds * (persist_wgs // num_xcds) + pid // num_xcds
             pcs = []
             for j in range_constexpr(persist):
                 tt = w * persist + j
