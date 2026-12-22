@@ -743,9 +743,12 @@ def build_flash_attn_varlen_func_module_gfx11(
             # store. [num_heads, total_q]: this sequence's row of head `head`;
             # rows past seq_q and the upper lane half are pointed past the bound
             # and dropped.
+            has_keys = l_fin > 0.0
+            safe_l = has_keys.select(l_fin, fx.Float32(1.0))
             lse = (
-                fx.Float32(results[0]) * fx.Float32(SCALE_LOG2) + _log2(l_fin)
+                fx.Float32(results[0]) * fx.Float32(SCALE_LOG2) + _log2(safe_l)
             ) * fx.Float32(_LN2)
+            lse = has_keys.select(lse, fx.Float32(float("-inf")))
             lse_base = buf_base_i64(LSE) + (
                 (fx.Int64(head) * fx.Int64(lse_stride) + fx.Int64(q_start)) * 4
             )
