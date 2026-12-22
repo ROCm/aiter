@@ -96,35 +96,41 @@ def _load_stubbed_module():
 
 
 def _load_module():
-    """(mega_mhc module, whether it is the real aiter one)."""
+    """(mega_mhc module, whether it is the real aiter one, why it is not)."""
     before = {n: m for n, m in sys.modules.items() if n.split(".")[0] == "aiter"}
     try:
         import aiter.ops.mega_mhc as module
 
-        return module, True
-    except Exception:  # noqa: BLE001 - any failure to import aiter without ROCm
+        return module, True, None
+    except Exception as error:  # noqa: BLE001
+        # any failure to import aiter without ROCm
         _restore_aiter_modules(before)
-        return _load_stubbed_module(), False
+        return _load_stubbed_module(), False, repr(error)
 
 
-mod, _REAL_AITER = _load_module()
-# Smallest T of the rows path, with and without post-mix, and from where its
-# GEMM runs transposed.
+mod, _REAL_AITER, _IMPORT_ERROR = _load_module()
+# Smallest T of the rows path with post-mix (rows_pack given, or fn packed on
+# every call), without post-mix, and from where its GEMM runs transposed.
 POST_MIN = mod._ROWS_GFX942_POST_MIN_TOKENS
+POST_NO_PACK_MIN = mod._ROWS_GFX942_POST_NO_PACK_MIN_TOKENS
 NO_POST_MIN = mod._ROWS_GFX942_NO_POST_MIN_TOKENS
 TRANSPOSED_MIN = mod._ROWS_GFX942_TRANSPOSED_MIN_TOKENS
+PACK_IDS = ("no_pack", "pack")
 
 
-def rows_min(mode):
-    return NO_POST_MIN if "no_post" in mode else POST_MIN
+def rows_min(mode, use_pack=True):
+    if "no_post" in mode:
+        return NO_POST_MIN
+    return POST_MIN if use_pack else POST_NO_PACK_MIN
 
 
-# (mode, T) of the rows path: at its threshold, in between, and transposed
+# (mode, T, use_pack) of the rows path: at each threshold and transposed
 ROWS_CASES = [
-    pytest.param(mode, t, id=f"{mode}-{t}")
+    pytest.param(mode, t, use_pack, id=f"{mode}-{t}-{PACK_IDS[use_pack]}")
     for mode in MODES
-    for t in (NO_POST_MIN, POST_MIN, TRANSPOSED_MIN)
-    if t >= rows_min(mode)
+    for use_pack in (False, True)
+    for t in sorted({NO_POST_MIN, POST_MIN, POST_NO_PACK_MIN, TRANSPOSED_MIN})
+    if t >= rows_min(mode, use_pack)
 ]
 
 
@@ -139,15 +145,21 @@ def _base():
         return importlib.import_module("test_mega_mhc")
 
 
-def _on_gfx942():
+def _host_is_gfx942():
+    """From torch alone, so a broken aiter build cannot hide a gfx942 GPU."""
     return (
-        _REAL_AITER and torch.cuda.is_available() and mod.get_gfx_runtime() == "gfx942"
+        torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx942"
     )
 
 
-needs_gfx942 = pytest.mark.skipif(
-    not _on_gfx942(), reason="needs a gfx942 GPU with a working aiter build"
-)
+def _require_real_aiter():
+    assert _REAL_AITER, f"aiter import failed on gfx942: {_IMPORT_ERROR}"
+
+
+# CPU-only hosts and other GPUs skip; a gfx942 host with a broken aiter build
+# fails (test_real_aiter_imported_on_gfx942 and the GPU helpers).
+needs_gfx942 = pytest.mark.skipif(not _host_is_gfx942(), reason="needs a gfx942 GPU")
 
 
 # ---------------------------------------------------------------- CPU unit tests
@@ -322,6 +334,11 @@ class Recorder:
             yield
 
 
+def cpu_pack():
+    with fake_gpu():
+        return mod.mega_mhc_pack_rows_fn(make_fn(H))
+
+
 def lazy(*shape, dtype=torch.bfloat16):
     """Uninitialized storage: the stubbed launchers never touch it."""
     return torch.empty(*shape, dtype=dtype)
@@ -352,10 +369,10 @@ def call_args(t, mode, rows_pack=None, scalars=SCALARS):
     return args, kwargs
 
 
-@pytest.mark.parametrize("mode, t", ROWS_CASES)
-def test_rows_path_all_modes(mode, t):
+@pytest.mark.parametrize("mode, t, use_pack", ROWS_CASES)
+def test_rows_path_all_modes(mode, t, use_pack):
     rec = Recorder()
-    args, kwargs = call_args(t, mode)
+    args, kwargs = call_args(t, mode, rows_pack=cpu_pack() if use_pack else None)
     with fake_gpu(), rec.patched():
         out = mod.mega_mhc(*args, **kwargs)
     has_post = "no_post" not in mode
@@ -421,25 +438,31 @@ def test_rows_pack_is_used_not_repacked():
 
 def test_missing_rows_pack_packs_fn():
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     with fake_gpu(), rec.patched():
         mod.mega_mhc(*args, **kwargs)
     assert len(rec.pack_calls) == 1 and rec.pack_calls[0] is args[1]
 
 
+@pytest.mark.parametrize("use_pack", (False, True), ids=PACK_IDS)
 @pytest.mark.parametrize("mode", MODES)
-def test_at_threshold_takes_rows_path(mode):
+def test_at_threshold_takes_rows_path(mode, use_pack):
     rec = Recorder()
-    args, kwargs = call_args(rows_min(mode), mode)
+    args, kwargs = call_args(
+        rows_min(mode, use_pack), mode, rows_pack=cpu_pack() if use_pack else None
+    )
     with fake_gpu(), rec.patched():
         mod.mega_mhc(*args, **kwargs)
     assert len(rec.row_calls) == 1 and not rec.asm_calls
 
 
+@pytest.mark.parametrize("use_pack", (False, True), ids=PACK_IDS)
 @pytest.mark.parametrize("mode", MODES)
-def test_below_threshold_skips_rows_path(mode):
+def test_below_threshold_skips_rows_path(mode, use_pack):
     rec = Recorder()
-    args, kwargs = call_args(rows_min(mode) - 1, mode)
+    args, kwargs = call_args(
+        rows_min(mode, use_pack) - 1, mode, rows_pack=cpu_pack() if use_pack else None
+    )
     with fake_gpu(), rec.patched(), pytest.raises(Fell) as fell:
         mod.mega_mhc(*args, **kwargs)
     assert not rec.row_calls and not rec.mm_calls
@@ -455,10 +478,36 @@ def test_post_modes_need_more_tokens_than_no_post(mode):
     rows path; the ASM seam is faster below POST_MIN."""
     assert NO_POST_MIN < POST_MIN
     rec = Recorder()
-    args, kwargs = call_args(NO_POST_MIN, mode)
+    args, kwargs = call_args(NO_POST_MIN, mode, rows_pack=cpu_pack())
     with fake_gpu(), rec.patched(), pytest.raises(Fell) as fell:
         mod.mega_mhc(*args, **kwargs)
     assert fell.value.args == ("asm",) and not rec.row_calls
+
+
+@pytest.mark.parametrize("mode", ("post", "identity_pre"))
+def test_post_modes_without_pack_need_more_tokens_than_with_pack(mode):
+    """Between POST_MIN and POST_NO_PACK_MIN a prebuilt rows_pack takes the
+    rows path; packing fn on every call is slower than the ASM seam."""
+    assert POST_MIN < POST_NO_PACK_MIN
+    rec = Recorder()
+    args, kwargs = call_args(POST_MIN, mode, rows_pack=cpu_pack())
+    with fake_gpu(), rec.patched():
+        mod.mega_mhc(*args, **kwargs)
+    assert len(rec.row_calls) == 1 and not rec.asm_calls
+    rec = Recorder()
+    args, kwargs = call_args(POST_MIN, mode)
+    with fake_gpu(), rec.patched(), pytest.raises(Fell) as fell:
+        mod.mega_mhc(*args, **kwargs)
+    assert fell.value.args == ("asm",) and not rec.row_calls and not rec.pack_calls
+
+
+def test_no_post_threshold_does_not_depend_on_rows_pack():
+    for pack in (None, cpu_pack()):
+        rec = Recorder()
+        args, kwargs = call_args(NO_POST_MIN, "no_post", rows_pack=pack)
+        with fake_gpu(), rec.patched():
+            mod.mega_mhc(*args, **kwargs)
+        assert len(rec.row_calls) == 1
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -474,7 +523,7 @@ def test_env_off_skips_rows_path(mode, monkeypatch):
 @pytest.mark.parametrize("arch", ("gfx950", "gfx90a"))
 def test_other_arch_skips_rows_path(arch):
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     with fake_gpu(arch), rec.patched(), pytest.raises(Fell):
         mod.mega_mhc(*args, **kwargs)
     assert not rec.row_calls
@@ -554,7 +603,7 @@ def test_launcher_names_are_specific():
 
 def test_torch_without_mm_out_dtype_skips_rows_path():
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     with (
         fake_gpu(),
         rec.patched(),
@@ -576,8 +625,8 @@ def test_empty_batch_skips_rows_path():
 
 def test_flat_post_layer_mix_takes_rows_path():
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
-    kwargs["post_layer_mix"] = torch.rand(POST_MIN, 4)
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
+    kwargs["post_layer_mix"] = torch.rand(POST_NO_PACK_MIN, 4)
     with fake_gpu(), rec.patched():
         mod.mega_mhc(*args, **kwargs)
     assert rec.row_calls[0][5] is kwargs["post_layer_mix"]
@@ -586,10 +635,12 @@ def test_flat_post_layer_mix_takes_rows_path():
 def test_float_inputs_need_only_element_alignment():
     """The kernels read hc_scale, hc_base and the mixes element by element."""
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     args[2] = torch.rand(2, 3)[1]
     args[3] = torch.rand(25)[1:]
-    kwargs["pre_mix"] = torch.rand(POST_MIN * 4 + 1)[1:].view(POST_MIN, 4)
+    kwargs["pre_mix"] = torch.rand(POST_NO_PACK_MIN * 4 + 1)[1:].view(
+        POST_NO_PACK_MIN, 4
+    )
     assert args[2].data_ptr() % 16 and args[3].data_ptr() % 16
     with fake_gpu(), rec.patched():
         mod.mega_mhc(*args, **kwargs)
@@ -599,10 +650,10 @@ def test_float_inputs_need_only_element_alignment():
 @pytest.mark.parametrize("which", ("sublayer_out", "residual_out", "norm_weight"))
 def test_misaligned_vector_inputs_skip_rows_path(which):
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     shapes = {
-        "sublayer_out": (POST_MIN, H),
-        "residual_out": (POST_MIN, 4, H),
+        "sublayer_out": (POST_NO_PACK_MIN, H),
+        "residual_out": (POST_NO_PACK_MIN, 4, H),
         "norm_weight": (H,),
     }
     n = 1
@@ -617,7 +668,7 @@ def test_misaligned_vector_inputs_skip_rows_path(which):
 
 def test_residual_out_must_not_alias_residual():
     rec = Recorder()
-    args, kwargs = call_args(POST_MIN, "post")
+    args, kwargs = call_args(POST_NO_PACK_MIN, "post")
     kwargs["residual_out"] = args[0]
     with fake_gpu(), rec.patched(), pytest.raises(ValueError, match="share storage"):
         mod.mega_mhc(*args, **kwargs)
@@ -627,12 +678,13 @@ def test_residual_out_must_not_alias_residual():
 # --------------------------------------------------------------------- GPU tests
 
 
-def _reference_case(t, mode, device="cuda", seed=0):
+def _reference_case(t, mode, device="cuda", seed=0, scalars=SCALARS):
+    _require_real_aiter()
     base = _base()
     r, y, fn, scale, base_, post, comb, pre, weight = base.make_inputs(
         t, H, device=device, seed=seed
     )
-    args = (r, fn, scale, base_, *SCALARS)
+    args = (r, fn, scale, base_, *scalars)
     kwargs = {"pre_mix": pre, "norm_weight": weight}
     if "no_post" not in mode:
         kwargs.update(sublayer_out=y, post_layer_mix=post, comb_res_mix=comb)
@@ -647,6 +699,7 @@ def _check(out, reference):
 
 def _call_rows(args, kwargs, rows_pack=None):
     """mega_mhc, asserting that the rows path ran."""
+    _require_real_aiter()
     with mock.patch.object(
         mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
     ) as rows:
@@ -656,11 +709,42 @@ def _call_rows(args, kwargs, rows_pack=None):
 
 
 @needs_gfx942
-@pytest.mark.parametrize("use_pack", (False, True), ids=("no_pack", "pack"))
-@pytest.mark.parametrize("mode, t", ROWS_CASES)
+def test_real_aiter_imported_on_gfx942():
+    _require_real_aiter()
+
+
+@needs_gfx942
+@pytest.mark.parametrize("mode, t, use_pack", ROWS_CASES)
 def test_gpu_matches_reference(mode, t, use_pack):
     args, kwargs, reference = _reference_case(t, mode)
     pack = mod.mega_mhc_pack_rows_fn(args[1]) if use_pack else None
+    _check(_call_rows(args, kwargs, pack), reference)
+
+
+# T that is no multiple of a row tile: the phase-1 and gate kernels must guard
+# row >= T (post modes at the 4096 threshold + 1, no-post modes at 1024 + 1).
+RAGGED_CASES = [
+    pytest.param(mode, rows_min(mode) + 1, id=f"{mode}-{rows_min(mode) + 1}")
+    for mode in MODES
+]
+
+
+@needs_gfx942
+@pytest.mark.parametrize("mode, t", RAGGED_CASES)
+def test_gpu_ragged_token_count(mode, t):
+    args, kwargs, reference = _reference_case(t, mode)
+    pack = mod.mega_mhc_pack_rows_fn(args[1])
+    _check(_call_rows(args, kwargs, pack), reference)
+
+
+@needs_gfx942
+@pytest.mark.parametrize("repeat", (1, 5))
+@pytest.mark.parametrize("mode", ("post", "no_post_identity"))
+def test_gpu_sinkhorn_repeat_not_20(mode, repeat):
+    scalars = (*SCALARS[:4], repeat)
+    t = rows_min(mode)
+    args, kwargs, reference = _reference_case(t, mode, scalars=scalars)
+    pack = mod.mega_mhc_pack_rows_fn(args[1])
     _check(_call_rows(args, kwargs, pack), reference)
 
 
@@ -697,7 +781,7 @@ def test_gpu_weight_update_in_place_eager_and_graph():
 @needs_gfx942
 def test_gpu_unaligned_float_inputs():
     """hc_scale, hc_base and pre_mix at 4-byte offsets still take the rows path."""
-    t = POST_MIN
+    t = POST_NO_PACK_MIN
     args, kwargs, _ = _reference_case(t, "post")
     args = list(args)
     args[2] = torch.stack([args[2], args[2]])[1]
@@ -747,7 +831,9 @@ def test_gpu_two_devices_one_process():
     torch.cuda.set_device(0)
     for index in (0, 1):
         device = f"cuda:{index}"
-        args, kwargs, reference = _reference_case(POST_MIN, "post", device, seed=index)
+        args, kwargs, reference = _reference_case(
+            POST_NO_PACK_MIN, "post", device, seed=index
+        )
         _check(_call_rows(args, kwargs), reference)
     # back on the first device after the second
     args, kwargs, reference = _reference_case(NO_POST_MIN, "no_post_identity", "cuda:0")
@@ -771,7 +857,7 @@ def _bench_calls(scalars, triton_fn):
             "residual_out": out,
         }
 
-    def rows(r, fn, scale, base, pre, y, post, comb, weight, out, pack):
+    def rows_pack(r, fn, scale, base, pre, y, post, comb, weight, out, pack):
         return mod.mega_mhc(
             r,
             fn,
@@ -780,6 +866,12 @@ def _bench_calls(scalars, triton_fn):
             *scalars,
             **keywords(pre, y, post, comb, weight, out),
             rows_pack=pack,
+        )
+
+    def rows(r, fn, scale, base, pre, y, post, comb, weight, out, pack):
+        # the default call: fn is packed on every call
+        return mod.mega_mhc(
+            r, fn, scale, base, *scalars, **keywords(pre, y, post, comb, weight, out)
         )
 
     def asm(r, fn, scale, base, pre, y, post, comb, weight, out, pack):
@@ -794,13 +886,21 @@ def _bench_calls(scalars, triton_fn):
         )
 
     # backend -> (call, AITER_MEGA_MHC_GFX942_ROWS)
-    return {"rows": (rows, "1"), "asm": (asm, "0"), "triton": (triton, "1")}
+    return {
+        "rows_pack": (rows_pack, "1"),
+        "rows": (rows, "1"),
+        "asm": (asm, "0"),
+        "triton": (triton, "1"),
+    }
 
 
 def run_bench(token_counts, num_iters):
-    """Rows path against the ASM seam and Triton (post-mix with pre_mix, BF16).
+    """Rows path with a prebuilt rows_pack (rows_pack) and with fn packed on
+    every call (rows) against the ASM seam and Triton (post-mix with pre_mix,
+    BF16).
 
-    The rows entry runs the rows path whatever T is: its threshold is lifted.
+    The rows entries run the rows path whatever T is: their thresholds are
+    lifted.
     """
     import pandas as pd
 
@@ -809,8 +909,9 @@ def run_bench(token_counts, num_iters):
     )
     from aiter.test_common import run_perftest
 
-    if not _on_gfx942():
+    if not _host_is_gfx942():
         raise SystemExit("--bench needs a gfx942 GPU")
+    _require_real_aiter()
     base = _base()
     calls = _bench_calls(SCALARS, mhc_fused_post_pre_delayed_rmsnorm)
     rows = []
@@ -834,15 +935,17 @@ def run_bench(token_counts, num_iters):
                         os.environ, {"AITER_MEGA_MHC_GFX942_ROWS": rows_env_value}
                     )
                 )
-                if name == "rows":
-                    stack.enter_context(
-                        mock.patch.object(mod, "_ROWS_GFX942_POST_MIN_TOKENS", 1)
-                    )
+                if name.startswith("rows"):
+                    for threshold in (
+                        "_ROWS_GFX942_POST_MIN_TOKENS",
+                        "_ROWS_GFX942_POST_NO_PACK_MIN_TOKENS",
+                    ):
+                        stack.enter_context(mock.patch.object(mod, threshold, 1))
                 with mock.patch.object(
                     mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
                 ) as launched:
                     out = call(*tensors)
-                assert launched.called is (name == "rows"), f"{name} at T={t}"
+                assert launched.called is name.startswith("rows"), f"{name} at T={t}"
                 # mhc_seam_fused_asm truncates residual_out to BF16 instead of
                 # rounding to nearest even; op_tests/test_mhc_seam.py checks it
                 # against its own truncated output.
@@ -850,10 +953,13 @@ def run_bench(token_counts, num_iters):
                     base.check(out, reference)
                 _, us = run_perftest(call, *tensors, num_iters=num_iters)
             row[f"{name}_us"] = us
+        row["rows_pack_vs_asm"] = row["asm_us"] / row["rows_pack_us"]
         row["rows_vs_asm"] = row["asm_us"] / row["rows_us"]
         row["rows_vs_triton"] = row["triton_us"] / row["rows_us"]
         rows.append(row)
-    print(pd.DataFrame(rows).to_string(index=False, float_format="%.2f"))
+    mod.logger.info(
+        "\n%s", pd.DataFrame(rows).to_string(index=False, float_format="%.2f")
+    )
 
 
 def main():
