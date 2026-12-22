@@ -1703,7 +1703,11 @@ def _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype):
         ([100, 200, 7], [300, 50, 1], 4, 4, 64, False, "bf16"),  # cross lengths
         ([129, 1000, 64], [129, 1000, 64], 8, 8, 128, True, "bf16"),
         ([512], [2048], 8, 2, 256, True, "bf16"),  # chunked prefill over a prefix
-        ([4] * 32, [2048] * 32, 8, 2, 128, True, "bf16"),  # speculative decode
+        # Speculative decode across the gfx1151 batch ranges.
+        ([4], [2048], 8, 2, 128, True, "bf16"),
+        ([4] * 4, [2048] * 4, 8, 2, 128, True, "bf16"),
+        ([4] * 24, [2048] * 24, 8, 2, 128, True, "bf16"),
+        ([4] * 32, [2048] * 32, 8, 2, 128, True, "bf16"),
         ([1300, 600, 1], [1300, 2000, 900], 16, 16, 64, True, "bf16"),  # mixed
         ([64, 100], [32, 100], 4, 4, 64, True, "f16"),  # fewer keys: rows with none
         ([100, 257, 1000], [100, 257, 1000], 8, 2, 128, False, "f16"),  # GQA

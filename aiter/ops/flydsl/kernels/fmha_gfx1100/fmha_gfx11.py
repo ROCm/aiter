@@ -707,6 +707,31 @@ def flash_attn_varlen_func_gfx11(
             # At 512 the eight-wave tile loses to the previous rule.
             num_waves, block_n = (7 if total_q == 512 else 8), 32
         head_group, vt_rows = None, 2
+    elif (
+        causal
+        and arch == "gfx1151"
+        and (num_heads, num_kv_heads, head_dim) == (8, 2, 128)
+        and max_seqlen_q <= 16
+        and 1 <= batch <= 64
+        and 1024 <= max_seqlen_k <= 4096
+        and total_q == batch * max_seqlen_q
+        and total_k == batch * max_seqlen_k
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        # Short speculative decode uses one query block per head. Smaller
+        # batches benefit from wider KV tiles on gfx1151.
+        if batch <= 2:
+            num_waves, block_n = 4, 48
+        elif batch < 8:
+            num_waves, block_n = 2, 32
+        else:
+            # One wave won with both fixed and rotating inputs at batches 24-30.
+            num_waves = 1 if 24 <= batch <= 30 else 2
+            block_n = 16
+        head_group, vt_rows = None, 8
     else:
         num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
             arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
