@@ -23,16 +23,13 @@ change; the pages are written by the torch reference quantizer of the decode tes
 min(amax * RN(1/6), 448) per 16 elements, then each element * (1 / scale) -> RNE e2m1.
 
 Run (exits nonzero if any check fails):
-    python op_tests/test_flydsl_minimax_m3_index_score_prefill_fp4.py [--case SUBSTR ...]
+    python -m op_tests.flydsl_tests.test_flydsl_minimax_m3_index_score_prefill_fp4 [--case SUBSTR ...]
 """
 
 import argparse
 import contextlib
 import itertools
-import os
 import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
 import torch
@@ -56,7 +53,7 @@ from aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill import (
     geometry as prefill_geometry,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
-from op_tests.test_flydsl_minimax_m3_index_score import (
+from op_tests.flydsl_tests.test_flydsl_minimax_m3_index_score import (
     aiter_scores,
     make_prefill_case,
     nvfp4_cache_of,
@@ -68,7 +65,7 @@ P = 128  # page size and head dim: the public operator contract
 D = 128
 SENTINEL = -12345.678  # a value no score can take: "did the kernel write here"
 
-# The fp8 op test's shapes (op_tests/test_flydsl_minimax_m3_index_score.py), same lists.
+# Match the FP8 shapes in the companion index-score suite.
 PREFILL_SHAPES = [
     (1, 256, 256),
     (1, 130, 1000),

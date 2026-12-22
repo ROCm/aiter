@@ -46,8 +46,7 @@ op_tests/test_flydsl_linear_attention.py	24
 op_tests/test_flydsl_linear_attention_prefill.py	28
 op_tests/test_flydsl_mega_mhc.py	73
 op_tests/test_flydsl_mha_fwd.py	4
-op_tests/test_flydsl_minimax_m3_index_score.py	22
-op_tests/test_flydsl_minimax_m3_index_score_prefill_fp4.py	22
+op_tests/test_flydsl_minimax_m3_index_score.py	44
 op_tests/test_flydsl_minimax_m3_moe_prefill.py	8
 op_tests/test_flydsl_mla_reduce.py	20
 op_tests/test_flydsl_moe_a16wfp4.py	167
