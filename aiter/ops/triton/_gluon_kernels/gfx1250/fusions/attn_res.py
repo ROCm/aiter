@@ -546,6 +546,16 @@ def _attn_res_produce_kernel(
         k0 = (gl.program_id(0) % KSPLIT) * gl.cdiv(K, KSPLIT)
         k1 = gl.minimum(K, k0 + gl.cdiv(K, KSPLIT))
         kf = gl.minimum(k0, K - 1)
+    # EARLY=2 issues the first dense one-block tile before loading weights.
+    # Keep BF16 rows in registers and delay prefix stores until after reduction.
+    if EARLY == 2:
+        gl.static_assert(HAS_DELTA and STORE_PREFIX and not WRITE_BLOCK)
+        gl.static_assert(not AHEAD and NUM_BLOCKS == 1 and NSLOT == 1)
+        gl.static_assert(HIDDEN == 7168 and HIDDEN == NCH * C)
+        stride_prefix_m = HIDDEN
+        stride_delta_m = HIDDEN
+        stride_block_m = 8 * HIDDEN
+        stride_output_m = HIDDEN
     n_tok = gl.cdiv(T - pid, grid)  # this CTA owns tokens pid, pid + grid, ...
 
     L: gl.constexpr = (
@@ -570,7 +580,7 @@ def _attn_res_produce_kernel(
     for i in gl.static_range(len(PW) * (NUM_BLOCKS > 0)):
         bbuf += (gl.allocate_shared_memory(dtype, [NSLOT, NBP, PW[i]], smem_layout),)
 
-    if NSLOT == 2:
+    if NSLOT == 2 or EARLY == 2:
         _issue_produce(
             prefix_ptr,
             delta_ptr,
@@ -617,7 +627,7 @@ def _attn_res_produce_kernel(
                 ),
             )
 
-    if EARLY:
+    if EARLY == 1:
         _issue_produce(
             prefix_ptr,
             delta_ptr,
@@ -642,7 +652,7 @@ def _attn_res_produce_kernel(
             NUM_WARPS,
         )
     for k in range(n_tok):
-        tok64 = (pid + k * grid).to(gl.int64)
+        tok64 = pid + k * grid if EARLY == 2 else (pid + k * grid).to(gl.int64)
         slot = k % NSLOT
         if not EARLY and UB == 0:
             gl.barrier()  # every wave is done with token k - 1 (and with its slot)
@@ -735,8 +745,8 @@ def _attn_res_produce_kernel(
                         pc,
                         mask=cc < HIDDEN,
                     )
+                p += (pc if EARLY == 2 else pc.to(gl.float32),)
                 pc = pc.to(gl.float32)
-                p += (pc,)
                 if NUM_BLOCKS > 0:
                     v = (
                         bbuf[i]
@@ -745,7 +755,7 @@ def _attn_res_produce_kernel(
                         .load(layout)
                         .to(gl.float32)
                     )
-                    vs += (v,)
+                    vs += (v.to(dtype) if EARLY == 2 else v,)
                     dot_p = gl.fma(pc, w[PS[i] // C + j], dot_p)
                     sq_p = gl.fma(pc, pc, sq_p)
                     dot_b = gl.fma(v, w[PS[i] // C + j], dot_b)
@@ -779,7 +789,7 @@ def _attn_res_produce_kernel(
                 )
             for c in gl.static_range(NCH):
                 cc = c * C + cols
-                if HAS_DELTA and STORE_PREFIX:
+                if HAS_DELTA and STORE_PREFIX and EARLY != 2:
                     gl.store(
                         prefix_ptr + tok64 * stride_prefix_m + cc,
                         p[c].to(dtype),
@@ -822,6 +832,11 @@ def _attn_res_produce_kernel(
             e_p = e_p * rden
             e_b = e_b * rden
 
+        if EARLY == 2:
+            for c in gl.static_range(NCH):
+                gl.store(
+                    prefix_ptr + tok64 * stride_prefix_m + c * C + cols, p[c].to(dtype)
+                )
         if AHEAD:
             # Block-only mixtures of the next K calls: the rows are already in registers.
             w_cur = ()
@@ -889,9 +904,9 @@ def _attn_res_produce_kernel(
         sq_o = gl.zeros([1, C], gl.float32, layout)
         for i in gl.static_range(len(PW)):
             for j in gl.static_range(min(PW[i], NCH * C - PS[i]) // C):
-                mc = p[PS[i] // C + j]
+                mc = p[PS[i] // C + j].to(gl.float32)
                 if NUM_BLOCKS > 0:
-                    v = vs[PS[i] // C + j]
+                    v = vs[PS[i] // C + j].to(gl.float32)
                     mc = mc * e_p
                     for r in gl.static_range(
                         NUM_BLOCKS

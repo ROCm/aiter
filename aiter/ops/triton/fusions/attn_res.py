@@ -972,15 +972,23 @@ def attn_res_gate(
     return y_out, prefix_result, block_out
 
 
-def attn_res_schedule(calls, *, use_ahead=True, residual_added=False):
+def attn_res_schedule(calls, *, use_ahead=True, residual_added=False, num_tokens=None):
     """Mix-ahead state for one forward of attn_res_inplace calls (one dict per call).
 
-    Returns None on archs other than gfx1250."""
+    Set num_tokens to reuse launch metadata and FP32 workspace for that size.
+    Use one schedule per stream and keep the weights and call data fixed.
+    Keep the schedule alive for graph replay. Scratch holds up to 23 FP32
+    mixture rows and their statistics per token, shared by all groups.
+    Other sizes use the regular path. Returns None on other architectures.
+    """
     gluon = _gluon_attn_res("gluon")
     if gluon is None:
         return None
     return gluon.attn_res_schedule(
-        calls, use_ahead=use_ahead, residual_added=residual_added
+        calls,
+        use_ahead=use_ahead,
+        residual_added=residual_added,
+        num_tokens=num_tokens,
     )
 
 

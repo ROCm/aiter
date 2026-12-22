@@ -27,7 +27,74 @@ def _table():
     )
 
 
-def _launch(kernel, grid, num_warps, *args, **constexprs):
+class _ScheduledLaunch:
+    """Save static arguments only. Each call supplies live inputs and outputs."""
+
+    def __init__(self):
+        self.workspace = None
+        self.launch = None
+
+    def save(self, key, grid, argv, kernel, num_warps):
+        # Only the producer and consumer use the schedule's mixture buffers.
+        pos = kernel.arg_names.index("output_ptr")
+        self.before = argv[3:pos]
+        self.after = argv[pos + 2 :]
+        self.signature = self._signature(*argv[:3], *argv[pos : pos + 2])
+        self.launch = (key, grid, {"num_warps": num_warps}, kernel, kernel.arg_names)
+
+    @staticmethod
+    def _signature(prefix, delta, blocks, out, scale):
+        return tuple(
+            (
+                None
+                if x is None
+                else (x.shape, x.stride(), x.get_device(), _ar._tensor_spec(x))
+            )
+            for x in (prefix, delta, blocks, out, scale)
+        )
+
+    def replay(self, prefix, delta, blocks, out, scale):
+        if self.signature != self._signature(prefix, delta, blocks, out, scale):
+            return False
+        key, grid, tune, kernel, names = self.launch
+        argv = (prefix, delta, blocks, *self.before, out, scale, *self.after)
+        _ar._launch_attn_res(key, grid, argv, tune, kernel, names)
+        return True
+
+
+def _check_schedule(calls, num_tokens):
+    if type(num_tokens) is not int or num_tokens <= 0 or not calls:
+        raise ValueError("expected nonempty calls and a positive num_tokens")
+    device = calls[0]["norm_weight"].device
+    if device.type != "cuda" or any(
+        w.device != device or w.shape != (7168,)
+        for call in calls
+        for w in (call["norm_weight"], call["qk_weight"], call["output_norm_weight"])
+        if w is not None
+    ):
+        raise ValueError("prepared AttnRes requires 7168-element vectors on one GPU")
+
+
+def _prepare(calls, groups, num_tokens):
+    device = calls[0]["norm_weight"].device
+    steps = [_ScheduledLaunch() for _ in calls]
+    if groups:
+        # Groups do not overlap. Use the current group's stride, also at the tail.
+        size = num_tokens * max(end - first for first, end, _ in groups)
+        hidden = groups[0][2].shape[1]
+        mix = torch.empty((size, hidden), dtype=torch.float32, device=device)
+        stats = torch.empty((size, 2), dtype=torch.float32, device=device)
+        for first, end, _ in groups:
+            k = end - first
+            rows = num_tokens * k
+            steps[first - 1].workspace = (
+                mix[:rows].view(num_tokens, k, hidden),
+                stats[:rows].view(num_tokens, k, 2),
+            )
+    return steps, triton.runtime.driver.active.get_current_stream(device.index)
+
+
+def _launch(kernel, grid, num_warps, *args, _step=None, **constexprs):
     """kernel[(grid,)](*args, **constexprs) through the Triton path's launch cache."""
     argv = args + tuple(constexprs[n] for n in kernel.arg_names[len(args) :])
     key = None
@@ -44,9 +111,13 @@ def _launch(kernel, grid, num_warps, *args, **constexprs):
     _ar._launch_attn_res(
         key, grid, argv, {"num_warps": num_warps}, kernel, kernel.arg_names
     )
+    if _step is not None and key is not None:
+        _step.save(key, grid, argv, kernel, num_warps)
 
 
-def _config(key, T=0, residual_added=False):
+@functools.lru_cache
+def _config(key, T=0, residual_added=False, dense=False):
+    """Reuse resolved settings across calls of one size. Treat them as read-only."""
     cfg = _table()
     if key == "ahead_k":
         return cfg[key]
@@ -60,6 +131,8 @@ def _config(key, T=0, residual_added=False):
             **tuned,
             **select_leq_config(cfg["residual_added"], T, prefix="T_LEQ_").get(key, {}),
         }
+    if dense:
+        tuned = {**tuned, **select_leq_config(cfg["scheduled_n1b"], T, prefix="T_LEQ_")}
     return {**cfg[kind], **tuned}
 
 
@@ -175,6 +248,7 @@ def attn_res_produce(
     out=None,
     out_scale=None,
     launch=None,
+    _step=None,
 ):
     """One call; with w_next [K, H] it also returns the mixtures [T, K, H] and stats [T, K, 2] of the next K calls."""
     norm_weight, qk_weight, output_norm_weight = _check(
@@ -194,12 +268,15 @@ def attn_res_produce(
     )
     k = w_next.shape[0] if ahead else 0
     out, scale, qmax = _out(prefix, quant_dtype, out, out_scale)
-    mix = torch.empty(
-        (T, k, H) if ahead else (1,), device=prefix.device, dtype=torch.float32
-    )
-    stats = torch.empty(
-        (T, k, 2) if ahead else (1,), device=prefix.device, dtype=torch.float32
-    )
+    if ahead and _step is not None:
+        mix, stats = _step.workspace
+    else:
+        mix = torch.empty(
+            (T, k, H) if ahead else (1,), device=prefix.device, dtype=torch.float32
+        )
+        stats = torch.empty(
+            (T, k, 2) if ahead else (1,), device=prefix.device, dtype=torch.float32
+        )
     if launch is None:
         launch = _config(f"h{num_blocks}" if ahead else "produce", T, residual_added)
     nslot, num_warps, ctas_per_cu = launch["nslot"], launch["num_warps"], launch["cpc"]
@@ -242,6 +319,7 @@ def attn_res_produce(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
@@ -286,6 +364,7 @@ def attn_res_consume(
     residual_added=False,
     out=None,
     out_scale=None,
+    _step=None,
 ):
     """One call that reads one mixture row mix [T, H] and stats [T, 2] instead of the blocks."""
     norm_weight, qk_weight, output_norm_weight = _check(
@@ -341,6 +420,7 @@ def attn_res_consume(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
         HIDDEN=H,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
         WRITE_BLOCK=block_write_idx >= 0,
@@ -377,14 +457,35 @@ def attn_res(
     residual_added=False,
     out=None,
     out_scale=None,
+    _step=None,
 ):
     """One AttnRes call. Returns out, or (out, scale) with quant_dtype."""
     T, H = prefix.shape
     if T == 0:
         out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
         return out if scale is None else (out, scale)
+    dense = (
+        _step is not None
+        and num_blocks == 1
+        and quant_dtype is None
+        and delta is not None
+        and block_write_idx < 0
+        and store_prefix
+        and output_norm_weight is not None
+        and prefix.is_contiguous()
+        and delta.is_contiguous()
+        and blocks.is_contiguous()
+        and blocks.shape[1] == 8
+        and (out is None or (out.shape == prefix.shape and out.is_contiguous()))
+        and blocks.shape[0] == T
+        and delta.dtype == prefix.dtype
+        and H == 7168
+    )
     c = _config(
-        f"n{num_blocks}{'f' if quant_dtype is not None else 'b'}", T, residual_added
+        f"n{num_blocks}{'f' if quant_dtype is not None else 'b'}",
+        T,
+        residual_added,
+        dense,
     )
     nslot, early, ub, num_warps, cpc = (
         c["nslot"],
@@ -409,6 +510,7 @@ def attn_res(
             store_prefix=store_prefix,
             residual_added=residual_added,
             launch=c,
+            _step=_step,
             out=out,
             out_scale=out_scale,
         )
@@ -459,6 +561,7 @@ def attn_res(
         out.stride(0),
         eps,
         output_norm_eps,
+        _step=_step,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
@@ -550,8 +653,10 @@ def attn_res_gate(
     return attn_res(*args, output_rms_eps, store_prefix=False)
 
 
-def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
+def attn_res_schedule(calls, use_ahead=True, *, residual_added=False, num_tokens=None):
     """Mix-ahead plan and state for one model forward; pass it to attn_res_inplace with each call's index."""
+    if num_tokens is not None:
+        _check_schedule(calls, num_tokens)
     ahead_k = {int(n): k for n, k in _config("ahead_k").items()}
     role, src, groups, i = ["plain"] * len(calls), [None] * len(calls), [], 0
     while i < len(calls):
@@ -591,7 +696,10 @@ def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
         )
         for c in calls
     ]
+    prepared = None if num_tokens is None else _prepare(calls, groups, num_tokens)
     return {
+        "prepared": prepared,
+        "num_tokens": num_tokens,
         "calls": calls,
         "keys": keys,
         "residual_added": residual_added,
@@ -680,6 +788,31 @@ def attn_res_inplace(
     schedule["last"] = i
     T = prefix.shape[0]
     role, src, groups = schedule["role"], schedule["src"], schedule["groups"]
+    r = role[i]
+    if r == "consume":
+        g, s = src[i]
+        ent = schedule["mix"].get(g)
+        if ent is None or ent[2] != blocks.data_ptr() or ent[3] != T:
+            r = "plain"
+    step = None
+    if T == schedule.get("num_tokens") and r == role[i]:
+        steps, stream = schedule["prepared"]
+        if (
+            triton.runtime.driver.active.get_current_stream(prefix.get_device())
+            != stream
+        ):
+            raise ValueError("use the stream that created the AttnRes schedule")
+        step = steps[i]
+        if _ar._LAUNCH_CACHE_ENABLED and step.launch is not None:
+            out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
+            if step.replay(prefix, delta, blocks, out, scale):
+                if r == "produce":
+                    schedule["mix"][src[i][0]] = (*step.workspace, blocks.data_ptr(), T)
+                elif r == "consume" and s == ent[0].shape[1] - 1:
+                    del schedule["mix"][g]
+                return out if scale is None else (out, scale)
+            out_scale = scale
+
     w = (c["norm_weight"], c["qk_weight"], c["output_norm_weight"])
     kw = {
         "quant_dtype": c["quant_dtype"],
@@ -687,14 +820,9 @@ def attn_res_inplace(
         "residual_added": schedule["residual_added"],
         "out": out,
         "out_scale": out_scale,
+        "_step": step,
     }
     args = (c["block_write_idx"], c["eps"], c["output_norm_eps"])
-    r = role[i]
-    if r == "consume":
-        g, s = src[i]
-        ent = schedule["mix"].get(g)
-        if ent is None or ent[2] != blocks.data_ptr() or ent[3] != T:
-            r = "plain"
     if r == "plain":
         out = attn_res(prefix, delta, blocks, *w, c["n"], *args, **kw)
     elif r == "produce":

@@ -157,7 +157,9 @@ def _forward(calls, deltas, x0, blocks, sched, residual_added=False):
 
 
 @pytest.mark.parametrize("T", [8, 1728])
-@pytest.mark.parametrize("mode", [{}, {"residual_added": True}, {"mixed_eps": True}])
+@pytest.mark.parametrize(
+    "mode", [{}, {"residual_added": True}, {"mixed_eps": True}, {"prepared": True}]
+)
 def test_attn_res_inplace_forward(T, mode):
     calls, deltas, x0, blocks = _model(T, seed=T)
     mode = dict(mode)
@@ -165,9 +167,15 @@ def test_attn_res_inplace_forward(T, mode):
         for i, c in enumerate(calls):
             c["eps"] = 4.0 if i % 2 else 1e-6
     residual_added = mode.get("residual_added", False)
-    outs = _forward(
-        calls, deltas, x0, blocks, attn_res_schedule(calls, **mode), residual_added
-    )
+    if mode.pop("prepared", False):
+        # Exercise one dense BF16 call among strided inputs. Warm the launch
+        # metadata with different data and allocations before the checked run.
+        deltas[3] = deltas[3].contiguous()
+        sched = attn_res_schedule(calls, num_tokens=T)
+        _forward(calls, deltas, -x0, blocks, sched)
+    else:
+        sched = attn_res_schedule(calls, **mode)
+    outs = _forward(calls, deltas, x0, blocks, sched, residual_added)
     prefix, blocks = x0.clone(), blocks.clone()
     for i, c in enumerate(calls):
         p = (
@@ -186,6 +194,15 @@ def test_attn_res_inplace_forward(T, mode):
         _check(outs[i], _ref(p, blocks, *args, c["output_norm_eps"], c["quant_dtype"]))
         if c["store_prefix"] or residual_added:
             prefix = p
+
+
+def test_attn_res_prepared_inputs():
+    calls, _, _, _ = _model(8, seed=1)
+    with pytest.raises(ValueError, match="positive num_tokens"):
+        attn_res_schedule(calls, num_tokens=0)
+    calls[0]["norm_weight"] = calls[0]["norm_weight"].view(1, H)
+    with pytest.raises(ValueError, match="vectors"):
+        attn_res_schedule(calls, num_tokens=8)
 
 
 @pytest.mark.parametrize("L", [2, 9])

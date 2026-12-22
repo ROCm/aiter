@@ -1,5 +1,10 @@
 {
     "ahead_k": {"5": 23, "6": 23, "7": 23, "8": 17},
+    "scheduled_n1b": {
+        "T_LEQ_767": {},
+        "T_LEQ_2688": {"early": 2, "cpc": 3},
+        "any": {}
+    },
     "plain": {"kernel": "plain", "nslot": 2, "early": 0, "num_warps": 8, "cpc": 0, "ub": 0},
     "consume": {"nslot": 1, "num_warps": 4, "cpc": 3, "cpc_no_delta": 4},
     "produce": {"nslot": 2, "num_warps": 8, "cpc": 0, "ub": 0, "ks": 1},

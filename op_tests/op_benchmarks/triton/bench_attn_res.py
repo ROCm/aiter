@@ -17,6 +17,7 @@ Usage (from the repository root):
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --sweep decode
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --backend gluon
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op inplace --backend gluon
+  python op_tests/op_benchmarks/triton/bench_attn_res.py --op inplace --backend gluon --prepare
 
 Bandwidth uses the MINIMUM required traffic (read each residual once + write
 the output once) for every layout, so a faster configuration always reports a
@@ -124,15 +125,24 @@ def _bench_inplace_forward(N, args):
         }
     )
     calls = _model(N, seed=0)[0]
-    sched = attn_res_schedule(calls) if args.backend == "gluon" else None
+    # Warmup and capture run on different streams. Each owns its scratch.
+    schedules = {}
     bencher.build_pool(
         [lambda: _model(N, seed=0)[1:]],
         [["deltas", "prefix", "blocks"]],
-        inp_gen_fixed_fns=[lambda: (calls, sched)],
-        inp_fixed_keys=[["calls", "sched"]],
+        inp_gen_fixed_fns=[lambda: (calls,)],
+        inp_fixed_keys=[["calls"]],
     )
 
-    def _run(calls, sched, deltas, prefix, blocks):
+    def _run(calls, deltas, prefix, blocks):
+        sched = None
+        if args.backend == "gluon":
+            stream = torch.cuda.current_stream()
+            if stream not in schedules:
+                schedules[stream] = attn_res_schedule(
+                    calls, num_tokens=N if args.prepare else None
+                )
+            sched = schedules[stream]
         for i, c in enumerate(calls):
             attn_res_inplace(
                 prefix,
@@ -271,7 +281,8 @@ def run_benchmark(args):
         ylabel="",
         plot_name=get_caller_name_no_ext()
         + f"_{args.op}_{args.dtype}"
-        + ("" if args.backend == "triton" else f"_{args.backend}"),
+        + ("" if args.backend == "triton" else f"_{args.backend}")
+        + ("_prepared" if args.prepare else ""),
         args={},
     )
 
@@ -297,6 +308,11 @@ def parse_args():
             "attn_res_fwd (both layouts), attn_res_gate (packed, inference), or "
             "inplace (a 187-call attn_res_inplace forward, ms per forward)"
         ),
+    )
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Reuse the fixed-size schedule for --op inplace --backend gluon",
     )
     parser.add_argument(
         "--add-hidden",
@@ -372,6 +388,8 @@ def main():
     args = parse_args()
     # --backend auto: the gfx1250 Gluon kernels where they exist, else Triton
     args.backend = args.backend or ("gluon" if get_arch() == "gfx1250" else "triton")
+    if args.prepare and (args.op != "inplace" or args.backend != "gluon"):
+        raise ValueError("--prepare requires --op inplace --backend gluon")
     if args.print_vgpr:
         print("Retrieving VGPR usage for attn_res Triton kernels...")
         print_vgpr(lambda: run_benchmark(args), get_caller_name_no_ext())
