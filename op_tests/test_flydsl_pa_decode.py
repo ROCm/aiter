@@ -4209,28 +4209,42 @@ def _sglang_5d_caches(key, value, vector):
 
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
 @pytest.mark.parametrize("page", [16, 64])
-def test_pa_decode_with_plan_cache_graph(kv_dtype, page, device):
-    """SGLang decode on the vectorized_5d pool: plan kept per shape, graph replay
-    with new lengths, tables and queries (Qwen2.5-1.5B TP1: GQA 6, D128)."""
-    import aiter.ops.flydsl.pa_decode as pa
+@pytest.mark.parametrize("batch", [7, 64])
+def test_pa_decode_graph_caller_plan_5d(kv_dtype, page, batch, device):
+    """SGLang-style decode on the vectorized_5d pool with a caller-kept plan.
+
+    Each step refreshes the plan once with plan_pa_decode (every layer has the
+    same lengths), then every layer's pa_decode reuses it. The refresh and two
+    layers' decodes are captured in one CUDA graph and replayed with new lengths,
+    block tables and queries (Qwen2.5-1.5B TP1: GQA 6, D128). Batch 64 is past
+    gfx1250's fixed 16-way cluster split, so its plans depend on the lengths.
+    """
+    from aiter.ops.flydsl.pa_decode import pa_decode, plan_pa_decode
+    from aiter.ops.flydsl.pa_decode_tuning import prepare_pa_decode_plan
 
     torch.manual_seed(0)
-    kv_heads, group, dim, batch, max_context = 2, 6, 128, 7, 2048
+    kv_heads, group, dim, max_context, layers = 2, 6, 128, 2048, 2
     width = max_context // page
-    num_pages = 4 * batch * width
-    key = torch.empty(
-        (num_pages, kv_heads, page, dim), dtype=torch.bfloat16, device=device
-    ).uniform_(-1, 1)
-    value = torch.empty_like(key).uniform_(-1, 1)
-    key_scale = value_scale = None
-    vector = 8
-    if kv_dtype == "fp8":
-        key, key_scale = per_tensor_quant(key, quant_dtype=dtypes.fp8)
-        value, value_scale = per_tensor_quant(value, quant_dtype=dtypes.fp8)
-        vector = 16
-    key_cache, value_cache = _sglang_5d_caches(key, value, vector)
-    logical_key = key.float() * (1.0 if key_scale is None else key_scale)
-    logical_value = value.float() * (1.0 if value_scale is None else value_scale)
+    num_pages = 2 * batch * width
+    scale = dim**-0.5
+    caches = []
+    for _ in range(layers):
+        key = torch.empty(
+            (num_pages, kv_heads, page, dim), dtype=torch.bfloat16, device=device
+        ).uniform_(-1, 1)
+        value = torch.empty_like(key).uniform_(-1, 1)
+        key_scale = value_scale = None
+        vector = 8
+        if kv_dtype == "fp8":
+            key, key_scale = per_tensor_quant(key, quant_dtype=dtypes.fp8)
+            value, value_scale = per_tensor_quant(value, quant_dtype=dtypes.fp8)
+            vector = 16
+        key_cache, value_cache = _sglang_5d_caches(key, value, vector)
+        logical_key = key.float() * (1.0 if key_scale is None else key_scale)
+        logical_value = value.float() * (1.0 if value_scale is None else value_scale)
+        caches.append(
+            (key_cache, value_cache, key_scale, value_scale, logical_key, logical_value)
+        )
 
     def inputs():
         lengths = torch.randint(
@@ -4244,68 +4258,67 @@ def test_pa_decode_with_plan_cache_graph(kv_dtype, page, device):
         return query, lengths, table
 
     query, lengths, table = inputs()
-    output = torch.empty_like(query)
+    outputs = [torch.empty_like(query) for _ in range(layers)]
+    key_cache, value_cache, key_scale, value_scale = caches[0][:4]
+    plan = prepare_pa_decode_plan(
+        query,
+        key_cache,
+        value_cache,
+        lengths,
+        table,
+        scale,
+        1,
+        key_scale=key_scale,
+        value_scale=value_scale,
+        max_context_length=max_context,
+    )
 
-    def decode():
-        pa.pa_decode_with_plan_cache(
-            output,
-            query,
-            key_cache,
-            value_cache,
-            lengths,
-            table,
-            dim**-0.5,
-            1,
-            max_context_length=max_context,
-            key_scale=key_scale,
-            value_scale=value_scale,
-        )
+    def step():
+        plan_pa_decode(lengths, kv_heads, query_length=1, plan=plan)
+        for output, (kc, vc, ks, vs, _, _) in zip(outputs, caches):
+            pa_decode(
+                output,
+                query,
+                kc,
+                vc,
+                lengths,
+                table,
+                scale,
+                1,
+                key_scale=ks,
+                value_scale=vs,
+                work_plan=plan,
+                max_context_length=max_context,
+            )
 
     def check():
-        reference = _reference(
-            query, logical_key, logical_value, table, lengths, 1, 0, None
-        )
-        _check_output(
-            output.float(), reference, tol=2e-2 if kv_dtype == "fp8" else 5e-3
-        )
+        for output, (_, _, _, _, logical_key, logical_value) in zip(outputs, caches):
+            reference = _reference(
+                query, logical_key, logical_value, table, lengths, 1, 0, None
+            )
+            _check_output(
+                output.float(), reference, tol=2e-2 if kv_dtype == "fp8" else 5e-3
+            )
 
-    pa._CACHED_PLANS.clear()
-    decode()  # uncaptured warm-up: makes the plan
+    step()
     torch.cuda.synchronize()
     check()
-    assert len(pa._CACHED_PLANS) == 1
-    plan = next(iter(pa._CACHED_PLANS.values()))
 
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        decode()  # warm-up on the capture stream
+        step()  # warm-up on the capture stream
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            decode()
+            step()
     torch.cuda.current_stream(device).wait_stream(stream)
-    assert len(pa._CACHED_PLANS) == 2
-    assert plan in pa._CACHED_PLANS.values()
     for _ in range(3):
         new_query, new_lengths, new_table = inputs()
         query.copy_(new_query)
         lengths.copy_(new_lengths)
         table.copy_(new_table)
-        output.fill_(float("nan"))
+        for output in outputs:
+            output.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
         check()
-    pa._CACHED_PLANS.clear()
-
-
-def test_pa_decode_with_plan_cache_rejects_fp4(device):
-    import aiter.ops.flydsl.pa_decode as pa
-
-    query = torch.zeros((1, 16, 128), dtype=torch.bfloat16, device=device)
-    cache = torch.zeros((1, 1, 128, 64), dtype=torch.uint8, device=device)
-    lengths = torch.ones(1, dtype=torch.int32, device=device)
-    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    with pytest.raises(NotImplementedError, match="BF16 or FP8"):
-        pa.pa_decode_with_plan_cache(
-            torch.empty_like(query), query, cache, cache, lengths, table, 0.1, 1
-        )
