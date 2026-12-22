@@ -15,7 +15,7 @@ its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
-GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
+GEMM and MoE ones, whose calls the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
 
@@ -79,11 +79,6 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
-        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
-        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
-        # its own factory arguments (v41_shared, its tile, shared_add).
-        "AITER_MEGA_SHARED_IN",
-        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -167,12 +162,15 @@ AOT_CACHES = {
     "gemm_a8w8_blockscale": {
         "sources": (
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
-            "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx942.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx950.py",
+            "kernels/gemm_a8w8_blockscale_utils.py",
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
         "sources": (
             "kernels/mxfp8_gemm_8wave.py",
+            "kernels/buffer_ops.py",
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
         ),
@@ -200,6 +198,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/gemm_hooks.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -230,7 +229,11 @@ AOT_CACHES = {
     },
     "gemm_a8w8_mxfp8_kwave": {
         # the MFMA / operand helpers come from the QKV front chain
-        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
+    },
+    # the decode split-K (decsk) rows, in the same decode files (gemm_a8w8_mxfp8_decode.py)
+    "gemm_a8w8_mxfp8_decsk": {
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -251,6 +254,8 @@ AOT_CACHES = {
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
+    "gemm_a16w16_small_m_wave": {},
+    "gemm_a16w16_small_m_block_mfma": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
@@ -372,6 +377,14 @@ AOT_CACHES = {
             "kernels/layout_utils.py",
         ),
     },
+    "moe_silu_and_mul_fq": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+    },
+    "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
@@ -475,28 +488,7 @@ AOT_CACHES = {
         ),
     },
     # gfx950 intranode MegaMoE
-    "mega_moe_prepare": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/quant_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/quant.py",
-        ),
-    },
-    "mega_moe_stage1_bundle": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/gemm1.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_config.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_small_m_stage1": {
+    "mega_moe_small_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -513,15 +505,13 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
-    "mega_moe_large_m_stage1": {
+    "mega_moe_large_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -538,52 +528,20 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_stage2": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-        ),
-    },
-    "mega_moe_stage2_aligned_pair": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
         ),
     },
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
-    "mega_moe_combine": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/flydsl_dispatch_combine_intranode_kernel.py",
-        ),
-    },
 }
 
-# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
-# tuned shapes are warmed up at their lookups
-# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
+# The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
+# those the runtime warms up at a call or an instance (GEMM, MoE and
+# MegaMoE, ``common.PREBUILD_ENVS``). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/aot/flydsl/aot_warm_up.py``):
 #

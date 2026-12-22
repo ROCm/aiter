@@ -8,24 +8,45 @@ import re
 import subprocess
 import sys
 
-# The siblings below are imported as top-level modules, which only resolves once
-# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
-# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_targets import (
-    GFX_MAP,
-    _parse_gpu_archs_env,
-    filter_tune_df,
-    get_build_targets_env,
-    torch_processor_count_to_cu,
-)
-from cpp_extension import executable_path
-from hip_runtime import (
-    get_current_hip_device,
-    get_hip_runtime_version,
-    load_hip_runtime,
-)
-from torch_guard import torch_compile_guard
+if __package__:
+    from .build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from .hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from .rocm_tools import executable_path
+    from .torch_guard import torch_compile_guard
+else:  # Standalone build scripts load these modules directly.
+    from build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from rocm_tools import executable_path
+    from torch_guard import torch_compile_guard
+
+# These utilities are also imported by build tools without PyTorch installed.
+try:
+    from torch.compiler import assume_constant_result
+except ImportError:
+
+    def assume_constant_result(fn):
+        return fn
+
 
 logger = logging.getLogger("aiter")
 
@@ -113,7 +134,9 @@ def get_lds_capacity_bytes(gfx: str | None = None) -> int:
     return _lds_capacity.get_lds_capacity_bytes(gfx or get_gfx())
 
 
+# The live architecture is process-cached; specialize on it without tracing the probe.
 @functools.lru_cache(maxsize=1)
+@assume_constant_result
 def get_gfx_runtime() -> str:
     """Return the live GPU arch, using Torch if Windows hipinfo is unavailable.
 
@@ -125,6 +148,12 @@ def get_gfx_runtime() -> str:
     The exception is an AOT replay process (AITER_AOT_REPLAY=1, started by
     aiter.aot.flydsl.common.replay_env): it runs the runtime without a GPU for
     the one arch GPU_ARCHS names, which stands in for the live GPU there.
+
+    During tracing, Torch inserts this result as a constant without an
+    architecture guard, so later cache_clear() calls or architecture changes
+    do not update existing compiled code.
+    Dynamo can emit a one-time warning about the lru_cache wrapper during
+    tracing; this warning is expected.
     """
     if os.getenv("AITER_AOT_REPLAY") == "1":
         targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
@@ -345,6 +374,11 @@ def get_cu_num():
     return cu_num
 
 
+def is_mi308x() -> bool:
+    """Whether the live device is an MI308X: gfx942 binned to 80 CUs."""
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
+
+
 _CDNA4_CUS_PER_XCD = 32
 _CDNA4_MAX_XCDS = 8
 
@@ -386,6 +420,12 @@ def get_cu_num_device(device_index: int) -> int:
     )
     cu_num = int(os.getenv("CU_NUM", "0"))
     return min(cu_num, physical) if cu_num > 0 else physical
+
+
+@functools.cache
+def get_gfx_runtime_device(device_index: int) -> str:
+    """get_gfx_runtime_for_device, cached per device index for per-call gates."""
+    return get_gfx_runtime_for_device(device_index)
 
 
 def get_build_targets() -> list[tuple[str, int]]:
