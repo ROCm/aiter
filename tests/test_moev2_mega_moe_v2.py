@@ -159,6 +159,7 @@ class _Fake(legacy.MegaMoEV2):
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
         self._m31_full_a4w4 = False
+        self.post_gemm2_rms_per_expert = False
         self._small_m_runtimes = [_Small(self.log, m) for m in plan.small_m_mtprs]
         self._large_m = _Large(self.log, plan.mtpr) if plan.large_m else None
         self.ctor = ctor or {}

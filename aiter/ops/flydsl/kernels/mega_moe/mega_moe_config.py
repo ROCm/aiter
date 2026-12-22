@@ -275,7 +275,9 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 #   - model_dim a multiple of 512 (the ring GEMM cores' K, the half-1024-chunk row copy of the token rows, the
 #     512-column large-input GEMM2 tiles) up to 8192 (the small-input dispatch's 64 packed scale words a row);
 #     inter_dim a multiple of 256 (the GEMM1 tiles and the ring GEMM2 K).
-#   - acts silu / situv2 / swigluoai (swigluoai clamped: swiglu_limit > 0).
+#   - acts silu / situv2 / swigluoai (swigluoai clamped: swiglu_limit > 0), and relu2 (the gate-only ReLU², its
+#     W1 [E, inter_dim, model_dim] walked as a gated layer of inter_dim // 2: large-input kernel only, inter_dim a
+#     multiple of 2 x FUSED_INTER_DIM_ALIGN).
 #   - capacities (max_tok_per_rank) powers of two up to the largest LARGE_M_MTPRS (16-bit tagged counts), whose
 #     dispatched token rows (world_size x max_tok_per_rank rows of the quantized model_dim) sit within the 32-bit
 #     buffer offsets GEMM1 reads them through.
@@ -284,7 +286,7 @@ FUSED_MAX_EXPERTS_PER_RANK = 256
 FUSED_MAX_TOPK = 16
 FUSED_MODEL_DIM_ALIGN, FUSED_INTER_DIM_ALIGN = 512, 256
 FUSED_MAX_MODEL_DIM = 8192
-FUSED_ACTS = ("silu", "situv2", "swigluoai")
+FUSED_ACTS = ("silu", "situv2", "swigluoai", "relu2")
 FUSED_TOKEN_ROWS_ABI_BYTES = 1 << 31
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
 # small-input route does not take) launches this one's.
@@ -988,6 +990,11 @@ def fused_limit_violation(
         )
     if inter_dim <= 0 or inter_dim % FUSED_INTER_DIM_ALIGN:
         return f"inter_dim={inter_dim}: a multiple of {FUSED_INTER_DIM_ALIGN} (GEMM1 tiles, GEMM2 K steps)"
+    if act == "relu2" and inter_dim % (2 * FUSED_INTER_DIM_ALIGN):
+        return (
+            f"inter_dim={inter_dim} with act='relu2': a multiple of {2 * FUSED_INTER_DIM_ALIGN} (GEMM1 walks the "
+            "gate-only W1 as a gated layer of inter_dim // 2)"
+        )
     if mtpr is not None and (
         mtpr <= 0 or mtpr & (mtpr - 1) or mtpr > LARGE_M_MTPRS[-1]
     ):
@@ -1122,8 +1129,8 @@ def instance_bundle_plan(
     """The fused routes of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds them, for
     any layout within the fused kernels' limits (a layout past one raises, naming it: fused_limit_violation).
     ``small_m_mtprs`` pins the small-input capacities (default: default_small_m_mtprs whose payload fits); a part
-    without the small-input kernel's CUs (small_m_cu_supported) builds none. The large-input kernel takes every
-    max_tokens up to ``mtpr`` past them (large_m_capacity).
+    without the small-input kernel's CUs (small_m_cu_supported), or act "relu2" (no small-input epilogue), builds
+    none. The large-input kernel takes every max_tokens up to ``mtpr`` past them (large_m_capacity).
     """
     violation = fused_limit_violation(
         arch=arch,
@@ -1162,7 +1169,7 @@ def instance_bundle_plan(
         if small
         else ()
     )
-    if not small_m_cu_supported(num_cu):
+    if not small_m_cu_supported(num_cu) or act == "relu2":
         small = ()
     return MegaMoEBundlePlan(
         mtpr=mtpr,

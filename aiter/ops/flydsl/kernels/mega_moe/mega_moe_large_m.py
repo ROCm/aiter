@@ -71,7 +71,7 @@ from .gemm2 import (
     u128_a_scale_bytes,
     u128_pf_words,
 )
-from .gemm_util import situv2_name_suffix
+from .gemm_util import situv2_name_suffix, w1_rows
 from .mega_moe_config import (
     FUSED_QUANTS,
     GFX950_CUS,
@@ -3161,15 +3161,18 @@ LARGE_M_G2_CHUNK_DEFAULT = 3
 
 def large_m_kernel_specs(
     config, *, model_dim, inter_dim, topk, npes, mtpr, experts_per_rank, num_valid_max, post_norm=False,
-    post_norm_zero_centered=False,
+    post_norm_zero_centered=False, post_norm_per_expert=False,
 ):
     """The GEMM2 and Combine specs of the large-input kernel (part of its compile key).
 
     A fused knob (Gemm1Knobs / Gemm2Knobs) enters a spec only when it differs from its default, so
     the EP8 DeepSeek-V4-Pro (all-knobs-off) specs and kernel names stay as they were. ``post_norm`` /
     ``post_norm_zero_centered``: the Combine's post-GEMM2 RMSNorm (LargeMRuntime post_gemm2_rmsnorm /
-    post_gemm2_rms_zero_centered).
+    post_gemm2_rms_zero_centered); ``post_norm_per_expert``: its per-expert form (LargeMRuntime
+    post_gemm2_rms_per_expert).
     """
+    if post_norm_per_expert and (not post_norm or post_norm_zero_centered):
+        raise ValueError("post_norm_per_expert is a post_norm mode, not zero-centered")
     gemm1, gemm2 = config.gemm1, config.gemm2
     k1, k2 = config.gemm1_knobs, config.gemm2_knobs
     nw = int(gemm1.num_waves)
@@ -3447,6 +3450,8 @@ def large_m_kernel_specs(
         c_spec += (("post_norm", True),)
         if post_norm_zero_centered:
             c_spec += (("post_norm_zero_centered", True),)
+        if post_norm_per_expert:
+            c_spec += (("post_norm_per_expert", True),)
     # fmt: on
     return g2_spec, c_spec
 
@@ -3485,7 +3490,7 @@ def compile_mega_moe_large_m(
 ):
     # act: the GEMM1 epilogue's gated activation (gemm_util.gated_act_f32), SiLU, SwiGLU-OAI or SiTUv2 (Kimi-K3)
     # with compile-time situ_beta / situ_linear_beta (SiluQuantEpilogue), clamped at swiglu_limit.
-    assert act in ("silu", "swigluoai", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
+    assert act in ("silu", "swigluoai", "situv2", "relu2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # gemm2_knobs / fused_combine are hashable (key, value) specs and part of the compile key.
     # shared_ksplit (LARGE_SHARED_KSPLITS, with shared_add; Gemm1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with shared_expert's tiles at GEMM1 K split shared_ksplit (a workgroup a unit),
@@ -3503,8 +3508,8 @@ def compile_mega_moe_large_m(
     assert 1 <= waves_per_eu_hint <= 4
     assert tile_n % NUM_WAVES == 0
     n_per_wave = tile_n // NUM_WAVES
-    assert (2 * inter_dim) % tile_n == 0, "2*inter_dim must tile evenly by tile_n"
-    N_TILES = (2 * inter_dim) // tile_n
+    assert w1_rows(inter_dim, act) % tile_n == 0, "W1's rows must tile evenly by tile_n"
+    N_TILES = w1_rows(inter_dim, act) // tile_n
     GRID_MULT_VALUES = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
     assert grid_mult in GRID_MULT_VALUES, "grid_mult out of range"
     grid_epoch_slot = GRID_MULT_VALUES.index(grid_mult)
@@ -3888,6 +3893,11 @@ def compile_mega_moe_large_m(
     C_NORM = bool(_c.get("post_norm", False))
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
     assert not (C_NORM and RET_MERGE)
+    # post_norm_per_expert: out = sum_k w_k * bf16(rms_norm(y_k) * g[e_k]), g the fp32 [experts, model_dim] gains
+    # at c_norm_gain indexed by the route's global expert (Ergo's expert output norm, each route rounded to BF16
+    # before its weight).
+    C_NORM_PE = bool(_c.get("post_norm_per_expert", False))
+    assert not C_NORM_PE or (C_NORM and not C_NORM_ZERO_CENTERED)
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -4012,9 +4022,15 @@ def compile_mega_moe_large_m(
             [c_valid_k.select(fx.Int32(c_w[e]), fx.Int32(0)) for e in range_constexpr(2)], fx.Int32)
         return c_w.bitcast(fx.BFloat16).to(fx.Float32)
 
+    def _c_expert_gain(c_gain_rsrc, c_eid, c_ec):
+        # Columns 4 c_ec .. 4 c_ec + 3 of expert c_eid's fp32 gain row (c_eid clamped valid by the caller).
+        return Vec(buffer_load(c_gain_rsrc, c_eid * fx.Int32(model_dim) + c_ec * fx.Int32(4), vec_width=4,
+            dtype=T.i32)).bitcast(fx.Float32)
+
     def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
         # Each route's coefficient over its whole row (row-base resources, whatever part of it the wave combines);
-        # 0 for an invalid slot, whose weight may be NaN.
+        # 0 for an invalid slot, whose weight may be NaN. Per expert: (1 / rms, w) a slot, the gain and the weight
+        # applied after the route's BF16 rounding.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
         for j in range_constexpr(C_N_I32 // 64):
             c_ec = c_lane + fx.Int32(j * 64)
@@ -4029,12 +4045,14 @@ def compile_mega_moe_large_m(
                 sc_b = buffer_load(c_srsrcs[c_k], c_ec // fx.Int32(8), vec_width=1, dtype=T.i8,
                     mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
                 sc_raw.append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
-            g = _c_gain(c_gain_rsrc, c_ec)
+            g = None if C_NORM_PE else _c_gain(c_gain_rsrc, c_ec)
             for c_k in range_constexpr(C_TOPK):
                 if const_expr(C_BLOCKWISE):
-                    z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
+                    z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k])
                 else:
-                    z = _c_bf16(words[c_k], c_valid[c_k]) * g
+                    z = _c_bf16(words[c_k], c_valid[c_k])
+                if const_expr(not C_NORM_PE):
+                    z = z * g
                 zz = z * z
                 # The row's sum of squares adds lanes of one register pair: unpacked adds (_f32_add), same order.
                 sumsq[c_k] = _f32_add(sumsq[c_k], _f32_add(_f32_add(zz[0], zz[1]), _f32_add(zz[2], zz[3])))
@@ -4044,11 +4062,25 @@ def compile_mega_moe_large_m(
             for sh in range_constexpr(6):
                 s = s + s.shuffle_xor(32 >> sh, 64)
             w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
-            coef = w * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
-            coefs.append(c_valid[c_k].select(coef, fx.Float32(0.0)))
+            rs = fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
+            if const_expr(C_NORM_PE):
+                coefs.append((rs, c_valid[c_k].select(w, fx.Float32(0.0))))
+                continue
+            coefs.append(c_valid[c_k].select(w * rs, fx.Float32(0.0)))
         return coefs
 
-    def _c_accum_fp8(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
+    def _c_store_pe(c_ec, u, c_route, c_coefs, c_gain_rsrc, c_eids, c_valid, c_shared, c_out_rsrc):
+        # The per-expert norm of lane step c_ec + 64 u: c_route(c_k) is route c_k's decoded values.
+        c_acc = Vec.filled(4, 0.0, fx.Float32)
+        for c_k in range_constexpr(C_TOPK):
+            rs, w = c_coefs[c_k]
+            eid = c_valid[c_k].select(c_eids[c_k], fx.Int32(0))
+            y = c_route(c_k) * rs * _c_expert_gain(c_gain_rsrc, eid, c_ec + fx.Int32(u * 64))
+            c_acc = c_acc + y.to(fx.BFloat16).to(fx.Float32) * w
+        _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc)
+
+    def _c_accum_fp8(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None,
+                     c_eids=None):
         vals = [[] for _ in range(U)]
         sc_raw = [[] for _ in range(U)]
         for c_k in range_constexpr(C_TOPK):
@@ -4065,6 +4097,10 @@ def compile_mega_moe_large_m(
         c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
+            if const_expr(C_NORM_PE):
+                _c_store_pe(c_ec, u, lambda c_k: _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]),
+                    c_coefs, c_gain_rsrc, c_eids, c_valid, c_shared, c_out_rsrc)
+                continue
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
                     c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * c_coefs[c_k]
@@ -4119,7 +4155,8 @@ def compile_mega_moe_large_m(
         buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
             cache_modifier=C_STORE_CACHE, **skw)
 
-    def _c_accum_bf16(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
+    def _c_accum_bf16(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None,
+                      c_eids=None):
         # BF16 rows: the 4 values of a lane step are two i32, the output's columns.
         vals = [[buffer_load(c_rsrcs[c_k], c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, cache_modifier=C_LOAD_CACHE,
             **({"soffset_bytes": u * 512} if u > 0 else {})) for c_k in range_constexpr(C_TOPK)]
@@ -4127,6 +4164,10 @@ def compile_mega_moe_large_m(
         c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
+            if const_expr(C_NORM_PE):
+                _c_store_pe(c_ec, u, lambda c_k: _c_bf16(vals[u][c_k], c_valid[c_k]), c_coefs, c_gain_rsrc, c_eids,
+                    c_valid, c_shared, c_out_rsrc)
+                continue
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
                     c_acc = c_acc + _c_bf16(vals[u][c_k], c_valid[c_k]) * c_coefs[c_k]
@@ -6117,7 +6158,8 @@ def compile_mega_moe_large_m(
                         c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
                             & (c_dest[c_k] != i32_rank)))
                     c_valid = c_first
-                # post_norm: each route's coefficient and the gain rows, past _c_accum_step's other arguments.
+                # post_norm: each route's coefficient and the gain rows (per expert: and the routes' experts), past
+                # _c_accum_step's other arguments.
                 c_norm = ()
                 if const_expr(C_NORM):
                     c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
@@ -6125,6 +6167,8 @@ def compile_mega_moe_large_m(
                         _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps),
                         c_gain_rsrc,
                     )
+                    if const_expr(C_NORM_PE):
+                        c_norm += (c_eids,)
                 # U-way unrolled reducer: each lane step issues U*topk independent i32
                 # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
                 # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
@@ -6441,7 +6485,8 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, g1_output_arena=None, combine_input=None,
         device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
         situ_linear_beta: float = 1.0, combine_wire: str = "auto", post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False):
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False,
+        post_gemm2_rms_per_expert: bool = False):
     # fmt: on
         """``payload_arena`` / ``g1_output_arena`` / ``combine_input``: storage shared by the routes of one
         MegaMoEV2 (see GroupMajorPayloadArena, gemm1_output_buffers and FlyDSLDispatchCombineIntraNodeOp); None
@@ -6450,7 +6495,12 @@ class LargeMRuntime:
         ``post_gemm2_rmsnorm`` / ``post_gemm2_rms_zero_centered``: MegaMoEV2's post-GEMM2 RMSNorm, whose
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
 
-        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
+        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe).
+
+        ``act`` "relu2": the gate-only ReLU², ``w1`` [E, inter_dim, K] with separated stripes (SiluQuantEpilogue).
+
+        ``post_gemm2_rms_per_expert`` (with post_gemm2_rmsnorm): the norm's weight is fp32 [experts, model_dim],
+        one row per global expert, applied after the norm, each route rounded to BF16 before its router weight."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6488,6 +6538,9 @@ class LargeMRuntime:
         # post_gemm2_rmsnorm: every config returns each route on its own row (large_m_post_norm).
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
+        self.post_gemm2_rms_per_expert = bool(post_gemm2_rms_per_expert)
+        if self.post_gemm2_rms_per_expert and (not self.post_gemm2_rmsnorm or self.post_gemm2_rms_zero_centered):
+            raise ValueError("post_gemm2_rms_per_expert needs post_gemm2_rmsnorm, not zero-centered")
         # combine_wire: MegaMoEV2's. "bf16": every config sends BF16 combine rows (large_m_bf16_wire), whatever its
         # tune says; "fp8": the opt-in FP8 rows of select_fused_config (LARGE_M_FP8_OPT_IN).
         self._combine_wire = combine_wire
@@ -6823,7 +6876,7 @@ class LargeMRuntime:
         shared_add kernel's combine adds the routed sum (None: the routed kernel, into the combine buffer).
         ``shared`` (with comb_out): (GEMM1 K split, SharedExpertInput or None for a preload, the first rows the
         kernel computes) of a call whose kernel computes those rows itself (Gemm1Knobs.shared_fused).
-        ``post_norm``: the post-GEMM2 RMSNorm's (bf16 weight, eps)."""
+        ``post_norm``: the post-GEMM2 RMSNorm's (weight, eps): bf16 [model_dim], fp32 [experts, model_dim] per expert."""
         sh_kw, sh_args, sh_split = {}, (), 0
         if shared is not None:
             sh_split, sh_in, sh_rows = shared
@@ -7059,6 +7112,7 @@ class LargeMRuntime:
             config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
             npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=int(self._g1_nvm),
             post_norm=self.post_gemm2_rmsnorm, post_norm_zero_centered=self.post_gemm2_rms_zero_centered,
+            post_norm_per_expert=self.post_gemm2_rms_per_expert,
         )
         if dict(g2_spec)["max_g2_m_blocks"] > self._fused_max_blocks:
             raise ValueError("fused counter arena is smaller than the GEMM2 m-block count")

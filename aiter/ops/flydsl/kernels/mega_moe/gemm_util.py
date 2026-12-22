@@ -1054,8 +1054,18 @@ def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False, situ=(1.0,
     return silu_mul_f32(g, u, swiglu_limit, fast, afn)
 
 
+def w1_rows(inter_dim, act):
+    """Rows of each expert's W1 (GEMM1's N): gate and up, or the gate alone for the gate-only "relu2"."""
+    return inter_dim if act == "relu2" else 2 * inter_dim
+
+
 class SiluQuantEpilogue:
-    """silu(gate)*up -> fp8/fp4 + per-32 E8M0 out-scale."""
+    """silu(gate)*up -> fp8/fp4 + per-32 E8M0 out-scale.
+
+    act="relu2" is the gate-only ReLU² MLP (no up projection): the tile's stripe pairs are W1 rows j and
+    j + inter_dim // 2 (BWeightLoader's separated mapping at half the width), each accumulator is its own
+    output column, and the store runs once per half, the second at output column offset inter_dim // 2.
+    """
 
     # fmt: off
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
@@ -1080,7 +1090,8 @@ class SiluQuantEpilogue:
         self._act = act
         self._situ_beta = float(situ_beta)
         self._situ_linear_beta = float(situ_linear_beta)
-        assert act in ("silu", "situv2", "swigluoai"), f"unsupported mega_moe act {act!r}"
+        assert act in ("silu", "situv2", "swigluoai", "relu2"), f"unsupported mega_moe act {act!r}"
+        assert act != "relu2" or (inter_dim // 2) % 32 == 0, "relu2: each half must hold whole 1x32 scale groups"
         assert act != "swigluoai" or self._swiglu_limit > 0, "swigluoai requires a positive swiglu_limit"
         if act == "situv2":
             assert self._situ_beta > 0.0 and self._situ_linear_beta > 0.0, \
@@ -1128,6 +1139,22 @@ class SiluQuantEpilogue:
                 g_idx = mi * self._num_acc_n + ni * _PACK
                 out.append(self._act_mul(acc[g_idx], acc[g_idx + 1]))
         return out
+
+    def _combine_relu2(self, acc):
+        """relu(x)^2 of the tile's lower-half (W1 row j) and upper-half (row j + inter_dim // 2) accumulators."""
+        gui_n = self._num_acc_n // _PACK
+        lo, hi = [], []
+        for mi in range_constexpr(self._m_repeat):
+            for ni in range_constexpr(gui_n):
+                g_idx = mi * self._num_acc_n + ni * _PACK
+                for dst, src in ((lo, acc[g_idx]), (hi, acc[g_idx + 1])):
+                    sv = Vec(src)
+                    elems = []
+                    for i in range_constexpr(4):
+                        r = sv[i].maximumf(fx.Float32(0.0))
+                        elems.append(r * r)
+                    dst.append(Vec.from_elements(elems, fx.Float32))
+        return lo, hi
 
     def _act_mul(self, gate_v4, up_v4):
         gv = Vec(gate_v4)
@@ -1180,8 +1207,16 @@ class SiluQuantEpilogue:
 
     def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32):
         """Quantize and store one tile."""
+        if const_expr(self._act == "relu2"):
+            lo, hi = self._combine_relu2(acc)
+            self._store_combined(lo, tile_i32, tile_row_base_i32, n_tile_base_i32, True)
+            # n_tile_base // 2 is the output column, so + inter_dim lands on the upper half.
+            self._store_combined(hi, tile_i32, tile_row_base_i32, n_tile_base_i32 + fx.Int32(self._inter_dim), False)
+            return
+        self._store_combined(self._combine(acc), tile_i32, tile_row_base_i32, n_tile_base_i32, True)
+
+    def _store_combined(self, combined, tile_i32, tile_row_base_i32, n_tile_base_i32, run_under):
         store_cm = self._out_cache_modifier
-        combined = self._combine(acc)
         n_per = len(combined) // self._m_repeat
         out_elem = fx.Int8 if const_expr(self._is_fp4) else fx.Int16
         if self._out_tensor is not None:
@@ -1220,7 +1255,7 @@ class SiluQuantEpilogue:
                     idx = row * fx.Int32(cs_tile_n) + col
                     ptr = fx.add_offset(cptr, fx.make_int_tuple(idx))
                     fx.ptr_store(Vec.from_elements([v4[ii]], fx.Float32), ptr)
-        if const_expr(self._under is not None and self._under[1] is not None):
+        if const_expr(run_under and self._under is not None and self._under[1] is not None):
             self._under[1]()
         gpu.barrier()
 
