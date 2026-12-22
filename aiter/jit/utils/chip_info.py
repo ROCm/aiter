@@ -410,6 +410,12 @@ def get_cu_num_device(device_index: int) -> int:
     return min(cu_num, physical) if cu_num > 0 else physical
 
 
+@functools.cache
+def get_gfx_runtime_device(device_index: int) -> str:
+    """get_gfx_runtime_for_device, cached per device index for per-call gates."""
+    return get_gfx_runtime_for_device(device_index)
+
+
 def get_build_targets() -> list[tuple[str, int]]:
     """Return (gfx, cu_num) pairs to compile kernels for.
 
