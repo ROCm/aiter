@@ -13,6 +13,7 @@ _gemm_splitk_reduce_repr = make_kernel_repr(
         "ADD_BIAS",
         "activation",
         "use_activation",
+        "FP8_MAX",
     ],
     name_key="KERNEL_NAME",
 )
@@ -107,7 +108,11 @@ def _gemm_splitk_reduce_kernel(
         + (offs_n[None, :] * stride_c_out_n)
     )
 
-    tl.store(c_out_ptrs, c)
+    if scale_ptr is not None:
+        # Wrapped columns do not affect amax. Store each real column once.
+        tl.store(c_out_ptrs, c, mask=tl.arange(0, BLOCK_SIZE_N)[None, :] < N)
+    else:
+        tl.store(c_out_ptrs, c)
 
 
 _batched_gemm_splitk_reduce_repr = make_kernel_repr(

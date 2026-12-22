@@ -2,14 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import torch
+import triton
 from triton.language import TRITON_MAX_TENSOR_NUMEL
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.triton._triton_kernels.common.splitk_reduce import (
     _gemm_splitk_reduce_kernel,
 )
-from aiter.ops.triton._triton_kernels.gemm.fused.fused_grouped_gemv_fp8 import (
-    _grouped_gemv_kernel,
+from aiter.ops.triton._triton_kernels.gemm.batched.batched_gemm_bf16 import (
+    _batched_gemm_bf16_kernel,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.gemm_config_utils import (
@@ -29,9 +30,11 @@ def _validate_config(config, n, k, width):
     block_n, splits = config["BLOCK_SIZE_N"], config["NUM_KSPLIT"]
     if n % block_n or k % splits:
         raise ValueError("BLOCK_SIZE_N and NUM_KSPLIT must divide N and K")
-    # Both kernels load their entire tile at once.
-    if max(block_n * (k // splits), splits * width) > TRITON_MAX_TENSOR_NUMEL:
+    block_k = triton.next_power_of_2(k // splits)
+    block_width = triton.next_power_of_2(width)
+    if max(block_n * block_k, splits * block_width) > TRITON_MAX_TENSOR_NUMEL:
         raise ValueError("GEMV or reduction tile exceeds the Triton tensor limit")
+    return block_k, block_width
 
 
 def fused_grouped_gemv_fp8(
@@ -39,12 +42,17 @@ def fused_grouped_gemv_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project one token by group, round to BF16 and quantize the full row.
 
-    On gfx942, x [1, 2, 4096] and weight [2, 1024, 4096] must be contiguous
-    BF16 tensors on the same GPU. Use config to override the launch for tuning.
-    Return FP8 E4M3FNUZ values [1, 2048] and one FP32 scale [1, 1].
+    On gfx942, x [1, G, K] and weight [G, N, K] must be contiguous BF16
+    tensors on the same GPU. N must be divisible by BLOCK_SIZE_N and K by
+    NUM_KSPLIT. Use config to override the launch parameters for tuning.
+    Return E4M3FNUZ values [1, G * N] and one FP32 scale [1, 1].
     """
-    if x.shape != (1, 2, 4096) or weight.shape != (2, 1024, 4096):
-        raise ValueError("Expected x [1, 2, 4096] and weight [2, 1024, 4096]")
+    if x.ndim != 3 or x.shape[0] != 1 or weight.ndim != 3:
+        raise ValueError("Expected x [1, G, K] and weight [G, N, K]")
+    m, groups, k = x.shape
+    n = weight.shape[1]
+    if min(groups, n, k) <= 0 or weight.shape[0] != groups or weight.shape[2] != k:
+        raise ValueError("Expected positive dimensions and matching G and K")
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise TypeError("Expected BF16 inputs")
     if not x.is_contiguous() or not weight.is_contiguous():
@@ -52,8 +60,6 @@ def fused_grouped_gemv_fp8(
     if not x.is_cuda or x.device != weight.device:
         raise ValueError("Expected inputs on the same GPU")
 
-    m, groups, k = x.shape
-    n = weight.shape[1]
     width = groups * n
     with torch.cuda.device(x.device):
         # get_arch() caches the target for the config loader across devices.
@@ -61,7 +67,7 @@ def fused_grouped_gemv_fp8(
             raise ValueError("Expected gfx942 for both the input GPU and Triton target")
         if config is None:
             config, _ = get_gemm_config("FUSED-GROUPED-GEMV-FP8", m, n, k, B=groups)
-        _validate_config(config, n, k, width)
+        block_k, block_width = _validate_config(config, n, k, width)
         block_n = config["BLOCK_SIZE_N"]
         splits = config["NUM_KSPLIT"]
         split_k = compute_splitk_params({"NUM_KSPLIT": splits}, k)["SPLITK_BLOCK_SIZE"]
@@ -69,18 +75,37 @@ def fused_grouped_gemv_fp8(
         partial = torch.empty((splits, m, width), dtype=torch.float32, device=x.device)
         out = torch.empty((m, width), dtype=torch.float8_e4m3fnuz, device=x.device)
         scale = torch.empty((m, 1), dtype=torch.float32, device=x.device)
-        _grouped_gemv_kernel[(n // block_n, groups, splits)](
-            x,
-            weight,
+        # View groups as batches. The split-K planes stay contiguous across groups.
+        a = x.transpose(0, 1)
+        b = weight.transpose(1, 2)
+        _batched_gemm_bf16_kernel[(groups, splits * (n // block_n))](
+            a,
+            b,
             partial,
-            groups,
+            None,
+            m,
             n,
             k,
-            block_n,
-            split_k,
+            *a.stride(),
+            *b.stride(),
+            n,
+            n,
+            1,
+            width,
+            0,
+            HAS_BIAS=False,
+            BLOCK_SIZE_M=m,
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_K=block_k,
+            GROUP_SIZE_M=m,
+            NUM_KSPLIT=splits,
+            SPLITK_BLOCK_SIZE=split_k,
+            cache_modifier=None,
             num_warps=config["num_warps"],
+            num_stages=config["num_stages"],
+            waves_per_eu=config["waves_per_eu"],
         )
-        # A single tile covers both groups so the output has one scale per token.
+        # A single tile covers all groups so the output has one scale per token.
         _gemm_splitk_reduce_kernel[(1, 1)](
             partial,
             out,
@@ -90,7 +115,7 @@ def fused_grouped_gemv_fp8(
             *partial.stride(),
             *out.stride(),
             BLOCK_SIZE_M=m,
-            BLOCK_SIZE_N=width,
+            BLOCK_SIZE_N=block_width,
             ACTUAL_KSPLIT=splits,
             MAX_KSPLIT=splits,
             ADD_BIAS=False,

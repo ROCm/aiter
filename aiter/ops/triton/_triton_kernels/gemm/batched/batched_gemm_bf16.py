@@ -194,7 +194,12 @@ def _batched_gemm_bf16_kernel(
                     a_ptrs, mask=offs_k[None, :] < k_span - k * BLOCK_SIZE_K, other=0.0
                 )
 
-            accumulator = tl.dot(a, b, acc=accumulator)
+            if BLOCK_SIZE_M == 1:
+                # A single row needs a vector reduction instead of a padded dot tile.
+                products = a.to(tl.float32) * tl.trans(b).to(tl.float32)
+                accumulator += tl.sum(products, axis=1)[None, :]
+            else:
+                accumulator = tl.dot(a, b, acc=accumulator)
 
             # Advance the ptrs to the next K block.
             a_ptrs += BLOCK_SIZE_K * stride_ak
