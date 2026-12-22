@@ -1035,7 +1035,8 @@ class FlyDSLPullAllReduceRMSNorm:
 
     def should_fly_pull_rms(self, inp, residual, weight, mxfp8=False) -> bool:
         """Whether this call (``mxfp8``: ``fly_pull_rms_mxfp8``) is served now.
-        Never raises."""
+        Never raises. Not by alignment, so every rank records the same captured
+        calls: the engine copies an unaligned operand."""
         if self.disabled:
             return False
         return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
