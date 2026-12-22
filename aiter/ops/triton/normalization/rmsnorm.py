@@ -336,6 +336,10 @@ class _RMSNorm(torch.autograd.Function):
         is_grad = is_grad_enabled and any(
             tensor.requires_grad for tensor in [x, weight]
         )
+        # The kernels read each row with a unit column stride; a row stride
+        # (e.g. a slice of a wider tensor) needs no copy.
+        if x.stride(1) != 1:
+            x = x.contiguous()
         M, N = x.shape
         if _should_use_large_m_small_n(M, N):
             out = _rmsnorm_forward_large_m_small_n(
@@ -396,7 +400,8 @@ def rms_norm(input: torch.Tensor, weight: torch.Tensor, epsilon: float):
     Applies Root Mean Square Layer Normalization over a mini-batch of inputs.
 
     Key parameters:
-    - Input: The input tensor to be normalized with shape (M, N).
+    - Input: The input tensor to be normalized with shape (M, N). An input whose
+      column stride is not 1 is copied to a contiguous tensor first.
     - Weight: The learnable weights tensor with shape (N, ).
     - Epsilon: A value added to the denominator for numerical stability.
 
