@@ -1321,6 +1321,35 @@ def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
     assert opus_a16w16._launch_a16w16_gemm_resolved(xm, wm, ym, None, plan) is ym
     assert raw.call_count == 1 and direct.call_count == 0
 
+    # Public gemm_a16w16_out: strided out= on a tuned OPUS row falls back to Torch
+    # (preserving intervening columns), while contiguous out= stays on OPUS.
+    x_pub = torch.randn((4, 8), dtype=torch.bfloat16)
+    w_pub = torch.randn((6, 8), dtype=torch.bfloat16)
+    ref = torch.nn.functional.linear(x_pub, w_pub)
+    opus_calls = []
+
+    def fake_opus(xq, wq, y, bias, _plan):
+        opus_calls.append(y.stride())
+        y.copy_(torch.nn.functional.linear(xq, wq, bias))
+        return y
+
+    monkeypatch.setattr(tuned, "_gemm_gfx_cu", lambda _dev: ("gfx942", 80))
+    monkeypatch.setattr(tuned, "get_GEMM_A16W16_config", lambda **_kw: cfg)
+    monkeypatch.setattr(tuned, "_opus_launch_resolved", fake_opus)
+    monkeypatch.setattr(tuned, "_opus_launch", pub)
+    monkeypatch.setattr(tuned, "_DEFAULT_OPUS_LAUNCH", pub)
+
+    buf = torch.full((4, 12), -3.5, dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=buf[:, ::2])
+    assert len(opus_calls) == 0
+    assert torch.equal(buf[:, ::2], ref)
+    assert bool((buf[:, 1::2] == -3.5).all())
+
+    contig = torch.empty((4, 6), dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=contig)
+    assert opus_calls == [(6, 1)]
+    assert torch.equal(contig, ref)
+
 
 def test_compile_ops_bound_cache_invalidation(monkeypatch):
     import types

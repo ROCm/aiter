@@ -710,7 +710,9 @@ def _gemm_a16w16(
             cu_num=cu_num,
         )
         if config["libtype"] == "opus" and not (
-            _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
+            _opus_reads_layout(inp_view, k)
+            and _opus_reads_layout(B, k)
+            and (out is None or out.is_contiguous())
         ):
             # Both backends read arbitrary strides, and an OPUS row implies no
             # scales and no bpreshuffle, which is all Triton requires.
