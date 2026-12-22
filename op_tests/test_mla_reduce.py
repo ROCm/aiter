@@ -539,7 +539,7 @@ def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
             bad_ip.append(bad_ip[-1] + len(seg))
         as_i32 = lambda x: torch.tensor(x, dtype=torch.int32)
 
-        def args(indptr, pmap, out, lse):
+        def args(indptr, pmap, out, lse, p=p, fmap=fmap):
             indptr = torch.cat([indptr, indptr[-1:].repeat(pad)])
             return (
                 p["partial_output"],
@@ -553,7 +553,7 @@ def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
                 lse,
             )
 
-        def run(flag, indptr, pmap):
+        def run(flag, indptr, pmap, p=p):
             out = torch.full_like(p["final_output"], 7.0)
             lse = torch.full_like(p["final_lse"], 7.0)
             os.environ["AITER_MLA_REDUCE_PS16"] = flag
@@ -712,10 +712,13 @@ def main():
                     **kw,
                 )
 
-    if 512 in head_dims and dtypes.bf16 in out_dtypes:
-        if torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942"):
-            for case in PS16_CASES:
-                all_ok &= run_ps16_case(*case)
+    if (
+        512 in head_dims
+        and dtypes.bf16 in out_dtypes
+        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942")
+    ):
+        for case in PS16_CASES:
+            all_ok &= run_ps16_case(*case)
 
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
