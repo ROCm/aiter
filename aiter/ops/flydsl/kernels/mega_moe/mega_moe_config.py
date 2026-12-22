@@ -2269,7 +2269,7 @@ def _tune_a4w4_small(
         return _tune_v41_flash_ep4_a4w4_small(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_small(config, bucket)
-    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
+    if layout == K26_EP8_LAYOUT:
         return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
@@ -2279,7 +2279,8 @@ def _tune_a4w4_small(
 
 
 def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 small-input kernel of EP8 DeepSeek-V4-Pro, measured on gfx950 (8 ranks, MTPR 512, routes suite)."""
+    """The former EP8 DeepSeek-V4-Pro A4W4 small-input tune (measured on gfx950, 8 ranks, MTPR 512, routes suite),
+    which EP8 Kimi-K2.6 A4W4 takes. EP8 V4-Pro takes its A8W4 tune for both quants."""
     # The EP8 V4.1-Flash tune (same rank / expert geometry) with its launch protocol.
     config = _tune_v41_flash_ep8_small(config, bucket)
     if bucket == 1:
@@ -2964,11 +2965,15 @@ def _layout_fused_config(
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
         elif quant == "a8w4":
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
-    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
-        config = _with_bucket_knobs(
-            _tune_v41_flash_ep8_small(config, bucket),
-            _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
-        )
+    elif layout == V4_PRO_EP8_LAYOUT:
+        # A4W4 takes the A8W4 tune too (outputs equal bit for bit to its former EP8 V4.1-Flash tune; measured on
+        # gfx950 at MTPR 512: geomean 0.94x the time, zipf 512 tokens 0.74x).
+        config = _tune_v41_flash_ep8_small(config, bucket)
+        # With EPLB redundant experts (52 / 56 a rank) its 256-token bucket keeps the former A4W4 tune: the
+        # hot-expert knobs took 1.03-1.04x the time on uniform routing there (measured on gfx950, R 32 / 64).
+        eplb = topk == 6 and experts_per_rank > V4_PRO_EP8_LAYOUT[1]
+        if not (eplb and quant == "a4w4" and bucket == 256):
+            config = _with_bucket_knobs(config, _V4_PRO_EP8_SMALL_KNOBS.get(bucket))
     elif layout in V41_FLASH_DRAFT_LAYOUTS:
         config = _tune_v41_flash_draft_small(config, bucket, world_size)
     elif layout == R1_EP8_LAYOUT:
@@ -2979,7 +2984,7 @@ def _layout_fused_config(
         config = _tune_m31_ep8_small(config, bucket)
     elif layout == K3_EP8_LAYOUT:
         config = _tune_kimi_k3_ep8_small(config, bucket)
-    if quant == "a4w4":
+    if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)

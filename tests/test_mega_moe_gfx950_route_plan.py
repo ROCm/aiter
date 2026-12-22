@@ -411,8 +411,10 @@ def _v41_flash_shape(world, redundant):
 )
 def test_redundant_experts(world, net):
     """V4.1-Flash / EP8 V4-Pro with 384 + R experts take the fused routes for every R the world size divides, the
-    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs.
+    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs (V4-Pro A4W4's
+    256-token small-input bucket: the former A4W4 tune).
     """
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
         TUNED_LAYOUTS,
@@ -450,9 +452,24 @@ def test_redundant_experts(world, net):
             for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
                 for quant in FUSED_QUANTS:
                     config = select_fused_config(bucket, mtpr, quant=quant, **shape)
-                    assert config == select_fused_config(
-                        bucket, mtpr, quant=quant, **base
-                    ), (redundant, mtpr, bucket, quant)
+                    expected = select_fused_config(bucket, mtpr, quant=quant, **base)
+                    if (
+                        net == "v4_pro"
+                        and quant == "a4w4"
+                        and bucket == 256
+                        and mtpr not in LARGE_M_MTPRS
+                    ):
+                        # The former A4W4 tune, without the hot-expert knobs of the A8W4 one.
+                        block_m = cfg._small_m_block_m(bucket, world)
+                        expected = cfg._tune_a4w4_v4_pro_small(
+                            cfg.MegaMoEConfig(
+                                gemm1=cfg._small_m_gemm1(bucket, block_m, 1),
+                                gemm2=cfg._small_m_gemm2(block_m),
+                                p2p_quant="none",
+                            ),
+                            bucket,
+                        )
+                    assert config == expected, (redundant, mtpr, bucket, quant)
                     # The large-input plan's waves each take at most 64 of the (now more) local experts.
                     if config.gemm1_knobs.bucket_pairs:
                         assert -(-epr // (config.gemm1.num_waves - 1)) <= 64
@@ -2270,7 +2287,7 @@ _DIGEST_LARGE_MTPRS = {
     "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "9ad22737a67fe7e6fc4a5cd8f9f82b1ec56bb3f99d71ea523b5ac74299499cec",
+    "v4_pro_ep8": "ae5b7a5f4d8d95075af8165b6b96022481d9fb4360bddffdf004764afe639841",
     "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
