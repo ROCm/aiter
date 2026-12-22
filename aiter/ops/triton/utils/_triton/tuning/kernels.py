@@ -1062,8 +1062,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # w_scales come in 32-row stripes per CTA
         if backend == "triton":
             return block_k < 128  # the triton wrapper raises it to 128 anyway
-        if block_k % 256 or K % block_k:
-            return True  # the TDM kernel needs 256-wide K tiles that divide K
+        if block_k % 256:
+            return True  # the TDM kernel needs 256-wide K tiles
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
         if config["SCALE_MODE"] != scale_mode:
@@ -1071,10 +1071,10 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
         num_ksplit = config["NUM_KSPLIT"]
         if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
             return True  # the coalesced store runs on one CTA
-        if num_ksplit > 1 and K // block_k < num_ksplit:
-            return True  # fewer K tiles than splits: the wrapper runs fewer splits
         # The K tiles of one split, rounded up as the wrapper does.
         k_tiles = cdiv(cdiv(K, num_ksplit), block_k)
+        if cdiv(K, k_tiles * block_k) < num_ksplit:
+            return True  # the wrapper runs fewer splits: the same kernel as a smaller NUM_KSPLIT
         # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
         return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
