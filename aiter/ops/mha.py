@@ -4174,6 +4174,45 @@ def _fmha_v4_thd_kv_splits(max_seqlen: int, causal: bool, q_tile: int):
     return max(1, min(int(env), q_tiles + 1 if causal else q_tiles))
 
 
+def flash_attn_varlen_deterministic_supported(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    window_size=(-1, -1),
+    dropout_p=0.0,
+    logits_soft_cap=0.0,
+    bias=None,
+    alibi_slopes=None,
+    sink_ptr=None,
+    block_table=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+) -> bool:
+    """Whether deterministic=True covers this valid varlen inference call.
+
+    Pass the same optional features as flash_attn_varlen_func. Unsupported
+    calls retain their existing behavior without a batch-invariance guarantee.
+    """
+    return (
+        ENABLE_CK
+        and _FMHA_ARCH == "gfx942"
+        and not (torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)))
+        and q.dtype == k.dtype == v.dtype == dtypes.bf16
+        and q.size(-1) == k.size(-1) == v.size(-1) == 128
+        and dropout_p == logits_soft_cap == 0
+        and (len(window_size) < 3 or window_size[2] == 0)
+        and bias is None
+        and alibi_slopes is None
+        and sink_ptr is None
+        and block_table is None
+        and q_descale is None
+        and k_descale is None
+        and v_descale is None
+    )
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4205,7 +4244,7 @@ def _flash_attn_varlen_forward(
     zero_tensors: bool = False,
     sink_ptr: Tensor | None = None,
     is_grad: bool = False,
-    deterministic: bool = False,
+    deterministic_d128: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _, nhead_q, hdim_q = q.shape
     batch_size = cu_seqlens_q.numel() - 1
@@ -4220,21 +4259,6 @@ def _flash_attn_varlen_forward(
     # A short batch can normalize a local window to full attention. Keep the
     # original mask so only genuinely full/causal requests can use ASM.
     windowed = window_size_left != -1 or window_size_right not in (-1, 0)
-    deterministic_d128 = (
-        deterministic
-        and _FMHA_ARCH == "gfx942"
-        and not is_grad
-        and q.dtype == k.dtype == v.dtype == dtypes.bf16
-        and hdim_q == hdim_v == 128
-        and dropout_p == logits_soft_cap == sink_size == 0
-        and bias is None
-        and alibi_slopes is None
-        and sink_ptr is None
-        and block_table is None
-        and q_descale is None
-        and k_descale is None
-        and v_descale is None
-    )
     # mask
     window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
     window_size_right = -1 if window_size_right >= max_seqlen_k else window_size_right
@@ -4996,6 +5020,25 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
+        deterministic_d128 = (
+            deterministic
+            and not is_grad
+            and flash_attn_varlen_deterministic_supported(
+                q,
+                k,
+                v,
+                window_size=window_size,
+                dropout_p=dropout_p,
+                logits_soft_cap=logits_soft_cap,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+                sink_ptr=sink_ptr,
+                block_table=block_table,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
+        )
         head_size_q_og = q.size(-1)
         head_size_v_og = v.size(-1)
         if head_size_q_og % 8 != 0:
@@ -5050,7 +5093,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             out=out,
             sink_ptr=sink_ptr,
             is_grad=is_grad,
-            deterministic=deterministic,
+            deterministic_d128=deterministic_d128,
         )
         if is_grad:
             assert return_lse
@@ -5346,6 +5389,9 @@ def flash_attn_varlen_func(
             which is slightly slower and uses more memory. With CK enabled on gfx942,
             plain BF16 D128 inference keeps eligible full attention on ASM and uses
             a fixed CK tile for sliding windows and other CK fallbacks.
+            See flash_attn_varlen_deterministic_supported for eligibility.
+            On MI300X, small sliding-window batches measured 1.22–1.45x the
+            default latency in warm-cache eager execution.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).

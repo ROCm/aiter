@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from aiter import flash_attn_varlen_func
+from aiter import flash_attn_varlen_deterministic_supported, flash_attn_varlen_func
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.mha_recipes import get_mha_varlen_prebuild_variants_by_names
 from aiter.ops import mha
@@ -23,7 +23,25 @@ def test_fixed_d128_recipe():
     )
 
 
+def test_varlen_deterministic_probe(monkeypatch):
+    monkeypatch.setattr(mha, "_FMHA_ARCH", "gfx942")
+    monkeypatch.setattr(mha, "ENABLE_CK", True)
+    x = torch.empty(1, 4, 128, dtype=torch.bfloat16)
+    supported = flash_attn_varlen_deterministic_supported
+    assert supported(x, x, x, window_size=(4095, 0))
+    assert not supported(x.half(), x.half(), x.half())
+    assert not supported(x, x, x, sink_ptr=torch.ones(4))
+    assert not supported(x, x, x, window_size=(4095, 0, 1))
+    assert not supported(x, x, x, block_table=torch.zeros(1, 1))
+    assert not supported(x, x, x, dropout_p=0.1)
+    assert not supported(x, x, x.requires_grad_())
+    monkeypatch.setattr(mha, "ENABLE_CK", False)
+    with torch.no_grad():
+        assert not supported(x, x, x)
+
+
 @pytest.mark.skipif(get_gfx_runtime() != "gfx942", reason="gfx942 CK dispatch")
+@pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize(
     "window,length,kv_length",
     [
@@ -32,10 +50,12 @@ def test_fixed_d128_recipe():
         ((4095, 0), 63, 63),
         ((4095, 0), 3584, 3584),
         ((4095, 0), 64, 16384),
+        ((4096, 0), 4098, 4098),
+        ((-1, -1), 64, 4609),
     ],
 )
 @torch.inference_mode()
-def test_varlen_batch_invariance(length, kv_length, window, monkeypatch):
+def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch):
     # Full attention retains ASM; even a short local window must stay on CK.
     full = window == (-1, -1)
     backend = "fmha_v3_varlen_fwd" if full else "mha_varlen_fwd_fixed_d128"
@@ -52,7 +72,7 @@ def test_varlen_batch_invariance(length, kv_length, window, monkeypatch):
 
     target = sample(length, kv_length)
 
-    def run(peers, first):
+    def run(peers, first, deterministic=True):
         batch = [target, *peers] if first else [*peers, target]
 
         def metadata(index):
@@ -68,7 +88,7 @@ def test_varlen_batch_invariance(length, kv_length, window, monkeypatch):
         cu_k, max_k = metadata(1)
         q, k, v = map(torch.cat, zip(*batch))
         launch.reset_mock()
-        out = flash_attn_varlen_func(
+        out, lse = flash_attn_varlen_func(
             q,
             k,
             v,
@@ -76,12 +96,15 @@ def test_varlen_batch_invariance(length, kv_length, window, monkeypatch):
             cu_k,
             max_q,
             max_k,
-            causal=True,
+            causal=causal,
             window_size=window,
-            deterministic=True,
+            deterministic=deterministic,
+            return_lse=True,
         )
-        launch.assert_called_once()
-        return (out[:length] if first else out[-length:]).view(torch.int16)
+        if deterministic:
+            launch.assert_called_once()
+        rows = slice(0, length) if first else slice(-length, None)
+        return out[rows].view(torch.int16), lse[:, rows].view(torch.int32)
 
     # Cross CK occupancy, ASM tuning and window normalization boundaries.
     if length <= 64:
@@ -94,17 +117,35 @@ def test_varlen_batch_invariance(length, kv_length, window, monkeypatch):
     else:
         cases = [[sample(127), sample(n)] for n in (4095, 4096, 6144)]
     expected = run([], True)
-    # Check the final query against FP32 without materializing a quadratic mask.
+    # Check rows around the first evicted key without a quadratic mask.
     q, k, v = target
-    start = 0 if full else max(0, kv_length - window[0] - 1)
-    scores = torch.einsum(
-        "hgd,thd->hgt", q[-1].float().view(4, 8, 128), k[start:].float()
-    )
-    prob = (scores * 128**-0.5).softmax(-1)
-    ref = torch.einsum("hgt,thd->hgd", prob, v[start:].float()).reshape(32, 128)
-    actual = expected[-1].view(torch.bfloat16).float()
-    torch.testing.assert_close(actual, ref, atol=0.003, rtol=0.01)
-    assert torch.equal(expected, run([], True))
+    rows = {0, length // 2, length - 1}
+    edge = window[0] + 1 - (kv_length - length)
+    if not full and 0 < edge < length:
+        rows.update((edge - 1, edge))
+    for row in rows:
+        center = kv_length - length + row
+        start = 0 if full else max(0, center - window[0])
+        end = center + 1 if causal or window[1] == 0 else kv_length
+        scores = torch.einsum(
+            "hgd,thd->hgt", q[row].float().view(4, 8, 128), k[start:end].float()
+        )
+        prob = (scores * 128**-0.5).softmax(-1)
+        ref = torch.einsum("hgt,thd->hgd", prob, v[start:end].float()).reshape(32, 128)
+        actual = expected[0][row].view(torch.bfloat16).float()
+        torch.testing.assert_close(actual, ref, atol=0.003, rtol=0.01)
+
+    def check(result):
+        assert torch.equal(expected[0], result[0])
+        assert torch.equal(expected[1], result[1])
+
+    check(run([], True))
     for peers in cases:
         for first in (True, False):
-            assert torch.equal(expected, run(peers, first))
+            check(run(peers, first))
+
+    if causal and not full and length == 3584:
+        # Negative control: the 4096-token peer changes default ASM to CK.
+        alone = run([], True, deterministic=False)
+        packed = run([sample(127), sample(4096)], True, deterministic=False)
+        assert not torch.equal(alone[0], packed[0])
