@@ -626,6 +626,33 @@ def compile_one_config(**job) -> dict:
     return result
 
 
+def call_edges(signature, arch: str, cu_num: int):
+    """Policy transitions in addition to the tables read by the real call."""
+    if not arch.startswith("gfx1250"):
+        return ()
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_token_edges
+
+    from .call_signature import remake
+
+    args = dict(signature.args)
+    ids = getattr(args.get("topk_ids"), "shape", ())
+    topk = remake(args.get("herd_topk")) or (
+        ids[1] if len(ids) == 2 else remake(args.get("topk"))
+    )
+    if not isinstance(topk, int) or topk <= 0:
+        return ()
+    # model_dim as the call takes it, w2 [E, model_dim, inter]: hidden_states
+    # may be packed (fp4x2 holds two features a byte).
+    w2 = getattr(args.get("w2"), "shape", ())
+    hidden = getattr(args.get("hidden_states"), "shape", ())
+    dim = w2[1] if len(w2) == 3 else (hidden[-1] if hidden else None)
+    edges = set(grouped_token_edges(topk, dim, cu_num))
+    shared = remake(args.get("num_fused_shared_experts"))
+    if isinstance(shared, int) and shared > 0:
+        edges.update(grouped_token_edges(topk + shared, dim, cu_num))
+    return edges
+
+
 def _prepare_call(arch: str, cu_num: int) -> None:
     # With grouped MoE on, gfx1250 calls take grouped_gemm_gfx1250_a8w4, which
     # never queries the generated two-stage sort, so skip building its module.

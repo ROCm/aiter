@@ -570,7 +570,14 @@ def hw_xcc_id():
 
 
 def invalidate_l1():
-    """Invalidate this CU's vector L1 only (the XCD's L2 is untouched)."""
+    """``buffer_inv sc0``: a work-group-scope invalidate; the XCD's L2 is untouched.
+
+    On gfx950 it does not drop a line this CU already holds, so a plain load after it
+    can still return a value cached before another work-group or GPU overwrote the
+    word. It suffices only when the CU first reads the guarded data after the wait;
+    otherwise use an agent/system acquire (``buffer_inv sc1`` / ``sc0 sc1``) or loads
+    with sc0 | sc1.
+    """
     llvm.InlineAsmOp(
         None, [], "buffer_inv sc0\ns_waitcnt vmcnt(0)", "", has_side_effects=True
     )

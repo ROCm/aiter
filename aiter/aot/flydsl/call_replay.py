@@ -175,6 +175,7 @@ def token_points(
     tiles: bool = False,
     sizes=None,
     factors=(),
+    extra_edges=(),
 ) -> list:
     """The M a call is replayed at first: 0..16, powers of two and their
     neighbours, tuned-table/padding/policy edges (also divided by
@@ -187,7 +188,7 @@ def token_points(
     from aiter.moev2.policy import activation_dtype_bounds
     from aiter.moev2.shapes import _PADDED_M_TIERS
 
-    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS]
+    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS, *extra_edges]
     edges += activation_dtype_bounds()
     edges += [edge // factor for edge in edges for factor in factors]
     if tiles:
@@ -293,15 +294,13 @@ def mega_moe_context():
         yield
 
 
-def load_mega_moe(instance) -> None:
-    """Request every kernel a MegaMoE instance may launch (``Entry.load``)."""
-    import torch
-
+def load_mega_moe(instance, shared_in: bool = False) -> None:
+    """Request every kernel a MegaMoE instance may launch (``Entry.load``): its
+    routes' kernels, with their shared_in variants when the replayed instance
+    took shared_in (its state, ``MegaMoEV2.prepare_shared_in``)."""
+    if shared_in:
+        instance.prepare_shared_in()
     instance.preload_aot_bundles()
-    # Plus the input quant kernel, which preload_aot_bundles() leaves out.
-    instance.quantize(
-        torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
-    )
 
 
 def _run(signature, m) -> None:
@@ -313,7 +312,7 @@ def _run(signature, m) -> None:
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
-        resolve(entry.load)(target(**kwargs))
+        resolve(entry.load)(target(**kwargs), **dict(signature.state))
         return
     target(**kwargs)
 
@@ -600,6 +599,9 @@ def _replay(signature, entry) -> bool:
     _note_deps()
     capped = False
     if entry.kind != "instance":
+        from .call_signature import resolve
+
+        extra_edges = resolve(entry.edges)(signature, _ARCH, _CU) if entry.edges else ()
         tables: set = set()
         while True:
             _note_deps()
@@ -614,6 +616,7 @@ def _replay(signature, entry) -> bool:
                 tiles=entry.tiles,
                 sizes=_sizes(signature),
                 factors=_factors(signature),
+                extra_edges=extra_edges,
             )
             new = [m for m in points if m not in named]
             # A GEMM (tiles) names every tile edge up to max_m: some 4,400
