@@ -24,10 +24,18 @@ _REGISTER_TILES = {
     (torch.float8_e4m3fnuz, 192, 128): (64, 192, 64),
 }
 
-# Dropout replay must use the same tile in forward and backward.
-GFX942_SMALL_TILE = (64, 64, 4)
 GFX942_REBASE_MIN_K = 1024
 GFX942_REBASE_DELTA = 6.0  # log2 units
+
+
+def gfx942_small_tile(dtype, d, dv):
+    """Forward and dropout replay must agree on the Philox layout."""
+    # For 64 keys, each group of 16 FP32 columns uses 4 KiB, including
+    # rounding to full 256-thread vector loads. Above 64 KiB, halve the
+    # key tile and wave count to keep 16 dropout bytes per lane.
+    if dtype == torch.float32 and (d + 15) // 16 + (dv + 15) // 16 > 16:
+        return 64, 32, 2
+    return 64, 64, 4
 
 
 def gfx942_dense_tiles(q, k, v, dv, right, dropout, plain_bf16, allow_register):
@@ -60,7 +68,7 @@ def gfx942_dense_tiles(q, k, v, dv, right, dropout, plain_bf16, allow_register):
         or dropout
         or (plain_bf16 and d <= 64 and sq <= 2048)
     ):
-        return GFX942_SMALL_TILE, None
+        return gfx942_small_tile(q.dtype, d, value_width), None
     if fp8 and d == dv == 256 and min(sq, sk) >= 4096:
         return (256, 32, 8), None
     narrow = (fp8 and (d == 256 or (causal and d >= 128 and sk >= 1024))) or (

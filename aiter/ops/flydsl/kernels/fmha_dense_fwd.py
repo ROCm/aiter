@@ -527,8 +527,10 @@ def build_dense_fwd(
             issue(v_lds, v_base, v_head, v_s_tok, start, is_key=False)
 
         if const_expr(window or padded_q or padded_k):
+            # These paths never use register prefetch. Keep the Python
+            # pipeline object out of the runtime branch's SSA values.
             if n_tiles > 0:
-                pipe.prefetch_k(tile_at(zero) * BLOCK_N, issue_k)
+                issue_k(tile_at(zero) * BLOCK_N)
         else:
             pipe.prefetch_k(tile_at(zero) * BLOCK_N, issue_k)
 

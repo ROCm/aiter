@@ -45,9 +45,9 @@ from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
 from .kernels.fmha_dense.fmha_dense_config import (
     GFX942_REBASE_MIN_K,
-    GFX942_SMALL_TILE,
     RegisterPipelineGfx950,
     gfx942_dense_tiles,
+    gfx942_small_tile,
 )
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
@@ -2184,10 +2184,10 @@ def _dense_width(d):
     return max(16, (d + 7) // 8 * 8)
 
 
-def _aligned_dense(t, *, vector=True):
+def _aligned_dense(t, *, vector=True, min_width=16):
     # contiguous() may return a contiguous narrow view with a misaligned
     # storage offset. Force a fresh allocation in that case.
-    width = _dense_width(t.size(-1))
+    width = max(min_width, _dense_width(t.size(-1)))
     if width != t.size(-1):
         t = F.pad(t, (0, width - t.size(-1)))
     if t.stride(-1) != 1 or (
@@ -2342,9 +2342,14 @@ def flydsl_mha_fwd(
     out_dtype = torch.float32 if fp32_output else torch.bfloat16 if fp8 else q.dtype
     if out is not None:
         _dense_tensor(out, q.device, (b, sq, h, dv), "out", out_dtype)
+    min_width = 16
+    if arch == "gfx942" and q.dtype == torch.float32:
+        # Even the narrower operand must cover one MFMA tile.
+        bm, _, waves = gfx942_small_tile(q.dtype, d, dv)
+        min_width = bm // waves
     # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
     # addresses. Lower their pointer alignment instead of cloning BSHD views.
-    q, k, v = (_aligned_dense(t, vector=False) for t in (q, k, v))
+    q, k, v = (_aligned_dense(t, vector=False, min_width=min_width) for t in (q, k, v))
     aligned_loads = all(
         t.data_ptr() % 16 == 0 and all(s % 8 == 0 for s in t.stride()[:-1])
         for t in (q, k, v)
@@ -2741,7 +2746,7 @@ def flydsl_mha_bwd(
     # independent padding to 16-column MFMA fragments.
     bm, bn, waves = _dense_tiles(sq, _dense_width(d), _dense_width(width), q.dtype)
     if arch == "gfx942" and dropout_p:
-        bm, bn, waves = GFX942_SMALL_TILE
+        bm, bn, waves = gfx942_small_tile(q.dtype, d, width)
     q, k, v, dout, out = map(packed, (q, k, v, dout, out))
     gq, gk, gv = (torch.empty_like(t) for t in (q, k, v))
     # As in the CK API, parameter gradients reduce over broadcast axes.

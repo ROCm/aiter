@@ -2593,8 +2593,8 @@ def _one_token_row_stride(x):
 
 
 def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
-    # Pick split-KV group count G for the native D64 kernel; G == 0 falls back to
-    # the CK non-split-KV kernel. Tuned on 100 measured shapes
+    # Pick split-KV group count G for the native D64 kernel. G == 0 keeps
+    # the regular dense dispatch. Tuned on 100 measured shapes
     # (fmha_native scripts/splitkv_heuristic.py).
     # nwg = workgroups (occupancy); skvt = KV tiles (reduction work to split).
     # Tile sizes are the kernel block geometry: kM0=128 query, kN0=64 key.
@@ -2832,7 +2832,7 @@ def _flash_attn_forward(
     def can_impl_fmha_native():
         # Native hand-written HIP D64 split-K forward. gfx942-only, dense bf16, no
         # bias/alibi/swa/dropout/sink/fp8/varlen. See design doc.
-        ret = get_gfx() == "gfx942"
+        ret = _dense_on_gfx942()
         ret = ret and (
             q.dtype == dtypes.bf16 and k.dtype == dtypes.bf16 and v.dtype == dtypes.bf16
         )
@@ -2845,7 +2845,7 @@ def _flash_attn_forward(
         # (causal=True). Require the exact no-window sentinel -- `not swa` is too
         # loose because swa only tests >0, so a finite 0 window (e.g.
         # window_size=(-1, 0), which is semantically causal) would slip through and
-        # be computed as unmasked. Any window/sink restriction falls back to CK/ASM.
+        # be computed as unmasked. Leave windows and sinks to the dense path.
         ret = ret and (window_size_left == -1 and window_size_right == -1)
         ret = ret and (sink_size == 0)
         ret = ret and (cu_seqlens_q is None and cu_seqlens_kv is None)
@@ -2853,7 +2853,7 @@ def _flash_attn_forward(
         ret = ret and (nhead_q % nhead_k == 0)
         if causal:
             # sq>sk causal would NaN fully-masked rows in attention_ref but combine
-            # returns 0 -> divergence; let those fall back to ASM/CK. decode/square
+            # returns 0 -> divergence. Leave those to dense attention. Decode/square
             # always satisfy sk>=sq.
             ret = ret and (seqlen_k >= seqlen_q)
         return ret
@@ -2992,7 +2992,8 @@ def _flash_attn_forward(
             )
         else:
             preferred = "flydsl"
-    if preferred is None and can_impl_fmha_native():
+    # Split-KV takes precedence over the gfx942 non-split backend preference.
+    if can_impl_fmha_native():
         ns = (
             num_splits
             if num_splits >= 1
@@ -3943,8 +3944,8 @@ def flash_attn_func(
 ):
     """dropout_p should be set to 0.0 during evaluation
 
-    On gfx942, dense attention selects ASM v3 or FlyDSL for either value
-    of ENABLE_CK. The scaled FP8 path accepts E4M3 FNUZ and returns BF16.
+    On gfx942, dense attention selects native split-KV, ASM v3 or FlyDSL
+    for either value of ENABLE_CK. Scaled FP8 accepts E4M3 FNUZ and returns BF16.
 
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
@@ -4002,8 +4003,8 @@ def flash_attn_func(
         sink_ptr: (nheads,), fp32. Optional valueless attention-sink logit per query
             head. The gfx950 FlyDSL dense path also supports sink gradients.
         num_splits: int. Number of key/value splits for the native split-K forward path.
-            0 (default) lets aiter decide via a heuristic; 1 disables split-K (uses the
-            standard CK/ASM dispatch); >=2 forces the native split-K kernel with that many
+            0 (default) lets aiter decide via a heuristic. 1 disables split-K
+            and >=2 forces the native split-K kernel with that many
             splits when that path is applicable, otherwise num_splits is ignored.
     Return:
         out: (batch_size, seqlen, nheads, headdim_v).
