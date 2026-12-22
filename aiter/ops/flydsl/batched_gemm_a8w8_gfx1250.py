@@ -182,8 +182,13 @@ def mx32_lds_bytes(c: dict[str, int], w_scale_32x32: bool = False) -> int:
     return max(pitch * c["num_buffers"], c_store)
 
 
-def bmm_candidates(b: int, m: int, n: int, k: int) -> list[dict[str, int]]:
-    """Every batched config that can legally run this shape, tuner-ordered."""
+def bmm_candidates(
+    b: int, m: int, n: int, k: int, n_block: int = BLOCK_N
+) -> list[dict[str, int]]:
+    """Every batched config that can legally run this shape, tuner-ordered.
+
+    ``n_block``: the N granularity of the weight scale (``BLOCK_N`` for
+    mxfp8_128, 32 for mxfp8_32)."""
     from .gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
         is_compute_kernel,
         kernel_fits_shape,
@@ -196,7 +201,7 @@ def bmm_candidates(b: int, m: int, n: int, k: int) -> list[dict[str, int]]:
             continue
         if ki.cluster_m != 1 or ki.cluster_n != 1:
             continue
-        if not kernel_fits_shape(ki, m, n, k):
+        if not kernel_fits_shape(ki, m, n, k, n_block):
             continue
         out.append(
             {
@@ -260,7 +265,9 @@ def _pick_bmm_mx32_kernel_name_exact(
     k_round = -(-k // BLOCK_K) * BLOCK_K
     cands = [
         c
-        for c in bmm_candidates(b, m, n, k_round)
+        # 32-column weight-scale blocks: an N that 128 does not divide runs a
+        # 32- or 64-wide tile instead of reading past the weight.
+        for c in bmm_candidates(b, m, n, k_round, n_block=32)
         if c["tile_n"] % 32 == 0
         and mx32_lds_bytes(c, w_scale_32x32) <= _LDS_BYTES
         and (k == k_round or -(-k // c["tile_k"]) >= c["num_buffers"])
