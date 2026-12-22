@@ -5,9 +5,9 @@
 A token's output must be bitwise the same whatever the batch it is in and from
 run to run, including across the token counts where the default changes its
 kernels, tiles or activation dtype, and it must be as accurate as the
-default. The deterministic path takes gate/up-interleaved weights and MXFP8
-activations, as the default does from 256 tokens. SwiGLU and SiLU experts are
-covered.
+default. For MXFP4 weights, the deterministic path takes gate/up-interleaved
+weights and MXFP8 activations, as the default does from 256 tokens. SwiGLU and
+SiLU experts are covered.
 
 The FP8 checks (test_fp8_*, gfx942) cover both FP8 weight schemes: one scale
 per 128x128 block (QuantType.per_128x128, which fused_moe reads as per_1x128)
@@ -498,7 +498,7 @@ _FP8_REF_ROWS = 256
 _FP8_ROW_ERR_MAX = 1e-2
 # Largest error of one element, relative to the RMS of its row. The row error
 # alone lets one element of a 2048-wide row be off by 45% of the row RMS; the
-# deterministic path stays below 0.022 on MI300X.
+# deterministic path stays below 0.025 on MI300X.
 _FP8_ELEM_ERR_MAX = 5e-2
 
 _CUDA = torch.device("cuda")
@@ -797,11 +797,97 @@ def test_fp8_deterministic_batch_invariant(quant, limit):
     _fp8_check_batch_invariant(p, out, **kw)
 
 
+def _fp8_stand_in(value):
+    """A stand-in for fused_moe: the hidden states with their first column set
+    to value(tokens, call), the batch's token count and the number of calls
+    before this one, which may be a tensor with one entry a token."""
+    calls = itertools.count()
+
+    def moe(hidden_states, *args, **kwargs):
+        out = hidden_states.clone()
+        out[:, 0] = value(out.shape[0], next(calls))
+        return out
+
+    return moe
+
+
+@_SKIP_FP8
+def test_fp8_checks_fail_on_one_dependence(monkeypatch):
+    """Negative controls of the batch-invariance check that run no MoE kernel
+    and read no tuned table: fused_moe is replaced by a stand-in whose result
+    depends on one thing besides the token, and the part of the check for
+    that thing fails while the parts before it pass."""
+    p = dict.fromkeys(("w1", "w2", "w1_scale", "w2_scale"))
+    p["quant"] = "per_Token"
+    p["x"] = torch.randn((_M, 8), dtype=dtypes.bf16, device=_CUDA)
+    p["weights"] = p["ids"] = torch.zeros((_M, 1), device=_CUDA)
+    everything = slice(None)
+
+    def run(value):
+        monkeypatch.setattr(sys.modules[__name__], "fused_moe", _fp8_stand_in(value))
+        return _fp8_run(p, everything, True)
+
+    # On nothing but the token: every part passes.
+    _fp8_check_batch_invariant(p, run(lambda tokens, call: 0))
+
+    # On the call.
+    out = run(lambda tokens, call: call)
+    with pytest.raises(AssertionError, match="differs from call to call"):
+        _fp8_check_repeatable(p, everything, out, True)
+    with pytest.raises(AssertionError, match="differs from call to call"):
+        _fp8_check_batch_invariant(p, run(lambda tokens, call: call))
+
+    # On the token count of the batch.
+    out = run(lambda tokens, call: tokens)
+    _fp8_check_repeatable(p, everything, out, True)
+    with pytest.raises(AssertionError, match="alone differs from the same token"):
+        _fp8_check_alone_matches_batch(p, out, True)
+    with pytest.raises(AssertionError, match="alone differs from the same token"):
+        _fp8_check_batch_invariant(p, out)
+
+    # On the token count, except for a token alone and the full batch.
+    out = run(lambda tokens, call: tokens if 1 < tokens < _M else 0)
+    _fp8_check_repeatable(p, everything, out, True)
+    _fp8_check_alone_matches_batch(p, out, True)
+    with pytest.raises(AssertionError, match="first 2 tokens differ"):
+        _fp8_check_batch_invariant(p, out)
+
+    # On a token's place in the batch, in a batch no prefix check has.
+    def place(tokens, call):
+        return torch.arange(tokens, device=_CUDA) if tokens == 777 else 0
+
+    with pytest.raises(AssertionError, match="tokens in another order"):
+        _fp8_check_batch_invariant(p, run(place))
+
+
+@pytest.fixture
+def fp8_no_tuned_rows(monkeypatch):
+    """The default finds no tuned row and runs what its heuristics choose for
+    the shape, so a test of the default does not change with the tuned
+    tables."""
+    empty = ({}, {})
+
+    class NoTable(dict):
+        def get(self, key, default=None):
+            return empty
+
+    monkeypatch.delenv("AITER_ONLINE_TUNE", raising=False)
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", empty)
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages_by_limit_tag", NoTable())
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages_stage2_fp8", empty)
+    fused_moe_module.get_2stage_cfgs.cache_clear()
+    yield
+    # Before monkeypatch puts the tables back.
+    fused_moe_module.get_2stage_cfgs.cache_clear()
+
+
 @_SKIP_FP8
 @pytest.mark.parametrize("quant", _FP8_QUANTS)
-def test_fp8_default_depends_on_batch(quant):
-    """Negative controls: each part of the batch-invariance check fails with
-    deterministic=False, on its own.
+def test_fp8_default_depends_on_batch(quant, fp8_no_tuned_rows):
+    """The default (deterministic=False) fails the parts of the
+    batch-invariance check, each on its own, where the mode passes them. The
+    default runs without tuned rows (fp8_no_tuned_rows), so what it launches
+    follows from its heuristics and not from the tuned tables.
 
     At top-k 8 the default adds a token's routes with atomic adds, and no call
     repeats another: the repeat check fails, and so would any comparison of a
@@ -810,8 +896,9 @@ def test_fp8_default_depends_on_batch(quant):
     At top-k 1 with the limit unset, the default repeats itself exactly both
     for a token alone and for a batch of 32 tokens (20 calls of 20 on MI300X),
     so no race is involved there, and the token alone still does not have the
-    bits it has in that batch: the comparison of the two fails on batch
-    dependence alone. The mode passes it on the same tokens."""
+    bits it has in that batch (the CK two-stage kernels run the token alone,
+    a one-stage asm kernel the batch): the comparison of the two fails on
+    batch dependence alone. The mode passes it on the same tokens."""
     p = _fp8_problem(quant, *_FP8_SHAPE)
     with pytest.raises(AssertionError, match="differs from call to call"):
         _fp8_check_repeatable(p, slice(None), _fp8_run(p, slice(None), False), False)
@@ -862,12 +949,21 @@ def test_fp8_deterministic_clamp_before_silu(quant):
 @pytest.mark.parametrize("quant", _FP8_QUANTS)
 def test_fp8_deterministic_swiglu(quant):
     """SwiGLU experts, with the limit left at None: it clamps at 7, SwiGLU's
-    default."""
+    default. A limit of 3 clamps at 3: close to the reference at that limit,
+    far from the one at the default, and a token alone has its bits."""
     p = _fp8_problem(quant, *_FP8_SHAPE)
     kw = {"swiglu_limit": None, "activation": ActivationType.Swiglu}
     out = _fp8_run(p, slice(None), True, **kw)
     _fp8_check_close(_fp8_reference(p, **kw), out)
     _fp8_check_batch_invariant(p, out, **kw)
+
+    rows = slice(0, _FP8_REF_ROWS)
+    at_3 = dict(kw, swiglu_limit=3.0)
+    out = _fp8_run(p, rows, True, **at_3)
+    err = _fp8_check_close(_fp8_reference(p, **at_3), out, "SwiGLU, limit 3")
+    default = _fp8_row_err(_fp8_reference(p, **kw), out)
+    assert default > 10 * err, f"limit 3 not applied ({default:.3%})"
+    _fp8_check_alone_matches_batch(p, out, True, alone=(0, 1, 31), **at_3)
 
 
 def _fp8_stress_rows(p):
@@ -1051,6 +1147,22 @@ def test_fp8_deterministic_large_batch(quant):
     assert _fp8_same_bits(_fp8_run(p, rows, True, **kw), out[rows])
     empty = _fp8_run(p, slice(0, 0), True, **kw)
     assert empty.shape == (0, _FP8_SHAPE[0]) and empty.dtype == dtypes.bf16
+
+
+@_SKIP_FP8
+def test_fp8_deterministic_skewed_routing():
+    """Every token routed to the same 8 of the 128 experts, so each of them
+    has as many routes as the batch has tokens and fills many tiles, while
+    the tile follows the average over all experts: close to the reference,
+    and every token has the same bits alone, in every prefix and in another
+    order."""
+    p = _fp8_rows(_fp8_problem("per_128x128", *_FP8_SHAPE), slice(None))
+    topk = _FP8_SHAPE[3]
+    p["ids"][:] = torch.arange(3, 3 + topk, device=_CUDA, dtype=p["ids"].dtype)
+    kw = {"swiglu_limit": 7.0}
+    out = _fp8_run(p, slice(None), True, **kw)
+    _fp8_check_close(_fp8_reference(p, **kw), out, "skewed routing")
+    _fp8_check_batch_invariant(p, out, **kw)
 
 
 @_SKIP_FP8
