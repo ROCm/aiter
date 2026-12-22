@@ -14,11 +14,14 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
+from .. import iod_gemm as iod
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    SCHED_BARRIER_LOCK_WMMA,
     compute_kernel_k_pair,
     flush_lds_store,
     get_flush_lds_size,
+    k_zigzag_quad_schedule,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -166,6 +169,19 @@ def launch_gemm_a8w8_256x256(
     c_vmem_store: Constexpr[bool] = False,
     xcd_swizzle: Constexpr[int] = 0,
     rotate_n: Constexpr[bool] = False,
+    n_major: Constexpr[bool] = False,
+    iod_width: Constexpr[int] = 0,
+    phases: Constexpr[int] = 0,
+    iod_k: Constexpr[int] = 0,
+    iod_cm: Constexpr[int] = 1,
+    iod_unit: Constexpr[int] = 0,
+    iod_high: Constexpr[int] = 0,
+    iod_stripe: Constexpr[int] = 0,
+    iod_rows: Constexpr[int] = 0,
+    iod_run: Constexpr[int] = 1,
+    iod_k4: Constexpr[bool] = False,
+    iod_rotate: Constexpr[bool] = False,
+    iod_tail_first: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -203,10 +219,14 @@ def launch_gemm_a8w8_256x256(
         (256, 256, 128, 2, 2, 4),
         (256, 256, 128, 2, 2, 2),
         (256, 128, 128, 2, 2, 4),
+        (192, 128, 128, 2, 2, 3),
         (128, 128, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
+    assert not n_major or (
+        split_k == 1 and not batched and persistent_n_tiles == 1
+    ), "n_major needs split_k 1, no batch and no persistent tiles"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
     assert split_k in (1, 2, 4, 8), f"split_k must be 1/2/4/8, got {split_k}"
     assert (
@@ -231,7 +251,10 @@ def launch_gemm_a8w8_256x256(
     assert (
         use_cluster or cluster_n * cluster_k == 1
     ), "a plain launch has no cluster_n or K splits"
-    cluster_sync_revs = 8
+    # Keep multicast peers together through the 6144-K loop and the
+    # four-buffer short-K grid. The two-buffer persistent grid runs ahead.
+    short_ring = iod_k == 1280 and num_buffers == 4 and persistent_n_tiles == 1
+    cluster_sync_revs = 1 if iod_k == 6144 or short_ring else 8
     m_run_max, m_run_min = m_run_cap, min(8, m_run_cap)
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
@@ -271,9 +294,17 @@ def launch_gemm_a8w8_256x256(
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
+    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and mid/long-K
+    # 128x128 nb4 on 32x32 block-scaled GEMMs).
+    _QUAD_SRC_C = const_expr(
+        KPAIR == 2
+        and b_scale_32x32
+        and (n_acc == 24 or (n_acc == 16 and k_tiles_class != 0))
+    )
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
+        and not _QUAD_SRC_C
         and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
     )
     base_32x32 = (
@@ -299,6 +330,12 @@ def launch_gemm_a8w8_256x256(
     elif square and num_buffers == 4 and k_tiles_class == -1:
         # Small grids and single-panel K lose throughput with 32-byte loads.
         SA_PANEL_STAGES = 8
+    if iod_k == 1280 and num_buffers == 2 and persistent_n_tiles > 1:
+        # Release the scale slot with its data so the drain can prefetch
+        # the next N tile while this tile writes C.
+        SA_PANEL_STAGES = 1
+    elif short_ring:
+        SA_PANEL_STAGES = 2
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
@@ -316,6 +353,8 @@ def launch_gemm_a8w8_256x256(
     A_LDS_ROW = A_TDM_ROW + LDS_PAD_A
     C_LDS_ROW = tile_n + 8
     B_LDS_ROW = PACK_TK * 16 * KPAIR
+    B_READ_ROW = 2048 if iod_unit == 128 else B_LDS_ROW
+    B_READ_STEP = tile_n * 128 if iod_unit == 128 else PACK_TK * 16
     STAGE_A = A_LDS_ROWS * A_LDS_ROW
     STAGE_B = (tile_n // 16) * B_LDS_ROW
     SC_K = K_WS * KPAIR
@@ -455,6 +494,8 @@ def launch_gemm_a8w8_256x256(
         + (f"_xcd{xcd_swizzle}" if xcd_swizzle else "")
         + ("_cv" if c_vmem_store else "")
         + ("_rn" if rotate_n else "")
+        + ("_nm" if n_major else "")
+        + ("_iod" if iod_width else "")
     )
 
     def _run_tile(
@@ -477,6 +518,8 @@ def launch_gemm_a8w8_256x256(
         # GEMMs already set this; omitting it leaves a stall between MFMA waves.
         rocdl.disable_xdl_arb_stall()
         K_TILES = i32_k // (tile_k * split_k)
+        if const_expr(iod_k == 1280):
+            K_TILES = fx.Int32(10)
         k64 = fx.Int64(i32_k)
         lda64 = fx.Int64(i32_lda)
         ldc64 = fx.Int64(i32_ldc)
@@ -484,6 +527,30 @@ def launch_gemm_a8w8_256x256(
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(iod_width and not n_major and split_k == 1):
+            bid_x, bid_y, bid_z = iod.remap(
+                bid_x,
+                bid_y,
+                bid_z,
+                iod_cm,
+                cluster_n,
+                1,
+                tile_n,
+                iod_width,
+                0,
+                False,
+                iod_stripe,
+                iod_rows,
+                iod_run,
+                iod_tail_first,
+            )
+        if const_expr(n_major):
+            c_m = i32_cm if const_expr(use_cluster) else fx.Int32(1)
+            n_cx = fx.Int32(fx.grid_dim.x) // c_m
+            n_cy = fx.Int32(fx.grid_dim.y) // cluster_n
+            c_lin = fx.Int32(bid_x) // c_m + n_cx * (fx.Int32(bid_y) // cluster_n)
+            bid_x = (c_lin // n_cy) * c_m + fx.Int32(bid_x) % c_m
+            bid_y = (c_lin % n_cy) * cluster_n + fx.Int32(bid_y) % cluster_n
         if const_expr(split_k > 1):
             m_chunks = fx.Int32(fx.grid_dim.z) // split_k
             split_idx = bid_z // m_chunks
@@ -617,6 +684,45 @@ def launch_gemm_a8w8_256x256(
         k_elem0 = kt_base * tile_k
         a_off0 = blk_m64 * lda64 + k_elem0 * A_PAIR
         b_off0 = (blk_n64_ld // 16) * Kp16 + k_elem0 * 16
+        if const_expr(iod_unit):
+            col = fx.Int32(blk_n_ld)
+            if const_expr(batched):
+                # The phase mask covers the entire packed [batch*N, K].
+                col = col + fx.Int32(bid_z) * i32_n
+            domain = (col // iod_stripe) & 1
+            q_base = iod.extra_q(col, iod_k, iod_unit, iod_stripe)
+            if const_expr(iod_k4):
+                q_base = iod.transpose_k4(q_base)
+            b_off0 = fx.Int64(q_base) * 32768
+            if const_expr(batched and iod_k == 4096):
+                # One 256-column panel spans exactly one 2 MiB page.
+                # Both 128-column tiles start at q % 64 in {0, 1}.
+                batch_phase = (fx.Int32(phases) >> (q_base >> 6)) ^ domain
+            if const_expr(iod_rotate):
+                b_off0 = b_off0 + fx.Int64(
+                    iod.half_offset(q_base, domain, fx.Int64(phases))
+                )
+            if const_expr(iod_unit == 256):
+                # A 512-column panel starts at a page boundary. Each K pair
+                # advances eight granule pairs; q[2] is fixed by the column.
+                b_off0 = b_off0 + (k_elem0 // 256) * iod.PITCH
+                panel_bits = fx.Int32(phases) >> (fx.Int32(b_off0) >> 21)
+                panel_bits = panel_bits ^ (fx.Int32(0) - (domain ^ ((q_base >> 2) & 1)))
+            if const_expr(iod_k == 6144 and persistent_n_tiles == 1):
+                # A 256x6144 panel occupies exactly three 1 MiB half-pages.
+                # Extract both page phases once, including the 63/64 crossing.
+                page = fx.Int32(b_off0) >> 21
+                lo = fx.Int32(fx.Int64(phases) >> fx.Int64(page & 63))
+                hi = fx.Int32(iod_high) >> (page & 31)
+                pair = (page >= 64).select(hi, lo)
+                pair = (page == 63).select(
+                    fx.Int32((iod_high << 1 | ((phases >> 63) & 1)) & 3), pair
+                )
+                start = (fx.Int32(b_off0) >> 20) & 1
+                panel_phase = (
+                    (pair & 1) | ((pair >> start) << 1 & 2) | ((pair & 2) << 1)
+                ) ^ 2
+                panel_phase = panel_phase ^ (fx.Int32(0) - (domain ^ start))
         if const_expr(mx32):
             sa_row64 = (
                 fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
@@ -638,7 +744,8 @@ def launch_gemm_a8w8_256x256(
             bat = fx.Int64(bid_z)
             n64 = fx.Int64(i32_n)
             a_off0 = a_off0 + bat * k64
-            b_off0 = b_off0 + bat * n64 * k64
+            if const_expr(not iod_unit):
+                b_off0 = b_off0 + bat * n64 * k64
             sa_off0 = sa_off0 + bat * (k64 // 32)
             sb_off0 = sb_off0 + bat * (n64 // 32) * sb_k64
         b_tile_shift = sb_tile_shift = fx.Int32(0)
@@ -713,6 +820,14 @@ def launch_gemm_a8w8_256x256(
                 tensor, offset = gB, PLANAR_B_BASE
                 shape, lds_stride = (tile_n // 16, B_LDS_ROW), B_LDS_ROW
                 stride, mask, bound, pad = i32_k * 16, b_mask, b_oob, 0
+                if const_expr(iod_unit):
+                    shape, lds_stride = (STAGE_B // iod.GRAN, iod.GRAN), iod.GRAN
+                    stride, bound = fx.Int32(32768), None
+                    if const_expr(iod_k4):
+                        stride = fx.Int32(iod.PITCH)
+                    if const_expr(iod_unit == 128 and tile_n == 128):
+                        # Two K panels from the same half of a 256-column group.
+                        stride = fx.Int32(65536)
             elif const_expr(owner == 2):
                 tensor, offset, shape, lds_stride = (
                     gSA,
@@ -756,6 +871,10 @@ def launch_gemm_a8w8_256x256(
             global_step = shape[1]
             if const_expr(not mx32 and owner > 1):
                 global_step = sa_step if const_expr(owner == 2) else sb_step
+            if const_expr(iod_unit and owner == 1):
+                global_step = (
+                    iod.PITCH if const_expr(iod_unit == 256) else 512 * KPAIR * 128
+                )
             tile_shift = (
                 b_tile_shift
                 if const_expr(owner == 1)
@@ -802,6 +921,46 @@ def launch_gemm_a8w8_256x256(
                 panel_wave = (wave >= 2) if const_expr(SB_PANEL) else (wave == 2)
                 slot = panel_wave.select(sa_panel % SA_RING, fx.Int32(slot))
                 tile_delta = panel_wave.select(sa_panel * SA_PANEL_WIDTH, tile_delta)
+            if const_expr(iod_unit == 256 and not iod_rotate):
+                delta = fx.Int32(tile_delta)
+                bit = (panel_bits >> (delta >> 21)) ^ (delta >> 20)
+                if const_expr(iod_k4):
+                    low = (delta & (3 << 18)) & (wave == 1).select(
+                        fx.Int32(-1), fx.Int32(0)
+                    )
+                    delta = delta - low + (low >> 3)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(batched and iod_k == 4096):
+                delta = fx.Int32(tile_delta)
+                bit = batch_phase ^ (delta >> 17) ^ (delta >> 20)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(iod_k == 6144 and persistent_n_tiles == 1):
+                delta = fx.Int32(tile_delta)
+                bit = (panel_phase >> (delta >> 20)) ^ (delta >> 17)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(iod_width and not iod_rotate):
+                q = (fx.Int32(b_off0) + fx.Int32(tile_delta)) >> 15
+                if const_expr(iod_unit and iod_k == 1280):
+                    # 40 MiB spans just 20 pages. Fold the IOD domain into
+                    # every phase bit once, outside the stage loop.
+                    bits = fx.Int32(phases) ^ (fx.Int32(0) - domain)
+                    half = (((bits >> (q >> 6)) ^ (q >> 2) ^ (q >> 5)) & 1) << 14
+                elif const_expr(iod_unit and iod_k == 6144):
+                    page = q >> 6
+                    low = fx.Int32(fx.Int64(phases) >> fx.Int64(page & 63))
+                    phase = (page >= 64).select(fx.Int32(iod_high) >> (page & 31), low)
+                    half = ((phase ^ domain ^ (q >> 2) ^ (q >> 5)) & 1) << 14
+                else:
+                    half = iod.half_offset(q, domain, fx.Int64(phases))
+                tile_delta = fx.Int32(tile_delta) + (wave == 1).select(
+                    half, fx.Int32(0)
+                )
             desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
                 tdm_desc,
                 tdm_base_lds + tdm_lds_step * fx.Int32(slot),
@@ -936,7 +1095,7 @@ def launch_gemm_a8w8_256x256(
             a_par_step, a_frag_row_step = tile_k, 16 * A_LDS_ROW
         b_byte = fx.index_cast(
             T.index,
-            (wnb // 16) * B_LDS_ROW + kgrp * 256 + lane16 * 16,
+            (wnb // 16) * B_READ_ROW + kgrp * 256 + lane16 * 16,
         )
         if const_expr(mx32):
             sa_byte = fx.index_cast(
@@ -982,7 +1141,7 @@ def launch_gemm_a8w8_256x256(
                 _planar_base(PLANAR_A_BASE, STAGE_A, slot) + a_byte + par * a_par_step
             )
             stage_b_addr.append(
-                _planar_base(PLANAR_B_BASE, STAGE_B, slot) + b_byte + par * PACK_TK * 16
+                _planar_base(PLANAR_B_BASE, STAGE_B, slot) + b_byte + par * B_READ_STEP
             )
             stage_sa_addr.append(
                 _planar_base(PLANAR_SA_BASE, STAGE_SA, slot) + sa_byte + par * sc_par_a
@@ -1047,7 +1206,7 @@ def launch_gemm_a8w8_256x256(
         def _frag_geom(kind, stage):
             if const_expr(kind == "a"):
                 return stage_a_addr[stage], a_frag_row_step, 32
-            return stage_b_addr[stage], B_LDS_ROW, 512
+            return stage_b_addr[stage], B_READ_ROW, 512
 
         def _join(v):
             return (
@@ -1137,14 +1296,12 @@ def launch_gemm_a8w8_256x256(
         def _sb_of(word):
             return word if const_expr(mx32) else _bcast_byte(word, sb_sel)
 
-        N_SA = half_m // 2 * 2
-        N_SB = half_n // 2 * 2 if const_expr(mx32) else 1
-        # Rectangular 128x256 / 256x128 mx32 tiles pin A/B VGPRs and have >=256
-        # spare VGPRs per SIMD (1 wave/SIMD); ping-ponging their seed banks across
-        # even/odd K-steps removes Q2/Q3 WAR hazards with pinned a0/b0/scales.
-        # Plain 32x32 short/mid-K squares can issue the next loads early in Q3.
-        # Keep 128x128 1x32 and persistent 256x256 on a single bank.
-        rectangular = mx32 and (tile_m == 128) != (tile_n == 128)
+        N_SA = half_m
+        N_SB = half_n if const_expr(mx32) else 1
+        # Rectangular mx32 tiles pin A/B VGPRs and have spare VGPRs per SIMD;
+        # ping-ponging their seed banks across even/odd K-steps removes Q2/Q3 WAR
+        # hazards with pinned a0/b0/scales.
+        rectangular = mx32 and (tile_m != tile_n)
         # The 256x256 four-slot CN4 mid-K profile loses throughput with two banks.
         dual_square = square and (
             k_tiles_class <= 0
@@ -1214,6 +1371,13 @@ def launch_gemm_a8w8_256x256(
             n_slots = half_m * half_n
             if const_expr(SEED_BANKS == 2):
                 head = [lambda h=head: [fn() for fn in h]]
+                if const_expr(
+                    len(early) > 0
+                    and 1 + len(early) + len(tail) > 2 * n_slots - max(1, n_slots // 4)
+                ):
+                    h0, e0 = head[0], early[0]
+                    head = []
+                    early = [lambda a=h0, b=e0: (a(), b())] + early[1:]
             elif const_expr(
                 mx32
                 and N_SA == N_SB
@@ -1510,7 +1674,7 @@ def launch_gemm_a8w8_256x256(
             # Long K keeps a single seed bank. Start the Q2 refill
             # wait earlier to overlap the LDS reads with more WMMAs.
             early_wait = square and num_buffers == 4 and k_tiles_class == 2
-            SLACK = 1 if early_wait else n_slots // 4
+            SLACK = max(1, 1 if early_wait or iod_tail_first else n_slots // 4)
             early, tail = (
                 _seed_thunks(
                     next_stage,
@@ -1694,11 +1858,256 @@ def launch_gemm_a8w8_256x256(
                 tdm_ops.tensor_load_2d(_prepare_tdm(s, _seed_delta(s)))
             rocdl.sched_barrier(0)
 
-        for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
-            for thunk in group:
-                thunk()
-        if const_expr(WAR_SCHED):
-            _broadcast_seed_scales()
+        if const_expr(_QUAD_SRC_C):
+
+            def _pair_regs(count, width):
+                return [
+                    [
+                        fx.make_rmem_tensor(width, fx.Int32)
+                        for _ in range_constexpr(count)
+                    ]
+                    for _ in range_constexpr(2)
+                ]
+
+            r_a, r_b = _pair_regs(half_m, 16), _pair_regs(half_n, 16)
+            r_sa, r_sb = _pair_regs(N_SA, 1), _pair_regs(N_SB, 1)
+
+            def _load_pair_scales(kslot, sa_pos):
+                for lk, stg in ((0, 2 * kslot), (1, 2 * kslot + 1)):
+                    for sm in range_constexpr(N_SA):
+                        r_sa[lk][sm].store(
+                            Vec.from_elements(
+                                [_stage_load_sa_raw(stg, sm, sa_pos)], fx.Int32
+                            )
+                        )
+                    for sn in range_constexpr(N_SB):
+                        r_sb[lk][sn].store(
+                            Vec.from_elements(
+                                [_stage_load_sb_raw(stg, sn, sa_pos)], fx.Int32
+                            )
+                        )
+
+            def _prep_pair_tdm(kslot, future_kt, sa_super):
+                if const_expr(SA_PANEL_STAGES > 1):
+                    panel, step, step_c = _sa_panel(sa_super)
+                    sa_next_panel = panel + SA_RING
+                    sa_refill = (
+                        fx.Int32(0)
+                        if const_expr(SA_REV_PANEL and step_c != num_buffers - 1)
+                        else (
+                            (step + step_c == SA_PANEL_STAGES - 1)
+                            & (
+                                sa_next_panel
+                                < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
+                            )
+                        ).select(fx.Int32(1), fx.Int32(0))
+                    )
+                    return _prepare_tdm(kslot, future_kt, sa_next_panel, sa_refill)
+                prep = _prepare_tdm(kslot, future_kt)
+                if const_expr(short_drain and kslot == 1):
+                    valid = ((sa_super[0] + 1) * num_buffers + kslot < SUPERS).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    prep = tdm_ops.update_tensor_descriptor_2d_pred(prep, valid)
+                return prep
+
+            _LEN_Q = 2 * half_m * half_n
+            _Q_HEAD = tuple(range(1, max(3, _LEN_Q - 4), 2))
+            _Q_SHORT = tuple(range(1, min(9, max(3, _LEN_Q - 2)), 2))
+            _WAIT_SLOT = 3 if _LEN_Q >= 12 else 1
+            _Q2_SLOTS = tuple(range(_WAIT_SLOT + 2, _LEN_Q, 2))
+            _Q2_SHORT = tuple(range(_WAIT_SLOT + 2, min(_WAIT_SLOT + 10, _LEN_Q), 2))
+
+            def _k_pair_step(
+                kslot,
+                next_kslot,
+                future_kt,
+                fence_out,
+                has_next,
+                parity,
+                sa_super,
+                prefetch=False,
+                fence_extra=0,
+                pref_gate=None,
+                first_hook=None,
+            ):
+                sa_cur = [
+                    [_sa_of(r_sa[lk][sm].load()[0]) for sm in range_constexpr(N_SA)]
+                    for lk in range_constexpr(2)
+                ]
+                sb_cur = [
+                    [_sb_of(r_sb[lk][sn].load()[0]) for sn in range_constexpr(N_SB)]
+                    for lk in range_constexpr(2)
+                ]
+                rocdl.sched_barrier(0)
+                refill = const_expr(future_kt is not None)
+                prep = (
+                    _prep_pair_tdm(kslot, future_kt, sa_super)
+                    if const_expr(refill)
+                    else None
+                )
+
+                def _sig():
+                    rocdl.sched_barrier(0)
+                    rocdl.s_wait_dscnt(0)
+                    if const_expr(has_next or prefetch):
+                        if const_expr(fence_extra > 0):
+                            if has_next_tile:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out + fence_extra,
+                                    use_cluster=False,
+                                )
+                            else:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out, use_cluster=False
+                                )
+                        else:
+                            pipeline_fence_signal(
+                                outstanding=fence_out, use_cluster=False
+                            )
+                    rocdl.sched_barrier(0)
+
+                def _wait_refill():
+                    if const_expr(has_next or prefetch):
+                        rocdl.sched_barrier(0)
+                        pipeline_fence_wait(use_cluster=False)
+                        if const_expr(first_hook is not None):
+                            first_hook()
+                        if const_expr(refill and prefetch and pref_gate is not None):
+                            if pref_gate == 1:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill and prefetch):
+                            if has_next_tile:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill):
+                            tdm_ops.tensor_load_2d(prep)
+                        if const_expr(has_next):
+                            _load_pair_scales(next_kslot, _sa_next(sa_super, 1))
+                    rocdl.sched_barrier(0)
+
+                def _run_q(wm0, wn0, act, wt, prod, n_fast, pre=None):
+                    if const_expr(pre is not None):
+                        pre()
+                    sched = k_zigzag_quad_schedule(half_m, half_n, n_fast)
+                    for pos in range_constexpr(len(sched)):
+                        lk, i, j = sched[pos]
+                        _mma_one(
+                            wm0 + i,
+                            wn0 + j,
+                            act[lk][i],
+                            wt[lk][j],
+                            sa_cur[lk],
+                            sb_cur[lk],
+                        )
+                        if const_expr((pos + 1) % 2 == 0):
+                            rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
+                        if const_expr(pos in prod):
+                            for fn in prod[pos]:
+                                fn()
+                    rocdl.sched_barrier(0)
+
+                s0, s1 = 2 * kslot, 2 * kslot + 1
+                ns0, ns1 = 2 * next_kslot, 2 * next_kslot + 1
+                is_p0 = const_expr(parity == 0)
+
+                def _spread_odd(thunks, odd_slots):
+                    prod = {}
+                    for ti, fn in enumerate(thunks):
+                        slot = odd_slots[(ti * len(odd_slots)) // len(thunks)]
+                        prod.setdefault(slot, []).append(fn)
+                    return prod
+
+                def _mk_fresh(kind, stgs, base_i, cnt):
+                    buf = [[None] * cnt for _ in range(2)]
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+
+                            def _put(v, lk=lk, idx=idx, b=buf):
+                                b[lk][idx] = _rmem(16, v)
+
+                            thunks.extend(
+                                _frag_loads(kind, stg, base_i + idx, _put, DS_PER_FRAG)
+                            )
+                    return buf, thunks
+
+                def _mk_seed(kind, stgs, dst, cnt):
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+                            thunks.extend(
+                                _frag_loads(
+                                    kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                                )
+                            )
+                    return thunks
+
+                a1, a1_th = _mk_fresh("a", (s0, s1), half_m, half_m)
+                b1, b1_th = _mk_fresh("b", (s0, s1), half_n, half_n)
+                na_th = (
+                    _mk_seed("a", (ns0, ns1), r_a, half_m)
+                    if const_expr(has_next)
+                    else []
+                )
+                nb_th = (
+                    _mk_seed("b", (ns0, ns1), r_b, half_n)
+                    if const_expr(has_next)
+                    else []
+                )
+                q_spec = (
+                    (
+                        (
+                            a1_th,
+                            _Q_SHORT,
+                            b1_th,
+                            _Q_HEAD,
+                            nb_th,
+                            _Q2_SLOTS,
+                            na_th,
+                            _Q_SHORT,
+                        ),
+                        ((half_m, 0, a1, r_b), (0, half_n, r_a, b1)),
+                    )
+                    if is_p0
+                    else (
+                        (
+                            b1_th,
+                            _Q_HEAD,
+                            a1_th,
+                            _Q_SHORT,
+                            na_th,
+                            _Q2_SHORT,
+                            nb_th,
+                            _Q_HEAD,
+                        ),
+                        ((0, half_n, r_a, b1), (half_m, 0, a1, r_b)),
+                    )
+                )
+                (t0, s0_q, t1, s1_q, t2, s2_q, t3, s3_q), (q1_op, q2_op) = q_spec
+                q0_prod = _spread_odd(t0, s0_q)
+                q1_prod = _spread_odd(t1, s1_q)
+                q2_prod = _spread_odd(t2, s2_q) if const_expr(has_next) else {}
+                q2_prod[_WAIT_SLOT] = [_wait_refill]
+                q3_prod = _spread_odd(t3, s3_q) if const_expr(has_next) else {}
+                _run_q(0, 0, r_a, r_b, q0_prod, is_p0)
+                _run_q(*q1_op, q1_prod, not is_p0)
+                _run_q(*q2_op, q2_prod, is_p0, _sig)
+                _run_q(half_m, half_n, a1, b1, q3_prod, not is_p0)
+
+            _load_pair_scales(0, (fx.Int32(0), 0))
+            for lk, stg in ((0, 0), (1, 1)):
+                for kind, cnt, dst in (("a", half_m, r_a), ("b", half_n, r_b)):
+                    for idx in range_constexpr(cnt):
+                        for fn in _frag_loads(
+                            kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                        ):
+                            fn()
+        else:
+            for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
+                for thunk in group:
+                    thunk()
+            if const_expr(WAR_SCHED):
+                _broadcast_seed_scales()
 
         slot_delta = [
             fx.Int32(c + num_buffers) * tdm_global_step
@@ -1714,22 +2123,39 @@ def launch_gemm_a8w8_256x256(
                     if (rev == 0).select(defer, fx.Int32(0)) == 1:
                         _deferred_slots()
 
-                for g in range_constexpr(UNROLL):
-                    kslot = g // KPAIR
-                    _k_step(
-                        g,
-                        (g + 1) % UNROLL,
-                        kslot,
-                        _min_i32(rev_delta + slot_delta[kslot], last_delta),
-                        num_buffers - 2,
-                        has_next=True,
-                        boundary=g % KPAIR == KPAIR - 1,
-                        parity=owner_parity,
-                        sa_super=(rev, kslot),
-                        first_hook=(
-                            _first_refill if const_expr(BB_OK and g == 0) else None
-                        ),
-                    )
+                if const_expr(_QUAD_SRC_C):
+                    for kslot in range_constexpr(num_buffers):
+                        _k_pair_step(
+                            kslot,
+                            (kslot + 1) % num_buffers,
+                            _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                            num_buffers - 2,
+                            has_next=True,
+                            parity=owner_parity,
+                            sa_super=(rev, kslot),
+                            first_hook=(
+                                _first_refill
+                                if const_expr(BB_OK and kslot == 0)
+                                else None
+                            ),
+                        )
+                else:
+                    for g in range_constexpr(UNROLL):
+                        kslot = g // KPAIR
+                        _k_step(
+                            g,
+                            (g + 1) % UNROLL,
+                            kslot,
+                            _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                            num_buffers - 2,
+                            has_next=True,
+                            boundary=g % KPAIR == KPAIR - 1,
+                            parity=owner_parity,
+                            sa_super=(rev, kslot),
+                            first_hook=(
+                                _first_refill if const_expr(BB_OK and g == 0) else None
+                            ),
+                        )
                 if const_expr(use_cluster):  # noqa: SIM102
                     if do_sync:
                         cluster.cluster_barrier()
@@ -1752,34 +2178,65 @@ def launch_gemm_a8w8_256x256(
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
 
-        def _drain_step(g, has_next):
-            kslot = g // KPAIR
-            prefetch = const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
-            _k_step(
-                g,
-                (g + 1) % UNROLL,
-                kslot,
-                pref_delta[kslot] if prefetch else None,
-                num_buffers - 2 - kslot,
-                has_next=has_next,
-                boundary=g % KPAIR == KPAIR - 1,
-                sa_super=(fx.Int32(n_full), kslot),
-                prefetch=prefetch,
-                fence_extra=DRAIN_PREF_BEFORE[g],
-                pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
-            )
+        if const_expr(_QUAD_SRC_C):
 
-        for g in range_constexpr(UNROLL):
-            if g < drain_s * KPAIR:
-                if const_expr(short_drain and g == KPAIR - 1):
-                    # The last K-pair still prefetches the next N tile. Only
-                    # seed slot 1 if the current N tile will consume it.
-                    if drain_s == 1:
-                        _drain_step(g, False)
+            def _drain_pair(kslot, has_next):
+                g_end = kslot * KPAIR + KPAIR - 1
+                prefetch = const_expr(DRAIN_PREF[g_end] or (BB_OK and g_end == BB_SLOT))
+                _k_pair_step(
+                    kslot,
+                    (kslot + 1) % num_buffers,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=has_next,
+                    parity=0,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
+                    fence_extra=DRAIN_PREF_BEFORE[g_end],
+                    pref_gate=(
+                        pref_bb if const_expr(BB_OK and g_end == BB_SLOT) else None
+                    ),
+                )
+
+            for kslot in range_constexpr(num_buffers):
+                if kslot < drain_s:
+                    if const_expr(kslot < num_buffers - 1):
+                        if kslot + 1 < drain_s:
+                            _drain_pair(kslot, True)
+                        else:
+                            _drain_pair(kslot, False)
                     else:
-                        _drain_step(g, True)
-                else:
-                    _drain_step(g, g < UNROLL - 1)
+                        _drain_pair(kslot, False)
+        else:
+
+            def _drain_step(g, has_next):
+                kslot = g // KPAIR
+                prefetch = const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
+                _k_step(
+                    g,
+                    (g + 1) % UNROLL,
+                    kslot,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=has_next,
+                    boundary=g % KPAIR == KPAIR - 1,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
+                    fence_extra=DRAIN_PREF_BEFORE[g],
+                    pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
+                )
+
+            for g in range_constexpr(UNROLL):
+                if g < drain_s * KPAIR:
+                    if const_expr(short_drain and g == KPAIR - 1):
+                        # The last K-pair still prefetches the next N tile. Only
+                        # seed slot 1 if the current N tile will consume it.
+                        if drain_s == 1:
+                            _drain_step(g, False)
+                        else:
+                            _drain_step(g, True)
+                    else:
+                        _drain_step(g, g < UNROLL - 1)
         accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
 
         if const_expr(c_relocate):
@@ -1928,13 +2385,14 @@ def launch_gemm_a8w8_256x256(
                     scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
                     ps = [
                         emit_cvt_scalef32_pk8_fp8_f32(
-                            hs[p].ir_value(), scale_f32, v2i32_ty=v2i32_ty, rocdl=rocdl
+                            hs[p].ir_value(),
+                            scale_f32,
+                            v2i32_ty=v2i32_ty,
+                            rocdl=rocdl,
                         )
                         for p in range_constexpr(2)
                     ]
                     gcol = fx.Int64(wnb + wp * 32)
-                    # e4m3 bytes go through LDS so the global write is the
-                    # tile's coalesced TDM store.
                     l_off = fx.Int64(row_rel) * C8_ROW + gcol + fx.Int64(kgrp * 8)
                     for p in range_constexpr(2):
                         fx.ptr_store(
@@ -1953,6 +2411,9 @@ def launch_gemm_a8w8_256x256(
             # first, as gemm_a8w8_gfx1250.py does before its TDM stores.
             flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
             workgroup_barrier(use_cluster=False)
+            gtC8 = _gv(gC8_base, c8_off, (c_rows, tile_n), (ldc64, 1))
+            if const_expr(_QUAD_SRC_C):
+                _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
             # One row's GN scale bytes per thread: contiguous in the row-major
             # scale, so each row is a single small store.
             for rr in range_constexpr((tile_m + block - 1) // block):
@@ -1968,8 +2429,8 @@ def launch_gemm_a8w8_256x256(
                             s8, (blk_m64 + fx.Int64(srow_rel)) * srow + sbase_blk
                         ),
                     )
-            gtC8 = _gv(gC8_base, c8_off, (c_rows, tile_n), (ldc64, 1))
-            _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
+            if const_expr(not _QUAD_SRC_C):
+                _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
             tdm_ops.tensor_wait(0)
         else:
             for wm in range_constexpr(wmma_m_rep):
@@ -1977,9 +2438,11 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(cluster_splitk):
                     # Put the locally reduced stripe last so all peer rows form
                     # one contiguous TDM store, with no packing copy in LDS.
-                    row_rel = (
-                        row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
-                    ) & (tile_m - 1)
+                    rot = row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
+                    if const_expr(tile_m & (tile_m - 1) == 0):
+                        row_rel = rot & (tile_m - 1)
+                    else:
+                        row_rel = (rot >= tile_m).select(rot - tile_m, rot)
                 for wn in range_constexpr(wmma_n_rep):
                     col_rel = wnb + wn * 16 + kgrp * 8
                     h = accs[wm * wmma_n_rep + wn].to(partial_elem)
@@ -2116,6 +2579,7 @@ def launch_gemm_a8w8_256x256(
 
 launch_gemm_a8w8_256x256.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
+    "amdgpu-enable-delay-alu": False,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }
