@@ -44,6 +44,12 @@ def max_addressable_bytes(t: torch.Tensor) -> int:
     return span * t.element_size()
 
 
+def needs_int64_offsets(*tensors: torch.Tensor | None) -> bool:
+    """Buffer ops take a 32-bit byte offset, so a tensor that spans more than
+    2**31 - 1 bytes needs 64-bit offsets. A tensor that is None is skipped."""
+    return any(max_addressable_bytes(t) > 2**31 - 1 for t in tensors if t is not None)
+
+
 def serialize_dict(d: dict) -> str:
     return json.dumps(d)
 
