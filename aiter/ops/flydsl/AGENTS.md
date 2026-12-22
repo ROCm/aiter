@@ -41,7 +41,17 @@ version below.
   imported it (or a source was reloaded, or imported before it could be
   hashed), the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
-  first such miss logs a warning saying why. Follow
+  first such miss logs a warning saying why. A build prebuilds nothing unless
+  asked (`AITER_FLYDSL_AOT_PREBUILD_{MEGA_MOE,MOE,GEMM}=1`): a GEMM call, a
+  fused-MoE call or a MegaMoE instance replays its own call signature at its
+  first launch that misses (`aiter/aot/flydsl/call_warm_up.py`). A new
+  public entry that launches FlyDSL kernels is declared with
+  `@call_warm_up.replayed_entry(name, tokens=...)` (a class:
+  `@replayed_instance`). The replay of another op is listed in `sources.py`
+  (`WARM_UP_MODULES`) and run at the first miss
+  (`aiter/aot/flydsl/aot_warm_up.py`).
+  `AITER_FLYDSL_AOT_STRICT=1` raises on a build inside a warmed-up call.
+  All three unless `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for
@@ -56,4 +66,11 @@ version below.
   gates, `get_gfx()` for build-time codegen and AOT.
 - **Tests.** Follow `.claude/skills/aiter-op-test/SKILL.md`; extend the existing
   `op_tests/test_<op>.py`.
+- **MegaMoE CI budget.** The MegaMoE steps of `.github/scripts/aiter_test.sh`
+  (`op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci` and
+  `test_mega_moe_tp.py`) must stay under 5 minutes cold on MI355X together. Do
+  not add a CI instance, case or shape for a new model, layout or route; cover
+  it with a row of an existing instance or replace a row, and keep shapes
+  small. A PR that changes either step states both steps' cold time before and
+  after.
 - **Review checks.** `.github/instructions/aiter-ops-flydsl.instructions.md`.

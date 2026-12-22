@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
-"""A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
+"""A8W4/A4W4 GEMM1 utilities of the fused MegaMoEV2 kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -9,7 +9,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..act import sigmoid_f32, situ_mul, swiglu_mul_batch, tanh_via_sigmoid_f32
-from ..dpp_utils import dpp_xor_f32
+from ..dpp_utils import dpp_xor_f32, quad_umax_f32
 from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
@@ -112,6 +112,12 @@ class ATileLoader:
                 ),
                 128,
             )
+
+    def per_unit(self, zero):
+        """Take the thread id plus ``zero`` (0, opaque per unit) from here on: what the next tile derives from it
+        is computed in that tile, not once ahead of the tile loop (where it is spilled and reloaded per tile).
+        """
+        self._tx = fx.thread_idx.x + zero
 
     def for_tile(self, tile_row_base_i32, row_map=None, srcs=None):
         """Precompute LDS and tile-local global offsets for one M tile.
@@ -382,7 +388,16 @@ class AS2RLoader:
 class BWeightLoader:
     """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
 
-    def __init__(self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0):
+    def __init__(
+        self,
+        *,
+        w_rsrc,
+        num_acc_n,
+        model_dim,
+        cache_modifier=0,
+        inter_dim=None,
+        w1_gate_up_separated=False,
+    ):
         self._w_rsrc = w_rsrc
         self._num_acc_n = num_acc_n
         self._cache_modifier = int(cache_modifier)
@@ -391,11 +406,33 @@ class BWeightLoader:
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
+        self._separated_inter = inter_dim if w1_gate_up_separated else None
 
-    def _load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+    def _stripe(self, row_base_i32, ni):
+        """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
+
+        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
+        ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
+        loaded ``[gate; up]`` rows instead: the same stripes, with gate stripe j at j
+        and up stripe j at inter_dim // 16 + j.
+        """
+        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        if const_expr(self._separated_inter is None):
+            return n_blk
+        per_expert = 2 * self._separated_inter // 16
+        expert = n_blk // fx.Int32(per_expert)
+        local = n_blk - expert * fx.Int32(per_expert)
+        return (
+            expert * fx.Int32(per_expert)
+            + (local % fx.Int32(2)) * fx.Int32(self._separated_inter // 16)
+            + local // fx.Int32(2)
+        )
+
+    def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
-        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
         byte = (
             n_blk * fx.Int32(self._stride_n0)
@@ -421,7 +458,7 @@ class BWeightLoader:
     def load_ni(self, row_base_i32, ni, kstep_i32):
         """One N-group's [ksub0, ksub1] fp4 packs (per-ni so the pipe can interleave one next-tile B load)."""
         return [
-            self._load_pack(row_base_i32, ni, kstep_i32, ks)
+            self.load_pack(row_base_i32, ni, kstep_i32, ks)
             for ks in range_constexpr(_PACK)
         ]
 
@@ -482,6 +519,11 @@ class AScaleLoader:
         self._row_map_rsrc = row_map_rsrc
         if self._indexed_input:
             assert row_map_rsrc is not None
+
+    def per_unit(self, zero):
+        """As ATileLoader.per_unit."""
+        self._tx = fx.thread_idx.x + zero
+        self._lane = self._tx % 64
 
     def stage(
         self,
@@ -872,6 +914,40 @@ class MfmaScaleGU:
             nb += 1
         return acc, b_next
 
+    def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
+        """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
+
+        A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` loads its next step into the same
+        registers there: no second B buffer (and no loop-carried copy waiting at every step's top) as in the A-major
+        pipe. Every accumulator still adds K-half 0 before K-half 1: the results are call_pipe_am's bit for bit.
+        """
+        nn = self._num_acc_n
+        b_next = [[None] * _PACK for _ in range(nn)]
+        order = [(ksub, mi) for ksub in range(_PACK) for mi in range(self._m_repeat)]
+        a_nxt = a_load(order[0][1], order[0][0])
+        for oi in range_constexpr(len(order)):
+            ksub, mi = order[oi]
+            ia = mi % _PACK
+            sa_v = sa[mi // _PACK]
+            a_op = a_nxt
+            if const_expr(oi + 1 < len(order)):
+                a_nxt = a_load(order[oi + 1][1], order[oi + 1][0])
+            for ni in range_constexpr(nn):
+                aidx = self.idx(mi, ni)
+                acc[aidx] = self._mfma(
+                    a_op,
+                    b_prev[ni][ksub],
+                    acc[aidx],
+                    sa_v,
+                    sb[ni // _PACK],
+                    ksub,
+                    ia,
+                    ni % _PACK,
+                )
+                if const_expr(mi == self._m_repeat - 1):
+                    b_next[ni][ksub] = load_next_k(ni, ksub)
+        return acc, b_next
+
     def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb, groups=None):
         """Consume the final prefetched B step without redundant loads (``groups`` as call_pipe_am)."""
         g = 0
@@ -924,28 +1000,58 @@ def _e8m0_scale(amax):
     return e8m0, quant_scale
 
 
-def _silu_f32(g, fast=False):
+def _silu_f32(g, fast=False, afn=False):
     if const_expr(fast):
         return g * sigmoid_f32(g)
-    emu = (g * fx.Float32(-LOG2E)).exp2()
+    # afn: no denormal-result path around the exp2 (same bits for arguments above -126).
+    emu = (g * fx.Float32(-LOG2E)).exp2(fastmath="afn" if afn else None)
     return g * (fx.Float32(1.0) / (fx.Float32(1.0) + emu))
 
 
-def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False):
+def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
     """silu(g) * u; with ``swiglu_limit`` > 0, g is clamped above and u to +-swiglu_limit first."""
     if swiglu_limit <= 0:
         return _silu_f32(g, fast) * u
+    assert not afn or swiglu_limit < 80
     limit = fx.Float32(swiglu_limit)
-    return _silu_f32(-(-g).maximumf(-limit), fast) * fx.clampf(u, -limit, limit)
+    return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
 
 
-def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False):
-    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
-    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
+    """SiTUv2 (Kimi-K3 hidden_act="situ") of gate g and up u, with compile-time beta / linear_beta:
+    beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta). No hard clamp (tanh
+    self-saturates). The large-input GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the ring GEMM1
+    (gated_act_f32) share it.
+    """
+    return situ_mul(
+        g,
+        u,
+        fx.Float32(float(situ_beta)),
+        fx.Float32(1.0 / float(situ_beta)),
+        fx.Float32(float(situ_linear_beta)),
+        fx.Float32(1.0 / float(situ_linear_beta)),
+        tanh=tanh_via_sigmoid_f32,
+    )
+
+
+def situv2_name_suffix(situ_beta, situ_linear_beta):
+    """Kernel-name suffix of SiTUv2 with compile-time (beta, linear_beta), the fused small- and large-input
+    kernels' alike: "_situv2b4lb25" for Kimi-K3's (4, 25); a '.' is spelt 'p', a '-' 'm'.
+    """
+    name = f"_situv2b{float(situ_beta):g}lb{float(situ_linear_beta):g}"
+    return name.replace(".", "p").replace("-", "m")
+
+
+def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False, situ=(1.0, 1.0)):
+    """``act`` of gate g and up u: silu_mul_f32, SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1)), or SiTUv2 ("situv2": situv2_mul_f32 with
+    ``situ`` = (beta, linear_beta))."""
     if act == "swigluoai":
         return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit))[0]
+    if act == "situv2":
+        return situv2_mul_f32(g, u, *situ)
     assert act == "silu", f"unsupported gated act {act!r}"
-    return silu_mul_f32(g, u, swiglu_limit, fast)
+    return silu_mul_f32(g, u, swiglu_limit, fast, afn)
 
 
 class SiluQuantEpilogue:
@@ -955,7 +1061,7 @@ class SiluQuantEpilogue:
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
         out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
-        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False):
+        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False, under=None):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
@@ -991,7 +1097,7 @@ class SiluQuantEpilogue:
         assert evec in (2, 8)
         # FP4 output is only implemented in the evec==2 store branch; the evec==8
         # vectorized store (_store_quant_vec8) is FP8-only.  Force evec=2 for FP4
-        # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
+        # so GEMM1's evec=8 never routes FP4 to the FP8 store path (which would
         # write FP8 words into the Int8 FP4 buffer).
         self._evec = 2 if self._is_fp4 else evec
         # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
@@ -999,11 +1105,15 @@ class SiluQuantEpilogue:
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
         assert not lean or (fused_v8 and self._evec == 8)
         self._fused_v8 = fused_v8
+        # under: (..., thread 0's call before the staging pass's barrier), see Gemm1Knobs.claim_under.
+        self._under = under
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)
         # bit 2: the accumulator staging pass takes its lane offsets from the tile as well (its 64 LDS address
         # vectors are otherwise hoisted out of the persistent loop, spilled and reloaded one by one per tile).
         self._acc_fresh = bool(lean & 4)
+        # bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
+        self._tight = bool(lean & 16)
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
         self._out_cache_modifier = int(out_cache_modifier)
@@ -1023,18 +1133,11 @@ class SiluQuantEpilogue:
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
         if const_expr(self._act == "situv2"):
-            # SiTUv2 (Kimi-K3 hidden_act="situ"):
-            #   situ(g)    = beta * tanh(g / beta) * sigmoid(g)
-            #   situ_up(u) = linear_beta * tanh(u / linear_beta)
-            # No hard clamp -- tanh self-saturates, matching SGLang SituAndMul and
-            # the split-K silu_and_mul_fq situv2 path.  beta/linear_beta are baked
-            # per network (one K3 value), so they stay compile-time here.
-            b = fx.Float32(self._situ_beta)
-            br = fx.Float32(1.0 / self._situ_beta)
-            lb = fx.Float32(self._situ_linear_beta)
-            lbr = fx.Float32(1.0 / self._situ_linear_beta)
+            # SiTUv2 (Kimi-K3 hidden_act="situ"), situv2_mul_f32: no hard clamp -- tanh self-saturates, matching
+            # SGLang SituAndMul and the split-K silu_and_mul_fq situv2 path. beta/linear_beta are baked per network
+            # (one K3 value), so they stay compile-time here.
             elems = [
-                situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
+                situv2_mul_f32(gv[i], uv[i], self._situ_beta, self._situ_linear_beta)
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
@@ -1117,6 +1220,8 @@ class SiluQuantEpilogue:
                     idx = row * fx.Int32(cs_tile_n) + col
                     ptr = fx.add_offset(cptr, fx.make_int_tuple(idx))
                     fx.ptr_store(Vec.from_elements([v4[ii]], fx.Float32), ptr)
+        if const_expr(self._under is not None and self._under[1] is not None):
+            self._under[1]()
         gpu.barrier()
 
         if const_expr(self._evec == 8 and self._fused_v8):
@@ -1318,19 +1423,27 @@ class SiluQuantEpilogue:
             row_g = tile_i32 * fx.Int32(self._sort_block_m) + row
             frag = frags[mr] if const_expr(self._lean) else load_row(mr)
             v = [frag[i] for i in range_constexpr(8)]
-            a = [x.maximumf(fx.Float32(0.0) - x) for x in v]
-            m = a[0]
-            for i in range_constexpr(1, 8):
-                m = m.maximumf(a[i])
-            for off in (1, 2):
-                if const_expr(self._lean):
-                    m = m.maximumf(fx.Float32(dpp_xor_f32(m, off)))
-                else:
-                    m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
+            if const_expr(self._tight):
+                m = fx.math.absf(v[0])
+                for i in range_constexpr(1, 8):
+                    m = m.maximumf(fx.math.absf(v[i]))
+                m = quad_umax_f32(m)
+            else:
+                a = [x.maximumf(fx.Float32(0.0) - x) for x in v]
+                m = a[0]
+                for i in range_constexpr(1, 8):
+                    m = m.maximumf(a[i])
+                for off in (1, 2):
+                    if const_expr(self._lean):
+                        m = m.maximumf(fx.Float32(dpp_xor_f32(m, off)))
+                    else:
+                        m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
             e8m0_v, quant_scale = _e8m0_scale(m)
             words = []
             for w in range_constexpr(2):
-                lo = rocdl.cvt_pk_fp8_f32(T.i32, v[4 * w] * quant_scale, v[4 * w + 1] * quant_scale, fx.Int32(0), False)
+                q0 = v[4 * w] * quant_scale
+                seed = q0.bitcast(fx.Int32) if const_expr(self._tight) else fx.Int32(0)
+                lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, v[4 * w + 1] * quant_scale, seed, False)
                 words.append(fx.Int32(rocdl.cvt_pk_fp8_f32(
                     T.i32, v[4 * w + 2] * quant_scale, v[4 * w + 3] * quant_scale, lo, True)))
             out_byte = row * fx.Int32(self._inter_dim) + gcol
