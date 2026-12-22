@@ -5629,11 +5629,11 @@ def mha_batch_prefill_fake_tensors(
     v_descale: torch.Tensor | None = None,  # [1] per-tensor V descale
     # Per-page descale for KV_BLOCKSCALE mode (mutually exclusive with k_descale/v_descale)
     kv_block_descale: torch.Tensor | None = None,  # [num_block, num_kv_head, 2]
-    sink_ptr: Tensor | None = None,
-    gen: Generator | None = None,
     kv_last_page_lens: torch.Tensor | None = None,
     block_table: torch.Tensor | None = None,
     seqlen_k: torch.Tensor | None = None,
+    sink_ptr: Tensor | None = None,
+    gen: Generator | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     # ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     is_vectorized = k.dim() == 5 and v.dim() == 5
@@ -5673,7 +5673,7 @@ def mha_batch_prefill_fake_tensors(
             device=q.device,
         )
     else:
-        p = torch.empty((0,), device=q.device)
+        p = q.new_empty((0,))
 
     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
 
@@ -5686,7 +5686,7 @@ def mha_batch_prefill_fake_tensors(
     gen_func=cmdGenFunc_mha_batch_prefill,
     gen_fake=mha_batch_prefill_fake_tensors,
 )
-def mha_batch_prefill(
+def _mha_batch_prefill_cpp(
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -5722,41 +5722,80 @@ def mha_batch_prefill(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
 
 
-def _mha_batch_prefill(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    kv_indptr: torch.Tensor,
-    kv_page_indices: torch.Tensor,
+@torch_compile_guard(device="cuda", gen_fake=mha_batch_prefill_fake_tensors)
+def mha_batch_prefill(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_seqlens_q: Tensor,
+    kv_indptr: Tensor,
+    kv_page_indices: Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
     dropout_p: float,
     softmax_scale: float,
-    causal: bool,
-    logits_soft_cap: float = 0.0,
-    window_size_left: int = -1,
-    window_size_right: int = -1,
-    sink_size: int = 0,
-    bias: torch.Tensor | None = None,
-    alibi_slopes: torch.Tensor | None = None,
-    return_lse: bool = False,
-    return_softmax: bool = False,
-    zero_tensors: bool = False,
-    out: torch.Tensor = None,
-    kv_last_page_lens: torch.Tensor = None,
-    block_table: torch.Tensor = None,
-    seqlen_k: torch.Tensor = None,
-    q_descale: torch.Tensor | None = None,
-    k_descale: torch.Tensor | None = None,
-    v_descale: torch.Tensor | None = None,
-    kv_block_descale: (
-        torch.Tensor | None
-    ) = None,  # [num_block, num_kv_head, 2] per-page K/V descales
+    logits_soft_cap: float,
+    zero_tensors: bool,
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    sink_size: int,
+    return_softmax_lse: bool,
+    return_dropout_randval: bool,
+    out: Tensor | None = None,
+    bias: Tensor | None = None,
+    alibi_slopes: Tensor | None = None,
+    # Per-tensor descale for PERTENSOR mode
+    q_descale: torch.Tensor | None = None,  # [1] per-tensor Q descale
+    k_descale: torch.Tensor | None = None,  # [1] per-tensor K descale
+    v_descale: torch.Tensor | None = None,  # [1] per-tensor V descale
+    # Per-page descale for KV_BLOCKSCALE mode (mutually exclusive with k_descale/v_descale)
+    kv_block_descale: torch.Tensor | None = None,  # [num_block, num_kv_head, 2]
+    kv_last_page_lens: Tensor | None = None,
+    block_table: Tensor | None = None,
+    seqlen_k: Tensor | None = None,
     sink_ptr: Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse, S_dmask, rng_state = mha_batch_prefill(
+    gen: Generator | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    if _FLYDSL_AVAILABLE:
+        from .flydsl.fmha_kernels import flydsl_mha_batch_prefill
+
+        result = flydsl_mha_batch_prefill(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            kv_indptr,
+            kv_page_indices,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=is_causal,
+            dropout_p=dropout_p,
+            logits_soft_cap=logits_soft_cap,
+            window_size=(window_size_left, window_size_right),
+            alibi_slopes=alibi_slopes,
+            return_lse=return_softmax_lse,
+            return_attn_probs=return_dropout_randval,
+            out=out,
+            kv_last_page_lens=kv_last_page_lens,
+            block_table=block_table,
+            seqlen_k=seqlen_k,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            kv_block_descale=kv_block_descale,
+            sink_ptr=sink_ptr,
+            sink_size=sink_size,
+            bias=bias,
+            zero_tensors=zero_tensors,
+            gen=gen,
+            return_raw=True,
+        )
+        if result is not None:
+            return result
+
+    return _mha_batch_prefill_cpp(
         q,
         k,
         v,
@@ -5769,12 +5808,12 @@ def _mha_batch_prefill(
         softmax_scale,
         logits_soft_cap,
         zero_tensors,
-        causal,
+        is_causal,
         window_size_left,
         window_size_right,
         sink_size,
-        return_lse,
-        return_softmax,
+        return_softmax_lse,
+        return_dropout_randval,
         out,
         bias,
         alibi_slopes,
@@ -5786,9 +5825,8 @@ def _mha_batch_prefill(
         block_table,
         seqlen_k,
         sink_ptr,
-        None,
+        gen,
     )
-    return out, softmax_lse, S_dmask, rng_state
 
 
 def mha_batch_prefill_func(
@@ -5852,11 +5890,13 @@ def mha_batch_prefill_func(
     else:
         if k.size(-1) != head_size_q_og:
             raise ValueError("K linear layout does not match Q head size")
-        if k.size(1) != v.size(1) or k.size(2) != v.size(2):
-            raise ValueError("K/V linear layout must match page size and head count")
+        if k.shape[:-1] != v.shape[:-1]:
+            raise ValueError(
+                "K/V linear layout must match page count, page size and head count"
+            )
     if k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("Batch prefill requires K/V with contiguous last dimension")
-    if _FLYDSL_AVAILABLE and is_linear:
+    if _FLYDSL_AVAILABLE:
         from .flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
         _flydsl_result = flydsl_mha_batch_prefill(
@@ -5889,8 +5929,8 @@ def mha_batch_prefill_func(
         )
         if _flydsl_result is not None:
             return _flydsl_result
-    out_padded, softmax_lse, S_dmask, _rng_state = _mha_batch_prefill(
-        q,
+    out_padded, softmax_lse, S_dmask, _rng_state = _mha_batch_prefill_cpp(
+        maybe_contiguous(q),
         k,
         v,
         cu_seqlens_q,
@@ -5900,14 +5940,15 @@ def mha_batch_prefill_func(
         max_seqlen_k,
         dropout_p,
         softmax_scale,
-        causal=causal,
-        logits_soft_cap=logits_soft_cap,
-        window_size_left=window_size[0],
-        window_size_right=window_size[1],
-        sink_size=sink_size,
+        logits_soft_cap,
+        False,
+        causal,
+        window_size[0],
+        window_size[1],
+        sink_size,
+        return_lse,
+        return_attn_probs and dropout_p > 0,
         alibi_slopes=alibi_slopes,
-        return_lse=return_lse,
-        return_softmax=return_attn_probs and dropout_p > 0,
         out=out,
         kv_last_page_lens=kv_last_page_lens,
         block_table=block_table,
@@ -5955,9 +5996,10 @@ def mha_paged_fwd_prefill(
     last page.
 
     Routes to the gfx1250 FlyDSL kernel when it can serve the configuration, and falls
-    back to ``mha_batch_prefill_func`` (gfx950 FlyDSL, ASM or CK) otherwise. A separate
+    back to ``mha_batch_prefill_func`` (FlyDSL or ASM on gfx950, CK on other
+    supported GPUs) otherwise. A separate
     entry rather than part of ``mha_batch_prefill_func``'s gfx950 hook: that signature
-    carries CK-only options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
+    carries options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
     that the gfx1250 path does not implement.
     """
     if _FLYDSL_AVAILABLE and (len(window_size) < 3 or window_size[2] == 0):
@@ -5985,8 +6027,8 @@ def mha_paged_fwd_prefill(
 
     if max_seqlen_q is None or max_seqlen_k is None:
         raise ValueError(
-            "max_seqlen_q/max_seqlen_k are required for the CK fallback; the FlyDSL "
-            "path declined this configuration"
+            "max_seqlen_q/max_seqlen_k are required when the gfx1250 paged kernel "
+            "declines the configuration"
         )
     return mha_batch_prefill_func(
         q,
