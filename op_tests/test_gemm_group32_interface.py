@@ -226,15 +226,26 @@ def test_batch_invariant_rejects_wrong_encoding(monkeypatch, operand, bad_dtype)
         )
 
 
+def test_batch_invariant_rejects_cpu_operands(monkeypatch):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    x = torch.empty((4, 128), dtype=torch.float8_e4m3fnuz)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    with pytest.raises(ValueError, match="CUDA/HIP tensor"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(4, 1), torch.empty(1, 1), deterministic=True
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP tensors")
 @pytest.mark.parametrize("raw_x,raw_w", [(True, False), (False, True), (True, True)])
 def test_batch_invariant_ck_layouts(monkeypatch, raw_x, raw_w):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
-    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", lambda *args: None)
     native = torch.float8_e4m3fnuz
-    x = torch.arange(4 * 512, dtype=torch.uint8).reshape(4, 512)[:, ::2]
-    w = torch.full((256, 272), 0x38, dtype=torch.uint8)[:, :256]
-    xs = torch.arange(16, dtype=torch.float32).view(4, 4)[:, ::2]
-    ws = torch.arange(4, dtype=torch.float32).view(2, 2).T
+    with torch.device("cuda"):
+        x = torch.arange(4 * 512, dtype=torch.uint8).reshape(4, 512)[:, ::2]
+        w = torch.full((256, 272), 0x38, dtype=torch.uint8)[:, :256]
+        xs = torch.arange(16, dtype=torch.float32).view(4, 4)[:, ::2]
+        ws = torch.arange(4, dtype=torch.float32).view(2, 2).T
 
     def ck(a, b, a_scale, b_scale, out, **kwargs):
         assert a.dtype == b.dtype == native
@@ -255,15 +266,16 @@ def test_batch_invariant_ck_layouts(monkeypatch, raw_x, raw_w):
 
 
 def test_batch_invariant_ck_tiles(monkeypatch):
+    from csrc.ck_gemm_a8w8_blockscale.gemm_a8w8_blockscale_instance import (
+        candidate_kernels_dict,
+    )
+
     def no_lookup(*args, **kwargs):
         pytest.fail("batch-invariant tile pair must not depend on tuning rows")
 
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
     assert [gemm_op_a8w8._batch_invariant_ck_kernel(m) for m in (1, 64, 65, 2048)] == [
-        gemm_op_a8w8._BLOCKSCALE_CK16,
-        gemm_op_a8w8._BLOCKSCALE_CK16,
-        gemm_op_a8w8._BLOCKSCALE_CK32,
-        gemm_op_a8w8._BLOCKSCALE_CK32,
+        candidate_kernels_dict[kid].name for kid in (8, 8, 13, 13)
     ]
 
 

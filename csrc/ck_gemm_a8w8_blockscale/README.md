@@ -42,13 +42,24 @@ raise `NotImplementedError`. Both matrices must use `torch.float8_e4m3fnuz`
 or `uint8` views of native FNUZ bytes. Other dtypes raise `TypeError`.
 The op packs strided scales and matrices with non-unit inner strides.
 
-This bypasses providers and uses CK with `splitK=0`. For every projection,
-the 16x64x256 tile switches to 32x64x256 above M=64, independently of the
-tuning tables. Both use 16x16 MFMA and the same K order.
+This mode bypasses providers and tuning tables and uses CK with `splitK=0`.
+For every `(N, K)`, it selects the 16x64x256 tile (ID 8) for `M <= 64` and
+the 32x64x256 tile (ID 13) for `M > 64`. Both use 16x16 MFMA and the same
+K accumulation order.
 
 The default `deterministic=False` keeps normal M-dependent dispatch
 regardless of PyTorch's global deterministic setting.
-On MI300X at `M=16384, N=5120, K=2048`, `deterministic=True` took about twice as long as the default dispatch.
+
+**Performance cost:** Enable `deterministic=True` only when you need bitwise
+equality across batch sizes. On MI300X at `M=16384`, we measured the following
+latencies relative to the default tuned FlyDSL dispatch (median of five runs):
+
+- `(N, K) = (5120, 2048)`: 2.0×
+- `(N, K) = (7168, 2048)`: 2.2×
+- `(N, K) = (2112, 7168)`: 2.1×
+
+The cost depends on the shape and the tuned backend. Benchmark your workload
+before enabling this mode.
 
 Run the batch-invariance checks without the benchmark sweep:
 `python3 op_tests/test_gemm_a8w8_blockscale.py -m`.

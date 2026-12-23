@@ -420,12 +420,13 @@ def test_blockscale_batch_invariance(n, k):
     torch.manual_seed(352)
     max_m = 2048
 
-    # Use the full FP8 range. Small random FP8 values can hide changes in
-    # accumulation order between 16x16 and 32x32 matrix instructions.
     def quantize(rows, block_rows):
         blocks = torch.randn(
             rows // block_rows, block_rows, k // 128, 128, device="cuda"
         )
+        # Heavy tails expose 16x16 vs 32x32 MFMA rounding differences even
+        # in the 64 rows shared across the tile switch.
+        blocks = blocks * torch.exp(2 * torch.randn_like(blocks))
         scales = blocks.abs().amax((1, 3)) / torch.finfo(dtypes.fp8).max
         q = (blocks / scales[:, None, :, None]).to(dtypes.fp8)
         return q.reshape(rows, k), scales

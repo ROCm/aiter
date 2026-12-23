@@ -2338,9 +2338,10 @@ def gemm_a8w8_blockscale(
     ``deterministic=True`` requests batch-invariant execution on gfx942 with
     plain weights, FP32 128x128 scales, BF16 output and no split_k override.
     Other configurations raise NotImplementedError. XQ and WQ must each use
-    torch.float8_e4m3fnuz or uint8 containing the same raw bytes. CK keeps K
-    unsplit and only varies the workgroup tile within a validated family,
-    independently of PyTorch's global deterministic setting.
+    torch.float8_e4m3fnuz or uint8 containing the same raw bytes. This mode
+    bypasses providers and tuning tables to keep K unsplit and the MFMA
+    instruction shape fixed, which can substantially increase latency.
+    PyTorch's global deterministic setting does not enable this mode.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
