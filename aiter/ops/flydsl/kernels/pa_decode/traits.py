@@ -631,7 +631,18 @@ class PaDecodeSchedule:
                     )
                 ):
                     query_splits = 4
-                elif query_length % 2 == 0 and split_workgroups <= num_compute_units:
+                elif query_length % 2 == 0 and split_workgroups <= (
+                    # gfx950 MTP rows too narrow for four full-M-tile splits
+                    # (G6/G8 MTP4, G4/G6 MTP8) split in two only while each
+                    # split CTA has a CU: at two per CU (FP8 per-tensor G8
+                    # MTP4 D128, page 64/128, about 256 tasks) they ran 7-16%
+                    # slower warm than unsplit tiles.
+                    num_compute_units // 2
+                    if is_gfx950
+                    and query_length % 4 == 0
+                    and query_length // 4 * query_group_size < MFMA_MNK
+                    else num_compute_units
+                ):
                     query_splits = 2
             # Split those rows in two on every grid; with the XCD remap below
             # both halves read K/V through one L2 (page 128 1.47-1.80x, page

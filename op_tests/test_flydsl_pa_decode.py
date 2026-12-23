@@ -3013,8 +3013,13 @@ def _gfx950_select(monkeypatch, **overrides):
         pytest.param(
             torch.float8_e4m3fn, True, 16, 128, 32768, 4, id="fp8-trans-v-128"
         ),
-        # G8 MTP4 splits in two, so each CTA still fills a 16-row M-tile.
+        # G8 MTP4 splits in two, so each CTA still fills a 16-row M-tile, but
+        # only while each split CTA has a CU (at two per CU it ran 7-16%
+        # slower warm).
         pytest.param(torch.float8_e4m3fn, True, 8, 128, 32768, 2, id="fp8-g8-mtile"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 8, 129, 65536, 1, id="fp8-g8-past-half-cus"
+        ),
         # BF16 D128: two splits while the tasks fill a quarter of the CUs.
         pytest.param(torch.bfloat16, True, 16, 64, 32768, 2, id="bf16-64"),
         pytest.param(torch.bfloat16, True, 16, 65, 32768, 1, id="bf16-65"),
