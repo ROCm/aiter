@@ -81,6 +81,7 @@ def _dispatcher(name, *, available, flydsl=None, triton=None):
         "_IS_GFX1250_ASM_DEVICE": False,
         "_reject_sink_autograd": lambda *_args: None,
         "_supports_dense_flydsl": lambda q, v: False,
+        "_dense_triton_compat": lambda: True,
     }
     node = _top_level_node(name, ast.FunctionDef)
     exec(  # noqa: S102 - compiles one function parsed from this local module
