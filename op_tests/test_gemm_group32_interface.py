@@ -860,7 +860,6 @@ def _8wave_query_row(case: str) -> dict | None:
     return {
         "8wave": eight,
         "8wave_split": split,
-        "past_32bit": eight,
         "mxpsh": mxpsh,
         "bmm": BMM_ROW,
         "untuned": None,
@@ -871,7 +870,6 @@ def _8wave_query_row(case: str) -> dict | None:
 _8WAVE_QUERY_CASES = [
     "8wave",
     "8wave_split",
-    "past_32bit",
     "mxpsh",
     "bmm",
     "untuned",
@@ -883,17 +881,13 @@ _8WAVE_QUERY_CASES = [
 def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
     """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
     scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
-    on row-major scales only), past the 8-wave kernel's 32-bit indexing, and for
-    a row no FlyDSL kernel runs."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
+    on row-major scales only), and a row no FlyDSL kernel runs."""
     row, asked = _8wave_query_row(case), []
     monkeypatch.setattr(
         gemm_op_a8w8,
         "get_mxscale_bpreshuffle_config",
         lambda m, n, k, b: asked.append((m, n, k, b)) or row,
     )
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     got = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(8192, 9856, 6144)
     assert asked == [(8192, 9856, 6144, "1x32")]
     assert got == (row["kernelName"] if case == "8wave" else None)
@@ -912,7 +906,6 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         mxk,
         "run_gemm_a8w8_mxfp8_gfx950",
@@ -963,7 +956,6 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
 
     row, ran = _8wave_query_row(case), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -995,7 +987,6 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 
     row, ran = _8wave_query_row("8wave"), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -1013,11 +1004,8 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
     """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
     (all on the host, or WQ alone) or an output off it, the flag is refused."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     args = _preshuffled_operands()
     with pytest.raises(ValueError, match="bf16 output"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
@@ -1318,6 +1306,16 @@ def test_bmm_xcd_swizzle_names():
     assert _bmm_legal(1536, 4096, 32, splits=2, xcd_order=True)
 
 
+@pytest.mark.parametrize("n", [96, 576])
+def test_bmm_candidates_n_not_multiple_of_128(n):
+    """mxfp8_32 accepts an N that 128 does not divide, with a tile that divides it."""
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import bmm_candidates
+
+    assert bmm_candidates(1, 16, n, 512) == []
+    assert all(n % c["tile_n"] == 0 for c in bmm_candidates(1, 16, n, 512, n_block=32))
+    assert bmm_candidates(1, 16, n, 512, n_block=32)
+
+
 def test_bmm_candidates_split_swizzled_seeds():
     """A swizzled seed's split-K neighbours drop the XCD order and swizzle
     rather than failing the config check (or timing the same kernel twice)."""
@@ -1354,6 +1352,40 @@ def test_bmm_candidates_time_xcd_swizzles(w_scale_n):
         assert seed in names and f"{stem}_xcd" in names
         for g in _XCD_SWIZZLES:
             assert f"{stem}_xcd{g}" in names
+
+
+def test_bmm_candidates_time_persistent(monkeypatch):
+    """An unsplit seed that puts a whole 2+ tiles on each of 256 CUs is also
+    timed persistent, once (its XCD swizzles name one kernel), under the seed's
+    own swizzle; a _pst seed at an M where its grid is not whole, and its
+    split-K neighbours, are not; a _pst name parses and round-trips."""
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import (
+        BMM_MFMA_NAME_PREFIX,
+        bmm_candidate_names,
+        bmm_kernel_name,
+        parse_bmm_kernel_name,
+    )
+
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    stem = f"{BMM_MFMA_NAME_PREFIX}_t160x256x128_w1x4_nb3_sk1_bd2"
+    seed = f"{stem}_xcd8_pst2"
+    cfg = parse_bmm_kernel_name(seed)
+    assert cfg["persist"] == 2 and bmm_kernel_name(**cfg) == seed
+    scales = {"x_scale_k": 32, "w_scale_n": 32, "w_scale_k": 32}
+    for m, persistent in ((480, None), (481, seed), (640, seed), (641, None)):
+        names = bmm_candidate_names(1, m, 32768, 1280, [seed], **scales)
+        assert f"{stem}_xcd8" in names
+        pst = [n for n in names if n.startswith(stem) and "_pst" in n]
+        assert pst == ([persistent] if persistent else []), (m, pst)
+        for c in map(parse_bmm_kernel_name, names):
+            assert not c["persist"] or c["splits"] == 1
+    # A plain seed of the same tile gets the persistent name at 2 tiles/CU.
+    names = bmm_candidate_names(1, 640, 32768, 1280, [f"{stem}_xcd8"], **scales)
+    assert seed in names
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 304)
+    names = bmm_candidate_names(1, 640, 32768, 1280, [seed], **scales)
+    assert not any("_pst" in n for n in names)
 
 
 @pytest.mark.parametrize("block", ["1x32", "32x32", "128x128"])

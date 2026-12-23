@@ -161,6 +161,30 @@ class _FusedScatterCombine:
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
 
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE combine", self._preload)
+
+    def _preload(self):
+        """Compile the combine launchers locally: no barrier or peer writes."""
+        from ...tensor_shim import preload_launches
+
+        config, res = self.config, self.res
+        if self._post_norm:
+            from ...rmsnorm_gfx1250 import preload_rmsnorm_gfx1250
+
+            preload_rmsnorm_gfx1250(config.hidden_dim)
+        with preload_launches():
+            stream = fx.Stream(torch.cuda.current_stream())
+            _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
+            for bits in self._tiles:
+                for shared_count in (0, 1):
+                    launch = self._reduce(bits, shared_count, post_norm=self._post_norm)
+                    _run_compiled(launch, 0, 0, 0, 0, 0, stream)
+
     def _reduce(self, bits: int, shared_count: int, *, post_norm: bool = False):
         """Cache a reducer per wire and number of local shared experts."""
         key = (bits, shared_count, post_norm)
