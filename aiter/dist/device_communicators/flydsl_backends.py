@@ -931,6 +931,12 @@ class FlyDSLAllReduceAttnRes:
         """Whether the policy fuses this call (the same answer on every rank)."""
         if self.disabled:
             return False
+        from aiter.ops.flydsl.one_shot_allreduce import ATTN_RES_MAX_NVB
+
+        if not 1 <= int(nvb) <= ATTN_RES_MAX_NVB:
+            # _prepare builds decode and prefill launches for nvb 1..ATTN_RES_MAX_NVB only; another nvb would
+            # compile lazily, without a vote, possibly inside a capture
+            return False
         if num_tokens > self._decode_max() and (
             hidden % 512
             or num_tokens
