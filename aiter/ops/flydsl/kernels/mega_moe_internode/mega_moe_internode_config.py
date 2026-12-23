@@ -16,8 +16,8 @@ not tokens*topk. ``experts`` is the routed-expert count per EP rank. Internal
 lookup functions still accept GEMM rows as ``token`` and divide by topk.
 
 Stage1 parameters:
-* ``tile_group``: G adjacent 32-row arena tiles form one GMM1 M tile of 32*G.
-  The arena's 32-row granularity stays fixed; G also controls map allocation.
+* ``gemm1_tile_m``: GMM1 M-tile rows (32, 64, 96 or 128); ``G = gemm1_tile_m // 32``
+  adjacent 32-row arena tiles form one group and control map allocation.
 * ``split_local``: split local/remote-source groups and start local GMM1 early.
   Without a row the shape rule selects split at tokens>=1024. Each path derives its
   associated scheduling, sealing, and padding switches from this setting.
@@ -25,8 +25,30 @@ Stage1 parameters:
   Eight destinations reserve 8*N slots. T0 occupies destination 0's first slot
   for CCO/credits/sealing; rail posting slots also skip token copies. These
   CTAs can join GMM1 after their communication work. Unsplit accepts 2..31,
-  defaulting to 16; split accepts 17..31, defaulting to 17. Missing or invalid
-  values fall back without discarding other valid fields.
+  defaulting to 16; split accepts 9..31 (at least ``FAN2_SHARDS_MIN`` remote
+  fanout shards plus one), defaulting to 17. Missing or invalid values fall
+  back without discarding other valid fields.
+* ``gemm1_b_pf`` / ``gemm1_b_spread`` / ``gemm1_b_cm`` (optional, empty = default):
+  GMM1 weight stream. B is loaded ``gemm1_b_pf`` K steps ahead (2, 3 or 4;
+  default 2); ``gemm1_b_spread`` 1 issues a step's B refill spread over its MFMAs
+  into fresh registers (default 0: after the slot's last MFMA); ``gemm1_b_cm`` is
+  the B load cache modifier (0 cached, 1 SC0, 2 NT (default), 3 SC0|NT). Order and
+  cache policy only: GMM1 outputs are bitwise the same for every setting.
+* ``fanout_payload_rows`` (optional, empty or 0 = all): records a wave of the
+  token-batch copy loads before the group-base resolution; it loads the next
+  one after each record's stores (4 VGPRs per 64 payload dwords a record:
+  a wide model_dim at gemm1_tile_m 128 otherwise loads 16 records at once and
+  spills). Bitwise.
+* ``gemm1_xcd_n`` (optional, 0/1, default 0): claim GMM1 jobs per XCD, each XCD
+  owning a fixed stripe of the n-blocks of every ready group (W1 L2 reuse across
+  an expert's groups). Only the job order changes; outputs are bitwise the same.
+
+The dispatch overlap is not a parameter: on split rows the largest power of two
+up to ``fanout_ctas_per_dest - 1`` of the shards per destination copy the
+remote-source rows and the others join local GMM1 after their local fanout; with
+two nodes the rail QPs post their token segments in chunks and fan2 copies each
+chunk as it lands (Stage1 derives the chunk from the tokens per rank and the tile
+group, see ``_compile_stage1``).
 
 Stage2 parameters:
 * ``gemm2_bm``: M tile. 0 selects the path-dependent default: 64 for xGMI,
@@ -38,8 +60,23 @@ Stage2 parameters:
   (the 8-wave kernel1 runs n_block pairs).
 * ``gemm2_bk``: GEMM2 K tile; 0 or empty selects 256 (one E8M0 word per K tile).
 * ``gemm2_cu``: persistent grid; 0 uses the operator's worker_blocks.
+* ``gemm2_bstages`` / ``gemm2_astages`` (optional, 0 = the M tile's default,
+  select_gemm2_pipe_stages: 4 / 3, 2 / 2 at ``gemm2_bm`` 128): B register
+  stages (2..6) and A LDS stages (2..4) of the pipelined GEMM2.
+* ``gemm2_steal`` (optional, 0/1, default 0): a GEMM2 CTA whose n_block-pair
+  column is out of tickets takes over the column with the most left
+  (remote-first: only columns in their local half). Combines with G2_TAIL,
+  PAD_SKIP and token_ready. Only who runs a unit changes; outputs are bitwise
+  the same.
 * ``return_chunk_tokens``: token granularity of rail chunks/readiness signals.
 * ``intra_comm``: xgmi or sdma; SDMA requires the fused remote-first split path.
+
+Derived, not tuned (no column, no environment variable): the operator computes
+these from the row's layout and the shape and passes them to the kernel
+builders as compile-time parameters (they appear in the kernel names):
+PAD_SKIP (select_pad_skip, select_psk_bm32), G2_TAIL (select_gemm2_tail),
+P1DYN (select_p1dyn), GEMM2 W2 non-temporal (select_gemm2_w2_nt), GEMM2 A look-ahead
+(select_gemm2_a_look) and the chunked rail dispatch (stage1 DCT).
 
 ``us`` is informational and never affects selection. Measured rows record
 full-forward GPU event latency for their quant, including quantization and communication,
@@ -58,6 +95,8 @@ import threading
 logger = logging.getLogger(__name__)
 
 _SHAPE_FIELDS = ("gfx", "cu_num", "model_dim", "inter_dim", "experts", "topk", "tokens")
+# Other columns of a row: the rest of its key and the measured latency.
+_KEY_EXTRA = ("quant", "world_size", "gpus_per_node", "us")
 
 
 def _quant_key(quant: str, where: str) -> str:
@@ -68,7 +107,7 @@ def _quant_key(quant: str, where: str) -> str:
 
 
 class _TuneTable:
-    """One CSV tune table: ``$<env>`` or ``aiter/configs/<default_name>``, loaded
+    """One CSV tune table: ``$<env>`` or ``<default_name>`` next to this file, loaded
     once per path, rows validated at load time (so an error names the CSV row)."""
 
     def __init__(
@@ -106,6 +145,11 @@ class _TuneTable:
             missing = [f for f in fields if f not in (reader.fieldnames or ())]
             if missing:
                 raise ValueError(f"{path}: tune table is missing columns {missing}")
+            # A retired column would otherwise load and be silently ignored.
+            known = {*fields, *(f for f, _ in self.optional_fields), *_KEY_EXTRA}
+            unknown = [f for f in reader.fieldnames or () if f not in known]
+            if unknown:
+                raise ValueError(f"{path}: tune table has unknown columns {unknown}")
             for lineno, raw in enumerate(reader, start=2):
                 if not raw.get("gfx") or raw["gfx"].lstrip().startswith("#"):
                     continue
@@ -168,7 +212,22 @@ class _TuneTable:
             if self._cache is None or self._cache_path != path:
                 self._cache = self._load(path)
                 self._cache_path = path
-            return self._cache.get(key)
+            row = self._cache.get(key)
+            if row is not None:
+                return row
+            # Redundant experts only add physical replicas per rank, so a shape
+            # without its own row takes the row of the same shape with the
+            # nearest per-rank expert count (ties: the smaller count).
+            near = [k for k in self._cache if k[:4] + k[5:] == key[:4] + key[5:]]
+            if not near:
+                return None
+            best = min(near, key=lambda k: (abs(k[4] - key[4]), k[4]))
+            logger.info(
+                "tune lookup: no row for experts=%d, using the experts=%d row",
+                key[4],
+                best[4],
+            )
+            return self._cache[best]
 
 
 def _chip() -> tuple[str, int]:
@@ -178,35 +237,67 @@ def _chip() -> tuple[str, int]:
 
 
 # Stage1
-TILE_GROUPS = (1, 2, 3, 4)
-_DEFAULT_TILE_GROUPS = (1, 2, 4)
 _ARENA_BM = 32
-# Rows per expert up to which G=1 is used.
+GEMM1_TILE_MS = (32, 64, 96, 128)
+_DEFAULT_GEMM1_TILE_MS = (32, 64, 128)
+# Rows per expert up to which gemm1_tile_m=32 is used.
 _G1_MAX_ROWS = 48
 # Split from this many tokens per rank up (token / topk; see ``split_local`` above).
 _SPLIT_MIN_TPR = 1024
-# The split path reserves 16 remote fanout shards plus the CCO ticket.
+# The split path's remote fanout shards per destination are the largest power of
+# two up to fanout_ctas_per_dest - 1 (the CCO ticket takes the other shard):
+# at least FAN2_SHARDS_MIN, 16 by default.
+FAN2_SHARDS_MIN = 8
 _FANOUT_CTAS_PER_DEST = {0: 16, 1: 17}
 # T0 keeps its CCO role, so dest0 needs another shard; leave compute CTAs free.
 FANOUT_CTAS_PER_DEST_MIN, FANOUT_CTAS_PER_DEST_MAX = 2, 31
+# GMM1 weight stream and token-batch copy depth (see the docstring); the
+# defaults are the original streams.
+GEMM1_B_PFS = (2, 3, 4)
+GEMM1_B_PF_DEFAULT = 2
+GEMM1_B_CMS = (0, 1, 2, 3)
+GEMM1_B_CM_DEFAULT = 2
+FANOUT_PAYLOAD_ROWS_MAX = 16
+_STAGE1_STREAM_DEFAULTS = {
+    "gemm1_b_pf": GEMM1_B_PF_DEFAULT,
+    "gemm1_b_spread": 0,
+    "gemm1_b_cm": GEMM1_B_CM_DEFAULT,
+    "fanout_payload_rows": 0,
+}
 
 
 def _validate_stage1(row: dict, where: str) -> None:
     # Reject out-of-domain values here rather than in the Stage1 factory, whose
     # error does not name the CSV row that produced them.
-    if row["tile_group"] not in TILE_GROUPS:
+    if row["gemm1_tile_m"] not in GEMM1_TILE_MS:
         raise ValueError(
-            f"{where}: tile_group must be one of {TILE_GROUPS} (got {row['tile_group']})"
+            f"{where}: gemm1_tile_m must be one of {GEMM1_TILE_MS} (got {row['gemm1_tile_m']})"
         )
     if row["split_local"] not in (0, 1):
         raise ValueError(
             f"{where}: split_local must be 0 or 1 (got {row['split_local']})"
         )
-    minimum = 17 if row["split_local"] else FANOUT_CTAS_PER_DEST_MIN
+    for key, values in (
+        ("gemm1_b_pf", GEMM1_B_PFS),
+        ("gemm1_b_spread", (0, 1)),
+        ("gemm1_b_cm", GEMM1_B_CMS),
+    ):
+        if row[key] not in values:
+            raise ValueError(f"{where}: {key} must be one of {values} (got {row[key]})")
+    if not 0 <= row["fanout_payload_rows"] <= FANOUT_PAYLOAD_ROWS_MAX:
+        raise ValueError(
+            f"{where}: fanout_payload_rows must be in [0, {FANOUT_PAYLOAD_ROWS_MAX}] "
+            f"(got {row['fanout_payload_rows']})"
+        )
+    minimum = FAN2_SHARDS_MIN + 1 if row["split_local"] else FANOUT_CTAS_PER_DEST_MIN
     fs = row.get("fanout_ctas_per_dest")
     if fs is None or not minimum <= fs <= FANOUT_CTAS_PER_DEST_MAX:
         fs = default_fanout_ctas_per_dest(row["split_local"])
     row["fanout_ctas_per_dest"] = fs
+    if row.get("gemm1_xcd_n", 0) not in (0, 1):
+        raise ValueError(
+            f"{where}: gemm1_xcd_n must be 0 or 1 (got {row['gemm1_xcd_n']})"
+        )
 
 
 def default_split_local(token: int, topk: int) -> int:
@@ -216,9 +307,9 @@ def default_split_local(token: int, topk: int) -> int:
     return 1 if int(token) // max(1, int(topk)) >= _SPLIT_MIN_TPR else 0
 
 
-def default_tile_group(token: int, expert: int, split_local: int = 1) -> int:
-    """Split path: G=1 for few rows per expert, G=4 otherwise (fitted).
-    Unsplit path: the smallest G whose 32*G-row m_block holds the rows.
+def default_gemm1_tile_m(token: int, expert: int, split_local: int = 1) -> int:
+    """Split path: 32 for few rows per expert, 128 otherwise (fitted).
+    Unsplit path: the smallest gemm1_tile_m that holds the balanced rows.
 
     ``token / expert`` is the balanced rows-per-expert estimate (``token`` is the
     GEMM row count, ``expert`` the per-rank count).
@@ -226,10 +317,10 @@ def default_tile_group(token: int, expert: int, split_local: int = 1) -> int:
     rows = int(token) / max(1, int(expert))
     if not split_local:
         return next(
-            (g for g in _DEFAULT_TILE_GROUPS if _ARENA_BM * g >= rows),
-            max(_DEFAULT_TILE_GROUPS),
+            (m for m in _DEFAULT_GEMM1_TILE_MS if m >= rows),
+            max(_DEFAULT_GEMM1_TILE_MS),
         )
-    return 1 if rows <= _G1_MAX_ROWS else 4
+    return 32 if rows <= _G1_MAX_ROWS else 128
 
 
 def default_fanout_ctas_per_dest(split_local: int) -> int:
@@ -248,15 +339,16 @@ def select_stage1_tile(
     world_size: int = 16,
     gpus_per_node: int = 8,
 ) -> dict:
-    """Return ``{"tile_group", "split_local", "fanout_ctas_per_dest", "source"}`` for this
+    """Return ``{"gemm1_tile_m", "split_local", "fanout_ctas_per_dest", "gemm1_b_pf",
+    "gemm1_b_spread", "gemm1_b_cm", "fanout_payload_rows", "gemm1_xcd_n", "source"}`` for this
     shape; ``source`` is ``table`` or ``default`` (the built-in rule).  The kernel
-    name (``_tg{G}``, ``_fos{N}``, ``_slg``) remains the ground truth for what ran.
+    name (``_tg{G}``, ``_fos{N}``, ``_slg``, ``_g1pf{N}`` ...) remains the ground truth for what ran.
 
     ``split_local`` comes from the table row when there is one; otherwise the tokens-per-rank rule
-    (``default_split_local``) picks it and the built-in G and fanout follow.
+    (``default_split_local``) picks it and the built-in gemm1_tile_m and fanout follow.
 
-    The split path needs 16 remote fanout shards plus the CCO ticket,
-    so its minimum fanout count is 17; the unsplit minimum is 2.
+    The split path needs at least ``FAN2_SHARDS_MIN`` remote fanout shards plus the
+    CCO ticket, so its minimum fanout count is 9 (default 17); the unsplit minimum is 2.
     A missing or out-of-range table fanout uses the same path's default while
     preserving that row's tile and copy roles.
     """
@@ -287,17 +379,21 @@ def select_stage1_tile(
         out = {
             key: tuned[key]
             for key in (
-                "tile_group",
+                "gemm1_tile_m",
                 "split_local",
                 "fanout_ctas_per_dest",
+                *_STAGE1_STREAM_DEFAULTS,
+                "gemm1_xcd_n",
             )
         }
         source = "table"
     else:
         out = {
             "split_local": split,
-            "tile_group": default_tile_group(token, expert, split),
+            "gemm1_tile_m": default_gemm1_tile_m(token, expert, split),
             "fanout_ctas_per_dest": default_fanout_ctas_per_dest(split),
+            **_STAGE1_STREAM_DEFAULTS,
+            "gemm1_xcd_n": 0,
         }
         source = "default"
         _validate_stage1(out, "stage1 tile rule")
@@ -325,6 +421,9 @@ GEMM2_BNS = (128, 256)
 GEMM2_BMS = (32, 64, 96, 128)
 GEMM2_BKS = (256,)
 DEFAULT_GEMM2_BK = 256
+# Pipelined GEMM2 B register / A LDS stages; 0 = select_gemm2_pipe_stages.
+GEMM2_BSTAGES = (2, 3, 4, 5, 6)
+GEMM2_ASTAGES = (2, 3, 4)
 # Default GEMM2 M tile of the fused stage2 per intra-node path: xGMI 64
 # (128 stalls at large TPR), SDMA 128.
 GEMM2_BM_XGMI, GEMM2_BM_SDMA = 64, 128
@@ -346,10 +445,6 @@ STAGE2_SDMA_CHUNK_TILES_MIN = 128
 # engines need multi-MB puts to reach full link bandwidth).
 STAGE2_SDMA_PUT_BYTES = 4 << 20
 STAGE2_SDMA_SEND_ROWS_PER_ROUTE = 2
-# Single kernel, remote-first stage2: the remote plane goes over the rail in
-# token-completion order (tokens whose rows are all in are reduced between
-# GEMM2 units and sent CHUNK at a time), not per token range at the end.
-STAGE2_TOKEN_READY = True
 
 
 def _validate_stage2(row: dict, where: str) -> None:
@@ -370,6 +465,18 @@ def _validate_stage2(row: dict, where: str) -> None:
     bk = row["gemm2_bk"]
     if bk and bk not in GEMM2_BKS:
         raise ValueError(f"{where}: gemm2_bk must be one of {GEMM2_BKS} (got {bk})")
+    for name, choices in (
+        ("gemm2_bstages", GEMM2_BSTAGES),
+        ("gemm2_astages", GEMM2_ASTAGES),
+    ):
+        if row[name] and row[name] not in choices:
+            raise ValueError(
+                f"{where}: {name} must be 0 or one of {choices} (got {row[name]})"
+            )
+    if row["gemm2_steal"] not in (0, 1):
+        raise ValueError(
+            f"{where}: gemm2_steal must be 0 or 1 (got {row['gemm2_steal']})"
+        )
     comm = row["intra_comm"]
     if comm and comm not in STAGE2_INTRA_COMMS:
         raise ValueError(
@@ -377,16 +484,37 @@ def _validate_stage2(row: dict, where: str) -> None:
         )
 
 
+# a8w8 shared-expert GEMM2 n-blocks the tune table may pick (0 = gemm2_bn).
+SHARED_G2_BNS = (0, 64, 128)
+# a8w8 shared m-tile rows the tune table may pick (0 = the routed GEMM1 tile).
+SHARED_BMS = (0, 32, 64, 96, 128)
+
+
 def _validate_tune(row: dict, where: str) -> None:
     """Validate the paired Stage1 and Stage2 parameters in one CSV row."""
     _validate_stage1(row, where)
     _validate_stage2(row, where)
+    if row.get("shared_mode", "") not in ("", "pre", "post", "split"):
+        raise ValueError(
+            f"{where}: shared_mode must be pre, post, split or empty "
+            f"(got {row['shared_mode']!r})"
+        )
+    if row.get("shared_g2_bn", 0) not in SHARED_G2_BNS:
+        raise ValueError(
+            f"{where}: shared_g2_bn must be one of {SHARED_G2_BNS} "
+            f"(got {row['shared_g2_bn']!r})"
+        )
+    if row.get("shared_bm", 0) not in SHARED_BMS:
+        raise ValueError(
+            f"{where}: shared_bm must be one of {SHARED_BMS} "
+            f"(got {row['shared_bm']!r})"
+        )
 
 
 TUNE_TABLE = _TuneTable(
     "AITER_CONFIG_MEGAMOE_INTERNODE",
     "mega_moe_internode_tuned.csv",
-    ("tile_group", "split_local", "return_chunk_tokens", "gemm2_bn", "gemm2_cu"),
+    ("gemm1_tile_m", "split_local", "return_chunk_tokens", "gemm2_bn", "gemm2_cu"),
     _validate_tune,
     # 0 / "" = the built-in rule
     optional_fields=(
@@ -394,6 +522,20 @@ TUNE_TABLE = _TuneTable(
         ("gemm2_bm", 0),
         ("gemm2_bk", 0),
         ("intra_comm", ""),
+        *_STAGE1_STREAM_DEFAULTS.items(),
+        ("gemm1_xcd_n", 0),
+        ("gemm2_bstages", 0),
+        ("gemm2_astages", 0),
+        ("gemm2_steal", 0),
+        ("gemm2_pair", 0),
+        # fused shared experts: where the shared units run ("" = host rule)
+        ("shared_mode", ""),
+        # a8w8 shared GEMM2 n-block (0 = gemm2_bn): 64 doubles the units and
+        # halves each one, for rows that leave CTAs idle in the shared GEMM2
+        ("shared_g2_bn", 0),
+        # a8w8 shared m-tile rows (0 = the routed GEMM1 tile, gemm1_tile_m);
+        # taller tiles cut W1 re-reads and GEMM1 unit waves (shared_experts.shared_bm)
+        ("shared_bm", 0),
     ),
 )
 
@@ -414,7 +556,8 @@ def lookup_tune(
     """Return one paired configuration, or None when the shape/path has no row.
 
     ``token`` is the GEMM row count (tokens per rank times topk); the CSV uses
-    per-rank ``tokens``. ``expert`` maps to the per-rank ``experts`` column.
+    per-rank ``tokens``. ``expert`` maps to the per-rank ``experts`` column;
+    without an exact row, the same shape's nearest ``experts`` row is used.
     Stage1 and Stage2 share the row, including its split path.
     """
     row = TUNE_TABLE.lookup(
@@ -442,6 +585,15 @@ def select_gemm2_bk(tuned: dict | None) -> tuple[int, str]:
     return bk, "table"
 
 
+def select_gemm2_sched(tuned: dict | None) -> dict:
+    """GEMM2 pipeline depths and claim knobs from the table row (0 = off / the
+    kernel's default): ``gemm2_bstages``, ``gemm2_astages``, ``gemm2_steal``."""
+    return {
+        name: int((tuned or {}).get(name, 0))
+        for name in ("gemm2_bstages", "gemm2_astages", "gemm2_steal")
+    }
+
+
 def select_gemm2_bn(tuned: dict | None) -> tuple[int, str]:
     """GEMM2 N tile and its source: table > default.
 
@@ -460,29 +612,245 @@ def select_gemm2_bn(tuned: dict | None) -> tuple[int, str]:
 
 
 def select_gemm2_bm(
-    tuned: dict | None, *, tile_group: int, remote_first: bool, sdma: bool
+    tuned: dict | None, *, gemm1_tile_m: int, remote_first: bool, sdma: bool
 ) -> tuple[int, str]:
     """GEMM2 M tile and its source: table > rule (fused stage2: GEMM2_BM_SDMA
     or GEMM2_BM_XGMI by the intra-node path, while the tile group holds it) > 32.
 
     The default larger tile is selected for fused remote-first stage2. An
     explicit larger tile also works on the unsplit path when it covers whole
-    32-row tiles of one Stage1 tile group (``32*tile_group % bm == 0``).
+    32-row tiles of one Stage1 M tile (``gemm1_tile_m % bm == 0``).
     """
     bm = int((tuned or {}).get("gemm2_bm", 0))
     if not bm:
         want = GEMM2_BM_SDMA if sdma else GEMM2_BM_XGMI
-        if remote_first and (32 * int(tile_group)) % want == 0:
+        if remote_first and int(gemm1_tile_m) % want == 0:
             return want, "default"
         return 32, "default"
     if bm == 32:
         return 32, "table"
-    if bm not in GEMM2_BMS or (32 * int(tile_group)) % bm:
+    if bm not in GEMM2_BMS or int(gemm1_tile_m) % bm:
         raise ValueError(
-            f"gemm2_bm {bm} must be one of {GEMM2_BMS} and divide 32*tile_group "
-            f"(tile_group {tile_group})"
+            f"gemm2_bm {bm} must be one of {GEMM2_BMS} and divide gemm1_tile_m "
+            f"(gemm1_tile_m {gemm1_tile_m})"
         )
     return bm, "table"
+
+
+# G2_TAIL rule: on from this GEMM2 M tile up. It gains at BM96 and loses at
+# BM32 / BM64 (a half unit costs more than half a BM32/64 unit: per-step W2
+# latency).
+GEMM2_TAIL_MIN_BM = 96
+
+
+def select_gemm2_tail(
+    *,
+    gemm2_bm: int,
+    gemm2_bn: int,
+    sdma: bool,
+    psk_bm32: bool,
+    gemm2_steal: bool = False,
+) -> bool:
+    """G2_TAIL (stage2 ``g2_tail=``), from the layout.
+
+    The last tail units of every GEMM2 column run as half units (one n_block
+    over all 8 waves, bitwise the paired results) and a CTA whose column is
+    done takes neighbour columns' tail halves. On with gemm2_bn 128, the xGMI
+    path (no SDMA) and 96 <= gemm2_bm (a half unit pays off only from a 96-row
+    body). With ``psk_bm32`` only together with ``gemm2_steal``: the steal
+    loop resolves BM32 half units; a tag-aware tail loop without it is slower
+    at small TPR. Without psk_bm32 the plain tail loops
+    strip the PAD_SKIP tags and run padding units like the GBM body.
+    """
+    return (
+        int(gemm2_bn) == 128
+        and not sdma
+        and (not psk_bm32 or bool(gemm2_steal))
+        and int(gemm2_bm) >= GEMM2_TAIL_MIN_BM
+    )
+
+
+def select_pad_skip(*, gemm1_tile_m: int) -> bool:
+    """PAD_SKIP for one operator, from the layout: Stage1 tags tile_src_of_dst
+    (both paths) and the unsplit ready queue with real 32-row tile counts and
+    Stage2 reads / strips the tags, so both kernels take this one decision
+    (``pad_skip=``). Every launch decides per unit from its actual counts: a
+    GEMM2 unit (and, unsplit, a GEMM1 tile group) without real rows is skipped.
+    On whenever gemm1_tile_m > 32.
+    """
+    return int(gemm1_tile_m) > _ARENA_BM
+
+
+def select_psk_bm32(*, gemm1_tile_m: int, split_local: bool) -> bool:
+    """PAD_SKIP BM32 bodies (Stage1 / Stage2 ``psk_bm32=``): on the unsplit
+    path with gemm1_tile_m 64 or 96 a tile group (GEMM2 unit) with only its first
+    32-row tile real runs a BM32 body on it. Off at gemm1_tile_m 128 (the extra
+    BM32 bodies spill: VGPR spills 1-6 -> 4-40) and on the split
+    path: such a group runs the full gemm1_tile_m body on padded tiles.
+    """
+    return int(gemm1_tile_m) in (64, 96) and not split_local
+
+
+def merge_small_source_tails_dct(mtpr: int) -> int:
+    """DCT (chunked-dispatch chunk size) Stage1 picks for ``mtpr`` once
+    ``split_chunked64`` forces its group size (``_GB_NB``) to 64 (host-gate
+    context only: world_size/gpus_per_node 16/8, so ``RAIL_QPS`` is 4,
+    ``dispatch_chunks`` 1). Mirrors the DCT_SEG / DCT halving loop in
+    stage1.py so the host can check the structural requirement of
+    ``merge_small_source_tails`` (``DCT == 128``) before compiling Stage1 --
+    without duplicating or drifting from it, keep this in lockstep with any
+    change to that loop. Returns 0 if ``split_chunked64`` would not trigger
+    for this ``mtpr`` (DCT_SEG outside [128, 256])."""
+    rail_qps, dct_min, dct_max = 4, 64, 256
+    dct_seg = (int(mtpr) + rail_qps - 1) // rail_qps
+    if not (128 <= dct_seg <= 256):
+        return 0
+    c = dct_max
+    while c >= dct_min and (c > dct_seg // 2 or c % dct_min):
+        c //= 2
+    return c if c >= dct_min else 0
+
+
+# Shared GEMM2 units are also claimed in Stage2's arrival wait up to this
+# inter_dim: a unit (m-tile x inter x 2 g2_bn) has to finish within the gate's
+# idle time. DSv4.1 (inter 2304) gains at TPR 512/1024 with
+# comm_alg="internode_only"; K3 (inter 3072) is flat, and with a larger inter_dim
+# the gate units run past the gate opening and delay the node reduce.
+SHARED_GATE_MAX_INTER = 2304
+
+
+def select_shared_gate(*, mode: str, inter: int, pre_units: bool) -> bool:
+    """Whether the fused shared experts' GEMM2 units are also claimed in the
+    Stage2 arrival wait (shared_experts ``gate``): "split" mode, no pre-site
+    GEMM1 budget (its post claims start with GEMM1 units; not supported), and
+    inter_dim up to ``SHARED_GATE_MAX_INTER``."""
+    return mode == "split" and not pre_units and int(inter) <= SHARED_GATE_MAX_INTER
+
+
+# Slice size (CTA steps per claim) of the dynamic part-1 reduce.
+P1DYN_DEFAULT = 2
+
+
+def select_remote_order(
+    *,
+    split_local: bool,
+    world_size: int,
+    gpus_per_node: int,
+    buffered: bool,
+    gemm1_tile_m: int,
+    pad_skip: bool,
+    g2_tail: bool,
+    gemm2_steal: bool,
+    w2_nt: bool,
+) -> bool:
+    """Remote order (Stage1 ``remote_order=`` row sort + Stage2 ``remote_order=``) on
+    the unsplit two-node path: GEMM2 runs the PAD_SKIP units holding remote-source
+    rows first, then part 1 (remote-plane reduce + rail) overlaps the local units,
+    as split_local's remote-first order does. Needs the plain PAD_SKIP GEMM2 loop
+    (PAD_SKIP map, no tail / steal; w2_nt rows take the hot-W2 column pool), else
+    Stage2 drops it. DS v4.1 a8w4 EP16 with chunked dispatch (min-rank, half-local / random): TPR512 351.1 -> 347.6 / 383.1 -> 378.7,
+    TPR1024 549.1 -> 505.5 / 620.6 -> 575.8.
+    """
+    return bool(
+        not split_local
+        and world_size == 2 * gpus_per_node
+        and gpus_per_node == 8
+        and not buffered
+        and pad_skip
+        and int(gemm1_tile_m) > 32
+        and not g2_tail
+        and not gemm2_steal
+        and not w2_nt
+    )
+
+
+def select_remote_group(topk: int) -> bool:
+    """Remote order's remote half: whole GEMM1 groups holding remote-source rows
+    (True) or only the 32-row tiles that do. Tiles leave more local GEMM2 work to
+    overlap part 1 (node reduce + rail) with, but take an expert's units in two
+    passes. GEMM2 work per reduced token grows with topk: at 16 (K3) the groups
+    already cover part 1, at 6 (DS v4.1) they do not. a8w4 EP16 TPR512,
+    tiles / groups, min-rank eplb, half-local, rank-hot: K3 648/618/611 ->
+    638/600/583, DS 341/328/352 -> 376/344/365. The count of local units left at
+    run time does not separate the two (tried 2 and 3 per CTA)."""
+    return int(topk) > 8
+
+
+def select_dispatch_split(
+    *, mtpr: int, split_local: bool, world_size: int, gpus_per_node: int
+) -> tuple:
+    """Chunked dispatch posts on the unsplit two-node path (Stage1 ``dispatch_split=``):
+    ``(dct, nb, 1, 2)`` = chunks of ``dct = mtpr // 16`` tokens, fan2 batches of 32,
+    each rail QP posting [0, 1) [1, 2) [2, end) chunks of its segment, so fan2 starts
+    on the two small posts while the NIC still sends the rest. () = one post per QP.
+    DS v4.1 a8w4 EP16 (min-rank, random / half-local):
+    TPR512 395.3 -> 382.2 / 362.2 -> 348.7, TPR1024 707.7 -> 621.0 / 573.5 -> 549.7.
+    TPR256 has 64 rows per QP: two 32-token posts, ``(32, 32, 1)``
+    (255.6 -> 249.8 / 227.9 -> 229.0; K3 a8w4 within 1%). TPR64 / 128 within 2%
+    (each QP has too few rows), so off below 256.
+    """
+    if split_local or (world_size, gpus_per_node) != (16, 8):
+        return ()
+    if mtpr == 256:
+        return (32, 32, 1)
+    if not 512 <= mtpr <= 1024:
+        return ()
+    return (int(mtpr) // 16, 32, 1, 2)
+
+
+def select_p1dyn(*, split_local: bool, sdma: bool = False) -> int:
+    """Dynamic part-1 reduce claim (Stage2 ``p1dyn=``): slice size K in CTA steps,
+    0 = static per-CTA shares. Part 1 (remote-plane reduce + rail post between the
+    remote and local GEMM2 halves) exists only on the split_local path; not with
+    the SDMA stage2 (part 1 reads the copy-engine rows through inv; never
+    measured). The claim is dynamic, so it is on wherever part 1 exists.
+    """
+    if not split_local or sdma:
+        return 0
+    return P1DYN_DEFAULT
+
+
+def select_gemm2_w2_nt(
+    *, mtpr: int, topk: int, local_experts: int, remote_first: bool, gemm2_bm: int
+) -> bool:
+    """GEMM2 W2 loads non-temporal (stage2 ``w2_nt=``), from the shape: an
+    expert's balanced rows (per Stage1 plane with remote-first) mostly fit one
+    GEMM2 m-block, so its W2 slice is read once. Measured both ways: rows
+    this rule selects are slower without NT, the others slower with it.
+    """
+    rows_unit = (
+        int(mtpr) * int(topk) / max(1, int(local_experts)) / (2 if remote_first else 1)
+    )
+    return 1.5 * rows_unit <= int(gemm2_bm)
+
+
+# Default pipelined GEMM2 (B register stages, A LDS stages) per body M tile.
+# BM128: 4 / 3 spills 56..78 VGPRs
+# (scratch 108..249); 2 / 2 spills 7..28 and ran DS a8w4 -1..-5 %, K3 a4w4
+# -3..+1 %, DS a4w4 -2..+3 % against the old serial BM128 GEMM2; 3 / 2 was
+# between.
+GEMM2_PIPE_STAGES = {128: (2, 2)}
+GEMM2_PIPE_STAGES_DEFAULT = (4, 3)
+
+
+def select_gemm2_pipe_stages(
+    gemm2_bm: int, bstages: int = 0, astages: int = 0
+) -> tuple[int, int]:
+    """(B register stages, A LDS stages) of the pipelined GEMM2: the tune row's
+    nonzero ``gemm2_bstages`` / ``gemm2_astages``, else the M tile's default."""
+    b, a = GEMM2_PIPE_STAGES.get(int(gemm2_bm), GEMM2_PIPE_STAGES_DEFAULT)
+    return int(bstages) or b, int(astages) or a
+
+
+# GEMM2 A look-ahead from this body M tile up.
+GEMM2_ALOOK_MIN_BM = 64
+
+
+def select_gemm2_a_look(gemm2_bm: int) -> int:
+    """GEMM2 K loop A-fragment look-ahead of one body M tile (gemm2_pipe
+    ``a_look``): 2 from BM64 up (without it BM64/96 spill in the K loop), 0 at
+    BM32 (flat)."""
+    return 2 if int(gemm2_bm) >= GEMM2_ALOOK_MIN_BM else 0
 
 
 def select_gemm2_grid(tuned: dict | None) -> tuple[int, str]:

@@ -28,6 +28,9 @@ parity.
 With comm_quant="fp8", both local and remote node partials use FP8 with
 1x32 E8M0 scales. Only the remote plane is transmitted over the rail; the
 local plane is decoded from the same format before the final addition.
+comm_quant="rail_fp8" quantizes only the remote plane to FP8; the local
+plane stays BF16 after the quantized planes of node_accumulator (in the FP32
+capacity, so rail_fp8 is limited to <= 4096 tokens).
 Intra-node SDMA independently quantizes per-route GEMM2 rows before node
 reduction; its default path applies to both local and remote source planes.
 """
@@ -35,8 +38,14 @@ reduction; its default path applies to both local and remote source planes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 
 import torch
+
+# One launch-count word per Stage1 CTA (entry_count), indexed by workgroup id
+# (= stage1.WORKER_BLOCKS): every CTA counts its own launches there (plain
+# load + store, no shared atomic). The words start at zero with the arena.
+ENTRY_SLOTS = 256
 
 MAX_FUSED_TOKENS_PER_RANK = 16384
 MAX_FUSED_MODEL_DIM = 8192
@@ -206,8 +215,43 @@ class ArenaRegion:
     dtype: torch.dtype
 
 
+def _layout_regions(specs) -> tuple[tuple[ArenaRegion, ...], int]:
+    """Assign byte offsets in the order chosen by the stage."""
+    offset = 0
+    regions: list[ArenaRegion] = []
+    for name, shape, dtype, alignment in specs:
+        offset = _align_up(offset, alignment)
+        shape = tuple(int(dim) for dim in shape)
+        nbytes = prod(shape) * torch.empty((), dtype=dtype).element_size()
+        regions.append(ArenaRegion(name, offset, nbytes, alignment, shape, dtype))
+        offset += nbytes
+    return tuple(regions), _align_up(offset, 4096)
+
+
+class _ArenaLookup:
+    regions: tuple[ArenaRegion, ...]
+    parity_depth: int
+
+    def region(self, name: str) -> ArenaRegion:
+        for item in self.regions:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+    def offset(self, name: str, *, parity: int | None = None) -> int:
+        item = self.region(name)
+        offset = item.offset
+        if parity is not None:
+            if not 0 <= int(parity) < self.parity_depth:
+                raise ValueError("parity is outside parity_depth")
+            if not item.shape or item.shape[0] != self.parity_depth:
+                raise ValueError(f"{name} is not parity indexed")
+            offset += int(parity) * (item.nbytes // self.parity_depth)
+        return offset
+
+
 @dataclass(frozen=True)
-class Stage1ArenaLayout:
+class Stage1ArenaLayout(_ArenaLookup):
     """Registered-window layout for one rank's fused Stage-1 launch.
 
     The layout is specialized at compile time for one EP16 model geometry. A
@@ -234,10 +278,9 @@ class Stage1ArenaLayout:
     block_n: int
     parity_depth: int
     num_qp: int
-    # GMM1 treats tile_group physically adjacent block_m-row tiles as one m_block.
-    # Arena tiles remain block_m rows, as Stage2 / MegaMoEv2 SBM requires.
-    # Only GMM1 M tiling changes to block_m*tile_group.
-    tile_group: int
+    # GMM1 M-tile height (32, 64, 96, or 128); g = gemm1_tile_m // block_m
+    # physically adjacent block_m-row arena tiles form one m_block.
+    gemm1_tile_m: int
     # Precompute placement at the destination. Send counts over the rail first;
     # only topk_ids are needed, so this can start immediately. Each destination
     # stores row bases for (source rank, local expert) in its arena. Intra-node
@@ -279,7 +322,7 @@ class Stage1ArenaLayout:
         # so round each expert's map slots up to a multiple of tile_group to prevent
         # the last group from overwriting the next expert's slots.
         n = (self.route_capacity + self.block_m - 1) // self.block_m
-        g = self.tile_group
+        g = self.gemm1_tile_m // self.block_m
         return ((n + g - 1) // g) * g
 
     @property
@@ -287,9 +330,10 @@ class Stage1ArenaLayout:
         # Splitting route_capacity rows over E_local experts introduces at most
         # E_local-1 additional partially occupied tiles.  Keep one extra tile
         # as the existing conservative bound does.
+        g = self.gemm1_tile_m // self.block_m
         return (
             self.route_capacity + self.block_m - 1
-        ) // self.block_m + self.source_nodes * self.local_experts * self.tile_group
+        ) // self.block_m + self.source_nodes * self.local_experts * g
 
     @property
     def max_route_rows(self) -> int:
@@ -326,7 +370,7 @@ class Stage1ArenaLayout:
         max_recv_routes_per_rank: int | None = None,
         block_m: int = 32,
         block_n: int = 256,
-        tile_group: int = 1,
+        gemm1_tile_m: int = 32,
         parity_depth: int = 2,
         num_qp: int = 4,
         embed_stage2_bytes: int = 0,
@@ -346,7 +390,7 @@ class Stage1ArenaLayout:
         max_routes_per_token_per_rank = topk
         block_m = int(block_m)
         block_n = int(block_n)
-        tile_group = int(tile_group)
+        gemm1_tile_m = int(gemm1_tile_m)
         parity_depth = int(parity_depth)
         num_qp = int(num_qp)
         if hidden < 1024 or hidden % 512:
@@ -370,12 +414,6 @@ class Stage1ArenaLayout:
         )
         if not 1 <= topk <= 16:
             raise ValueError("topk must be in [1, 16] for the rank-slot ABI")
-        if tile_group not in (1, 2, 3, 4):
-            raise ValueError("tile_group must be 1, 2, 3 or 4")
-        if tile_group == 3 and (activation_dtype != "fp8" or block_m != 32):
-            raise ValueError(
-                "tile_group=3 requires FP8 activation and BM32 arena tiles"
-            )
         if (block_n, parity_depth, num_qp) != (256, 2, 4) or block_m not in (
             32,
             64,
@@ -385,6 +423,15 @@ class Stage1ArenaLayout:
                 "the current fused implementation requires "
                 "block_m in (32, 64, 128), block_n=256, "
                 "parity_depth=2 and num_qp=4"
+            )
+        if gemm1_tile_m not in (32, 64, 96, 128) or gemm1_tile_m % block_m:
+            raise ValueError(
+                "gemm1_tile_m must be 32, 64, 96 or 128 and divisible by block_m"
+            )
+        _tg = gemm1_tile_m // block_m
+        if gemm1_tile_m == 96 and (activation_dtype != "fp8" or block_m != 32):
+            raise ValueError(
+                "gemm1_tile_m=96 requires FP8 activation and BM32 arena tiles"
             )
         if not 1 <= max_tokens <= MAX_FUSED_TOKENS_PER_RANK:
             raise ValueError(
@@ -410,11 +457,9 @@ class Stage1ArenaLayout:
         route_capacity = max_recv_routes_per_rank
         input_capacity = min(source_capacity, route_capacity)
         _base_tiles = (route_capacity + block_m - 1) // block_m
-        max_route_tiles = _base_tiles + source_nodes * local_experts * tile_group
+        max_route_tiles = _base_tiles + source_nodes * local_experts * _tg
         max_route_rows = max_route_tiles * block_m
-        max_tiles_per_expert = (
-            (_base_tiles + tile_group - 1) // tile_group
-        ) * tile_group
+        max_tiles_per_expert = ((_base_tiles + _tg - 1) // _tg) * _tg
         # Grouped payload writers use a 64-bit per-row base. GEMM1 selects
         # 64-bit global loads when the whole input exceeds signed-i32 offsets.
         # Scale and output indexing below still need the signed-i32 guard.
@@ -423,7 +468,7 @@ class Stage1ArenaLayout:
         # still indexes in i32.
         signed_i32_payloads = {
             "grouped_input_scale": input_capacity * (hidden // 32),
-            "h1_output_q (one m-block)": block_m * tile_group * (inter // a_pack),
+            "h1_output_q (one m-block)": gemm1_tile_m * (inter // a_pack),
             "h1_output_scale": max_route_rows * (inter // 32),
         }
         oversized_payloads = {
@@ -560,6 +605,22 @@ class Stage1ArenaLayout:
             ("tile_row_input", (parity_depth, max_route_rows), torch.int32, 64),
             ("tile_row_source", (parity_depth, max_route_rows), torch.int32, 64),
             ("tile_row_weight", (parity_depth, max_route_rows), torch.float32, 64),
+            # Remote order (no-split): GEMM1 sorts each tile group's rows, remote-source
+            # rows first, and writes the group's sorted source / weight here for GEMM2.
+            # GEMM2 reads a group while the next one is still being written: no 128B
+            # cache line may span two groups (32-row tiles are 128B, so align the base).
+            (
+                "tile_row_source_sorted",
+                (parity_depth, max_route_rows),
+                torch.int32,
+                256,
+            ),
+            (
+                "tile_row_weight_sorted",
+                (parity_depth, max_route_rows),
+                torch.float32,
+                256,
+            ),
             (
                 "grouped_input_q",
                 (parity_depth, input_capacity, hidden // a_pack),
@@ -589,7 +650,7 @@ class Stage1ArenaLayout:
             # Eight independent consumer heads occupy separate cache lines.
             ("h1_queue_eos", (parity_depth,), torch.int64, 64),
             # Persistent launch state is intentionally not parity indexed.
-            ("entry_count", (1,), torch.int64, 64),
+            ("entry_count", (ENTRY_SLOTS,), torch.int64, 64),
             ("epoch_gate", (1,), torch.int64, 64),
             ("error_count", (1,), torch.int32, 64),
             # GEMM2 reads expert-major IDs and maps them to physical activation
@@ -603,14 +664,14 @@ class Stage1ArenaLayout:
             ("gmm1_job_head", (parity_depth, 32), torch.int32, 64),
         ]
 
-        if tile_group > 1:
+        if _tg > 1:
             # GMM1 uses groups as m_blocks, so expert-major destinations must also use groups.
             # Append this only when enabled, preserving the default arena offsets byte for byte.
             for _gname in ("tile_expert_group",):
                 specs.append(
                     (
                         _gname,
-                        (parity_depth, max_route_tiles // tile_group + 1),
+                        (parity_depth, max_route_tiles // _tg + 1),
                         torch.int32,
                         64,
                     )
@@ -622,13 +683,14 @@ class Stage1ArenaLayout:
         specs.append(
             (
                 "h1_grp_sync",
-                (parity_depth, 2 * (max_route_tiles // tile_group + 1)),
+                (parity_depth, 2 * (max_route_tiles // _tg + 1)),
                 torch.int32,
                 64,
             )
         )
-        # Single fused kernel: per XCD, the generation whose Stage2 hand-off
-        # already invalidated that XCD's L2 (one buffer_inv per XCD, not per CTA).
+        # Single fused kernel: per XCD, 2*generation once a Stage2 hand-off CTA
+        # claimed that XCD's L2 invalidate, 2*generation+1 once it completed
+        # (one buffer_inv per XCD, not per CTA).
         specs.append(("xcd_l2_inv", (8,), torch.int32, 64))
 
         # Split-path GMM1 ready queue: (generation << 32) | physical group ID.
@@ -637,7 +699,7 @@ class Stage1ArenaLayout:
         specs.append(
             (
                 "gmm1_ready_q",
-                (parity_depth, max_route_tiles // tile_group + 1),
+                (parity_depth, max_route_tiles // _tg + 1),
                 torch.int64,
                 64,
             )
@@ -673,25 +735,7 @@ class Stage1ArenaLayout:
             )
         specs = _head + _tail
 
-        offset = 0
-        regions: list[ArenaRegion] = []
-        for name, shape, dtype, alignment in specs:
-            offset = _align_up(offset, alignment)
-            numel = 1
-            for dim in shape:
-                numel *= int(dim)
-            nbytes = numel * torch.empty((), dtype=dtype).element_size()
-            regions.append(
-                ArenaRegion(
-                    name=name,
-                    offset=offset,
-                    nbytes=nbytes,
-                    alignment=alignment,
-                    shape=tuple(int(v) for v in shape),
-                    dtype=dtype,
-                )
-            )
-            offset += nbytes
+        regions, total_bytes = _layout_regions(specs)
 
         return cls(
             hidden=hidden,
@@ -707,28 +751,11 @@ class Stage1ArenaLayout:
             block_n=block_n,
             parity_depth=parity_depth,
             num_qp=num_qp,
-            tile_group=tile_group,
-            regions=tuple(regions),
-            total_bytes=_align_up(offset, 4096),
+            gemm1_tile_m=gemm1_tile_m,
+            regions=regions,
+            total_bytes=total_bytes,
             activation_dtype=activation_dtype,
         )
-
-    def region(self, name: str) -> ArenaRegion:
-        for item in self.regions:
-            if item.name == name:
-                return item
-        raise KeyError(name)
-
-    def offset(self, name: str, *, parity: int | None = None) -> int:
-        item = self.region(name)
-        offset = item.offset
-        if parity is not None:
-            if not 0 <= int(parity) < self.parity_depth:
-                raise ValueError("parity is outside parity_depth")
-            if not item.shape or item.shape[0] != self.parity_depth:
-                raise ValueError(f"{name} is not parity indexed")
-            offset += int(parity) * (item.nbytes // self.parity_depth)
-        return offset
 
 
 @dataclass(frozen=True)
@@ -793,7 +820,7 @@ class Stage2NodePartialWire:
 
 
 @dataclass(frozen=True)
-class Stage2ArenaLayout:
+class Stage2ArenaLayout(_ArenaLookup):
     """Registered-window layout used by one EP rank.
 
     ``source_nodes`` is two for the MI355 EP16 deployment.  On local rank ``l``
@@ -1008,25 +1035,7 @@ class Stage2ArenaLayout:
             sp for sp in specs if sp[0] not in STAGE2_RAIL_REGIONS
         ]
 
-        offset = 0
-        regions: list[ArenaRegion] = []
-        for name, shape, dtype, alignment in specs:
-            offset = _align_up(offset, alignment)
-            numel = 1
-            for dim in shape:
-                numel *= int(dim)
-            nbytes = numel * torch.empty((), dtype=dtype).element_size()
-            regions.append(
-                ArenaRegion(
-                    name=name,
-                    offset=offset,
-                    nbytes=nbytes,
-                    alignment=alignment,
-                    shape=tuple(int(v) for v in shape),
-                    dtype=dtype,
-                )
-            )
-            offset += nbytes
+        regions, total_bytes = _layout_regions(specs)
 
         return cls(
             hidden=int(hidden),
@@ -1039,26 +1048,9 @@ class Stage2ArenaLayout:
             parity_depth=int(parity_depth),
             num_qp=int(num_qp),
             records_per_group=int(records_per_group),
-            regions=tuple(regions),
-            total_bytes=_align_up(offset, 4096),
+            regions=regions,
+            total_bytes=total_bytes,
         )
-
-    def region(self, name: str) -> ArenaRegion:
-        for item in self.regions:
-            if item.name == name:
-                return item
-        raise KeyError(name)
-
-    def offset(self, name: str, *, parity: int | None = None) -> int:
-        item = self.region(name)
-        off = item.offset
-        if parity is not None:
-            if not 0 <= int(parity) < self.parity_depth:
-                raise ValueError("parity is outside parity_depth")
-            if not item.shape or item.shape[0] != self.parity_depth:
-                raise ValueError(f"{name} is not parity indexed")
-            off += int(parity) * (item.nbytes // self.parity_depth)
-        return off
 
 
 # Former names of ArenaRegion.
