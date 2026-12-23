@@ -299,7 +299,8 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
     split groups; sequences above 32 partitions take the LDS branch and match
     a float64 reference. Slots past the live tasks hold NaN. gfx950 splits only
     dual-mode CTAs (bounds above 64), and its single 32-partition dual rung
-    must match the register-only ladder bit for bit. On gfx1250 the same
+    must match the register-only ladder bit for bit. So must a row split over
+    two CTAs by head dims match the same groups in one CTA. On gfx1250 the same
     kernels with the MXFP8 output store the same rows and their group-32 quant.
     """
     arch = get_gfx_runtime()
@@ -343,7 +344,7 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
     def pairs_for(partitions):
         return head_size % 128 == 0 if partitions > 32 else head_size in (128, 256)
 
-    def run(partitions, groups, mxfp8=None):
+    def run(partitions, groups, mxfp8=None, dim_splits=1):
         pairs = pairs_for(partitions)
         compiled = compile_pa_decode_ps_reduce(
             architecture=arch,
@@ -356,6 +357,7 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
             query_group_size=rows,
             pairs=pairs,
             parallel_groups=groups,
+            dim_splits=dim_splits,
             **({"quant_dtype": "mxfp8"} if mxfp8 else {}),
         )
         out = torch.full(
@@ -427,6 +429,15 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
                 assert torch.equal(
                     ladder[small].view(torch.int16), rung[small].view(torch.int16)
                 ), f"gfx950 dual rung split={split} differs from the ladder"
+        waves = head_size // (2 if pairs_for(256) else 1) // wave
+        for partitions, split in ((128, 1), (128, 8), (256, 4), (256, 8)):
+            if waves % 2 or not fits(partitions, split):
+                continue
+            bounded = [seq for seq, c in enumerate(counts) if c <= partitions]
+            whole, halves = run(partitions, split), run(partitions, split, dim_splits=2)
+            assert torch.equal(
+                whole[bounded].view(torch.int16), halves[bounded].view(torch.int16)
+            ), f"dim_splits partitions={partitions} split={split}"
     for partitions, split in ((32, 4), (24, 4), (32, 2), (64, 16), (256, 4), (256, 16)):
         if not fits(partitions, split) or (arch == "gfx950" and partitions <= 64):
             continue
@@ -507,6 +518,8 @@ _NHD_CONFIG = {
         ({"query_group_size": 16}, 2),
         ({"query_group_size": 32}, 1),
         ({"query_group_size": 33}, 0),
+        ({"block_size": 1}, 4),
+        ({"block_size": 1, "head_dim": 128}, 0),
         ({"block_size": 16}, 0),
         ({"block_size": 128}, 0),
         ({"head_dim": 128}, 0),
@@ -518,6 +531,8 @@ _NHD_CONFIG = {
         "gqa16",
         "gqa32",
         "gqa33",
+        "page1",
+        "page1-head128",
         "page16",
         "page128",
         "head128",
@@ -526,7 +541,7 @@ _NHD_CONFIG = {
     ],
 )
 def test_pa_decode_nhd_max_query_length(overrides, gfx950_max, device):
-    """NHD runs gfx950 FP8 head 256 page 64 with at most 32 query rows."""
+    """NHD runs gfx950 FP8 head 256 page 1/64 with at most 32 query rows."""
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
     expected = gfx950_max if get_gfx_runtime() == "gfx950" else 0
     config = {**_NHD_CONFIG, **overrides}
@@ -539,6 +554,7 @@ def test_pa_decode_nhd_max_query_length(overrides, gfx950_max, device):
         ({}, True),
         ({"query_length": 1}, True),
         ({"sliding_window": 4096}, False),
+        ({"block_size": 1}, True),
         ({"block_size": 16}, False),
         ({"head_dim": 128}, False),
         ({"query_group_size": 16}, False),
@@ -546,7 +562,7 @@ def test_pa_decode_nhd_max_query_length(overrides, gfx950_max, device):
     ],
 )
 def test_pa_decode_default_workgroup_budget(overrides, one_cta_per_cu, device):
-    """Dense page-64 head-256 FP8 pipe shapes get one CTA per CU, else two."""
+    """Dense page-1/64 head-256 FP8 pipe shapes get one CTA per CU, else two."""
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
     config = {**_NHD_CONFIG, "query_length": 4, **overrides}
     num_cu = torch.cuda.get_device_properties(device).multi_processor_count
@@ -556,16 +572,18 @@ def test_pa_decode_default_workgroup_budget(overrides, one_cta_per_cu, device):
 
 
 @pytest.mark.parametrize(
-    "shape", ["page64", "nhd", "page16", "window", "head128", "rows64"]
+    "shape", ["page64", "nhd", "nhd-page1", "page16", "window", "head128", "rows64"]
 )
 def test_prepare_pa_decode_plan_default_budget(shape, device, tmp_path, monkeypatch):
-    """A cache miss plans dense page-64 head-256 pipe shapes at the CU count."""
+    """A cache miss plans dense page-1/64 head-256 pipe shapes at the CU count."""
     from aiter.ops.flydsl.pa_decode_tuning import prepare_pa_decode_plan
 
     monkeypatch.delenv("FLYDSL_AUTOTUNE", raising=False)
     arch = get_gfx_runtime()
     fp8 = dtypes.fp8
-    page = 16 if shape == "page16" else 64
+    page = {"page16": 16, "nhd-page1": 1}.get(shape, 64)
+    if shape == "nhd-page1" and arch != "gfx950":
+        pytest.skip("page 1 is gfx950 only")
     dim = 128 if shape == "head128" else 256
     group = 16 if shape == "rows64" else 8
     batch, query_length, hkv = 4, 4, 1
@@ -574,7 +592,7 @@ def test_prepare_pa_decode_plan_default_budget(shape, device, tmp_path, monkeypa
     query = torch.zeros(
         batch * query_length, hkv * group, dim, dtype=torch.bfloat16, device=device
     )
-    if shape == "nhd":
+    if shape.startswith("nhd"):
         kv = torch.zeros(pages, page, hkv, 2, dim, dtype=fp8, device=device)
         key_cache, value_cache = kv[:, :, :, 0], kv[:, :, :, 1]
     else:
@@ -599,7 +617,7 @@ def test_prepare_pa_decode_plan_default_budget(shape, device, tmp_path, monkeypa
         config_dir=tmp_path,
     )
     num_cu = torch.cuda.get_device_properties(device).multi_processor_count
-    one_cta_per_cu = arch == "gfx950" and shape in ("page64", "nhd")
+    one_cta_per_cu = arch == "gfx950" and shape in ("page64", "nhd", "nhd-page1")
     assert plan.capacity == (num_cu if one_cta_per_cu else 2 * num_cu)
 
 
@@ -2161,6 +2179,164 @@ _PIPE_CASES = [
             "budget": 1,
         },
     ),
+    # Page 1: every block-table entry is one token's pool row.
+    (
+        "nhd-d256-page1-q4",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "query_length": 4,
+            "lengths": (0, 1, 3, 65, 257, 2049),
+            "max_partitions": 4,
+            "pattern": "one_hot_token",
+            "nhd_bufs": 2,
+        },
+    ),
+    (
+        "nhd-d256-page1-q4-per-token",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "scale_mode": "per-token",
+            "query_length": 4,
+            "lengths": (0, 1, 65, 257, 2049),
+            "max_partitions": 4,
+            "pattern": "varied",
+            "nhd_bufs": 2,
+        },
+    ),
+    (
+        "nhd-d256-page1-q4-noncausal-window3",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "causal": False,
+            "query_length": 4,
+            "window": 3,
+            "lengths": (0, 1, 3, 5, 65, 66, 257, 2049),
+            "max_partitions": 8,
+            "pattern": "one_hot_token",
+        },
+    ),
+    (
+        "nhd-d256-page1-q4-w257-per-token",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "scale_mode": "per-token",
+            "query_length": 4,
+            "window": 257,
+            "lengths": (0, 1, 258, 1027, 8258),
+            "max_partitions": 8,
+            "pattern": "varied",
+        },
+    ),
+    # One task a sequence: the loop runs zero, one and several tiles before the
+    # peeled last one, which holds a full tile or fewer tokens than the oldest
+    # query row lags, so the tile before it masks too. 24 rows pad an M-tile.
+    *[
+        (
+            f"nhd-d256-page1-q{ql}-peel-{scale_mode}",
+            {
+                **_NHD_BASE,
+                "block_size": 1,
+                "scale_mode": scale_mode,
+                "query_length": ql,
+                "lengths": (0, 1, 256, 257, 512, 514, 1281),
+                "max_partitions": 1,
+                "budget": 1,
+                "pattern": "varied" if scale_mode == "per-token" else "one_hot_token",
+                "nhd_bufs": 2,
+            },
+        )
+        for ql in (1, 3, 4)
+        for scale_mode in ("per-tensor", "per-token")
+    ],
+    # A task of many tiles stages each tile's ids while an earlier one runs.
+    (
+        "nhd-d256-page1-long-task-q2",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "query_length": 2,
+            "lengths": (0, 1, 65, 257, 8193),
+            "max_partitions": 1,
+            "budget": 1,
+            "table_width": 20000,
+            "max_context": None,
+            "nhd_bufs": 2,
+        },
+    ),
+    # Staged ids do not depend on the bound, so one below the real context works.
+    *(
+        (
+            f"nhd-d256-page1-per-token-short-bound{bound}",
+            {
+                **_NHD_BASE,
+                "block_size": 1,
+                "scale_mode": "per-token",
+                "lengths": (16 * 1024 + 5,),
+                "max_partitions": 1,
+                "max_context": bound,
+                "budget": 1,
+                "pattern": "varied",
+            },
+        )
+        for bound in (512, 2048)
+    ),
+    # 520 CTAs. One V buffer, taken when a task's bound is past 4096 ids, looks up
+    # a tile's V ids inside that tile, two buffers one tile earlier: the next ids
+    # must replace them after that. One tile of staged ids must not select one
+    # buffer at 4096 ids.
+    *(
+        (
+            f"nhd-d256-page1-long-task-{bufs}-buffer-{scale_mode}",
+            {
+                **_NHD_BASE,
+                "block_size": 1,
+                "scale_mode": scale_mode,
+                "kv_heads": 4,
+                "lengths": (2049, 1025, longest, 1300, 3000) * 26,
+                "max_partitions": 1,
+                "pattern": "varied",
+                "nhd_bufs": bufs,
+            },
+        )
+        for bufs, longest in ((1, 4097), (2, 4096))
+        for scale_mode in ("per-tensor", "per-token")
+    ),
+    # 2**21 + 1 rows of three head-major KV heads pass 2**31 bytes; over 512 CTAs
+    # select one V buffer.
+    (
+        "nhd-d256-page1-hkv3-head-major-wide",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "kv_heads": 3,
+            "nhd_order": "head",
+            "pool_blocks": 2**21 + 1,
+            "wide": True,
+            "nhd_bufs": 1,
+            "lengths": (1, 65, 32600),
+            "max_partitions": 64,
+        },
+    ),
+    # The same pool in 72 CTAs of up to 16 tiles: two V buffers, so whole K rows,
+    # by LDS DMA for a task's first tile and through registers for the others.
+    (
+        "nhd-d256-page1-hkv3-head-major-wide-two-buffers",
+        {
+            **_NHD_BASE,
+            "block_size": 1,
+            "kv_heads": 3,
+            "nhd_order": "head",
+            "pool_blocks": 2**21 + 1,
+            "wide": True,
+            "nhd_bufs": 2,
+            "lengths": (1, 65, 32600),
+            "max_partitions": 8,
+        },
+    ),
 ]
 # MXFP4 K/V on gfx950/gfx1250: head_dim 128, page 128, one query token a row, an
 # e4m3 or a bf16 query. Plan-free runs one task per row; unequal 32-element blocks
@@ -2735,6 +2911,20 @@ _SELECT_INVALID_CASES = [
 def _check_output(output, reference, tol=5e-3):
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output.float(), reference, atol=tol, rtol=tol)
+
+
+def _check_err_ok(output, twin, reference, tol=5e-3):
+    """``output`` is finite and misses the fp32 reference no more often than ``twin``.
+
+    ``twin`` decodes the same tokens another way. FP8 P cannot match the reference
+    on contexts of a few tokens, so there the bound is what the twin misses.
+    """
+
+    def misses(out):
+        return (~torch.isclose(out.float(), reference, rtol=tol, atol=tol)).sum()
+
+    assert torch.isfinite(output).all()
+    assert misses(output) <= misses(twin)
 
 
 # gfx1250 MXFP4 runs PV in FP8 with an E4M3 P (3 mantissa bits), as the FP8 KV
@@ -3594,7 +3784,7 @@ def _run_pa_decode_case(case, device, monkeypatch):
 
 @pytest.mark.parametrize("variant", ["arch", "bf16", "mtp", "page16", "page128"])
 def test_pa_decode_nhd_rejected(variant, device, monkeypatch):
-    """NHD requires gfx950 FP8 page 64 and at most 32 query rows."""
+    """NHD requires gfx950 FP8 page 1/64 and at most 32 query rows."""
     arch = get_gfx_runtime()
     if (variant == "arch") == (arch == "gfx950"):
         pytest.skip(f"{variant} is not a rejected NHD variant on {arch}")
@@ -3909,6 +4099,692 @@ def test_pa_decode_unowned_kv_rows(
     assert torch.equal(poisoned, clean)
     if fill == "nan":
         assert torch.equal(run("zero", mask_unowned_kv=False), clean)
+
+
+@pytest.mark.parametrize("scale_mode", ["per-tensor", "per-token"])
+@pytest.mark.parametrize(
+    "query_length, batch, max_partitions, pages, window, kv_heads, sinks, splits",
+    [
+        pytest.param(1, 6, 4, 33, 0, 2, False, (1, 2), id="q1"),
+        # One task a row: up to nine tiles, whose ids are staged one by one.
+        pytest.param(1, 6, 1, 33, 0, 2, False, (1, 2), id="q1-long-task"),
+        # Two CTAs a CU and over 4096 tokens a row select one V buffer, fewer CTAs two.
+        pytest.param(1, 256, 1, 65, 0, 2, False, (1, 1), id="q1-long-task-one-buffer"),
+        pytest.param(
+            1, 130, 1, 65, 0, 2, False, (1, 1), id="q1-long-task-past-the-cus"
+        ),
+        # 260 one-tile tasks on more CTAs than CUs, still with two V buffers.
+        pytest.param(1, 130, 4, 33, 1, 2, False, (1, 1), id="q1-window-past-the-cus"),
+        # A window of at most four tiles gives every tile its own task.
+        pytest.param(1, 6, 4, 33, 257, 2, False, (1, 2), id="q1-window"),
+        # ``splits`` counts the CTAs of a task over query rows and over head dims.
+        # Both use CUs the tasks leave idle. One KV head launches the slots its
+        # tasks can fill, two keep every slot.
+        pytest.param(1, 3, 32, 33, 0, 1, False, (1, 4), id="q1-one-head"),
+        pytest.param(1, 6, 32, 33, 0, 1, True, (1, 2), id="q1-one-head-sinks"),
+        pytest.param(1, 6, 1, 33, 0, 1, False, (1, 4), id="q1-one-head-long-task"),
+        pytest.param(1, 6, 32, 33, 257, 1, False, (1, 4), id="q1-one-head-window"),
+        # 24 query rows stay in one CTA of two M-tiles.
+        pytest.param(3, 3, 32, 33, 0, 1, False, (1, 4), id="q3-one-head"),
+        # Two KV heads of two query splits keep every slot of four grid rows.
+        pytest.param(4, 6, 4, 33, 0, 2, False, (2, 1), id="q4"),
+        pytest.param(4, 6, 1, 33, 0, 2, False, (2, 1), id="q4-long-task"),
+        pytest.param(4, 6, 4, 33, 257, 2, False, (2, 1), id="q4-window"),
+        pytest.param(4, 6, 32, 33, 0, 1, False, (2, 2), id="q4-one-head"),
+        pytest.param(4, 6, 32, 33, 0, 1, True, (2, 2), id="q4-one-head-sinks"),
+        pytest.param(4, 6, 32, 33, 257, 1, False, (2, 4), id="q4-one-head-window"),
+        pytest.param(4, 6, 1, 33, 0, 1, False, (2, 4), id="q4-one-head-long-task"),
+        # Past nine tiles a task's partials leave without device scope.
+        pytest.param(1, 6, 1, 65, 0, 1, False, (1, 4), id="q1-unscoped-long-task"),
+        pytest.param(4, 6, 1, 65, 0, 2, False, (2, 1), id="q4-unscoped-long-task"),
+        pytest.param(3, 6, 1, 65, 0, 2, False, (1, 2), id="q3-unscoped-long-task"),
+        pytest.param(2, 6, 32, 33, 0, 1, False, (2, 2), id="q2-one-head"),
+        pytest.param(2, 6, 32, 33, 257, 1, True, (2, 4), id="q2-one-head-window-sinks"),
+        # Bounds above 64 partitions: the reducer splits the head dims of up to 32
+        # rows over two CTAs. The lengths take both of its branches.
+        pytest.param(1, 2, 128, 260, 0, 1, False, (1, 1), id="q1-long"),
+        pytest.param(1, 2, 128, 260, 0, 1, True, (1, 1), id="q1-long-sinks"),
+        pytest.param(1, 1, 128, 260, 0, 2, False, (1, 1), id="q1-long-two-heads"),
+        pytest.param(4, 2, 128, 260, 0, 1, False, (1, 1), id="q4-long-busy-reduce"),
+        # Too many tasks to split: both M-tiles stay in one CTA.
+        pytest.param(4, 20, 4, 33, 0, 2, False, (1, 1), id="q4-busy"),
+        pytest.param(4, 70, 1, 33, 0, 2, False, (1, 1), id="q4-busy-long-task"),
+        # The second M-tile holds 8 rows and padding.
+        pytest.param(3, 70, 1, 33, 0, 2, False, (1, 1), id="q3-busy-long-task"),
+        pytest.param(4, 30, 32, 33, 257, 2, False, (1, 1), id="q4-busy-window"),
+        # The last tile stores its partials pair by pair, here with a second M-tile
+        # that the query rows fill by half.
+        pytest.param(3, 20, 4, 33, 0, 2, False, (1, 1), id="q3-busy"),
+        pytest.param(3, 30, 32, 33, 257, 2, False, (1, 1), id="q3-busy-window"),
+    ],
+)
+@pytest.mark.parametrize("wide", [False, True], ids=["i32", "i64"])
+def test_pa_decode_page1_token_pool(
+    query_length,
+    batch,
+    max_partitions,
+    pages,
+    window,
+    kv_heads,
+    sinks,
+    splits,
+    scale_mode,
+    wide,
+    device,
+    monkeypatch,
+):
+    """Page 1 reads a token pool, K and V [tokens, KV heads, 256], in any row order.
+
+    The output misses the fp32 reference no more often than a page-64 decode of the
+    same tokens. Row 0 is padding and holds NaN: neither a masked tail nor an empty
+    sequence may let it reach the output. NHD and packed views name the same
+    bytes, K and V rows may lie at different strides, and a captured
+    refresh-and-decode step follows new lengths and rows. ``i64`` takes the row
+    offsets of a pool past 2 GiB. The page-64 tile runs a task in one CTA, so it
+    also checks the splits.
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("page-1 pa_decode is gfx950 only")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    if wide:
+        monkeypatch.setattr(pa, "_view_span", lambda view: 2**31)
+    torch.manual_seed(0)
+    group, dim = (8 if query_length != 2 else 16), 256
+    compile_tile, run_compiled = pa.compile_pa_decode_tile, pa._run_compiled
+    compile_reduce = pa.compile_pa_decode_ps_reduce
+    tiles, grids, reduce_splits, pages_run = {}, {}, {}, []
+
+    def spy_tile(**kwargs):
+        compiled = compile_tile(**kwargs)
+        splits = (compiled["query_splits"], compiled["dim_splits"])
+        tiles[compiled["launch"]] = (kwargs["block_size"], splits)
+        return compiled
+
+    def spy_launch(launch, *args, **kwargs):
+        if launch in tiles:
+            # The launch's last two arguments: plan slots, stream.
+            grids[tiles[launch][0]] = (tiles[launch][1], args[-2])
+            pages_run.append(tiles[launch][0])
+        return run_compiled(launch, *args, **kwargs)
+
+    def spy_reduce(**kwargs):
+        reduce_splits[pages_run[-1]] = kwargs["dim_splits"]  # It follows its tile.
+        return compile_reduce(**kwargs)
+
+    monkeypatch.setattr(pa, "compile_pa_decode_tile", spy_tile)
+    monkeypatch.setattr(pa, "_run_compiled", spy_launch)
+    monkeypatch.setattr(pa, "compile_pa_decode_ps_reduce", spy_reduce)
+    sink = None
+    if sinks:
+        sink = torch.linspace(-3, 3, kv_heads * group, device=device)
+        sink[0] = float("-inf")
+    width = pages * 64
+    tokens = batch * width
+    query = torch.empty(
+        (batch * query_length, kv_heads * group, dim),
+        dtype=torch.bfloat16,
+        device=device,
+    ).uniform_(-0.5, 0.5)
+    quantize = pertoken_quant if scale_mode == "per-token" else per_tensor_quant
+    per_token = scale_mode == "per-token"
+    nan = float("nan")
+    rows, row_scales, paged, paged_scales, pools, scales = [], [], [], [], [], []
+    for _ in range(2):
+        # Token magnitudes spanning a decade make a wrong scale index visible.
+        data = torch.empty((tokens, kv_heads, dim), device=device).uniform_(-0.5, 0.5)
+        data *= torch.logspace(-1, 0, 7, device=device)[
+            torch.arange(tokens, device=device) % 7
+        ].view(-1, 1, 1)
+        data, scale = quantize(data.to(torch.bfloat16), quant_dtype=dtypes.fp8)
+        rows.append(data)
+        row_scales.append(scale)
+        paged.append(data.view(batch * pages, 64, kv_heads, dim))
+        paged_scales.append(
+            scale.view(batch * pages, 64, kv_heads, 1).transpose(1, 2).contiguous()
+            if per_token
+            else scale
+        )
+        pools.append(
+            torch.full((tokens + 1, kv_heads, dim), nan, device=device).to(dtypes.fp8)
+        )
+        scales.append(
+            torch.full((tokens + 1, kv_heads, 1, 1), nan, device=device)
+            if per_token
+            else scale
+        )
+    # Page 1 masks a score by a limit, which the row scale multiplies. A zero query
+    # row has scale 0. The newest query of a one-token sequence scores its only
+    # token -5e4 here, which must not pass for a masked score.
+    query[::5] = 0
+    one_token = torch.arange(1, batch, 6, device=device)
+    keys = rows[0].float() * (
+        row_scales[0].view(tokens, kv_heads, 1) if per_token else row_scales[0]
+    )
+    keys = keys.view(batch, width, kv_heads, dim)[one_token, 0]
+    keys = -5.5e5 * keys / keys.square().sum(-1, keepdim=True)
+    query[one_token * query_length + query_length - 1] = keys.repeat_interleave(
+        group, dim=1
+    ).to(query.dtype)
+    table = torch.empty((batch, width), dtype=torch.int32, device=device)
+    paged_table = torch.arange(batch * pages, dtype=torch.int32, device=device).view(
+        batch, pages
+    )
+
+    def scatter():
+        order = torch.randperm(tokens, device=device) + 1
+        table.copy_(order.view(batch, width))
+        # A lookup past the context would find the padding row.
+        table[torch.arange(width, device=device) >= context[:, None]] = 0
+        for pool, scale, data, row_scale in zip(pools, scales, rows, row_scales):
+            pool[order] = data
+            if per_token:
+                scale[order] = row_scale.view(tokens, kv_heads, 1, 1)
+
+    def lengths_of(*lengths):
+        repeated = (lengths * batch)[:batch]
+        return torch.tensor(repeated, dtype=torch.int32, device=device)
+
+    context = lengths_of(0, 1, 255, 257, 1027, 2049)
+    scatter()
+    plan_options = {
+        "max_partitions": max_partitions,
+        "query_length": query_length,
+        "sliding_window": window,
+    }
+    plan = pa.plan_pa_decode(context, kv_heads, **plan_options)
+    nhd = [pool.unsqueeze(1) for pool in pools]
+    packed = [
+        pools[0].view(tokens + 1, kv_heads, dim // 16, 1, 16),
+        pools[1].unsqueeze(-1),
+    ]
+
+    def decode(output, caches, blocks, kv_scales, refresh=False):
+        if refresh:
+            pa.plan_pa_decode(context, kv_heads, plan=plan, **plan_options)
+        pa.pa_decode(
+            output,
+            query,
+            *caches,
+            context,
+            blocks,
+            dim**-0.5,
+            query_length,
+            sliding_window=window,
+            key_scale=kv_scales[0],
+            value_scale=kv_scales[1],
+            sinks=sink,
+            work_plan=plan,
+        )
+        return output
+
+    def fresh():
+        return torch.full_like(query, nan)
+
+    logical = [
+        data.view(batch * pages, 64, kv_heads, dim).transpose(1, 2).float() * scale
+        for data, scale in zip(rows, paged_scales)
+    ]
+
+    def reference():
+        return _reference(
+            query, *logical, paged_table, context, query_length, window, sink
+        )
+
+    twin = decode(fresh(), paged, paged_table, paged_scales)
+    _check_output(twin, reference())
+    # Each V row of this pool also holds a head that the call leaves out.
+    spare = torch.full((tokens + 1, kv_heads + 1, dim), nan, device=device)
+    spare = spare.to(dtypes.fp8)
+    spare[:, :kv_heads] = pools[1]
+    spaced = [nhd[0], spare[:, :kv_heads].unsqueeze(1)]
+    for views in (nhd, packed, spaced):
+        _check_err_ok(decode(fresh(), views, table, scales), twin, reference())
+    num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+    if num_cus < 256:
+        splits = grids[1][0]  # A partitioned device splits fewer grids.
+    # One slot a task, in whole rounds of the XCDs; page 64 keeps the plan's grid.
+    slots = plan.capacity
+    if splits != (1, 1) and kv_heads == 1:
+        tasks = min(max_partitions, -(-width // 256))
+        if window:
+            tasks = min(tasks, (window + query_length - 2 + 255) // 256 + 1)
+        xcds = pa.get_num_xcds()
+        slots = min(slots, -(-batch * tasks // xcds) * xcds)
+    assert grids == {64: ((1, 1), plan.capacity), 1: (splits, slots)}
+    if reduce_splits:  # One-partition plans without sinks skip the reducer.
+        reduce_rows = batch * kv_heads * query_length * group
+        halves = (
+            min(max_partitions, -(-width // 256)) > 64 and 8 * reduce_rows <= num_cus
+        )
+        assert reduce_splits == {64: 1, 1: 2 if halves else 1}
+
+    output = fresh()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        decode(output, nhd, table, scales, refresh=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        decode(output, nhd, table, scales, refresh=True)
+    # The last lengths give every sequence all the tasks its bound allows.
+    for lengths in (
+        (width, 0, 3, 256, 1500, 12),
+        (7, 2048, 513, 0, 1, 700),
+        (width,),
+    ):
+        context.copy_(lengths_of(*lengths))
+        scatter()
+        output.fill_(nan)
+        graph.replay()
+        twin = decode(fresh(), paged, paged_table, paged_scales, refresh=True)
+        _check_err_ok(output, twin, reference())
+
+
+@pytest.mark.parametrize(
+    "overrides, splits",
+    [
+        pytest.param({}, (2, 1), id="fits"),
+        pytest.param({"max_context_length": 8193}, (1, 1), id="past-the-cus"),
+        pytest.param({"num_compute_units": 255}, (1, 1), id="fewer-cus"),
+        pytest.param(
+            {"query_length": 2, "query_group_size": 16}, (2, 1), id="q2-gqa16"
+        ),
+        pytest.param({"num_seqs": 1, "num_kv_heads": 4}, (2, 1), id="four-heads"),
+        # Split tasks of eight KV heads ran at 0.76-0.80x.
+        pytest.param(
+            {"num_seqs": 1, "num_kv_heads": 8, "max_context_length": 1024},
+            (1, 1),
+            id="eight-heads",
+        ),
+        pytest.param({"num_seqs": 32, "sliding_window": 257}, (2, 1), id="window"),
+        pytest.param({"sliding_window": 8193}, (1, 1), id="wide-window"),
+        # One 16-row M-tile, or an odd query length, splits over head dims only.
+        pytest.param({"query_length": 2}, (1, 2), id="one-m-tile"),
+        pytest.param(
+            {"query_length": 1, "query_group_size": 32}, (1, 2), id="q1-gqa32"
+        ),
+        pytest.param({"query_length": 3}, (1, 2), id="q3"),
+        pytest.param({"num_seqs": 1}, (2, 2), id="one-seq"),
+        pytest.param({"num_seqs": 1, "query_length": 1}, (1, 4), id="one-seq-q1"),
+        # Four dim splits stop at three quarters of the CUs, two at all of them.
+        pytest.param(
+            {"num_seqs": 1, "query_length": 1, "max_context_length": 12288},
+            (1, 4),
+            id="q1-192-ctas",
+        ),
+        pytest.param(
+            {"num_seqs": 1, "query_length": 1, "max_context_length": 12289},
+            (1, 2),
+            id="q1-past-192-ctas",
+        ),
+        # Several KV heads launch at most six rows of plan slots.
+        pytest.param(
+            {"num_seqs": 1, "num_kv_heads": 3, "query_length": 1},
+            (1, 2),
+            id="three-heads-q1",
+        ),
+        pytest.param(
+            {"num_seqs": 1, "num_kv_heads": 4, "query_length": 1},
+            (1, 1),
+            id="four-heads-q1",
+        ),
+        pytest.param({"num_seqs": 1, "num_kv_heads": 2}, (2, 1), id="two-heads"),
+        pytest.param(
+            {"num_seqs": 1, "num_kv_heads": 4, "max_context_length": 1024},
+            (2, 1),
+            id="four-heads-short",
+        ),
+        pytest.param({"block_size": 64}, (1, 1), id="page64"),
+        pytest.param({"max_context_length": None}, (1, 1), id="no-bound"),
+    ],
+)
+def test_pa_decode_page1_task_splits(monkeypatch, overrides, splits):
+    """Page 1 splits a task over query rows, then head dims, while the CTAs fit the CUs."""
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
+    options = {
+        "head_dim": 256,
+        "query_group_size": 8,
+        "block_size": 1,
+        "num_seqs": 4,
+        "num_kv_heads": 1,
+        "num_compute_units": 256,
+        "work_capacity": 256,
+        "num_partitions": 256,
+        "query_dtype": torch.bfloat16,
+        "kv_dtype": torch.float8_e4m3fn,
+        "query_length": 4,
+        "max_context_length": 8192,
+        "trans_v": False,
+        "trans_k": False,
+        **overrides,
+    }
+    key = traits.PaDecodeSchedule.select(**options).cache_key
+    assert (key.query_splits, key.dim_splits) == splits
+
+
+@pytest.mark.parametrize(
+    "overrides, buffers",
+    [
+        pytest.param({"num_seqs": 256}, 2, id="fits"),
+        pytest.param({"num_seqs": 257}, 2, id="past-the-cus"),
+        pytest.param({"num_seqs": 511}, 2, id="511-tasks"),
+        pytest.param({"num_seqs": 512}, 1, id="two-a-cu"),
+        pytest.param({"num_seqs": 511, "per_token_kv": True}, 2, id="per-token"),
+        pytest.param({"num_seqs": 512, "per_token_kv": True}, 1, id="per-token-512"),
+        pytest.param({"num_seqs": 128, "num_kv_heads": 4}, 1, id="four-heads"),
+        pytest.param({"num_seqs": 512, "query_length": 4}, 2, id="two-m-tiles"),
+        pytest.param({"num_seqs": 256, "num_compute_units": 128}, 1, id="fewer-cus"),
+        # A window of one token gives each sequence one single-tile task.
+        pytest.param({"num_seqs": 511, "sliding_window": 1}, 2, id="window"),
+        pytest.param(
+            {"num_seqs": 384, "sliding_window": 1, "per_token_kv": True},
+            2,
+            id="window-per-token",
+        ),
+        pytest.param(
+            {"num_seqs": 385, "sliding_window": 1, "per_token_kv": True},
+            1,
+            id="window-per-token-385",
+        ),
+        pytest.param({"num_seqs": 257, "block_size": 64}, 1, id="page64"),
+    ],
+)
+def test_pa_decode_page1_v_buffers(monkeypatch, overrides, buffers):
+    """Page 1 keeps two V buffers below two tasks a CU, page 64 up to one."""
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
+    options = {
+        "head_dim": 256,
+        "query_group_size": 8,
+        "block_size": 1,
+        "num_kv_heads": 1,
+        "num_compute_units": 256,
+        "num_partitions": 1,
+        "query_dtype": torch.bfloat16,
+        "kv_dtype": torch.float8_e4m3fn,
+        "query_length": 1,
+        "max_context_length": 8192,
+        "trans_v": False,
+        "trans_k": False,
+        **overrides,
+    }
+    options.setdefault("work_capacity", options["num_seqs"])
+    schedule = traits.PaDecodeSchedule.select(**options)
+    # ``create`` also asserts that the LDS layout fits a CU.
+    created = traits.PaDecodeTraits.create(schedule)
+    assert created.NHD_V_BUFS == buffers
+    assert created.PAGE1_K_ROWS == (options["block_size"] == 1 and buffers == 2)
+
+
+def test_pa_decode_page1_rejected(device, monkeypatch):
+    """Page-1 caches outside the gfx950 FP8 head-256 pipe fail before compiling."""
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    monkeypatch.setattr(
+        pa,
+        "compile_pa_decode_tile",
+        lambda **_: pytest.fail("rejected page-1 inputs reached kernel compilation"),
+    )
+    gfx950 = get_gfx_runtime() == "gfx950"
+    context = torch.ones(1, dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    plan = pa.plan_pa_decode(context, 1, max_partitions=1)
+
+    def run(dtype, dim, value_shape, error, match):
+        vector = 8 if dtype == torch.bfloat16 else 16
+        query = torch.zeros((1, 8, dim), dtype=torch.bfloat16, device=device)
+        with pytest.raises(error, match=match):
+            pa.pa_decode(
+                torch.empty_like(query),
+                query,
+                torch.zeros(
+                    (2, 1, dim // vector, 1, vector), dtype=dtype, device=device
+                ),
+                torch.zeros(value_shape, dtype=dtype, device=device),
+                context,
+                table,
+                dim**-0.5,
+                1,
+                work_plan=plan,
+            )
+
+    unsupported = (NotImplementedError, "NHD") if gfx950 else (ValueError, "block_size")
+    run(dtypes.fp8, 128, (2, 1, 128, 1), *unsupported)
+    run(torch.bfloat16, 256, (2, 1, 256, 1), *unsupported)
+    # A page of one token cannot hold transposed V.
+    run(
+        dtypes.fp8,
+        256,
+        (2, 1, 0, 256, 16),
+        ValueError,
+        "plain value_cache" if gfx950 else "block_size",
+    )
+
+
+def _page1_traits(monkeypatch, overrides):
+    """Schedule and traits of a gfx950 page-1 MTP4 grid with ``overrides``."""
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
+    options = {
+        "head_dim": 256,
+        "query_group_size": 8,
+        "block_size": 1,
+        "num_seqs": 4,
+        "num_kv_heads": 1,
+        "num_compute_units": 256,
+        "work_capacity": 256,
+        "num_partitions": 256,
+        "query_dtype": torch.bfloat16,
+        "kv_dtype": torch.float8_e4m3fn,
+        "query_length": 4,
+        "max_context_length": 8192,
+        "trans_v": False,
+        "trans_k": False,
+        **overrides,
+    }
+    schedule = traits.PaDecodeSchedule.select(**options)
+    return schedule, traits.PaDecodeTraits.create(schedule)
+
+
+@pytest.mark.parametrize(
+    "overrides, scoped",
+    [
+        pytest.param({}, True, id="one-tile"),
+        # 4 x 567 tiles over 252 spare tasks bound a task by nine tiles.
+        pytest.param({"max_context_length": 567 * 256}, True, id="b4-nine-tiles"),
+        pytest.param({"max_context_length": 567 * 256 + 1}, False, id="b4-ten-tiles"),
+        pytest.param(
+            {"query_length": 1, "max_context_length": 567 * 256}, True, id="b4-q1"
+        ),
+        # 32 sequences: seven tiles bound a task by one, 35 by five.
+        pytest.param(
+            {"num_seqs": 32, "query_length": 1, "max_context_length": 7 * 256},
+            True,
+            id="b32-q1-one-tile",
+        ),
+        pytest.param(
+            {"num_seqs": 32, "query_length": 1, "max_context_length": 7 * 256 + 1},
+            False,
+            id="b32-q1-two-tiles",
+        ),
+        pytest.param(
+            {"num_seqs": 32, "max_context_length": 35 * 256}, True, id="b32-five-tiles"
+        ),
+        pytest.param(
+            {"num_seqs": 32, "max_context_length": 35 * 256 + 1},
+            False,
+            id="b32-six-tiles",
+        ),
+        pytest.param(
+            {"num_seqs": 128, "max_context_length": 1024}, True, id="two-tasks-a-seq"
+        ),
+        pytest.param(
+            {"num_seqs": 129, "max_context_length": 1024}, False, id="under-two-tasks"
+        ),
+        pytest.param(
+            {"num_seqs": 32, "max_context_length": 131072, "sliding_window": 257},
+            True,
+            id="b32-window",
+        ),
+        pytest.param({"max_context_length": None}, False, id="no-bound"),
+        pytest.param({"num_partitions": 1, "direct_output": True}, False, id="direct"),
+        pytest.param({"block_size": 64}, False, id="page64"),
+    ],
+)
+def test_pa_decode_page1_partial_scope(monkeypatch, overrides, scoped):
+    """Page-1 grids of short, even tasks store their partials with device scope."""
+    schedule, created = _page1_traits(monkeypatch, overrides)
+    assert schedule.cache_key.device_scope_partials is scoped
+    assert created.DEVICE_SCOPE_PARTIALS is scoped
+    page1_partial = overrides.get("block_size", 1) == 1 and (
+        "direct_output" not in overrides
+    )
+    assert created.WHOLE_LINE_PARTIALS is page1_partial
+    assert created.PAIRED_ROW_STATE is page1_partial
+
+
+@pytest.mark.parametrize(
+    "query_length, group, paired",
+    [(1, 1, False), (1, 2, True), (3, 5, False), (2, 5, True), (4, 8, True)],
+)
+def test_pa_decode_page1_paired_row_state(monkeypatch, query_length, group, paired):
+    """Page 1 pairs a row's sum and max when each tensor takes half of the rows."""
+    overrides = {"query_length": query_length, "query_group_size": group}
+    _, created = _page1_traits(monkeypatch, overrides)
+    assert created.PAIRED_ROW_STATE is paired
+
+
+@pytest.mark.parametrize(
+    "overrides, streamed",
+    [
+        # 8192 tokens split MTP4 over query rows: 16 rows a CTA. Past the CUs a CTA
+        # keeps all rows.
+        pytest.param({}, True, id="q4-split"),
+        pytest.param({"max_context_length": 65536}, True, id="q4"),
+        pytest.param({"query_length": 3, "max_context_length": 65536}, True, id="q3"),
+        pytest.param({"query_length": 2, "max_context_length": 65536}, True, id="q2"),
+        # Eight rows fill half of an M-tile.
+        pytest.param({"query_length": 1, "max_context_length": 65536}, False, id="q1"),
+        pytest.param(
+            {
+                "query_length": 1,
+                "query_group_size": 16,
+                "max_context_length": 65536,
+            },
+            True,
+            id="q1-gqa16",
+        ),
+        # A head-dim split leaves a wave one pair of chunks.
+        pytest.param({"num_seqs": 1}, False, id="q4-dim-split"),
+        # Two tasks a CU leave a CTA one V buffer, and no peeled last tile.
+        pytest.param(
+            {
+                "query_length": 2,
+                "num_seqs": 32,
+                "work_capacity": 512,
+                "max_context_length": 65536,
+            },
+            False,
+            id="one-v-buffer",
+        ),
+        pytest.param({"num_partitions": 1, "direct_output": True}, False, id="direct"),
+        pytest.param({"block_size": 64}, False, id="page64"),
+    ],
+)
+def test_pa_decode_page1_streamed_partials(monkeypatch, overrides, streamed):
+    """Page 1 stores a last tile's O pair by pair once its rows fill an M-tile."""
+    _, created = _page1_traits(monkeypatch, overrides)
+    assert created.STREAM_PARTIALS is streamed
+
+
+@pytest.mark.parametrize(
+    "query_length, group, kv_heads, batch, partitions",
+    [
+        # An odd number of rows keeps one tensor a value.
+        (1, 1, 1, 3, 32),
+        (3, 5, 2, 3, 32),
+        (1, 2, 1, 3, 32),
+        (1, 6, 2, 3, 32),
+        (3, 8, 1, 2, 32),
+        (4, 8, 2, 3, 32),
+        # Above 64 partitions a reducer CTA of several groups shares the weights.
+        (1, 8, 2, 1, 128),
+        (4, 8, 1, 2, 128),
+        # More than 1024 output rows leave such a CTA one group.
+        (4, 8, 1, 40, 128),
+    ],
+)
+def test_pa_decode_page1_row_state(
+    query_length, group, kv_heads, batch, partitions, device
+):
+    """Page-1 row sums and maxima, in pairs when the rows are even, reach the reducer.
+
+    The caller's scratch is one element off its allocation and starts as NaN. The
+    twin decodes the same tokens in pages of 64, whose reducer reads one tensor a
+    value.
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("page-1 pa_decode is gfx950 only")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    torch.manual_seed(1)
+    dim, rows, nan = 256, query_length * group, float("nan")
+    pages = 260 if partitions > 64 else 33
+    tokens = batch * pages * 64
+    query = torch.empty(
+        (batch * query_length, kv_heads * group, dim),
+        dtype=torch.bfloat16,
+        device=device,
+    ).uniform_(-2, 2)
+    caches = [
+        torch.empty((tokens, kv_heads, dim), device=device)
+        .uniform_(-0.5, 0.5)
+        .to(dtypes.fp8)
+        for _ in range(2)
+    ]
+    order = torch.randperm(tokens, device=device)
+    pools = [torch.empty_like(cache) for cache in caches]
+    for pool, cache in zip(pools, caches):
+        pool[order] = cache
+    lengths = [pages * 64 - 3] + ([700, 1] * batch)[: batch - 1]
+    context = torch.tensor(lengths, dtype=torch.int32, device=device)
+    plan = pa.plan_pa_decode(
+        context, kv_heads, max_partitions=partitions, query_length=query_length
+    )
+
+    def decode(views, table):
+        shape = (kv_heads, plan.capacity, rows)
+        numel = kv_heads * plan.capacity * rows
+        exp_sums, max_logits = (
+            torch.full((numel + 1,), nan, device=device)[1:].view(shape)
+            for _ in range(2)
+        )
+        output = torch.full_like(query, nan)
+        pa.pa_decode(
+            output,
+            query,
+            *views,
+            context,
+            table,
+            dim**-0.5,
+            query_length,
+            key_scale=1.0,
+            value_scale=1.0,
+            exp_sums=exp_sums,
+            max_logits=max_logits,
+            work_plan=plan,
+        )
+        return output
+
+    paged = [cache.view(batch * pages, 64, kv_heads, dim) for cache in caches]
+    paged_table = torch.arange(batch * pages, dtype=torch.int32, device=device)
+    twin = decode(paged, paged_table.view(batch, pages))
+    output = decode([p.unsqueeze(1) for p in pools], order.int().view(batch, -1))
+    logical = [cache.transpose(1, 2) for cache in paged]
+    blocks = paged_table.view(batch, pages)
+    reference = _reference(query, *logical, blocks, context, query_length, 0, None)
+    assert reference.abs().max() > 0
+    _check_err_ok(output, twin, reference)
 
 
 def test_pa_decode_nhd_partial_tile_zero_logits(device):

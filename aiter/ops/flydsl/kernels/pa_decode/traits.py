@@ -44,6 +44,8 @@ STREAM_K_GROUPS = 4
 STREAM_K_DEPTH = 2
 STREAM_V_DEPTH = 4
 D256_PIPE_MAX_ROWS = 2 * MFMA_MNK
+# Page sizes of the NHD tile. A page-1 block table holds one pool row per token.
+NHD_BLOCK_SIZES = (1, 64)
 _NHD_V_BUF_BYTES = 4 * 64 * 256
 # KV cache formats as FlyDSL element types of the cache tensors' torch dtypes.
 # MXFP4 is E2M1 pairs with one E8M0 scale per 32 values; raw uint8 views of its
@@ -110,33 +112,34 @@ def d256_pipe(
     query_length,
     query_group_size,
 ) -> bool:
-    """gfx950 FP8 head 256, page 16/64, <= two M-tiles.
+    """gfx950 FP8 head 256, page 1/16/64, <= two M-tiles.
 
     Uniform query length; rows = query_length * query_group_size fit two
-    16-row M-tiles that share one K/V stream. Packed caches support both V
-    layouts, per-tensor/per-token scales and sliding windows.
+    16-row M-tiles that share one K/V stream. Packed page-16/64 caches support
+    both V layouts, per-tensor/per-token scales and sliding windows; page 1 is
+    NHD only.
     """
     return (
         "gfx95" in arch
         and kv_dtype in FP8_KV_DTYPES
         and head_dim == 256
-        and block_size in (16, 64)
+        and block_size in (1, 16, 64)
         and query_length * query_group_size <= D256_PIPE_MAX_ROWS
     )
 
 
-def d256_page64_pipe(
+def d256_nhd_page_pipe(
     arch, kv_dtype, head_dim, block_size, query_length, query_group_size
 ) -> bool:
-    """The page-64 shapes of ``d256_pipe``, the only ones NHD supports."""
-    return block_size == 64 and d256_pipe(
+    """The page-1 and page-64 shapes of ``d256_pipe``, the ones NHD supports."""
+    return block_size in NHD_BLOCK_SIZES and d256_pipe(
         arch, kv_dtype, head_dim, block_size, query_length, query_group_size
     )
 
 
 def nhd_max_query_length(arch, kv_dtype, head_dim, block_size, query_group_size) -> int:
     """Longest uniform query the NHD layout runs, or 0 for unsupported shapes."""
-    if query_group_size < 1 or not d256_page64_pipe(
+    if query_group_size < 1 or not d256_nhd_page_pipe(
         arch, kv_dtype, head_dim, block_size, 1, query_group_size
     ):
         return 0
@@ -151,7 +154,7 @@ def require_nhd_pipe(
         arch, kv_dtype, head_dim, block_size, query_group_size
     ):
         raise NotImplementedError(
-            "NHD pa_decode requires gfx950, FP8 KV, head 256, page 64, "
+            "NHD pa_decode requires gfx950, FP8 KV, head 256, page 1 or 64, "
             "and a uniform query_length * query_group_size "
             f"of at most {D256_PIPE_MAX_ROWS} rows"
         )
@@ -169,13 +172,52 @@ def max_tiles_per_task(num_seqs, work_capacity, num_partitions, max_context_leng
     return min(max_tiles, max(-(-max_tiles // num_partitions), by_budget))
 
 
+def page1_device_scope(
+    num_seqs,
+    work_capacity,
+    num_partitions,
+    max_context_length,
+    m_tiles,
+    single_tile_plan,
+) -> bool:
+    """Whether a page-1 grid stores its partials with device scope.
+
+    Such stores bypass L2 on a device of several L2s (CDNA4 ISA guide, table 50).
+    They pay when the grid's tasks are short and end together, and cost when they
+    compete with the loads of longer tasks. So the plan needs two tasks a sequence
+    and a small host bound on the tiles of a task: five, or one for one M-tile of
+    rows, which has less to store. With 64 tasks a sequence the tasks stay even up
+    to nine tiles. A bound far above the live lengths only loses the gain. Past
+    these limits uneven batches run at 0.96-1.00x of the same stores without scope.
+    """
+    if work_capacity < 2 * num_seqs:
+        return False
+    if single_tile_plan:
+        return True
+    if max_context_length is None:
+        return False
+    if work_capacity >= 64 * num_seqs:
+        limit = 9
+    else:
+        limit = 5 if m_tiles > 1 else 1
+    tiles = max_tiles_per_task(
+        num_seqs, work_capacity, num_partitions, max_context_length
+    )
+    return tiles <= limit
+
+
 def _nhd_single_cta_bytes(
-    stage_pages: int, m_tiles: int, per_token: bool, single_tile_plan: bool
+    stage_pages: int,
+    m_tiles: int,
+    per_token: bool,
+    single_tile_plan: bool,
+    block_size: int,
 ) -> int:
     """LDS bytes for one NHD CTA with a single V buffer.
 
     Per M-tile: one P slot (16 rows of 256 FP8 plus 16 B padding), 16 Q scales,
-    and the cross-wave max and sum slots; then the four V page ids. Per-token
+    and the cross-wave max and sum slots; then the four V page ids, which page 1
+    leaves out: its lanes look up their own tokens' ids. Per-token
     rows drop the bank-pad column and add K/V scales for every tile token plus
     one V-scale-max slot. Then the staged page ids and the V buffer.
     Single-tile plans keep one set of K/V scales; other plans keep two.
@@ -190,7 +232,8 @@ def _nhd_single_cta_bytes(
     scales = (
         scale_buffers * 2 * KV_COMPUTE_BLOCK * 4 + nwarp_pad * 4 if per_token else 0
     )
-    base = m_tiles * (p_slot + q_scales + max_and_sum) + 16 + scales
+    v_page_ids = 0 if block_size == 1 else 16
+    base = m_tiles * (p_slot + q_scales + max_and_sum) + v_page_ids + scales
     base += stage_pages * 4
     return ((base + 15) & ~15) + _NHD_V_BUF_BYTES
 
@@ -258,6 +301,7 @@ class PaDecodeCacheKey(NamedTuple):
     prefetch_v: bool
     PER_TOKEN_M1: bool
     query_splits: int
+    dim_splits: int
     single_tile_plan: bool
     sliding_window: int
     causal: bool
@@ -268,6 +312,7 @@ class PaDecodeCacheKey(NamedTuple):
     gfx942_busy: bool
     gfx942_two_per_cu: bool
     split_major: bool
+    device_scope_partials: bool
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -478,6 +523,21 @@ class PaDecodeSchedule:
                     query_splits = 4
                 elif query_length % 2 == 0 and split_workgroups <= num_compute_units:
                     query_splits = 2
+            elif (
+                is_gfx950
+                and block_size == 1
+                and num_kv_heads <= 4
+                and query_length % 2 == 0
+                and query_length * query_group_size == 2 * MFMA_MNK
+                and 2 * split_workgroups <= num_compute_units
+            ):
+                # Page-1 MTP whose tasks leave half the CUs idle: each CTA takes
+                # one full M-tile, which halves its QK, softmax, PV and store
+                # work, and both read the task's K/V (8K B4 MTP4: 1.15-1.18x).
+                # The splits must fit the CUs: 264 split CTAs ran at 0.76-0.80x.
+                # So did 8 KV heads, whose grid keeps the plan's empty slots; 2
+                # and 4 heads gain 1.13-1.21x with them.
+                query_splits = 2
             if kv_dtype == fx.BFloat16:
                 # Native BF16 doubles Q's LDS footprint. Select the smallest
                 # split that fits, keeping the packed reducer rows unchanged.
@@ -511,6 +571,22 @@ class PaDecodeSchedule:
                     f"BF16 PA query_splits={query_splits} requires {lds_bytes} LDS "
                     "bytes, exceeding the 64 KiB limit; increase query_splits"
                 )
+        dim_splits = 1
+        if is_gfx950 and block_size == 1:
+            # Tasks that still leave CUs idle: 2 or 4 CTAs a task, one a range of
+            # head dims. Each scores every token, but loads V, runs PV and stores
+            # for its range only (8K B1: 1.07-1.15x). Four re-read K four times,
+            # so they need a grid well short of the CUs. With several KV heads
+            # the grid keeps the plan's empty slots: 16 rows of them ran at
+            # 0.71-0.74x, and eight gain too little to stay ahead once K loads
+            # get cheaper.
+            split_ctas = query_splits * split_workgroups
+            if num_kv_heads == 1 and 16 * split_ctas <= 3 * num_compute_units:
+                dim_splits = 4
+            elif 2 * split_ctas <= num_compute_units and (
+                num_kv_heads == 1 or num_kv_heads * query_splits <= 3
+            ):
+                dim_splits = 2
         QUERIES_PER_CTA = query_length // query_splits
         TOTAL_ROWS = query_length * query_group_size
         CTA_ROWS = QUERIES_PER_CTA * query_group_size
@@ -546,10 +622,17 @@ class PaDecodeSchedule:
                 query_length,
                 query_group_size,
             )
-        # Splitting would change the CTA's rows and re-read K/V per split.
+        elif block_size == 1:
+            raise NotImplementedError(
+                "page-1 PA decode tiles take NHD caches (trans_k=False)"
+            )
+        # Splitting would change the CTA's rows and re-read K/V per split. Only
+        # page 1 does it, and only into two full M-tiles.
         assert (
-            not D256_PIPE or query_splits == 1
-        ), "the head-256 page-16/64 pipe keeps all query rows in one CTA"
+            not D256_PIPE
+            or query_splits == 1
+            or (block_size == 1 and query_splits == 2 and TOTAL_ROWS == 2 * MFMA_MNK)
+        ), "the head-256 pipe keeps all query rows in one CTA"
         stage_pages = 0
         if (D256_PIPE or kv_dtype == MXFP4_KV_DTYPE) and max_context_length is not None:
             stage_pages = stage_page_capacity(
@@ -566,17 +649,33 @@ class PaDecodeSchedule:
         # single-buffered CTAs still fit in LDS and registers. Staged page ids
         # can use the room the second CTA needs; then two buffers win. Two
         # M-tiles exceed the 256 VGPRs a second CTA per SIMD allows.
+        two_buf_tasks = num_compute_units
+        if block_size == 1:
+            # Page 1 needs the second buffer to peel a task's last tile and to
+            # load whole K rows, which outweighs a second CTA a CU below two
+            # tasks a CU. One-tile tasks have little to peel: with per-token
+            # scales they lose past one and a half.
+            two_buf_tasks = (
+                3 * num_compute_units // 2
+                if single_tile_plan and per_token_kv
+                else 2 * num_compute_units - 1
+            )
         one_v_buf = (
             nhd_layout
-            and split_workgroups > num_compute_units
+            and split_workgroups > two_buf_tasks
             and M_TILES == 1
             and 2
             * _nhd_single_cta_bytes(
-                stage_pages, M_TILES, per_token_kv, single_tile_plan
+                stage_pages, M_TILES, per_token_kv, single_tile_plan, block_size
             )
             <= LDS_BYTES_PER_CU
         )
         NHD_V_BUFS = 2 if nhd_layout and not one_v_buf else 1
+        if block_size == 1:
+            # The tile loop replaces one tile of staged ids, whatever length the
+            # host bounds. The buffer count above keeps counting the whole task's
+            # ids: one buffer in the freed LDS ran 320 uneven tasks at 0.84x.
+            stage_pages = KV_COMPUTE_BLOCK
 
         if kv_dtype == MXFP4_KV_DTYPE:
             if not stage_pages:
@@ -690,6 +789,19 @@ class PaDecodeSchedule:
             )
             or (num_kv_heads > 1 and not gfx942_busy)
         )
+        device_scope_partials = (
+            is_gfx950
+            and block_size == 1
+            and not direct_output
+            and page1_device_scope(
+                num_seqs,
+                work_capacity,
+                num_partitions,
+                max_context_length,
+                M_TILES,
+                single_tile_plan,
+            )
+        )
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
             query_group_size=query_group_size,
@@ -705,6 +817,7 @@ class PaDecodeSchedule:
             prefetch_v=prefetch_v,
             PER_TOKEN_M1=PER_TOKEN_M1,
             query_splits=query_splits,
+            dim_splits=dim_splits,
             single_tile_plan=single_tile_plan,
             sliding_window=sliding_window,
             causal=causal,
@@ -712,10 +825,12 @@ class PaDecodeSchedule:
             mask_unowned_kv=bool(mask_unowned_kv),
             direct_output=direct_output,
             # At most one CTA per CU: room for two four-wave groups per CTA.
-            sparse_grid=split_workgroups * query_splits <= num_compute_units,
+            sparse_grid=split_workgroups * query_splits * dim_splits
+            <= num_compute_units,
             gfx942_busy=gfx942_busy,
             gfx942_two_per_cu=gfx942_two_per_cu,
             split_major=split_major,
+            device_scope_partials=device_scope_partials,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -751,6 +866,7 @@ class PaDecodeTraits:
     wide_kv_addressing: bool
     mask_unowned_kv: bool
     query_splits: int
+    DIM_SPLITS: int
     sliding_window: int
     single_tile_plan: bool
     prefetch_v: bool
@@ -786,6 +902,11 @@ class PaDecodeTraits:
     FP8_SCALES_AFTER_Q: bool
     FP8_LOOP_SCALES_LATE: bool
     DECODE_LAST_V_AFTER_QK: bool
+    PAGE1_PEEL: bool
+    PAGE1_K_ROWS: bool
+    PAGE1_K_SPLIT: bool
+    PAGE1_V_SPLIT: bool
+    PAGE1_ADDR64: bool
     Q_ROW_BYTES: int
     QK_AGROUP: int
     BUFFER_KV: bool
@@ -800,6 +921,11 @@ class PaDecodeTraits:
     REUSE_KV_PAGES: bool
     SCALES_BEFORE_CURRENT_V: bool
     M1_SCALE_BEFORE_MASK: bool
+    LIMIT_SCORE_MASK: bool
+    WHOLE_LINE_PARTIALS: bool
+    PAIRED_ROW_STATE: bool
+    DEVICE_SCOPE_PARTIALS: bool
+    STREAM_PARTIALS: bool
 
     # Tile geometry, register operands, and loop-carried state.
     QUERIES_PER_CTA: int
@@ -853,6 +979,7 @@ class PaDecodeTraits:
     sVScaleMax_off: int
     sPages_off: int
     sVnhd_off: int
+    sKRows_off: int
     nhd_buf_bytes: int
     nhd_page_bytes: int
     NHD_TOKS_PER_DMA: int
@@ -890,6 +1017,7 @@ class PaDecodeTraits:
         prefetch_v = cache_key.prefetch_v
         PER_TOKEN_M1 = cache_key.PER_TOKEN_M1
         query_splits = cache_key.query_splits
+        DIM_SPLITS = cache_key.dim_splits
         single_tile_plan = cache_key.single_tile_plan
         sliding_window = cache_key.sliding_window
         causal = cache_key.causal
@@ -939,11 +1067,10 @@ class PaDecodeTraits:
         assert (
             head_dim % MFMA_MNK == 0
         ), f"head_dim {head_dim} must be a multiple of {MFMA_MNK}"
-        assert block_size in (
-            16,
-            64,
-            128,
-        ), f"pa_decode_tile only supports block_size in (16, 64, 128), got {block_size}"
+        assert block_size in (16, 64, 128) or (block_size == 1 and nhd_layout), (
+            "pa_decode_tile only supports block_size in (16, 64, 128), or 1 with "
+            f"NHD caches, got {block_size}"
+        )
         # The output is bf16 for bf16 and e4m3 queries (e4m3 needs MXFP4 KV), else f16.
         OUT_DTYPE = fx.Float16 if query_dtype == fx.Float16 else fx.BFloat16
         KV_VECTOR_WIDTH = 8 if PV_BF16 else 16
@@ -1066,6 +1193,9 @@ class PaDecodeTraits:
                 and M_TILES == 1
                 and sliding_window == 0
             )
+            # Page 1 takes early Q in every shape: vmcnt retires in order, so
+            # a Q wait behind the first tile's 16 K loads drains them too.
+            or (is_gfx950 and D256_PIPE and block_size == 1)
             or (
                 is_gfx950
                 and (kv_dtype == fx.BFloat16)
@@ -1089,6 +1219,31 @@ class PaDecodeTraits:
         # Its peeled last tile loads no next K, so V issues right behind QK
         # and overlaps the softmax barriers instead of following them.
         DECODE_LAST_V_AFTER_QK = BF16_DECODE_NT_KV
+        # Page 1 pays 16 id reads and 16 DMAs a wave for the next tile's V, so
+        # a task's last tile (the only one of a single-tile plan) is peeled and
+        # stages none. One V buffer has no next-tile DMA to skip.
+        PAGE1_PEEL = is_gfx950 and block_size == 1 and NHD_V_BUFS == 2
+        # QK takes 16 of every 64 bytes of a K row, so loads in its layout ask L2
+        # for each 128-byte line twice. These plans load whole rows and restore
+        # the layout through LDS: the first tile's in the V buffer its own V
+        # leaves idle, later ones' in 4 KB a wave. One V buffer has neither.
+        # Their tiles carry QK scores instead of K: each chunk is scored as soon as
+        # its K is back, while later chunks' K is still in flight.
+        PAGE1_K_ROWS = PAGE1_PEEL
+        # Load bursts queue on the memory pipe, so some are issued in halves. The
+        # first tile's K goes out around Q staging. Loop tiles load the second half
+        # of the next K behind the P barrier, except per-token plans with one query
+        # tile, which gain nothing from it. The first tile's V follows in halves
+        # too: the second behind the read of K chunk 1, ahead of the QK MFMAs, or
+        # behind the score barrier in single-tile plans. A head-dim split has at
+        # most eight V DMAs, which gained nothing from it.
+        PAGE1_K_SPLIT = (
+            PAGE1_K_ROWS and not single_tile_plan and (M_TILES > 1 or not per_token_kv)
+        )
+        PAGE1_V_SPLIT = PAGE1_K_ROWS and DIM_SPLITS == 1
+        # Sum the row addresses of the LDS DMAs in i64 (``_page1_row_ptr``). It costs
+        # per-token plans with more query rows 0.4% and one-V-buffer plans up to 1%.
+        PAGE1_ADDR64 = PAGE1_PEEL and not (per_token_kv and M_TILES > 1)
         # QK K chunks per Q operand read: K registers die chunk by chunk.
         QK_AGROUP = 2
         TUNE_PAGE128 = block_size == 128 and (PER_TOKEN_M1 or TUNED_SCALAR)
@@ -1174,6 +1329,16 @@ class PaDecodeTraits:
         # Scale before masking to avoid -inf * 0 and a second mask. NHD is
         # faster with the scale folded into exp2.
         M1_SCALE_BEFORE_MASK = PER_TOKEN_M1 or (D256_PIPE and not nhd_layout) or PV_BF16
+        # A select waits two wait states for the VCC of its compare. Page 1 (gfx950
+        # only) masks scores with v_min instead (PaDecodeSoftmax.limit_values).
+        LIMIT_SCORE_MASK = block_size == 1
+        # Page 1: each wave stores whole lines of the partial output, in half the
+        # instructions (PaDecodeEpilogue.store_lines).
+        WHOLE_LINE_PARTIALS = block_size == 1 and not DIRECT
+        # Page 1: a query row's sum and max are neighbours, so a reducer CTA reads
+        # one tensor and half the lines (PaDecodeEpilogue.row_state_pair). Each
+        # tensor takes the pairs of half the rows: an odd count keeps the plain form.
+        PAIRED_ROW_STATE = WHOLE_LINE_PARTIALS and TOTAL_ROWS % 2 == 0
         # The d256 pipe gives each M-tile a private P and Lsum slot so one barrier
         # publishes all of them.
         P_BUFFERS = (
@@ -1192,7 +1357,10 @@ class PaDecodeTraits:
         ), "per-warp token ownership must match the MFMA chunk layout"
         NCHUNK = TOK_PER_WARP // MFMA_MNK  # 4
         # A warp owns 64 tokens: four page-16s, one page-64, or half a page-128.
-        PAGES_PER_CHUNK = (TOK_PER_WARP + block_size - 1) // block_size
+        # At page 1 each lane holds the ids of its own token in the four chunks.
+        PAGES_PER_CHUNK = (
+            NCHUNK if block_size == 1 else (TOK_PER_WARP + block_size - 1) // block_size
+        )
         KV_EXTENT = (1 << 42) if wide_kv_addressing else (1 << 30)
         assert (
             head_dim % (NWARP * MFMA_MNK) == 0
@@ -1229,6 +1397,16 @@ class PaDecodeTraits:
         if kv_dtype == MXFP4_KV_DTYPE:
             VHE_CHUNKS = head_dim // MFMA_MNK
         VHE_SIZE = head_dim // VHE_CHUNKS
+        VHE_CHUNKS //= DIM_SPLITS
+        # Page 1: a task's last tile stores each pair of head chunks right behind
+        # its PV (PaDecodePipeline.stream_partials), 1.01x on short MTP4 calls.
+        # With fewer rows than an M-tile there is too little to store: 0.995-1.000x.
+        STREAM_PARTIALS = (
+            PAGE1_PEEL
+            and WHOLE_LINE_PARTIALS
+            and VHE_CHUNKS > 2
+            and CTA_ROWS >= MFMA_MNK
+        )
         OP_ELEMS = MFMA_ACC_ELEMS  # PV C-fragment elements/lane/chunk
         # BF16 has sixteen K16 packs; FP8 has eight K32 or two K128 instructions.
         NVOPS = KV_COMPUTE_BLOCK // PACK_K
@@ -1272,7 +1450,8 @@ class PaDecodeTraits:
         sLmax_off = sQscale_off + sQscale_bytes
         sLsum_off = sLmax_off + M_TILES * MFMA_MNK * NWARP_PAD * f32
         sVPage_off = sLsum_off + P_BUFFERS * MFMA_MNK * NWARP_PAD * f32
-        sVPage_bytes = NWARP * PAGES_PER_CHUNK * 4  # i32
+        # i32. Page-1 lanes look up the ids of the V rows they load.
+        sVPage_bytes = 0 if block_size == 1 else NWARP * PAGES_PER_CHUNK * 4
         # Double buffering prevents next-tile prefetch from clobbering live scales.
         KV_BUF_STRIDE = (
             2 * NWARP * TOK_PER_WARP * f32
@@ -1319,29 +1498,43 @@ class PaDecodeTraits:
             )
         sPages_off = total_bytes
         total_bytes += STAGE_PAGES * 4
-        # NHD V: per warp one page of row-major token rows (head_dim bytes each)
+        # NHD V: per warp its 64 row-major token rows (head_dim bytes each)
         # with XOR-swizzled 16-byte bands; see PaDecodeKVLoader.nhd_v_dma.
         # An LDS-DMA writes LDSbase + M0 + lane*16, one wave-uniform 1 KiB run
         # per instruction.
-        nhd_page_bytes = block_size * head_dim
+        nhd_page_bytes = TOK_PER_WARP * head_dim
         nhd_buf_bytes = NWARP * nhd_page_bytes
-        NHD_TOKS_PER_DMA = (WAVE * 16) // head_dim
-        NHD_DMAS = block_size // NHD_TOKS_PER_DMA
+        NHD_TOKS_PER_DMA = (WAVE * 16) // (head_dim // DIM_SPLITS)
+        NHD_DMAS = TOK_PER_WARP // NHD_TOKS_PER_DMA
         NHD_K_LOADS = NCHUNK * QKHE_LOOP
         sVnhd_off = (total_bytes + 15) & ~15
+        sKRows_off = 0
         if nhd_layout:
             # Lane L loads band L&15 of token L>>4: one 16-lane group covers
-            # one 256-byte row, so head_dim must be 256. Warp w stages one page
-            # of the tile, so the page must be TOK_PER_WARP tokens.
+            # one 256-byte row, so head_dim must be 256. Warp w stages its
+            # TOK_PER_WARP tokens of the tile: one page, or as many page-1 rows.
             assert (
-                NHD_TOKS_PER_DMA == WAVE // 16 and head_dim == 256
+                NHD_TOKS_PER_DMA == DIM_SPLITS * (WAVE // 16) and head_dim == 256
             ), "NHD V DMA maps one 16-lane group to one 256-byte token row"
-            assert block_size == TOK_PER_WARP, "NHD V DMA stages one page per warp"
-            assert NHD_DMAS * WAVE * 16 == nhd_page_bytes
+            assert block_size in (
+                1,
+                TOK_PER_WARP,
+            ), "NHD V DMA stages one page or single-token rows per warp"
+            assert NHD_DMAS * WAVE * 16 * DIM_SPLITS == nhd_page_bytes
             assert sVnhd_off + nhd_buf_bytes == _nhd_single_cta_bytes(
-                stage_page_capacity, M_TILES, per_token_kv, single_tile_plan
+                stage_page_capacity,
+                M_TILES,
+                per_token_kv,
+                single_tile_plan,
+                block_size,
             ), "NHD single-buffer LDS no longer matches the buffer-count rule"
             total_bytes = sVnhd_off + NHD_V_BUFS * nhd_buf_bytes
+            # Page-1 tiles state 16-byte alignment for their id and scale reads.
+            assert block_size != 1 or (sPages_off % 16 == 0 and sKScale_off % 16 == 0)
+            sKRows_off = total_bytes
+            if PAGE1_K_ROWS and not single_tile_plan:
+                # One 16-token chunk of K a wave, reused chunk after chunk.
+                total_bytes += NWARP * MFMA_MNK * head_dim
             assert (
                 total_bytes <= LDS_BYTES_PER_CU
             ), f"NHD LDS {total_bytes} B exceeds {LDS_BYTES_PER_CU} B"
@@ -1383,6 +1576,7 @@ class PaDecodeTraits:
             wide_kv_addressing=wide_kv_addressing,
             mask_unowned_kv=mask_unowned_kv,
             query_splits=query_splits,
+            DIM_SPLITS=DIM_SPLITS,
             sliding_window=sliding_window,
             single_tile_plan=single_tile_plan,
             prefetch_v=prefetch_v,
@@ -1416,6 +1610,11 @@ class PaDecodeTraits:
             FP8_SCALES_AFTER_Q=FP8_SCALES_AFTER_Q,
             FP8_LOOP_SCALES_LATE=FP8_LOOP_SCALES_LATE,
             DECODE_LAST_V_AFTER_QK=DECODE_LAST_V_AFTER_QK,
+            PAGE1_PEEL=PAGE1_PEEL,
+            PAGE1_K_ROWS=PAGE1_K_ROWS,
+            PAGE1_K_SPLIT=PAGE1_K_SPLIT,
+            PAGE1_V_SPLIT=PAGE1_V_SPLIT,
+            PAGE1_ADDR64=PAGE1_ADDR64,
             Q_ROW_BYTES=Q_ROW_BYTES,
             QK_AGROUP=QK_AGROUP,
             BUFFER_KV=BUFFER_KV,
@@ -1456,6 +1655,11 @@ class PaDecodeTraits:
             REUSE_KV_PAGES=REUSE_KV_PAGES,
             SCALES_BEFORE_CURRENT_V=SCALES_BEFORE_CURRENT_V,
             M1_SCALE_BEFORE_MASK=M1_SCALE_BEFORE_MASK,
+            LIMIT_SCORE_MASK=LIMIT_SCORE_MASK,
+            WHOLE_LINE_PARTIALS=WHOLE_LINE_PARTIALS,
+            PAIRED_ROW_STATE=PAIRED_ROW_STATE,
+            DEVICE_SCOPE_PARTIALS=cache_key.device_scope_partials,
+            STREAM_PARTIALS=STREAM_PARTIALS,
             QUERIES_PER_CTA=QUERIES_PER_CTA,
             TOTAL_ROWS=TOTAL_ROWS,
             CTA_ROWS=CTA_ROWS,
@@ -1498,6 +1702,7 @@ class PaDecodeTraits:
             sVScaleMax_off=sVScaleMax_off,
             sPages_off=sPages_off,
             sVnhd_off=sVnhd_off,
+            sKRows_off=sKRows_off,
             nhd_buf_bytes=nhd_buf_bytes,
             nhd_page_bytes=nhd_page_bytes,
             NHD_TOKS_PER_DMA=NHD_TOKS_PER_DMA,

@@ -393,7 +393,13 @@ class PaDecodePipeline:
         self.ctx.init_partition_bounds()
         self.lds.allocate(self.ctx.group)
         self.kv.init_scale_loaders()
-        if const_expr(self.traits.stage_page_capacity):
+        page1_next = fx.Int32(0) if const_expr(self.traits.block_size == 1) else None
+        if const_expr(self.traits.block_size == 1):
+            page1_first = self.kv.load_page1_ids(self.ctx.part_start)
+            if const_expr(not self.traits.single_tile_plan):
+                page1_next = self.kv.load_page1_ids(self.ctx.part_start + 1)
+            self.kv.store_page1_ids(page1_first)
+        elif const_expr(self.traits.stage_page_capacity):
             self.kv.stage_page_ids()
             gpu.barrier()
         pages1 = None
@@ -415,12 +421,24 @@ class PaDecodePipeline:
                 v_page_pf0 = self.kv.mxfp4_prefetch("v")
             self.ctx.init_scales(self.kv.key_scale, self.kv.value_scale)
             self.query.stage(q_units_prefetched)
-        gpu.barrier()
+        if const_expr(self.traits.PAGE1_K_ROWS):
+            fx.rocdl.sched_barrier(0)
+            if self.ctx.part_start < self.ctx.part_end:
+                k_dmas = self.traits.NHD_K_LOADS
+                self.kv.first_k_dma((k_dmas // 2, k_dmas))
+            # gpu.barrier() would also wait for the first tile's K DMA.
+            self.lds.barrier_keep_dma()
+        else:
+            gpu.barrier()
         if const_expr(
             self.traits.kv_dtype != MXFP4_KV_DTYPE
             and not self.traits.FP8_MTP4_PAGES_AHEAD
         ):
-            v_page_pf0 = self.kv.read_v_pages()
+            v_page_pf0 = (
+                page1_next
+                if const_expr(self.traits.block_size == 1)
+                else self.kv.read_v_pages()
+            )
         if const_expr(self.traits.STREAM_KV):
             # Streamed tiles stage the next tile's page ids at the tile start;
             # every wave must have read the first tile's ids before that.
@@ -447,7 +465,7 @@ class PaDecodePipeline:
             o_final = self.merge_groups(o_final)
             if self.ctx.group == 0:
                 self.epilogue.store(o_final)
-        else:
+        elif const_expr(not self.traits.STREAM_PARTIALS):
             self.epilogue.store(o_final)
 
     def publish_group_state(self, o_final, slot):
@@ -555,26 +573,65 @@ class PaDecodePipeline:
             init_state.append(v_pf0)
         if const_expr(self.traits.NHD_V_BUFS == 2):  # noqa: SIM102
             if self.ctx.part_start < self.ctx.part_end:
-                self.kv.nhd_v_dma(self.ctx.part_start, 0)
+                self.kv.nhd_v_dma(
+                    self.ctx.part_start,
+                    0,
+                    (
+                        (0, self.traits.NHD_DMAS // 2)
+                        if const_expr(self.traits.PAGE1_V_SPLIT)
+                        else None
+                    ),
+                )
+        if const_expr(self.traits.PAGE1_K_ROWS):
+            # These tiles carry the next tile's scores in place of its K.
+            v_dmas = self.traits.NHD_DMAS
+            init_state[self.traits.K_SLOT] = self.kv.read_first_k(
+                lambda k_ops: self.gemm.qk_chunk(k_ops, q_ops_all),
+                (
+                    (
+                        lambda: self.kv.nhd_v_dma(
+                            self.ctx.part_start, 0, (v_dmas // 2, v_dmas)
+                        )
+                    )
+                    if const_expr(
+                        self.traits.PAGE1_V_SPLIT and not self.traits.single_tile_plan
+                    )
+                    else None
+                ),
+            )
         # The d256 pipe keeps its M-tiles on the single-tile schedule.
         multi_query = self.traits.M_TILES > 1 and not self.traits.D256_PIPE
         if const_expr(self.traits.single_tile_plan):
             # Single-tile plans eliminate loop/history but keep absolute tt for
             # addressing and masks; the outer guard excludes padded tasks.
             o_final = self.tile(
-                init_state, fx.Int32(self.ctx.part_start), multi_query, q_ops_all, True
+                init_state,
+                fx.Int32(self.ctx.part_start),
+                multi_query,
+                q_ops_all,
+                True,
+                has_next=not self.traits.PAGE1_PEEL,
             )
         elif const_expr(self.traits.nhd_layout):
             # NHD DMA zero-fills the V tail, so it skips V byte masking, but a
-            # multi-tile final partial tile still needs score masking.
+            # multi-tile final partial tile still needs score masking. Page 1
+            # peels the last tile (the outer guard ensures nonempty tasks) but
+            # masks every tile, so its scores round as page 64's do.
+            loop_end = self.ctx.part_end
+            if const_expr(self.traits.PAGE1_PEEL):
+                loop_end = self.ctx.part_end - 1
             for loop_i, ostate in range(
-                self.ctx.part_start, self.ctx.part_end, 1, init=init_state
+                self.ctx.part_start, loop_end, 1, init=init_state
             ):
                 next_state = self.tile(
                     ostate, fx.Int32(loop_i), multi_query, q_ops_all, True
                 )
                 results = yield next_state
             o_final = results
+            if const_expr(self.traits.PAGE1_PEEL):
+                o_final = self.tile(
+                    results, loop_end, multi_query, q_ops_all, True, has_next=False
+                )
         elif const_expr(self.traits.DUAL_GROUP):
             # Group tiles part_start + 2j; only the peeled last one can hold
             # the task's tail or lie past it.
@@ -630,7 +687,8 @@ class PaDecodePipeline:
         ]  # this tile's prefetched K, as one (NCHUNK*N_SUBCHUNKS,) i64 vector
         v_page_cur = ostate[
             self.traits.V_SLOT
-        ]  # this tile's V pages, as one PAGES_PER_CHUNK-wide i32 vector
+        ]  # this tile's V pages, as one PAGES_PER_CHUNK-wide i32 vector;
+        # page 1: the next tile's id this lane loaded
         tok0 = tt * KV_COMPUTE_BLOCK
         nhd_buf = (tt - self.ctx.part_start) & 1
         # Interleave MFMA with VALU/LDS or page16 V loads.
@@ -1292,6 +1350,9 @@ class PaDecodePipeline:
             ostate[self.traits.l_slot(m)] for m in range_constexpr(self.traits.M_TILES)
         ]
         k_next = k_cur
+        if const_expr(self.traits.PAGE1_K_ROWS):
+            # ``k_cur`` holds scores; the next tile's rows are raw K.
+            k_next = fx.full(self.traits.NCHUNK * self.traits.N_SUBCHUNKS, 0, fx.Int64)
         if const_expr(self.traits.STREAM_KV):
             # k_cur holds this warp's page ids; fetch the next tile's first so
             # the page-table wait does not drain the K stream.
@@ -1300,6 +1361,11 @@ class PaDecodePipeline:
                 if const_expr(self.traits.per_token_kv):
                     self.kv.stage_scales(k_next, self.kv.scale_buffer_offset(tt1), tt1)
             frag_Ss = self.stream_qk(k_cur, q_ops_all)
+        elif const_expr(self.traits.PAGE1_K_ROWS):
+            frag_Ss = [
+                self.gemm.carried_scores(k_cur, m)
+                for m in range_constexpr(self.traits.M_TILES)
+            ]
         else:
             frag_Ss = [
                 self.gemm.qk(k_cur, q_ops_all, m)
@@ -1311,7 +1377,28 @@ class PaDecodePipeline:
             fx.rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             v_vh_shared = self.kv.nhd_v_gather(0)
+        page1_next = v_page_cur
+        page1_loop = (
+            self.traits.block_size == 1
+            and has_next
+            and not self.traits.single_tile_plan
+        )
+        if const_expr(page1_loop):
+            # This tile's id lookups are done, and QK's wait for K retired the
+            # next tile's ids: stage them. The scheduler would hoist the store
+            # above QK, where its wait holds the first MFMA until all of K has
+            # landed. (Whole-row plans ran this QK at the end of the last tile.)
+            fx.rocdl.sched_barrier(0)
+            self.kv.store_page1_ids(v_page_cur)
         v_after_qk = self.traits.DECODE_LAST_V_AFTER_QK and not has_next
+        # Page-1 loop tiles always have a next tile, so its branch folds away
+        # and no longer bounds the scheduler: fence where it stood.
+        page1_fence = self.traits.PAGE1_PEEL and has_next
+        k_split = self.traits.PAGE1_K_SPLIT and has_next
+        half_k = self.traits.NHD_K_LOADS // 2
+        k_head = fx.full(2 * half_k, 0, fx.Int64)
+        if const_expr(page1_fence):
+            fx.rocdl.sched_barrier(0)
         if const_expr(v_after_qk):
             # No next K to load: issue V behind QK so its latency overlaps
             # the softmax barriers.
@@ -1334,6 +1421,12 @@ class PaDecodePipeline:
             and not self.traits.single_tile_plan
             and not self.traits.STREAM_KV
         ) and (tt1 < self.ctx.part_end):
+            if const_expr(page1_loop):
+                # The ids of the tile after next, ahead of K so that waiting for
+                # K covers them. Loaded outside this branch they would be the
+                # newest load where K is skipped, and any later use of their
+                # register would wait for vmcnt(0), which drains K.
+                page1_next = self.kv.load_page1_ids(tt1 + 1)
             if const_expr(self.traits.PAGES_EARLY):
                 phys_vec1 = self.kv.pin_warp_pages(pages_early)
                 self.kv.stage_v_pages(phys_vec1)
@@ -1343,6 +1436,11 @@ class PaDecodePipeline:
                     )
                 if const_expr(not self.traits.PAGE16_VPIPE):
                     k_next = self.kv.load_k_from_pages(phys_vec1)
+            elif const_expr(k_split):
+                if const_expr(self.traits.per_token_kv):
+                    # Ahead of K on vmcnt, as below.
+                    self.kv.stage_scales(None, self.kv.scale_buffer_offset(tt1), tt1)
+                k_head = self.kv.load_k_whole_rows((0, half_k))
             elif const_expr(self.traits.REUSE_KV_PAGES):
                 # Stage scales before K so scale waits cannot drain K;
                 # page16 defers K until the P barrier.
@@ -1364,6 +1462,8 @@ class PaDecodePipeline:
                     self.kv.stage_scales(
                         phys_vec1, self.kv.scale_buffer_offset(tt1), tt1
                     )
+        if const_expr(page1_fence):
+            fx.rocdl.sched_barrier(0)
         if const_expr(self.traits.SCALES_BEFORE_CURRENT_V):
             # Issue V after scale staging so scale waits do not drain V.
             v_vh_shared = [
@@ -1405,17 +1505,29 @@ class PaDecodePipeline:
         if const_expr(self.traits.NHD_V_BUFS == 2):
             self.lds.barrier_keep_dma()
             # Every wave has finished PV(t-1), so its buffer is free.
-            self.kv.nhd_v_dma(tt1, nhd_buf ^ 1)
+            if const_expr(has_next):
+                self.kv.nhd_v_dma(tt1, nhd_buf ^ 1)
+            elif const_expr(self.traits.PAGE1_V_SPLIT and self.traits.single_tile_plan):
+                self.kv.nhd_v_dma(
+                    tt1 - 1,
+                    nhd_buf,
+                    (self.traits.NHD_DMAS // 2, self.traits.NHD_DMAS),
+                )
         else:
             gpu.barrier()
         v_page_next = v_page_cur
         if const_expr(late_scales):
             v_page_next = self.kv.read_v_pages()
         if const_expr(
-            has_next and not late_scales and not self.traits.single_tile_plan
+            has_next
+            and not late_scales
+            and not self.traits.single_tile_plan
+            and self.traits.block_size != 1
         ) and (tt1 < self.ctx.part_end):
             v_page_next = self.kv.read_v_pages()
-        next_state[self.traits.V_SLOT] = v_page_next
+        next_state[self.traits.V_SLOT] = (
+            page1_next if const_expr(self.traits.block_size == 1) else v_page_next
+        )
         v_max_scaled = None
         norm_factor_b = None
         if const_expr(self.traits.per_token_kv):
@@ -1437,11 +1549,21 @@ class PaDecodePipeline:
             corr_reg.append(corr_m)
         if const_expr(self.traits.NHD_V_BUFS == 2):
             # vmcnt retires in issue order. This tile's DMA is followed by the
-            # next tile's K loads (none on the last tile) and DMA; any other
-            # later load only makes the wait stricter.
+            # next tile's page-1 id and K loads (none on the last tile) and DMA;
+            # any other later load only makes the wait stricter. A split K has
+            # half its loads out by now. The half that followed this tile's DMA is
+            # not counted: the first tile's K has none.
             fx.rocdl.sched_barrier(0)
-            if const_expr(not self.traits.single_tile_plan) and tt1 < self.ctx.part_end:
-                fx.rocdl.s_waitcnt(vmcnt=self.traits.NHD_K_LOADS + self.traits.NHD_DMAS)
+            if const_expr(not has_next):
+                # Only this tile's DMA is in flight.
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            elif const_expr(not self.traits.single_tile_plan) and (
+                tt1 < self.ctx.part_end
+            ):
+                next_loads = self.traits.NHD_K_LOADS + (1 if page1_loop else 0)
+                if const_expr(k_split):
+                    next_loads -= half_k
+                fx.rocdl.s_waitcnt(vmcnt=next_loads + self.traits.NHD_DMAS)
             else:
                 fx.rocdl.s_waitcnt(vmcnt=self.traits.NHD_DMAS)
             self.lds.barrier_keep_dma()
@@ -1455,6 +1577,16 @@ class PaDecodePipeline:
                 tt1 < self.ctx.part_end
             ):
                 k_next = self.kv.load_k_from_pages(self.kv.read_k_pages())
+        if const_expr(k_split):
+            # The next tile's ids stay staged until its own QK is done.
+            fx.rocdl.sched_barrier(0)
+            k_tail = self.kv.load_k_whole_rows((half_k, self.traits.NHD_K_LOADS))
+            fx.rocdl.sched_barrier(0)
+            k_next = fx.Vector.from_elements(
+                [k_head[i] for i in range_constexpr(2 * half_k)]
+                + [k_tail[i] for i in range_constexpr(2 * half_k)],
+                dtype=fx.Int64,
+            )
         next_state[self.traits.K_SLOT] = k_next
         l_new = []
         p_ops = []
@@ -1480,12 +1612,18 @@ class PaDecodePipeline:
             corr_b.append(
                 fx.full(self.traits.OP_ELEMS, fx.Float32(corr_reg[m]), fx.Float32)
             )
+        stream_out = self.traits.STREAM_PARTIALS and not has_next
         if const_expr(self.traits.NHD_V_BUFS == 2):
             # Issue the sums and P reads ahead of the V transposes so PV waits
             # only for its own chunk.
             fx.rocdl.sched_barrier(0)
-            v_vh_shared = self.kv.nhd_v_gather(nhd_buf)
-        if const_expr(self.traits.STREAM_KV):
+            if const_expr(not stream_out):
+                v_vh_shared = self.kv.nhd_v_gather(nhd_buf)
+        if const_expr(stream_out):
+            self.stream_partials(
+                nhd_buf, p_ops, v_max_scaled, o_acc, corr_b, m_new, l_new
+            )
+        elif const_expr(self.traits.STREAM_KV):
             v_masks = self.kv.tail_masks(tile_valid) if const_expr(mask_tail) else None
             # STREAM_V_DEPTH head chunks in flight; one fence per chunk keeps
             # the scheduler from hoisting every V load.
@@ -1542,12 +1680,51 @@ class PaDecodePipeline:
                         if const_expr(self.traits.single_tile_plan)
                         else o_acc[m][vh] * corr_b[m] + op
                     )
+        if const_expr(self.traits.PAGE1_K_ROWS and has_next):
+            # Behind PV, so waiting for K holds up nothing of this tile.
+            fx.rocdl.sched_barrier(0)
+            next_state[self.traits.K_SLOT] = self.kv.transpose_k(
+                k_next, lambda k_ops: self.gemm.qk_chunk(k_ops, q_ops_all)
+            )
         if const_expr(late_scales):
             # The next tile reads only its own wave's scale slots.
             self.kv.store_scales(scale_stores)
         for m in range_constexpr(self.traits.M_TILES):
             next_state.extend([*o_acc[m], m_new[m], l_new[m]])
         return next_state
+
+    def stream_partials(
+        self, nhd_buf, p_ops, v_max_scaled, o_acc, corr_b, m_new, l_new
+    ):
+        """PV of a page-1 task's last tile, which stores the task's partials.
+
+        Behind all of PV the stores wait for head chunks that finished long before,
+        and the tasks of an even grid send them in one burst. So each pair of chunks
+        reads its V, runs PV and is stored before the next pair's reads; the fences
+        keep that order. Reading all of V first instead ran at 0.99x.
+        """
+        t = self.traits
+        slot = self.epilogue.partial_slot_buffer()
+        o_scales = [self.epilogue.output_scale(l_row) for l_row in l_new]
+        for first in range_constexpr(0, t.VHE_CHUNKS, 2):
+            pair = range(first, first + 2)
+            v_ops = self.kv.nhd_v_gather(nhd_buf, pair)
+            for m in range_constexpr(t.M_TILES):
+                for vh, v_vh in zip(pair, v_ops, strict=True):
+                    op = self.gemm.pv(v_vh, p_ops[m])
+                    if const_expr(t.per_token_kv):
+                        op = op * fx.full(t.OP_ELEMS, v_max_scaled, fx.Float32)
+                    o_acc[m][vh] = (
+                        op
+                        if const_expr(t.single_tile_plan)
+                        else o_acc[m][vh] * corr_b[m] + op
+                    )
+                self.epilogue.store_lines(
+                    slot, o_acc[m][first : first + 2], m, o_scales[m], first
+                )
+                fx.rocdl.sched_barrier(0)
+        for m in range_constexpr(t.M_TILES):
+            self.epilogue.store_row_state(m, m_new[m], l_new[m])
 
     def stream_qk(self, phys_vec, q_ops_all):
         """QK of every M-tile, K loaded in pieces of STREAM_K_GROUPS head groups

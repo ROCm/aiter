@@ -33,6 +33,7 @@ MAX_CTA_WAVES = 16
 # longer than one issuing 16, more than the split's barrier costs.
 SPLIT_PARTITIONS = 16
 SPLIT_GROUPS = 4
+CPOL_NT = 2  # raw buffer cache policy: nontemporal on gfx950
 
 
 def _shuffle_offsets(parts):
@@ -59,8 +60,10 @@ def compile_pa_decode_ps_reduce(
     pairs: bool = False,
     parallel_groups: int = 1,
     num_xcds: int = 0,
+    dim_splits: int = 1,
     quant_dtype: str | None = None,
     store_output: bool = True,
+    paired_stats: bool = False,
 ):
     """Build PA decode's partitioned-softmax reducer.
 
@@ -91,8 +94,15 @@ def compile_pa_decode_ps_reduce(
     of CTAs; the launch then needs ``rows_magic`` and ``seq_magic`` =
     ceil(2**30 / d) for d = rows and rows * KV heads, valid while
     batch * (rows * KV heads)**2 <= 2**30.
+    ``dim_splits`` > 1 gives each of that many equal ranges of D its own dual-mode
+    CTA. All of them compute the row's weights, but each loads and stores its own
+    range only; groups and rungs stay the same, and so do the output's bits.
     Sinks are per-head zero-value logits: include them in the shared maximum
     and add their denominator mass once.
+    ``paired_stats`` reads the partials of a page-1 tile (gfx950): (sum, max) pairs,
+    the first half of a partition's rows in ``exp_sums`` and the second in
+    ``max_logits``, so one load of one tensor replaces two. Its dual-mode CTAs load
+    the partials, which nothing reads again, as nontemporal.
 
     ``quant_dtype="mxfp8"`` (gfx1250) also writes the MXFP8 output
     (``pa_decode.op_mxfp8``) of the rows it reduces, from the values it stores,
@@ -129,6 +139,13 @@ def compile_pa_decode_ps_reduce(
         raise ValueError(f"parallel_groups must be a power of two, got {groups}")
     if groups > 1 and not dual and architecture not in ("gfx1250", "gfx1250-strict"):
         raise ValueError(f"parallel_groups > 1 requires NP > {register_partitions}")
+    if dim_splits > 1:
+        if not dual or num_xcds or group_waves % dim_splits:
+            raise ValueError(
+                f"dim_splits={dim_splits} requires NP > {register_partitions}, no "
+                f"num_xcds and whole waves of D: got NP {partitions}, D {head_size}"
+            )
+        group_waves //= dim_splits
     if groups * group_waves > max_cta_waves:
         raise ValueError(f"{groups} groups of {group_waves} waves exceed the CTA")
     if num_xcds < 0:
@@ -212,8 +229,12 @@ def compile_pa_decode_ps_reduce(
         kernel_name += "_pairs"
     if groups > 1:
         kernel_name += f"_g{groups}"
+    if dim_splits > 1:
+        kernel_name += f"_ds{dim_splits}"
     if num_xcds:
         kernel_name += f"_xcd{num_xcds}"
+    if paired_stats:
+        kernel_name += "_statpairs"
     if quant_mx:
         kernel_name += "_mxfp8" if store_output else "_mxfp8only"
 
@@ -264,6 +285,9 @@ def compile_pa_decode_ps_reduce(
             row_idx = inner - kv_head_idx * query_rows
         else:
             batch_idx = fx.block_idx.x
+            if fx.const_expr(dim_splits > 1):
+                dim_split = urem_const(batch_idx, dim_splits)
+                batch_idx = udiv_const(batch_idx, dim_splits)
             kv_head_idx = fx.block_idx.y
             row_idx = fx.block_idx.z
 
@@ -321,6 +345,8 @@ def compile_pa_decode_ps_reduce(
             worker = fx.thread_idx.y
             partition_group = udiv_const(worker, group_waves)
             unit = urem_const(worker, group_waves) * c_wave + lane
+            if fx.const_expr(dim_splits > 1):
+                unit = unit + dim_split * fx.Int32(group_waves * wave)
         else:
             unit = fx.thread_idx.x
         if fx.const_expr(
@@ -342,6 +368,7 @@ def compile_pa_decode_ps_reduce(
                 + unit * fx.Int32(elems),
                 logits_dtype,
                 unit_elems=elems,
+                cache_modifier=CPOL_NT if paired_stats and dual else 0,
             )
 
         def _to_f32(value):
@@ -365,8 +392,38 @@ def compile_pa_decode_ps_reduce(
                     [acc.to(output_dtype)], [offset], lane_masks(GROUP // elems), wave
                 )
 
+        def _load_stat_pair(chunk):
+            # Raw (sum, max) of _lane_stats' partition, in the layout of
+            # PaDecodeEpilogue.row_state_pair: the CTA's row picks one tensor.
+            part = lane + fx.Int32(chunk * wave)
+            half = stride_exp_sums_part >> 1
+            first = row_idx < half
+            stats = fx.inttoptr(
+                fx.PointerType.get(
+                    fx.Float32.ir_type,
+                    address_space=fx.AddressSpace.Global,
+                    alignment=4,
+                ),
+                first.select(buf_base_i64(exp_sums_ptr), buf_base_i64(max_logits_ptr)),
+            )
+            offset = (
+                stats_seq_offset
+                + kv_head_idx * stride_exp_sums_head
+                + (part < part_count).select(part, zero_i) * stride_exp_sums_part
+                + first.select(row_idx, row_idx - half) * fx.Int32(2)
+            )
+            return fx.generic_load(
+                fx.add_offset(stats, offset), dtype=fx.Float32, count=2
+            )
+
+        def _mask_stat_pair(chunk, pair):
+            live = lane + fx.Int32(chunk * wave) < part_count
+            return live.select(pair[0], zero_f), live.select(pair[1], neg_inf)
+
         def _lane_stats(chunk):
             # Lane l owns partition l + wave * chunk; part_count <= NP.
+            if fx.const_expr(paired_stats):
+                return _mask_stat_pair(chunk, _load_stat_pair(chunk))
             part = lane + fx.Int32(chunk * wave)
             live = part < part_count
             offset = (
@@ -417,7 +474,14 @@ def compile_pa_decode_ps_reduce(
             return [value * inv_exp_sum for value in scaled]
 
         def _reduce_register(rung, unit):
-            part_sum, part_max = _lane_stats(0)
+            if fx.const_expr(paired_stats):
+                # Loads return in order, and one behind the partials would hold
+                # the weights back until every partial is in. LLVM sinks it there
+                # without the fence.
+                stat_pair = _load_stat_pair(0)
+                fx.rocdl.sched_barrier(0)
+            else:
+                part_sum, part_max = _lane_stats(0)
             order = range(rung)
             if fx.const_expr(reverse_pair and rung == 2):
                 order = (1, 0)
@@ -426,9 +490,11 @@ def compile_pa_decode_ps_reduce(
             logits = [None] * rung
             for part in order:
                 logits[part] = _load_logits(fx.Int32(part), unit)
-            if fx.const_expr(architecture == "gfx950" and dual):
+            if fx.const_expr(architecture == "gfx950" and (dual or paired_stats)):
                 # Keep every statistics and partial load ahead of the waits.
                 fx.rocdl.sched_barrier(0)
+            if fx.const_expr(paired_stats):
+                part_sum, part_max = _mask_stat_pair(0, stat_pair)
             # Wave32 reductions broadcast statistics to every output lane,
             # including lanes without a live partition.
             offsets = _shuffle_offsets(
@@ -542,12 +608,31 @@ def compile_pa_decode_ps_reduce(
                 _store(acc, unit)
         else:
 
-            def _publish_weights(weights):
+            def _publisher_stat_pairs():
+                # Worker 0's statistics, issued ahead of all its other loads.
+                stat_pairs = [
+                    fx.full(2, 0.0, fx.Float32)
+                    for _ in fx.range_constexpr(weight_chunks)
+                ]
+                if worker == zero_i:
+                    stat_pairs = [
+                        _load_stat_pair(chunk)
+                        for chunk in fx.range_constexpr(weight_chunks)
+                    ]
+                    fx.rocdl.sched_barrier(0)
+                return stat_pairs
+
+            def _publish_weights(weights, stat_pairs=None):
                 # Every thread reaches each barrier; the count is CTA-uniform.
                 if worker == zero_i:
                     sums, maxes = [], []
                     for chunk in fx.range_constexpr(weight_chunks):
-                        part_sum, part_max = _lane_stats(chunk)
+                        if fx.const_expr(stat_pairs is None):
+                            part_sum, part_max = _lane_stats(chunk)
+                        else:
+                            part_sum, part_max = _mask_stat_pair(
+                                chunk, stat_pairs[chunk]
+                            )
                         sums.append(part_sum)
                         maxes.append(part_max)
                     chunk_weights = _softmax_weights(
@@ -612,7 +697,10 @@ def compile_pa_decode_ps_reduce(
                 )
                 weights = lds.weights
                 partials = _partials(lds)
-                _publish_weights(weights)
+                stat_pairs = None
+                if fx.const_expr(paired_stats):
+                    stat_pairs = _publisher_stat_pairs()
+                _publish_weights(weights, stat_pairs)
 
                 def _sum(rung, unit):
                     return _group_sum(rung, unit, weights)
@@ -623,13 +711,20 @@ def compile_pa_decode_ps_reduce(
                 # Group loads overlap the statistics loads that the weight
                 # barrier waits for.
                 begin = partition_group * fx.Int32(rung)
+                stat_pairs = None
+                if fx.const_expr(paired_stats):
+                    stat_pairs = _publisher_stat_pairs()
                 values = [
                     _load_logits(begin + fx.Int32(local), unit)
                     for local in fx.range_constexpr(rung)
                 ]
+                if fx.const_expr(paired_stats):
+                    # The publishing wave's partials join the statistics' round
+                    # trip instead of following it.
+                    fx.rocdl.sched_barrier(0)
                 weights = storage.weights
                 partials = _partials(storage)
-                _publish_weights(weights)
+                _publish_weights(weights, stat_pairs)
                 return _combine(_group_sum(rung, unit, weights, values), partials)
 
             if part_count <= fx.Int32(DUAL_REGISTER_PARTITIONS):
@@ -837,6 +932,9 @@ def compile_pa_decode_ps_reduce(
     ):
         query_rows = query_seq_len * fx.Int32(query_group_size)
         num_ctas = batch_size * num_kv_heads * query_rows
+        grid_x = batch_size
+        if fx.const_expr(dim_splits > 1):
+            grid_x = batch_size * fx.Int32(dim_splits)
         mx_sink = ()
         if fx.const_expr(quant_mx):
             # The FP8 output and its scales take the sink pointer's kernel
@@ -872,9 +970,7 @@ def compile_pa_decode_ps_reduce(
             *mx_sink,
         ).launch(
             grid=(
-                (num_ctas, 1, 1)
-                if num_xcds > 0
-                else (batch_size, num_kv_heads, query_rows)
+                (num_ctas, 1, 1) if num_xcds > 0 else (grid_x, num_kv_heads, query_rows)
             ),
             block=tuple(block),
             stream=stream,

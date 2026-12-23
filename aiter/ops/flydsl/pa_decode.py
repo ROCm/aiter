@@ -22,7 +22,7 @@ from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.utility import dtypes
 
 from .kernels.pa_decode.traits import (
-    d256_page64_pipe,
+    d256_nhd_page_pipe,
     nhd_max_query_length,
     nvfp4_kv,
     require_nhd_pipe,
@@ -105,7 +105,7 @@ def _default_workgroup_budget(
     one_cta_per_cu = (
         kv_fx is not None
         and sliding_window <= 0
-        and d256_page64_pipe(
+        and d256_nhd_page_pipe(
             arch, kv_fx, head_dim, block_size, query_length, query_group_size
         )
     )
@@ -122,8 +122,9 @@ def pa_decode_nhd_max_query_length(
 ) -> int:
     """Longest uniform query length ``pa_decode`` takes with NHD K/V caches.
 
-    NHD caches are 4D, ``[num_blocks, block_size, num_kv_heads, head_dim]``,
-    and ``pa_decode`` selects them by ``key_cache.dim() == 4``. Returns 0 when
+    NHD caches are 4D, ``[num_blocks, block_size, num_kv_heads, head_dim]``
+    with ``block_size`` 1 or 64, and ``pa_decode`` selects them by
+    ``key_cache.dim() == 4`` or by page-1 packed views. Returns 0 when
     NHD cannot serve the device and configuration at all; ``pa_decode`` raises
     ``NotImplementedError`` for any longer query, including MTP verify steps.
     Sliding windows do not change the limit. Reads device properties only, so
@@ -153,8 +154,8 @@ def pa_decode_default_workgroup_budget(
     """Untuned ``plan_pa_decode`` work budget for this device and shape.
 
     The budget ``prepare_pa_decode_plan`` uses when no tuned result is cached:
-    the CU count for dense page-64 shapes of the gfx950 FP8 head-256 pipe,
-    packed or NHD, and twice the CU count otherwise. ``plan_pa_decode``
+    the CU count for dense page-1 and page-64 shapes of the gfx950 FP8 head-256
+    pipe, packed or NHD, and twice the CU count otherwise. ``plan_pa_decode``
     defaults to twice the CU count because it does not see the cache shape.
     """
     device = torch.device(device)
@@ -174,6 +175,26 @@ def _nhd_strides(view: torch.Tensor) -> tuple[int, int, int]:
     """Block, token and head strides; size-1 axes are never stepped, so 0."""
     shape, stride = view.shape, view.stride()
     return tuple(0 if shape[d] == 1 else stride[d] for d in range(3))
+
+
+def _page1_nhd_views(key_cache: torch.Tensor, value_cache: torch.Tensor):
+    """NHD views of page-1 packed K ``[N, H, D/16, 1, 16]`` and plain V ``[N, H, D, 1]``.
+
+    A page of one token is one ``[H, D]`` row in either layout, so both name the
+    same bytes. Transposed 5D V needs 16-token pages and cannot be page 1.
+    """
+    if value_cache.dim() != 4 or value_cache.shape[-1] != 1:
+        raise ValueError(
+            "page-1 pa_decode takes a plain value_cache, [num_blocks, "
+            f"num_kv_heads, head_dim, 1], got {tuple(value_cache.shape)}"
+        )
+    for name, tensor in (("key_cache", key_cache), ("value_cache", value_cache)):
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    return tuple(
+        tensor.view(tensor.shape[0], 1, tensor.shape[1], -1)
+        for tensor in (key_cache, value_cache)
+    )
 
 
 def _view_span(view: torch.Tensor) -> int:
@@ -233,8 +254,15 @@ def launch_pa_decode_ps_reduce(
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
     store_output: bool = True,
+    split_dims: bool = False,
+    paired_stats: bool = False,
 ) -> None:
     """Reduce packed partials; every sequence has at most ``max_partitions``.
+
+    ``split_dims`` lets a sparse grid with a bound above 64 partitions reduce
+    each row in two CTAs, one per half of the head dims. The bits stay the same.
+    ``paired_stats`` says that the tile stored (sum, max) pairs, half of a slot's
+    rows in each of ``exp_sums`` and ``max_logits`` (page 1).
 
     ``quantized_output`` / ``output_scale`` (contiguous, the former with
     ``output``'s strides) also take the MXFP8 output of the reduced rows
@@ -326,6 +354,18 @@ def launch_pa_decode_ps_reduce(
         # run of CTAs a XCD keeps a token's CTAs in one L2.
         num_xcds = get_num_xcds()
     num_xcds = num_xcds if num_xcds > 1 else 0
+    dim_splits = 1
+    if (
+        split_dims
+        and dual
+        and head_size // wave // (2 if pairs else 1) % 2 == 0
+        and 8 * ctas <= props.multi_processor_count
+    ):
+        # One CTA loads every partial of its row: 128 KiB for 256 partitions of
+        # D256. A batch of a few q1 sequences has 8-32 rows, so most CUs idle.
+        # Split grids over a quarter of the CUs gain less or lose: their rows
+        # have fewer partitions, and both CTAs load the row's statistics.
+        dim_splits = 2
     compiled = compile_pa_decode_ps_reduce(
         architecture=arch,
         max_context_partition_num=partitions,
@@ -340,6 +380,8 @@ def launch_pa_decode_ps_reduce(
         pairs=pairs,
         parallel_groups=groups,
         num_xcds=num_xcds,
+        dim_splits=dim_splits,
+        paired_stats=paired_stats,
         **({"quant_dtype": "mxfp8", "store_output": store_output} if quant_mx else {}),
     )
     sink_ptr = (
@@ -815,7 +857,7 @@ def _pa_decode_mxfp4(
 def pa_decode(
     output: torch.Tensor,  # [num_seqs * query_length, num_query_heads, head_size]
     query: torch.Tensor,  # [num_seqs * query_length, num_query_heads, head_size]
-    key_cache: torch.Tensor,  # [num_blocks, num_kv_heads, head_size // x, kv_block_size, x] or NHD [num_blocks, 64, num_kv_heads, 256]
+    key_cache: torch.Tensor,  # [num_blocks, num_kv_heads, head_size // x, kv_block_size, x] or NHD [num_blocks, 1 or 64, num_kv_heads, 256]
     value_cache: torch.Tensor,  # [num_blocks, num_kv_heads, head_size, kv_block_size] or [num_blocks, num_kv_heads, kv_block_size // x, head_size, x] or NHD like key_cache
     context_lengths: torch.Tensor,  # [num_seqs]
     block_tables: torch.Tensor,  # [num_seqs, max_num_blocks_per_seq]
@@ -844,7 +886,8 @@ def pa_decode(
 ) -> None:
     """Decode FP8 or BF16 K/V using 256-token compute tiles.
 
-    Supports page sizes 16/64/128. BF16 head dimensions are multiples of 64
+    Supports page sizes 16/64/128, and 1 on the gfx950 FP8 head-256 pipe. BF16
+    head dimensions are multiples of 64
     up to 1024; FP8 supports 64 and multiples of 128 up to 1024.
     K/V scales are [1] or [num_blocks, num_kv_heads, block_size, 1].
 
@@ -853,15 +896,19 @@ def pa_decode(
     query rows (query_length times the GQA group size).
 
     A 4D ``key_cache`` selects the NHD layout: K and V are equally shaped
-    [num_blocks, 64, num_kv_heads, 256] views with a contiguous head axis and
+    [num_blocks, 64, num_kv_heads, 256] views, or page-1
+    [num_tokens, 1, num_kv_heads, 256] ones, with a contiguous head axis and
     non-negative other strides, e.g. both halves of one 512-byte token row. NHD
-    requires gfx950, FP8 KV, head 256, page 64, and a uniform query_length
+    requires gfx950, FP8 KV, head 256, page 1 or 64, and a uniform query_length
     whose rows (query_length times the GQA group size) fit two 16-row M-tiles,
     e.g. query_length 1-4 at GQA 8. Both scale modes and positive sliding
     windows are supported. Each view must be
     16-byte aligned with 16-byte multiple strides, its token rows must not
     overlap, and its strides and in-page span must fit int32; heads-outermost
     storage with several KV heads is thus limited to 2 GiB per head.
+    At page 1 every ``block_tables`` entry is one token's pool row, and packed
+    views, 5D K [num_tokens, num_kv_heads, 16, 1, 16] with plain V
+    [num_tokens, num_kv_heads, 256, 1], select the same kernel.
     ``pa_decode_nhd_max_query_length`` reports the longest query a
     configuration takes.
 
@@ -1181,6 +1228,12 @@ def pa_decode(
             f"context_lengths.shape[0] ({num_seqs})"
         )
 
+    if (
+        key_cache.dim() == 5
+        and key_cache.shape[3] == 1
+        and get_gfx_runtime() == "gfx950"
+    ):
+        key_cache, value_cache = _page1_nhd_views(key_cache, value_cache)
     # NVFP4 caches are 4D HND byte planes, not the NHD layout.
     trans_k = key_cache.dim() == 5 or nvfp4
     trans_v = value_cache.dim() == 5 or nvfp4
@@ -1264,7 +1317,8 @@ def pa_decode(
             f"block_size, {vector_width}], "
             f"got {tuple(key_cache.shape)} for head_dim={head_dim}"
         )
-    if block_size not in (16, 64, 128):
+    # require_nhd_pipe has checked an NHD page size.
+    if not nhd_layout and block_size not in (16, 64, 128):
         raise ValueError(
             f"pa_decode only supports block_size in (16, 64, 128), got {block_size}"
         )
@@ -1298,8 +1352,9 @@ def pa_decode(
                     f"and head strides that are multiples of 16, got data_ptr "
                     f"{view.data_ptr():#x} and strides {view.stride()}"
                 )
-            # The V tail bound is live_tokens * token_stride bytes.
-            if strides[1] < head_dim:
+            # The V tail bound is live_tokens * token_stride bytes. Page-1
+            # rows are whole blocks: their token stride is never stepped.
+            if block_size > 1 and strides[1] < head_dim:
                 raise ValueError(
                     f"NHD {name} token rows must not overlap, got token stride "
                     f"{view.stride(1)} for head_dim={head_dim}"
@@ -1844,6 +1899,20 @@ def pa_decode(
                 else {}
             ),
         )
+    # The grid runs slots fastest, so the later splits of a page-1 task
+    # would queue behind the plan's empty slots. Tasks are packed from slot 0, at
+    # most max_partitions a sequence: launch only those slots, in whole XCD
+    # rounds, so that all splits of a task share one XCD's L2 (batch 3 x 7000:
+    # 1.03x). Several KV heads keep every slot, because the tile strides each
+    # head's partials by the grid.
+    grid_slots = work_plan.capacity
+    if (
+        block_size == 1
+        and num_kv_heads == 1
+        and compiled["query_splits"] * compiled["dim_splits"] > 1
+    ):
+        xcds = max(1, get_num_xcds())
+        grid_slots = min(grid_slots, -(-num_seqs * max_partitions // xcds) * xcds)
 
     total_rows = query_length * query_group_size
     expected_scalar_shape = (num_kv_heads, work_plan.capacity, total_rows)
@@ -1966,7 +2035,7 @@ def pa_decode(
                 (context_lengths if cluster_merge else work_plan.work_info),
                 fx.Int32,
             ),
-            work_plan.capacity,
+            grid_slots,
             *merge_args,
             s,
         )
@@ -1995,6 +2064,8 @@ def pa_decode(
                 max_partitions=max_partitions,
                 stream=s,
                 reduce_info=work_plan.reduce_info,
+                split_dims=block_size == 1 and arch == "gfx950",
+                paired_stats=compiled.get("paired_row_state", False),
                 **reduce_mx,
             )
         if quant_after_output:

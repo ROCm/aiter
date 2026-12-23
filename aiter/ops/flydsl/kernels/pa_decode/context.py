@@ -88,11 +88,17 @@ class PaDecodeContext:
         # A split-major grid puts (KV head, query split) on x, the slot on y.
         qx, px = ("x", "y") if self.traits.SPLIT_MAJOR else ("y", "x")
         self.kv_query = fx.Int32(gpu.block_id(qx))
+        self.dim_split = None
+        if const_expr(self.traits.DIM_SPLITS > 1):
+            self.dim_split = self.kv_query % self.traits.DIM_SPLITS
+            self.kv_query = self.kv_query // self.traits.DIM_SPLITS
         self.kv_h = self.kv_query // self.traits.query_splits
         self.query_begin = (
             self.kv_query % self.traits.query_splits
         ) * self.traits.QUERIES_PER_CTA
-        self.n_kv = fx.Int32(getattr(gpu.grid_dim, qx)) // self.traits.query_splits
+        self.n_kv = fx.Int32(getattr(gpu.grid_dim, qx)) // (
+            self.traits.query_splits * self.traits.DIM_SPLITS
+        )
         self.part = fx.Int32(gpu.block_id(px))
         self.partial_slot = self.kv_h * fx.Int32(getattr(gpu.grid_dim, px)) + self.part
 

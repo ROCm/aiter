@@ -105,13 +105,17 @@ class PaDecodeLds:
         )
         return fx.recast_iter(ptr_ty, p)
 
-    def load(self, byte_off, elem_ty, n):
+    def load(self, byte_off, elem_ty, n, align=None):
+        """``n`` elements at ``byte_off``; NHD tiles may state a wider ``align``.
+
+        LLVM splits a 16-byte access whose alignment it cannot derive in two.
+        """
         if const_expr(self.traits.nhd_layout):
             # Raw llvm.load: fx.ptr_load cannot attach the alias scopes.
             raw = llvm_d.load(
                 fx.Vector.make_type(n, elem_ty),
                 self.pointer(byte_off, elem_ty).llvm_ptr,
-                alignment=dsl_size_of(elem_ty),
+                alignment=align or dsl_size_of(elem_ty),
                 **self.other_scopes,
             )
             return fx.Vector(raw)
@@ -119,13 +123,13 @@ class PaDecodeLds:
             self.pointer(byte_off, elem_ty), result_type=fx.Vector.make_type(n, elem_ty)
         )
 
-    def store(self, byte_off, elem_ty, vec):
+    def store(self, byte_off, elem_ty, vec, align=None):
         if const_expr(self.traits.nhd_layout):
             # Raw llvm.store: fx.ptr_store cannot attach the alias scopes.
             llvm_d.store(
                 fx.as_ir_value(vec),
                 self.pointer(byte_off, elem_ty).llvm_ptr,
-                alignment=dsl_size_of(elem_ty),
+                alignment=align or dsl_size_of(elem_ty),
                 **self.other_scopes,
             )
             return
@@ -154,6 +158,26 @@ class PaDecodeLds:
             soffset=0,
             offset=0,
             aux=NT_LOAD,
+            **self.v_dma_scopes,
+        )
+
+    def dma_v_row(self, addr, lds_ptr):
+        """16-byte nontemporal LDS DMA from the per-lane i64 address ``addr``.
+
+        Unlike ``dma_v`` no descriptor bounds the source, so every address must
+        be readable, and a pool may exceed a descriptor's 4 GiB.
+        """
+        ptr_ty = fx.PointerType.get(
+            fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=16
+        )
+        # Raw op: FlyDSL's GlobalLoadAsyncLDS128b completes through asyncmark,
+        # while this tile counts its V DMAs on vmcnt.
+        fx.rocdl.global_load_lds(
+            fx.inttoptr(ptr_ty, addr).llvm_ptr,
+            lds_ptr.llvm_ptr,
+            16,
+            0,
+            aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), NT_LOAD),
             **self.v_dma_scopes,
         )
 
@@ -733,9 +757,54 @@ class PaDecodeKVLoader:
             dtype=fx.Int32,
         )
 
+    def load_page1_ids(self, tile):
+        """Issue the block-table loads of ``tile``'s page-1 ids, one a lane.
+
+        A wave loads the ids of its own 64 tokens. Tokens past the task or the
+        context take the task's last token, a row the sequence wrote: their
+        scores are masked and their probabilities are exactly zero, but V must
+        stay finite because 0 * NaN is NaN in PV.
+        """
+        ctx = self.ctx
+        last = fx.min(ctx.part_end * KV_COMPUTE_BLOCK, ctx.context_len) - 1
+        tok = fx.min(tile * KV_COMPUTE_BLOCK + ctx.tid, last)
+        return fx.Int32(self.bt_scalar[ctx.seq * ctx.max_blocks_per_seq + tok])
+
+    def store_page1_ids(self, ids):
+        """Stage the ids ``load_page1_ids`` returned over this wave's last ones.
+
+        No other wave uses these slots and a wave's LDS requests complete in
+        issue order, so lookups before and after need no barrier. The wave-scope
+        fences cost no instruction. They keep the compiler to that order, and
+        keep it from sinking the early Q loads below the first K loads, where
+        waiting for Q would drain K.
+        """
+        # Per-token scales are indexed by id: each lane stages its own token's.
+        self.page1_own_id = ids
+        fx.memory_fence(ordering=fx.AtomicOrdering.AcqRel, syncscope="wavefront")
+        self.lds.store(
+            self._page1_id_off(self.ctx.lane),
+            fx.Int32,
+            fx.Vector.from_elements([ids], dtype=fx.Int32),
+        )
+        fx.memory_fence(ordering=fx.AtomicOrdering.AcqRel, syncscope="wavefront")
+
+    def _page1_id_off(self, tok):
+        """LDS byte offset of the staged id of token ``tok`` of this wave's 64.
+
+        In the order V reads them: a lane's 16 V rows are every fourth token's,
+        so side by side four 16-byte reads fetch them.
+        """
+        slot = (tok & 3) * (self.traits.TOK_PER_WARP // 4) + (tok >> 2)
+        return (
+            self.traits.sPages_off
+            + (self.ctx.warp * self.traits.TOK_PER_WARP + slot) * 4
+        )
+
     @flyc.jit
     def stage_v_pages(self, phys_vec):
-        if self.ctx.lane == 0:
+        # Page-1 lanes look up V rows themselves (nhd_v_dma).
+        if const_expr(self.traits.block_size != 1) and self.ctx.lane == 0:
             self.lds.store(
                 self.traits.sVPage_off
                 + self.ctx.warp * (self.traits.PAGES_PER_CHUNK * 4),
@@ -744,7 +813,21 @@ class PaDecodeKVLoader:
             )
 
     def load_tile_pages(self, tt_i32):
-        """This wave's page ids of tile ``tt_i32``, without staging them."""
+        """This wave's page ids of tile ``tt_i32``, without staging them.
+
+        At page 1 they are this lane's: its token in each 16-token chunk of the
+        tile ``store_page1_ids`` staged last.
+        """
+        if const_expr(self.traits.block_size == 1):
+            # Tokens 16 apart are staged four ids, 16 bytes, apart.
+            off = self._page1_id_off(self.ctx.lane16)
+            return fx.Vector.from_elements(
+                [
+                    self.lds.load(off + a * 16, fx.Int32, 1)[0]
+                    for a in range_constexpr(self.traits.NCHUNK)
+                ],
+                dtype=fx.Int32,
+            )
         base_page = (
             tt_i32 * KV_COMPUTE_BLOCK // self.traits.block_size
         )  # tile start is page-aligned
@@ -828,16 +911,26 @@ class PaDecodeKVLoader:
                 return stores
             self.store_scales(stores)
         else:
-            # Each rgroup stages its own page16 sub-block.
-            phys = fx.Int32(fx.Vector(phys_vec)[self.ctx.rgroup])
+            # Each rgroup stages its own page16 sub-block; at page 1 each lane
+            # stages the token whose id it loaded.
+            phys = (
+                self.page1_own_id
+                if const_expr(self.traits.block_size == 1)
+                else fx.Int32(fx.Vector(phys_vec)[self.ctx.rgroup])
+            )
             scale_idx = (
                 phys * self.ctx.stride_ks_block
                 + self.ctx.kv_h * self.ctx.stride_ks_head
-                + self.ctx.lane16
+                + (0 if const_expr(self.traits.block_size == 1) else self.ctx.lane16)
             )
             k_scale_scalar = fx.Float32(self.load_k_scale(scale_idx)[0])
             v_scale_scalar = fx.Float32(self.load_v_scale(scale_idx)[0])
-            fx.rocdl.sched_barrier(fx.rocdl.mask_vmem_rd)
+            if const_expr(self.traits.block_size == 1):
+                # Keep both loads ahead of K: issued behind it, their wait drains
+                # K. Tasks of two or more tiles then lost up to 2%.
+                fx.rocdl.sched_barrier(0)
+            else:
+                fx.rocdl.sched_barrier(fx.rocdl.mask_vmem_rd)
             tile_tok = (
                 self.ctx.warp * self.traits.TOK_PER_WARP
                 + self.ctx.rgroup * MFMA_MNK
@@ -869,12 +962,31 @@ class PaDecodeKVLoader:
             + a * MFMA_MNK
             + self.ctx.rgroup * 4
         ) * self.traits.f32
-        return self.lds.load(base_off + buf_off + slot, fx.Float32, 4)
+        return self.lds.load(
+            base_off + buf_off + slot,
+            fx.Float32,
+            4,
+            align=16 if const_expr(self.traits.block_size == 1) else None,
+        )
 
     def load_kv_scales(self, a, buf_off=0):
         return self.load_scale(self.traits.sKScale_off, a, buf_off), self.load_scale(
             self.traits.sVScale_off, a, buf_off
         )
+
+    def _page1_row_ptr(self, base, row, band, strides):
+        """i64 address of byte ``band`` of pool row ``row`` of the cache at ``base``.
+
+        LLVM lowers a 32-bit row * stride + band to a 64-bit multiply-add whose
+        addend has an undefined high half. The register allocator may put a pending
+        load's result there, and the wait for it then drains the loads behind it. A
+        64-bit sum (PAGE1_ADDR64) leaves no undefined half.
+        """
+        if const_expr(not self.traits.PAGE1_ADDR64):
+            return base + fx.Int64(self.nhd_byte(row, 0, band, *strides))
+        block, _, head = strides
+        first = base + (fx.Int64(self.ctx.kv_h) * fx.Int64(head) + fx.Int64(band))
+        return first + fx.Int64(row) * fx.Int64(block)
 
     def nhd_byte(self, page, tok, head_byte, block_stride, tok_stride, head_stride):
         # The host bounds the in-page term to i32; a multi-head pool's head
@@ -1094,14 +1206,179 @@ class PaDecodeKVLoader:
         return ops
 
     def load_k_from_pages(self, phys_vec):
+        if const_expr(self.traits.PAGE1_K_ROWS):
+            return self.load_k_whole_rows()
+        if const_expr(self.traits.block_size == 1):
+            return self._load_k_rows(phys_vec)
         flat = []
         for a in range_constexpr(self.traits.NCHUNK):
-            phys = fx.Int32(phys_vec[(a * MFMA_MNK) // self.traits.block_size])
-            flat.extend(self.load_k_chunk(phys, a))
+            idx = (a * MFMA_MNK) // self.traits.block_size
+            flat.extend(self.load_k_chunk(fx.Int32(phys_vec[idx]), a))
         if const_expr(self.traits.head_dim == 64):
             fx.rocdl.sched_vmem(len(flat) // 2)
 
         return fx.Vector.from_elements(flat, dtype=fx.Int64)
+
+    def _load_k_rows(self, rows):
+        """K of this lane's page-1 ``rows``: 16 of every 64 bytes of each row.
+
+        A row's loads share one address and differ in the immediate offset, so
+        the scheduler keeps them together. Two of them read each 128-byte line,
+        and K is nontemporal: with other rows' loads in between, tasks of two
+        or more tiles ran at 0.87-0.96x.
+        """
+        t, ctx = self.traits, self.ctx
+        ops = []
+        for a in range_constexpr(t.NCHUNK):
+            row = fx.Int64(
+                self.nhd_byte(
+                    fx.Int32(rows[a]),
+                    0,
+                    ctx.rgroup * t.QK_CHUNK_ELEMS,
+                    ctx.stride_k_block,
+                    ctx.stride_k_token,
+                    ctx.stride_k_head,
+                )
+            )
+            for qkhe in range_constexpr(t.QKHE_LOOP):
+                w = self.load_k_vector(
+                    row + qkhe * t.RGROUP_QUARTERS * t.QK_CHUNK_ELEMS
+                )
+                ops.extend([w[0], w[1]])
+        return fx.Vector.from_elements(ops, dtype=fx.Int64)
+
+    def load_k_whole_rows(self, part=None):
+        """K of the staged page-1 tile, 16 neighbouring lanes to a 256-byte row.
+
+        ``part`` (first, stop) keeps only those of a lane's NHD_K_LOADS loads.
+        Each 128-byte line is then asked from L2 once. ``transpose_k`` turns the
+        result into scores.
+        """
+        t, ctx = self.traits, self.ctx
+        ops = []
+        for row in self._page1_row_ids(part=part):
+            w = self.load_k_vector(
+                fx.Int64(
+                    self.nhd_byte(
+                        fx.Int32(row),
+                        0,
+                        (ctx.lane & 15) * t.QK_CHUNK_ELEMS,
+                        ctx.stride_k_block,
+                        ctx.stride_k_token,
+                        ctx.stride_k_head,
+                    )
+                )
+            )
+            ops.extend([w[0], w[1]])
+        return fx.Vector.from_elements(ops, dtype=fx.Int64)
+
+    def _k_band_slot(self, tok, band):
+        """Byte offset of 16-byte ``band`` within token ``tok``'s staged K row.
+
+        ``_read_k_chunk`` reads one band of sixteen rows at a time. The XOR puts
+        them in sixteen different slots, which together span all 64 LDS banks.
+        """
+        return (band ^ (tok & 15)) * self.traits.QK_CHUNK_ELEMS
+
+    def _read_k_chunk(self, base):
+        """This lane's QK operands of the 16 token rows staged at ``base``."""
+        t, ctx = self.traits, self.ctx
+        ops = []
+        for qkhe in range_constexpr(t.QKHE_LOOP):
+            band = qkhe * t.RGROUP_QUARTERS + ctx.rgroup
+            w = self.lds.load(
+                base + ctx.lane16 * t.head_dim + self._k_band_slot(ctx.lane16, band),
+                fx.Int32,
+                4,
+                align=16,
+            ).bitcast(fx.Int64)
+            ops.extend([w[0], w[1]])
+        return ops
+
+    def transpose_k(self, rows, qk_chunk):
+        """Scores of the K ``load_k_whole_rows`` returned.
+
+        Each 16-token chunk goes through the same 4 KB of LDS. They belong to
+        this wave, whose LDS requests complete in issue order, so no barrier is
+        needed. The wave-scope fences cost no instruction and keep the compiler
+        to that order. As in ``read_first_k``, a chunk is scored while the next
+        one's rows arrive; a scheduling fence a chunk keeps it there.
+        """
+        t, ctx = self.traits, self.ctx
+        base = t.sKRows_off + ctx.warp * (MFMA_MNK * t.head_dim)
+        rows_per_lane = MFMA_MNK // 4
+        scores = []
+        k_ops = None
+        for a in range_constexpr(t.NCHUNK):
+            fx.memory_fence(ordering=fx.AtomicOrdering.AcqRel, syncscope="wavefront")
+            for j in range_constexpr(rows_per_lane):
+                tok = j * 4 + (ctx.lane >> 4)
+                i = 2 * (a * rows_per_lane + j)
+                self.lds.store(
+                    base + tok * t.head_dim + self._k_band_slot(tok, ctx.lane & 15),
+                    fx.Int32,
+                    fx.Vector.from_elements(
+                        [rows[i], rows[i + 1]], dtype=fx.Int64
+                    ).bitcast(fx.Int32),
+                    align=16,
+                )
+            fx.memory_fence(ordering=fx.AtomicOrdering.AcqRel, syncscope="wavefront")
+            k_next = self._read_k_chunk(base)
+            if const_expr(k_ops is not None):
+                scores.extend(qk_chunk(k_ops))
+            k_ops = k_next
+            fx.rocdl.sched_barrier(0)
+        scores.extend(qk_chunk(k_ops))
+        return fx.Vector.from_elements(scores, dtype=fx.Float32)
+
+    def first_k_dma(self, part):
+        """Stage DMAs ``part`` (first, stop) of the first tile's K in V buffer 1.
+
+        The buffer is free until that tile's scores are done, when the second
+        tile's V moves in. ``read_first_k`` reads the rows back.
+        """
+        self._dma_page1_rows(
+            self._page1_row_ids(part=part),
+            fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, self.ctx.warp)),
+            1,
+            self.ctx.key_cache_ptr,
+            lambda tok: self._k_band_slot(tok, self.ctx.lane & 15),
+            (self.ctx.stride_k_block, self.ctx.stride_k_token, self.ctx.stride_k_head),
+            part,
+        )
+
+    def read_first_k(self, qk_chunk, v_tail=None):
+        """Scores of the first tile, from the K rows ``first_k_dma`` staged.
+
+        A chunk is read once its DMAs have landed: at most the later chunks' and
+        the first tile's V DMAs, issued since, are then in flight. Any other later
+        load only makes the wait stricter. ``qk_chunk`` scores a chunk while the
+        next one lands. ``v_tail`` issues the V DMAs held back so far: ahead of
+        the MFMAs, which would delay them, but behind K chunks 0 and 1.
+        """
+        t = self.traits
+        base = t.sVnhd_off + t.nhd_buf_bytes + self.ctx.warp * t.nhd_page_bytes
+        dmas_per_chunk = MFMA_MNK // 4
+        v_dmas = t.NHD_DMAS // 2 if const_expr(t.PAGE1_V_SPLIT) else t.NHD_DMAS
+        scores = []
+        k_ops = None
+        for a in range_constexpr(t.NCHUNK):
+            later_chunks = (t.NCHUNK - 1 - a) * dmas_per_chunk
+            fx.rocdl.sched_barrier(0)
+            fx.rocdl.s_waitcnt(vmcnt=v_dmas + later_chunks)
+            k_next = self._read_k_chunk(base + a * (MFMA_MNK * t.head_dim))
+            if const_expr(v_tail is not None and a == 1):
+                fx.rocdl.sched_barrier(0)
+                v_tail()
+                # The later chunks' waits now have all of V behind them.
+                v_dmas = t.NHD_DMAS
+            if const_expr(k_ops is not None):
+                scores.extend(qk_chunk(k_ops))
+            k_ops = k_next
+        fx.rocdl.sched_barrier(0)
+        scores.extend(qk_chunk(k_ops))
+        fx.rocdl.sched_barrier(0)
+        return fx.Vector.from_elements(scores, dtype=fx.Float32)
 
     def warp_pages_raw(self, tt_i32):
         """Issue the block-table load of this warp's pages of tile ``tt_i32``.
@@ -1136,6 +1413,9 @@ class PaDecodeKVLoader:
         )
 
     def load_k(self, tt_i32):
+        if const_expr(self.traits.block_size == 1):
+            phys_vec = self.load_tile_pages(tt_i32)
+            return self.load_k_from_pages(phys_vec), phys_vec
         base_page = (
             tt_i32 * KV_COMPUTE_BLOCK // self.traits.block_size
         )  # tile start is page-aligned
@@ -1197,7 +1477,7 @@ class PaDecodeKVLoader:
     def nhd_band_slot(self, region, tok, band):
         return (band ^ (tok & 7) ^ ((region & 1) * 8)) * 16
 
-    def nhd_v_dma(self, tile, buf):
+    def nhd_v_dma(self, tile, buf, part=None):
         """Stage one tile's V pages into NHD buffer ``buf`` with LDS-DMA.
 
         NHD V is head-contiguous per token, so warp w stages its whole page
@@ -1205,9 +1485,12 @@ class PaDecodeKVLoader:
         Only the source address is per lane: lane L takes the band that belongs
         in slot L. The bands are XOR-swizzled by the row and the region so a
         transposed read, which walks one band across eight rows, spans banks
-        instead of repeating one.
+        instead of repeating one. ``part`` (page 1 only) keeps DMAs first to stop.
         """
         traits = self.traits
+        if const_expr(traits.block_size == 1):
+            self._nhd_v_dma_rows(tile, buf, part)
+            return
         # The LDS destination rides in M0, and the buffer descriptor in SGPRs,
         # so both must be wave-uniform: a VGPR descriptor makes the backend
         # wrap every load in a waterfall loop. The page comes from LDS, staged
@@ -1263,8 +1546,128 @@ class PaDecodeKVLoader:
         # Scheduling fence: DMAs mixed into softmax tighten the loop-top K wait.
         fx.rocdl.sched_barrier(0)
 
-    def nhd_v_gather(self, buf):
-        """Read the staged V as the i64 packs ``load_v`` returns.
+    def _nhd_v_dma_rows(self, tile, buf, part=None):
+        """``nhd_v_dma`` for page 1: every token row has its own pool address.
+
+        Same LDS image and DMA count as page 64. No descriptor zero-fills the
+        tail: ``load_page1_ids`` points it at a finite row instead.
+        """
+        warp_u = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, self.ctx.warp))
+        if const_expr(self.traits.DIM_SPLITS > 1):
+            self._nhd_v_dma_dims(
+                tile,
+                self.traits.sVnhd_off
+                + buf * self.traits.nhd_buf_bytes
+                + warp_u * self.traits.nhd_page_bytes,
+            )
+            return
+        self._dma_page1_rows(
+            # Only a single-tile plan's one tile is staged.
+            self._page1_row_ids(
+                (
+                    tile < self.ctx.part_end
+                    if const_expr(self.traits.single_tile_plan)
+                    else None
+                ),
+                part,
+            ),
+            warp_u,
+            buf,
+            self.ctx.value_cache_ptr,
+            lambda tok: self.nhd_band_slot(warp_u, tok, self.ctx.lane & 15),
+            (self.ctx.stride_v_block, self.ctx.stride_v_token, self.ctx.stride_v_head),
+            part,
+        )
+
+    def _page1_row_ids(self, staged=None, part=None):
+        """Pool rows of tokens L // 16, L // 16 + 4, ... of this wave's staged 64.
+
+        Where ``staged`` is false they are all the first four staged rows. ``part``
+        (first, stop), in fours, keeps some of the TOK_PER_WARP // 4 ids.
+        """
+        ids = []
+        first, stop = part or (0, self.traits.TOK_PER_WARP // 4)
+        for i in range_constexpr(first, stop, 4):
+            off = self._page1_id_off(self.ctx.lane >> 4) + i * 4
+            if const_expr(staged is not None):
+                off = staged.select(off, self.traits.sPages_off)
+            four = self.lds.load(off, fx.Int32, 4, align=16)
+            ids.extend(four[j] for j in range_constexpr(4))
+        return ids
+
+    def _dma_page1_rows(
+        self, ids, warp_u, buf, cache_ptr, band_slot, strides, part=None
+    ):
+        """DMA this wave's 64 token rows of a page-1 cache into NHD buffer ``buf``.
+
+        DMA i takes a 16-byte band of its pool row: lane L the one that
+        ``band_slot`` puts in slot L & 15 of token 4 * i + L // 16. ``ids`` holds
+        the rows of DMAs ``part`` (first, stop), by default of all.
+        """
+        traits = self.traits
+        region = (
+            traits.sVnhd_off
+            + buf * traits.nhd_buf_bytes
+            + warp_u * traits.nhd_page_bytes
+        )
+        base = buf_base_i64(cache_ptr)
+        first, stop = part or (0, traits.TOK_PER_WARP // 4)
+        for i in range_constexpr(first, stop):
+            tok = i * 4 + (self.ctx.lane >> 4)
+            row = fx.Int32(ids[i - first])
+            self.lds.dma_v_row(
+                self._page1_row_ptr(base, row, band_slot(tok), strides),
+                self.lds.pointer(region + i * (WAVE * 16), fx.Int32),
+            )
+        # Scheduling fence, as in nhd_v_dma.
+        fx.rocdl.sched_barrier(0)
+
+    def nhd_dim_slot(self, tok, band):
+        """``nhd_band_slot`` within the shorter rows of a head-dim split."""
+        row = tok & 7
+        bands = self.traits.head_dim // self.traits.DIM_SPLITS // 16
+        return (band ^ ((row ^ (row >> 2)) & (bands - 1))) * 16
+
+    def _nhd_v_dma_dims(self, tile, region):
+        """``_nhd_v_dma_rows`` for this CTA's range of head dims.
+
+        The staged rows shrink to that range, so a DMA takes more tokens and a
+        tile fewer DMAs.
+        """
+        traits = self.traits
+        row_bytes = traits.head_dim // traits.DIM_SPLITS
+        bands = row_bytes // 16
+        # DMA i of lane L reads token NHD_TOKS_PER_DMA * i + L // bands.
+        first = self.ctx.lane // bands
+        off = self._page1_id_off(first)
+        id_step = traits.DIM_SPLITS * 4
+        if const_expr(traits.single_tile_plan):
+            off = (tile < self.ctx.part_end).select(off, traits.sPages_off)
+        ids = [
+            self.lds.load(off + i * id_step, fx.Int32, 1)[0]
+            for i in range_constexpr(traits.NHD_DMAS)
+        ]
+        base = buf_base_i64(self.ctx.value_cache_ptr)
+        strides = (
+            self.ctx.stride_v_block,
+            self.ctx.stride_v_token,
+            self.ctx.stride_v_head,
+        )
+        for i in range_constexpr(traits.NHD_DMAS):
+            tok = i * traits.NHD_TOKS_PER_DMA + first
+            band = self.ctx.dim_split * row_bytes + self.nhd_dim_slot(
+                tok, self.ctx.lane & (bands - 1)
+            )
+            self.lds.dma_v_row(
+                self._page1_row_ptr(base, fx.Int32(ids[i]), band, strides),
+                self.lds.pointer(region + i * (WAVE * 16), fx.Int32),
+            )
+        # Scheduling fence, as in nhd_v_dma.
+        fx.rocdl.sched_barrier(0)
+
+    def nhd_v_gather(self, buf, chunks=None):
+        """Read the staged V as the i64 packs ``load_v`` returns, for the wave's
+        head chunks ``chunks`` (default: all).
 
         Callers wait for the DMA and pass a barrier first. The 16-lane group
         covers one 8-token pack: lane16 supplies row lane16>>1 and the
@@ -1278,17 +1681,29 @@ class PaDecodeKVLoader:
             traits.sVnhd_off
             + buf * traits.nhd_buf_bytes
             + self.ctx.rgroup * traits.nhd_page_bytes
-            + row * traits.head_dim
+            + row * (traits.head_dim // traits.DIM_SPLITS)
             + half * 8
         )
         gathered = []
-        for vh in range_constexpr(traits.VHE_CHUNKS):
-            band = vh * traits.RGROUP_QUARTERS + self.ctx.warp
-            base = row_base + self.nhd_band_slot(self.ctx.rgroup, row, band)
+        for vh in range(traits.VHE_CHUNKS) if chunks is None else chunks:
+            if const_expr(traits.WHOLE_LINE_PARTIALS):
+                # Adjacent chunks: the wave's output spans whole cache lines.
+                band = self.ctx.warp * traits.VHE_CHUNKS + vh
+            else:
+                band = vh * traits.RGROUP_QUARTERS + self.ctx.warp
+            base = row_base + (
+                self.nhd_dim_slot(row, band)
+                if const_expr(traits.DIM_SPLITS > 1)
+                else self.nhd_band_slot(self.ctx.rgroup, row, band)
+            )
             ops = []
             for pack in range_constexpr(traits.NVOPS):
                 # Constant row stride per pack: a DS offset immediate.
-                ops.append(self.lds.load_tr8_b64(base + pack * (8 * traits.head_dim)))
+                ops.append(
+                    self.lds.load_tr8_b64(
+                        base + pack * (8 * (traits.head_dim // traits.DIM_SPLITS))
+                    )
+                )
             gathered.append(ops)
         return gathered
 
@@ -1453,6 +1868,17 @@ class PaDecodeKVLoader:
                         self.scale_buffer_offset(fx.Int32(self.ctx.part_start)),
                         self.ctx.part_start,
                     )
+            elif const_expr(self.traits.PAGE1_K_ROWS):
+                # K goes to LDS; ``read_first_k`` makes the carried scores. The
+                # second half follows Q staging, which would wait for its issue.
+                if const_expr(self.traits.per_token_kv):
+                    # Ahead of K on vmcnt, as below.
+                    self.stage_scales(
+                        None,
+                        self.scale_buffer_offset(fx.Int32(self.ctx.part_start)),
+                        self.ctx.part_start,
+                    )
+                self.first_k_dma((0, self.traits.NHD_K_LOADS // 2))
             elif const_expr(self.traits.D256_PIPE and self.traits.per_token_kv):
                 # Put scales ahead of K on vmcnt, so waiting for their LDS
                 # writes does not also drain the first K prefetch.
@@ -1476,7 +1902,7 @@ class PaDecodeKVLoader:
                         self.scale_buffer_offset(fx.Int32(self.ctx.part_start)),
                         self.ctx.part_start,
                     )
-        elif self.ctx.lane == 0:
+        elif const_expr(self.traits.block_size != 1) and self.ctx.lane == 0:
             self.lds.store(
                 self.traits.sVPage_off
                 + self.ctx.warp * (self.traits.PAGES_PER_CHUNK * 4),

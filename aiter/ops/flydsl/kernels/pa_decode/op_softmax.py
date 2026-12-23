@@ -12,6 +12,17 @@ from flydsl.expr.typing import ReductionOp, T
 from ..utils import rcp_f32
 from .traits import KV_COMPUTE_BLOCK, MFMA_ACC_ELEMS, MFMA_MNK, WAVE
 
+# LIMIT_SCORE_MASK: a limit is this slope times the distance from a token's middle
+# to the row's bound, so at least half of it, and finite below 2**31 tokens.
+MASK_SLOPE = 1e28
+# A row max below these is a limit, not a score. Raw FP8 dot products stay within
+# 256 * 448**2 < 1e8; their floor is taken times the row scale.
+RAW_SCORE_FLOOR = -1e12
+SCALED_SCORE_FLOOR = -1e27
+# A zero query row has scale 0, which would turn its limits into scores of 0. A raw
+# score times this is below 1e-10, whose exp2 is 1 all the same.
+MIN_ROW_SCALE = 1e-18
+
 
 class PaDecodeSoftmax:
     def __init__(self, ctx, lds, kv, gemm):
@@ -65,6 +76,41 @@ class PaDecodeSoftmax:
     def mask_v_scale(self, vec, a, bounds):
         upper, lower, zero = bounds
         return self.score_mask(a, upper, lower).select(vec, zero)
+
+    def limit_values(self, chunks, upper, lower):
+        """``score_mask`` without a compare: v_min(value, limit) for each bound.
+
+        A limit is huge, positive where the bound admits the token and negative
+        where it does not, so masked values lose every max and exp2 to exactly 0.
+        ``None`` skips a bound.
+        """
+        slope = fx.Float32(MASK_SLOPE)
+        if const_expr(upper is not None):
+            upper = upper[0] * slope
+        if const_expr(lower is not None):
+            lower = lower[0] * slope
+        out = []
+        for a in range_constexpr(self.traits.NCHUNK):
+            vals = []
+            for r in range_constexpr(MFMA_ACC_ELEMS):
+                val = chunks[a][r]
+                middle = fx.Float32((a * MFMA_MNK + r + 0.5) * MASK_SLOPE)
+                if const_expr(upper is not None):
+                    val = fx.minnumf(val, upper - middle, fastmath=self.ctx.fm_nnan)
+                if const_expr(lower is not None):
+                    val = fx.minnumf(val, middle - lower, fastmath=self.ctx.fm_nnan)
+                vals.append(val)
+            out.append(fx.Vector.from_elements(vals, dtype=fx.Float32))
+        return out
+
+    def limit_row_scale(self, scale):
+        if const_expr(
+            self.traits.LIMIT_SCORE_MASK and not self.traits.M1_SCALE_BEFORE_MASK
+        ):
+            return fx.maxnumf(
+                scale, fx.Float32(MIN_ROW_SCALE), fastmath=self.ctx.fm_nnan
+            )
+        return scale
 
     def lmax_offset(self, m):
         return (
@@ -162,6 +208,15 @@ class PaDecodeSoftmax:
         return masked_chunks
 
     def stage_row_max(self, masked_chunks, base, scale, scaled):
+        if const_expr(self.traits.LIMIT_SCORE_MASK):
+            pm = self.rgroup_row_max(masked_chunks)
+            self.lds.store_wave(
+                base,
+                self.ctx.lane16,
+                self.ctx.warp,
+                pm if const_expr(scaled) else pm * scale,
+            )
+            return
         pm = fx.Float32(float("-inf"))
         for a in range_constexpr(self.traits.NCHUNK):
             if const_expr(scaled):
@@ -185,6 +240,16 @@ class PaDecodeSoftmax:
         )  # redundant across the 4 lanes sharing this qhead
 
     def stage_v_scale_max(self, v_scales, bounds):
+        if const_expr(self.traits.LIMIT_SCORE_MASK):
+            # Lanes past the context hold its last token's scales (load_page1_ids),
+            # so only a window hides any.
+            if const_expr(self.traits.sliding_window > 0):
+                v_scales = self.limit_values(v_scales, None, bounds[1])
+            pv_max = self.rgroup_row_max(v_scales)
+            if const_expr(self.traits.sliding_window > 0):
+                pv_max = self.fused_max2(pv_max, self.ctx.ZERO_F)
+            self.lds.store_wave(self.traits.sVScaleMax_off, 0, self.ctx.warp, pv_max)
+            return
         pv_max = fx.Float32(0.0)
         for a in range_constexpr(self.traits.NCHUNK):
             pv_max = fx.maxnumf(
@@ -283,6 +348,8 @@ class PaDecodeSoftmax:
         """``masked=False``: the tile holds no token past any row's bound, so
         the score mask is skipped (single-query decode, interior tiles)."""
         thr, window_thr = self.row_thresholds(tile_valid, window_left, m)
+        scale = self.limit_row_scale(scale)
+        select_mask = masked and not self.traits.LIMIT_SCORE_MASK
         neg4 = fx.full(
             4,
             float("-inf") if self.traits.M1_SCALE_BEFORE_MASK else -1e30,
@@ -305,7 +372,7 @@ class PaDecodeSoftmax:
                     scaled_frag = scaled_frag * scale_b
                     masked_chunks.append(
                         self.score_mask(a, thr, window_thr).select(scaled_frag, neg4)
-                        if const_expr(masked)
+                        if const_expr(select_mask)
                         else scaled_frag
                     )
                 else:
@@ -317,7 +384,7 @@ class PaDecodeSoftmax:
                         self.score_mask(a, thr, window_thr).select(
                             frag_Ss[a] * scale_b, neg4
                         )
-                        if const_expr(masked)
+                        if const_expr(select_mask)
                         else frag_Ss[a] * scale_b
                     )
                     for a in range_constexpr(self.traits.NCHUNK)
@@ -328,11 +395,13 @@ class PaDecodeSoftmax:
             masked_chunks = [
                 (
                     self.score_mask(a, thr, window_thr).select(scaled_frags[a], neg4)
-                    if const_expr(masked)
+                    if const_expr(select_mask)
                     else scaled_frags[a]
                 )
                 for a in range_constexpr(self.traits.NCHUNK)
             ]
+        if const_expr(masked and self.traits.LIMIT_SCORE_MASK):
+            masked_chunks = self.limit_values(masked_chunks, thr, window_thr)
         # pass 1: per-warp max for this qhead
         self.stage_row_max(
             masked_chunks,
@@ -427,7 +496,8 @@ class PaDecodeSoftmax:
     def fused_sum(self, vals):
         return self._tree(vals, lambda a, b: a + b)
 
-    def _lane_swap(self, x, y, span):
+    @staticmethod
+    def lane_swap(x, y, span):
         """v_permlane{16,32}_swap of f32 ``x``, ``y``: afterwards each lane
         holds, across the pair, its own value and the one ``span`` lanes away."""
         swap = fx.rocdl.permlane32_swap if span == 32 else fx.rocdl.permlane16_swap
@@ -448,9 +518,9 @@ class PaDecodeSoftmax:
 
         rgroup r ends with the fold of ``vals[self.rgroup_fold_m()]``.
         """
-        a = self._lane_swap(vals[0], vals[1], 32)
-        b = self._lane_swap(vals[2], vals[3], 32)
-        c = self._lane_swap(op(a[0], a[1]), op(b[0], b[1]), 16)
+        a = self.lane_swap(vals[0], vals[1], 32)
+        b = self.lane_swap(vals[2], vals[3], 32)
+        c = self.lane_swap(op(a[0], a[1]), op(b[0], b[1]), 16)
         return op(c[0], c[1])
 
     def rgroup_fold_m(self):
@@ -468,6 +538,15 @@ class PaDecodeSoftmax:
                 for r in range_constexpr(MFMA_ACC_ELEMS)
             ]
         )
+
+    def rgroup_row_max(self, chunks):
+        """Max of ``lane_row_max`` over the four rgroups, using both outputs of
+        each lane swap."""
+        pm = self.lane_row_max(chunks)
+        for span in (32, 16):
+            pair = self.lane_swap(pm, pm, span)
+            pm = self.fused_max2(pair[0], pair[1])
+        return pm
 
     def stage_max4(self, lane_maxes):
         """Publish four M-tiles' row maxima, one M-tile per rgroup."""
@@ -673,7 +752,18 @@ class PaDecodeSoftmax:
     ):
         # pass 2: global max over warps -> exp -> fp8 P pack (-> sP) -> sum.
         # M-tile m owns its Lmax, P and Lsum slots.
-        if const_expr(self.traits.M1_SCALE_BEFORE_MASK):
+        scale = self.limit_row_scale(scale)
+        if const_expr(self.traits.LIMIT_SCORE_MASK):
+            parts = self.lds.load_wave(self.lmax_offset(m), self.ctx.lane16)
+            tile_max = self.fused_max(
+                [parts[i] for i in range_constexpr(self.traits.NWARP)]
+            )
+            m_new = (
+                tile_max
+                if const_expr(self.traits.single_tile_plan)
+                else self.fused_max2(m_prev, tile_max)
+            )
+        elif const_expr(self.traits.M1_SCALE_BEFORE_MASK):
             tile_max = self.lds.load_wave(self.lmax_offset(m), self.ctx.lane16).reduce(
                 ReductionOp.MAX, fastmath=self.ctx.fm_nnan
             )
@@ -694,7 +784,16 @@ class PaDecodeSoftmax:
         # Keep empty partitions' persisted max at -inf, but exponentiate
         # relative to 0 to avoid -inf-(-inf) NaNs in P and corrections.
         softmax_max = m_new
-        if const_expr(self.traits.M1_SCALE_BEFORE_MASK):
+        if const_expr(self.traits.LIMIT_SCORE_MASK):
+            # The max of a row that has seen no token is a limit; keep -inf.
+            seen = m_new > (
+                fx.Float32(SCALED_SCORE_FLOOR)
+                if const_expr(self.traits.M1_SCALE_BEFORE_MASK)
+                else scale * fx.Float32(RAW_SCORE_FLOOR)
+            )
+            softmax_max = seen.select(m_new, self.ctx.ZERO_F)
+            m_new = seen.select(m_new, self.ctx.NEG_INF)
+        elif const_expr(self.traits.M1_SCALE_BEFORE_MASK):
             softmax_max = (m_new > self.ctx.NEG_INF).select(m_new, self.ctx.ZERO_F)
         m_new_b = fx.full(4, fx.Float32(softmax_max), fx.Float32)
         ls = fx.Float32(0.0)
@@ -704,7 +803,7 @@ class PaDecodeSoftmax:
         for a in range_constexpr(self.traits.NCHUNK):
             if const_expr(self.traits.M1_SCALE_BEFORE_MASK):
                 Pa = fx.Vector(fx.exp2(masked_chunks[a] - m_new_b, fastmath="fast"))
-            elif const_expr(not masked):
+            elif const_expr(not masked or self.traits.LIMIT_SCORE_MASK):
                 Pa = fx.Vector(
                     fx.exp2(masked_chunks[a] * scale - m_new_b, fastmath="fast")
                 )
@@ -755,7 +854,11 @@ class PaDecodeSoftmax:
         if const_expr(self.traits.head_dim == 64):
             fx.rocdl.sched_dswr(self.traits.NCHUNK)
         for sh in (16, 32):
-            ls = ls + ls.shuffle_xor(sh, WAVE)
+            if const_expr(self.traits.LIMIT_SCORE_MASK):
+                pair = self.lane_swap(ls, ls, sh)
+                ls = pair[0] + pair[1]
+            else:
+                ls = ls + ls.shuffle_xor(sh, WAVE)
         corr_reg = (
             self.ctx.ZERO_F
             if const_expr(self.traits.single_tile_plan)
