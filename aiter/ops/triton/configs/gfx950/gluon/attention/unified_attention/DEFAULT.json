@@ -346,6 +346,7 @@
       "MIN_SEGMENTS": 1,
       "SPLIT_MIN_TILES": 63,
       "SPLIT_MIN_SHARE": 2,
+      "SPLIT_MIN_FILL": 1.55,
       "SEGMENT_TILE_MIN": 64,
       "SEGMENT_TILE_MAX": 64,
       "TILE_SIZE_MIN": 64,
