@@ -208,15 +208,12 @@ def _uniform(x):
     return fx.Int32(_rocdl.readfirstlane(T.i32, _to_raw(fx.Int32(x))))
 
 
-_MUSE_AOT_CACHE = None
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+
+_MUSE_AOT_CACHE = FlyDSLAotCache("muse_attn_fp8_d64")
 
 
 def _muse_aot_cache():
-    global _MUSE_AOT_CACHE
-    if _MUSE_AOT_CACHE is None:
-        from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
-
-        _MUSE_AOT_CACHE = FlyDSLAotCache("muse_attn_fp8_d64")
     return _MUSE_AOT_CACHE
 
 

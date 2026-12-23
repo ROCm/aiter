@@ -520,6 +520,7 @@ def _install_stubs(*, run_only=False, adapter_fn=None, public_ua_fn=None):
     mod("aiter.ops.flydsl.pa_decode", SUPPORTS_FP8_QUERY=False)
     pkg("aiter.aot")
     pkg("aiter.aot.flydsl")
+    mod("aiter.aot.flydsl.aot_cache", FlyDSLAotCache=lambda name, *a, **k: None)
     mod("aiter.aot.flydsl.replay", job_cu_num=lambda args, default: default)
     if adapter_fn is not None:
         mod("aiter.ops.flydsl.unified_attention", unified_attention_flydsl=adapter_fn)

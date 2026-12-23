@@ -158,15 +158,12 @@ def _uniform(x):
     return fx.Int32(_rocdl.readfirstlane(T.i32, _to_raw(fx.Int32(x))))
 
 
-_BALANCED_AOT_CACHE = None
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+
+_BALANCED_AOT_CACHE = FlyDSLAotCache("muse_balanced_verify")
 
 
 def _balanced_aot_cache():
-    global _BALANCED_AOT_CACHE
-    if _BALANCED_AOT_CACHE is None:
-        from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
-
-        _BALANCED_AOT_CACHE = FlyDSLAotCache("muse_balanced_verify")
     return _BALANCED_AOT_CACHE
 
 
