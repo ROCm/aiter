@@ -956,14 +956,15 @@ class TestMoeWorkingSet(unittest.TestCase):
         from pathlib import Path
 
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        # The tuner sets the process-wide default device to CUDA on import.
         self.default_device = torch.get_default_device()
         try:
+            from aiter.tuning.moe import inputs, mxfp4
             from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
         finally:
             torch.set_default_device(self.default_device)
 
-        self.mod = gemm_moe_tune
+        self.mod = inputs
+        self.mxfp4 = mxfp4
         self.tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
         self.info = lambda token: (
             "gfx950", 256, token, 2048, 1024, 256, 8, None,
@@ -1017,7 +1018,7 @@ class TestMoeWorkingSet(unittest.TestCase):
 
     def test_ep_count_is_the_local_experts_routed_to(self):
         # On the default device, as `_ep_route_stats` routes: the seed draws differently
-        # on CPU and GPU, and importing the tuner makes the default CUDA.
+        # on CPU and GPU.
         inp = torch.empty((8, 16), dtype=dtypes.bf16)
         _, topk_ids, _, _, _ = self.mod._ep_route(inp, 32, 8, 8, seed=0)
         active = self.mod._ep_route_stats(8, 32, 8, 8, 0)[2]
@@ -1087,7 +1088,7 @@ class TestMoeWorkingSet(unittest.TestCase):
     def test_mxfp4_screening_passes_the_routed_bytes(self):
         from types import SimpleNamespace
 
-        tuner = self.mod.Mxfp4FlydslTuner.__new__(self.mod.Mxfp4FlydslTuner)
+        tuner = self.mxfp4.Mxfp4FlydslTuner.__new__(self.mxfp4.Mxfp4FlydslTuner)
         x = torch.empty(32, dtype=torch.uint8)
         w1 = torch.empty(8, 64, dtype=torch.uint8)
         w1s = torch.empty(8, 4, dtype=torch.uint8)
@@ -1099,7 +1100,7 @@ class TestMoeWorkingSet(unittest.TestCase):
             return None, 1.0
 
         with (
-            patch.object(self.mod, "_parse_mxfp4_g1_kname", return_value={"BM": 32}),
+            patch.object(self.mxfp4, "_parse_mxfp4_g1_kname", return_value={"BM": 32}),
             patch.object(tuner, "_prepare_screening_case", return_value=(data, ())),
             patch.object(
                 tuner,

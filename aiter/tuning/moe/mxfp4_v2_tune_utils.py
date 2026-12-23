@@ -397,7 +397,7 @@ def gen(
 
 def build_v2_inputs(d, token, model_dim, inter_dim, E, topk, BM_S1):
     """Build v2 gemm1 inputs for the chosen stage1 tile BM_S1 (SBM==BM_S1)."""
-    device = "cuda"
+    device = d["topk_ids"].device
     H, INTER, NE, TOPK = model_dim, inter_dim, E, topk
     SBM = BM_S1
     w2u8 = _u8v(d["base"]["w2_qt_shuf"])
