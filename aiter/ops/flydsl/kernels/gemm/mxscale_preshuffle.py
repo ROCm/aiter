@@ -216,6 +216,7 @@ def _launch_gemm_impl(
     )
     splitk_fused = splitk_fused or fused_f32
     fused_l2 = fused_f32 and l2_reduce
+    tile_major_f32 = k_batch > 1 and (fused_f32 or not splitk_fused)
     if const_expr(out_dtype == "bf16"):
         out_elem = BFloat16
     else:
@@ -534,6 +535,13 @@ def _launch_gemm_impl(
         else:
             bx_m = bid_x * BM
             by_n = bid_y * BN
+
+        def _f32_tile_base(rows):
+            return (
+                fx.Int64(bz_batch) * fx.Int64(k_batch) * fx.Int64(i32_m) * N
+                + fx.Int64(bx_m) * N * k_batch
+                + fx.Int64(rows) * fx.Int64(by_n) * k_batch
+            )
 
         # Strided-batched: shift each base to batch bid_z (A/scale_a via explicit strides or
         # the contiguous default; B/scale_b stay batch-contiguous). batch==1 emits no batch math.
@@ -1434,21 +1442,27 @@ def _launch_gemm_impl(
         # specialization packs adjacent lanes; multi-row tiles use masked scalar
         # stores. The dynamically last block for each output tile reduces all slabs.
         c_stride = N if c_row_stride < 0 else c_row_stride
-        # Regular split-K writes fp32 partial slabs. The small-M fused path writes
-        # BF16 partials; no-split writes directly to the requested output type.
+        # FP32 split-K writes tile-major partials. The small-M fused path writes
+        # BF16 slabs; no-split writes directly to the requested output.
+        _rows_rem = fx.Index(i32_m) - fx.Index(bx_m)
+        _rows_wg = (_rows_rem < fx.Index(BM)).select(_rows_rem, fx.Index(BM))
         if const_expr(splitk_fused and not fused_f32):
             store_elem = BFloat16
             _ebytes = 2
             c_addr = arg_c + fx.Int64(bid_z) * fx.Int64(i32_m) * fx.Int64(N) * fx.Int64(
                 _ebytes
             )
-        elif const_expr(k_batch > 1):
+        elif const_expr(tile_major_f32):
             store_elem = Float32
             _ebytes = 4
-            # arg_c is tmp[batch*k_batch, M, N] fp32; this WG's slab index == bid_z.
-            c_addr = arg_c + fx.Int64(bid_z) * fx.Int64(i32_m) * fx.Int64(N) * fx.Int64(
-                _ebytes
-            )
+            # Compact BMM-style workspace:
+            # [batch][M-tile][N-tile][split][valid rows][valid cols].
+            # One descriptor covers this WG's split tile; its reducer rebases
+            # once to the enclosing all-splits tile.
+            split = bid_z % k_batch
+            c_addr = arg_c + (
+                _f32_tile_base(_rows_wg) + fx.Int64(split) * fx.Int64(_rows_wg) * BN
+            ) * fx.Int64(_ebytes)
         else:
             store_elem = out_elem
             _ebytes = 2
@@ -1465,10 +1479,17 @@ def _launch_gemm_impl(
         # rows) into the C buffer resource's i64 BASE, keep every store offset
         # relative to the WG row-tile (row_local*c_stride+col, always i32), and bound
         # num_records to this WG's own rows (also masks ragged-M OOB rows).
-        c_tile_addr = c_addr + fx.Int64(bx_m) * fx.Int64(c_stride) * fx.Int64(_ebytes)
-        _rows_rem = fx.Index(i32_m) - fx.Index(bx_m)
-        _rows_wg = (_rows_rem < fx.Index(BM)).select(_rows_rem, fx.Index(BM))
-        c_nrec = fx.Int64(_rows_wg) * fx.Int64(c_stride) * fx.Int64(_ebytes)
+        if const_expr(tile_major_f32):
+            c_stride = fx.Int32(BN)
+            c_tile_addr = c_addr
+            c_nrec = fx.Int64(_rows_wg) * BN * fx.Int64(_ebytes)
+            c_col0 = fx.Int32(0)
+        else:
+            c_tile_addr = c_addr + fx.Int64(bx_m) * fx.Int64(c_stride) * fx.Int64(
+                _ebytes
+            )
+            c_nrec = fx.Int64(_rows_wg) * fx.Int64(c_stride) * fx.Int64(_ebytes)
+            c_col0 = by_n
         c_ptr_ty = fx.PointerType.get(
             store_elem.ir_type,
             address_space=fx.AddressSpace.Global,
@@ -1500,7 +1521,7 @@ def _launch_gemm_impl(
                 fx.rocdl.BufferCopy16b(_SC1 if splitk_fused else 0), store_elem
             )
         c_rstride = fx.Int32(c_stride)
-        col_w = by_n + wave * (BN // num_waves) + lane_mod_16
+        col_w = c_col0 + wave * (BN // num_waves) + lane_mod_16
         if const_expr(small_m_bf16 and not multi_row_tile):
             # Avoid issuing the other 15 rows' masked stores (and their lane
             # exchanges) for the latency-critical single-row specialization.
@@ -1626,38 +1647,46 @@ def _launch_gemm_impl(
                         )
                         return fx.logical_divide(buf, quad_l)
 
-                    mn = fx.Int64(i32_m) * fx.Int64(N)
-                    part_q = _quads(arg_c, Float32, mn * fx.Int64(4 * k_batch))
-                    out_q = _quads(arg_out, BFloat16, mn * 2)
+                    tile_elems = fx.Int64(_rows_wg) * BN
+                    part_q = _quads(
+                        arg_c + _f32_tile_base(_rows_wg) * 4,
+                        Float32,
+                        tile_elems * fx.Int64(4 * k_batch),
+                    )
+                    out_span = fx.Int64(_rows_wg - 1) * N + BN
+                    out_q = _quads(
+                        arg_out + (fx.Int64(bx_m) * N + fx.Int64(by_n)) * 2,
+                        BFloat16,
+                        out_span * 2,
+                    )
                     part_copy = fx.make_copy_atom(
                         fx.rocdl.BufferCopy128b(_L1_BYPASS if fused_l2 else _SC1),
                         Float32,
                     )
                     out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BFloat16)
                     quads_per_row = BN // quad
-                    slab_quads = i32_m * fx.Int32(N // quad)
                     reduce_quads = fx.Int32(_rows_wg) * fx.Int32(quads_per_row)
                     for q_idx in range(tid, reduce_quads, fx.Int32(num_threads)):
-                        q_off = (
-                            (bx_m + q_idx // fx.Int32(quads_per_row))
-                            * fx.Int32(N // quad)
-                            + by_n // fx.Int32(quad)
-                            + q_idx % fx.Int32(quads_per_row)
-                        )
+                        out_q_off = q_idx // fx.Int32(quads_per_row) * fx.Int32(
+                            N // quad
+                        ) + q_idx % fx.Int32(quads_per_row)
                         reduced = fx.full(quad, 0.0, Float32)
                         for sk in range_constexpr(k_batch):
                             frag = fx.make_rmem_tensor(quad_l, Float32)
                             fx.copy_atom_call(
                                 part_copy,
                                 fx.slice(
-                                    part_q, (None, q_off + fx.Int32(sk) * slab_quads)
+                                    part_q,
+                                    (None, q_idx + fx.Int32(sk) * reduce_quads),
                                 ),
                                 frag,
                             )
                             reduced = reduced + frag.load()
                         res = fx.make_rmem_tensor(quad_l, BFloat16)
                         res.store(reduced.to(BFloat16))
-                        fx.copy_atom_call(out_copy, res, fx.slice(out_q, (None, q_off)))
+                        fx.copy_atom_call(
+                            out_copy, res, fx.slice(out_q, (None, out_q_off))
+                        )
                 elif const_expr(multi_row_tile):
                     pairs_per_row = BN // reduce_vec
                     reduce_pairs = i32_m * fx.Int32(pairs_per_row)
@@ -1996,34 +2025,36 @@ def launch_gemm_fused(
 
 
 # ── split-K reduce ────────────────────────────────────────────────────────────
-# The split-K path above writes fp32 partial slabs tmp[k_batch, M, N]; this kernel
-# sums the k_batch slabs elementwise in fp32 and casts to bf16/fp16 out in a single
-# fused pass (load slabs -> fp32 add -> cast -> store).
+# The split-K producers pack each output tile's fp32 partials next to one another:
+# [M-tile][N-tile][split][valid rows][valid cols]. This kernel sums those splits
+# in fp32 and casts to bf16/fp16 in one pass.
 
 _REDUCE_BLOCK = 256
-_REDUCE_VEC = 2  # out elems per thread == one dword (2 fp32 in per slab)
+_REDUCE_VEC = 2  # one output dword per thread
 
 
 @flyc.jit
 def launch_splitk_reduce(
     arg_tmp: fx.Pointer,
     arg_out: fx.Pointer,
-    n_out_dw: fx.Int32,  # output dwords = M*N // 2 (2 out elems per dword)
-    slab_stride_dw: fx.Int32,  # dwords per split slab = M*N (fp32: 1 dword/elem)
-    row_dw: fx.Int32,  # N // 2: output dwords per row
-    ldc_dw: fx.Int32,  # Out's row stride // 2 (== row_dw unless strided)
+    m: fx.Int32,
+    n: fx.Int32,
+    ldc: fx.Int32,
     stream: fx.Stream,
     split_k: Constexpr[int],
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
     out_dtype: Constexpr[str],
-    strided: Constexpr[bool] = False,
 ):
-    """Sum ``split_k`` fp32 slabs of ``arg_tmp`` -> bf16/fp16 ``arg_out``.
+    """Reduce a compact tile-major fp32 split workspace into ``arg_out``.
 
-    arg_tmp: (split_k, M, N) fp32 contiguous. arg_out: (M, N) out_dtype, row
-    stride ``2 * ldc_dw`` elements when ``strided`` (a column slice of a wider
-    output), else contiguous. One output dword (= 2 out elems = 2 fp32 inputs
-    per slab) per thread; grid.x covers all.
+    The storage has exactly ``split_k * M * N`` fp32 elements, but each valid
+    ``tile_m x tile_n`` output tile stores all of its splits contiguously. A
+    reducer workgroup rebases one descriptor to that all-splits tile, so every
+    BufferCopy offset is local even when the complete workspace exceeds 4 GiB.
+    ``arg_out`` may have a larger row stride (the 8-wave tail-split path).
     """
+    assert tile_n % _REDUCE_VEC == 0
     if const_expr(out_dtype == "bf16"):
         out_elem = BFloat16
     else:
@@ -2031,72 +2062,110 @@ def launch_splitk_reduce(
 
     # Same reason as the GEMM kernel: keep the split-K reduce distinguishable per
     # config in a profile instead of a bare "reduce_kernel_<id>".
-    _kname = f"flydsl_mxpsh_skreduce_sk{split_k}_{_DTYPE_SHORT[out_dtype]}"
+    _kname = (
+        f"flydsl_mxpsh_skreduce_{tile_m}x{tile_n}_"
+        f"sk{split_k}_{_DTYPE_SHORT[out_dtype]}"
+    )
+    chunk_elems = _REDUCE_BLOCK * _REDUCE_VEC
 
-    @flyc.kernel(name=_kname)
+    @flyc.kernel(name=_kname, known_block_size=[_REDUCE_BLOCK, 1, 1])
     def reduce_kernel(
         tmp: fx.Pointer,
         out: fx.Pointer,
-        n_out_dw_i: fx.Int32,
-        slab_dw_i: fx.Int32,
-        row_dw_i: fx.Int32,
-        ldc_dw_i: fx.Int32,
+        m_i: fx.Int32,
+        n_i: fx.Int32,
+        ldc_i: fx.Int32,
     ):
         frag_layout = fx.make_layout(_REDUCE_VEC, 1)
-        vt = fx.Int32(fx.block_idx.x) * fx.Int32(_REDUCE_BLOCK) + fx.Int32(
-            fx.thread_idx.x
-        )
-        slab_frags = slab_dw_i // fx.Int32(_REDUCE_VEC)
+        tid = fx.Int32(fx.thread_idx.x)
+        tile_m_idx = fx.Int32(fx.block_idx.z)
+        tile_n_idx = fx.Int32(fx.block_idx.y)
+        chunk = fx.Int32(fx.block_idx.x)
+        row0 = tile_m_idx * tile_m
+        col0 = tile_n_idx * tile_n
+        rows_rem = m_i - row0
+        rows = (rows_rem < tile_m).select(rows_rem, fx.Int32(tile_m))
+        tile_elems = rows * tile_n
+        local_dw = chunk * _REDUCE_BLOCK + tid
+        elem0 = local_dw * _REDUCE_VEC
 
-        def _tiled(ptr, elem, num_records_bytes):
+        def _tiled(addr_i64, elem, layout_elems, num_records_bytes):
             typed = fx.PointerType.get(
                 elem.ir_type,
                 address_space=fx.AddressSpace.Global,
                 alignment=_REDUCE_VEC * elem.width // 8,
             )
-            buf = fx.rocdl.make_buffer_tensor(
-                fx.Tensor(
-                    fx.make_view(
-                        fx.inttoptr(typed, fx.Int64(fx.ptrtoint(ptr))),
-                        fx.make_layout(1 << 30, 1),
-                    )
-                ),
-                max_size=False,
-                num_records_bytes=num_records_bytes,
+            view = fx.Tensor(
+                fx.make_view(
+                    fx.inttoptr(typed, fx.Int64(addr_i64)),
+                    fx.make_layout(layout_elems, 1),
+                )
             )
-            return fx.logical_divide(buf, frag_layout)
+            return fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(
+                    view,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(num_records_bytes),
+                ),
+                frag_layout,
+            )
 
-        in_t = _tiled(tmp, Float32, fx.Int64(slab_dw_i) * fx.Int64(split_k) * 4)
-        if const_expr(strided):
-            # Dwords from the first output element to one past the last.
-            out_span_dw = (n_out_dw_i // row_dw_i - 1) * ldc_dw_i + row_dw_i
-        else:
-            out_span_dw = n_out_dw_i
-        out_t = _tiled(out, out_elem, fx.Int64(out_span_dw) * 4)
+        tmp_addr = fx.Int64(fx.ptrtoint(tmp))
+        out_addr = fx.Int64(fx.ptrtoint(out))
+        tile_base = (
+            fx.Int64(row0) * fx.Int64(n_i) * split_k
+            + fx.Int64(rows) * fx.Int64(col0) * split_k
+        )
+        all_splits = _tiled(
+            tmp_addr + tile_base * 4,
+            Float32,
+            split_k * tile_m * tile_n,
+            fx.Int64(split_k) * fx.Int64(tile_elems) * 4,
+        )
+        out_tile = _tiled(
+            out_addr + (fx.Int64(row0) * fx.Int64(ldc_i) + fx.Int64(col0)) * 2,
+            out_elem,
+            1 << 30,
+            (fx.Int64(rows - 1) * fx.Int64(ldc_i) + tile_n) * 2,
+        )
         in_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), Float32)  # 2 x f32
         out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), out_elem)  # 2 x 16b
 
-        if vt < n_out_dw_i:
+        if elem0 < tile_elems:
             acc = fx.full(_REDUCE_VEC, 0.0, Float32)
             for sk in range_constexpr(split_k):
                 frag = fx.make_rmem_tensor(frag_layout, Float32)
                 fx.copy_atom_call(
                     in_copy,
-                    fx.slice(in_t, (None, vt + fx.Int32(sk) * slab_frags)),
+                    fx.slice(
+                        all_splits,
+                        (None, fx.Int32(sk) * (tile_elems // _REDUCE_VEC) + local_dw),
+                    ),
                     frag,
                 )
-                acc = acc + frag.load()
+                acc = acc + Vec(frag.load())
+            out_vec = acc.to(out_elem)
+            row = elem0 // tile_n
+            col = elem0 % tile_n
             out_frag = fx.make_rmem_tensor(frag_layout, out_elem)
-            out_frag.store(acc.to(out_elem))
-            if const_expr(strided):
-                out_vt = vt + (vt // row_dw_i) * (ldc_dw_i - row_dw_i)
-            else:
-                out_vt = vt
-            fx.copy_atom_call(out_copy, out_frag, fx.slice(out_t, (None, out_vt)))
+            out_frag.store(out_vec)
+            fx.copy_atom_call(
+                out_copy,
+                out_frag,
+                fx.slice(
+                    out_tile,
+                    (None, row * (ldc_i // _REDUCE_VEC) + col // _REDUCE_VEC),
+                ),
+            )
 
-    gx = (n_out_dw + (_REDUCE_BLOCK - 1)) // _REDUCE_BLOCK
-    reduce_kernel(arg_tmp, arg_out, n_out_dw, slab_stride_dw, row_dw, ldc_dw).launch(
-        grid=(gx, 1, 1), block=(_REDUCE_BLOCK, 1, 1), stream=stream
+    m_tiles = (m + (tile_m - 1)) // tile_m
+    n_tiles = (n + (tile_n - 1)) // tile_n
+    active_rows = (m < tile_m).select(m, fx.Int32(tile_m))
+    chunks = (active_rows * tile_n + (chunk_elems - 1)) // chunk_elems
+    reduce_kernel(arg_tmp, arg_out, m, n, ldc).launch(
+        grid=(chunks, n_tiles, m_tiles),
+        block=(_REDUCE_BLOCK, 1, 1),
+        stream=stream,
     )
 
 

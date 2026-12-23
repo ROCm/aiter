@@ -5,7 +5,7 @@
 
 import functools
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.moe_common import GateMode
 
 # a16w4 (bf16 A x mxfp4 W) SiTUv2 is now served by the ported FlyDSL kernel

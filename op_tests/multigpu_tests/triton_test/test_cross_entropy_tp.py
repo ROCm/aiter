@@ -14,6 +14,15 @@ shard.  The test verifies that:
 This exercises the stat-merge loop (``for i in range(1, world_size)``) and
 the ``all_gather_into_tensor`` memory layout — the paths that the single-GPU
 tests cannot reach.
+
+Arguments:
+  -n/--num_gpus N  TP world size (default 2). The run starts one process group of N
+                   ranks and runs the loss, grad and ignore_index cases inside it.
+                   There is no --full: the default run is the whole test.
+
+    python3 op_tests/multigpu_tests/triton_test/test_cross_entropy_tp.py [-n 2]
+
+Under pytest each ``test_*`` function runs its own case in its own group.
 """
 
 import multiprocessing as mp
@@ -29,19 +38,14 @@ from aiter.ops.triton.cross_entropy import cross_entropy_forward
 from aiter.test_common import ensure_spawn_method
 
 
-def _worker(
-    rank: int,
-    world_size: int,
-    logits_cpu: torch.Tensor,
-    target_cpu: torch.Tensor,
-    ignore_idx: int,
-    reduce_loss: bool,
-    distributed_init_method: str,
-):
-    """Per-rank worker.  Returns ``(loss_scalar_or_tensor, grad_shard_cpu)``."""
+def _worker(rank: int, world_size: int, cases, distributed_init_method: str):
+    """Per-rank worker: one distributed init for every case.  ``cases`` is a list
+    of ``(name, logits_cpu, target_cpu, ignore_idx, reduce_loss)``; returns
+    ``(loss_scalar_or_tensor, grad_shard_cpu)`` per case, in order."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
+    name = "init"
     try:
         aiter.init_dist_env(
             world_size,
@@ -50,34 +54,37 @@ def _worker(
         )
         group = get_tp_group().device_group
 
-        _B, _SQ, V = logits_cpu.shape
-        V_local = V // world_size
-        logits_shard = (
-            logits_cpu[..., rank * V_local : (rank + 1) * V_local]
-            .contiguous()
-            .to(device)
-        )
-        target = target_cpu.to(device)
+        results = []
+        for name, logits_cpu, target_cpu, ignore_idx, reduce_loss in cases:
+            _B, _SQ, V = logits_cpu.shape
+            V_local = V // world_size
+            logits_shard = (
+                logits_cpu[..., rank * V_local : (rank + 1) * V_local]
+                .contiguous()
+                .to(device)
+            )
+            target = target_cpu.to(device)
 
-        loss, grad = cross_entropy_forward(
-            logits_shard,
-            target,
-            label_smoothing=0.0,
-            reduce_loss=reduce_loss,
-            dist_group=group,
-            ignore_idx=ignore_idx,
-        )
+            loss, grad = cross_entropy_forward(
+                logits_shard,
+                target,
+                label_smoothing=0.0,
+                reduce_loss=reduce_loss,
+                dist_group=group,
+                ignore_idx=ignore_idx,
+            )
 
-        if reduce_loss:
-            loss_out = loss.item()
-        else:
-            loss_out = loss.cpu()
+            if reduce_loss:
+                loss_out = loss.item()
+            else:
+                loss_out = loss.cpu()
 
-        return loss_out, grad.cpu()
+            results.append((loss_out, grad.cpu()))
+        return results
 
     except Exception as e:
         print(
-            f"[rank {rank}] ERROR: {e}\n"
+            f"[rank {rank}] ERROR in {name}: {e}\n"
             + "".join(traceback.format_exception(*sys.exc_info())),
             flush=True,
         )
@@ -86,22 +93,12 @@ def _worker(
         aiter.destroy_dist_env()
 
 
-def _run_tp(world_size, logits, target, ignore_idx, reduce_loss, init_method):
-    """Spawn world_size workers and collect (loss, grad_shard) per rank."""
+def _run_tp(world_size, cases, init_method):
+    """Spawn world_size workers, one process group, and collect per rank the
+    (loss, grad_shard) of every case."""
     pool = mp.Pool(processes=world_size)
     futures = [
-        pool.apply_async(
-            _worker,
-            args=(
-                rank,
-                world_size,
-                logits.cpu(),
-                target.cpu(),
-                ignore_idx,
-                reduce_loss,
-                init_method,
-            ),
-        )
+        pool.apply_async(_worker, args=(rank, world_size, cases, init_method))
         for rank in range(world_size)
     ]
     pool.close()
@@ -109,9 +106,9 @@ def _run_tp(world_size, logits, target, ignore_idx, reduce_loss, init_method):
     return [f.get() for f in futures]
 
 
-def test_cross_entropy_tp_loss(world_size: int = 2):
-    """Loss under TP matches the single-GPU reference."""
-    torch.manual_seed(42)
+def _prepare(seed, ignore_idx, world_size, mask_half=False):
+    """Logits, targets and the single-GPU reference (loss, grad) on rank-0 GPU."""
+    torch.manual_seed(seed)
     B, SQ, V = 2, 8, 512  # V must be divisible by world_size
     assert V % world_size == 0
     dtype = torch.bfloat16
@@ -119,87 +116,12 @@ def test_cross_entropy_tp_loss(world_size: int = 2):
 
     logits = torch.randn(B, SQ, V, dtype=dtype, device=device)
     target = torch.randint(0, V, (B, SQ), device=device)
+    if mask_half:
+        # Mask out half the rows.
+        target.view(-1)[::2] = ignore_idx
 
     # Single-GPU reference on rank-0 GPU.
-    ref_loss, _ = cross_entropy_forward(
-        logits.clone(),
-        target,
-        label_smoothing=0.0,
-        reduce_loss=True,
-        dist_group=None,
-        ignore_idx=-100,
-    )
-    ref_loss = ref_loss.item()
-
-    init_method = get_distributed_init_method(get_ip(), get_open_port())
-    results = _run_tp(world_size, logits, target, -100, True, init_method)
-
-    for rank, (loss_val, _) in enumerate(results):
-        assert abs(loss_val - ref_loss) < 1e-2, (
-            f"rank {rank}: TP loss {loss_val:.6f} diverges from "
-            f"single-GPU ref {ref_loss:.6f}"
-        )
-
-    print(
-        f"PASSED test_cross_entropy_tp_loss  "
-        f"world_size={world_size}  ref={ref_loss:.6f}  "
-        f"tp={[f'{r[0]:.6f}' for r in results]}"
-    )
-
-
-def test_cross_entropy_tp_grad(world_size: int = 2):
-    """Gradient shards under TP match the corresponding columns of the single-GPU gradient."""
-    torch.manual_seed(7)
-    B, SQ, V = 2, 8, 512
-    assert V % world_size == 0
-    dtype = torch.bfloat16
-    device = torch.device("cuda:0")
-    V_local = V // world_size
-
-    logits = torch.randn(B, SQ, V, dtype=dtype, device=device)
-    target = torch.randint(0, V, (B, SQ), device=device)
-
-    # Single-GPU reference gradient.
-    _, ref_grad = cross_entropy_forward(
-        logits.clone(),
-        target,
-        label_smoothing=0.0,
-        reduce_loss=True,
-        dist_group=None,
-        ignore_idx=-100,
-    )
-    ref_grad = ref_grad.cpu().float()
-
-    init_method = get_distributed_init_method(get_ip(), get_open_port())
-    results = _run_tp(world_size, logits, target, -100, True, init_method)
-
-    for rank, (_, grad_shard) in enumerate(results):
-        ref_cols = ref_grad[..., rank * V_local : (rank + 1) * V_local]
-        diff = (grad_shard.float() - ref_cols).abs().max().item()
-        assert diff < 1e-2, f"rank {rank}: max grad diff {diff:.4e} exceeds tolerance"
-
-    print(
-        f"PASSED test_cross_entropy_tp_grad  "
-        f"world_size={world_size}  "
-        f"max_diffs={[f'{results[r][1].float().sub(ref_grad[..., r*V_local:(r+1)*V_local]).abs().max().item():.2e}' for r in range(world_size)]}"
-    )
-
-
-def test_cross_entropy_tp_ignore_index(world_size: int = 2):
-    """Ignored rows contribute zero loss and zero gradient under TP."""
-    torch.manual_seed(3)
-    B, SQ, V = 2, 8, 512
-    assert V % world_size == 0
-    dtype = torch.bfloat16
-    device = torch.device("cuda:0")
-    ignore_idx = -100
-
-    logits = torch.randn(B, SQ, V, dtype=dtype, device=device)
-    target = torch.randint(0, V, (B, SQ), device=device)
-    # Mask out half the rows.
-    target.view(-1)[::2] = ignore_idx
-
-    ref_loss, _ref_grad = cross_entropy_forward(
+    ref_loss, ref_grad = cross_entropy_forward(
         logits.clone(),
         target,
         label_smoothing=0.0,
@@ -207,27 +129,112 @@ def test_cross_entropy_tp_ignore_index(world_size: int = 2):
         dist_group=None,
         ignore_idx=ignore_idx,
     )
-    ref_loss = ref_loss.item()
+    return logits, target, ref_loss.item(), ref_grad.cpu().float()
 
+
+def _check_loss(name, world_size, results, ref_loss, _ref_grad):
+    """Loss under TP matches the single-GPU reference."""
+    errors = [
+        f"rank {rank}: TP loss {loss_val:.6f} diverges from "
+        f"single-GPU ref {ref_loss:.6f}"
+        for rank, (loss_val, _) in enumerate(results)
+        if not abs(loss_val - ref_loss) < 1e-2
+    ]
+    if not errors:
+        print(
+            f"PASSED {name}  world_size={world_size}  ref={ref_loss:.6f}  "
+            f"tp={[f'{r[0]:.6f}' for r in results]}"
+        )
+    return errors
+
+
+def _check_grad(name, world_size, results, _ref_loss, ref_grad):
+    """Gradient shards under TP match the corresponding columns of the single-GPU
+    gradient."""
+    V_local = ref_grad.shape[-1] // world_size
+    diffs = [
+        (grad_shard.float() - ref_grad[..., rank * V_local : (rank + 1) * V_local])
+        .abs()
+        .max()
+        .item()
+        for rank, (_, grad_shard) in enumerate(results)
+    ]
+    errors = [
+        f"rank {rank}: max grad diff {diff:.4e} exceeds tolerance"
+        for rank, diff in enumerate(diffs)
+        if not diff < 1e-2
+    ]
+    if not errors:
+        print(
+            f"PASSED {name}  world_size={world_size}  "
+            f"max_diffs={[f'{d:.2e}' for d in diffs]}"
+        )
+    return errors
+
+
+def _check_ignore_index(name, world_size, results, ref_loss, _ref_grad):
+    """Ignored rows contribute zero loss and zero gradient under TP."""
+    errors = [
+        f"rank {rank}: TP loss {loss_val:.6f} != ref {ref_loss:.6f} with ignore_index"
+        for rank, (loss_val, _) in enumerate(results)
+        if not abs(loss_val - ref_loss) < 1e-2
+    ]
+    if not errors:
+        print(f"PASSED {name}  world_size={world_size}  ref={ref_loss:.6f}")
+    return errors
+
+
+# name: (seed, ignore_idx, mask half the rows, check)
+CASES = {
+    "test_cross_entropy_tp_loss": (42, -100, False, _check_loss),
+    "test_cross_entropy_tp_grad": (7, -100, False, _check_grad),
+    "test_cross_entropy_tp_ignore_index": (3, -100, True, _check_ignore_index),
+}
+
+
+def run_cases(names, world_size: int = 2):
+    """Run the named cases in one process group of ``world_size`` ranks; raise
+    an AssertionError naming every case that failed."""
+    prepared = {
+        name: _prepare(seed, ignore_idx, world_size, mask)
+        for name, (seed, ignore_idx, mask, _) in ((n, CASES[n]) for n in names)
+    }
     init_method = get_distributed_init_method(get_ip(), get_open_port())
-    results = _run_tp(world_size, logits, target, ignore_idx, True, init_method)
+    cases = [
+        (name, logits.cpu(), target.cpu(), CASES[name][1], True)
+        for name, (logits, target, _, _) in prepared.items()
+    ]
+    per_rank = _run_tp(world_size, cases, init_method)
 
-    for rank, (loss_val, _) in enumerate(results):
-        assert (
-            abs(loss_val - ref_loss) < 1e-2
-        ), f"rank {rank}: TP loss {loss_val:.6f} != ref {ref_loss:.6f} with ignore_index"
+    failures = []
+    for i, (name, (_, _, ref_loss, ref_grad)) in enumerate(prepared.items()):
+        results = [rank_results[i] for rank_results in per_rank]
+        errors = CASES[name][3](name, world_size, results, ref_loss, ref_grad)
+        failures += [f"{name}: {e}" for e in errors]
+    assert not failures, "\n".join(failures)
 
-    print(
-        f"PASSED test_cross_entropy_tp_ignore_index  "
-        f"world_size={world_size}  ref={ref_loss:.6f}"
-    )
+
+def test_cross_entropy_tp_loss(world_size: int = 2):
+    """Loss under TP matches the single-GPU reference."""
+    run_cases(["test_cross_entropy_tp_loss"], world_size)
+
+
+def test_cross_entropy_tp_grad(world_size: int = 2):
+    """Gradient shards under TP match the corresponding columns of the single-GPU gradient."""
+    run_cases(["test_cross_entropy_tp_grad"], world_size)
+
+
+def test_cross_entropy_tp_ignore_index(world_size: int = 2):
+    """Ignored rows contribute zero loss and zero gradient under TP."""
+    run_cases(["test_cross_entropy_tp_ignore_index"], world_size)
 
 
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Multi-GPU vocab-parallel cross-entropy correctness test"
+        description="Multi-GPU vocab-parallel cross-entropy correctness test: "
+        "the loss, grad and ignore_index cases in one process group"
     )
     parser.add_argument(
         "-n", "--num_gpus", type=int, default=2, help="TP world size (default: 2)"
@@ -240,9 +247,7 @@ if __name__ == "__main__":
     print(f"Running TP cross-entropy tests with world_size={n}\n")
 
     try:
-        test_cross_entropy_tp_loss(n)
-        test_cross_entropy_tp_grad(n)
-        test_cross_entropy_tp_ignore_index(n)
+        run_cases(list(CASES), n)
         print("\nAll TP cross-entropy tests PASSED.")
     except Exception as e:  # noqa: BLE001
         print(f"\nTEST FAILED: {e}")

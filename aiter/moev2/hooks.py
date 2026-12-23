@@ -14,6 +14,7 @@ aiter/moev2/README.md.
 """
 
 import contextlib
+import contextvars
 
 _kernel_calls: list | None = None
 _sort_impl = None
@@ -64,6 +65,25 @@ def _legacy_globals(kernel_calls, fused_decode_sort_quant_off):
         yield
 
 
+_on_v2 = contextvars.ContextVar("aiter_moev2_on_v2", default=False)
+
+
+def run_on_v2(fn, *args, **kwargs):
+    """`fn(*args, **kwargs)` as part of a v2 call. Backends that legacy also calls (the
+    whole-graph implementations) reach legacy entry points such as
+    `aiter.fused_moe.moe_sorting`, which tell the two apart with `on_v2()`."""
+    token = _on_v2.set(True)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _on_v2.reset(token)
+
+
+def on_v2() -> bool:
+    """Whether the caller runs inside `run_on_v2`."""
+    return _on_v2.get()
+
+
 def record_kernel(stage: str, call):
     """Called by the executor after building each kernel launch."""
     if _kernel_calls is not None:
@@ -88,7 +108,8 @@ def sort_impl(default):
 
 @contextlib.contextmanager
 def disable_fused_decode_sort_quant(disabled: bool = True):
-    """Run the generic sort and MXFP4 quant where the fused decode kernel would run."""
+    """Run the generic sort and activation quant where a fused decode sort+quant
+    kernel (MXFP4 per-1x32 or fp8 per-1x128) would run."""
     global _fused_decode_sort_quant_off
     previous, _fused_decode_sort_quant_off = _fused_decode_sort_quant_off, disabled
     try:

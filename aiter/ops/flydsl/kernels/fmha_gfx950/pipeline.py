@@ -406,6 +406,43 @@ class _LdsViews:
     o_hi: object = None
 
 
+# conventional_bn64's fixed M tile: 128 query rows of one KV head's packed GQA group.
+BN64_BLOCK_M = 128
+
+# Cache page sizes below BLOCK_N (64): a tile then spans BLOCK_N // size pages (paged linear conventional_bn64).
+KV_SUBPAGE_SIZES = (16, 32)
+
+# Paged K/V loads are 128-bit vectors of 16 fp8 elements, and page offsets are i32 elements.
+KV_VEC_ELEMS = 16
+KV_MAX_PAGE_ELEMS = 2**31
+
+
+def paged_kv_span(kv_strides, num_kv_heads, head_dim, page_size):
+    """Elements from a page's base to the end of its last kv head's page_size x head_dim tile."""
+    _, token, head = kv_strides
+    return (num_kv_heads - 1) * head + (page_size - 1) * token + head_dim
+
+
+def paged_kv_strides_error(kv_strides, num_kv_heads, head_dim, page_size):
+    """Why linear paged K/V (page, token, head) element strides are not addressable, or None.
+
+    The partial-tile bound is page-relative, so the last head's page_size x head_dim tile must end
+    inside its page. The builder raises with the reason; the router declines.
+    """
+    page, token, _ = kv_strides
+    if any(s <= 0 or s % KV_VEC_ELEMS for s in kv_strides):
+        return (
+            f"strides must be positive multiples of the {KV_VEC_ELEMS}-element vector"
+        )
+    if token < head_dim:
+        return f"a token stride below head_dim {head_dim} overlaps tokens"
+    if paged_kv_span(kv_strides, num_kv_heads, head_dim, page_size) > page:
+        return f"the last kv head's {page_size}-token tile ends past the page stride"
+    if page >= KV_MAX_PAGE_ELEMS:
+        return f"the page stride reaches {KV_MAX_PAGE_ELEMS} elements"
+    return None
+
+
 @dataclass(frozen=True)
 class DualwaveSwpFp8Traits:
     """Pure compile-time tile/layout constants for the gfx950 DUALWAVE_SWP fp8 kernel."""
@@ -476,6 +513,15 @@ class DualwaveSwpFp8Traits:
     O_STORE_NT: bool = False
     # Bytes of bn64's staged O tile (bf16/f16 rows of all waves), the union arm overlaying kv+vt; 0 otherwise.
     O_STAGE_BYTES: int = 0
+    # Paged linear K/V element strides (page, token, head). KV_STRIDED is False for the dense
+    # [pages, BLOCK_N, kv_heads, head_dim] layout, whose codegen it leaves unchanged.
+    KV_STRIDED: bool = False
+    KV_PAGE_STRIDE: int = 0
+    KV_TOKEN_STRIDE: int = 0
+    # Cache page size; below BLOCK_N a tile spans KV_SUBPAGES pages (conventional_bn64 linear only).
+    KV_PAGE_SIZE: int = 64
+    KV_SUBPAGES: int = 1
+    KV_HEAD_STRIDE: int = 0
 
 
 def _make_dualwave_swp_fp8_traits(
@@ -504,11 +550,17 @@ def _make_dualwave_swp_fp8_traits(
     interleaved=False,
     o_staged=None,
     o_store_nt=None,
+    kv_strides=None,
+    kv_page_size=None,
 ):
     """Build gfx950 DUALWAVE_SWP fp8 compile-time layout traits.
 
     ``head_dim`` is the QK reduction width (a multiple of 64: the QK MFMA is
     32x32x64) and ``head_dim_v`` the V/output width, tiled in 32-wide D_CHUNKs.
+    ``kv_strides`` (paged linear only) is the (page, token, head) element stride
+    of K and V; None is the dense [pages, page_size, kv_heads, head_dim] layout.
+    ``kv_page_size`` (default BLOCK_N = 64) is the cache's tokens per page; the
+    KV_SUBPAGE_SIZES are paged linear conventional_bn64 only.
     """
     if body_variant not in ("default", "conventional_bn64"):
         raise RuntimeError(f"unsupported body_variant={body_variant!r}")
@@ -517,7 +569,7 @@ def _make_dualwave_swp_fp8_traits(
             raise RuntimeError(
                 "conventional_bn64 requires paged=True and num_kv_splits=1"
             )
-        block_m = 128
+        block_m = BN64_BLOCK_M
         dualwave_swp_enable_stagger = False
         if int(batch_chunks) < 1:
             raise RuntimeError(f"batch_chunks must be >= 1, got {batch_chunks}")
@@ -608,6 +660,41 @@ def _make_dualwave_swp_fp8_traits(
     default_stride_kv_n = num_kv_heads * head_dim
     default_stride_v_n = num_kv_heads * head_dim_v
     default_stride_o_n = num_heads * head_dim_v
+    if kv_page_size is None:
+        kv_page_size = block_n
+    kv_page_size = int(kv_page_size)
+    if kv_page_size != block_n and (
+        kv_page_size not in KV_SUBPAGE_SIZES
+        or body_variant != "conventional_bn64"
+        or not paged
+        or kv_cache_layout != "linear"
+    ):
+        raise RuntimeError(
+            f"kv_page_size must be {block_n}, or one of {KV_SUBPAGE_SIZES} with paged linear "
+            f"conventional_bn64; got {kv_page_size}"
+        )
+    dense_kv_strides = (
+        kv_page_size * default_stride_kv_n,
+        default_stride_kv_n,
+        head_dim,
+    )
+    if kv_strides is None:
+        kv_strides = dense_kv_strides
+    else:
+        kv_strides = tuple(int(s) for s in kv_strides)
+        if not paged or kv_cache_layout != "linear":
+            raise RuntimeError(
+                "kv_strides requires paged=True and kv_cache_layout='linear'"
+            )
+        if len(kv_strides) != 3:
+            raise RuntimeError(
+                f"kv_strides must be (page, token, head), got {kv_strides}"
+            )
+        error = paged_kv_strides_error(kv_strides, num_kv_heads, head_dim, kv_page_size)
+        if error is not None:
+            raise RuntimeError(
+                f"kv_strides {kv_strides} for {num_kv_heads} kv heads: {error}"
+            )
 
     # Q/K/V use one-byte fp8 elements; bf16/f16 output uses two-byte elements.
     elem_bytes = 1
@@ -737,6 +824,12 @@ def _make_dualwave_swp_fp8_traits(
         O_STAGED=bool(o_staged),
         O_STORE_NT=bool(o_store_nt),
         O_STAGE_BYTES=o_stage_bytes,
+        KV_STRIDED=kv_strides != dense_kv_strides,
+        KV_PAGE_STRIDE=kv_strides[0],
+        KV_TOKEN_STRIDE=kv_strides[1],
+        KV_HEAD_STRIDE=kv_strides[2],
+        KV_PAGE_SIZE=kv_page_size,
+        KV_SUBPAGES=block_n // kv_page_size,
     )
 
 
@@ -760,6 +853,15 @@ _UNBOUNDED = 2**31 - 1
 def _bn64_compact_grid(traits):
     """conventional_bn64 launches a 1D grid of (slot, KV head) and finds each slot's sequence on device."""
     return traits.BODY_VARIANT == "conventional_bn64"
+
+
+def bn64_num_workgroups(num_kv_heads, gqa_group, total_q, batch_size):
+    """Workgroups of a packed conventional_bn64 launch, for Python ints or traced indices.
+
+    Per KV head, total_q // block_q + batch_size compact slots cover every sequence's q-blocks
+    (block_q = BN64_BLOCK_M // gqa_group); slots past the last q-block exit after the sequence scan.
+    """
+    return num_kv_heads * (total_q // (BN64_BLOCK_M // gqa_group) + batch_size)
 
 
 def _init_dualwave_thread_mapping(ctx):
@@ -936,7 +1038,12 @@ class DualwaveFp8KernelContext:
         if const_expr(traits.RETURN_LSE):
             self.lse_stride_h_v = fx.Index(self.lse_stride_h)
         self.stride_q_n_v = fx.Index(self.stride_q_n)
-        self.stride_kv_n_v = fx.Index(self.stride_kv_n)
+        if const_expr(traits.KV_STRIDED):
+            self.stride_kv_n_v = fx.Index(traits.KV_TOKEN_STRIDE)
+        else:
+            # The non-paged dense path shares this runtime stride; a constant here
+            # would change its ISA.
+            self.stride_kv_n_v = fx.Index(self.stride_kv_n)
         if traits.HEAD_DIM_V == traits.HEAD_DIM:
             self.stride_v_n_v = self.stride_kv_n_v
             self.stride_o_n_v = self.stride_q_n_v
@@ -1124,8 +1231,61 @@ class DualwaveFp8KernelContext:
             fx.rocdl.make_buffer_tensor(self.BlockTable, max_size=False)
         )
         self.bt_row_i32 = b_i32 * fx.Int32(self.block_table_stride)
-        # Tile 0's page rides this lookup's round trip; init_tile_bounds zeroes it for an empty segment.
-        self.page0_raw = fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32)
+        if const_expr(traits.KV_SUBPAGES == 1):
+            # Tile 0's page rides this lookup's round trip; init_tile_bounds zeroes it for an empty segment.
+            self.page0_raw = fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32)
+        else:
+            # The row's last page entry, -1 for an empty row: page_ids replaces every entry past it.
+            self.last_page_i32 = fx.Int32(
+                fx.arith.shrui(
+                    self.seqlen_kv_i32 + fx.Int32(traits.KV_PAGE_SIZE - 1),
+                    fx.Int32(traits.KV_PAGE_SIZE.bit_length() - 1),
+                )
+            ) - fx.Int32(1)
+
+    def tile_token_page(self, n):
+        """(in-page token, sub-page) of tile token ``n``: its coordinate in the tile's page layout."""
+        traits = self.traits
+        crd = fx.idx2crd(
+            fx.Int32(n),
+            fx.make_layout(
+                (traits.KV_PAGE_SIZE, traits.KV_SUBPAGES), (1, traits.KV_PAGE_SIZE)
+            ),
+        )
+        return fx.Int32(crd[0].unpack()), fx.Int32(crd[1].unpack())
+
+    def page_ids(self, tile, lower_clamp=True):
+        """Pages of KV tile ``tile``, one SGPR each: [page_id_smem] at full pages, else its KV_SUBPAGES pages.
+
+        Every id is a valid page of the row, whatever the table holds past it (padding may be -1 or out of
+        range): the tile is clamped as in page_id_smem, a sub-page entry past the row's last page takes the
+        tile's first page (its tokens are masked), and an empty row reads page 0. The full-page id needs no
+        empty-row case: only a tile below t_end dereferences it, and init_tile_bounds zeroes tile 0's. Drop the
+        lower clamp only where tile >= 0 is known, which inside the KV loop also means the row has pages.
+        """
+        traits = self.traits
+        if const_expr(traits.KV_SUBPAGES == 1):
+            return [fx.Int32(self.page_id_smem(tile, lower_clamp))]
+        tile = fx.Int32(tile)
+        last = fx.Int32(self.split_t_end) - fx.Int32(1)
+        clamped = (tile < last).select(tile, last)
+        if const_expr(lower_clamp):
+            clamped = (clamped > fx.Int32(0)).select(clamped, fx.Int32(0))
+        first = clamped * fx.Int32(traits.KV_SUBPAGES)
+        # One s_buffer_load_dwordx4 of the tile's entries, unclamped: an entry past the row (padding, another
+        # row's, or past the table, which reads 0) is loaded but replaced below.
+        words = fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32 + first, count=4)
+        raw = [fx.Int32(words[i]) for i in range_constexpr(traits.KV_SUBPAGES)]
+        pages = []
+        for i in range_constexpr(traits.KV_SUBPAGES):
+            page = raw[i]
+            if const_expr(i > 0):
+                # Entry 0 of a tile below t_end is a page of the row; later ones may pass its end.
+                page = (first + fx.Int32(i) <= self.last_page_i32).select(page, raw[0])
+            if const_expr(lower_clamp):
+                page = (self.last_page_i32 < fx.Int32(0)).select(fx.Int32(0), page)
+            pages.append(page)
+        return pages
 
     def page_id_smem(self, tile, lower_clamp=True):
         """Page of KV tile ``tile`` clamped into [0, t_end - 1]: one s_buffer_load into an SGPR.
@@ -1195,10 +1355,12 @@ class DualwaveFp8KernelContext:
             self.q_tok_base + self.q_start
         ) * self.stride_q_n_v + self.q_head_idx * traits.HEAD_DIM
         if const_expr(traits.PAGED):
-            self.kv_gmem_elem_offset = self.kv_head_idx * traits.HEAD_DIM
+            # Paged K and V share head_dim (128) and one head stride, head_dim when dense; a shuffled page holds
+            # each head's whole BLOCK_N tile.
+            self.kv_gmem_elem_offset = self.kv_head_idx * traits.KV_HEAD_STRIDE
             if const_expr(traits.K_SHUFFLED):
                 self.kv_gmem_elem_offset *= traits.BLOCK_N
-            self.v_gmem_elem_offset = self.kv_head_idx * traits.HEAD_DIM_V
+            self.v_gmem_elem_offset = self.kv_head_idx * traits.KV_HEAD_STRIDE
             if const_expr(traits.V_SHUFFLED):
                 self.v_gmem_elem_offset *= traits.BLOCK_N
         else:
@@ -1240,12 +1402,12 @@ class DualwaveFp8KernelContext:
         if const_expr(traits.PAGED):
             self.k_div = None
             self.v_div = None
-            if const_expr(traits.BODY_VARIANT == "conventional_bn64"):
-                # The router (_strides_ok) only admits stride_kv_n == num_kv_heads * head_dim, so the page stride is a
-                # compile-time constant and page -> byte offset becomes a shift.
-                self.page_byte_stride = fx.Int64(
-                    traits.BLOCK_N * traits.DEFAULT_STRIDE_KV_N
-                )
+            if const_expr(
+                traits.KV_STRIDED or traits.BODY_VARIANT == "conventional_bn64"
+            ):
+                # The router (_strides_ok) passes stride_kv_n == num_kv_heads * head_dim for the dense layout, so
+                # bn64's page stride is a compile-time constant and page -> byte offset becomes a shift.
+                self.page_byte_stride = fx.Int64(traits.KV_PAGE_STRIDE)
             else:
                 self.page_byte_stride = fx.Int64(traits.BLOCK_N) * fx.Int64(
                     self.stride_kv_n_v
@@ -1271,6 +1433,11 @@ class DualwaveFp8KernelContext:
         )
 
     def kv_page_div(self, which, page_id, tile_start, real_tile=False):
+        """View of one cache page whose records stop at the sequence end; ``tile_start`` is the page's first token.
+
+        Below BLOCK_N, V takes one view per cache page, so its base stays 64-bit and the pool may exceed 2**31
+        bytes.
+        """
         base_iter = self.k_iter if which == "k" else self.v_iter
         # Bounds follow the logical tile, not the clamped page id: invalid-token
         # V must be zero even when the last page contains stale fp8 NaNs.
@@ -1283,11 +1450,15 @@ class DualwaveFp8KernelContext:
             # and the descriptor then needs a readfirstlane waterfall. Shuffled keeps i64: an i32 compare there
             # reschedules the causal body into a spill at 168 VGPR.
             remaining = self.seqlen_kv_i32 - fx.Int32(tile_start)
-            full = fx.Int32(self.traits.BLOCK_N * self.traits.DEFAULT_STRIDE_KV_N)
-            part = remaining * fx.Int32(self.traits.DEFAULT_STRIDE_KV_N)
+            full = fx.Int32(self.traits.KV_PAGE_STRIDE)
+            part = remaining * fx.Int32(self.traits.KV_TOKEN_STRIDE)
+            if const_expr(self.traits.KV_STRIDED):
+                # Page-relative: a head's tokens start at its head offset. A dense row holds every head, so there
+                # remaining rows already cover it.
+                part = fx.Int32(self.kv_gmem_elem_offset) + part
             nrec = fx.Int64(
                 (remaining > fx.Int32(0)).select(
-                    (remaining < fx.Int32(self.traits.BLOCK_N)).select(part, full),
+                    (remaining < fx.Int32(self.traits.KV_PAGE_SIZE)).select(part, full),
                     fx.Int32(0),
                 )
             )
@@ -1298,6 +1469,13 @@ class DualwaveFp8KernelContext:
                 valid, fx.Int64(self.traits.BLOCK_N)
             )
             nrec = valid * fx.Int64(self.stride_kv_n_v)
+            if const_expr(self.traits.KV_STRIDED):
+                # As above, from the head offset; a full tile is the whole page, which the admitted strides
+                # guarantee covers the last head's tile, so the descriptor stays inside its page.
+                nrec = (valid < fx.Int64(self.traits.BLOCK_N)).select(
+                    fx.Int64(self.kv_gmem_elem_offset) + nrec,
+                    fx.Int64(self.traits.KV_PAGE_STRIDE),
+                )
             if const_expr(shuffled and real_tile):
                 # The caller proved tile_start < seqlen_kv; the K tail sentinel still masks a partial tile.
                 nrec = self.page_byte_stride
@@ -1428,11 +1606,15 @@ class DualwaveFp8KernelContext:
 
         self.split_t0 = split_t0
         self.split_t_end = split_t_end
-        if const_expr(_bn64_compact_grid(traits)):
-            # An empty segment keeps page 0: tile 0's unconditional DMA then has an in-range base.
-            self.page0 = (fx.Int32(split_t_end) > fx.Int32(0)).select(
-                self.page0_raw, fx.Int32(0)
-            )
+        if const_expr(_bn64_compact_grid(traits) and traits.KV_SUBPAGES == 1):
+            # Tile 0's page list. An empty segment keeps page 0: tile 0's unconditional DMA then has an in-range base.
+            self.page0 = [
+                (fx.Int32(split_t_end) > fx.Int32(0)).select(
+                    self.page0_raw, fx.Int32(0)
+                )
+            ]
+        elif const_expr(_bn64_compact_grid(traits)):
+            self.page0 = self.page_ids(split_t0)
 
     def init_workspace_io(self):
         if const_expr(self.traits.SPLITK):
