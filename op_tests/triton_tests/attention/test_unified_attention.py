@@ -1236,7 +1236,7 @@ def test_triton_unified_attn(
     use_kv_descale: bool,
     use_out_scale: bool,
     shuffled_kv_cache: bool,
-    backend: str,  # "triton" | "gluon"
+    backend: str | None,  # "triton" | "gluon" | None: the arch default
     v_head_size: int | None = None,
 ) -> None:
     v_head_size = head_size if v_head_size is None else v_head_size
@@ -4364,32 +4364,36 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         uau._get_unified_attention_config_cached.cache_clear()
 
 
+_DECODE_192 = [(1, 2049), (1, 517)]
+_VERIFY_192 = [(8, 8200), (8, 517), (1, 8193), (8, 64)]
+_VERIFY_192_LARGE = [(8, 600 + 7 * i) for i in range(128)]
+
+
 @pytest.mark.parametrize(
     "seq_lens, v_head_size, dtype",
     [
         # decode, 3D split-KV
-        ([(1, 2049), (1, 517)], 128, torch.bfloat16),
+        (_DECODE_192, 128, torch.bfloat16),
         # spec-decode verify, 3D split-KV, next to a decode row; 4 * 8200 KV rows
-        # reach the KV_GEQ_32768 entries. Also fp16 and V head 192 (= Q/K head).
-        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.bfloat16),
-        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.float16),
-        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], None, torch.bfloat16),
+        # reach the KV_GEQ_32768 entries. Also fp16, and V head 192 (= Q/K head),
+        # which keeps the padded dot.
+        (_VERIFY_192, 128, torch.bfloat16),
+        (_VERIFY_192, 128, torch.float16),
+        (_VERIFY_192, None, torch.bfloat16),
         # verify at both ends of the Q_RANGE_2_16 entries, split and (4 * 2049 KV
         # rows) padded
         ([(2, 8200), (2, 517), (1, 8193), (2, 64)], 128, torch.bfloat16),
         ([(16, 8200), (3, 517), (1, 8193), (16, 64)], 128, torch.bfloat16),
         ([(16, 2049), (3, 517), (1, 1025), (16, 64)], 128, torch.bfloat16),
-        # a verify batch over 4 2D programs per CU, 3D split-KV
-        ([(8, 600 + 7 * i) for i in range(128)], 128, torch.bfloat16),
         # a long prefill chunk, 2D
         ([(2048, 2048)], 128, torch.bfloat16),
     ],
 )
 def test_triton_unified_attn_split_head(seq_lens, v_head_size, dtype):
-    # head 192 on page-1 16-bit caches reaches the gfx950 configs that set
-    # HEAD_SIZE_LO / HEAD_SIZE_HI; fp16 shares bf16's config tag. Only the pages
-    # the block table needs: test_triton_unified_attn skips queries over 1024
-    # tokens with more than 2048 pages.
+    # Q/K head 192 with V head 128 on page-1 16-bit caches reaches the gfx950
+    # configs that set HEAD_SIZE_LO / HEAD_SIZE_HI; fp16 shares bf16's config tag.
+    # Only the pages the block table needs: test_triton_unified_attn skips queries
+    # over 1024 tokens with more than 2048 pages.
     test_triton_unified_attn(
         seq_lens=seq_lens,
         num_heads=(16, 1),
@@ -4406,5 +4410,44 @@ def test_triton_unified_attn_split_head(seq_lens, v_head_size, dtype):
         use_out_scale=False,
         shuffled_kv_cache=False,
         backend="triton",
+        v_head_size=v_head_size,
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens, num_heads, head_size, v_head_size, sliding_window, backend",
+    [
+        # verify batches over 4 2D programs per CU at 256 CUs: 16 query heads on
+        # 1 KV head with no backend, which is the arch default, and on 16 KV heads
+        (_VERIFY_192_LARGE, (16, 1), 192, 128, None, None),
+        (_VERIFY_192_LARGE[:48], (16, 16), 192, 128, None, "triton"),
+        # a Q/K head under 192 with V head 192: verify and a prefill chunk
+        (_VERIFY_192, (16, 1), 128, 192, None, "triton"),
+        ([(2048, 2048)], (16, 1), 128, 192, None, "triton"),
+        # decode with a 128-key window
+        (_DECODE_192, (16, 1), 192, 128, 128, "triton"),
+    ],
+)
+def test_triton_unified_attn_head192_page1(
+    seq_lens, num_heads, head_size, v_head_size, sliding_window, backend
+):
+    # Page-1 bf16 calls at, and next to, the shape of the gfx950 head-192 configs:
+    # Q/K head 192 with V head 128.
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size=head_size,
+        sliding_window=sliding_window,
+        block_size=1,
+        soft_cap=None,
+        num_blocks=len(seq_lens) * max(kv_len for _, kv_len in seq_lens),
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        use_q_descale=False,
+        use_kv_descale=False,
+        use_out_scale=False,
+        shuffled_kv_cache=False,
+        backend=backend,
         v_head_size=v_head_size,
     )
