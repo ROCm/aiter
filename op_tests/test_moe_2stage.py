@@ -3645,7 +3645,12 @@ def test_swiglu_mxfp4_nonsplit_nobias_dispatch():
     model_dim, inter_dim, E, topk = 6144, 1536, 129, 5
     for gate_up_layout in (True, False):
         for token in (128, 255, 256, 257, 512):
-            runtime_aq_dtype = dtypes.fp8 if token >= 256 else dtypes.bf16
+            # fused_moe picks fp8 activations from 256 tokens for gate/up
+            # interleaved, bf16 for w1 tagged separated (resolve_activation_dtype);
+            # no kernel reads separated w1 with fp8 activations on gfx950.
+            runtime_aq_dtype = (
+                dtypes.fp8 if token >= 256 and gate_up_layout else dtypes.bf16
+            )
             metadata = get_2stage_cfgs(
                 get_padded_M(token),
                 model_dim,
