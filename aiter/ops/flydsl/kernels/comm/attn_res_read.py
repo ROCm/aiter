@@ -198,7 +198,11 @@ def _finish(
         ej = fmath.exp2(sj - m0)
     denom = _row_sum(e)
     term = fx.Float32(cf) * ei * ej * fg
+    # qe = sum_ij e_i e_j G_ij has terms of both signs: anti-correlated candidates can cancel it to a tiny or
+    # (by rounding) negative value, and rsqrt of a negative argument under fast math is poison. The exact value is
+    # a squared norm, >= 0: clamp there.
     qe = _wave_sum(term)
+    qe = (qe > fx.Float32(0.0)).select(qe, fx.Float32(0.0))
     with fx.fastmath("afn"):
         rd = fx.Float32(1.0) / denom
     with fx.fastmath("fast"):
