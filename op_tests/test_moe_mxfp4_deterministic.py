@@ -401,8 +401,10 @@ def test_deterministic_rejects_unsupported():
         call(interleaved=False, gate_mode=GateMode.SEPARATED.value)
     with pytest.raises(NotImplementedError, match="gate/up-interleaved only"):
         call(interleaved=False)
-    with pytest.raises(NotImplementedError, match="block_size_M"):
-        call(block_size_M=128)
+    # The token count picks the tile: 64, the one this batch runs, is refused too.
+    for block_m in (64, 128):
+        with pytest.raises(NotImplementedError, match=f"block_size_M={block_m} "):
+            call(block_size_M=block_m)
     with pytest.raises(NotImplementedError, match="stage-2 activation dtype"):
         call(quant_dtype_a2=dtypes.fp4x2)
     with pytest.raises(NotImplementedError, match="hidden padding"):
