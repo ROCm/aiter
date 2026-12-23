@@ -193,7 +193,11 @@ from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    activation_clamp,
+    normalize_swiglu_limit,
+)
 from aiter.ops.moe_mxfp4_aux import (  # noqa: F401
     _MissingMxfp4MoeAuxInstances,
     is_mxfp4_moe_scatter_supported,
@@ -439,8 +443,8 @@ def fused_moe(
     * bf16 weights (``QuantType.No``, preshuffled with ``shuffle_weight``'s
       default ``(16, 16)`` layout and K not padded, separated gate/up, no
       bias or padding, hidden and intermediate sizes multiples of 128, top-k at
-      most 255, the input under 2 GiB and the per-route output under 4 GiB) on
-      gfx942. The activations stay bf16 at every token count, so
+      most 255, the input under 2 GiB, the per-route output and each expert's
+      ``w1`` under 4 GiB, weights and routes on the input's device) on gfx942. The activations stay bf16 at every token count, so
       ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
       the rows past the local count are zero. The tile height is chosen per
       call, so ``block_size_M`` must be left unset. ``topk_ids`` and
@@ -1353,10 +1357,12 @@ def _fused_moe_impl(
         _check_deterministic_bf16_supported(
             dtype=dtype,
             input_dtype=hidden_states.dtype,
+            input_device=hidden_states.device,
             q_dtype_w=q_dtype_w,
             q_dtype_a=quant_dtype_a,
             q_dtype_a2=quant_dtype_a2,
             activation=activation,
+            swiglu_limit=swiglu_limit,
             gate_mode=gate_mode,
             w1=w1,
             w2=w2,
@@ -1656,7 +1662,9 @@ def _fused_moe_impl(
         )
 
     if deterministic_bf16:
-        metadata = _deterministic_bf16_metadata(M, topk, E, activation)
+        metadata = _deterministic_bf16_metadata(
+            _deterministic_bf16_block_m(M, topk, E), activation
+        )
         if _stage1_extra_args or _stage2_extra_args or _stage2_override is not None:
             # A staged call replaces or extends a stage, which the whole-MoE
             # launch has no place for.
@@ -3664,10 +3672,12 @@ def _check_deterministic_bf16_supported(
     *,
     dtype,
     input_dtype,
+    input_device,
     q_dtype_w,
     q_dtype_a,
     q_dtype_a2,
     activation,
+    swiglu_limit,
     gate_mode,
     w1,
     w2,
@@ -3689,13 +3699,16 @@ def _check_deterministic_bf16_supported(
     has_bias,
 ):
     """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
-    run with unquantized (QuantType.No) weights."""
+    run with unquantized (QuantType.No) weights, or ValueError for a negative or
+    NaN swiglu_limit."""
     # Byte limits of the buffers the kernels address with 32-bit offsets.
     # Stage 1 offsets input rows in Int32 bytes (see moe_2stage_a16wmix/gemm1.py);
     # the per-route output is indexed in Int32 bf16 elements through a 4 GiB buffer.
+    # Each expert's weights have their own 4 GiB buffer; w2 is half of w1.
     buffer_limits = (
         ("input", tokens * model_dim * 2, (1 << 31) - 1),
         ("per-route output", tokens * topk * model_dim * 2, (1 << 32) - 1),
+        ("w1 per expert", 2 * inter_dim * model_dim * 2, (1 << 32) - 1),
     )
     over = [
         f"{name} {nbytes} bytes (at most {limit})"
@@ -3738,6 +3751,9 @@ def _check_deterministic_bf16_supported(
         block_size_M is not None
         and f"block_size_M={block_size_M} (leave it unset: the tile is chosen "
         "per call)",
+        # The kernels take raw addresses, so nothing later would catch this.
+        any(t.device != input_device for t in (w1, w2, topk_ids, topk_weight))
+        and f"w1, w2, topk_ids or topk_weight not on the input's {input_device}",
         # The sort reads both as dense [tokens, topk] rows.
         not topk_ids.is_contiguous() and "non-contiguous topk_ids",
         not topk_weight.is_contiguous() and "non-contiguous topk_weight",
@@ -3759,6 +3775,7 @@ def _check_deterministic_bf16_supported(
         raise NotImplementedError(
             "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
         )
+    activation_clamp(activation, swiglu_limit)
 
 
 def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
@@ -3768,8 +3785,8 @@ def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
     return 16 if rows_per_expert < 12 else 32 if rows_per_expert < 30 else 64
 
 
-@functools.lru_cache(maxsize=2048)
-def _deterministic_bf16_metadata(tokens, topk, experts, activation):
+@functools.cache
+def _deterministic_bf16_metadata(block_m, activation):
     """FlyDSL a16w16 (bf16 x bf16) kernels with one K structure for every token count.
 
     The default runs CK or, with a SiLU clamp, the a16w16 kernels; both add the
@@ -3786,7 +3803,6 @@ def _deterministic_bf16_metadata(tokens, topk, experts, activation):
         get_flydsl_kernel_params,
     )
 
-    block_m = _deterministic_bf16_block_m(tokens, topk, experts)
     kn1 = flydsl_kernel_name(1, "bf16", "bf16", "bf16", block_m, 128, 128)
     if block_m == 64:
         kn1 += "_bnt0"

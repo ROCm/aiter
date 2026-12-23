@@ -487,15 +487,15 @@ def _leave_nan_in_freed_memory(elements):
 
 def _use_two_stage_launch(monkeypatch, stage1_name=None):
     """Run bf16 deterministic calls on the generic two-stage path. stage1_name maps
-    a token count to another stage-1 kernel, or to None to keep the pinned one.
-    Returns the list the calls' token counts are added to."""
+    a call's tile height to another stage-1 kernel, or to None to keep the pinned
+    one. Returns the list the calls' tile heights are added to."""
     metadata = fused_moe_module._deterministic_bf16_metadata
     used = []
 
-    def two_stage(tokens, *args):
-        used.append(tokens)
-        m = metadata(tokens, *args)
-        name = stage1_name(tokens) if stage1_name else None
+    def two_stage(block_m, activation):
+        used.append(block_m)
+        m = metadata(block_m, activation)
+        name = stage1_name(block_m) if stage1_name else None
         stage1 = functools.partial(m.stage1, kernelName=name) if name else m.stage1
         return dataclasses.replace(m, stage1=stage1, full_impl=None)
 
@@ -646,13 +646,15 @@ def test_bf16_swiglu():
 
 @_BF16_SKIP
 def test_bf16_batch_check_finds_batch_dependence(monkeypatch):
-    """Negative control: with another stage-1 K structure from 512 tokens, calls
-    repeat exactly but a token's bits depend on the batch, and the batch check
-    finds it. The default path cannot show this: it does not repeat either."""
+    """Negative control: with another stage-1 K structure on the 64-row tile, calls
+    repeat exactly and stay accurate but a token's bits depend on the batch, and
+    the batch check finds it. The default path cannot show this: it does not
+    repeat either."""
     kw2 = "flydsl_moe1_abf16_wbf16_bf16_t64x32x128_bnt0_kw2"
-    _use_two_stage_launch(monkeypatch, lambda tokens: kw2 if tokens >= 512 else None)
+    _use_two_stage_launch(monkeypatch, lambda block_m: kw2 if block_m == 64 else None)
     p = _bf16_problem(_M, *_BF16_SHAPE)
     out = _bf16_run(p, slice(None), True)
+    _check_accuracy(p, out, ActivationType.Silu, None)
     found = _bf16_mismatches(p, out, True)
     assert found["repeat"] == [], "the control does not repeat"
     assert found["batch"], "the batch check missed a batch-dependent kernel choice"
@@ -689,15 +691,22 @@ def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
 @_BF16_SKIP
 @pytest.mark.parametrize("deterministic", [True, False])
 def test_bf16_sorted_intermediate_past_4gib(deterministic):
-    """Stage 1 stores past 4 GiB of sorted intermediate (66,000 tokens at
-    intermediate 4,096: 1.01 * 2**32 bytes), where a 32-bit store offset wraps.
+    """Stage 1 stores past 4 GiB of sorted intermediate (67,000 tokens at
+    intermediate 4,096: 1.02 * 2**32 bytes), where a 32-bit store offset wraps.
+    Every checked token has a route to the last expert, whose rows are all there.
     The default path shares the stage-1 kernel, so it is checked too (its bf16
     atomic adds are not staged, so against the unrounded fp64 result)."""
-    M, model_dim = 66000, 2048
-    p = _bf16_problem(M, model_dim, 4096, 128, 8)
+    M, model_dim, inter_dim, E = 67000, 2048, 4096, 128
+    p = _bf16_problem(M, model_dim, inter_dim, E, 8)
+    checked = (slice(0, 64), slice(M // 2, M // 2 + 64), slice(M - 64, M))
+    for rows in checked:
+        ids = p["topk_ids"][rows]
+        ids[~(ids == E - 1).any(dim=1), 0] = E - 1
+    rows_before = int((p["topk_ids"] != E - 1).sum())
+    assert rows_before * inter_dim * 2 >= 2**32, "the last expert starts below 4 GiB"
     kw = {"swiglu_limit": 7.0}
     out = _bf16_run(p, slice(None), deterministic, **kw)
-    for rows in (slice(0, 64), slice(M // 2, M // 2 + 64), slice(M - 64, M)):
+    for rows in checked:
         sub = {
             k: v[rows] if k in ("inp", "topk_ids", "topk_weights") else v
             for k, v in p.items()
@@ -858,6 +867,7 @@ def test_bf16_rejects_unsupported(monkeypatch):
         "w2": shuffle_weight(p["w2_raw"].half()),
     }
     rejects(r"weights torch.float16 \(bf16 only\)", **fp16)
+    rejects(r"input dtype torch.float16 \(bf16 only\)", inp=fp16["inp"])
     rejects(r"output dtype torch.float16", dtype=dtypes.fp16)
     rejects(r"activation dtype .* \(bf16 only\)", quant_dtype_a=dtypes.fp8)
     rejects(r"stage-2 activation dtype", quant_dtype_a2=dtypes.fp8)
@@ -883,6 +893,13 @@ def test_bf16_rejects_unsupported(monkeypatch):
     for block_m in (16, 32):  # 16 is the tile this call uses
         rejects(f"block_size_M={block_m} .leave it unset", block_size_M=block_m)
     rejects("padding", hidden_pad=128)
+    rejects("padding", intermediate_pad=128)
+    rejects("not on the input's cuda:0", w1=shuffle_weight(p["w1_raw"].cpu()))
+    rejects("not on the input's cuda:0", w2=shuffle_weight(p["w2_raw"].cpu()))
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        for limit in (-1.0, float("nan")):
+            with pytest.raises(ValueError, match="swiglu_limit must be non-negative"):
+                call(activation=activation, swiglu_limit=limit)
     rejects(
         "per-expert bias",
         bias1=torch.zeros((E, 2 * inter_dim), dtype=torch.float32, device="cuda"),
@@ -896,21 +913,25 @@ def test_bf16_rejects_unsupported(monkeypatch):
 def test_bf16_guard_limits(monkeypatch):
     """The guard's bounds, without a GPU: top-k at most 255 (the sorted ids keep
     the slot in 8 bits), the input under 2**31 bytes and the per-route output
-    under 2**32 (32-bit offsets), and weights in the (16, 16) layout unpadded."""
+    and each expert's w1 under 2**32 (32-bit offsets), and weights in the (16, 16)
+    layout unpadded."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
     check = fused_moe_module._check_deterministic_bf16_supported
     weight = types.SimpleNamespace(
         is_shuffled=True,
         aiter_shuffle_layout=(16, 16),
         aiter_shuffle_is_guinterleave=False,
+        device=torch.device("cpu"),
     )
     base = {
         "dtype": dtypes.bf16,
         "input_dtype": dtypes.bf16,
+        "input_device": torch.device("cpu"),
         "q_dtype_w": dtypes.bf16,
         "q_dtype_a": None,
         "q_dtype_a2": None,
         "activation": ActivationType.Silu,
+        "swiglu_limit": None,
         "gate_mode": GateMode.SEPARATED,
         "w1": weight,
         "w2": weight,
@@ -938,7 +959,8 @@ def test_bf16_guard_limits(monkeypatch):
 
     check(**base)
     # Untagged (legacy) shuffled weights are taken to be (16, 16).
-    check(**{**base, "w1": types.SimpleNamespace(is_shuffled=True)})
+    untagged = types.SimpleNamespace(is_shuffled=True, device=weight.device)
+    check(**{**base, "w1": untagged})
     check(**{**base, "topk": 255})
     rejects(r"top-k 256 \(at most 255\)", topk=256)
     # Per-route output: tokens * 8 * 2048 * 2 bytes reaches 2**32 at 131,072.
@@ -950,6 +972,11 @@ def test_bf16_guard_limits(monkeypatch):
     wide = {"model_dim": 8192, "topk": 1}
     check(**{**base, **wide, "tokens": 131071})
     rejects(r"input 2147483648 bytes", **wide, tokens=131072)
+    # w1 per expert: 2 * inter * 32768 * 2 bytes reaches 2**32 at 32,768.
+    wide = {"model_dim": 32768, "topk": 1, "tokens": 1}
+    check(**{**base, **wide, "inter_dim": 32640})
+    rejects(r"w1 per expert 4294967296 bytes", **wide, inter_dim=32768)
+    rejects("stage2_scatter", stage2_scatter=object())
     for attrs in (
         {"aiter_shuffle_layout": (32, 16)},
         {"aiter_shuffle_is_guinterleave": True},
