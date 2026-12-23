@@ -474,7 +474,8 @@ class MegaMoEGfx942Fp8:
     ):
         import mori.shmem as ms
 
-        # every refusal happens before the first collective (shmem_malloc), so no rank is left waiting
+        # every refusal happens before the first collective (shmem_barrier_all: shmem_malloc on mori's static heap
+        # is rank-local) and depends only on the configuration, so every rank refuses alike and none is left waiting
         if activation != "silu":
             raise ValueError(
                 f"MegaMoEGfx942Fp8 implements SiLU(gate) * up only, got activation={activation!r}"
@@ -494,11 +495,18 @@ class MegaMoEGfx942Fp8:
         # The cross-rank flags are relaxed system-scope atomics with no release / acquire fence (a system-scope
         # release on gfx942 writes back the whole L2). That is correct only on an uncached symmetric heap, where P2P
         # stores and loads bypass L2 (see ld_sys in kernels/mega_moe_gfx942_fp8.py): mori's default static heap.
-        # The settings that give another heap are refused here, before the first collective; the heap's own
-        # allocation flags are checked after shmem_malloc.
-        heap_type = os.environ.get("MORI_SHMEM_HEAP_TYPE", "").lower()
-        shmem_mode = os.environ.get("MORI_SHMEM_MODE", "").lower()
-        if heap_type == "normal" or shmem_mode in ("isolation", "vmm_heap"):
+        # The settings that give another heap are refused here, as mori spells them (init.cpp; other spellings fall
+        # back to the default): heap type normal, and the isolation / VMM modes, whose heaps are not uncached or
+        # cannot be checked (a VMM heap reports no allocation flags). The heap's own allocation flags are checked
+        # after shmem_malloc.
+        heap_type = os.environ.get("MORI_SHMEM_HEAP_TYPE", "")
+        shmem_mode = os.environ.get("MORI_SHMEM_MODE", "")
+        if heap_type in ("normal", "NORMAL") or shmem_mode in (
+            "isolation",
+            "ISOLATION",
+            "vmm_heap",
+            "VMM_HEAP",
+        ):
             raise RuntimeError(
                 "MegaMoEGfx942Fp8 needs mori's default uncached static heap, got "
                 f"MORI_SHMEM_HEAP_TYPE={heap_type or '(unset)'} MORI_SHMEM_MODE={shmem_mode or '(unset)'}"
@@ -552,9 +560,14 @@ class MegaMoEGfx942Fp8:
         flags = _allocation_flags(self._heap_ptr)
         if flags != _HIP_DEVICE_MALLOC_UNCACHED:
             ms.shmem_free(self._heap_ptr)
+            got = (
+                "HIP has no record of the heap (hipPointerGetAttributes failed), so it cannot be checked"
+                if flags is None
+                else f"its allocation flags are {flags:#x}"
+            )
             raise RuntimeError(
-                "MegaMoEGfx942Fp8 needs mori's uncached symmetric heap (hipDeviceMallocUncached), got allocation "
-                f"flags {flags}: use mori's default static heap (unset MORI_SHMEM_MODE and MORI_SHMEM_HEAP_TYPE)"
+                f"MegaMoEGfx942Fp8 needs mori's uncached symmetric heap (hipDeviceMallocUncached); {got}: use "
+                "mori's default static heap (unset MORI_SHMEM_MODE and MORI_SHMEM_HEAP_TYPE)"
             )
         self._heap = torch.as_tensor(
             ms.MoriShmemBuffer(self._heap_ptr, lay.HEAP_BYTES, torch.uint8), device=dev

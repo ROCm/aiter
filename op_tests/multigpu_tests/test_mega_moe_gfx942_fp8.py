@@ -664,11 +664,19 @@ def run_model(args, model, rank, world, device):
                 "nb": args.nb,
                 "kernel": args.kernel,
             }
-            plain = torch.empty(1 << 20, dtype=torch.uint8, device=device)
+            # control: a plain hipMalloc (not torch's allocator, which may back memory with VMM) reads as 0
+            import ctypes
+
+            from aiter.ops.flydsl.ipc_heap import IpcHeap
+
+            hip = IpcHeap._load_hip()
+            plain = ctypes.c_void_p()
+            assert hip.hipMalloc(ctypes.byref(plain), ctypes.c_size_t(1 << 20)) == 0
             heap_ok = (
                 mm._allocation_flags(moe._heap_ptr) == mm._HIP_DEVICE_MALLOC_UNCACHED
-                and mm._allocation_flags(plain.data_ptr()) == 0
+                and mm._allocation_flags(plain.value) == 0
             )
+            hip.hipFree(plain)
             for var, val in (
                 ("MORI_SHMEM_HEAP_TYPE", "normal"),
                 ("MORI_SHMEM_MODE", "isolation"),
@@ -679,8 +687,10 @@ def run_model(args, model, rank, world, device):
                 try:
                     MegaMoEGfx942Fp8(**same)
                     wrong.append(f"{var}={val}")
-                except RuntimeError:
-                    refused.append(f"{var}={val}")
+                except RuntimeError as exc:  # only the heap refusal counts
+                    (refused if "uncached" in str(exc) else wrong).append(
+                        f"{var}={val}"
+                    )
                 finally:
                     if old is None:
                         del os.environ[var]
@@ -691,8 +701,10 @@ def run_model(args, model, rank, world, device):
             try:
                 MegaMoEGfx942Fp8(**same)
                 wrong.append("cached heap")
-            except RuntimeError:
-                refused.append("cached heap")
+            except RuntimeError as exc:
+                (refused if "allocation flags are 0x0" in str(exc) else wrong).append(
+                    "cached heap"
+                )
             finally:
                 mm._allocation_flags = flags_of
             mism = _mismatched_rows(
