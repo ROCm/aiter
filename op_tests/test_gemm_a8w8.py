@@ -1172,6 +1172,677 @@ def run_int8_4wave_dispatch_checks():
     )
 
 
+# FP8 gate-up GEMM with a SwiGLU epilogue (FlyDSL 8-wave a8w8, gfx950):
+# out = silu(G) * U in bf16, G and U the gate and up halves of x @ W.T with
+# per-token x and per-channel W scales. Rows are (m, n, k) with n the gate-up
+# width 2 * d.
+#
+# The correctness checks and the summary table bound |out - y| per element,
+# y the fp64 reference, by a rounding term and an accumulation term. The GEMM
+# accumulates fp8 products into fp32 with MFMA instructions, so G's error
+# scales with E_G, the sum of the absolute products, not with G.
+#
+# These bounds assume G's error below 2^-17 E_G and U's below 2^-17 E_U.
+# Through y = silu(G) * U, SWIGLU_ACC_TOL * (|silu'(G)| E_G |U| +
+# |silu(G)| E_U) then bounds y's error with an 8x margin.
+#
+# Measured on MI350X, on 128 rows of operands from this file's generator at
+# M 4116, N 18432, K 3072: the fused kernel's largest errors are 2^-18.68 E_G
+# in G and 2^-18.81 E_U in U.
+#
+# Real activations can exceed 2^-17 E_G. On gate-up inputs captured, as
+# reported, from black-forest-labs/flux-3-image-klein-base (MI350X, K 3072):
+# - of the fused kernel's G values on 128 rows of each of 495 calls, 0.8 %
+#   exceeded 2^-17 E_G;
+# - 361 of those 583,925,760 values exceeded 2^-14 E_G, the largest
+#   2^-13.1 E_G;
+# - of its U values there, 0.18 % exceeded 2^-17 E_U and 144 exceeded
+#   2^-14 E_U, the largest 2^-13.3 E_U;
+# - on 128 rows of each of 33 of those calls, 1 of 38,928,384 outputs fell
+#   outside swiglu_fused_bound.
+SWIGLU_ACC_TOL = 2**-14
+# A rounding to bf16 moves a value by at most 2^-8 of it (half an ulp); 2^-10
+# more covers the fp32 scale products and silu formula.
+SWIGLU_BF16_RTOL = 2**-8 + 2**-10
+# Below g = -88, the true y = silu(g) * u is below 2^-120 |u|; 2^-100 of the
+# row's largest value covers it. In fp32, silu(g) is 0 from about g = -88.72
+# down, where exp(-g) overflows.
+SWIGLU_FLOOR = 2**-100
+
+
+def make_a8w8_swiglu_case(m, n, k, seed, zero_rows=()):
+    """fp8 operands of a gate-up GEMM with distinct per-row and per-channel
+    magnitudes, so a scale applied to the wrong row or channel shows."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    row_gain = (
+        2.0 ** torch.randint(-3, 4, (m, 1), device="cuda", generator=generator).float()
+    )
+    x = torch.randn((m, k), device="cuda", generator=generator) * row_gain
+    if zero_rows:
+        x[list(zero_rows)] = 0
+    channel_gain = (
+        2.0 ** torch.randint(-2, 3, (n, 1), device="cuda", generator=generator).float()
+    )
+    weight = (
+        torch.randn((n, k), device="cuda", generator=generator) * k**-0.5 * channel_gain
+    )
+    xq, x_scale = aiter.pertoken_quant(x.to(dtypes.bf16), quant_dtype=dtypes.fp8)
+    wq, w_scale = aiter.pertoken_quant(weight.to(dtypes.bf16), quant_dtype=dtypes.fp8)
+    return {
+        "xq": xq,
+        "x_scale": x_scale,
+        "wq": wq,
+        "w_scale": w_scale,
+        "wq_shuffled": shuffle_weight(wq, layout=(16, 16)).contiguous(),
+    }
+
+
+def a8w8_swiglu_reference(case):
+    """silu(G) * U in fp64 from the dequantized operands, as fp32:
+    "y"     the result;
+    "acc"   the scale of its accumulation error, |silu'(G)| E_G |U| +
+            |silu(G)| E_U, E the sums of the absolute products;
+    "sens"  how far relative errors r in G and U move y, to first order, in
+            units of r: |silu'(G) G U| + |silu(G) U|;
+    "amax"  each row's largest |y|."""
+    xq, wq = case["xq"].double(), case["wq"].double()
+    scales = case["x_scale"].double() * case["w_scale"].double().view(1, -1)
+    g_u = F.linear(xq, wq) * scales
+    e = F.linear(xq.abs(), wq.abs()) * scales
+    d = g_u.shape[1] // 2
+    g, u, e_g, e_u = g_u[:, :d], g_u[:, d:], e[:, :d], e[:, d:]
+    sig = torch.sigmoid(g)
+    silu = g * sig
+    dsilu = sig * (1 + g * (1 - sig))
+    y = silu * u
+    acc = dsilu.abs() * e_g * u.abs() + silu.abs() * e_u
+    sens = (dsilu * g * u).abs() + y.abs()
+    amax = y.abs().amax(dim=1, keepdim=True)
+    return {
+        "y": y.float(),
+        "acc": acc.float(),
+        "sens": sens.float(),
+        "amax": amax.float(),
+    }
+
+
+def swiglu_fused_bound(ref):
+    """The fused kernel: one rounding of y to bf16."""
+    return (
+        SWIGLU_BF16_RTOL * ref["y"].abs()
+        + SWIGLU_ACC_TOL * ref["acc"]
+        + SWIGLU_FLOOR * ref["amax"]
+    )
+
+
+def swiglu_unfused_bound(ref):
+    """The unfused chain: G and U rounded to bf16 before silu_and_mul, then y.
+    To first order the two input roundings move y by up to 2^-8 sens; the
+    2^-10 in SWIGLU_BF16_RTOL also covers the higher-order terms, below
+    2^-10 sens while G >= -88."""
+    return (
+        SWIGLU_BF16_RTOL * (ref["y"].abs() + ref["sens"])
+        + SWIGLU_ACC_TOL * ref["acc"]
+        + SWIGLU_FLOOR * ref["amax"]
+    )
+
+
+def check_swiglu_bound(out, ref, bound, msg):
+    """Asserts |out - ref| <= bound per element (checkAllclose on the error in
+    units of the bound); returns the fraction outside, 0."""
+    bound = bound.clamp(min=torch.finfo(torch.float32).tiny)
+    err = checkAllclose(
+        (out.to(dtypes.fp32) - ref) / bound,
+        torch.zeros_like(ref),
+        rtol=0,
+        atol=1,
+        msg=f"{msg} [error / bound] ",
+    )
+    assert err == 0, f"{msg}: {err:.2%} of elements outside the bound"
+    return err
+
+
+def unfused_swiglu(xq, wq_shuffled, x_scale, w_scale):
+    """The unfused chain on the same GEMM: the 8-wave a8w8 GEMM to bf16 at the
+    fused kernel's configuration, then silu_and_mul."""
+    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_8wave import flydsl_8wave_gemm_a8
+
+    m, n = xq.shape[0], wq_shuffled.shape[0]
+    g_u = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+    flydsl_8wave_gemm_a8(
+        xq,
+        wq_shuffled,
+        x_scale,
+        w_scale,
+        g_u,
+        256,
+        256,
+        waves_per_eu=2,
+        xcd_swizzle=4,
+    )
+    y = torch.empty((m, n // 2), dtype=dtypes.bf16, device="cuda")
+    aiter.silu_and_mul(y, g_u)
+    return y
+
+
+@benchmark()
+def test_gemm_a8w8_8wave_swiglu(m, n, k):
+    from aiter.ops.flydsl.gemm_a8w8_8wave_swiglu import flydsl_8wave_gemm_a8_swiglu
+
+    case = make_a8w8_swiglu_case(m, n, k, seed=m + n + k)
+    ref = a8w8_swiglu_reference(case)
+    operands = (case["xq"], case["wq_shuffled"], case["x_scale"], case["w_scale"])
+    # name: (function, the bound of its error against the reference)
+    candidates = {
+        "swiglu": (flydsl_8wave_gemm_a8_swiglu, swiglu_fused_bound(ref)),
+        "unfused": (unfused_swiglu, swiglu_unfused_bound(ref)),
+    }
+    flops = 2 * m * n * k
+    ret = {"gfx": get_gfx()}
+    outs = {}
+    for name, (fn, bound) in candidates.items():
+        out, us = gemm_perftest(fn)(*operands)
+        outs[name] = out
+        # The op's operands and its output; the unfused chain's intermediate
+        # is not counted.
+        nbytes = sum(t.nbytes for t in operands) + out.nbytes
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6 if us else None
+        ret[f"{name} TB/s"] = nbytes / us / 1e6 if us else None
+        ret[f"{name} err"] = check_swiglu_bound(out, ref["y"], bound, name)
+
+    check_swiglu_bound(
+        outs["swiglu"],
+        outs["unfused"].to(dtypes.fp32),
+        swiglu_fused_bound(ref) + swiglu_unfused_bound(ref),
+        "swiglu vs unfused",
+    )
+    return ret
+
+
+@torch.no_grad()
+def run_fp8_8wave_swiglu_correctness():
+    """Shape seams, configurations, preallocated outputs, a zero row, repeat,
+    graph, side stream, another GPU, buffer-size limits and contract checks of
+    the FP8 SwiGLU GEMM; the swept shapes are in test_gemm_a8w8_8wave_swiglu."""
+    if get_gfx() != "gfx950":
+        aiter.logger.info("FP8 8-wave SwiGLU correctness: skipped, requires gfx950")
+        return
+    from aiter.ops.flydsl.gemm_a8w8_8wave_swiglu import (
+        check_buffer_sizes,
+        compile_8wave_gemm_swiglu,
+        flydsl_8wave_gemm_a8_swiglu,
+    )
+
+    def operands_of(case):
+        return case["xq"], case["wq_shuffled"], case["x_scale"], case["w_scale"]
+
+    def run(case, **kwargs):
+        return flydsl_8wave_gemm_a8_swiglu(*operands_of(case), **kwargs)
+
+    def launcher_keys(case, **kwargs):
+        """The output of one call, and the keys it passed to the launcher
+        factory: (device, K, block_m, waves_per_eu, xcd_swizzle)."""
+        lazy = compile_8wave_gemm_swiglu.lazy
+        with mock.patch.object(compile_8wave_gemm_swiglu, "lazy", wraps=lazy) as spy:
+            out = run(case, **kwargs)
+        return out, [call.args for call in spy.call_args_list]
+
+    # M around the 256-row tile. Output widths n / 2 below one workgroup's
+    # 128 columns (32, 48), not a multiple of them (96, 160), and past eight
+    # workgroups (1056). K with 0, 1 and 2 main-loop iterations.
+    shapes = [(m, 1024, 512) for m in (1, 255, 256, 257)]
+    shapes += [(130, n, 512) for n in (64, 96, 192, 320, 2112)]
+    shapes += [(300, 512, k) for k in (256, 384, 512)]
+    for m, n, k in shapes:
+        zero_rows = (m // 2,) if m > 1 else ()
+        case = make_a8w8_swiglu_case(m, n, k, seed=3 * m + n + k, zero_rows=zero_rows)
+        ref = a8w8_swiglu_reference(case)
+        out = run(case)
+        check_swiglu_bound(out, ref["y"], swiglu_fused_bound(ref), f"{(m, n, k)}")
+        for row in zero_rows:
+            assert not out[row].float().any(), f"{(m, n, k)}: zero row {row}"
+
+    # Every accepted block_m, and waves_per_eu and xcd_swizzle off their
+    # defaults (2 and 4). M and N/2 are not multiples of the tiles, so the
+    # XCD remap meets partial grids.
+    case = make_a8w8_swiglu_case(300, 2112, 384, seed=11)
+    ref = a8w8_swiglu_reference(case)
+    configs = ((128, 1, 0), (128, 4, 8), (256, 3, 8), (256, 2, 0))
+    current = torch.device("cuda", torch.cuda.current_device())
+    for block_m, waves_per_eu, xcd_swizzle in configs:
+        out, keys = launcher_keys(
+            case, block_m=block_m, waves_per_eu=waves_per_eu, xcd_swizzle=xcd_swizzle
+        )
+        # Each field reaches the launcher's key: the output alone would not
+        # show a configuration replaced by the default.
+        assert keys == [(current, 384, block_m, waves_per_eu, xcd_swizzle)], keys
+        check_swiglu_bound(
+            out,
+            ref["y"],
+            swiglu_fused_bound(ref),
+            f"block_m {block_m}, {waves_per_eu}x{xcd_swizzle}",
+        )
+
+    # A preallocated output filled with NaN: every element is written. The
+    # same call twice gives the same bytes.
+    m, n, k = 257, 2112, 384
+    case = make_a8w8_swiglu_case(m, n, k, seed=5)
+    ref = a8w8_swiglu_reference(case)
+    out = torch.full((m, n // 2), float("nan"), dtype=dtypes.bf16, device="cuda")
+    assert run(case, out=out).data_ptr() == out.data_ptr()
+    check_swiglu_bound(out, ref["y"], swiglu_fused_bound(ref), "preallocated")
+    assert torch.equal(run(case).view(torch.int16), out.view(torch.int16))
+
+    # A CUDA graph replay writes the result again into the captured output.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = run(case)
+    out_graph.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph.view(torch.int16), out.view(torch.int16))
+
+    # A launch inside a side stream's context runs on that stream. The
+    # current stream stays busy after the side stream waits for it, so a
+    # launch on the current stream would leave NaN where the side stream
+    # reads the result.
+    streamed = torch.full_like(out, float("nan"))
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    torch.cuda._sleep(50_000_000)
+    with torch.cuda.stream(side):
+        run(case, out=streamed)
+        consumed = streamed.float() * 2
+    torch.cuda.synchronize()
+    assert torch.equal(streamed.view(torch.int16), out.view(torch.int16))
+    assert torch.equal(consumed, out.float() * 2)
+
+    # Inputs on a GPU other than the current one: the launch runs there.
+    if torch.cuda.device_count() > 1:
+        here = torch.cuda.current_device()
+        there = (here + 1) % torch.cuda.device_count()
+        moved = {key: value.to(f"cuda:{there}") for key, value in case.items()}
+        y, keys = launcher_keys(moved)
+        # The launcher is that GPU's: its key holds the device the launch
+        # runs on, so a launch from the current device fails here.
+        assert keys == [(torch.device("cuda", there), 384, 256, 2, 4)], keys
+        torch.cuda.synchronize(there)
+        assert y.device == torch.device("cuda", there)
+        assert torch.cuda.current_device() == here
+        assert torch.equal(y.cpu().view(torch.int16), out.cpu().view(torch.int16))
+
+    # Zero rows return an empty output without a launch.
+    empty = make_a8w8_swiglu_case(1, 512, 256, seed=7)
+    out0 = flydsl_8wave_gemm_a8_swiglu(
+        empty["xq"][:0],
+        empty["wq_shuffled"],
+        empty["x_scale"][:0],
+        empty["w_scale"],
+    )
+    assert out0.shape == (0, 256) and out0.dtype == dtypes.bf16
+
+    # Buffer sizes: each buffer the kernel addresses must hold fewer than
+    # 2**31 bytes; C is M * N/2 bf16, M * N bytes. At N = 18432 and K = 256,
+    # M = 116508 is the largest M: it runs, and its first and last rows are
+    # checked. Its output is the head of a NaN-filled buffer one M tile
+    # longer, whose tail the last tile's rows past M must leave alone. One
+    # more row is rejected.
+    m_max = (2**31 - 1) // 18432
+    big = make_a8w8_swiglu_case(m_max + 1, 18432, 256, seed=13)
+    size = m_max * 9216
+    buffer = torch.full(
+        (size + 256 * 9216,), float("nan"), dtype=dtypes.bf16, device="cuda"
+    )
+    out = flydsl_8wave_gemm_a8_swiglu(
+        big["xq"][:m_max],
+        big["wq_shuffled"],
+        big["x_scale"][:m_max],
+        big["w_scale"],
+        out=buffer[:size].view(m_max, 9216),
+    )
+    assert buffer[size:].isnan().all(), "rows past M written"
+    rows = torch.cat([torch.arange(64), torch.arange(m_max - 192, m_max)]).cuda()
+    ref = a8w8_swiglu_reference(
+        {
+            "xq": big["xq"][rows],
+            "x_scale": big["x_scale"][rows],
+            "wq": big["wq"],
+            "w_scale": big["w_scale"],
+        }
+    )
+    check_swiglu_bound(
+        out[rows], ref["y"], swiglu_fused_bound(ref), f"M={m_max} [first, last rows]"
+    )
+    del out, buffer
+    _expect_value_error(
+        "C would hold",
+        flydsl_8wave_gemm_a8_swiglu,
+        big["xq"],
+        big["wq_shuffled"],
+        big["x_scale"],
+        big["w_scale"],
+    )
+    del big
+    torch.cuda.empty_cache()
+    # A (M * K bytes), B (N * K) and C (M * N) each at its limit, on the host.
+    for buffer, m_, n_, k_ in (
+        ("A", (2**31 - 1) // 256, 32, 256),
+        ("B", 1, (2**31 - 1) // 256 // 2 * 2, 256),
+        ("C", m_max, 18432, 256),
+    ):
+        check_buffer_sizes(m_, n_, k_)
+        larger = (m_ + 1, n_, k_) if buffer != "B" else (m_, n_ + 2, k_)
+        _expect_value_error(f"{buffer} would hold", check_buffer_sizes, *larger)
+
+    # Contract: each unsupported input raises ValueError before a launch, one
+    # row per clause of the wrapper's checks.
+    small = make_a8w8_swiglu_case(16, 512, 256, seed=9)
+    bad_k = make_a8w8_swiglu_case(16, 512, 128, seed=9)
+    ok = xq, wq, xs, ws = operands_of(small)
+    bf16, fp8 = dtypes.bf16, dtypes.fp8
+    on_gpu = {"dtype": bf16, "device": "cuda"}
+    xq_k320 = torch.zeros((16, 320), dtype=fp8, device="cuda")
+    wq_k320 = torch.zeros((512, 320), dtype=fp8, device="cuda")
+    rows = (  # message, (XQ, WQ, x_scale, w_scale), keywords
+        ("A/B must be 2-D", (xq.view(1, 16, 256), wq, xs, ws), {}),
+        ("A/B must be 2-D", (xq, wq.view(1, 512, 256), xs, ws), {}),
+        ("A/B must be float8_e4m3fn", (xq.to(bf16), wq, xs, ws), {}),
+        ("A/B must be float8_e4m3fn", (xq, wq.to(bf16), xs, ws), {}),
+        ("XQ must be on a GPU", (xq.cpu(), wq, xs, ws), {}),
+        ("WQ is on cpu", (xq, wq.cpu(), xs, ws), {}),
+        ("x_scale is on cpu", (xq, wq, xs.cpu(), ws), {}),
+        ("w_scale is on cpu", (xq, wq, xs, ws.cpu()), {}),
+        ("out is on cpu", ok, {"out": torch.empty(16, 256, dtype=bf16)}),
+        ("K mismatch", (xq, bad_k["wq_shuffled"], xs, ws), {}),
+        ("N must be even", (xq, wq[:511], xs, ws), {}),
+        ("N/2=0 must be a positive multiple of 16", (xq, wq[:0], xs, ws), {}),
+        ("N/2=40 must be a positive multiple of 16", (xq, wq[:80], xs, ws), {}),
+        ("block_m must be one of", ok, {"block_m": 384}),
+        ("block_n must be 256", ok, {"block_n": 512}),
+        ("K must be a multiple of 128", (xq_k320, wq_k320, xs, ws), {}),
+        ("K must be >= 256", operands_of(bad_k), {}),
+        ("waves_per_eu must be >=1", ok, {"waves_per_eu": 0}),
+        ("x_scale must have 16 elements", (xq, wq, xs[:8], ws), {}),
+        ("w_scale must have 512 elements", (xq, wq, xs, ws[:256]), {}),
+        ("got (16, 255) torch.bfloat16", ok, {"out": torch.empty(16, 255, **on_gpu)}),
+        (
+            "got (16, 256) torch.float32",
+            ok,
+            {"out": torch.empty(16, 256, device="cuda")},
+        ),
+        ("not contiguous", ok, {"out": torch.empty(256, 16, **on_gpu).t()}),
+    )
+    for message, operands, kwargs in rows:
+        _expect_value_error(message, flydsl_8wave_gemm_a8_swiglu, *operands, **kwargs)
+    with mock.patch(
+        "aiter.ops.flydsl.gemm_a8w8_8wave_swiglu.get_gfx_runtime",
+        return_value="gfx942",
+    ):
+        _expect_value_error("requires gfx950, got gfx942", run, small)
+    aiter.logger.info(
+        "FP8 8-wave SwiGLU correctness: passed %d shapes, %d configs, a zero "
+        "row, a NaN-filled output, repeat, graph, side stream, %s, buffer-size "
+        "limits, zero rows and %d contract rejections",
+        len(shapes),
+        len(configs),
+        "another GPU" if torch.cuda.device_count() > 1 else "no second GPU",
+        len(rows) + 2,
+    )
+
+
+def _swiglu_silu_probes():
+    """Two elementwise kernels on the SwiGLU epilogue's own functions:
+
+    - quotients(G, QF, QE, n): QF = silu_mul_fast(g, 1) and
+      QE = silu_mul_exact(g, 1);
+    - pairs(G, U, P, E, X, lanes): lane i takes values 2i and 2i + 1.
+      P = swiglu_bf16_pair's bits, E = silu_mul_exact rounded to bf16 (packed
+      the same way), X = 1 where its wave took silu_mul_exact.
+    """
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import Vector as Vec
+
+    from aiter.ops.flydsl.kernels import gemm_a8w8_8wave_swiglu as kern
+    from aiter.ops.flydsl.kernels.kernels_common import ceildiv
+
+    block = 256
+
+    class Flat:
+        def __init__(self, t, n, dtype):
+            buf = fx.rocdl.make_buffer_tensor(
+                t, max_size=False, num_records_bytes=n * 4
+            )
+            self.div = fx.logical_divide(buf, fx.make_layout(1, 1))
+            self.atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), dtype)
+            self.reg = fx.make_rmem_tensor(fx.make_layout(1, 1), dtype)
+            self.dtype = dtype
+
+        def __getitem__(self, i):
+            fx.copy(self.atom, fx.slice(self.div, (None, fx.Int32(i))), self.reg)
+            return Vec(fx.memref_load_vec(self.reg))[0]
+
+        def __setitem__(self, i, value):
+            fx.memref_store_vec(fx.full(1, value, self.dtype), self.reg)
+            fx.copy(self.atom, self.reg, fx.slice(self.div, (None, fx.Int32(i))))
+
+    @flyc.kernel(name="swiglu_silu_quotients", known_block_size=[block, 1, 1])
+    def quotients_kernel(G: fx.Tensor, QF: fx.Tensor, QE: fx.Tensor, n: fx.Int32):
+        i = fx.block_idx.x * block + fx.thread_idx.x
+        g = Flat(G, n, fx.Float32)[i]
+        Flat(QF, n, fx.Float32)[i] = kern.silu_mul_fast(g, fx.Float32(1.0))
+        Flat(QE, n, fx.Float32)[i] = kern.silu_mul_exact(g, fx.Float32(1.0))
+
+    @flyc.kernel(name="swiglu_silu_pairs", known_block_size=[block, 1, 1])
+    def pairs_kernel(
+        G: fx.Tensor,
+        U: fx.Tensor,
+        P: fx.Tensor,
+        E: fx.Tensor,
+        X: fx.Tensor,
+        lanes: fx.Int32,
+    ):
+        i = fx.block_idx.x * block + fx.thread_idx.x
+        g, u = Flat(G, 2 * lanes, fx.Float32), Flat(U, 2 * lanes, fx.Float32)
+        g0, u0, g1, u1 = g[2 * i], u[2 * i], g[2 * i + 1], u[2 * i + 1]
+        bits, took_exact = kern.swiglu_bf16_pair(g0, u0, g1, u1)
+        Flat(P, lanes, fx.Int32)[i] = bits
+        Flat(E, lanes, fx.Int32)[i] = kern.pack_bf16_pair(
+            kern.silu_mul_exact(g0, u0), kern.silu_mul_exact(g1, u1)
+        )
+        Flat(X, lanes, fx.Int32)[i] = took_exact.select(fx.Int32(1), fx.Int32(0))
+
+    @flyc.jit
+    def quotients(
+        G: fx.Tensor, QF: fx.Tensor, QE: fx.Tensor, n: fx.Int32, stream: fx.Stream
+    ):
+        quotients_kernel(G, QF, QE, n).launch(
+            grid=(ceildiv(n, block), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    @flyc.jit
+    def pairs(
+        G: fx.Tensor,
+        U: fx.Tensor,
+        P: fx.Tensor,
+        E: fx.Tensor,
+        X: fx.Tensor,
+        lanes: fx.Int32,
+        stream: fx.Stream,
+    ):
+        pairs_kernel(G, U, P, E, X, lanes).launch(
+            grid=(ceildiv(lanes, block), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    return quotients, pairs
+
+
+@torch.no_grad()
+def run_fp8_8wave_swiglu_silu_checks():
+    """The SwiGLU epilogue's SiLU against its exact line: the bound of
+    kernels/gemm_a8w8_8wave_swiglu.py at every fp32 g above SILU_G_FLUSH, and
+    swiglu_bf16_pair bit for bit against silu_mul_exact rounded to bf16."""
+    if get_gfx() != "gfx950":
+        aiter.logger.info("FP8 8-wave SwiGLU SiLU checks: skipped, requires gfx950")
+        return
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels import gemm_a8w8_8wave_swiglu as kern
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    quotients, pairs = _swiglu_silu_probes()
+    stream = fx.Stream(torch.cuda.current_stream())
+
+    # Every fp32 g above SILU_G_FLUSH, as bit patterns: +0 to +inf, then -0 up
+    # to SILU_G_FLUSH. Where the two quotients differ, the fast one must be
+    # normal and finite.
+    #
+    # Their gap must stay within the bound less what each line's multiply by u
+    # adds. Each multiply adds one rounding, 2^-24 of a normal value. So:
+    #   (rho + (1 + rho) 2^-24 (1 + 2^-8) + 2^-24) / (1 - 2^-24) <= b(g).
+    #
+    # Here b(g) is as the kernel's fp32 fma computes it:
+    #   (A + B max(-g, 0)) (1 - 2^-24).
+    flush_bits = torch.tensor([kern.SILU_G_FLUSH]).view(torch.int32).item()
+    eps = 2.0**-24
+    bound_a = torch.tensor(kern.SILU_BOUND_A, dtype=torch.float32).item()
+    bound_b = torch.tensor(kern.SILU_BOUND_B, dtype=torch.float32).item()
+    values, worst = 0, 0.0
+    chunk = 1 << 26
+    for lo, hi in ((0, 0x7F800001), (1 << 31, flush_bits + (1 << 32))):
+        for start in range(lo, hi, chunk):
+            bits = torch.arange(start, min(start + chunk, hi), device="cuda")
+            g = torch.where(bits >= 1 << 31, bits - (1 << 32), bits)
+            g = g.to(torch.int32).view(torch.float32)
+            qf, qe = torch.empty_like(g), torch.empty_like(g)
+            _run_compiled(quotients, g, qf, qe, g.numel(), stream)
+            same = qf.view(torch.int32) == qe.view(torch.int32)
+            fd, ed = qf.double(), qe.double()
+            normal = torch.isfinite(fd) & (fd.abs() >= 2.0**-126)
+            rho = (ed - fd).abs() / fd.abs().clamp(min=2.0**-126)
+            need = (rho + (1 + rho) * eps * (1 + 2.0**-8) + eps) / (1 - eps)
+            bound = (bound_a + bound_b * (-g.double()).clamp(min=0)) * (1 - eps)
+            ratio = torch.where(same, 0.0, torch.where(normal, need / bound, 1e300))
+            bad = ~(ratio <= 1)  # a NaN gap fails too
+            assert not bad.any(), (
+                f"SiLU bound fails at g = {g[bad][:4].tolist()}: fast "
+                f"{qf[bad][:4].tolist()}, exact {qe[bad][:4].tolist()}"
+            )
+            values += g.numel()
+            worst = max(worst, ratio.max().item())
+
+    # swiglu_bf16_pair on sets that reach each of its flags: values near bf16
+    # rounding midpoints, normal and subnormal, the flush band, subnormal g and
+    # y, overflowing y, special values and signed zeros. Each set holds 2^20
+    # values.
+    n = 1 << 20
+    gen = torch.Generator(device="cuda").manual_seed(1221)
+
+    def randn():
+        return torch.randn(n, device="cuda", generator=gen)
+
+    def uniform(lo, hi):
+        return lo + (hi - lo) * torch.rand(n, device="cuda", generator=gen)
+
+    sign = torch.where(uniform(0, 1) < 0.5, -1.0, 1.0)
+    g_mid = randn() * 4
+    # u puts y = silu(g) u within a few fp32 ulps of a bf16 rounding midpoint
+    y_bf16 = (randn() * 8).to(dtypes.bf16).double()
+    ulp = (y_bf16.abs().clamp(min=2.0**-120) * 2.0**-7).log2().floor().exp2()
+    midpoint = y_bf16 + y_bf16.sign() * ulp / 2
+    u_mid = (midpoint / F.silu(g_mid.double())).float().nan_to_num(1.0, 1.0, 1.0)
+    # Subnormal y: each line's multiply by u rounds y to 2^-149 steps. u puts
+    # the two lines' products (their quotients times u) on either side of the
+    # point halfway between the two steps next to a bf16 midpoint
+    # (k + 1/2) 2^-133, k < 2.
+    #
+    # Where the quotients differ, the two y can then round to the two steps,
+    # and their bf16 can differ. With g in [-16, -8], u stays normal and b(g) y
+    # below half a step: the bracket's ends round to y, and only the subnormal
+    # flag sends these values to the exact line.
+    g_sub = uniform(-16, -8)
+    qf, qe = torch.empty_like(g_sub), torch.empty_like(g_sub)
+    _run_compiled(quotients, g_sub, qf, qe, n, stream)
+    k = torch.randint(0, 2, (n,), device="cuda", generator=gen)
+    side = torch.where(uniform(0, 1) < 0.5, -1.0, 1.0).double()
+    point = sign.double() * ((k + 0.5) * 2.0**-133 + side * 2.0**-150)
+    u_sub = (point * 2 / (qf.double() + qe.double())).float()
+    u_sub = u_sub.nan_to_num(1.0, 1.0, 1.0)
+    special = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0**-126,
+            -(2.0**-126),
+            2.0**-149,
+            -(2.0**-149),
+            3.4028234663852886e38,
+            -3.4028234663852886e38,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            -87.0,
+            -86.99999,
+            -87.00001,
+            88.7,
+            -88.7,
+            17.33,
+            1e-30,
+            -1e-30,
+            448.0,
+            -448.0,
+            100.0,
+        ],
+        device="cuda",
+    )
+    pick = torch.randint(0, len(special), (2, n), device="cuda", generator=gen)
+    zero = torch.zeros(n, device="cuda")
+    z = uniform(0, 1)
+    sets = {
+        "gauss": (randn() * 3, randn() * 3),
+        "midpoints": (g_mid, u_mid),
+        "flush band": (uniform(-100, -80), randn() * 1e3),
+        "subnormal g": (sign * 2.0 ** uniform(-149, -100), randn()),
+        "subnormal y": (randn(), sign * 2.0 ** uniform(-149, -110)),
+        "subnormal midpoints": (g_sub, u_sub),
+        "large u": (randn() * 4, sign * 2.0 ** uniform(100, 127)),
+        "specials": (special[pick[0]], special[pick[1]]),
+        "signed zeros": (
+            torch.where(z < 0.3, zero, torch.where(z > 0.85, -zero, randn())),
+            torch.where((z > 0.2) & (z < 0.5), -zero, randn()),
+        ),
+    }
+    took = {}
+    for name, (g, u) in sets.items():
+        g, u = g.float().contiguous(), u.float().contiguous()
+        out = torch.full((n // 2,), -1, dtype=torch.int32, device="cuda")
+        exact = torch.full((n // 2,), -2, dtype=torch.int32, device="cuda")
+        took_exact = torch.full((n // 2,), -1, dtype=torch.int32, device="cuda")
+        _run_compiled(pairs, g, u, out, exact, took_exact, n // 2, stream)
+        differ = out != exact
+        assert not differ.any(), (
+            f"{name}: {int(differ.sum())} bf16 pairs differ from the exact line, "
+            f"first at g = {g.view(-1, 2)[differ][0].tolist()}, "
+            f"u = {u.view(-1, 2)[differ][0].tolist()}"
+        )
+        assert took_exact.ge(0).all(), f"{name}: a lane left its flag unwritten"
+        took[name] = took_exact.float().mean().item()
+    # Both branches ran: the gauss set compares the fast path's own bits.
+    assert 0 < took["gauss"] < 1, took
+    aiter.logger.info(
+        "FP8 8-wave SwiGLU SiLU checks: passed the bound at %d fp32 g (largest "
+        "gap %.3f of the bound) and %d bf16 pairs bit for bit; share of pairs "
+        "on the exact line: %s",
+        values,
+        worst,
+        len(sets) * n // 2,
+        ", ".join(f"{name} {share:.3f}" for name, share in took.items()),
+    )
+
+
 def _iter_flydsl_csv_cases(compare_hipblaslt=False):
     """Yield (test_gemm kwargs, bench metadata) for flydsl tuned CSV rows."""
     gfx, cu = get_gfx(), get_cu_num()
@@ -1356,12 +2027,39 @@ parser.add_argument(
     action="store_true",
     help="Skip the original hardcoded shape sweep and skinny tests.",
 )
+parser.add_argument(
+    "--swiglu-mnk",
+    type=dtypes.str2tuple,
+    nargs="*",
+    default=[
+        # gate-up projection of a SwiGLU feed-forward with hidden size 3072 and
+        # inner size 9216 (n = 2 * 9216): 4116 and 4096 tokens per GPU
+        (4116, 18432, 3072),
+        (4096, 18432, 3072),
+        (80, 18432, 3072),
+        (1024, 8192, 2048),
+        (2048, 28672, 4096),
+    ],
+    help="""(m, n, k) of the FP8 gate-up GEMM with a SwiGLU epilogue on gfx950,
+    n the gate-up width (two halves).
+    e.g. --swiglu-mnk 4116,18432,3072""",
+)
 
 
 args = parser.parse_args()
 
 run_int8_4wave_ci_correctness()
 run_int8_4wave_dispatch_checks()
+run_fp8_8wave_swiglu_correctness()
+run_fp8_8wave_swiglu_silu_checks()
+if get_gfx() == "gfx950":
+    df_swiglu = pd.DataFrame(
+        [test_gemm_a8w8_8wave_swiglu(m, n, k) for m, n, k in args.swiglu_mnk]
+    )
+    aiter.logger.info(
+        "gemm_a8w8 8-wave SwiGLU summary (markdown):\n%s",
+        df_swiglu.to_markdown(index=False),
+    )
 
 if not args.no_flydsl_csv:
     bench_csv = os.environ.get("AITER_TUNED_OP_BENCH_CSV", "tuned_op_bench.csv")

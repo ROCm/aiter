@@ -263,8 +263,9 @@ pick and launch FlyDSL kernels replay the call their caller really makes
 defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 `@replayed_instance`): the fused-MoE entries (`fused_moe`, `_fused_moe_impl`,
 `fused_moe_router`, moev2 `fused_moe`, and `fused_moe_op` / `fhmoe_op`
-beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
-GEMM entries beneath their routed custom ops.
+beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, the FlyDSL
+GEMM entries beneath their routed custom ops, and the a8w8 SwiGLU GEMM
+`flydsl_8wave_gemm_a8_swiglu` (§5.12).
 - **torch.compile.** A wrapper does nothing while dynamo traces it (no frame,
   no read of the module's state, so no guard or graph break), so an entry the
   compiled region calls in Python is not warmed up there. What runs at the
@@ -1181,6 +1182,30 @@ Validated on gfx942 (MI300X, FlyDSL 0.5.5):
 - `op_tests/test_moe_blockscale.py` passes under `verify` on that directory.
   Its two shapes of the table load their entries; the first launch of each
   other shape builds its entry.
+
+### 5.12 gfx950: the a8w8 SwiGLU GEMM
+
+| Cache | Factory | Key |
+|---|---|---|
+| `gemm_a8w8_fp8_8wave_swiglu` | `gemm_a8w8_8wave_swiglu.py:compile_8wave_gemm_swiglu`, launched by `flydsl_8wave_gemm_a8_swiglu` | `(device, K, block_m, waves_per_eu, xcd_swizzle)` |
+
+The launcher takes no constexpr: M and N/2 are `Int32` launch arguments, so
+an entry serves every token count and output width. The device keys the
+launcher in memory only, as for `gemm_a6w6_4wave`. The cache declares three
+kernel files: the SwiGLU kernel file, the stock 8-wave kernel file whose
+`_Pipeline8w` it traces, and `kernels/mfma_preshuffle_pipeline.py`, which
+that file imports. No tuned table lists the op's shapes:
+`flydsl_8wave_gemm_a8_swiglu` is a `@replayed_entry`, so the first launch of
+a call that misses replays that call (§4).
+
+Validated on gfx950 (MI350X, FlyDSL 0.6.0). `op_tests/test_gemm_a8w8.py`
+under `verify`, with an empty directory, builds 10 entries, one per K and
+configuration: 7 for its SwiGLU checks and 3 for its SwiGLU summary table, 9
+of them in the replays of the entry. It passes.
+
+The same checks and table in a second process build no entry and pass under
+`verify` and in mode `0`, and three outputs of a hit are bitwise equal to
+mode `0`.
 
 ## 6. Adopting it for another op
 
