@@ -5,7 +5,8 @@
 
 The hash must change with every tracked file outside EXCLUDED, with C/C++
 sources and with modules the prebuild imports anywhere, and stay the same for
-the excluded code (FlyDSL/Triton Python, tests, docs, CI configuration).
+the excluded code (FlyDSL/Triton Python, tests and the scripts that run them,
+docs, CI configuration).
 --check-reads must reject a read of a tracked file that is not hashed.
 """
 
@@ -59,6 +60,12 @@ FILES = {
     "aiter/new_dir/new.py": "",
     ".github/workflows/w.yaml": "",
     ".github/scripts/s.sh": "",
+    ".github/scripts/aiter_test.sh": "",
+    ".github/scripts/split_tests.sh": "",
+    ".github/scripts/aiter_test.sh.inc": "",
+    ".github/split-test-times/aiter.tsv": "",
+    "tests/moe_dispatch/golden/gfx950.jsonl.gz": "",
+    "tests/moe_dispatch/other.gz": "",
     "README.md": "",
     "csrc/tune/tune.py": "from aiter.utility.tuner import t\n",
     "aiter/ops/moe_nvfp4_common.py": "c = 1\n",
@@ -94,6 +101,12 @@ CASES = {
     "aiter/utility/tuner.py": True,
     "aiter/new_dir/new.py": True,
     ".github/scripts/s.sh": True,
+    ".github/scripts/aiter_test.sh": False,
+    ".github/scripts/split_tests.sh": False,
+    ".github/scripts/aiter_test.sh.inc": True,
+    ".github/split-test-times/aiter.tsv": False,
+    "tests/moe_dispatch/golden/gfx950.jsonl.gz": False,
+    "tests/moe_dispatch/other.gz": True,
     "csrc/kernel.cu": True,
     "aiter/ops/moe_nvfp4_common.py": True,
     "aiter/ops/moe_nvfp4_dispatch.py": True,
@@ -189,6 +202,8 @@ def check_reads(repo: Path, tmp: Path) -> None:
         "aiter/ops/triton/missing.py",
         "D:aiter/ops/triton",
         "D:aiter/ops/triton/configs",
+        ".github/scripts/aiter_test.sh",
+        "D:tests/moe_dispatch/golden",
     ):
         if check(*expected, bad) == 0:
             raise AssertionError(f"a read of excluded {bad} was not rejected")

@@ -12,7 +12,8 @@ EXCLUDED, which the prebuild does not read. A new file or directory is
 hashed unless it is added there. On top of that:
   * under EXCLUDED only Python, documentation and data files are left out;
     anything else (headers, assembly, binaries, scripts) is hashed, since
-    hipcc or a shell may read it;
+    hipcc or a shell may read it, except the test scripts and test data named
+    in TEST_ONLY;
   * the modules imported, transitively, by the Python the prebuild runs are
     hashed even inside EXCLUDED: every import of setup.py, aiter/jit, the code
     generators in optCompilerConfig.json and their helper scripts, and the
@@ -75,7 +76,8 @@ EXCLUDED = (
     "docs",
     "op_tests",
     "tests",
-    # CI configuration. The build itself runs .github/scripts, which is hashed.
+    # CI configuration. The build itself runs .github/scripts, which is hashed
+    # except for TEST_ONLY.
     ".github",
     # Python that runs at import or call time, not in the prebuild: FlyDSL,
     # its opt-in AOT prebuild (AITER_FLYDSL_AOT_PREBUILD_*, recorded in the
@@ -87,6 +89,17 @@ EXCLUDED = (
 )
 # Hashed even though they are under EXCLUDED.
 NOT_EXCLUDED = (".github/scripts",)
+# Files that only select or run the tests, on the built wheel, and their data:
+# left out whatever their type, even under NOT_EXCLUDED. Name each script; a
+# new file in .github/scripts is hashed.
+TEST_ONLY = (
+    ".github/scripts/aiter_test.sh",
+    ".github/scripts/select_triton_tests.py",
+    ".github/scripts/split_tests.sh",
+    ".github/scripts/update_split_test_times.py",
+    ".github/split-test-times",
+    "tests/moe_dispatch/golden",
+)
 
 # Under an EXCLUDED directory only files of these types are left out: Python
 # and documentation or data. Any other file there (a header, an assembly or
@@ -171,6 +184,8 @@ def under(path, prefix):
 def excluded(path, directory=False):
     """Whether ``path`` (a file, or a directory if ``directory``) is left out
     of the hash."""
+    if any(under(path, p) for p in TEST_ONLY):
+        return True
     if any(under(path, p) for p in NOT_EXCLUDED):
         return False
     if path in EXCLUDED:
