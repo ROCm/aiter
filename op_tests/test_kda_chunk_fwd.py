@@ -523,8 +523,33 @@ AFFINE_STATE_LENS = (
     (0, 700, 0, 65, 1, 130, 0),
     (1, 63, 64, 65, 127, 129, 4000),
     (5000, 1, 0),
+    # Five sequences, >= 128 chunks: H12 with the Kimi gate takes the affine
+    # route through _AFFINE_VARLEN_ALWAYS.
+    (3000, 1500, 2500, 700, 1100),
 )
 AFFINE_STATE_SLOTS = (None, 1, 3, 64)
+
+
+def test_kda_chunk_fwd_affine_varlen_rule():
+    """``affine_varlen_slots`` (host only): at NT = 300 the cost model keeps
+    K5 for five H12 sequences, but ``_AFFINE_VARLEN_ALWAYS`` sends them to
+    the affine route with Kimi's ``lower_bound`` gate from 128 chunks; six
+    sequences, H24, NT = 127 and other gates follow the cost model."""
+    if not (HAS_FLYDSL and torch.cuda.is_available()):
+        return {"skipped": True}
+    dev = torch.device("cuda")
+    slots = fwd_mod.affine_varlen_slots
+    model = {
+        (n, nt, h): slots(n, nt, h, dev, 16, lb_gate=False)
+        for n, nt, h in ((5, 300, 12), (6, 300, 12), (5, 300, 24), (5, 127, 12))
+    }
+    assert (12, 5) in fwd_mod._AFFINE_VARLEN_ALWAYS
+    assert model[(5, 300, 12)] == 0, "pick an NT where the cost model keeps K5"
+    assert slots(5, 300, 12, dev, 16) > 0
+    for n, nt, h in ((6, 300, 12), (5, 300, 24), (5, 127, 12)):
+        assert slots(n, nt, h, dev, 16) == model[(n, nt, h)], (n, nt, h)
+    assert slots(5, 300, 12, dev, 16, lb_gate=False) == 0
+    return {"gfx": get_gfx_runtime()}
 
 
 @benchmark()
@@ -712,6 +737,10 @@ def main():
         aiter.logger.info(
             "kda chunk fwd empty-sequence varlen (markdown):\n%s",
             pd.DataFrame(df).to_markdown(index=False),
+        )
+        aiter.logger.info(
+            "kda chunk fwd affine varlen rule: %s",
+            test_kda_chunk_fwd_affine_varlen_rule(),
         )
         df = [
             test_kda_chunk_fwd_affine_state(h, d, lens, slots, dt)

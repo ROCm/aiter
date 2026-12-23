@@ -44,8 +44,9 @@ from .linear_attention_prefill_kernels import (
 # Module constants: the operator reads no process settings of its own; tests
 # and A/B runs patch these. _PROFILE: print per-stage times of each call.
 _PROFILE = False
-# _FWD_REC: force the recurrence route ("k5" / "reg" / "fused" / "affine");
-# None: the tuned config or the state-count rule (``_default_rec``).
+# _FWD_REC (None or "k5" / "reg" / "fused" / "affine" only): a name forces the
+# recurrence route; None: the tuned config or the state-count rule
+# (``_default_rec``).
 _FWD_REC = None
 
 
@@ -183,7 +184,9 @@ def _auto_rec(states, nt, is_varlen, device):
     return rec
 
 
-def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
+def _select_route(
+    config, chunks, B, H, device, auto=False, keep_state=False, lb_gate=True
+):
     """``(rec, affine_seg)`` of one call: the config's ``rec``, with
     ``_AFFINE = True`` forcing and ``False`` refusing the affine route.
     ``auto`` (the config came from the tuned table or ``default_config``, not
@@ -191,9 +194,10 @@ def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
     D's cost model predicts a win -- the tuned rows that say ``k5`` were timed
     without the affine route. Varlen calls take it only with ``keep_state``
     (the training forward, which writes h / v_new), where
-    ``affine_varlen_slots`` allows it; ``affine_seg`` is then the target slot
-    count. Host-only arithmetic: no device reads, so captured calls pick the
-    same route."""
+    ``affine_varlen_slots`` allows it (``lb_gate``: the call uses Kimi's
+    ``lower_bound`` gate); ``affine_seg`` is then the target slot count.
+    Host-only arithmetic: no device reads, so captured calls pick the same
+    route."""
     rec = config.get("rec") or _auto_rec(
         H * (chunks.N if chunks.varlen else B),
         chunks.max_seq_chunks,
@@ -210,7 +214,13 @@ def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
             and (force or (auto and rec == "k5" and not _FWD_REC))
         ):
             slots = affine_varlen_slots(
-                chunks.N, chunks.NT, H, device, config.get("k5_bv"), force
+                chunks.N,
+                chunks.NT,
+                H,
+                device,
+                config.get("k5_bv"),
+                force,
+                lb_gate=lb_gate,
             )
             if slots:
                 return "affine", slots
@@ -955,7 +965,14 @@ def chunk_kda_fwd_flydsl(
     timer = _Timer()
     keep_state = bool(return_state and return_intermediates and initial_state is None)
     rec, seg = _select_route(
-        config, chunks, B, H, q.device, auto=auto_route, keep_state=keep_state
+        config,
+        chunks,
+        B,
+        H,
+        q.device,
+        auto=auto_route,
+        keep_state=keep_state,
+        lb_gate=lb_gate,
     )
     # The 16-token path (rsolve 3) needs the lower_bound gate's bounded decay;
     # it runs the fused route and (one dense sequence) the affine one.
@@ -1643,13 +1660,13 @@ def _affine_fused16(
 # Chunk-parallel recurrence selection. Kernel trace, gfx950, per serial step
 # (us): K5 chunk 2.05; segment producer / replay chunk ~2.9 each; scan
 # segment ~3.3; ~5 per extra launch. One 64-column workgroup per CU.
-# _AFFINE: True / False force or refuse the affine route; None: the cost model.
+# _AFFINE (True / False / None only): True / False force or refuse the affine
+# route; None: the cost model.
 _AFFINE = None
-# Where the reg / fused routes apply (I + L)^-1: "1" the recurrence, by
-# forward substitution over 16-row blocks; "2" the recurrence, with the
-# intra's inverse; "3" compile_intra16 + compile_recurrence16 (per 16-token
-# tile; fused route with the lower_bound gate, else as "1"); "0" the intra
-# (w / u).
+# Where the reg / fused routes apply (I + L)^-1: 1 the recurrence, by forward
+# substitution over 16-row blocks; 2 the recurrence, with the intra's inverse;
+# 3 compile_intra16 + compile_recurrence16 (per 16-token tile; fused route
+# with the lower_bound gate, else as 1); 0 the intra (w / u).
 _RSOLVE = 3
 # Off, rsolve 3 runs as 1.
 _A_BF16 = True
@@ -1697,7 +1714,10 @@ def affine_segments(NT, n_states, device, force=False):
     ``force`` (the route was picked already, e.g. by the tuned table) returns
     the model's best segment length even where it predicts no win. Memoized:
     it runs on every dense call, and at H12 T1K the forward is host bound."""
-    key = (NT, n_states, str(device), force)
+    if _AFFINE is False:
+        return 0
+    # _AFFINE is part of the key: tests and A/B runs patch it between calls.
+    key = (NT, n_states, str(device), force, _AFFINE)
     seg = _AFFINE_SEG_CACHE.get(key)
     if seg is None:
         seg = _AFFINE_SEG_CACHE[key] = _affine_segments(NT, n_states, device, force)
@@ -1732,21 +1752,24 @@ def k5_even_cost(N, NT, H, bv, num_cus):
 # all 12 five-sequence packs of the Kimi steps 1 - 60 (longest 8.5K - 23K)
 # 900 - 1250 -> 700 - 740 us per call, and the even 5 x 6.5K split 833 -> 667,
 # with h / v_new / o bit-identical. Not H24 (slower on three of four of those
-# packs) and not six sequences (the even 6 x 5.5K split loses 66 us).
+# packs) and not six sequences (the even 6 x 5.5K split loses 66 us). Applied
+# only with Kimi's lower_bound gate (``lb_gate``): with other gates the affine
+# h / v_new are within bf16 of K5's, not equal, so those keep the cost model.
 _AFFINE_VARLEN_ALWAYS = frozenset({(12, 5)})
 
 
-def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
+def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False, lb_gate=True):
     """Target slot count ``P`` of a varlen affine call, or 0 to keep K5.
 
     ``P`` minimizes ``affine_varlen_cost`` over launches of at most
     ``_AFFINE_VARLEN_WAVES`` workgroup rounds and segments of at least 16
     chunks; taken where that beats ``k5_even_cost``, so for any packing of
     the ``NT`` chunks (``force``: whenever there is room for one slot per
-    sequence), and for the shapes in ``_AFFINE_VARLEN_ALWAYS`` whatever the
-    model says. Depends only on the head, sequence and chunk counts: no
-    device reads, and captured calls (chunk bound in place of the count) pick
-    the route the same way."""
+    sequence), and for the shapes in ``_AFFINE_VARLEN_ALWAYS`` with Kimi's
+    ``lower_bound`` gate (``lb_gate``) whatever the model says. Depends only
+    on the head, sequence and chunk counts and the gate: no device reads, and
+    captured calls (chunk bound in place of the count) pick the route the same
+    way."""
     if N > _TABLES_MAX_N or NT < 2:
         return 0
     cus = _num_cus(device)
@@ -1763,7 +1786,7 @@ def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
     # 4K tokens: 1.00 - 1.02x K5).
     if force or (NT >= 128 and best < k5_even_cost(N, NT, H, k5_bv or 16, cus)):
         return best_p
-    if NT >= 128 and (H, N) in _AFFINE_VARLEN_ALWAYS:
+    if lb_gate and NT >= 128 and (H, N) in _AFFINE_VARLEN_ALWAYS:
         return best_p
     return 0
 
