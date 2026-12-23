@@ -695,6 +695,12 @@ def get_moe_stage_module(
     return md_name, blob_gen_cmd
 
 
+def _is_a16w16(a: Tensor, w: Tensor) -> bool:
+    # Matches HasScales in gemm_moe_ck2stages_common.cuh: these instances are built
+    # without scale code, whatever quant type their module is built for.
+    return a.dtype == w.dtype and a.dtype in (dtypes.bf16, dtypes.fp16)
+
+
 def ck_moe_stage1_fwd(
     hidden_states: Tensor,
     w1: Tensor,
@@ -716,6 +722,8 @@ def ck_moe_stage1_fwd(
     dst_type: torch.dtype | None = None,
     swiglu_limit: float | None = None,
 ):
+    if _is_a16w16(hidden_states, w1) and (w1_scale is not None or a1_scale is not None):
+        raise ValueError("16-bit CK MoE stage 1 takes no w1_scale or a1_scale")
     if activation == ActivationType.Relu2:
         if sorted_weights is not None:
             raise ValueError(
@@ -790,6 +798,8 @@ def ck_moe_stage2_fwd(
     activation: ActivationType = ActivationType.Silu,
     use_non_temporal_load: bool | None = False,
 ):
+    if _is_a16w16(inter_states, w2) and (w2_scale is not None or a2_scale is not None):
+        raise ValueError("16-bit CK MoE stage 2 takes no w2_scale or a2_scale")
     ck_moe_stage2(
         inter_states,
         w1,
