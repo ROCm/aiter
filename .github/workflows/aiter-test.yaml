@@ -409,7 +409,8 @@ jobs:
           # tree, hashed with the record's own build environment and codegen
           # digest, gives these build inputs. That checks the commit, the
           # environment and the hash rules together. The digest itself is not
-          # recomputed for that commit: main checked it against its build tree.
+          # recomputed for that commit: main checked the modules of its own
+          # target list against its build tree.
           python3 - "${reuse_dir}" <<'PY'
           import json
           import re
@@ -568,17 +569,6 @@ jobs:
               git config --global --add safe.directory /workspace &&
               bash .github/scripts/aiter_wheel_build.sh
             '
-
-          # Full PR builds exercise the same checks as main before merging.
-          # Keep the full-build fallback when input recording is unavailable.
-          if [ "${GITHUB_EVENT_NAME}" = pull_request ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
-            if [ -z "${BUILD_INPUT_HASH}" ]; then
-              echo "::warning::No input hash. Skipped the full-build codegen check."
-            elif [ ! -f .aiter-codegen.ok ]; then
-              echo "::error::Full build for ${GPU_ARCHS} did not pass the codegen and Ninja checks."
-              exit 1
-            fi
-          fi
 
       - name: Summarize Aiter prebuild
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -801,6 +791,18 @@ jobs:
           s3-staging: ${{ env.AITER_CI_S3_STAGING }}
           s3-public: ${{ env.AITER_CI_S3_PUBLIC }}
           retention-days: "14"
+
+      # Full PR builds run the same checks as main, so a mismatch shows before
+      # merging. This comes last: the wheel was built from source and is good,
+      # so it is cached and uploaded first.
+      - name: Check the full build against the build inputs
+        if: ${{ matrix.build_enabled && github.event_name == 'pull_request' && env.AITER_WHEEL_REUSE == 'true' && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.reuse.outputs.reused != 'true' && steps.build_inputs.outputs.hash != '' }}
+        run: |
+          if [ ! -f .aiter-codegen.ok ]; then
+            cat .aiter-codegen.txt 2> /dev/null || echo "The check did not run: see the build log."
+            echo "::error::The full build does not match its build-input hash. If this PR did not cause it, re-run the job: it takes the cached wheel. The ci:full-build label turns this check off."
+            exit 1
+          fi
 
       - name: Drop registry credentials
         if: always()

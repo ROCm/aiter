@@ -21,11 +21,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # In the stand-in, a build "succeeds" with an empty library. It leaves the
@@ -77,18 +79,37 @@ def generate(repo, dst, archs):
         (bindir / "ninja").chmod(0o755)
         env = dict(os.environ, PREBUILD_KERNELS="1", GPU_ARCHS=archs)
         env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
-        subprocess.run(
+        # setup.py would download and install Triton, which no module uses.
+        env["AITER_USE_SYSTEM_TRITON"] = "1"
+        r = subprocess.run(
             [sys.executable, os.path.abspath(__file__), "--run-codegen", str(dst)],
             env=env,
-            check=True,
-            stdout=sys.stderr,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
         )
+    if r.returncode:
+        # The target lists run side by side: end with the log of the failed one.
+        sys.exit(f"{r.stdout}\nThe prebuild for {archs} exited with {r.returncode}")
+    print(r.stdout, file=sys.stderr)
     return env
+
+
+def without_root(data, root):
+    """``data`` with the checkout path ``root`` replaced. Only whole paths, also
+    after -I or -L: the build runs in /workspace, which may be in other text."""
+    root = re.escape(os.fsencode(root))
+    # The path comes first in the pattern, which makes the search fast.
+    start = rb"(?:(?<![\w./-]" + root + rb")|(?<=-[IL]" + root + rb"))"
+    path = root + start + rb"(?![\w-]|\.\w)"
+    return re.sub(path, b"@REPO@", data)
 
 
 def digests(repo):
     """{module: digest} of the build directories under aiter/jit/build."""
-    root = os.fsencode(os.path.realpath(repo))
+    root = os.path.realpath(repo)
     result = {}
     build = Path(repo) / "aiter" / "jit" / "build"
     for ninja in sorted(build.glob("*/build/build.ninja")):
@@ -103,7 +124,7 @@ def digests(repo):
             )
         h = hashlib.sha256()
         for f in files:
-            data = f.read_bytes().replace(root, b"@REPO@")
+            data = without_root(f.read_bytes(), root)
             name = f.relative_to(module).as_posix()
             h.update(f"{name}\t{hashlib.sha256(data).hexdigest()}\n".encode())
         result[module.name] = h.hexdigest()
@@ -115,11 +136,11 @@ def changed_environment(repo, start):
     root = os.path.realpath(repo)
     changes = set()
     for f in (Path(repo) / "aiter/jit/build").glob("*/build/.compile-env"):
-        text = f.read_bytes().decode(errors="replace")
+        text = without_root(f.read_bytes(), root).decode(errors="replace")
         env = dict(v.split("=", 1) for v in text.split("\0") if "=" in v)
         for name in (env.keys() | start.keys()) - ENV_IGNORED:
             if env.get(name) != start.get(name):
-                changes.add((name, str(env.get(name)).replace(root, "@REPO@")))
+                changes.add((name, str(env.get(name))))
     print(f"Variables the build changes: {sorted(changes)}", file=sys.stderr)
     return hashlib.sha256(json.dumps(sorted(changes)).encode()).hexdigest()
 
@@ -180,7 +201,9 @@ def main():
         return
     if not args.out:
         ap.error("--out or --check is required")
-    result = {target: for_target(repo, target) for target in TARGETS}
+    with ThreadPoolExecutor(len(TARGETS)) as executor:
+        runs = executor.map(lambda archs: for_target(repo, archs), TARGETS)
+        result = dict(zip(TARGETS, runs))
     Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
 
 

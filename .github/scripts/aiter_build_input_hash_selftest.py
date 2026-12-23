@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import aiter_build_input_hash as inputs
+from aiter_codegen_digest import without_root
 
 SCRIPT = Path(__file__).resolve().parent / "aiter_build_input_hash.py"
 DIGEST = SCRIPT.with_name("aiter_codegen_digest.py")
@@ -125,6 +127,18 @@ def check_checkout() -> None:
     }
     if core not in paths or not {"build_module", "clone_3rdparty"} <= functions:
         raise AssertionError("Review the build drivers covered by the hash")
+    # Files of CODEGEN_SUFFIXES are not hashed, so no source may include one.
+    suffixes = "|".join(re.escape(s) for s in sorted(inputs.CODEGEN_SUFFIXES))
+    pattern = rf"(#[[:space:]]*(include|embed)|\.(incbin|include)).*({suffixes})[\">]"
+    r = subprocess.run(
+        ["git", "-C", str(repo), "grep", "-nE", pattern, "HEAD", "--"]
+        + ["csrc", "hsa", "gradlib", "3rdparty/ck_helper"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 1:
+        raise AssertionError(f"Sources include unhashed files: {r.stdout}{r.stderr}")
     workflow = (repo / ".github/workflows/aiter-test.yaml").read_text()
     arch_line = next(
         line for line in workflow.splitlines() if line.startswith("  GPU_ARCH_LIST:")
@@ -293,6 +307,10 @@ def check_digest(tmp: Path) -> None:
             raise AssertionError("the digest changed the checkout")
         return out.read_text()
 
+    text = b'-I/workspace/a "/workspace" X=/workspace: out/workspace /workspace2 /workspace.d'
+    want = b'-I@REPO@/a "@REPO@" X=@REPO@: out/workspace /workspace2 /workspace.d'
+    if without_root(text, "/workspace") != want:
+        raise AssertionError("Text that is not the checkout path was replaced")
     base = digest()
     if digest() != base:
         raise AssertionError("two runs gave different digests")
@@ -314,9 +332,18 @@ def check_digest(tmp: Path) -> None:
             + "\nif os.environ['GPU_ARCHS'] == 'gfx950': raise SystemExit(2)\n"
         },
     )
-    if not script(DIGEST, repo, "--out", str(out), env=env).returncode:
-        raise AssertionError("Partial prebuild accepted after failure")
+    r = script(DIGEST, repo, "--out", str(out), env=env)
+    if not r.returncode or f"{SINGLE} exited with 2" not in r.stderr.splitlines()[-1]:
+        raise AssertionError(f"Failed prebuild accepted or not named: {r.stderr}")
     write(repo, {"setup.py": SETUP})
+    ops = (repo / "aiter/ops.py").read_text()
+    values = set()
+    for value in "12":
+        write(repo, {"aiter/ops.py": f"FLAG = '-DA'; ENV = {{'HIPCC_X': '{value}'}}"})
+        values.add(digest())
+    if len(values) != 2:
+        raise AssertionError("A different variable value kept the digest")
+    write(repo, {"aiter/ops.py": ops})
     for path, text, changes in (
         ("aiter/ops.py", "FLAG = '-DA'\nENV = {}\n\ndef new_op(): pass\n", False),
         ("aiter/ops.py", "FLAG = '-DA'\nENV = {'HIPCC_X': '1'}\n", True),
