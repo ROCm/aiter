@@ -256,14 +256,11 @@ def flydsl_grouped_gemm_a8w4_masked(
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
     shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
-    sync = stage2_scatter.gemm2_combine_sync if shared is not None else None
-    if sync is not None and not persistent_workers:
-        if cluster_m == 1 and not stage2_scatter.combine_quant_bits:
-            from aiter.jit.utils.chip_info import get_cu_num
-
-            persistent_workers = get_cu_num()
-        else:
-            sync = None
+    sync = (
+        stage2_scatter.gemm2_combine_sync
+        if shared is not None and persistent_workers
+        else None
+    )
     defer_output_store_wait = int(defer_output_store_wait)
     mma_prio = int(mma_prio)
     if any(
