@@ -449,7 +449,8 @@ def _make_gqa_kernel_fn(batch, tokens_per_seq, provider):
     def kernel_fn(
         query, keys, values, k_scale, v_scale, selected, tables, requests, **_
     ):
-        # "gqa" runs the default (Triton) kernel; "gqa_gluon" the gfx950 Gluon one.
+        # "gqa" runs the default (Triton) kernel; "gqa_gluon" the gfx950 Gluon
+        # one; "gqa_paired" the Gluon one with paired tiles, as prefill callers ask.
         qsa_sparse_paged_gqa(
             query,
             keys,
@@ -460,7 +461,8 @@ def _make_gqa_kernel_fn(batch, tokens_per_seq, provider):
             num_decode_requests=batch if tokens_per_seq == 1 else None,
             k_scale=k_scale,
             v_scale=v_scale,
-            backend="gluon" if provider == "gqa_gluon" else None,
+            backend=None if provider == "gqa" else "gluon",
+            paired_tiles=provider == "gqa_paired",
         )
 
     return kernel_fn
@@ -476,12 +478,13 @@ def bench_gqa(args):
         x_names=["batch", "tokens_per_seq", "context_len"],
         x_vals=_GQA_SHAPES,
         line_arg="provider",
-        line_vals=["gqa", "gqa_gluon"],
+        line_vals=["gqa", "gqa_gluon", "gqa_paired"],
         line_names=[
             f"qsa_sparse_paged_gqa ({unit})",
             f"qsa_sparse_paged_gqa, Gluon kernel ({unit})",
+            f"qsa_sparse_paged_gqa, Gluon kernel, paired tiles ({unit})",
         ],
-        styles=[("green", "-"), ("blue", "-")],
+        styles=[("green", "-"), ("red", "-"), ("blue", "-")],
         ylabel=unit,
         plot_name=get_caller_name_no_ext() + "_gqa",
         args={},
@@ -489,8 +492,10 @@ def bench_gqa(args):
 
     @triton.testing.perf_report([config])
     def _run(batch, tokens_per_seq, context_len, provider):
-        # The Gluon kernel is gfx950 only.
-        if provider == "gqa_gluon" and arch_info.get_arch() != "gfx950":
+        # The Gluon kernel is gfx950 only. Paired tiles run only with FP8 K/V.
+        if provider != "gqa" and arch_info.get_arch() != "gfx950":
+            return float("nan")
+        if provider == "gqa_paired" and args.kv_dtype != "fp8":
             return float("nan")
         torch.manual_seed(42)
         pool_gen = functools.partial(
