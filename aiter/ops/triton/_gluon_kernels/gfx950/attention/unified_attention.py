@@ -2090,6 +2090,7 @@ def _unified_attention_gluon_kernel(
     PRELOAD_PAGES: gl.constexpr = 0,
     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
     USE_EXPLICIT_FMA: gl.constexpr = False,
+    ONE_Q_BLOCK: gl.constexpr = False,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     if ALL_DECODE:
@@ -2143,22 +2144,29 @@ def _unified_attention_gluon_kernel(
         output_stride_1 = output_stride_1.to(gl.int64)
 
     if not ALL_DECODE:
-        seq_idx = find_seq_idx(
-            query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
-        )
+        if ONE_Q_BLOCK:
+            # Each sequence fits in one block. Its start and length can still vary.
+            seq_idx = q_block_global_idx
+        else:
+            seq_idx = find_seq_idx(
+                query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
+            )
 
         cur_batch_in_all_start_index = gl.load(query_start_len_ptr + seq_idx).to(
             gl.int32
         )
-        q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
-        q_block_local_idx = q_block_global_idx - q_block_start_idx
+        if ONE_Q_BLOCK:
+            q_block_local_idx: gl.int32 = 0
+        else:
+            q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
+            q_block_local_idx = q_block_global_idx - q_block_start_idx
 
         cur_batch_in_all_stop_index = gl.load(query_start_len_ptr + seq_idx + 1).to(
             gl.int32
         )
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
 
-        # Not needed when num programs is computed precisely
+        # A sequence can be empty even on the one-block grid.
         if q_block_local_idx * cfg.BLOCK_Q >= cur_batch_query_len:
             return
     else:
