@@ -20,8 +20,6 @@ Inputs and outputs are token-major ``[B, T, H, *]`` (fla ``chunk_kda``).
 
 from __future__ import annotations
 
-import os
-
 import torch
 
 from .kernels.kda_chunk_fwd import (
@@ -43,8 +41,12 @@ from .linear_attention_prefill_kernels import (
     _resolve_prologue,
 )
 
-# Same switch as the FlyDSL chunk backward: print per-stage times of each call.
-_PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
+# Module constants: the operator reads no process settings of its own; tests
+# and A/B runs patch these. _PROFILE: print per-stage times of each call.
+_PROFILE = False
+# _FWD_REC: force the recurrence route ("k5" / "reg" / "fused" / "affine");
+# None: the tuned config or the state-count rule (``_default_rec``).
+_FWD_REC = None
 
 
 class _Timer:
@@ -174,7 +176,7 @@ def _auto_rec(states, nt, is_varlen, device):
     if (
         rec == "k5"
         and not is_varlen
-        and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+        and not _FWD_REC
         and affine_segments(nt, states, device)
     ):
         rec = "affine"
@@ -183,7 +185,7 @@ def _auto_rec(states, nt, is_varlen, device):
 
 def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
     """``(rec, affine_seg)`` of one call: the config's ``rec``, with
-    ``AITER_KDA_FWD_AFFINE=1`` forcing and ``=0`` refusing the affine route.
+    ``_AFFINE = True`` forcing and ``False`` refusing the affine route.
     ``auto`` (the config came from the tuned table or ``default_config``, not
     from the caller): a ``k5`` route of a dense call becomes ``affine`` where
     D's cost model predicts a win -- the tuned rows that say ``k5`` were timed
@@ -201,18 +203,11 @@ def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
     if rec not in TUNABLES["rec"]:
         raise ValueError(f"rec must be one of {TUNABLES['rec']}, got {rec!r}.")
     if chunks.varlen:
-        force = rec == "affine" or _AFFINE == "1"
+        force = rec == "affine" or _AFFINE is True
         if (
             keep_state
-            and _AFFINE != "0"
-            and (
-                force
-                or (
-                    auto
-                    and rec == "k5"
-                    and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
-                )
-            )
+            and _AFFINE is not False
+            and (force or (auto and rec == "k5" and not _FWD_REC))
         ):
             slots = affine_varlen_slots(
                 chunks.N, chunks.NT, H, device, config.get("k5_bv"), force
@@ -220,14 +215,14 @@ def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
             if slots:
                 return "affine", slots
         return ("k5" if rec == "affine" else rec), 0
-    if _AFFINE == "0":
+    if _AFFINE is False:
         return ("k5" if rec == "affine" else rec), 0
-    if _AFFINE == "1":
+    if _AFFINE is True:
         rec = "affine"
     if (
         auto
         and rec == "k5"
-        and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+        and not _FWD_REC
         and affine_segments(chunks.NT, B * H, device)
     ):
         rec = "affine"
@@ -240,13 +235,13 @@ def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
 
 
 def _default_rec(states=None):
-    """The recurrence path: ``AITER_KDA_FLYDSL_FWD_REC`` if set, else the
+    """The recurrence path: the module constant ``_FWD_REC`` if set, else the
     fused state-in-registers kernel once there are enough (sequence, head)
     states to fill the GPU at two V blocks each (kernel trace, gfx950: H96
     T8192 recurrence + output 851 -> 587 us, H12 varlen 16 x 1K 194 -> 156),
     and K5 + output for fewer, longer states (H12 T16K: 633 vs 1061 us), where
     K5's narrower V blocks keep more CUs busy."""
-    env = os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+    env = _FWD_REC
     if env:
         return env
     if states is None:
@@ -482,7 +477,7 @@ def chunk_kda_fwd_prepare_flydsl(
 
     q/k/beta come back after their activations (``None`` when
     ``store_qkb=False``). g_cumsum is fp32; Aqk and Akk (the inverse) are
-    bf16 with ``AITER_KDA_FWD_A_BF16=1`` (default) on the non-compact
+    bf16 with ``_A_BF16 = True`` (default) on the non-compact
     route, else fp32; w/u/qg/kg are bf16. All token-major; with ``cu_seqlens`` (B = 1) the
     chunks restart at every sequence start.
 
@@ -496,7 +491,7 @@ def chunk_kda_fwd_prepare_flydsl(
     ``rsolve_out`` (internal, a list; needs ``compact``) runs the ``rsolve``
     intra for ``compile_recurrence(rsolve=True)``: ``w`` is
     ``beta k exp2(g)``, ``u`` is None, and ``(mx, bt)`` are appended to it.
-    ``rsolve_mode`` (default ``AITER_KDA_FWD_RSOLVE``) picks the intra's
+    ``rsolve_mode`` (default ``_RSOLVE``) picks the intra's
     ``rsolve`` variant.
     """
     rsolve = rsolve_out is not None
@@ -552,7 +547,7 @@ def chunk_kda_fwd_prepare_flydsl(
         Aqk = torch.empty(a_shape, device=dev, dtype=bf)
         Akk = None
     else:
-        # AITER_KDA_FWD_A_BF16=1 stores the training Aqk / Akk in bf16 (as
+        # _A_BF16 = True stores the training Aqk / Akk in bf16 (as
         # Triton does): half their traffic here and in the backward.
         a_dt = torch.bfloat16 if _A_BF16 and mode == 0 else torch.float32
         Aqk = torch.empty(B, T, H, BT, device=dev, dtype=a_dt)
@@ -1648,40 +1643,39 @@ def _affine_fused16(
 # Chunk-parallel recurrence selection. Kernel trace, gfx950, per serial step
 # (us): K5 chunk 2.05; segment producer / replay chunk ~2.9 each; scan
 # segment ~3.3; ~5 per extra launch. One 64-column workgroup per CU.
-_AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
+# _AFFINE: True / False force or refuse the affine route; None: the cost model.
+_AFFINE = None
 # Where the reg / fused routes apply (I + L)^-1: "1" the recurrence, by
 # forward substitution over 16-row blocks; "2" the recurrence, with the
 # intra's inverse; "3" compile_intra16 + compile_recurrence16 (per 16-token
 # tile; fused route with the lower_bound gate, else as "1"); "0" the intra
 # (w / u).
-_RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
+_RSOLVE = 3
 # Off, rsolve 3 runs as 1.
-_A_BF16 = _truthy(os.environ.get("AITER_KDA_FWD_A_BF16", "1"))
+_A_BF16 = True
 # Pin the packed H12 seg_ab producer's next-tile loads ahead of its MFMAs
-# (other head counts keep the old kernel); 0 = old everywhere.
-_SEGAB_PF = _truthy(os.environ.get("AITER_KDA_FWD_SEGAB_PF", "1"))
+# (other head counts keep the old kernel); False = old everywhere.
+_SEGAB_PF = True
 # The seg_ab producer waits for its first tile before the chunk loop, so the
-# loop does not drain vmcnt each trip (same outputs); 0 = without.
-_SEGAB_DRAIN = _truthy(os.environ.get("AITER_KDA_FWD_SEGAB_DRAIN", "1"))
-_INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
+# loop does not drain vmcnt each trip (same outputs); False = without.
+_SEGAB_DRAIN = True
+_INTRA16 = True
 # rsolve 3 on the affine route (one dense sequence); off, it runs rsolve 0.
-_AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))
-# compile_recurrence16 LDS stages, 1 / 2 (unset: by the grid size).
-_R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
+_AFFINE16 = True
+# compile_recurrence16 LDS stages, 1 / 2 (0: by the grid size).
+_R16_NBUF = 0
 # compile_recurrence16 loads a tile's LDS operands during the previous tile.
-_R16_PF = _truthy(os.environ.get("AITER_KDA_FWD_R16_PF", "1"))
+_R16_PF = True
 # compile_intra16 without workgroup barriers (each wave's LDS is its own).
-_I16_WAVE_LOCAL = _truthy(os.environ.get("AITER_KDA_FWD_I16_WAVE_LOCAL", "1"))
+_I16_WAVE_LOCAL = True
 # compile_intra16(lean=True): the same outputs in fewer instructions.
-_I16_LEAN = _truthy(os.environ.get("AITER_KDA_FWD_I16_LEAN", "1"))
+_I16_LEAN = True
 # compile_intra16(dpp_sum=True): the solve's row sums by DPP instead of LDS swizzles.
-_I16_DPPSUM = _truthy(os.environ.get("AITER_KDA_FWD_I16_DPPSUM", "1"))
-# compile_affine_scan (V columns, row groups) per workgroup, "<bv>x<nm>".
-_SCAN_CFG = tuple(
-    int(x) for x in os.environ.get("AITER_KDA_FWD_SCAN", "16x4").split("x")
-)
+_I16_DPPSUM = True
+# compile_affine_scan (V columns, row groups) per workgroup.
+_SCAN_CFG = (16, 4)
 # Workgroup rounds a varlen affine launch may take (see affine_varlen_slots).
-_AFFINE_VARLEN_WAVES = int(os.environ.get("AITER_KDA_FWD_AFFINE_WAVES", "3"))
+_AFFINE_VARLEN_WAVES = 3
 _NUM_CUS = {}
 
 
@@ -1762,7 +1756,7 @@ def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
 
 
 def _affine_segments(NT, n_states, device, force):
-    if _AFFINE == "0" or NT < 2:
+    if _AFFINE is False or NT < 2:
         return 0
     num_cus = torch.cuda.get_device_properties(device).multi_processor_count
     k5 = 2.05 * NT
@@ -1775,6 +1769,6 @@ def _affine_segments(NT, n_states, device, force):
         cost = 2 * 2.9 * L + 3.3 * n_seg + 10.0
         if best is None or cost < best:
             best, best_l = cost, L
-    if best_l and (force or _AFFINE == "1" or best < 0.8 * k5):
+    if best_l and (force or _AFFINE is True or best < 0.8 * k5):
         return best_l
     return 0

@@ -10,7 +10,7 @@ get the same inputs; the table also shows their max abs difference.
 
 Per-stage FlyDSL times (intra / k5 / output), one line per call::
 
-    AITER_KDA_FLYDSL_PROFILE=1 python3 op_tests/op_benchmarks/flydsl/bench_kda_chunk_fwd.py
+    python3 op_tests/op_benchmarks/flydsl/bench_kda_chunk_fwd.py --stages
 """
 
 import argparse
@@ -91,7 +91,14 @@ def main():
     )
     parser.add_argument("-H", "--heads", type=int, nargs="*", default=[96])
     parser.add_argument("--iters", type=int, default=50)
+    parser.add_argument(
+        "--stages", action="store_true", help="print per-stage FlyDSL times"
+    )
     args = parser.parse_args()
+    if args.stages:
+        import aiter.ops.flydsl.kda_chunk_fwd as fwd_mod
+
+        fwd_mod._PROFILE = True
     rows = []
     for sh in args.shape:
         varlen = sh.endswith("v")
