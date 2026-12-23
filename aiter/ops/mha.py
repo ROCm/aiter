@@ -5138,6 +5138,60 @@ def _check_triton_varlen_options(logits_soft_cap, window_size):
         raise NotImplementedError("Triton varlen does not support sink tokens")
 
 
+@compile_ops(
+    "module_mha_varlen_fwd_gfx1201",
+    fc_name="mha_varlen_fwd_gfx1201",
+    develop=True,
+)
+def _mha_varlen_fwd_gfx1201(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    causal: bool,
+    kernel: int,
+) -> None: ...
+
+
+# 0 lets the launcher pick by the size of the call; 1 forces the eight-wave kernel
+# and 2 to 5 the 16-row kernel with 1, 2, 4 or 8 waves (tests).
+_GFX1201_VARLEN_KERNEL = 0
+
+
+def _gfx1201_varlen_fwd_supported(q, k, v, cu_seqlens_q, cu_seqlens_k, out):
+    """Packed contiguous BF16 q/k/v with head size 128 and INT32 offsets on one GPU."""
+    if not (
+        q.dtype == k.dtype == v.dtype == dtypes.bf16
+        and q.dim() == k.dim() == v.dim() == 3
+        and q.size(2) == k.size(2) == v.size(2) == 128
+        and k.shape == v.shape
+        and k.size(1) > 0
+        and q.size(1) % k.size(1) == 0
+        and q.is_cuda
+        and q.device == k.device == v.device
+        and cu_seqlens_q is not None
+        and cu_seqlens_k is not None
+        and cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
+        and cu_seqlens_q.device == cu_seqlens_k.device == q.device
+        and cu_seqlens_q.dim() == 1
+        and cu_seqlens_q.shape == cu_seqlens_k.shape
+        and cu_seqlens_q.is_contiguous()
+        and cu_seqlens_k.is_contiguous()
+    ):
+        return False
+    tensors = (q, k, v) if out is None else (q, k, v, out)
+    if out is not None and (
+        out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
+    ):
+        return False
+    return all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in tensors)
+
+
 def _align_triton_varlen_heads(q, k, v, dao_ai):
     """Keep native split QK heads when both Triton passes support them."""
     dq, dv = q.size(-1), v.size(-1)
@@ -5338,6 +5392,44 @@ def flash_attn_varlen_func(
     # A call that needs gradients goes to the ASM forward only for head dims the
     # gfx1250 ASM backward has; FlyDSL below takes none.
     is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, k, v])
+    # gfx1201 has its own HIP forward for the packed BF16 head-size-128 inference
+    # call; everything else keeps the dispatch below.
+    if (
+        _FMHA_ARCH == "gfx1201"
+        and not is_grad
+        and not return_lse
+        and not return_attn_probs
+        and dropout_p == 0.0
+        and logits_soft_cap == 0.0
+        and tuple(window_size[:2]) == (-1, -1)
+        and (len(window_size) < 3 or window_size[2] == 0)
+        and bias is None
+        and alibi_slopes is None
+        and block_table is None
+        and cu_seqlens_q_padded is None
+        and cu_seqlens_k_padded is None
+        and sink_ptr is None
+        and not has_any_descale
+        and _gfx1201_varlen_fwd_supported(q, k, v, cu_seqlens_q, cu_seqlens_k, out)
+    ):
+        scale = 128**-0.5 if softmax_scale is None else float(softmax_scale)
+        if 0.0 < scale < float("inf"):
+            if out is None:
+                out = torch.empty_like(q)
+            _mha_varlen_fwd_gfx1201(
+                q,
+                k,
+                v,
+                out,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                int(max_seqlen_q),
+                int(max_seqlen_k),
+                scale,
+                bool(causal),
+                _GFX1201_VARLEN_KERNEL,
+            )
+            return out
     if _IS_GFX1250_ASM_DEVICE:
         gfx1250_asm = _select_gfx1250_fmha_fwd_varlen_asm(
             q,
