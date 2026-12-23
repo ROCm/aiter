@@ -4153,6 +4153,7 @@ def compile_intra_mfma(
     balance: bool = False,
     persist: bool = False,
     prio: bool = False,
+    drain_first: bool = False,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -4175,6 +4176,12 @@ def compile_intra_mfma(
     ``prio`` raises a wave's issue priority (s_setprio) while it has more
     off-diagonal work units left, so the waves that fall behind on a SIMD
     catch up before the barrier; instruction order only.
+
+    ``drain_first`` (with ``persist``) waits for the first tile's loads before
+    the tile loop. The loop header then has no loads pending on entry, and
+    the compiler no longer drains vmcnt there, so each trip's output stores
+    stay in flight under the next trip (the loop waits on its loads with
+    partial counts). Instruction order only.
     """
     KN = _num(k_dtype)
     BN = _num(beta_dtype)
@@ -4756,7 +4763,14 @@ def compile_intra_mfma(
                 vals, bb = tile_load(t0, nv, bh, tid)
                 return vals + [bb, t0, nv, bh]
 
-            for i_w, st in range(0, n_iter, 1, init=fetch(pid)):
+            st0 = fetch(pid)
+            if const_expr(drain_first):
+                # The first tile's loads complete before the loop: the loop
+                # header then has no pending loads on either incoming path,
+                # so the compiler need not drain vmcnt there (the previous
+                # trip's output stores would stay in flight).
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            for i_w, st in range(0, n_iter, 1, init=st0):
                 st = list(st)
                 t0, nv, bh = st[-3], st[-2], st[-1]
                 # tid made opaque per iteration (always + 0): keeps the
