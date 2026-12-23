@@ -145,6 +145,11 @@ _QKV_FRONT = (
     "kernels/qkv_chain_cooperative.py",
     "kernels/qkv_front_common.py",
 )
+# The default HGEMM and the reduction of its split-K workspace partials.
+_GFX950_A16W16_GEMM = (
+    "kernels/gemm_a16w16_gfx950_utils.py",
+    "kernels/gemm_a8w8_splitk_reduce_gfx1250.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
@@ -201,6 +206,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/gemm_hooks.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -252,10 +258,15 @@ AOT_CACHES = {
         "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
-        "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
+        "sources": _GFX950_A16W16_GEMM,
+    },
+    "gemm_a16w16_splitk_reduce_gfx950": {
+        "sources": _GFX950_A16W16_GEMM,
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
+    "gemm_a16w16_small_m_wave": {},
+    "gemm_a16w16_small_m_block_mfma": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
