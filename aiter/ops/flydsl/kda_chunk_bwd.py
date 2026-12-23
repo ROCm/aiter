@@ -309,11 +309,13 @@ def dhu_affine_slots(N, NT, H, device):
     """``(P, bv, min_nt)`` of the segmented dhu, or ``(0, 0, 0)`` to keep
     the serial walk.
 
-    The segmented route costs ~5 us per segment chunk for the maps (A and B
-    workgroups, two per CU) and ~4 for the replay (bv 64), plus ~40 us,
-    whatever the packing; the serial walk ~2.6 us per chunk of the longest
-    sequence. ``P + N`` slots of ``2 * 2 * H`` map workgroups fill two per CU
-    (H12, 256 CUs: P = 10 - N). With two sequences it wins once the longest
+    The segmented route costs ~5 us per segment chunk for the maps (measured
+    with the A and B walks in two workgroups, two per CU; one fused workgroup
+    per slot is ~13% faster, so ``_DHU_AFFINE_MIN_NT`` may now be
+    conservative) and ~4 for the replay (bv 64), plus ~40 us, whatever the
+    packing; the serial walk ~2.6 us per chunk of the longest sequence.
+    ``P + N`` slots of ``2 * H`` replay workgroups fill one per CU (H12, 256
+    CUs: P = 10 - N). With two sequences it wins once the longest
     passes ~20K tokens (kernel trace, MI355X, H12, dhu us serial ->
     segmented: [21.8K, 10.9K] 612 -> 526, [28.8K, 3.9K] 786 -> 549, [32.5K,
     256] 871 -> 608, [17.8K, 15K] 521 -> 544, 2 x 16K 483 -> 575), with one
