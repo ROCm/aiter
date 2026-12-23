@@ -646,6 +646,50 @@ def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
     _check_gfx950_single_source(T, H, True, 512**-0.5, row_len=256)
 
 
+# gfx950 does not define the result of a negative slot, but no load may fall
+# before the pool. The pool is a view behind NaN rows, which a load of slot -1
+# or -4 would reach, turning the output of its query row NaN. has_invalid is
+# for gfx1250 and changes nothing here. bh32bn64 serves both shapes.
+@pytest.mark.parametrize("has_invalid", [True, None])
+@pytest.mark.parametrize("H", [32, 64])
+def test_pa_prefill_sparse_gfx950_negative_slots_read_in_pool(H, has_invalid):
+    _gfx950_only()
+    T = get_num_sms() if H == 32 else 300
+    D, num_kv, guard, row_len, dev = 512, 4096, 4, 200, "cuda"
+    torch.manual_seed(0)
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
+    rows = torch.randn(guard + num_kv, D, dtype=torch.bfloat16, device=dev)
+    rows[:guard] = float("nan")
+    kv = rows[guard:]
+    indptr = torch.arange(0, (T + 1) * row_len, row_len, dtype=torch.int32, device=dev)
+    indices = torch.randint(0, num_kv, (T * row_len,), dtype=torch.int32, device=dev)
+    bad = torch.arange(T, device=dev) % 2 == 0
+    starts = indptr[:-1][bad]
+    indices[starts + 3] = -1
+    indices[starts + 130] = -guard  # in the third 64-key tile
+    scale = D**-0.5
+
+    ref = _sparse_prefill_attn_torch(
+        q, kv, indices, indptr, None, None, None, None, scale
+    )
+    out = torch.full_like(q, float("nan"))
+    pa_prefill_sparse(
+        q,
+        kv,
+        indices,
+        indptr,
+        None,
+        None,
+        None,
+        None,
+        scale,
+        has_invalid=has_invalid,
+        out=out,
+    )
+    assert torch.isfinite(out[bad]).all()
+    torch.testing.assert_close(out[~bad], ref[~bad], atol=1e-2, rtol=1e-2)
+
+
 # Head dims other than 512 take the autotuned launch on every arch; 576 also
 # needs the dim mask (BLOCK_D=1024).
 def test_pa_prefill_sparse_single_source_other_head_dims():

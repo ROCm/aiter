@@ -1085,7 +1085,8 @@ def mla_gluon(
         sm_scale >= 0: nhead 32 when the query rows are at least the CUs, and
         nhead 64 where bh64 cannot run (query rows not a multiple of 64, or
         min_kv_seq_len not above its bound). It reads attn_sink with its
-        stride. A query row with no keys gets zeros.
+        stride. A query row with no keys gets zeros. Slots must be valid: a
+        negative slot reads row 0 of kv_c, not memory before it.
 
     kv_split_info (bh16 decode, has_pe=True): the split rebalance partition that
         mla_gluon_split_metadata returns for this seq_info. A long sequence then

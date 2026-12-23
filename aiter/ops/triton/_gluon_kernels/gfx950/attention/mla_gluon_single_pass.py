@@ -12,7 +12,8 @@ pool. For query row t, its slots ``idx[indptr[t]:indptr[t + 1]]`` and head h:
 with c = fp32(sm_scale) * fp32(log2(e)). The softmax is online over BLOCK_K-key
 tiles, m starts at -FLT_MAX, p is rounded to bf16 for the PV product and l sums
 the fp32 p. The optional sink is one more key with value zero, added after the last
-tile. A row with no slots writes zeros.
+tile. A row with no slots writes zeros. A negative slot is not valid input; the
+gather reads row 0 for it, so that no load falls before the pool.
 
 One program computes one query row for H heads, the last rows first; with
 HEAD_GROUPS > 1, HEAD_GROUPS programs share a row, H heads each. Each
@@ -166,7 +167,11 @@ def _mla_gluon_single_pass(
     l = gl.zeros([H], gl.float32, layout=gl.SliceLayout(1, mfma_l))
     slots = _load_slots(row, cols_g, last)
     for j in range(n_tiles):
-        s_off = slots.to(gl.int64) * stride_kv
+        # Slots must be valid. A negative slot reads row 0, not memory before
+        # the pool: one v_max_i32 per row. Clamping in _load_slots instead moved
+        # the 64-bit offsets from VALU to SALU (71 more loop instructions with
+        # Triton 3.9).
+        s_off = gl.maximum(slots.to(gl.int64), 0) * stride_kv
         gl.amd.cdna4.async_copy.global_load_to_shared(
             tile, kv_ptr + s_off[:, None] + d_g[None, :]
         )
