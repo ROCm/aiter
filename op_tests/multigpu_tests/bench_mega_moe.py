@@ -52,7 +52,7 @@ S1F is unavailable, with no extra routing columns.
 Single-layer runs receive prepared local FP8 activations; input quantization
 is outside graph capture and timing. Chained multilayer runs include it because
 each layer's input depends on the preceding output.
-This path requires fused scatter; fused shared down needs non-persistent GEMM2.
+This path requires fused scatter and supports both persistent and non-persistent GEMM2.
 
 ``-tpr`` accepts one count for all ranks or one count per rank, e.g.
 ``-tpr 64 128 256 512`` on EP4. Every rank allocates the same maximum capacity
@@ -1989,8 +1989,15 @@ def _parse_args(argv=None):
     if args.fp8_shared_experts:
         if args.fused_shared_experts:
             p.error("choose either --fp8_shared_experts or --fused_shared_experts")
-        if args.hidden <= 0 or args.hidden % 256 or args.inter <= 0 or args.inter % 128:
-            p.error("local FP8 shared experts need positive H/I multiples of 256/128")
+        if (
+            args.hidden <= 0
+            or args.hidden % 256
+            or args.inter < 256
+            or args.inter % 128
+        ):
+            p.error(
+                "local FP8 shared experts need H/I multiples of 256/128 and I >= 256"
+            )
         if (
             args.stage2_fused != "true"
             or args.quant_type != "a4w4_mxfp4"

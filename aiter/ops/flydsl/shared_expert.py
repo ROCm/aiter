@@ -5,7 +5,14 @@
 
 import torch
 
+from aiter import dtypes
 from aiter.ops.enum import ActivationType
+from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+
+from .mxfp8_bpreshuffle_gemm_gfx1250 import (
+    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
+)
 
 # (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
 # Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
@@ -58,11 +65,11 @@ class SharedExperts:
             or hidden % 256
             or inter % 128
             or hidden <= 0
-            or inter <= 0
+            or inter < 256
         ):
             raise ValueError(
                 "shared experts need E >= 1, positive H divisible by 256, "
-                "and positive I divisible by 128"
+                "and I >= 256 divisible by 128"
             )
         for tensor, shape, dtype in expected:
             if (
@@ -96,8 +103,6 @@ class SharedExperts:
         """Expand the shape into a token-independent spec (M=0 means runtime)."""
         _, n, k, experts = shape
         tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
-        # Shared weights require N divisible by 128, not necessarily by 256.
-        tn = min(tn, n & -n)
         nb = min(nb, (k + tk - 1) // tk + 1)
         return (0, n, k, tm, tn, tk, nb, experts)
 
@@ -143,30 +148,37 @@ class SharedExperts:
         swiglu_limit: float = 0.0,
         *,
         activation: ActivationType = ActivationType.Silu,
+        situ_beta: float = DEFAULT_SITUV2_BETA,
+        situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
     ) -> torch.Tensor:
         """Run the local shared FFN with fused gate/up activation and quantization.
 
         MoE uses this when S1F is unavailable. Prepared FP8 inputs bypass
         dispatch. GEMM1 writes a2 and its scales directly; a positive
         swiglu_limit upper-clamps gate and symmetrically clamps up for SiLU
-        or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses the routed default
-        betas (4, 25) without clamping.
+        or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
+        (default 4 and 25) without clamping.
         """
-        from aiter import dtypes
-        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
-
+        _, _, _, tm, tn, tk, buffers, _ = self.spec(1, 4)
+        kernel_name = (
+            f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
+            f"mw2_nw2_nb{buffers}_sk1_cm1_cn1"
+        )
         for expert in range(self.output.shape[0]):
-            gemm_a8w8_blockscale_bpreshuffle(
+            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
                 self.x,
                 self.w1[expert],
                 self.x_scale.view(dtypes.fp8_e8m0),
                 self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                dtype=dtypes.fp8,
-                out=self.a2[expert],
+                self.a2[expert],
+                kernel_name,
+                w_scale_32x32=True,
                 y_scale_out=self.a2_scale[expert],
                 gate_up=True,
                 swiglu_limit=swiglu_limit,
                 activation=activation,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
             )
             gemm_a8w8_blockscale_bpreshuffle(
                 self.a2[expert],

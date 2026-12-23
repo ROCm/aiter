@@ -65,25 +65,23 @@ AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE = bool(
 )
 
 # FlyDSL 0.5 moved the register-placement API into rocdl.experimental.
+SCOPE_SYS = 3 << 3
 sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
-def place_vgpr(storage, start):
-    """Prefer the register partition without constraining every SSA copy."""
+def place_vgpr(storage, start, *, soft=False):
+    """Pin SSA consumers without competing constraints on writes."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
-        """Register memory whose loads request the preferred VGPR placement."""
+        """Register memory whose loads request a VGPR range."""
 
         def __init__(self, storage, start):
             self.storage = storage
             self.start = start
 
         def load(self):
-            # FlyDSL 0.5.5 ties strict pins before register allocation. DSV4.1
-            # M256 S1F spills 336 VGPRs (84 scratch stores/loads) with strict
-            # pins; advisory placement retains its layout without scratch.
-            return Vec(sched_vgpr(self.storage.load(), self.start, soft=True))
+            return Vec(sched_vgpr(self.storage.load(), self.start, soft=soft))
 
         def store(self, value):
             return self.storage.store(value)
@@ -262,6 +260,7 @@ def build_gemm_a8w4_tdm_task(
     mma_prio=0,
     out_preshuffled=None,
     inline_task=False,
+    soft_vgpr=False,
     ep_store_cache_policy=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
@@ -1638,7 +1637,9 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(USE_EXPLICIT_VGPR_PARTITION):
             assert n_acc * WMMA_VECTOR_DWORDS <= 512
             for idx in range_constexpr(n_acc):
-                c_frags[idx] = place_vgpr(c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS)
+                c_frags[idx] = place_vgpr(
+                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=soft_vgpr
+                )
 
         def init_accumulators():
             # Cover prologue TDM latency before the first pipeline wait.
@@ -1817,10 +1818,10 @@ def build_gemm_a8w4_tdm_task(
                 assert slot_width <= 128
                 reg = 256 + slot_idx * 128
                 for wm in range_constexpr(wmma_m_rep):
-                    a[wm] = place_vgpr(a[wm], reg)
+                    a[wm] = place_vgpr(a[wm], reg, soft=soft_vgpr)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
-                    b[wn] = place_vgpr(b[wn], reg)
+                    b[wn] = place_vgpr(b[wn], reg, soft=soft_vgpr)
                     reg += WMMA_VECTOR_DWORDS
                 assert reg <= 256 + (slot_idx + 1) * 128
                 # Scales remain free in v0-v255.
@@ -3305,7 +3306,7 @@ def launch_gemm_a8w4_tdm(
         k_waves=k_waves,
         lds_base=shared_lds,
         inline_task=bool(shared_down),
-        ep_store_cache_policy=(3 << 3) if gemm2_combine_sync else 0,
+        ep_store_cache_policy=SCOPE_SYS if gemm2_combine_sync else 0,
         expert_tile_m=expert_tile_m,
         direct_expert_map=direct_expert_map,
         packed_expert_map=packed_expert_map,
@@ -3326,17 +3327,13 @@ def launch_gemm_a8w4_tdm(
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
-        shared_spec = (
-            shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
-            if len(shared_down) == 3
-            else shared_down
-        )
+        shared_spec = shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
         sm, sn, sk = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(
                 shared_spec,
-                m_warp=m_warp,
-                n_warp=n_warp,
+                m_warp=2 if shared_spec[3] == shared_spec[4] else m_warp,
+                n_warp=2 if shared_spec[3] == shared_spec[4] else n_warp,
                 lds_base=shared_lds,
                 occupancy=shared_occupancy,
             )

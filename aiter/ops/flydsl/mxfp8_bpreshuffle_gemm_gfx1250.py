@@ -45,9 +45,6 @@ _OUT_DTYPE_NAME = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MAX_SPLIT_K = 8
 
 
-NO_GATE_UP_ARGS = (False, float("inf"), "silu", 1.0, 1.0)
-
-
 def _fused_splitk_ok(tile_m, cluster_m, cluster_n, split_k, compute_bound) -> bool:
     """Whether this launch can run the clustered fused split-K epilogue."""
     return bool(
@@ -69,6 +66,14 @@ def gemm_a8w8_launcher():
     from .kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
 
     return launch_gemm_a8w8
+
+
+@aot_factory("shared_gate_up_gfx1250")
+@functools.cache
+def _shared_gate_up_launcher():
+    from .kernels.gemm_a8w8_gfx1250 import launch_shared_gate_up
+
+    return launch_shared_gate_up
 
 
 @aot_factory("gemm_a8w8_256x256_gfx1250")
@@ -196,6 +201,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
     activation: ActivationType = ActivationType.Silu,
+    situ_beta: float = DEFAULT_SITUV2_BETA,
+    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
     m_run_cap: int = 32,
     c_vmem_store: bool = False,
     xcd_swizzle: int = 0,
@@ -229,7 +236,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     the generic non-batched kernel with tile_n divisible by 64. A positive
     ``swiglu_limit`` upper-clamps gate and clamps up to [-limit, limit]
     for SiLU/SwiGLU; zero selects no clamp for SiLU or limit 7 for SwiGLU.
-    SiTUv2 uses the routed default betas and no clamp. The limit is runtime.
+    SiTUv2 uses runtime betas and no clamp. The limit is runtime.
 
     ``m_run_cap`` (compute kernels, kernelName ``_mr<n>``): the most M tiles
     one launch-grid row spans; 32 by default.
@@ -251,16 +258,14 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
-    gate_up = bool(gate_up)
-    swiglu_limit = float(swiglu_limit)
-    if not swiglu_limit >= 0 or (swiglu_limit > 0 and not gate_up):
-        raise ValueError(
-            "swiglu_limit must be nonnegative and needs gate_up when positive"
-        )
-    act = get_flydsl_activation_name(ActivationType(activation))
-    if not gate_up and act != "silu":
-        raise ValueError("activation requires gate_up=True")
-    limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
+    if gate_up:
+        swiglu_limit = float(swiglu_limit)
+        if not swiglu_limit >= 0:
+            raise ValueError("swiglu_limit must be nonnegative")
+        act = get_flydsl_activation_name(ActivationType(activation))
+        if act == "situv2" and not (situ_beta > 0 and situ_linear_beta > 0):
+            raise ValueError("SiTUv2 betas must be positive")
+        limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
     if gate_up and (not fuse_quant or compute_bound or batch != 1 or tile_n % 64):
         raise ValueError(
             "gate_up needs y_scale_out, a generic non-batched kernel, "
@@ -687,7 +692,19 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=specialization + tail,
+            specialization_key=(XQ.device,) + specialization + tail,
+        )
+    elif gate_up:
+        _run_compiled(
+            _shared_gate_up_launcher.lazy(),
+            *launch_args,
+            w_scale_32x32,
+            _ptr_arg(y_scale_out),
+            act,
+            limit,
+            float(situ_beta),
+            float(situ_linear_beta),
+            specialization_key=constexpr_args + (w_scale_32x32, act, XQ.device),
         )
     else:
         specialization = constexpr_args + (
@@ -702,8 +719,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             0,
             False,
-            gate_up,
-            act,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -721,11 +736,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             0,
             False,
-            gate_up,
-            limit,
-            act,
-            DEFAULT_SITUV2_BETA,
-            DEFAULT_SITUV2_LINEAR_BETA,
             specialization_key=specialization + (XQ.device,),
         )
     if partials is not None and not fused:
@@ -952,6 +962,8 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
     activation: ActivationType = ActivationType.Silu,
+    situ_beta: float = DEFAULT_SITUV2_BETA,
+    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
@@ -1000,4 +1012,6 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         gate_up=gate_up,
         swiglu_limit=swiglu_limit,
         activation=activation,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
     )

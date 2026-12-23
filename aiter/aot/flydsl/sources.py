@@ -269,6 +269,10 @@ AOT_CACHES = {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
         "env": _GFX1250_GEMM_ENV,
     },
+    "shared_gate_up_gfx1250": {
+        "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
+        "env": _GFX1250_GEMM_ENV,
+    },
     "gemm_a8w8_256x256_gfx1250": {
         "sources": (
             "kernels/gemm_a8w8_256x256_gfx1250.py",

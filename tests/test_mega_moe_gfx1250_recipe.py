@@ -1298,6 +1298,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     disp = stages._CompactDispatch(config)
     combine = stages._FusedScatterCombine(config)
+    combine._gemm2_sync = types.SimpleNamespace(consumed=True)
     combine.res = types.SimpleNamespace(
         arena=types.SimpleNamespace(handle=73, offset=lambda _: 16)
     )
@@ -1309,7 +1310,8 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     def collect(exe, *args, specialization_key=None):
         assert ts._preload_scope.get()
         if specialization_key is not None:
-            gemm, _, _, _, ep, _, _ = specialization_key
+            gemm, _, _, _, ep, _, _, shared_spec, sync_spec = specialization_key
+            assert shared_spec == sync_spec == ()
             if ep[0]:
                 seen.add((gemm[1], ep[1], ep[-1]))
 
@@ -1318,6 +1320,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     monkeypatch.setattr(grouped_gemm_mxfp4, "_run_compiled", collect)
     monkeypatch.setattr(warmup.grouped, "_run_compiled", collect)
     warmup._preload(mega, (None, None))
+    assert not combine._gemm2_sync.consumed
     assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
 
 

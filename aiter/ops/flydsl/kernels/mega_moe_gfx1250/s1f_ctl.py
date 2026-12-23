@@ -21,7 +21,7 @@ import torch
 
 from aiter import ActivationType
 
-from ..tensor_shim import _run_compiled, ptr_arg
+from ..tensor_shim import NULL_PTR, _run_compiled, ptr_arg
 from .arena import _align_up
 from .config import _WAVE_SIZE
 
@@ -309,6 +309,7 @@ class _Stage1Fusion:
         self.ticket_span = 0
         self.launches: dict = {}
         self.precompiled: set = set()
+        self.preloaded_shared: set = set()
         self._packed_sc = None
 
     def arm(self) -> None:
@@ -633,7 +634,15 @@ class _Stage1Fusion:
             {self._variant(n) for n in range(self.d.config.max_tokens_per_rank + 1)}
         )
 
-    def preload(self):
+    def _shared_spec(self, shared_experts, tile, producers):
+        if shared_experts is None:
+            return ()
+        occupancy = _S1F_VARIANTS[tile][1]
+        return shared_experts.spec(
+            1, occupancy, workers=occupancy * self.cu - producers
+        )
+
+    def preload(self, shared_experts=None):
         """Compile each reachable launch locally, without touching peer memory.
 
         The first eager collective still runs on every rank. Keeping it separate
@@ -672,7 +681,11 @@ class _Stage1Fusion:
             1,
             0,
             7.0,
-            *(ptr_arg(data) for _ in range(6)),
+            *(
+                (NULL_PTR,) * 6
+                if shared_experts is None
+                else tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
+            ),
             fx.Stream(torch.cuda.current_stream()),
         )
         spec = self._spec(args)
@@ -687,6 +700,7 @@ class _Stage1Fusion:
                     quant_wmma_rep=q,
                     block_runs=block_runs,
                     tdm_b_th=b,
+                    shared_up=self._shared_spec(shared_experts, tile, producers),
                 )
                 # _launcher owns each JitFunction for this dispatch and device.
                 cache = vars(launch).setdefault("_cf_by_specialization", {})
@@ -708,7 +722,15 @@ class _Stage1Fusion:
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
-        self, launch_args, *, tile_m, group_m, stage1_act, quant_wmma_rep, tdm_b_th
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        shared_experts,
     ):
         from .compact_plan import compact_run_buffer_dwords
 
@@ -738,6 +760,7 @@ class _Stage1Fusion:
                 quant_wmma_rep=quant_wmma_rep,
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
+                shared_up=self._shared_spec(shared_experts, tile_m, producers),
             )
             self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
         torch.cuda.synchronize()
@@ -870,12 +893,9 @@ class _Stage1Fusion:
                 n_tok,
                 float(swiglu_limit),
                 *(
-                    ptr_arg(t)
-                    for t in (
-                        shared_experts.buffers(1)
-                        if shared_experts is not None
-                        else (out,) * 6
-                    )
+                    tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
+                    if shared_experts is not None
+                    else (NULL_PTR,) * 6
                 ),
                 fx.Stream(stream),
             )
@@ -886,6 +906,18 @@ class _Stage1Fusion:
         b_th = int(self.d._step.g1_tdm_b_th)
         keys = {(t, int(stage1_act), q, b) for t, q, b in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th))
+        if shared_experts is not None:
+            shared_key = (
+                shared_experts.w1.shape,
+                shared_experts.x.shape[0] <= 64,
+                frozenset(keys),
+            )
+            if (
+                shared_key not in self.preloaded_shared
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self.preload(shared_experts)
+                self.preloaded_shared.add(shared_key)
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
@@ -897,6 +929,7 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    shared_experts=shared_experts,
                 )
                 self.precompiled.add((t, act, q, b))
         launch = self._launcher(
@@ -907,15 +940,7 @@ class _Stage1Fusion:
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
             tdm_b_th=b_th,
-            shared_up=(
-                shared_experts.spec(
-                    1,
-                    _S1F_VARIANTS[align_m][1],
-                    workers=_S1F_VARIANTS[align_m][1] * self.cu - producers,
-                )
-                if shared_experts is not None
-                else ()
-            ),
+            shared_up=self._shared_spec(shared_experts, align_m, producers),
         )
         self._run(
             launch,

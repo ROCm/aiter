@@ -12,7 +12,6 @@ from torch import Tensor
 
 from .mxfp8_bpreshuffle_gemm_gfx1250 import BLOCK_K as SCALE_BLOCK_SIZE
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
-    NO_GATE_UP_ARGS,
     gemm_a8w8_launcher,
     splitk_reduce_launcher,
 )
@@ -224,10 +223,6 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[14:],
         _ptr_arg(Out),  # arg_scale_out
-        False,
-        0,
-        False,
-        *NO_GATE_UP_ARGS,
         specialization_key=gemm_spec,
     )
     if partials is not None and not defer_reduce:

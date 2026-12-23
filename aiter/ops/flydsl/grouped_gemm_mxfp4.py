@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import os
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
 from .kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import NULL_PTR, _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)
 _SUPPORTED_CLUSTER_N = (1, 2, 3, 4)
@@ -256,6 +255,15 @@ def flydsl_grouped_gemm_a8w4_masked(
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
+    sync = stage2_scatter.gemm2_combine_sync if shared is not None else None
+    if sync is not None and not persistent_workers:
+        if cluster_m == 1 and not stage2_scatter.combine_quant_bits:
+            from aiter.jit.utils.chip_info import get_cu_num
+
+            persistent_workers = get_cu_num()
+        else:
+            sync = None
     defer_output_store_wait = int(defer_output_store_wait)
     mma_prio = int(mma_prio)
     if any(
@@ -355,23 +363,19 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(k_waves),
         int(bool(post_gemm2_rmsnorm)),
     )
-    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
     # GEMM2 knows its routed LDS budget only while building the kernel.
     shared_spec = (
         tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
         if shared is not None
         else ()
     )
-    shared_args = tuple(
-        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
-    )
-    sync = (
-        stage2_scatter.gemm2_combine_sync
-        if enable_ep_scatter and persistent_workers
-        else None
+    shared_args = (
+        tuple(ptr_arg(tensor) for tensor in shared.buffers(2)[:5])
+        if shared is not None
+        else (NULL_PTR,) * 5
     )
     sync_spec = ()
-    sync_args = (ptr_arg(out), ptr_arg(out))
+    sync_args = (NULL_PTR, NULL_PTR)
     if sync is not None:
         sync_spec = (int(sync.rank), int(sync.barrier_offset))
         sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
@@ -430,23 +434,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         shared_spec,
         sync_spec,
     )
-    if sync is not None:
-        from aiter.jit.utils.chip_info import get_cu_num
-
-        # The coordinator must not block unscheduled workers. Check residency
-        # with this kernel's exact register/LDS use, without launching it.
-        residency_key = (out.device, out_dtype, specialization_key)
-        verified = getattr(launcher, "_grid_resident_specs", set())
-        if residency_key not in verified:
-            compiled = flyc.compile(launcher, *launch_args, compile_only=True)
-            capacity = compiled.max_blocks_per_cu() * get_cu_num()
-            if persistent_workers > capacity:
-                raise ValueError(
-                    f"combine sync has {persistent_workers} workers but this "
-                    f"compiled kernel supports only {capacity} resident CTAs"
-                )
-            verified.add(residency_key)
-            launcher._grid_resident_specs = verified
     _run_compiled(launcher, *launch_args, specialization_key=specialization_key)
     if sync is not None:
         sync.consumed = True

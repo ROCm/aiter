@@ -19,6 +19,7 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
+from aiter.moev2.policy import _normalize_mxfp4_activation_params
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.shared_expert import SharedExperts
 
@@ -120,8 +121,8 @@ class MegaMoEGfx1250:
         hidden_pad: int = 0,
         intermediate_pad: int = 0,
         swiglu_limit: float = 0.0,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
         dispatch_wire: str | None = None,
         stage1_fused: bool = False,
         stage2_fused: bool = True,
@@ -173,13 +174,13 @@ class MegaMoEGfx1250:
         geometry: MegaMoEGeometry,
         *,
         communicator,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
     ) -> "MegaMoEGfx1250":
         """Build the MegaMoE ``recipe`` describes at ``geometry``.
 
-        ``situ_beta`` / ``situ_linear_beta`` are the Situv2 activation's tensors,
-        model-wide and needed only for that activation.
+        SiTUv2 snapshots scalar betas at construction, before graph capture.
+        Routed and shared experts use the same values for this instance.
         """
         _require_gfx1250()
         self = cls.__new__(cls)
@@ -286,8 +287,11 @@ class MegaMoEGfx1250:
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
-        self.situ_beta = situ_beta
-        self.situ_linear_beta = situ_linear_beta
+        self.situ_beta, self.situ_linear_beta, _ = _normalize_mxfp4_activation_params(
+            recipe.compute.activation, situ_beta, situ_linear_beta, None
+        )
+        if not (self.situ_beta > 0 and self.situ_linear_beta > 0):
+            raise ValueError("SiTUv2 betas must be positive")
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.expert_mask = torch.zeros(
@@ -382,11 +386,11 @@ class MegaMoEGfx1250:
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
         Shared experts use the recipe's activation and swiglu_limit, including
-        clamped SiLU and SwiGLU in S1F.
+        clamped SiLU and SwiGLU in S1F. Shared SiTUv2 uses the routed betas.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
-        res = self._moev2(dict(locals()))
+        res = self._moev2(dict(locals())) if shared_experts is None else None
         if res is not None:
             return res
         if combine_wire is not None:
@@ -421,11 +425,7 @@ class MegaMoEGfx1250:
             step_kw = {"begin_step": False, "s1f": s1f}
         fuse_shared = s1f
         if shared_experts is not None:
-            if (
-                not getattr(ep._combine, "adds_shared", False)
-                or shared_add is not None
-                or shared_ready is not None
-            ):
+            if not ep.adds_shared or shared_add is not None or shared_ready is not None:
                 raise ValueError(
                     "shared_experts requires fused scatter without shared_add/ready"
                 )
@@ -437,6 +437,7 @@ class MegaMoEGfx1250:
                     "shared expert input must match local hidden_states shape/device"
                 )
             shared_add = shared_experts.output
+            ep._combine.preload_shared(shared_add.shape[0])
         batch = ep.dispatch(
             hidden_states,
             topk_weights,
@@ -479,6 +480,8 @@ class MegaMoEGfx1250:
             shared_experts.forward(
                 self.recipe.compute.swiglu_limit,
                 activation=self.recipe.compute.activation,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
             )
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)

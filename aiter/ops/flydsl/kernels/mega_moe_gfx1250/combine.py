@@ -30,11 +30,6 @@ from flydsl.expr.typing import Int32, Int64, T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
-from aiter.ops.flydsl.kernels.buffer_ops import (
-    buffer_load,
-    buffer_store,
-    create_buffer_resource_from_addr,
-)
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     make_lds_copy_ops,
     workgroup_barrier,
@@ -115,56 +110,83 @@ def combine_sync(
         split_waves = const_expr(peers == 4 and block_threads >= 3 * WAVE)
         if const_expr(not split_waves):
             workgroup_barrier()
-        phase_ptr = fx.inttoptr(
-            fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
+        _sync_peer_phases(
+            arena,
             phase_address,
+            rank,
+            fx.Int32(rank),
+            peers,
+            barrier_offset,
+            block_threads,
+            split_waves,
         )
-        phase = fx.Int64(
-            fx.generic_load(
-                phase_ptr,
-                volatile=True,
-                memory_order=fx.AtomicOrdering.Monotonic,
-                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+
+
+@flyc.jit
+def _sync_peer_phases(
+    arena: Int64,
+    phase_address: Int64,
+    rank: fx.Constexpr[int],
+    local_rank: Int32,
+    peers: fx.Constexpr[int],
+    barrier_offset: fx.Constexpr[int],
+    block_threads: fx.Constexpr[int],
+    split_waves: fx.Constexpr[bool],
+):
+    """Publish the current phase, advance it once, and wait for every peer."""
+    tid = fx.thread_idx.x
+    phase_ptr = fx.inttoptr(
+        fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
+        phase_address,
+    )
+    phase = fx.Int64(
+        fx.generic_load(
+            phase_ptr,
+            volatile=True,
+            memory_order=fx.AtomicOrdering.Monotonic,
+            syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        )
+    )
+    window = cco.Window(arena)
+    if const_expr(split_waves):
+        lane = tid % WAVE
+        publish = (tid // WAVE == 1) & (lane < peers)
+        poll = (tid // WAVE == 2) & (lane < peers)
+        remote = fx.Int64(0)
+        local = fx.Int64(0)
+        if publish:
+            remote = fx.Int64(window.lsa_ptr(lane, barrier_offset)) + rank * 8
+        if poll:
+            local = fx.Int64(window.lsa_ptr(local_rank, barrier_offset)) + fx.Int64(
+                lane * 8
             )
-        )
-        window = cco.Window(arena)
-        if const_expr(split_waves):
-            lane = tid % WAVE
-            publish = (tid // WAVE == 1) & (lane < peers)
-            poll = (tid // WAVE == 2) & (lane < peers)
-            remote = fx.Int64(0)
-            local = fx.Int64(0)
-            if publish:
-                remote = fx.Int64(window.lsa_ptr(lane, barrier_offset)) + rank * 8
-            if poll:
-                local = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
-                    lane * 8
-                )
+        workgroup_barrier()
+        if publish:
+            comm_ops.store_i64_global_system(remote, phase)
+    else:
+        if const_expr(block_threads > WAVE):
             workgroup_barrier()
-            if publish:
-                comm_ops.store_i64_global_system(remote, phase)
-        else:
-            for peer in range(tid, peers, block_threads):
-                address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
-                    rank * 8
-                )
-                comm_ops.store_i64_global_system(address, phase)
-        if tid == 0:
-            fx.generic_store(
-                phase_ptr,
-                phase + fx.Int64(1),
-                memory_order=fx.AtomicOrdering.Monotonic,
-                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
+                rank * 8
             )
-        if const_expr(split_waves):
-            if poll:
-                comm_ops.spin_until_ge_i64(local, phase)
-        else:
-            for peer in range(tid, peers, block_threads):
-                address = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
-                    peer * 8
-                )
-                comm_ops.spin_until_ge_i64(address, phase)
+            comm_ops.store_i64_global_system(address, phase)
+    if tid == 0:
+        fx.generic_store(
+            phase_ptr,
+            phase + fx.Int64(1),
+            memory_order=fx.AtomicOrdering.Monotonic,
+            syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        )
+    if const_expr(split_waves):
+        if poll:
+            comm_ops.spin_until_ge_i64(local, phase)
+    else:
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(local_rank, barrier_offset)) + fx.Int64(
+                peer * 8
+            )
+            comm_ops.spin_until_ge_i64(address, phase)
 
 
 # The cross-device xdb barrier is combine's own, not shared with dispatch's: it
@@ -182,10 +204,8 @@ def _make_combine_fused_sync(
     Launch this before the reduce kernel; its retirement is stream-ordered, so
     the reduce needs no in-kernel fence and its grid stays unconstrained.
 
-    One thread per peer pushes the phase and polls that peer's local slot. The
-    block is rounded up to whole waves, so rack-scale domains larger than one
-    wave are covered without a cross-wave dependency or barrier -- the kernel's
-    cost is the peer wait, not thread count.
+    One thread per peer publishes and polls. Multi-wave blocks snapshot
+    the same phase before thread zero advances it.
 
     Being a rendezvous, it also fences the next dispatch off the regions this
     forward still reads, which is what lets ``Routing.source_token_map`` hand
@@ -200,24 +220,16 @@ def _make_combine_fused_sync(
         addr_xdb_flag: Int64,
         my_lsa_rank: Int32,
     ):
-        tid = fx.thread_idx.x
-        window = cco.Window(arena)
-        rsrc_xdb_flag = create_buffer_resource_from_addr(addr_xdb_flag)
-        phase = fx.Int64(buffer_load(rsrc_xdb_flag, 0, vec_width=1, dtype=T.i64))
-        # push this call's phase to every peer's shared xdb slot [rank]
-        if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb_mem)) + fx.Int64(rank) * 8
-            comm_ops.store_i64_global_system(xdb_remote, phase)
-        # advance the counter for the next call (single writer, no atomic)
-        if tid == 0:
-            buffer_store(phase + arith.constant(1, type=T.i64), rsrc_xdb_flag, 0)
-        # `>=` not `==`: a faster peer can lap us and overwrite its monotonic push
-        # with a higher call count before we read it.
-        if tid < npes:
-            xdb_peer_slot = (
-                fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(tid) * 8
-            )
-            comm_ops.spin_until_ge_i64(xdb_peer_slot, phase)
+        _sync_peer_phases(
+            arena,
+            addr_xdb_flag,
+            rank,
+            my_lsa_rank,
+            npes,
+            off_xdb_mem,
+            sync_block_size,
+            False,
+        )
 
     @flyc.jit
     def run(

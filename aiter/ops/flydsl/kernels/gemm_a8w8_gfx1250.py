@@ -272,6 +272,7 @@ def build_gemm_a8w8_task(
         if inline_task
         else flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     )
+    activation_type = fx.Float32 if gate_up else Constexpr[float]
     tile_index_type = fx.Int32 if inline_task else Constexpr[int]
 
     @task_decorator
@@ -291,9 +292,9 @@ def build_gemm_a8w8_task(
         tile_id_m: tile_index_type,
         tile_id_n: tile_index_type,
         tile_id_z: tile_index_type,
-        f32_swiglu_limit: fx.Float32,
-        f32_situ_beta: fx.Float32,
-        f32_situ_linear_beta: fx.Float32,
+        f32_swiglu_limit: activation_type,
+        f32_situ_beta: activation_type,
+        f32_situ_linear_beta: activation_type,
     ):
         if const_expr(use_ipf):
             prefetch_kernel_code(num_waves)
@@ -1331,11 +1332,6 @@ def launch_gemm_a8w8(
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
-    gate_up: Constexpr[bool] = False,
-    swiglu_limit: fx.Float32 = float("inf"),
-    activation: Constexpr[str] = "silu",
-    situ_beta: fx.Float32 = 1.0,
-    situ_linear_beta: fx.Float32 = 1.0,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -1359,8 +1355,6 @@ def launch_gemm_a8w8(
         fuse_quant_out=fuse_quant_out,
         k_pipe=k_pipe,
         b_nt=b_nt,
-        gate_up=gate_up,
-        activation=activation,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
@@ -1384,9 +1378,9 @@ def launch_gemm_a8w8(
         0,
         0,
         0,
-        swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
+        0.0,
+        0.0,
+        0.0,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },
@@ -1403,3 +1397,90 @@ launch_gemm_a8w8.compile_hints["llvm_options"] = {
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }
+
+
+@flyc.jit
+def launch_shared_gate_up(
+    arg_c: fx.Pointer,
+    arg_a: fx.Pointer,
+    arg_b: fx.Pointer,
+    arg_scale_a: fx.Pointer,
+    arg_scale_b: fx.Pointer,
+    i32_m: fx.Int32,
+    stream: fx.Stream,
+    N: fx.Int32,
+    K: fx.Int32,
+    stride_ascale_k: fx.Int32,
+    i32_lda: fx.Int32,
+    i32_ldc: fx.Int32,
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
+    tile_k: Constexpr[int],
+    m_warp: Constexpr[int],
+    n_warp: Constexpr[int],
+    out_is_f16: Constexpr[int],
+    num_buffers: Constexpr[int],
+    cluster_m: Constexpr[int],
+    cluster_n: Constexpr[int],
+    is_mxscale: Constexpr[bool],
+    b_scale_32x32: Constexpr[bool],
+    arg_scale_out: fx.Pointer,
+    activation: Constexpr[str],
+    swiglu_limit: fx.Float32,
+    situ_beta: fx.Float32,
+    situ_linear_beta: fx.Float32,
+):
+    kernel, block, _, _ = build_gemm_a8w8_task(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        out_is_f16=out_is_f16,
+        num_buffers=num_buffers,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        is_mxscale=is_mxscale,
+        block_size=32,
+        b_scale_32x32=b_scale_32x32,
+        fuse_quant_out=True,
+        gate_up=True,
+        activation=activation,
+    )
+    clustered = cluster_m > 1 or cluster_n > 1
+    rows = (i32_m + tile_m - 1) // tile_m
+    if clustered:
+        rows = ((rows + cluster_m - 1) // cluster_m) * cluster_m
+    kernel(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_scale_a,
+        arg_scale_b,
+        i32_m,
+        N,
+        K,
+        stride_ascale_k,
+        i32_lda,
+        i32_ldc,
+        arg_scale_out,
+        0,
+        0,
+        0,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
+        value_attrs={
+            "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if clustered else None
+        },
+    ).launch(
+        grid=(rows, (N + tile_n - 1) // tile_n, 1),
+        block=(block, 1, 1),
+        stream=stream,
+        cluster=(cluster_m, cluster_n, 1) if clustered else None,
+    )
+
+
+launch_shared_gate_up.compile_hints["llvm_options"] = launch_gemm_a8w8.compile_hints[
+    "llvm_options"
+]

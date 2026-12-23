@@ -168,7 +168,18 @@ class _FusedScatterCombine:
         if _enabled():
             try_preload("the gfx1250 MegaMoE combine", self._preload)
 
-    def _preload(self):
+    def preload_shared(self, count):
+        if (
+            count > 1
+            and not torch.cuda.is_current_stream_capturing()
+            and any(
+                (bits, count, self._post_norm) not in self._reduces
+                for bits in self._tiles
+            )
+        ):
+            self._preload((count,))
+
+    def _preload(self, shared_counts=(0, 1)):
         """Compile the combine launchers locally: no barrier or peer writes."""
         from ...tensor_shim import preload_launches
 
@@ -181,7 +192,7 @@ class _FusedScatterCombine:
             stream = fx.Stream(torch.cuda.current_stream())
             _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
             for bits in self._tiles:
-                for shared_count in (0, 1):
+                for shared_count in shared_counts:
                     launch = self._reduce(bits, shared_count, post_norm=self._post_norm)
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
 

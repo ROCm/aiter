@@ -7,7 +7,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr
 
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
+
+
+def lds_residency(lds_bytes):
+    return get_lds_capacity_bytes("gfx1250") // ((lds_bytes + 2047) // 2048 * 2048)
 
 
 def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
@@ -18,14 +23,14 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     """
     if kernel_attrs.get("rocdl.waves_per_eu") == "1":
         return 1
-    resident = 327680 // ((lds_bytes + 2047) // 2048 * 2048)
+    resident = lds_residency(lds_bytes)
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
 def build_shared_task(
-    spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None, activation="silu"
+    spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
 ):
-    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
+    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb,experts) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
     Gate/up weights interleave gate and up columns. All shared experts read
@@ -36,12 +41,9 @@ def build_shared_task(
     use the supplied runtime rows. Returns (task, block, name, layout,
     tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
     """
-    if len(spec) not in (7, 8):
-        raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
-    m, n, k, tm, tn, tk, nb = spec[:7]
-    experts = spec[7] if len(spec) == 8 else 1
-    if tm == tn:
-        m_warp, n_warp = 2, 2
+    m, n, k, tm, tn, tk, nb, experts = spec
+    if activation not in ("silu", "swiglu"):
+        raise ValueError("inline shared tasks support only SiLU and SwiGLU")
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
     if (
@@ -81,10 +83,9 @@ def build_shared_task(
         inline_task=True,
         lds_base=lds_base,
     )
-    if occupancy is not None:
-        lds_bytes = layout["arena"] + (256 if gate_up else 0)
-        if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
-            raise ValueError("shared spec exceeds the routed occupancy LDS budget")
+    lds_bytes = layout["arena"] + (256 if gate_up else 0)
+    if occupancy > lds_residency(lds_bytes):
+        raise ValueError("shared spec exceeds the routed occupancy LDS budget")
     nt = n // tn
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
@@ -138,9 +139,9 @@ def build_shared_task(
             tile // nt,
             tile % nt,
             fx.Int32(0),
-            swiglu_limit,
-            fx.Float32(1.0),
-            fx.Float32(1.0),
+            swiglu_limit if gate_up else 0.0,
+            0.0,
+            0.0,
         )
 
     return task, block, f"shared_e{experts}_{name}", layout, experts * nt

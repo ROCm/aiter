@@ -42,7 +42,6 @@ from .kernels.gemm_common_gfx1250 import (
     gemm_a8w8_k_pipe_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
-    NO_GATE_UP_ARGS,
     BASE_NAME_SUFFIX_RE,
     MX32_COMPUTE_WMMA_NAME_PREFIX,
     compute_kernel_k_tiles_class,
@@ -747,7 +746,6 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
-        *NO_GATE_UP_ARGS,
         specialization_key=bmm_spec,
     )
     return Out
@@ -855,10 +853,6 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         False,  # b_scale_32x32
         False,  # k_tail
         _ptr_arg(Out),  # arg_scale_out
-        False,
-        0,
-        False,
-        *NO_GATE_UP_ARGS,
         specialization_key=bmm_spec,
     )
     return Out

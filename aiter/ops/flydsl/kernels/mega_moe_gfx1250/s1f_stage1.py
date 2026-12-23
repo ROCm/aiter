@@ -812,6 +812,7 @@ def make_s1f_stage1(
             a_preshuffled=int(APRE),
             m_align=0,
             explicit_tile=1,
+            soft_vgpr=True,
             lds_base=lds_holder,
             a_ready=ready_holder,
             tile_meta=meta_holder,
@@ -824,6 +825,8 @@ def make_s1f_stage1(
         )
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
+        from ..shared_expert_gfx1250 import lds_residency
+
         ARENA = int(lay["arena"])
         if const_expr(bool(shared_up)):
             from ..shared_expert_gfx1250 import build_shared_task
@@ -831,8 +834,8 @@ def make_s1f_stage1(
             shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
                 build_shared_task(
                     shared_up,
-                    m_warp=m_warp,
-                    n_warp=n_warp,
+                    m_warp=2 if shared_up[3] == shared_up[4] else m_warp,
+                    n_warp=2 if shared_up[3] == shared_up[4] else n_warp,
                     lds_base=lds_holder,
                     gate_up=True,
                     occupancy=ctas_per_cu,
@@ -849,7 +852,7 @@ def make_s1f_stage1(
             raise ValueError(
                 f"producer LDS {prod_lds} B exceeds the GEMM arena {ARENA} B"
             )
-        if int(ctas_per_cu) * (((ARENA_LDS + 256) + 2047) // 2048 * 2048) > 327680:
+        if int(ctas_per_cu) > lds_residency(ARENA_LDS + 256):
             raise ValueError(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
             )
@@ -1666,8 +1669,7 @@ def make_s1f_stage1(
                 _ring_barrier()
                 _ring_barrier()
 
-            # Keep trace-time specialization separate from the runtime worker test.
-            if const_expr(bool(shared_up)):  # noqa: SIM102
+            def run_shared_up():
                 # Local inputs bypass dispatch. Non-producers compute shared
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):
@@ -1688,6 +1690,9 @@ def make_s1f_stage1(
                             task_id,
                             f32_swiglu_limit,
                         )
+
+            if const_expr(bool(shared_up)):
+                run_shared_up()
 
             # ================= GEMM1 consumer role (every CTA) =================
             # An item is the tile (m, n), coded
