@@ -150,10 +150,12 @@ def flydsl_qsa_sparse_decode(
     ``indices``: ``[rows, topk]`` int32 logical positions; an entry is attended iff
     ``0 <= pos < seq_lens[row]``, and maps to slot
     ``req_to_token[row_req_pool_indices[row], pos]``. ``workspace``: flat f32
-    ``(part_m, part_l, part_o)`` holding at least ``rows * num_q_heads * splits``
-    (times 256 for ``part_o``) entries, needed only when more than one split runs
-    (an fp8 split too long for the kernel's LDS runs as several); allocated here
-    when omitted. Returns ``[rows, num_q_heads, 256]`` bf16.
+    ``(part_m, part_l, part_o)``. A supplied workspace must hold the requested
+    layout after tile alignment, before any extra splits for fp8 LDS. One
+    split needs no storage, otherwise the three buffers need 1, 1 and 256
+    floats per (row, query head, split). If the workspace is omitted or only
+    the extra splits do not fit, all three buffers are allocated internally
+    and any caller buffers are untouched. Returns ``[rows, num_q_heads, 256]`` bf16.
     """
     if not can_use_flydsl_qsa_sparse_decode(q, k_cache, v_cache):
         raise ValueError("unsupported operands for the gfx950 QSA sparse decode")
@@ -195,6 +197,7 @@ def flydsl_qsa_sparse_decode(
     tokens_per_split, num_splits = _split_layout(
         topk, num_splits, SPLIT_TOKEN_ALIGN_FP8 if kv_fp8 else SPLIT_TOKEN_ALIGN
     )
+    requested_splits = num_splits
     if kv_fp8:
         # The fp8 kernel stages a split's pool slots in LDS: a split longer than
         # that fits is cut into more splits.
@@ -209,32 +212,37 @@ def flydsl_qsa_sparse_decode(
     reduce_m_scale = abs(float(softmax_scale) * LOG2E) if kv_fp8 else 1.0
     single_split = num_splits == 1
     partial_rows = rows * num_q_heads * num_splits
-    if single_split:
-        part_m = part_l = part_o = out
-    elif workspace is None:
-        part_m = torch.empty(partial_rows, dtype=torch.float32, device=q.device)
-        part_l = torch.empty_like(part_m)
-        part_o = torch.empty(
-            partial_rows * HEAD_DIM, dtype=torch.float32, device=q.device
-        )
-    else:
+    allocate_partials = workspace is None
+    if not single_split and workspace is not None:
         part_m, part_l, part_o = workspace
-        # The kernels index each buffer as a flat f32 array from its data pointer.
-        for name, tensor, min_numel in (
-            ("part_m", part_m, partial_rows),
-            ("part_l", part_l, partial_rows),
-            ("part_o", part_o, partial_rows * HEAD_DIM),
+        # Check every buffer against the caller's layout even if an earlier
+        # one already required internal storage for the extra fp8 splits.
+        for name, tensor, width in (
+            ("part_m", part_m, 1),
+            ("part_l", part_l, 1),
+            ("part_o", part_o, HEAD_DIM),
         ):
             _check_device(f"workspace.{name}", tensor, q.device)
             if tensor.dtype != torch.float32 or not tensor.is_contiguous():
                 raise ValueError(
                     f"`workspace.{name}` must be a contiguous float32 tensor."
                 )
-            if tensor.numel() < min_numel:
-                raise ValueError(
-                    f"`workspace.{name}` needs >= {min_numel} elements for this "
-                    f"batch and split count, got {tensor.numel()}."
-                )
+            if tensor.numel() < partial_rows * width:
+                minimum = rows * num_q_heads * requested_splits * width
+                if requested_splits > 1 and tensor.numel() < minimum:
+                    raise ValueError(
+                        f"`workspace.{name}` needs >= {minimum} elements for this "
+                        f"batch and split count, got {tensor.numel()}."
+                    )
+                allocate_partials = True
+    if single_split:
+        part_m = part_l = part_o = out
+    elif allocate_partials:
+        part_m = torch.empty(partial_rows, dtype=torch.float32, device=q.device)
+        part_l = torch.empty_like(part_m)
+        part_o = torch.empty(
+            partial_rows * HEAD_DIM, dtype=torch.float32, device=q.device
+        )
 
     if kv_fp8:
         attn = build_sparse_decode_attn_fp8(

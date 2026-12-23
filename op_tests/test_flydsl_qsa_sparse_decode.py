@@ -267,6 +267,84 @@ def test_fp8_long_split_fits_lds():
     assert check(inputs, out, scale, msg="fp8 topk=24576 one split") == 0
 
 
+@pytest.mark.parametrize(
+    "heads, topk, requested", [(1, 24576, 1), (16, 22017, 1), (1, 49152, 2)]
+)
+def test_fp8_long_split_preallocated_workspace(heads, topk, requested):
+    # Size scratch as SGLang does. Each shape needs one additional split
+    # for LDS, including the first token over the group-16 cap.
+    device = torch.device("cuda")
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    rows = -(-cus // requested)
+    splits = recommended_num_splits(rows, 1, topk, device)
+    workspace = make_workspace(rows, heads, 1, topk)
+    assert splits == requested
+    assert workspace[0].numel() < rows * heads * (splits + 1)
+    for buf in workspace:
+        buf.fill_(42.0)
+
+    # One live token at either end, with equal logits. Mask the second on
+    # replay to check that a now-empty split does not retain its old partial.
+    q = torch.zeros(rows, heads, HEAD_DIM, dtype=dtypes.bf16)
+    k = torch.zeros(2, 1, HEAD_DIM, dtype=dtypes.fp8)
+    v = torch.empty_like(k)
+    v[0], v[1] = 2.0, 4.0
+    req_to_token = torch.arange(2, dtype=dtypes.i32)[None]
+    row_req = torch.zeros(rows, dtype=torch.int64)
+    indices = torch.full((rows, topk), -1, dtype=dtypes.i32)
+    indices[:, 0], indices[:, -1] = 0, 1
+    seq_lens = torch.full((rows,), 2, dtype=dtypes.i32)
+    inputs = (q, k, v, req_to_token, row_req, indices, seq_lens)
+
+    def run():
+        return flydsl_qsa_sparse_decode(
+            *inputs, HEAD_DIM**-0.5, num_splits=splits, workspace=workspace
+        )
+
+    assert torch.all(run() == 3.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    seq_lens.fill_(1)
+    graph.replay()
+    assert torch.all(out == 2.0)
+    assert all(torch.all(buf == 42.0) for buf in workspace)
+
+
+def test_fp8_long_split_workspace_validation():
+    # Two requested splits become three. A short buffer must still fail the
+    # original two-split contract, even after another buffer needs fallback.
+    q, k, v, req, row, _, lengths = probe_inputs(2)
+    indices = torch.full((1, 49152), -1, dtype=dtypes.i32)
+    indices[0, 0], indices[0, -1] = 0, 1
+    v[0], v[1] = 2.0, 4.0
+
+    def run(workspace):
+        return flydsl_qsa_sparse_decode(
+            q,
+            k,
+            v,
+            req,
+            row,
+            indices,
+            lengths,
+            HEAD_DIM**-0.5,
+            num_splits=2,
+            workspace=workspace,
+        )
+
+    buffers = tuple(
+        torch.full((3 * n,), 42.0, dtype=dtypes.fp32) for n in (1, 1, HEAD_DIM)
+    )
+    for i, name in enumerate(("part_m", "part_l", "part_o")):
+        short = [buf[: 2 * n] for buf, n in zip(buffers, (1, 1, HEAD_DIM))]
+        short[i] = short[i][:-1]
+        with pytest.raises(ValueError, match=name):
+            run(tuple(short))
+    assert torch.all(run(buffers) == 3.0)
+    assert buffers[1].tolist() == [1.0, 0.0, 1.0]
+
+
 def test_fp8_split_merge_keeps_fp32_partials():
     """Two 128-token fp8 splits whose outputs nearly cancel. With K zero every
     weight is equal; dim 0 of V is 127 x 448 and one 416 in the first split and
