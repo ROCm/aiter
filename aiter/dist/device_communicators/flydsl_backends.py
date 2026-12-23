@@ -1030,9 +1030,20 @@ class FlyDSLAllReduceAttnRes:
             self._failed.add(key)
             return False
         decode, cfg, prefill_nvbs, max_tokens, graph_prefill = plan
-        pf_launches = [self._pf_launch(cfg, eps)]
-        if graph_prefill:
-            pf_launches.append(self._pf_launch(cfg, eps, graph=True))
+        # the prefill launch of each nvb (policy by_nvb), and its in-place twin when a graph may capture it
+        pf_cfgs = {
+            nvb: fly_policy.fused_attn_res_prefill_config(
+                hidden=hidden, nvb=nvb, **self._cell
+            )
+            for nvb in prefill_nvbs
+        }
+
+        def pf_launches(nvb):
+            got = [self._pf_launch(pf_cfgs[nvb], eps)]
+            if graph_prefill:
+                got.append(self._pf_launch(pf_cfgs[nvb], eps, graph=True))
+            return got
+
         # 2. the engines, in steps that each end in an agreement every rank joins: a rank that fails in a local
         # step tells its peers there instead of leaving them waiting in the next collective
         #   a. local: the decode object and its kernel specs
@@ -1068,7 +1079,7 @@ class FlyDSLAllReduceAttnRes:
             for m, nvb in decode:
                 state["dec"].compile_only(m, nvb, eps)
             for nvb in prefill_nvbs:
-                for launch in pf_launches:
+                for launch in pf_launches(nvb):
                     state["pf"].compile_only(hidden, nvb, *launch)
 
         steps = []
@@ -1103,12 +1114,12 @@ class FlyDSLAllReduceAttnRes:
         for m, nvb, z in dec_zeros:
             dec.warm(m, nvb, eps, z)
         for nvb, z in pf_zeros:
-            for launch in pf_launches:
+            for launch in pf_launches(nvb):
                 pf.warm(hidden, nvb, *launch, zeros=z)
         torch.cuda.synchronize(self.device)
         self._ready.add(key)
         self._plans = getattr(self, "_plans", {})
-        self._plans[hidden] = (cfg, max_tokens)
+        self._plans[hidden] = (pf_cfgs, max_tokens)
         return True
 
     @staticmethod
@@ -1220,7 +1231,10 @@ class FlyDSLAllReduceAttnRes:
             return self._decode[hidden](
                 inp, residual, bank, nvb, cw, ow, score_eps, out_eps
             )
-        cfg, _ = self._plans[hidden]
+        pf_cfgs, _ = self._plans[hidden]
+        cfg = pf_cfgs.get(int(nvb)) or fly_policy.fused_attn_res_prefill_config(
+            hidden=hidden, nvb=int(nvb), **self._cell
+        )
         out = torch.empty_like(inp)
         prefix = torch.empty_like(inp)
         self._prefill[hidden].fused(

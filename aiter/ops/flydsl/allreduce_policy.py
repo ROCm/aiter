@@ -2372,12 +2372,35 @@ def fused_attn_res_max_tokens(
     return max(tops, default=0)
 
 
+#: Launch fields a prefill_config's by_nvb entry may change (data_mem sizes the buffers once per width).
+_PREFILL_BY_NVB_FIELDS = ("nwg", "nwaves", "wpe", "knobs")
+
+
 def fused_attn_res_prefill_config(
-    *, arch: str, link: str, world_size: int, hidden: int
+    *, arch: str, link: str, world_size: int, hidden: int, nvb: int | None = None
 ) -> dict | None:
-    """The tuned FlyQuickAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None."""
-    return (
+    """The tuned FlyQuickAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None.
+
+    With *nvb*, the launch for that many valid blocks: the first ``by_nvb`` entry (in order) with
+    ``nvb <= max_nvb`` replaces its fields; above every entry, the base launch."""
+    cfg = (
         _attn_res_table()
         .get((arch, link, world_size, hidden), {})
         .get("prefill_config")
     )
+    if cfg is None:
+        return None
+    by_nvb = cfg.get("by_nvb", [])
+    out = {k: v for k, v in cfg.items() if k != "by_nvb"}
+    for entry in by_nvb:
+        extra = set(entry) - set(_PREFILL_BY_NVB_FIELDS) - {"max_nvb"}
+        if extra:
+            raise ValueError(
+                f"prefill_config by_nvb entries may set {_PREFILL_BY_NVB_FIELDS}, got {sorted(extra)}"
+            )
+    if nvb is not None:
+        for entry in by_nvb:
+            if int(nvb) <= int(entry["max_nvb"]):
+                out.update({k: v for k, v in entry.items() if k != "max_nvb"})
+                break
+    return out
