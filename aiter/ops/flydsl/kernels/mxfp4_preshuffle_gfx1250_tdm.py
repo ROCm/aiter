@@ -54,10 +54,8 @@ from .quant_utils import (
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    NULL_PTR,
 )
-
-# Optional shared-down pointers must have a JIT-compatible default.
-_NULL_SHARED_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 # Toggle for the amdgpu-expert-scheduling-mode compile hint of this kernel
 # (its only user; it was read in tensor_shim.py, a source of every AOT cache).
@@ -3210,15 +3208,15 @@ def launch_gemm_a8w4_tdm(
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
     shared_down: Constexpr[tuple] = (),
-    arg_shared_out: fx.Pointer = _NULL_SHARED_PTR,
-    arg_shared_a: fx.Pointer = _NULL_SHARED_PTR,
-    arg_shared_b: fx.Pointer = _NULL_SHARED_PTR,
-    arg_shared_sa: fx.Pointer = _NULL_SHARED_PTR,
-    arg_shared_sb: fx.Pointer = _NULL_SHARED_PTR,
+    arg_shared_out: fx.Pointer = NULL_PTR,
+    arg_shared_a: fx.Pointer = NULL_PTR,
+    arg_shared_b: fx.Pointer = NULL_PTR,
+    arg_shared_sa: fx.Pointer = NULL_PTR,
+    arg_shared_sb: fx.Pointer = NULL_PTR,
     shared_rows: fx.Int32 = 0,
     gemm2_combine_sync: Constexpr[tuple] = (),
-    arg_sync_state: fx.Pointer = _NULL_SHARED_PTR,
-    arg_sync_phase: fx.Pointer = _NULL_SHARED_PTR,
+    arg_sync_state: fx.Pointer = NULL_PTR,
+    arg_sync_phase: fx.Pointer = NULL_PTR,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 

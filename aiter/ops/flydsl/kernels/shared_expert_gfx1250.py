@@ -116,12 +116,12 @@ def build_shared_task(
         sa = fx.recast_iter(fx.Int8, arg_sa)
         if const_expr(not gate_up):
             a = a + expert * (row_count * k)
-            sa = sa + expert * (row_count * (k // 32))
+            sa = sa + expert * ((row_count * (k // 32) + 7) // 8 * 8)
         b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
         sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // 1024)
         sc = fx.recast_iter(fx.Int8, arg_sc)
         if const_expr(gate_up):
-            sc = sc + expert * (row_count * (width // 32))
+            sc = sc + expert * ((row_count * (width // 32) + 7) // 8 * 8)
         gemm(
             out,
             a,

@@ -79,8 +79,13 @@ class SharedExperts:
         self.w1, self.w1_scale = w1, w1_scale
         self.w2, self.w2_scale = w2, w2_scale
         self.a2 = torch.empty((experts, m, inter), dtype=fp8, device=x.device)
-        self.a2_scale = torch.empty(
-            (experts, m, inter // 32), dtype=torch.uint8, device=x.device
+        scale_cols = inter // 32
+        expert_stride = (m * scale_cols + 7) // 8 * 8
+        self.a2_scale = torch.empty_strided(
+            (experts, m, scale_cols),
+            (expert_stride, scale_cols, 1),
+            dtype=torch.uint8,
+            device=x.device,
         )
         self.output = torch.empty(
             (experts, m, hidden), dtype=torch.bfloat16, device=x.device

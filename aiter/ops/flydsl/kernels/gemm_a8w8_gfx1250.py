@@ -31,16 +31,12 @@ from aiter.ops.flydsl.kernels.kernels_common import format_kernel_name
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    NULL_PTR,
 )
 
 # Largest TDM pad interval the gfx1250 descriptor can encode for 1-byte
 # elements: log2(interval/4) - 1 must fit 3 bits, so interval <= 1024 B.
 _TDM_MAX_PAD_INTERVAL_BYTES = 1024
-# Callers that do not fuse the output quant omit arg_scale_out. A None default
-# is not a JitArgument, so AOT cannot derive a cache signature for those
-# kernels. This null pointer is only a signature placeholder; the bf16 path
-# launches with arg_c and never loads it.
-_NULL_SCALE_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 
 def build_gemm_a8w8_task(
@@ -1331,8 +1327,10 @@ def launch_gemm_a8w8(
     a_scale_preshuffled: Constexpr[bool] = False,
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
-    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
+    arg_scale_out: fx.Pointer = NULL_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
     gate_up: Constexpr[bool] = False,
     swiglu_limit: fx.Float32 = float("inf"),
     activation: Constexpr[str] = "silu",
@@ -1359,6 +1357,8 @@ def launch_gemm_a8w8(
         b_scale_32x32=b_scale_32x32,
         k_tail=k_tail,
         fuse_quant_out=fuse_quant_out,
+        k_pipe=k_pipe,
+        b_nt=b_nt,
         gate_up=gate_up,
         activation=activation,
     )

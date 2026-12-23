@@ -45,6 +45,9 @@ _OUT_DTYPE_NAME = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MAX_SPLIT_K = 8
 
 
+NO_GATE_UP_ARGS = (False, float("inf"), "silu", 1.0, 1.0)
+
+
 def _fused_splitk_ok(tile_m, cluster_m, cluster_n, split_k, compute_bound) -> bool:
     """Whether this launch can run the clustered fused split-K epilogue."""
     return bool(
@@ -697,6 +700,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             False,  # k_tail
             fuse_quant,
+            0,
+            False,
             gate_up,
             act,
         )
@@ -714,6 +719,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             False,  # k_tail
             _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
             fuse_quant,
+            0,
+            False,
             gate_up,
             limit,
             act,
