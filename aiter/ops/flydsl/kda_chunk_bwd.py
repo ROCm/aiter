@@ -300,8 +300,9 @@ def _auto_dhu_bv(n_states: int, device) -> int:
 _DHU_AFFINE = None
 # Longest sequence (chunks) from which the segmented dhu walks, by sequence
 # count; shorter, the serial walk does (both are launched, see
-# ``compile_dhu_affine``).
-_DHU_AFFINE_MIN_NT = {1: 192, 2: 320, 3: 304}
+# ``compile_dhu_affine``). Measured with the fused maps (see
+# ``dhu_affine_slots``).
+_DHU_AFFINE_MIN_NT = {1: 64, 2: 272, 3: 304}
 _DHU_AFFINE_BV = 64
 
 
@@ -309,20 +310,19 @@ def dhu_affine_slots(N, NT, H, device):
     """``(P, bv, min_nt)`` of the segmented dhu, or ``(0, 0, 0)`` to keep
     the serial walk.
 
-    The segmented route costs ~5 us per segment chunk for the maps (measured
-    with the A and B walks in two workgroups, two per CU; one fused workgroup
-    per slot is ~13% faster, so ``_DHU_AFFINE_MIN_NT`` may now be
-    conservative) and ~4 for the replay (bv 64), plus ~40 us, whatever the
-    packing; the serial walk ~2.6 us per chunk of the longest sequence.
-    ``P + N`` slots of ``2 * H`` replay workgroups fill one per CU (H12, 256
-    CUs: P = 10 - N). With two sequences it wins once the longest
-    passes ~20K tokens (kernel trace, MI355X, H12, dhu us serial ->
-    segmented: [21.8K, 10.9K] 612 -> 526, [28.8K, 3.9K] 786 -> 549, [32.5K,
-    256] 871 -> 608, [17.8K, 15K] 521 -> 544, 2 x 16K 483 -> 575), with one
-    from ~12K (16K 437 -> 321, 32K 876 -> 571), with three from ~19.5K
-    against the skew kernel ([25.2K, 5.8K, 1.6K] 750 -> 606, [20.8K, 8.6K,
-    3.4K] 634 -> 593, [19.8K, 7.1K, 5.8K] 610 -> 570, [18.8K, 13.8K, 128]
-    580 -> 670); four sequences (at most ~15K here) always lose. The longest
+    The segmented route (maps with each slot's A and B walks in one
+    workgroup, then the replay; ``P + N`` slots of ``2 * H`` workgroups, one
+    per CU, H12 on 256 CUs: P = 10 - N) costs a fixed ~40 us plus the
+    longest slot's chunks; the serial walk ~2.6 us per chunk of the longest
+    sequence. The thresholds are where the segmented route starts to win
+    (profiler, MI355X, H12, sum of the dhu kernels, serial -> segmented, us):
+    one sequence of 32 / 48 / 64 / 96 / 128 chunks 45 -> 61, 79 -> 78,
+    108 -> 96, 161 -> 123, 217 -> 156; two with the longest at 256 / 272 /
+    288 / 320 chunks 482 -> 509, 507 -> 476, 531 -> 475, 581 -> 510; three
+    (against the skew kernel) at 240 / 256 - 288 / 304 chunks 486 -> 534,
+    within ~13 us either way, 595 -> 494; four sequences lose even at a
+    longest of 313 chunks (611 -> 642), and every four-sequence pack of the
+    Kimi steps (longest 153 - 235 chunks) loses 114 - 303 us. The longest
     length is on the device only: the host picks the route by the sequence
     count (``N <= 3``) and launches both the serial walk (or the skew
     kernel) and the segmented pair; the kernels check the length
