@@ -66,8 +66,7 @@ AITER_TRITON_ONLY = os.getenv("AITER_TRITON_ONLY", "0") == "1"
 
 def _has_rocm_toolchain() -> bool:
     """Whether a ROCm install the JIT can build against was found."""
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "jit", "utils"))
-    from cpp_extension import IS_HIP_EXTENSION
+    from .jit.utils.cpp_extension import IS_HIP_EXTENSION
 
     return IS_HIP_EXTENSION
 
@@ -98,6 +97,8 @@ if os.path.isdir(_flydsl_cache) and "FLYDSL_RUNTIME_CACHE_DIR" not in os.environ
 
 if AITER_TRITON_ONLY:
     logger.info("Triton ops only: CK and HIP ops (and their JIT build) are skipped.")
+    # aiter.ops.triton modules read aiter.dtypes at import time.
+    from .utility import dtypes as dtypes
 elif AITER_AOT_IMPORT:
     from .jit import core as core
 else:

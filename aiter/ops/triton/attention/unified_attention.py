@@ -166,9 +166,116 @@ _GFX950_LDS_BUDGET = 160 * 1024
 # The longest KV length the config lookup sees in deterministic mode, in place of
 # the batch's: the long-context configs.
 _DETERMINISTIC_MAX_SEQLEN_K = 2048
-# Archs where deterministic decode was run and verified (gfx950: the Gluon decode
-# grid; gfx942: the Triton kernels). gfx1250's unsplit 3D path has not run yet.
-_DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
+# Archs where deterministic decode (max_seqlen_q == 1) was run and verified (gfx950:
+# the Gluon decode grid; gfx942: the Triton kernels). gfx1250's 3D path has not run yet.
+_DETERMINISTIC_DECODE_ARCHS = ("gfx950", "gfx942")
+# Archs where deterministic prefill (max_seqlen_q > 1) was run and verified, with bf16.
+# It uses one config for every batch, the attn_2d_deterministic table.
+_DETERMINISTIC_PREFILL_ARCHS = ("gfx950", "gfx942")
+# Per-arch largest head size verified for deterministic prefill; no entry means no
+# limit. On gfx942 the attn_2d_deterministic `any` row spills heavily above 128 and
+# exceeds the 64 KiB LDS above 256. Compared with max(head_size, head_size_v), the
+# config lookup's D axis.
+_DETERMINISTIC_PREFILL_MAX_HEAD_SIZE = {"gfx942": 128}
+
+
+def _deterministic_unsupported(
+    *,
+    prefill: bool,
+    q_dtype=None,
+    kv_dtypes=(),
+    shuffled_kv_cache: bool = False,
+    backend: str | None = None,
+    bidirectional_query_block: bool = False,
+    position_biases: bool = False,
+    head_size: int | None = None,
+) -> list[str]:
+    """What unified_attention(deterministic=True) cannot run for these arguments.
+    An empty list means it can. A dtype or head_size left at None is not checked."""
+    archs = _DETERMINISTIC_PREFILL_ARCHS if prefill else _DETERMINISTIC_DECODE_ARCHS
+    kind = "prefill (max_seqlen_q > 1)" if prefill else "decode (max_seqlen_q == 1)"
+    unsupported = []
+    if DEVICE_ARCH not in archs:
+        unsupported.append(
+            f"{kind} on {DEVICE_ARCH} (verified on {', '.join(archs)} only)"
+        )
+    if backend is not None and backend.lower() == "gluon" and not _is_gluon_available():
+        unsupported.append(
+            f"the gluon backend on {DEVICE_ARCH} "
+            f"(Gluon runs on {', '.join(_GLUON_SUPPORTED_ARCHS)} only)"
+        )
+    if not prefill:
+        return unsupported
+    if backend is not None and backend.lower() != "triton":
+        # The Gluon prefill kernels' results follow a row's place in its query
+        # block, which follows the batch.
+        unsupported.append(f"prefill on the {backend} backend (Triton backend only)")
+    max_head_size = _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE.get(DEVICE_ARCH)
+    if max_head_size is not None:
+        if head_size is None:
+            unsupported.append(
+                f"prefill with an unknown head size on {DEVICE_ARCH} "
+                f"(verified up to {max_head_size})"
+            )
+        elif head_size > max_head_size:
+            unsupported.append(
+                f"prefill with head size {head_size} on {DEVICE_ARCH} "
+                f"(verified up to {max_head_size})"
+            )
+    if bidirectional_query_block:
+        unsupported.append("prefill with bidirectional_query_block")
+    if position_biases:
+        # their score terms follow where the prompt was split
+        unsupported.append("prefill with alibi_slopes and qq_bias")
+    dtypes_ = [d for d in (q_dtype, *kv_dtypes) if d is not None]
+    if any(d != torch.bfloat16 for d in dtypes_):
+        unsupported.append(f"prefill with dtypes {dtypes_} (bf16 only)")
+    if shuffled_kv_cache:
+        unsupported.append("prefill with a shuffled KV cache (bf16 unshuffled only)")
+    return unsupported
+
+
+def unified_attention_deterministic_supported(
+    prefill: bool = False,
+    *,
+    q_dtype=None,
+    kv_cache_dtype=None,
+    v_cache_dtype=None,
+    shuffled_kv_cache: bool = False,
+    backend: str | None = None,
+    bidirectional_query_block: bool = False,
+    use_alibi_slopes: bool = False,
+    use_qq_bias: bool = False,
+    head_size: int | None = None,
+    head_size_v: int | None = None,
+) -> bool:
+    """Whether unified_attention(deterministic=True) runs these calls on this device:
+    decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
+    Decode runs on gfx942 and gfx950. Prefill runs on gfx950, and on gfx942 with
+    head_size <= 128 (head_size is the larger of the q/k and v head sizes; gfx942
+    prefill requires it, and a missing head_size counts as unsupported there).
+    head_size_v is the head size of v. The limit applies to the larger of head_size
+    and head_size_v, whichever of the two are given.
+    Prefill also requires bf16 and the Triton backend.
+    The arguments that are given are checked as unified_attention checks them.
+    use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
+    qq_bias, as in the kernel config.
+
+    Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs every
+    row, also a one-token row, on the prefill schedule, so that row's bits equal its
+    bits in other prefill batches, not in a decode-only batch.
+    """
+    given = [h for h in (head_size, head_size_v) if h is not None]
+    return not _deterministic_unsupported(
+        prefill=prefill,
+        q_dtype=q_dtype,
+        kv_dtypes=(kv_cache_dtype, v_cache_dtype),
+        shuffled_kv_cache=shuffled_kv_cache,
+        backend=backend,
+        bidirectional_query_block=bidirectional_query_block,
+        position_biases=use_alibi_slopes or use_qq_bias,
+        head_size=max(given) if given else None,
+    )
 
 
 def _is_gluon_available():
@@ -231,6 +338,7 @@ class _UAParams(NamedTuple):
     shuffled_kv_cache: bool
     use_alibi_slopes: bool  # alibi_slopes is not None
     use_qq_bias: bool  # qq_bias is not None
+    bidirectional_query_block: bool
 
     # device
     num_sms: int  # CU count; occupancy targets are derived from it
@@ -251,7 +359,9 @@ class _UAParams(NamedTuple):
     skip_reduce: bool = False
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
-    deterministic: bool = False  # batch-invariant decode, see unified_attention
+    deterministic: bool = (
+        False  # batch-invariant decode and prefill, see unified_attention
+    )
 
 
 def gfx950_gluon_supported(
@@ -651,6 +761,20 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    # A wide (latent) head over a window with a handful of 2D programs, e.g. the
+    # Kimi DFlash2 draft's one 576-wide head at batch <= 8: each program walks
+    # its whole window alone, so the split grid wins. Off unless the env sets
+    # the program bound (64 for Kimi DFlash2 at TP8).
+    wide_split_max = int(os.environ.get("AITER_UA_WIDE_SPLIT_MAX_PRGMS", "0"))
+    if (
+        wide_split_max
+        and params.head_size >= 512
+        and params.sliding_window > 0
+        and params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+        and params.num_2d_prgms <= wide_split_max
+    ):
+        return False
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
@@ -666,8 +790,16 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         # cu_count * 4, hence the // 16.
         gate = params.target_num_prgms // 16
 
+    # A window call over short query blocks (decode, spec-decode verify, a
+    # drafted block) splits as the gfx950 Gluon path does: the 3D kernel carves
+    # only the window's tiles, where the 2D grid walks each window in a single
+    # program per (query block, KV head).
+    window_split = (
+        params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+    )
     return (
-        (params.sliding_window > 0)
+        (params.sliding_window > 0 and not window_split)
         or (params.max_seqlen_k <= max_seqlen_k_2d)
         or (params.num_2d_prgms > gate)
     )
@@ -724,30 +856,59 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
+    bidirectional_query_block: bool = False,
 ):
     """Paged attention over a ragged batch.
 
-    With deterministic=True, decode is batch-invariant: a sequence's output does
+    With deterministic=True, the output is batch-invariant: a sequence's output does
     not depend on which other sequences share the batch. The kernel, its tiles
     and the KV split are then chosen from the model's shapes and dtypes only,
     never from the batch (sequence count, longest KV length, CU occupancy), and
-    the KV range is not split. Only decode (max_seqlen_q == 1) on gfx950 and
-    gfx942 is supported.
+    the KV range is not split. Decode (max_seqlen_q == 1) is supported on gfx942
+    and gfx950. Prefill (max_seqlen_q > 1) is supported on gfx950, and on gfx942
+    with max(head_size, head_size_v) <= 128; it also requires bf16 and the Triton
+    backend. Prefill is also chunk-invariant and cache-invariant: the output of a
+    query does not change when its prompt is split or partly cached.
+    A batch with max_seqlen_q == 1 runs the decode kernel. Thus an extend batch
+    must set max_seqlen_q >= 2, also when each query has one token.
+
+    Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs all
+    rows on the prefill schedule, also its one-token rows. Thus a one-token row has
+    the same bits in every such batch, but other bits than in a decode-only batch.
+    Deterministic prefill does not split the KV range. On gfx950 its kernel time is
+    up to 1.3x that of deterministic=False for one long full-attention prompt (32k
+    tokens), and about 0.9x with a 128-token sliding window. On gfx942 about
+    0.90-1.01x of deterministic=False at head size 64 and 128 for prefills of 1024
+    tokens or more. Short or low-program prefills over a long cached prefix can be
+    over 10x slower than deterministic=False. The default path uses the 3d split-KV
+    kernel when max_seqlen_k > 512 and the 2d grid has at most 4 x num_sms programs.
+    Deterministic mode never splits the KV range, so few programs each read the full
+    KV range.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
         raise ValueError("Only causal attention is supported")
     if deterministic:
-        if int(max_seqlen_q) != 1:
+        prefill = int(max_seqlen_q) != 1
+        unsupported = _deterministic_unsupported(
+            prefill=prefill,
+            # only prefill limits the dtypes
+            q_dtype=q.dtype if prefill else None,
+            kv_dtypes=(k.dtype, v.dtype) if prefill else (),
+            shuffled_kv_cache=shuffled_kv_cache,
+            backend=backend,
+            bidirectional_query_block=bidirectional_query_block,
+            position_biases=alibi_slopes is not None or qq_bias is not None,
+            # prefill refuses shuffled caches, so v is [.., head_size_v] here
+            head_size=max(q.shape[-1], v.shape[-1]) if prefill else None,
+        )
+        if unsupported:
             raise NotImplementedError(
-                "unified_attention(deterministic=True) supports decode only "
-                f"(max_seqlen_q == 1), got max_seqlen_q={max_seqlen_q}"
+                "unified_attention(deterministic=True) does not support: "
+                + "; ".join(unsupported)
             )
-        if DEVICE_ARCH not in _DETERMINISTIC_ARCHS:
-            raise NotImplementedError(
-                "unified_attention(deterministic=True) is verified on "
-                f"{', '.join(_DETERMINISTIC_ARCHS)} only, got {DEVICE_ARCH}"
-            )
+        if prefill:
+            backend = "triton"
         # Only the heuristics read max_seqlen_k; pin it so that a config keyed
         # on it cannot follow the batch.
         max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K
@@ -763,6 +924,8 @@ def unified_attention(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        if bidirectional_query_block and DEVICE_ARCH != "gfx950":
+            backend = "triton"
 
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
@@ -914,6 +1077,7 @@ def unified_attention(
         shuffled_kv_cache=shuffled_kv_cache,
         use_alibi_slopes=use_alibi_slopes,
         use_qq_bias=use_qq_bias,
+        bidirectional_query_block=bidirectional_query_block,
         num_sms=cu_count,
         target_num_prgms=target_num_prgms,
         sinks=sinks,
@@ -1288,7 +1452,12 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
-    config = get_unified_attention_config("attn_2d", params, backend="triton")
+    op = "attn_2d"
+    if params.deterministic and not params.all_decode:
+        op = "attn_2d_deterministic"
+    config = get_unified_attention_config(op, params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1347,6 +1516,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -1375,6 +1545,8 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1425,6 +1597,7 @@ def _unified_attention_3d_triton(
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -2000,6 +2173,7 @@ def _unified_attention_gfx950(
         out_scale_ptr=params.output_scale,
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         num_blocks=params.num_blocks,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),

@@ -84,11 +84,13 @@ __global__ __launch_bounds__(256, 1) void fused_norm_rope_attn_rope_cast_decode_
 #endif
 }
 
-template <int Splits>
+template <int Splits, bool ShortPlan = false>
 __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_head_kernel(
-    FusedNormRopeAttnRopeCastParams a)
+    FusedNormRopeAttnRopeCastParams a, const int* planned_tiles = nullptr)
 {
 #if defined(__gfx950__)
+    if(planned_tiles && (!planned_tiles[blockIdx.x] || int(blockIdx.x) >= a.N))
+        return;
     using namespace opus;
     constexpr int Values = 4;
     const int head = blockIdx.y, token = blockIdx.x;
@@ -96,6 +98,21 @@ __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_hea
     const int local_head = head % 64;
     const int64_t stride = int64_t(a.H) * 516;
     const float* base = a.partial_ptr + int64_t(token) * Splits * stride + (head / 64) * 64 * 516;
+    // Each thread owns four consecutive channels. Launch the four partial
+    // reads before the statistics shuffles for the T257-264 planned tail.
+    auto load_partial = [&](int split) {
+        const int warp        = d / 128;
+        const int source_lane = local_head % 16 + (d % 16) / 4 * 16;
+        const int group       = (local_head / 16 + 4 - warp) % 4;
+        const int chunk       = group * 8 + (d % 128) / 16;
+        return *reinterpret_cast<const vector_t<float, Values>*>(
+            base + split * stride + chunk * 1024 + (warp * 64 + source_lane) * Values);
+    };
+    static_assert(!ShortPlan || Splits == 4);
+    vector_t<float, Values> partials[Splits];
+    if constexpr(ShortPlan)
+        static_for<Splits>([&](auto s) { partials[s.value] = load_partial(s.value); });
+
     const auto stats  = *reinterpret_cast<const vector_t<float, 4>*>(
         base + (lane < Splits ? lane : 0) * stride + 64 * 512 + local_head * 4);
     const float sum = lane < Splits ? stats[1] : 0.0f;
@@ -116,18 +133,9 @@ __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_hea
     vector_t<float, Values> output{};
     static_for<Splits>([&](auto s) {
         const float w = __shfl(factor, s.value);
-        static_for<Values / 4>([&](auto v) {
-            const int col         = d + v.value * 4;
-            const int warp        = col / 128;
-            const int source_lane = local_head % 16 + (col % 16) / 4 * 16;
-            const int group       = (local_head / 16 + 4 - warp) % 4;
-            const int chunk       = group * 8 + (col % 128) / 16;
-            const auto x          = *reinterpret_cast<const vector_t<float, 4>*>(
-                base + s.value * stride + chunk * 1024 + (warp * 64 + source_lane) * 4);
-            static_for<4>([&](auto j) {
-                output[v.value * 4 + j.value] =
-                    __builtin_fmaf(x[j.value], w, output[v.value * 4 + j.value]);
-            });
+        const auto x = ShortPlan ? partials[s.value] : load_partial(s.value);
+        static_for<Values>([&](auto j) {
+            output[j.value] = __builtin_fmaf(x[j.value], w, output[j.value]);
         });
     });
     output = cast<float>(cast<dtypes::bf16>(output * reciprocal));
@@ -332,10 +340,23 @@ __global__
 #endif
 }
 
-template <int Heads, int Splits = 4, bool WriteLSE = false, int HeadTile = Heads>
-__global__ __launch_bounds__(64) void fused_decode_wave_reduce(FusedNormRopeAttnRopeCastParams a)
+template <int Heads,
+          int Splits      = 4,
+          bool WriteLSE   = false,
+          int HeadTile    = Heads,
+          bool GroupWaves = false,
+          bool SkipEmpty = false>
+__global__ __launch_bounds__(GroupWaves ? 256 : 64) void fused_decode_wave_reduce(
+    FusedNormRopeAttnRopeCastParams a, const int* planned_tiles = nullptr)
 {
 #if defined(__gfx950__)
+    const int token      = GroupWaves ? blockIdx.y : blockIdx.x;
+    const int head_block = GroupWaves ? blockIdx.x : blockIdx.y;
+    if constexpr(SkipEmpty)
+        if(fused_norm_rope_attn_rope_cast_fwd::empty_decode_row(a, token))
+            return;
+    if(planned_tiles && (token >= a.N || !planned_tiles[token]))
+        return;
     using namespace opus;
     using namespace fused_norm_rope_attn_rope_cast_fwd;
     specialize_heads<Heads>(a);
@@ -347,11 +368,12 @@ __global__ __launch_bounds__(64) void fused_decode_wave_reduce(FusedNormRopeAttn
     a.out_ptr                    = nullptr;
     using T                      = FusedNormRopeAttnRopeCastConfig<false, 0, Heads, HeadTile>;
     constexpr int partial_groups = HeadTile / 16;
-    const int token = blockIdx.x, h_start = blockIdx.y * 16;
-    const int lane = threadIdx.x, warp = blockIdx.z;
+    const int h_start            = head_block * 16;
+    const int lane               = GroupWaves ? threadIdx.x % 64 : threadIdx.x;
+    const int warp               = GroupWaves ? threadIdx.x / 64 : blockIdx.z;
     const int source_tid   = warp * 64 + lane;
     const int head         = h_start + lane % 16;
-    const int head_group   = blockIdx.y % partial_groups;
+    const int head_group         = head_block % partial_groups;
     const int group        = (head_group + partial_groups - warp % partial_groups) % partial_groups;
     const int local_head   = head_group * 16 + lane % 16;
     constexpr float LOG2_E = 1.44269504089f;
@@ -567,6 +589,13 @@ __launch_bounds__(SplitWarps *
 #endif
 }
 
+hipError_t reduce_h32_compact_tail(const FusedNormRopeAttnRopeCastParams& a, hipStream_t stream)
+{
+    fused_decode_wave_reduce<32, 4, false, 32, false, true>
+        <<<dim3(a.N, 2, 4), 64, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
 hipError_t launch_small_head_output_reduce(const FusedNormRopeAttnRopeCastParams& args,
                                            hipStream_t stream)
 {
@@ -676,10 +705,13 @@ hipError_t launch_h64_head_tile32_reduce(const FusedNormRopeAttnRopeCastParams& 
 }
 
 template <int Splits>
-static hipError_t reduce_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
+static hipError_t reduce_split_tail(const FusedNormRopeAttnRopeCastArgs& args,
+                                    hipStream_t stream,
+                                    const int* plan = nullptr)
 {
     constexpr int heads = 64;
-    const int bulk = h64_compact_tail_base(args.tokens, args.num_splits);
+    const int bulk      = plan ? planned_tail_base(args.tokens, args.num_splits)
+                               : h64_compact_tail_base(args.tokens, args.num_splits);
     FusedNormRopeAttnRopeCastParams tail{};
     tail.N            = args.tokens - bulk;
     tail.H            = heads;
@@ -694,20 +726,47 @@ static hipError_t reduce_split_tail(const FusedNormRopeAttnRopeCastArgs& args, h
     tail.output_s_ptr = args.scales + bulk * heads * 16;
     // For longer tails the wave reducer consumes contiguous lanes of the partial
     // tile and emits 16 workgroups per query. The head reducer wins for short tails.
+    if constexpr(Splits == 2)
+    {
+        if(plan && staged_tail(args.tokens))
+        {
+            fused_decode_wave_reduce<heads, Splits, false, heads, true>
+                <<<dim3(4, tail.N), 256, 0, stream>>>(tail, plan);
+            return hipGetLastError();
+        }
+    }
     if constexpr(Splits != 8)
     {
         if(bulk == 512)
         {
             fused_decode_wave_reduce<heads, Splits, false>
-                <<<dim3(tail.N, 4, 4), 64, 0, stream>>>(tail);
+                <<<dim3(tail.N, 4, 4), 64, 0, stream>>>(tail, plan);
+            return hipGetLastError();
+        }
+    }
+    if constexpr(Splits == 4)
+    {
+        if(plan && bulk == 256)
+        {
+            fused_norm_rope_attn_rope_cast_reduce_head_kernel<4, true>
+                <<<dim3(tail.N, heads), 128, 0, stream>>>(tail, plan);
             return hipGetLastError();
         }
     }
     fused_norm_rope_attn_rope_cast_reduce_head_kernel<Splits>
-        <<<dim3(tail.N, heads), 128, 0, stream>>>(tail);
+        <<<dim3(tail.N, heads), 128, 0, stream>>>(tail, plan);
     return hipGetLastError();
 }
 
+hipError_t
+reduce_h64_planned_tail(const FusedNormRopeAttnRopeCastArgs& a, const int* plan, hipStream_t stream)
+{
+    if(a.num_splits == 8)
+        return reduce_split_tail<8>(a, stream, plan);
+    if(a.num_splits == 2)
+        return reduce_split_tail<2>(a, stream, plan);
+    return reduce_split_tail<4>(a, stream, plan);
+}
 hipError_t reduce_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
 {
     switch(args.num_splits)

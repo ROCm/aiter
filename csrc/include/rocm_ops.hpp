@@ -351,6 +351,45 @@ namespace py = pybind11;
           py::arg("kid"),                                     \
           py::arg("workspace") = std::nullopt);
 
+#define OPUS_GEMM_A8W8_BLOCKSCALE_MXFP8_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          &opus_gemm_a8w8_blockscale_mxfp8_launch,    \
+          "opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          py::arg("XQ"),                              \
+          py::arg("WQ"),                              \
+          py::arg("x_scale"),                         \
+          py::arg("w_scale"),                         \
+          py::arg("Y"),                               \
+          py::arg("kid"));
+
+#define OPUS_GEMM_A4W4_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_launch",       \
+          &opus_gemm_a4w4_launch,        \
+          "opus_gemm_a4w4_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_K_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a4w4_k_grouped_launch",   \
+          &opus_gemm_a4w4_k_grouped_launch,    \
+          "opus_gemm_a4w4_k_grouped_launch",   \
+          py::arg("XQ"),                       \
+          py::arg("WQ"),                       \
+          py::arg("Y"),                        \
+          py::arg("x_scale"),                  \
+          py::arg("w_scale"),                  \
+          py::arg("grouped_layout"),           \
+          py::arg("C"),                        \
+          py::arg("workspace"),                \
+          py::arg("kid"),                      \
+          py::arg("seg_len"));
+
 #define OPUS_GEMM_A8W8_MXSCALE_BMM_LAUNCH_PYBIND          \
     m.def("opus_gemm_a8w8_mxscale_bmm_launch",           \
           &opus_gemm_a8w8_mxscale_bmm_launch,             \
@@ -2467,10 +2506,6 @@ namespace py = pybind11;
           py::arg("valid_tokens"),                   \
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"));
-
-#define SMOOTHQUANT_PYBIND                      \
-    m.def("smoothquant_fwd", &smoothquant_fwd); \
-    m.def("moe_smoothquant_fwd", &moe_smoothquant_fwd);
 
 #define SAMPLE_PYBIND                                                                \
     AITER_SET_STREAM_PYBIND;                                                         \
