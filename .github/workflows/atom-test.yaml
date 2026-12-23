@@ -233,21 +233,21 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
         run: echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin || true
 
+      - name: Checkout Docker pull helper
+        if: matrix.run_on_pr == true || github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/pull-docker-image
+            .github/scripts/docker_pull_with_retry.sh
+          path: aiter-ci-actions
+
       - name: Download the ATOM base image
         if: matrix.run_on_pr == true || github.event_name != 'pull_request'
-        run: |
-          for attempt in $(seq 1 "${DOCKER_PULL_MAX_ATTEMPTS}"); do
-            if docker pull "${{ env.BASE_IMAGE }}"; then
-              echo "Docker pull succeeded on attempt ${attempt}"
-              exit 0
-            fi
-            echo "Docker pull attempt ${attempt} failed"
-            if [ "${attempt}" -lt "${DOCKER_PULL_MAX_ATTEMPTS}" ]; then
-              sleep "${DOCKER_PULL_RETRY_DELAY_SECONDS}"
-            fi
-          done
-          echo "Docker pull failed after ${DOCKER_PULL_MAX_ATTEMPTS} attempts"
-          exit 1
+        uses: ./aiter-ci-actions/.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
 
       - name: Generate Dockerfile
         if: matrix.run_on_pr == true || github.event_name != 'pull_request'
@@ -310,7 +310,7 @@ jobs:
           echo "Model-specific environment variables for ${{ matrix.model_name }}:"
           cat /tmp/env_file.txt
 
-          docker run -dt --device=/dev/kfd $DEVICE_FLAG \
+          docker run -dt --pull=never --device=/dev/kfd $DEVICE_FLAG \
           $MODEL_MOUNT \
           --ipc=host --group-add video \
           --shm-size=16G \

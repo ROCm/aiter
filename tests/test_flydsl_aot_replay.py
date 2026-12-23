@@ -1382,10 +1382,8 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
 def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
     # Replay sets AITER_NUM_XCDS and inference leaves it unset; the XCD count is
     # already keyed by the factory's num_xcds argument.
-    from aiter.ops.flydsl import (
-        aot_cache,
-        linear_attention_prefill_kernels,  # noqa: F401
-    )
+    from aiter.aot.flydsl import aot_cache
+    from aiter.ops.flydsl import linear_attention_prefill_kernels  # noqa: F401
 
     cache = aot_cache._CACHES["chunk_gated_delta_h"]
     key = (128, 128, 64, 64, 8, 4, True, False, True, True, False, True, True)
@@ -1397,8 +1395,7 @@ def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
 
 
 def test_blocked_replay_exports_the_carry_kernel(monkeypatch, tmp_path):
-    from aiter.aot.flydsl import chunk_gdn_blocked
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache, chunk_gdn_blocked
 
     seen = []
     real = aot_cache.FlyDSLAotCache._prebuild
