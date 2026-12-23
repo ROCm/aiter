@@ -678,13 +678,13 @@ class PaDecodeSchedule:
                 if single_tile_plan and per_token_kv
                 else 2 * num_compute_units - 1
             )
-            # Unwindowed tasks of at most one wave's tokens gain nothing from it:
-            # two such CTAs a CU run 258 x 17 tokens 1.18-1.25x as fast. Windows
+            # Unwindowed tasks of at most two waves' tokens gain nothing from it:
+            # two such CTAs a CU run 258 x 17 tokens 1.18-1.23x as fast. Windows
             # that small still lose with one buffer (0.85x at 280 tasks).
             if (
                 sliding_window == 0
                 and max_context_length is not None
-                and max_context_length <= WAVE
+                and max_context_length <= 2 * WAVE
             ):
                 two_buf_tasks = num_compute_units
         one_v_buf = (

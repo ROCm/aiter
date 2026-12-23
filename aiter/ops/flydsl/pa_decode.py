@@ -1907,8 +1907,8 @@ def pa_decode(
     # past max_context_length fill more slots: a slot_rounds tile runs those too,
     # up to the capacity it gets in place of the V token stride, which pages of
     # one token never step. Launching the rest of the plan as empty CTAs instead
-    # costs 5-8% once the splits fill the CUs. Several KV heads keep every slot,
-    # because the tile strides each head's partials by the grid.
+    # costs 6% on average and up to 24%. Several KV heads keep every slot, because
+    # the tile strides each head's partials by the grid.
     grid_slots = work_plan.capacity
     if (
         block_size == 1

@@ -4402,20 +4402,28 @@ def test_pa_decode_page1_token_pool(
 @pytest.mark.parametrize("scale_mode", ["per-tensor", "per-token"])
 @pytest.mark.parametrize("query_length", [1, 4], ids=["q1", "q4"])
 @pytest.mark.parametrize(
-    "lengths, bound, max_partitions, budget, whole",
+    "lengths, bound, max_partitions, budget, window, whole",
     [
         # 118 tasks against the 80 the bound allows, then one task too many.
-        pytest.param([30208], 20480, 256, 256, [0], id="b1"),
-        pytest.param([20481], 20480, 256, 256, [0], id="b1-one-token"),
-        # The first sequence passes the bound, up to 64 partitions the reducer's
-        # too. The others respect it, and their tasks sit behind the extra ones.
-        pytest.param([16384, 8000], 8192, 256, 256, [1], id="b2-neighbour"),
+        pytest.param([30208], 20480, 256, 256, 0, [0], id="b1"),
+        pytest.param([20481], 20480, 256, 256, 0, [0], id="b1-one-token"),
+        # The first sequence passes the bound. With a bound of at most 64 partitions
+        # the reducer truncates it, so only the others are compared. Their tasks
+        # sit behind the extra ones.
+        pytest.param([16384, 8000], 8192, 256, 256, 0, [1], id="b2-neighbour"),
         # Plans with fewer slots than the CUs, and with an uneven slot count.
-        pytest.param([15000, 8000], 8192, 64, 256, [1], id="b2-64-partitions"),
-        pytest.param([16384, 8000], 8192, 256, 100, [1], id="b2-100-slots"),
+        pytest.param([15000, 8000], 8192, 64, 256, 0, [1], id="b2-64-partitions"),
+        pytest.param([16384, 8000], 8192, 256, 100, 0, [1], id="b2-100-slots"),
         pytest.param(
-            [8193, 8000, 8192, 8192], 8192, 256, 256, [1, 2, 3], id="b4-neighbours"
+            [8193, 8000, 8192, 8192], 8192, 256, 256, 0, [1, 2, 3], id="b4-neighbours"
         ),
+        # 134 tasks on 32 slots: up to four later rounds a slot, the second
+        # sequence only in the last two. Four dim splits at q1.
+        pytest.param([30208, 4000], 4096, 256, 256, 0, [1], id="b2-five-rounds"),
+        # Windows wider than the bound: 41 tasks on 16 slots, 97 on 80. The
+        # second compares a windowed sequence, whose last tasks run later.
+        pytest.param([30208, 2000], 2048, 256, 256, 8193, [1], id="b2-window"),
+        pytest.param([30208], 20480, 256, 256, 24577, [0], id="b1-window"),
     ],
 )
 def test_pa_decode_page1_past_bound(
@@ -4423,6 +4431,7 @@ def test_pa_decode_page1_past_bound(
     bound,
     max_partitions,
     budget,
+    window,
     whole,
     query_length,
     scale_mode,
@@ -4464,6 +4473,7 @@ def test_pa_decode_page1_past_bound(
         1,
         max_partitions=max_partitions,
         query_length=query_length,
+        sliding_window=window,
         workgroup_budget=budget,
     )
     assert plan.reduce_info[:, 1].max() > -(-bound // 256)
@@ -4479,6 +4489,7 @@ def test_pa_decode_page1_past_bound(
             dim**-0.5,
             query_length,
             max_context_length=max_context_length,
+            sliding_window=window,
             key_scale=scales[0],
             value_scale=scales[1],
             exp_sums=scratch[0],
@@ -4506,7 +4517,9 @@ def test_pa_decode_page1_past_bound(
     scratch = [torch.empty(rows, device=device) for _ in range(2)]
     scratch.append(torch.empty((*rows, dim), dtype=query.dtype, device=device))
     with torch.cuda.graph(graph):
-        pa.plan_pa_decode(context, 1, query_length=query_length, plan=plan)
+        pa.plan_pa_decode(
+            context, 1, query_length=query_length, sliding_window=window, plan=plan
+        )
         run(output, bound, scratch)
     context.copy_(torch.tensor(lengths, device=device))
     for tensor in (output, *scratch):
@@ -4656,9 +4669,9 @@ def test_pa_decode_page1_slot_rounds(monkeypatch, overrides, rounds):
             1,
             id="window-per-token-385",
         ),
-        # Tasks of at most 64 tokens: a second CTA a CU beats the second buffer.
-        pytest.param({"num_seqs": 257, "max_context_length": 64}, 1, id="short"),
-        pytest.param({"num_seqs": 257, "max_context_length": 65}, 2, id="65-tokens"),
+        # Tasks of at most 128 tokens: a second CTA a CU beats the second buffer.
+        pytest.param({"num_seqs": 257, "max_context_length": 128}, 1, id="short"),
+        pytest.param({"num_seqs": 257, "max_context_length": 129}, 2, id="129-tokens"),
         pytest.param({"num_seqs": 256, "max_context_length": 64}, 2, id="short-fits"),
         pytest.param(
             {"num_seqs": 257, "max_context_length": 64, "per_token_kv": True},
@@ -4679,7 +4692,7 @@ def test_pa_decode_page1_slot_rounds(monkeypatch, overrides, rounds):
 def test_pa_decode_page1_v_buffers(monkeypatch, overrides, buffers):
     """Page 1 keeps two V buffers below two tasks a CU, page 64 up to one.
 
-    Page-1 tasks bounded by one wave's tokens follow page 64.
+    Page-1 tasks bounded by two waves' tokens follow page 64.
     """
     traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
     monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
