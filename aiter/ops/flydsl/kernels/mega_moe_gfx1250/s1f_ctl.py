@@ -739,8 +739,8 @@ class _Stage1Fusion:
     def _w1_placed_guess(self) -> int:
         """The domain group a W1 of this geometry gets from
         ``moe_shuffle_weight_scale`` when placement is on and the shape has a
-        placed layout, else 0. Only ``preload`` guesses: the weights come
-        later, and a wrong guess compiles at the first eager call."""
+        placed layout, else 0. A particular layer can still fail the probe,
+        so the first eager call must also warm the unplaced variant."""
         from aiter.ops.flydsl import iod_locality as il
 
         config = self.d.config
@@ -750,13 +750,7 @@ class _Stage1Fusion:
         return il.GROUP if placed else 0
 
     def preload(self):
-        """Compile each reachable launch locally, without touching peer memory.
-
-        The first eager collective still runs on every rank. Keeping it separate
-        prevents a local compilation failure from changing the barrier order.
-        """
-        from ..tensor_shim import _compile_only
-
+        """Compile each reachable launch locally, without touching peer memory."""
         act = self.d.config.recipe.compute.activation
         if (
             not self.enabled
@@ -793,15 +787,25 @@ class _Stage1Fusion:
             7.0,
             fx.Stream(torch.cuda.current_stream()),
         )
-        spec = self._spec(args)
+        stage1_act = 2 if act == ActivationType.Swiglu else 1
+        keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
+        self._precompile(keys, lambda tile, group: args)
+
+    def _precompile(self, keys, launch_args):
+        """Compile locally. Even a zero-token S1F launch advances the peer
+        generation, so a rank-local cache miss must never launch or barrier."""
+        from ..tensor_shim import _compile_only
+
         tokens = self._variant_tokens()
-        for tile, q, b, ap in sorted(self.launch_keys):
+        for tile, act, q, b, ap, loc in sorted(keys):
+            args = launch_args(tile, loc)
+            spec = self._spec(args)
             for tok in tokens:
                 launch = self._launcher(
                     tile_m=tile,
                     tokens=tok,
                     group_m=_S1F_GROUP_M,
-                    stage1_act=2 if act == ActivationType.Swiglu else 1,
+                    stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
                     tdm_as_in_prologue=ap,
@@ -825,55 +829,6 @@ class _Stage1Fusion:
         # are layout-dynamic, so only their dtype and rank pick the artifact.
         spec = _Stage1Fusion._spec(args)
         _run_compiled(launch, *args, specialization_key=spec)
-
-    def _precompile(
-        self,
-        launch_args,
-        *,
-        tile_m,
-        group_m,
-        stage1_act,
-        quant_wmma_rep,
-        tdm_b_th,
-        tdm_as_in_prologue=0,
-        iod_loc=0,
-    ):
-        from .compact_plan import compact_run_buffer_dwords
-
-        config, d = self.d.config, self.d
-        dev = self.ctl.device
-        runs = torch.zeros(
-            compact_run_buffer_dwords(
-                npes=config.world_size,
-                experts_per_rank=config.experts_per_rank,
-                max_routes=d.compact.max_routes,
-                s1f=True,
-            ),
-            dtype=torch.int32,
-            device=dev,
-        )
-        send = torch.zeros(d.compact.max_routes, dtype=torch.int32, device=dev)
-        tsrc = torch.zeros(max(1, self.tile_cap), dtype=torch.int32, device=dev)
-        psum = torch.zeros(
-            max(1, config.experts_per_rank), dtype=torch.int32, device=dev
-        )
-        seen = set()
-        for tok in self._variant_tokens():
-            launch = self._launcher(
-                tile_m=tile_m,
-                tokens=tok,
-                group_m=group_m,
-                stage1_act=stage1_act,
-                quant_wmma_rep=quant_wmma_rep,
-                tdm_b_th=tdm_b_th,
-                tdm_as_in_prologue=tdm_as_in_prologue,
-                iod_loc=iod_loc,
-            )
-            if id(launch) not in seen:
-                seen.add(id(launch))
-                self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
-        torch.cuda.synchronize()
-        d.res.arena._communicator.barrier()
 
     def gemm1(
         self,
@@ -977,12 +932,15 @@ class _Stage1Fusion:
             stream = torch.cuda.current_stream()
         # A W1 placed by moe_shuffle_weight_scale at load time is read placed,
         # the GEMM1 queues handing each XCC its IOD's n-tiles.
-        from aiter.ops.flydsl.iod_locality import lookup
+        from aiter.ops.flydsl.iod_locality import GROUP, lookup
 
         loc_phase, _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
 
-        def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
+        def launch_args(tile, iod_group):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
+            # Only compile-only can ask for the placed variant without a
+            # phase table. Its signature needs a flat int32 tensor.
+            phase = loc_phase if loc_phase is not None else self.ctl
             return (
                 out,
                 ptr_arg(a),
@@ -990,18 +948,18 @@ class _Stage1Fusion:
                 self._packed_scales() if packed else a_scales.view(torch.int32),
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
-                quant_scale.view(torch.uint8) if loc_phase is None else loc_phase,
-                ptr_arg(psum_t),
+                phase if iod_group else quant_scale.view(torch.uint8),
+                ptr_arg(m_tile_map),
                 self.d.res.arena.handle,
                 step["payload_ptr"],
                 step["scale_ptr"],
                 step["wts_ptr"],
-                send_t.data_ptr(),
-                runs_t.data_ptr(),
-                tsrc_t.data_ptr(),
+                bufs["send_list"].data_ptr(),
+                bufs["runs"].data_ptr(),
+                bufs["tile_src"].data_ptr(),
                 self.ctl.data_ptr(),
                 int(contiguous_m),
-                n_tok,
+                tokens,
                 float(swiglu_limit),
                 fx.Stream(stream),
             )
@@ -1010,28 +968,23 @@ class _Stage1Fusion:
         loc = int(loc_group)
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective. Each
-        # bound carries its own CSV row's GEMM1 TDM knobs (B hint, A-scale
-        # prologue), the ones fused_moe passes this hook.
+        # not JIT-compile there. A failed probe can change loc on one rank
+        # between layers. Track readiness by the shared step keys, not loc:
+        # warm both layouts before any rank enters the kernel's bounded spin.
         b_th = int(self.d._step.g1_tdm_b_th)
         asp = int(self.d._step.g1_tdm_as_in_prologue)
-        keys = {(t, int(stage1_act), q, b, ap, loc) for t, q, b, ap in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp, loc))
+        keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b, ap, lg in sorted(keys - self.precompiled):
-                self._precompile(
-                    launch_args,
-                    tile_m=t,
-                    group_m=group_m,
-                    stage1_act=act,
-                    quant_wmma_rep=q,
-                    tdm_b_th=b,
-                    tdm_as_in_prologue=ap,
-                    iod_loc=lg,
-                )
-                self.precompiled.add((t, act, q, b, ap, lg))
+            groups = (0, GROUP) if loc or self._w1_placed_guess() else (0,)
+            missing = keys - self.precompiled
+            self._precompile(
+                {(*key, g) for key in missing for g in groups}, launch_args
+            )
+            self.d.res.arena._communicator.barrier()
+            self.precompiled.update(keys)
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
@@ -1042,9 +995,4 @@ class _Stage1Fusion:
             tdm_as_in_prologue=asp,
             iod_loc=loc,
         )
-        self._run(
-            launch,
-            launch_args(
-                m_tile_map, bufs["send_list"], bufs["runs"], bufs["tile_src"], tokens
-            ),
-        )
+        self._run(launch, launch_args(align_m, loc))

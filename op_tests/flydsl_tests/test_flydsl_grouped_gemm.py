@@ -1243,7 +1243,20 @@ def test_kimi_tp_route_histogram_public_path(data_format, monkeypatch):
 # for both GEMMs, which GEMM2 clamps to its k-tile count anyway.
 @pytest.mark.parametrize("tile_k2", [256, 512])
 def test_grouped_a4w4_situv2_kimi_k3_tp8_k_tail_matches_torch_ref(tile_k2, monkeypatch):
+    from aiter.ops.flydsl import grouped_gemm_mxfp4 as gemm
+
+    # Placed B requires whole tiles and would silently narrow both cases to 128.
+    monkeypatch.setenv("AITER_IOD_PLACE", "0")
     monkeypatch.setenv("AITER_TDM_TILE_K2", str(tile_k2))
+    launch = gemm.flydsl_grouped_gemm_a8w4_masked
+    seen = []
+
+    def record_tile(*args, **kwargs):
+        if kwargs["stage1_act"] == 0:
+            seen.append((kwargs["K"], kwargs["tile_k"]))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(gemm, "flydsl_grouped_gemm_a8w4_masked", record_tile)
     run_moe(
         "a4w4",
         experts=896,
@@ -1255,6 +1268,7 @@ def test_grouped_a4w4_situv2_kimi_k3_tp8_k_tail_matches_torch_ref(tile_k2, monke
         use_bias=False,
         check_aot_cache=False,
     )
+    assert set(seen) == {(384, tile_k2)}
 
 
 @pytest.mark.parametrize("tokens", [1, 16])

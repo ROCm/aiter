@@ -151,6 +151,36 @@ def test_failed_placement_leaves_tensors_untouched(iod):
     assert iod.lookup(w, s, N, K, 256, 256) == (None, 0, 0)
 
 
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "2d", "experts", "short_scale", "flat_scale", "scale_dtype"]
+)
+def test_invalid_pair_never_reaches_placement(iod, case):
+    # Both buffers still occupy whole granule pairs, even for the short scale.
+    w = torch.randint(256, (8, 512, 256), dtype=torch.uint8)
+    s = torch.randint(256, (8, 16, 512), dtype=torch.uint8)
+    experts = 8
+    if case == "mxfp8":
+        w = w.view(torch.float8_e4m3fn)
+        s = s[:, :, :256].contiguous()
+    elif case == "2d":
+        w = w.flatten(0, 1)
+        experts = None
+    elif case == "experts":
+        experts = 4
+    elif case == "short_scale":
+        s = s[:, :, :256].contiguous()
+    elif case == "flat_scale":
+        s = s.flatten()
+    elif case == "scale_dtype":
+        s = s.to(torch.int32)
+    before = [(t.data_ptr(), t.view(torch.uint8).clone()) for t in (w, s)]
+    assert not iod.place(w, s, experts)
+    assert not iod._calls and not iod.is_placed(w)
+    for t, (ptr, contents) in zip((w, s), before):
+        assert t.data_ptr() == ptr
+        assert torch.equal(t.view(torch.uint8), contents)
+
+
 def test_not_whole_granule_pairs_stays_unplaced(iod):
     # 1 x 4608 x 2528 weight bytes are not whole 32 KiB pairs: no copy can fix it.
     E, N, K = 1, 4608, 5056
@@ -174,8 +204,56 @@ if __name__ == "__main__":
 @pytest.fixture
 def gfx1250(monkeypatch):
     fake = type(sys)("aiter.jit.utils.chip_info")
+    fake.get_gfx = lambda: "gfx950"  # first target of a multi-arch build
     fake.get_gfx_runtime = lambda: "gfx1250"
     monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", fake)
+
+
+@pytest.fixture
+def shuffle(iod, gfx1250, monkeypatch):
+    # Load the production shuffles without importing aiter's GPU extensions.
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setenv("AITER_IOD_PLACE", "1")
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", NS(iod_locality=iod))
+    monkeypatch.setitem(sys.modules, "aiter.ops.moe_nvfp4_common", NS(scale_gs=None))
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.jit.utils.build_targets",
+        NS(is_gfx1250_family=lambda arch: arch.startswith("gfx1250")),
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_shuffle", _PATH.parents[1] / "shuffle.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_gugu_and_placement_use_live_gpu(shuffle, iod):
+    w = torch.randint(256, (8, 512, 256), dtype=torch.uint8)
+    s = torch.randint(256, (8 * 512, 16), dtype=torch.uint8)
+    out, scale = shuffle.moe_shuffle_weight_scale(w, s, 8, True, True)
+    assert iod.is_placed(out)
+    # _place is stubbed, so its inputs must still be WMMA / n32k4, not CK.
+    assert torch.equal(out, shuffle.shuffle_weight(shuffle.interleave_gate_up_rows(w)))
+    assert torch.equal(scale, shuffle.shuffle_scale_n32k4(s, 8, True, True))
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_shuffle_only_for_2d_fp4_and_mxfp8(shuffle, iod, fp8):
+    w = torch.randint(256, (8, 512, 256), dtype=torch.uint8)
+    if fp8:
+        w = w.view(torch.float8_e4m3fn)
+    else:
+        w = w.flatten(0, 1).view(torch.float4_e2m1fn_x2)
+    s = torch.randint(256, (8 * 512, 8 if fp8 else 16), dtype=torch.uint8)
+    out, scale = shuffle.moe_shuffle_weight_scale(w, s, 8)
+    assert not iod._calls and not iod.is_placed(out)
+    assert torch.equal(
+        out.view(torch.uint8), shuffle.shuffle_weight(w).view(torch.uint8)
+    )
+    assert torch.equal(scale, shuffle.shuffle_scale_n32k4(s, 8))
 
 
 def test_switch_turns_placement_off(iod, gfx1250, monkeypatch):

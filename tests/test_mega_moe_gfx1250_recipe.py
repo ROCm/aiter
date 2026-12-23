@@ -1380,6 +1380,83 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     assert len(ran) == 1
 
 
+def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl import iod_locality as iod
+    from aiter.ops.flydsl.kernels import tensor_shim as ts
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(s1f_ctl, "s1f_prefill_tile", lambda *args: 0)
+    data = torch.empty(16, dtype=torch.uint8)
+    phase = torch.empty(4, dtype=torch.int32)
+    placed = (phase, 1, iod.GROUP)
+    unplaced = (None, 0, 0)
+    builds, launches, barriers = [], [], []
+
+    def compile_only(launch, *args):
+        builds.append(launch.loc)
+        assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
+        return lambda *live: launches.append((launch.loc, live[17]))
+
+    monkeypatch.setattr(ts, "_compile_only", compile_only)
+
+    def run_rank(first, second):
+        comm = NS(barrier=lambda: barriers.append(len(launches)))
+        dispatch = NS(
+            config=NS(),
+            compact=NS(wire_row=16),
+            _step=NS(align_m=64, recv_bound=8, g1_tdm_b_th=0, g1_tdm_as_in_prologue=0),
+            _slot_bufs=lambda slot: {"send_list": data, "runs": data, "tile_src": data},
+            res=NS(arena=NS(handle=77, _communicator=comm)),
+        )
+        fusion = s1f_ctl._Stage1Fusion(dispatch)
+        fusion.ctl = torch.zeros(16, dtype=torch.int32)
+        fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
+        handles = {}
+
+        def launcher(*, tile_m, iod_loc, **kw):
+            return handles.setdefault((tile_m, iod_loc), NS(loc=iod_loc))
+
+        monkeypatch.setattr(fusion, "_launcher", launcher)
+        monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
+        monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
+        for layout in (first, second):
+            monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
+            fusion.step = {
+                "token_count": 8,
+                "slot": 0,
+                "payload_ptr": 0,
+                "scale_ptr": 0,
+                "wts_ptr": 0,
+            }
+            fusion.gemm1(
+                *([data] * 6),
+                n_experts=96,
+                contiguous_m=64,
+                N=4608,
+                K=5120,
+                a_is_fp4=1,
+                stage1_act=1,
+                stage1_quant_out=1,
+                quant_scale=data,
+                row_major_ascale=1,
+                a_row_stride_bytes=16,
+                a_scale_row_stride_bytes=16,
+                stream=fx.Stream(0),
+            )
+
+    # Only one rank changes layout between layers, in either direction.
+    run_rank(placed, placed)
+    run_rank(placed, unplaced)
+    run_rank(unplaced, placed)
+    assert barriers == [0, 2, 4]  # exactly once per rank, before its first GEMM
+    assert builds == [0, iod.GROUP] * 6
+    assert launches == [(iod.GROUP, 8)] * 3 + [(0, 8)] * 2 + [(iod.GROUP, 8)]
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_construction_warm_up_is_unbiased_local_and_optional(monkeypatch, fused):
     from types import SimpleNamespace as NS

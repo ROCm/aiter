@@ -399,6 +399,16 @@ def mode() -> int:
     return 1 if get_gfx_runtime() == "gfx1250" else 0
 
 
+def is_packed_weight(weight: torch.Tensor, experts_cnt=None) -> bool:
+    """IOD units describe only [E, N, K/2] MXFP4 (also passed as bytes)."""
+    return (
+        weight.ndim == 3
+        and weight.numel() > 0
+        and weight.dtype in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
+        and (experts_cnt is None or experts_cnt == weight.shape[0])
+    )
+
+
 def place(weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None) -> bool:
     """Re-lay a shuffled MoE weight and its n32k4 scale IOD-placed, in place.
 
@@ -413,13 +423,23 @@ def place(weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None) -> bool:
     not whole granule pairs, or the probe finds pages whose IOD home does not
     follow the address formula.
     """
+    # Validate both views before probing: _place scatters the weight before
+    # reshaping the scale, so a late scale error would corrupt the pair.
+    if not is_packed_weight(weight, experts_cnt):
+        return False
+    E, N, packed_k = weight.shape
+    K = packed_k * 2
+    if (
+        scale.device != weight.device
+        or scale.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+        or scale.shape != (E, N // 32, K)
+    ):
+        return False
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("IOD placement must run before CUDA graph capture")
-    E = int(experts_cnt or weight.shape[0])
-    N = int(weight.shape[-2])
-    K = int(weight.shape[-1]) * 2
-    if weight.data_ptr() in _PLACED:
-        return True
+    hit = _PLACED.get(weight.data_ptr())
+    if hit is not None:
+        return hit[1].data_ptr() == scale.data_ptr() and hit[2:] == (N, K)
     why = None
     # The storages placed: the tensors' own, or a 64 KiB-aligned copy of one
     # that is not (the bytes must still be whole granule pairs).

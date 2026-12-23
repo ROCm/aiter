@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from aiter.jit.utils.build_targets import is_gfx1250_family
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.moe_nvfp4_common import scale_gs
 
 
@@ -170,7 +170,8 @@ def moe_shuffle_weight(
     ``is_guinterleave`` is ignored unless ``gate_up=True`` (stage2 has no gate/up).
     ``alloc`` (gfx1250) allocates the shuffled output, as in ``shuffle_weight``.
     """
-    if get_gfx() in ("gfx1250", "gfx1250-strict"):
+    # Match IOD placement and grouped GEMM, not the first GPU_ARCHS target.
+    if is_gfx1250_family(get_gfx_runtime()):
         if is_guinterleave and gate_up:
             src = interleave_gate_up_rows(src)
         return shuffle_weight(src, layout=layout, alloc=alloc)
@@ -508,7 +509,7 @@ def moe_shuffle_scale(
     """Arch-aware MoE weight (B) scale shuffle; ``alloc`` (gfx1250) allocates
     the shuffled output, as in ``shuffle_scale_n32k4``."""
 
-    if get_gfx() in ("gfx1250", "gfx1250-strict"):
+    if is_gfx1250_family(get_gfx_runtime()):
         # n32k4 grouped-MoE B-scale. GGUU (is_guinterleave=False) folds rows
         # as-is; GUGU (is_guinterleave=True) interleaves gate/up rows first.
         return shuffle_scale_n32k4(
@@ -534,7 +535,7 @@ def moe_shuffle_weight_scale(
     """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's
     weight and scale (same arguments): returns both, shuffled.
 
-    On gfx1250 it shuffles the pair (the GUGU stage1 weight, or the stage2
+    On gfx1250 it shuffles a 3D MXFP4 pair (the GUGU stage1 weight, or the stage2
     down weight) into storage IOD placement takes as it is
     (``iod_locality.aligned_empty``) and re-lays them IOD-placed there, so
     that each workgroup of that GEMM reads its own IOD's memory
@@ -548,7 +549,7 @@ def moe_shuffle_weight_scale(
     if allow_relayout and (is_guinterleave or not gate_up):
         from aiter.ops.flydsl import iod_locality
 
-        if iod_locality.mode():
+        if iod_locality.is_packed_weight(weight, experts_cnt) and iod_locality.mode():
             iod = iod_locality
     alloc = iod.aligned_empty if iod else None
     weight = moe_shuffle_weight(
