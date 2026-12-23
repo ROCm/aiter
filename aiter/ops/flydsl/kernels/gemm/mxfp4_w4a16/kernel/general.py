@@ -2,6 +2,9 @@
 
 """General WMMA with register or LDS staging and local or global split-K reduction."""
 
+from dataclasses import dataclass
+from typing import Literal
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -10,7 +13,9 @@ from flydsl._mlir.dialects import gpu, scf
 from .common import (
     MX_BLOCK_K,
     RUNTIME_M,
+    Rdna3Mxfp4W4a16WmmaBaseConfig,
     _bf16_tables,
+    _ceildiv,
     _copy_valid_columns,
     _create_staging_views,
     _decode_bf16_word,
@@ -27,6 +32,93 @@ from .common import (
     _word_coordinates,
     reduce_tiny_m_partials,
 )
+
+
+def _can_share_b_scale_table(config):
+    threads = config.compute_threads
+    return (
+        (config.stage_k, config.group_tile_n) in ((16, threads), (16, 2 * threads), (32, threads))
+        # On gfx1151 with FlyDSL 0.5.5, the shared-table loop stalls at
+        # unroll 1 in both single-split and grouped split-K schedules.
+        and config.k_unroll > 1
+        and not config.right_in_registers
+    )
+
+
+@dataclass(frozen=True)
+class Rdna3Mxfp4W4a16GeneralConfig(Rdna3Mxfp4W4a16WmmaBaseConfig):
+    wave_groups_n: int = 1
+    left_cache_modifier: int = 0
+    right_in_registers: bool = False
+    b_decode_mode: Literal["standard", "shared"] = "standard"
+    split_k_mode: Literal["global", "workgroup", "compact", "bypass"] = "global"
+    hoist_b_scale_guard: bool = False
+    column_shift_per_row: int = 0
+    fence_stage_loads: bool = False
+    right_cache_hot_stages: int = 0
+
+    def _validate_variant(self, shape):
+        m, n, _ = shape
+        if self.lds_mode not in ("padding", "swizzle"):
+            raise ValueError("General supports padding or swizzle")
+        if self.left_cache_modifier not in range(8):
+            raise ValueError("gfx11 cache modifiers must fit three bits")
+        decode = self.b_decode_mode
+        reduction = self.split_k_mode
+        if decode not in ("standard", "shared"):
+            raise ValueError("Unknown B decode mode")
+        if reduction not in ("global", "workgroup", "compact", "bypass"):
+            raise ValueError("Unknown split-K mode")
+        shift = self.column_shift_per_row
+        if type(shift) is not int or shift < 0:
+            raise ValueError("column_shift_per_row must be a nonnegative integer")
+        bm, bn, bk = self.group_tile_m, self.group_tile_n, self.stage_k
+        if reduction == "bypass" and (self.split_k != 4 or decode != "standard" or shift):
+            raise ValueError("Last-split bypass requires ordinary split-K4 on complete K groups")
+        if self.wave_groups_n not in (1, 2, 4):
+            raise ValueError("wave_groups_n must be 1, 2, or 4")
+        if self.wave_groups_n > 1 and self.compute_threads != 32:
+            raise ValueError("Independent groups each contain exactly one wave32")
+        if shift >= _ceildiv(n, bn * self.wave_groups_n):
+            raise ValueError("Column rotation must be smaller than the output tile grid width")
+        # A one-wave 16x16 register tile needs only 1 KiB per extra
+        # partition, so the K32 decoder can run 16 waves in one workgroup.
+        small_register_tile = (
+            bm == bn == 16 and bk == 32 and self.threads == 32
+            and self.left_in_registers and self.right_in_registers
+        )
+        if reduction == "workgroup" and (
+            self.split_k < 2
+            or self.threads * self.split_k > (512 if small_register_tile else 256)
+            or decode != "standard"
+        ):
+            raise ValueError("Workgroup split-K requires a supported thread count and the standard decoder")
+        if decode == "shared" and not _can_share_b_scale_table(self):
+            raise ValueError("A shared B scale table requires the channel-to-lane layout")
+        hot_stages = self.right_cache_hot_stages
+        if type(hot_stages) is not int or not 0 <= hot_stages < self.k_unroll:
+            raise ValueError("The number of hot B stages must be smaller than k_unroll")
+        if hot_stages and (
+            decode != "shared" or self.right_cache_modifier != 4
+            or bk != 32 or self.k_unroll not in (4, 8)
+        ):
+            raise ValueError("Cache phases require shared B scales and a four- or eight-stage unroll")
+        if self.hoist_b_scale_guard and (
+            self.right_in_registers
+            or reduction == "bypass" or self.column_shift_per_row
+        ):
+            raise ValueError("The standard scale lookup requires complete K groups and ordinary staged B")
+        if reduction == "compact" and (
+            not 1 <= m <= 8
+            or bm != 16
+            or self.compute_threads != 32
+            or self.split_k == 1
+        ):
+            raise ValueError("Compact partials need a single-wave M16 split-K tile and tiny M")
+        if type(self.fence_stage_loads) is not bool:
+            raise ValueError("fence_stage_loads must be a boolean")
+        if self.fence_stage_loads and reduction == "bypass":
+            raise ValueError("The stage load fence requires the standard general decoder")
 
 
 def _checked_bf16_tables(scale, select_bias):

@@ -2,6 +2,9 @@
 
 """Prefetched WMMA with two or four packed words per scale lookup."""
 
+from dataclasses import dataclass
+from typing import Literal
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -9,6 +12,7 @@ from flydsl._mlir.dialects import gpu, scf
 
 from .common import (
     RUNTIME_M,
+    Rdna3Mxfp4W4a16WmmaBaseConfig,
     _bf16_tables,
     _copy_valid_columns,
     _decode_mxfp4_word,
@@ -21,6 +25,40 @@ from .common import (
     _store_output,
     _word_coordinates,
 )
+
+
+@dataclass(frozen=True)
+class Rdna3Mxfp4W4a16PipelineConfig(Rdna3Mxfp4W4a16WmmaBaseConfig):
+    b_decode_mode: Literal["prefetch2", "prefetch4"] = "prefetch2"
+    wmma_a_pipeline: bool = False
+
+    @property
+    def uses_xor(self):
+        return self.lds_mode in ("xor_a", "xor_b")
+
+    def _validate_variant(self, shape):
+        decode = self.b_decode_mode
+        if decode not in ("prefetch2", "prefetch4"):
+            raise ValueError("Pipeline requires prefetch2 or prefetch4")
+        bm, bn, bk = self.group_tile_m, self.group_tile_n, self.stage_k
+        # Register slots advance by compute_threads K8 words. Each pair or
+        # quartet must stay within one channel and its 32-weight scale block.
+        if decode == "prefetch2" and (bk % 32 or self.compute_threads not in (bn, 2 * bn)):
+            raise ValueError("Two-word prefetch requires one or two lanes per B channel and whole K32 stages")
+        if decode == "prefetch4" and (bk != 32 or bn != self.compute_threads):
+            raise ValueError("Four-word prefetch requires one lane per B channel and a K32 stage")
+        if self.uses_xor and (
+            bk != 64 or decode != "prefetch2" or self.left_in_registers
+            or self.lds_buffers != 1 or self.wmma_a_pipeline
+        ):
+            raise ValueError("XOR layout requires a single K64 stage with both operands in LDS")
+        if type(self.wmma_a_pipeline) is not bool or (
+            self.wmma_a_pipeline and (
+                decode != "prefetch2" or self.left_in_registers
+                or bm <= 16 * self.waves_per_group_m
+            )
+        ):
+            raise ValueError("Pipelined WMMA A requires staged A and at least two row fragments per wave")
 
 
 def _create_staging_views(

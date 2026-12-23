@@ -2,6 +2,10 @@
 
 """gfx1151 MXFP4 GPU source from FlyDSL layout notes lesson 07 (6d29920)."""
 
+from dataclasses import dataclass, replace
+from math import lcm
+from typing import Literal, get_args
+
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
@@ -10,6 +14,151 @@ from flydsl.expr.typing import Vector
 MX_BLOCK_K = 32
 # A negative constexpr requests the row extent from the input tensor descriptor.
 RUNTIME_M = -1
+
+
+LDSMode = Literal["padding", "swizzle", "xor_a", "xor_b"]
+MAX_LDS_BYTES = 64 * 1024
+
+
+def _check_shape(shape):
+    if len(shape) != 3 or any(value <= 0 for value in shape):
+        raise ValueError("Shape must contain positive M,N,K")
+    k = shape[2]
+    assert k % 32 == 0, "MXFP4 requires K divisible by 32"
+
+
+@dataclass(frozen=True)
+class Rdna3Mxfp4W4a16WmmaBaseConfig:
+    group_tile_m: int = 16
+    group_tile_n: int = 64
+    stage_k: int = 64
+    waves_per_group_m: int = 1
+    waves_per_group_n: int = 2
+    traversal_group_m: int = 1
+    split_k: int = 4
+    k_unroll: int = 8
+    right_cache_modifier: int = 2
+    left_in_registers: bool = True
+    lds_mode: LDSMode = "padding"
+    lds_buffers: int = 1
+    split_m_tail: bool = False
+
+    # Fixed for Pipeline. General exposes these as schedule fields.
+    wave_groups_n = 1
+    split_k_mode = "global"
+    right_in_registers = False
+    right_cache_hot_stages = 0
+
+    def _operand_stride(self, operand):
+        # XOR permutes vectors within a row and needs no padding.
+        return self.stage_k if self.lds_mode == f"xor_{operand}" else self.stage_k + 8
+
+    def lds_rows(self, rows, operand):
+        stride = self._operand_stride(operand)
+        if self.lds_mode != "padding" and stride != self.stage_k:
+            # Exchange logical row bits 0 and 2 in physical LDS.
+            return (
+                (2, 2, 2, rows // 8),
+                (4 * stride, 2 * stride, stride, 8 * stride),
+                stride,
+            )
+        return rows, stride, stride
+
+    @property
+    def compute_threads(self):
+        return 32 * self.waves_per_group_m * self.waves_per_group_n
+
+    @property
+    def threads(self):
+        return self.compute_threads * self.wave_groups_n
+
+    @property
+    def lds_bytes(self):
+        a_words = 0 if self.left_in_registers else self.group_tile_m * self._operand_stride("a")
+        b_words = 0 if self.right_in_registers else self.group_tile_n * self._operand_stride("b")
+        staging = 2 * self.lds_buffers * self.wave_groups_n * (a_words + b_words)
+        if self.split_k_mode == "workgroup":
+            partials = 4 * (self.split_k - 1) * self.group_tile_m * self.group_tile_n * self.wave_groups_n
+            return staging * self.split_k + partials
+        return staging
+
+    def _validate_variant(self, shape):
+        raise NotImplementedError
+
+    def validate(self, shape):
+        _check_shape(shape)
+        m, _, k = shape
+        bm, bn, bk = self.group_tile_m, self.group_tile_n, self.stage_k
+        if any(value <= 0 for value in (bm, bn, bk)):
+            raise ValueError("Group tile dimensions and stage_k must be positive")
+        # The basic two- and four-way reductions also handle empty K tails.
+        allowed_splits = range(1, min(32, (k + bk - 1) // bk) + 1)
+        if self.split_k not in (2, 4) and self.split_k not in allowed_splits:
+            raise ValueError(f"split_k for {shape} exceeds the supported reduction range")
+        allowed_threads = range(32, 257, 32)
+        if (
+            self.waves_per_group_m < 1
+            or self.waves_per_group_n < 1
+            or self.threads not in allowed_threads
+        ):
+            raise ValueError("Unsupported wave32 workgroup size")
+        if (
+            bm % (16 * self.waves_per_group_m)
+            or bn % (16 * self.waves_per_group_n)
+            or bk % 16
+        ):
+            raise ValueError(
+                "Group tile and stage_k must contain whole WMMA tiles and K fragments"
+            )
+        if self.k_unroll not in (1, 2, 4, 8, 16):
+            raise ValueError("k_unroll must be 1, 2, 4, 8, or 16")
+        if self.lds_mode not in get_args(LDSMode):
+            raise ValueError(f"lds_mode must be one of {get_args(LDSMode)}")
+        if type(self.lds_buffers) is not int or self.lds_buffers not in (1, 2):
+            raise ValueError("lds_buffers must be 1 or 2")
+        if self.right_cache_modifier not in range(8):
+            raise ValueError("gfx11 cache modifiers must fit three bits")
+        if not self.left_in_registers:
+            chunks = bk // 8
+            if self.compute_threads % chunks or bm % (self.compute_threads // chunks):
+                raise ValueError(
+                    "A staging threads must cover whole rows of eight-BF16 chunks"
+                )
+        if not self.right_in_registers and (bn * bk // 8) % self.compute_threads:
+            raise ValueError("B staging threads must own complete eight-weight words")
+        if self.traversal_group_m < 1:
+            raise ValueError("traversal_group_m must be positive")
+        self._validate_variant(shape)
+        if self.lds_bytes > MAX_LDS_BYTES:
+            raise ValueError("LDS allocation exceeds the 64 KiB limit")
+        if type(self.split_m_tail) is not bool:
+            raise ValueError("split_m_tail must be a boolean")
+        if self.split_m_tail and _smaller_m_tail(self, m) is None:
+            raise ValueError("The schedule has no smaller aligned M tail")
+        return self
+
+
+def _m_tile_quantum(config):
+    quantum = 16 * config.waves_per_group_m
+    if not config.left_in_registers:
+        quantum = lcm(quantum, config.compute_threads // (config.stage_k // 8))
+    return quantum
+
+
+def _smaller_m_tail(config, m):
+    block_m = config.group_tile_m
+    remainder = m % block_m
+    if config.split_k != 1 or m <= block_m or remainder == 0:
+        return None
+    quantum = _m_tile_quantum(config)
+    smaller_tile = _ceildiv(remainder, quantum) * quantum
+    if smaller_tile >= config.group_tile_m:
+        return None
+    return m - remainder, replace(config, group_tile_m=smaller_tile, split_m_tail=False)
+
+
+def _ceildiv(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
 
 
 def _word_coordinates(word, tile_n):

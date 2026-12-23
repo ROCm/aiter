@@ -33,7 +33,7 @@ including gfx1100, require their own selector and kernel validation.
 It validates and caches the selected schedule. The first call can compile
 a kernel. Warm up the operation before capturing a graph.
 
-| Kernel family | Source under `gfx1151/` | Typical use |
+| Kernel family | Source under `kernel/` | Typical use |
 | --- | --- | --- |
 | Dot2 | `dot2.py` | Small-M decode with BF16 pairs and FP32 accumulation |
 | General | `general.py` | Narrow outputs, split-K reductions and cache-aware decode |
@@ -49,9 +49,22 @@ single BF16 store per output. No global reduction workspace is needed.
 
 Dot2 specializes on the exact row count in every `runtime_m` mode. The
 two WMMA kernels share a launcher in `gemm_mxfp4_w4a16.py`. Each launch
-passes one frozen `MXFP4W4A16Config` as a compile-time argument. The
-kernels share B loads, decoding, output stores and global split-K reduction
-in `common.py`.
+passes a frozen config as a compile-time argument. Each kernel defines its
+own config class. The gfx1151 selector in `selector/gfx1151.py` imports
+these classes and returns the selected kernel's config. The WMMA kernels
+share tile validation, B loads, decoding, output stores and global split-K
+reduction in `kernel/common.py`.
+
+Callers that supply an explicit schedule can import
+`Rdna3Mxfp4W4a16Dot2Config`, `Rdna3Mxfp4W4a16GeneralConfig` or
+`Rdna3Mxfp4W4a16PipelineConfig` from `aiter.ops.flydsl`. For example,
+
+```python
+from aiter.ops.flydsl import Rdna3Mxfp4W4a16PipelineConfig
+
+config = Rdna3Mxfp4W4a16PipelineConfig(stage_k=32, b_decode_mode="prefetch4")
+output = flydsl_gemm_mxfp4_w4a16(activations, prepared, config=config)
+```
 
 For explicit schedules, `b_decode_mode` chooses how to decode the weights.
 General supports `standard` and `shared` scale tables. Pipeline uses
@@ -62,7 +75,7 @@ storage and overlaps the next A fragment load with the current WMMA.
 `lds_buffers` selects one or two staging buffers. When phased B caching
 is enabled, one cache phase spans `k_unroll` stages.
 
-`split_k` sets the number of partitions. `split_k_mode` selects `global`
+`split_k` sets the number of partitions. General’s `split_k_mode` selects `global`
 for ordinary FP32 partials, `workgroup` for local reduction, `compact`
 for live row pairs at M ≤ 8, or `bypass` to keep the last arrival's partial
 in registers. Compact partials use General and allocate only the required
@@ -80,8 +93,7 @@ in two chunks to avoid register spills.
 For narrow outputs, workgroup split-K keeps reductions local. For short
 inputs, the number of output tiles per CU determines how much additional
 K parallelism to expose. Larger inputs use staged tiles and can split off a
-smaller final row tile. The launch derives its family and options directly
-from the config.
+smaller final row tile. The launcher uses the config class to choose the kernel.
 
 The `lds_mode` setting controls both staged operands. The default
 `padding` adds eight BF16 elements per row. `swizzle` also exchanges

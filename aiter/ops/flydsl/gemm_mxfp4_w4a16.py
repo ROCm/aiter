@@ -12,22 +12,36 @@ import torch
 
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
-from .gemm_mxfp4_w4a16_config import (
-    TARGET_ARCH,
-    MXFP4W4A16Config,
+from .kernels.gemm.mxfp4_w4a16.kernel.common import (
+    MX_BLOCK_K,
+    RUNTIME_M,
+    _row_extent,
     _smaller_m_tail,
-    select_mxfp4_w4a16_config,
-    validate_config,
 )
-from .kernels.gemm.mxfp4_w4a16.gfx1151.common import MX_BLOCK_K, RUNTIME_M, _row_extent
-from .kernels.gemm.mxfp4_w4a16.gfx1151.dot2 import _gemv_mxfp4_dot2
-from .kernels.gemm.mxfp4_w4a16.gfx1151.general import _matmul_general
-from .kernels.gemm.mxfp4_w4a16.gfx1151.pipeline import _matmul_pipeline
+from .kernels.gemm.mxfp4_w4a16.kernel.dot2 import (
+    Rdna3Mxfp4W4a16Dot2Config,
+    _gemv_mxfp4_dot2,
+)
+from .kernels.gemm.mxfp4_w4a16.kernel.general import (
+    Rdna3Mxfp4W4a16GeneralConfig,
+    _matmul_general,
+)
+from .kernels.gemm.mxfp4_w4a16.kernel.pipeline import (
+    Rdna3Mxfp4W4a16PipelineConfig,
+    _matmul_pipeline,
+)
+from .kernels.gemm.mxfp4_w4a16.selector import (
+    TARGET_ARCH,
+    Rdna3Mxfp4W4a16Config,
+    select_mxfp4_w4a16_config,
+)
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
-    "MXFP4W4A16Config",
     "PreparedMXFP4Weight",
+    "Rdna3Mxfp4W4a16Dot2Config",
+    "Rdna3Mxfp4W4a16GeneralConfig",
+    "Rdna3Mxfp4W4a16PipelineConfig",
     "flydsl_gemm_mxfp4_w4a16",
     "prepare_gemm_mxfp4_w4a16_weight",
 ]
@@ -144,8 +158,8 @@ def _launch_rows(m, n, k, config, mode):
 
 
 _WMMA_KERNELS = {
-    "general": _matmul_general,
-    "pipeline": _matmul_pipeline,
+    Rdna3Mxfp4W4a16GeneralConfig: _matmul_general,
+    Rdna3Mxfp4W4a16PipelineConfig: _matmul_pipeline,
 }
 
 
@@ -163,7 +177,7 @@ def _launch_wmma(
     config: fx.Constexpr,
     stream: fx.Stream,
 ):
-    kernel = _WMMA_KERNELS[config.family]
+    kernel = _WMMA_KERNELS[type(config)]
     rows = _row_extent(a, m)
     blocks_m = fx.ceildiv(rows, config.group_tile_m)
     blocks_n = fx.ceildiv(n, config.group_tile_n * config.wave_groups_n)
@@ -201,7 +215,7 @@ def flydsl_gemm_mxfp4_w4a16(
     prepared: PreparedMXFP4Weight,
     *,
     out: torch.Tensor | None = None,
-    config: MXFP4W4A16Config | None = None,
+    config: Rdna3Mxfp4W4a16Config | None = None,
     stream: torch.cuda.Stream | None = None,
     runtime_m: bool | Literal["tiles"] | None = None,
 ) -> torch.Tensor:
@@ -266,32 +280,14 @@ def flydsl_gemm_mxfp4_w4a16(
             config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
             if runtime_m is None:
                 runtime_m = "tiles"
-        elif isinstance(config, MXFP4W4A16Config):
-            validate_config(config, shape)
+        elif type(config) is Rdna3Mxfp4W4a16Dot2Config or type(config) in _WMMA_KERNELS:
+            config.validate(shape)
         else:
-            raise TypeError("config must be an MXFP4W4A16Config")
-
-        partials, counters = fx.Empty(), fx.Empty()
-        if config.split_k > 1 and config.split_k_mode != "workgroup":
-            if torch.cuda.is_current_stream_capturing():
-                # Graph-private scratch keeps replays independent of eager calls.
-                partials, counters = _allocate_workspace(a.device, shape, config)
-            else:
-                current = torch.cuda.current_stream(a.device)
-                partials, counters = _eager_workspace(a.device, current, shape, config)
+            raise TypeError("Expected a Dot2, General or Pipeline MXFP4 W4A16 config")
 
         # The validated tensors have fixed dtype, rank and layout for this key.
         launch_stream = current_stream_arg(a.device)
-        row_segments = ()
-        if config.split_m_tail:
-            main_rows, remainder = _smaller_m_tail(config, m)
-            row_segments = (
-                (0, main_rows, replace(config, split_m_tail=False), "main"),
-                (main_rows, m - main_rows, remainder, "m-tail"),
-            )
-        use_runtime_m = runtime_m and config.split_k_mode not in ("compact", "bypass")
-        row_mode = runtime_m if use_runtime_m else False
-        if config.family == "dot2":
+        if isinstance(config, Rdna3Mxfp4W4a16Dot2Config):
             # A scalar dword load would round an odd BF16 offset down.
             # Keep the vector buffer path for unaligned contiguous views.
             aligned = a.data_ptr() % 16 == 0
@@ -300,36 +296,55 @@ def flydsl_gemm_mxfp4_w4a16(
                 m, n, k, config, aligned, launch_stream,
                 specialization_key=(a.device, shape, config, aligned),
             )
-        elif row_segments:
-            for row_start, row_count, row_config, suffix in row_segments:
-                launch_m = _launch_rows(row_count, n, k, row_config, row_mode)
-                key_shape = (launch_m, n, k) if use_runtime_m else shape
+        else:
+            partials, counters = fx.Empty(), fx.Empty()
+            if config.split_k > 1 and config.split_k_mode != "workgroup":
+                if torch.cuda.is_current_stream_capturing():
+                    # Graph-private scratch keeps replays independent of eager calls.
+                    partials, counters = _allocate_workspace(a.device, shape, config)
+                else:
+                    current = torch.cuda.current_stream(a.device)
+                    partials, counters = _eager_workspace(a.device, current, shape, config)
+
+            row_segments = ()
+            if config.split_m_tail:
+                main_rows, remainder = _smaller_m_tail(config, m)
+                row_segments = (
+                    (0, main_rows, replace(config, split_m_tail=False), "main"),
+                    (main_rows, m - main_rows, remainder, "m-tail"),
+                )
+            use_runtime_m = runtime_m and config.split_k_mode not in ("compact", "bypass")
+            row_mode = runtime_m if use_runtime_m else False
+            if row_segments:
+                for row_start, row_count, row_config, suffix in row_segments:
+                    launch_m = _launch_rows(row_count, n, k, row_config, row_mode)
+                    key_shape = (launch_m, n, k) if use_runtime_m else shape
+                    _run_compiled(
+                        _launch_wmma,
+                        a[row_start : row_start + row_count],
+                        prepared.packed,
+                        prepared.scales,
+                        out[row_start : row_start + row_count],
+                        partials,
+                        counters,
+                        launch_m, n, k, row_config,
+                        launch_stream,
+                        specialization_key=(a.device, key_shape, row_config, suffix),
+                    )
+            else:
+                launch_m = _launch_rows(m, n, k, config, row_mode)
                 _run_compiled(
                     _launch_wmma,
-                    a[row_start : row_start + row_count],
+                    a,
                     prepared.packed,
                     prepared.scales,
-                    out[row_start : row_start + row_count],
+                    out,
                     partials,
                     counters,
-                    launch_m, n, k, row_config,
+                    launch_m, n, k, config,
                     launch_stream,
-                    specialization_key=(a.device, key_shape, row_config, suffix),
+                    specialization_key=(a.device, (launch_m, n, k), config),
                 )
-        else:
-            launch_m = _launch_rows(m, n, k, config, row_mode)
-            _run_compiled(
-                _launch_wmma,
-                a,
-                prepared.packed,
-                prepared.scales,
-                out,
-                partials,
-                counters,
-                launch_m, n, k, config,
-                launch_stream,
-                specialization_key=(a.device, (launch_m, n, k), config),
-            )
     if supplied_out:
         torch.autograd.graph.increment_version(out)
     return out

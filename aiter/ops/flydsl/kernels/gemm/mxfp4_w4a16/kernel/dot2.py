@@ -2,12 +2,50 @@
 
 """Small-M BF16 dot products on split-nibble, word-major MXFP4 weights."""
 
+from dataclasses import dataclass
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, buf_copy_store
 
-from .common import _decode_bf16_word, _register_bf16_tables
+from .common import _check_shape, _decode_bf16_word, _register_bf16_tables
+
+
+@dataclass(frozen=True)
+class Rdna3Mxfp4W4a16Dot2Config:
+    group_tile_m: int
+    group_tile_n: int
+    split_k: int
+    k_unroll: int = 1
+    right_cache_modifier: int = 0
+
+    @property
+    def lds_bytes(self):
+        return 4 * (self.split_k - 1) * self.group_tile_m * self.group_tile_n
+
+    def validate(self, shape):
+        _check_shape(shape)
+        m, n, k = shape
+        bm, bn = self.group_tile_m, self.group_tile_n
+        # Each lane consumes a complete 32-element block. The only LDS
+        # storage is (waves - 1) FP32 tiles, at most 15 * 8 * 32 * 4 bytes.
+        waves, unroll, cache = self.split_k, self.k_unroll, self.right_cache_modifier
+        if (
+            any(type(x) is not int for x in (bm, bn, waves, unroll, cache))
+            or bm != m
+            or m > 8
+            or bn not in (4, 8, 32)
+            or n % bn
+            or (bn < 32 and m * bn > 32)
+            or not 2 <= waves <= 16
+            or k % (32 * waves * (32 // bn))
+            or unroll not in (1, 2, 4)
+            or cache not in (0, 2, 6)
+            or (cache == 6 and (bn != 32 or unroll != 1))
+        ):
+            raise ValueError("dot2 needs exact small M, whole column tiles and equal K partitions")
+        return self
 
 
 def _buffer(tensor, elements, width=1):

@@ -12,6 +12,9 @@ pytest.importorskip("flydsl")
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.flydsl import (
     PreparedMXFP4Weight,
+    Rdna3Mxfp4W4a16Dot2Config,
+    Rdna3Mxfp4W4a16GeneralConfig,
+    Rdna3Mxfp4W4a16PipelineConfig,
     flydsl_gemm_mxfp4_w4a16,
     prepare_gemm_mxfp4_w4a16_weight,
 )
@@ -20,13 +23,9 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
     RUNTIME_M,
     _allocate_workspace,
     _launch_wmma,
-)
-from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
-    MXFP4W4A16Config,
     select_mxfp4_w4a16_config,
-    validate_config,
 )
-from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.gfx1151.selector import _heuristic_config
+from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.selector.gfx1151 import _heuristic_config
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 _GFX1151 = pytest.mark.skipif(
@@ -69,7 +68,7 @@ def test_gfx1100_cannot_launch_gfx1151_kernels(monkeypatch):
 def test_shape_selector(n, k):
     for m in _ROWS:
         config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-        validate_config(config, (m, n, k))
+        config.validate((m, n, k))
         select_mxfp4_w4a16_config.cache_clear()
         assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) == config
 
@@ -130,10 +129,22 @@ def test_tiny_split_k_workspace(m, stored_rows):
     # K is aligned to a scale block but does not divide evenly across dot2 waves.
     shape = (m, 5120, 1056)
     cfg = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
-    assert cfg.family == "general" and cfg.b_decode_mode == "shared"
+    assert isinstance(cfg, Rdna3Mxfp4W4a16GeneralConfig) and cfg.b_decode_mode == "shared"
     assert cfg.split_k_mode == "compact"
     partials, _ = _allocate_workspace("cpu", shape, cfg)
     assert partials.numel() == stored_rows * shape[1] * cfg.split_k
+
+
+def test_wmma_config_options_are_kernel_specific():
+    with pytest.raises(TypeError):
+        Rdna3Mxfp4W4a16GeneralConfig(wmma_a_pipeline=True)
+    with pytest.raises(TypeError):
+        Rdna3Mxfp4W4a16PipelineConfig(split_k_mode="compact")
+    shape = (64, 128, 256)
+    with pytest.raises(ValueError, match="decode"):
+        Rdna3Mxfp4W4a16GeneralConfig(b_decode_mode="prefetch2").validate(shape)
+    with pytest.raises(ValueError, match="prefetch"):
+        Rdna3Mxfp4W4a16PipelineConfig(b_decode_mode="shared").validate(shape)
 
 
 def test_prefill_k_partitions():
@@ -143,9 +154,12 @@ def test_prefill_k_partitions():
     for k, hot_stages in [(17408, 0), (17440, 1)]:
         cfg = select_mxfp4_w4a16_config("gfx1151", 64, 5120, k, 40)
         assert cfg.right_cache_hot_stages == hot_stages
-    for k, stagger in [(6144, True), (17408, True), (17440, False)]:
+    for k in (6144, 17408):
         cfg = select_mxfp4_w4a16_config("gfx1151", 128, 5120, k, 40)
-        assert cfg.fence_stage_loads == stagger
+        assert isinstance(cfg, Rdna3Mxfp4W4a16GeneralConfig)
+        assert cfg.fence_stage_loads
+    cfg = select_mxfp4_w4a16_config("gfx1151", 128, 5120, 17440, 40)
+    assert isinstance(cfg, Rdna3Mxfp4W4a16PipelineConfig)
     assert select_mxfp4_w4a16_config("gfx1151", 80, 5120, 16384, 40).split_k == 1
 
 
@@ -172,22 +186,24 @@ def test_prefill_tail_selection():
 )
 def test_dot2_schedule(m, n, k, columns, waves):
     cfg = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-    assert cfg.family == "dot2"
+    assert isinstance(cfg, Rdna3Mxfp4W4a16Dot2Config)
     assert (cfg.group_tile_m, cfg.group_tile_n) == (m, columns)
-    assert cfg.split_k_mode == "workgroup" and cfg.split_k == waves
+    assert cfg.split_k == waves
     assert cfg.lds_bytes == (waves - 1) * m * columns * 4
     for shape in [(m + 1, n, k), (m, n - 1, k), (m, n, k - 32)]:
         with pytest.raises(ValueError, match="dot2"):
-            validate_config(cfg, shape)
-    for override in ({"split_k": 1}, {"left_in_registers": False}, {"b_decode_mode": "prefetch4"}):
-        with pytest.raises(ValueError, match="dot2"):
-            validate_config(replace(cfg, **override), (m, n, k))
+            cfg.validate(shape)
+    with pytest.raises(ValueError, match="dot2"):
+        replace(cfg, split_k=1).validate((m, n, k))
+    for override in ({"left_in_registers": False}, {"b_decode_mode": "prefetch4"}):
+        with pytest.raises(TypeError):
+            replace(cfg, **override)
 
 
 def test_dot2_boundaries():
     for shape in [(9, 96, 5120), (9, 5120, 6144), (1, 96, 5152), (1, 5120, 6176),
                   (1, 5120, 17408), (2, 14336, 5120), (4, 16384, 5120), (8, 34816, 5120)]:
-        assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).family != "dot2"
+        assert not isinstance(select_mxfp4_w4a16_config("gfx1151", *shape, 40), Rdna3Mxfp4W4a16Dot2Config)
 
 
 def test_narrow_workgroup_split_limits():
@@ -199,7 +215,7 @@ def test_narrow_workgroup_split_limits():
         assert select_mxfp4_w4a16_config("gfx1151", *other, 40).split_k == 8
     for override in ({"split_k": 17}, {"group_tile_m": 32}, {"right_in_registers": False}):
         with pytest.raises(ValueError, match="Workgroup split-K"):
-            validate_config(replace(cfg, **override), shape)
+            replace(cfg, **override).validate(shape)
 
 
 def test_narrow_register_tiles():
@@ -222,7 +238,7 @@ def test_deep_k_split_depends_on_grid_coverage():
 def test_xor_operand_storage(operand, expected):
     shape = (192, 14336, 5120)
     cfg = replace(select_mxfp4_w4a16_config("gfx1151", *shape, 40), lds_mode=f"xor_{operand}")
-    assert validate_config(cfg, shape).lds_bytes == 2 * expected
+    assert cfg.validate(shape).lds_bytes == 2 * expected
     for side, rows in (("a", 192), ("b", 128)):
         layout = cfg.lds_rows(rows, side)
         if side == operand:
@@ -231,7 +247,7 @@ def test_xor_operand_storage(operand, expected):
             assert layout == ((2, 2, 2, rows // 8), (288, 144, 72, 576), 72)
     for override in ({"stage_k": 32}, {"lds_buffers": 2}, {"wmma_a_pipeline": True}):
         with pytest.raises(ValueError, match="XOR"):
-            validate_config(replace(cfg, **override), shape)
+            replace(cfg, **override).validate(shape)
 
 
 @pytest.mark.parametrize(
@@ -255,13 +271,13 @@ def test_unknown_projection_uses_heuristic():
      ((80, 16384, 5120), 32, 16, 1, 1)],
 )
 def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n, split):
-    config = MXFP4W4A16Config(
+    config = Rdna3Mxfp4W4a16GeneralConfig(
         group_tile_n=tile_n, stage_k=stage_k, waves_per_group_n=1, wave_groups_n=groups_n,
         split_k=split, k_unroll=2, b_decode_mode="shared",
     )
-    validate_config(config, shape)
+    config.validate(shape)
     with pytest.raises(ValueError, match="shared B scale table"):
-        validate_config(replace(config, k_unroll=1), shape)
+        replace(config, k_unroll=1).validate(shape)
 
 
 def test_prepare_odd_n():
@@ -376,10 +392,10 @@ def test_one_prepared_weight_across_families():
     assert prepared.scales.shape == (k // 32, n)
     families = set()
     for m in (1, 16, 112, 144):
-        families.add(select_mxfp4_w4a16_config("gfx1151", m, n, k, 40).family)
+        families.add(type(select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)))
         actual = flydsl_gemm_mxfp4_w4a16(a[:m], prepared)
         torch.testing.assert_close(actual, reference[:m], rtol=0.016, atol=0.03125)
-    assert families == {"dot2", "general", "pipeline"}
+    assert families == {Rdna3Mxfp4W4a16Dot2Config, Rdna3Mxfp4W4a16GeneralConfig, Rdna3Mxfp4W4a16PipelineConfig}
 
 
 @_GFX1151
@@ -390,7 +406,7 @@ def test_one_prepared_weight_across_families():
 def test_dot2_offset_views_and_graphs(shape):
     m, n, k = shape
     a, prepared, reference = _inputs(*shape)
-    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40).family == "dot2"
+    assert isinstance(select_mxfp4_w4a16_config("gfx1151", *shape, 40), Rdna3Mxfp4W4a16Dot2Config)
     unaligned = a.new_empty(m * k + 1)[1:].view_as(a)
     unaligned.copy_(a)
     graphs = []
@@ -463,18 +479,18 @@ def test_split_k_graph_replays(k, lds_buffers):
 
 @_GFX1151
 @pytest.mark.parametrize(
-    "k,schedule",
+    "k,config_cls,schedule",
     [
-        (384, {"stage_k": 64, "traversal_group_m": 3}),
-        (384, {"stage_k": 32, "b_decode_mode": "prefetch4"}),
-        (416, {"stage_k": 64, "traversal_group_m": 3, "b_decode_mode": "prefetch2"}),
+        (384, Rdna3Mxfp4W4a16GeneralConfig, {"stage_k": 64, "traversal_group_m": 3}),
+        (384, Rdna3Mxfp4W4a16PipelineConfig, {"stage_k": 32, "b_decode_mode": "prefetch4"}),
+        (416, Rdna3Mxfp4W4a16PipelineConfig, {"stage_k": 64, "traversal_group_m": 3, "b_decode_mode": "prefetch2"}),
     ],
 )
 @pytest.mark.parametrize("row_mode", (True, "tiles"))
-def test_runtime_m_graph_replays(k, schedule, row_mode):
+def test_runtime_m_graph_replays(k, config_cls, schedule, row_mode):
     n = 95
     a, prepared, reference = _inputs(97, n, k)
-    cfg = MXFP4W4A16Config(
+    cfg = config_cls(
         group_tile_m=16, group_tile_n=32, waves_per_group_n=1,
         split_k=3, k_unroll=2, left_in_registers=False, **schedule,
     )
@@ -504,11 +520,12 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
 
 @_GFX1151
 @pytest.mark.parametrize(
-    "shape,schedule",
+    "shape,config_cls,schedule",
     [
         *[
             (
                 (173, 157, 608),
+                Rdna3Mxfp4W4a16PipelineConfig,
                 {
                     "stage_k": 64,
                     "group_tile_m": 128,
@@ -522,9 +539,10 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
             )
             for lds_mode in ("xor_a", "xor_b")
         ],
-        ((37, 93, 288), {"split_k": 4, "split_k_mode": "bypass"}),
+        ((37, 93, 288), Rdna3Mxfp4W4a16GeneralConfig, {"split_k": 4, "split_k_mode": "bypass"}),
         (
             (517, 127, 5120),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {
                 "stage_k": 64,
                 "split_k": 4,
@@ -532,9 +550,10 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
                 "split_k_mode": "bypass",
             },
         ),
-        ((3, 127, 192), {"b_decode_mode": "shared", "split_k_mode": "compact"}),
+        ((3, 127, 192), Rdna3Mxfp4W4a16GeneralConfig, {"b_decode_mode": "shared", "split_k_mode": "compact"}),
         (
             (5, 191, 320),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {
                 "stage_k": 16,
                 "group_tile_n": 64,
@@ -542,23 +561,27 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
                 "split_k_mode": "compact",
             },
         ),
-        ((1, 155, 224), {"wave_groups_n": 2, "split_k_mode": "compact"}),
+        ((1, 155, 224), Rdna3Mxfp4W4a16GeneralConfig, {"wave_groups_n": 2, "split_k_mode": "compact"}),
         (
             (4, 67, 288),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_n": 16, "wave_groups_n": 2, "split_k": 3, "split_k_mode": "compact",
              "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (8, 111, 352),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_n": 16, "wave_groups_n": 4, "split_k": 5, "split_k_mode": "compact",
              "left_in_registers": False, "right_in_registers": True},
         ),
         (
             (7, 273, 320),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"wave_groups_n": 4, "b_decode_mode": "shared", "split_k_mode": "compact"},
         ),
         (
             (129, 77, 320),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {
                 "group_tile_m": 64,
                 "waves_per_group_n": 2,
@@ -567,46 +590,53 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
                 "split_m_tail": True,
             },
         ),
-        ((5, 29, 288), {"split_k": 9}),
-        ((97, 155, 352), {"fence_stage_loads": True}),
-        ((97, 155, 352), {"stage_k": 64, "fence_stage_loads": True}),
-        ((65, 131, 160), {"column_shift_per_row": 2, "traversal_group_m": 2}),
-        ((95, 163, 192), {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
+        ((5, 29, 288), Rdna3Mxfp4W4a16GeneralConfig, {"split_k": 9}),
+        ((97, 155, 352), Rdna3Mxfp4W4a16GeneralConfig, {"fence_stage_loads": True}),
+        ((97, 155, 352), Rdna3Mxfp4W4a16GeneralConfig, {"stage_k": 64, "fence_stage_loads": True}),
+        ((65, 131, 160), Rdna3Mxfp4W4a16GeneralConfig, {"column_shift_per_row": 2, "traversal_group_m": 2}),
+        ((95, 163, 192), Rdna3Mxfp4W4a16GeneralConfig, {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
         (
             (97, 109, 288),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_m": 48, "group_tile_n": 96, "waves_per_group_n": 3,
              "left_in_registers": False, "split_k": 3, "fence_stage_loads": True},
         ),
         (
             (193, 147, 320),
+            Rdna3Mxfp4W4a16PipelineConfig,
             {"group_tile_m": 96, "group_tile_n": 96, "waves_per_group_m": 3, "waves_per_group_n": 2,
              "left_in_registers": False, "b_decode_mode": "prefetch2",
              "traversal_group_m": 2, "lds_buffers": 2},
         ),
         (
             (83, 109, 160),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_m": 80, "group_tile_n": 80, "waves_per_group_n": 5,
              "left_in_registers": False, "lds_buffers": 2, "column_shift_per_row": 1},
         ),
         (
             (113, 139, 256),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_m": 112, "group_tile_n": 112, "waves_per_group_m": 7,
              "left_in_registers": False, "split_k": 3},
         ),
         (
             (121, 157, 320),
+            Rdna3Mxfp4W4a16GeneralConfig,
             {"group_tile_m": 128, "group_tile_n": 64, "waves_per_group_m": 2,
              "b_decode_mode": "shared", "hoist_b_scale_guard": True, "fence_stage_loads": True},
         ),
         (
             (109, 151, 352),
+            Rdna3Mxfp4W4a16PipelineConfig,
             {"group_tile_m": 112, "group_tile_n": 64, "waves_per_group_n": 2,
              "left_in_registers": False, "b_decode_mode": "prefetch4"},
         ),
-        ((17, 67, 96), {"b_decode_mode": "prefetch2"}),
-        ((13, 273, 128), {"b_decode_mode": "prefetch4", "lds_buffers": 2}),
+        ((17, 67, 96), Rdna3Mxfp4W4a16PipelineConfig, {"b_decode_mode": "prefetch2"}),
+        ((13, 273, 128), Rdna3Mxfp4W4a16PipelineConfig, {"b_decode_mode": "prefetch4", "lds_buffers": 2}),
         (
             (67, 155, 224),
+            Rdna3Mxfp4W4a16PipelineConfig,
             {
                 "group_tile_n": 128,
                 "waves_per_group_n": 4,
@@ -615,9 +645,9 @@ def test_runtime_m_graph_replays(k, schedule, row_mode):
         ),
     ],
 )
-def test_wmma_schedule_graph_replays(shape, schedule):
+def test_wmma_schedule_graph_replays(shape, config_cls, schedule):
     a, prepared, reference = _inputs(*shape)
-    config = MXFP4W4A16Config(
+    config = config_cls(
         k_unroll=2,
         **({"stage_k": 32, "group_tile_n": 32, "waves_per_group_n": 1, "split_k": 2} | schedule),
     )
@@ -699,8 +729,8 @@ def test_selected_kernel_families():
     for n, k in _QWEN_PROJECTIONS:
         for m in _ROWS:
             config = select_mxfp4_w4a16_config("gfx1151", m, n, k, 40)
-            seen.add(config.family)
-    assert seen == set(_WMMA_KERNELS) | {"dot2"}
+            seen.add(type(config))
+    assert seen == set(_WMMA_KERNELS) | {Rdna3Mxfp4W4a16Dot2Config}
 
 
 @_GFX1151
