@@ -405,7 +405,7 @@ def test_windows_library_names_search_the_rocm_home(monkeypatch, tmp_path):
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "amdhip64_7.dll").touch()
     rocm_home = SimpleNamespace(_find_rocm_home=lambda: str(tmp_path))
-    monkeypatch.setitem(sys.modules, "cpp_extension", rocm_home)
+    monkeypatch.setitem(sys.modules, "rocm_tools", rocm_home)
     assert hip_runtime._library_names() == (
         str(tmp_path / "bin" / "amdhip64_7.dll"),
         "amdhip64.dll",
