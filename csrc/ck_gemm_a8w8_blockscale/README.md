@@ -36,8 +36,13 @@ For batch-invariant execution on gfx942, pass the flag on the call itself:
 y = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, deterministic=True)
 ```
 
-For plain FP8 weights, FP32 128x128 weight scales and BF16 output, this
-bypasses providers and uses CK with `splitK=0`. Two projections select
+This mode requires gfx942, plain weights, FP32 scales with 128x128 weight
+blocks, BF16 output and no `split_k` override. Unsupported configurations
+raise `NotImplementedError`. Both matrices must use `torch.float8_e4m3fnuz`
+or `uint8` views of native FNUZ bytes. Other dtypes raise `TypeError`.
+The op packs strided scales and matrices with non-unit inner strides.
+
+This bypasses providers and uses CK with `splitK=0`. Two projections select
 their kernels independently of the tuning tables: the 16x64x256 tile switches
 to 32x64x256 above M=144 for (N,K)=(2048,3072) and above M=64 for
 (5120,2048). Both use 16x16 MFMA and the same K order. Other projections

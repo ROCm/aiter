@@ -166,17 +166,16 @@ def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
 
 
 @pytest.mark.parametrize(
-    "gfx,deterministic,decode,expected",
+    "deterministic,decode,expected",
     [
-        ("gfx942", False, "ck", (2048, "prefill", 2)),
-        ("gfx950", True, "ck", (2048, "prefill", 2)),
-        ("gfx942", True, "ck", (1, "decode", 0)),
-        ("gfx942", True, "triton", (1, "", 0)),
-        ("gfx942", True, None, (1, "", 0)),
+        (False, "ck", (2048, "prefill", 2)),
+        (True, "ck", (1, "decode", 0)),
+        (True, "triton", (1, "", 0)),
+        (True, None, (1, "", 0)),
     ],
 )
 def test_blockscale_batch_invariant_dispatch(
-    monkeypatch, gfx, deterministic, decode, expected
+    monkeypatch, deterministic, decode, expected
 ):
     calls = []
 
@@ -192,15 +191,82 @@ def test_blockscale_batch_invariant_dispatch(
         calls.extend((kernelName, splitK))
         return out
 
-    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", config)
     monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
-    x = torch.empty((2048, 128), dtype=torch.float8_e4m3fn)
+    x = torch.empty((2048, 128), dtype=torch.float8_e4m3fnuz)
     w = torch.empty((128, 128), dtype=x.dtype)
     gemm_op_a8w8.gemm_a8w8_blockscale(
         x, w, torch.empty(2048, 1), torch.empty(1, 1), deterministic=deterministic
     )
     assert tuple(calls) == expected
+
+
+@pytest.mark.parametrize(
+    "gfx,kwargs,group32_scales",
+    [
+        ("gfx950", {}, False),
+        ("gfx942", {"dtype": torch.float16}, False),
+        ("gfx942", {"isBpreshuffled": True}, False),
+        ("gfx942", {}, True),
+        ("gfx942", {"isBpreshuffled": True}, True),
+        ("gfx942", {"split_k": 2}, False),
+    ],
+)
+def test_batch_invariant_rejects_unsupported(monkeypatch, gfx, kwargs, group32_scales):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: gfx)
+    x = torch.empty((16, 128), dtype=torch.float8_e4m3fnuz)
+    w = torch.empty((128, 128), dtype=x.dtype)
+    if group32_scales:
+        xs = torch.empty((16, 4), dtype=torch.uint8)
+        ws = torch.empty((4, 4), dtype=torch.uint8)
+    else:
+        xs, ws = torch.empty(16, 1), torch.empty(1, 1)
+    with pytest.raises(NotImplementedError, match="deterministic=True"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, deterministic=True, **kwargs)
+
+
+@pytest.mark.parametrize("operand", ["XQ", "WQ"])
+@pytest.mark.parametrize(
+    "bad_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.float16]
+)
+def test_batch_invariant_rejects_wrong_encoding(monkeypatch, operand, bad_dtype):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    native = torch.float8_e4m3fnuz
+    x = torch.empty((4, 128), dtype=bad_dtype if operand == "XQ" else native)
+    w = torch.empty((128, 128), dtype=bad_dtype if operand == "WQ" else native)
+    with pytest.raises(TypeError, match=operand):
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(4, 1), torch.empty(1, 1), deterministic=True
+        )
+
+
+@pytest.mark.parametrize("raw_x,raw_w", [(True, False), (False, True), (True, True)])
+def test_batch_invariant_ck_layouts(monkeypatch, raw_x, raw_w):
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", lambda *args: None)
+    native = torch.float8_e4m3fnuz
+    x = torch.arange(4 * 512, dtype=torch.uint8).reshape(4, 512)[:, ::2]
+    w = torch.full((256, 272), 0x38, dtype=torch.uint8)[:, :256]
+    xs = torch.arange(16, dtype=torch.float32).view(4, 4)[:, ::2]
+    ws = torch.arange(4, dtype=torch.float32).view(2, 2).T
+
+    def ck(a, b, a_scale, b_scale, out, **kwargs):
+        assert a.dtype == b.dtype == native
+        assert a.stride(-1) == 1 and torch.equal(a.view(torch.uint8), x)
+        assert b.data_ptr() == w.data_ptr() and b.stride() == w.stride()
+        assert a_scale.is_contiguous() and torch.equal(a_scale, xs)
+        assert b_scale.is_contiguous() and torch.equal(b_scale, ws)
+        return out
+
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    gemm_op_a8w8.gemm_a8w8_blockscale(
+        x if raw_x else x.view(native),
+        w if raw_w else w.view(native),
+        xs,
+        ws,
+        deterministic=True,
+    )
 
 
 @pytest.mark.parametrize("n,k,threshold", [(2048, 3072, 144), (5120, 2048, 64)])

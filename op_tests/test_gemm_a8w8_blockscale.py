@@ -445,6 +445,21 @@ def test_blockscale_batch_invariance(n, k):
             run(m).view(torch.int16), full[:m].view(torch.int16)
         ), f"batch-dependent output: M={m} vs {max_m}, N={n}, K={k}"
 
+    # Keep the same values but give CK non-unit inner strides on both
+    # matrices and scales. The raw weight bytes still encode native FNUZ.
+    def strided(t):
+        buf = torch.empty((*t.shape, 2), device=t.device, dtype=t.dtype)
+        return buf[..., 0].copy_(t)
+
+    actual = aiter.gemm_a8w8_blockscale(
+        strided(x),
+        strided(weight.view(torch.uint8)),
+        strided(xs),
+        strided(ws),
+        deterministic=True,
+    )
+    assert torch.equal(actual.view(torch.int16), full.view(torch.int16))
+
     # Compare to an independent FP64 reference, without first rounding to BF16.
     x64 = x.float().double() * xs.double().repeat_interleave(128, 1)
     w64 = weight.float().double() * ws.double().repeat_interleave(

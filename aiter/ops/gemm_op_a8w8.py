@@ -1987,6 +1987,19 @@ def _batch_invariant_ck_kernel(m: int, n: int, k: int) -> str:
     return decode["kernelName"]
 
 
+def _batch_invariant_ck_operand(tensor: Tensor, name: str) -> Tensor:
+    # CK interprets both pointers as native gfx942 FP8, regardless of dtype.
+    if tensor.dtype == torch.uint8:
+        tensor = tensor.view(torch.float8_e4m3fnuz)
+    elif tensor.dtype != torch.float8_e4m3fnuz:
+        raise TypeError(
+            f"deterministic blockscale requires {name} to be torch.float8_e4m3fnuz "
+            f"or a uint8 view of that encoding, got {tensor.dtype}"
+        )
+    # CK takes a leading stride for each matrix, so padded rows need no copy.
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -2005,6 +2018,22 @@ def _gemm_a8w8_blockscale_native(
     calls this one, so that its dry run reaches the FlyDSL kernels of the
     tuned rows, as the bpreshuffle replay names ``out=``.
     """
+    if deterministic:
+        if (
+            isBpreshuffled
+            or dtype != dtypes.bf16
+            or x_scale.dtype != dtypes.fp32
+            or w_scale.dtype != dtypes.fp32
+            or split_k is not None
+            or get_gfx() != "gfx942"
+        ):
+            raise NotImplementedError(
+                "deterministic=True requires gfx942, unshuffled weights, FP32 "
+                "128x128 block scales, BF16 output and no split_k override"
+            )
+        XQ = _batch_invariant_ck_operand(XQ, "XQ")
+        WQ = _batch_invariant_ck_operand(WQ, "WQ")
+
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
     assert (
@@ -2049,18 +2078,14 @@ def _gemm_a8w8_blockscale_native(
         else:
             assert 0, "asm kernel only support B preshuffle and m >= 16"
 
-    if (
-        deterministic
-        and not is_group32
-        and dtype == dtypes.bf16
-        and get_gfx() == "gfx942"
-    ):
+    if deterministic:
         # Changing the K partition or MFMA shape with M can change a row's bits.
+        # Unlike the matrices, CK reads both scale arrays without strides.
         return gemm_a8w8_blockscale_ck(
             XQ,
             WQ,
-            x_scale,
-            w_scale,
+            x_scale.contiguous(),
+            w_scale.contiguous(),
             torch.empty((m, n), dtype=dtype, device=XQ.device),
             splitK=0,
             kernelName=_batch_invariant_ck_kernel(m, n, k),
@@ -2171,16 +2196,19 @@ def gemm_a8w8_blockscale(
     queried through get_CKGEMM_config before choosing a fallback. A split-K CK
     or CK-Tile row runs without split-K for output other than BF16. Group32
     currently supports libtype="triton", also its default on a config miss.
-    On gfx942, ``deterministic=True`` requests batch-invariant execution for
-    plain BF16-output 128x128 GEMMs. It keeps K unsplit and only varies the
-    workgroup tile within a validated CK family. This is independent of
-    PyTorch's global deterministic setting.
     Triton tile and split-K parameters come from its own tuning tables.
     For native group32 operands, split_k optionally overrides the positive
     partition count without changing configured backend selection.
     Group32 with isBpreshuffled (weights shuffled (16, 16)) goes to
     gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
     AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
+
+    ``deterministic=True`` requests batch-invariant execution on gfx942 with
+    plain weights, FP32 128x128 scales, BF16 output and no split_k override.
+    Other configurations raise NotImplementedError. XQ and WQ must each use
+    torch.float8_e4m3fnuz or uint8 containing the same raw bytes. CK keeps K
+    unsplit and only varies the workgroup tile within a validated family,
+    independently of PyTorch's global deterministic setting.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
