@@ -904,10 +904,43 @@ def test_bf16_rejects_unsupported(monkeypatch):
         "per-expert bias",
         bias1=torch.zeros((E, 2 * inter_dim), dtype=torch.float32, device="cuda"),
     )
+    with pytest.raises(ValueError, match=r"shapes: hidden_states \(8, 128\)"):
+        call(inp=p["inp"][:, :128].contiguous())
     q = _bf16_problem(8, 192, inter_dim, E, 2)
     rejects("hidden size 192", inp=q["inp"], w1=q["w1"], w2=q["w2"])
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     rejects("gfx942 only")
+
+
+def test_bf16_shape_check():
+    """Tensors whose shapes disagree are refused, without a GPU: the kernels take
+    raw addresses and would read past the smaller one."""
+    M, model_dim, inter_dim, E, topk = 4, 256, 128, 3, 2
+    shapes = {
+        "hidden_states": (M, model_dim),
+        "w1": (E, 2 * inter_dim, model_dim),
+        "w2": (E, model_dim, inter_dim),
+        "topk_ids": (M, topk),
+        "topk_weight": (M, topk),
+    }
+
+    def check(**changed):
+        tensors = {k: torch.empty(v) for k, v in {**shapes, **changed}.items()}
+        fused_moe_module._check_deterministic_bf16_shapes(
+            **tensors, model_dim=model_dim, inter_dim=inter_dim
+        )
+
+    check()
+    for name, shape in (
+        ("hidden_states", (M, model_dim // 2)),
+        ("hidden_states", (M - 1, model_dim)),
+        ("w1", (E, 2 * inter_dim, model_dim // 2)),
+        ("w2", (E - 1, model_dim, inter_dim)),
+        ("topk_weight", (M, topk - 1)),
+        ("topk_weight", (M - 1, topk)),
+    ):
+        with pytest.raises(ValueError, match=rf"shapes: {name} \({shape[0]}, "):
+            check(**{name: shape})
 
 
 def test_bf16_guard_limits(monkeypatch):

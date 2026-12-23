@@ -1383,6 +1383,9 @@ def _fused_moe_impl(
             intermediate_pad=intermediate_pad,
             has_bias=bias1 is not None or bias2 is not None,
         )
+        _check_deterministic_bf16_shapes(
+            hidden_states, w1, w2, topk_ids, topk_weight, model_dim, inter_dim
+        )
         q_dtype_a = dtypes.bf16
     elif deterministic:
         # The default picks the activation dtype by token count (bf16, then fp4
@@ -3776,6 +3779,26 @@ def _check_deterministic_bf16_supported(
             "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
         )
     activation_clamp(activation, swiglu_limit)
+
+
+def _check_deterministic_bf16_shapes(
+    hidden_states, w1, w2, topk_ids, topk_weight, model_dim, inter_dim
+):
+    """Raise ValueError for tensors whose shapes disagree: the kernels take raw
+    addresses and would read past the smaller one."""
+    experts = w1.shape[0]
+    wrong = [
+        f"{name} {tuple(t.shape)} (expected {want})"
+        for name, t, want in (
+            ("hidden_states", hidden_states, (topk_ids.shape[0], model_dim)),
+            ("w1", w1, (experts, 2 * inter_dim, model_dim)),
+            ("w2", w2, (experts, model_dim, inter_dim)),
+            ("topk_weight", topk_weight, tuple(topk_ids.shape)),
+        )
+        if t.shape != want
+    ]
+    if wrong:
+        raise ValueError("fused_moe(deterministic=True) shapes: " + "; ".join(wrong))
 
 
 def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
