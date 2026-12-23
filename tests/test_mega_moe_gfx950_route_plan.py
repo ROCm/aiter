@@ -2997,53 +2997,22 @@ def test_norm_reaches_the_large_input_route(monkeypatch):
     assert "post_norm" not in large.forward.calls[1][1]
 
 
-# The large-input knobs that schedule a hot expert's rows (_tune_ep8_h7168_large): GEMM1 claims by XCD and n-tile
-# (xcd_n / xcd_n2) on dedup rows sent in the order their destination consumes them (ordered_rows), the skew gate
-# (skew_gate, big_tokens), plan spreading, histogram wave groups, GEMM1 tail folds and the early GEMM2 CTAs' XCD
-# schedule. Without them a hot expert's m-tiles fill only when the dispatch is nearly over: EP8 V4-Pro A4W4 took
-# 1.7-2.2x the A8W4 time on Zipf routes until its large-input route took the A8W4 tune.
-_HOT_EXPERT_LARGE_KNOBS = {
-    "gemm1_knobs": (
-        "xcd_n",
-        "xcd_n2",
-        "ordered_rows",
-        "skew_gate",
-        "plan_spread",
-        "hist_wave_groups",
-        "fold_tail",
-        "short_tail_rows",
-        "dedup_rows",
-    ),
-    "gemm2_knobs": ("early_p_base", "early_xcd", "xcd_chunk", "m_group"),
-}
-# EP8 hidden-7168-tune layouts whose A4W4 large-input route keeps the A8W4 hot-expert schedule (V4-Pro, and V4-Pro
-# with EPLB r32 / r64, which takes its tune).
-_HOT_EXPERT_LAYOUTS = {
-    "v4_pro_ep8": _ROUTED_LAYOUTS["v4_pro_ep8"],
-    **{
-        f"v4_pro_ep8_r{r}": dict(
-            _ROUTED_LAYOUTS["v4_pro_ep8"], experts_per_rank=(384 + r) // 8
-        )
-        for r in (32, 64)
-    },
-}
+def test_v4_pro_a4w4_takes_the_a8w4_tune():
+    """EP8 V4-Pro A4W4 runs its A8W4 configs, the large-input ones with _with_v4_pro_a4w4_large on top."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
-
-@pytest.mark.parametrize("layout", sorted(_HOT_EXPERT_LAYOUTS))
-def test_a4w4_large_m_keeps_the_a8w4_hot_expert_schedule(layout):
-    """An A4W4 large-input config schedules a hot expert as its layout's A8W4 config does, at every capacity and
-    bucket, and that schedule is on (xcd_n with ordered_rows and the skew gate)."""
-    shape = _HOT_EXPERT_LAYOUTS[layout]
-    for mtpr in LARGE_M_MTPRS:
-        if not large_m_layout_mtpr(mtpr, **shape):
-            continue
-        for bucket in large_m_buckets(mtpr):
-            a8 = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
-            a4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
-            assert a8.gemm1_knobs.xcd_n and a8.gemm1_knobs.ordered_rows
-            assert a8.gemm1_knobs.skew_gate, (mtpr, bucket)
-            for group, names in _HOT_EXPERT_LARGE_KNOBS.items():
-                for name in names:
-                    assert getattr(getattr(a4, group), name) == getattr(
-                        getattr(a8, group), name
-                    ), (mtpr, bucket, group, name)
+    shape = _ROUTED_LAYOUTS["v4_pro_ep8"]
+    for mtpr in (256, 512, *LARGE_M_MTPRS):
+        large = mtpr in LARGE_M_MTPRS
+        assert large_m_layout_mtpr(mtpr, **shape) == large
+        for bucket in (
+            large_m_buckets(mtpr)
+            if large
+            else [b for b in FUSED_TOKEN_BUCKETS if b <= mtpr]
+        ):
+            expected = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            if large:
+                expected = cfg._with_v4_pro_a4w4_large(expected, bucket)
+            assert (
+                select_fused_config(bucket, mtpr, quant="a4w4", **shape) == expected
+            ), (mtpr, bucket)

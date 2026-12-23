@@ -3742,7 +3742,7 @@ def compile_mega_moe_large_m(
         # ordered-send choice below big_tokens (the plan keeps big_tokens alone).
         _got = tuple(_g2.get("gate_order_tokens", (0, 0))) if SH else (0, 0)
         GATE_ORDER_TOKENS = (int(_got[0]), int(_got[1]), GATE_BIG_TOKENS) if _got[0] else GATE_BIG_TOKENS
-        # gate_plan_tokens: the plan's own token threshold (the senders keep big_tokens).
+        # gate_plan_tokens: the plan's own threshold.
         GATE_PLAN_TOKENS = int(_g2.get("gate_plan_tokens", GATE_BIG_TOKENS))
     # disp_pmb_small: (blocks, routes): a rank with at most that many routes gives each destination at least blocks
     # payload producers instead of payload_min_blocks.

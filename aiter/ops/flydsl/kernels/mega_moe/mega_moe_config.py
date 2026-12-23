@@ -540,9 +540,8 @@ class Gemm1Knobs:
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
-    # With skew_gate: the plan takes the skewed GEMM1 schedule (claims by XCD and n-tile) from plan_tokens tokens a
-    # rank (its received rows from plan_tokens * top-k) instead of big_tokens; the senders keep big_tokens for their
-    # ordered rows (0: big_tokens for both). Rank-local.
+    # With skew_gate: the plan's own threshold for the skewed GEMM1 schedule, in tokens a rank; the senders keep
+    # big_tokens (0: big_tokens for both).
     plan_tokens: int = 0
     # With skew_gate, in the kernels that compute the shared expert: a launch of order_tokens_sh to order_tokens_max
     # tokens also takes the ordered senders (and what follows their choice: shared_fused_skew); the plan's schedule
@@ -1585,7 +1584,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     DeepSeek-R1 / V3 (top-8) with 32; EP8 Kimi-K3 (112 experts per rank, hidden 3584, top-16) builds on it too
     (_tune_kimi_k3_ep8_large).
 
-    K2.6, R1 / V3 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
+    K2.6 A8W4, R1 / V3 and V4-Pro run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
     plus 32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
     ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
     GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
@@ -1703,7 +1702,7 @@ _EP8_SMALL_HOT = {
     "gemm1_knobs": {"en_order": 7, "n_major": 2},
     "gemm2_knobs": {"comb_fp8_flat": True, "wide_fp8": True},
 }
-# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro A8W4 (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
+# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
 # tune (whose BF16 head rows change the outputs of zipf and hot-expert routes from 64 tokens: fewer FP8 rounding
 # steps): bucket -> group -> field -> value. en_order 7 from 16 tokens (an expert's m-tiles read
 # each weight tile together); GEMM2 work stealing (g2_steal) at 1, 4, 32 and 512 tokens, so an XCD with more GEMM2
@@ -2283,8 +2282,7 @@ def _tune_a4w4_small(
 
 
 def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """The former EP8 DeepSeek-V4-Pro A4W4 small-input tune (measured on gfx950, 8 ranks, MTPR 512, routes suite),
-    which EP8 Kimi-K2.6 A4W4 takes. EP8 V4-Pro takes its A8W4 tune for both quants."""
+    """A4W4 small-input kernel of EP8 Kimi-K2.6 (formerly EP8 DeepSeek-V4-Pro's too)."""
     # The EP8 V4.1-Flash tune (same rank / expert geometry) with its launch protocol.
     config = _tune_v41_flash_ep8_small(config, bucket)
     if bucket == 1:
@@ -2322,7 +2320,7 @@ def _tune_a4w4_large(
 
 
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A8W4 large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
+    """EP8 DeepSeek-V4-Pro large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
     return replace(
         config,
         gemm1_knobs=replace(
@@ -2348,9 +2346,8 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """The former EP8 DeepSeek-V4-Pro A4W4 large-input tune (measured on gfx950, 8 ranks, MTPR 16384, routes suite),
-    which EP8 Kimi-K2.6 A4W4, EP4 / EP2 V4-Pro, MiniMax-M3.1 and Muse Spark build on. EP8 V4-Pro A4W4 takes its A8W4
-    tune (_with_v4_pro_a4w4_large)."""
+    """The large-input tune EP8 Kimi-K2.6 A4W4, EP4 / EP2 DeepSeek-V4-Pro, MiniMax-M3.1 and Muse Spark build on. EP8
+    V4-Pro takes _tune_ep8_h7168_large."""
     # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
     # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
@@ -2391,7 +2388,6 @@ def _tune_v4_pro_narrow_large(
 
 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; above these capacities the routes of these layouts
 # give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark.
-# The tunes with 128-row GEMM2 units only (unit128 1) keep one byte an m-tile, which fits at every capacity.
 _SKIP_PAD_MAX_MTPR = {
     K26_EP8_LAYOUT: 16384,
     MUSE_SPARK_EP8_LAYOUT: 16384,
@@ -2408,17 +2404,9 @@ def _fit_skip_pad(
 
 
 def _with_v4_pro_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A4W4 large-input knobs on top of the A8W4 tune it takes (outputs unchanged bit for bit),
-    measured on gfx950 (8 ranks, MTPR 2048..32768, uniform and zipf routing, against the A8W4 tune in the same
-    process). The FP4 GEMM1 is shorter than the FP8 one:
-    - the plan takes the skewed GEMM1 schedule from 1024 tokens a rank (plan_tokens; A8W4: 3072): uniform routing
-      at 1280..2048 tokens 0.91-0.96x the time, neutral elsewhere;
-    - the senders order their rows from 6144 tokens (big_tokens; A8W4: 3072): uniform routing at 3072..4096 tokens
-      0.97-0.99x;
-    - the GEMM2 epilogue decodes its rows once per unit (epi_vec): 0.98-1.0x, most on zipf routing;
-    - from the 2048 token bucket the early GEMM2 CTAs leave GEMM1 after 3/16 of its work instead of 7/16 (1-3.5%
-      faster, uniform and zipf; neutral at 1024).
-    """
+    """EP8 DeepSeek-V4-Pro A4W4 large-input knobs on top of its A8W4 tune (outputs unchanged bit for bit). The FP4
+    GEMM1 is shorter than the FP8 one: the plan takes the skewed schedule from fewer tokens, the senders order their
+    rows from more, and the early GEMM2 CTAs leave GEMM1 sooner."""
     return replace(
         config,
         gemm1_knobs=replace(config.gemm1_knobs, plan_tokens=1024, big_tokens=6144),
@@ -2939,11 +2927,7 @@ def _layout_fused_config(
                     config, gemm2_knobs=replace(config.gemm2_knobs, early_p=8)
                 )
             return config
-        # EP8 DeepSeek-V4-Pro A4W4 takes the A8W4 tune unchanged (outputs equal bit for bit to its former
-        # EP4-V4.1-Flash-based tune; measured on gfx950 at MTPR 16384: 1.2x uniform, 1.7-2.1x faster on zipf routes,
-        # whose hot experts the xcd_n / ordered_rows / skew_gate schedule spreads), at every capacity: its 128-row
-        # GEMM2 units keep one skip_pad class byte an m-tile, so the top-7 routes of the layout with the shared
-        # expert fused fit at MTPR 32768 too.
+        # EP8 DeepSeek-V4-Pro A4W4 builds on the A8W4 tune below, whose schedule spreads hot experts.
         if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
             return _fit_skip_pad(
                 _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
@@ -2985,8 +2969,6 @@ def _layout_fused_config(
         elif quant == "a8w4":
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
     elif layout == V4_PRO_EP8_LAYOUT:
-        # A4W4 takes the A8W4 tune too (outputs equal bit for bit to its former EP8 V4.1-Flash tune; measured on
-        # gfx950 at MTPR 512: geomean 0.94x the time, zipf 512 tokens 0.74x).
         config = _with_bucket_knobs(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
@@ -3001,7 +2983,7 @@ def _layout_fused_config(
         config = _tune_m31_ep8_small(config, bucket)
     elif layout == K3_EP8_LAYOUT:
         config = _tune_kimi_k3_ep8_small(config, bucket)
-    if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
+    if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
