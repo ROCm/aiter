@@ -6,19 +6,36 @@ import torch
 
 from aiter import flash_attn_varlen_deterministic_supported, flash_attn_varlen_func
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.jit.utils.mha_recipes import get_mha_varlen_prebuild_variants_by_names
 from aiter.ops import mha
 
 
-def test_fixed_d128_recipe():
-    name = "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale"
-    default, fixed = get_mha_varlen_prebuild_variants_by_names(
-        [name, name + "_fixed_d128"], "ck"
-    )
+@pytest.mark.parametrize("bound,mask", [(-1, "nmask"), (4095, "mask")])
+def test_fixed_d128_recipe(bound, mask):
+    x = torch.empty(2, 4, 128, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 2], dtype=torch.int32)
+    args = {
+        "max_seqlen_q": 2,
+        "max_seqlen_k": 2,
+        "min_seqlen_q": 0,
+        "dropout_p": 0.0,
+        "softmax_scale": 128**-0.5,
+        "logits_soft_cap": 0.0,
+        "zero_tensors": False,
+        "is_causal": False,
+        "window_size_left": bound,
+        "window_size_right": bound,
+        "sink_size": 0,
+        "return_softmax_lse": True,
+        "return_dropout_randval": False,
+    }
+    default = mha.cmdGenFunc_mha_varlen_fwd(x, x, x, cu, cu, **args)
+    fixed = mha.cmdGenFunc_mha_varlen_fwd(x, x, x, cu, cu, fixed_d128=True, **args)
+    name = f"mha_varlen_fwd_bf16_nlogits_nbias_{mask}_lse_ndropout_nskip_nqscale"
+    assert default["md_name"] == name
     assert fixed["md_name"] == name + "_fixed_d128"
     assert "--filter *bf16*" in default["blob_gen_cmd"][0]
     assert (
-        "--filter fmha_fwd_d128_bf16_group_b128x128*_nlogits*_nbias*_mask*_lse*"
+        f"--filter fmha_fwd_d128_bf16_group_b128x128*_nlogits*_nbias*_{mask}*_lse*"
         in fixed["blob_gen_cmd"][0]
     )
 
@@ -45,10 +62,13 @@ def test_varlen_deterministic_probe(monkeypatch):
 @pytest.mark.parametrize(
     "window,length,kv_length",
     [
+        ((-1, -1), 1, 4609),
         ((-1, -1), 63, 63),
         ((-1, -1), 3584, 3584),
         ((4095, 0), 63, 63),
         ((4095, 0), 3584, 3584),
+        # Noncausal: a 4096-token peer switches normalized nmask to mask.
+        ((4095, 4095), 3584, 3584),
         ((4095, 0), 64, 16384),
         ((4096, 0), 4098, 4098),
         ((-1, -1), 64, 4609),
@@ -107,7 +127,13 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
         return out[rows].view(torch.int16), lse[:, rows].view(torch.int32)
 
     # Cross CK occupancy, ASM tuning and window normalization boundaries.
-    if length <= 64:
+    if length == 1:
+        # Identical packed Q/K/V, but only [1, 1, 1] takes ASM's
+        # max_seqlen_q == 1 shortcut for causal attention.
+        peer = sample(2, 64)
+        a, b = zip(*(x.chunk(2) for x in peer))
+        cases = [[a, b], [peer]]
+    elif length <= 64:
         peers = [sample(64, max(64, kv_length)) for _ in range(9)]
         cases = [peers[:-1], peers]
     elif full:
