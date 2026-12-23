@@ -40,6 +40,7 @@ from .kernels.gemm_common_gfx1250 import (
     cluster_dims_valid,
     compute_kernel_k_pair,
     gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -69,7 +70,7 @@ _BMM_KERNEL_NAME_RE = re.compile(
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
 # (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
 # pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
-# the single-fence loop.
+# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
     r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
@@ -165,6 +166,19 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
+        )
+    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
+        cfg["tile_k"],
+        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
+        cfg["k_pipe"],
+        cfg["b_nt"],
+    ):
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
+                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
+            ),
         )
     return cfg, None
 

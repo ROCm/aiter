@@ -315,7 +315,8 @@ FUSED_QUANT_TILES = (
 FUSED_QUANT_TILE_SHAPES = ((8, 48, 1024, 4096), (8, 200, 1024, 4096))
 # The pipelined K loop (kernelName suffix _pl) must give the single-fence
 # loop's output bit for bit: (b, m, n, k, kernelName without _pl) for a ragged
-# K (k_tail), for a shipped DSv4.1 _pl row (b=1, as the 2-D table runs it), and
+# K (k_tail), for a two-buffer tile at the DSv4.1 wq_b shape (b=1, as the 2-D
+# table runs a bmm row), and
 # for three- and four-buffer tiles on the DSv4.1 N=5120, K=8192 GEMM, where the
 # tail fences wait on fewer outstanding tiles than the steady loop (with two
 # buffers the tail fence count is always 0).
