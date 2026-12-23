@@ -15,9 +15,8 @@ hands gfx11 devices here; its gfx1201 path is unchanged.
 ``fmha_kernels.flydsl_flash_attn_varlen_func``, and
 ``flash_attn_varlen_qkv_rope_fwd_gfx11`` the ViT attention from the packed
 qkv projection with RoPE in the kernel. The generic varlen hook can also select
-the first kernel on a subset of gfx11 devices. gfx117x is not
-served: its WMMA operands follow the gfx12 layout although the target is
-gfx11.
+the first kernel on gfx1151. gfx117x is not served because its WMMA operands
+follow the gfx12 layout although the target is gfx11.
 """
 
 from __future__ import annotations
@@ -390,8 +389,8 @@ def flash_attn_func_gfx11(
 
 # ---------------------------------------------------------------------------
 # Varlen (packed THD + cu_seqlens) and the ViT qkv + RoPE + attention kernel.
-# The generic hook can select varlen on supported gfx11 devices. Fused
-# QKV + RoPE remains an explicit entry point.
+# The generic hook selects supported varlen calls on gfx1151 only.
+# Fused QKV + RoPE remains an explicit entry point.
 # ---------------------------------------------------------------------------
 
 

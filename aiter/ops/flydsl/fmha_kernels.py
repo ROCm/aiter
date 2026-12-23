@@ -5,7 +5,7 @@
 
 ``flydsl_flash_attn_batch_fwd`` / ``flydsl_flash_attn_varlen_fwd`` dispatch by
 arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
-m32x8 prefill kernel, and supported packed varlen calls on gfx1100 and gfx1151.
+m32x8 prefill kernel, and supported packed varlen calls on gfx1151.
 Unsupported calls fall through to CK/Triton.
 
 ``flydsl_mha_varlen_fwd`` is the gfx950 fallback after OPUS, mha_v4 THD and
@@ -641,9 +641,10 @@ def flydsl_flash_attn_varlen_func(
     in 64 KiB of LDS and softmax_scale must be finite and at least 1e-28.
     Broadcast or overlapping output storage is unsupported.
 
-    This explicit entry raises ValueError for unsupported calls. The generic
-    ``flash_attn_varlen_func`` can also select this kernel through the varlen
-    hook, which returns None for unsupported calls.
+    This explicit entry raises ValueError for unsupported calls. On gfx11,
+    ``flash_attn_varlen_func`` selects this kernel only on gfx1151.
+    With the gfx1151 tiles, this kernel ran slower than PyTorch SDPA on
+    gfx1100 for a single 840-token BF16 image (16 heads, head dim 64).
     """
     from ...jit.utils.chip_info import get_gfx_runtime
 
@@ -960,7 +961,7 @@ def flydsl_flash_attn_varlen_fwd(
         from ...jit.utils.chip_info import get_gfx_runtime_for_device
 
         arch = get_gfx_runtime_for_device(q.device)
-        if arch not in ("gfx1100", "gfx1151"):
+        if arch != "gfx1151":
             return None
         if (
             dropout_p != 0.0

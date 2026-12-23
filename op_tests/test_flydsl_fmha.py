@@ -1814,14 +1814,14 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
 @_gfx11_only
 @pytest.mark.parametrize("causal", [False, True])
 def test_flydsl_fmha_gfx11_varlen_hook(causal):
-    """Compare the packed GQA forward and LSE with the per-sequence reference."""
+    """Check the gfx1151 result and LSE, and that other gfx11 devices decline."""
     lens = [64, 128]
     q, k, v = _make_varlen_qkv(lens, lens, 4, 2, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
     result = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
         q, k, v, cu, cu, 128, 128, causal=causal, return_lse=True
     )
-    if get_gfx_runtime() not in ("gfx1100", "gfx1151"):
+    if get_gfx_runtime() != "gfx1151":
         assert result is None
         return
     assert result is not None
