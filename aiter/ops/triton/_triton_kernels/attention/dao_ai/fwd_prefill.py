@@ -414,21 +414,23 @@ def _attn_fwd_inner(
 
         # scale and subtract max
         # Handle the case where all values are -inf
-        if IS_FP8 and not FP8_P_DESCALE:
-            # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
-            # 2**-10 (fn) to zero. Carry p = 128 * P through the block instead, 128
-            # being the largest power of two under both FP8 maxima (240 and 448):
-            # subtract a row maximum lowered by ln(128), and divide the factor out of
-            # l_ij, the stored scores and the dot below.
-            m_sub = m_ij - 4.852030263919617
-        else:
-            m_sub = m_ij
         q_shifted = tl.where(
-            m_ij[:, None] == float("-inf"), float("-inf"), qk_scaled - m_sub[:, None]
+            m_ij[:, None] == float("-inf"), float("-inf"), qk_scaled - m_ij[:, None]
         )
 
         # Compute scaled QK and softmax probabilities
-        if USE_EXP2:
+        if IS_FP8 and not FP8_P_DESCALE:
+            # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
+            # 2**-10 (fn) to zero. Carry p = 128 * P through the block instead, 128
+            # being the largest power of two under both FP8 maxima (240 and 448), and
+            # divide the factor out of l_ij, the stored scores and the dot below. The
+            # factor goes on after the row maximum is subtracted, so the peak is
+            # exactly 128 whatever the size of the scores.
+            if USE_EXP2:
+                p = tl.math.exp2(tl.fma(q_shifted, RCP_LN2, 7.0))
+            else:
+                p = tl.math.exp(q_shifted + 4.852030263919617)
+        elif USE_EXP2:
             p = tl.math.exp2(q_shifted * RCP_LN2)
         else:
             p = tl.math.exp(q_shifted)
@@ -508,8 +510,10 @@ def _attn_fwd_inner(
                     * v_descale
                 )
             else:
-                # p is 128 * P here
-                acc += tl.dot(p.to(v.type.element_ty), v) * (v_descale * (1.0 / 128.0))
+                # p is 128 * P here; in FP32, so a float16 v_descale cannot underflow
+                acc += tl.dot(p.to(v.type.element_ty), v) * (
+                    v_descale.to(tl.float32) * (1.0 / 128.0)
+                )
         else:
             acc = tl.dot(p.to(v.type.element_ty), v, acc=acc)
 
