@@ -28,9 +28,6 @@ env:
   # .github/scripts/aiter_build_input_hash.py. The ci:full-build label or the
   # repository variable AITER_CI_DISABLE_WHEEL_REUSE=true builds from source.
   AITER_WHEEL_REUSE: ${{ github.event_name == 'pull_request' && !(vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && 'true' || 'false' }}
-  # The targets main builds: every build-input hash digests the sources
-  # generated for these, so that PRs building fewer targets can match.
-  AITER_MAIN_GPU_ARCHS: gfx942;gfx950
   AITER_MAIN_WHEEL_INDEX: https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
@@ -334,8 +331,8 @@ jobs:
           image: ${{ matrix.docker_image }}
 
       # Hash what the compiled modules are built from: the sources the prebuild
-      # generates and its compile commands (one to two minutes, on a copy of
-      # the checkout), the files the compiler may read, and the build container
+      # generates and its compile commands (a fresh copy for each target
+      # list), the files the compiler may read, and the build container
       # (image ID, toolchain and pip build dependencies). Main publishes its
       # wheels under this hash; a PR looks it up. A failure here only turns
       # reuse and publishing off.
@@ -354,7 +351,7 @@ jobs:
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
           docker run --rm --pull=never \
             --network=host \
-            -e GPU_ARCHS="${AITER_MAIN_GPU_ARCHS}" \
+            -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
@@ -550,6 +547,7 @@ jobs:
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           WORKSPACE: ${{ github.workspace }}
           IMAGE_ID: ${{ steps.build_inputs.outputs.image_id }}
+          BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
@@ -560,7 +558,7 @@ jobs:
             -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
             -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
-            -e AITER_CI_CHECK_CODEGEN="${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}" \
+            -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -v "${WORKSPACE}:/workspace" \
@@ -570,6 +568,17 @@ jobs:
               git config --global --add safe.directory /workspace &&
               bash .github/scripts/aiter_wheel_build.sh
             '
+
+          # Full PR builds exercise the same checks as main before merging.
+          # Keep the full-build fallback when input recording is unavailable.
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
+            if [ -z "${BUILD_INPUT_HASH}" ]; then
+              echo "::warning::No input hash. Skipped the full-build codegen check."
+            elif [ ! -f .aiter-codegen.ok ]; then
+              echo "::error::Full build for ${GPU_ARCHS} did not pass the codegen and Ninja checks."
+              exit 1
+            fi
+          fi
 
       - name: Summarize Aiter prebuild
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}

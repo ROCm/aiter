@@ -9,21 +9,15 @@ generate and the compile commands. So the build-input hash
 change to an op's Python or to a FlyDSL row keeps the hash.
 
   aiter_codegen_digest.py --out FILE [--repo .]
-      Run setup.py's prebuild on a copy of the repository with a stand-in for
-      ninja, so that everything but the compilation runs, and write
-        modules      {module: digest} of the generated sources and build.ninja
-        environment  digest of the variables the build changes for the compiler
-        driver       digest of the functions of aiter/jit/core.py that build a
-                     module (the other files that do are hashed whole)
-      GPU_ARCHS selects the targets, as in the build. A change that only takes
-      effect for another target list does not show.
+      Run setup.py with a stand-in for Ninja on a fresh copy per target list.
+      For each list, record the generated sources and build.ninja per module,
+      and a digest of the variables the build changes for the compiler.
   aiter_codegen_digest.py --check FILE [--repo .]
       Exit non-zero unless the build tree a full prebuild left in
-      aiter/jit/build has exactly these module digests.
+      aiter/jit/build matches the module digests for GPU_ARCHS.
 """
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -44,8 +38,9 @@ target=$(sed -n 's/^default //p' build.ninja | tail -n 1)
 """
 
 
-CORE = "aiter/jit/core.py"
-DRIVER = ("build_module", "clone_3rdparty")
+# Both main and PRs must hash both branches of target-dependent generators.
+TARGETS = ("gfx942;gfx950", "gfx950")
+
 # Differ between Ninja runs without changing what they build: the shell's own
 # variables and the worker budget (aiter_worker_limits.py).
 ENV_IGNORED = {"_", "OLDPWD", "PWD", "SHLVL", "AITER_MAX_JOBS"}
@@ -74,20 +69,20 @@ def run_codegen(repo):
     runpy.run_path("setup.py", run_name="__main__")
 
 
-def generate(repo, dst):
+def generate(repo, dst, archs):
     copy_repo(repo, dst)
-    bindir = Path(tempfile.mkdtemp())
-    (bindir / "ninja").write_text(NINJA)
-    (bindir / "ninja").chmod(0o755)
-    env = dict(os.environ, PREBUILD_KERNELS="1")
-    env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
-    subprocess.run(
-        [sys.executable, os.path.abspath(__file__), "--run-codegen", str(dst)],
-        env=env,
-        check=True,
-        stdout=sys.stderr,
-    )
-    shutil.rmtree(bindir)
+    with tempfile.TemporaryDirectory() as tmp:
+        bindir = Path(tmp)
+        (bindir / "ninja").write_text(NINJA)
+        (bindir / "ninja").chmod(0o755)
+        env = dict(os.environ, PREBUILD_KERNELS="1", GPU_ARCHS=archs)
+        env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--run-codegen", str(dst)],
+            env=env,
+            check=True,
+            stdout=sys.stderr,
+        )
     return env
 
 
@@ -129,16 +124,30 @@ def changed_environment(repo, start):
     return hashlib.sha256(json.dumps(sorted(changes)).encode()).hexdigest()
 
 
-def driver(repo):
-    source = (Path(repo) / CORE).read_text()
-    found = {
-        node.name: ast.get_source_segment(source, node)
-        for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name in DRIVER
-    }
-    if set(found) != set(DRIVER):
-        sys.exit(f"{CORE} no longer defines all of {DRIVER}; update DRIVER")
-    return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
+def for_target(repo, archs):
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(os.path.realpath(tmp)) / "repo"
+        start = generate(repo, copy, archs)
+        found = digests(copy)
+        if not found:
+            sys.exit(f"The prebuild generated no modules for {archs}")
+        print(f"Digested the generated sources of {len(found)} modules for {archs}")
+        return {"modules": found, "environment": changed_environment(copy, start)}
+
+
+def read_codegen(path):
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict) or set(data) != set(TARGETS):
+        sys.exit(f"Expected codegen results for {TARGETS} in {path}")
+    for archs, result in data.items():
+        if not (
+            isinstance(result, dict)
+            and isinstance(result.get("modules"), dict)
+            and result["modules"]
+            and result.get("environment")
+        ):
+            sys.exit(f"Incomplete codegen result for {archs} in {path}")
+    return data
 
 
 def main():
@@ -153,34 +162,26 @@ def main():
         run_codegen(Path(args.run_codegen))
         return
     repo = Path(args.repo).resolve()
+    archs = os.environ.get("GPU_ARCHS")
+    if archs not in TARGETS:
+        sys.exit(f"Unsupported GPU_ARCHS={archs!r}, expected one of {TARGETS}")
     if args.check:
-        want = json.loads(Path(args.check).read_text())["modules"]
+        want = read_codegen(args.check)[archs]["modules"]
         got = digests(repo)
         differ = sorted(
             m for m in want.keys() | got.keys() if want.get(m) != got.get(m)
         )
         if differ or not got:
             sys.exit(
-                f"The build tree ({len(got)} modules) differs from the digests in"
+                f"The {archs} build tree ({len(got)} modules) differs from the digests in"
                 f" {args.check} ({len(want)}): {differ[:20]}"
             )
-        print(f"The generated sources of all {len(got)} modules match their digests.")
+        print(f"All {len(got)} modules for {archs} match their source digests.")
         return
     if not args.out:
         ap.error("--out or --check is required")
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = Path(os.path.realpath(tmp)) / "repo"
-        start = generate(repo, copy)
-        found = digests(copy)
-        if not found:
-            sys.exit("The prebuild generated no module")
-        result = {
-            "modules": found,
-            "environment": changed_environment(copy, start),
-            "driver": driver(copy),
-        }
+    result = {target: for_target(repo, target) for target in TARGETS}
     Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    print(f"Digested the generated sources of {len(found)} modules")
 
 
 if __name__ == "__main__":

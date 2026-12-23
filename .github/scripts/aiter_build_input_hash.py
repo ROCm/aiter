@@ -28,7 +28,7 @@ compile commands name no path that is not hashed (--check-ninja).
 
 GPU_ARCHS is not hashed: a build for more targets serves a PR built for
 fewer, and the caller compares the target lists. The digest is always taken
-for the targets main builds.
+for both the main and single-target PR builds.
 
 Usage:
   aiter_build_input_hash.py --env build-env.json --codegen codegen.json
@@ -49,11 +49,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-SCHEMA = 3
+from aiter_codegen_digest import read_codegen
+
+SCHEMA = 4
 
 # Tracked paths the compiler does not read. Everything else is hashed, but for
 # the files the codegen digest covers (CODEGEN_SUFFIXES). --check-ninja checks
-# the include directories on main.
+# the include directories after full builds.
 EXCLUDED = (
     # Documentation, tests and repository metadata.
     ".claude",
@@ -81,7 +83,7 @@ EXCLUDED = (
     "aiter/ops/triton",
 )
 # Hashed even though they are under EXCLUDED.
-NOT_EXCLUDED = (".github/scripts",)
+NOT_EXCLUDED = (".github/scripts", "aiter/jit/utils")
 # Files that only select or run the tests, on the built wheel, and their data:
 # left out whatever their type, even under NOT_EXCLUDED. Name each script; a
 # new file in .github/scripts is hashed.
@@ -116,10 +118,11 @@ EXCLUDED_SUFFIXES = {
 # that aiter_codegen_digest.py digests.
 CODEGEN_SUFFIXES = {".csv", ".md", ".py", ".pyi"}
 CODEGEN_FILES = ("aiter/jit/optCompilerConfig.json",)
-# But hash the Python that lays out the sources and runs Ninja: it could change
-# the compiled modules without a trace there. aiter_codegen_digest.py covers
-# the functions of aiter/jit/core.py that do so.
+# Hash the entire driver, including helpers and decorators. New utilities
+# under aiter/jit/utils are included by default via NOT_EXCLUDED. A rename
+# of a required driver must be reviewed before reuse can resume.
 BUILD_DRIVER = (
+    "aiter/jit/core.py",
     "aiter/jit/utils/cpp_extension.py",
     "aiter/jit/utils/jit_cache.py",
     "setup.py",
@@ -192,7 +195,11 @@ def excluded(path, directory=False):
 
 
 def input_paths(entries):
-    return sorted(p for p in entries if not excluded(p))
+    paths = sorted(p for p in entries if not excluded(p))
+    missing = sorted(set(BUILD_DRIVER) - set(paths))
+    if missing:
+        sys.exit(f"Missing build drivers: {missing}. Update BUILD_DRIVER.")
+    return paths
 
 
 def check_worktree(repo, inputs):
@@ -299,9 +306,7 @@ def main():
         check_worktree(repo, set(paths))
 
     env = json.loads(Path(args.env).read_text())
-    codegen = json.loads(Path(args.codegen).read_text())
-    if not isinstance(codegen, dict) or not codegen.get("modules"):
-        sys.exit(f"No module digests in {args.codegen}")
+    codegen = read_codegen(args.codegen)
     h = hashlib.sha256()
     h.update(f"aiter-build-input/{SCHEMA}\n".encode())
     for p in paths:

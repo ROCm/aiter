@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Self-test aiter_build_input_hash.py and aiter_codegen_digest.py on small
-repositories.
-
-The hash must change with the codegen digest, the build environment and every
-tracked file the compiler may read, and stay the same for Python, tuning CSVs,
-tests and the scripts that run them, docs and CI configuration. The digest
-must change with the generated sources and compile commands only.
-"""
+"""Check real repository paths and exercise both codegen targets in small repos."""
 
 from __future__ import annotations
 
+import ast
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import aiter_build_input_hash as inputs
 
 SCRIPT = Path(__file__).resolve().parent / "aiter_build_input_hash.py"
 DIGEST = SCRIPT.with_name("aiter_codegen_digest.py")
@@ -30,7 +27,6 @@ CASES = {
     "aiter/ops/flydsl/__init__.py": False,
     "aiter/configs/tuned_fmoe.csv": False,
     "aiter/configs/model_configs/m_tuned_fmoe.csv": False,
-    "aiter/jit/core.py": False,
     "aiter/jit/optCompilerConfig.json": False,
     "csrc/gen/gen_instances.py": False,
     "hsa/codegen.py": False,
@@ -47,6 +43,8 @@ CASES = {
     "tests/moe_dispatch/golden/gfx950.jsonl.gz": False,
     # Drives the build.
     "setup.py": True,
+    "aiter/jit/core.py": True,
+    "aiter/jit/utils/new/helper.py": True,
     "aiter/jit/utils/cpp_extension.py": True,
     "aiter/jit/utils/jit_cache.py": True,
     # The compiler, or a script of the build, may read these.
@@ -79,12 +77,17 @@ here = Path(__file__).resolve().parent
 module = here / "aiter/jit/build/module_m"
 (module / "build/srcs").mkdir(parents=True)
 (module / "blob.staging").mkdir()
+(module / "build/include").mkdir()
+(module / "build/include/gen.h").write_text("header")
+os.environ["INCLUDE_PATH"] = str(here / "csrc")
 rows = [r for r in (here / "aiter/configs/t.csv").read_text().split() if "fly" not in r]
 (module / "blob.staging/gen.cpp").write_text(f"// {here}\\n" + "\\n".join(rows))
 (module / "blob.staging/.token").write_text(str(os.getpid()))
 (module / "build/srcs/a.cu").write_text((here / "csrc/a.cu").read_text())
 os.environ["AITER_MAX_JOBS"] = str(os.getpid())
 os.environ.update(ops.ENV)
+if os.environ["GPU_ARCHS"] == "gfx950":
+    (module / "blob.staging/single.cpp").write_text("single")
 (module / "build/build.ninja").write_text(
     f"cuda_cflags = -I{here}/csrc -DARCHS={os.environ['GPU_ARCHS']} {ops.FLAG}\\n"
     "default module_m.so\\n"
@@ -95,7 +98,39 @@ setup(name="not-reached")
 """
 
 
-CORE = "def build_module(): pass\ndef clone_3rdparty(): pass\n"
+SINGLE = "gfx950"
+DUAL = "gfx942;gfx950"
+
+
+def check_checkout() -> None:
+    repo = SCRIPT.parents[2]
+    entries = inputs.tracked(repo, "HEAD")
+    paths = set(inputs.input_paths(entries))
+    for path in inputs.TEST_ONLY:
+        matches = {p for p in entries if inputs.under(p, path)}
+        if not matches or matches & paths:
+            raise AssertionError(f"Stale or ineffective TEST_ONLY entry: {path}")
+    for path in entries:
+        if (
+            path.startswith("aiter/jit/utils/")
+            and path.endswith(".py")
+            and path not in paths
+        ):
+            raise AssertionError(f"Unhashed build helper: {path}")
+    core = "aiter/jit/core.py"
+    functions = {
+        n.name
+        for n in ast.parse((repo / core).read_text()).body
+        if isinstance(n, ast.FunctionDef)
+    }
+    if core not in paths or not {"build_module", "clone_3rdparty"} <= functions:
+        raise AssertionError("Review the build drivers covered by the hash")
+    workflow = (repo / ".github/workflows/aiter-test.yaml").read_text()
+    arch_line = next(
+        line for line in workflow.splitlines() if line.startswith("  GPU_ARCH_LIST:")
+    )
+    if not arch_line.endswith("&& 'gfx942;gfx950' || 'gfx950' }}"):
+        raise AssertionError("Check codegen targets against GPU_ARCH_LIST")
 
 
 def git(repo: Path, *args: str) -> None:
@@ -133,7 +168,10 @@ def check_hash(tmp: Path) -> None:
     env = tmp / "env.json"
     codegen = tmp / "codegen.json"
     env.write_text(json.dumps({"image_id": "sha256:" + "0" * 64}))
-    codegen.write_text(json.dumps({"modules": {"module_m": "0"}}))
+    results = {
+        a: {"modules": {"module_m": "0"}, "environment": "env"} for a in (SINGLE, DUAL)
+    }
+    codegen.write_text(json.dumps(results))
 
     def run() -> subprocess.CompletedProcess:
         return script(SCRIPT, repo, "--env", str(env), "--codegen", str(codegen))
@@ -157,17 +195,43 @@ def check_hash(tmp: Path) -> None:
     env.write_text(json.dumps({"image_id": "sha256:" + "1" * 64}))
     if digest() == current:
         raise AssertionError("a different build environment kept the hash")
-    current = digest()
-    codegen.write_text(json.dumps({"modules": {"module_m": "1"}}))
-    if digest() == current:
-        raise AssertionError("different generated sources kept the hash")
-    codegen.write_text('{"modules": {}}')
-    if run().returncode == 0:
-        raise AssertionError("an empty codegen digest was accepted")
-    codegen.write_text(json.dumps({"modules": {"module_m": "1"}}))
+    for archs in (SINGLE, DUAL):
+        current = digest()
+        results[archs]["modules"]["module_m"] = "1"
+        codegen.write_text(json.dumps(results))
+        if digest() == current:
+            raise AssertionError(
+                f"Different generated sources for {archs} kept the hash"
+            )
+        for invalid in (
+            {},
+            {"modules": {}, "environment": "env"},
+            {"modules": {"m": "1"}},
+        ):
+            codegen.write_text(json.dumps({**results, archs: invalid}))
+            if run().returncode == 0:
+                raise AssertionError(f"Incomplete result for {archs} accepted")
+        codegen.write_text(json.dumps({archs: results[archs]}))
+        if run().returncode == 0:
+            raise AssertionError("A single target list was accepted")
+        codegen.write_text(json.dumps(results))
+
+    for path in (
+        "setup.py",
+        "aiter/jit/core.py",
+        "aiter/jit/utils/cpp_extension.py",
+        "aiter/jit/utils/jit_cache.py",
+    ):
+        git(repo, "mv", path, path + ".moved")
+        git(repo, "commit", "-qm", "rename driver")
+        r = run()
+        if not r.returncode or path not in r.stderr:
+            raise AssertionError(f"Missing driver {path} was not diagnosed")
+        git(repo, "mv", path + ".moved", path)
+        git(repo, "commit", "-qm", "restore driver")
 
     # The work tree must be the hashed commit, Python included.
-    for path in ("csrc/kernel.cu", "aiter/jit/core.py"):
+    for path in ("csrc/kernel.cu", "aiter/jit/core.py", "aiter/fused_moe.py"):
         (repo / path).write_text("modified\n")
         if (
             run().returncode == 0
@@ -210,7 +274,6 @@ def check_digest(tmp: Path) -> None:
             "setup.py": SETUP,
             "aiter/__init__.py": "",
             "aiter/ops.py": "FLAG = '-DA'\nENV = {}\n",
-            "aiter/jit/core.py": CORE,
             "aiter/configs/t.csv": "ck,1\nfly,1\n",
             "csrc/a.cu": "int a;\n",
         },
@@ -218,7 +281,7 @@ def check_digest(tmp: Path) -> None:
     out = tmp / "digest.json"
     # setuptools is not needed, and may be missing, outside the build image.
     stub = tmp / "stub"
-    write(stub, {"setuptools/__init__.py": "def setup(**kw): raise SystemExit(3)\n"})
+    write(stub, {"setuptools/__init__.py": "def setup(**kw): pass\n"})
     env = {"PATH": "/usr/bin:/bin", "GPU_ARCHS": "gfx950", "PYTHONPATH": str(stub)}
 
     def digest() -> str:
@@ -233,11 +296,32 @@ def check_digest(tmp: Path) -> None:
     base = digest()
     if digest() != base:
         raise AssertionError("two runs gave different digests")
+    env["GPU_ARCHS"] = DUAL
+    if digest() != base:
+        raise AssertionError("Main and PR computed different target sets")
+    original = json.loads(base)
+    write(
+        repo,
+        {"setup.py": SETUP.replace('write_text("single")', 'write_text("changed")')},
+    )
+    changed = json.loads(digest())
+    if changed[DUAL] != original[DUAL] or changed[SINGLE] == original[SINGLE]:
+        raise AssertionError("A single-target change must affect only gfx950")
+    write(
+        repo,
+        {
+            "setup.py": SETUP
+            + "\nif os.environ['GPU_ARCHS'] == 'gfx950': raise SystemExit(2)\n"
+        },
+    )
+    if not script(DIGEST, repo, "--out", str(out), env=env).returncode:
+        raise AssertionError("Partial prebuild accepted after failure")
+    write(repo, {"setup.py": SETUP})
     for path, text, changes in (
         ("aiter/ops.py", "FLAG = '-DA'\nENV = {}\n\ndef new_op(): pass\n", False),
         ("aiter/ops.py", "FLAG = '-DA'\nENV = {'HIPCC_X': '1'}\n", True),
-        ("aiter/jit/core.py", CORE + "\ndef get_module(): pass\n", False),
-        ("aiter/jit/core.py", CORE.replace("pass", "strip()"), True),
+        ("setup.py", SETUP.replace("gen.h", "other.h"), True),
+        ("setup.py", SETUP.replace('"header"', '"changed"'), True),
         ("aiter/configs/t.csv", "ck,1\nfly,1\nfly,2\n", False),
         ("aiter/configs/t.csv", "ck,1\nck,2\n", True),
         ("aiter/ops.py", "FLAG = '-DB'\nENV = {}\n", True),
@@ -248,34 +332,47 @@ def check_digest(tmp: Path) -> None:
         if (digest() != base) != changes:
             raise AssertionError(f"{path} = {text!r}: wrong digest")
         write(repo, {path: old})
-    env["GPU_ARCHS"] = "gfx942"
-    if digest() == base:
-        raise AssertionError("other targets kept the digest")
-    env["GPU_ARCHS"] = "gfx950"
+    # The build on disk must match exactly the modules for the selected target.
+    out.write_text(base)
 
-    # A build in place compares equal, whatever its path, until it differs.
-    digest()
-    if script(DIGEST, repo, "--check", str(out)).returncode == 0:
-        raise AssertionError("--check passed without a build tree")
+    def check(tree: Path, archs: str, ok: bool) -> None:
+        r = script(DIGEST, tree, "--check", str(out), env={**env, "GPU_ARCHS": archs})
+        if (r.returncode == 0) != ok:
+            raise AssertionError(f"Unexpected --check result for {archs}: {r.stderr}")
+
+    check(repo, SINGLE, False)
     bindir = tmp / "bin"
     write(bindir, {"ninja": "#!/bin/sh\n: > module_m.so\n"})
     (bindir / "ninja").chmod(0o755)
-    subprocess.run(
-        [sys.executable, "setup.py"],
-        cwd=repo,
-        env={**env, "PATH": f"{bindir}:{env['PATH']}"},
-        capture_output=True,
-        check=False,
-    )
-    r = script(DIGEST, repo, "--check", str(out))
-    if r.returncode:
-        raise AssertionError(f"--check rejected the same build: {r.stderr}")
-    write(repo, {"aiter/jit/build/module_m/blob.staging/gen.cpp": "other\n"})
-    if script(DIGEST, repo, "--check", str(out)).returncode == 0:
-        raise AssertionError("--check accepted different sources")
+    for archs, other in ((SINGLE, DUAL), (DUAL, SINGLE)):
+        build_repo = tmp / archs
+        shutil.copytree(repo, build_repo)
+        subprocess.run(
+            [sys.executable, "setup.py"],
+            cwd=build_repo,
+            env={**env, "GPU_ARCHS": archs, "PATH": f"{bindir}:{env['PATH']}"},
+            check=True,
+        )
+        check(build_repo, archs, True)
+        check(build_repo, other, False)
+        check(build_repo, "gfx942", False)
+        extra = json.loads(base)
+        extra[archs]["modules"]["missing"] = "digest"
+        out.write_text(json.dumps(extra))
+        check(build_repo, archs, False)
+        out.write_text(base)
+        source = build_repo / "aiter/jit/build/module_m/blob.staging/gen.cpp"
+        old = source.read_text()
+        source.write_text("other")
+        check(build_repo, archs, False)
+        source.write_text(old)
+        check(build_repo, archs, True)
+        write(build_repo, {"aiter/jit/build/extra/build/build.ninja": "extra"})
+        check(build_repo, archs, False)
 
 
 def main() -> int:
+    check_checkout()
     with tempfile.TemporaryDirectory() as tmp:
         check_hash(Path(tmp).resolve())
         check_digest(Path(tmp).resolve())
