@@ -95,6 +95,7 @@ def build_flash_attn_varlen_func_module_gfx11(
     rope=None,
     guard_idle=True,
     skew_v=False,
+    prefetch=False,
 ):
     """Build the gfx11 Flash Attention varlen forward kernel.
 
@@ -108,6 +109,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         guard_idle: skip the first K/V load in blocks with no visible keys.
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
+        prefetch: fetch two K/V operands ahead of their WMMA consumers.
         skew_v: offset each group of 16 transposed V rows by eight elements.
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
         head_group: heads walked fastest in the block order (``None`` = all of
@@ -606,6 +608,16 @@ def build_flash_attn_varlen_func_module_gfx11(
             store_tile(gload_tile(fx.Int32(0)), 0)
         _lds_barrier()
 
+        def pipelined(ops, load, consume):
+            # Fetch independent LDS operands before the WMMA that consumes them.
+            n = len(ops)
+            pf = min(2, n) if prefetch else 0
+            pending = [load(*ops[i]) for i in range_constexpr(pf)]
+            for i in range_constexpr(n):
+                if i + pf < n:
+                    pending.append(load(*ops[i + pf]))
+                consume(pending.pop(0), *ops[i])
+
         def tile_step(j32, state, mask_tail):
             """One KV tile: S^T, online softmax, O^T update, next tile into LDS.
             mask_tail (compile-time): mask keys at or past seq_kv; only the last
@@ -626,10 +638,16 @@ def build_flash_attn_varlen_func_module_gfx11(
 
             # ---- S^T = K Q^T; c outer so consecutive WMMAs hit independent accs ----
             s_accs = [zero8 for _ in range_constexpr(NK)]
-            for c in range_constexpr(ND):
-                for kb in range_constexpr(NK):
-                    a = lds_v16(cur + fx.get_scalar(k_read(kb, l16, c)))
-                    s_accs[kb] = _wmma(a, q_vecs[c], s_accs[kb], is_bf16)
+
+            def k_operand(c, kb):
+                return lds_v16(cur + fx.get_scalar(k_read(kb, l16, c)))
+
+            def s_step(a, c, kb):
+                s_accs[kb] = _wmma(a, q_vecs[c], s_accs[kb], is_bf16)
+
+            pipelined(
+                [(c, kb) for c in range(ND) for kb in range(NK)], k_operand, s_step
+            )
 
             s_vals = []
             for kb in range_constexpr(NK):
@@ -664,6 +682,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 for o in o_acc
             ]
 
+            p_vecs = []
             for kb in range_constexpr(NK):
                 own = []
                 for si in range_constexpr(8):
@@ -686,9 +705,24 @@ def build_flash_attn_varlen_func_module_gfx11(
                         fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd))
                     )
                 p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
-                for dc in range_constexpr(ND):
-                    a = lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
-                    o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc], is_bf16))
+                if const_expr(prefetch):
+                    p_vecs.append(p_vec)
+                else:
+                    for dc in range_constexpr(ND):
+                        a = lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
+                        o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc], is_bf16))
+
+            if const_expr(prefetch):
+
+                def v_operand(kb, dc):
+                    return lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
+
+                def o_step(a, kb, dc):
+                    o_acc[dc] = Vec(_wmma(a, p_vecs[kb], o_acc[dc], is_bf16))
+
+                pipelined(
+                    [(kb, dc) for kb in range(NK) for dc in range(ND)], v_operand, o_step
+                )
 
             if const_expr(double_buffer):
                 # The other buffer was last read in iteration j-1 and every wave has

@@ -413,11 +413,13 @@ def _get_varlen_kernel_gfx11(
     guard_idle: bool,
     rope: str | None = None,
     skew_v: bool = False,
+    prefetch: bool = False,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_varlen_func_module_gfx11(
         rope=rope,
         skew_v=skew_v,
+        prefetch=prefetch,
         guard_idle=guard_idle,
         num_heads=num_heads,
         head_dim=head_dim,
@@ -802,6 +804,16 @@ def flash_attn_varlen_func_gfx11(
             head_group=head_group,
             # The skew paid off on gfx1151 for plain varlen, not fused RoPE.
             skew_v=arch == "gfx1151" and head_dim in (64, 128, 256),
+            # Only the longer causal D128 chunk tile benefits from the extra
+            # live K/V operands. Keep the original order for LSE and short KV.
+            prefetch=(
+                arch == "gfx1151"
+                and causal
+                and not return_lse
+                and head_dim == 128
+                and (num_waves, block_n, vt_rows) == (8, 64, 8)
+                and max_seqlen_k >= 128
+            ),
             # Skip idle blocks when padding accounts for most of the grid.
             # Causal blocks may have no visible keys even with little padding.
             guard_idle=(
