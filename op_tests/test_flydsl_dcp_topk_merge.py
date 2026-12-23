@@ -21,7 +21,7 @@ SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250"]
 
 # Case shapes the correctness checks and the perf sweep share. Each one bends a
 # different part of the op; see make_case for how the inputs are bent.
-CASE_MODES = ["random", "tie", "short", "starved", "overtake"]
+CASE_MODES = ["random", "clustered", "tie", "short", "starved", "overtake"]
 
 
 def ref_dcp_merge(
@@ -174,6 +174,15 @@ def make_mode_case(mode, rows, world, k_loc, topk, page, rank, seed):
             *make_case(rows, world, k_loc, page, max_blocks, seed=seed),
             {},
         )
+    if mode == "clustered":
+        # Distinct scores in a narrow band, like the union of W per-rank upper
+        # tails that the indexer gathers: all of [10, 10.5) shares one radix
+        # digit in pass 0 and spans only a few in pass 1, so most of a row
+        # lands in one or two histogram buckets (the hot-bucket path).
+        s, li, bt = make_case(rows, world, k_loc, page, max_blocks, seed=seed)
+        g = torch.Generator(device="cuda").manual_seed(seed + 1)
+        s = 10.0 + 0.5 * torch.rand(s.shape, generator=g, device="cuda")
+        return s, li, bt, {}
     raise ValueError(f"unknown case mode: {mode}")
 
 

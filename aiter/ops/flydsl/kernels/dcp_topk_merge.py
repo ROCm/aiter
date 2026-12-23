@@ -24,15 +24,38 @@ _RADIX_SIGN_BIT = 1 << (_RADIX_BITS - 1)
 _NUM_RADIX_PASSES = 32 // _RADIX_BITS
 # Sentinel for out-of-range candidate slots: sorts below every real ord value.
 _INT32_MIN = -(1 << 31)
-# Pack (above, equal) counts into one i32 for a single block scan. Both are
-# bounded by k_loc per row, well under 2^15, so 16 bits each is safe.
+# Pack (above, equal) counts into one i32 for a single block scan. The select
+# kernel scans whole-plane totals, so both fields are bounded by k_loc: `above`
+# sits in bits 16..30 and must stay below 2^15, which the wrapper checks.
 _PACK_SHIFT = 16
 _PACK_MASK = (1 << _PACK_SHIFT) - 1
+_MAX_K_LOC = 1 << (31 - _PACK_SHIFT)
 _N_HIST_BINS = 1 << _RADIX_BITS
-_BLOCK_THREADS = 256
+# One workgroup per row. The select kernel is latency-bound: a row is one
+# workgroup and a decode batch fills only a fraction of the CUs, so a call costs
+# one workgroup's serial chain. 1024 threads (16 waves on wave64) cut every
+# per-thread loop 4x against 256 threads: 16 instead of 64 radix steps per pass
+# at n_cand = 16384, and one emit scan instead of k_loc / 256.
+_SELECT_THREADS = 1024
+# The pack kernel copies a few hundred slots per row; 256 threads are plenty.
+_PACK_THREADS = 256
+# Lane-replicated LDS histograms: lane l adds into copy l % _HIST_REPLICAS.
+# Real indexer scores are narrow (the union of W per-rank upper tails), so one
+# or two 8-bit buckets hold most of a row, and with a single histogram every
+# lane of a wave hits the same LDS word. The copies sit _HIST_STRIDE words
+# apart, and 257 == 1 mod 64 (the LDS bank count on gfx942/gfx950), so the
+# copies of one bin are in different banks. kernels/topk/radix_topk_one_block.py
+# replicates its first-pass histogram for the same reason.
+_HIST_REPLICAS = 16
+_HIST_STRIDE = _N_HIST_BINS + 1
+_HIST_WORDS = _HIST_REPLICAS * _HIST_STRIDE
 # The wave width is a build parameter: wave64 on gfx942/gfx950, wave32 on
-# gfx1250. The block stays _BLOCK_THREADS wide, so wave32 runs twice the waves.
+# gfx1250. Block sizes stay fixed, so wave32 runs twice the waves.
 _WAVE_SIZES = (32, 64)
+# Threads 0.._N_HIST_BINS-1 each own one bin in the bucket pick.
+assert _SELECT_THREADS >= _N_HIST_BINS
+# _block_exclusive_prefix_i32 scans the wave totals with one wave.
+assert _SELECT_THREADS // min(_WAVE_SIZES) <= min(_WAVE_SIZES)
 
 
 def _f32_to_ord(val):
@@ -51,12 +74,12 @@ def _f32_to_ord(val):
     return is_nan.select(fx.Int32(uint32_to_int32(0x80000000)), ords)
 
 
-def _make_storage(num_waves):
+def _make_storage(hist_words, num_waves):
     @fx.struct
     class Storage:
-        bins: Array[Int32, _N_HIST_BINS, 16]
+        bins: Array[Int32, hist_words, 16]
         scan: Array[Int32, num_waves + 1, 16]
-        # 5 slots: 0=prefix 1=mask 2=remaining_k 3=emitted-count 4=equal-seen
+        # select: 0=prefix 1=mask 2=remaining_k; pack: 0=dst
         acc: Array[Int32, 5, 4]
 
     return Storage
@@ -103,58 +126,80 @@ def build_dcp_topk_merge_module(
 ):
     if wave_size not in _WAVE_SIZES:
         raise ValueError(f"wave size must be 32 or 64, got {wave_size}")
-    num_waves = _BLOCK_THREADS // wave_size
-    steps = (n_cand + _BLOCK_THREADS - 1) // _BLOCK_THREADS
-    own_steps = (k_loc + _BLOCK_THREADS - 1) // _BLOCK_THREADS
+    if k_loc >= _MAX_K_LOC:
+        raise ValueError(f"k_loc must be below {_MAX_K_LOC}, got {k_loc}")
+    num_waves = _SELECT_THREADS // wave_size
+    pack_waves = _PACK_THREADS // wave_size
+    steps = (n_cand + _SELECT_THREADS - 1) // _SELECT_THREADS
+    # Own plane: each thread owns `own_per` CONTIGUOUS plane positions, so one
+    # block scan over per-thread totals gives every candidate's plane-order
+    # write offset.
+    own_per = (k_loc + _SELECT_THREADS - 1) // _SELECT_THREADS
+    pack_steps = (k_loc + _PACK_THREADS - 1) // _PACK_THREADS
+    # Clamp to the candidate count: with topk_tokens > n_cand the radix select
+    # can never satisfy `above + cnt >= rem`, would leave the threshold at 0 (the
+    # ord of +0.0) and silently emit a wrong set. Clamping degenerates the
+    # selection to "take everything", which matches the documented expected
+    # total min(topk, world * k_loc).
+    take = min(topk_tokens, n_cand)
 
-    @flyc.kernel(known_block_size=[_BLOCK_THREADS, 1, 1])
+    @flyc.kernel(known_block_size=[_SELECT_THREADS, 1, 1])
     def select_kernel(
         gathered_scores: fx.Tensor,
         local_idx: fx.Tensor,
         block_table: fx.Tensor,
-        out_kv_indices: fx.Tensor,
-        out_kv_indptr: fx.Tensor,
         staging: fx.Tensor,
         owned_counts: fx.Tensor,
         rank: fx.Int32,
     ):
         row = fx.block_idx.x
         tid = fx.thread_idx.x
+        lane = tid % fx.Int32(wave_size)
         row_sc = fx.slice(gathered_scores, (row, None))
+        row_local = fx.slice(local_idx, (row, None))
+        row_bt = fx.slice(block_table, (row, None))
+        row_stage = fx.slice(staging, (row, None))
+        base = rank * fx.Int32(k_loc)
+
+        # Own-plane inputs first, so the emit at the end waits on no global
+        # load. local_idx is issued before the row loads below, which lets the
+        # block_table gather after radix pass 0 find it already in registers.
+        # Padding (j < 0) and t >= k_loc both become j = -1: dead.
+        own_j = fx.make_rmem_tensor(own_per, Int32)
+        own_ord = fx.make_rmem_tensor(own_per, Int32)
+        own_slot = fx.make_rmem_tensor(own_per, Int32)
+        for e in range_constexpr(own_per):
+            t = tid * fx.Int32(own_per) + fx.Int32(e)
+            in_range = t < fx.Int32(k_loc)
+            safe_t = in_range.select(t, fx.Int32(0))
+            own_j[e] = in_range.select(row_local[safe_t], fx.Int32(-1))
+            own_ord[e] = _f32_to_ord(row_sc[base + safe_t])
 
         # Stage the whole row's candidates in registers, converted to ord space
         # once. The four radix passes and the prior-equal sweep all re-scan
         # these same values; reading them from global each time cost 4 x n_cand
         # loads whose latency dominated the kernel (the data is only 64 KB per
         # row -- this was never bandwidth-bound).
-        #
-        # The emit loop is deliberately NOT on this path: it walks only this
-        # rank's own plane (k_loc, i.e. 1/W of the row) in a different index
-        # order, so it re-reads those from global rather than holding the whole
-        # row's staging alive across it.
         ords_reg = fx.make_rmem_tensor(steps, Int32)
         for step in range_constexpr(steps):
-            c = step * _BLOCK_THREADS + tid
+            c = step * _SELECT_THREADS + tid
             in_cand = c < fx.Int32(n_cand)
             ords_reg[step] = in_cand.select(
                 _f32_to_ord(row_sc[in_cand.select(c, fx.Int32(0))]),
                 fx.Int32(_INT32_MIN),
             )
 
-        storage = fx.SharedAllocator().allocate(_make_storage(num_waves))
-        s_hist = storage.bins.peek().view(fx.make_layout(_N_HIST_BINS, 1))
+        storage = fx.SharedAllocator().allocate(_make_storage(_HIST_WORDS, num_waves))
+        s_hist = storage.bins.peek().view(fx.make_layout(_HIST_WORDS, 1))
         s_scan = storage.scan.peek().view(fx.make_layout(num_waves + 1, 1))
         s_acc = storage.acc.peek().view(fx.make_layout(5, 1))
+        # This lane's histogram copy.
+        replica_off = (lane % fx.Int32(_HIST_REPLICAS)) * fx.Int32(_HIST_STRIDE)
 
         if tid == 0:
             s_acc[0] = 0
             s_acc[1] = 0
-            # Clamp to the candidate count: with topk_tokens > n_cand the radix
-            # select can never satisfy `above + cnt >= rem`, would leave the
-            # threshold at 0 (the ord of +0.0) and silently emit a wrong set.
-            # Clamping degenerates the selection to "take everything", which
-            # matches the documented expected total min(topk, world * k_loc).
-            s_acc[2] = fx.Int32(min(topk_tokens, n_cand))
+            s_acc[2] = fx.Int32(take)
         gpu.barrier()
 
         # 4 radix passes, entirely inside this block.
@@ -162,17 +207,17 @@ def build_dcp_topk_merge_module(
             shift = (_NUM_RADIX_PASSES - 1 - byte_pos) * _RADIX_BITS
             xor_val = _RADIX_SIGN_BIT if byte_pos == 0 else 0
             for hi in range_constexpr(
-                (_N_HIST_BINS + _BLOCK_THREADS - 1) // _BLOCK_THREADS
+                (_HIST_WORDS + _SELECT_THREADS - 1) // _SELECT_THREADS
             ):
-                b = tid + hi * _BLOCK_THREADS
-                if b < _N_HIST_BINS:
+                b = tid + hi * _SELECT_THREADS
+                if b < _HIST_WORDS:
                     s_hist[b] = 0
             gpu.barrier()
 
             prefix = s_acc[0]
             dmask = s_acc[1]
             for step in range_constexpr(steps):
-                c = step * _BLOCK_THREADS + tid
+                c = step * _SELECT_THREADS + tid
                 if c < fx.Int32(n_cand):
                     ords = ords_reg[step]
                     keep = fx.Int32(1) if const_expr(byte_pos == 0) else fx.Int32(0)
@@ -186,11 +231,31 @@ def build_dcp_topk_merge_module(
                         bv = (
                             (ords >> fx.Int32(shift)) & fx.Int32(_RADIX_MASK)
                         ) ^ fx.Int32(xor_val)
-                        atomic_add_i32(s_hist, 1, bv, "workgroup")
+                        atomic_add_i32(s_hist, 1, replica_off + bv, "workgroup")
+
+            if const_expr(byte_pos == 0):
+                # block_table gather for every live own candidate, issued here
+                # so its latency hides behind passes 1..3. A live j is a real
+                # local KV position, so j // page_size is in range; a dead one
+                # reads entry 0 and is never stored.
+                for e in range_constexpr(own_per):
+                    j = own_j[e]
+                    jj = (j >= fx.Int32(0)).select(j, fx.Int32(0))
+                    own_slot[e] = row_bt[jj // fx.Int32(page_size)] * fx.Int32(
+                        page_size
+                    ) + (jj % fx.Int32(page_size))
             gpu.barrier()
 
+            # Threads 0..255 own bins 255..0 (descending); the other threads
+            # carry 0 and sit after every real bin in the scan, so they never
+            # hit. A bin's count is the sum of its replicas.
+            in_bins = tid < fx.Int32(_N_HIST_BINS)
             sel = fx.Int32(_N_HIST_BINS - 1) - tid
-            cnt = s_hist[sel]
+            sel_safe = in_bins.select(sel, fx.Int32(0))
+            cnt_all = fx.Int32(0)
+            for r in range_constexpr(_HIST_REPLICAS):
+                cnt_all = cnt_all + s_hist[sel_safe + fx.Int32(r * _HIST_STRIDE)]
+            cnt = in_bins.select(cnt_all, fx.Int32(0))
             above, _tot = _block_exclusive_prefix_i32(
                 cnt, s_scan, tid, wave_size, num_waves
             )
@@ -209,113 +274,82 @@ def build_dcp_topk_merge_module(
                 s_acc[2] = rem - above
             gpu.barrier()
 
-        # --- own plane only: classify, prefix-sum, map to slot, compact ---
         threshold = s_acc[0]
         remaining_k = s_acc[2]
-        base = rank * fx.Int32(k_loc)
-        row_local = fx.slice(local_idx, (row, None))
-        row_bt = fx.slice(block_table, (row, None))
-        row_stage = fx.slice(staging, (row, None))
-
-        if tid == 0:
-            s_acc[3] = 0  # emitted-count / write cursor
-            s_acc[4] = 0  # equal-to-threshold candidates seen in planes < rank
-        gpu.barrier()
 
         # Count equal-threshold candidates from all planes before this rank
-        # (flat positions 0 .. rank*k_loc - 1).  This is the global offset that
-        # the admission cap must account for: among the remaining_k equal slots
-        # allowed globally, this many are already "claimed" by earlier ranks.
-        # Only the TOTAL is needed, never a per-thread offset, so accumulate in
-        # registers across the sweep and reduce once at the end. Scanning inside
-        # the loop instead cost `steps` block scans (2 barriers each) to produce
-        # one number -- 44% of this kernel's runtime at W=8, k_loc=2048.
+        # (flat positions 0 .. rank*k_loc - 1), live or not: the other planes
+        # carry no liveness signal. Among the remaining_k equal slots allowed
+        # globally, this many are already claimed by earlier ranks. Only the
+        # total is needed, so accumulate in registers and reduce once.
         prior_eq_local = fx.Int32(0)
         for step in range_constexpr(steps):
-            c = step * _BLOCK_THREADS + tid
+            c = step * _SELECT_THREADS + tid
             in_cand = c < fx.Int32(n_cand)
             before_base = in_cand.select(
                 (c < base).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
             )
-            ords_all = ords_reg[step]
             prior_eq_local = prior_eq_local + (before_base != 0).select(
-                (ords_all == threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
+                (ords_reg[step] == threshold).select(fx.Int32(1), fx.Int32(0)),
+                fx.Int32(0),
             )
         _, prior_eq_total = _block_exclusive_prefix_i32(
             prior_eq_local, s_scan, tid, wave_size, num_waves
         )
-        if tid == 0:
-            s_acc[4] = prior_eq_total
-        gpu.barrier()
 
-        # Candidates strictly above the threshold are unconditionally in.
-        # Candidates equal to it are admitted in flat-position order, capped by
-        # how many equal-valued slots the global selection left for us.
-        # s_acc[3] = total emitted so far (write cursor)
-        # s_acc[4] = total equal-to-threshold candidates seen so far (cap counter)
-        for step in range_constexpr(own_steps):
-            t = step * _BLOCK_THREADS + tid
-            in_range = t < fx.Int32(k_loc)
-            safe_t = in_range.select(t, fx.Int32(0))
-            ords = _f32_to_ord(row_sc[base + safe_t])
-            j = row_local[safe_t]
-            live = in_range.select(
-                (j >= 0).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
+        # Own plane only. Candidates strictly above the threshold are
+        # unconditionally in. Live candidates equal to it are admitted in
+        # plane order, capped by the room the global selection left after the
+        # earlier planes: room = max(remaining_k - prior_eq_total, 0).
+        #
+        # A kept candidate's staging offset is the number of kept candidates
+        # before it in plane order: (aboves before it) + min(equals before it,
+        # room). ONE packed (above, equal) scan over per-thread totals gives the
+        # counts before each thread; the thread walks its own contiguous
+        # positions for the rest.
+        packed_thread = fx.Int32(0)
+        for e in range_constexpr(own_per):
+            live = own_j[e] >= fx.Int32(0)
+            o = own_ord[e]
+            ab = live.select(
+                (o > threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
             )
-            above = (live != 0).select(
-                (ords > threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
+            eq = live.select(
+                (o == threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
             )
-            equal = (live != 0).select(
-                (ords == threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
+            packed_thread = packed_thread + (ab << fx.Int32(_PACK_SHIFT)) + eq
+        pack_before, pack_total = _block_exclusive_prefix_i32(
+            packed_thread, s_scan, tid, wave_size, num_waves
+        )
+        room = remaining_k - prior_eq_total
+        room = (room < 0).select(fx.Int32(0), room)
+        ab_run = pack_before >> fx.Int32(_PACK_SHIFT)
+        eq_run = pack_before & fx.Int32(_PACK_MASK)
+        for e in range_constexpr(own_per):
+            live = own_j[e] >= fx.Int32(0)
+            o = own_ord[e]
+            ab = live.select(
+                (o > threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
             )
-            # ONE packed scan instead of two sequential ones. The naive form
-            # scans `equal`, derives `keep` from its prefix, then scans `keep` --
-            # a serial pair of barrier chains per step, which cost ~1.2 us/step.
-            #
-            # It fuses because `above` does not depend on the admission decision:
-            # every above-threshold candidate is kept. So scan (above, equal)
-            # together, then reconstruct the write offset arithmetically:
-            #   dst_off = ab_before + (admitted equals before me)
-            # and the admitted-equals prefix is just the equal prefix clamped to
-            # whatever room `remaining_k` left.
-            packed = (above << fx.Int32(_PACK_SHIFT)) + equal
-            pack_before, pack_total = _block_exclusive_prefix_i32(
-                packed, s_scan, tid, wave_size, num_waves
+            eq = live.select(
+                (o == threshold).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
             )
-            ab_before = pack_before >> fx.Int32(_PACK_SHIFT)
-            eq_before = pack_before & fx.Int32(_PACK_MASK)
+            admit_eq = (eq != 0).select(
+                (eq_run < room).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
+            )
+            # Equals admitted strictly before this candidate.
+            eq_adm_before = (eq_run < room).select(eq_run, room)
+            if ab + admit_eq != 0:
+                row_stage[ab_run + eq_adm_before] = own_slot[e]
+            ab_run = ab_run + ab
+            eq_run = eq_run + eq
+
+        if tid == 0:
             ab_total = pack_total >> fx.Int32(_PACK_SHIFT)
             eq_total = pack_total & fx.Int32(_PACK_MASK)
+            owned_counts[row] = ab_total + (eq_total < room).select(eq_total, room)
 
-            eq_run = s_acc[4]
-            # Room left for equal-valued candidates, globally.
-            room = remaining_k - eq_run
-            room = (room < 0).select(fx.Int32(0), room)
-            admit_eq = (equal != 0).select(
-                (eq_before < room).select(fx.Int32(1), fx.Int32(0)), fx.Int32(0)
-            )
-            keep = above + admit_eq
-            # Equals admitted strictly before this thread this step.
-            eq_adm_before = (eq_before < room).select(eq_before, room)
-            dst_off = ab_before + eq_adm_before
-            # Total admitted this step = all aboves + the equals that fit.
-            eq_adm_total = (eq_total < room).select(eq_total, room)
-            keep_total = ab_total + eq_adm_total
-            if keep != 0:
-                slot = row_bt[j // fx.Int32(page_size)] * fx.Int32(page_size) + (
-                    j % fx.Int32(page_size)
-                )
-                row_stage[s_acc[3] + dst_off] = slot
-            gpu.barrier()
-            if tid == 0:
-                s_acc[3] = s_acc[3] + keep_total  # advance write cursor by # emitted
-                s_acc[4] = s_acc[4] + eq_total  # advance equal-seen count
-            gpu.barrier()
-
-        if tid == 0:
-            owned_counts[row] = s_acc[3]
-
-    @flyc.kernel(known_block_size=[_BLOCK_THREADS, 1, 1])
+    @flyc.kernel(known_block_size=[_PACK_THREADS, 1, 1])
     def pack_kernel(
         staging: fx.Tensor,
         owned_counts: fx.Tensor,
@@ -346,11 +380,11 @@ def build_dcp_topk_merge_module(
         row = fx.block_idx.x
         tid = fx.thread_idx.x
 
-        storage = fx.SharedAllocator().allocate(_make_storage(num_waves))
-        s_scan = storage.scan.peek().view(fx.make_layout(num_waves + 1, 1))
+        storage = fx.SharedAllocator().allocate(_make_storage(16, pack_waves))
+        s_scan = storage.scan.peek().view(fx.make_layout(pack_waves + 1, 1))
         s_dst = storage.acc.peek().view(fx.make_layout(5, 1))
 
-        # Exclusive prefix of the counts, chunked so rows > _BLOCK_THREADS still
+        # Exclusive prefix of the counts, chunked so rows > _PACK_THREADS still
         # works -- the caller does not bound rows. Production runs <= 256, a
         # single chunk, but 257 must not silently truncate.
         if tid == 0:
@@ -358,14 +392,14 @@ def build_dcp_topk_merge_module(
         gpu.barrier()
         base = fx.Int32(0)
         running = fx.Int32(0)
-        step_blk = fx.Int32(_BLOCK_THREADS)
+        step_blk = fx.Int32(_PACK_THREADS)
         for _ in range(fx.Int32(0), (rows_n + step_blk - 1) // step_blk, fx.Int32(1)):
             r = base + tid
             cnt = (r < rows_n).select(
                 owned_counts[(r < rows_n).select(r, fx.Int32(0))], fx.Int32(0)
             )
             excl, chunk_total = _block_exclusive_prefix_i32(
-                cnt, s_scan, tid, wave_size, num_waves
+                cnt, s_scan, tid, wave_size, pack_waves
             )
             # Exactly one thread holds this block's row, and `excl` is a private
             # register -- publish it through LDS so the whole block can address
@@ -385,8 +419,8 @@ def build_dcp_topk_merge_module(
 
         n = owned_counts[row]
         row_stage = fx.slice(staging, (row, None))
-        for step in range_constexpr(own_steps):
-            t = step * _BLOCK_THREADS + tid
+        for step in range_constexpr(pack_steps):
+            t = step * _PACK_THREADS + tid
             if t < n:
                 out_kv_indices[dst + t] = row_stage[t]
 
@@ -408,18 +442,16 @@ def build_dcp_topk_merge_module(
             gathered_scores,
             local_idx,
             block_table,
-            out_kv_indices,
-            out_kv_indptr,
             staging,
             owned_counts,
             rank_i32,
         )
         sel.launch(
             grid=(rows_m, 1, 1),
-            block=(_BLOCK_THREADS, 1, 1),
+            block=(_SELECT_THREADS, 1, 1),
             stream=stream,
         )
         pk = pack_kernel(staging, owned_counts, out_kv_indices, out_kv_indptr, rows_m)
-        pk.launch(grid=(rows_m, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
+        pk.launch(grid=(rows_m, 1, 1), block=(_PACK_THREADS, 1, 1), stream=stream)
 
     return launch
