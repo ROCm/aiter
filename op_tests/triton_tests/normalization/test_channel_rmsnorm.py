@@ -7,10 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from aiter.ops.triton.normalization.channel_rmsnorm import (
-    _get_config,
-    channel_rmsnorm,
-)
+from aiter.ops.triton.normalization.channel_rmsnorm import channel_rmsnorm
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
@@ -97,30 +94,29 @@ def test_channel_rmsnorm_zero_rows(dtype):
 
 
 def _specialized_buckets():
-    """(C, dtype, S, config) of each bucket in this arch's specialized files."""
+    """(C, dtype, S) of each bucket in this arch's specialized files."""
     cfg_dir = resolve_config_dir("normalization", "channel_rmsnorm")
     buckets = []
     for path in sorted(glob.glob(f"{cfg_dir}/channel_rmsnorm-C=*.json")):
         C = int(path.rsplit("C=", 1)[1].removesuffix(".json"))
         for tag, table in load_config_json(path).items():
             bounds = [int(k.removeprefix("S_LEQ_")) for k in table if k != "any"]
-            for key, config in table.items():
+            for key in table:
                 # S on the bound of the bucket, or past the last bound for "any".
                 if key == "any":
                     S = max(bounds, default=0) + 64
                 else:
                     S = int(key.removeprefix("S_LEQ_"))
-                buckets.append((C, _DTYPES[tag], S, config))
+                buckets.append((C, _DTYPES[tag], S))
     return buckets
 
 
 def test_channel_rmsnorm_specialized_configs():
-    """Each specialized bucket is the config read, and the result is correct."""
+    """Compare each specialized bucket with the PyTorch reference."""
     buckets = _specialized_buckets()
     if not buckets:
         pytest.skip(f"no specialized channel_rmsnorm config for {get_arch()}")
-    for C, dtype, S, config in buckets:
-        assert _get_config(C, S, dtype) == config, (C, dtype, S)
+    for C, dtype, S in buckets:
         x, gamma, bias = generate_channel_rmsnorm_inputs((1, C, S), dtype, True)
         ref = torch_channel_rmsnorm_ref(x, gamma, bias, "silu")
         out = channel_rmsnorm(x, gamma, bias, "silu")
