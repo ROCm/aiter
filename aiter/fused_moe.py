@@ -440,17 +440,19 @@ def fused_moe(
       which would make a token's result depend on its batch, the caller chooses
       one activation dtype with ``quant_dtype_a``, which is required here: today
       ``dtypes.fp8`` (MXFP8, the precision the default uses from 256 tokens).
-    * bf16 weights (``QuantType.No``, preshuffled with ``shuffle_weight``'s
-      default ``(16, 16)`` layout and K not padded, separated gate/up, no
-      bias or padding, hidden and intermediate sizes multiples of 128, top-k at
-      most 255, the input under 2 GiB, the per-route output and each expert's
-      ``w1`` under 4 GiB, weights and routes on the input's device) on gfx942. The activations stay bf16 at every token count, so
-      ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
-      the rows past the local count are zero. The tile height is chosen per
-      call, so ``block_size_M`` must be left unset. ``topk_ids`` and
-      ``topk_weight`` must be contiguous. Routes with an expert id
-      outside ``[0, experts)`` are dropped. A token's other expert ids must be
-      distinct: a repeated one gives that token an undefined result.
+    * bf16 weights (``QuantType.No``) on gfx942. The weights are preshuffled with
+      ``shuffle_weight``'s default ``(16, 16)`` layout, K not padded, gate/up
+      separated, without bias or padding. Hidden and intermediate sizes are
+      multiples of 128 and top-k is at most 255. The input is under 2 GiB; the
+      per-route output and each expert's ``w1`` are under 4 GiB. The input is on
+      the current GPU, with the weights, the routes and ``num_local_tokens``.
+      The activations stay bf16 at every token count, so ``quant_dtype_a`` is
+      None or ``dtypes.bf16``. With ``num_local_tokens`` the rows past the local
+      count are zero. The tile height is chosen per call, so ``block_size_M``
+      must be left unset. ``topk_ids`` and ``topk_weight`` must be contiguous.
+      Routes with an expert id outside ``[0, experts)`` are dropped. A token's
+      other expert ids must be distinct: a repeated one gives that token an
+      undefined result.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1375,6 +1377,7 @@ def _fused_moe_impl(
             block_size_M=block_size_M,
             topk_ids=topk_ids,
             topk_weight=topk_weight,
+            num_local_tokens=num_local_tokens,
             tokens=M,
             topk=topk,
             model_dim=model_dim,
@@ -3693,6 +3696,7 @@ def _check_deterministic_bf16_supported(
     block_size_M,
     topk_ids,
     topk_weight,
+    num_local_tokens,
     tokens,
     topk,
     model_dim,
@@ -3754,9 +3758,18 @@ def _check_deterministic_bf16_supported(
         block_size_M is not None
         and f"block_size_M={block_size_M} (leave it unset: the tile is chosen "
         "per call)",
-        # The kernels take raw addresses, so nothing later would catch this.
+        # The kernels take raw addresses and are loaded on the current GPU, so
+        # nothing later would catch these.
+        input_device.type != "cuda" and f"input on {input_device} (GPU only)",
+        input_device.type == "cuda"
+        and input_device.index is not None
+        and input_device.index != torch.cuda.current_device()
+        and f"input on {input_device}, which is not the current GPU",
         any(t.device != input_device for t in (w1, w2, topk_ids, topk_weight))
         and f"w1, w2, topk_ids or topk_weight not on the input's {input_device}",
+        num_local_tokens is not None
+        and num_local_tokens.device != input_device
+        and f"num_local_tokens not on the input's {input_device}",
         # The sort reads both as dense [tokens, topk] rows.
         not topk_ids.is_contiguous() and "non-contiguous topk_ids",
         not topk_weight.is_contiguous() and "non-contiguous topk_weight",

@@ -868,6 +868,7 @@ def test_bf16_rejects_unsupported(monkeypatch):
     rejects(r"weights torch.float16 \(bf16 only\)", **fp16)
     rejects(r"input dtype torch.float16 \(bf16 only\)", inp=fp16["inp"])
     rejects(r"output dtype torch.float16", dtype=dtypes.fp16)
+    rejects(r"requires w2.dtype == w1.dtype", w2=fp16["w2"])
     rejects(r"activation dtype .* \(bf16 only\)", quant_dtype_a=dtypes.fp8)
     rejects(r"stage-2 activation dtype", quant_dtype_a2=dtypes.fp8)
     rejects("SwiGLU or SiLU only", activation=ActivationType.Gelu)
@@ -943,22 +944,24 @@ def test_bf16_shape_check():
 
 
 def test_bf16_guard_limits(monkeypatch):
-    """The guard's bounds, without a GPU: top-k at most 255 (the sorted ids keep
+    """The guard's bounds, on any GPU arch: top-k at most 255 (the sorted ids keep
     the slot in 8 bits), the input under 2**31 bytes and the per-route output
     and each expert's w1 under 2**32 (32-bit offsets), and weights in the (16, 16)
     layout unpadded."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
     check = fused_moe_module._check_deterministic_bf16_supported
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    cpu, gpu = torch.device("cpu"), torch.device("cuda", 0)
     weight = types.SimpleNamespace(
         is_shuffled=True,
         aiter_shuffle_layout=(16, 16),
         aiter_shuffle_is_guinterleave=False,
-        device=torch.device("cpu"),
+        device=gpu,
     )
     base = {
         "dtype": dtypes.bf16,
         "input_dtype": dtypes.bf16,
-        "input_device": torch.device("cpu"),
+        "input_device": gpu,
         "q_dtype_w": dtypes.bf16,
         "q_dtype_a": None,
         "q_dtype_a2": None,
@@ -974,8 +977,9 @@ def test_bf16_guard_limits(monkeypatch):
         "a1_scale": None,
         "a2_scale": None,
         "block_size_M": None,
-        "topk_ids": torch.zeros((16, 8), dtype=dtypes.i32),
-        "topk_weight": torch.zeros((16, 8)),
+        "topk_ids": route,
+        "topk_weight": route,
+        "num_local_tokens": None,
         "tokens": 16,
         "topk": 8,
         "model_dim": 2048,
@@ -992,6 +996,23 @@ def test_bf16_guard_limits(monkeypatch):
     check(**base)
     # Untagged (legacy) shuffled weights are taken to be (16, 16).
     untagged = types.SimpleNamespace(is_shuffled=True, device=weight.device)
+
+    def on(device):
+        tensors = {"w1": weight, "w2": weight, "topk_ids": route, "topk_weight": route}
+        moved = {
+            k: types.SimpleNamespace(**{**vars(t), "device": device})
+            for k, t in tensors.items()
+        }
+        return {**moved, "input_device": device}
+
+    count = types.SimpleNamespace(device=gpu)
+    check(**{**base, "num_local_tokens": count})
+    rejects(r"input on cpu \(GPU only\)", **on(cpu))
+    rejects("input on cuda:1, which is not", **on(torch.device("cuda", 1)))
+    rejects(
+        "num_local_tokens not on the input's cuda:0",
+        num_local_tokens=types.SimpleNamespace(device=cpu),
+    )
     check(**{**base, "w1": untagged})
     check(**{**base, "topk": 255})
     rejects(r"top-k 256 \(at most 255\)", topk=256)
