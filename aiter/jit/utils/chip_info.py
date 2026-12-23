@@ -8,24 +8,36 @@ import re
 import subprocess
 import sys
 
-# The siblings below are imported as top-level modules, which only resolves once
-# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
-# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_targets import (
-    GFX_MAP,
-    _parse_gpu_archs_env,
-    filter_tune_df,
-    get_build_targets_env,
-    torch_processor_count_to_cu,
-)
-from cpp_extension import executable_path
-from hip_runtime import (
-    get_current_hip_device,
-    get_hip_runtime_version,
-    load_hip_runtime,
-)
-from torch_guard import torch_compile_guard
+if __package__:
+    from .build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from .hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from .rocm_tools import executable_path
+    from .torch_guard import torch_compile_guard
+else:  # Standalone build scripts load these modules directly.
+    from build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from rocm_tools import executable_path
+    from torch_guard import torch_compile_guard
 
 # These utilities are also imported by build tools without PyTorch installed.
 try:
@@ -362,6 +374,11 @@ def get_cu_num():
     return cu_num
 
 
+def is_mi308x() -> bool:
+    """Whether the live device is an MI308X: gfx942 binned to 80 CUs."""
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
+
+
 _CDNA4_CUS_PER_XCD = 32
 _CDNA4_MAX_XCDS = 8
 
@@ -403,6 +420,12 @@ def get_cu_num_device(device_index: int) -> int:
     )
     cu_num = int(os.getenv("CU_NUM", "0"))
     return min(cu_num, physical) if cu_num > 0 else physical
+
+
+@functools.cache
+def get_gfx_runtime_device(device_index: int) -> str:
+    """get_gfx_runtime_for_device, cached per device index for per-call gates."""
+    return get_gfx_runtime_for_device(device_index)
 
 
 def get_build_targets() -> list[tuple[str, int]]:

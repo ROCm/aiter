@@ -79,7 +79,9 @@ class Entry:
     ``scaled`` (param, index of a tuple item that is a multiple of M),
     ``stand_ins`` (param, ``module:fn`` for a caller's hook),
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
-    every tile edge; ``archs``: archs with a replay (empty: all);
+    every tile edge; ``edges``: ``module:fn`` of extra replay points
+    (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
+    (empty: all);
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -95,6 +97,7 @@ class Entry:
     scaled: tuple = ()
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
+    edges: str | None = None
     tiles: bool = False
     archs: tuple = ()
     prepare: str | None = None
@@ -129,7 +132,8 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
 HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
-    "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
+    "edges": "aiter.aot.flydsl.moe:call_edges",
+    "prepare": "aiter.aot.flydsl.moe:_prepare_call",
     "context": HOST_CONTEXT,
     "probes": "aiter.aot.flydsl.call_replay:moe_probe_answers",
 }
@@ -832,6 +836,22 @@ def replayed_instance(name: str, **declared):
         return cls
 
     return wrap
+
+
+def note_instance_state(instance, **state) -> None:
+    """Record ``state`` (name=value pairs) of an instance entry's instance:
+    a replay of its signature passes them to the entry's ``load``, so the
+    replay builds what the instance launches in that state. A new state is a
+    new signature, warmed up at the next launch inside the instance that
+    misses; an unchanged one, or an instance not being warmed up (none
+    captured, or a replay's own), changes nothing."""
+    pending = getattr(instance, "_flydsl_call", None)
+    if type(pending) is not _Pending:
+        return
+    signature = pending.signature
+    merged = tuple(sorted({**dict(signature.state), **state}.items()))
+    if merged != signature.state:
+        pending.signature = dataclasses.replace(signature, state=merged)
 
 
 def target_of(name: str):

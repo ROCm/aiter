@@ -68,6 +68,7 @@ from .moe_nvfp4_dispatch import default_rows, read_dispatch_csv, uses_fallback
 from .moe_sorting_opus import (
     moe_sorting_opus_fwd,
     moe_sorting_opus_get_workspace_size,
+    moe_sorting_opus_workspace_bytes,
 )
 from .shuffle import shuffle_scale_nvfp4_moe, shuffle_weight
 
@@ -609,7 +610,7 @@ def moe_nvfp4(
         sorted_w = torch.empty(nblk * BM, dtype=torch.float32, device=dev)
         sorted_eids = torch.empty(nblk, dtype=torch.int32, device=dev)
         num_valid = torch.empty(2, dtype=torch.int32, device=dev)
-        ws_bytes = moe_sorting_opus_get_workspace_size(T, W.E, topk, 0, dev.index)
+        ws_bytes = moe_sorting_opus_workspace_bytes(T, W.E, topk, 0, dev.index)
         ws = torch.empty(ws_bytes, dtype=torch.uint8, device=dev) if ws_bytes else None
         moe_sorting_opus_fwd(
             ids, tw, sorted_ids, sorted_w, sorted_eids, num_valid, zero, W.E, BM,
