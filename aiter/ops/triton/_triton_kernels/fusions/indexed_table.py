@@ -4,9 +4,10 @@
 """Per-token gather from a small table of row vectors.
 
 Diffusion transformer blocks carry one index per token into a table with one
-row per (modality, timestep) combination. ``fused_rmsnorm_indexed_adaln`` reads
-its shift/scale rows this way when a branch opens, and
-``fused_indexed_gated_residual`` its gate rows when the branch closes.
+row per (modality, timestep) combination. ``fused_rmsnorm_indexed_adaln`` and
+``fused_layernorm_indexed_adaln`` read their shift/scale rows this way when a
+branch opens, and ``fused_indexed_gated_residual`` its gate rows when the
+branch closes.
 """
 
 import triton
