@@ -279,7 +279,8 @@ def make_a_loader(
     Both stages stage A into LDS as BM x TILE_K bf16 (``store_tile``) and read it back
     as v8bf16 MMA fragments through the CK sub-lane map (lane L covers
     K[L*32 .. L*32+31], ``load``), so the two live together: they must agree on the
-    physical LDS layout, and both go through the same 16 B tile view.
+    physical LDS layout. Both use the 16 B tile view, except that ``load`` reads
+    two 8 B halves when the halves are swapped (gfx942, below).
 
     Stage-specific parameters:
       * ``row_base_dwords``  ``(row_local) -> global A row base in dwords``. stage1

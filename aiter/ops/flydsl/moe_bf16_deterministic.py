@@ -28,12 +28,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_a
 from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params, runtime_swiglu_limit
 
 
-def _waves_per_eu(params):
-    # 1 is what a kernel name without a _w suffix gives, not an occupancy cap.
-    waves = params.get("waves_per_eu")
-    return waves if waves is not None and int(waves) > 1 else None
-
-
 @functools.lru_cache(maxsize=1024)
 def _launchers(
     kernel1, kernel2, model_dim, inter_dim, experts, topk, act, has_local_count
@@ -58,7 +52,7 @@ def _launchers(
         act=act,
         b_cache_mod=p1.get("b_nt", 2),
         xcd_swizzle=p1.get("xcd_swizzle", 0),
-        waves_per_eu=_waves_per_eu(p1),
+        waves_per_eu=p1.get("waves_per_eu"),
         w_dtype="bf16",
         w_layout="standard",
         k_wave=p1.get("k_wave", 1),

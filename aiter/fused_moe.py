@@ -3825,13 +3825,13 @@ def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
 def _deterministic_bf16_metadata(block_m, activation):
     """FlyDSL a16w16 (bf16 x bf16) kernels with one K structure for every token count.
 
-    The default runs CK or, with a SiLU clamp, the a16w16 kernels; both add the
-    top-k partials with atomics, and a tuned row can split stage 1's K over
-    waves. Deterministic mode runs stage 1 with a single K wave and tile_k 128,
-    and stage 2 with the non-atomic reduce epilogue instead of atomic adds of
-    the top-k partials, without split-K, skipping dropped routes in the
-    reduction. Only the tile height grows with the token count; it repeats the
-    MFMA rows of the tile, which does not change a row's reduction.
+    The default runs CK or, with a finite positive ``swiglu_limit``, the a16w16
+    kernels; both add the top-k partials with atomics, and a tuned row can split
+    stage 1's K over waves. Deterministic mode runs stage 1 with a single K wave
+    and tile_k 128, and stage 2 without split-K and with the non-atomic reduce
+    epilogue, whose reduction skips dropped routes. Only the tile height and, at
+    64 rows, the weight-load cache policy (``_bnt0``) change with the token count.
+    Neither changes how a row's K sum is split.
     """
     from aiter.ops.flydsl.moe_bf16_deterministic import deterministic_bf16_moe
     from aiter.ops.flydsl.moe_kernels import (

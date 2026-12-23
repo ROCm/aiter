@@ -2539,9 +2539,8 @@ def _flydsl_moe_stage2_impl(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         # a16w-mix down-proj (a16w4 mxfp4 / a16wi4 int4 / a16w16 bf16). Default
         # atomic-scatters into the caller's moe_sorting-zeroed `out`. Explicit
-        # mode=reduce writes unique [M*topk,H] rows then moe_reduce. Tiles
-        # come from the kernelName (like
-        # a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
+        # mode=reduce writes unique [M*topk,H] rows then moe_reduce. Tiles come
+        # from the kernelName (like a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
         # (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) + (E,G//2,N,2) bf16 scale.
         from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
 

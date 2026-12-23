@@ -50,7 +50,7 @@ SUPPORTED_GFX = ["gfx950"]
 
 _SKIP = pytest.mark.skipif(
     get_gfx_runtime() not in SUPPORTED_GFX,
-    reason="fused_moe(deterministic=True) requires gfx950",
+    reason="fused_moe(deterministic=True) with MXFP4 weights requires gfx950",
 )
 
 # Token counts on both sides of where the default switches the activation dtype
@@ -419,7 +419,7 @@ _BF16_SHAPE = (2048, 768, 128, 8)
 # height grows (192 and 480) and where the sort changes kernels (9, 512 and 2,048).
 _BF16_PREFIXES = (1, 8, 9, 191, 192, 479, 480, 511, 512, 2047, 2048)
 _INF = float("inf")
-# One bf16 ulp, relative to the value it is next to.
+# One bf16 ulp is at most this fraction of the value.
 _ULP = 2.0**-7
 # See _bf16_oracle.
 _FLIP_SIGMAS = 1.0
@@ -524,13 +524,14 @@ def _bf16_oracle(p, activation, limit):
     activation h, each route's weighted output r_k = w_k * (h_k @ W2^T), and
     the sum of the routes, added in slot order in fp32. ``staged`` rounds at the
     same points, so it and the kernel differ only where the kernel's fp32 value
-    and the fp64 one land on different sides of a rounding boundary, by one ulp, at most 2**-7 of the value:
+    and the fp64 one land on different sides of a rounding boundary. Each such
+    difference is one ulp, at most 2**-7 of the value:
 
     * the sum, and each r_k: 2**-7 * (|out| + sum_k |r_k|);
-    * h: the elements that round the other way are few and their signs are
-      independent, so each output element moves by a few times
-      2**-7 * sum_k w_k * sqrt(sum_j (h_kj * W2_ij)**2), the standard
-      deviation of a one-ulp move of every h element; _FLIP_SIGMAS of them.
+    * h: few elements round the other way and their signs are independent, so an
+      output element moves by less than
+      2**-7 * sum_k w_k * sqrt(sum_j (h_kj * W2_ij)**2), the standard deviation
+      if every h element moved one ulp; _FLIP_SIGMAS of them are allowed.
 
     On MI300X the kernel stays within 0.32 of this tolerance (0.50 without the h
     term), while a row 3% off exceeds it somewhere in every row (by 1.28x at
@@ -867,8 +868,8 @@ def test_bf16_rejects_unsupported(monkeypatch):
     }
     rejects(r"weights torch.float16 \(bf16 only\)", **fp16)
     rejects(r"input dtype torch.float16 \(bf16 only\)", inp=fp16["inp"])
-    rejects(r"output dtype torch.float16", dtype=dtypes.fp16)
     rejects(r"requires w2.dtype == w1.dtype", w2=fp16["w2"])
+    rejects(r"output dtype torch.float16", dtype=dtypes.fp16)
     rejects(r"activation dtype .* \(bf16 only\)", quant_dtype_a=dtypes.fp8)
     rejects(r"stage-2 activation dtype", quant_dtype_a2=dtypes.fp8)
     rejects("SwiGLU or SiLU only", activation=ActivationType.Gelu)
@@ -913,7 +914,7 @@ def test_bf16_rejects_unsupported(monkeypatch):
 
 
 def test_bf16_shape_check():
-    """Tensors whose shapes disagree are refused, without a GPU: the kernels take
+    """Tensors whose shapes disagree are refused, on any GPU arch: the kernels take
     raw addresses and would read past the smaller one."""
     M, model_dim, inter_dim, E, topk = 4, 256, 128, 3, 2
     shapes = {
@@ -946,18 +947,19 @@ def test_bf16_shape_check():
 def test_bf16_guard_limits(monkeypatch):
     """The guard's bounds, on any GPU arch: top-k at most 255 (the sorted ids keep
     the slot in 8 bits), the input under 2**31 bytes and the per-route output
-    and each expert's w1 under 2**32 (32-bit offsets), and weights in the (16, 16)
-    layout unpadded."""
+    and each expert's w1 under 2**32 (32-bit offsets), weights in the (16, 16)
+    layout unpadded, and every tensor on the current GPU."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
-    check = fused_moe_module._check_deterministic_bf16_supported
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     cpu, gpu = torch.device("cpu"), torch.device("cuda", 0)
+    check = fused_moe_module._check_deterministic_bf16_supported
     weight = types.SimpleNamespace(
         is_shuffled=True,
         aiter_shuffle_layout=(16, 16),
         aiter_shuffle_is_guinterleave=False,
         device=gpu,
     )
+    route = types.SimpleNamespace(is_contiguous=lambda: True, device=gpu)
     base = {
         "dtype": dtypes.bf16,
         "input_dtype": dtypes.bf16,
@@ -994,8 +996,6 @@ def test_bf16_guard_limits(monkeypatch):
             check(**{**base, **kw})
 
     check(**base)
-    # Untagged (legacy) shuffled weights are taken to be (16, 16).
-    untagged = types.SimpleNamespace(is_shuffled=True, device=weight.device)
 
     def on(device):
         tensors = {"w1": weight, "w2": weight, "topk_ids": route, "topk_weight": route}
@@ -1013,6 +1013,8 @@ def test_bf16_guard_limits(monkeypatch):
         "num_local_tokens not on the input's cuda:0",
         num_local_tokens=types.SimpleNamespace(device=cpu),
     )
+    # Untagged (legacy) shuffled weights are taken to be (16, 16).
+    untagged = types.SimpleNamespace(is_shuffled=True, device=weight.device)
     check(**{**base, "w1": untagged})
     check(**{**base, "topk": 255})
     rejects(r"top-k 256 \(at most 255\)", topk=256)

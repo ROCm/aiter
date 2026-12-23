@@ -292,7 +292,8 @@ def _gemm2_body_a16w4(
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
     A = bf16 stage1 intermediate by SORTED position. W2 = mxfp4/int4/bf16 (see gemm1).
-    Output = bf16 atomic-fadd (routing-weighted) scatter to [tokens, model_dim].
+    Output = routing-weighted bf16: atomic-fadd scatter to [tokens, model_dim], or
+    with the reduce epilogue one row per route, [tokens * topk, model_dim].
 
     ``dense=True`` is the shared-expert prologue. A is the shared bf16
     ``[a_rows, inter_dim]`` intermediate by token (a row past ``a_rows`` reads 0).
