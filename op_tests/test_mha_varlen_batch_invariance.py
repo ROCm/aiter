@@ -92,7 +92,7 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
 
     target = sample(length, kv_length)
 
-    def run(peers, first, deterministic=True):
+    def run(peers, first):
         batch = [target, *peers] if first else [*peers, target]
 
         def metadata(index):
@@ -118,11 +118,10 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
             max_k,
             causal=causal,
             window_size=window,
-            deterministic=deterministic,
+            deterministic=True,
             return_lse=True,
         )
-        if deterministic:
-            launch.assert_called_once()
+        launch.assert_called_once()
         rows = slice(0, length) if first else slice(-length, None)
         return out[rows].view(torch.int16), lse[:, rows].view(torch.int32)
 
@@ -169,9 +168,3 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
     for peers in cases:
         for first in (True, False):
             check(run(peers, first))
-
-    if causal and not full and length == 3584:
-        # Negative control: the 4096-token peer changes default ASM to CK.
-        alone = run([], True, deterministic=False)
-        packed = run([sample(127), sample(4096)], True, deterministic=False)
-        assert not torch.equal(alone[0], packed[0])

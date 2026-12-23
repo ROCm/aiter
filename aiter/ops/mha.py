@@ -1499,10 +1499,9 @@ def cmdGenFunc_mha_varlen_fwd(
             dropout_zero=dropout_zero,
             skip_zero=skip_zero,
             has_qscale=has_qscale,
+            fixed_d128=fixed_d128,
         )
         md_name = f"mha_varlen_fwd{suffix}"
-        if fixed_d128:
-            md_name += "_fixed_d128"
         variants = get_mha_varlen_prebuild_variants_by_names([md_name], CK_DIR)
         blob_gen_cmd = variants[0]["blob_gen_cmd"]
     else:
@@ -4240,8 +4239,10 @@ def flash_attn_varlen_deterministic_supported(
 ) -> bool:
     """Whether deterministic=True covers this valid varlen inference call.
 
-    Pass the same optional features as flash_attn_varlen_func. Unsupported
-    calls retain their existing behavior without a batch-invariance guarantee.
+    This guarantees batch invariance, not invariance across different prefill
+    chunk boundaries. Pass the same optional features as flash_attn_varlen_func.
+    Unsupported calls retain their existing behavior without a batch-invariance
+    guarantee.
     """
     return (
         ENABLE_CK
@@ -5456,8 +5457,9 @@ def flash_attn_varlen_func(
             plain BF16 D128 inference keeps eligible full attention on ASM and uses
             a fixed CK tile for sliding windows and other CK fallbacks.
             See flash_attn_varlen_deterministic_supported for eligibility.
-            On MI300X, small sliding-window batches measured 1.22–1.45x the
-            default latency in warm-cache eager execution.
+            Batch invariance requires unchanged per-request Q, K, V and mask.
+            Splitting a prefill into multiple extend calls can change the KV
+            accumulation order in the ASM kernel and produce different output bits.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
