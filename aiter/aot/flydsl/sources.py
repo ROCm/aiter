@@ -142,6 +142,11 @@ _QKV_FRONT = (
     "kernels/qkv_chain_cooperative.py",
     "kernels/qkv_front_common.py",
 )
+# The default HGEMM and the reduction of its split-K workspace partials.
+_GFX950_A16W16_GEMM = (
+    "kernels/gemm_a16w16_gfx950_utils.py",
+    "kernels/gemm_a8w8_splitk_reduce_gfx1250.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
@@ -250,7 +255,10 @@ AOT_CACHES = {
         "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
-        "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
+        "sources": _GFX950_A16W16_GEMM,
+    },
+    "gemm_a16w16_splitk_reduce_gfx950": {
+        "sources": _GFX950_A16W16_GEMM,
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
@@ -456,15 +464,15 @@ AOT_CACHES = {
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gated_delta_h.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gated_delta_h.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "chunk_gdn_carry": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gdn_carry_gfx950.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
