@@ -12,8 +12,8 @@ CK/Triton.
 ASM v3. It launches ``kernels/varlen_fwd_gfx950.py`` for BF16/FP16 and
 ``kernels/fp8_pertensor_fwd_gfx950.py`` for E4M3 with BF16 output.
 
-``flydsl_mha_fwd`` implements the gfx950 batch-mode fallback, including
-direct calls to ``mha_fwd``, after the native, OPUS and ASM paths.
+``flydsl_mha_fwd`` implements dense attention on gfx942 and gfx950, including
+direct calls to ``mha_fwd``.
 
 ``flydsl_mha_batch_prefill`` serves both batch prefill entry points on gfx950
 for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py``).
@@ -42,6 +42,12 @@ import torch.nn.functional as F
 from ...jit.utils import chip_info
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
+from .kernels.fmha_dense.fmha_dense_config import (
+    GFX942_REBASE_MIN_K,
+    RegisterPipelineGfx950,
+    gfx942_dense_tiles,
+    gfx942_small_tile,
+)
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
     get_flash_attn_lds_bytes,
@@ -2359,10 +2365,10 @@ def _dense_width(d):
     return max(16, (d + 7) // 8 * 8)
 
 
-def _aligned_dense(t, *, vector=True):
+def _aligned_dense(t, *, vector=True, min_width=16):
     # contiguous() may return a contiguous narrow view with a misaligned
     # storage offset. Force a fresh allocation in that case.
-    width = _dense_width(t.size(-1))
+    width = max(min_width, _dense_width(t.size(-1)))
     if width != t.size(-1):
         t = F.pad(t, (0, width - t.size(-1)))
     if t.stride(-1) != 1 or (
@@ -2385,7 +2391,6 @@ def _dense_rng(q, dropout_p, gen):
 
 def _dense_cast_fp8_qkv(q, k, v):
     """Cast all three inputs together when each has whole, aligned vectors."""
-    from .kernels.fmha_dense_gfx950 import build_fp8_qkv_cast
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     tensors = (q, k, v)
@@ -2399,7 +2404,7 @@ def _dense_cast_fp8_qkv(q, k, v):
     workspace = q.new_empty(total, dtype=torch.bfloat16)
     with torch.cuda.device(q.device):
         _run_compiled(
-            build_fp8_qkv_cast(q.device.index),
+            RegisterPipelineGfx950.build_fp8_qkv_cast(q.device.index),
             ptr_arg(q),
             ptr_arg(k),
             ptr_arg(v),
@@ -2439,13 +2444,14 @@ def flydsl_mha_fwd(
     fp32_output=False,
     fp8_mfma=True,
 ):
-    """Dense BSHD forward on gfx950. fp8_mfma requests direct E4M3 input tiles."""
+    """Dense BSHD forward on gfx942 and gfx950."""
     from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
+    arch = get_gfx_runtime()
+    if arch not in ("gfx942", "gfx950"):
         return None
 
-    from .kernels.fmha_dense_gfx950 import build_dense_fwd
+    from .kernels.fmha_dense_fwd import build_dense_fwd
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     b, sq, sk, h, hk, d, dv = _dense_inputs(q, k, v)
@@ -2455,7 +2461,8 @@ def flydsl_mha_fwd(
     if return_attn_probs and not dropout_p:
         raise ValueError("return_attn_probs requires dropout")
     input_dtype = q.dtype
-    fp8 = q.dtype == torch.float8_e4m3fn
+    fp8_dtype = torch.float8_e4m3fnuz if arch == "gfx942" else torch.float8_e4m3fn
+    fp8 = q.dtype == fp8_dtype
     descales = (q_descale, k_descale, v_descale)
     if any(t is not None for t in descales) and not (
         fp8 and all(t is not None for t in descales)
@@ -2494,7 +2501,10 @@ def flydsl_mha_fwd(
         )
         if not direct_fp8:
             # E4M3 values are exactly representable in BF16.
-            q, k, v = _dense_cast_fp8_qkv(q, k, v)
+            if arch == "gfx942":
+                q, k, v = (t.bfloat16() for t in (q, k, v))
+            else:
+                q, k, v = _dense_cast_fp8_qkv(q, k, v)
     elif q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("expected BF16, FP16, FP32 or FP8 inputs")
     left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
@@ -2513,9 +2523,14 @@ def flydsl_mha_fwd(
     out_dtype = torch.float32 if fp32_output else torch.bfloat16 if fp8 else q.dtype
     if out is not None:
         _dense_tensor(out, q.device, (b, sq, h, dv), "out", out_dtype)
+    min_width = 16
+    if arch == "gfx942" and q.dtype == torch.float32:
+        # Even the narrower operand must cover one MFMA tile.
+        bm, _, waves = gfx942_small_tile(q.dtype, d, dv)
+        min_width = bm // waves
     # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
     # addresses. Lower their pointer alignment instead of cloning BSHD views.
-    q, k, v = (_aligned_dense(t, vector=False) for t in (q, k, v))
+    q, k, v = (_aligned_dense(t, vector=False, min_width=min_width) for t in (q, k, v))
     aligned_loads = all(
         t.data_ptr() % 16 == 0 and all(s % 8 == 0 for s in t.stride()[:-1])
         for t in (q, k, v)
@@ -2558,7 +2573,7 @@ def flydsl_mha_fwd(
         rand.zero_()
     if sq and sk:
         bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
-        if direct_fp8:
+        if direct_fp8 and arch == "gfx950":
             num_cu = get_cu_num_device(q.device.index)
             if (
                 not fp32_output
@@ -2583,7 +2598,8 @@ def flydsl_mha_fwd(
             and all(t is None for t in (cuq, cuk, bias, slopes, sink))
         )
         if (
-            plain_bf16
+            arch == "gfx950"
+            and plain_bf16
             and (width, value_width) in ((64, 64), (128, 128), (192, 128))
             and right < 0
             and not return_lse
@@ -2619,8 +2635,19 @@ def flydsl_mha_fwd(
             if out is not None and result is not out:
                 result = out.copy_(result)
             return result, lse, rand, state
+        register_steps = None
         # A smaller query tile exposes more workgroups when few rows are live.
-        if plain_bf16 and dv == 64 and d in (64, 128) and sq > 128 and sk >= 512:
+        if arch == "gfx942":
+            plain_fp8 = (
+                direct_fp8 and not any(per_head_scales) and left < 0 and right <= 0
+            )
+            allow_register = (
+                aligned_loads and not fp32_output and (plain_bf16 or plain_fp8)
+            )
+            (bm, bn, waves), register_steps = gfx942_dense_tiles(
+                q, k, v, dv, right, dropout_p, plain_bf16, allow_register
+            )
+        elif plain_bf16 and dv == 64 and d in (64, 128) and sq > 128 and sk >= 512:
             bm, bn, waves = _dense_mfma_tiles(
                 sq,
                 sk,
@@ -2687,6 +2714,10 @@ def flydsl_mha_fwd(
             per_head_scales,
             fp32_output,
             signed_scores,
+            arch,
+            wide_k_load=arch == "gfx942" and aligned_loads and plain_bf16,
+            relaxed_max=arch == "gfx942" and plain_bf16 and sk >= GFX942_REBASE_MIN_K,
+            register_steps=register_steps,
         )
         with torch.cuda.device(q.device):
             _run_compiled(
@@ -2830,7 +2861,8 @@ def flydsl_mha_bwd(
     """
     from ...jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
+    arch = get_gfx_runtime()
+    if arch not in ("gfx942", "gfx950"):
         return None
 
     from .kernels.fmha_dense_bwd_gfx950 import build_dense_bwd, build_dense_delta
@@ -2894,6 +2926,8 @@ def flydsl_mha_bwd(
     # Philox coordinates follow the forward tiles, before the backward's
     # independent padding to 16-column MFMA fragments.
     bm, bn, waves = _dense_tiles(sq, _dense_width(d), _dense_width(width), q.dtype)
+    if arch == "gfx942" and dropout_p:
+        bm, bn, waves = gfx942_small_tile(q.dtype, d, width)
     q, k, v, dout, out = map(packed, (q, k, v, dout, out))
     gq, gk, gv = (torch.empty_like(t) for t in (q, k, v))
     # As in the CK API, parameter gradients reduce over broadcast axes.
@@ -2942,7 +2976,8 @@ def flydsl_mha_bwd(
                 and not dropout_p
             )
             if (
-                tiled
+                arch == "gfx950"
+                and tiled
                 and q.dtype != torch.float32
                 and left < 0
                 and not ns
