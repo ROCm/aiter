@@ -563,6 +563,9 @@ COMPUTE_A8W8_PROFILES = (
 )
 
 
+L2_PREFETCH_LEAD = 4
+
+
 def compute_quad_src_c(
     tile_m: int,
     tile_n: int,
@@ -575,6 +578,28 @@ def compute_quad_src_c(
         and k_pair == 2
         and tile_n == 128
         and (tile_m == 192 or (tile_m == 128 and k_tiles_class in (-2, 1, 2)))
+    )
+
+
+def compute_l2_prefetch_cfg_valid(
+    tile_m: int,
+    tile_k: int,
+    *,
+    w_scale_32x32: bool,
+    a_preshuffle: bool = False,
+    persistent_n_tiles: int = 1,
+    split_k: int = 1,
+    n_major: bool = False,
+) -> bool:
+    """Whether static compute-kernel configuration supports GL2 prefetch (_l2pf)."""
+    return (
+        w_scale_32x32
+        and not a_preshuffle
+        and persistent_n_tiles == 1
+        and int(split_k) == 1
+        and tile_m < 256
+        and not n_major
+        and tile_k == 128
     )
 
 
@@ -610,6 +635,7 @@ def k_zigzag_quad_schedule(
 __all__ = [
     "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
+    "L2_PREFETCH_LEAD",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
@@ -617,6 +643,7 @@ __all__ = [
     "batched_situv2",
     "cluster_dims_valid",
     "compute_kernel_k_pair",
+    "compute_l2_prefetch_cfg_valid",
     "compute_quad_src_c",
     "fclamp_f32",
     "fmin_f32",

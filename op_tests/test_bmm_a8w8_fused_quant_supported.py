@@ -162,8 +162,9 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn1_ps2_nm",
         )
         for name in bad_nm:
-            with self.subTest(name=name), self.assertRaisesRegex(
-                RuntimeError, r"n_major \(_nm\)"
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(RuntimeError, r"n_major \(_nm\)"),
             ):
                 run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
                     xq, wq, xs, ws, out, name, w_scale_32x32=True
@@ -278,6 +279,171 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         ):
             with self.subTest(bad_compute=bad_compute):
                 self.assertFalse(fused_quant_kernel_ok(bad_compute))
+
+        valid_l2pf = (
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+            "t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf"
+        )
+        bad_tile_l2pf = (
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+            "t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4_l2pf"
+        )
+        self.assertTrue(fused_quant_kernel_ok(valid_l2pf, n=1024, w_scale_32x32=True))
+        self.assertFalse(fused_quant_kernel_ok(valid_l2pf, n=1024, w_scale_32x32=False))
+        self.assertFalse(
+            fused_quant_kernel_ok(bad_tile_l2pf, n=1024, w_scale_32x32=True)
+        )
+        from aiter.ops.batched_gemm_op_a8w8 import _fused_quant_tuned_kernel
+
+        for label, bad_name, block in (
+            ("tile_m256", bad_tile_l2pf, "32x32"),
+            ("1x32_scale", valid_l2pf, "1x32"),
+            (
+                "cv_l2pf",
+                valid_l2pf.replace("_l2pf", "_cv_l2pf"),
+                "32x32",
+            ),
+            (
+                "rn_l2pf",
+                valid_l2pf.replace("_l2pf", "_rn_l2pf"),
+                "32x32",
+            ),
+            (
+                "mr0_l2pf",
+                valid_l2pf.replace("_l2pf", "_mr0_l2pf"),
+                "32x32",
+            ),
+            (
+                "mr999_l2pf",
+                valid_l2pf.replace("_l2pf", "_mr999_l2pf"),
+                "32x32",
+            ),
+        ):
+            _fused_quant_tuned_kernel.cache_clear()
+            with (
+                self.subTest(illegal_l2pf_fallback=label),
+                patch(
+                    "aiter.ops.batched_gemm_op_a8w8.lookup_mxscale_bmm_config",
+                    return_value={"libtype": "flydsl", "kernelName": bad_name},
+                ),
+            ):
+                self.assertIsNone(
+                    _fused_quant_tuned_kernel(8, 576, 1024, 4096, block, "gfx1250", 256)
+                )
+        _fused_quant_tuned_kernel.cache_clear()
+
+        import inspect
+
+        from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+        from aiter.ops.flydsl.kernels.gemm_a8w8_256x256_gfx1250 import (
+            launch_gemm_a8w8_256x256,
+        )
+
+        mxfp8._lazy_import()
+        sig = inspect.signature(launch_gemm_a8w8_256x256.func)
+        constexpr_names = [
+            name
+            for name, param in sig.parameters.items()
+            if "Constexpr" in str(param.annotation)
+        ]
+        l2pf_idx = constexpr_names.index("l2_prefetch")
+        kt_cls_idx = constexpr_names.index("k_tiles_class")
+
+        for label, m, n, k, batch, expect_pf in (
+            ("short_k_1280", 576, 1024, 1280, 1, False),
+            ("min_k_1536", 576, 1024, 1536, 1, True),
+            ("cm_fallback_1", 900, 1024, 4096, 1, False),
+            ("stride_overflow_a", 576, 512, 131072, 256, False),
+            ("b_under_4gib", 576, 512, (1 << 25) - 256, 1, True),
+            ("b_exact_4gib", 576, 512, 1 << 25, 1, False),
+            ("b_over_4gib", 576, 512, (1 << 25) + 256, 1, False),
+        ):
+            with self.subTest(l2pf_runtime_gate=label):
+                xq_t = (
+                    torch.empty_strided(
+                        (m, k), (batch * k, 1), dtype=dtypes.fp8, device="meta"
+                    )
+                    if batch > 1
+                    else torch.empty((m, k), dtype=dtypes.fp8, device="meta")
+                )
+                wq_t = torch.empty((n, k), dtype=dtypes.fp8, device="meta")
+                xs_t = torch.empty_strided(
+                    (m, k // 32),
+                    (batch * (k // 32), 1),
+                    dtype=dtypes.fp8_e8m0,
+                    device="meta",
+                )
+                ws_t = torch.empty(
+                    (n // 32, k // 32), dtype=dtypes.fp8_e8m0, device="meta"
+                )
+                out_t = torch.empty_strided(
+                    (m, n), (batch * n, 1), dtype=dtypes.bf16, device="meta"
+                )
+                with (
+                    patch.object(mxfp8, "_ptr_arg", side_effect=lambda t: t),
+                    patch.object(mxfp8, "_run_compiled") as run_spy,
+                    patch.object(mxfp8.torch.cuda, "current_stream", return_value=None),
+                    patch.object(mxfp8._fx, "Stream", return_value=None),
+                ):
+                    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                        xq_t,
+                        wq_t,
+                        xs_t,
+                        ws_t,
+                        out_t,
+                        valid_l2pf,
+                        w_scale_32x32=True,
+                        batch=batch,
+                    )
+                self.assertEqual(run_spy.call_count, 1)
+                self.assertIs(
+                    run_spy.call_args.kwargs["specialization_key"][l2pf_idx],
+                    expect_pf,
+                )
+
+        # Single-batch 128x128 nb4 K=2048 must share k_tiles_class=-2 across
+        # BF16 and fused-quant so both take the same accumulation schedule.
+        k2048_name = (
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+            "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
+        )
+        for fuse_quant in (False, True):
+            with self.subTest(k_tiles_class_parity_fuse_quant=fuse_quant):
+                xq_t = torch.empty((385, 2048), dtype=dtypes.fp8, device="meta")
+                wq_t = torch.empty((1024, 2048), dtype=dtypes.fp8, device="meta")
+                xs_t = torch.empty((385, 64), dtype=dtypes.fp8_e8m0, device="meta")
+                ws_t = torch.empty((32, 64), dtype=dtypes.fp8_e8m0, device="meta")
+                out_t = torch.empty(
+                    (385, 1024),
+                    dtype=dtypes.fp8 if fuse_quant else dtypes.bf16,
+                    device="meta",
+                )
+                ys_t = (
+                    torch.empty((385, 32), dtype=dtypes.fp8_e8m0, device="meta")
+                    if fuse_quant
+                    else None
+                )
+                with (
+                    patch.object(mxfp8, "_ptr_arg", side_effect=lambda t: t),
+                    patch.object(mxfp8, "_run_compiled") as run_spy,
+                    patch.object(mxfp8.torch.cuda, "current_stream", return_value=None),
+                    patch.object(mxfp8._fx, "Stream", return_value=None),
+                ):
+                    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                        xq_t,
+                        wq_t,
+                        xs_t,
+                        ws_t,
+                        out_t,
+                        k2048_name,
+                        w_scale_32x32=True,
+                        y_scale_out=ys_t,
+                    )
+                self.assertEqual(run_spy.call_count, 1)
+                self.assertEqual(
+                    run_spy.call_args.kwargs["specialization_key"][kt_cls_idx],
+                    -2,
+                )
 
 
 if __name__ == "__main__":

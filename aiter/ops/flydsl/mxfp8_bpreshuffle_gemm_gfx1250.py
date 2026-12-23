@@ -23,8 +23,10 @@ from torch import Tensor
 from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .kernels.gemm_common_gfx1250 import (
+    L2_PREFETCH_LEAD,
     cluster_dims_valid,
     compute_kernel_k_pair,
+    compute_l2_prefetch_cfg_valid,
     compute_quad_src_c,
 )
 
@@ -210,6 +212,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     xcd_swizzle: int = 0,
     rotate_n: bool = False,
     n_major: bool = False,
+    l2_prefetch: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -266,6 +269,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     xcd_swizzle = int(xcd_swizzle)
     rotate_n = bool(rotate_n)
     n_major = bool(n_major)
+    l2_prefetch = bool(l2_prefetch)
     if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
@@ -318,6 +322,23 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] n_major (_nm) needs a compute-bound "
             "split_k=1 batch-1 non-persistent kernel"
+        )
+    if l2_prefetch and not (
+        compute_bound
+        and compute_l2_prefetch_cfg_valid(
+            tile_m,
+            tile_k,
+            w_scale_32x32=w_scale_32x32,
+            a_preshuffle=a_preshuffle,
+            persistent_n_tiles=persistent_n_tiles,
+            split_k=split_k,
+            n_major=n_major,
+        )
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] l2_prefetch (_l2pf) needs a compute-bound "
+            "non-persistent split_k=1 mxfp8_32 kernel with tile_m<256, "
+            "tile_k=128 and no n_major"
         )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
@@ -643,7 +664,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             and num_k_tiles == 16
         ):
             k_tiles_class = -2
-        specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
+        specialization = (*constexpr_args[:7], use_cluster, constexpr_args[8]) + (
             scale_block,
             split_k,
             a_preshuffle,
@@ -654,6 +675,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             batch > 1,
         )
+        # Disable prefetch when fallback drops cluster_m below 2 or K is too
+        # short to have in-bounds lookahead targets.
+        l2_prefetch = (
+            l2_prefetch
+            and use_cluster
+            and cluster_m >= 2
+            and num_k_tiles > k_pair * nb + L2_PREFETCH_LEAD
+            # Per-lane prefetch byte offsets are multiplied in i32 before
+            # zero extension; keep a full tile within 32-bit unsigned range.
+            and tile_n * K < 1 << 32
+            and (batch == 1 or (tile_m - 1) * lda < 1 << 32)
+        )
         tail = (
             fuse_quant,
             m_run_cap,
@@ -661,6 +694,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             xcd_swizzle,
             rotate_n,
             n_major,
+            l2_prefetch,
         )
         quad_src_c = compute_quad_src_c(
             tile_m, tile_n, k_pair, w_scale_32x32, k_tiles_class
@@ -736,6 +770,7 @@ NAME_SUFFIX_RE = (
     r"(?P<c_vmem_store>_cv)?"
     r"(?P<rotate_n>_rn)?"
     r"(?P<n_major>_nm)?"
+    r"(?P<l2_prefetch>_l2pf)?"
 )
 MX32_NAME_SUFFIX_RE = NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?"
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
@@ -760,6 +795,7 @@ def _parse_name(match):
     c_vmem_store = groups.pop("c_vmem_store", None) is not None
     rotate_n = groups.pop("rotate_n", None) is not None
     n_major = groups.pop("n_major", None) is not None
+    l2_prefetch = groups.pop("l2_prefetch", None) is not None
     persistent_n_tiles = groups.pop("persistent_n_tiles", None)
     m_run_cap = groups.pop("m_run_cap", None)
     xcd_swizzle = groups.pop("xcd_swizzle", None)
@@ -773,6 +809,7 @@ def _parse_name(match):
     cfg["c_vmem_store"] = c_vmem_store
     cfg["rotate_n"] = rotate_n
     cfg["n_major"] = n_major
+    cfg["l2_prefetch"] = l2_prefetch
     return cfg
 
 
@@ -913,6 +950,7 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
         n_major=cfg["n_major"],
+        l2_prefetch=cfg["l2_prefetch"],
     )
 
 
@@ -966,6 +1004,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
         n_major=cfg["n_major"],
+        l2_prefetch=cfg["l2_prefetch"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,

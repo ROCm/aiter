@@ -27,12 +27,25 @@ __all__ = [
     "TDMDescriptor2D",
     "clamp_tensor_descriptor_2d_inner_extent",
     "make_tensor_descriptor_2d",
+    "prefetch_l2",
     "tensor_load_2d",
     "tensor_wait",
     "update_tensor_descriptor_2d_addr64",
     "update_tensor_descriptor_2d_lds_addr",
     "update_tensor_descriptor_2d_pred",
 ]
+
+
+_PREFETCH_TH_LOAD_NT = 1
+
+
+def prefetch_l2(addr):
+    dtype = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
+    ptr = fx.inttoptr(dtype, addr)
+    policy = ir.IntegerAttr.get(
+        fx.Int32.ir_type, _tdm_ops.PREFETCH_SCOPE_SE | _PREFETCH_TH_LOAD_NT
+    )
+    fx.rocdl.global_prefetch(ptr.llvm_ptr, cache_policy=policy)
 
 
 def _fly_lds_base_index(raw: ir.Value) -> ir.Value:

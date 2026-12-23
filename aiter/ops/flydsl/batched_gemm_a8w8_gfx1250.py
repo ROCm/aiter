@@ -40,6 +40,7 @@ from .kernels.gemm_common_gfx1250 import (
     COMPUTE_A8W8_PROFILES,
     cluster_dims_valid,
     compute_kernel_k_pair,
+    compute_l2_prefetch_cfg_valid,
     gemm_a8w8_k_pipe_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
@@ -565,7 +566,9 @@ def _check_bmm_operands(
 
 
 @functools.lru_cache(maxsize=1024)
-def fused_quant_kernel_ok(name: str, n: int | None = None) -> bool:
+def fused_quant_kernel_ok(
+    name: str, n: int | None = None, *, w_scale_32x32: bool = True
+) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
     the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
     mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
@@ -593,10 +596,26 @@ def fused_quant_kernel_ok(name: str, n: int | None = None) -> bool:
                 )
             )
             and cfg["persistent_n_tiles"] == 1
+            and cfg["m_run_cap"] >= 1
+            and (cfg["m_run_cap"] & (cfg["m_run_cap"] - 1)) == 0
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
+            and not cfg["c_vmem_store"]
+            and not cfg["rotate_n"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
+            and (
+                not cfg["l2_prefetch"]
+                or compute_l2_prefetch_cfg_valid(
+                    cfg["tile_m"],
+                    cfg["tile_k"],
+                    w_scale_32x32=w_scale_32x32,
+                    a_preshuffle=cfg["a_preshuffle"],
+                    persistent_n_tiles=cfg["persistent_n_tiles"],
+                    split_k=cfg["split_k"],
+                    n_major=cfg["n_major"],
+                )
+            )
         )
     cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
     return err is None and (
@@ -667,7 +686,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
     if is_compute_wmma_kernel_name(name):
-        if fused and not fused_quant_kernel_ok(name):
+        if fused and not fused_quant_kernel_ok(name, w_scale_32x32=w_scale_32x32):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
                 "epilogue (see fused_quant_kernel_ok: needs split_k 1, valid "

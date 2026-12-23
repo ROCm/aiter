@@ -753,6 +753,15 @@ def test_compute_vmem_epilogue():
         )
         assertAllclose(ref, tdm_ref.to(dtypes.fp32), tol_err_ratio=0.01, msg=tdm_name)
 
+        import inspect
+
+        from aiter.ops.flydsl.kernels.gemm_a8w8_256x256_gfx1250 import (
+            launch_gemm_a8w8_256x256,
+        )
+
+        tail_params = list(inspect.signature(launch_gemm_a8w8_256x256.func).parameters)
+        vmem_tail_offset = tail_params.index("c_vmem_store") - len(tail_params)
+
         views = (
             ("aligned_vmem", 32, 8, True),
             ("misaligned_base", 16, 1, False),
@@ -774,7 +783,9 @@ def test_compute_vmem_epilogue():
                     xq, w_shuf, xs, ws, out, kernel_name, w_scale_32x32=True
                 )
                 assert run_spy.call_count == 1
-                got_vmem = run_spy.call_args.kwargs["specialization_key"][-4]
+                got_vmem = run_spy.call_args.kwargs["specialization_key"][
+                    vmem_tail_offset
+                ]
                 assert (
                     got_vmem is expect_vmem
                 ), f"{kernel_name} {label}: c_vmem_store={got_vmem}"
@@ -800,6 +811,73 @@ def atom_quantize_fp8(y_bf16: torch.Tensor):
     scale = (code << 23).view(torch.float32)
     q = (yv / scale[..., None]).clamp(-_FP8_MAX, _FP8_MAX).to(dtypes.fp8)
     return q.view(rows, c).contiguous(), code.to(torch.uint8).contiguous()
+
+
+def test_single_batch_k2048_fused_quant_and_l2pf_parity():
+    """Single-batch 128x128 nb4 K=2048 fused quant must bit-match standalone
+    quantization of the BF16 GEMM across _l2pf off/on and HIP Graph replay."""
+    if base_gfx_arch(get_gfx_runtime()) != "gfx1250":
+        pytest.skip("gfx1250 compute K=2048 fused-quant parity only")
+    from aiter.benchmark_data_init import fill_fp8, fill_scale_e8m0, make_generator
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    m, n, k = 385, 1024, 2048
+    base_name = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+        "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
+    )
+    pf_name = base_name + "_l2pf"
+    gen = make_generator(3318)
+    xq = fill_fp8((m, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
+    wq = fill_fp8((n, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
+    xs = fill_scale_e8m0((m, k // 32), gen=gen).view(dtypes.fp8_e8m0)
+    ws = fill_scale_e8m0((n // 32, k // 32), gen=gen).view(dtypes.fp8_e8m0)
+    w_shuf = shuffle_weight(wq, layout=(16, 16))
+
+    def _run(kname, *, fused=False, out=None, ys=None):
+        if out is None:
+            out = torch.empty((m, n), dtype=dtypes.fp8 if fused else dtypes.bf16)
+        if fused and ys is None:
+            ys = torch.empty((m, n // 32), dtype=dtypes.fp8_e8m0)
+        mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            xq, w_shuf, xs, ws, out, kname, w_scale_32x32=True, y_scale_out=ys
+        )
+        return (out, ys) if fused else out
+
+    ref_bf16 = _run(base_name)
+    ref_q, ref_s = atom_quantize_fp8(ref_bf16)
+    pf_bf16 = _run(pf_name)
+    assert torch.equal(
+        pf_bf16.view(torch.uint16), ref_bf16.view(torch.uint16)
+    ), f"{pf_name}: BF16 output mismatch"
+
+    for kname in (base_name, pf_name):
+        out_q, out_s = _run(kname, fused=True)
+        assert torch.equal(
+            out_q.view(torch.uint8), ref_q.view(torch.uint8)
+        ), f"{kname}: fused FP8 mismatch"
+        assert torch.equal(
+            out_s.view(torch.uint8), ref_s
+        ), f"{kname}: fused scale mismatch"
+
+    # Verify HIP Graph sentinel overwrite and changed-input replay with _l2pf off/on.
+    for seed_off, kname in enumerate((base_name, pf_name), start=3319):
+        g_q, g_s = _run(kname, fused=True)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            _run(kname, fused=True, out=g_q, ys=g_s)
+        torch.manual_seed(seed_off)
+        xq2, xs2 = quant_act_e8m0(blockwise_randn(m, 1, k, dtype=dtypes.bf16), 32)
+        xq.copy_(xq2.view(m, k))
+        xs.copy_(xs2.view(m, k // 32).view(dtypes.fp8_e8m0))
+        g_q.view(torch.uint8).fill_(0x7F)
+        g_s.view(torch.uint8).fill_(0xFF)
+        g.replay()
+        eager_q, eager_s = atom_quantize_fp8(_run(kname))
+        torch.cuda.synchronize()
+        assert torch.equal(g_q.view(torch.uint8), eager_q.view(torch.uint8))
+        assert torch.equal(g_s.view(torch.uint8), eager_s)
 
 
 def test_woa_fused_quant_epilogue(b, m, n, k):
