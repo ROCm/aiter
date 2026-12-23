@@ -30,7 +30,6 @@ from ..mega_moe.gemm2 import mma_one_j, scale_mma_atoms, scale_view
 from ..mxfp4_gemm_common import (
     _buffer_rsrc,
     _fabs_f32,
-    _global_i32_at,
     _global_i32_buffer_tiles,
     _global_scalar_tiles,
     _inline_dpp_quad_amax,
@@ -57,6 +56,7 @@ from ..mxfp4_gemm_common import (
 )
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .common import _e8m0_from_amax
+from .communication import load_i32_published
 
 
 def _scalar_store(tiles, idx, value, numeric_cls):
@@ -198,7 +198,9 @@ def _gemm1_body_m16(
 
     n_block_idx = bx_i32 % fx.Int32(NUM_N_BLOCKS)
     m_block_idx = bx_i32 // fx.Int32(NUM_N_BLOCKS)
-    e = rocdl.readfirstlane(T.i32, _raw(_global_i32_at(arg_eids, m_block_idx)))
+    # Peers publish tile_expert(_group), tile_row_input and the A scales while this CU
+    # may hold their lines from an earlier job: read them with sc0 | sc1.
+    e = rocdl.readfirstlane(T.i32, _raw(load_i32_published(arg_eids, m_block_idx)))
     m_row = m_block_idx * fx.Int32(BM)
     # h1 is written at the physical tile the m-block reads from.
     m_block_out = m_block_idx
@@ -270,7 +272,7 @@ def _gemm1_body_m16(
         idx = (
             m_row + wave_a * fx.Int32(A_ROWS_W) + fx.Int32(sub * DMA_ROWS) + a_lane_row
         )
-        cached_actual_row.append(_global_i32_at(arg_mind, idx))
+        cached_actual_row.append(load_i32_published(arg_mind, idx))
 
     # -- b_load_s_base[j] (HIP 412-416), readfirstlane'd uniform per wave ------
     N0_HALF = N_OUT // 32
@@ -450,8 +452,8 @@ def _gemm1_body_m16(
             n_lane = rem % fx.Int32(16)
             ku = rem // fx.Int32(16)
             row0 = m_row + sub * fx.Int32(32) + n_lane
-            ra = _global_i32_at(arg_mind, row0)
-            rb = _global_i32_at(arg_mind, row0 + fx.Int32(16))
+            ra = load_i32_published(arg_mind, row0)
+            rb = load_i32_published(arg_mind, row0 + fx.Int32(16))
             da = ra * fx.Int32(_GS_ROW_DW) + ku * fx.Int32(2)
             db = rb * fx.Int32(_GS_ROW_DW) + ku * fx.Int32(2)
             # Carry one LDS byte base through the prologue; k*16 dwords is immediate.
@@ -464,10 +466,10 @@ def _gemm1_body_m16(
                     sub,
                     n_lane,
                     ku,
-                    _global_i32_at(arg_ascale, da),
-                    _global_i32_at(arg_ascale, da + fx.Int32(1)),
-                    _global_i32_at(arg_ascale, db),
-                    _global_i32_at(arg_ascale, db + fx.Int32(1)),
+                    load_i32_published(arg_ascale, da),
+                    load_i32_published(arg_ascale, da + fx.Int32(1)),
+                    load_i32_published(arg_ascale, db),
+                    load_i32_published(arg_ascale, db + fx.Int32(1)),
                 )
             )
         return loads
