@@ -485,6 +485,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ca_comm = self.ca_comm
         if ca_comm is None or ca_comm.disabled:
             return None
+        qr_comm = self.qr_comm
+        if qr_comm is not None and not qr_comm.disabled:
+            # A deployment that enabled quick-reduce (a lossy all-reduce, for speed) gets it for this size from the
+            # plain all_reduce; the fused path is exact and its policy was tuned against the exact all-reduce, so
+            # defer, as the Lamport AR + add and the fused AR + RMSNorm do. Quick reduce's gate looks at the
+            # address: ask about a fresh 16B-aligned tensor, so every rank decides the same.
+            probe = input_ if input_.data_ptr() % 16 == 0 else torch.empty_like(input_)
+            if qr_comm.should_quick_allreduce(probe):
+                return None
         got = ca_comm.fused_allreduce_attn_res(
             input_, residual, bank, nvb, cw, ow, score_eps, out_eps, place
         )

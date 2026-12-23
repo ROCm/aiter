@@ -434,6 +434,36 @@ def _worker(rank, world, init_method, hidden=H):
                         e_out <= TOL and exact,
                     )
                 )
+    # With quick-reduce enabled for this size, the communicator's fused route defers (None): the deployment chose a
+    # lossy all-reduce, and the fused policy was tuned against the exact one. Fakes stand in for the two comms.
+    import types
+
+    from aiter.dist.device_communicators.communicator_cuda import CudaCommunicator
+
+    called = []
+    fake_ca = types.SimpleNamespace(
+        disabled=False,
+        fused_allreduce_attn_res=lambda *a, **k: called.append(1) or ("out", "prefix"),
+    )
+    for qr_takes in (True, False):
+        fake_qr = types.SimpleNamespace(
+            disabled=False, should_quick_allreduce=lambda x, t=qr_takes: t
+        )
+        me = types.SimpleNamespace(ca_comm=fake_ca, qr_comm=fake_qr)
+        x = torch.empty(2048, H, dtype=torch.bfloat16, device=dev)
+        got = CudaCommunicator.fused_allreduce_attn_res(me, x, x, x, 3, x, x)
+        want = None if qr_takes else ("out", "prefix")
+        rows.append(
+            (
+                (
+                    f"quick-reduce {'takes' if qr_takes else 'declines'} the size: "
+                    f"fused route {'defers' if qr_takes else 'runs'}"
+                ),
+                0.0,
+                True,
+                got == want,
+            )
+        )
     # The kill switch: without AITER_FLY_AR=1 the backend is off on every rank (it still votes), like the other
     # FlyDSL backends.
     from aiter.dist.device_communicators.flydsl_backends import (
