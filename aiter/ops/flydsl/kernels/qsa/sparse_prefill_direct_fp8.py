@@ -1155,8 +1155,6 @@ def prepare(*, inputs, union=None, per_token, scratch=True):
         pack_valid=valid,
         per_token=per_token,
         slotted=inputs.kv_slots is not None,
-        # Raw through a slot table: the pool spans more than 4 GiB (64-bit loads).
-        wide=raw and inputs.wide,
         gated=union is not None,
         direct_flag=standin if union is None else union.direct_flag,
         active=standin if union is None else union.active,
@@ -1224,39 +1222,72 @@ def _pack_args(inputs, prepared, stream):
     )
 
 
-def _direct_args(inputs, prepared, out, stream):
-    empty = _standin(prepared)
-    raw = prepared.raw
+def _direct_key(inputs, prepared, raw):
+    """The compile key of packed (raw=False) or raw direct for this plan. It holds the
+    device and _direct_launch's constexpr arguments H, HK, TOPK, GATED, PER_TOKEN,
+    RESIDUAL, RAW, SLOTTED and WIDE (64-bit loads, for a slot-table pool that spans
+    more than 2**32 - 2**20 bytes). Packed direct reads neither the slot table nor the
+    pool, so its SLOTTED and WIDE are False."""
     return (
-        inputs.q8.view(-1),
-        inputs.qs.view(-1),
-        inputs.k if raw else prepared.packed_key,
-        inputs.v if raw else prepared.packed_value,
-        prepared.scale_records if prepared.per_token and not raw else empty,
-        inputs.k_scale.view(-1),
-        inputs.v_scale.view(-1),
-        out.view(-1),
-        inputs.kv_slots if raw and prepared.slotted else prepared.metadata.view(-1),
-        inputs.scale_log2,
-        prepared.source_blocks.view(-1),
-        prepared.metadata.view(-1),
-        prepared.active,
-        prepared.query_tiles,
-        prepared.union.residual_rows if prepared.residual else prepared.query_tiles,
-        prepared.union.lse.view(-1) if prepared.residual else empty,
+        inputs.q.device,
         inputs.q.shape[1],
         prepared.hk,
-        inputs.q.shape[0],
-        prepared.rows,
-        prepared.packed_blocks,
-        inputs.k.shape[0],
         inputs.topk,
         prepared.gated,
         prepared.per_token,
         prepared.residual,
         raw,
         raw and prepared.slotted,
-        prepared.wide,
+        raw and inputs.wide,
+    )
+
+
+def _direct_args(inputs, prepared, out, stream, raw):
+    """_direct_launch's arguments for packed (raw=False) or raw direct, its constexpr
+    arguments those of _direct_key. Only the variant of the plan (raw == prepared.raw)
+    launches; the other is compiled with an empty grid, so its scale records, and packed
+    direct's K/V, are stand-ins of their types, which nothing reads."""
+    _, heads, hk, topk, gated, per_token, residual, raw, slotted, wide = _direct_key(
+        inputs, prepared, raw
+    )
+    empty = _standin(prepared)
+    if raw:
+        k, v = inputs.k, inputs.v
+    elif prepared.raw:
+        k = v = torch.empty((1, BLOCK_BYTES), dtype=torch.uint8, device=inputs.q.device)
+    else:
+        k, v = prepared.packed_key, prepared.packed_value
+    packed = not raw and not prepared.raw
+    return (
+        inputs.q8.view(-1),
+        inputs.qs.view(-1),
+        k,
+        v,
+        prepared.scale_records if per_token and packed else empty,
+        inputs.k_scale.view(-1),
+        inputs.v_scale.view(-1),
+        out.view(-1),
+        inputs.kv_slots if slotted else prepared.metadata.view(-1),
+        inputs.scale_log2,
+        prepared.source_blocks.view(-1),
+        prepared.metadata.view(-1),
+        prepared.active,
+        prepared.query_tiles,
+        prepared.union.residual_rows if residual else prepared.query_tiles,
+        prepared.union.lse.view(-1) if residual else empty,
+        heads,
+        hk,
+        inputs.q.shape[0],
+        prepared.rows,
+        prepared.packed_blocks,
+        inputs.k.shape[0],
+        topk,
+        gated,
+        per_token,
+        residual,
+        raw,
+        slotted,
+        wide,
         prepared.rows * prepared.hk,
         stream,
     )
@@ -1282,25 +1313,31 @@ def _compile(cache, key, launch, args, empty, device, stream, hints=None):
 def _compiled(inputs, prepared, out, stream):
     device = inputs.q.device
     pack = _pack_args(inputs, prepared, stream)
-    direct = _direct_args(inputs, prepared, out, stream)
-    # Specializations: pack (HK, PER_TOKEN, SLOTTED, GATED, RESIDUAL, TOPK); direct (H,
-    # HK, TOPK, GATED, PER_TOKEN, RESIDUAL, RAW, SLOTTED, WIDE); the softmax scale is a kernel
-    # argument.
+    # Specializations: pack (HK, PER_TOKEN, SLOTTED, GATED, RESIDUAL, TOPK); direct, see
+    # _direct_key; the softmax scale is a kernel argument.
     pack_fn = _compile(
         _PACK, (device, *pack[27:33]), _pack_launch, pack, 23, device, stream
     )
-    key = (device, *direct[16:18], *direct[22:29])
-    # Two direct waves per SIMD.
-    direct_fn = _compile(
-        _DIRECT,
-        key,
-        _direct_launch,
-        direct,
-        29,
-        device,
-        stream,
-        {"waves_per_eu": 2},
-    )
+
+    def compile_direct(raw):
+        args = _direct_args(inputs, prepared, out, stream, raw)
+        # Two direct waves per SIMD.
+        hints = {"waves_per_eu": 2}
+        key = _direct_key(inputs, prepared, raw)
+        compiled = _compile(
+            _DIRECT, key, _direct_launch, args, 29, device, stream, hints
+        )
+        return compiled, args
+
+    other = not prepared.raw
+    # Packed and raw direct compile together, as BF16 direct's do: a later call whose
+    # context crosses the pack budget never compiles. The other variant's own key
+    # decides: only raw direct's key has SLOTTED and WIDE set. While capturing, the other
+    # variant is skipped: the graph launches only the call's own, which must be warm.
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and _direct_key(inputs, prepared, other) not in _DIRECT:
+        compile_direct(other)
+    direct_fn, direct = compile_direct(prepared.raw)
     return pack, direct, pack_fn, direct_fn
 
 
