@@ -4433,6 +4433,40 @@ def test_mha_v4_fp8_p_keeps_the_keys_after_a_strong_first_tile(
     assert error < 0.13, f"relative error {error:.3f}"
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 MXFP8 P range")
+@parametrize("causal", [False, True])
+@parametrize("every_tile", [False, True], ids=["one", "every_tile"])
+def test_mha_v4_mxfp8_keeps_the_keys_around_a_sink(causal, every_tile):
+    """A sink key takes most of the weight but has almost no V, so the keys far below it are the output.
+
+    P is scaled by the max of each 128-key tile, the sink's here: a P range that drops the keys 8 nats
+    below it gives an error of 11% or more, the recipe's own quantization 7-8%.
+    """
+    torch.manual_seed(61)
+    keys = 2048
+    axis = torch.nn.functional.normalize(torch.randn(128, device="cuda"), dim=0)
+    q = torch.randn((1, 512, 4, 128), device="cuda")
+    k = torch.randn((1, keys, 4, 128), device="cuda")
+    q += (8 - q @ axis)[..., None] * axis
+    k -= (k @ axis)[..., None] * axis
+    v = torch.randn_like(k)
+    sinks = torch.arange(133, keys, 128) if every_tile else torch.tensor([1029])
+    k[:, sinks] = (
+        8 * 128**0.5 / 8 * axis
+    )  # a score of 8 nats; the other keys' spread is 1
+    v[:, sinks] *= 0.01
+    q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+    formats, scale_modes = _causal_recipe_args("mxfp8")
+    mask = {"causal": True, "causal_block": keys} if causal else {}
+
+    out = mha_v4(q, k, v, *formats, **mask, **scale_modes)
+    torch.cuda.synchronize()
+
+    reference = _dense_reference(q.float(), k.float(), v.float(), keys)
+    error = ((out.float() - reference).norm() / reference.norm()).item()
+    assert error < 0.09, f"relative error {error:.3f}"
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_compile_parity(head_dim, recipe):
