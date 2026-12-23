@@ -502,10 +502,8 @@ def torch_mla_extend(
         q = qs[i]
         k = kvc
         v, _ = torch.split(kvc, [kv_lora_rank, qk_rope_head_dim], dim=-1)
-        # Keep P in exact FP32 (fp8_p_scale=None): gfx950 causal persistent FP8
-        # ASM kernels scale P by fp8_max (448) while msk0/qseqlen1/qseqlen2 and
-        # gfx942 kernels use unscaled P (1.0). Comparing against an exact FP32 P
-        # oracle avoids spurious double-quantization/underflow error on either.
+        # P scaling varies by kernel. Keep P in FP32 in the reference to avoid
+        # adding FP8 quantization or underflow to the expected result.
         o, lse = ref_masked_attention(
             q,
             k,
@@ -854,6 +852,9 @@ def torch_mla_reduce_v1(
             continue
 
         tile_rpm = partial_map_list[start:end]
+        # v1_0 uses -1 for a tile that already wrote the final output and LSE.
+        if num_splits == 1 and tile_rpm[0] == -1:
+            continue
         if final_map_list is not None:
             q_start, q_end = final_map_list[tile_idx]
         elif num_splits >= 2:
@@ -1101,6 +1102,7 @@ def torch_mla_extend_3buffer_split_kv_and_reduce(
     scale_dim=4,
     fast_mode=True,
     intra_batch_mode=False,
+    return_partial_mask=False,
 ):
 
     num_page = kvc_cache.shape[0]
@@ -1148,6 +1150,7 @@ def torch_mla_extend_3buffer_split_kv_and_reduce(
         intra_batch_mode=intra_batch_mode,
         # mla_decode_fwd plans the byte KV buffer as fp8.
         plan_dtypes=(q.dtype, dtypes.fp8),
+        return_partial_mask=return_partial_mask,
     )
 
 
@@ -1547,7 +1550,6 @@ def test_mla(
             is_causal=causal,
             dtype=out_dtype,
         )
-        bf16_kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
         (attn_logits, attn_lse), us_asm_decode = run_perftest(
             aiter.mla.mla_decode_fwd,
@@ -1557,7 +1559,7 @@ def test_mla(
             qo_indptr,
             kv_indptr,
             kv_indices,
-            bf16_kv_last_page_lens,
+            kv_last_page_lens,
             max_seqlen_qo,
             page_size,
             nhead_kv,
@@ -1590,7 +1592,7 @@ def test_mla(
                 attn_lse.reshape(total_q, nhead),
                 rtol=1e-2,
                 atol=1e-2,
-                tol_err_ratio=0.01,
+                tol_err_ratio=0.0,
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb    [lse_ref vs attn_lse]: {us_asm_decode:>8.2f} us......",
             )
@@ -1607,7 +1609,7 @@ def test_mla(
                 qo_indptr,
                 kv_indptr,
                 kv_indices,
-                bf16_kv_last_page_lens,
+                kv_last_page_lens,
                 sm_scale,
                 kv_lora_rank,
                 qk_rope_head_dim,
@@ -1728,7 +1730,7 @@ def test_mla(
                 attn_lse.reshape(total_q, nhead),
                 rtol=1e-2,
                 atol=1e-2,
-                tol_err_ratio=0.01,
+                tol_err_ratio=0.0,
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [lse_ref_fp8 vs attn_lse]: {us_asm_decode:>8.2f} us......",
             )
@@ -1862,44 +1864,52 @@ def test_mla(
         )
 
         if not non_persistent_mode:
-            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
-                torch_mla_extend_3buffer_split_kv_and_reduce(
-                    q,
-                    kv_buffer_bytes,
-                    qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    kv_last_page_lens,
-                    page_size,
-                    nhead_kv,
-                    sm_scale,
-                    kv_lora_rank,
-                    qk_rope_head_dim,
-                    dtype=out_dtype,
-                    work_meta_data=work_meta_data,
-                    work_info_set=work_info_set,
-                    work_indptr=work_indptr,
-                    reduce_indptr=reduce_indptr,
-                    reduce_final_map=reduce_final_map,
-                    reduce_partial_map=reduce_partial_map,
-                    max_seqlen_q=max_seqlen_qo,
-                    is_causal=causal,
-                    scale_dim=scale_dim,
-                    fast_mode=fast_mode,
-                    intra_batch_mode=intra_batch_mode,
-                )
+            (
+                partial_out_ref,
+                _partial_lse_ref,
+                split_out_ref,
+                _split_lse_ref,
+                partial_mask,
+            ) = torch_mla_extend_3buffer_split_kv_and_reduce(
+                q,
+                kv_buffer_bytes,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                page_size,
+                nhead_kv,
+                sm_scale,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                dtype=out_dtype,
+                work_meta_data=work_meta_data,
+                work_info_set=work_info_set,
+                work_indptr=work_indptr,
+                reduce_indptr=reduce_indptr,
+                reduce_final_map=reduce_final_map,
+                reduce_partial_map=reduce_partial_map,
+                max_seqlen_q=max_seqlen_qo,
+                is_causal=causal,
+                scale_dim=scale_dim,
+                fast_mode=fast_mode,
+                intra_batch_mode=intra_batch_mode,
+                return_partial_mask=True,
             )
 
-            checkAllclose(
+            assertAllclose(
                 split_out_ref,
                 out_asm,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
 
-            if partial_out_ref.shape[0] > 0:
-                checkAllclose(
-                    partial_out_ref,
-                    attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
+            if partial_mask.any():
+                partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                assertAllclose(
+                    partial_out_ref[partial_mask],
+                    partial_act[partial_mask],
+                    catastrophic_check=True,
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
 

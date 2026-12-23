@@ -166,7 +166,7 @@ def _reference(q, kv, lens, tokens):
 
 
 def _cos_diff(x, y):
-    # test_mla_persistent.cal_diff; fp8 asserts < 3e-2 there.
+    # Same global error metric as test_mla_persistent.cal_diff.
     x, y = x.double(), y.double()
     return 1 - 2 * (x * y).sum().item() / max((x * x + y * y).sum().item(), 1e-12)
 
