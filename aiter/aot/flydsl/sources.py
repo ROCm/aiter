@@ -545,6 +545,22 @@ AOT_CACHES = {
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
+    # Muse fp8_extend: D64 shuffled page 16/64, full/SW, gate.
+    "muse_attn_fp8_d64": {
+        "sources": (
+            "kernels/fp8_extend_muse.py",
+            "kernels/muse_extend_reduce.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
+    "muse_balanced_verify": {
+        "sources": (
+            "kernels/muse_balanced_verify.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
@@ -592,4 +608,8 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "muse_attention": {
+        "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
+        "archs": ("gfx950",),
+    },
 }
