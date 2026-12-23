@@ -29,17 +29,12 @@ for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py
 On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``;
 ``flydsl_flash_attn_varlen_func`` and ``flydsl_flash_attn_varlen_qkv_rope_fwd`` are
 the explicit gfx11 varlen and ViT entry points. They JIT-compile in the calling process.
-Before graph capture, preload representative calls in the same worker and
-on the target device. Use the expected layouts, head geometry, lengths and
-options. This example assumes aligned, contiguous inputs. Discard the outputs
-of these compile-only calls::
+Optionally warm up the expected calls before graph capture::
 
-    from aiter.aot.flydsl import call_warm_up
-    from aiter.ops.flydsl.kernels.tensor_shim import preload_launches
+    from aiter.ops.flydsl import flydsl_flash_attn_varlen_warmup as warmup
 
-    with call_warm_up.not_a_launch(), preload_launches():
-        flydsl_flash_attn_varlen_func(q, k, v, cu, cu, n, n)
-        flydsl_flash_attn_varlen_qkv_rope_fwd(qkv, heads, cos, sin, cu, n)
+    warmup(flydsl_flash_attn_varlen_func, q, k, v, cu, cu, n, n)
+    warmup(flydsl_flash_attn_varlen_qkv_rope_fwd, qkv, heads, cos, sin, cu, n)
 """
 
 from __future__ import annotations
@@ -100,6 +95,7 @@ __all__ = [
     "flydsl_flash_attn_varlen_func",
     "flydsl_flash_attn_varlen_fwd",
     "flydsl_flash_attn_varlen_qkv_rope_fwd",
+    "flydsl_flash_attn_varlen_warmup",
     "flydsl_mha_batch_prefill",
     "flydsl_mha_fwd",
     "flydsl_mha_varlen_fwd",
@@ -1050,6 +1046,41 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         softmax_scale=softmax_scale,
         out=out,
     )
+
+
+def flydsl_flash_attn_varlen_warmup(op, /, *args, **kwargs) -> None:
+    """Precompile one gfx11 packed attention call before graph capture.
+
+    Pass either varlen entry shown above and its usual arguments. Repeat for
+    representative lengths, layouts and options on each worker and device.
+    The regular calls reuse the same in-process cache. Unseen or evicted
+    variants still compile on demand. Any supplied ``out`` is ignored.
+    """
+    from inspect import signature
+
+    from ...aot.flydsl import call_warm_up
+    from .kernels.tensor_shim import preload_launches
+
+    if op is flydsl_flash_attn_varlen_func:
+        input_name = "q"
+    elif op is flydsl_flash_attn_varlen_qkv_rope_fwd:
+        input_name = "qkv"
+    else:
+        raise ValueError("expected a gfx11 FlyDSL varlen or fused QKV + RoPE entry")
+
+    call = signature(op).bind(*args, **kwargs)
+    x = call.arguments[input_name]
+    if not torch.is_tensor(x) or not x.is_cuda:
+        raise ValueError("warm-up requires a GPU input")
+    # A strided out would copy an uninitialized temporary back to the caller.
+    # Output layout does not select the launcher.
+    call.arguments.pop("out", None)
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("warm up before graph capture")
+        with call_warm_up.not_a_launch(), preload_launches():
+            if op(*call.args, **call.kwargs) is None:
+                raise ValueError("unsupported gfx11 fused QKV + RoPE call")
 
 
 def flydsl_flash_attn_paged_fwd(

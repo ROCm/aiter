@@ -33,6 +33,7 @@ from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl import (
     flydsl_flash_attn_func,
     flydsl_flash_attn_varlen_func,
+    flydsl_flash_attn_varlen_warmup,
     flydsl_fp8_quant,
 )
 from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
@@ -2006,38 +2007,37 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope(
 
 @_gfx11_only
 def test_flydsl_fmha_gfx11_varlen_preload(monkeypatch):
-    """Preload both packed paths without writing out or compiling on first use."""
-    from aiter.aot.flydsl import call_warm_up
+    """Warm both paths without launching, then reuse them on first use."""
     from aiter.ops.flydsl.kernels import tensor_shim
 
     lens, heads, dim = [264, 17, 4], 16, 64
-    _, qkv, cos, sin = _rope_inputs(
+    x, qkv, cos, sin = _rope_inputs(
         lens, heads, dim, torch.bfloat16, torch.bfloat16, "s_3_h_d"
     )
     cu, n = _cu_seqlens(lens), max(lens)
     q, k, v = (t.contiguous() for t in qkv.unbind(1))
     plain = torch.full_like(q, float("nan"))
     fused = torch.full_like(q, float("nan"))
-
-    def run():
-        assert flydsl_flash_attn_varlen_func(q, k, v, cu, cu, n, n, out=plain) is plain
-        assert (
-            flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
-                qkv, heads, cos, sin, cu, n, out=fused
-            )
-            is fused
-        )
-
-    with call_warm_up.not_a_launch(), tensor_shim.preload_launches():
-        run()
-    assert torch.isnan(plain).all() and torch.isnan(fused).all()
+    varlen = flydsl_flash_attn_varlen_func
+    rope = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
+    warmup = flydsl_flash_attn_varlen_warmup
 
     def unexpected_compile(*args, **kwargs):
-        pytest.fail("preloaded launch recompiled")
+        pytest.fail("expected compile-only preload followed by cached launches")
 
     monkeypatch.setattr(tensor_shim, "_compile_and_run", unexpected_compile)
-    run()
-    assert torch.isfinite(plain).all() and torch.isfinite(fused).all()
+    warmup(varlen, q, k, v, cu, cu, n, n, out=plain)
+    warmup(rope, qkv, heads, cos, sin, cu, n, out=fused)
+    assert torch.isnan(plain).all() and torch.isnan(fused).all()
+
+    monkeypatch.setattr(tensor_shim, "_compile_only", unexpected_compile)
+    warmup(varlen, q, k, v, cu, cu, n, n)
+    warmup(rope, qkv, heads, cos, sin, cu, n)
+    assert varlen(q, k, v, cu, cu, n, n, out=plain) is plain
+    assert rope(qkv, heads, cos, sin, cu, n, out=fused) is fused
+    scale = 1 / math.sqrt(dim)
+    _check_varlen_gfx11(plain, None, q, k, v, lens, lens, False, scale)
+    _check_rope_gfx11(fused, x, cos, sin, lens, heads, dim, scale)
 
 
 @_gfx11_only
