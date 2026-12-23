@@ -1666,7 +1666,7 @@ def compile_wy_dqkg_mfma(
     BF = fx.BFloat16
     # 512 threads (8 waves): one workgroup per CU (157952 B LDS) still runs two
     # waves per SIMD. RL = 8 lanes own a row, CPT = 16 contiguous columns each;
-    # the [64, 64] dA tiles use columns seg + RL * e (DCOLS of them).
+    # the [64, 64] dA tiles use DCOLS contiguous columns seg * DCOLS + e.
     NTH = 512
     NWAVE = NTH // 64
     # Persistent grid: one 512-thread workgroup per CU (LDS allows one).
@@ -2022,11 +2022,11 @@ def compile_wy_dqkg_mfma(
                 return _offset_view(s_dvT, half * 64 * LDT, 64 * LDT)
 
             def to_regs(acc):
-                """Stage a [64, 64] ``acc``; read this thread's columns ``seg + RL e``."""
+                """Stage a [64, 64] ``acc``; read this thread's columns ``seg * DCOLS + e``."""
                 mma.store(acc, c_tile)  # noqa: B023
                 gpu.barrier()
                 out = [
-                    lds_ld(s_c, r * LDK + seg + RL * e)  # noqa: B023
+                    lds_ld(s_c, r * LDK + seg * DCOLS + e)  # noqa: B023
                     for e in range(DCOLS)
                 ]
                 gpu.barrier()
@@ -2220,7 +2220,7 @@ def compile_wy_dqkg_mfma(
             s_m = _lds(lds.do.peek(), BT * LDT)  # M[r][j], bf16
             s_m1T = _lds(lds.vn.peek(), BT * LDT)  # M1^T[s][j], bf16
             for e in range_constexpr(DCOLS):
-                s = seg + RL * e
+                s = seg * DCOLS + e
                 m_a = (s < r) & rv
                 lds_st(
                     s_m,
@@ -2231,16 +2231,18 @@ def compile_wy_dqkg_mfma(
             gpu.barrier()
             m1 = to_regs(run(s_m, LDT, s_a, LDT, BT))
             for e in range_constexpr(DCOLS):
-                lds_st(s_m1T, (seg + RL * e) * LDT + r, m1[e], BF)
+                lds_st(s_m1T, (seg * DCOLS + e) * LDT + r, m1[e], BF)
             gpu.barrier()
             m2 = to_regs(run(s_aT, LDT, s_m1T, LDT, BT))
-            da_v = _flat(dA, a_off)
+            # The thread's DCOLS contiguous columns: two 16-byte stores.
             if rv:
-                for e in range_constexpr(DCOLS):
-                    s = seg + RL * e
-                    stg(
-                        da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32
-                    )
+                _stv(
+                    _view3(dA, a_off, BT, H * BT, BT, fx.Float32),
+                    r,
+                    seg * DCOLS,
+                    [_sel(seg * DCOLS + e < r, -m2[e], _zero()) for e in range(DCOLS)],
+                    fx.Float32,
+                )
             if const_expr(CARRY):
                 pf_next = pf_next + [pos_n[0], pos_n[1], pos_nn[0], pos_nn[1]]
             res = yield pf_next  # noqa: F841
