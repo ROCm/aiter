@@ -5607,10 +5607,11 @@ class CustomAllreduce
     // elements, none keeps the original dispatch. Every rank must get the same
     // answer, so it depends only on the message and the group.
     //
-    // Ranges come from CUDA-graph sweeps (test_custom_allreduce_lamport.py,
-    // bf16, H 7168 / 8192, registered and copy-in capture) on MI308X (gfx942)
-    // and MI350X (gfx950). One set of ranges serves both archs, bounded by
-    // gfx950, where the original dispatch catches up on large messages:
+    // Ranges come from CUDA-graph sweeps (the lamport suite of
+    // test_custom_allreduce.py --full; bf16, H 7168 / 8192, registered and
+    // copy-in capture) on MI308X (gfx942) and MI350X (gfx950). One set of
+    // ranges serves both archs, bounded by gfx950, where the original
+    // dispatch catches up on large messages:
     //   TP2        one-shot up to 128KB (8 tokens), two-shot up to 2MB
     //   TP4 / TP8  one-shot up to 64KB (4 tokens),  two-shot up to 1MB
     // Registered input, lamport over the original dispatch inside the ranges:

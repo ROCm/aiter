@@ -1,433 +1,472 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""tensor_model_parallel_all_reduce_add: the sum over ranks of each rank's x + y
+(the MoE shared-expert add), with the bits of all-reducing the materialized sum.
 
-"""Exact-result tests for CustomAllreduce.all_reduce_add and the all-reduce
-kernel dispatch around its size cutovers.
+On gfx1250 it takes the Lamport one-shot kernel up to the Lamport size cap
+(AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE), else x + y and then all_reduce. On gfx9
+(gfx942 / gfx950) it takes the lamport one-shot / two-shot kernel all_reduce
+would run for the size, with the add fused into the load
+(CudaCommunicator.shouldLamportAllReduceAdd), else x + y and then all_reduce.
+Only the production entry points are called. Candidates, with the same output:
+  prod_route   tensor_model_parallel_all_reduce_add, whatever it routes to
+  add+ar       x + y, then tensor_model_parallel_all_reduce: the route before
+               the add was fused
+The "lamport" column says whether prod_route takes the fused Lamport kernel.
 
-For every size, in eager and CUDA-graph mode:
-  * all_reduce(x) and all_reduce_add(x, y) on integer-valued inputs must equal
-    an fp32 reference exactly, also with out aliasing x or y;
-  * all_reduce_add(x, y) on random inputs must be bitwise equal to
-    all_reduce(x + y).
-A final graph interleaves plain and fused calls of different sizes, since the
-LL, LL128 and 2-stage kernels share scratch and signal state. Inputs or outputs
-whose physical layout differs from a contiguous one must be rejected. The fp16
-fp8-quant path must match a separate add bitwise.
+Correctness: both candidates bit for bit against the rank-order fp32 reference
+(two NaNs count as equal). A mixed sequence then interleaves the add with the
+other Lamport op on the one shared inbox (gfx1250 the AR + RMSNorm, gfx9 the
+plain all-reduce), with sizes that leave the last wave partial, injected
+0xffff, fallback calls (past the cap, a broadcast operand, against the fake's
+metadata), operands off 16B alignment on the odd ranks only (every rank must
+still take the Lamport kernel) and a graph replayed with fresh inputs. gfx9
+also runs fp16 with open_fp8_quant, which all_reduce may quantize to fp8: the
+bits of x + y then all_reduce with it, within the fp8 error of the reference.
+gfx9 fails the run on any mismatch of the fused calls, and on a fallback call
+that does not keep the bits of x + y then all_reduce.
 
---bench prints CUDA-graph timings instead; running it on a base build and on
-this one compares their dispatch.
+Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
+slowest rank reported (CALLS = 43, the MoE layers of a DeepSeek-V4.1 step).
+
+Arguments:
+  default  one TP, the largest that fits (TP8 on gfx9, TP4 on gfx1250), bf16, the
+           default -m / -n sizes: one process group (what CI runs).
+  --full   every TP that fits (2/4/8 on gfx9, 2/4 on gfx1250) and bf16 and fp16,
+           one process group per (dtype, TP).
+  -t / -d given explicitly override the above.
+  Example: python3 op_tests/multigpu_tests/test_custom_allreduce_add.py -t 2 4 -d bf16 fp16
 """
 
 import argparse
-import logging
+import statistics
+from multiprocessing import Pool, set_start_method
 
+import pandas as pd
 import torch
 import torch.distributed as dist
 
-from aiter import dtypes
+import aiter
+from aiter.dist.communication_op import (
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_all_reduce_add,
+    tensor_model_parallel_fused_allreduce_rmsnorm,
+)
+from aiter.dist.parallel_state import (
+    all_reduce_add_fake,
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    ensure_model_parallel_initialized,
+    get_tp_group,
+    graph_capture,
+    init_distributed_environment,
+    set_custom_all_reduce,
+)
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
-logger = logging.getLogger("aiter")
-
-KB = 1024
-# Each cutover and one step past it, for sizes divisible by world_size * 16
-# (+0 / +128 B) and not divisible (-16 / +16 B, 1-stage or naive 2-stage).
-# gfx950 aligned cutovers: plain LL 32 / 40 / 64 KB, fused LL 56 / 64 / 80 KB,
-# fused LL128 208 KB. Unaligned: plain LL 48 / 56 / 72 KB, plain LL128 96 KB,
-# fused LL 80 / 96 / 112 KB, fused LL128 384 KB, 1-stage 104 / 256 KB.
-# Lamport (bf16/fp16): one-shot 64 / 128 KB, two-shot (aligned) 1024 / 2048 KB;
-# with an addend it runs on the staged sum above fused LL at 24 / 48 KB.
-# Original limits: 1-stage 80 / 160 KB, TP4 LL128 128 KB. 16 / 48 / 112 B have
-# fewer 16-byte packs than ranks, which 2-stage can't split (fp32 bypasses LL).
-SIZES_BYTES = sorted(
-    {16, 48, 112, 16 * KB, 32 * KB + 16, 1024 * KB + 16, 4096 * KB}
-    | {
-        cap * KB + off
-        for cap in (24, 32, 40, 48, 56, 64, 80, 160, 208, 256, 384, 1024, 2048)
-        for off in (0, 128)
-    }
-    | {
-        cap * KB + off
-        for cap in (24, 48, 56, 64, 72, 80, 96, 104, 112, 128, 160, 256, 384)
-        for off in (-16, 16)
-    }
-)
-# Includes back-to-back TP2 LL128 calls of different sizes (fused 128 KB - 16,
-# 112 KB + 16, 208 KB, 256 KB + 16, 88 KB + 16, plain 88 KB + 16), which share
-# the LL128 scratch.
-INTERLEAVE_BYTES = [
-    16 * KB,
-    80 * KB,
-    128 * KB - 16,
-    112 * KB + 16,
-    208 * KB,
-    256 * KB + 16,
-    88 * KB + 16,
-    64 * KB + 128,
-    1024 * KB,
-]
-FP8_QUANT_NUMELS = [128 * 2048, 512 * 2048]
-# --bench sizes, each aligned and +16 B.
-BENCH_SIZES_KB = (*range(16, 129, 16), 160, 256, 384, 512, 768, 1024, 4096, 16384)
-BENCH_ROUNDS = 7
+GFX9 = ["gfx942", "gfx950"]
+SUPPORTED_GFX = GFX9 + ["gfx1250"]
+CALLS = 43
+REPLAYS = 20
+# (m, n) of the mixed sequence: n = 1000 leaves the last wave partial, (1, 8)
+# is one pack
+MIXED_ADD = [(409, 5120), (3, 1000), (48, 5120), (1, 8), (300, 1000), (8, 5120)]
+MIXED_RMS = [(4, 7168), (300, 4096)]
+GRAPH_ADD = [(48, 5120), (7, 1000), (288, 5120), (1, 8)]
+# gfx9: all inside the lamport ranges at TP2/4/8 (one-shot up to 64KB, two-shot
+# up to 1MB in whole 16B packs per rank); 3 x 1000 leaves the one-shot's last
+# wave partial, 40 x 1000 the two-shot's, (1, 8) is one pack. MIXED_AR_GFX9 are
+# the plain all-reduces interleaved on the same inboxes.
+MIXED_ADD_GFX9 = [(3, 1000), (48, 5120), (1, 8), (40, 1000), (64, 7168), (8, 4096)]
+MIXED_AR_GFX9 = [(2, 7168), (96, 4096), (5, 1000)]
+GRAPH_ADD_GFX9 = [(48, 5120), (7, 1000), (96, 4096), (1, 8)]
+# gfx9: the largest message the lamport all-reduce takes (two-shot, TP2), see
+# CustomAllreduce::lamportKernel
+LAMPORT_GFX9_MAX_BYTES = 2 << 20
+# gfx9 fp16 open_fp8_quant: rows of 2048 from the smallest message the fp8 kernel
+# takes (128 * 2048 elements, useFp8Quant in custom_all_reduce.cu)
+FP8_QUANT_ROWS = [128, 512]
 
 
-def _capture(fn, stream):
+def make_inputs(tp, rank, seed, m, n, dtype, nan=False):
+    """This rank's x, y and the reference: the rank-order fp32 sum of each rank's
+    x + y rounded to the dtype, rounded once."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    xs = torch.randn((2, tp, m, n), dtype=torch.float32, device="cuda", generator=g)
+    xs = xs.to(dtype)
+    if nan:
+        # 0xffff is the inbox sentinel: it must not hang, its value is NaN
+        xs[0, 0].view(torch.int16)[m // 2, n // 3] = -1
+    sums = xs[0] + xs[1]
+    acc = sums[0].float()
+    for r in range(1, tp):
+        acc = acc + sums[r].float()
+    return xs[0, rank].contiguous(), xs[1, rank].contiguous(), acc.to(dtype)
+
+
+def offset_view(t):
+    """t's values one element into a fresh storage, so off 16B alignment."""
+    storage = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
+    return storage[1:].view(t.shape).copy_(t)
+
+
+def bit_mismatch(a, b):
+    """Elements whose bits differ; two NaNs count as equal."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return a.numel()
+    same = (a.view(torch.int16) == b.view(torch.int16)) | (
+        torch.isnan(a) & torch.isnan(b)
+    )
+    return int((~same).sum().item())
+
+
+def time_graph(fn):
+    """Per-call us of fn: CALLS calls in one graph, median of REPLAYS replays."""
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        fn()
-    return graph
-
-
-def _int_inputs(gen, n_inputs, tp_size, numel):
-    # Sums of up to 16 values in [-8, 8] are exact in bf16.
-    return torch.randint(
-        -8, 9, (n_inputs, tp_size, numel), generator=gen, dtype=torch.int16
-    )
-
-
-def _check_size(ca, rank, tp_size, dtype, numel, iterations, gen, keep):
-    device = torch.device(f"cuda:{rank}")
-    x = torch.empty(numel, dtype=dtype, device=device)
-    y = torch.empty_like(x)
-    assert ca.should_custom_ar_add(x, y), f"custom AR rejected {numel=} {dtype=}"
-    # Graph outputs are IPC-registered with address dedup, and every rank must
-    # register the same count. Preallocated outputs keep that rank-independent.
-    out_plain, out_add, out_ref = (torch.empty_like(x) for _ in range(3))
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with ca.capture():
-        g_plain = _capture(
-            lambda: ca.all_reduce(x, out=out_plain, registered_input=True), stream
-        )
-        g_add = _capture(lambda: ca.all_reduce_add(x, y, out=out_add), stream)
-        g_ref = _capture(
-            lambda: ca.all_reduce(x + y, out=out_ref, registered_input=True), stream
-        )
-    torch.cuda.current_stream().wait_stream(stream)
+    with graph_capture() as gc:
+        fn()  # warm up on the capture stream
+        with torch.cuda.graph(graph, stream=gc.stream):
+            for _ in range(CALLS):
+                fn()
     torch.cuda.synchronize()
-    keep.append((x, y, out_plain, out_add, out_ref, g_plain, g_add, g_ref))
-
-    def replay(graph, out):
-        out.fill_(float("nan"))
+    get_tp_group().barrier()
+    graph.replay()  # align the ranks
+    events = [
+        (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        for _ in range(REPLAYS)
+    ]
+    for start, end in events:
+        start.record()
         graph.replay()
-        return out
-
-    for it in range(iterations):
-        ctx = f"{rank=} {numel=} {dtype=} {it=}"
-        ints = _int_inputs(gen, 2, tp_size, numel)
-        ref_plain = ints[0].sum(0, dtype=torch.float32).to(device, dtype)
-        ref_add = ints.sum((0, 1), dtype=torch.float32).to(device, dtype)
-        x.copy_(ints[0, rank])
-        y.copy_(ints[1, rank])
-        for name, got, ref in (
-            ("eager all_reduce", ca.custom_all_reduce(x), ref_plain),
-            ("eager all_reduce_add", ca.custom_all_reduce_add(x, y), ref_add),
-            ("graph all_reduce", replay(g_plain, out_plain), ref_plain),
-            ("graph all_reduce_add", replay(g_add, out_add), ref_add),
-        ):
-            torch.testing.assert_close(
-                got,
-                ref,
-                rtol=0,
-                atol=0,
-                msg=lambda m, label=f"{ctx} {name}": f"{label}\n{m}",
-            )
-        # out may alias inp or addend, e.g. residual = all_reduce_add(x, residual).
-        for alias in ("inp", "addend"):
-            a, b = x.clone(), y.clone()
-            dst = a if alias == "inp" else b
-            ca.all_reduce_add(a, b, out=dst)
-            assert torch.equal(dst, ref_add), f"{ctx} out aliases {alias}"
-
-        rnd = torch.randn((2, tp_size, numel), generator=gen).to(dtype)
-        x.copy_(rnd[0, rank])
-        y.copy_(rnd[1, rank])
-        eager_add = ca.custom_all_reduce_add(x, y)
-        assert torch.equal(eager_add, ca.custom_all_reduce(x + y)), f"{ctx} eager"
-        replay(g_add, out_add)
-        replay(g_ref, out_ref)
-        assert torch.equal(out_add, out_ref), f"{ctx} graph"
-        assert torch.equal(out_add, eager_add), f"{ctx} graph vs eager"
-
-
-def _check_fp8_quant(ca, rank, tp_size, iterations, gen):
-    """fp16 open_fp8_quant path (numel >= 128 * 2048): the staged sum must
-    quantize exactly like a separate add."""
-    device = torch.device(f"cuda:{rank}")
-    for numel in FP8_QUANT_NUMELS:
-        for it in range(iterations):
-            ctx = f"{rank=} fp8 quant {numel=} {it=}"
-            rnd = torch.rand((2, tp_size, numel), generator=gen) * 2 - 1
-            x = rnd[0, rank].to(device, torch.float16)
-            y = rnd[1, rank].to(device, torch.float16)
-            fused = ca.custom_all_reduce_add(x, y, open_fp8_quant=True)
-            separate = ca.custom_all_reduce(x + y, open_fp8_quant=True)
-            assert fused is not None and separate is not None, ctx
-            assert torch.equal(fused, separate), f"{ctx} fused vs separate"
-            ref = rnd.to(torch.float16).float().sum((0, 1)).to(device)
-            torch.testing.assert_close(
-                fused.float(),
-                ref,
-                rtol=0,
-                atol=0.1 * ref.abs().max().item(),
-                msg=lambda m, label=ctx: f"{label} vs fp32 reference\n{m}",
-            )
-
-
-def _check_layouts(ca, rank, dtype):
-    """Inputs or outputs with a different physical layout must be rejected:
-    the kernels index them by flat offset."""
-    device = torch.device(f"cuda:{rank}")
-    x = torch.full((16, 16), rank + 1, device=device, dtype=dtype)
-    y_t = (torch.arange(256, device=device) % 17).to(dtype).reshape(16, 16).t()
-    assert ca.should_custom_ar(x)
-    assert not ca.should_custom_ar_add(x, y_t), f"{rank=} {dtype=} transposed addend"
-    assert not ca.should_custom_ar_add(y_t, x), f"{rank=} {dtype=} transposed inp"
-    assert ca.custom_all_reduce_add(x, y_t) is None
-    y = y_t.contiguous()
-    out_t = torch.empty_like(x).t()
-    out_wide = torch.empty_like(x, dtype=torch.float64)
-    for case, args, kwargs in (
-        ("transposed addend", (x, y_t), {}),
-        ("transposed inp", (y_t, x), {}),
-        ("transposed out", (x, y), {"out": out_t}),
-        ("fp64 out", (x, y), {"out": out_wide}),
-    ):
-        try:
-            ca.all_reduce_add(*args, **kwargs)
-        except ValueError:
-            continue
-        raise AssertionError(f"{rank=} {dtype=} all_reduce_add accepted {case}")
-
-
-def _check_interleaved(ca, rank, tp_size, dtype, iterations, gen, keep):
-    device = torch.device(f"cuda:{rank}")
-    itemsize = torch.empty((), dtype=dtype).element_size()
-    numels = [nbytes // itemsize for nbytes in INTERLEAVE_BYTES]
-    xs = [torch.empty(n, dtype=dtype, device=device) for n in numels]
-    ys = [torch.empty_like(t) for t in xs]
-    # Two rounds of (plain, fused) per size, then fused only, so LL128 calls of
-    # different sizes run back to back without a 2-stage barrier in between.
-    calls = [(i, fused) for _ in range(2) for i in range(len(xs)) for fused in (0, 1)]
-    calls += [(i, 1) for i in range(len(xs))]
-    outs = [torch.empty_like(xs[i]) for i, _ in calls]
-
-    def body():
-        for (i, fused), out in zip(calls, outs):
-            if fused:
-                ca.all_reduce_add(xs[i], ys[i], out=out)
-            else:
-                ca.all_reduce(xs[i], out=out, registered_input=True)
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with ca.capture():
-        graph = _capture(body, stream)
-    torch.cuda.current_stream().wait_stream(stream)
+        end.record()
     torch.cuda.synchronize()
-    keep.append((xs, ys, outs, graph))
+    us = statistics.median(s.elapsed_time(e) * 1000 / CALLS for s, e in events)
+    graph.reset()
+    return us
 
-    for it in range(iterations):
+
+def make_candidates(x, y):
+    return {
+        "prod_route": lambda: tensor_model_parallel_all_reduce_add(x, y),
+        "add+ar": lambda: tensor_model_parallel_all_reduce(x + y),
+    }
+
+
+def test_case(ca, tp, rank, m, n, dtype):
+    x, y, ref = make_inputs(tp, rank, n * 1000 + m, m, n, dtype)
+    cands = make_candidates(x, y)
+    ret = {"tp": tp, "m": m, "n": n, "KB": m * n * x.element_size() / 1024}
+    ret["gfx"] = get_gfx_runtime()
+    fused_gfx9 = get_tp_group().device_communicator.shouldLamportAllReduceAdd(x, y)
+    ret["lamport"] = ca.should_lamport_ar_add(x, y) or fused_gfx9
+    for name, fn in cands.items():
+        ret[f"{name} bitdiff"] = bit_mismatch(fn(), ref)
+    for name, fn in cands.items():
+        ret[f"{name} us"] = time_graph(fn)
+    return ret
+
+
+def check_mixed_sequence(ca, tp, rank, dtype):
+    """The add and the AR + RMSNorm interleaved on the one inbox, eager and in a
+    graph, plus fallback calls, against the reference bit for bit."""
+    worst, calls = 0, 0
+    g = torch.Generator(device="cuda").manual_seed(1234)
+
+    def rms(m, n):
+        x = torch.randn((m, n), device="cuda", generator=g).to(dtype)
+        res = torch.randn((m, n), device="cuda", generator=g).to(dtype)
+        w = torch.randn((n,), device="cuda", generator=g).to(dtype)
+        assert ca.should_lamport_ar_rms(x, res, w, n), (m, n)
+        tensor_model_parallel_fused_allreduce_rmsnorm(x, res, w, 1e-6)
+
+    def add(seed, m, n, nan=False):
+        nonlocal worst, calls
+        x, y, ref = make_inputs(tp, rank, seed, m, n, dtype, nan=nan)
+        assert ca.should_lamport_ar_add(x, y), (m, n)
+        worst = max(
+            worst, bit_mismatch(tensor_model_parallel_all_reduce_add(x, y), ref)
+        )
+        calls += 1
+
+    for i, (m, n) in enumerate(MIXED_ADD * 3):
+        add(i, m, n, nan=i % 4 == 0)
+        if i % 2:
+            rms(*MIXED_RMS[i % len(MIXED_RMS)])
+
+    # fallbacks: past the cap, and a broadcast operand (the fake must match)
+    m = ca._lamport_max_bytes // (5120 * dtype.itemsize) + 1
+    x, y, ref = make_inputs(tp, rank, 77, m, 5120, dtype)
+    assert not ca.should_lamport_ar_add(x, y)
+    worst = max(worst, bit_mismatch(tensor_model_parallel_all_reduce_add(x, y), ref))
+    y1 = y[:1]
+    got = tensor_model_parallel_all_reduce_add(x, y1)
+    fake = all_reduce_add_fake(x, y1)
+    assert got.shape == fake.shape and got.dtype == fake.dtype, (got.shape, fake.shape)
+    calls += 2
+
+    # the odd ranks' operands one element into their storage: every rank must
+    # still take the Lamport kernel, the odd ones copying them first
+    for m, n in MIXED_ADD[:2]:
+        x, y, ref = make_inputs(tp, rank, 300 + m, m, n, dtype)
+        if rank % 2:
+            x, y = offset_view(x), offset_view(y)
+        assert ca.should_lamport_ar_add(x, y), (m, n)
+        got = tensor_model_parallel_all_reduce_add(x, y)
+        worst = max(worst, bit_mismatch(got, ref))
+        calls += 1
+
+    ins = [make_inputs(tp, rank, 0, m, n, dtype)[:2] for m, n in GRAPH_ADD]
+    if rank % 2:  # unaligned operands inside the graph as well
+        ins[0] = tuple(offset_view(t) for t in ins[0])
+    graph = torch.cuda.CUDAGraph()
+    with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+        outs = [tensor_model_parallel_all_reduce_add(x, y) for x, y in ins]
+    for rep in range(6):
         refs = []
-        for i, n in enumerate(numels):
-            ints = _int_inputs(gen, 2, tp_size, n)
-            xs[i].copy_(ints[0, rank])
-            ys[i].copy_(ints[1, rank])
-            refs.append(
-                [
-                    ints[0].sum(0, dtype=torch.float32).to(device, dtype),
-                    ints.sum((0, 1), dtype=torch.float32).to(device, dtype),
-                ]
-            )
-        for out in outs:
-            out.fill_(float("nan"))
+        for j, ((m, n), (x, y)) in enumerate(zip(GRAPH_ADD, ins)):
+            nx, ny, ref = make_inputs(tp, rank, 500 + 10 * rep + j, m, n, dtype)
+            x.copy_(nx)
+            y.copy_(ny)
+            refs.append(ref)
         graph.replay()
         torch.cuda.synchronize()
-        for (i, fused), out in zip(calls, outs):
-            assert torch.equal(
-                out, refs[i][fused]
-            ), f"{rank=} interleaved {it=} {numels[i]=} {dtype=} {fused=}"
+        for o, ref in zip(outs, refs):
+            worst = max(worst, bit_mismatch(o, ref))
+            calls += 1
+        add(900 + rep, *MIXED_ADD[rep % len(MIXED_ADD)])
+        rms(*MIXED_RMS[rep % len(MIXED_RMS)])
+    graph.reset()
+    return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
-def _bench_size(ca, rank, dtype, numel, stream, keep):
-    device = torch.device(f"cuda:{rank}")
-    iters = 50 if numel * dtype.itemsize <= 1024 * KB else 10
-    x = torch.randn(numel, device=device).to(dtype)
-    y = torch.randn_like(x)
-    s = torch.empty_like(x)
+def check_mixed_sequence_gfx9(tp, rank, dtype):
+    """gfx9: the fused add and the plain lamport all-reduce interleaved on the
+    same inboxes and round counters, eager and in one graph, against the
+    reference bit for bit; then the fallbacks (past the lamport range, a
+    broadcast operand, use_new=False) against x + y then all_reduce, bit for
+    bit, as they run exactly that."""
+    comm = get_tp_group().device_communicator
+    worst, calls = 0, 0
 
-    def separate(o):
-        torch.add(x, y, out=s)
-        ca.all_reduce(s, out=o, registered_input=True)
+    def add(seed, m, n, nan=False, unaligned=False):
+        nonlocal worst, calls
+        x, y, ref = make_inputs(tp, rank, seed, m, n, dtype, nan=nan)
+        if unaligned:
+            x, y = offset_view(x), offset_view(y)
+        assert comm.shouldLamportAllReduceAdd(x, y), (m, n)
+        worst = max(
+            worst, bit_mismatch(tensor_model_parallel_all_reduce_add(x, y), ref)
+        )
+        calls += 1
 
-    variants = [lambda o: ca.all_reduce(x, out=o, registered_input=True), separate]
-    # Absent on base builds without all_reduce_add, which --bench compares against.
-    if getattr(ca, "supports_all_reduce_add", False):
-        variants.append(lambda o: ca.all_reduce_add(x, y, out=o))
-    graphs = []
-    for fn in variants:
-        outs = [torch.empty_like(x) for _ in range(iters)]
-        stream.wait_stream(torch.cuda.current_stream())
-        with ca.capture():
-            graphs.append(
-                _capture(lambda fn=fn, outs=outs: [fn(o) for o in outs], stream)
-            )
-        torch.cuda.current_stream().wait_stream(stream)
-        keep.append(outs)
-    keep += [x, y, s, *graphs]
-    torch.cuda.synchronize()
+    def plain_ar(seed, m, n):
+        nonlocal worst, calls
+        x, y, ref = make_inputs(tp, rank, seed, m, n, dtype)
+        s = x + y
+        assert comm.shouldLamportAllReduceAdd(x, y), (m, n)  # lamport size
+        worst = max(worst, bit_mismatch(tensor_model_parallel_all_reduce(s), ref))
+        calls += 1
 
-    # Alternating rounds so all variants see the same clocks and peer timing.
-    samples = [[] for _ in graphs]
-    for _ in range(BENCH_ROUNDS):
-        for k, graph in enumerate(graphs):
-            for _ in range(3):
-                graph.replay()
-            torch.cuda.synchronize()
-            dist.barrier()
-            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            start.record()
-            for _ in range(10):
-                graph.replay()
-            end.record()
-            end.synchronize()
-            samples[k].append(start.elapsed_time(end) * 1000 / (10 * iters))
-    times = [sorted(v)[BENCH_ROUNDS // 2] for v in samples]
-    return times + [float("nan")] * (3 - len(times))
+    for i, (m, n) in enumerate(MIXED_ADD_GFX9 * 3):
+        add(i, m, n, nan=i % 4 == 0)
+        if i % 2:
+            plain_ar(100 + i, *MIXED_AR_GFX9[i % len(MIXED_AR_GFX9)])
 
+    # the odd ranks' operands one element into their storage: every rank must
+    # still take the lamport kernel, the odd ones copying them first
+    for i, (m, n) in enumerate(MIXED_ADD_GFX9[:3]):
+        add(300 + i, m, n, unaligned=rank % 2 == 1)
 
-def _bench(ca, rank, tp_size, dtype_list, keep):
-    stream = torch.cuda.Stream()
-    rows = []
-    for dtype in dtype_list:
-        for kb in BENCH_SIZES_KB:
-            for off in (0, 16):
-                nbytes = kb * KB + off
-                times = _bench_size(
-                    ca, rank, dtype, nbytes // dtype.itemsize, stream, keep
-                )
-                rows.append((str(dtype).removeprefix("torch."), nbytes, times))
-    all_rows = [None] * tp_size
-    dist.all_gather_object(all_rows, rows)
-    if rank == 0:
-        lines = ["tp,dtype,bytes,all_reduce_us,add_all_reduce_us,all_reduce_add_us"]
-        for i, (dname, nbytes, _) in enumerate(rows):
-            times = [max(r[i][2][j] for r in all_rows) for j in range(3)]
-            lines.append(
-                f"{tp_size},{dname},{nbytes}," + ",".join(f"{t:.2f}" for t in times)
-            )
-        logger.info(
-            "graph time per call, median of rounds, max over ranks:\n%s",
-            "\n".join(lines),
+    # fallbacks run x + y then all_reduce: the same bits as calling that
+    def fallback(x, y, **kw):
+        nonlocal calls
+        assert not comm.shouldLamportAllReduceAdd(x, y, **kw), (x.shape, y.shape)
+        got = tensor_model_parallel_all_reduce_add(x, y, **kw)
+        fake = all_reduce_add_fake(x, y)
+        assert got.shape == fake.shape and got.dtype == fake.dtype, (
+            got.shape,
+            fake.shape,
+        )
+        want = tensor_model_parallel_all_reduce(x + y, **kw)
+        assert bit_mismatch(got, want) == 0, ("fallback", x.shape, y.shape, kw)
+        calls += 1
+
+    m = LAMPORT_GFX9_MAX_BYTES // (5120 * dtype.itemsize) + 1
+    x, y, _ = make_inputs(tp, rank, 77, m, 5120, dtype)
+    fallback(x, y)
+    fallback(x, y[:1])
+    x, y, _ = make_inputs(tp, rank, 78, 8, 5120, dtype)
+    fallback(x, y, use_new=False)
+
+    # fp16 with open_fp8_quant leaves the lamport kernel to all_reduce, which may
+    # quantize the sum to fp8 on the wire: the bits of calling that, and within
+    # the fp8 error of the reference (whatever dtype this run checks)
+    for i, m in enumerate(FP8_QUANT_ROWS):
+        x, y, ref = make_inputs(tp, rank, 80 + i, m, 2048, torch.float16)
+        assert not comm.shouldLamportAllReduceAdd(x, y, ca_fp8_quant=True), m
+        got = tensor_model_parallel_all_reduce_add(x, y, open_fp8_quant=True)
+        want = tensor_model_parallel_all_reduce(x + y, open_fp8_quant=True)
+        assert bit_mismatch(got, want) == 0, ("fp8 quant", m)
+        calls += 1
+        torch.testing.assert_close(
+            got.float(),
+            ref.float(),
+            rtol=0,
+            atol=0.1 * ref.abs().max().item(),
+            msg=lambda msg, m=m: f"{rank=} fp8 quant {m}x2048 vs reference\n{msg}",
         )
 
-
-def _test(ca, rank, tp_size, dtype_list, iterations, keep):
-    assert ca.supports_all_reduce_add, "all_reduce_add not available"
-    gen = torch.Generator().manual_seed(2026)
-    for dtype in dtype_list:
-        for nbytes in SIZES_BYTES:
-            numel = nbytes // dtype.itemsize
-            _check_size(ca, rank, tp_size, dtype, numel, iterations, gen, keep)
-        _check_interleaved(ca, rank, tp_size, dtype, iterations, gen, keep)
-        _check_layouts(ca, rank, dtype)
-        if dtype == torch.float16:
-            _check_fp8_quant(ca, rank, tp_size, iterations, gen)
-        if rank == 0:
-            logger.info(
-                "all_reduce_add passed: %s, TP%d, %d sizes + interleaved, "
-                "%d eager + graph runs each",
-                dtype,
-                tp_size,
-                len(SIZES_BYTES),
-                iterations,
-            )
-
-
-def _run(rank, tp_size, dtype_list, iterations, bench, distributed_init_method):
-    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
-
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    device = torch.device(f"cuda:{rank}")
-    dist.init_process_group(
-        "gloo", world_size=tp_size, rank=rank, init_method=distributed_init_method
-    )
-    ca = None
-    keep = []
-    try:
-        ca = CustomAllreduce(dist.group.WORLD, device)
-        assert not ca.disabled, "requires custom allreduce"
-        if bench:
-            _bench(ca, rank, tp_size, dtype_list, keep)
-        else:
-            _test(ca, rank, tp_size, dtype_list, iterations, keep)
-        # All ranks must finish reading peer buffers before any are freed.
+    # one graph of fused adds and plain all-reduces, replayed with fresh inputs
+    ins = [make_inputs(tp, rank, 0, m, n, dtype)[:2] for m, n in GRAPH_ADD_GFX9]
+    if rank % 2:  # unaligned operands inside the graph as well
+        ins[0] = tuple(offset_view(t) for t in ins[0])
+    ar_in = torch.empty(MIXED_AR_GFX9[1], dtype=dtype, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+        outs = []
+        for x, y in ins:
+            outs.append(tensor_model_parallel_all_reduce_add(x, y))
+            ar_out = tensor_model_parallel_all_reduce(ar_in)
+    for rep in range(6):
+        refs = []
+        for j, ((m, n), (x, y)) in enumerate(zip(GRAPH_ADD_GFX9, ins)):
+            nx, ny, ref = make_inputs(tp, rank, 500 + 10 * rep + j, m, n, dtype)
+            x.copy_(nx)
+            y.copy_(ny)
+            refs.append(ref)
+        ax, ay, ar_ref = make_inputs(tp, rank, 700 + rep, *MIXED_AR_GFX9[1], dtype)
+        ar_in.copy_(ax + ay)
+        graph.replay()
         torch.cuda.synchronize()
-        dist.barrier()
-    finally:
-        del keep
-        if ca is not None:
-            ca.close()
-        dist.destroy_process_group()
+        for o, ref in zip(outs, refs):
+            worst = max(worst, bit_mismatch(o, ref))
+            calls += 1
+        worst = max(worst, bit_mismatch(ar_out, ar_ref))
+        calls += 1
+        add(900 + rep, *MIXED_ADD_GFX9[rep % len(MIXED_ADD_GFX9)])
+    graph.reset()
+    return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
-def test_allreduce_add(tp_size, dtype_list, iterations=4, bench=False):
-    torch.multiprocessing.spawn(
-        _run,
-        args=(
-            tp_size,
-            dtype_list,
-            iterations,
-            bench,
-            get_distributed_init_method(get_ip(), get_open_port()),
-        ),
-        nprocs=tp_size,
-        join=True,
+def worker(tp, rank, ms, ns, dtype, init_method):
+    torch.cuda.set_device(rank)
+    set_custom_all_reduce(True)
+    init_distributed_environment(
+        world_size=tp, rank=rank, distributed_init_method=init_method
     )
+    ensure_model_parallel_initialized(tp, 1)
+    ca = get_tp_group().device_communicator.ca_comm
+    assert ca is not None and not ca.disabled, "custom allreduce is disabled"
+    dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
+    gfx9 = get_gfx_runtime() in GFX9
+    if gfx9:
+        assert ca.lamport_enabled, "lamport is off (AITER_CUSTOM_AR_DISABLE_LAMPORT?)"
+
+    rows = [test_case(ca, tp, rank, m, n, dtype) for n in ns for m in ms]
+    if gfx9:
+        mixed = check_mixed_sequence_gfx9(tp, rank, dtype)
+    elif ca._lamport_max_bytes > 0:
+        mixed = check_mixed_sequence(ca, tp, rank, dtype)
+    else:
+        mixed = {}
+
+    torch.cuda.synchronize()
+    get_tp_group().barrier()
+    destroy_model_parallel()
+    destroy_distributed_environment()
+    return rows, mixed
 
 
-parser = argparse.ArgumentParser(description="all_reduce_add correctness test")
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    nargs="+",
-    choices=["bf16", "fp16", "fp32"],
-    default=["bf16", "fp16", "fp32"],
-    help="data types (default: all)",
-)
-parser.add_argument(
-    "-t",
-    "--tp-size",
-    type=int,
-    choices=[2, 4, 8],
-    default=8,
-    help="number of GPUs / tensor-parallel size (default: 8)",
-)
-parser.add_argument(
-    "--iterations",
-    type=int,
-    default=4,
-    help="changing-input iterations per size (default: 4)",
-)
-parser.add_argument(
-    "--bench",
-    action="store_true",
-    help="instead of testing, print graph timings of all_reduce, "
-    "add + all_reduce and all_reduce_add as CSV",
-)
+def merge_ranks(per_rank):
+    """Slowest rank's time and the worst mismatch of any rank, case by case."""
+    merged = []
+    for cells in zip(*per_rank):
+        row = dict(cells[0])
+        for k in row:
+            if k.endswith((" us", "bitdiff")):
+                row[k] = max(c[k] for c in cells)
+        merged.append(row)
+    return merged
+
+
+def run_tp(tp, ms, ns, dtype):
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
+    with Pool(processes=tp) as pool:
+        jobs = [
+            pool.apply_async(worker, (tp, r, ms, ns, dtype, init_method))
+            for r in range(tp)
+        ]
+        # a protocol bug hangs instead of failing
+        results = [j.get(timeout=3600) for j in jobs]
+    rows = merge_ranks([r[0] for r in results])
+    mixed = merge_ranks([[r[1]] for r in results])[0] if results[0][1] else None
+    return rows, mixed
+
+
+def main():
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX:
+        aiter.logger.warning("lamport all-reduce add unsupported on %s; skipping", gfx)
+        return
+    gfx9 = gfx in GFX9
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description=__doc__,
+    )
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8) if gfx9 else (2, 4), dtypes=("bf16", "fp16")
+    )
+    # gfx9 defaults: the lamport one-shot / two-shot ranges at TP2/4/8 and
+    # sizes past them (the fallback), on the hidden sizes of the swept models
+    parser.add_argument(
+        "-m",
+        type=int,
+        nargs="*",
+        default=(
+            [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 512, 1024]
+            if gfx9
+            else [1, 8, 48, 96, 288, 409, 819, 1638]
+        ),
+    )
+    parser.add_argument(
+        "-n", type=int, nargs="*", default=[4096, 5120, 7168] if gfx9 else [5120]
+    )
+    args = parser.parse_args()
+    ngpus = torch.cuda.device_count()
+    tps, dts = resolve_multigpu_args(args)
+
+    set_start_method("spawn", force=True)
+    for dtype in dts:
+        rows, mixed = [], []
+        for tp in tps:
+            if tp > ngpus:
+                aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
+                continue
+            tp_rows, tp_mixed = run_tp(tp, args.m, args.n, dtype)
+            rows += tp_rows
+            if tp_mixed:
+                mixed.append(tp_mixed)
+        df = pd.DataFrame(rows)
+        aiter.logger.info(
+            "all-reduce add %s summary (markdown):\n%s",
+            dtype,
+            df.to_markdown(index=False, floatfmt=".3g"),
+        )
+        if mixed:
+            aiter.logger.info(
+                "all-reduce add %s mixed sequence (markdown):\n%s",
+                dtype,
+                pd.DataFrame(mixed).to_markdown(index=False),
+            )
+        if gfx9 and rows:
+            # the fused calls keep the bits of all-reducing the sum
+            assert df["lamport"].any(), "no case took the fused lamport kernel"
+            bad = df[df["lamport"] & (df["prod_route bitdiff"] != 0)]
+            assert bad.empty, f"fused all-reduce add mismatches:\n{bad}"
+            assert all(r["max bitdiff"] == 0 for r in mixed), mixed
 
 
 if __name__ == "__main__":
-    args = parser.parse_args()
-    if args.iterations < 1:
-        parser.error("--iterations must be positive")
-    test_allreduce_add(
-        args.tp_size,
-        [dtypes.d_dtypes[d] for d in args.dtype],
-        args.iterations,
-        args.bench,
-    )
+    main()

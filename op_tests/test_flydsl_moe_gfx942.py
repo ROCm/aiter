@@ -45,7 +45,7 @@ from aiter.fused_moe_registry import (
 )
 from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-from aiter.moev2.dispatch import tuned
+from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
 from aiter.ops.flydsl import fused_moe_gfx942
@@ -371,6 +371,24 @@ def test_config_strings():
         assert not m32.unsupported_reason(
             _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
         )
+    # The FP8 Down holds BLOCK_M rows of the whole inter_dim: at M64 up to 1024.
+    for quant in ("", "ptpc", "per_tensor", "per_1x128"):
+        m64 = Config.from_string("64_128_128_True")
+        assert m64.unsupported_reason(
+            _Problem(512, 256, 4096, 7168, 7168, 2048, 8, quant)
+        )
+        assert not m64.unsupported_reason(
+            _Problem(512, 256, 2048, 7168, 7168, 1024, 8, quant)
+        )
+    # The 16-row block-scale tile loops K (`k_outer`) only where K is a multiple of
+    # 512 and its Down parts are narrow: at inter_dim 4352 it holds the whole K.
+    m16 = Config.from_string("16_256_256_True")
+    assert m16.unsupported_reason(
+        _Problem(512, 256, 8704, 7168, 7168, 4352, 8, "per_1x128")
+    )
+    assert not m16.unsupported_reason(
+        _Problem(512, 256, 8192, 7168, 7168, 4096, 8, "per_1x128")
+    )
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -874,6 +892,25 @@ def test_limit_table_dispatch():
             raise AssertionError("a limit row that does not clamp must be rejected")
 
 
+def _moev2_keeps(problem, csv):
+    """Whether aiter.moev2 keeps `problem`'s FlyDSL row, reading `csv` as its own tuned
+    table (v2 does not read AITER_CONFIG_FMOE)."""
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    env |= {"AITER_MOEV2_TUNED_TABLE": str(csv)}
+    env |= {"AITER_MOEV2_TUNED_TABLE_MODE": "replace"}
+    with patch.dict(os.environ, env, clear=True):
+        tuned.clear_cache()
+        try:
+            found = tuned_table.lookup(problem)
+            name = str(found.cells["kernelName1"])
+            rejection = WholeGraph().check_row(
+                problem, found.cells, name, exact=found.exact
+            )
+            return rejection is None
+        finally:
+            tuned.clear_cache()
+
+
 def test_gelu_doweight_dispatch():
     """A FlyDSL row keeps a doweight_stage1 call, with or without
     num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
@@ -895,9 +932,7 @@ def test_gelu_doweight_dispatch():
         kwargs = {"has_num_local_tokens": has_num_local_tokens}
         legacy = get_2stage_cfgs(*args, **kwargs).full_impl
         problem = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx942", cu_num=80)
-        row = tuned.lookup(problem)
-        name = str(row["kernelName1"])
-        kept = WholeGraph().check_row(problem, row, name) is None
+        kept = _moev2_keeps(problem, csv)
         assert kept == (legacy is not None), (token, activation, doweight_stage1)
         return legacy
 
