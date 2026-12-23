@@ -4323,6 +4323,35 @@ def test_pa_decode_gfx950_wide_kv_select(monkeypatch, overrides, page_base, ilp,
 
 
 @pytest.mark.parametrize(
+    "kv_dtype, overrides, one_tile_tasks",
+    [
+        # Bound 1K, num_partitions >= tiles: every task owns one KV tile.
+        pytest.param(torch.bfloat16, {}, True, id="bf16"),
+        # The key field is set only where WIDE_KV_PAGE_BASE can read it.
+        pytest.param(torch.float8_e4m3fn, {}, False, id="fp8"),
+        pytest.param(torch.bfloat16, {"wide_kv_addressing": False}, False, id="narrow"),
+        pytest.param(torch.bfloat16, {"query_length": 1}, False, id="decode"),
+        pytest.param(torch.bfloat16, {"block_size": 16}, False, id="page16"),
+        pytest.param(torch.bfloat16, {"head_dim": 256}, False, id="d256"),
+    ],
+)
+def test_pa_decode_gfx950_one_tile_tasks_key(
+    monkeypatch, kv_dtype, overrides, one_tile_tasks
+):
+    options = {
+        "kv_dtype": kv_dtype,
+        "num_seqs": 64,
+        "work_capacity": 256,
+        "num_partitions": 256,
+        "max_context_length": 1024,
+        "wide_kv_addressing": True,
+    }
+    options.update(overrides)
+    key, _ = _gfx950_select(monkeypatch, **options)
+    assert key.one_tile_tasks == one_tile_tasks
+
+
+@pytest.mark.parametrize(
     "head_dim, stream_busy",
     [
         # gfx942 windowed BF16 MTP4 rows stream only from three CTAs per CU;

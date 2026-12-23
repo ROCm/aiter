@@ -1061,13 +1061,26 @@ class PaDecodeSchedule:
         # per sequence: each sequence gets at least min(tiles,
         # num_partitions) tasks and the remaining capacity in proportion to
         # its tiles, as in the window case.
-        one_tile_tasks = is_gfx950 and (
-            single_tile_plan
-            or (
-                sliding_window == 0
-                and max_context_length is not None
-                and num_partitions >= context_tiles
-                and work_capacity >= num_seqs * context_tiles
+        # Only create()'s WIDE_KV_PAGE_BASE rule reads it, so it is set only
+        # where that rule can take it (BF16 multi-query page-64/128 tiles of
+        # wide caches below head 256); elsewhere it would only key identical
+        # kernels twice.
+        one_tile_tasks = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and trans_v
+            and block_size >= 64
+            and wide_kv_addressing
+            and query_length > 1
+            and (head_dim <= 128 or (head_dim < 256 and M_TILES <= 2))
+            and (
+                single_tile_plan
+                or (
+                    sliding_window == 0
+                    and max_context_length is not None
+                    and num_partitions >= context_tiles
+                    and work_capacity >= num_seqs * context_tiles
+                )
             )
         )
         cache_key = PaDecodeCacheKey(
