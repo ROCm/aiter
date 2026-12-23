@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-from functools import lru_cache
+from functools import cache
 
 import torch
 
 
-@lru_cache(maxsize=None)
+@cache
 def _vit_lengths(dim):
     """One length for each tile in the runtime's ViT bands."""
     from .fmha_gfx11 import _VIT_D64, _VIT_D72, _vit_tile
@@ -48,8 +48,9 @@ def _shapes(args):
     elif dim <= 72:
         for batch, n in _vit_lengths(dim):
             yield batch, n, n
-        if dim == 64 and heads == 16:
+        if dim == 64 and heads == 16 and args["arch"] == "gfx1151":
             yield 1, 264, 264
+            yield 6, 288, 288
             yield 1, 512, 512
     else:
         yield 3, 128, 128

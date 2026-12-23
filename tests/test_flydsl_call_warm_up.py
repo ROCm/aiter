@@ -495,10 +495,10 @@ def test_replay_keeps_the_captured_call_and_visits_related_shapes(monkeypatch):
     monkeypatch.setitem(call_warm_up._wrapped, entry.name, lambda **kw: seen.append(kw))
     monkeypatch.setattr(call_signature, "resolve", lambda name: variants)
     monkeypatch.setattr(
-        call_signature, "remake_call", lambda sig, m: dict(q=m, batch=1, max_q=m)
+        call_signature, "remake_call", lambda sig, m: {"q": m, "batch": 1, "max_q": m}
     )
     call_replay._run(signature, signature.m)
-    assert seen == [dict(q=8, batch=1, max_q=8), dict(q=8, batch=2, max_q=4)]
+    assert seen == [{"q": 8, "batch": 1, "max_q": 8}, {"q": 8, "batch": 2, "max_q": 4}]
 
 
 def _signature():
@@ -852,8 +852,9 @@ def test_a_one_token_call_with_a_one_element_token_argument_waits(
         ("gfx1151", 20, "1", 40),
         ("gfx1151", 40, "0", 40),
         ("gfx1201", 32, "1", 64),
-        ("gfx942", 304, "1", 304),
-        ("gfx1250", 64, "1", 64),
+        ("gfx1201", 64, "0", 64),
+        ("gfx1250-strict", 256, "1", 256),
+        ("gfx950", 128, "1", 128),  # MI350P
     ],
 )
 def test_call_device_cu_count(monkeypatch, arch, processors, wgp, expected):

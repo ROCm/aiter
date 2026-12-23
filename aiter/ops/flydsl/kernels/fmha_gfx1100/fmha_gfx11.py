@@ -482,6 +482,23 @@ def _vit_tile(bands, max_q, batch):
             return waves, block_n, None, vt_rows
 
 
+def _gfx1151_vit_tile(dim, batch, length, dtype):
+    """H16 self-attention with uniform lengths and contiguous Q/K/V on gfx1151."""
+    if dim == 64:
+        if batch == 1:
+            if length == 264 and dtype == torch.bfloat16:
+                return 4, 16
+            if 512 <= length <= 768:
+                return (7 if length == 512 else 8), 32
+        elif 5 <= batch <= 16 and 257 <= length <= 320:
+            return 4, 32
+    elif dim == 72 and (
+        (batch == 1 and length == 768) or (5 <= batch <= 16 and 897 <= length <= 960)
+    ):
+        return 12, 64
+    return None
+
+
 def _causal_tile(max_q, max_k, head_dim):
     # Smaller Q blocks balance work across the diagonal. A long prefill
     # or a large query chunk over a long prefix benefits from 256 rows.
@@ -699,27 +716,24 @@ def flash_attn_varlen_func_gfx11(
     total_q, num_heads, head_dim = q.shape
     total_k, num_kv_heads, _ = k.shape
     batch = cu_seqlens_q.numel() - 1
-    # Single-image BF16 ViT tiles measured on gfx1151. Keep packed views,
-    # conservative length bounds and the LSE build on the general rule.
+    tile = None
     if (
         arch == "gfx1151"
-        and batch == 1
         and not causal
         and not return_lse
-        and (total_q == 264 or 512 <= total_q <= 768)
-        and total_q == max_seqlen_q == max_seqlen_k == total_k
         and num_heads == num_kv_heads == 16
-        and head_dim == 64
-        and q.dtype == torch.bfloat16
+        and head_dim in (64, 72)
+        and max_seqlen_q == max_seqlen_k
+        and total_q == total_k == batch * max_seqlen_q
+    ):
+        tile = _gfx1151_vit_tile(head_dim, batch, max_seqlen_q, q.dtype)
+    if (
+        tile is not None
         and q.is_contiguous()
         and k.is_contiguous()
         and v.is_contiguous()
     ):
-        if total_q == 264:
-            num_waves, block_n = 4, 16
-        else:
-            # At 512 the eight-wave tile loses to the previous rule.
-            num_waves, block_n = (7 if total_q == 512 else 8), 32
+        num_waves, block_n = tile
         head_group, vt_rows = None, 2
     elif (
         causal

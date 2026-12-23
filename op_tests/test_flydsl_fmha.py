@@ -1739,13 +1739,26 @@ def test_flydsl_fmha_gfx11_varlen(
 
 
 @_gfx11_only
-@pytest.mark.parametrize("length", [264, 512, 513, 768])
-def test_flydsl_fmha_gfx11_varlen_single_image(length):
-    lens = [length]
-    q, k, v = _make_varlen_qkv(lens, lens, 16, 16, 64, torch.bfloat16)
+@pytest.mark.parametrize(
+    "batch,length,dim",
+    [
+        (1, 264, 64),
+        (6, 288, 64),
+        (1, 512, 64),
+        (1, 513, 64),
+        (1, 768, 64),
+        (1, 400, 72),
+        (1, 768, 72),
+        (6, 960, 72),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_flydsl_fmha_gfx11_varlen_uniform(batch, length, dim, dtype):
+    lens = [length] * batch
+    q, k, v = _make_varlen_qkv(lens, lens, 16, 16, dim, dtype)
     cu = _cu_seqlens(lens)
     out = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, length, length)
-    _check_gfx11(out[None], q[None], k[None], v[None], False, 1 / 8)
+    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 1 / math.sqrt(dim))
 
 
 @_gfx11_only
