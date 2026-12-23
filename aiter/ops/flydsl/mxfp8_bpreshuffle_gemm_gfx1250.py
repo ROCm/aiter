@@ -13,7 +13,6 @@ mxfp8_32: A scales are row-major ``(M, K//32)`` by default, optionally
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import re
 
@@ -27,14 +26,11 @@ from .kernels.gemm_common_gfx1250 import (
     cluster_dims_valid,
     compute_kernel_k_pair,
     compute_l2_prefetch_cfg_valid,
-    compute_quad_src_c,
 )
 
 _run_compiled = None
 _ptr_arg = None
 _fx = None
-_CompilationContext = None
-_no_delay_alu_hints = None
 
 BLOCK_K = 128
 MX32_BLOCK_K = 32
@@ -94,31 +90,17 @@ def splitk_reduce_launcher(split_k: int, out_dtype_str: str, partial_dtype_str: 
 
 
 def _lazy_import():
-    global _run_compiled, _ptr_arg, _fx, _CompilationContext, _no_delay_alu_hints
+    global _run_compiled, _ptr_arg, _fx
     if _run_compiled is not None:
         return
     import flydsl.expr as fx_mod
-    from flydsl.compiler.kernel_function import CompilationContext
 
-    from .kernels.tensor_shim import (
-        AITER_FLYDSL_KERNARG_PRELOAD,
-        AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
-        ptr_arg,
-    )
     from .kernels.tensor_shim import _run_compiled as run_compiled
+    from .kernels.tensor_shim import ptr_arg
 
     _run_compiled = run_compiled
     _ptr_arg = ptr_arg
     _fx = fx_mod
-    _CompilationContext = CompilationContext
-    _no_delay_alu_hints = {
-        "llvm_options": {
-            "amdgpu-expert-scheduling-mode": True,
-            "amdgpu-enable-delay-alu": False,
-            "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
-            "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
-        }
-    }
 
 
 def _require_e8m0_scale(scale: Tensor, shape: tuple[int, int], name: str) -> Tensor:
@@ -327,7 +309,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         compute_bound
         and compute_l2_prefetch_cfg_valid(
             tile_m,
-            tile_k,
             w_scale_32x32=w_scale_32x32,
             a_preshuffle=a_preshuffle,
             persistent_n_tiles=persistent_n_tiles,
@@ -337,8 +318,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ):
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] l2_prefetch (_l2pf) needs a compute-bound "
-            "non-persistent split_k=1 mxfp8_32 kernel with tile_m<256, "
-            "tile_k=128 and no n_major"
+            "non-persistent split_k=1 mxfp8_32 kernel with 32x32 w_scale, "
+            "no A preshuffle, tile_m<256 and no n_major"
         )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
@@ -419,7 +400,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"[FlyDSL gfx1250 mxfp8] N/K must be multiples of "
             f"{_BLOCK_N}/{BLOCK_K}, got N={N}, K={K}"
         )
-    if N % (tile_n * cluster_n) != 0 and not cluster_n_pads(
+    if not n_grid_ok(
         N,
         tile_n,
         cluster_n,
@@ -679,7 +660,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         # short to have in-bounds lookahead targets.
         l2_prefetch = (
             l2_prefetch
-            and use_cluster
             and cluster_m >= 2
             and num_k_tiles > k_pair * nb + L2_PREFETCH_LEAD
             # Per-lane prefetch byte offsets are multiplied in i32 before
@@ -696,25 +676,16 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             n_major,
             l2_prefetch,
         )
-        quad_src_c = compute_quad_src_c(
-            tile_m, tile_n, k_pair, w_scale_32x32, k_tiles_class
+        _run_compiled(
+            _gemm_a8w8_compute_bound_launcher.lazy(),
+            *runtime_args,
+            _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
+            cluster_m,
+            *specialization,
+            batch,
+            *tail,
+            specialization_key=specialization + tail,
         )
-        hints_ctx = (
-            _CompilationContext.compile_hints(_no_delay_alu_hints)
-            if quad_src_c
-            else contextlib.nullcontext()
-        )
-        with hints_ctx:
-            _run_compiled(
-                _gemm_a8w8_compute_bound_launcher.lazy(),
-                *runtime_args,
-                _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
-                cluster_m,
-                *specialization,
-                batch,
-                *tail,
-                specialization_key=specialization + tail,
-            )
     else:
         specialization = constexpr_args + (
             scale_block,
@@ -858,6 +829,20 @@ def cluster_n_pads(
         and persistent_n_tiles == 1
         and cluster_n > 1
         and N % tile_n == 0
+    )
+
+
+def n_grid_ok(
+    N: int,
+    tile_n: int,
+    cluster_n: int,
+    split_k: int,
+    persistent_n_tiles: int,
+    can_pad: bool,
+) -> bool:
+    """Whether ``N`` divides ``tile_n * cluster_n`` or pads ``cluster_n``."""
+    return N % (tile_n * cluster_n) == 0 or cluster_n_pads(
+        N, tile_n, cluster_n, split_k, persistent_n_tiles, can_pad
     )
 
 

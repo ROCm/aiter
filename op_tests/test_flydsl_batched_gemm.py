@@ -258,6 +258,14 @@ COMPUTE_CASES = (
         5120,
         "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
     ),
+    # Single-batch K=2048 128x128 nb4 cn2 (k_tiles_class=-2, row 1856).
+    (
+        1,
+        512,
+        5120,
+        2048,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2",
+    ),
     # 192x256 profiles (nb2 persistent _cv_rn, nb4 batched _PF_AB4 _l2pf) and
     # batched 192x128 nb3 _PF_PAIR _l2pf.
     (
@@ -836,20 +844,82 @@ def atom_quantize_fp8(y_bf16: torch.Tensor):
     return q.view(rows, c).contiguous(), code.to(torch.uint8).contiguous()
 
 
+def _assert_graph_replay(
+    run, x, xs, x2, xs2, out, ys, label, *, nopf_run=None, check_eager=None
+):
+    """Capture ``run(out, ys)`` in a HIP Graph; check sentinel overwrite,
+    changed-input replay, distinct-sentinel eager parity, and ``_l2pf`` parity."""
+    fq = ys is not None
+
+    def _fill(o, s, byte):
+        if fq:
+            o.view(torch.uint8).fill_(byte)
+            s.view(torch.uint8).fill_(byte)
+        else:
+            o.fill_(float("nan"))
+
+    def _eq(a, b, msg=label):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), msg
+
+    run(out, ys)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run(out, ys)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(out, ys)
+    stream.synchronize()
+
+    _fill(out, ys, 0x5A)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert (
+        not torch.all(out.view(torch.uint8) == 0x5A)
+        if fq
+        else torch.isfinite(out).all()
+    ), label
+
+    first_out = out.clone()
+    x.copy_(x2)
+    xs.copy_(xs2)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert not torch.equal(out, first_out), label
+
+    if check_eager is not None:
+        check_eager(out, ys, _eq)
+    else:
+        ref_out, ref_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
+        _fill(ref_out, ref_ys, 0xA5)
+        run(ref_out, ref_ys)
+        torch.cuda.synchronize()
+        _eq(out, ref_out)
+        if fq:
+            _eq(ys, ref_ys)
+    if nopf_run is not None:
+        no_out, no_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
+        nopf_run(no_out, no_ys)
+        torch.cuda.synchronize()
+        _eq(out, no_out, f"{label} vs non-_l2pf")
+        if fq:
+            _eq(ys, no_ys, f"{label} scale vs non-_l2pf")
+
+
 def test_single_batch_k2048_fused_quant_and_l2pf_parity():
-    """Single-batch 128x128 nb4 K=2048 fused quant must bit-match standalone
-    quantization of the BF16 GEMM across _l2pf off/on and HIP Graph replay."""
+    """Single-batch 128x128 nb4 K=2048 fused quant must match the FP32 dequant
+    reference and standalone quantization across _l2pf off/on and graph replay."""
     if base_gfx_arch(get_gfx_runtime()) != "gfx1250":
         pytest.skip("gfx1250 compute K=2048 fused-quant parity only")
     from aiter.benchmark_data_init import fill_fp8, fill_scale_e8m0, make_generator
     from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
 
     m, n, k = 385, 1024, 2048
-    base_name = (
-        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
-        "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
+    base = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
     )
-    pf_name = base_name + "_l2pf"
+    pf = base + "_l2pf"
     gen = make_generator(3318)
     xq = fill_fp8((m, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
     wq = fill_fp8((n, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
@@ -857,50 +927,56 @@ def test_single_batch_k2048_fused_quant_and_l2pf_parity():
     ws = fill_scale_e8m0((n // 32, k // 32), gen=gen).view(dtypes.fp8_e8m0)
     w_shuf = shuffle_weight(wq, layout=(16, 16))
 
-    def _run(kname, *, fused=False, out=None, ys=None):
-        if out is None:
-            out = torch.empty((m, n), dtype=dtypes.fp8 if fused else dtypes.bf16)
-        if fused and ys is None:
-            ys = torch.empty((m, n // 32), dtype=dtypes.fp8_e8m0)
+    def _run(kn, out=None, ys=None, fused=False):
+        out = (
+            out
+            if out is not None
+            else torch.empty((m, n), dtype=dtypes.fp8 if fused else dtypes.bf16)
+        )
+        ys = (
+            ys
+            if (not fused or ys is not None)
+            else torch.empty((m, n // 32), dtype=dtypes.fp8_e8m0)
+        )
         mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
-            xq, w_shuf, xs, ws, out, kname, w_scale_32x32=True, y_scale_out=ys
+            xq, w_shuf, xs, ws, out, kn, w_scale_32x32=True, y_scale_out=ys
         )
         return (out, ys) if fused else out
 
-    ref_bf16 = _run(base_name)
+    ref_bf16 = _run(base)
+    ref_fp32 = bmm_dequant_reference(
+        xq.unsqueeze(1),
+        xs.view(torch.uint8).unsqueeze(1),
+        wq.unsqueeze(0),
+        ws.view(torch.uint8).unsqueeze(0),
+    )[:, 0]
+    assertAllclose(ref_fp32, ref_bf16.to(dtypes.fp32), tol_err_ratio=0.01, msg=base)
     ref_q, ref_s = atom_quantize_fp8(ref_bf16)
-    pf_bf16 = _run(pf_name)
-    assert torch.equal(
-        pf_bf16.view(torch.uint16), ref_bf16.view(torch.uint16)
-    ), f"{pf_name}: BF16 output mismatch"
+    assert torch.equal(_run(pf).view(torch.uint16), ref_bf16.view(torch.uint16)), pf
+    for kn in (base, pf):
+        oq, os_ = _run(kn, fused=True)
+        assert torch.equal(oq.view(torch.uint8), ref_q.view(torch.uint8)), kn
+        assert torch.equal(os_.view(torch.uint8), ref_s), kn
 
-    for kname in (base_name, pf_name):
-        out_q, out_s = _run(kname, fused=True)
-        assert torch.equal(
-            out_q.view(torch.uint8), ref_q.view(torch.uint8)
-        ), f"{kname}: fused FP8 mismatch"
-        assert torch.equal(
-            out_s.view(torch.uint8), ref_s
-        ), f"{kname}: fused scale mismatch"
-
-    # Verify HIP Graph sentinel overwrite and changed-input replay with _l2pf off/on.
-    for seed_off, kname in enumerate((base_name, pf_name), start=3319):
-        g_q, g_s = _run(kname, fused=True)
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            _run(kname, fused=True, out=g_q, ys=g_s)
-        torch.manual_seed(seed_off)
+    for seed, kn in ((3319, base), (3320, pf)):
+        g_q, g_s = _run(kn, fused=True)
+        torch.manual_seed(seed)
         xq2, xs2 = quant_act_e8m0(blockwise_randn(m, 1, k, dtype=dtypes.bf16), 32)
-        xq.copy_(xq2.view(m, k))
-        xs.copy_(xs2.view(m, k // 32).view(dtypes.fp8_e8m0))
-        g_q.view(torch.uint8).fill_(0x7F)
-        g_s.view(torch.uint8).fill_(0xFF)
-        g.replay()
-        eager_q, eager_s = atom_quantize_fp8(_run(kname))
-        torch.cuda.synchronize()
-        assert torch.equal(g_q.view(torch.uint8), eager_q.view(torch.uint8))
-        assert torch.equal(g_s.view(torch.uint8), eager_s)
+        _assert_graph_replay(
+            lambda o, s, k_=kn: _run(k_, o, s, fused=True),
+            xq,
+            xs,
+            xq2.view(m, k),
+            xs2.view(m, k // 32).view(dtypes.fp8_e8m0),
+            g_q,
+            g_s,
+            kn,
+            check_eager=lambda o, s, eq, k_=kn: (
+                eq(o, (p := atom_quantize_fp8(_run(k_)))[0]),
+                eq(s, p[1]),
+            ),
+            nopf_run=(lambda o, s: _run(base, o, s, fused=True)) if kn == pf else None,
+        )
 
 
 def test_woa_fused_quant_epilogue(b, m, n, k):
@@ -1273,68 +1349,26 @@ def test_m576_graph_replay():
         out = torch.empty((m, b, n), dtype=dtypes.fp8 if fq else dtypes.bf16)
         ys = torch.empty((m, b * n // 32), dtype=torch.uint8) if fq else None
 
-        def run(xq=x1, wq=w_shuf, xsc=xs1, wsc=ws8, o=out, s=ys, kn=kname):
-            run_bmm_a8w8_mxfp8(xq, wq, xsc, wsc, o, kernel_name=kn, y_scale_out=s)
-
-        run()
-        torch.cuda.synchronize()
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
-            run()
-        stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            run()
-        stream.synchronize()
-        if fq:
-            out.view(torch.uint8).fill_(0x5A)
-            ys.fill_(0x5A)
-        else:
-            out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        if fq:
-            assert not torch.all(out.view(torch.uint8) == 0x5A), kname
-        else:
-            assert torch.isfinite(out).all(), kname
-        first_out = out.clone()
-        x1.copy_(x2)
-        xs1.copy_(xs2)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert not torch.equal(out, first_out), kname
-        ref_out = torch.empty_like(out)
-        ref_ys = torch.empty_like(ys) if fq else None
-        # Fill with a sentinel distinct from out/ys (0x5A / NaN) so a region
-        # skipped by both launches cannot compare equal.
-        if fq:
-            ref_out.view(torch.uint8).fill_(0xA5)
-            ref_ys.fill_(0xA5)
-        else:
-            ref_out.fill_(float("nan"))
-        run_bmm_a8w8_mxfp8(
-            x2, w_shuf, xs2, ws8, ref_out, kernel_name=kname, y_scale_out=ref_ys
+        run = functools.partial(run_bmm_a8w8_mxfp8, x1, w_shuf, xs1, ws8)
+        _assert_graph_replay(
+            lambda o, s, fn=run, kn=kname: fn(o, kernel_name=kn, y_scale_out=s),
+            x1,
+            xs1,
+            x2,
+            xs2,
+            out,
+            ys,
+            kname,
+            nopf_run=(
+                (
+                    lambda o, s, fn=run, kn=kname[:-5]: fn(
+                        o, kernel_name=kn, y_scale_out=s
+                    )
+                )
+                if kname.endswith("_l2pf")
+                else None
+            ),
         )
-        torch.cuda.synchronize()
-        assert torch.equal(out, ref_out), kname
-        if fq:
-            assert torch.equal(ys, ref_ys), kname
-        if kname.endswith("_l2pf"):
-            nopf_out = torch.empty_like(out)
-            nopf_ys = torch.empty_like(ys) if fq else None
-            run_bmm_a8w8_mxfp8(
-                x2,
-                w_shuf,
-                xs2,
-                ws8,
-                nopf_out,
-                kernel_name=kname[:-5],
-                y_scale_out=nopf_ys,
-            )
-            torch.cuda.synchronize()
-            assert torch.equal(out, nopf_out), f"{kname} vs non-_l2pf"
-            if fq:
-                assert torch.equal(ys, nopf_ys), f"{kname} scale vs non-_l2pf"
 
 
 def summarize(title: str, rows: list) -> None:

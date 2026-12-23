@@ -256,14 +256,16 @@ def launch_gemm_a8w8_256x256(
         use_cluster
         and compute_l2_prefetch_cfg_valid(
             tile_m,
-            tile_k,
             w_scale_32x32=b_scale_32x32,
             a_preshuffle=a_preshuffle,
             persistent_n_tiles=persistent_n_tiles,
             split_k=split_k,
             n_major=n_major,
         )
-    ), "l2_prefetch requires clustered non-persistent mxfp8_32 tile_m<256, tile_k=128"
+    ), (
+        "l2_prefetch requires clustered non-persistent split_k=1 mxfp8_32 "
+        "with 32x32 w_scale, no A preshuffle, tile_m<256 and no n_major"
+    )
     assert not a_scale_preshuffled or mx32, "a_scale_preshuffled is mxfp8_32 only"
     assert not b_scale_32x32 or mx32, "b_scale_32x32 is mxfp8_32 only"
     assert not batched or (
@@ -1667,12 +1669,11 @@ def launch_gemm_a8w8_256x256(
         if const_expr(l2_prefetch):
             _lx_rt = fx.Int32(local_x)
             _ly_rt = fx.Int32(local_y)
-            _b_ok = (
-                (b_oob > fx.Int32(0))
+            _b_base = buf_base_i64(arg_b) + (
+                (b_oob > fx.Int32(0)).select(b_off0, fx.Int64(0))
                 if const_expr(N_PAD)
-                else (fx.Int32(1) == fx.Int32(1))
+                else b_off0
             )
-            _b_base = buf_base_i64(arg_b) + _b_ok.select(b_off0, fx.Int64(0))
             _B_ROWS = tile_n // 16
             _b_max_r = _max0_i32(
                 (b_oob if const_expr(N_PAD) else fx.Int32(_B_ROWS)) - fx.Int32(1)
@@ -1701,7 +1702,7 @@ def launch_gemm_a8w8_256x256(
                 else:
                     _b_r = ((_lx_rt * 2 + _w_half) * 2) % _B_ROWS + (lane >> 4)
                     _b_voff = _b_offset(_b_r, lane & 15, 16)
-                    _a_r0 = ((_ly_rt * 2 + _w_half) % max(1, tile_m // 32)) * 32
+                    _a_r0 = ((_ly_rt * 2 + _w_half) % (tile_m // 32)) * 32
                 _a_r = _min_i32(_a_r0 + lane, _a_max_r)
                 _a_layout = fx.make_layout((tile_m,), (i32_lda,))
                 _pf_base = _is_b.select(_b_base, _a_base)
@@ -2035,9 +2036,14 @@ def launch_gemm_a8w8_256x256(
 
                 if const_expr(_QUAD_SRC_C):
                     for kslot in range_constexpr(num_buffers):
-                        _pf_kt0 = rev * fx.Int32(UNROLL) + fx.Int32(
-                            kslot * KPAIR + UNROLL + L2_PREFETCH_LEAD
-                        )
+                        _pf_fn0 = None
+                        if const_expr(
+                            _pf_emit_kt is not None and (_PF_AB4 or owner_parity == 1)
+                        ):
+                            _pf_kt0 = rev * fx.Int32(UNROLL) + fx.Int32(
+                                kslot * KPAIR + UNROLL + L2_PREFETCH_LEAD
+                            )
+                            _pf_fn0 = lambda kt=_pf_kt0: _pf_emit_kt(kt)
                         _k_pair_step(
                             kslot,
                             (kslot + 1) % num_buffers,
@@ -2051,21 +2057,20 @@ def launch_gemm_a8w8_256x256(
                                 if const_expr(BB_OK and kslot == 0)
                                 else None
                             ),
-                            pf_fn0=(
-                                (lambda kt=_pf_kt0: _pf_emit_kt(kt))
-                                if const_expr(
-                                    _pf_emit_kt is not None
-                                    and (_PF_AB4 or owner_parity == 1)
-                                )
-                                else None
-                            ),
+                            pf_fn0=_pf_fn0,
                         )
                 else:
                     for g in range_constexpr(UNROLL):
                         kslot = g // KPAIR
-                        _pf_kt = rev * fx.Int32(UNROLL) + fx.Int32(
-                            g + UNROLL + L2_PREFETCH_LEAD
-                        )
+                        _pf_fn = None
+                        if const_expr(
+                            _pf_emit_kt is not None
+                            and (_PF_AB4 or (owner_parity == 1 and g % 2 == 0))
+                        ):
+                            _pf_kt = rev * fx.Int32(UNROLL) + fx.Int32(
+                                g + UNROLL + L2_PREFETCH_LEAD
+                            )
+                            _pf_fn = lambda kt=_pf_kt: _pf_emit_kt(kt)
                         _k_step(
                             g,
                             (g + 1) % UNROLL,
@@ -2079,14 +2084,7 @@ def launch_gemm_a8w8_256x256(
                             first_hook=(
                                 _first_refill if const_expr(BB_OK and g == 0) else None
                             ),
-                            pf_fn=(
-                                (lambda kt=_pf_kt: _pf_emit_kt(kt))
-                                if const_expr(
-                                    _pf_emit_kt is not None
-                                    and (_PF_AB4 or (owner_parity == 1 and g % 2 == 0))
-                                )
-                                else None
-                            ),
+                            pf_fn=_pf_fn,
                         )
                 if const_expr(use_cluster):  # noqa: SIM102
                     if do_sync:
@@ -2532,6 +2530,7 @@ def launch_gemm_a8w8_256x256(
 
 launch_gemm_a8w8_256x256.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
+    "amdgpu-enable-delay-alu": False,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }

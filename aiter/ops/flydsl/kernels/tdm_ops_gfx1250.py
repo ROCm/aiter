@@ -36,15 +36,18 @@ __all__ = [
 ]
 
 
-_PREFETCH_TH_LOAD_NT = 1
+_PREFETCH_TH_LOAD_NT = 1  # TH_LOAD_NT: non-temporal load hint (avoid GL1 pollution).
 
 
 def prefetch_l2(addr):
+    """Issue a single-address SE-scoped (GL2) non-temporal prefetch for ``addr``."""
     dtype = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
     ptr = fx.inttoptr(dtype, addr)
     policy = ir.IntegerAttr.get(
         fx.Int32.ir_type, _tdm_ops.PREFETCH_SCOPE_SE | _PREFETCH_TH_LOAD_NT
     )
+    # No FlyDSL API issues a single-address global prefetch with a custom cache
+    # policy (tdm_ops.l2_prefetch_tile takes a 2D tile and scope only).
     fx.rocdl.global_prefetch(ptr.llvm_ptr, cache_policy=policy)
 
 

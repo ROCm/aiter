@@ -583,7 +583,6 @@ def compute_quad_src_c(
 
 def compute_l2_prefetch_cfg_valid(
     tile_m: int,
-    tile_k: int,
     *,
     w_scale_32x32: bool,
     a_preshuffle: bool = False,
@@ -599,7 +598,6 @@ def compute_l2_prefetch_cfg_valid(
         and int(split_k) == 1
         and tile_m < 256
         and not n_major
-        and tile_k == 128
     )
 
 

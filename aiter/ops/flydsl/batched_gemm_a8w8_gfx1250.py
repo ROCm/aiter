@@ -49,6 +49,7 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
+    n_grid_ok,
     parse_mxfp8_32_wmma_kernel_name,
     resolve_cluster_m,
     run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
@@ -570,9 +571,13 @@ def fused_quant_kernel_ok(
     name: str, n: int | None = None, *, w_scale_32x32: bool = True
 ) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
-    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
-    mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
-    no A / A-scale preshuffle, no _xcd, and no _nm."""
+    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel (with
+    ``n % tile_n == 0``, ``tile_n % 32 == 0``, and ``(n // tile_n) % cluster_n == 0``
+    when ``n`` is given), or an mxfp8_32 compute kernel in
+    ``COMPUTE_A8W8_PROFILES`` with split_k 1, valid cluster, ``n_grid_ok``
+    (including ``cluster_n_pads`` for 32x32 ``w_scale``) when ``n`` is given,
+    no persistent tiles, power-of-two ``m_run_cap >= 1``, row-major A/A-scale,
+    no ``_cv``/``_rn``/``_xcd``/``_nm``, and valid ``_l2pf`` when requested."""
     if is_compute_wmma_kernel_name(name):
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
@@ -590,9 +595,13 @@ def fused_quant_kernel_ok(
             and cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"])
             and (
                 n is None
-                or (
-                    n % cfg["tile_n"] == 0
-                    and (n // cfg["tile_n"]) % cfg["cluster_n"] == 0
+                or n_grid_ok(
+                    n,
+                    cfg["tile_n"],
+                    cfg["cluster_n"],
+                    cfg["split_k"],
+                    cfg["persistent_n_tiles"],
+                    w_scale_32x32,
                 )
             )
             and cfg["persistent_n_tiles"] == 1
@@ -608,7 +617,6 @@ def fused_quant_kernel_ok(
                 not cfg["l2_prefetch"]
                 or compute_l2_prefetch_cfg_valid(
                     cfg["tile_m"],
-                    cfg["tile_k"],
                     w_scale_32x32=w_scale_32x32,
                     a_preshuffle=cfg["a_preshuffle"],
                     persistent_n_tiles=cfg["persistent_n_tiles"],
@@ -689,9 +697,10 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         if fused and not fused_quant_kernel_ok(name, w_scale_32x32=w_scale_32x32):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
-                "epilogue (see fused_quant_kernel_ok: needs split_k 1, valid "
-                "cluster, no persistent tiles, row-major A/A-scale, and no "
-                "_xcd/_nm); drop y_scale_out or pick another kernel"
+                "epilogue (see fused_quant_kernel_ok: needs a supported profile, "
+                "split_k 1, valid cluster, no persistent tiles, power-of-two "
+                "_mr, row-major A/A-scale, no _cv/_rn/_xcd/_nm, and valid "
+                "_l2pf if enabled); drop y_scale_out or pick another kernel"
             )
         if m:
             from aiter.utility import dtypes
