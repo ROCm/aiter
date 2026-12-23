@@ -89,6 +89,10 @@ def inverse_rope_group_gemv(
     and rounds once (its summation order is not torch.bmm's). ``o`` is not modified.
     ``cos_cache`` / ``sin_cache`` are the bf16 [max_positions, 32] tables; a
     position outside them gives zeros. Returns bf16 [1, 2, 1024].
+
+    For eager and CUDA-graph callers. The op has no routed contract and no fake,
+    and its support check reads ``data_ptr()``, so a ``torch.compile`` region
+    that reaches it breaks the graph there.
     """
     if not inverse_rope_group_gemv_supported(
         o, positions, cos_cache, sin_cache, weight

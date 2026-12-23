@@ -2,13 +2,15 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import sys
 
 import pandas as pd
 import pytest
 import torch
 
 import aiter
-from aiter import dtypes, get_gfx
+from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, run_perftest
 
 HEADS, HEAD_DIM, ROPE, GROUPS, RANK = aiter.INVERSE_ROPE_GROUP_GEMV_SHAPE
@@ -58,8 +60,7 @@ def errors(out, expected):
     return (delta.norm() / expected.norm()).item(), delta.abs().max().item()
 
 
-@benchmark()
-def run_case(seed=0, position=4321, pos_dtype=torch.int64):
+def check_case(seed=0, position=4321, pos_dtype=torch.int64):
     case = make_case(seed, position, pos_dtype)
     assert aiter.inverse_rope_group_gemv_supported(**case)
     original = case["o"].clone()
@@ -80,8 +81,6 @@ def run_case(seed=0, position=4321, pos_dtype=torch.int64):
     bmm = torch.bmm(x, case["weight"].transpose(1, 2)).view(1, GROUPS, RANK)
     rel_l2, max_abs = errors(out, expected)
     bmm_rel_l2, bmm_max_abs = errors(bmm, expected)
-    _, us = run_perftest(aiter.inverse_rope_group_gemv, **case)
-    _, us_bmm = run_perftest(torch.bmm, x, case["weight"].transpose(1, 2))
     return {
         "o_unchanged": torch.equal(
             case["o"].view(torch.int16), original.view(torch.int16)
@@ -93,13 +92,24 @@ def run_case(seed=0, position=4321, pos_dtype=torch.int64):
         "bmm_rel_l2": bmm_rel_l2,
         "max_abs": max_abs,
         "bmm_max_abs": bmm_max_abs,
-        "us_fused": us,
-        "us_bmm_only": us_bmm,
     }
 
 
+@benchmark()
+def bench_case(seed=0, position=4321, pos_dtype=torch.int64):
+    """A row of the --bench table: the checks, and the time of the op and of
+    torch.bmm alone."""
+    row = check_case(seed, position, pos_dtype)
+    case = make_case(seed, position, pos_dtype)
+    x = rotate(case).view(GROUPS, 1, WIDTH)
+    _, us = run_perftest(aiter.inverse_rope_group_gemv, **case)
+    _, us_bmm = run_perftest(torch.bmm, x, case["weight"].transpose(1, 2))
+    return {**row, "us_fused": us, "us_bmm_only": us_bmm}
+
+
+# The op's own gate: the live GPU, not the build-time GPU_ARCHS.
 requires_gfx942 = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_gfx() != "gfx942",
+    not torch.cuda.is_available() or get_gfx_runtime() != "gfx942",
     reason="inverse_rope_group_gemv runs on gfx942",
 )
 
@@ -109,7 +119,7 @@ requires_gfx942 = pytest.mark.skipif(
 @pytest.mark.parametrize("position", [0, 1, 4321, MAX_POS - 1])
 @pytest.mark.parametrize("seed", [0, 1])
 def test_matches_rotation_then_projection(seed, position, pos_dtype):
-    row = run_case(seed, position, pos_dtype)
+    row = check_case(seed, position, pos_dtype)
     assert row["o_unchanged"] and row["rotation_bits"], row
     assert row["rel_l2"] < 4e-3 and row["max_abs"] <= 2 * row["bmm_max_abs"], row
 
@@ -177,10 +187,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="DeepSeek-V4.1 inverse RoPE + grouped BF16 wo_a in one launch (gfx942)"
     )
+    parser.add_argument(
+        "--bench",
+        action="store_true",
+        help="print the timing table instead of running the tests",
+    )
     parser.add_argument("--seeds", type=int, default=4)
     args = parser.parse_args()
+    if not args.bench:
+        # CI runs this file as a script.
+        sys.exit(pytest.main([__file__, "-q"]))
     rows = [
-        run_case(seed, position, pos_dtype)
+        bench_case(seed, position, pos_dtype)
         for seed in range(args.seeds)
         for position in (0, 4321)
         for pos_dtype in (torch.int32, torch.int64)
