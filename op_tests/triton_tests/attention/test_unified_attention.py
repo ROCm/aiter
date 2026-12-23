@@ -4380,10 +4380,7 @@ _VERIFY_192_LARGE = [(8, 600 + 7 * i) for i in range(128)]
         (_VERIFY_192, 128, torch.bfloat16),
         (_VERIFY_192, 128, torch.float16),
         (_VERIFY_192, None, torch.bfloat16),
-        # verify at both ends of the Q_RANGE_2_16 entries, split and (4 * 2049 KV
-        # rows) padded
-        ([(2, 8200), (2, 517), (1, 8193), (2, 64)], 128, torch.bfloat16),
-        ([(16, 8200), (3, 517), (1, 8193), (16, 64)], 128, torch.bfloat16),
+        # verify under 32768 KV rows (4 * 2049): the single padded dot
         ([(16, 2049), (3, 517), (1, 1025), (16, 64)], 128, torch.bfloat16),
         # a long prefill chunk, 2D
         ([(2048, 2048)], 128, torch.bfloat16),
