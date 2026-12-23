@@ -687,14 +687,14 @@ def _bench_worker(
             runners = {}
             for name, fn in arms.items():
                 if m <= 8 or graph:
-                    graph = torch.cuda.CUDAGraph()
+                    cuda_graph = torch.cuda.CUDAGraph()
                     stream = torch.cuda.Stream()
                     stream.wait_stream(torch.cuda.current_stream())
-                    with ca.capture(), torch.cuda.graph(graph, stream=stream):
+                    with ca.capture(), torch.cuda.graph(cuda_graph, stream=stream):
                         for _ in range(calls):
                             fn()
                     torch.cuda.current_stream().wait_stream(stream)
-                    runners[name] = graph.replay
+                    runners[name] = cuda_graph.replay
                 else:
 
                     def eager(fn=fn):
