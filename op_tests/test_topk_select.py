@@ -1205,15 +1205,8 @@ class _NoFlyDSLState:
     """A launcher with none of the state a TopK launcher copies per GPU."""
 
 
-# What a further GPU's launcher has to start from: FlyDSL 0.5.0's in-process
-# caches, and the target it resolves with the signature on a first call.
-_FRESH_PER_DEVICE = {
-    "_mem_cache": {},
-    "_last_compiled": None,
-    "cache_manager": None,
-    "_sig": None,
-    "_backend_target": None,
-}
+# What a further GPU's launcher has to start from: FlyDSL's in-process caches.
+_FRESH_PER_DEVICE = {"_mem_cache": {}, "cache_manager": None}
 
 
 def test_launcher_per_device():
@@ -1223,7 +1216,7 @@ def test_launcher_per_device():
     `test_cross_device` needs two GPUs and CI has one, so this asks for a device
     id nothing is launched on: the copy is made, never run.
     """
-    from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
+    from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
     from aiter.ops.flydsl.kernels.topk.topk_per_row_radix_stream import (
         build_topk_per_row_radix_stream_module,
     )

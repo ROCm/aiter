@@ -54,6 +54,19 @@ def _candidates(tokens, experts, topk, softmax=False, hot=False):
     return ids, values.softmax(1) if softmax else values
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_finalize_on_a_second_gpu():
+    """One process runs a shape on two GPUs in turn. The launcher is outside the
+    AOT cache; a launch that fails is printed, not raised, so check the result."""
+    ids, values = _candidates(64, 128, 4)
+    want_ids, want = _reference(ids, values, 128, 1.0)
+    for gpu in (0, 1, 0, 1):
+        with torch.cuda.device(gpu):
+            weights, kept = herd_finalize_candidates(values.cuda(), ids.cuda(), 128)
+        assert torch.equal(kept.to(ids.device), want_ids), f"cuda:{gpu}"
+        torch.testing.assert_close(weights.to(ids.device), want)
+
+
 @pytest.mark.parametrize("gfx,wave", [("gfx950", 64), ("gfx1250", 32)])
 def test_legacy_topk_and_atom_candidates(monkeypatch, gfx, wave):
     topk = importlib.import_module("aiter.ops.topk")

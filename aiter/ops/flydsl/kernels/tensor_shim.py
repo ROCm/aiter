@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import copy
 import os
 import sys
 import threading
@@ -389,6 +390,49 @@ def _compile_only(exe, *args):
         raise
 
 
+def _current_device():
+    """The current GPU, or None in a process without one."""
+    try:
+        return torch._C._cuda_getDevice()
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _launcher_on(exe, device):
+    """`exe` on the first GPU it runs on; on each further GPU, a copy of it with
+    empty in-process caches, its builds reloading from disk. FlyDSL keys those
+    caches without the device, and a build loaded on one GPU cannot launch on
+    another."""
+    state = exe.__dict__
+    # setdefault is atomic: of two threads on two GPUs, one gets `exe`. Its GPU is
+    # kept by number: a dict holding `exe` would be a reference cycle, which keeps
+    # a dropped launcher's module loaded until a garbage collection.
+    if state.setdefault("_home_device", device) == device:
+        return exe
+    copies = state.setdefault("_device_copies", {})
+    own = copies.get(device)
+    if own is None:
+        own = copies.setdefault(device, _copy_for_device(exe, device))
+    return own
+
+
+def _copy_for_device(exe, device):
+    if not (hasattr(exe, "_mem_cache") and hasattr(exe, "cache_manager")):
+        # A failed launch is printed, not raised: do not share `exe` silently.
+        raise RuntimeError(
+            f"{getattr(exe, '__name__', type(exe).__name__)} cannot get a launcher "
+            f"of its own on cuda:{device}: this FlyDSL keeps its in-process caches "
+            "elsewhere, so the build of another GPU would be reused"
+        )
+    own = copy.copy(exe)
+    for n in ("_device_copies", "_cf", "_cf_by_specialization"):
+        own.__dict__.pop(n, None)
+    own._home_device = device
+    own._mem_cache = {}
+    own.cache_manager = None
+    return own
+
+
 # ``preload_launches``: this context's launches compile without running. The
 # count of open scopes keeps a launch outside any scope to one global read.
 _preload_scope = ContextVar("flydsl_preload_scope", default=False)
@@ -428,6 +472,7 @@ def _preload_launch(exe, args, specialization_key) -> None:
         if preload_bound(exe, args, specialization_key) is not None:
             return
         exe = aot.launcher()
+    exe = _launcher_on(exe, _current_device())
     if specialization_key is None:
         if getattr(exe, "_cf", None) is None:
             exe._cf = _compile_only(exe, *args)
@@ -443,6 +488,9 @@ def _run_compiled(exe, *args, specialization_key=None):
 
     A specialization key gives a multi-constexpr JitFunction one compiled
     callable per configuration. Factory-style launchers should leave it unset.
+
+    Each GPU gets its own (``_launcher_on``). The launch goes to the current GPU,
+    so the arguments' GPU must be the current one.
 
     A launcher bound by ``aiter.aot.flydsl.aot_launch`` launches through its
     ``FlyDSLAotCache`` instead.
@@ -460,6 +508,7 @@ def _run_compiled(exe, *args, specialization_key=None):
         # preload switches to compile-only. Preserve it for execution to resume.
         _compile_and_run(exe, *args)
         return
+    exe = _launcher_on(exe, _current_device())
     if specialization_key is None:
         cf = getattr(exe, "_cf", None)
     else:
@@ -490,7 +539,8 @@ def _compile_and_keep(exe, *args):
 
     For a launcher bound to the AOT cache, a prebuild builds its entry, and
     another process launches and returns the loaded entry; a key with no
-    entry is compiled on the JIT path as before.
+    entry is compiled on the JIT path as before. That function launches only on
+    the current GPU, so the caller keeps one per GPU.
     """
     aot = getattr(exe, "_aiter_aot", None)
     if aot:
@@ -504,7 +554,7 @@ def _compile_and_keep(exe, *args):
             kernel(*args)
             return kernel
         exe = aot.launcher()
-    return _compile_and_run(exe, *args)
+    return _compile_and_run(_launcher_on(exe, _current_device()), *args)
 
 
 def _preload_compiled(exe, *args, specialization_key=None):

@@ -20,6 +20,7 @@ the paged-attention decode planner and the A6W6 GEMM are checked the same way.
 """
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
 from pathlib import Path
 
 import flydsl.compiler as flyc
@@ -789,7 +791,10 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
 
     calls, compiles = [], []
     exe, tensor = _Launcher(), torch.zeros(4)
-    monkeypatch.setattr(common, "_COMPILED", {exe: lambda *args: calls.append(args)})
+    gpu = [0]
+    monkeypatch.setattr(common, "_current_device", lambda: gpu[0])
+    kept = {(exe, 0): lambda *args: calls.append(args)}
+    monkeypatch.setattr(common, "_COMPILED", kept)
 
     def compile_and_keep(launcher, *args):
         compiles.append(launcher)
@@ -800,19 +805,22 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
     common.launch_compiled(exe, "stream", tensor, 3)
     assert calls == [(tensor.data_ptr(), 3, "stream")] and not compiles
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    kept = common._COMPILED[exe]
+    before = dict(kept)
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 1 and compiles == [exe]
-    assert common._COMPILED[exe] is kept
     # A launcher first seen under COMPILE_ONLY keeps nothing either.
     other = _Launcher()
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other not in common._COMPILED and compiles == [exe, other]
+    assert kept == before and compiles == [exe, other]
     monkeypatch.delenv("COMPILE_ONLY")
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 2
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other in common._COMPILED
+    assert (other, 0) in kept
+    # A function launches only on the GPU it was compiled on.
+    gpu[0] = 1
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 2 and compiles[-1] is exe and (exe, 1) in kept
 
 
 def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
@@ -1368,6 +1376,64 @@ def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
     # without building its own; later misses are logged at INFO.
     tensor_shim._run_compiled(lazy(0), 7, 8)
     assert builds == [(5, 0), (5, 1)] and len(errors) == 1
+
+
+@pytest.mark.parametrize("key", [None, "k"])
+def test_jit_launches_keep_one_function_per_gpu(monkeypatch, key):
+    """A JIT build loads on one GPU: another GPU compiles a launcher of its own,
+    and each GPU's later launches and preloads use that GPU's function."""
+    import flydsl.compiler as flyc
+
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    @flyc.jit
+    def launch():
+        pass
+
+    gpu, built, launched = [0], [], []
+
+    def build(exe, *args):
+        built.append((gpu[0], exe))
+        home = gpu[0]
+        return lambda *a: launched.append((home, gpu[0]))
+
+    monkeypatch.setattr(tensor_shim, "_current_device", lambda: gpu[0])
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", build)
+    monkeypatch.setattr(tensor_shim, "_compile_only", build)
+    for gpu[0] in (0, 1, 0, 1):
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    gpu[0] = 2
+    with tensor_shim.preload_launches():
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    tensor_shim._run_compiled(launch, specialization_key=key)
+    assert [g for g, _ in built] == [0, 1, 2]
+    assert launched == [(0, 0), (1, 1), (2, 2)]
+    # The first GPU keeps the launcher itself; no two share FlyDSL's cache.
+    assert built[0][1] is launch
+    assert len({id(exe._mem_cache) for _, exe in built}) == 3
+    # A caller that keeps the function itself compiles the same launchers.
+    for gpu[0] in (0, 1):
+        tensor_shim._compile_and_keep(launch)
+    assert [exe for _, exe in built[3:]] == [exe for _, exe in built[:2]]
+
+
+def test_a_dropped_launcher_is_freed_at_once():
+    """It holds a loaded module on each GPU, so it must not wait for a garbage
+    collection when an ``lru_cache`` drops it."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
+
+    @flyc.jit
+    def launch():
+        pass
+
+    refs = [weakref.ref(_launcher_on(launch, gpu)) for gpu in (0, 1)]
+    assert refs[0]() is launch and refs[1]() is not launch
+    gc.disable()
+    try:
+        del launch
+        assert [ref() for ref in refs] == [None, None]
+    finally:
+        gc.enable()
 
 
 def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
