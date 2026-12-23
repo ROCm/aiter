@@ -196,10 +196,13 @@ GFX950_CUS = 256
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer rows a rank
+# (layout, instance capacity, quant) whose large-input kernel is faster than the small-input one from fewer rows a rank
 # than the layout's small_m_max_mtpr: the small-input route's last max_tokens there (measured on gfx950). Elsewhere
 # the small-input route takes every call its runtimes can.
-SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+SMALL_M_ROUTE_MAX_TOKENS: dict = {
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+    (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
 # 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens), and a capacity it reaches builds no
@@ -537,6 +540,16 @@ class Gemm1Knobs:
     # complete while the later rows are in flight; the other consumers go to the plan wait. (): every consumer
     # sends its rows in token order. Rank-local.
     presend_order: tuple = ()
+    # Large-input kernel of EP8 V4.1-Flash A8W4 at capacity 1024: its decode schedule, in the launches without the shared
+    # expert (the others only follow its cross-rank protocol: tile counters, no completion queue).
+    # - The workgroups that wait for the plan quantize the BF16 rows (the bits of per_1x32_mx_quant), and the last 64
+    #   send them from the epoch gate, eight a destination in (lowest expert, token) order; a wave an expert publishes
+    #   the route headers in the same order. The m-tiles GEMM1 claims first are complete after their own rows.
+    # - A tile's first W1 goes out before the wait for its rows. The hot 128-row bodies of both GEMMs issue half of the
+    #   next activation copy after the first row group's MFMAs, and stage finished row groups under the last K-step's.
+    # - A 128-row GEMM2 unit starts after GEMM1's first n-tile; each K-step waits for the n-tile that wrote its columns.
+    # - Isolated tiles of at most 16 rows run 16-row bodies; GEMM2's last grid of units has one common claim head.
+    decode: bool = False
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
@@ -1066,11 +1079,11 @@ def small_m_cu_supported(num_cu: int) -> bool:
     return num_cu == GFX950_CUS
 
 
-def small_m_route_max_tokens(mtpr: int, layout: tuple) -> int:
+def small_m_route_max_tokens(mtpr: int, layout: tuple, quant: str) -> int:
     """Largest max_tokens an instance gives the small-input route (the layout's small_m_max_mtpr unless
     SMALL_M_ROUTE_MAX_TOKENS lists it); more rows launch the large-input kernel."""
     return SMALL_M_ROUTE_MAX_TOKENS.get(
-        (fused_base_layout(*layout), mtpr), small_m_max_mtpr(*layout)
+        (fused_base_layout(*layout), mtpr, quant), small_m_max_mtpr(*layout)
     )
 
 
@@ -1175,7 +1188,7 @@ def instance_bundle_plan(
             model_dim=model_dim,
             inter_dim=inter_dim,
         ),
-        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout),
+        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant),
     )
 
 
@@ -2161,6 +2174,7 @@ def _tune_v41_flash_ep8_a8w4_large(
             epi_lean=27,
             claim_under=2,
             presend_order=(senders, 1, 8) if senders else (),
+            decode=mtpr == 1024,
             # The workgroups that stay in GEMM1 take a unit between their routed GEMM1 and GEMM2 only on a rank
             # whose plan kept the base schedule.
             shared_fused=(
@@ -3030,7 +3044,7 @@ def large_m_cu_fit(
     config: MegaMoEConfig, *, num_cu: int, world_size: int, inter_dim: int, mtpr: int
 ) -> MegaMoEConfig:
     """Large-input ``config`` of capacity ``mtpr``, whose counts of workgroups are of a GFX950_CUS grid, on a gfx950
-    partition of ``num_cu`` CUs: every such count scaled to the partition's grid, every order and protocol knob kept.
+    partition of ``num_cu`` CUs: every such count scaled to the partition's grid, every order and protocol knob kept but the whole-GPU decode schedule.
     The producers stay a multiple of world_size, and past 32 where the config's are (the planned payload, early
     counts and exact chunks need more); the ordered and presend senders, the shared expert's claimers and its skewed
     launch's counts scale, the claimers that stop before the senders on GFX950_CUS CUs still do, and an SH_MID 4
@@ -3097,6 +3111,7 @@ def large_m_cu_fit(
         gemm1=replace(g1, num_dispatch_cu=producers),
         gemm1_knobs=replace(
             k1,
+            decode=False,
             ordered_senders=ordered_senders,
             presend_order=presend_order,
             shared_fused=shared,

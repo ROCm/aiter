@@ -471,31 +471,56 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
+    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 409 with A4W4."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
     )
 
-    assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+    assert SMALL_M_ROUTE_MAX_TOKENS == {
+        (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+        (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+    }
     assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
-    def plan(mtpr, epr=48):
-        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr))
+    def plan(mtpr, epr=48, quant="a8w4"):
+        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr, quant=quant))
 
-    flash = plan(1024)
-    assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
-    assert flash.route_for(408) == (ROUTE_SMALL_M, 512)
-    assert flash.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert flash.route_for(512) == (ROUTE_LARGE_M, 1024)
+    for epr in (48, 49, 50, 52):
+        for quant, last_small in (("a8w4", 383), ("a4w4", 408)):
+            flash = plan(1024, epr, quant)
+            assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
+            assert flash.route_for(last_small) == (ROUTE_SMALL_M, 512)
+            for rows in (last_small + 1, 512, 630, 648, 720):
+                assert flash.route_for(rows) == (ROUTE_LARGE_M, 1024)
     # Other capacities, other layouts and an instance without the large-input kernel keep 512.
     assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
-    for epr in (49, 50, 52):
-        eplb = plan(1024, epr)
-        assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
-        assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
+
+
+@pytest.mark.parametrize("epr", (48, 50))
+def test_v41_ep8_decode_schedule(epr):
+    """The decode schedule is A8W4's at capacity 1024 alone; the sort and GEMM2 block layouts stay the others'."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
+
+    shape = {**V41_FLASH_EP8_SHAPE, "experts_per_rank": epr}
+    for quant, capacity in (("a8w4", 1024), ("a4w4", 1024), ("a8w4", 2048)):
+        config = select_fused_config(720, capacity, quant=quant, **shape)
+        spec = dict(
+            large_m_kernel_specs(
+                config,
+                model_dim=5120,
+                inter_dim=2304,
+                topk=6,
+                npes=8,
+                mtpr=capacity,
+                experts_per_rank=epr,
+                num_valid_max=8 * capacity * 6 + epr * 128,
+            )[0]
+        )
+        assert ("decode" in spec) == (quant == "a8w4" and capacity == 1024)
+        assert (spec["SBM"], spec["BM"]) == (128, 64)
 
 
 def test_route_exclusions():
@@ -590,6 +615,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         epi_lean=config.gemm1_knobs.epi_lean,
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
+                        decode=free,
                         shared_fused=(
                             128,
                             128,
@@ -1170,6 +1196,7 @@ _LATE_KNOBS = (
     "free_launch",
     "early_counts",
     "early_presend",
+    "decode",
     "source_plan",
     "exact_chunks",
     "wave_tasks",
@@ -2787,6 +2814,8 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     )
     g1, k1, k2 = fit.gemm1, fit.gemm1_knobs, fit.gemm2_knobs
     counts = ("ordered_senders", "presend_order", "shared_fused", "shared_fused_skew")
+    # The decode schedule is laid out for a whole GPU: off on a part.
+    counts += ("decode",)
     restored = replace(
         fit,
         gemm1=replace(g1, num_dispatch_cu=config.gemm1.num_dispatch_cu),
@@ -2797,6 +2826,7 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     sh, skew = k1.shared_fused, k1.shared_fused_skew
     checks = {
         "counts only": restored == config,
+        "decode": not k1.decode,
         "runtime knobs": large_m_runtime_knobs(fit) == large_m_runtime_knobs(config),
         "producers": 0 < producers < num_cu and not producers % world_size,
         "consumers": consumers > 0,
