@@ -28,6 +28,9 @@ env:
   # .github/scripts/aiter_build_input_hash.py. The ci:full-build label or the
   # repository variable AITER_CI_DISABLE_WHEEL_REUSE=true builds from source.
   AITER_WHEEL_REUSE: ${{ github.event_name == 'pull_request' && !(vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && 'true' || 'false' }}
+  # The targets main builds: every build-input hash digests the sources
+  # generated for these, so that PRs building fewer targets can match.
+  AITER_MAIN_GPU_ARCHS: gfx942;gfx950
   AITER_MAIN_WHEEL_INDEX: https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
@@ -330,10 +333,12 @@ jobs:
         with:
           image: ${{ matrix.docker_image }}
 
-      # Hash what the compiled modules are built from: the source files the
-      # prebuild reads and the build container (image ID, toolchain and pip
-      # build dependencies). Main publishes its wheels under this hash; a PR
-      # looks it up. A failure here only turns reuse and publishing off.
+      # Hash what the compiled modules are built from: the sources the prebuild
+      # generates and its compile commands (one to two minutes, on a copy of
+      # the checkout), the files the compiler may read, and the build container
+      # (image ID, toolchain and pip build dependencies). Main publishes its
+      # wheels under this hash; a PR looks it up. A failure here only turns
+      # reuse and publishing off.
       - name: Record build inputs
         id: build_inputs
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && github.event_name != 'schedule' }}
@@ -344,11 +349,13 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash
+          rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
           image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
           docker run --rm --pull=never \
             --network=host \
+            -e GPU_ARCHS="${AITER_MAIN_GPU_ARCHS}" \
+            -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
             "${DOCKER_IMAGE}" \
@@ -358,8 +365,8 @@ jobs:
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
-              # With the build Python, so main and PRs parse the sources alike.
-              python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --out .aiter-build-input.json > .aiter-build-input.hash
+              python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
+              python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
             ' _ "${DOCKER_IMAGE}" "${image_id}"
           hash="$(cat .aiter-build-input.hash)"
           if ! [[ "${hash}" =~ ^[0-9a-f]{64}$ ]]; then
@@ -402,9 +409,10 @@ jobs:
           fi
 
           # Do not trust the record alone: it must name a commit on main whose
-          # tree, hashed with the record's own build environment, gives these
-          # build inputs. That checks the commit, the environment and the hash
-          # rules together.
+          # tree, hashed with the record's own build environment and codegen
+          # digest, gives these build inputs. That checks the commit, the
+          # environment and the hash rules together. The digest itself is not
+          # recomputed for that commit: main checked it against its build tree.
           python3 - "${reuse_dir}" <<'PY'
           import json
           import re
@@ -414,10 +422,13 @@ jobs:
           reuse_dir = Path(sys.argv[1])
           record = json.loads((reuse_dir / "record.json").read_text())
           commit = str(record.get("commit", ""))
-          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not isinstance(record.get("env"), dict):
-              raise SystemExit(f"Record has no valid commit or build environment: {commit!r}")
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not all(
+              isinstance(record.get(k), dict) for k in ("env", "codegen")
+          ):
+              raise SystemExit(f"Record has no valid commit, build environment or codegen digest: {commit!r}")
           (reuse_dir / "record-commit").write_text(commit)
           (reuse_dir / "record-env.json").write_text(json.dumps(record["env"]))
+          (reuse_dir / "record-codegen.json").write_text(json.dumps(record["codegen"]))
           PY
           record_commit="$(cat "${reuse_dir}/record-commit")"
           status="$(curl -sS --fail --retry 2 --max-time 60 \
@@ -433,17 +444,17 @@ jobs:
             echo "::warning::Could not fetch ${record_commit}; running the full prebuild"
             exit 1
           fi
-          # With the build image's Python, as in 'Record build inputs'.
           cp "${reuse_dir}/record-env.json" .aiter-record-env.json
+          cp "${reuse_dir}/record-codegen.json" .aiter-record-codegen.json
           rm -f .aiter-record-rehash
           docker run --rm --pull=never --network=none \
             -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace "${DOCKER_IMAGE}" \
             bash -lc 'git config --global --add safe.directory "*" &&
               python3 .github/scripts/aiter_build_input_hash.py --rev "$1" \
-                --env .aiter-record-env.json > .aiter-record-rehash' \
+                --env .aiter-record-env.json --codegen .aiter-record-codegen.json > .aiter-record-rehash' \
             _ "${record_commit}" || true
           rehash="$(cat .aiter-record-rehash 2> /dev/null || true)"
-          rm -f .aiter-record-env.json .aiter-record-rehash
+          rm -f .aiter-record-env.json .aiter-record-codegen.json .aiter-record-rehash
           if [ "${rehash}" != "${BUILD_INPUT_HASH}" ]; then
             echo "::warning::${record_commit} hashes to '${rehash}', not ${BUILD_INPUT_HASH}; running the full prebuild"
             exit 1
@@ -549,7 +560,7 @@ jobs:
             -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
             -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
-            -e AITER_CI_AUDIT_READS=1 \
+            -e AITER_CI_CHECK_CODEGEN="${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -v "${WORKSPACE}:/workspace" \
@@ -691,14 +702,17 @@ jobs:
           if reused:
               print("The build container matches the hashed one.")
               raise SystemExit(0)
-          # The full build logged the repository files it read; all must be
-          # hashed (aiter_build_input_hash.py --check-reads).
-          if not Path(".aiter-build-reads.ok").is_file():
-              log = Path(".aiter-build-reads.txt")
-              detail = log.read_text().strip() if log.is_file() else "no read log"
+          if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF"] != "refs/heads/main":
+              print("Only main records its build inputs.")
+              raise SystemExit(0)
+          # aiter_wheel_build.sh compared the full build with the digest and
+          # the hashed paths.
+          if not Path(".aiter-codegen.ok").is_file():
+              log = Path(".aiter-codegen.txt")
+              detail = log.read_text().strip() if log.is_file() else "the check did not run"
               print(
-                  "::warning::The build read files that are not build inputs, or the"
-                  " read log is missing. Not recording this wheel's build inputs."
+                  "::warning::The full build did not compile what the build-input hash"
+                  " covers. Not recording this wheel's build inputs."
               )
               print(detail)
               raise SystemExit(0)
@@ -714,6 +728,7 @@ jobs:
               # In GPU_ARCHS order: the code generators use the last one.
               "gpu_archs": [a for a in os.environ["GPU_ARCHS"].split(";") if a],
               "wheel_name": os.path.basename(wheel),
+              "codegen": inputs["codegen"],
               "env": inputs["env"],
           }
           out = Path("aiter_build_record")

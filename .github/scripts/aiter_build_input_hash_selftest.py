@@ -1,351 +1,272 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Self-test aiter_build_input_hash.py on a small repository.
+"""Self-test aiter_build_input_hash.py and aiter_codegen_digest.py on small
+repositories.
 
-The hash must change with every tracked file outside EXCLUDED, with C/C++
-sources and with modules the prebuild imports anywhere, and stay the same for
-the excluded code (FlyDSL/Triton Python, tests and the scripts that run them,
-docs, CI configuration).
---check-reads must reject a read of a tracked file that is not hashed.
+The hash must change with the codegen digest, the build environment and every
+tracked file the compiler may read, and stay the same for Python, tuning CSVs,
+tests and the scripts that run them, docs and CI configuration. The digest
+must change with the generated sources and compile commands only.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "aiter_build_input_hash.py"
-
-FILES = {
-    "setup.py": "import aiter_worker_limits\nfrom aiter.aot.flydsl.common import run_aot\n",
-    "aiter_worker_limits.py": "",
-    "requirements.txt": "pandas\n",
-    "aiter/__init__.py": "from .ops.flydsl import fly\n",
-    "aiter/test_common.py": "from aiter.ops.enum import E\n",
-    "aiter/ops/__init__.py": "",
-    "aiter/ops/enum.py": "E = 1\n",
-    "aiter/ops/flydsl/__init__.py": "",
-    "aiter/ops/flydsl/fly.py": "x = 1\n",
-    "aiter/aot/__init__.py": "",
-    "aiter/aot/flydsl/__init__.py": "",
-    "aiter/aot/flydsl/common.py": "def run_aot(): pass\n",
-    "aiter/utility/__init__.py": "",
-    "aiter/utility/dtypes.py": "d = 1\n",
-    "aiter/utility/genhelp.py": "g = 1\n",
-    "aiter/utility/tuner.py": "from aiter.ops.flydsl import fly\n",
-    "aiter/configs/tuned.csv": "a,b\n",
-    "aiter/jit/__init__.py": "",
-    "aiter/jit/core.py": "from ..test_common import x\nfrom aiter.utility.dtypes import d\n",
-    "aiter/jit/utils/chip_info.py": "",
-    "aiter/jit/optCompilerConfig.json": json.dumps(
-        {"m": {"blob_gen_cmd": ["{AITER_CSRC_DIR}/gen/gen_instances.py --w {}"]}}
-    ),
-    "csrc/kernel.cu": "int k;\n",
-    "csrc/gen/gen_instances.py": "from chip_info import x\nfrom helper import h\n",
-    "csrc/gen/helper.py": "from aiter.utility.genhelp import g\nimport aiter.ops.triton.used\n",
-    "aiter/ops/triton/__init__.py": "",
-    "aiter/ops/triton/used.py": "u = 1\n",
-    "aiter/ops/triton/other.py": "t = 1\n",
-    "aiter/ops/flydsl/kernel.h": "int h;\n",
-    "aiter/ops/flydsl/blob.bin": "b\n",
-    "aiter/ops/triton/configs/c.json": "{}\n",
-    "tests/run.sh": "",
-    "aiter/moev2/m.py": "",
-    "aiter/new_dir/new.py": "",
-    ".github/workflows/w.yaml": "",
-    ".github/scripts/s.sh": "",
-    ".github/scripts/aiter_test.sh": "",
-    ".github/scripts/split_tests.sh": "",
-    ".github/scripts/aiter_test.sh.inc": "",
-    ".github/split-test-times/aiter.tsv": "",
-    "tests/moe_dispatch/golden/gfx950.jsonl.gz": "",
-    "tests/moe_dispatch/other.gz": "",
-    "README.md": "",
-    "csrc/tune/tune.py": "from aiter.utility.tuner import t\n",
-    "aiter/ops/moe_nvfp4_common.py": "c = 1\n",
-    "aiter/ops/moe_nvfp4_dispatch.py": "from .moe_nvfp4_common import c\n",
-    "aiter/ops/other_op.py": "o = 1\n\ndef f():\n    from aiter.ops.flydsl import lazy\n",
-    "aiter/ops/flydsl/lazy.py": "",
-    "aiter/aot/flydsl/other.py": "",
-    "hsa/codegen.py": "",
-    "op_tests/test_x.py": "",
-    "tests/test_y.py": "",
-    "docs/a.md": "",
-}
+DIGEST = SCRIPT.with_name("aiter_codegen_digest.py")
 
 # path -> whether editing it must change the hash
 CASES = {
-    "aiter/ops/flydsl/lazy.py": False,
-    "aiter/aot/flydsl/other.py": False,
-    "aiter/ops/triton/other.py": False,
-    "aiter/moev2/m.py": False,
+    # Covered by the codegen digest.
+    "setup.py": False,
+    "aiter/__init__.py": False,
+    "aiter/fused_moe.py": False,
+    "aiter/ops/mha.py": False,
+    "aiter/ops/flydsl/__init__.py": False,
+    "aiter/configs/tuned_fmoe.csv": False,
+    "aiter/configs/model_configs/m_tuned_fmoe.csv": False,
+    "aiter/jit/core.py": False,
+    "aiter/jit/optCompilerConfig.json": False,
+    "csrc/gen/gen_instances.py": False,
+    "hsa/codegen.py": False,
+    # Tests, docs, CI configuration.
     "op_tests/test_x.py": False,
-    "tests/test_y.py": False,
     "docs/a.md": False,
-    ".github/workflows/w.yaml": False,
+    "docs/a.png": False,
     "README.md": False,
     "aiter/ops/triton/configs/c.json": False,
-    "aiter/ops/flydsl/blob.bin": True,
-    "tests/run.sh": True,
-    "aiter/ops/triton/used.py": True,
-    "aiter/ops/flydsl/fly.py": True,
-    "aiter/aot/flydsl/common.py": True,
-    "aiter/ops/flydsl/kernel.h": True,
-    "aiter/ops/other_op.py": True,
-    "aiter/utility/tuner.py": True,
-    "aiter/new_dir/new.py": True,
-    ".github/scripts/s.sh": True,
+    ".github/workflows/w.yaml": False,
     ".github/scripts/aiter_test.sh": False,
     ".github/scripts/split_tests.sh": False,
-    ".github/scripts/aiter_test.sh.inc": True,
     ".github/split-test-times/aiter.tsv": False,
     "tests/moe_dispatch/golden/gfx950.jsonl.gz": False,
-    "tests/moe_dispatch/other.gz": True,
+    # The compiler, or a script of the build, may read these.
     "csrc/kernel.cu": True,
-    "aiter/ops/moe_nvfp4_common.py": True,
-    "aiter/ops/moe_nvfp4_dispatch.py": True,
-    "csrc/tune/tune.py": True,
-    "csrc/gen/helper.py": True,
-    "aiter/utility/genhelp.py": True,
-    "aiter/utility/dtypes.py": True,
-    "aiter/test_common.py": True,
-    "aiter/ops/enum.py": True,
-    "aiter/__init__.py": True,
-    "aiter/configs/tuned.csv": True,
-    "aiter/jit/core.py": True,
+    "csrc/include/a.h": True,
+    "csrc/include/table.inc": True,
+    "hsa/gfx950/k.co": True,
+    "hsa/gfx950/k.s": True,
+    "gradlib/g.cpp": True,
     "requirements.txt": True,
-    "setup.py": True,
-    "hsa/codegen.py": True,
+    "aiter/new_dir/new.json": True,
+    "aiter/ops/flydsl/kernel.h": True,
+    "aiter/ops/flydsl/blob.bin": True,
+    "tests/run.sh": True,
+    "tests/moe_dispatch/other.gz": True,
+    ".github/scripts/s.sh": True,
+    ".github/scripts/build.py": True,
+    ".github/scripts/aiter_test.sh.inc": True,
 }
+
+# A prebuild of one module: a generator turns the CSV into a source, dropping
+# the rows of other libraries, then Ninja builds it.
+SETUP = """
+import os, subprocess
+from pathlib import Path
+from setuptools import setup
+from aiter import ops
+
+here = Path(__file__).resolve().parent
+module = here / "aiter/jit/build/module_m"
+(module / "build/srcs").mkdir(parents=True)
+(module / "blob.staging").mkdir()
+rows = [r for r in (here / "aiter/configs/t.csv").read_text().split() if "fly" not in r]
+(module / "blob.staging/gen.cpp").write_text(f"// {here}\\n" + "\\n".join(rows))
+(module / "blob.staging/.token").write_text(str(os.getpid()))
+(module / "build/srcs/a.cu").write_text((here / "csrc/a.cu").read_text())
+dirs = " ".join({f"-isystem /sys{i}" for i in range(9)})
+(module / "build/build.ninja").write_text(
+    f"cuda_cflags = -I{here}/csrc {dirs} -DARCHS={os.environ['GPU_ARCHS']} {ops.FLAG}\\n"
+    "default module_m.so\\n"
+)
+subprocess.run(["ninja", "-v"], cwd=module / "build", check=True)
+assert (module / "build/module_m.so").is_file()
+setup(name="not-reached")
+"""
 
 
 def git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-def run(repo: Path, env: Path) -> subprocess.CompletedProcess:
+def init(repo: Path) -> None:
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "selftest@example.com")
+    git(repo, "config", "user.name", "selftest")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+
+
+def script(path: Path, repo: Path, *args: str, **kw) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--repo", str(repo), "--env", str(env)],
+        [sys.executable, str(path), "--repo", str(repo), *args],
         capture_output=True,
         text=True,
         check=False,
+        **kw,
     )
 
 
-def digest(repo: Path, env: Path) -> str:
-    r = run(repo, env)
-    if r.returncode:
-        raise AssertionError(f"hash failed: {r.stderr}")
-    return r.stdout.strip()
+def write(root: Path, files: dict[str, str]) -> None:
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
 
 
-def commit(repo: Path, path: str, text: str) -> None:
-    (repo / path).write_text(text)
-    git(repo, "add", "-A")
-    git(repo, "commit", "-qm", path)
+def check_hash(tmp: Path) -> None:
+    repo = tmp / "repo"
+    write(repo, dict.fromkeys(CASES, "base\n"))
+    init(repo)
+    env = tmp / "env.json"
+    codegen = tmp / "codegen.json"
+    env.write_text(json.dumps({"image_id": "sha256:" + "0" * 64}))
+    codegen.write_text(json.dumps({"module_m": "0"}))
 
+    def run() -> subprocess.CompletedProcess:
+        return script(SCRIPT, repo, "--env", str(env), "--codegen", str(codegen))
 
-def check_reads(repo: Path, tmp: Path) -> None:
-    logs = tmp / "reads"
+    def digest() -> str:
+        r = run()
+        if r.returncode:
+            raise AssertionError(f"hash failed: {r.stderr}")
+        return r.stdout.strip()
 
-    def check(*paths: str, err: bool = False) -> int:
-        # "D:<dir>" is a listed directory, anything else a read file.
-        shutil.rmtree(logs, ignore_errors=True)
-        logs.mkdir()
-        (logs / "1.log").write_text(
-            "".join(
-                f"D {repo / p[2:]}\n" if p.startswith("D:") else f"F {repo / p}\n"
-                for p in paths
+    for path, changes in CASES.items():
+        before = digest()
+        (repo / path).write_text("edited\n")
+        git(repo, "commit", "-qam", path)
+        if (digest() != before) != changes:
+            raise AssertionError(
+                f"editing {path} {'did not change' if changes else 'changed'} the hash"
             )
-        )
-        if err:
-            (logs / "2.err").write_text("open 'x': OSError()\n")
-        return subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "--repo",
-                str(repo),
-                "--check-reads",
-                str(logs),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).returncode
 
-    expected = ("aiter/jit/core.py", "aiter/jit/optCompilerConfig.json")
-    if (
-        check(*expected, "csrc/kernel.cu", "aiter/ops/triton/used.py", "/etc/hostname")
-        != 0
-    ):
-        raise AssertionError("reads of hashed files were rejected")
-    ok = (
-        "csrc/kernel.cu",
-        "aiter/ops/triton/used.py",
-        "aiter/ops/triton/__pycache__/used.cpython-312.pyc",
-        "aiter/jit/build/generated.cpp",
-        "D:csrc",
-        "D:aiter/ops",
-    )
-    if check(*expected, *ok) != 0:
-        raise AssertionError("reads of hashed or generated files were rejected")
-    for bad in (
-        "aiter/ops/triton/other.py",
-        "aiter/ops/triton/__pycache__/other.cpython-312.pyc",
-        "aiter/ops/triton/missing.py",
-        "D:aiter/ops/triton",
-        "D:aiter/ops/triton/configs",
-        ".github/scripts/aiter_test.sh",
-        "D:tests/moe_dispatch/golden",
-    ):
-        if check(*expected, bad) == 0:
-            raise AssertionError(f"a read of excluded {bad} was not rejected")
-    if check("csrc/kernel.cu") == 0:
-        raise AssertionError("an incomplete read log was not rejected")
-    if check(*expected, err=True) == 0:
-        raise AssertionError("a read the audit could not log was not rejected")
-    if check(*expected, "aiter_meta/csrc/kernel.cu", "D:aiter_meta/csrc") != 0:
-        raise AssertionError("a read of the aiter_meta copy of csrc was rejected")
+    current = digest()
+    env.write_text(json.dumps({"image_id": "sha256:" + "1" * 64}))
+    if digest() == current:
+        raise AssertionError("a different build environment kept the hash")
+    current = digest()
+    codegen.write_text(json.dumps({"module_m": "1"}))
+    if digest() == current:
+        raise AssertionError("different generated sources kept the hash")
+    codegen.write_text("{}")
+    if run().returncode == 0:
+        raise AssertionError("an empty codegen digest was accepted")
+    codegen.write_text(json.dumps({"module_m": "1"}))
 
-    # Paths on the ninja compile lines count as reads.
-    ninja = repo / "aiter/jit/build/module_m/build/build.ninja"
-    ninja.parent.mkdir(parents=True)
-    ninja.write_text(f"cuda_cflags = -I{repo}/aiter_meta/csrc -DX=1\n")
-    if check(*expected) != 0:
-        raise AssertionError("a hashed include directory in build.ninja was rejected")
-    ninja.write_text(f"cuda_cflags = -I{repo}/aiter/ops/triton\n")
-    if check(*expected) == 0:
-        raise AssertionError(
-            "an excluded include directory in build.ninja was not rejected"
-        )
-    shutil.rmtree(repo / "aiter/jit/build")
+    # The work tree must be the hashed commit, Python included.
+    for path in ("csrc/kernel.cu", "aiter/jit/core.py"):
+        (repo / path).write_text("modified\n")
+        if (
+            run().returncode == 0
+            or not script(SCRIPT, repo, "--check-worktree").returncode
+        ):
+            raise AssertionError(f"a modified {path} was not rejected")
+        git(repo, "checkout", "--", path)
+    for path in ("csrc/new.cu", ".github/scripts/new.sh", "pkg/__init__.py"):
+        write(repo, {path: ""})
+        if run().returncode == 0:
+            raise AssertionError(f"untracked {path} was not rejected")
+        (repo / path).unlink()
+    write(repo, {".aiter-build-env.json": "{}"})
+    if run().returncode or script(SCRIPT, repo, "--check-worktree").returncode:
+        raise AssertionError("an untracked CI scratch file was rejected")
 
-    # The audit itself, loaded through a .pth file as aiter_wheel_build.sh
-    # does: imports, reads from threads, listed directories and a child
-    # process with an empty environment are logged; writes are not; a Python
-    # child without site is an error.
-    shutil.rmtree(logs, ignore_errors=True)
-    logs.mkdir()
-    site_dir = tmp / "site"
-    site_dir.mkdir(exist_ok=True)
-    (site_dir / "aiter_build_read_audit.pth").write_text(
-        f"import sys; sys.path.append({str(SCRIPT.parent)!r}); import"
-        f" aiter_build_read_audit as a; a.start({str(logs)!r}, {str(repo)!r})\n"
-    )
-    load = f"import site; site.addsitedir({str(site_dir)!r})"
-    child = f"{load}; open({str(repo / 'hsa/codegen.py')!r}).read()"
-    code = (
-        f"{load}\n"
-        "import os, sys, threading, subprocess\n"
-        f"sys.path.insert(0, {str(repo)!r})\n"
-        "import aiter.ops.enum\n"
-        f"t = threading.Thread(target=lambda: open({str(repo / 'csrc/kernel.cu')!r}).read())\n"
-        "t.start(); t.join()\n"
-        f"os.listdir({str(repo / 'aiter/ops/triton')!r})\n"
-        f"open({str(repo / 'tests/written.txt')!r}, 'w').close()\n"
-        f"subprocess.run([sys.executable, '-c', {child!r}], env={{}}, check=True)\n"
-        "subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n"
-        "subprocess.run(['true', '-Iaiter/ops/flydsl', 'aiter/ops/triton/other.py'],"
-        f" cwd={str(repo)!r}, check=True)\n"
-        f"os.system('true {repo}/tests/test_y.py')\n"
-    )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AITER_CI_READ")}
-    subprocess.run([sys.executable, "-c", code], env=env, check=True, cwd=tmp)
-    got = set()
-    for log in logs.glob("*.log"):
-        for line in log.read_text().splitlines():
-            kind, _, path = line.partition(" ")
-            rel = Path(path).resolve().relative_to(repo.resolve()).as_posix()
-            got.add(f"{kind} {rel}")
-    for want in (
-        "F aiter/ops/enum.py",
-        "F aiter/__init__.py",
-        "F csrc/kernel.cu",
-        "F hsa/codegen.py",
-        "D aiter/ops/triton",
-        "D aiter/ops/flydsl",
-        "F aiter/ops/triton/other.py",
-        "F tests/test_y.py",
+    # Paths on the compile command lines must be hashed.
+    ninja = "aiter/jit/build/module_m/build/build.ninja"
+    if script(SCRIPT, repo, "--check-ninja").returncode == 0:
+        raise AssertionError("--check-ninja passed without a build tree")
+    (repo / "aiter_meta/csrc").mkdir(parents=True)
+    for flags, ok in (
+        (f"-I{repo}/csrc/include -I{repo}/aiter_meta/csrc -DX=1", True),
+        (f"-I{repo}/aiter/jit/build/module_m/blob.staging", True),
+        (f"-I{repo}/aiter/ops/flydsl", False),
+        (f"-c {repo}/aiter/fused_moe.py", False),
     ):
-        if want not in got:
-            raise AssertionError(f"the audit did not log {want}: {sorted(got)}")
-    if "F tests/written.txt" in got:
-        raise AssertionError("the audit logged a write")
-    errs = "".join(e.read_text() for e in logs.glob("*.err"))
-    if "without site" not in errs:
-        raise AssertionError(f"a Python child without site was not reported: {errs!r}")
-    (repo / "tests/written.txt").unlink()
+        write(repo, {ninja: f"cuda_cflags = {flags}\n"})
+        r = script(SCRIPT, repo, "--check-ninja")
+        if (r.returncode == 0) != ok:
+            raise AssertionError(f"--check-ninja on {flags}: {r.stdout}{r.stderr}")
+
+
+def check_digest(tmp: Path) -> None:
+    repo = tmp / "gen"
+    write(
+        repo,
+        {
+            "setup.py": SETUP,
+            "aiter/__init__.py": "",
+            "aiter/ops.py": "FLAG = '-DA'\n",
+            "aiter/configs/t.csv": "ck,1\nfly,1\n",
+            "csrc/a.cu": "int a;\n",
+        },
+    )
+    out = tmp / "digest.json"
+    # setuptools is not needed, and may be missing, outside the build image.
+    stub = tmp / "stub"
+    write(stub, {"setuptools/__init__.py": "def setup(**kw): raise SystemExit(3)\n"})
+    env = {"PATH": "/usr/bin:/bin", "GPU_ARCHS": "gfx950", "PYTHONPATH": str(stub)}
+
+    def digest() -> str:
+        before = sorted(repo.rglob("*"))
+        r = script(DIGEST, repo, "--out", str(out), env=env)
+        if r.returncode:
+            raise AssertionError(f"digest failed: {r.stderr}")
+        if sorted(repo.rglob("*")) != before:
+            raise AssertionError("the digest changed the checkout")
+        return out.read_text()
+
+    base = digest()
+    if digest() != base:
+        raise AssertionError("two runs gave different digests")
+    for path, text, changes in (
+        ("aiter/ops.py", "FLAG = '-DA'\n\ndef new_op(): pass\n", False),
+        ("aiter/configs/t.csv", "ck,1\nfly,1\nfly,2\n", False),
+        ("aiter/configs/t.csv", "ck,1\nck,2\n", True),
+        ("aiter/ops.py", "FLAG = '-DB'\n", True),
+        ("csrc/a.cu", "int b;\n", True),
+    ):
+        old = (repo / path).read_text()
+        write(repo, {path: text})
+        if (digest() != base) != changes:
+            raise AssertionError(f"{path} = {text!r}: wrong digest")
+        write(repo, {path: old})
+    env["GPU_ARCHS"] = "gfx942"
+    if digest() == base:
+        raise AssertionError("other targets kept the digest")
+    env["GPU_ARCHS"] = "gfx950"
+
+    # A build in place compares equal, whatever its path, until it differs.
+    digest()
+    if script(DIGEST, repo, "--check", str(out)).returncode == 0:
+        raise AssertionError("--check passed without a build tree")
+    bindir = tmp / "bin"
+    write(bindir, {"ninja": "#!/bin/sh\n: > module_m.so\n"})
+    (bindir / "ninja").chmod(0o755)
+    subprocess.run(
+        [sys.executable, "setup.py"],
+        cwd=repo,
+        env={**env, "PATH": f"{bindir}:{env['PATH']}"},
+        capture_output=True,
+        check=False,
+    )
+    r = script(DIGEST, repo, "--check", str(out))
+    if r.returncode:
+        raise AssertionError(f"--check rejected the same build: {r.stderr}")
+    write(repo, {"aiter/jit/build/module_m/blob.staging/gen.cpp": "other\n"})
+    if script(DIGEST, repo, "--check", str(out)).returncode == 0:
+        raise AssertionError("--check accepted different sources")
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp) / "repo"
-        for path, text in FILES.items():
-            (repo / path).parent.mkdir(parents=True, exist_ok=True)
-            (repo / path).write_text(text)
-        git(repo, "init", "-q")
-        git(repo, "config", "user.email", "selftest@example.com")
-        git(repo, "config", "user.name", "selftest")
-        git(repo, "add", "-A")
-        git(repo, "commit", "-qm", "base")
-        env = Path(tmp) / "env.json"
-        env.write_text(json.dumps({"image_id": "sha256:" + "0" * 64}))
-
-        base = digest(repo, env)
-        for path, changes in CASES.items():
-            before = digest(repo, env)
-            commit(repo, path, FILES[path] + "\n# edited\n")
-            after = digest(repo, env)
-            if (after != before) != changes:
-                raise AssertionError(
-                    f"editing {path} {'did not change' if changes else 'changed'} the hash"
-                )
-        if digest(repo, env) == base:
-            raise AssertionError("the hash did not change at all")
-
-        current = digest(repo, env)
-        env.write_text(json.dumps({"image_id": "sha256:" + "1" * 64}))
-        if digest(repo, env) == current:
-            raise AssertionError("a different build environment kept the hash")
-
-        (repo / "csrc/kernel.cu").write_text("int changed;\n")
-        if run(repo, env).returncode == 0:
-            raise AssertionError("a modified input was not rejected")
-        git(repo, "checkout", "--", "csrc/kernel.cu")
-        (repo / "csrc/new.cu").write_text("int n;\n")
-        if run(repo, env).returncode == 0:
-            raise AssertionError("an untracked input was not rejected")
-        (repo / "csrc/new.cu").unlink()
-        for path in (".github/scripts/new.sh", "pkg/__init__.py", "tests/scratch.py"):
-            (repo / path).parent.mkdir(parents=True, exist_ok=True)
-            (repo / path).write_text("")
-            if run(repo, env).returncode == 0:
-                raise AssertionError(f"untracked {path} was not rejected")
-            (repo / path).unlink()
-        (repo / ".aiter-build-env.json").write_text("{}")
-        if run(repo, env).returncode != 0:
-            raise AssertionError("an untracked CI scratch file was rejected")
-        worktree = [
-            sys.executable,
-            str(SCRIPT),
-            "--repo",
-            str(repo),
-            "--check-worktree",
-        ]
-        if subprocess.run(worktree, capture_output=True, check=False).returncode != 0:
-            raise AssertionError("--check-worktree rejected a clean tree")
-        (repo / "aiter/jit/core.py").write_text("patched = 1\n")
-        if subprocess.run(worktree, capture_output=True, check=False).returncode == 0:
-            raise AssertionError("--check-worktree accepted a modified input")
-        git(repo, "checkout", "--", "aiter/jit/core.py")
-        check_reads(repo, Path(tmp))
+        check_hash(Path(tmp).resolve())
+        check_digest(Path(tmp).resolve())
     print("aiter_build_input_hash selftest passed")
     return 0
 

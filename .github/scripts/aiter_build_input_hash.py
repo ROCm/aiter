@@ -7,58 +7,53 @@ Two builds with the same hash compile the same sources with the same
 toolchain, so a PR whose hash matches a main build can take that build's
 compiled modules instead of running the prebuild (see aiter-test.yaml).
 
-The hash fails closed: it covers every tracked file except the ones listed in
-EXCLUDED, which the prebuild does not read. A new file or directory is
-hashed unless it is added there. On top of that:
-  * under EXCLUDED only Python, documentation and data files are left out;
-    anything else (headers, assembly, binaries, scripts) is hashed, since
-    hipcc or a shell may read it, except the test scripts and test data named
-    in TEST_ONLY;
-  * the modules imported, transitively, by the Python the prebuild runs are
-    hashed even inside EXCLUDED: every import of setup.py, aiter/jit, the code
-    generators in optCompilerConfig.json and their helper scripts, and the
-    module-level imports of the aiter modules these reach (aiter/__init__.py
-    included). A function-level import in an aiter module only runs when the
-    function is called; --check-reads catches one the build does run;
-  * full builds log every repository file Python opens and every directory
-    it lists (aiter_build_read_audit.py); main publishes no record when one
-    of them is not hashed, or is a path under EXCLUDED that does not exist
-    yet (--check-reads);
-  * the work tree is checked against HEAD both when hashing and right before
-    the build (--check-worktree).
-The build environment written by aiter_build_env.py inside the build
-container is hashed too: the image ID, Python, torch, ROCm/hipcc, compiler,
-pip build dependencies and the environment variables.
+The hash has three parts:
+  * the digest of the sources the prebuild generates and of its compile
+    commands (aiter_codegen_digest.py). Python and the tuning CSVs reach the
+    compiled modules only through these, so the files themselves are not
+    hashed: a change to an op's Python, or to a row that generates no code,
+    keeps the hash;
+  * every other tracked file, which the compiler may read. This fails closed:
+    a new file or directory is hashed unless it is listed in EXCLUDED, and
+    even there only documentation and data files are left out; a header, an
+    assembly or binary file or a script is hashed, except the test scripts
+    and test data named in TEST_ONLY;
+  * the build environment written by aiter_build_env.py inside the build
+    container: the image ID, Python, torch, ROCm/hipcc, compiler, pip build
+    dependencies and the environment variables.
+The work tree is checked against HEAD both when hashing and right before the
+build (--check-worktree). After a full build, main publishes a record only if
+the build tree matches the digest (aiter_codegen_digest.py --check) and its
+compile commands name no path that is not hashed (--check-ninja).
 
 GPU_ARCHS is not hashed: a build for more targets serves a PR built for
-fewer, and the caller compares the target lists.
+fewer, and the caller compares the target lists. The digest is always taken
+for the targets main builds.
 
 Usage:
-  aiter_build_input_hash.py --env build-env.json [--repo .] [--rev HEAD]
-                            [--out record.json] [--list]
+  aiter_build_input_hash.py --env build-env.json --codegen codegen.json
+                            [--repo .] [--rev HEAD] [--out record.json] [--list]
       Print the hash. Exit non-zero if an input is modified in the work tree.
-  aiter_build_input_hash.py --check-reads DIR [--repo .] [--rev HEAD]
-      Exit non-zero if a file or directory logged in DIR by
-      aiter_build_read_audit.py is not hashed, or if the log looks incomplete.
+  aiter_build_input_hash.py --check-ninja [--repo .] [--rev HEAD]
+      Exit non-zero if a compile command of the build tree names a file or
+      directory of the repository that is not hashed.
   aiter_build_input_hash.py --check-worktree [--repo .]
       Exit non-zero if the work tree differs from HEAD.
 """
 
 import argparse
-import ast
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-SCHEMA = 2
+SCHEMA = 3
 
-# Tracked paths the prebuild does not read. Everything else is hashed.
-# Only add a path here if no part of `python setup.py bdist_wheel` with
-# PREBUILD_KERNELS=1 reads it; --check-reads verifies this on main.
+# Tracked paths the compiler does not read. Everything else is hashed, but for
+# the files the codegen digest covers (CODEGEN_SUFFIXES). --check-ninja checks
+# the include directories on main.
 EXCLUDED = (
     # Documentation, tests and repository metadata.
     ".claude",
@@ -79,9 +74,7 @@ EXCLUDED = (
     # CI configuration. The build itself runs .github/scripts, which is hashed
     # except for TEST_ONLY.
     ".github",
-    # Python that runs at import or call time, not in the prebuild: FlyDSL,
-    # its opt-in AOT prebuild (AITER_FLYDSL_AOT_PREBUILD_*, recorded in the
-    # environment), Triton and moev2.
+    # FlyDSL, Triton and moev2: no source of a compiled module.
     "aiter/aot",
     "aiter/moev2",
     "aiter/ops/flydsl",
@@ -101,20 +94,16 @@ TEST_ONLY = (
     "tests/moe_dispatch/golden",
 )
 
-# Under an EXCLUDED directory only files of these types are left out: Python
-# and documentation or data. Any other file there (a header, an assembly or
+# Under an EXCLUDED directory only files of these types are left out:
+# documentation and data. Any other file there (a header, an assembly or
 # binary file, a script) is hashed, since hipcc or a shell may read it.
 EXCLUDED_SUFFIXES = {
-    ".csv",
     ".gif",
     ".ipynb",
     ".jpeg",
     ".jpg",
     ".json",
-    ".md",
     ".png",
-    ".py",
-    ".pyi",
     ".rst",
     ".svg",
     ".txt",
@@ -122,23 +111,17 @@ EXCLUDED_SUFFIXES = {
     ".yml",
 }
 
-# The Python the prebuild runs: setup.py, aiter/jit and the code generators
-# named in optCompilerConfig.json (blob_gen_cmd). The aiter modules these
-# import, transitively, are hashed even when under EXCLUDED.
-CONFIG = "aiter/jit/optCompilerConfig.json"
-RUN_ROOTS = ("setup.py", "aiter_worker_limits.py", "aiter/jit")
-PREFIXES = {
-    "{AITER_CSRC_DIR}": "csrc",
-    "{AITER_META_DIR}": "",
-    "{AITER_ROOT_DIR}": "",
-    "{AITER_GRADLIB_DIR}": "gradlib",
-}
+# Files the compiler never reads, anywhere but under NOT_EXCLUDED: what they
+# do to the compiled modules is in the generated sources and compile commands
+# that aiter_codegen_digest.py digests.
+CODEGEN_SUFFIXES = {".csv", ".md", ".py", ".pyi"}
+CODEGEN_FILES = ("aiter/jit/optCompilerConfig.json",)
 
 # Untracked files the CI writes into the checkout around the build. Any other
 # untracked (and not ignored) file makes the work tree differ from the hashed
 # commit.
 UNTRACKED_ALLOWED = (
-    ".aiter-",  # a prefix: .aiter-build-env.json, .aiter-build-reads/, ...
+    ".aiter-",  # a prefix: .aiter-build-env.json, .aiter-codegen.json, ...
     "aiter_build_record/",
     "aiter_wheels/",
     "build-inputs/",
@@ -149,10 +132,6 @@ UNTRACKED_ALLOWED = (
 # compile (setup.py prepare_packaging).
 NINJA_FILES = "aiter/jit/build/*/build/build.ninja"
 META = "aiter_meta"
-
-# Files every full prebuild reads; their absence means the read log is
-# incomplete.
-EXPECTED_READS = ("aiter/jit/core.py", CONFIG)
 
 
 def git(repo, *args):
@@ -181,6 +160,13 @@ def under(path, prefix):
     return path == prefix or path.startswith(prefix + "/")
 
 
+def from_codegen(path):
+    """Whether ``path`` is covered by the codegen digest instead of hashed."""
+    if any(under(path, p) for p in NOT_EXCLUDED):
+        return False
+    return path in CODEGEN_FILES or Path(path).suffix in CODEGEN_SUFFIXES
+
+
 def excluded(path, directory=False):
     """Whether ``path`` (a file, or a directory if ``directory``) is left out
     of the hash."""
@@ -188,6 +174,8 @@ def excluded(path, directory=False):
         return True
     if any(under(path, p) for p in NOT_EXCLUDED):
         return False
+    if not directory and from_codegen(path):
+        return True
     if path in EXCLUDED:
         return True
     if not any(path.startswith(p + "/") for p in EXCLUDED):
@@ -195,107 +183,8 @@ def excluded(path, directory=False):
     return directory or Path(path).suffix in EXCLUDED_SUFFIXES
 
 
-def module_files(name, entries):
-    """Tracked files that importing aiter module ``name`` executes."""
-    parts = name.split(".")
-    files = []
-    for i in range(1, len(parts) + 1):
-        base = "/".join(parts[:i])
-        if f"{base}/__init__.py" in entries:
-            files.append(f"{base}/__init__.py")
-        elif i == len(parts) and f"{base}.py" in entries:
-            files.append(f"{base}.py")
-    return files
-
-
-def imports(path, source, everywhere):
-    """Absolute module names imported by ``path``: all of them, or only the
-    ones that run on import (outside function bodies)."""
-    try:
-        tree = ast.parse(source, filename=path)
-    except SyntaxError as e:
-        # Its imports would go unseen; run the hash with the build's Python.
-        sys.exit(f"Cannot parse {path}: {e}")
-    pkg = path.rsplit("/", 1)[0].replace("/", ".") if "/" in path else ""
-    found = set()
-    todo = [tree]
-    while todo:
-        for node in ast.iter_child_nodes(todo.pop()):
-            if not everywhere and isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-            ):
-                continue
-            todo.append(node)
-            if isinstance(node, ast.Import):
-                found.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level:
-                    parts = pkg.split(".")
-                    base = parts[: len(parts) - node.level + 1]
-                    mod = ".".join(base + ([node.module] if node.module else []))
-                else:
-                    mod = node.module or ""
-                found.add(mod)
-                found.update(f"{mod}.{alias.name}" for alias in node.names)
-    return found
-
-
-def generators(entries, config):
-    """The code generator scripts named in optCompilerConfig.json."""
-    text = json.dumps(json.loads(config))
-    scripts = set()
-    for prefix, rel in PREFIXES.items():
-        for m in re.finditer(re.escape(prefix) + r"/([A-Za-z0-9_./-]+?\.py)", text):
-            path = f"{rel}/{m.group(1)}" if rel else m.group(1)
-            if path in entries:
-                scripts.add(path)
-    return scripts
-
-
-def local_files(path, name, entries):
-    """Files a script at ``path`` imports as ``name`` from its own directory
-    or from aiter/jit/utils (both on its sys.path)."""
-    files = []
-    for d in (path.rsplit("/", 1)[0] if "/" in path else "", "aiter/jit/utils"):
-        parts = name.split(".")
-        for i in range(1, len(parts) + 1):
-            base = "/".join(([d] if d else []) + parts[:i])
-            if f"{base}/__init__.py" in entries:
-                files.append(f"{base}/__init__.py")
-            elif i == len(parts) and f"{base}.py" in entries:
-                files.append(f"{base}.py")
-    return files
-
-
-def input_paths(repo, entries):
-    paths = {p for p in entries if not excluded(p)}
-    config = git(repo, "cat-file", "blob", entries[CONFIG][2])
-    todo = sorted(
-        {
-            p
-            for p in entries
-            if p.endswith(".py") and any(under(p, r) for r in RUN_ROOTS)
-        }
-        | generators(entries, config)
-    )
-    seen = set(todo)
-    while todo:
-        path = todo.pop()
-        paths.add(path)
-        source = git(repo, "cat-file", "blob", entries[path][2])
-        # Scripts the build runs: every import. aiter modules (outside
-        # aiter/jit): the imports that run when the module is imported.
-        script = not under(path, "aiter") or under(path, "aiter/jit")
-        for mod in imports(path, source, script):
-            if mod == "aiter" or mod.startswith("aiter."):
-                found = module_files(mod, entries)
-            else:
-                found = local_files(path, mod, entries)
-            for f in found:
-                if f not in seen:
-                    seen.add(f)
-                    todo.append(f)
-    return sorted(paths)
+def input_paths(entries):
+    return sorted(p for p in entries if not excluded(p))
 
 
 def check_worktree(repo, inputs):
@@ -312,7 +201,7 @@ def check_worktree(repo, inputs):
         if rec[:2] == b"??":
             bad = any(not p.startswith(UNTRACKED_ALLOWED) for p in changed)
         else:
-            bad = any(p in inputs for p in changed)
+            bad = any(p in inputs or from_codegen(p) for p in changed)
         if bad:
             dirty.append(rec.decode(errors="replace"))
     if dirty:
@@ -322,77 +211,44 @@ def check_worktree(repo, inputs):
             sys.exit(f"Submodule not at its recorded commit: {line}")
 
 
-def check_reads(repo, entries, paths, log_dir):
-    """Exit non-zero if the build read a file or listed a directory that is
-    not hashed."""
-    inputs = set(paths)
+def check_ninja(repo, entries, inputs):
+    """Exit non-zero if a compile command of the full build names a tracked
+    file, or an include directory, that is not hashed. hipcc gives Ninja no
+    list of the headers it read, so this goes by the directories."""
     gitlinks = [p for p in inputs if entries[p][1] == "commit"]
     root = os.path.realpath(repo)
-    reads = set()
-    listed = set()
-    logs = sorted(Path(log_dir).glob("*.log"))
-    lines = [
-        line for log in logs for line in log.read_text(errors="replace").splitlines()
-    ]
-    # hipcc runs under ninja, outside Python: take the paths on the compile
-    # command lines too (include directories, sources).
-    for ninja in sorted(Path(repo).glob(NINJA_FILES)):
+    files = sorted(Path(repo).glob(NINJA_FILES))
+    if not files:
+        sys.exit(f"No {NINJA_FILES} in {repo}")
+    named = set()
+    for ninja in files:
         for token in ninja.read_text(errors="replace").split():
             token = token.split("=", 1)[-1]
             if token.startswith("-") and len(token) > 2:
                 token = token[2:]
             if token.startswith(root + os.sep):
-                lines.append(f"{'D' if os.path.isdir(token) else 'F'} {token}")
-    for line in lines:
-        kind, _, path = line.partition(" ")
-        if kind not in ("F", "D") or not path:
-            continue
-        real = os.path.realpath(path)
-        if real != root and not real.startswith(root + os.sep):
-            continue
+                named.add(token)
+    bad = set()
+    for token in named:
+        real = os.path.realpath(token)
         rel = Path(os.path.relpath(real, root)).as_posix()
         # setup.py builds from a copy of csrc, hsa, gradlib and 3rdparty.
         if rel.startswith(META + "/"):
             rel = rel[len(META) + 1 :]
-        if kind == "D":
-            listed.add(rel)
+        if any(under(rel, g) for g in gitlinks):
             continue
-        # A cached module stands for its source.
-        if rel.endswith(".pyc") and ("/" + rel).count("/__pycache__/"):
-            head, name = rel.rsplit("__pycache__/", 1)
-            rel = head + name.split(".", 1)[0] + ".py"
-        reads.add(rel)
-    errors = sorted(Path(log_dir).glob("*.err"))
-    if errors:
+        if os.path.isdir(real):
+            if excluded(rel, directory=True):
+                bad.add(rel + "/")
+        elif rel in entries and rel not in inputs:
+            bad.add(rel)
+    if bad:
         sys.exit(
-            f"The read audit failed to log reads in {len(errors)} processes:\n"
-            + errors[0].read_text(errors="replace")[:2000]
+            "Compile commands name paths that are not build inputs. Remove"
+            " them from EXCLUDED in aiter_build_input_hash.py:\n"
+            + "\n".join(sorted(bad)[:50])
         )
-    missing = [p for p in EXPECTED_READS if p not in reads]
-    if missing:
-        sys.exit(
-            f"The read log in {log_dir} ({len(logs)} files, {len(reads)} paths)"
-            f" is incomplete: no read of {missing}."
-        )
-    # A tracked file that is not hashed, or a path under EXCLUDED, tracked or
-    # not: a PR adding a file the build looked for would not change the hash.
-    unhashed = sorted(
-        p
-        for p in reads
-        if not any(under(p, g) for g in gitlinks)
-        and ((p in entries and p not in inputs) or (p not in entries and excluded(p)))
-    )
-    unhashed += sorted(f"{p}/ (listed)" for p in listed if excluded(p, directory=True))
-    if unhashed:
-        sys.exit(
-            "The build read files or listed directories that are not build"
-            " inputs. Remove their directory from EXCLUDED in"
-            " aiter_build_input_hash.py:\n" + "\n".join(unhashed[:50])
-        )
-    print(
-        f"All {len(reads)} repository files the build read and {len(listed)}"
-        f" directories it listed are hashed ({len(logs)} processes logged)."
-    )
+    print(f"All repository paths in {len(files)} build.ninja files are hashed.")
 
 
 def main():
@@ -400,12 +256,13 @@ def main():
     ap.add_argument("--repo", default=".")
     ap.add_argument("--rev", default="HEAD")
     ap.add_argument("--env", help="JSON from aiter_build_env.py")
+    ap.add_argument("--codegen", help="JSON from aiter_codegen_digest.py")
     ap.add_argument("--out", help="write the hash and its inputs here")
     ap.add_argument("--list", action="store_true", help="print the input paths")
     ap.add_argument(
-        "--check-reads",
-        metavar="DIR",
-        help="check the files logged by aiter_build_read_audit.py instead",
+        "--check-ninja",
+        action="store_true",
+        help="only check the compile commands of a full build",
     )
     ap.add_argument(
         "--check-worktree",
@@ -416,16 +273,16 @@ def main():
 
     repo = Path(args.repo)
     entries = tracked(repo, args.rev)
-    paths = input_paths(repo, entries)
+    paths = input_paths(entries)
 
-    if args.check_reads:
-        check_reads(repo, entries, paths, args.check_reads)
+    if args.check_ninja:
+        check_ninja(repo, entries, set(paths))
         return
     if args.check_worktree:
         check_worktree(repo, set(paths))
         return
-    if not args.env:
-        ap.error("--env is required")
+    if not args.env or not args.codegen:
+        ap.error("--env and --codegen are required")
 
     if args.rev == "HEAD":
         # The hash names the committed tree, so the work tree that is built
@@ -433,11 +290,16 @@ def main():
         check_worktree(repo, set(paths))
 
     env = json.loads(Path(args.env).read_text())
+    codegen = json.loads(Path(args.codegen).read_text())
+    if not isinstance(codegen, dict) or not codegen:
+        sys.exit(f"No module digests in {args.codegen}")
     h = hashlib.sha256()
     h.update(f"aiter-build-input/{SCHEMA}\n".encode())
     for p in paths:
         mode, kind, oid = entries[p]
         h.update(f"{mode} {kind} {oid}\t{p}\n".encode())
+    h.update(b"\0codegen\0")
+    h.update(json.dumps(codegen, sort_keys=True, separators=(",", ":")).encode())
     h.update(b"\0env\0")
     h.update(json.dumps(env, sort_keys=True, separators=(",", ":")).encode())
     digest = h.hexdigest()
@@ -453,6 +315,7 @@ def main():
                     "build_input_hash": digest,
                     "commit": git(repo, "rev-parse", args.rev).decode().strip(),
                     "files": len(paths),
+                    "codegen": codegen,
                     "env": env,
                 },
                 indent=2,
