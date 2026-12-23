@@ -196,7 +196,6 @@ def _rmsnorm_forward_with_add(
 
 
 def _rmsnorm_backward(dz, x, gamma, rsigma):
-    dz_ = dz.contiguous()
     x_ = x.contiguous()
     gamma_ = gamma.contiguous()
     rsigma_ = rsigma.contiguous()
@@ -206,7 +205,14 @@ def _rmsnorm_backward(dz, x, gamma, rsigma):
 
     M, N = x_.shape
 
-    if _should_use_large_m_small_n(M, N, backward=True):
+    tiled = _should_use_large_m_small_n(M, N, backward=True)
+    # The tiled kernel reads contiguous columns with an independent row stride.
+    # Keep the generic kernel's existing alignment assumptions.
+    dz_ = dz.resolve_neg()
+    if not tiled or dz_.stride(1) != 1:
+        dz_ = dz_.contiguous()
+
+    if tiled:
         # Row-parallel tiling for large-M / small-N (q/k per-head norm). Avoids
         # the generic kernel's get_num_sms()-capped grid that serializes rows.
         BLOCK_N = triton.next_power_of_2(N)
