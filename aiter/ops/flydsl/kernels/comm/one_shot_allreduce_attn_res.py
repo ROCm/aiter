@@ -56,11 +56,9 @@ ATOM_I32 = 4
 
 
 @flyc.jit
-def _publish2(ptr, mirror, value, epoch, live):
+def _publish(ptr, value, epoch, live):
     if live:
-        tv = _tag(value, epoch)
-        _store_tagged(ptr, tv)
-        _store_tagged(mirror, tv)
+        _store_tagged(ptr, _tag(value, epoch))
 
 
 class OneShotAttnResEpilogue:
@@ -92,10 +90,10 @@ class OneShotAttnResEpilogue:
         self.slice = self.hidden // self.split
         # the schedule views (M, hidden) as (M*split, hidden/split)
         self.row_stride_i32 = self.slice // 2
-        # one epoch-tagged NV-word slot per (row, part) and its mirror; one tile per workgroup, so at most
+        # one epoch-tagged NV-word slot per (row, part); one tile per workgroup, so at most
         # grid / split rows
         self.max_rows = self.grid // self.split
-        self.xchg_bytes = self.max_rows * 2 * self.split * self.nv * 8
+        self.xchg_bytes = self.max_rows * self.split * self.nv * 8
         self.ncol = (
             self.n_cand + 2
         )  # the candidates, then cw as two bf16 columns (hi, lo)
@@ -204,7 +202,7 @@ class _BoundAttnRes:
         """i64 pointer to word 0 of slot (row, part)"""
         epi = self.epi
         base = self.xchg_ptr + (
-            fx.Int64(row) * fx.Int64(2 * epi.split) + fx.Int64(part)
+            fx.Int64(row) * fx.Int64(epi.split) + fx.Int64(part)
         ) * fx.Int64(epi.nv * 8)
         return C._to_ptr_global(base, fx.Int64, 8)
 
@@ -250,7 +248,7 @@ class _BoundAttnRes:
         ow = self._load_f32x8(self.ow_ptr, e0i)
         # the epoch: the tag (hi dword) of this slot's word 0, read before the all-reduce instead of after it
         slot = self.xchg_ptr + (
-            fx.Int64(row) * fx.Int64(2 * epi.split) + fx.Int64(part)
+            fx.Int64(row) * fx.Int64(epi.split) + fx.Int64(part)
         ) * fx.Int64(epi.nv * 8)
         self.epoch_raw = fx.Int32(C.load_i32_global_agent(slot + fx.Int64(4)))
         return (res, bank, cw, ow)
@@ -328,22 +326,24 @@ class _BoundAttnRes:
                 for w in range_constexpr(epi.n_waves)
             ]
         )
-        # exchange: slots (row, part) and their mirrors (row, part + split), so the other split - 1 are contiguous
+        # exchange: one epoch-tagged slot per (row, part). Every workgroup reads all split slots of its row in slot
+        # order P_0 .. P_{split-1} (its own included) and sums them in that order, so the row's workgroups
+        # associate the fp32 sum the same way and its slices share the bits of the softmax weights and output scale
         lane_c = (self.lane < fx.Int32(epi.nv)).select(self.lane, fx.Int32(0))
-        own = self._slot(row, part) + fx.Int64(lane_c)
+        row0 = self._slot(row, fx.Int32(0)) + fx.Int64(lane_c)
         epoch = self.epoch_raw + fx.Int32(1)
         live = (self.wave == fx.Int32(0)) & (self.lane < fx.Int32(epi.nv))
-        _publish2(own, own + fx.Int64(epi.split * epi.nv), tot_c, epoch, live)
-        ptrs = [own + fx.Int64((k + 1) * epi.nv) for k in range(epi.split - 1)]
+        _publish(row0 + (fx.Int64(part) * fx.Int64(epi.nv)), tot_c, epoch, live)
+        ptrs = [row0 + fx.Int64(q * epi.nv) for q in range(epi.split)]
         got = C.spin_mailbox(
             lambda: _load_all(ptrs),
-            lambda v: _any_missing(v, epi.split - 1, epoch),
+            lambda v: _any_missing(v, epi.split, epoch),
             False,
             None,
             None,
             None,
         )
-        fsum = _tree_sum([tot_c] + _values(got, epi.split - 1))
+        fsum = _tree_sum(_values(got, epi.split))
         if const_expr(epi.perm):
             dsum = _from_row_above(fsum)
         else:
