@@ -138,7 +138,7 @@ class GpuArch:
 USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
 AUTOTUNE: AutotuneMode = (
     "on"
-    if os.environ.get("FLASH_ATTENTION_TRITON_AMD_AUTOTUNE", "1").lower()
+    if os.environ.get("FLASH_ATTENTION_TRITON_AMD_AUTOTUNE", "0").lower()
     in ("1", "true", "yes", "on")
     else "off"
 )

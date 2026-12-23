@@ -252,7 +252,6 @@ fwd_prefill_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     get_fwd_prefill_configs(AUTOTUNE),
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 
 
@@ -797,7 +796,7 @@ def compute_block_masking(
     configs=fwd_prefill_autotune_configs,
     key=FWD_PREFILL_AUTOTUNE_KEYS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=["MAX_SEQLENS_Q", "MAX_SEQLENS_K"])
 def attn_fwd(
     Q,
     K,
@@ -857,8 +856,9 @@ def attn_fwd(
     HK: tl.constexpr,
     ACTUAL_BLOCK_DMODEL_QK: tl.constexpr,
     ACTUAL_BLOCK_DMODEL_V: tl.constexpr,
-    MAX_SEQLENS_Q: tl.constexpr,
-    MAX_SEQLENS_K: tl.constexpr,
+    MAX_SEQLENS_Q,
+    MAX_SEQLENS_K,
+    DENSE_SEQLENS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     SM_SCALE: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
@@ -978,8 +978,8 @@ def attn_fwd(
     else:
         cu_seqlens_q_start = 0
         cu_seqlens_k_start = 0
-        seqlen_q = MAX_SEQLENS_Q
-        seqlen_k = MAX_SEQLENS_K
+        seqlen_q = DENSE_SEQLENS[0]
+        seqlen_k = DENSE_SEQLENS[1]
 
     # Load scale factors if IS_FP8.
     if IS_FP8:
@@ -1865,8 +1865,10 @@ def attention_forward_prefill_triton_impl(
         HK=nheads_k,
         ACTUAL_BLOCK_DMODEL_QK=head_size_qk,
         ACTUAL_BLOCK_DMODEL_V=head_size_v,
+        # Tune both layouts on the real maxima. Keep dense loop bounds constant.
         MAX_SEQLENS_Q=max_seqlens_q,
         MAX_SEQLENS_K=max_seqlens_k,
+        DENSE_SEQLENS=None if IS_VARLEN else (max_seqlens_q, max_seqlens_k),
         SM_SCALE=sm_scale,
         IS_CAUSAL=causal,
         USE_SLIDING_WINDOW=use_sliding_window,
