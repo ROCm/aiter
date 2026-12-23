@@ -17,7 +17,6 @@ from aiter.ops.triton._triton_kernels.cross_entropy import (
     _ce_fused_loss_grad_kernel,
     _ce_grad_scale_kernel,
     _ce_local_softmax_stats_kernel,
-    _ce_single_block_kernel,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -47,6 +46,8 @@ def cross_entropy_forward(
     dist_group: dist.ProcessGroup | None,
     ignore_idx: int,
     validate_targets: bool = True,
+    *,
+    single_block: bool = False,
 ):
     """Compute vocab-parallel cross-entropy loss (forward).
 
@@ -67,6 +68,9 @@ def cross_entropy_forward(
             either ``ignore_idx`` or in ``[0, V*world_size)`` before launching
             kernels.  Set to ``False`` to skip the host sync after the first
             few warm-up steps.
+        single_block: Request in-kernel statistics when a single rank owns
+            the row and it fits in one block. Other cases use the usual
+            two-stage path. This experimental option is off by default.
 
     Returns:
         ``(loss, grad_input)`` where *grad_input* has the same shape as
@@ -79,6 +83,8 @@ def cross_entropy_forward(
     if target.numel() != n_rows:
         raise ValueError(f"target.numel() ({target.numel()}) != B*SQ ({n_rows})")
     BLOCK_SIZE, num_warps = _block_size_and_warps(_input.element_size(), V)
+
+    loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=_input.device)
 
     # Full contiguity, not just stride(-1) == 1: both kernels flatten B*SQ with
     # a single row stride, so a tensor sliced along SQ (inner stride still 1 but
@@ -124,62 +130,34 @@ def cross_entropy_forward(
     else:
         n_valid = torch.ones((), dtype=torch.int64, device=_input.device)
 
-    # Only a complete, unsharded row can supply its own normalizer.
-    # Wide tiles need aligned BF16 loads to limit register spills.
-    fits_tile = V <= 16384 or (
-        _input.dtype == torch.bfloat16
-        and V % 16 == 0
-        and _input.storage_offset() % 8 == 0
-    )
-    if (
-        world_size == 1
-        and 0 < V <= BLOCK_SIZE
-        and fits_tile
-        and n_rows > 0
-        and _input.dtype in (torch.float16, torch.bfloat16, torch.float32)
-    ):
-        loss_1d = torch.empty(n_rows, dtype=torch.float32, device=_input.device)
-        _ce_single_block_kernel[(n_rows,)](
+    # A partial row cannot supply its own softmax denominator.
+    use_single_block = single_block and world_size == 1 and 0 < V <= BLOCK_SIZE
+    if use_single_block:
+        gathered = None
+    else:
+        m_d_Xy = torch.zeros(n_rows * 3, dtype=torch.float32, device=_input.device)
+        _ce_local_softmax_stats_kernel[(n_rows,)](
             _input,
+            _input.stride(-2),
             target,
-            loss_1d,
-            n_valid,
+            target.stride(-1),
+            m_d_Xy,
+            m_d_Xy.stride(-1),
+            rank,
             V,
-            ignore_idx,
-            reduce_loss=reduce_loss,
-            label_smoothing=label_smoothing,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
             waves_per_eu=_WAVES_PER_EU,
             num_stages=_NUM_STAGES,
         )
-        loss = loss_1d.sum() / n_valid if reduce_loss else loss_1d.reshape(B, SQ)
-        return loss, _input
 
-    loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=_input.device)
-    m_d_Xy = torch.zeros(n_rows * 3, dtype=torch.float32, device=_input.device)
-    _ce_local_softmax_stats_kernel[(n_rows,)](
-        _input,
-        _input.stride(-2),
-        target,
-        target.stride(-1),
-        m_d_Xy,
-        m_d_Xy.stride(-1),
-        rank,
-        V,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-        waves_per_eu=_WAVES_PER_EU,
-        num_stages=_NUM_STAGES,
-    )
-
-    if world_size > 1:
-        gathered = torch.zeros(
-            n_rows * 3 * world_size, dtype=torch.float32, device=_input.device
-        )
-        dist.all_gather_into_tensor(gathered, m_d_Xy, group=dist_group)
-    else:
-        gathered = m_d_Xy
+        if world_size > 1:
+            gathered = torch.zeros(
+                n_rows * 3 * world_size, dtype=torch.float32, device=_input.device
+            )
+            dist.all_gather_into_tensor(gathered, m_d_Xy, group=dist_group)
+        else:
+            gathered = m_d_Xy
 
     _ce_fused_loss_grad_kernel[(n_rows,)](
         _input,
@@ -189,7 +167,7 @@ def cross_entropy_forward(
         loss_1d,
         loss_1d.stride(-1),
         gathered,
-        gathered.stride(-1),
+        0 if gathered is None else gathered.stride(-1),
         rank,
         world_size,
         ignore_idx,
@@ -199,6 +177,7 @@ def cross_entropy_forward(
         reduce_loss=reduce_loss,
         label_smoothing=label_smoothing,
         BLOCK_SIZE=BLOCK_SIZE,
+        SINGLE_BLOCK=use_single_block,
         num_warps=num_warps,
         waves_per_eu=_WAVES_PER_EU,
         num_stages=_NUM_STAGES,

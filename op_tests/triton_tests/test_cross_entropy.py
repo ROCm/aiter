@@ -375,19 +375,22 @@ def test_cross_entropy_forward_chunked_ignore_index(reduce_loss):
 
 @pytest.mark.parametrize(
     "dtype,limit",
-    [(torch.float32, 16384), (torch.float16, 16384), (torch.bfloat16, 32768)],
+    [(torch.float32, 16384), (torch.float16, 32768), (torch.bfloat16, 32768)],
 )
 @pytest.mark.parametrize("offset", [-1, 0, 1])
 @pytest.mark.parametrize("reduce_loss", [False, True])
 def test_cross_entropy_single_block_boundary(dtype, limit, offset, reduce_loss):
     """Check both sides of the dispatch limit with a masked row and smoothing."""
+    torch.manual_seed(42)
     v = limit + offset
     x = torch.randn((2, 3, v), device="cuda", dtype=dtype)
     y = torch.tensor([[v - 1, -100, 0], [1, v // 2, 3]], device="cuda")
     ref = x.float().requires_grad_()
     expected = _ref_forward(ref.flatten(0, 1), y.flatten(), 0.1, reduce_loss, -100)
     (dx,) = torch.autograd.grad(expected.sum(), ref)
-    loss, grad = cross_entropy_forward(x, y, 0.1, reduce_loss, None, -100)
+    loss, grad = cross_entropy_forward(
+        x, y, 0.1, reduce_loss, None, -100, single_block=True
+    )
     assert grad.data_ptr() == x.data_ptr()
     torch.testing.assert_close(loss, expected.reshape_as(loss), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(grad, dx.to(dtype))
