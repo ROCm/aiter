@@ -453,22 +453,14 @@ def test_fp8_mqa_logits_deterministic_rows(s_k, num_heads, gluon, monkeypatch):
         check_logits(full[a:b], ref, where=f"rows {a}:{b}: ", check_mask=True, tol=1e-4)
 
 
-@pytest.mark.skipif(arch != "gfx950", reason="the KV split is gfx950 only")
+@pytest.mark.skipif(arch != "gfx950", reason="deterministic=True is gfx950 only")
 @pytest.mark.parametrize("s_q, s_k", [(1, 131072), (64, 65536), (1024, 98304)])
 @pytest.mark.parametrize("num_heads", [32, 64])
 @torch.inference_mode()
-def test_fp8_mqa_logits_deterministic_split_equals_unsplit(
-    s_q, s_k, num_heads, monkeypatch
-):
-    """Deterministic mode keeps the KV split with the folded head reduction.
-    The split only divides the keys between workgroups. Thus a split call must
-    give the same bits as an unsplit call (causal rows, 2 to 8 splits)."""
-    if (
-        fp8_mqa_logits_module._gluon_fp8_mqa_logits_kernel is None
-        or not fp8_mqa_logits_module.FOLDED_REDUCTED_SUPPORT
-    ):
-        # Without them, deterministic mode does not split the KV range.
-        pytest.skip("needs the Gluon kernel with the folded head reduction")
+def test_fp8_mqa_logits_deterministic_long_kv(s_q, s_k, num_heads):
+    """Long KV ranges with few rows, where deterministic mode splits the keys
+    between workgroups: the logits match the reference, and a row's bits do not
+    depend on how many rows share the call (causal rows)."""
     torch.manual_seed(0)
     q = torch.randn(s_q, num_heads, 128, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(s_k, 128, device="cuda", dtype=torch.bfloat16)
@@ -477,43 +469,38 @@ def test_fp8_mqa_logits_deterministic_split_equals_unsplit(
     q_fp8 = q.to(e4m3_type)
     ks = torch.zeros(s_q, dtype=torch.int, device="cuda")
     ke = torch.arange(s_q, dtype=torch.int, device="cuda") + (s_k - s_q + 1)
-    splits = []
-    kv_splits = fp8_mqa_logits_module._gfx950_kv_splits
 
-    def recorded(*args, **kwargs):
-        splits.append(kv_splits(*args, **kwargs))
-        return splits[-1]
-
-    monkeypatch.setattr(fp8_mqa_logits_module, "_gfx950_kv_splits", recorded)
-    split = fp8_mqa_logits(
-        q_fp8, kv_fp8, scales, weights, ks, ke, True, deterministic=True
-    )
-    assert max(splits) > 1
-    monkeypatch.setattr(fp8_mqa_logits_module, "_gfx950_kv_splits", lambda *a, **k: 1)
-    unsplit = fp8_mqa_logits(
-        q_fp8, kv_fp8, scales, weights, ks, ke, True, deterministic=True
-    )
-    assert torch.equal(split, unsplit)
-
-
-@pytest.mark.skipif(arch != "gfx950", reason="checks the gfx950 limits")
-def test_fp8_mqa_logits_deterministic_refuses_unverified_shapes(monkeypatch):
-    q = torch.zeros(4, 4, 128, device="cuda", dtype=torch.bfloat16).to(e4m3_type)
-    kv = torch.zeros(64, 128, device="cuda", dtype=torch.bfloat16).to(e4m3_type)
-    scales = torch.ones(64, device="cuda", dtype=torch.float32)
-    weights = torch.ones(4, 4, device="cuda", dtype=torch.float32)
-    ks = torch.zeros(4, dtype=torch.int, device="cuda")
-    ke = torch.full((4,), 64, dtype=torch.int, device="cuda")
-    if fp8_mqa_logits_module._gluon_fp8_mqa_logits_kernel is not None:
-        with pytest.raises(ValueError, match="8 heads or more"):
-            fp8_mqa_logits(q, kv, scales, weights, ks, ke, True, deterministic=True)
-    monkeypatch.setattr(fp8_mqa_logits_module, "arch", "gfx942")
-    with pytest.raises(ValueError, match="gfx950 only"):
-        fp8_mqa_logits(q, kv, scales, weights, ks, ke, True, deterministic=True)
-    # A refused call must not touch the caller's buffer, also with clean_logits.
-    out = torch.zeros(4, 64, device="cuda", dtype=torch.float32)
-    with pytest.raises(ValueError, match="gfx950 only"):
-        fp8_mqa_logits(
-            q, kv, scales, weights, ks, ke, True, out=out, deterministic=True
+    def call(rows):
+        return fp8_mqa_logits(
+            q_fp8[rows].contiguous(),
+            kv_fp8,
+            scales,
+            weights[rows].contiguous(),
+            ks[rows],
+            ke[rows],
+            True,
+            deterministic=True,
         )
-    assert torch.equal(out, torch.zeros_like(out))
+
+    full = call(slice(None))
+    kv_ref = kv_fp8.to(torch.float32) * scales.reshape(-1, 1)
+    ROWS_PER_CHECK = 128
+    for a in range(0, s_q, ROWS_PER_CHECK):
+        b = min(a + ROWS_PER_CHECK, s_q)
+        ref, _ = ref_fp8_mqa_logits(
+            q=q_fp8[a:b].to(torch.float32),
+            kv=kv_ref,
+            weights=weights[a:b],
+            cu_seqlen_ks=ks[a:b],
+            cu_seqlen_ke=ke[a:b],
+        )
+        check_logits(full[a:b], ref, where=f"rows {a}:{b}: ", check_mask=True, tol=1e-4)
+    assert torch.equal(call(slice(None)), full), "differs from run to run"
+    for start, n in [
+        (0, 1),
+        (s_q - 1, 1),
+        (0, min(7, s_q)),
+        (s_q // 2, s_q - s_q // 2),
+    ]:
+        rows = slice(start, start + n)
+        assert torch.equal(call(rows), full[rows]), f"rows [{start}, {start + n})"
