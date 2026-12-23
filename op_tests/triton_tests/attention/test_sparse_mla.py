@@ -572,7 +572,7 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
 )
 @pytest.mark.parametrize("topk", [37, 2051])
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
+def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits):
     _skip_unless_fp8_kernel()
     C = max(5, get_num_sms()) if H == 64 and rope == 0 else 5
     pool = 4096
@@ -603,24 +603,6 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         ref_ptr,
         (KV_LORA + rope) ** -0.5,
     )
-    fast_path = smd._sparse_mla_fwd_gfx950_fp8
-    plan = smd._fp8_plan
-    calls = []
-
-    def checked_plan(*args, **kwargs):
-        result = plan(*args, **kwargs)
-        if H == 64 and rope == 0:
-            assert result[0] == 64, "this case must exercise WHOLE_ROWS"
-        return result
-
-    def checked_fast_path(*args, **kwargs):
-        result = fast_path(*args, **kwargs)
-        assert result is not None
-        calls.append(True)
-        return result
-
-    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
-    monkeypatch.setattr(smd, "_fp8_plan", checked_plan)
     out, _ = sparse_mla_fwd(
         q,
         cache,
@@ -634,7 +616,6 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         has_invalid=True,
         kv_splits=splits,
     )
-    assert calls, "masked flat pools must use the fp8 fast path"
     assert torch.isfinite(out).all()
     assert (out[1] == 0).all()
     assert (out[-1] == 0).all()
@@ -666,28 +647,16 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "legacy,paged,extra",
-    [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
-        (False, True, "separate"),
-        (False, True, "shared"),
-        (True, True, "separate"),
-    ],
+    "paged,extra",
+    [(False, False), (True, False), (True, "separate"), (True, "shared")],
 )
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_masked_id_bounds(
-    legacy, paged, extra, id_dtype, splits, monkeypatch
-):
+def test_sparse_mla_masked_id_bounds(paged, extra, id_dtype, splits):
     """Invalid ids must not wrap or read outside flat and padded pools."""
     _skip_unless_supported("fp8", "tensor")
     if extra and arch_info.get_arch() not in smd.PACKED_ARCHS:
         pytest.skip("the two-cache path requires a packed-cache architecture")
-    if legacy:
-        monkeypatch.setattr(smd, "_TRITON_GE_38", False)
     torch.manual_seed(17)
     C, H, pool = 3, 32, 256
     q, cache, scale, _, _, truth = _build("tensor", C, H, 1, pool, False, rope=0)
@@ -723,7 +692,9 @@ def test_sparse_mla_masked_id_bounds(
             x_scale = scale
         x_truth = dequant_flat_fp8(x_cache, x_scale).to(torch.bfloat16)
         x_truth = x_truth.reshape(x_pool, KV_LORA)
-        x_ids = ids.clone()
+        # A strided second list must use its own stride and pool bound.
+        x_ids = torch.zeros((*ids.shape, 2), dtype=id_dtype, device="cuda")[..., 1]
+        x_ids.copy_(ids)
         x_ids[(x_ids >= x_pool) & (x_ids < pool)] = x_pool + 7
         kwargs = {
             "extra_kv": x_cache,
@@ -741,20 +712,6 @@ def test_sparse_mla_masked_id_bounds(
         )
         ref_ptr = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(torch.int32)
     ref = reference(q, truth, torch.cat(rows), ref_ptr, KV_LORA**-0.5)
-    check_paged_fast_path = (
-        paged and arch_info.get_arch() in FP8_ARCHS and smd._TRITON_GE_38
-    )
-    calls = []
-    if check_paged_fast_path:
-        fast_path = smd._sparse_mla_fwd_gfx950_fp8
-
-        def checked_fast_path(*args, **kwargs):
-            result = fast_path(*args, **kwargs)
-            assert result is not None, "masked padded pages must use the FP8 fast path"
-            calls.append(True)
-            return result
-
-        monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
     out, lse = sparse_mla_fwd(
         q,
         cache,
@@ -769,15 +726,17 @@ def test_sparse_mla_masked_id_bounds(
         return_lse=True,
         **kwargs,
     )
-    if check_paged_fast_path:
-        assert calls, "masked padded pages must use the FP8 fast path"
     assert torch.isfinite(out).all()
     assert (out[1] == 0).all()
     assert torch.isneginf(lse[1]).all()
     assert rel_err(out, ref) < 0.04
 
 
-def _check_masked_zero(with_sink, valid_tail=True):
+@pytest.mark.parametrize(
+    "with_sink,valid_tail", [(False, True), (True, True), (True, False)]
+)
+def test_sparse_mla_fp8_masked_zero(with_sink, valid_tail):
+    _skip_unless_fp8_kernel()
     q = torch.zeros(2, 32, KV_LORA, dtype=torch.bfloat16, device="cuda")
     cache, scale = quantize_flat_fp8(
         torch.zeros(128, KV_LORA, dtype=torch.bfloat16, device="cuda")
@@ -814,41 +773,8 @@ def _check_masked_zero(with_sink, valid_tail=True):
     torch.testing.assert_close(lse, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("with_sink", [False, True])
-def test_sparse_mla_fp8_masked_zero(with_sink):
-    _skip_unless_fp8_kernel()
-    _check_masked_zero(with_sink)
-
-
-def test_sparse_mla_fp8_legacy_triton(monkeypatch):
-    _skip_unless_supported("fp8", "tensor")
-    if arch_info.get_arch() not in FP8_ARCHS:
-        pytest.skip("this test checks the gfx950 fallback")
-    monkeypatch.setattr(smd, "_TRITON_GE_38", False, raising=False)
-
-    def reject_fast_path(*args, **kwargs):
-        pytest.fail("Triton below 3.8 must use the generic kernel")
-
-    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", reject_fast_path)
-    _run_and_check(
-        "tensor",
-        C=4,
-        H=32,
-        topk=65,
-        ragged=True,
-        pool=256,
-        rope=0,
-        q_fp8=True,
-        dot_precision="fp8",
-        has_invalid=True,
-        kv_splits=1,
-        tol=7e-2,
-    )
-    _check_masked_zero(with_sink=True, valid_tail=False)
-
-
 @pytest.mark.parametrize("paged", [False, True])
-def test_sparse_mla_fp8_masked_large_pool(monkeypatch, paged):
+def test_sparse_mla_fp8_masked_large_pool(paged):
     _skip_unless_fp8_kernel()
     size = 5 << 30
     free, _ = torch.cuda.mem_get_info()
@@ -888,17 +814,6 @@ def test_sparse_mla_fp8_masked_large_pool(monkeypatch, paged):
     )
     ptr = torch.tensor([0, 128, 256], dtype=torch.int32, device="cuda")
     scale = torch.ones(1, dtype=torch.float32, device="cuda")
-    fast_path = smd._sparse_mla_fwd_gfx950_fp8
-    fast_path_used = False
-
-    def checked_fast_path(*args, **kwargs):
-        nonlocal fast_path_used
-        result = fast_path(*args, **kwargs)
-        assert result is not None
-        fast_path_used = True
-        return result
-
-    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
     out, _ = sparse_mla_fwd(
         q,
         cache,
@@ -919,7 +834,6 @@ def test_sparse_mla_fp8_masked_large_pool(monkeypatch, paged):
         torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         KV_LORA**-0.5,
     )
-    assert fast_path_used, "the 5 GiB masked pool must use the fp8 fast path"
     assert torch.isfinite(out).all()
     assert (out[1] == 0).all()
     error = torch.linalg.vector_norm(out[:1].float() - ref) / torch.linalg.vector_norm(

@@ -15,6 +15,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla import (
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import (
     _sparse_mla_fp8,
 )
+from aiter.ops.triton._triton_kernels.attention.sparse_mla import _masked_mla_ids
 from aiter.ops.triton.attention.pa_decode_sparse import (
     _PREFILL_MIN_ROWS,
     _TRITON_GE_38,
@@ -422,6 +423,21 @@ def _check_index_stream(indptr, indices, num_queries, device, what=""):
             f"{indptr.numel()}. kv_indptr and kv_indices are both flat int32; "
             "check their order."
         )
+
+
+def _masked_indices(indices, cache):
+    # The attention kernels check contiguous int32 IDs directly.
+    if indices.dtype == torch.int32 and indices.is_contiguous():
+        return indices
+    count = indices.numel()
+    out = torch.empty(count, dtype=torch.int32, device=indices.device)
+    if count:
+        slots = cache.shape[0] * (cache.shape[1] if cache.ndim == 3 else 1)
+        block = min(1024, triton.next_power_of_2(count))
+        _masked_mla_ids[(triton.cdiv(count, block),)](
+            indices, out, count, indices.stride(0), slots, BLOCK=block
+        )
+    return out
 
 
 def _forward_paged(
@@ -925,19 +941,9 @@ def sparse_mla_fwd(
             extra_indptr, extra_indices, num_queries, q.device, what="extra_"
         )
     if has_invalid:
-        # Clamp wide ids before narrowing, so invalid ids cannot wrap to valid rows.
-        if kv_indices.dtype == torch.int64:
-            slots = kv_buffer.shape[0]
-            if kv_buffer.ndim == 3:
-                slots *= kv_buffer.shape[1]
-            kv_indices = torch.where(
-                (kv_indices >= 0) & (kv_indices < slots), kv_indices, -1
-            )
-        if has_extra and extra_indices.dtype == torch.int64:
-            slots = extra_kv.shape[0] * extra_kv.shape[1]
-            extra_indices = torch.where(
-                (extra_indices >= 0) & (extra_indices < slots), extra_indices, -1
-            )
+        kv_indices = _masked_indices(kv_indices, kv_buffer)
+        if has_extra:
+            extra_indices = _masked_indices(extra_indices, extra_kv)
     if fmt in ("fp8_dsv4_mla", "fp8_g64") or (has_extra and fmt != "fp8_scalar"):
         return _forward_paged(
             q,
