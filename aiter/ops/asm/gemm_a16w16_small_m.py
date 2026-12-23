@@ -18,6 +18,9 @@ from aiter.utility import dtypes
 _CO = os.path.join(
     AITER_ASM_DIR, "gfx942", "gemm_a16w16_small_m", "gemm_a16w16_small_m.co"
 )
+_CO_LARGE_N = os.path.join(
+    AITER_ASM_DIR, "gfx942", "gemm_a16w16_small_m", "gemm_a16w16_small_m_large_n.co"
+)
 
 _BY_NK = {
     (1024, 4096): ((1, 8, "n1024_k4096", 4, 640),),
@@ -26,6 +29,9 @@ _BY_NK = {
         (1, 2, "n4096_k3456_m2", 16, 256),
         (3, 16, "n4096_k3456", 16, 256),
     ),
+    (6144, 7168): ((6, 16, "n6144_k7168", 32, 192),),
+    (6288, 7168): ((6, 16, "n6288_k7168", 32, 192),),
+    (7168, 1536): ((6, 16, "n7168_k1536", 32, 128),),
 }
 _BY_K = {
     2048: (2, 8),
@@ -104,7 +110,9 @@ def gemm_a16w16_small_m(
     dev = A.device.index
     with device_guard(dev):
         launch_co(
-            get_function(_CO, f"gemm_a16w16_small_m_{name}", dev),
+            get_function(
+                _CO_LARGE_N if n > 4096 else _CO, f"gemm_a16w16_small_m_{name}", dev
+            ),
             (groups, 1, 1),
             (threads, 1, 1),
             args,

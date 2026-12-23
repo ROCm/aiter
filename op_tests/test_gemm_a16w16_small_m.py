@@ -28,6 +28,9 @@ SHAPES = (
     (304, 8192),
     (4096, 384),
     (4096, 3456),
+    (6144, 7168),
+    (6288, 7168),
+    (7168, 1536),
 )
 KINDS = ("randn", "range", "cancel", "neg_zero", "subnormal", "nan_inf", "overflow")
 
