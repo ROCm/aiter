@@ -105,7 +105,6 @@ def test_grouped_gemv_fp8_tiny_row(groups, amax):
     out, scale = fused_grouped_gemv_fp8(x, weight)
     expected = torch.zeros_like(out, dtype=torch.float32)
     expected[0, :3] = expected.new_tensor([240.0, -120.0, 60.0])
+    ref_scale = torch.tensor([[amax / 240.0]], dtype=torch.float32, device="cuda")
     torch.testing.assert_close(out.float(), expected, atol=0, rtol=0)
-    torch.testing.assert_close(
-        scale.cpu(), torch.tensor([[amax / 240.0]]), atol=0, rtol=0
-    )
+    torch.testing.assert_close(scale, ref_scale, atol=0, rtol=0)
