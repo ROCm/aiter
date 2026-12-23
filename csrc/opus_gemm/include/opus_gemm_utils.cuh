@@ -112,4 +112,65 @@ OPUS_D int pack_e8m0x4(S scale) {
     return e * 0x01010101;
 }
 
+// The x_scale rows of one M vector when M is not a multiple of the vector. A 1 x 128
+// x_scale is column-major with no padding between its K-group columns, so a whole
+// vector over a column's last rows runs into the next column and, on the last
+// column, past the tensor, where the buffer bound zeroes the dword that crosses it.
+//
+// Reads only the `rows` rows below M (`rows` < 1: none): whole dwords while one
+// fits, then the last one to three rows by byte. Every load is either inside the
+// tensor or at `oob`, an offset past the bound of `g_sfa`, which must be bounded;
+// rows from `rows` on come back zero. `offset` is the vector's first row.
+template<int Vec, typename Gmem>
+OPUS_D auto load_x_scale_tail(Gmem& g_sfa, int offset, int rows, int oob) {
+    static_assert(Vec % 4 == 0);
+    const int tail = rows & ~3;  // first row of the dword the column ends in
+    unsigned tail_word = 0;
+    opus::static_for<3>([&](auto byte_i) {
+        constexpr int byte = decltype(byte_i)::value;
+        const bool below_m = static_cast<unsigned>(tail) < Vec && rows > tail + byte;
+        tail_word |= static_cast<unsigned>(
+            opus::load<1>(g_sfa, below_m ? offset + tail + byte : oob)[0]) << (8 * byte);
+    });
+    opus::vector_t<unsigned, Vec / 4> words;
+    opus::static_for<Vec / 4>([&](auto word_i) {
+        constexpr int word = decltype(word_i)::value, first = word * 4;
+        const unsigned whole = __builtin_bit_cast(unsigned,
+            opus::load<4>(g_sfa, rows >= first + 4 ? offset + first : oob));
+        words[word] = tail == first ? tail_word : whole;
+    });
+    return __builtin_bit_cast(decltype(opus::load<Vec>(g_sfa, offset)), words);
+}
+
+// The same tail for a pipeline that keeps its whole-vector x_scale load. The bound
+// of `g_sfa`, which must be the tensor's end, zeroes a dword of the vector that
+// ends one to three bytes past it; every other dword lies inside the tensor (or
+// wholly past it) and loads as is. Only an M that is not a multiple of four has
+// such a dword: the last rows of the last column, and at M = 1 the columns before.
+//
+// load_x_scale_last_bytes reads the tensor's last three bytes one at a time, a
+// byte before the buffer reading zero. patch_x_scale_tail rewrites, in `value`
+// (the vector loaded at `offset`), each dword that crosses `end` from them.
+template<typename Gmem>
+OPUS_D unsigned load_x_scale_last_bytes(Gmem& g_sfa, int end) {
+    unsigned bytes = 0;
+    opus::static_for<3>([&](auto byte_i) {
+        constexpr int byte = decltype(byte_i)::value;
+        bytes |= static_cast<unsigned>(opus::load<1>(g_sfa, end - 3 + byte)[0]) << (8 * byte);
+    });
+    return bytes;
+}
+
+template<int Vec, typename Bytes>
+OPUS_D void patch_x_scale_tail(Bytes& value, int offset, int end, unsigned last_bytes) {
+    static_assert(Vec % 4 == 0 && sizeof(Bytes) == Vec);
+    auto words = __builtin_bit_cast(opus::vector_t<unsigned, Vec / 4>, value);
+    opus::static_for<Vec / 4>([&](auto word_i) {
+        constexpr int word = decltype(word_i)::value;
+        const unsigned inside = end - offset - word * 4;  // bytes of this dword in the tensor
+        words[word] = inside - 1 < 3 ? last_bytes >> ((24 - 8 * inside) & 31) : words[word];
+    });
+    value = __builtin_bit_cast(Bytes, words);
+}
+
 #endif // __HIP_DEVICE_COMPILE__

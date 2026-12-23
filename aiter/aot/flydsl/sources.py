@@ -15,7 +15,7 @@ its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
-GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
+GEMM and MoE ones, whose calls the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
 
@@ -65,6 +65,12 @@ ENV_NOT_CODE = frozenset(
         "AITER_GPU_ARCHS",
         "CU_NUM",
         "AITER_AOT_REPLAY",
+        # chip_info.get_num_xcds' replay override, read through chip_info.py
+        # (a common source). A kernel that sizes itself by the XCD count takes
+        # it as a factory argument (NUM_XCDS), which is its key; the variable
+        # stays here and is not declared in the cache's env, since replay sets
+        # it and inference leaves it unset, which would split the disk key.
+        "AITER_NUM_XCDS",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
@@ -161,12 +167,15 @@ AOT_CACHES = {
     "gemm_a8w8_blockscale": {
         "sources": (
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
-            "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx942.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx950.py",
+            "kernels/gemm_a8w8_blockscale_utils.py",
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
         "sources": (
             "kernels/mxfp8_gemm_8wave.py",
+            "kernels/buffer_ops.py",
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
         ),
@@ -224,7 +233,11 @@ AOT_CACHES = {
     },
     "gemm_a8w8_mxfp8_kwave": {
         # the MFMA / operand helpers come from the QKV front chain
-        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
+    },
+    # the decode split-K (decsk) rows, in the same decode files (gemm_a8w8_mxfp8_decode.py)
+    "gemm_a8w8_mxfp8_decsk": {
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -366,6 +379,14 @@ AOT_CACHES = {
             "kernels/layout_utils.py",
         ),
     },
+    "moe_silu_and_mul_fq": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+    },
+    "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
@@ -438,6 +459,13 @@ AOT_CACHES = {
     "chunk_gated_delta_h": {
         "sources": (
             "kernels/gdr_prefill/chunk_gated_delta_h.py",
+            "kernels/gdr_common.py",
+        ),
+        "env": ("FLYDSL_K5_OPT_BV",),
+    },
+    "chunk_gdn_carry": {
+        "sources": (
+            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
             "kernels/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
@@ -567,10 +595,9 @@ AOT_CACHES = {
     },
 }
 
-# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
-# tuned shapes are warmed up at their lookups
-# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
+# The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
+# those the runtime warms up at a call or an instance (GEMM, MoE and
+# MegaMoE, ``common.PREBUILD_ENVS``). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/aot/flydsl/aot_warm_up.py``):
 #
@@ -588,6 +615,10 @@ WARM_UP_MODULES = {
     },
     "chunk_gdn_h": {
         "caches": ("chunk_gated_delta_h",),
+        "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
+    },
+    "chunk_gdn_blocked": {
+        "caches": ("chunk_gdn_carry",),
         "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
     },
     "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},

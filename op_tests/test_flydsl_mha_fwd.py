@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Unit test + perf sweep for the FlyDSL FMHA forward-prefill kernels on gfx1250.
+"""FlyDSL FMHA forward accuracy and performance.
+
+gfx950 checks the dense inference route against an FP32 reference.
+gfx1250 exercises the m32x8 prefill kernels.
 
 Two layouts, one table each:
   - ``thd``  packed ``[total_tokens, H, D]``, variable-length via ``cu_seqlens``
@@ -23,6 +26,7 @@ import itertools
 import math
 import os
 import random
+from unittest.mock import patch
 
 # This test exists to exercise the FlyDSL m32x8 kernel, so take every shape it can
 # serve away from ASM/CK. Read live by both dispatchers, so setting it here is enough.
@@ -32,7 +36,8 @@ import pandas as pd
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import mha
 from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_paged_fwd
 from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_fwd_prefill_a8w8_m32x8 import (
     flash_attn_a8w8_m32x8_supported,
@@ -43,9 +48,10 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import 
 )
 from aiter.ops.mha import flash_attn_func, flash_attn_varlen_func
 from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_mha_common import ck_randval_to_dropout_mask
 from aiter.utility import dtypes
 
-SUPPORTED_GFX = ["gfx1250"]
+SUPPORTED_GFX = ["gfx950", "gfx1250"]
 
 # (d_qk, d_v) pairs the FlyDSL kernels can serve at all. Anything else is
 # rejected up front rather than silently falling through to CK/Triton.
@@ -176,7 +182,9 @@ def run_torch_varlen(q, k, v, cu_q, cu_k, scale, causal, return_lse, sink, windo
     return (out, lses) if return_lse else out
 
 
-def run_torch_batch(q, k, v, scale, causal, return_lse, sink, window_size):
+def run_torch_batch(
+    q, k, v, scale, causal, return_lse, sink, window_size, dropout_p=0.0, randval=None
+):
     """PyTorch reference for batched BSHD layout, per-batch.
 
     Q/K/V may be any element dtype, 8-bit included (see ``run_torch_varlen``).
@@ -207,6 +215,11 @@ def run_torch_batch(q, k, v, scale, causal, return_lse, sink, window_size):
         p = torch.nan_to_num(p, nan=0.0)
         if sink is not None:
             p = p[..., :-1]
+        if dropout_p:
+            # Each backend has its own Philox mapping. Reconstruct the
+            # mask from its bytes and apply dropout only to the PV weights.
+            keep = ck_randval_to_dropout_mask(randval[b], dropout_p) >= 0
+            p = p * keep / (1 - dropout_p)
         outs.append(torch.bmm(p, vb).permute(1, 0, 2))  # [sq, H_q, d_v]
     out = torch.stack(outs, dim=0)
     return (out, torch.stack(lses, dim=0)) if return_lse else out  # lse [B, H_q, sq]
@@ -415,7 +428,7 @@ def test_flydsl_mha_fwd_paged(
     nbytes = _nbytes(
         tot_q, tot_k, H_q, H_kv, d_qk, d_v, q.element_size(), q.element_size(), lse
     )
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     data, us = run_perftest(_run)
     out, out_lse = data if lse else (data, None)
     ret["flydsl us"] = us
@@ -508,7 +521,7 @@ def test_flydsl_mha_fwd_descale(seqs_q, seqs_k, H_q, H_kv, d_qk, d_v, dtype, cau
         (-1, -1),
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     out, us = run_perftest(lambda: _run(qd, kd, vd))
     flops = _flops(list(zip(seqs_q, seqs_k)), H_q, d_qk, d_v, causal)
     nbytes = _nbytes(total_q, total_k, H_q, H_kv, d_qk, d_v, q.element_size(), 2, False)
@@ -603,7 +616,7 @@ def test_flydsl_mha_fwd_paged_descale(
         (-1, -1),
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     out, us = run_perftest(lambda: _run(qd, kd, vd))
     assert out is not None, "paged descale declined -- the gate rejected a served case"
     flops = _flops(list(zip(seqs_q, seqs_k)), H_q, d_qk, d_v, causal)
@@ -733,7 +746,7 @@ def test_flydsl_mha_fwd_varlen(
         return_lse,
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
         data, us = run_perftest(
             fn,
@@ -847,7 +860,7 @@ def test_flydsl_mha_fwd_batch(
         return_lse,
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     data, us = run_perftest(
         _call_batch,
         q,
@@ -1213,11 +1226,237 @@ def check_routing_declines():
     aiter.logger.info("routing: m32x8 correctly declines %d unsupported options", 3)
 
 
-def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "FlyDSL FMHA forward-prefill unsupported on %s; skipping", get_gfx()
+@benchmark()
+def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, layout):
+    """Check dense BSHD inference against the FP32 reference."""
+
+    torch.manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", dtype=dtype)
+
+    if layout == "qkv":
+        assert sq == sk and h == hk
+        q, k, v = rand(B, sq, 3, h, d).unbind(2)
+    elif layout == "bhsd":
+        q = rand(B, h, sq, d).transpose(1, 2)
+        k, v = rand(2, B, hk, sk, d).transpose(2, 3).unbind(0)
+    else:
+        q = rand(B, sq, h, d)
+        k, v = rand(2, B, sk, hk, d).unbind(0)
+
+    def forward():
+        return flash_attn_func(
+            q,
+            k,
+            v,
+            dropout_p=dropout_p,
+            causal=causal,
+            return_lse=lse,
+            return_attn_probs=bool(dropout_p),
         )
+
+    pairs = sum(max(0, sk - i) for i in range(sq)) if causal else sq * sk
+    flops = 4 * B * h * d * pairs
+    nbytes = _nbytes(B * sq, B * sk, h, hk, d, d, dtype.itemsize, dtype.itemsize, lse)
+    if dropout_p:
+        nbytes += B * h * sq * sk
+    data, us = run_perftest(
+        forward, num_rotate_args=1, num_iters=_ITERS, num_warmup=_WARMUP
+    )
+    out = data[0] if isinstance(data, tuple) else data
+    randval = data[-1] if dropout_p else None
+    if dropout_p:
+        assert randval.dtype == torch.uint8 and randval.shape == (B, h, sq, sk)
+        kept = ck_randval_to_dropout_mask(randval, dropout_p) >= 0
+        assert abs(kept.float().mean().item() - (1 - dropout_p)) < 0.01
+    ref = run_torch_batch(
+        q, k, v, d**-0.5, causal, lse, None, (-1, -1), dropout_p, randval
+    )
+    if lse:
+        ref, ref_lse = ref
+        assert data[1].dtype == torch.float32 and data[1].shape == (B, h, sq)
+        assert (
+            checkAllclose(ref_lse, data[1], rtol=1e-3, atol=1e-3, msg="FlyDSL LSE") == 0
+        )
+    assert out.dtype == dtype and out.shape == q.shape
+    rtol, atol = (2e-2, 1e-2) if dtype == dtypes.bf16 else (1e-3, 1e-3)
+    err = checkAllclose(ref, out.float(), rtol=rtol, atol=atol, msg="FlyDSL dense")
+    assert err == 0, f"FlyDSL mismatch fraction {err}"
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
+
+
+def check_dense_routing():
+    """Check actual launch boundaries without compiling a kernel per shape."""
+    from aiter.ops.flydsl import fmha_kernels as fm
+
+    # Sq, Sk, Hq, Dqk, Dv, causal, OPUS env override, expected backend.
+    bf16 = [
+        (512, 512, 16, 64, 64, False, "1", "dense"),
+        (2048, 2048, 16, 128, 128, True, "1", "dense"),
+        (2049, 2049, 16, 128, 128, True, "1", "opus"),
+        (2049, 2049, 16, 128, 128, True, None, "opus"),
+        (2049, 2049, 16, 128, 128, True, "0", "dense"),
+        (4096, 4096, 16, 128, 128, False, None, "opus"),
+        (4096, 4096, 16, 128, 128, False, "0", "dense"),
+        (4096, 4096, 16, 128, 128, False, "1", "opus"),
+        (6144, 6144, 16, 128, 128, True, "1", "asm"),
+        (3071, 3071, 16, 192, 128, False, None, "asm"),
+        (3072, 3072, 16, 192, 128, False, None, "opus"),
+        (8191, 8191, 16, 192, 128, True, None, "asm"),
+        (8192, 8192, 16, 192, 128, True, None, "opus"),
+    ]
+    fp8 = [
+        (128, 4096, 16, 128, 128, False, None, "native"),
+        (3071, 3071, 16, 128, 128, False, None, "dense"),
+        (3072, 3072, 16, 128, 128, False, None, "asm"),
+        (4096, 4096, 8, 64, 64, False, None, "native"),
+        (4096, 4096, 16, 64, 64, False, None, "dense"),
+        (4096, 4096, 16, 192, 128, False, None, "native"),
+        (4097, 4097, 16, 192, 128, False, None, "dense"),
+        (6143, 6143, 16, 256, 256, True, None, "dense"),
+        (6144, 6144, 16, 256, 256, True, None, "asm"),
+    ]
+    sentinel = torch.empty(1, device="cuda", dtype=torch.bfloat16)
+    result = (sentinel, None, None, None)
+    with (
+        patch.dict(os.environ),
+        patch.object(fm, "flydsl_mha_fwd", return_value=result) as dense,
+        patch.object(
+            fm, "flydsl_flash_attn_batch_fwd", return_value=sentinel
+        ) as native,
+        patch.object(mha, "fmha_v3_fwd", return_value=result) as asm,
+        patch.object(mha, "fmha_fwd_bf16_opus_fwd", return_value=sentinel) as opus,
+        patch.object(mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")),
+    ):
+        os.environ.pop("AITER_DISABLE_FMHA_OPUS", None)
+        backends = {"dense": dense, "native": native, "asm": asm, "opus": opus}
+
+        def check(expected, *args, **kwargs):
+            for fn in backends.values():
+                fn.reset_mock()
+            flash_attn_func(*args, **kwargs)
+            assert [name for name, fn in backends.items() if fn.called] == [expected]
+            backends[expected].assert_called_once()
+
+        for dtype, cases in ((dtypes.bf16, bf16), (dtypes.fp8, fp8)):
+            scales = {}
+            if dtype == dtypes.fp8:
+                scales = {
+                    name: torch.ones(1, device="cuda")
+                    for name in ("q_descale", "k_descale", "v_descale")
+                }
+            for sq, sk, h, d, dv, causal, enable, expected in cases:
+                os.environ.pop("AITER_ENABLE_FMHA_OPUS", None)
+                if enable is not None:
+                    os.environ["AITER_ENABLE_FMHA_OPUS"] = enable
+                q = torch.empty(1, sq, h, d, device="cuda", dtype=dtype)
+                k = torch.empty(1, sk, 4, d, device="cuda", dtype=dtype)
+                v = torch.empty(1, sk, 4, dv, device="cuda", dtype=dtype)
+                check(expected, q, k, v, causal=causal, **scales)
+
+        q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
+        check("dense", q, k, v, window_size=(7, 2))
+        check("dense", q, k, v, sink_ptr=q.new_ones(6, dtype=torch.float32))
+        check("dense", q, k, v, bias=q.new_zeros((1, 6, 129, 129)))
+        check("dense", q, k, v, alibi_slopes=q.new_ones(6, dtype=torch.float32))
+        cu = torch.tensor([0, 129, 258], device=q.device, dtype=torch.int32)
+        check("dense", q, k, v, cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        check("dense", q.new_empty(q.numel() + 1)[1:].view_as(q), k, v)
+        check("dense", q.requires_grad_(), k, v, dropout_p=0.1, return_lse=True)
+
+    # Direct entry points select by device and FlyDSL availability.
+    for available, arch in ((True, "gfx950"), (False, "gfx950"), (True, "gfx942")):
+        with (
+            patch.object(mha, "_FLYDSL_AVAILABLE", available),
+            patch.object(mha, "get_gfx_runtime", return_value=arch),
+            patch.object(fm, "flydsl_mha_fwd", return_value=result) as fwd,
+            patch.object(fm, "flydsl_mha_bwd", return_value=result) as bwd,
+            patch.object(mha, "_mha_fwd_ck", return_value=result) as ck_fwd,
+            patch.object(mha, "_mha_bwd_ck", return_value=result) as ck_bwd,
+        ):
+            aiter.mha_fwd(q, k, v, 0.0, 1.0, False, -1, -1, 0, True, False)
+            lse = torch.empty(2, 6, 129, device=q.device)
+            aiter.mha_bwd(q, q, k, v, q, lse, 0.0, 1.0, False, -1, -1, True)
+            flydsl = available and arch == "gfx950"
+            assert (fwd.called, bwd.called) == (flydsl, flydsl)
+            assert (ck_fwd.called, ck_bwd.called) == (not flydsl, not flydsl)
+
+
+def check_dense_graph_replay():
+    """Cached kernels must use the current device and advance RNG on replay."""
+
+    def replay():
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            q, k, v = torch.randn(3, 2, 129, 4, 72, device="cuda", dtype=dtypes.bf16)
+
+            options = {"dropout_p": 0.25, "return_attn_probs": True}
+            flash_attn_func(q, k, v, **options)  # Compile before capture.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out, rand = flash_attn_func(q, k, v, **options)
+            graph.replay()
+            first = rand.clone()
+            graph.replay()
+            assert not torch.equal(first, rand)
+            ref = run_torch_batch(
+                q, k, v, 72**-0.5, False, False, None, (-1, -1), 0.25, rand
+            )
+            assert checkAllclose(ref, out.float(), rtol=2e-2, atol=1e-2) == 0
+
+    replay()
+    if torch.cuda.device_count() > 1:
+        with torch.cuda.device(
+            (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+        ):
+            replay()
+        replay()
+
+
+def check_dense_inference():
+    for enabled in (False, True):
+        with patch.object(mha, "ENABLE_CK", enabled):
+            check_dense_routing()
+    cases = [
+        # Sq, Sk, query/KV heads, D, dtype, causal, LSE, dropout, input layout.
+        (1, 777, 8, 1, 128, dtypes.bf16, False, True, 0.0, "bshd"),
+        (32, 512, 8, 8, 64, dtypes.bf16, False, False, 0.0, "bshd"),
+        (128, 513, 6, 2, 128, dtypes.bf16, False, True, 0.0, "bhsd"),
+        (256, 256, 8, 8, 64, dtypes.bf16, False, False, 0.0, "qkv"),
+        (193, 319, 8, 2, 72, dtypes.bf16, False, True, 0.25, "bshd"),
+        (513, 257, 6, 2, 96, dtypes.bf16, True, True, 0.0, "bshd"),
+        (255, 255, 8, 8, 128, dtypes.fp16, False, False, 0.0, "qkv"),
+        (257, 513, 6, 1, 192, dtypes.bf16, False, True, 0.0, "bshd"),
+        (129, 257, 6, 2, 256, dtypes.bf16, False, True, 0.0, "bshd"),
+        (2048, 2048, 16, 16, 256, dtypes.bf16, False, False, 0.0, "bshd"),
+    ]
+    # The reference reconstructs dropout from the public uint8 mask format.
+    with (
+        patch.object(mha, "ENABLE_CK", True),
+        patch.dict(os.environ, {"AITER_ENABLE_FMHA_OPUS": "0"}),
+    ):
+        q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
+        out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
+        assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
+        check_dense_graph_replay()
+        rows = [test_dense_inference(2, *case) for case in cases]
+    summarize("Dense forward on gfx950", rows)
+
+
+def main():
+    arch = get_gfx_runtime()
+    if arch not in SUPPORTED_GFX:
+        aiter.logger.warning("FlyDSL FMHA forward unsupported on %s; skipping", arch)
+        return
+    if arch == "gfx950":
+        check_dense_inference()
         return
 
     parser = argparse.ArgumentParser(

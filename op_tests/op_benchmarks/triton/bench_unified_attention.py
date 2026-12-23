@@ -588,11 +588,11 @@ def _make_unified_attention_fn(
     backend,
     bidirectional_query_block,
     block_skip_threshold,
+    max_sk=0,
 ):
     """Parameterized unified_attention callable for RotatingBufferBench.bench.
 
-    Argument names match a rotating-buffer pool entry's keys (``**_``
-    absorbs the ones the kernel call does not need).
+    A nonzero max_sk raises max_seqlen_k to that bound, as a CUDA-graph caller passes it.
     """
 
     def kernel_fn(
@@ -622,7 +622,7 @@ def _make_unified_attention_fn(
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,
             max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
+            max_seqlen_k=max(max_seqlen_k, max_sk),
             softmax_scale=softmax_scale,
             causal=True,
             window_size=window_size,
@@ -802,6 +802,7 @@ def run_benchmark(custom, args):
             args.backend,
             args.bidirectional_query_block,
             args.block_skip_threshold,
+            max_sk=args.max_sk,
         )
 
         if args.equal_seqlen_q:
@@ -941,6 +942,14 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         type=parse_int_or_list,
         default=0,
         help="Key sequence length (single int or comma-separated list, defaults to sq if 0)",
+    )
+    parser.add_argument(
+        "-max_sk",
+        type=int,
+        default=0,
+        help="max_seqlen_k passed to the kernel when above the longest key length: "
+        "the bound a CUDA-graph caller passes (e.g. vLLM's max_model_len), with the "
+        "real lengths from -sk (default: the longest key length)",
     )
     parser.add_argument("-d", type=int, default=0, help="Q/K head size")
     parser.add_argument("-dv", type=int, default=0, help="V head size (defaults to -d)")

@@ -281,6 +281,125 @@ def test_pci_chip_id_raises_on_unknown_version(hip):
     hip.hipDeviceGetAttribute.assert_not_called()
 
 
+def _kfd_node(root, index, device_id, location_id, domain=0):
+    node = root / str(index)
+    node.mkdir()
+    (node / "properties").write_text(
+        f"device_id {device_id}\nlocation_id {location_id}\ndomain {domain}\n"
+        "unique_id 16510294274938544888\n"
+    )
+
+
+def _pci_bus_id(value):
+    def query(output, length, device):
+        output.value = value.encode()
+        return 0
+
+    return query
+
+
+@pytest.mark.parametrize("chip_id, name", [(0x74A1, "MI300"), (0x74A2, "MI308")])
+def test_pci_chip_id_reads_kfd_topology_before_rocm_7(
+    hip, monkeypatch, tmp_path, chip_id, name
+):
+    # hipDeviceAttributePciChipId does not exist before ROCm 7.0.
+    hip.archs[0] = "gfx942:sramecc+:xnack-"
+    hip.hipRuntimeGetVersion.side_effect = _hip_result(60_443_484)
+    hip.hipDeviceGetPCIBusId.side_effect = _pci_bus_id("0000:1A:00.0")
+    _kfd_node(tmp_path, 0, 0, 0)  # CPU node
+    _kfd_node(tmp_path, 1, 0x74B6, 0x0800)  # another GPU
+    _kfd_node(tmp_path, 2, chip_id, 0x1A00)
+    monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(tmp_path))
+    assert chip_info.get_device_name() == name
+    hip.hipDeviceGetAttribute.assert_not_called()
+
+
+def test_pci_chip_id_raises_when_kfd_topology_has_no_match(hip, monkeypatch, tmp_path):
+    hip.archs[0] = "gfx942:sramecc+:xnack-"
+    hip.hipRuntimeGetVersion.side_effect = _hip_result(60_443_484)
+    hip.hipDeviceGetPCIBusId.side_effect = _pci_bus_id("0000:1a:00.0")
+    _kfd_node(tmp_path, 0, 0x74A1, 0x1A00, domain=1)
+    monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(tmp_path))
+    with pytest.raises(RuntimeError, match="no node in the KFD topology"):
+        chip_info.get_device_name()
+
+
+@pytest.fixture
+def kfd(hip, monkeypatch, tmp_path):
+    hip.archs[0] = "gfx942:sramecc+:xnack-"
+    hip.hipRuntimeGetVersion.side_effect = _hip_result(60_443_484)
+    hip.hipDeviceGetPCIBusId.side_effect = _pci_bus_id("0000:1a:00.0")
+    monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(tmp_path))
+    return hip
+
+
+def _kfd_raw_node(root, index, text):
+    (root / str(index)).mkdir()
+    (root / str(index) / "properties").write_text(text)
+
+
+def test_kfd_topology_without_domain_matches_any_domain(kfd, tmp_path):
+    _kfd_raw_node(tmp_path, 0, "device_id 29856\nlocation_id 6656\n")  # MI300A
+    assert chip_info.get_device_name() == "MI300A"
+
+
+def test_kfd_topology_ignores_function_bits(kfd, tmp_path):
+    kfd.hipDeviceGetPCIBusId.side_effect = _pci_bus_id("0000:1a:00.2")
+    _kfd_node(tmp_path, 0, 0x74A2, 0x1A02)
+    assert chip_info.get_device_name() == "MI308"
+
+
+@pytest.mark.parametrize("partitions", [range(8), range(1, 8)])
+def test_kfd_topology_matches_partitioned_nodes(kfd, tmp_path, partitions):
+    # CPX/DPX/QPX nodes carry the partition id in location_id[31:28].
+    for k in partitions:
+        _kfd_node(tmp_path, k, 0x74A2, (k << 28) | 0x1A00)
+    assert chip_info.get_device_name() == "MI308"
+
+
+def test_kfd_topology_skips_malformed_lines(kfd, tmp_path):
+    _kfd_raw_node(tmp_path, 0, "flag\ndevice_id 29858\nname a b\nlocation_id 6656\n")
+    assert chip_info.get_device_name() == "MI308"
+
+
+def test_kfd_topology_skips_unreadable_nodes(kfd, tmp_path, monkeypatch):
+    _kfd_node(tmp_path, 0, 0, 0)
+    _kfd_node(tmp_path, 1, 0x74A1, 0x1A00)
+    real_open = open
+
+    def guarded_open(path, *args, **kwargs):
+        if str(path) == str(tmp_path / "0" / "properties"):
+            raise PermissionError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    assert chip_info.get_device_name() == "MI300"
+
+
+def test_kfd_topology_missing_raises(kfd, tmp_path, monkeypatch):
+    monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(tmp_path / "absent"))
+    with pytest.raises(RuntimeError, match="no node in the KFD topology"):
+        chip_info.get_device_name()
+
+
+def test_pci_bus_id_failure_raises_before_reading_kfd(kfd):
+    def query(output, length, device):
+        return 101
+
+    kfd.hipDeviceGetPCIBusId.side_effect = query
+    with pytest.raises(
+        RuntimeError, match="hipDeviceGetPCIBusId failed with error 101"
+    ):
+        chip_info.get_device_name()
+
+
+def test_rocm_7_0_queries_attribute_not_kfd(kfd):
+    kfd.hipRuntimeGetVersion.side_effect = _hip_result(70_000_000)
+    kfd.hipDeviceGetAttribute.side_effect = _hip_result(0x74A1)
+    assert chip_info.get_device_name() == "MI300"
+    kfd.hipDeviceGetPCIBusId.assert_not_called()
+
+
 def test_windows_library_names_search_the_rocm_home(monkeypatch, tmp_path):
     monkeypatch.setattr(hip_runtime.sys, "platform", "win32")
     (tmp_path / "bin").mkdir()

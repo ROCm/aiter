@@ -2,23 +2,27 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
-import ast
 import contextlib
 import importlib.util
 import inspect
 import itertools
+import json
+import math
 import os
+import tempfile
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 import torch
+from torch.profiler import ProfilerActivity, profile
 
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops import mha as mha_ops
 from aiter.ops.mha import fmha_fwd_bf16_opus_varlen_fwd
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import benchmark, run_perftest
 from aiter.test_mha_common import (
     attention_ref,
     attn_bias_from_alibi_slopes,
@@ -732,6 +736,11 @@ def test_flash_attn_varlen_func_expanded_inputs(layout, d, monkeypatch):
         "mha_varlen_fwd",
     ):
         monkeypatch.setattr(mha_ops, name, spy(name, getattr(mha_ops, name)))
+    if mha_ops._FLYDSL_AVAILABLE:
+        from aiter.ops.flydsl import fmha_kernels
+
+        name = "flydsl_mha_varlen_fwd"
+        monkeypatch.setattr(fmha_kernels, name, spy(name, getattr(fmha_kernels, name)))
     v4_entry = mha_ops._mha_v4_thd_entry()
     if v4_entry is not None:
         v4_spy = (spy("mha_v4", v4_entry[0]), *v4_entry[1:])
@@ -836,6 +845,213 @@ def test_flash_attn_varlen_func_paged_kv(
             [opus_ref_lse(qi, ki, causal)[0] for qi, ki, _ in seqs], dim=1
         )
         opus_check_lse("paged_kv", lse, lse_ref)
+
+
+def ck_splitkv_q_tile(d):
+    return 32 if d <= 32 else 64
+
+
+def ck_splitkv_kv_tile(d):
+    return 64 if d <= 64 else 128
+
+
+def clamp_num_splits_to_kv_tiles(num_splits, num_n_blocks):
+    """Python mirror of clamp_num_splits_to_kv_tiles in csrc/include/mha_common.h."""
+    n = max(1, min(num_splits, num_n_blocks))
+    while n > 1 and -(-num_n_blocks // n) == -(-num_n_blocks // (n - 1)):
+        n -= 1
+    return n
+
+
+def ck_splitkv_num_splits_ref(
+    batch, nheads, max_seqlen_q, max_seqlen_k, d, num_sms, max_splits=128
+):
+    """Python mirror of override_num_splits_if_necessary in csrc/include/mha_common.h.
+
+    It mirrors the C++ so that the expected split count follows the device's CU count. The
+    shape table below pins whether each shape splits at all, so a wrong mirror cannot hide
+    behind a kernel that is wrong in the same way.
+    """
+    num_m_blocks = -(-max_seqlen_q // ck_splitkv_q_tile(d))
+    num_n_blocks = -(-max_seqlen_k // ck_splitkv_kv_tile(d))
+    batch_nheads_mblocks = batch * nheads * num_m_blocks
+    if batch_nheads_mblocks >= 0.8 * num_sms:
+        return 1
+    max_splits = min(max_splits, num_sms)
+    eff = []
+    for n in range(1, max_splits + 1):
+        waves = batch_nheads_mblocks * n / num_sms
+        eff.append(waves / math.ceil(waves))
+    best = max(eff)
+    fill_splits = next(n for n in range(1, max_splits + 1) if eff[n - 1] >= 0.85 * best)
+    return clamp_num_splits_to_kv_tiles(fill_splits, num_n_blocks)
+
+
+# seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+# splits: the shape cannot fill the device and has several KV tiles, so the KV must be split.
+# The first grid dimension is splits * q-tiles, with q-tiles from ck_splitkv_q_tile.
+PAGED_KV_SPLIT_SHAPES = [
+    ([1], [5184], 8, 8, 128, False, True),  # decode, far from filling the device
+    ([1] * 2, [4096] * 2, 32, 8, 128, False, True),  # GQA decode
+    ([1] * 16, [2048] * 16, 8, 8, 64, False, True),
+    ([16] * 4, [2048] * 4, 32, 8, 128, False, True),  # short prefill chunk
+    ([64] * 2, [4096] * 2, 32, 8, 128, False, True),  # q-tile of 64 rows, full
+    ([80] * 2, [2048] * 2, 32, 8, 128, False, True),  # two q-tiles of 64 rows
+    ([1], [5184], 8, 8, 32, False, True),  # head dim 32
+    ([48] * 2, [2048] * 2, 8, 8, 32, False, True),  # two q-tiles of 32 rows
+    ([1] * 16, [5184] * 16, 8, 8, 32, False, True),
+    ([1] * 4, [16, 300, 5184, 129], 8, 8, 128, False, True),  # mixed KV lengths
+    ([1, 16, 32], [2048] * 3, 8, 8, 128, True, True),  # causal, mixed q lengths
+    ([1], [16], 8, 8, 128, False, False),  # one KV tile: nothing to split
+    ([1], [256], 8, 8, 128, False, True),  # short KV: capped by the KV tiles
+    ([1] * 8, [256] * 8, 32, 8, 128, False, True),
+    ([1] * 8, [1024] * 8, 32, 8, 128, False, True),  # clamped to fewer splits
+    ([1], [256], 8, 8, 32, False, True),
+    ([16] * 16, [512] * 16, 32, 8, 128, False, False),  # fills the device: no split
+]
+
+
+def paged_kv_grid(call):
+    """Launch grid of the split-KV kernel of call(), read from the profiler trace.
+
+    Like test_aiter_add.py, this re-profiles because the profiler now and then records no
+    kernel for a short run.
+    """
+    names = []
+    for _ in range(3):
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            call()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = os.path.join(tmp, "trace.json")
+            prof.export_chrome_trace(trace)
+            with open(trace) as f:
+                events = json.load(f)["traceEvents"]
+        kernels = [e for e in events if e.get("cat") == "kernel"]
+        names = [e["name"] for e in kernels]
+        # CK class names: FmhaFwdSplitKVKernel and FmhaFwdSplitKVCombineKernel
+        main = [
+            e for e in kernels if "SplitKV" in e["name"] and "Combine" not in e["name"]
+        ]
+        if main:
+            assert len(main) == 1, f"expected one split-KV kernel, got {names}"
+            return main[0]["args"]["grid"]
+    raise AssertionError(
+        f"no split-KV kernel in the profiler trace, kernels seen: {names}"
+    )
+
+
+@pytest.mark.parametrize("dtype", [dtypes.fp16, dtypes.bf16])
+@pytest.mark.parametrize(
+    "seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits", PAGED_KV_SPLIT_SHAPES
+)
+def test_flash_attn_varlen_func_paged_kv_num_splits(
+    dtype, seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+):
+    """The paged-KV path must split the KV when batch * heads * q-tiles cannot fill the GPU.
+
+    CK launches [splits * q-tiles, heads, batch] and packs GQA decode into
+    the q-tile, launching nheads_k instead of nheads in the second dimension.
+    FlyDSL specializes its forward kernel on the number of splits.
+    The output must match the fp32 reference, as in test_flash_attn_varlen_func_paged_kv.
+    """
+    torch.random.manual_seed(0)
+    page_size, batch = 128, len(seqlens_q)
+    num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
+    k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    # Slots that the block table does not reference hold +/-100, so a kernel that reads
+    # past a sequence end, as an empty split might, fails.
+    k_cache = torch.full(
+        (sum(num_pages), page_size, nheads_k, d), 100.0, device="cuda", dtype=dtype
+    )
+    v_cache = torch.full_like(k_cache, -100.0)
+    pages = torch.randperm(sum(num_pages), device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(batch, max(num_pages), device="cuda", dtype=torch.int32)
+    page, start = 0, 0
+    for i, (n, s) in enumerate(zip(num_pages, seqlens_k)):
+        block_table[i, :n] = pages[page : page + n]
+        page += n
+        for j, p in enumerate(block_table[i, :n].tolist()):
+            lo, hi = start + j * page_size, min(start + (j + 1) * page_size, start + s)
+            k_cache[p, : hi - lo] = k[lo:hi]
+            v_cache[p, : hi - lo] = v[lo:hi]
+        start += s
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device="cuda"
+    )
+    q = torch.randn(sum(seqlens_q), nheads, d, device="cuda", dtype=dtype)
+
+    def call():
+        return aiter.flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max(seqlens_q),
+            max(seqlens_k),
+            causal=causal,
+            block_table=block_table,
+        )
+
+    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
+        from aiter.ops.flydsl import fmha_kernels
+
+        # The profiler can report a zero grid for FlyDSL. Record the split
+        # count passed to the real kernel builder and check the output below.
+        with patch.object(
+            fmha_kernels, "build_varlen_fwd", wraps=fmha_kernels.build_varlen_fwd
+        ) as build:
+            out = call()
+        build.assert_called_once()
+        config = build.call_args.kwargs
+        q_tiles = -(-max(seqlens_q) // config["block_m"])
+        groups = batch * nheads * q_tiles
+        # FlyDSL targets two workgroups per CU with at least four KV tiles
+        # per split. Head size 32 always uses a single split.
+        kv_tiles = max(seqlens_k) // config["block_n"]
+        limit = min(16, 2 * cus // groups, kv_tiles // 4)
+        expected = 1
+        if d != 32 and groups < cus and limit >= 2:
+            expected = 1 << (limit.bit_length() - 1)
+        assert config["num_splits"] == expected
+    else:
+        out = call()  # also builds the module outside the profiled region
+        torch.cuda.synchronize()
+        grid = paged_kv_grid(call)
+        num_sms = 2 * cus
+        expected = ck_splitkv_num_splits_ref(
+            batch, nheads, max(seqlens_q), max(seqlens_k), d, num_sms
+        )
+        q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
+        assert (
+            expected > 1
+        ) == splits, f"mirror returned {expected} splits, table says {splits}"
+        heads_launched = nheads_k if max(seqlens_q) == 1 else nheads
+        assert grid[:3] == [expected * q_tiles, heads_launched, batch], grid
+
+    seqs = [
+        (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
+        for cq, sq, ck, sk in zip(
+            cu_seqlens_q.tolist(), seqlens_q, cu_seqlens_k.tolist(), seqlens_k
+        )
+    ]
+
+    def ref(**kwargs):
+        return torch.cat(
+            [run_torch(*s, None, None, causal=causal, **kwargs)[0] for s in seqs]
+        )
+
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    assert out_diff <= out_tol, f"forward diff {out_diff} exceeds tolerance {out_tol}"
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -1309,7 +1525,7 @@ _FLYDSL_VARLEN_CALLS = (
 
 def _flydsl_varlen_cases(batch_size=4, dtype_names=("bf16", "fp16")):
     """Argument rows of test_flash_attn_varlen_func_flydsl that the FlyDSL kernel serves."""
-    return [
+    cases = [
         (batch_size, 1024, 1024 + call[0], *heads, dtypes.d_dtypes[dtype], *call[1:])
         for dtype, heads, call in itertools.product(
             dtype_names, _FLYDSL_VARLEN_HEADS, _FLYDSL_VARLEN_CALLS
@@ -1321,6 +1537,13 @@ def _flydsl_varlen_cases(batch_size=4, dtype_names=("bf16", "fp16")):
         or call[2] != (-1, -1, 0)
         or (heads[2] == 256 and call[0])
     ]
+    # One partial head with a soft cap and one sliding window with sink tokens.
+    for dtype in dtype_names:
+        prefix = (batch_size, 1024, 1024, 8, 2)
+        dt = dtypes.d_dtypes[dtype]
+        cases.append((*prefix, 120, dt, False, (-1, -1, 0), 30.0, False, True))
+        cases.append((*prefix, 128, dt, True, (128, 0, 4), 0.0, False, True))
+    return cases
 
 
 @contextlib.contextmanager
@@ -1338,10 +1561,7 @@ def _env_var(name, value):
 
 @contextlib.contextmanager
 def _record_varlen_kernels():
-    """The varlen forward kernels the public entry point asks, in order. The FlyDSL kernel
-    is "flydsl" when it serves the call and "flydsl declined" when it hands it back."""
-    from aiter.ops.flydsl import fmha_kernels
-
+    """Record the backends used by the public entry point, in call order."""
     seen = []
 
     def spy(name, fn):
@@ -1351,14 +1571,6 @@ def _record_varlen_kernels():
 
         return wrapped
 
-    flydsl = fmha_kernels.flydsl_mha_varlen_fwd
-
-    def flydsl_spy(*args, **kwargs):
-        res = flydsl(*args, **kwargs)
-        seen.append("flydsl" if res is not None else "flydsl declined")
-        return res
-
-    # The dispatch looks every one of them up per call.
     with pytest.MonkeyPatch.context() as patch:
         for name in (
             "fmha_v3_varlen_fwd",
@@ -1370,7 +1582,11 @@ def _record_varlen_kernels():
         if v4_entry is not None:
             v4_spy = (spy("mha_v4", v4_entry[0]), *v4_entry[1:])
             patch.setattr(mha_ops, "_mha_v4_thd_entry", lambda: v4_spy)
-        patch.setattr(fmha_kernels, "flydsl_mha_varlen_fwd", flydsl_spy)
+        if mha_ops._FLYDSL_AVAILABLE:
+            from aiter.ops.flydsl import fmha_kernels
+
+            fn = fmha_kernels.flydsl_mha_varlen_fwd
+            patch.setattr(fmha_kernels, "flydsl_mha_varlen_fwd", spy("flydsl", fn))
         yield seen
 
 
@@ -1388,7 +1604,7 @@ def _flydsl_varlen_ref(
     if causal:
         right = 0
     ratio = q.size(1) // k.size(1)
-    out = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+    out = torch.empty((*q.shape[:-1], v.size(-1)), dtype=torch.float32, device=q.device)
     lse = torch.empty(q.size(1), q.size(0), dtype=torch.float32, device=q.device)
     pairs = q0 = k0 = 0
     for sq, sk in zip(lens_q, lens_k):
@@ -1398,7 +1614,8 @@ def _flydsl_varlen_ref(
         if right >= 0:
             keep &= key <= pos + right
         if left >= 0:
-            keep &= key >= pos - left
+            sinks = window_size[2] if len(window_size) > 2 else 0
+            keep &= (key >= pos - left) | (key < sinks)
         ks = k[k0 : k0 + sk].float().repeat_interleave(ratio, dim=1)
         vs = v[k0 : k0 + sk].float().repeat_interleave(ratio, dim=1)
         scores = torch.einsum("qhd,khd->hqk", q[q0 : q0 + sq].float(), ks) * scale
@@ -1418,7 +1635,8 @@ def _flydsl_varlen_ref(
 
 
 _FLYDSL_VARLEN_SKIP = pytest.mark.skipif(
-    get_gfx_runtime() != "gfx950", reason="the FlyDSL varlen kernel is gfx950-only"
+    get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE,
+    reason="requires FlyDSL on gfx950",
 )
 
 
@@ -1442,11 +1660,7 @@ def test_flash_attn_varlen_func_flydsl(
     sink,
     return_lse,
 ):
-    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_VARLEN=1) on packed
-    sequences of different lengths, called with keywords and no output buffer as SGLang
-    does. seqlen_k == seqlen_q is self-attention with one cu_seqlens tensor for Q and K;
-    a longer seqlen_k gives each sequence its own key prefix. sink is the learned
-    per-head sink (sink_ptr). Each candidate must have run its own backend."""
+    """Check output and LSE from the public gfx950 forward against FP32."""
     torch.manual_seed(19378)
     # The longest sequence, a third of it, one token, and one that ends inside a tile.
     lens_q = [
@@ -1501,39 +1715,20 @@ def test_flash_attn_varlen_func_flydsl(
     total_bytes = (2 * q.numel() + k.numel() + v.numel()) * q.element_size()
 
     rtol, atol = (1e-3, 1e-3) if dtype == dtypes.fp16 else (2e-2, 1e-2)
-    ret = {"gfx": get_gfx_runtime()}
-    kernels = {
-        "flydsl": {"flydsl"},
-        "ck": {"flydsl declined", "mha_varlen_fwd"},
+    with _record_varlen_kernels() as seen:
+        res, us = run_perftest(aiter.flash_attn_varlen_func, **kwargs)
+    assert set(seen) == {"flydsl"}, seen
+    out, lse = res if return_lse else (res, None)
+    assert out.dtype == dtype
+    torch.testing.assert_close(out.float(), o_ref, rtol=rtol, atol=atol)
+    if return_lse:
+        torch.testing.assert_close(lse, lse_ref, rtol=1e-3, atol=1e-3)
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": total_flops / us / 1e6,
+        "flydsl TB/s": total_bytes / us / 1e6,
     }
-    for name, disable in {"flydsl": "0", "ck": "1"}.items():
-        with (
-            _env_var("AITER_DISABLE_FLYDSL_VARLEN", disable),
-            _record_varlen_kernels() as seen,
-        ):
-            res, us = run_perftest(aiter.flash_attn_varlen_func, **kwargs)
-        out, lse = res if return_lse else (res, None)
-        assert set(seen) == kernels[name], f"{name}: the calls ran on {set(seen)}"
-        assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
-        err = checkAllclose(
-            o_ref,
-            out.to(dtypes.fp32),
-            rtol=rtol,
-            atol=atol,
-            msg=f"{name}: varlen",
-        )
-        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
-        if return_lse:
-            # [Hq, total_q] natural-log LSE of the scaled scores.
-            lse_err = checkAllclose(
-                lse_ref, lse, rtol=1e-3, atol=1e-3, msg=f"{name}: varlen LSE"
-            )
-            assert lse_err == 0, f"{name}: {lse_err:.2%} of LSE values off"
-        ret[f"{name} us"] = us
-        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
-        ret[f"{name} TB/s"] = total_bytes / us / 1e6
-        ret[f"{name} err"] = err
-    return ret
 
 
 @benchmark()
@@ -1569,7 +1764,7 @@ def flash_attn_varlen_func_flydsl_benchmark(
 
 @_FLYDSL_VARLEN_SKIP
 def test_flash_attn_varlen_func_flydsl_gate():
-    """The calls the FlyDSL gate serves and the ones it hands back to ASM / mha_v4 / CK."""
+    """Exercise shape, feature and memory validation after backend selection."""
     from aiter.ops.flydsl.fmha_kernels import flydsl_mha_varlen_fwd
 
     torch.manual_seed(0)
@@ -1596,66 +1791,40 @@ def test_flash_attn_varlen_func_flydsl_gate():
     assert lse.shape == (hq, total) and lse.dtype == torch.float32
     out = torch.empty(total, hq, 128, dtype=dtypes.fp16, device="cuda")
     assert gate(out=out) is out
+    offset_q = torch.randn(total * hq * 128 + 1, dtype=dtypes.fp16, device="cuda")
     served = {
         "bf16 hd64": gate(d=64, **bf16),
-        "bf16 hd80": gate(d=80, **bf16),
-        # The ASM kernels take no window, sink or soft cap, and mha_v4 needs one
-        # cu_seqlens tensor.
-        "bf16 hd128 window": gate(window_size=(64, 0, 0), **bf16),
-        "bf16 hd128 sink_ptr": gate(sink_ptr=sink_ptr, **bf16),
-        "bf16 hd128 soft cap": gate(logits_soft_cap=30.0, **bf16),
-        "bf16 hd256 GQA, own cu_seqlens_k": gate(d=256, cu_k=cu.clone(), **bf16),
-        # Sink tokens exist only left of a left bound.
-        "sink tokens without a left bound": gate(window_size=(-1, 0, 4)),
-        "soft cap at head dim 256": gate(d=256, causal=False, logits_soft_cap=30.0),
+        "bf16 hd128": gate(**bf16),
+        "bf16 hd256": gate(d=256, **bf16),
+        "learned sink": gate(sink_ptr=sink_ptr, **bf16),
+        "sink tokens": gate(window_size=(64, 0, 4)),
+        "soft cap on 128-row tiles": gate(causal=False, logits_soft_cap=30.0),
+        "head dim 72": gate(d=72),
+        "hd_v != hd_q": gate(d=192, d_v=128),
+        "negative scale": gate(softmax_scale=-1.0),
+        "Q off a 16-byte boundary": gate(q=offset_q[1:].view(total, hq, 128)),
+        "K last-dim stride": gate(
+            k=torch.randn(total, 2, 256, dtype=dtypes.fp16, device="cuda")[..., ::2]
+        ),
     }
     declined = [name for name, res in served.items() if res is None]
     assert not declined, f"the FlyDSL gate declined supported calls: {declined}"
-
-    offset_q = torch.randn(total * hq * 128 + 1, dtype=dtypes.fp16, device="cuda")
     declined = {
-        "bf16 hd128, ASM v3": gate(**bf16),
-        "bf16 hd256 MHA, ASM v3": gate(d=256, hk=hq, **bf16),
-        "bf16 hd256 one cu_seqlens, mha_v4": gate(d=256, **bf16),
-        "head dim 72": gate(d=72),
-        "hd_v != hd_q": gate(d=192, d_v=128),
         "fp32": gate(dtype=torch.float32),
         "heads not divisible": gate(hk=3),
-        "dropout": gate(dropout_p=0.1),
-        "alibi": gate(alibi_slopes=torch.zeros(hq, device="cuda")),
-        "bias": gate(bias=torch.zeros(max_len, max_len, device="cuda")),
-        "attention probs": gate(return_attn_probs=True),
-        "block table": gate(block_table=cu.view(1, -1)),
-        "descales": gate(q_descale=one, k_descale=one, v_descale=one),
-        "negative scale": gate(softmax_scale=-1.0),
+        "bias + alibi": gate(bias=one, alibi_slopes=one),
+        "block table with packed KV": gate(block_table=cu.view(1, -1)),
+        "descales on fp16": gate(q_descale=one, k_descale=one, v_descale=one),
         "int64 cu_seqlens": gate(cu_k=cu.long()),
-        # 16-byte Q/K/V loads.
-        "Q off a 16-byte boundary": gate(q=offset_q[1:].view(total, hq, 128)),
-        "K with a last-dim stride": gate(
-            k=torch.randn(total, 2, 256, dtype=dtypes.fp16, device="cuda")[..., ::2]
-        ),
         "out of another dtype": gate(out=out.to(dtypes.bf16)),
-        # The kernel has no sink tokens.
-        "sink tokens under a left window": gate(window_size=(64, 0, 4)),
-        # CK is faster.
-        "soft cap on 128-row tiles": gate(causal=False, logits_soft_cap=30.0),
     }
-    with _env_var("AITER_DISABLE_FLYDSL_VARLEN", "1"):
-        declined["disabled by env"] = gate()
-    with _env_var("AITER_ENABLE_FMHA_OPUS", "1"):
-        declined["bf16 hd64 under the OPUS switch"] = gate(d=64, **bf16)
-    with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
-        declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
     served = [name for name, res in declined.items() if res is not None]
     assert not served, f"the FlyDSL gate served unsupported calls: {served}"
 
 
 @_FLYDSL_VARLEN_SKIP
 def test_flash_attn_varlen_func_flydsl_dispatch_order():
-    """The FlyDSL gate is asked ahead of the other varlen kernels, so it must hand back
-    every bf16 call that ASM v3, mha_v4 or OPUS takes: each of those calls must still run
-    on its kernel. The same call in fp16, which those kernels do not take, is the control
-    that the FlyDSL kernel serves it."""
+    """Only calls outside the specialized kernels should reach FlyDSL."""
     torch.manual_seed(0)
     lens = [100, 156]
     total, max_len = sum(lens), max(lens)
@@ -1663,29 +1832,33 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
         [0, *itertools.accumulate(lens)], dtype=torch.int32, device="cuda"
     )
 
-    def kernels(dtype, d, hk, cu_k=cu, opus="0", **kw):
+    def kernels(dtype, d, hk, cu_k=cu, opus="0", cu_q=cu, **kw):
         q = torch.randn(total, 8, d, dtype=dtype, device="cuda")
         k = torch.randn(total, hk, d, dtype=dtype, device="cuda")
         v = torch.randn_like(k)
         with (
-            _env_var("AITER_DISABLE_FLYDSL_VARLEN", "0"),
             _env_var("AITER_ENABLE_FMHA_OPUS", opus),
             _env_var("AITER_FMHA_V4_THD", "1"),
             _record_varlen_kernels() as seen,
         ):
             out = aiter.flash_attn_varlen_func(
-                q, k, v, cu, cu_k, max_len, max_len, causal=True, **kw
+                q, k, v, cu_q, cu_k, max_len, max_len, causal=True, **kw
             )
         assert torch.isfinite(out.float()).all()
         return seen
 
     bf16, fp16 = dtypes.bf16, dtypes.fp16
     served = ["flydsl"]
-    asm_v3 = ["flydsl declined", "fmha_v3_varlen_fwd"]
+    asm_v3 = ["fmha_v3_varlen_fwd"]
     # Without Triton there is no mha_v4, and ASM v3 takes no GQA at head dim 256.
-    v4 = "mha_v4" if mha_ops._mha_v4_thd_entry() is not None else "mha_varlen_fwd"
+    v4 = "mha_v4" if mha_ops._mha_v4_thd_entry() is not None else "flydsl"
+    strided_cu = cu.repeat_interleave(2)[::2]
     cases = {
         "bf16 hd128, ASM v3": (kernels(bf16, 128, 2), asm_v3),
+        "bf16 hd128, zero left window": (
+            kernels(bf16, 128, 2, window_size=(0, 0, 0)),
+            served,
+        ),
         "fp16 hd128": (kernels(fp16, 128, 2), served),
         "bf16 hd256 MHA, own cu_seqlens_k, ASM v3": (
             kernels(bf16, 256, 8, cu_k=cu.clone()),
@@ -1697,7 +1870,11 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
         ),
         "bf16 hd256 GQA, one cu_seqlens, mha_v4": (
             kernels(bf16, 256, 2),
-            ["flydsl declined", v4],
+            [v4],
+        ),
+        "bf16 hd256 GQA, one strided cu_seqlens, mha_v4": (
+            kernels(bf16, 256, 2, cu_q=strided_cu, cu_k=strided_cu),
+            [v4],
         ),
         "bf16 hd256 GQA, own cu_seqlens_k": (
             kernels(bf16, 256, 2, cu_k=cu.clone()),
@@ -1705,17 +1882,77 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
         ),
         "bf16 hd64 under AITER_ENABLE_FMHA_OPUS, OPUS": (
             kernels(bf16, 64, 2, opus="1"),
-            ["flydsl declined", "fmha_fwd_bf16_opus_varlen_fwd"],
+            ["fmha_fwd_bf16_opus_varlen_fwd"],
         ),
         "bf16 hd64": (kernels(bf16, 64, 2), served),
-        # The kernel has no sink tokens.
-        "fp16 hd128 sink tokens under a left window, CK": (
+        "bf16 hd64 OPUS rejects sliding windows": (
+            kernels(bf16, 64, 2, opus="1", window_size=(64, 0, 0)),
+            served,
+        ),
+        "fp16 hd128 sink tokens under a left window": (
             kernels(fp16, 128, 2, window_size=(64, 0, 4)),
-            ["flydsl declined", "mha_varlen_fwd"],
+            served,
         ),
     }
     wrong = {name: seen for name, (seen, want) in cases.items() if seen != want}
     assert not wrong, f"calls on other kernels than expected: {wrong}"
+
+    # Both FP8 APIs use ASM for scalar descales and FlyDSL for per-head
+    # descales or a local window. Check the same inputs against FP32.
+    q, k, v = [
+        torch.randn(total, h, 128, device="cuda").to(dtypes.fp8) for h in (8, 2, 2)
+    ]
+
+    def descale(x, scales):
+        per_head = scales.expand(len(lens), k.size(1)).repeat_interleave(
+            x.size(1) // k.size(1), dim=1
+        )
+        return torch.cat(
+            [t.float() * s[:, None] for t, s in zip(x.split(lens), per_head)]
+        )
+
+    lengths = (cu, cu, max_len, max_len)
+    for shape, left, expected in [
+        ((1,), -1, asm_v3),
+        ((2, 2), -1, served),
+        ((1,), 64, served),
+    ]:
+        n = torch.Size(shape).numel()
+        q_scale = torch.linspace(0.55, 1.05, n, device="cuda").view(shape)
+        k_scale = torch.linspace(0.75, 1.15, n, device="cuda").view(shape)
+        v_scale = torch.linspace(0.5, 1.5, n, device="cuda").view(shape)
+        opts = {"causal": True, "window_size": (left, 0, 0)}
+        with _record_varlen_kernels() as seen:
+            out = aiter.flash_attn_varlen_func(
+                q,
+                k,
+                v,
+                *lengths,
+                q_descale=q_scale,
+                k_descale=k_scale,
+                v_descale=v_scale,
+                **opts,
+            )
+            other = aiter.flash_attn_varlen_fp8_pertensor_func(
+                q, k, v, q_scale, k_scale, v_scale, *lengths, **opts
+            )
+        assert seen == expected * 2
+
+        ref, _, _ = _flydsl_varlen_ref(
+            descale(q, q_scale),
+            descale(k, k_scale),
+            descale(v, v_scale),
+            lens,
+            lens,
+            128**-0.5,
+            True,
+            opts["window_size"],
+            0.0,
+            None,
+        )
+        for result in (out, other):
+            assert result.dtype == bf16
+            assert (result.float() - ref).norm() < 0.035 * ref.norm()
 
 
 if __name__ == "__main__":
@@ -1958,7 +2195,10 @@ if __name__ == "__main__":
             dtypes.d_dtypes[dtype], *heads, causal, return_lse, seqlens_q
         )
 
-    if get_gfx_runtime() == "gfx950":
+    for dtype, shape in itertools.product(args.dtype, PAGED_KV_SPLIT_SHAPES):
+        test_flash_attn_varlen_func_paged_kv_num_splits(dtypes.d_dtypes[dtype], *shape)
+
+    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
         test_flash_attn_varlen_func_flydsl_gate()
         test_flash_attn_varlen_func_flydsl_dispatch_order()
         flydsl_rows = [
@@ -1966,12 +2206,12 @@ if __name__ == "__main__":
             for case in _flydsl_varlen_cases(args.batch_size, args.dtype)
         ]
         aiter.logger.info(
-            "FlyDSL vs CK varlen (markdown):\n%s",
+            "FlyDSL varlen (markdown):\n%s",
             pd.DataFrame(flydsl_rows).to_markdown(index=False),
         )
     else:
         aiter.logger.warning(
-            "%s: the FlyDSL varlen path is gfx950-only; skipping its checks",
+            "%s: skipping varlen checks that require FlyDSL on gfx950",
             get_gfx_runtime(),
         )
 
@@ -2883,37 +3123,15 @@ def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
 
 # ---------------------------------------------------------------------------
 # Sink forward dispatch: the fmha_v3_varlen_fwd ASM kernels take no sink
-# arguments, so any call with sink_ptr or sink_size must route to CK
-# (mha_varlen_fwd) instead.
+# arguments, so sink calls must reach the general kernel.
 # ---------------------------------------------------------------------------
 
 
-def _vsink_dispatch_param_names(fn_name):
-    """Parameter names of an op stub in aiter.ops.mha (compile_ops hides them)."""
-    for node in ast.parse(inspect.getsource(mha_ops)).body:
-        if isinstance(node, ast.FunctionDef) and node.name == fn_name:
-            return [arg.arg for arg in node.args.args]
-    raise LookupError(fn_name)
-
-
-def _vsink_dispatch_record(monkeypatch, asm_name, ck_name):
-    """Wrap the ASM and CK entry points; return the calls each receives."""
-    calls = {"asm": 0, "ck": []}
-    asm_fn = getattr(mha_ops, asm_name)
-    ck_fn = getattr(mha_ops, ck_name)
-    ck_params = _vsink_dispatch_param_names(ck_name)
-
-    def asm_spy(*args, **kwargs):
-        calls["asm"] += 1
-        return asm_fn(*args, **kwargs)
-
-    def ck_spy(*args, **kwargs):
-        calls["ck"].append({**dict(zip(ck_params, args)), **kwargs})
-        return ck_fn(*args, **kwargs)
-
-    monkeypatch.setattr(mha_ops, asm_name, asm_spy)
-    monkeypatch.setattr(mha_ops, ck_name, ck_spy)
-    return calls
+def _can_test_varlen_sink_routing():
+    gfx = get_gfx_runtime()
+    return (gfx == "gfx950" and mha_ops._FLYDSL_AVAILABLE) or (
+        gfx == "gfx942" and mha_ops.ENABLE_CK
+    )
 
 
 _VSINK_DISPATCH_CASES = [
@@ -2927,16 +3145,15 @@ _VSINK_DISPATCH_CASES = [
 
 @pytest.mark.parametrize("sink,window", _VSINK_DISPATCH_CASES)
 def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
-    """BF16 D128 calls that qualify for fmha_v3_varlen_fwd must go to CK with a sink.
+    """BF16 D128 calls with a sink must bypass fmha_v3_varlen_fwd.
 
     `sink="none"` is the control proving the shape takes the ASM path. A window
     covering the longest sequence is normalized to -1, so it is not SWA and does
     not exclude ASM on its own.
     """
-    if get_gfx() not in ("gfx942", "gfx950"):
-        pytest.skip("fmha_v3_varlen_fwd ASM kernels require gfx942/gfx950")
-    # gfx950 serves the sink calls with its FlyDSL kernel; this is the dispatch behind it.
-    monkeypatch.setenv("AITER_DISABLE_FLYDSL_VARLEN", "1")
+    if not _can_test_varlen_sink_routing():
+        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     seqlens = [256, 192, 320]
     nheads, nheads_k, hdim = 8, 2, 128
     max_seqlen = max(seqlens)
@@ -2958,30 +3175,40 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
         else None
     )
 
-    calls = _vsink_dispatch_record(monkeypatch, "fmha_v3_varlen_fwd", "mha_varlen_fwd")
-    out = aiter.flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens,
-        cu_seqlens,
-        max_seqlen,
-        max_seqlen,
-        causal=True,
-        window_size=window_size,
-        sink_ptr=sink_ptr,
+    fallback = (
+        "_gfx950_varlen_fwd" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"
     )
+    launch = getattr(mha_ops, fallback)
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(inspect.signature(launch).bind(*args, **kwargs).arguments)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(mha_ops, fallback, record)
+    with _record_varlen_kernels() as seen:
+        out = aiter.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            causal=True,
+            window_size=window_size,
+            sink_ptr=sink_ptr,
+        )
     assert torch.isfinite(out).all()
 
     if sink == "none":
-        assert calls["asm"] == 1 and not calls["ck"]
+        assert seen == ["fmha_v3_varlen_fwd"] and not calls
         return
-    assert calls["asm"] == 0, "sink call was dispatched to fmha_v3_varlen_fwd ASM"
-    assert len(calls["ck"]) == 1
-    ck_args = calls["ck"][0]
-    assert ck_args["window_size_left"] == -1
-    assert ck_args["sink_size"] == sink_size
+    assert seen == ["flydsl" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"]
+    (fallback_args,) = calls
+    assert fallback_args["window_size_left"] == -1
+    assert fallback_args["sink_size"] == sink_size
     if sink_ptr is None:
-        assert ck_args["sink_ptr"] is None
+        assert fallback_args["sink_ptr"] is None
     else:
-        assert torch.equal(ck_args["sink_ptr"], sink_ptr)
+        assert torch.equal(fallback_args["sink_ptr"], sink_ptr)

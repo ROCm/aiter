@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import functools
+import glob
 import logging
 import os
 import re
@@ -25,6 +26,15 @@ from hip_runtime import (
     load_hip_runtime,
 )
 from torch_guard import torch_compile_guard
+
+# These utilities are also imported by build tools without PyTorch installed.
+try:
+    from torch.compiler import assume_constant_result
+except ImportError:
+
+    def assume_constant_result(fn):
+        return fn
+
 
 logger = logging.getLogger("aiter")
 
@@ -112,7 +122,9 @@ def get_lds_capacity_bytes(gfx: str | None = None) -> int:
     return _lds_capacity.get_lds_capacity_bytes(gfx or get_gfx())
 
 
+# The live architecture is process-cached; specialize on it without tracing the probe.
 @functools.lru_cache(maxsize=1)
+@assume_constant_result
 def get_gfx_runtime() -> str:
     """Return the live GPU arch, using Torch if Windows hipinfo is unavailable.
 
@@ -124,6 +136,12 @@ def get_gfx_runtime() -> str:
     The exception is an AOT replay process (AITER_AOT_REPLAY=1, started by
     aiter.aot.flydsl.common.replay_env): it runs the runtime without a GPU for
     the one arch GPU_ARCHS names, which stands in for the live GPU there.
+
+    During tracing, Torch inserts this result as a constant without an
+    architecture guard, so later cache_clear() calls or architecture changes
+    do not update existing compiled code.
+    Dynamo can emit a one-time warning about the lru_cache wrapper during
+    tracing; this warning is expected.
     """
     if os.getenv("AITER_AOT_REPLAY") == "1":
         targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
@@ -344,6 +362,11 @@ def get_cu_num():
     return cu_num
 
 
+def is_mi308x() -> bool:
+    """Whether the live device is an MI308X: gfx942 binned to 80 CUs."""
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
+
+
 _CDNA4_CUS_PER_XCD = 32
 _CDNA4_MAX_XCDS = 8
 
@@ -385,6 +408,12 @@ def get_cu_num_device(device_index: int) -> int:
     )
     cu_num = int(os.getenv("CU_NUM", "0"))
     return min(cu_num, physical) if cu_num > 0 else physical
+
+
+@functools.cache
+def get_gfx_runtime_device(device_index: int) -> str:
+    """get_gfx_runtime_for_device, cached per device index for per-call gates."""
+    return get_gfx_runtime_for_device(device_index)
 
 
 def get_build_targets() -> list[tuple[str, int]]:
@@ -650,6 +679,54 @@ def write_lookup_header(
         f.write(lookup_end)
 
 
+_KFD_TOPOLOGY_NODES = "/sys/class/kfd/kfd/topology/nodes"
+
+
+def _pci_chip_id_from_kfd_topology(device_id):
+    """PCI device id of a device on a runtime without the PciChipId attribute
+    (ROCm < 7.0), read from the KFD node at the device's PCI location.
+
+    Raises RuntimeError if no readable node matches. The C++ get_pci_chip_id()
+    warns and returns 0 instead, because it runs in a static initializer.
+    """
+    import ctypes
+
+    bus_id = ctypes.create_string_buffer(64)
+    err = load_hip_runtime().hipDeviceGetPCIBusId(bus_id, len(bus_id), device_id)
+    if err != 0:
+        raise RuntimeError(
+            f"hipDeviceGetPCIBusId failed with error {err} for device {device_id}"
+        )
+    # "dddd:bb:dd.f". KFD location_id[15:0] is the BDF (bus << 8 | device << 3 |
+    # function); partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    domain, bus, dev_fn = bus_id.value.decode().split(":")
+    domain = int(domain, 16)
+    location = (int(bus, 16) << 8) | (int(dev_fn.split(".")[0], 16) << 3)
+
+    nodes = sorted(glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*", "properties")))
+    for path in nodes:
+        # Skip unreadable nodes (permissions, hot-unplug) and malformed lines.
+        try:
+            with open(path) as f:
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+            chip_id = int(props.get("device_id", 0))
+            node_location = int(props["location_id"])
+            node_domain = int(props.get("domain", domain))
+        except (OSError, KeyError, ValueError):
+            continue
+        # CPU nodes report device_id 0. Older kernels do not export domain.
+        if (
+            chip_id != 0
+            and node_location & 0xFFF8 == location
+            and node_domain == domain
+        ):
+            return chip_id
+    raise RuntimeError(
+        f"Device {device_id} ({bus_id.value.decode()}) has no node in the KFD "
+        f"topology under {_KFD_TOPOLOGY_NODES}, so its PCI chip id is unknown."
+    )
+
+
 def _get_pci_chip_id(device_id=None):
     import ctypes
 
@@ -668,6 +745,8 @@ def _get_pci_chip_id(device_id=None):
             "Could not read the HIP runtime version, so the PciChipId attribute "
             f"of device {device_id} cannot be located."
         )
+    if version[:2] < (7, 0):
+        return _pci_chip_id_from_kfd_topology(device_id)
     if version[:2] < (7, 1):
         hipDeviceAttributePciChipId = 10019
     else:
@@ -801,7 +880,13 @@ def get_num_xcds(default: int | None = 8) -> int:
     failure logged once; pass default=None to raise instead, as any caller whose
     correctness or identity depends on the count must. A HIP runtime that lacks
     the attribute (before 7.0) also returns the default, or raises without one.
+
+    ``AITER_NUM_XCDS`` overrides the query. Only an AOT replay sets it, to
+    compile for a part other than the build host (as it sets ``CU_NUM``).
     """
+    faked = os.getenv("AITER_NUM_XCDS")
+    if faked:
+        return int(faked)
     try:
         device_id = get_current_hip_device()
         if device_id is None:

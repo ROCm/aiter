@@ -292,6 +292,11 @@ an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
 table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 `"schema"` that gives the axes of each table, in order.
 
+- The gfx950 Triton file also has `attn_2d_deterministic`. Deterministic
+  prefill (`deterministic=True`, `max_seqlen_q > 1`) uses it in place of
+  `attn_2d`. It has only an `"any"` entry, because every batch must use the
+  same config. Do not tune it per shape.
+
 - A key has only the axes that it needs, joined by `.`, for example
   `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. Each table has an `"any"` entry.
 - The loader tries the axes in the `"schema"` order, so the leftmost axis

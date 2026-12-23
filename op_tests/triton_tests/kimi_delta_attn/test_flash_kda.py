@@ -295,6 +295,165 @@ def test_varlen_initial_state(state_v_first):
     assert rel_err(ht_fkda, ht_ref) < 2e-2
 
 
+@pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
+def test_a_paged_state_cache_on_either_path(flash, monkeypatch):
+    """`state_cache` and `out` give the gathered-state result on FlashKDA and
+    on the default pipeline alike: a caller passes them without knowing which
+    path its arguments take."""
+    lens = [128, 100, 64]
+    cu_seqlens = torch.tensor(
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
+    )
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), 4)
+    cache0 = torch.randn(6, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    rows = torch.tensor([4, 1, 2], device=device, dtype=torch.int32)
+    has = torch.tensor([True, False, True], device=device)
+    h0 = cache0[rows.long()].clone()
+    h0[~has] = 0
+    o_ref, ht_ref = run_reference(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        scale,
+        cu_seqlens=cu_seqlens,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+    )
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash)
+    cache, out = cache0.clone(), torch.empty_like(v)
+    calls, real = [], _chunk_fwd.flash_kda_fwd
+    monkeypatch.setattr(
+        _chunk_fwd, "flash_kda_fwd", lambda **kw: calls.append(1) or real(**kw)
+    )
+    o, ht = chunk_kimi_delta_attn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        lower_bound=LOWER_BOUND,
+        cu_seqlens=cu_seqlens,
+        state_v_first=True,
+        chunk_size=FLASH_KDA_CHUNK,
+        out=out,
+        state_cache=cache,
+        state_indices=rows,
+        has_initial_state=has,
+    )
+    assert ht is None and o.data_ptr() == out.data_ptr()
+    assert len(calls) == int(flash), "the call took the other path"
+    tol = 2e-2 if flash else 1e-6
+    assert rel_err(out, o_ref) < tol
+    assert rel_err(cache[rows.long()], ht_ref) < tol
+    untouched = [0, 3, 5]
+    assert torch.equal(cache[untouched], cache0[untouched])
+
+
+@pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
+def test_a_paged_call_is_refused_or_read_alike_on_either_path(flash, monkeypatch):
+    """The refusals of the paged-call contract (`_check_paged_call`) happen
+    before the cache moves, and an integer `has_initial_state` reads as the
+    bool one, on both paths."""
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash)
+    lens = [64, 96]
+    cu_seqlens = torch.tensor([0, 64, 160], device=device, dtype=torch.long)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), 4)
+    cache0 = torch.randn(3, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    rows = torch.tensor([2, 0], device=device, dtype=torch.int32)
+
+    def call(out, has, cache, **over):
+        kw = {
+            "out": out,
+            "state_cache": cache,
+            "state_indices": rows,
+            "has_initial_state": has,
+            "state_v_first": True,
+            **over,
+        }
+        chunk_kimi_delta_attn(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=LOWER_BOUND,
+            cu_seqlens=cu_seqlens,
+            chunk_size=FLASH_KDA_CHUNK,
+            **kw,
+        )
+        return cache
+
+    wide = torch.empty(1, sum(lens), 4, 2 * K_DIM, device=device, dtype=v.dtype)
+    h0 = torch.zeros(len(lens), 4, K_DIM, K_DIM, device=device, dtype=torch.float32)
+    good = torch.empty_like(v)
+    has_cpu = torch.tensor([True, False], device="cpu")
+    refusals = [
+        ("out must be contiguous", wide[..., :K_DIM], {}),
+        ("out shape", wide, {}),
+        ("replaces initial_state", good, {"initial_state": h0}),
+        ("needs state_indices", good, {"state_indices": None}),
+        ("V-first", good, {"state_v_first": False}),
+        ("explicit out buffer", None, {}),
+        ("must have N=2 entries", good, {"state_indices": rows[:1]}),
+        ("must be an fp32", good, {"state_cache": cache0.bfloat16()}),
+        ("state_indices must be on", good, {"state_indices": rows.cpu()}),
+        ("has_initial_state must be on", good, {"has_initial_state": has_cpu}),
+        ("out must be on", good.cpu(), {}),
+        ("state_cache must be on", good, {"state_cache": cache0.cpu()}),
+    ]
+    for message, out, over in refusals:
+        cache = cache0.clone()
+        with pytest.raises(ValueError, match=message):
+            call(out, torch.tensor([True, False], device=device), cache, **over)
+        assert torch.equal(cache, cache0), message
+    # flash_kda_fwd's direct callers get the same refusals.
+    cache = cache0.clone()
+    with pytest.raises(ValueError, match="explicit out buffer"):
+        flash_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            lower_bound=LOWER_BOUND,
+            state_v_first=True,
+            cu_seqlens=cu_seqlens,
+            state_cache=cache,
+            state_indices=rows,
+            has_initial_state=torch.tensor([True, False], device=device),
+        )
+    assert torch.equal(cache, cache0)
+    # False first: an int32 [0, 1] read as bytes would still look like the bool.
+    has = torch.tensor([False, True], device=device)
+    as_bool = call(torch.empty_like(v), has, cache0.clone())
+    as_int = call(torch.empty_like(v), has.int(), cache0.clone())
+    assert torch.equal(as_int, as_bool)
+
+
 def test_chunked_prefill_equivalence():
     """Splitting a sequence and threading the state must match one shot."""
     B, T, H = 1, 256, 4
@@ -821,14 +980,21 @@ def test_paged_cache_matches_dense(T, chunks_per_seg, gluon_k2):
     assert torch.count_nonzero(cache[[0, -1]]).item() == 0
 
 
-@pytest.mark.parametrize("seg", ["0", "4"])
-def test_paged_cache_has_initial_state_false(seg, monkeypatch):
+@pytest.mark.parametrize(
+    "seg, default",
+    [("0", False), ("4", False), ("0", True)],
+    ids=["flash_kda", "flash_kda-segmented", "default"],
+)
+def test_paged_cache_has_initial_state_false(seg, default, monkeypatch):
     """A zero-start slot is never read: its NaN contents must not leak.
 
     ``seg="4"`` cuts the 8-chunk sequence into two segments, so the load under
     test is the segment kernel's incoming-state load as well as the scan's.
+    ``default`` serves the same call on the default pipeline's gather, which
+    has no segments.
     """
     monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", seg)
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", not default)
     H = 4
     args = make_inputs(1, 256, H)
     v = args[2]
@@ -859,8 +1025,10 @@ def test_paged_cache_has_initial_state_false(seg, monkeypatch):
     assert torch.equal(cache[indices], ht_zero)
 
 
-def test_paged_cache_padded_stride_writes_live_pool():
-    """stride(0) padding must not trigger a packed copy."""
+@pytest.mark.parametrize("default", [False, True], ids=["flash_kda", "default"])
+def test_paged_cache_padded_stride_writes_live_pool(default, monkeypatch):
+    """stride(0) padding must not trigger a packed copy, on either path."""
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", not default)
     H = 4
     args = make_inputs(1, 256, H)
     v = args[2]

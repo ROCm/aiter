@@ -86,6 +86,7 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
             base.replace("_sk1_", "_sk2_"),
             base + "_apre",
             base + "_aspre",
+            base + "_xcd4",
             base.replace("mxfp8_32", "mxfp8_128"),
             base.replace("_compute_wmma", "_wmma"),
             base + "_unknown",

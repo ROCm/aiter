@@ -33,6 +33,10 @@ EDGE_CASES = [
     # several full K iterations rather than within the first one.
     (7, 512, 1120),
     (16, 128, 1120),
+    # Ragged M/N scale tiles for gfx950 Gluon blockscale GEMM.
+    (1795, 4096, 12288),
+    (1795, 4103, 4096),
+    (2051, 4103, 4096),
 ]
 
 # (M, N, K), M <= 256

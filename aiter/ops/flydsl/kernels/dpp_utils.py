@@ -63,6 +63,15 @@ def quad_umax_f32(m):
     return m.bitcast(fx.Float32)
 
 
+def row16_sum_f32(x):
+    """Sum of an f32 over the 16 lanes of a DPP row, left in every lane: xor-1,
+    xor-2, row half-mirror, row mirror."""
+    for ctrl in (177, 78, 0x141, 0x140):
+        i = fx.Float32(x).bitcast(fx.Int32)
+        x = fx.Float32(x) + fx.Int32(update_dpp_i32(i, i, ctrl)).bitcast(fx.Float32)
+    return x
+
+
 def swap_max_f32(m):
     """max of ``m`` over the lanes ``lane ^ 16`` and ``lane ^ 32``: both halves of a permlane swap of two copies."""
     from flydsl._mlir import ir
