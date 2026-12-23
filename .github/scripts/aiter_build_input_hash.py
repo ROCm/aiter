@@ -10,9 +10,9 @@ compiled modules instead of running the prebuild (see aiter-test.yaml).
 The hash has three parts:
   * the digest of the sources the prebuild generates and of its compile
     commands (aiter_codegen_digest.py). Python and the tuning CSVs reach the
-    compiled modules only through these, so the files themselves are not
-    hashed: a change to an op's Python, or to a row that generates no code,
-    keeps the hash;
+    compiled modules through these, so the files themselves are not hashed:
+    a change to an op's Python, or to a row that generates no code, keeps the
+    hash. Only the Python that drives the build is hashed (BUILD_DRIVER);
   * every other tracked file, which the compiler may read. This fails closed:
     a new file or directory is hashed unless it is listed in EXCLUDED, and
     even there only documentation and data files are left out; a header, an
@@ -116,6 +116,14 @@ EXCLUDED_SUFFIXES = {
 # that aiter_codegen_digest.py digests.
 CODEGEN_SUFFIXES = {".csv", ".md", ".py", ".pyi"}
 CODEGEN_FILES = ("aiter/jit/optCompilerConfig.json",)
+# But hash the Python that lays out the sources and runs Ninja: it could change
+# the compiled modules without a trace there. aiter_codegen_digest.py covers
+# the functions of aiter/jit/core.py that do so.
+BUILD_DRIVER = (
+    "aiter/jit/utils/cpp_extension.py",
+    "aiter/jit/utils/jit_cache.py",
+    "setup.py",
+)
 
 # Untracked files the CI writes into the checkout around the build. Any other
 # untracked (and not ignored) file makes the work tree differ from the hashed
@@ -162,7 +170,7 @@ def under(path, prefix):
 
 def from_codegen(path):
     """Whether ``path`` is covered by the codegen digest instead of hashed."""
-    if any(under(path, p) for p in NOT_EXCLUDED):
+    if path in BUILD_DRIVER or any(under(path, p) for p in NOT_EXCLUDED):
         return False
     return path in CODEGEN_FILES or Path(path).suffix in CODEGEN_SUFFIXES
 
@@ -237,7 +245,8 @@ def check_ninja(repo, entries, inputs):
             rel = rel[len(META) + 1 :]
         if any(under(rel, g) for g in gitlinks):
             continue
-        if os.path.isdir(real):
+        # setup.py has deleted aiter_meta by now: look at the original.
+        if os.path.isdir(os.path.join(root, rel)):
             if excluded(rel, directory=True):
                 bad.add(rel + "/")
         elif rel in entries and rel not in inputs:
@@ -291,7 +300,7 @@ def main():
 
     env = json.loads(Path(args.env).read_text())
     codegen = json.loads(Path(args.codegen).read_text())
-    if not isinstance(codegen, dict) or not codegen:
+    if not isinstance(codegen, dict) or not codegen.get("modules"):
         sys.exit(f"No module digests in {args.codegen}")
     h = hashlib.sha256()
     h.update(f"aiter-build-input/{SCHEMA}\n".encode())

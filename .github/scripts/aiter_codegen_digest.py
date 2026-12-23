@@ -11,18 +11,22 @@ change to an op's Python or to a FlyDSL row keeps the hash.
   aiter_codegen_digest.py --out FILE [--repo .]
       Run setup.py's prebuild on a copy of the repository with a stand-in for
       ninja, so that everything but the compilation runs, and write
-      {module: digest} of the generated sources and build.ninja files.
-      GPU_ARCHS selects the targets, as in the build.
+        modules      {module: digest} of the generated sources and build.ninja
+        environment  digest of the variables the build changes for the compiler
+        driver       digest of the functions of aiter/jit/core.py that build a
+                     module (the other files that do are hashed whole)
+      GPU_ARCHS selects the targets, as in the build. A change that only takes
+      effect for another target list does not show.
   aiter_codegen_digest.py --check FILE [--repo .]
       Exit non-zero unless the build tree a full prebuild left in
-      aiter/jit/build has exactly these digests.
+      aiter/jit/build has exactly these module digests.
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import os
-import re
 import runpy
 import shutil
 import subprocess
@@ -30,12 +34,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-# In the stand-in, a build "succeeds" with an empty library.
+# In the stand-in, a build "succeeds" with an empty library. It leaves the
+# environment the compiler would have got next to it.
 NINJA = """#!/bin/sh
 case "$*" in *--version*) echo 1.13.0; exit 0;; esac
+env -0 > .compile-env
 target=$(sed -n 's/^default //p' build.ninja | tail -n 1)
 [ -n "$target" ] && : > "$target"
 """
+
+
+CORE = "aiter/jit/core.py"
+DRIVER = ("build_module", "clone_3rdparty")
+# Differ between Ninja runs without changing what they build: the shell's own
+# variables and the worker budget (aiter_worker_limits.py).
+ENV_IGNORED = {"_", "OLDPWD", "PWD", "SHLVL", "AITER_MAX_JOBS"}
 
 
 def copy_repo(repo, dst):
@@ -75,18 +88,7 @@ def generate(repo, dst):
         stdout=sys.stderr,
     )
     shutil.rmtree(bindir)
-
-
-def normalized_ninja(data):
-    """build.ninja without the order of its -isystem directories, which
-    cpp_extension.py takes from a set (it changes from run to run)."""
-    lines = []
-    for line in data.decode().splitlines():
-        dirs = sorted(re.findall(r"-isystem \S+", line))
-        if dirs:
-            line = " ".join([re.sub(r"-isystem \S+ ?", "", line), *dirs])
-        lines.append(line)
-    return "\n".join(lines).encode()
+    return env
 
 
 def digests(repo):
@@ -107,12 +109,36 @@ def digests(repo):
         h = hashlib.sha256()
         for f in files:
             data = f.read_bytes().replace(root, b"@REPO@")
-            if f == ninja:
-                data = normalized_ninja(data)
             name = f.relative_to(module).as_posix()
             h.update(f"{name}\t{hashlib.sha256(data).hexdigest()}\n".encode())
         result[module.name] = h.hexdigest()
     return result
+
+
+def changed_environment(repo, start):
+    """Digest of the variables that differ from ``start`` in the Ninja runs."""
+    root = os.path.realpath(repo)
+    changes = set()
+    for f in (Path(repo) / "aiter/jit/build").glob("*/build/.compile-env"):
+        text = f.read_bytes().decode(errors="replace")
+        env = dict(v.split("=", 1) for v in text.split("\0") if "=" in v)
+        for name in (env.keys() | start.keys()) - ENV_IGNORED:
+            if env.get(name) != start.get(name):
+                changes.add((name, str(env.get(name)).replace(root, "@REPO@")))
+    print(f"Variables the build changes: {sorted(changes)}", file=sys.stderr)
+    return hashlib.sha256(json.dumps(sorted(changes)).encode()).hexdigest()
+
+
+def driver(repo):
+    source = (Path(repo) / CORE).read_text()
+    found = {
+        node.name: ast.get_source_segment(source, node)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name in DRIVER
+    }
+    if set(found) != set(DRIVER):
+        sys.exit(f"{CORE} no longer defines all of {DRIVER}; update DRIVER")
+    return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
 
 
 def main():
@@ -128,7 +154,7 @@ def main():
         return
     repo = Path(args.repo).resolve()
     if args.check:
-        want = json.loads(Path(args.check).read_text())
+        want = json.loads(Path(args.check).read_text())["modules"]
         got = digests(repo)
         differ = sorted(
             m for m in want.keys() | got.keys() if want.get(m) != got.get(m)
@@ -144,11 +170,16 @@ def main():
         ap.error("--out or --check is required")
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(os.path.realpath(tmp)) / "repo"
-        generate(repo, copy)
+        start = generate(repo, copy)
         found = digests(copy)
-    if not found:
-        sys.exit("The prebuild generated no module")
-    Path(args.out).write_text(json.dumps(found, indent=2, sort_keys=True) + "\n")
+        if not found:
+            sys.exit("The prebuild generated no module")
+        result = {
+            "modules": found,
+            "environment": changed_environment(copy, start),
+            "driver": driver(copy),
+        }
+    Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(f"Digested the generated sources of {len(found)} modules")
 
 

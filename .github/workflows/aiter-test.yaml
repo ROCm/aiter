@@ -711,8 +711,8 @@ jobs:
               log = Path(".aiter-codegen.txt")
               detail = log.read_text().strip() if log.is_file() else "the check did not run"
               print(
-                  "::warning::The full build did not compile what the build-input hash"
-                  " covers. Not recording this wheel's build inputs."
+                  "::warning::Not verified that the full build compiled what the"
+                  " build-input hash covers. Not recording this wheel's build inputs."
               )
               print(detail)
               raise SystemExit(0)

@@ -24,7 +24,6 @@ DIGEST = SCRIPT.with_name("aiter_codegen_digest.py")
 # path -> whether editing it must change the hash
 CASES = {
     # Covered by the codegen digest.
-    "setup.py": False,
     "aiter/__init__.py": False,
     "aiter/fused_moe.py": False,
     "aiter/ops/mha.py": False,
@@ -46,6 +45,10 @@ CASES = {
     ".github/scripts/split_tests.sh": False,
     ".github/split-test-times/aiter.tsv": False,
     "tests/moe_dispatch/golden/gfx950.jsonl.gz": False,
+    # Drives the build.
+    "setup.py": True,
+    "aiter/jit/utils/cpp_extension.py": True,
+    "aiter/jit/utils/jit_cache.py": True,
     # The compiler, or a script of the build, may read these.
     "csrc/kernel.cu": True,
     "csrc/include/a.h": True,
@@ -80,15 +83,19 @@ rows = [r for r in (here / "aiter/configs/t.csv").read_text().split() if "fly" n
 (module / "blob.staging/gen.cpp").write_text(f"// {here}\\n" + "\\n".join(rows))
 (module / "blob.staging/.token").write_text(str(os.getpid()))
 (module / "build/srcs/a.cu").write_text((here / "csrc/a.cu").read_text())
-dirs = " ".join({f"-isystem /sys{i}" for i in range(9)})
+os.environ["AITER_MAX_JOBS"] = str(os.getpid())
+os.environ.update(ops.ENV)
 (module / "build/build.ninja").write_text(
-    f"cuda_cflags = -I{here}/csrc {dirs} -DARCHS={os.environ['GPU_ARCHS']} {ops.FLAG}\\n"
+    f"cuda_cflags = -I{here}/csrc -DARCHS={os.environ['GPU_ARCHS']} {ops.FLAG}\\n"
     "default module_m.so\\n"
 )
 subprocess.run(["ninja", "-v"], cwd=module / "build", check=True)
 assert (module / "build/module_m.so").is_file()
 setup(name="not-reached")
 """
+
+
+CORE = "def build_module(): pass\ndef clone_3rdparty(): pass\n"
 
 
 def git(repo: Path, *args: str) -> None:
@@ -126,7 +133,7 @@ def check_hash(tmp: Path) -> None:
     env = tmp / "env.json"
     codegen = tmp / "codegen.json"
     env.write_text(json.dumps({"image_id": "sha256:" + "0" * 64}))
-    codegen.write_text(json.dumps({"module_m": "0"}))
+    codegen.write_text(json.dumps({"modules": {"module_m": "0"}}))
 
     def run() -> subprocess.CompletedProcess:
         return script(SCRIPT, repo, "--env", str(env), "--codegen", str(codegen))
@@ -151,13 +158,13 @@ def check_hash(tmp: Path) -> None:
     if digest() == current:
         raise AssertionError("a different build environment kept the hash")
     current = digest()
-    codegen.write_text(json.dumps({"module_m": "1"}))
+    codegen.write_text(json.dumps({"modules": {"module_m": "1"}}))
     if digest() == current:
         raise AssertionError("different generated sources kept the hash")
-    codegen.write_text("{}")
+    codegen.write_text('{"modules": {}}')
     if run().returncode == 0:
         raise AssertionError("an empty codegen digest was accepted")
-    codegen.write_text(json.dumps({"module_m": "1"}))
+    codegen.write_text(json.dumps({"modules": {"module_m": "1"}}))
 
     # The work tree must be the hashed commit, Python included.
     for path in ("csrc/kernel.cu", "aiter/jit/core.py"):
@@ -181,11 +188,12 @@ def check_hash(tmp: Path) -> None:
     ninja = "aiter/jit/build/module_m/build/build.ninja"
     if script(SCRIPT, repo, "--check-ninja").returncode == 0:
         raise AssertionError("--check-ninja passed without a build tree")
-    (repo / "aiter_meta/csrc").mkdir(parents=True)
+    # aiter_meta, the copy the build compiles, is gone when this runs.
     for flags, ok in (
         (f"-I{repo}/csrc/include -I{repo}/aiter_meta/csrc -DX=1", True),
         (f"-I{repo}/aiter/jit/build/module_m/blob.staging", True),
         (f"-I{repo}/aiter/ops/flydsl", False),
+        (f"-I{repo}/aiter_meta/aiter/ops/flydsl", False),
         (f"-c {repo}/aiter/fused_moe.py", False),
     ):
         write(repo, {ninja: f"cuda_cflags = {flags}\n"})
@@ -201,7 +209,8 @@ def check_digest(tmp: Path) -> None:
         {
             "setup.py": SETUP,
             "aiter/__init__.py": "",
-            "aiter/ops.py": "FLAG = '-DA'\n",
+            "aiter/ops.py": "FLAG = '-DA'\nENV = {}\n",
+            "aiter/jit/core.py": CORE,
             "aiter/configs/t.csv": "ck,1\nfly,1\n",
             "csrc/a.cu": "int a;\n",
         },
@@ -225,10 +234,13 @@ def check_digest(tmp: Path) -> None:
     if digest() != base:
         raise AssertionError("two runs gave different digests")
     for path, text, changes in (
-        ("aiter/ops.py", "FLAG = '-DA'\n\ndef new_op(): pass\n", False),
+        ("aiter/ops.py", "FLAG = '-DA'\nENV = {}\n\ndef new_op(): pass\n", False),
+        ("aiter/ops.py", "FLAG = '-DA'\nENV = {'HIPCC_X': '1'}\n", True),
+        ("aiter/jit/core.py", CORE + "\ndef get_module(): pass\n", False),
+        ("aiter/jit/core.py", CORE.replace("pass", "strip()"), True),
         ("aiter/configs/t.csv", "ck,1\nfly,1\nfly,2\n", False),
         ("aiter/configs/t.csv", "ck,1\nck,2\n", True),
-        ("aiter/ops.py", "FLAG = '-DB'\n", True),
+        ("aiter/ops.py", "FLAG = '-DB'\nENV = {}\n", True),
         ("csrc/a.cu", "int b;\n", True),
     ):
         old = (repo / path).read_text()
