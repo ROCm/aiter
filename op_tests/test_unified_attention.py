@@ -689,27 +689,51 @@ def test_bidirectional_query_block_flydsl_routing():
     check_triton_only_arg_routing(torch.bfloat16)
 
 
-def check_noncausal_decline(dtype):
-    """A non-causal call FlyDSL declines must raise before Triton, including under
-    `python -O`, where Triton's old `assert causal` vanished and the call ran
-    causally. Host-only: FlyDSL and Triton are mocked, no kernel launches."""
-    from aiter.ops.flydsl import unified_attention as fly_ua
-    from aiter.ops.triton.attention import unified_attention as triton_ua
-
+def check_noncausal_fallback(dtype):
+    """A non-causal call FlyDSL declines falls back to Triton and matches the
+    reference; unsupported non-causal options still raise ValueError under
+    `python -O`."""
+    query_lens, kv_lens = [5, 9], [64, 80]
     case, _ = decode_case(
-        [5, 9], [64, 80], dtype, False, "linear", with_reference=False
+        query_lens, kv_lens, dtype, False, "linear", with_reference=False
     )
-    with (
-        mock.patch.object(fly_ua, "unified_attention_flydsl", return_value=None),
-        mock.patch.object(triton_ua, "unified_attention") as triton,
-    ):
-        try:
-            ua.unified_attention(**case, backend=None)
-        except ValueError as error:
-            assert "non-causal" in str(error), error
-        else:
-            raise AssertionError("declined non-causal call did not raise")
-        assert not triton.called, "declined non-causal call reached Triton"
+    # Eligible FP8 Q enters the FlyDSL adapter; window_size=(-1, 0) causes the
+    # adapter to decline naturally and fall back to Triton without mocking.
+    case["window_size"] = (-1, 0)
+    want = reference(case, query_lens, kv_lens)
+    ua.unified_attention(**case, backend=None)
+    # Use checkAllclose in fp32 and explicit raises so python -O keeps checks.
+    err = checkAllclose(
+        want.to(dtypes.fp32),
+        case["out"].to(dtypes.fp32),
+        rtol=5e-2,
+        atol=5e-2,
+        tol_err_ratio=0,
+        msg="non-causal fallback to Triton",
+    )
+    if err != 0:
+        raise AssertionError(
+            f"non-causal fallback to Triton: {err:.3%} elements exceed tol"
+        )
+    start = 0
+    for q_len in query_lens:
+        got_rows = case["out"][start : start + q_len].float()
+        want_rows = want[start : start + q_len].float()
+        start += q_len
+        rel_err = ((got_rows - want_rows).norm() / want_rows.norm()).item()
+        if rel_err >= 5e-2:
+            raise AssertionError(
+                f"non-causal fallback q_len={q_len}: relative L2 error {rel_err:.4f}"
+            )
+
+    bad_window = dict(case, window_size=(255, 0))
+    try:
+        ua.unified_attention(**bad_window, backend=None)
+    except ValueError as error:
+        if "sliding window" not in str(error):
+            raise AssertionError(str(error)) from error
+    else:
+        raise AssertionError("non-causal sliding window did not raise")
 
     if sys.flags.optimize:
         return
@@ -719,8 +743,8 @@ def check_noncausal_decline(dtype):
     code = (
         f"import sys; sys.path.insert(0, {here!r}); import torch\n"
         "import test_unified_attention as t\n"
-        "assert sys.flags.optimize\n"
-        f"t.check_noncausal_decline(getattr(torch, {name!r}))\n"
+        'if not sys.flags.optimize: raise AssertionError("expected -O")\n'
+        f"t.check_noncausal_fallback(getattr(torch, {name!r}))\n"
     )
     result = subprocess.run(
         [sys.executable, "-O", "-c", code],
@@ -788,7 +812,7 @@ def check_batch_limits(dtype):
         FP8_REL_ERR[dtype] * want.abs().max().item(),
         "causal B=512 falls back to Triton",
     )
-    # Non-causal has no fallback, so B=2048 raises rather than declines.
+    # FlyDSL raises on non-causal B=2048 directly instead of declining.
     case, _ = decode(2048, False, with_reference=False)
     for backend in (None, "flydsl"):
         try:
@@ -1382,7 +1406,7 @@ def main():
         )
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
-        check_noncausal_decline(dtype)
+        check_noncausal_fallback(dtype)
         check_batch_limits(dtype)
         check_strided_kv_gate(dtype)
         check_subpage_gate(dtype)

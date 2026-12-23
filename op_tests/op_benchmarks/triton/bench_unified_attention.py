@@ -590,6 +590,7 @@ def _make_unified_attention_fn(
     backend,
     bidirectional_query_block,
     max_sk=0,
+    causal=True,
 ):
     """Parameterized unified_attention callable for RotatingBufferBench.bench.
 
@@ -624,7 +625,7 @@ def _make_unified_attention_fn(
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max(max_seqlen_k, max_sk),
             softmax_scale=softmax_scale,
-            causal=True,
+            causal=causal,
             window_size=window_size,
             block_table=block_table,
             softcap=0,
@@ -651,6 +652,8 @@ def _mode_label(args):
         parts.append("fp8out")
     if args.shuffled_kv_cache:
         parts.append("shuffled")
+    if args.non_causal:
+        parts.append("noncausal")
     if args.bidirectional_query_block:
         parts.append("bidirectional_query_block")
     return "_".join(parts) + "_fwd"
@@ -800,6 +803,7 @@ def run_benchmark(custom, args):
             args.backend,
             args.bidirectional_query_block,
             max_sk=args.max_sk,
+            causal=not args.non_causal,
         )
 
         if args.equal_seqlen_q:
@@ -847,12 +851,8 @@ def run_benchmark(custom, args):
                 print(f"  FAIL {shape_str}  max_diff={max_diff:.6f}")
                 print(f"    {e}")
 
-        # Kernel disables windowing for non-positive values (SLIDING_WINDOW > 0).
-        window = (
-            args.sliding_window
-            if args.sliding_window is not None and args.sliding_window > 0
-            else None
-        )
+        # main() turns a window of 0 or less into None
+        window = args.sliding_window
 
         def _entry_flops_bytes(entry):
             cu_query_lens = entry["cu_seqlens_q"]
@@ -863,7 +863,10 @@ def run_benchmark(custom, args):
             for i in range(num_contexts):
                 sq = (cu_query_lens[i + 1] - cu_query_lens[i]).item()
                 sk = seqlens_k[i].item()
-                if window is None:
+                if args.non_causal:
+                    valid = sq * sk
+                    kv_read = sk
+                elif window is None:
                     valid = sq * sk - ((sq**2 - sq) / 2)
                     kv_read = sk
                 else:
@@ -875,7 +878,7 @@ def run_benchmark(custom, args):
                     valid = torch.clamp(sk - sq + 1 + idx, max=window).sum().item()
                     # Keys streamed from HBM = union of all query windows.
                     kv_read = min(sk, sq - 1 + window)
-                if args.bidirectional_query_block:
+                if args.bidirectional_query_block and not args.non_causal:
                     valid += (sq**2 - sq) / 2
                     kv_read = max(kv_read, sq)
                 flops += valid * HQ * (D_HEAD + D_HEAD_V) * 2.0
@@ -950,6 +953,7 @@ def run_variant_count(args):
         args.fp8_pv,
         args.backend,
         args.bidirectional_query_block,
+        causal=not args.non_causal,
     )
 
     compiles = collections.Counter()
@@ -1130,12 +1134,29 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Pre-shuffle the KV cache into the layout the gluon kernels expect",
     )
+    parser.add_argument(
+        "--non_causal",
+        "-non_causal",
+        action="store_true",
+        default=False,
+        help="Let each query token attend to all keys of its sequence",
+    )
 
     return parser.parse_args(args=args)
 
 
 def main(args: list[str] | None = None) -> None:
     args = parse_args(args=args)
+
+    # A window of 0 or less means no window.
+    if args.sliding_window is not None and args.sliding_window <= 0:
+        args.sliding_window = None
+    if args.non_causal and args.sliding_window is not None:
+        raise ValueError("-non_causal does not support -sliding_window.")
+    if args.non_causal and args.test:
+        raise ValueError(
+            "-non_causal does not support -test; test_unified_attention.py checks accuracy."
+        )
 
     fmt = KV_FORMATS[args.kv_format]
     if args.fp8_pv and not fmt.fp8_pv:
