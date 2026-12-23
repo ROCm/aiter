@@ -17,6 +17,7 @@ import flydsl.expr as fx
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
     compile_gemm1_a16w4_port,
     compile_gemm2_a16w4_port,
@@ -41,6 +42,7 @@ def _launchers(
     p1 = get_flydsl_kernel_params(kernel1)
     p2 = get_flydsl_kernel_params(kernel2)
     rocm_arch = str(get_rocm_arch())
+    num_xcds = get_num_xcds()
     gemm1 = compile_gemm1_a16w4_port(
         BM=p1["tile_m"],
         D_HIDDEN=model_dim,
@@ -52,6 +54,7 @@ def _launchers(
         act=act,
         b_cache_mod=p1.get("b_nt", 2),
         xcd_swizzle=p1.get("xcd_swizzle", 0),
+        num_xcds=num_xcds,
         waves_per_eu=p1.get("waves_per_eu"),
         w_dtype="bf16",
         w_layout="standard",
@@ -69,6 +72,7 @@ def _launchers(
         TILE_K=p2["tile_k"],
         b_cache_mod=p2.get("b_nt", 0),
         xcd_swizzle=p2.get("xcd_swizzle", 0),
+        num_xcds=num_xcds,
         waves_per_eu=p2.get("waves_per_eu"),
         w_dtype="bf16",
         persist=False,

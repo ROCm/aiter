@@ -686,8 +686,26 @@ def test_bf16_batch_check_finds_batch_dependence(monkeypatch):
 @pytest.mark.parametrize("limit", [None, 7.0])
 def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
     """The whole-MoE launch gives the bits of the generic two-stage path with the
-    same kernels, also into a caller's output and with num_local_tokens. The token
+    same launchers, also into a caller's output and with num_local_tokens. The token
     counts reach every tile height (16, 32 and 64 rows)."""
+    from aiter.ops.flydsl import moe_bf16_deterministic, moe_kernels
+    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix
+
+    launched = []
+
+    def record(module, name):
+        run = getattr(module, name)
+
+        def recorded(exe, *args, **kwargs):
+            launched.append(exe)
+            return run(exe, *args, **kwargs)
+
+        monkeypatch.setattr(module, name, recorded)
+
+    record(moe_bf16_deterministic, "_run_compiled")
+    record(moe_2stage_a16wmix, "_run_compiled")
+    record(moe_kernels, "_dispatch_compiled")
+
     capacity, local = 600, 129
     model_dim = _BF16_SHAPE[0]
     p = _bf16_problem(capacity, *_BF16_SHAPE)
@@ -703,9 +721,14 @@ def test_bf16_direct_launch_matches_two_stage(monkeypatch, limit):
         return [_bf16_bits(o, o.shape[0], model_dim) for o in outs]
 
     direct = results()
+    direct_launchers = launched[:]
+    launched.clear()
     used = _use_two_stage_launch(monkeypatch)
     generic = results()
     assert len(used) == len(generic)
+    # Three launches a call. A launcher of its own would compile the kernel again.
+    assert len(launched) == 3 * len(generic)
+    assert all(a is b for a, b in zip(direct_launchers, launched, strict=True))
     for i, (a, b) in enumerate(zip(direct, generic)):
         assert torch.equal(a, b), f"call {i} differs from the two-stage path"
 
