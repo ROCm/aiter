@@ -438,7 +438,8 @@ def chunk_kda_walk_kernel(
     else:
         S = gl.zeros([BV, K], gl.float32, MMA)
     if STORE_CHECKPOINT:
-        c_off = gl.load(checkpoint_offsets_ptr + i_n).to(gl.int32)
+        # int64 until the bounds check, so a large offset cannot wrap into range
+        c_off = gl.load(checkpoint_offsets_ptr + i_n).to(gl.int64)
         if checkpoint_state_indices_ptr is not None:
             c_row = gl.load(checkpoint_state_indices_ptr + i_n).to(gl.int64)
         else:
@@ -447,7 +448,7 @@ def chunk_kda_walk_kernel(
         c_ok = (c_off > 0) & (c_off % BT == 0) & (c_off < T_n)
         c_ok = c_ok & (c_row >= 0) & (c_row < num_checkpoint_rows)
         # the chunk the checkpoint state enters; nc (after the last) without a checkpoint
-        i_c = nc + c_ok.to(gl.int32) * (c_off // BT - nc)
+        i_c = nc + c_ok.to(gl.int32) * ((c_off // BT).to(gl.int32) - nc)
         c_p = checkpoint_ptr + c_row * stride_checkpoint_n + s_head
 
     SL_K: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(

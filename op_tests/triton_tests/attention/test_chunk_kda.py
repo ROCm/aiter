@@ -482,6 +482,37 @@ def test_chunk_kda_checkpoint_needs_gfx1250(arch, monkeypatch):
         )
 
 
+@pytest.mark.skipif(
+    ARCH not in ("gfx1250", "gfx1250-strict"),
+    reason="the prefill checkpoint needs gfx1250",
+)
+def test_chunk_kda_checkpoint_arguments():
+    """int64 offsets that wrap into range as int32 are skipped, and strided
+    destination rows are accepted."""
+    inp = make_inputs([128, 128], H_TEST, seed=11)
+    h0 = torch.randn(2, H_TEST, D, D, device=DEVICE)
+    dense = {"initial_state": h0, "output_final_state": True}
+    offsets = torch.tensor([4294967360, -4294967232], dtype=torch.int64, device=DEVICE)
+    ckpt = torch.full_like(h0, float("nan"))
+    run_kernel(inp, **dense, checkpoint_state=ckpt, checkpoint_offsets=offsets)
+    assert torch.isnan(ckpt).all(), "an out-of-range int64 offset was stored"
+
+    offsets = torch.tensor([64, 64], dtype=torch.int32, device=DEVICE)
+    rows = torch.tensor([[1, 9], [0, 9]], dtype=torch.int32, device=DEVICE)[:, 0]
+    ckpt = torch.full_like(h0, float("nan"))
+    run_kernel(
+        inp,
+        **dense,
+        checkpoint_state=ckpt,
+        checkpoint_offsets=offsets,
+        checkpoint_state_indices=rows,
+    )
+    _, s_prefix = run_kernel(
+        prefix_inputs(inp, [64, 64]), initial_state=h0, output_final_state=True
+    )
+    assert torch.equal(ckpt, s_prefix.flip(0)), "strided rows: wrong destination"
+
+
 def test_chunk_kda_fused_norm():
     """Fused output norm; the resolved config must give it BV = V."""
     seqlens, H = [200, 70], 4

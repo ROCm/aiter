@@ -194,6 +194,7 @@ def chunk_kda_walk(
         if checkpoint_state_indices is None:
             assert checkpoint_state.shape[0] >= N, "checkpoint_state needs N rows"
         else:
+            checkpoint_state_indices = checkpoint_state_indices.contiguous()
             _check_index("checkpoint_state_indices", checkpoint_state_indices, (N,))
     else:
         assert (
@@ -447,8 +448,9 @@ def chunk_kda(
         checkpoint_state: [rows, H, V, K] fp32 or bf16, gfx1250 only. For each sequence
             n with a checkpoint, receives the state after the first
             checkpoint_offsets[n] tokens of that sequence, in its dtype. The
-            destination row is n, or checkpoint_state_indices[n]. It can be the
-            state_cache itself, but no destination row can be a state row of the call.
+            destination row is n, or checkpoint_state_indices[n]; stored checkpoints
+            need distinct rows. It can be the state_cache itself, but no destination
+            row can be a state row of the call.
         checkpoint_offsets: int32 / int64 [N]; 0 for no checkpoint. Only a multiple of
             64 that is less than the sequence length is stored. The kernel skips other
             values without an error, so the caller must filter them.

@@ -95,8 +95,15 @@ def traffic_bytes(lens, H, stage, state_dtype=torch.float32, checkpoint=False):
     return {"prepare": prepare, "walk": walk, "total": prepare + walk}[stage]
 
 
-def _generate_kda_pool_inputs(lens, H, device, state_dtype):
-    """Build one dense q/k/v/g/beta/state/out set.
+def _checkpoint_buffer(lens, H, device, state_dtype):
+    """One checkpoint row per sequence, written and never read."""
+    return torch.empty(
+        len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
+    )
+
+
+def _generate_kda_pool_inputs(lens, H, device, state_dtype, checkpoint=False):
+    """Build one dense q/k/v/g/beta/state/out set, and a checkpoint buffer if asked.
 
     Pure setup, not measured. Each call is one rotating-buffer pool entry:
     independent random projections and state, so replaying through the pool
@@ -110,6 +117,7 @@ def _generate_kda_pool_inputs(lens, H, device, state_dtype):
         len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
     )
     out = torch.empty_like(inp["v"])
+    ckpt = (_checkpoint_buffer(lens, H, device, state_dtype),) if checkpoint else ()
     return (
         inp["q"],
         inp["k"],
@@ -120,6 +128,7 @@ def _generate_kda_pool_inputs(lens, H, device, state_dtype):
         inp["dt_bias"],
         state,
         out,
+        *ckpt,
     )
 
 
@@ -150,7 +159,7 @@ _KDA_PREPARE_POOL_FIELDS = ["q", "k", "v", "g", "beta", "A_log", "dt_bias"]
 
 
 def _generate_kda_walk_pool_inputs(
-    lens, H, device, cu_seqlens, chunk_indices, state_dtype
+    lens, H, device, cu_seqlens, chunk_indices, state_dtype, checkpoint=False
 ):
     """Build one walk workspace via an untimed chunk_kda_prepare call."""
     inp = make_inputs(lens, H, device)
@@ -170,22 +179,21 @@ def _generate_kda_walk_pool_inputs(
         len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
     )
     out = torch.empty_like(ws["u"])
-    return ws["qg"], ws["w"], ws["u"], ws["kg_t"], ws["aqk"], ws["decay"], state, out
+    ckpt = (_checkpoint_buffer(lens, H, device, state_dtype),) if checkpoint else ()
+    return (
+        ws["qg"],
+        ws["w"],
+        ws["u"],
+        ws["kg_t"],
+        ws["aqk"],
+        ws["decay"],
+        state,
+        out,
+        *ckpt,
+    )
 
 
 _KDA_WALK_POOL_FIELDS = ["qg", "w", "u", "kg_t", "aqk", "decay", "state", "out"]
-
-
-def _make_checkpoint_kwargs(lens, H, device, state_dtype):
-    """One destination row per sequence, written by every call and never read."""
-    return {
-        "checkpoint_state": torch.empty(
-            len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
-        ),
-        "checkpoint_offsets": torch.tensor(
-            checkpoint_offsets(lens), dtype=torch.int32, device=device
-        ),
-    }
 
 
 def _make_gluon_kernel_fn(
@@ -195,9 +203,9 @@ def _make_gluon_kernel_fn(
     state_indices,
     has_initial_state,
     config,
-    checkpoint,
+    ckpt_offsets,
 ):
-    def kernel_fn(q, k, v, g, beta, A_log, dt_bias, state, out):
+    def kernel_fn(q, k, v, g, beta, A_log, dt_bias, state, out, checkpoint_state=None):
         chunk_kda(
             q=q,
             k=k,
@@ -215,7 +223,8 @@ def _make_gluon_kernel_fn(
             state_cache=state,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
-            **checkpoint,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=ckpt_offsets,
         )
 
     return kernel_fn
@@ -240,9 +249,9 @@ def _make_prepare_kernel_fn(cu_seqlens, chunk_indices):
 
 
 def _make_walk_kernel_fn(
-    cu_seqlens, chunk_offsets, state_indices, has_initial_state, config, checkpoint
+    cu_seqlens, chunk_offsets, state_indices, has_initial_state, config, ckpt_offsets
 ):
-    def kernel_fn(qg, w, u, kg_t, aqk, decay, state, out):
+    def kernel_fn(qg, w, u, kg_t, aqk, decay, state, out, checkpoint_state=None):
         chunk_kda_walk(
             qg=qg,
             w=w,
@@ -257,7 +266,8 @@ def _make_walk_kernel_fn(
             state_cache=state,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
-            **checkpoint,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=ckpt_offsets,
         )
 
     return kernel_fn
@@ -336,17 +346,20 @@ def benchmark(args):
         # built once: the metadata syncs the host, which a graph capture rejects
         ci, co = prepare_chunk_kda_metadata(cu_seqlens)
         stage = "total"
-        checkpoint = (
-            _make_checkpoint_kwargs(lens, H, device, state_dtype)
-            if args.checkpoint
-            else {}
+        # the offsets are fixed like cu_seqlens; the checkpoint rows rotate in the pool
+        checkpoint = args.checkpoint
+        ckpt_offsets = (
+            torch.tensor(checkpoint_offsets(lens), dtype=torch.int32, device=device)
+            if checkpoint
+            else None
         )
+        ckpt_fields = ["checkpoint_state"] if checkpoint else []
 
         if provider == "gluon":
             pool_gen = functools.partial(
-                _generate_kda_pool_inputs, lens, H, device, state_dtype
+                _generate_kda_pool_inputs, lens, H, device, state_dtype, checkpoint
             )
-            bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS])
+            bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS + ckpt_fields])
             kernel_fn = _make_gluon_kernel_fn(
                 cu_seqlens,
                 ci,
@@ -354,7 +367,7 @@ def benchmark(args):
                 state_indices,
                 has_initial_state,
                 args.config,
-                checkpoint,
+                ckpt_offsets,
             )
         elif provider == "gluon_prepare":
             stage = "prepare"
@@ -375,18 +388,19 @@ def benchmark(args):
                 cu_seqlens,
                 ci,
                 state_dtype,
+                checkpoint,
             )
-            bencher.build_pool([pool_gen], [_KDA_WALK_POOL_FIELDS])
+            bencher.build_pool([pool_gen], [_KDA_WALK_POOL_FIELDS + ckpt_fields])
             kernel_fn = _make_walk_kernel_fn(
                 cu_seqlens,
                 co,
                 state_indices,
                 has_initial_state,
                 walk_config,
-                checkpoint,
+                ckpt_offsets,
             )
         else:
-            checkpoint = {}
+            checkpoint = False
             pool_gen = functools.partial(_generate_kda_pool_inputs, lens, H, device)
             bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS])
             kernel_fn = _make_triton_kernel_fn(
@@ -396,7 +410,7 @@ def benchmark(args):
         ms = bencher.bench(kernel_fn)
         if args.metric == "time":
             return ms * 1e3
-        return traffic_bytes(lens, H, stage, state_dtype, bool(checkpoint)) / ms * 1e-9
+        return traffic_bytes(lens, H, stage, state_dtype, checkpoint) / ms * 1e-9
 
     bench_chunk_kda.run(
         save_path="." if args.o else None, print_data=True, show_plots=False
@@ -449,7 +463,7 @@ def main():
     if arch_info.get_arch() not in ("gfx1250", "gfx950"):
         sys.exit(f"chunk KDA gluon needs gfx1250 or gfx950, got {arch_info.get_arch()}")
     args = parse_args()
-    if args.checkpoint and arch_info.get_arch() != "gfx1250":
+    if args.checkpoint and arch_info.get_arch() not in ("gfx1250", "gfx1250-strict"):
         sys.exit("the prefill checkpoint needs gfx1250")
     if args.walk_configs is None:
         # BV 128 with KS 2 needs more LDS than gfx950 has.
