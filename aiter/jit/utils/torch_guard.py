@@ -108,6 +108,8 @@ NONE_WRAPPED_OP = [
     # The public mha operators already supply the dispatcher and fake kernels.
     "_mha_fwd_ck",
     "_mha_bwd_ck",
+    # Internal OPUS A16W16 launcher called only from the already-guarded gemm_a16w16.
+    "_opus_gemm_a16w16_launch_direct",
     # "hipb_create_extension",
     # "hipb_destroy_extension",
     "getHipblasltKernelName",
