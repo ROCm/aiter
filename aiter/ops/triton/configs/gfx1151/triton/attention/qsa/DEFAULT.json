@@ -1,0 +1,244 @@
+{
+    "stacked_decode": {
+        "bf16": {
+            "M_LEQ_16": {
+                "BMT": 4,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 2,
+                "column_programs": 128,
+                "COALESCE_K": true
+            },
+            "M_LEQ_32": {
+                "BMT": 4,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 2,
+                "column_programs": 32,
+                "COALESCE_K": true
+            },
+            "M_LEQ_64": {
+                "BMT": 4,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 2,
+                "column_programs": 16,
+                "COALESCE_K": true
+            },
+            "any": {
+                "BMT": 4,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 2,
+                "column_programs": 8,
+                "COALESCE_K": true
+            }
+        }
+    },
+    "prefill_logits": {
+        "bf16": {
+            "M_LEQ_512": {
+                "BMT": 4,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 2,
+                "column_programs": 2,
+                "COALESCE_K": true
+            },
+            "any": {
+                "BMT": 8,
+                "BN": 32,
+                "num_warps": 2,
+                "num_stages": 1,
+                "column_programs": 2,
+                "COALESCE_K": true
+            }
+        }
+    },
+    "gqa_bf16_supported": {
+        "head_dims": [128, 256],
+        "group_sizes": [8, 12, 24],
+        "page_sizes": [1, 16, 64, 1088]
+    },
+    "gqa_bf16_scan": {
+        "PART_GEQ_1024": {
+            "SCAN_BLOCK": 1024
+        },
+        "PART_GEQ_512": {
+            "SCAN_BLOCK": 512
+        },
+        "any": {
+            "SCAN_BLOCK": 0
+        }
+    },
+    "gqa_bf16": {
+        "TOPK_LEQ_32": {
+            "KV_SPLITS": 1,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_128.N_LEQ_4": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_128.N_LEQ_16": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_511.N_LEQ_8": {
+            "KV_SPLITS": 16,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_511.N_LEQ_16": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_511.N_LEQ_32": {
+            "KV_SPLITS": 4,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_511.N_LEQ_64": {
+            "KV_SPLITS": 1,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "TOPK_LEQ_511": {
+            "KV_SPLITS": 1,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_2": {
+            "KV_SPLITS": 64,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_4": {
+            "KV_SPLITS": 22,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_8": {
+            "KV_SPLITS": 12,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_12": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_16": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_24": {
+            "KV_SPLITS": 4,
+            "BLOCK_N": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_48": {
+            "KV_SPLITS": 4,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_64": {
+            "KV_SPLITS": 3,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_96": {
+            "KV_SPLITS": 2,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_128": {
+            "KV_SPLITS": 3,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_192": {
+            "KV_SPLITS": 2,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "N_LEQ_512": {
+            "KV_SPLITS": 3,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        },
+        "any": {
+            "KV_SPLITS": 1,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "COALESCE_KV": true
+        }
+    }
+}

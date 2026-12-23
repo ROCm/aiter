@@ -20,7 +20,11 @@ from aiter.ops.triton._triton_kernels.attention.qsa import (
     _qsa_store_rows_fp4_kernel,
     _qsa_store_rows_fp8_kernel,
 )
-from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.config_utils import (
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
 
 # Quantized cache rows: FP8 with one FP32 scale per row, or MXFP4 with one
 # E8M0 exponent for each FP4_GROUP dims (see the kernel module).
@@ -251,14 +255,17 @@ _SCORING_BLOCK_N = 32
 _SCORING_COLUMN_PROGRAMS = 64
 
 
-@functools.lru_cache(maxsize=1024)
-def _tuned_tile(kernel: str, case: str) -> dict | None:
-    """`kernel[case]` of `configs/<arch>/triton/attention/qsa/DEFAULT.json`,
-    None on an arch without that file. Cached because `resolve_config_dir` is
-    not; `load_config_json` already caches the file read."""
+@functools.lru_cache(maxsize=64)
+def _tuned_tile(kernel: str, case: str | None = None) -> dict | None:
+    """Return kernel[case] (or table[kernel]) from DEFAULT.json, else None."""
     cfg_dir = resolve_config_dir("attention", "QSA", backend="triton")
     table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
-    return None if table is None else table[kernel][case]
+    if table is None or kernel not in table:
+        return None
+    entry = table[kernel]
+    if case is not None:
+        return entry.get(case)
+    return entry
 
 
 def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) -> None:
@@ -356,23 +363,30 @@ def qsa_paged_mqa_logits(
         and page_table.stride(1) == 1
     )
     heads, head_dim = q.shape[1], q.shape[2]
+    can_stack_shape = (
+        heads & (heads - 1) == 0 and head_dim & (head_dim - 1) == 0 and head_dim >= 16
+    )
     tile = None
-    if (
-        q.shape[0] <= 256
-        and stacked_decode
-        and contiguous
-        and heads & (heads - 1) == 0
-        and head_dim & (head_dim - 1) == 0
-        and head_dim >= 16
-    ):
-        tile = _tuned_tile("stacked_decode", QSA_CACHE_FORMATS[key_fmt])
+    if contiguous and can_stack_shape:
+        fmt = QSA_CACHE_FORMATS[key_fmt]
+        if q.shape[0] > 256:
+            tile = _tuned_tile("prefill_logits", fmt)
+        elif stacked_decode:
+            tile = _tuned_tile("stacked_decode", fmt)
+        if tile is not None and "BMT" not in tile:
+            tile = select_leq_config(tile, q.shape[0], prefix="M_LEQ_")
     # No stacked tile for this arch, or too few heads to fill M: other kernels.
     stacked = tile is not None and tile["BMT"] * heads >= 16
     if stacked or (q.shape[0] > 256 and contiguous and head_dim >= 16):
+        extra_kwargs = {}
         if stacked:
             kernel = _qsa_paged_mqa_logits_stacked_kernel
             bmt, bn, num_warps = tile["BMT"], tile["BN"], tile["num_warps"]
             column_programs = min(triton.cdiv(columns, bn), tile["column_programs"])
+            if "COALESCE_K" in tile:
+                extra_kwargs["COALESCE_K"] = tile["COALESCE_K"]
+            if "num_stages" in tile:
+                extra_kwargs["num_stages"] = tile["num_stages"]
         else:
             kernel = _qsa_paged_mqa_logits_mfma_kernel
             bmt, bn, num_warps = 16, 128, 4
@@ -410,6 +424,7 @@ def qsa_paged_mqa_logits(
             KEY_FMT=key_fmt,
             GROUP=FP4_GROUP,
             num_warps=num_warps,
+            **extra_kwargs,
         )
         return logits, visible_groups
     # Fallback calls use the CUDA-core kernel.
@@ -575,30 +590,76 @@ def qsa_sparse_paged_gqa(
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
+    bf16_tile = None
+    if not kv_fp8 and q.dtype == torch.bfloat16:
+        bf16_table = _tuned_tile("gqa_bf16")
+        if bf16_table is not None:
+            scope = _tuned_tile("gqa_bf16_supported")
+            in_scope = (
+                scope is not None
+                and q.shape[2] in scope["head_dims"]
+                and group_size in scope["group_sizes"]
+                and k_cache.shape[1] in scope["page_sizes"]
+            )
+            if in_scope:
+                bf16_tile = select_leq_config(
+                    bf16_table,
+                    axes=("TOPK", "N"),
+                    TOPK=logical_indices.shape[1],
+                    N=q.shape[0] * k_cache.shape[2],
+                )
+    non_pow2_head_dim = bool(q.shape[2] & (q.shape[2] - 1))
+    tuned_splits = kv_splits is None and bf16_tile is not None
     if kv_splits is None:
-        split_rows = q.shape[0]
-        if split_rows <= 0:
-            raise ValueError("num_decode_requests must be positive")
-        kv_splits = _kv_splits_heuristic(
-            split_rows, k_cache.shape[2], logical_indices.shape[1]
-        )
-    if kv_splits < 1 or kv_splits & (kv_splits - 1):
+        # The shared reduction uses tl.arange over the unpadded head dimension.
+        if non_pow2_head_dim:
+            kv_splits = 1
+        elif bf16_tile is not None:
+            kv_splits = bf16_tile["KV_SPLITS"]
+        else:
+            split_rows = q.shape[0]
+            if split_rows <= 0:
+                raise ValueError("num_decode_requests must be positive")
+            kv_splits = _kv_splits_heuristic(
+                split_rows, k_cache.shape[2], logical_indices.shape[1]
+            )
+    elif kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
+    elif kv_splits > 1 and non_pow2_head_dim:
+        raise ValueError("kv_splits > 1 requires a power-of-two head_dim")
     block_n, num_warps, num_stages, waves_per_eu, sub_group = _kernel_config(
         q.shape[0], k_cache.shape[2], kv_splits, group_size
     )
-    tile = None
+    tile = bf16_tile
     if kv_fp8:
         phase = "prefill" if num_decode_requests is None else "decode"
         tile = _tuned_tile("gqa_fp8", phase)
-    # Without an FP8 tile for this arch, FP8 K/V keep `_kernel_config`.
+    coalesce_kv = False
+    # Without a tuned tile for this arch, K/V keep _kernel_config defaults.
     if tile is not None:
         block_n, num_warps = tile["BLOCK_N"], tile["num_warps"]
         num_stages, waves_per_eu = tile["num_stages"], tile["waves_per_eu"]
+        coalesce_kv = tile["COALESCE_KV"] if bf16_tile is not None else False
     num_head_groups = (group_size + sub_group - 1) // sub_group
     block_m = max(16, triton.next_power_of_2(sub_group))
-    if logical_indices.shape[1] == 0:
+    if 0 in (logical_indices.shape[1], *block_table.shape, *k_cache.shape[:2]):
         return out.zero_()
+    # Round each partition to whole tiles and drop trailing empty splits.
+    # The shared MLA reduction handles non-power-of-two split counts via
+    # NUM_SEGMENTS_POW2.
+    if tuned_splits and kv_splits > 1:
+        part_len = triton.cdiv(logical_indices.shape[1], kv_splits * block_n) * block_n
+        kv_splits = triton.cdiv(logical_indices.shape[1], part_len)
+    scan_block = 0
+    if bf16_tile is not None:
+        scan_table = _tuned_tile("gqa_bf16_scan")
+        if scan_table is not None:
+            part_len = (
+                triton.cdiv(logical_indices.shape[1], kv_splits * block_n) * block_n
+            )
+            scan_block = select_leq_config(scan_table, axes=("PART",), PART=part_len)[
+                "SCAN_BLOCK"
+            ]
     target = out
     partial_max = partial_sum = out
     widths = None
@@ -609,7 +670,35 @@ def qsa_sparse_paged_gqa(
         target = torch.empty((*shape, q.shape[2]), device=q.device, dtype=torch.float32)
         widths = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     grid_y = k_cache.shape[2] * num_head_groups
-    _qsa_sparse_paged_gqa_kernel[(q.shape[0], grid_y, kv_splits)](
+    # Flatten page + slot addressing into one token index whenever page stride
+    # is a shared integer multiple of token stride (covers both contiguous
+    # [pages, page, heads, dim] and transposed [pages, heads, page, dim] KV
+    # layouts).
+    page_token_stride = (
+        k_cache.stride(0) // k_cache.stride(1)
+        if k_cache.stride(1) > 0
+        and v_cache.stride(1) > 0
+        and k_cache.stride(0) % k_cache.stride(1) == 0
+        and v_cache.stride(0) % v_cache.stride(1) == 0
+        and k_cache.stride(0) // k_cache.stride(1)
+        == v_cache.stride(0) // v_cache.stride(1)
+        else 0
+    )
+    flat_kv_stride = (
+        page_token_stride
+        if coalesce_kv
+        and not kv_fp8
+        and block_table.dtype in (torch.int32, torch.int64)
+        and page_token_stride >= k_cache.shape[1]
+        and k_cache.shape[0] * page_token_stride < 2**31
+        else 0
+    )
+    grid = (
+        (kv_splits, grid_y, q.shape[0])
+        if coalesce_kv
+        else (q.shape[0], grid_y, kv_splits)
+    )
+    _qsa_sparse_paged_gqa_kernel[grid](
         q,
         k_cache,
         v_cache,
@@ -645,9 +734,12 @@ def qsa_sparse_paged_gqa(
         k_cache.shape[0],
         block_table.shape[0],
         float(scale),
+        block_table.shape[1],
         TOPK=logical_indices.shape[1],
         PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=_table_width_bucket(block_table.shape[1]),
+        PAGE_TABLE_WIDTH=(
+            0 if coalesce_kv else _table_width_bucket(block_table.shape[1])
+        ),
         NUM_KV_HEADS=k_cache.shape[2],
         GROUP_SIZE=group_size,
         HEAD_DIM=q.shape[2],
@@ -657,6 +749,9 @@ def qsa_sparse_paged_gqa(
         KV_SPLITS=kv_splits,
         SUB_GROUP=sub_group if sub_group < group_size else 0,
         KV_FP8=kv_fp8,
+        COALESCE_KV=coalesce_kv,
+        FLAT_KV_STRIDE=flat_kv_stride,
+        SCAN_BLOCK=scan_block,
         num_warps=num_warps,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,
@@ -666,6 +761,9 @@ def qsa_sparse_paged_gqa(
             _mla_decode_fwd_reduce_kernel,
         )
 
+        num_segments_pow2 = (
+            triton.next_power_of_2(kv_splits) if kv_splits & (kv_splits - 1) else 0
+        )
         _mla_decode_fwd_reduce_kernel[(q.shape[0], q.shape[1])](
             out,
             target,
@@ -685,6 +783,7 @@ def qsa_sparse_paged_gqa(
             query_start_len_ptr=None,
             BLOCK_Q=1,
             NUM_SEGMENTS_PER_SEQ=kv_splits,
+            NUM_SEGMENTS_POW2=num_segments_pow2,
             ALL_DECODE=True,
         )
     return out
