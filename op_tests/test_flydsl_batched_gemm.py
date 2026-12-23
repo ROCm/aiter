@@ -949,8 +949,8 @@ def test_single_batch_k2048_fused_quant_and_l2pf_parity():
         xs.view(torch.uint8).unsqueeze(1),
         wq.unsqueeze(0),
         ws.view(torch.uint8).unsqueeze(0),
-    )[:, 0]
-    assertAllclose(ref_fp32, ref_bf16.to(dtypes.fp32), tol_err_ratio=0.01, msg=base)
+    )
+    check_batches(ref_bf16.unsqueeze(1), ref_fp32, base, tile_m=_kernel_tile_m(base))
     ref_q, ref_s = atom_quantize_fp8(ref_bf16)
     assert torch.equal(_run(pf).view(torch.uint16), ref_bf16.view(torch.uint16)), pf
     for kn in (base, pf):
