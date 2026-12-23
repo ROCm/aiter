@@ -33,7 +33,8 @@ from torch import Tensor
 
 from aiter import logger
 from aiter.aot.flydsl.aot_launch import aot_factory
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_num_xcds
+from aiter.jit.utils import chip_info
+from aiter.jit.utils.chip_info import get_gfx, get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .kernels.bmm_a8w8_mxscale_gfx950 import (
@@ -447,7 +448,7 @@ def compile_bmm_a8w8_mxfp8_gfx950(
         w_scale_k,
         x_scale_transposed,
         num_xcds=_order_xcds(_require_config(kernel_name)),
-        cu_num=get_cu_num(),
+        cu_num=chip_info.get_cu_num(),
     )
     placeholder = torch.empty(0, dtype=torch.uint8)
     _launch(
@@ -604,7 +605,7 @@ def run_bmm_a8w8_mxfp8_gfx950(
             *scale_args,
             fuse_quant_out=fuse,
             num_xcds=_order_xcds(cfg, XQ.device),
-            cu_num=get_cu_num(),
+            cu_num=chip_info.get_cu_num(),
         ),
         preload,
     )
@@ -616,7 +617,7 @@ def _persist_tiles(cfg, b: int, m: int, n: int) -> int:
     its grid is not whole: batch 1 and one workgroup per CU, each with the same
     number of tiles."""
     tiles = ceildiv(m, cfg["tile_m"]) * (n // cfg["tile_n"]) * b
-    cus = get_cu_num()
+    cus = chip_info.get_cu_num()
     if b != 1 or tiles % cus:
         return 0
     return tiles // cus
