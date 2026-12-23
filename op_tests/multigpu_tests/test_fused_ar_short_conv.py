@@ -296,10 +296,11 @@ def checkDenormals(ca, tp, rank):
 
 def checkBounds(ca, tp, rank, mix):
     """Rows and track copies on slots outside 1..slots-1: slot 0 (the padding
-    slot), -1, slots and slots + 1. conv_state is a view of a buffer with one
-    guard slot before it and two after it, which the kernel must leave as they
-    were ("bounds err"); out and the state must match the reference, which
-    reads zeros for such rows and writes none of those slots."""
+    slot), -1, slots, slots + 1, and the extreme int64 values. conv_state is a
+    view of a buffer with one guard slot before it and two after it, which the
+    kernel must leave as they were ("bounds err"); out and the state must match
+    the reference, which reads zeros for such rows and writes none of those
+    slots."""
     ops, xs = makeCase(tp, rank, 13, 33, 4608, mix, False, True)
     state = ops["conv_state"]
     slots = state.shape[0]
@@ -312,6 +313,11 @@ def checkBounds(ca, tp, rank, mix):
     idx, track = ops["conv_state_indices"], ops["track_indices"]
     idx[0], idx[2], idx[4] = slots, slots + 1, -1
     track[6], track[9], track[12], track[18] = 0, -1, slots, slots + 1
+    # extreme int64 indices (rows 5, 7 have state; rows 21, 24 have track copies
+    # and state): the kernel must not form slot * stride from them
+    big, small = torch.iinfo(torch.int64).max, torch.iinfo(torch.int64).min
+    idx[5], idx[7] = big, small
+    track[21], track[24] = big, small
     ref_out, ref_state = reference(ops, sumFp32(xs))
     out = runFused(ca, ops, registered=False)
     torch.cuda.synchronize()

@@ -144,9 +144,11 @@ struct ShortConvEpilogue
         const int col      = e - row * a.dim;
         const int64_t slot = a.state_indices[row];
         // a row without state, or on a slot outside 1..state_slots - 1 (slot 0
-        // is the padding slot), reads zeros and writes no state
+        // is the padding slot), reads zeros and writes no state; the pointer
+        // below forms from slot 0 for such a row (never read or written
+        // without `has`), so an extreme int64 index never reaches the multiply
         const bool has = a.has_state[row] != 0 && slot > 0 && slot < a.state_slots;
-        ST* s          = reinterpret_cast<ST*>(a.conv_state) + slot * a.state_stride0 + col;
+        ST* s = reinterpret_cast<ST*>(a.conv_state) + (has ? slot : 0) * a.state_stride0 + col;
         const R zero   = {};
         const R old0   = has ? *reinterpret_cast<const R*>(s) : zero;
         const R old1   = has ? *reinterpret_cast<const R*>(s + a.state_stride1) : zero;
