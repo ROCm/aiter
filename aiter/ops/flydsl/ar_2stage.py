@@ -16,6 +16,7 @@ class FlyAR2Stage:
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
 
         self.group = group
+        self.data_mem = data_mem
         self.rank = int(rank)
         self.device = device
         self.max_numel = int(max_numel)

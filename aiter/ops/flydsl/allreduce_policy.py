@@ -2403,4 +2403,12 @@ def fused_attn_res_prefill_config(
             if int(nvb) <= int(entry["max_nvb"]):
                 out.update({k: v for k, v in entry.items() if k != "max_nvb"})
                 break
+    # light sync is correct only on the uncached data heap: refuse the pair here, where a JSON edit would land
+    for knobs in [out.get("knobs")] + [e.get("knobs") for e in by_nvb]:
+        light = [k for k in ("lsync", "cpq_l") if int((knobs or {}).get(k, 0))]
+        if light and out.get("data_mem") != "uncached":
+            raise ValueError(
+                f"prefill_config for hidden={hidden}: knobs {light} need data_mem 'uncached', "
+                f"got {out.get('data_mem')!r}"
+            )
     return out

@@ -12,6 +12,21 @@ from aiter.ops.flydsl.kernels.comm.two_stage_allreduce_attn_res_prefill import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
+#: Knobs that drop the system-scope release / acquire around the flags: correct only when the data heap is uncached
+#: (its stores bypass L2); on finegrained memory the peers read stale data (wrong output, 5 of 5 calls at 1024-4000
+#: tokens in review).
+LIGHT_SYNC_KNOBS = ("lsync", "cpq_l")
+
+
+def check_light_sync(knobs, data_mem, *, owner):
+    """Raise if *knobs* turn on light sync on a data heap that is not uncached."""
+    on = [k for k in LIGHT_SYNC_KNOBS if int((knobs or {}).get(k, 0))]
+    if on and data_mem != "uncached":
+        raise ValueError(
+            f"{owner}: knobs {on} drop the system release / acquire around the flags, which is correct only "
+            f"on the uncached data heap, got data_mem={data_mem!r}; use data_mem 'uncached' or turn them off"
+        )
+
 
 class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
     """Fused prefill all-reduce + AttnRes read on the exact two-stage transport.
@@ -59,6 +74,7 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         """(key, launch builder state) of one launch: one build per (H, nvb, launch); the token count M is a
         launch argument, so a new prompt length does not build again (the kernel reads only base addresses and
         the strides passed in)."""
+        check_light_sync(kn, self.data_mem, owner="FlyQuickAllReduceAttnResPrefill")
         slots = self.__dict__.setdefault("_gslot", {})
         if int(nwg) not in slots:
             if len(slots) >= 64:

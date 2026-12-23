@@ -451,6 +451,44 @@ def _worker(rank, world, init_method, hidden=H):
                         e_out <= TOL and exact,
                     )
                 )
+    # Light sync (lsync, cpq_l) is correct only on the uncached data heap: a policy entry or a launch that pairs it
+    # with finegrained memory is refused instead of corrupting the output.
+    import copy
+
+    import aiter.ops.flydsl.allreduce_policy as policy_mod
+    from aiter.ops.flydsl.fused_ar_attn_res_prefill import check_light_sync
+
+    table = policy_mod._attn_res_table()
+    cell_key = None
+    if ca._fly_attn_res is not None:
+        c = ca._fly_attn_res._cell
+        cell_key = (c["arch"], c["link"], c["world_size"], H)
+    refused = []
+    if cell_key in table and table[cell_key].get("prefill_config"):
+        orig = table[cell_key]["prefill_config"]
+        bad = copy.deepcopy(orig)
+        bad["data_mem"] = "finegrained"
+        table[cell_key]["prefill_config"] = bad
+        try:
+            policy_mod.fused_attn_res_prefill_config(hidden=H, **ca._fly_attn_res._cell)
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+        finally:
+            table[cell_key]["prefill_config"] = orig
+    try:
+        check_light_sync({"lsync": 2}, "finegrained", owner="test")
+        refused.append(False)
+    except ValueError:
+        refused.append(True)
+    rows.append(
+        (
+            "light sync on finegrained data memory refused (policy and launch)",
+            0.0,
+            True,
+            len(refused) == 2 and all(refused),
+        )
+    )
     # A prefill grid that cannot be resident (every workgroup waits for all others at the grid barrier) is
     # refused before its first launch instead of hanging: nwg 640 at nvb 3 on gfx950 (512 fit).
     if pf is not None:
