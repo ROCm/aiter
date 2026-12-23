@@ -395,9 +395,7 @@ def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
     if arch != "gfx950":
         pytest.skip(f"needs a gfx950 GPU as device 0, found {arch}")
     # The row takes the CU count the runtime looks rows up with.
-    Path(env["AITER_CONFIG_GEMM_BF16"]).write_text(
-        _HGEMM_CSV.format(cu_num=cu_num)
-    )
+    Path(env["AITER_CONFIG_GEMM_BF16"]).write_text(_HGEMM_CSV.format(cu_num=cu_num))
     # GPU_ARCHS picks the arch the replay builds for. An inference process has
     # none, so the run-only child detects its arch as inference does.
     aot = ["-m", "aiter.aot.flydsl.gemm", "--csv", env["AITER_CONFIG_GEMM_BF16"]]
