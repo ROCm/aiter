@@ -23,7 +23,6 @@ from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .kernels.qsa.sparse_decode_attn import (
     HEAD_DIM,
-    LOG2E,
     SPLIT_TOKEN_ALIGN,
     build_sparse_decode_attn,
 )
@@ -32,6 +31,7 @@ from .kernels.qsa.sparse_decode_attn_fp8 import (
 )
 from .kernels.qsa.sparse_decode_attn_fp8 import (
     build_sparse_decode_attn_fp8,
+    fp8_softmax_factors,
     max_tokens_per_split,
 )
 from .kernels.qsa.sparse_decode_reduce import build_sparse_decode_reduce
@@ -204,12 +204,9 @@ def flydsl_qsa_sparse_decode(
         cap = max_tokens_per_split(group_size, get_lds_capacity_bytes("gfx950"))
         if tokens_per_split > cap:
             tokens_per_split, num_splits = cap, -(-topk // cap)
-    # The fp8 kernel keeps its running maxima in the unscaled sign-normalized
-    # logit domain (a negative scale tracks the extremum of sign(scale) * QK),
-    # so the reduce applies |scale * log2(e)| to its split differences; the
-    # bf16 kernel's maxima are already scaled (QK * scale * log2(e)), so its
-    # differences need none.
-    reduce_m_scale = abs(float(softmax_scale) * LOG2E) if kv_fp8 else 1.0
+    # Convert the same differences as the fp8 kernel. BF16 maxima are
+    # already in scaled log2 units.
+    reduce_m_scale = fp8_softmax_factors(float(softmax_scale))[1] if kv_fp8 else 1.0
     single_split = num_splits == 1
     partial_rows = rows * num_q_heads * num_splits
     allocate_partials = workspace is None

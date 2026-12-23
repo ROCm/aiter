@@ -8,10 +8,10 @@ stays bf16, K and V are converted fp8->bf16 (exact) in registers, QK and PV
 both run on ``mfma_f32_16x16x32_bf16`` with fp32 accumulation, and P is carried
 as two bf16 terms (``hi = bf16(p)`` and ``lo = bf16(p - hi)``) accumulated in
 the same fp32 PV accumulator. Every running max (tile, wave, split, and the
-reduce kernel's split merge of these partials) stays in the unscaled,
-sign-normalized logit domain: the max subtraction is exact and only the
-difference is multiplied by ``softmax_scale * log2(e)``, so a large common QK
-offset cannot quantize a small logit difference. Each wave processes a
+reduce kernel's split merge of these partials) tracks sign-normalized QK,
+shifted by a power of two for tiny scales. Only the difference is converted
+to log2 units, so a large common QK offset cannot quantize a small logit
+difference. Each wave processes a
 32-token tile: two 16-row QK MFMAs (tokens permuted so each lane owns 8
 consecutive tokens and the QK output is already the PV B fragment) and two
 32-deep PV MFMAs (the P hi and residual terms) per 16 output dimensions. K/V
@@ -73,6 +73,16 @@ def max_tokens_per_split(group_size: int, lds_bytes: int) -> int:
     return (lds_bytes - fixed) // 4 // SPLIT_TOKEN_ALIGN * SPLIT_TOKEN_ALIGN
 
 
+def fp8_softmax_factors(scale: float) -> tuple[float, float]:
+    """Multipliers for QK and for differences of the resulting maxima."""
+    # Opposite finite QK can overflow on subtraction. Shift tiny scales
+    # by 23 bits so even the smallest fp32 subnormal becomes normal.
+    # For |scale| >= 2^-120 any overflowing gap exceeds 255 after scaling,
+    # and its exponential already rounds to zero.
+    factor = 2.0**-23 if abs(scale) < 2.0**-120 else 1.0
+    return (-factor if scale < 0 else factor), abs(scale * LOG2E) / factor
+
+
 def _mem_barrier():
     # Pin LDS loads ahead of the async copies; without a barrier LLVM sinks
     # each slot load next to its DMA and serializes the whole gather stream.
@@ -122,13 +132,8 @@ def build_sparse_decode_attn_fp8(
 
     _load_row_req = _load_i64_as_i32 if row_req_i64 else _load_i32
     _load_seq_len = _load_i64_as_i32 if seq_lens_i64 else _load_i32
-    scale_log2e = float(softmax_scale) * LOG2E
-    # The softmax runs in the unscaled logit domain; the public entry allows
-    # any sign, so fold sign(softmax_scale) into the tracked max (u = +-QK,
-    # exact) and keep |scale| * log2(e) for the exponent. A zero scale leaves
-    # every valid probability at exp2(0) = 1.
-    scale_abs = fx.Float32(abs(scale_log2e))
-    negate_scale = scale_log2e < 0.0
+    qk_factor, exponent_factor = fp8_softmax_factors(float(softmax_scale))
+    scale_abs = fx.Float32(exponent_factor)
     fp8_unit_scale = fx.Float32(1.0)
 
     def _fp8x8_to_bf16(raw):
@@ -471,21 +476,23 @@ def build_sparse_decode_attn_fp8(
                     )
                 )
 
-            # ---- Mask + online softmax in the unscaled logit domain ----
-            # The running max is kept on the sign-normalized QK (u = +-QK,
-            # exact), so subtracting a nearby logit is exact (Sterbenz) and
+            # ---- Mask + online softmax ----
+            # Keep the max on sign-normalized QK (with an optional power
+            # of two), so subtracting a nearby logit is exact (Sterbenz) and
             # only the difference is scaled. Multiplying each QK by
             # scale * log2(e) first would quantify a small difference against
             # the large common offset (122880/16*log2e = 11080 has a 2^-10
             # ulp, turning a 1/256 logit gap into 5 ulps).
             valid_lo = [slots_lo[v] >= 0 for v in range_constexpr(4)]
             valid_hi = [slots_hi[v] >= 0 for v in range_constexpr(4)]
-            if const_expr(negate_scale):
+            if const_expr(qk_factor != 1.0):
                 u_lo = [
-                    fx.Float32(acc0[v]) * fx.Float32(-1.0) for v in range_constexpr(4)
+                    fx.Float32(acc0[v]) * fx.Float32(qk_factor)
+                    for v in range_constexpr(4)
                 ]
                 u_hi = [
-                    fx.Float32(acc1[v]) * fx.Float32(-1.0) for v in range_constexpr(4)
+                    fx.Float32(acc1[v]) * fx.Float32(qk_factor)
+                    for v in range_constexpr(4)
                 ]
             else:
                 u_lo = [fx.Float32(acc0[v]) for v in range_constexpr(4)]

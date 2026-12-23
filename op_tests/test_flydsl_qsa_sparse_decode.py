@@ -28,6 +28,7 @@ Run:
 
 import argparse
 import itertools
+import math
 import sys
 
 import pandas as pd
@@ -383,6 +384,24 @@ def probe_inputs(num_tokens):
     indices = torch.arange(num_tokens, dtype=dtypes.i32)[None]
     seq_lens = torch.full((1,), num_tokens, dtype=dtypes.i32)
     return q, k, v, req_to_token, row_req, indices, seq_lens
+
+
+@pytest.mark.parametrize("scale", [2.0**-126, -(2.0**-126), 2.0**-129, 0.0])
+def test_fp8_probe_opposite_logits(scale):
+    # Both QK values are finite (+/-1.86e38), but their difference overflows.
+    inputs = probe_inputs(257)
+    q, k, v, _, _, indices, _ = inputs
+    q[0, 0, 0] = (-1.25 if scale < 0 else 1.25) * 2**118
+    k[0, 0, 0], k[1, 0, 0] = 448.0, -448.0
+    v[1, 0, 0] = 448.0
+    # Compute the two-token softmax in double even for subnormal scales.
+    expected = 448.0 / (1.0 + math.exp(2 * 448.0 * (1.25 * 2**118) * abs(scale)))
+    # Same tile, another wave, another round, then a separate split.
+    for j in (1, 32, 128, 256):
+        indices.fill_(-1)
+        indices[0, 0], indices[0, j] = 0, 1
+        out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=2)
+        assert abs(out[0, 0, 0].item() - expected) <= ATOL + RTOL * expected
 
 
 def test_fp8_probe_small_query_component():

@@ -10,8 +10,8 @@ K/V attention, so no split output is rounded before the merge. One CTA merges
 one (row, query head); lane ``l`` owns output dims ``4l..4l+3``. The merge
 weight is ``exp2((m_split - m_max) * m_scale)``, where ``m_scale`` turns a
 ``part_m`` difference into log2 units: the fp8 kernel keeps ``part_m`` in the
-unscaled, sign-normalized logit domain (``m_scale = |softmax_scale * log2(e)|``,
-so a large common QK offset never quantizes a small split difference); the bf16
+sign-normalized QK domain (shifted by a power of two for tiny scales,
+with the inverse shift in ``m_scale``). The bf16
 kernel keeps its maxima in the scaled log2 domain (``m_scale = 1``). The split
 count and ``m_scale`` are compile-time constants, so every partial load and the
 scale are issued up front instead of one dependent load per loop trip.
