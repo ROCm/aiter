@@ -1224,6 +1224,7 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
+    "plan_tokens",
 )
 
 
@@ -1250,7 +1251,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
 # (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
-_EP4_FUSED_DIGEST = "67ec35b0aba1cfb3e4a3c974a4956ad1ed74bbc23fe806ec0696263d1c1bd614"
+_EP4_FUSED_DIGEST = "6b1c680090870acfadcb76643b18054299ca2bf12153ef8a52c2f441fb06fb47"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -1308,7 +1309,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "45d13fc0736c6b2f44731d2f3ae18c233036754b5aea1647896ba89c183f8180"
+    "14b81126f99a7eca934f08ebfb9f7550a654cb2b4823c79c41c0207e9ffe32f8"
 )
 
 
@@ -1327,7 +1328,7 @@ def test_v41ep8_fused_configs_unchanged():
 # The EP4 / EP8 MiniMax-M3.1 fused configs (_tune_m31_ep4_small / _tune_m31_ep8_small, with the per-bucket tables
 # _M31_A8W4_SMALL_KNOBS and, EP8 A4W4, _M31_EP8_A4W4_SMALL_KNOBS), both quants, every small-input bucket at MTPR 256
 # and 512. On a mismatch the assertion shows the current table.
-_M31_FUSED_DIGEST = "e91d2df87eb05c789764ebbea8534de948bdbf03acbbf00ee49249ee62fc764e"
+_M31_FUSED_DIGEST = "9bd031e51de8331bf9a0ea94ebc0f3ff425856c7c0f490b5e84a3a9edda3ee3a"
 
 
 def test_m31_fused_configs_unchanged():
@@ -1747,7 +1748,7 @@ def test_ep2_routes_keep_their_own_payload():
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "d44233e0d52e7d976be54f50615e87aaaebfd5d4562da0de9366016e53163628"
+_EP2_FUSED_DIGEST = "423238167b9dc4aa00ac384acc75df354747c583be36f60669f2d2e131f55bbe"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -2270,15 +2271,15 @@ _DIGEST_LARGE_MTPRS = {
     "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "e4b619abc8a25e6e8fdc2a7ed6ce17bc14842c89036a372f595d391b3e8e9712",
-    "v41_flash_ep8": "d9036ab1d685d5938cdfdf058288507670e8aaaf3e33ddb68d652e7bb5667790",
-    "v41_flash_ep4": "ad6122e6772709693f125a4c1fa3f8ba887f5d0b722303d7e9bb4dd9349183d5",
-    "v41_flash_ep2": "4667a486e0b68acd71604dfa78acd8dc4996a2c7f63af55a15c0e251d55b4d97",
-    "r1_v3_ep8": "7a7ea7bb69be2fb607b2425ccf7c1f769e09e0d1f7aa54074c23478fef708ab7",
-    "kimi_k3_ep8": "45795188c91d155eebda9e940b366609f24e057f8adeaecdf9bd400e9e2648ec",
+    "v4_pro_ep8": "2954446fc96c0733332020bca2985bec111f014732c750aaa39fa1407cdb6a5c",
+    "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
+    "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
+    "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
+    "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
+    "kimi_k3_ep8": "af86d264ad8dc04a31d7d697ec2545f1aaa84c83a4804fa378b1948be077eec2",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "766371f7b06c7e8cc288328bde06cb1835164a9e00909883f33d807e993bd2c3",
+    "kimi_k3_ep8": "a752d62a2ae2e467d252fccfd2449fb6e2a53731523c60cee7e038a4c89ebeca",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
@@ -2335,8 +2336,8 @@ def test_r1_v3_large_m_configs(quant):
 
 # Muse Spark's large-input A4W4 configs at every capacity and bucket.
 _MUSE_SPARK_FUSED_DIGESTS = {
-    8: "5e6fdf8470dc4b8d762d39d7ec68145a27786af8b25c848089953c5e01d9afc3",
-    4: "172523d41e9ca4866f8bddf3b9e6817ec7186b24ee825be8b1f77ac9588a9256",
+    8: "1836a28b4a69754a9964050fd784ed019dea76b16c254a13035008eaf1cad94f",
+    4: "7386a15a85998088c7471ada1e44168c1fb9656da4438e462d615800f0f4bb78",
 }
 
 
@@ -2401,7 +2402,7 @@ def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
             table[(mtpr, bucket)] = _knob_table(config)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert (
-        digest == "e37d54883a29664f1ec9cbc7daa88e687e28e8a71cea80bdcb98d7a031972652"
+        digest == "6c385e5661d893e71f4a2ce08c78c03d956b6bc3619485729bff537f0bb24912"
     ), table
 
 
