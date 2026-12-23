@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Decide whether to accept a review request, and tell the requester what to expect.
 
-The box runs one review at a time and each takes the better part of an hour, so requests queue.
-A queued GitHub job is cancelled after 24 h, and the notifier lives inside the job that never
-ran -- so a request accepted into a queue deeper than the day can simply vanish, in silence,
-from the point of view of the person who asked.
+The box runs one review per registered runner agent and each takes the better part of an hour,
+so requests queue. A queued GitHub job is cancelled after 24 h, and the notifier lives inside the
+job that never ran -- so a request accepted into a queue deeper than the day can simply vanish,
+in silence, from the point of view of the person who asked.
 
 The fix is not to detect that afterwards but to stop accepting work that cannot be done: this
 runs in the gate, on the hosted runner, before anything reaches the box. It answers the
@@ -36,6 +36,7 @@ RECENT_REVIEWS = 8            # the estimate is the median of what the box actua
 MAX_WAIT_HOURS = 8           # refuse beyond this rather than accept it; see below
 NO_RUNNER_MINUTES = 30       # nothing moving for this long, with work waiting, means nobody is taking it
 RECHECK_SECONDS = 60         # before calling a box dead, see whether it was simply between reviews
+LANES = 1                    # reviews the box serves at once, one per registered runner agent
 
 # The limit is a wait, not a queue length, because the constraint it answers is a wait: GitHub
 # cancels a job that has been queued for 24 h, silently. Eight hours leaves room for the estimate
@@ -99,11 +100,15 @@ def decide(running, waiting, arriving, cfg):
     Verdicts: 'idle' (start now), 'queued' (start in eta), 'too-deep' (refuse), 'no-runner'.
     A request still queued at its own gate counts toward the queue but never toward the
     no-runner verdict: a starved hosted runner is not a dead box.
+
+    The box serves cfg['lanes'] reviews at once, so the wait is the queue priced in rounds of
+    lanes -- a pool of four starts the third in line when ONE lane frees, not after three
+    reviews.
     """
     ahead = running + len(waiting) + arriving
     if running == 0 and waiting and max(waiting) >= cfg["no_runner_minutes"]:
         return "no-runner", ahead, int(max(waiting))
-    eta = ahead * cfg["avg_minutes"]
+    eta = math.ceil(ahead / cfg["lanes"]) * cfg["avg_minutes"]
     if eta >= cfg["max_wait_minutes"]:
         return "too-deep", ahead, eta
     if ahead == 0:
@@ -115,7 +120,12 @@ def _hours(minutes):
     return "%.0f min" % minutes if minutes < 90 else "%.1f h" % (minutes / 60.0)
 
 
-def message(verdict, ahead, eta, owner):
+def _pace(lanes):
+    """How the box serves reviews, for the message; one lane keeps today's wording."""
+    return "one PR at a time" if lanes <= 1 else "up to %d PRs at a time" % lanes
+
+
+def message(verdict, ahead, eta, owner, lanes=1):
     if verdict == "no-runner":
         return (
             "⚠️ **aiter-bot** — %d review(s) have been waiting %s and none has "
@@ -128,14 +138,14 @@ def message(verdict, ahead, eta, owner):
             % (ahead, _hours(eta), owner))
     if verdict == "too-deep":
         return (
-            "**aiter-bot** — the box reviews one PR at a time and is **%d deep** right now "
+            "**aiter-bot** — the box reviews %s and is **%d deep** right now "
             "(roughly %s of work ahead).\n\n"
             "This request was **not queued**: a job that waits more than 24 h is cancelled "
             "silently, so saying no now is better than losing it later.\n\n"
             "Re-comment `@aiter-bot review` once the queue is shorter."
-            % (ahead, _hours(eta)))
+            % (_pace(lanes), ahead, _hours(eta)))
     return ("**aiter-bot** — queued behind %d review(s); expect to start in about %s. "
-            "The box reviews one PR at a time." % (ahead, _hours(eta)))
+            "The box reviews %s." % (ahead, _hours(eta), _pace(lanes)))
 
 
 def run(api, env, now=None, sleep=time.sleep):
@@ -177,7 +187,8 @@ def run(api, env, now=None, sleep=time.sleep):
                   % (typical, len(done)))
         cfg = {"avg_minutes": tunable(env, "AVG_REVIEW_MINUTES", typical),
                "max_wait_minutes": tunable(env, "MAX_WAIT_HOURS", MAX_WAIT_HOURS) * 60,
-               "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES)}
+               "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES),
+               "lanes": tunable(env, "AITER_REVIEW_LANES", LANES)}
         running, waiting, arriving = survey(api, repo, own, now)
         verdict, ahead, eta = decide(running, waiting, arriving, cfg)
 
@@ -199,7 +210,7 @@ def run(api, env, now=None, sleep=time.sleep):
             return finish(True, verdict)    # starts at once; a comment would be noise
 
         owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
-        status = api.comment(repo, env["PR"], message(verdict, ahead, eta, owner))
+        status = api.comment(repo, env["PR"], message(verdict, ahead, eta, owner, cfg["lanes"]))
         if not 200 <= status < 300:
             print("::warning::could not post the queue notice: %s" % status)
         return finish(verdict == "queued", verdict)

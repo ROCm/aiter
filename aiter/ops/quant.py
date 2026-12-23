@@ -14,7 +14,7 @@ from torch import Tensor
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import get_cu_num, get_gfx
+from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from ..plugin import route as _route
 from ..utility import dtypes, fp4_utils
 from ..utility import mx_types as _mx_types
@@ -40,16 +40,251 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-@compile_ops("module_smoothquant")
+# Row lengths the HIP smooth quant kernel serves. Outside them it aborts the
+# process (longer rows) or writes wrong values and past the end of the output
+# (row length not a multiple of 4), so the interfaces refuse first.
+_SMOOTHQUANT_MAX_COLS = 8192
+
+# GPUs whose kernel converts to fp8: the ones with the fp8 conversion
+# instruction (fp32_to_fp8_scaled_x2 in csrc/include/aiter_opus_plus.h). On any
+# other GPU that conversion is a stub and the kernel writes zeros.
+_SMOOTHQUANT_FP8_ARCHS = frozenset(
+    ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250", "gfx1250-strict")
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _smoothquant_fp8_served() -> bool:
+    """Whether the smoothquant interfaces take an fp8 ``out`` on this GPU: its
+    kernel converts to fp8 and aiter has an fp8 dtype for it (where it has
+    none, dtypes.fp8 is uint8, which the kernel takes for fp4)."""
+    return dtypes.fp8 != torch.uint8 and get_gfx_runtime() in _SMOOTHQUANT_FP8_ARCHS
+
+
+def _smoothquant_operands(
+    name: str,
+    out: Tensor,
+    input: Tensor,
+    x_scale: Tensor,
+    y_scale: Tensor,
+    topk_ids: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Check the arguments of a smoothquant interface and return ``input`` as
+    [tokens, n], the rows of ``out`` to write as [rows, n] (rows is tokens,
+    times topk when ``topk_ids`` is given) and a dense ``x_scale``; None when
+    there is no row to quantize. Like the CK kernels these interfaces
+    replaced, ``input`` is taken as ``numel / n`` rows whatever its shape, and
+    ``out`` and ``y_scale`` may be larger than what is written:
+    smoothquant_fwd writes the first n elements of each row of ``out`` (its
+    last dim, at least n wide), moe_smoothquant_fwd takes ``out`` as flat rows
+    of n. The kernel walks ``x_scale`` and ``y_scale`` as dense memory and
+    ``input`` as dense rows a multiple of n apart (fewer than 2^31 rows from
+    the first to the last), so any other input or x_scale layout is copied
+    and a strided y_scale is refused. It runs on the GPU of ``input`` and
+    takes every argument as memory of that GPU, and with ``topk_ids`` it
+    reads expert e's scales at ``e * n``: an argument on another device and
+    an ``x_scale`` that is not [experts, n] (or [experts, 1, n]) are refused.
+    It counts its rows in 32 bits: 2^31 rows or more are refused."""
+    # The HIP kernel aborts the process on any other input / out dtype (or
+    # takes a uint8 out for fp4), so refuse here.
+    if input.dtype not in (dtypes.fp16, dtypes.bf16):
+        raise RuntimeError(
+            f"{name}: only fp16 and bf16 input is supported, got {input.dtype}"
+        )
+    # fp8 only where the kernel converts to it (see _smoothquant_fp8_served).
+    if out.dtype != dtypes.i8 and not (
+        out.dtype == dtypes.fp8 and _smoothquant_fp8_served()
+    ):
+        fp8 = f" and fp8 ({dtypes.fp8})" if _smoothquant_fp8_served() else ""
+        raise RuntimeError(
+            f"{name}: only int8{fp8} out is supported on {get_gfx_runtime()}, "
+            f"got {out.dtype}"
+        )
+    # The kernel reads and writes these as fp32 / int32 whatever their dtype.
+    for arg, t, dtype in (
+        ("x_scale", x_scale, dtypes.fp32),
+        ("y_scale", y_scale, dtypes.fp32),
+        ("topk_ids", topk_ids, dtypes.i32),
+    ):
+        if t is not None and t.dtype != dtype:
+            raise RuntimeError(f"{name}: {arg} must be {dtype}, got {t.dtype}")
+    # The kernel gets every argument as a pointer on the GPU of input.
+    device = input.get_device()
+    if (
+        device < 0
+        or out.get_device() != device
+        or x_scale.get_device() != device
+        or y_scale.get_device() != device
+        or (topk_ids is not None and topk_ids.get_device() != device)
+    ):
+        others = (
+            ("out", out),
+            ("x_scale", x_scale),
+            ("y_scale", y_scale),
+            ("topk_ids", topk_ids),
+        )
+        got = ", ".join(f"{arg} on {t.device}" for arg, t in others if t is not None)
+        raise RuntimeError(
+            f"{name}: input must be on a GPU and every other argument on the "
+            f"same GPU, got input on {input.device}, {got}"
+        )
+    n = input.shape[-1]
+    if n > _SMOOTHQUANT_MAX_COLS or n % 4 != 0:
+        raise ValueError(
+            f"{name}: unsupported row length {n}: the last dim of input must be "
+            f"a multiple of 4 and at most {_SMOOTHQUANT_MAX_COLS}"
+        )
+    if input.numel() == 0:
+        return None
+    tokens = input.numel() // n
+    rows = tokens
+    if topk_ids is not None:
+        if topk_ids.dim() != 2 or topk_ids.shape[0] != tokens:
+            raise ValueError(
+                f"{name}: topk_ids must be [{tokens}, topk], "
+                f"got {tuple(topk_ids.shape)}"
+            )
+        rows = topk_ids.numel()
+        if rows == 0:
+            return None
+    # The kernel counts its rows in 32 bits.
+    if rows >= 2**31:
+        raise ValueError(
+            f"{name}: at most 2^31 - 1 rows are quantized in a call, got {rows}"
+        )
+    # Rows of out: flat rows of n for moe (and for a 1D out), else the first n
+    # elements of each last-dim row. Their elements must be adjacent and the
+    # rows at least n apart (the rows of an expanded out share their memory).
+    out_rows = None
+    if out.dim() == 2 and out.shape[1] == n:
+        row_stride, stride = out.stride()
+        if stride == 1 and (row_stride >= n or rows == 1):
+            out_rows = out
+    elif out.dim() > 0:
+        width = n if topk_ids is not None or out.dim() < 2 else out.shape[-1]
+        if width >= n and out.stride(-1) == 1:
+            try:
+                out_rows = out.view(-1, width)
+            except RuntimeError:
+                pass
+            if out_rows is not None:
+                if out_rows.stride(0) < n and rows > 1:
+                    out_rows = None
+                elif width != n:
+                    out_rows = out_rows[:, :n]
+    if out_rows is None or out_rows.shape[0] < rows:
+        raise ValueError(
+            f"{name}: out must hold {rows} rows of {n} elements, got shape "
+            f"{tuple(out.shape)} with stride {tuple(out.stride())}"
+        )
+    if out_rows.shape[0] != rows:
+        out_rows = out_rows[:rows]
+    if y_scale.numel() < rows:
+        raise ValueError(
+            f"{name}: y_scale must hold {rows} elements, got {y_scale.numel()}"
+        )
+    if not y_scale.is_contiguous():
+        raise ValueError(
+            f"{name}: y_scale must be contiguous, got stride "
+            f"{tuple(y_scale.stride())}"
+        )
+    if x_scale.numel() < n:
+        raise ValueError(
+            f"{name}: x_scale must hold {n} elements, got {x_scale.numel()}"
+        )
+    # Expert e's scales are read at e * n: the first dim of x_scale is the
+    # experts, each with n adjacent elements.
+    if topk_ids is not None and (
+        x_scale.shape[-1] != n
+        or x_scale.dim() != 2
+        and (x_scale.dim() < 2 or x_scale.numel() != x_scale.shape[0] * n)
+    ):
+        raise ValueError(
+            f"{name}: x_scale must be [experts, {n}] or [experts, 1, {n}], got "
+            f"{tuple(x_scale.shape)}"
+        )
+    # The kernel takes dense rows a multiple of n apart and counts the rows
+    # between them in 32 bits; anything else is copied.
+    if not input.is_contiguous() and not (
+        input.dim() == 2
+        and input.stride(1) == 1
+        and input.stride(0) % n == 0
+        and input.stride(0) // n * tokens < 2**31
+    ):
+        input = input.contiguous()
+    if input.dim() != 2:
+        input = input.reshape(tokens, n)
+    if not x_scale.is_contiguous():
+        x_scale = x_scale.contiguous()
+    return input, out_rows, x_scale
+
+
+def _smoothquant_launch(out: Tensor, input: Tensor, *args) -> None:
+    """Run the HIP kernel on the device of ``input``: the kernel is launched
+    on the current stream of the current device, so that device is made
+    current when it is not."""
+    device = input.get_device()
+    if device == torch.cuda.current_device():
+        smooth_per_token_scaled_quant(out, input, *args)
+    else:
+        with torch.cuda.device(device):
+            smooth_per_token_scaled_quant(out, input, *args)
+
+
 def smoothquant_fwd(
     out: Tensor, input: Tensor, x_scale: Tensor, y_scale: Tensor
-) -> None: ...
+) -> None:
+    """Per-token smooth quant of ``input`` ([m, n], fp16 / bf16) into ``out``:
+    ``input * x_scale`` ([n], fp32) quantized with one fp32 scale per row,
+    written to ``y_scale`` ([m]). ``out`` is int8 or fp8 and may have padded
+    rows. Served by the HIP kernel of ``smooth_per_token_scaled_quant``, which
+    takes fewer than 2^31 rows a call."""
+    operands = _smoothquant_operands("smoothquant_fwd", out, input, x_scale, y_scale)
+    if operands is None:
+        return
+    rows_in, rows_out, x_scale = operands
+    _smoothquant_launch(rows_out, rows_in, y_scale, x_scale)
 
 
-@compile_ops("module_smoothquant")
 def moe_smoothquant_fwd(
     out: Tensor, input: Tensor, x_scale: Tensor, topk_ids: Tensor, y_scale: Tensor
-) -> None: ...
+) -> None:
+    """Per-token smooth quant of ``input`` ([tokens, n], fp16 / bf16) once per
+    expert slot: row ``k * tokens + t`` of ``out`` ([topk * tokens, n], int8 or
+    fp8) is ``input[t] * x_scale[topk_ids[t, k]]`` quantized (``x_scale``
+    [experts, n], fp32), with its fp32 scale in ``y_scale``. Served by the HIP
+    kernel of ``smooth_per_token_scaled_quant``, which spreads the output rows
+    over the GPU (fewer than 2^31 of them a call);
+    ``moe_smooth_per_token_scaled_quant_v1`` writes the same bytes but walks
+    the slots of a token one after the other.
+
+    An id in ``topk_ids`` ([tokens, topk], int32) is a row of ``x_scale`` and
+    must be below its row count; a negative id skips its output row and
+    scale. The ids are not checked (that would wait for the GPU on every
+    call): any other id makes the kernel read past ``x_scale``."""
+    operands = _smoothquant_operands(
+        "moe_smoothquant_fwd", out, input, x_scale, y_scale, topk_ids
+    )
+    if operands is None:
+        return
+    rows_in, rows_out, x_scale = operands
+    tokens, n = rows_in.shape
+    topk = topk_ids.shape[1]
+    if not rows_out.is_contiguous():
+        raise ValueError(
+            f"moe_smoothquant_fwd: out must be contiguous, got stride "
+            f"{tuple(out.stride())}"
+        )
+    # input as [tokens, topk, n] without a copy, out as the [tokens, topk, n]
+    # view of its [topk, tokens, n] memory: the kernel then writes slot k of
+    # token t, and its scale, at row k * tokens + t.
+    _smoothquant_launch(
+        rows_out.view(topk, tokens, n).transpose(0, 1),
+        rows_in.unsqueeze(1).expand(-1, topk, -1),
+        y_scale,
+        x_scale,
+        topk_ids.contiguous(),
+    )
 
 
 # following are pure torch implement
@@ -71,6 +306,35 @@ def pertoken_quant(
     quant_dtype=dtypes.i8,
     dtypeMax=None,
 ):
+    """Symmetric per-token quantization: one scale per row of ``x``.
+
+    The reduction is over the LAST axis, so "token" means a row however many
+    leading axes ``x`` has -- ``per_block_quant_wrapper`` relies on that,
+    reshaping ``[m, n]`` to ``[-1, blk_n]`` and calling this to get
+    ``per_1x128`` and friends out of the same body.
+
+    Args:
+        x: input of any shape; quantized along the last axis.
+        scale: a precomputed per-token scale ``[..., 1]``. Given, it is used
+            as-is and nothing is reduced -- a caller that already knows the
+            scale (static quant, or a scale shared across a step) skips the
+            amax pass. ``None`` derives it from ``x``.
+        x_scale: optional smoothquant scale multiplied into ``x`` BEFORE the
+            amax. Not the output scale, and not a second name for ``scale``.
+        scale_dtype: dtype the returned scale is cast to.
+        quant_dtype: output dtype; also fixes ``dtypeMax`` when that is None.
+        dtypeMax: the magnitude ``quant_dtype`` is scaled to. Pass it to
+            quantize against a bound other than the dtype's own maximum.
+
+    Returns:
+        ``(y, y_scale)`` -- a new ``quant_dtype`` tensor shaped like ``x``,
+        and the ``scale_dtype`` scale of shape ``[..., 1]``. Nothing is
+        written in place.
+
+    A row whose amax is zero would give a zero scale and a division by it, so
+    that scale is forced to 1: an all-zero row quantizes to zeros rather than
+    to NaN.
+    """
     x = x.to(dtypes.fp32)
     if x_scale is None:
         hidden_states = x
@@ -405,7 +669,7 @@ def get_triton_quant(qType):
     return tmp.get(qType, raise_NotImplementedError)
 
 
-@torch_compile_guard()
+@torch_compile_guard(direct_eager=True)
 def per_token_quant_hip(
     x: Tensor,
     scale: Tensor | None = None,
@@ -413,6 +677,13 @@ def per_token_quant_hip(
     num_rows: Tensor | None = None,
     num_rows_factor: int = 1,
 ) -> tuple[Tensor, Tensor]:
+    """Dynamic per-token quantization of ``x`` to ``quant_dtype``: returns the
+    quantized tensor and its fp32 scales, one per row (``[..., 1]``).
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
+    """
     shape = x.shape
     device = x.device
     if scale is None:
@@ -445,8 +716,12 @@ def per_token_quant_hip(
 SCALE_LAYOUT_M32K4_SUPPORTED = True
 
 
-@torch_compile_guard()
-def per_group_quant_hip(
+# Routed on a neutrally named layer, not on the public spelling: a route's
+# contract is the decorated function's whole signature, so decorating
+# `per_group_quant_hip` would put a backend-named function into a contract
+# providers implement against. `rmsnorm` sits the same way, below its two
+# public names.
+def _per_group_quant_fake(
     x: Tensor,
     scale: Tensor | None = None,
     quant_dtype: torch.dtype = dtypes.i8,
@@ -457,6 +732,57 @@ def per_group_quant_hip(
     scale_type: torch.dtype = dtypes.fp32,
     scale_layout_m32k4: bool = False,
 ) -> "tuple[Tensor, Tensor]":
+    """Shapes only -- both results are freshly allocated here, so neither
+    aliases an argument and registration has nothing to declare about them.
+
+    ``transpose_scale`` shuffles the scale's contents inside the kernel and
+    does not move its shape, so it does not appear below; the scale is
+    allocated to the same shape either way.
+    """
+    shape = x.shape
+    y = torch.empty(shape, dtype=quant_dtype, device=x.device)
+    if scale_layout_m32k4:
+        m = x.numel() // shape[-1]
+        return y, torch.empty(
+            ((m + 31) // 32 * 32, shape[-1] // 32), dtype=scale_type, device=x.device
+        )
+    return y, torch.empty(
+        (*shape[:-1], shape[-1] // group_size), dtype=scale_type, device=x.device
+    )
+
+
+@_route(op="per_group_quant", version=1, fake=_per_group_quant_fake)
+def _per_group_quant_routed(
+    x: Tensor,
+    scale: Tensor | None = None,
+    quant_dtype: torch.dtype = dtypes.i8,
+    group_size: int = 128,
+    transpose_scale: bool = False,
+    num_rows: "torch.Tensor | None" = None,
+    num_rows_factor: int = 1,
+    scale_type: torch.dtype = dtypes.fp32,
+    scale_layout_m32k4: bool = False,
+) -> "tuple[Tensor, Tensor]":
+    """Quantize ``x`` in groups along its last axis, one scale per group.
+
+    Returns ``(y, scale)`` -- a new ``quant_dtype`` tensor shaped like ``x``
+    and its ``scale_type`` scales. Nothing is written through the arguments.
+
+    Args:
+        x: input; the last axis is split into ``group_size``-wide groups.
+        scale: must be None -- a precomputed scale raises rather than being
+            silently ignored.
+        quant_dtype: output dtype.
+        group_size: elements per group; 32, 64 or 128.
+        transpose_scale: emit scales in the shuffled layout the ASM GEMMs
+            read, rather than row-major.
+        num_rows, num_rows_factor: quantize only the leading rows a device
+            tensor names, for a batch whose real height the host does not know.
+        scale_type: dtype of the returned scales.
+        scale_layout_m32k4: MXFP8 1x32 with the scale in the gfx1250 ASM
+            A-scale layout; needs fp8 output, ``group_size=32``, an e8m0
+            ``scale_type`` and ``scale=None``.
+    """
     shape = x.shape
     device = x.device
     if scale_layout_m32k4:
@@ -509,6 +835,37 @@ def per_group_quant_hip(
             num_rows_factor=num_rows_factor,
         )
     return y, scale
+
+
+@torch_compile_guard()
+def per_group_quant_hip(
+    x: Tensor,
+    scale: Tensor | None = None,
+    quant_dtype: torch.dtype = dtypes.i8,
+    group_size: int = 128,
+    transpose_scale: bool = False,
+    num_rows: "torch.Tensor | None" = None,
+    num_rows_factor: int = 1,
+    scale_type: torch.dtype = dtypes.fp32,
+    scale_layout_m32k4: bool = False,
+) -> "tuple[Tensor, Tensor]":
+    """The historical spelling of ``per_group_quant``.
+
+    The name predates a neutral one, so an ordinary call routes and a
+    provider serves callers of this name without any of them changing.
+    Returns ``(y, scale)``; nothing is written through the arguments.
+    """
+    return _per_group_quant_routed(
+        x,
+        scale,
+        quant_dtype,
+        group_size,
+        transpose_scale,
+        num_rows,
+        num_rows_factor,
+        scale_type,
+        scale_layout_m32k4,
+    )
 
 
 def per_1x32_mx_quant_hip(
@@ -575,6 +932,27 @@ def per_1x32_mx_quant_hip(
             y, x, scale, 32, num_rows=None, scale_layout_m32k4=True
         )
         return y, scale
+
+    # MXFP8 with row-major e8m0 scales is `per_group_quant` at group 32: the same
+    # buffers and the same kernel call, so the routed op runs it.
+    if (
+        quant_dtype == dtypes.fp8
+        and scale_type == dtypes.fp8_e8m0
+        and not shuffle
+        and scale is None
+        and not hadamard_rotate
+    ):
+        return _per_group_quant_routed(
+            x,
+            None,
+            dtypes.fp8,
+            32,
+            False,
+            num_rows,
+            num_rows_factor,
+            dtypes.fp8_e8m0,
+            False,
+        )
 
     # Per-dtype defaults / validation.
     if quant_dtype == dtypes.fp4x2:
@@ -694,7 +1072,8 @@ def per_tensor_quant_hip(
     num_rows: torch.Tensor | None = None,
     num_rows_factor=1,
 ):
-    assert num_rows is None, "num_rows is not supported for per_tensor_quant_hip"
+    if num_rows is not None:
+        raise NotImplementedError("num_rows is not supported for per_tensor_quant_hip")
     y = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     if quant_dtype in [dtypes.fp8, dtypes.i8]:
         if scale is None:
@@ -815,7 +1194,7 @@ def static_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: 
 def dynamic_per_tensor_quant(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 
-@compile_ops("module_quant", develop=True)
+@compile_ops("module_quant", develop=True, direct_eager=True)
 def dynamic_per_token_scaled_quant(
     out: torch.Tensor,
     input: torch.Tensor,
@@ -824,7 +1203,10 @@ def dynamic_per_token_scaled_quant(
     shuffle_scale: bool = False,
     num_rows: torch.Tensor | None = None,
     num_rows_factor: int = 1,
-) -> None: ...
+) -> None:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 @compile_ops("module_quant", develop=True)

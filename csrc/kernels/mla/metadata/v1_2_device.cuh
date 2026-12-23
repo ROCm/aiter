@@ -83,19 +83,20 @@ mla_v12_effective_splits(const MlaMetadataV1KernelParameter& params, const int32
 
 template <typename Traits>
 __device__ __forceinline__ int32_t mla_v12_num_qo_tiles(const MlaMetadataV1KernelParameter& params,
-                                                        QoState<Traits>& qo_state,
-                                                        const int32_t batch_idx)
+                                                        const int32_t seqlen_qo)
 {
     if constexpr(Traits::kQoSplits)
     {
-        const int32_t seqlen_qo = qo_state.get_seqlen(batch_idx);
+        // An empty request (graph padding) still needs one tile; zero tiles never advance the
+        // planner past it.
         if(params.num_heads * 2 > Traits::kPackedQoLenPerWg)
         {
-            return seqlen_qo;
+            return max(seqlen_qo, 1);
         }
         const int32_t packed_qo_len = seqlen_qo * params.num_heads;
-        return integer_divide_ceil_power2(
-            packed_qo_len, Traits::kPackedQoLenPerWg, Traits::kPackedQoLenPerWg_log2);
+        return max(integer_divide_ceil_power2(
+                       packed_qo_len, Traits::kPackedQoLenPerWg, Traits::kPackedQoLenPerWg_log2),
+                   1);
     }
     else
     {
@@ -134,9 +135,21 @@ mla_v12_compute_sum_blocks(const MlaMetadataV1KernelParameter& params,
                 params.p_seqlens_qo_indptr[bid_ori + 1] - params.p_seqlens_qo_indptr[bid_ori];
         }
 
+        int32_t seqlen_qo;
+        if constexpr(QoState<Traits>::is_unique())
+        {
+            seqlen_qo = qo_state.get_seqlen(bid);
+        }
+        else
+        {
+            seqlen_qo =
+                params.p_seqlens_qo_indptr[bid_ori + 1] - params.p_seqlens_qo_indptr[bid_ori];
+            p_lds_seqlens_qo[bid] = seqlen_qo;
+        }
+
         const int32_t num_blocks = integer_divide_ceil_power2(
             seqlen_kv, params.kv_granularity, params.kv_granularity_log2);
-        const int32_t num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, qo_state, bid);
+        const int32_t num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
         const int32_t unit_blocks  = num_blocks + params.fixed_over_head_num_blocks;
         sum_blocks += unit_blocks * num_qo_tiles;
     }
@@ -185,7 +198,11 @@ __launch_bounds__(opus::get_warp_size() * MLA_V12_FILL_WARPS, 1) __global__
     int32_t* p_lds_partial_before = p_lds_reduce_before + kBatchChunk;
 
     QoState qo_state(
-        params.uni_seqlen_qo, ori_seqlen_qo, p_lds_seqlens_qo, params.p_seqlens_qo_indptr);
+        params.uni_seqlen_qo,
+        ori_seqlen_qo,
+        params.qk_batch_ratio,
+        p_lds_seqlens_qo,
+        params.p_seqlens_qo_indptr);
 
     MlaWorkInfo* p_work_info_set = reinterpret_cast<MlaWorkInfo*>(params.p_work_info_set_raw);
 
@@ -514,7 +531,11 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     int32_t* p_lds_seqlens_kv = p_lds_seqlens_qo + (QoState::is_unique() ? 0 : num_batches);
 
     QoState qo_state(
-        params.uni_seqlen_qo, ori_seqlen_qo, p_lds_seqlens_qo, params.p_seqlens_qo_indptr);
+        params.uni_seqlen_qo,
+        ori_seqlen_qo,
+        params.qk_batch_ratio,
+        p_lds_seqlens_qo,
+        params.p_seqlens_qo_indptr);
 
     const int32_t lane_idx = opus::lane_id();
 
@@ -562,9 +583,9 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
         int32_t remain_payload = payload;
         while(curr_batch < num_batches)
         {
-            const int32_t num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, qo_state, curr_batch);
-            const int32_t qo_tile_size =
-                integer_divide_ceil(qo_state.get_seqlen(curr_batch), num_qo_tiles);
+            const int32_t seqlen_qo     = qo_state.get_seqlen(curr_batch);
+            const int32_t num_qo_tiles  = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
+            const int32_t qo_tile_size  = integer_divide_ceil(seqlen_qo, num_qo_tiles);
             const int32_t num_kv_blocks = integer_divide_ceil_power2(
                 curr_kv_seqlen, params.kv_granularity, params.kv_granularity_log2);
             const int32_t remain_kv_blocks = num_kv_blocks - curr_kv_block;
@@ -910,7 +931,11 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     int32_t* p_lds_wb          = p_lds_j0 + num_xcd * (rows + 1);
 
     QoState qo_state(
-        params.uni_seqlen_qo, params.ori_seqlen_qo, p_lds_seqlens_qo, params.p_seqlens_qo_indptr);
+        params.uni_seqlen_qo,
+        params.ori_seqlen_qo,
+        params.qk_batch_ratio,
+        p_lds_seqlens_qo,
+        params.p_seqlens_qo_indptr);
 
     MlaWorkInfo* p_work_info_set = reinterpret_cast<MlaWorkInfo*>(params.p_work_info_set_raw);
 
@@ -922,10 +947,10 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                                                   num_batches,
                                                                   lane_idx);
 
+    const int32_t seqlen_qo0 = (num_batches > 0) ? qo_state.get_seqlen(0) : 0;
     const int32_t qo_tiles =
-        (num_batches > 0) ? mla_v12_num_qo_tiles<Traits>(params, qo_state, 0) : 1;
-    const int32_t qo_tile_size =
-        (num_batches > 0) ? integer_divide_ceil(qo_state.get_seqlen(0), qo_tiles) : 1;
+        (num_batches > 0) ? mla_v12_num_qo_tiles<Traits>(params, seqlen_qo0) : 1;
+    const int32_t qo_tile_size = (num_batches > 0) ? integer_divide_ceil(seqlen_qo0, qo_tiles) : 1;
 
     // kv blocks of a batch, and the extent the fragments are cut out of
     auto kv_len_of = [&](const int32_t bid) -> int32_t {
@@ -972,14 +997,97 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     // strictly inside the extent. The total below is then what the batches actually took -- a
     // phantom group would send a lane past the last batch and scatter LDS and reduce_indptr out
     // of bounds.
-    int32_t raw_groups = 0;
-    for(int32_t b = lane_idx; b < num_batches; b += opus::get_warp_size())
+    //
+    // Wave cap (params.xcd_wave_cap): with the cap on, every count is the one the nudge below
+    // works from -- each batch at least one group, an empty one included, since the nudge leaves
+    // it one (split_blocks_of is never below 1). Without an empty batch that is the budget's own
+    // count, and with the cap off it is main's ceil unchanged.
+    const bool wave_cap = params.xcd_wave_cap && (num_batches > 0);
+    // Groups the batches take at fragment size x (kv blocks); writes them to p_lds_frags if asked.
+    auto cut = [&](const int32_t x, const bool write) -> int32_t {
+        int32_t n = 0;
+        for(int32_t b = lane_idx; b < num_batches; b += opus::get_warp_size())
+        {
+            const int32_t c = integer_divide_ceil(blocks_of(b), x);
+            const int32_t f = wave_cap ? max(1, c) : c;
+            if(write)
+            {
+                p_lds_frags[b] = f;
+            }
+            n += f;
+        }
+        return aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(n);
+    };
+    int32_t raw_groups = cut(bpf, true);
+
+    // Each of a lane's `rows` workgroups runs one work per wave, so a wave holds rows / qo_tiles
+    // groups per lane. The budget above rounds every batch's fragment count up on its own and the
+    // nudge rounds the total up again, so the plan can land a few groups past a wave -- 72 for 64
+    // slots at qo_tiles = 4 on 256 CUs -- and the rows that take a second work then set the wall
+    // at two fragments. Instead, for each whole wave count w the plan can take, find the smallest
+    // fragment x_w (kv blocks, no finer than bpf) whose groups fit w waves, and keep the w with
+    // the least w * (x_w + per-work overhead). The nudge rounds the total up to a multiple of
+    // num_xcd and gives no batch more than its share, and a wave's group count is a multiple of
+    // num_xcd, so the plan stays inside the w waves picked here.
+    const int32_t wave_groups = (rows / qo_tiles) * num_xcd;
+    if(wave_cap && (wave_groups > 0) && (raw_groups > wave_groups))
     {
-        const int32_t f = integer_divide_ceil(blocks_of(b), bpf);
-        p_lds_frags[b]  = f;
-        raw_groups += f;
+        // Wave counts that can win: w_lo is the fewest waves that can hold every batch as one
+        // group (at x = max(bpf, max_blocks) every batch is one group, so each search below ends
+        // on a fitting x); w_hi is what the budget's own cut needs (raw_groups >= num_batches,
+        // so w_hi >= w_lo). At w_hi the fragment is bpf itself, and every w past it costs more,
+        // so with w_lo == w_hi the budget's cut stands and nothing is searched.
+        const int32_t w_lo = integer_divide_ceil(num_batches, wave_groups);
+        const int32_t w_hi = integer_divide_ceil(raw_groups, wave_groups);
+        if(w_lo < w_hi)
+        {
+            int32_t max_blocks = 0;
+            for(int32_t b = lane_idx; b < num_batches; b += opus::get_warp_size())
+            {
+                max_blocks = max(max_blocks, blocks_of(b));
+            }
+            max_blocks =
+                aiter::warpReduce<aiter::MaxFunctor, int32_t, opus::get_warp_size()>(max_blocks);
+
+            const int32_t overhead = params.fixed_over_head_num_blocks;
+            int32_t best_x         = bpf;
+            int32_t best_cost      = w_hi * (bpf + overhead);
+            int32_t hi_prev        = max(bpf, max_blocks);
+            // Below w_hi every x_w is above bpf (raw_groups > w * wave_groups), so the seed is the
+            // only candidate at bpf: a w below w_hi wins a tie against it, and of the w below w_hi
+            // with equal cost the first is kept. Both shortcuts are exact: x_w > bpf puts w's cost
+            // above w * (bpf + overhead), which grows with w (overhead >= 1), and x_w never grows
+            // with w, so the last x bounds the next search.
+            for(int32_t w = w_lo; (w < w_hi) && (w * (bpf + overhead) < best_cost); ++w)
+            {
+                int32_t lo = bpf;
+                int32_t hi = hi_prev;
+                while(lo < hi)
+                {
+                    const int32_t mid = lo + (hi - lo) / 2;
+                    if(cut(mid, false) <= w * wave_groups)
+                    {
+                        hi = mid;
+                    }
+                    else
+                    {
+                        lo = mid + 1;
+                    }
+                }
+                hi_prev            = lo;
+                const int32_t cost = w * (lo + overhead);
+                if((cost < best_cost) || ((cost == best_cost) && (best_x == bpf)))
+                {
+                    best_cost = cost;
+                    best_x    = lo;
+                }
+            }
+            if(best_x != bpf)
+            {
+                raw_groups = cut(best_x, true);
+            }
+        }
     }
-    raw_groups = aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(raw_groups);
 
     const int32_t nudge      = (num_batches > 0) ? ((num_xcd - raw_groups % num_xcd) % num_xcd) : 0;
     const int32_t nudge_base = (num_batches > 0) ? (nudge / num_batches) : 0;
@@ -1416,6 +1524,10 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
                                 ((xcd_rows_per_lane % max_seqlen_qo) == 0);
     params.xcd_lane_works =
         natively_supported && xcd_multi_tile && (topk < 0) && (params.num_xcd > 1);
+    // Read per call, like the planner's other switches. On by default; 0 keeps
+    // the budget's cut.
+    const char* wave_cap_env = std::getenv("AITER_MLA_XCD_WAVE_CAP");
+    params.xcd_wave_cap      = (wave_cap_env == nullptr) || (std::atoi(wave_cap_env) != 0);
 
     // launch kernel
     MLA_METADATA_DISPATCHER(

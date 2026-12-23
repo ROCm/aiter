@@ -17,7 +17,10 @@ from flydsl.compiler.jit_function import _build_call_spec
 from aiter.ops.flydsl import grouped_gemm_mxfp4 as grouped
 from aiter.ops.flydsl.kernels import tensor_shim
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
+    launch_gemm_a8w4_tdm,
+    launch_gemm_a8w4_tdm_ep,
+)
 
 _ADDRESS_ARGS = (
     "arg_c",
@@ -35,13 +38,17 @@ _ADDRESS_ARGS = (
 @pytest.fixture
 def dispatch(monkeypatch):
     """Exercise the real host C ABI while replacing GPU compilation/execution."""
+    # A miss of the bound launcher's AOT cache takes the JIT path stubbed
+    # below instead of building the entry.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
     signature = inspect.signature(launch_gemm_a8w4_tdm.func)
     names = tuple(signature.parameters)
     compiled = []
     launches = []
 
     def compile_and_run(exe, *args):
-        assert exe is launch_gemm_a8w4_tdm
+        # The ep-scatter variant has its own launcher of the same function.
+        assert exe in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep())
         slots = _build_call_spec(signature, args)
         address_slots = {
             names[index]: ctype
@@ -72,9 +79,8 @@ def dispatch(monkeypatch):
         return dispatch
 
     monkeypatch.setattr(tensor_shim, "_compile_and_run", compile_and_run)
-    monkeypatch.setattr(
-        launch_gemm_a8w4_tdm, "_cf_by_specialization", {}, raising=False
-    )
+    for launcher in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep()):
+        monkeypatch.setattr(launcher, "_cf_by_specialization", {}, raising=False)
     return compiled, launches
 
 

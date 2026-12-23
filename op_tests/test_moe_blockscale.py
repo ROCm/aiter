@@ -10,6 +10,7 @@ from einops import rearrange
 import aiter
 from aiter import dtypes, pertoken_quant
 from aiter.fused_moe import fused_topk, moe_sorting, torch_moe
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose, run_perftest
 
@@ -287,6 +288,29 @@ def test_fmoe(
     )
     msg = f"[perf] a8w8 asm: {us_ref:>8.2f} us ...... {m=}, {model_dim=}, {inter_dim=}, {E=}, {shared_E=}, {topk=}, dtype: {dtype}"
     checkAllclose(out_ref, out_asm, rtol=0.05, atol=0.05, msg=msg)
+
+    # gfx942 FlyDSL whole-MoE backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
+    if get_gfx_runtime() != "gfx942" or dtype != dtypes.bf16:
+        return
+    from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942 as flydsl_moe
+
+    if flydsl_moe.shape_unsupported_reason(token, model_dim, inter_dim, topk, E):
+        return
+    for config_string in flydsl_moe.get_tune_space():
+        out_flydsl, us_flydsl = run_perftest(
+            flydsl_moe.run_flydsl_moe_fp8_blockscale_gfx942,
+            a1_q,
+            shuffle_weight(w1_q, (16, 16)),
+            shuffle_weight(w2_q, (16, 16)),
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            a1_scale,
+            config_string=config_string,
+        )
+        msg = f"[perf] a8w8 flydsl {config_string}: {us_flydsl:>8.2f} us ...... {m=}, {model_dim=}, {inter_dim=}, {E=}, {shared_E=}, {topk=}, dtype: {dtype}"
+        checkAllclose(out_ref, out_flydsl, rtol=0.05, atol=0.05, msg=msg)
 
 
 parser = argparse.ArgumentParser(

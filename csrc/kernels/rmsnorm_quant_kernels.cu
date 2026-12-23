@@ -13,8 +13,311 @@
 #include "mx_quant_utils.h"
 #include "quant_amax_floor.h"
 #include "rocprim/rocprim.hpp"
+#include <limits>
 
 namespace aiter {
+
+// Whole-row bf16 RMSNorm for hidden sizes up to 8192: one workgroup per row (several one-wave rows per workgroup at
+// large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The x
+// loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads, L2
+// hits, cannot delay the x data the row waits for), and w is converted to fp32 in the latency of the cross-wave
+// reduction; the output is (x * r) * w. On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
+// with sc1 (write-through) buffer stores. rmsnorm() runs it on gfx950, where it measured faster than
+// add_rmsnorm_quant_kernel (see launch() for the thread counts).
+namespace row_rmsnorm {
+
+// The two bf16 of a dword in fp32. By value: __builtin_bit_cast of a vector element such as
+// xv[i][k] reads element 0 (llvm#95673).
+__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
+{
+    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
+}
+
+#if defined(__gfx942__) || defined(__gfx950__)
+// buffer cache-policy bits here: nt = 2, sc1 = 16 (other archs read these bits differently)
+constexpr int kLoadNT   = 2;
+constexpr int kStoreSC1 = 16;
+#else
+constexpr int kLoadNT   = RT;
+constexpr int kStoreSC1 = RT;
+#endif
+
+// out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
+// threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
+// its end load zeros and store nothing (buffer range check), as in add_rmsnorm_quant_kernel. The sum is reduced over
+// each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the wave's last lane,
+// summed by every thread), so any number of waves per workgroup and either wave size works. The wave size is the
+// device pass's own (not a template argument: the host pass would name another instance on 32-lane targets).
+template <int CPT, int NT>
+__global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
+                                                         const void* __restrict__ x,
+                                                         const void* __restrict__ w,
+                                                         float eps,
+                                                         float inv_n,
+                                                         int chunks,
+                                                         uint32_t x_row_bytes,
+                                                         uint32_t out_row_bytes)
+{
+    constexpr int WS = WARP_SIZE;
+    constexpr int NW = NT / WS;
+    static_assert(NT % WS == 0, "NT must be whole waves");
+    __shared__ float red[NW];
+    const int tid         = threadIdx.x;
+    const uint32_t nbytes = chunks * 16;
+    auto gx = opus::make_gmem(static_cast<const uint8_t*>(x) + (size_t)blockIdx.x * x_row_bytes, nbytes);
+    auto go = opus::make_gmem(static_cast<uint8_t*>(out) + (size_t)blockIdx.x * out_row_bytes, nbytes);
+    auto gw = opus::make_gmem(static_cast<const uint8_t*>(w), nbytes);
+    opus::u32x4_t xv[CPT], wv[CPT];
+#pragma unroll
+    for(int i = 0; i < CPT; ++i)
+    {
+        xv[i] = __builtin_bit_cast(opus::u32x4_t, gx.load<16>((i * NT + tid) * 16, 0, opus::number<kLoadNT>{}));
+    }
+    if constexpr(NW > 1)
+    {
+        __builtin_amdgcn_sched_barrier(0);
+        opus::sync_threads();
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for(int i = 0; i < CPT; ++i)
+    {
+        wv[i] = __builtin_bit_cast(opus::u32x4_t, gw.load<16>((i * NT + tid) * 16, 0, opus::number<RT>{}));
+    }
+    float s = 0.f;
+#pragma unroll
+    for(int i = 0; i < CPT; ++i)
+#pragma unroll
+        for(int k = 0; k < 4; ++k)
+        {
+            const opus::fp32x2_t v = bf16x2_to_f32(xv[i][k]);
+            s                      = __builtin_fmaf(v[0], v[0], s);
+            s                      = __builtin_fmaf(v[1], v[1], s);
+        }
+    s = wave_reduce<float, Sum, WS, false>(s, Sum{});
+    opus::fp32x2_t wf[CPT][4];
+    auto cvt_w = [&]() {
+#pragma unroll
+        for(int i = 0; i < CPT; ++i)
+#pragma unroll
+            for(int k = 0; k < 4; ++k)
+                wf[i][k] = bf16x2_to_f32(wv[i][k]);
+    };
+    if constexpr(NW > 1)
+    {
+        // w's conversion goes between the issue of the LDS reads and their use: it fills their latency, and it stays
+        // after the barrier, which must not wait for w (w is loaded after every wave's x). __syncthreads, not a bare
+        // s_barrier: the waves must also wait for each other's LDS stores (on gfx1250 s_barrier alone does not).
+        if(tid % WS == WS - 1)
+            red[tid / WS] = s;
+        __syncthreads();
+        float part[NW];
+#pragma unroll
+        for(int k = 0; k < NW; ++k)
+            part[k] = red[k];
+        __builtin_amdgcn_sched_barrier(0);
+        cvt_w();
+        __builtin_amdgcn_sched_barrier(0);
+        s = 0.f;
+#pragma unroll
+        for(int k = 0; k < NW; ++k)
+            s += part[k];
+    }
+    else
+    {
+        s = __builtin_bit_cast(float,
+                               __builtin_amdgcn_readlane(__builtin_bit_cast(int, s), WS - 1));
+        cvt_w();
+    }
+    const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
+#pragma unroll
+    for(int i = 0; i < CPT; ++i)
+    {
+        opus::u32x4_t o;
+#pragma unroll
+        for(int k = 0; k < 4; ++k)
+        {
+            // (x * r) * w, as add_rmsnorm_quant_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
+            // which r = 0 (an overflowing sum of squares) turns into NaN
+#pragma clang fp reassociate(off)
+            // number<5>: round to nearest even whatever OPUS_FP32_to_BF16_DEFAULT the module sets
+            o[k] = __builtin_bit_cast(
+                uint32_t,
+                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
+                                         opus::number<5>{}));
+        }
+        go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * NT + tid) * 16, 0, opus::number<kStoreSC1>{});
+    }
+}
+
+// bf16 rows of n elements, 16-byte aligned, every buffer offset below 2 GiB
+inline bool eligible(int64_t m, int64_t n, int64_t x_stride, int64_t out_stride, const void* x, const void* w,
+                     const void* out)
+{
+    if(m <= 0 || n % 8 != 0 || x_stride % 8 != 0 || out_stride % 8 != 0 ||
+       ((uintptr_t)x | (uintptr_t)w | (uintptr_t)out) % 16 != 0)
+        return false;
+    const int64_t last = (m - 1) * (x_stride > out_stride ? x_stride : out_stride) + n;
+    return last * 2 < (int64_t(1) << 31);
+}
+
+// Thread counts are whole 64-lane waves (so also whole 32-lane waves); a row of n <= 8192 needs at most 16 of them.
+constexpr int kWave     = 64;
+constexpr int kMaxWaves = 16;
+// L2 per CU on gfx950: 4 MiB per 32-CU XCD
+constexpr int64_t kL2BytesPerCU = 128 << 10;
+
+template <int CPT, int W>
+void launch_waves(int waves, void* out, const void* x, const void* w, float eps, int chunks, int64_t m,
+                  int64_t x_stride, int64_t out_stride, hipStream_t stream)
+{
+    if constexpr(W < kMaxWaves / CPT)
+    {
+        if(waves > W)
+            return launch_waves<CPT, W + 1>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+    }
+    row_rmsnorm_kernel<CPT, W * kWave><<<(unsigned)m, W * kWave, 0, stream>>>(
+        out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2));
+}
+
+// Rows of at most kWave chunks, one row per hardware wave: a workgroup of RPW * kWave threads holds RPW rows on
+// 64-lane waves (one chunk per lane) and 2 * RPW rows on 32-lane waves (two chunks per lane); the launch sizes the
+// grid from the device's wave size to match. A row never spans waves, so its sum needs only the wave reduction: no
+// LDS and no barrier, and lanes of rows past m exit at once. The wave size is the device pass's own, as above.
+template <int RPW>
+__global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __restrict__ out,
+                                                                       const void* __restrict__ x,
+                                                                       const void* __restrict__ w,
+                                                                       float eps,
+                                                                       float inv_n,
+                                                                       int chunks,
+                                                                       uint32_t x_row_bytes,
+                                                                       uint32_t out_row_bytes,
+                                                                       int m)
+{
+    constexpr int WS  = WARP_SIZE;
+    constexpr int CPL = kWave / WS;
+    static_assert(kWave % WS == 0, "a row is whole waves of kWave threads");
+    // Every lane of a wave has the same row. readfirstlane tells the compiler so: with a per-lane row the buffer
+    // descriptors built from it are per-lane too, and the loads and stores loop over them.
+    const int row = __builtin_amdgcn_readfirstlane(blockIdx.x * (RPW * CPL) + threadIdx.x / WS);
+    const int tid = threadIdx.x % WS;
+    if(row >= m)
+        return;
+    const uint32_t nbytes = chunks * 16;
+    auto gx = opus::make_gmem(static_cast<const uint8_t*>(x) + (size_t)row * x_row_bytes, nbytes);
+    auto go = opus::make_gmem(static_cast<uint8_t*>(out) + (size_t)row * out_row_bytes, nbytes);
+    auto gw = opus::make_gmem(static_cast<const uint8_t*>(w), nbytes);
+    opus::u32x4_t xv[CPL], wv[CPL];
+#pragma unroll
+    for(int i = 0; i < CPL; ++i)
+        xv[i] = __builtin_bit_cast(opus::u32x4_t, gx.load<16>((i * WS + tid) * 16, 0, opus::number<kLoadNT>{}));
+#pragma unroll
+    for(int i = 0; i < CPL; ++i)
+        wv[i] = __builtin_bit_cast(opus::u32x4_t, gw.load<16>((i * WS + tid) * 16, 0, opus::number<RT>{}));
+    float s = 0.f;
+#pragma unroll
+    for(int i = 0; i < CPL; ++i)
+#pragma unroll
+        for(int k = 0; k < 4; ++k)
+        {
+            const opus::fp32x2_t v = bf16x2_to_f32(xv[i][k]);
+            s                      = __builtin_fmaf(v[0], v[0], s);
+            s                      = __builtin_fmaf(v[1], v[1], s);
+        }
+    s = wave_reduce<float, Sum, WS, false>(s, Sum{});
+    opus::fp32x2_t wf[CPL][4];
+#pragma unroll
+    for(int i = 0; i < CPL; ++i)
+#pragma unroll
+        for(int k = 0; k < 4; ++k)
+            wf[i][k] = bf16x2_to_f32(wv[i][k]);
+    s = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, s), WS - 1));
+    const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
+#pragma unroll
+    for(int i = 0; i < CPL; ++i)
+    {
+        opus::u32x4_t o;
+#pragma unroll
+        for(int k = 0; k < 4; ++k)
+        {
+            // (x * r) * w, as above
+#pragma clang fp reassociate(off)
+            o[k] = __builtin_bit_cast(
+                uint32_t,
+                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
+                                         opus::number<5>{}));
+        }
+        go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + tid) * 16, 0, opus::number<kStoreSC1>{});
+    }
+}
+
+// Rows per workgroup of row_rmsnorm_rows_kernel, and the m / cu_num from which one-wave rows use
+// it: on MI355X it overtook one row per workgroup at about 7 * cu_num (HIP graph, cold, hidden
+// 8..512, M = 1024..4096). On gfx942 it does so earlier: on MI325X (304 CUs) at about 3 * cu_num
+// (hidden 64..512, M = 512..2432), and from there it is also faster than add_rmsnorm_quant_kernel
+// at every hidden size, which one row per workgroup is not from about 4 * cu_num. On gfx942 (80
+// CUs) it was faster than add_rmsnorm_quant_kernel wherever it ran (hidden 64..512, M =
+// 240..16384). MI300X and MI300A were not measured.
+constexpr int kRowsPerWG              = 4;
+constexpr int kRowsMinRowsPerCU       = 8;
+constexpr int kRowsMinRowsPerCUGfx942 = 3;
+// rmsnorm() tells gfx942 by its factor
+static_assert(kRowsMinRowsPerCUGfx942 != kRowsMinRowsPerCU);
+
+// gfx942 parts with fewer than kSmallGfx942CUs CUs, the split add_rmsnorm_quant_kernel's dispatch
+// makes: rows wider than one wave take two chunks per thread only up to
+// kSmallGfx942TwoChunkRowsPerCU * cu_num rows, unless that launch fills 1, 2, 4 or 8 whole waves
+// (hidden 1024, 2048, 4096, 8192); past that they stay on add_rmsnorm_quant_kernel. On gfx942 (80
+// CUs), HIP graph, cold, that kernel was faster in every round at hidden 3584 (M = 16384), 5120
+// (M = 2048, 4096) and 7168 (M = 1024, 8192), by up to 12 %, all past 8 * cu_num rows; the row
+// kernel was faster at every hidden size measured up to 8 * cu_num rows, and at the whole-wave
+// sizes at every M.
+constexpr int kSmallGfx942CUs               = 160;
+constexpr int kSmallGfx942TwoChunkRowsPerCU = 8;
+
+// Where the row kernels run (gfx950, where they were tuned and validated, and gfx942): the m / cu_num from which
+// one-wave rows go kRowsPerWG to a workgroup there, 0 elsewhere. Cached per device, read from hipGetDevice under the
+// caller's device guard: one process may drive GPUs of different archs.
+inline int arch_rows_min_rows_per_cu()
+{
+    static SynchronizedCache<int, int> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() {
+        const std::string arch = get_gpu_arch();
+        return arch == "gfx950" ? kRowsMinRowsPerCU : arch == "gfx942" ? kRowsMinRowsPerCUGfx942 : 0;
+    });
+}
+
+// One-wave rows (at most kWave chunks) go kRowsPerWG to a workgroup once m >= rows_min_rows_per_cu * cu_num (the
+// device's value from arch_rows_min_rows_per_cu()). Otherwise
+// one row per workgroup: one 16-byte chunk per thread while the rows fit one per CU (m <= cu_num); above that, two
+// chunks per thread where that takes fewer waves. The thread count is the row's chunks per thread rounded up to
+// whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph, cold, hidden 8..8192,
+// M = 1..65536).
+inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
+                   int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
+{
+    const int chunks = (int)(n / 8);
+    const int waves1 = (chunks + kWave - 1) / kWave;
+    const int waves2 = (chunks + 2 * kWave - 1) / (2 * kWave);
+    if(waves1 == 1 && m >= rows_min_rows_per_cu * (int64_t)cu_num)
+    {
+        const int64_t rows_per_wg = kRowsPerWG * kWave / (int)get_warp_size_func();
+        row_rmsnorm_rows_kernel<kRowsPerWG>
+            <<<(unsigned)((m + rows_per_wg - 1) / rows_per_wg), kRowsPerWG * kWave, 0, stream>>>(
+                out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2),
+                (int)m);
+        return;
+    }
+    if(m > cu_num && waves2 < waves1)
+        launch_waves<2, 1>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+    else
+        launch_waves<1, 1>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+}
+
+} // namespace row_rmsnorm
 
 // scale_m32k4: fp8 + e8m0 + group_size 32 only. The scale goes straight into the gfx1250
 // MXFP8 ASM GEMM A-scale layout (shuffle_mxfp8fp4_scale bytes),
@@ -255,13 +558,8 @@ __global__ void add_rmsnorm_quant_kernel(
                     float max= multithread_reduce(thread_max, aiter::Max(), reduce_thread_size);
                     if(use_e8m0)
                     {
-                        constexpr aiter::MxDtype kMxDtype = is_fp4_out
-                            ? aiter::MxDtype::FP4_E2M1
-#if defined(__gfx942__)
-                            : aiter::MxDtype::FP8_E4M3_FNUZ;
-#else
-                            : aiter::MxDtype::FP8_E4M3;
-#endif
+                        constexpr aiter::MxDtype kMxDtype =
+                            is_fp4_out ? aiter::MxDtype::FP4_E2M1 : aiter::kHwFp8MxDtype;
                         quant_scale =
                             aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, kMxDtype>(max);
                     }
@@ -459,6 +757,29 @@ __global__ void add_rmsnorm_quant_kernel(
                     n / 32, ") scale, got numel ", scale.numel());
     }
 
+    // add_rmsnorm_quant_kernel bounds every row with a buffer descriptor and moves it in
+    // 4-byte words, and the bound is rounded up to a whole word (ooba_i / ooba_o). A row
+    // whose byte length is not a multiple of 4 therefore has its last word reach past the
+    // row. With the 16-bit inputs an odd n reads element n of the input, the residual and
+    // the weight, and a 16-bit output gets it written; an 8-bit output gets up to 3 bytes
+    // written past the row. That is the start of the next row, or memory past the tensor.
+    // Refuse those widths. aiter/ops/rmsnorm.py keeps them off this kernel wherever another
+    // backend exists. fp4x2 rows are bounded to the packed row above and are left as they are.
+    // This check is the word bound that gfx942 and gfx950 need. gfx1250 needs more: there the
+    // bounds check drops a whole 16-byte vector, so a row with n % 8 != 0 loses its last
+    // n % 8 elements. That rule lives in _use_hip_common (aiter/ops/rmsnorm.py) and is not
+    // checked here.
+    static inline void check_row_words(const char* func, const aiter_tensor_t& input,
+                                       const aiter_tensor_t& out, int n)
+    {
+        const int64_t in_row_bytes  = static_cast<int64_t>(n) * input.element_size();
+        const int64_t out_row_bytes = static_cast<int64_t>(n) * out.element_size();
+        AITER_CHECK(in_row_bytes % 4 == 0 &&
+                        (out.dtype() == AITER_DTYPE_fp4x2 || out_row_bytes % 4 == 0),
+                    func, " needs rows of whole 4-byte words, got n = ", n, " (", in_row_bytes,
+                    " input bytes, ", out_row_bytes, " output bytes per row)");
+    }
+
     // A zero-element placeholder for optional operands (residual / scale) that a
     // given entry point does not use. The kernel never dereferences these when
     // the corresponding ADD_RESIDUAL / FUSE_QUANT path is disabled; only
@@ -490,8 +811,12 @@ __global__ void add_rmsnorm_quant_kernel(
         bool scale_layout_m32k4 = false
     )
     {
+        // A failed check has to reach Python as an exception, not abort() the
+        // interpreter: this is the binding boundary, so flip throw mode here.
+        aiter_detail::AiterThrowGuard throw_guard;
         int n = input.size(1);
         int m = input.numel() / n;
+        check_row_words(__func__, input, out, n);
         int input_stride = input.stride(0);
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
@@ -570,11 +895,15 @@ __global__ void add_rmsnorm_quant_kernel(
         bool scale_layout_m32k4 = false
     )
     {
+        // A failed check has to reach Python as an exception, not abort() the
+        // interpreter: this is the binding boundary, so flip throw mode here.
+        aiter_detail::AiterThrowGuard throw_guard;
         aiter_tensor_t residual_in = empty_placeholder(input.dtype(), input.device_id);
         aiter_tensor_t residual_out = empty_placeholder(input.dtype(), input.device_id);
 
         int n = input.size(1);
         int m = input.numel() / n;
+        check_row_words(__func__, input, out, n);
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);
@@ -644,10 +973,14 @@ __global__ void add_rmsnorm_quant_kernel(
         bool gemma_norm = false
     )
     {
+        // A failed check has to reach Python as an exception, not abort() the
+        // interpreter: this is the binding boundary, so flip throw mode here.
+        aiter_detail::AiterThrowGuard throw_guard;
         aiter_tensor_t scale = empty_placeholder(AITER_DTYPE_fp32, input.device_id);
 
         int n = input.size(1);
         int m = input.numel() / n;
+        check_row_words(__func__, input, out, n);
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);
@@ -699,12 +1032,16 @@ __global__ void add_rmsnorm_quant_kernel(
         bool gemma_norm = false
     )
     {
+        // A failed check has to reach Python as an exception, not abort() the
+        // interpreter: this is the binding boundary, so flip throw mode here.
+        aiter_detail::AiterThrowGuard throw_guard;
         aiter_tensor_t scale = empty_placeholder(AITER_DTYPE_fp32, input.device_id);
         aiter_tensor_t residual_in = empty_placeholder(input.dtype(), input.device_id);
         aiter_tensor_t residual_out = empty_placeholder(input.dtype(), input.device_id);
 
         int n = input.size(1);
         int m = input.numel() / n;
+        check_row_words(__func__, input, out, n);
         int residual_in_stride = residual_in.stride(0);
         int residual_out_stride = residual_out.stride(0);
         int input_stride = input.stride(0);
@@ -716,8 +1053,33 @@ __global__ void add_rmsnorm_quant_kernel(
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
+        // Rows that are not whole 128-byte lines measured slower than add_rmsnorm_quant_kernel on MI355X once the
+        // input outgrows the L2, so those stay on it.
+        const bool row_shape = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
+                               weight.dtype() == AITER_DTYPE_bf16 && out.dtype() == AITER_DTYPE_bf16 &&
+                               ((input_stride % 64 == 0 && out_stride % 64 == 0) ||
+                                (int64_t)m * n * 2 < (int64_t)cu_num * row_rmsnorm::kL2BytesPerCU) &&
+                               row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
+                                                     weight.data_ptr(), out.data_ptr());
+        // 0 where the row kernels are not enabled; the lookup comes last, as the arch test did
+        const int rows_min_rows_per_cu = row_shape ? row_rmsnorm::arch_rows_min_rows_per_cu() : 0;
+        // gfx942 below row_rmsnorm::kSmallGfx942CUs: rows wider than one wave (512) past the
+        // two-chunk limit stay on add_rmsnorm_quant_kernel unless two chunks per thread fill 1, 2,
+        // 4 or 8 whole waves (hidden a power-of-two multiple of 1024)
+        const bool small_gfx942_past_limit =
+            rows_min_rows_per_cu == row_rmsnorm::kRowsMinRowsPerCUGfx942 &&
+            cu_num < row_rmsnorm::kSmallGfx942CUs && n > 512 &&
+            m > row_rmsnorm::kSmallGfx942TwoChunkRowsPerCU * cu_num &&
+            !(n % 1024 == 0 && ((n / 1024) & (n / 1024 - 1)) == 0);
+        const bool row_kernel = rows_min_rows_per_cu > 0 && !small_gfx942_past_limit;
 
-        if(out.dtype() == AITER_DTYPE_bf16)
+        // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
+        if(row_kernel)
+        {
+            row_rmsnorm::launch(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n,
+                                input_stride, out_stride, cu_num, rows_min_rows_per_cu, stream);
+        }
+        else if(out.dtype() == AITER_DTYPE_bf16)
         {
             RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
         }
@@ -730,4 +1092,267 @@ __global__ void add_rmsnorm_quant_kernel(
             AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
         }
     }
-}
+
+    // DeepSeek MLA q_a + kv_a RMSNorm in one launch. q leaves as MXFP4 (group 32, e8m0 RoundUp)
+    // with its scale in the m32k4 layout of dynamic_per_group_quant_m32k4; kv leaves as bf16.
+    // Bit-exact with rmsnorm() followed by per_1x32_mx_quant_hip(scale_layout_m32k4=True) for q,
+    // and with rmsnorm() for kv: the norm math is that of the 256 x 8 (q, 1024 < n <= 2048) and
+    // 64 x 8 (kv, n <= 512) instantiations of add_rmsnorm_quant_kernel, and q is rounded to bf16
+    // before its amax and convert, as the two-kernel path does.
+    // One 256-thread block per row: waves 0-5 carry the q row, waves 6-7 the kv row. The kv waves
+    // add zeros to the q block reduce, like the idle threads of the 256 x 8 kernel. A 64-thread
+    // reduce sums its two wave partials once, so the order of that sum does not matter.
+    // Blocks m..pad32(m) only write the 0x7F pad scales.
+    template <bool kWithKv>
+    __global__ void __launch_bounds__(256)
+        qkv_a_rmsnorm_fp4_kernel(uint8_t* __restrict__ q_out,
+                                 uint8_t* __restrict__ q_scale,
+                                 opus::bf16_t* __restrict__ kv_out,
+                                 opus::bf16_t* q_in,
+                                 opus::bf16_t* kv_in,
+                                 opus::bf16_t* q_weight,
+                                 opus::bf16_t* kv_weight,
+                                 double q_eps,
+                                 double kv_eps,
+                                 bool gemma_norm,
+                                 int m,
+                                 int qn,
+                                 int kvn,
+                                 int q_in_stride,
+                                 int kv_in_stride,
+                                 int q_out_stride,
+                                 int kv_out_stride)
+    {
+        using DTYPE_I                   = opus::bf16_t;
+        static constexpr int BlockSize  = 256;
+        static constexpr int tds        = 8;
+        static constexpr int kQThreads  = 192;
+        static constexpr int kKvWave0   = kQThreads / WARP_SIZE;
+        static constexpr int load_chunk = 16;
+        using vec_i                     = opus::vector_t<DTYPE_I, tds>;
+        using vec_f                     = opus::vector_t<float, tds>;
+
+        const int64_t row = blockIdx.x;
+        const int tid     = threadIdx.x;
+        if(row >= m)
+        {
+            for(int y = tid; y < qn / 32; y += BlockSize)
+                q_scale[(row / 32) * qn + (y / 4) * 128 + (row % 32) * 4 + y % 4] = 0x7F;
+            return;
+        }
+        const bool is_q = !kWithKv || tid < kQThreads; // wave-uniform
+        const int n     = is_q ? qn : kvn;
+        const int off   = (is_q ? tid : tid - kQThreads) * tds;
+        DTYPE_I* in_ptr = is_q ? q_in + row * static_cast<int64_t>(q_in_stride)
+                               : kv_in + row * static_cast<int64_t>(kv_in_stride);
+        const int oob_i = (n + 1) / 2 * 2;
+        auto buffer_i   = opus::make_gmem<DTYPE_I>(in_ptr, oob_i * sizeof(DTYPE_I));
+        auto buffer_w =
+            opus::make_gmem<DTYPE_I>(is_q ? q_weight : kv_weight, oob_i * sizeof(DTYPE_I));
+        vec_i data_i =
+            load_vector_nbytes<DTYPE_I, tds, load_chunk, GROUP_NT, true, WARP_SIZE>(buffer_i, off);
+        vec_i data_w =
+            load_vector_nbytes<DTYPE_I, tds, load_chunk, RT, true, WARP_SIZE>(buffer_w, off);
+
+        vec_f f;
+        for(int i = 0; i < tds; i++)
+            f[i] = static_cast<float>(data_i[i]);
+        float square_sum = 0.0f;
+        for(int i = 0; i < tds; i++)
+            square_sum += (f[i] * f[i]);
+
+        auto sum_f = [](float a, float b) { return a + b; };
+        __shared__ float kv_part[2];
+        if constexpr(kWithKv)
+        {
+            if(!is_q)
+            {
+                float part =
+                    wave_reduce<float, decltype(sum_f), WARP_SIZE, false>(square_sum, sum_f);
+                if(tid % WARP_SIZE == WARP_SIZE - 1)
+                    kv_part[tid / WARP_SIZE - kKvWave0] = part;
+            }
+        }
+        // The barrier inside block_reduce also publishes kv_part.
+        float total =
+            block_reduce<float, decltype(sum_f), BlockSize, true>(is_q ? square_sum : 0.0f, sum_f);
+        if constexpr(kWithKv)
+        {
+            if(!is_q)
+                total = kv_part[0] + kv_part[1];
+        }
+        const float rcp           = rsqrtf(total / n + (is_q ? q_eps : kv_eps));
+        const float weight_offset = gemma_norm ? 1.0f : 0.0f;
+        {
+            // -ffast-math compiles add_rmsnorm_quant_kernel's x * rcp * w as (x * w) * rcp; pin
+            // that order here, or about 1 in 2^18 outputs moves by one bf16 ulp.
+#pragma clang fp reassociate(off)
+            for(int i = 0; i < tds; i++)
+                f[i] = (f[i] * (static_cast<float>(data_w[i]) + weight_offset)) * rcp;
+        }
+
+        vec_i o;
+        for(int i = 0; i < tds; i++)
+            o[i] = opus::cast<DTYPE_I>(f[i]);
+
+        if(!is_q)
+        {
+            if(off < kvn)
+                *reinterpret_cast<vec_i*>(kv_out + row * static_cast<int64_t>(kv_out_stride) +
+                                          off) = o;
+            return;
+        }
+
+        // Back to fp32 from the rounded bf16 (exact). gfx1250 has no bf16 -> fp4 convert, so the
+        // fp4 convert takes fp32, as in dynamic_per_group_quant_m32k4.
+        for(int i = 0; i < tds; i++)
+            f[i] = static_cast<float>(o[i]);
+        float thread_max = aiter::kAmaxFloor;
+        for(int i = 0; i < tds; i++)
+            thread_max = max(thread_max, fabsf(f[i]));
+        const float amax = multithread_reduce(thread_max, aiter::Max(), 32 / tds);
+        const float row_scale =
+            aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, aiter::MxDtype::FP4_E2M1>(
+                amax);
+        if(off >= qn)
+            return;
+        if(tid % (32 / tds) == 0)
+        {
+            const int y = tid / (32 / tds);
+            q_scale[(row / 32) * qn + (y / 4) * 128 + (row % 32) * 4 + y % 4] =
+                static_cast<uint8_t>((__builtin_bit_cast(uint32_t, row_scale) >> 23) & 0xFF);
+        }
+        using vec_q  = opus::vector_t<uint8_t, tds / 2>;
+        const auto q = scaled_cast<opus::fp4_t>(f, row_scale);
+        static_assert(sizeof(q) == sizeof(vec_q));
+        *reinterpret_cast<vec_q*>(q_out + row * static_cast<int64_t>(q_out_stride) + off / 2) =
+            __builtin_bit_cast(vec_q, q);
+    }
+
+    // q_out (m, qn / 2) fp4x2/u8, q_scale contiguous (pad32(m), qn / 32) e8m0/u8, q_in (m, qn) bf16
+    // with unit column stride. kv_in.numel() == 0 skips kv (kv_out / kv_weight unused).
+    void qkv_a_rmsnorm_fp4(aiter_tensor_t& q_out,
+                           aiter_tensor_t& q_scale,
+                           aiter_tensor_t& kv_out,
+                           aiter_tensor_t& q_in,
+                           aiter_tensor_t& kv_in,
+                           aiter_tensor_t& q_weight,
+                           aiter_tensor_t& kv_weight,
+                           double q_eps,
+                           double kv_eps,
+                           bool gemma_norm = false)
+    {
+        AITER_CHECK(q_in.dim() == 2, __func__, " needs a 2D q input");
+        AITER_CHECK(q_in.size(1) > 1024 && q_in.size(1) <= 1536 && q_in.size(1) % 128 == 0,
+                    __func__,
+                    " needs 1024 < q n <= 1536, n % 128 == 0, got ",
+                    q_in.size(1));
+        AITER_CHECK(q_in.size(0) <= std::numeric_limits<int>::max() - 31,
+                    __func__,
+                    " q row count exceeds the launch limit");
+        const int qn       = q_in.size(-1);
+        const int m        = q_in.size(0);
+        const bool with_kv = kv_in.numel() > 0;
+        AITER_CHECK(!with_kv || kv_in.dim() == 2, __func__, " needs a 2D kv input");
+        AITER_CHECK(!with_kv ||
+                        (kv_in.size(1) > 0 && kv_in.size(1) <= 512 && kv_in.size(1) % 8 == 0),
+                    __func__,
+                    " needs 0 < kv n <= 512, n % 8 == 0");
+        const int kvn       = with_kv ? kv_in.size(-1) : 0;
+        const int64_t m_pad = (static_cast<int64_t>(m) + 31) / 32 * 32;
+        AITER_CHECK(q_in.dtype() == AITER_DTYPE_bf16 && q_weight.dtype() == AITER_DTYPE_bf16,
+                    __func__,
+                    " needs bf16 q input and weight");
+        AITER_CHECK(q_weight.dim() == 1 && q_weight.numel() == qn && q_weight.is_contiguous(),
+                    __func__,
+                    " needs a contiguous q weight of length n");
+        AITER_CHECK(q_in.is_gpu() && q_weight.device_id == q_in.device_id &&
+                        q_out.device_id == q_in.device_id && q_scale.device_id == q_in.device_id,
+                    __func__,
+                    " q tensors must be on the same GPU");
+        AITER_CHECK(q_in.stride(-1) == 1 && q_in.stride(0) >= qn &&
+                        q_in.stride(0) <= std::numeric_limits<int>::max() &&
+                        q_in.stride(0) % 8 == 0 &&
+                        reinterpret_cast<uintptr_t>(q_in.data_ptr()) % 16 == 0 &&
+                        reinterpret_cast<uintptr_t>(q_weight.data_ptr()) % 16 == 0,
+                    __func__,
+                    " needs unit column stride and 16B-aligned q rows");
+        AITER_CHECK(q_out.dim() == 2 && q_out.size(0) == m && q_out.size(1) == qn / 2 &&
+                        q_out.element_size() == 1 && q_out.is_contiguous() &&
+                        reinterpret_cast<uintptr_t>(q_out.data_ptr()) % 4 == 0,
+                    __func__,
+                    " needs a contiguous (m, n / 2) fp4x2 q_out");
+        AITER_CHECK(q_scale.element_size() == 1 && q_scale.is_contiguous() &&
+                        q_scale.numel() >= m_pad * (qn / 32),
+                    __func__,
+                    " needs a contiguous (pad32(m), n / 32) = (",
+                    m_pad,
+                    ", ",
+                    qn / 32,
+                    ") byte scale, got numel ",
+                    q_scale.numel());
+        if(with_kv)
+        {
+            AITER_CHECK(kv_out.dim() == 2 && kv_out.size(0) == m && kv_in.size(0) == m &&
+                            kv_out.size(1) == kvn,
+                        __func__,
+                        " needs matching (m, kv n) input and output");
+            AITER_CHECK(kv_in.dtype() == AITER_DTYPE_bf16 &&
+                            kv_weight.dtype() == AITER_DTYPE_bf16 &&
+                            kv_out.dtype() == AITER_DTYPE_bf16,
+                        __func__,
+                        " needs bf16 kv input, weight and output");
+            AITER_CHECK(kv_weight.dim() == 1 && kv_weight.numel() == kvn &&
+                            kv_weight.is_contiguous(),
+                        __func__,
+                        " needs a contiguous kv weight of length kv n");
+            AITER_CHECK(kv_in.device_id == q_in.device_id &&
+                            kv_weight.device_id == q_in.device_id &&
+                            kv_out.device_id == q_in.device_id,
+                        __func__,
+                        " kv tensors must be on the same GPU as q");
+            AITER_CHECK(kv_in.stride(-1) == 1 && kv_in.stride(0) >= kvn &&
+                            kv_in.stride(0) <= std::numeric_limits<int>::max() &&
+                            kv_in.stride(0) % 8 == 0 && kv_out.stride(-1) == 1 &&
+                            kv_out.stride(0) >= kvn &&
+                            kv_out.stride(0) <= std::numeric_limits<int>::max() &&
+                            kv_out.stride(0) % 8 == 0 &&
+                            reinterpret_cast<uintptr_t>(kv_in.data_ptr()) % 16 == 0 &&
+                            reinterpret_cast<uintptr_t>(kv_out.data_ptr()) % 16 == 0 &&
+                            reinterpret_cast<uintptr_t>(kv_weight.data_ptr()) % 16 == 0,
+                        __func__,
+                        " needs unit column stride and 16B-aligned kv rows");
+        }
+        if(m == 0)
+            return;
+
+        const HipDeviceGuard device_guard(q_in.device_id);
+        AITER_CHECK(get_warp_size_func() == 32, __func__, " requires a wave32 GPU");
+        const hipStream_t stream = aiter::getCurrentHIPStream();
+        dim3 grid(m_pad), block(256);
+        auto launch = [&](auto kv_tag) {
+            qkv_a_rmsnorm_fp4_kernel<decltype(kv_tag)::value><<<grid, block, 0, stream>>>(
+                reinterpret_cast<uint8_t*>(q_out.data_ptr()),
+                reinterpret_cast<uint8_t*>(q_scale.data_ptr()),
+                with_kv ? reinterpret_cast<opus::bf16_t*>(kv_out.data_ptr()) : nullptr,
+                reinterpret_cast<opus::bf16_t*>(q_in.data_ptr()),
+                with_kv ? reinterpret_cast<opus::bf16_t*>(kv_in.data_ptr()) : nullptr,
+                reinterpret_cast<opus::bf16_t*>(q_weight.data_ptr()),
+                with_kv ? reinterpret_cast<opus::bf16_t*>(kv_weight.data_ptr()) : nullptr,
+                q_eps,
+                kv_eps,
+                gemma_norm,
+                m,
+                qn,
+                kvn,
+                static_cast<int>(q_in.stride(0)),
+                with_kv ? static_cast<int>(kv_in.stride(0)) : 0,
+                qn / 2,
+                with_kv ? static_cast<int>(kv_out.stride(0)) : 0);
+        };
+        if(with_kv)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
+    }
+    } // namespace aiter

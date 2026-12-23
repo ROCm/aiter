@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import functools
+import json
 
 import pytest
 import torch
 import triton
 
+import aiter.ops.triton.gemm.basic.gemm_afp4wfp4 as gemm_afp4wfp4_module
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import (
     _get_config as _get_afp4wfp4_config,
@@ -14,10 +16,12 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
+    gemm_afp4wfp4_fake_tensor,
     gemm_afp4wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.types import str_to_torch_dtype
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 DEVICE_ARCH = arch_info.get_arch()
 
@@ -128,19 +132,6 @@ def generate_gemm_afp4wfp4_inputs(
     )
 
 
-def get_x_vals():
-    x_vals = [(1024 * v, 1024 * v, 1024 * v) for v in (1, 2, 4, 5, 8)]
-    x_vals += [(v, 106496, 16384) for v in (150, 256, 4096, 8000)]  # LL3 405B FC1
-    x_vals += [(v, 9216, 7168) for v in (128, 192, 4096, 8000)]
-    x_vals += [(v, 7168, 4608) for v in (128, 192, 4096, 8000)]
-    x_vals += [(v, 2112, 7168) for v in (128, 192, 4096, 8000)]
-    x_vals += [(v, 8192, 512) for v in (128, 192, 4096, 8000)]
-    x_vals += [(2048, 7168, 16384), (2304, 24576, 1536)]
-    x_vals += [(1, 256, 512), (16, 256, 256), (31, 7168, 4608)]  # M < 32 case
-    x_vals += [(v, 96, 5120) for v in (32, 128, 192, 256, 8000)]
-    return x_vals
-
-
 def mxfp4_to_f32(x):
     # 2 because we pack fp4 in uint8.
     x = x.repeat_interleave(2, dim=1)
@@ -188,7 +179,7 @@ def run_torch(x, w, x_scales, w_scales, dtype):
     return torch.mm(x_f32, w_f32.T).to(dtype)
 
 
-@pytest.mark.parametrize("M, N, K", get_x_vals())
+@pytest.mark.parametrize("M, N, K", get_shapes(k_mult=32))
 @pytest.mark.parametrize("output", [True, False])
 @pytest.mark.parametrize("shuffle_weight_scales", [True, False])
 @pytest.mark.parametrize("skip_reduce", [True, False])
@@ -334,7 +325,160 @@ def test_gemm_afp4_wfp4_preshuffle_splitk(M: int, N: int, K: int):
     triton.testing.assert_close(torch_out, triton_out)
 
 
-@pytest.mark.parametrize("M, N, K", get_x_vals())
+@pytest.mark.parametrize("y_dtype", [None, torch.float32])
+def test_gemm_afp4_wfp4_fake_tensor_bf16_splitk_output_dtype(y_dtype, monkeypatch):
+    # Input: the fake only reads x.shape, w.shape and x.device, so plain CPU
+    # uint8 tensors stand in for the packed FP4 operands and y, which it does
+    # not use at all, is either absent (None) or a CPU float32 (M, N) tensor.
+    # K is 8192 packed bytes (16384 elements) with BLOCK_SIZE_K 128, a
+    # combination get_splitk() leaves at NUM_KSPLIT 4 (SPLITK_BLOCK_SIZE 4096),
+    # and BLOCK_SIZE_K < 2 * K keeps split-K on.
+    # Expected: the (NUM_KSPLIT, M, N) = (4, M, N) partial buffer in bf16 for
+    # both y values, because BF16 split-K is on and skip_reduce=True returns
+    # the partials.
+    # Why: the real gemm_afp4wfp4_ allocates its partials with dtype when BF16
+    # split-K is on, even when y is passed, and the fake has to report the same
+    # dtype as the real op. It used to read y.dtype, so a float32 y together
+    # with dtype bf16 came back float32, and y=None raised AttributeError on
+    # y.dtype, i.e. on NoneType, before y was ever created.
+    M, N, K_bytes = 64, 10240, 8192
+    x = torch.empty((M, K_bytes), dtype=torch.uint8, device="cpu")
+    w = torch.empty((N, K_bytes), dtype=torch.uint8, device="cpu")
+    x_scales = torch.empty(
+        (M, K_bytes // SCALE_GROUP_SIZE), dtype=torch.uint8, device="cpu"
+    )
+    w_scales = torch.empty(
+        (N, K_bytes // SCALE_GROUP_SIZE), dtype=torch.uint8, device="cpu"
+    )
+    y = None
+    if y_dtype is not None:
+        y = torch.empty((M, N), dtype=y_dtype, device="cpu")
+    config = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 1,
+        "NUM_KSPLIT": 4,
+    }
+
+    monkeypatch.setattr(gemm_afp4wfp4_module, "_USE_GEMM_SPLITK_BF16", True)
+
+    y_pp = gemm_afp4wfp4_fake_tensor(
+        x,
+        w,
+        x_scales,
+        w_scales,
+        dtype=torch.bfloat16,
+        y=y,
+        config=json.dumps(config),
+        skip_reduce=True,
+        backend="triton",
+    )
+
+    # The literal 4 also pins that get_splitk() did not lower NUM_KSPLIT.
+    assert y_pp.shape == (4, M, N)
+    assert y_pp.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "skip_reduce, y_dtype", [(True, None), (False, None), (True, torch.float32)]
+)
+@pytest.mark.parametrize("M, N, K", [(1, 10240, 8192), (64, 8192, 28672)])
+def test_gemm_afp4_wfp4_preshuffle_bf16_splitk_output_dtype(
+    M: int, N: int, K: int, skip_reduce: bool, y_dtype: torch.dtype | None, monkeypatch
+):
+    if UNSHUFFLED_TRITON_ONLY:
+        pytest.skip(f"Preshuffled MXFP4 GEMM is not supported on {DEVICE_ARCH}.")
+    if DEVICE_ARCH in gemm_afp4wfp4_module._GLUON_PRESHUFFLE_ARCHS:
+        # The gluon preshuffle kernel has no split-K at all, so it never
+        # allocates the partial buffer whose dtype is under test here.
+        pytest.skip(f"Split-K preshuffle is not launched on {DEVICE_ARCH}.")
+    dtype = torch.bfloat16
+    (
+        x,
+        w,
+        w_triton,
+        x_scales,
+        w_scales,
+        x_scales_triton,
+        w_scales_triton,
+        _out_dtype,
+        _y,
+    ) = generate_gemm_afp4wfp4_inputs(
+        M,
+        N,
+        K,
+        dtype,
+        layout="TN",
+        output=True,
+        shuffle_scales_fg=True,
+        shuffle_weight_fg=True,
+    )
+
+    # _get_config doubles K itself, so pass packed bytes as the wrapper does.
+    config, _ = _get_afp4wfp4_config(M, N, K // 2, True, backend="triton")
+    config = dict(config)
+    config["NUM_KSPLIT"] = 4
+
+    monkeypatch.setattr(gemm_afp4wfp4_module, "_USE_GEMM_SPLITK_BF16", True)
+
+    y = None
+    if y_dtype is not None:
+        y = torch.empty((M, N), dtype=y_dtype, device=x.device)
+
+    # Input: the same preshuffled split-K GEMM as the test above. y is either
+    # absent (None), which the signature allows, or a pre-allocated CUDA
+    # float32 (M, N) tensor.
+    # Expected: skip_reduce=True returns the (NUM_KSPLIT, M, N) partials in
+    # bf16 when y is None and in y's float32 when a float32 y is given;
+    # skip_reduce=False, only paired with y=None, returns the reduced (M, N)
+    # result, matching the torch reference.
+    # Why: with BF16 split-K on and no y, the partial buffer allocation read
+    # y.dtype, i.e. AttributeError on NoneType, for both skip_reduce values,
+    # before the (M, N) output would have been allocated. With y given, the
+    # partial buffer keeps y's float32 dtype, so that branch must not be
+    # switched to dtype (bf16); with no y it is bf16.
+    # gemm_afp4wfp4_preshuffle mutates the config dict it is given (it may
+    # lower NUM_KSPLIT), so the final NUM_KSPLIT is read back from the same
+    # dict, which is already a private copy made above so the cached config is
+    # not changed.
+    triton_out = gemm_afp4wfp4_preshuffle(
+        x,
+        w_triton,
+        x_scales_triton,
+        w_scales_triton,
+        dtype,
+        y,
+        config=config,
+        skip_reduce=skip_reduce,
+    )
+
+    if skip_reduce:
+        num_ksplit = config["NUM_KSPLIT"]
+        assert num_ksplit > 1
+        assert triton_out.dim() == 3
+        assert tuple(triton_out.shape) == (num_ksplit, M, N)
+        assert triton_out.dtype == (y_dtype if y_dtype is not None else torch.bfloat16)
+    else:
+        torch_out = run_torch(x, w, x_scales, w_scales, dtype).to(dtype)
+        # The split-K partials are stored in bf16, which has 8 significant
+        # bits, so every partial carries up to half a spacing of rounding error
+        # before the reduce adds them up. Relative to the partial itself that
+        # is between 2**-9 and 2**-8 (worst case 2**-8). An element that comes
+        # out of a cancellation between large partials is therefore far off in
+        # relative terms while staying small, so the comparison needs an
+        # absolute floor scaled to the size of the result rather than the tight
+        # default atol.
+        # Measured on MI350P (gfx950): torch's default bf16 tolerance (rtol
+        # 1.6e-2, atol 1e-5) fails 6.6% and 6.8% of the elements at the two
+        # shapes, and the largest absolute error is 4.0 and 16.0 against this
+        # atol of 10.2 and 19.2. The rtol of 1e-2 is a little tighter than
+        # bf16's default; the absolute floor carries the cancellation cases.
+        atol = 0.05 * torch_out.abs().float().mean().item()
+        triton.testing.assert_close(torch_out, triton_out, atol=atol, rtol=1e-2)
+
+
+@pytest.mark.parametrize("M, N, K", get_shapes(k_mult=32))
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("layout", ["TN"])  # "NN", "NT"
 @pytest.mark.parametrize("output", [True, False])
@@ -346,7 +490,7 @@ def test_gemm_mxfp4_preshuffled_gfx1250(
     layout,
     output,
 ):
-    if DEVICE_ARCH != "gfx1250":
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("Preshuffled gfx1250 kernel only supported on gfx1250")
 
     if N % 32 > 0:

@@ -18,7 +18,7 @@ on:
         default: rocm/ffm-dev:latest
         type: string
       test_ref:
-        description: Git branch containing the reduced FFM Triton test suite.
+        description: Git branch containing the reduced FFM Triton test suite. Falls back to main when missing.
         required: true
         default: shared/reduced_tests_for_FFM_CI
         type: string
@@ -67,7 +67,7 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -75,16 +75,32 @@ jobs:
       - name: Load reduced FFM Triton test suite
         run: |
           set -euo pipefail
+          # Resolve the suite source ref with an explicit fallback chain:
+          # the requested/dedicated ref first, then main. A deleted dedicated
+          # branch must degrade which suite runs, not whether any suite runs.
+          selected=""
+          for ref in "${FFM_TEST_SOURCE_REF}" main; do
+            if [ -n "${selected}" ]; then break; fi
+            if git ls-remote --exit-code origin "refs/heads/${ref}" >/dev/null 2>&1; then
+              selected="${ref}"
+            else
+              echo "::warning::ref 'refs/heads/${ref}' not found on origin; trying fallback 'main'"
+            fi
+          done
+          if [ -z "${selected}" ]; then
+            echo "::error::No usable FFM test source ref (${FFM_TEST_SOURCE_REF} nor main resolves)"
+            exit 1
+          fi
           git fetch --no-tags --depth=1 origin \
-            "refs/heads/${FFM_TEST_SOURCE_REF}:refs/remotes/origin/${FFM_TEST_SOURCE_REF}"
-          ffm_test_source_commit="$(git rev-parse "refs/remotes/origin/${FFM_TEST_SOURCE_REF}")"
-          echo "FFM test source commit: ${ffm_test_source_commit}"
+            "refs/heads/${selected}:refs/remotes/origin/${selected}"
+          ffm_test_source_commit="$(git rev-parse "refs/remotes/origin/${selected}")"
+          echo "FFM test source: ${selected} @ ${ffm_test_source_commit}"
           rm -rf "${FFM_TEST}"
-          git checkout "refs/remotes/origin/${FFM_TEST_SOURCE_REF}" -- "${FFM_TEST}"
+          git checkout "refs/remotes/origin/${selected}" -- "${FFM_TEST}"
           test_count="$(find "${FFM_TEST}" -type f -name 'test*.py' | wc -l | tr -d ' ')"
-          echo "Loaded ${test_count} FFM Triton test files from ${FFM_TEST_SOURCE_REF}/${FFM_TEST}"
+          echo "Loaded ${test_count} FFM Triton test files from ${selected}/${FFM_TEST}"
           if [ "${test_count}" -eq 0 ]; then
-            echo "::error::No FFM Triton test files found in ${FFM_TEST_SOURCE_REF}/${FFM_TEST}"
+            echo "::error::No FFM Triton test files found in ${selected}/${FFM_TEST}"
             exit 1
           fi
 
@@ -113,32 +129,15 @@ jobs:
           exit 1
 
       - name: Pull FFM image
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            for wait_attempt in $(seq 1 30); do
-              if docker info >/dev/null 2>&1; then
-                break
-              fi
-              echo "Waiting for Docker daemon (${wait_attempt}/30)"
-              sleep 2
-            done
-            if docker pull "${FFM_IMAGE}"; then
-              exit 0
-            fi
-            echo "Docker pull attempt ${attempt} failed"
-            if [ "${attempt}" != 3 ]; then
-              sleep 10
-            fi
-          done
-          echo "::error::Failed to pull ${FFM_IMAGE} after 3 attempts"
-          exit 1
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.FFM_IMAGE }}
 
       - name: Run sharded FFM Triton tests
         run: |
           set -euo pipefail
 
-          docker run --rm -i \
+          docker run --rm --pull=never -i \
             --cap-add=SYS_PTRACE \
             --security-opt seccomp=unconfined \
             --shm-size=16gb \

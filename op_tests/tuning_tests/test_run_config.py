@@ -653,8 +653,8 @@ class TestFmoeRuntimePolicy(unittest.TestCase):
                 q_type = eval(row["q_type"], names)
                 if q_type != QuantType.per_1x32:
                     continue
-                q_dtype_a = eval(row["q_dtype_a"], names)
-                q_dtype_w = eval(row["q_dtype_w"], names)
+                q_dtype_a = dtypes.normalize_fp8_dtype(eval(row["q_dtype_a"], names))
+                q_dtype_w = dtypes.normalize_fp8_dtype(eval(row["q_dtype_w"], names))
                 act_type = eval(row["act_type"], names)
                 policy = fmoe_runtime_policy(q_type, q_dtype_a, q_dtype_w, act_type)
                 with fmoe_runtime_env(policy):
