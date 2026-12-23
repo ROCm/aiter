@@ -9,6 +9,7 @@ measuring pieces, the search over a fake measure, the plan file and the CLI.
 
 import dataclasses
 import itertools
+import math
 import pathlib
 import subprocess
 import sys
@@ -592,6 +593,37 @@ def test_inputs_decline_what_they_cannot_build():
         tin._fhmoe_format(api.fhmoe_problem(fp4_act))
     with pytest.raises(tin.Unsupported, match="no input builder for a shared expert"):
         tin._format(api.fhmoe_problem(dsv4))
+
+
+def test_inputs_hand_the_call_and_the_reference_the_callers_limit(monkeypatch):
+    """A problem holds its clamp (a Swiglu one: 7.0 for the caller's None, None for
+    inf); the call keys on the problem and the reference clamps as it only with the
+    caller's limit that reads as that clamp."""
+    from aiter.moev2.reference import torch_moe
+    from aiter.moev2.tuning import inputs as tin
+
+    stage1 = torch_moe.torch_moe_stage1
+    seen = []
+
+    def record(*args, swiglu_limit=None, **kwargs):
+        seen.append(swiglu_limit)
+        return stage1(*args, swiglu_limit=swiglu_limit, **kwargs)
+
+    monkeypatch.setattr(torch_moe, "torch_moe_stage1", record)
+    args = (16, 512, 256, 8, 2, dtypes.bf16, dtypes.bf16, dtypes.fp4x2)
+    args += (QuantType.per_1x32, True, ActivationType.Swiglu, False, 0, 0)
+    for limit in (None, math.inf, 3.0):
+        p = MoeProblem.from_legacy_key(
+            *args,
+            is_shuffled=True,
+            input_dtype=dtypes.bf16,
+            arch="gfx950",
+            cu_num=256,
+            swiglu_limit=limit,
+        )
+        built = tin.build(p, device="cpu")
+        assert built.call["swiglu_limit"] == limit
+        assert seen[-1] == limit
 
 
 def test_a_task_restarts_its_worker_when_the_device_is_gone(monkeypatch):

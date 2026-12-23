@@ -40,6 +40,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     ensure_int8_4wave_candidates,
     k_split_candidates,
     kernel_name_for_quant_dtype,
+    kernel_runs_quant_dtype,
 )
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     kernels_list as kernels_list_flydsl,
@@ -142,6 +143,8 @@ def run_gemm_flydsl(x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split
         ki.lds_stage,
         ki.enable_scheduler,
         split_k=k_split,
+        xtile_prefetch=ki.xtile_prefetch,
+        xtile_tail=ki.xtile_tail,
     )
     return out
 
@@ -568,6 +571,8 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                 if hasattr(ki, "cu_num") and ki.cu_num != cu_num:
                     continue
                 if not pipe.fits(ki, M, N, K):
+                    continue
+                if not kernel_runs_quant_dtype(ki, q_dtype_name):
                     continue
                 for ks in [1] + (
                     k_split_candidates(ki, M, N, K, cu_num=self.get_cu_num())

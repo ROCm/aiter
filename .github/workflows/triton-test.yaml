@@ -289,6 +289,11 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
+      - name: Pull Triton test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         env:
           DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
@@ -303,7 +308,7 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
@@ -459,6 +464,11 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
+      - name: Pull Triton test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         env:
           DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
@@ -473,7 +483,7 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \

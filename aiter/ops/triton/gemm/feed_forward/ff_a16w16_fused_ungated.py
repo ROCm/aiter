@@ -11,7 +11,10 @@ from aiter.ops.triton._triton_kernels.gemm.feed_forward.ff_a16w16_fused_ungated 
     _ff_a16w16_fused_ungated,
     _get_config,
 )
-from aiter.ops.triton.gemm.feed_forward._utils import _ff_fused_output
+from aiter.ops.triton.gemm.feed_forward._utils import (
+    _ff_fused_output,
+    _ff_fused_reduce,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -54,10 +57,10 @@ def ff_a16w16_fused_ungated(
     False: Y is overwritten with the result.
 
     When BLOCK_SIZE_N of the config covers N (one program along N) and the
-    result does not have to be added to a given Y, each program stores its
-    rows of Y: there is no zero fill and the call is one launch. Otherwise
-    the kernel adds partial results to Y with atomic adds; a Y that the call
-    allocates, or that it overwrites, is zero-filled first.
+    result does not have to be added to a given Y, the kernel stores Y
+    directly. Otherwise each program along N writes its partial product in the
+    output dtype, and the partials are summed in a fixed order, so the result
+    is deterministic.
 
     Returns:
     - Y: The output matrix with shape (M, K).
@@ -110,14 +113,16 @@ def ff_a16w16_fused_ungated(
     # it is not forwarded as an unknown kernel argument.
     config = {k: v for k, v in config.items() if k != "NUM_KSPLIT"}
 
-    y, atomic_y = _ff_fused_output(
+    out, partials = _ff_fused_output(
         y,
         accumulate,
-        triton.cdiv(N, config["BLOCK_SIZE_N"]) == 1,
+        triton.cdiv(N, config["BLOCK_SIZE_N"]),
         (M, K),
         dtype,
         x.device,
     )
+    kernel_y = out if partials is None else partials
+    stride_yn = 0 if partials is None else partials.stride(0)
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
@@ -126,7 +131,7 @@ def ff_a16w16_fused_ungated(
         x,
         w_up,
         w_down,
-        y,
+        kernel_y,
         M,
         N,
         K,
@@ -136,16 +141,18 @@ def ff_a16w16_fused_ungated(
         w_up.stride(1),
         w_down.stride(0),
         w_down.stride(1),
-        y.stride(0),
-        y.stride(1),
+        kernel_y.stride(-2),
+        kernel_y.stride(-1),
+        stride_yn,
         activation=_get_activation_from_str(activation) if activation else "",
         use_activation=activation is not None,
         b_up_ptr=b_up,
         b_down_ptr=b_down,
         HAS_BIAS_UP=b_up is not None,
         HAS_BIAS_DOWN=b_down is not None,
-        ATOMIC_Y=atomic_y,
         **config,
     )
 
-    return y
+    if partials is None:
+        return out
+    return _ff_fused_reduce(y, partials, accumulate)
