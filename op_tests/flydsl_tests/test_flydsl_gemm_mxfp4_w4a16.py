@@ -23,10 +23,10 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16 import (
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     MXFP4W4A16Config,
-    _heuristic_config,
     select_mxfp4_w4a16_config,
     validate_config,
 )
+from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.gfx1151.selector import _heuristic_config
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 _GFX1151 = pytest.mark.skipif(
@@ -45,6 +45,24 @@ _QWEN_PROJECTIONS = (
     (14336, 5120),
     (5120, 6144),
 )
+
+
+def test_gfx1100_has_no_tuned_selector():
+    with pytest.raises(ValueError, match="requires gfx1151, got gfx1100"):
+        select_mxfp4_w4a16_config("gfx1100", 128, 14336, 5120, 96)
+
+
+@_GFX1151
+def test_gfx1100_cannot_launch_gfx1151_kernels(monkeypatch):
+    a, prepared, _ = _inputs(128, 128, 256)
+    config = select_mxfp4_w4a16_config("gfx1151", 128, 128, 256, 40)
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.gemm_mxfp4_w4a16.get_gfx_runtime_for_device",
+        lambda device: "gfx1100",
+    )
+    for schedule in (None, config):
+        with pytest.raises(RuntimeError, match="requires gfx1151, got gfx1100"):
+            flydsl_gemm_mxfp4_w4a16(a, prepared, config=schedule)
 
 
 @pytest.mark.parametrize("n,k", _QWEN_PROJECTIONS + ((8192, 4096), (12288, 8192)))

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-"""Dense BF16 × packed MXFP4 linear on RDNA3.5."""
+"""Dense BF16 × packed MXFP4 linear on gfx1151."""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -13,16 +13,16 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
 from .gemm_mxfp4_w4a16_config import (
-    SUPPORTED_ARCHS,
+    TARGET_ARCH,
     MXFP4W4A16Config,
     _smaller_m_tail,
     select_mxfp4_w4a16_config,
     validate_config,
 )
-from .kernels.gemm.mxfp4_w4a16.rdna3.common import MX_BLOCK_K, RUNTIME_M, _row_extent
-from .kernels.gemm.mxfp4_w4a16.rdna3.dot2 import _gemv_mxfp4_dot2
-from .kernels.gemm.mxfp4_w4a16.rdna3.general import _matmul_general
-from .kernels.gemm.mxfp4_w4a16.rdna3.pipeline import _matmul_pipeline
+from .kernels.gemm.mxfp4_w4a16.gfx1151.common import MX_BLOCK_K, RUNTIME_M, _row_extent
+from .kernels.gemm.mxfp4_w4a16.gfx1151.dot2 import _gemv_mxfp4_dot2
+from .kernels.gemm.mxfp4_w4a16.gfx1151.general import _matmul_general
+from .kernels.gemm.mxfp4_w4a16.gfx1151.pipeline import _matmul_pipeline
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -247,8 +247,8 @@ def flydsl_gemm_mxfp4_w4a16(
         raise ValueError("stream and inputs must be on the same device")
 
     arch = get_gfx_runtime_for_device(a.device)
-    if arch not in SUPPORTED_ARCHS:
-        raise RuntimeError(f"FlyDSL MXFP4 W4A16 requires gfx1151, got {arch}")
+    if arch != TARGET_ARCH:
+        raise RuntimeError(f"FlyDSL MXFP4 W4A16 requires {TARGET_ARCH}, got {arch}")
 
     shape = (m, n, k)
     supplied_out = out is not None

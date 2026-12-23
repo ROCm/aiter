@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-"""RDNA3 MXFP4 GPU source from FlyDSL layout notes lesson 07 (6d29920)."""
+"""gfx1151 MXFP4 GPU source from FlyDSL layout notes lesson 07 (6d29920)."""
 
 import flydsl.expr as fx
 from flydsl._mlir import ir

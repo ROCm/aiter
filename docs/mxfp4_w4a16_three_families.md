@@ -25,11 +25,15 @@ decode and prefill.
 
 ## Schedule selection
 
+The launcher checks the input device even when a caller supplies a schedule.
+Only gfx1151 has a tested kernel set and a tuned selector. Other GPUs,
+including gfx1100, require their own selector and kernel validation.
+
 `select_mxfp4_w4a16_config` uses M, N, K, architecture and CU count.
 It validates and caches the selected schedule. The first call can compile
 a kernel. Warm up the operation before capturing a graph.
 
-| Kernel family | Source under `rdna3/` | Typical use |
+| Kernel family | Source under `gfx1151/` | Typical use |
 | --- | --- | --- |
 | Dot2 | `dot2.py` | Small-M decode with BF16 pairs and FP32 accumulation |
 | General | `general.py` | Narrow outputs, split-K reductions and cache-aware decode |
