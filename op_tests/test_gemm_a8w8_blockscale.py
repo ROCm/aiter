@@ -259,6 +259,17 @@ def test_gemm(
                 ret["flydsl err"] = checkAllclose(
                     a, f, msg="flydsl", catastrophic_check=True
                 )
+                if not ck_preshuffle:
+                    f_padded, _ = run_flydsl(
+                        x,
+                        F.pad(weight, (0, 256))[:, :k],
+                        gemm_x_scale,
+                        w_scale,
+                        flydsl_kernel.name,
+                        ck_preshuffle,
+                        dtype,
+                    )
+                    assert torch.equal(f_padded, f), "flydsl: padded weight rows"
 
     return ret
 

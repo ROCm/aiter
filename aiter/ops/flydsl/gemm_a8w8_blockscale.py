@@ -158,7 +158,7 @@ def run_gemm_a8w8_blockscale(
     Plain B: XQ[M,K], WQ[N,K], row-major x_scale[M,K/128].
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output; IDs 0/1 run on
-    gfx950, IDs 2/3 on gfx942.
+    gfx950, IDs 2/3 on gfx942. ID 2 reads padded WQ rows in place.
     """
     ker_obj = kernels_by_name.get(kernel_name)
     if ker_obj is None:
@@ -178,7 +178,15 @@ def run_gemm_a8w8_blockscale(
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()
         num_xcds = get_num_xcds(device_index=XQ.device.index)
-        # Every tensor is contiguous and only Out's dtype varies, so the
+        reads_row_stride = ker_obj.gfx == "gfx942" and not preshuffle_b
+        # A tile's B offsets are i32, so its TILE_N rows must span under 2 GiB.
+        if not (
+            reads_row_stride
+            and WQ.stride(1) == 1
+            and K <= WQ.stride(0) < 2**31 // TILE_N
+        ):
+            WQ = WQ.contiguous()
+        # Row strides are run-time values and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The
         # device keeps one launcher per device on the JIT path; on disk the
         # entry is shared by every device. The workgroup remap is built for the
@@ -189,7 +197,7 @@ def run_gemm_a8w8_blockscale(
         _run_compiled(
             _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
             XQ.contiguous().view(torch.int8),
-            WQ.contiguous().view(torch.int8),
+            WQ.view(torch.int8),
             out_contiguous,
             sa,
             sb,
