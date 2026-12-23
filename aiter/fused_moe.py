@@ -447,12 +447,12 @@ def fused_moe(
       per-route output and each expert's ``w1`` are under 4 GiB. The input is on
       the current GPU, with the weights, the routes and ``num_local_tokens``.
       The activations stay bf16 at every token count, so ``quant_dtype_a`` is
-      None or ``dtypes.bf16``. With ``num_local_tokens`` the rows past the local
-      count are zero. The tile height is chosen per call, so ``block_size_M``
-      must be left unset. ``topk_ids`` and ``topk_weight`` must be contiguous.
-      Routes with an expert id outside ``[0, experts)`` are dropped. A token's
-      other expert ids must be distinct: a repeated one gives that token an
-      undefined result.
+      None or ``dtypes.bf16``. With ``num_local_tokens``, one int32 element, the
+      rows past the local count are zero. The tile height is chosen per call, so
+      ``block_size_M`` must be left unset. ``topk_ids`` and ``topk_weight`` must
+      be contiguous. Routes with an expert id outside ``[0, experts)`` are
+      dropped. A token's other expert ids must be distinct: a repeated one gives
+      that token an undefined result.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -3770,6 +3770,11 @@ def _check_deterministic_bf16_supported(
         num_local_tokens is not None
         and num_local_tokens.device != input_device
         and f"num_local_tokens not on the input's {input_device}",
+        # The sort reads the first 4 bytes of it as the token count.
+        num_local_tokens is not None
+        and (num_local_tokens.dtype != dtypes.i32 or num_local_tokens.numel() != 1)
+        and f"num_local_tokens with {num_local_tokens.numel()} "
+        f"{num_local_tokens.dtype} elements (one int32 only)",
         # The sort reads both as dense [tokens, topk] rows.
         not topk_ids.is_contiguous() and "non-contiguous topk_ids",
         not topk_weight.is_contiguous() and "non-contiguous topk_weight",

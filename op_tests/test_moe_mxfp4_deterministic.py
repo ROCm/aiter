@@ -948,7 +948,7 @@ def test_bf16_guard_limits(monkeypatch):
     """The guard's bounds, on any GPU arch: top-k at most 255 (the sorted ids keep
     the slot in 8 bits), the input under 2**31 bytes and the per-route output
     and each expert's w1 under 2**32 (32-bit offsets), weights in the (16, 16)
-    layout unpadded, and every tensor on the current GPU."""
+    layout unpadded, every tensor on the current GPU, and one int32 local count."""
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     cpu, gpu = torch.device("cpu"), torch.device("cuda", 0)
@@ -1005,14 +1005,19 @@ def test_bf16_guard_limits(monkeypatch):
         }
         return {**moved, "input_device": device}
 
-    count = types.SimpleNamespace(device=gpu)
-    check(**{**base, "num_local_tokens": count})
+    def count(device=gpu, dtype=dtypes.i32, elements=1):
+        return types.SimpleNamespace(device=device, dtype=dtype, numel=lambda: elements)
+
+    check(**{**base, "num_local_tokens": count()})
     rejects(r"input on cpu \(GPU only\)", **on(cpu))
     rejects("input on cuda:1, which is not", **on(torch.device("cuda", 1)))
     rejects(
         "num_local_tokens not on the input's cuda:0",
-        num_local_tokens=types.SimpleNamespace(device=cpu),
+        num_local_tokens=count(device=cpu),
     )
+    one_int32 = r"elements \(one int32 only\)"
+    rejects(f"1 torch.float32 {one_int32}", num_local_tokens=count(dtype=torch.float32))
+    rejects(f"0 torch.int32 {one_int32}", num_local_tokens=count(elements=0))
     # Untagged (legacy) shuffled weights are taken to be (16, 16).
     untagged = types.SimpleNamespace(is_shuffled=True, device=weight.device)
     check(**{**base, "w1": untagged})
