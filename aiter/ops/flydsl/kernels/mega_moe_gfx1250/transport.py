@@ -130,10 +130,21 @@ class _EpDispatcher:
         expert_out=None,
         shared_add=None,
         post_norm=None,
+        routed_scale=1.0,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
         combine adds them inside its reduce; any other stage adds them after.
-        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine."""
+        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine.
+        ``routed_scale``: multiplies the routed sum in the reduce of a stage
+        with ``scales_routed`` (the caller checks)."""
+        if float(routed_scale) != 1.0:
+            return self._combine.finish(
+                routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                routed_scale=routed_scale,
+            )
         if post_norm is not None:
             return self._combine.finish(
                 routing,
@@ -176,11 +187,17 @@ class _EpDispatcher:
         *,
         weights=None,
         shared_experts=None,
+        routed_scale=1.0,
     ) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
         mk = self.megakernel_for(recv_token_bound)
         if mk is not None:
-            mk.warmup(recv_token_bound, weights=weights, shared_experts=shared_experts)
+            mk.warmup(
+                recv_token_bound,
+                weights=weights,
+                shared_experts=shared_experts,
+                routed_scale=routed_scale,
+            )
 
     def close(self):
         if self._closed:

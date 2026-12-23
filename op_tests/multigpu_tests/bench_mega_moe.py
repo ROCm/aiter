@@ -401,6 +401,11 @@ def _swiglu_oai(gate, up, limit=0.0):
     return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
 
 
+# --fp8_shared_scale / --routed_scale, set once in main(): the weight rows one
+# shared scale covers (32: a 32x32 block, 1: 1x32) and the routed scale.
+_SHARED_OPT = {"rows": 32, "routed_scale": 1.0}
+
+
 def _fp8_shared_reference(x, weights, swiglu_limit=0.0, activation=ActivationType.Silu):
     """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
     x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
@@ -800,7 +805,9 @@ class RefModel:
         self.dev = dev
         self._cache = {}
         self.fp8_shared_weights = (
-            tuple(_mxfp8_dequant(q, s, 32) for q, s in fp8_shared_weights)
+            tuple(
+                _mxfp8_dequant(q, s, _SHARED_OPT["rows"]) for q, s in fp8_shared_weights
+            )
             if fp8_shared_weights is not None
             else None
         )
@@ -846,6 +853,7 @@ class RefModel:
             w = (wts * sel).sum(dim=1)
             w1d, w2d = self._expert(int(g))
             out[rows] += w[rows, None] * self._ffn(xn[rows], w1d, w2d)
+        out = out * _SHARED_OPT["routed_scale"]
         if self.fp8_shared_weights is not None:
             shared_outputs = _fp8_shared_reference(
                 xn,
@@ -997,6 +1005,16 @@ class DeviceMoEPipeline:
             from aiter.ops.flydsl.shared_expert import SharedExperts
 
             (w1, s1), (w2, s2) = self.fp8_shared_weights
+            if _SHARED_OPT["rows"] == 1:
+                # 1x32 scales as a checkpoint holds them, in the n32k4 layout
+                from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+
+                s1, s2 = (
+                    torch.stack(
+                        [shuffle_mxfp8_bpreshuffle_scale(e) for e in s]
+                    ).contiguous()
+                    for s in (s1, s2)
+                )
             self.fp8_shared = SharedExperts(
                 torch.empty_like(x0, dtype=torch.float8_e4m3fn),
                 torch.empty(
@@ -1078,6 +1096,11 @@ class DeviceMoEPipeline:
             **(
                 {"shared_experts": self.fp8_shared}
                 if self.fp8_shared is not None
+                else {}
+            ),
+            **(
+                {"routed_scale": _SHARED_OPT["routed_scale"]}
+                if _SHARED_OPT["routed_scale"] != 1.0
                 else {}
             ),
         )
@@ -1613,6 +1636,10 @@ def main(argv=None):
     E, hdim, idim, topk = args.expert, args.hidden, args.inter, args.topk
     n_shared = args.fused_shared_experts
     n_fp8_shared = args.fp8_shared_experts
+    _SHARED_OPT.update(
+        rows=1 if args.fp8_shared_scale == "1x32" else 32,
+        routed_scale=float(args.routed_scale),
+    )
     token_counts = args.token_per_rank
     if len(token_counts) == 1:
         token_counts = token_counts * dist_ctx.world
@@ -1752,8 +1779,8 @@ def main(argv=None):
     fp8_shared_weights = None
     if n_fp8_shared:
         fp8_shared_weights = (
-            _mxfp8_quant(_gguu_to_gugu_rows(sw1), 32),
-            _mxfp8_quant(sw2, 32),
+            _mxfp8_quant(_gguu_to_gugu_rows(sw1), _SHARED_OPT["rows"]),
+            _mxfp8_quant(sw2, _SHARED_OPT["rows"]),
         )
         sw1 = sw2 = None
     x0 = fill(
@@ -2120,6 +2147,20 @@ def _parse_args(argv=None):
         default=0,
         help="local MXFP8 shared FFNs fused into S1F/GEMM2 or standalone A8W8; "
         "bypasses dispatch; single-layer input FP8 quantization is outside timing",
+    )
+    p.add_argument(
+        "--fp8_shared_scale",
+        choices=["32x32", "1x32"],
+        default="32x32",
+        help="weight scales of the FP8 shared FFNs: one E8M0 per 32x32 block, or "
+        "per 1x32 row block (n32k4 layout), as a checkpoint with per-row scales",
+    )
+    p.add_argument(
+        "--routed_scale",
+        type=float,
+        default=1.0,
+        help="scale of the routed experts' sum before the shared outputs are "
+        "added (MiniMax-M3.1: 2)",
     )
     p.add_argument(
         # Kept so the old spelling fails with a pointer rather than

@@ -194,6 +194,7 @@ def build_shared_tasks(
     tile=SH_FALLBACK_TILES[0],
     swiglu_limit=0.0,
     swiglu_oai=False,
+    w_scale_1x32=False,
 ):
     """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
     shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks
@@ -222,7 +223,8 @@ def build_shared_tasks(
             cluster_n=1,
             is_mxscale=True,
             block_size=32,
-            b_scale_32x32=True,
+            # raw 32x32 block scales, or (w_scale_1x32) the n32k4 1x32 ones
+            b_scale_32x32=not w_scale_1x32,
             k_tail=bool(k % tk),
             fuse_quant_out=gate_up,
             gate_up=gate_up,
@@ -241,6 +243,10 @@ def build_shared_tasks(
         sfx += f"_cl{float(swiglu_limit):g}"
     if swiglu_oai:
         sfx += "oai"
+    if w_scale_1x32:
+        if H % tk or SI % tk:
+            raise ValueError("1x32 shared weight scales need K divisible by tile_k")
+        sfx += "s1"
     return tasks[0], tasks[1], sfx, arena
 
 
@@ -261,6 +267,8 @@ def bind(kc):
     is_t0, par, rsrc_ctl, stamp, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.stamp, kc.tok
     spin_end, spin_fail = kc.spin_end, kc.spin_fail
     up_task, down_task = kc.sh_up, kc.sh_down
+    # weight elements one scale byte covers: a 32x32 block, or 32 of a row
+    W_SC = 32 if kc.SH_W1X32 else 1024
     a_x, a_xs, a_w1, a_w1s, a_w2, a_w2s, a_a2, a_a2s, a_out = kc.sh_args
 
     sh_va = addr_ctl + fx.Int64(SH_BASE * 4)
@@ -337,7 +345,7 @@ def bind(kc):
             fx.recast_iter(fx.Int8, a_x),
             fx.recast_iter(fx.Int8, a_w1) + e64 * fx.Int64(2 * SI * H),
             fx.recast_iter(fx.Int8, a_xs),
-            fx.recast_iter(fx.Int8, a_w1s) + e64 * fx.Int64(2 * SI * H // 1024),
+            fx.recast_iter(fx.Int8, a_w1s) + e64 * fx.Int64(2 * SI * H // W_SC),
             tok,
             fx.Int32(2 * SI),
             fx.Int32(H),
@@ -388,7 +396,7 @@ def bind(kc):
             fx.recast_iter(fx.Int8, a_a2) + e64 * m64 * fx.Int64(SI),
             fx.recast_iter(fx.Int8, a_w2) + e64 * fx.Int64(H * SI),
             fx.recast_iter(fx.Int8, a_a2s) + e64 * m64 * fx.Int64(SI // 32),
-            fx.recast_iter(fx.Int8, a_w2s) + e64 * fx.Int64(H * SI // 1024),
+            fx.recast_iter(fx.Int8, a_w2s) + e64 * fx.Int64(H * SI // W_SC),
             tok,
             fx.Int32(H),
             fx.Int32(SI),

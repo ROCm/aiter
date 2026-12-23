@@ -354,6 +354,7 @@ class MegaMoEGfx1250:
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
         shared_experts: SharedExperts | None = None,
+        routed_scale: float = 1.0,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
     ) -> torch.Tensor:
@@ -403,6 +404,12 @@ class MegaMoEGfx1250:
         receive bound; local shared input M only determines the local work size.
         A step the megakernel serves runs gate/up, down and the add inside
         its one launch instead (megakernel.shared).
+        ``routed_scale`` scales the routed experts' sum before the shared
+        outputs are added (a model's routed scaling factor; MiniMax-M3.1: 2).
+        The megakernel and the fused combine's bf16-wire reduce multiply the
+        fp32 routed sum by it (a compile-time constant of the kernel, no extra
+        launch). A step on another combine (quantized wire, post-GEMM2 norm,
+        MORI) gets it through the top-k weights instead.
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
         A positive swiglu_limit is applied by the fused shared gate/up
@@ -430,6 +437,7 @@ class MegaMoEGfx1250:
             hidden_states, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, a1_scale
         )
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
+        routed_scale = float(routed_scale)
         ep = self._ep
         mk = ep.megakernel_for(recv_token_bound)
         if (
@@ -465,7 +473,16 @@ class MegaMoEGfx1250:
                 recv_token_bound=recv_token_bound,
                 situ=self._situ_floats(),
                 shared_experts=shared_experts,
+                routed_scale=routed_scale,
             )
+        if routed_scale != 1.0 and not (
+            getattr(ep._combine, "scales_routed", False)
+            and not quant_bits
+            and post_gemm2_rms_weight is None
+        ):
+            # This step's reduce has no scale: fold it into the weights.
+            topk_weights = topk_weights * routed_scale
+            routed_scale = 1.0
         step_kw = {}
         s1f = False
         hook = None
@@ -553,6 +570,7 @@ class MegaMoEGfx1250:
             expert_out,
             shared_add=shared_add,
             post_norm=post_norm,
+            routed_scale=routed_scale,
         )
 
     __call__ = forward
@@ -771,6 +789,7 @@ class MegaMoEGfx1250:
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None,
         shared_experts: SharedExperts | None = None,
+        routed_scale: float = 1.0,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
         ``token_count`` sizes the plan grid; the bound picks the tile.
@@ -787,14 +806,16 @@ class MegaMoEGfx1250:
 
         For IOD placement, pass the layer's ``weights=(w1, w2, w1_scale, w2_scale)``.
         For fused FP8 shared experts pass the step's ``shared_experts`` as in
-        forward. Warm each distinct combination before capture; without either
-        argument this compiles the unplaced, routed-only variant.
+        forward, and the step's ``routed_scale`` (compiled into the megakernel).
+        Warm each distinct combination before capture; without any of them
+        this compiles the unplaced, routed-only variant.
         """
         self._ep.warmup(
             recv_token_bound,
             token_count,
             weights=weights,
             shared_experts=shared_experts,
+            routed_scale=float(routed_scale),
         )
         # Only a megakernel needs host scalars. Reading the staged path's
         # device betas would synchronize even when the megakernel is off.

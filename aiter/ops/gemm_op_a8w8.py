@@ -2688,7 +2688,8 @@ def gemm_a8w8_blockscale_bpreshuffle(
             w_scale,
             out,
             kernel_name,
-            w_scale_32x32=True,
+            # raw 32x32 blocks, or the 1x32 scale in the n32k4 layout ([N, K/32])
+            w_scale_32x32=tuple(w_scale.shape) != (WQ.shape[0], WQ.shape[1] // 32),
             y_scale_out=y_scale_out,
             gate_up=True,
             swiglu_limit=swiglu_limit,

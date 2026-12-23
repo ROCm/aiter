@@ -119,6 +119,7 @@ def make_megakernel(
     ep4=None,
     ep4_predecoded=False,
     ctl_capacity=0,
+    routed_scale=1.0,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -145,6 +146,8 @@ def make_megakernel(
     ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
+    ``routed_scale`` (compile-time) multiplies each token's routed sum in the
+    reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
     ``swiglu_oai`` makes its activation SwiGLU-OAI (limit required); ``tile``
     is the shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp),
@@ -339,6 +342,7 @@ def make_megakernel(
         int(shared_experts[5]) if len(shared_experts or ()) > 5 else shared.SH_CTAS
     )
     SH_PLACE = bool(shared_experts[6]) if len(shared_experts or ()) > 6 else False
+    SH_W1X32 = bool(shared_experts[7]) if len(shared_experts or ()) > 7 else False
     SH_TILE = (
         tuple(int(v) for v in shared_experts[3])
         if len(shared_experts or ()) > 3
@@ -359,6 +363,7 @@ def make_megakernel(
             ),
             SH_CTAS=SH_NCTA,
             SH_PLACE=SH_PLACE,
+            SH_W1X32=SH_W1X32,
         )
         P_ = int(producers) if (bool(stream) and COMPACT) else 0
         if SH_NCTA % shared.NXCC or SH_NCTA > G - P_ - 2:
@@ -589,6 +594,7 @@ def make_megakernel(
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
     RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) >= 1 << 31)
+    RED_SCALE = float(routed_scale)
     knob_sfx = f"_wpe{WPE}" + "".join(
         f"_{name}{val}"
         for name, val, default in (
@@ -616,6 +622,8 @@ def make_megakernel(
         )
         if val != default
     )
+    if RED_SCALE != 1.0:
+        knob_sfx += f"_rs{RED_SCALE:g}".replace(".", "p")
 
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
@@ -675,6 +683,7 @@ def make_megakernel(
         RED_CH=RED_CH,
         RED_UN=RED_UN,
         RED_B64=RED_B64,
+        RED_SCALE=RED_SCALE,
         REP_W=REP_W,
         ROW=ROW,
         RS_OFF=RS_OFF,
@@ -887,6 +896,7 @@ def make_megakernel(
                 tile=SH_TILE,
                 swiglu_limit=SH_LIMIT,
                 swiglu_oai=SH_OAI,
+                w_scale_1x32=SH_W1X32,
             )
             sh_sfx += f"c{SH_NCTA}" + ("p" if SH_PLACE else "")
             ARENA_LDS = max(ARENA_LDS, sh_arena)
