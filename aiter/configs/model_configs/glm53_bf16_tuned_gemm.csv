@@ -57,3 +57,15 @@ gfx950,256,8192,4096,2048,False,torch.bfloat16,torch.bfloat16,False,True,asm,0,1
 gfx950,256,10240,4096,2048,False,torch.bfloat16,torch.bfloat16,False,True,asm,0,1,133.676693,_ZN5aiter36bf16gemm_bf16_tn_256x256_bpreshuffleE,0.0,1285.180596,1066.800300
 gfx950,256,16384,4096,2048,False,torch.bfloat16,torch.bfloat16,False,True,asm,0,1,199.089319,_ZN5aiter36bf16gemm_bf16_tn_256x256_bpreshuffleE,0.0,1380.676317,1095.507331
 gfx950,256,32768,4096,2048,False,torch.bfloat16,torch.bfloat16,False,True,asm,0,1,415.481269,_ZN5aiter36bf16gemm_bf16_tn_256x256_bpreshuffleE,0.0,1323.178334,1009.504955
+gfx950,256,1,256,6144,False,torch.bfloat16,torch.float32,False,False,flydsl,1572,8,4.0675,flydsl_hgemm_abf16_wbf16_fp32_t16x16x128x6_ks8_w1x1x1_bias0_ktail0_gm0_bnt_pft_gfx950,0.0,0.77,776.53
+gfx950,256,2,256,6144,False,torch.bfloat16,torch.float32,False,False,flydsl,1572,8,4.117,flydsl_hgemm_abf16_wbf16_fp32_t16x16x128x6_ks8_w1x1x1_bias0_ktail0_gm0_bnt_pft_gfx950,0.0,1.53,770.3
+gfx950,256,3,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,13,7.1679,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,1.32,444.22
+gfx950,256,4,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,13,7.2291,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,1.74,442.23
+gfx950,256,6,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,16,7.0631,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,2.67,456.25
+gfx950,256,8,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,12,7.2844,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,3.45,445.9
+gfx950,256,12,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,12,7.3047,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,5.17,451.67
+gfx950,256,16,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,16,7.3195,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,6.88,457.75
+gfx950,256,24,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,12,7.4207,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,10.17,465.31
+gfx950,256,32,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,1,16,7.5017,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,13.42,473.94
+gfx950,256,48,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,3,12,7.7631,_ZN5aiter39bf16gemm_fp32bf16_tn_48x64_splitk_cleanE,0.0,19.45,484.36
+gfx950,256,64,256,6144,False,torch.bfloat16,torch.float32,False,False,asm,7,16,8.2039,_ZN5aiter39bf16gemm_fp32bf16_tn_80x64_splitk_cleanE,0.0,24.54,483.3
