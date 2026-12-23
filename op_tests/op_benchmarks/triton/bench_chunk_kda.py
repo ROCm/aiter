@@ -342,9 +342,7 @@ def benchmark(args):
                 cu_seqlens, co, state_indices, has_initial_state, walk_config
             )
         else:
-            pool_gen = functools.partial(
-                _generate_kda_pool_inputs, lens, H, device, state_dtype
-            )
+            pool_gen = functools.partial(_generate_kda_pool_inputs, lens, H, device)
             bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS])
             kernel_fn = _make_triton_kernel_fn(
                 cu_seqlens, state_indices, has_initial_state
