@@ -538,7 +538,7 @@ def _gfx11_varlen_rope_config(
       sequences of under 512 tokens, where 32 keys keep more blocks resident.
 
     The default uses two keys per V transpose write. The caller adjusts
-    this for FP16 tables on gfx1151.
+    the tiles for single-image RoPE on gfx1151.
     """
     block_n = 32 if max_seqlen < 512 and batch > 4 else 64
     if max_seqlen < 512:
@@ -815,6 +815,19 @@ def flash_attn_varlen_func_gfx11(
     return (o, lse) if return_lse else o
 
 
+# Single-image H16 D64 on gfx1151, with matching QKV and RoPE dtypes.
+# Inclusive token ranges and (waves, KV columns, transpose rows).
+_GFX1151_ROPE_TILES = {
+    "f16": ((1281, 1536, (12, 48, 2)),),
+    "bf16": (
+        (1345, 1408, (8, 64, 4)),
+        (1409, 1440, (18, 96, 2)),
+        (1441, 1536, (8, 64, 4)),
+        (1537, 1600, (20, 80, 4)),
+    ),
+}
+
+
 _ROPE_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 
 
@@ -913,21 +926,31 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     rope = _ROPE_DTYPES[cos.dtype]
     vt_rows = 2
     if (
-        rope == "f16"
-        and num_waves == 12
+        num_waves == 12
         and batch == 1
         and num_heads == 16
         and head_dim == 64
+        and rope in _GFX1151_ROPE_TILES
     ):
         from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 
-        # With FP16 tables, four keys per transpose write help on gfx1151.
-        # Fit at most five query blocks per head (16 rows per wave) up to
-        # 16 waves. Above that range keep the original query tile.
         if get_gfx_runtime_for_device(qkv.device) == "gfx1151":
-            vt_rows = 4
-            if max_seqlen <= 5 * 16 * 16:
-                num_waves = max(8, -(-max_seqlen // (5 * 16)))
+            if rope == "f16":
+                # Fit up to five query blocks per head with at most 16 waves.
+                vt_rows = 4
+                if max_seqlen <= 5 * 16 * 16:
+                    num_waves = max(8, -(-max_seqlen // (5 * 16)))
+            if (
+                qkv.dtype == cos.dtype
+                and total == max_seqlen
+                and qkv.is_contiguous()
+                and cos.is_contiguous()
+                and sin.is_contiguous()
+            ):
+                for lo, hi, tile in _GFX1151_ROPE_TILES[rope]:
+                    if lo <= total <= hi:
+                        num_waves, block_n, vt_rows = tile
+                        break
     # Wide heads can fit a single 32-key tile even when 64 keys exceed LDS.
     if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         block_n = 32
