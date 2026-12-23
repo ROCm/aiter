@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gemm_a8w8_blockscale_large_m gives the bits of the default CK or Triton kernel."""
+"""gemm_a8w8_blockscale_large_m against PyTorch and the kernels it replaces."""
 
 import itertools
 import os
@@ -17,12 +17,14 @@ from aiter.ops import gemm_op_a8w8 as g
 from aiter.ops.asm import gemm_a8w8_blockscale_large_m as large
 from aiter.utility import dtypes
 
-KINDS = ("randn", "range", "zero", "special")
-MN_CK = ((300, 768), (513, 1088), (1111, 7168))
-MN_TRITON = ((2048, 2368), (2500, 7168), (4097, 1024))
-MN = MN_CK + MN_TRITON
-KS = (384, 512, 768, 1024, 1152, 2048)
-PADDED = ("range", "special")
+KS = (384, 512, 768, 1024)
+CK_V3 = (
+    "a8w8_blockscale_1x128x128_256x128x128x128_16x16_32x32_2x2"
+    "_8x32x1_8x32x1_1x32x1x8_8_1x1_intrawave_v3"
+)
+FLYDSL = "flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps0"
+CK_ROW = {"libtype": "ck", "splitK": 0, "us": 1.0, "kernelName": CK_V3}
+FLYDSL_ROW = {"libtype": "flydsl", "splitK": 0, "us": 1.0, "kernelName": FLYDSL}
 
 
 def quant_rows(x):
@@ -70,6 +72,18 @@ def reference(*args):
         g.gemm_a8w8_blockscale_large_m = keep
 
 
+def torch_reference(xq, w, xs, ws):
+    x = xq.float() * xs.repeat_interleave(128, 1)
+    ws = ws.repeat_interleave(128, 0)[: w.shape[0]].repeat_interleave(128, 1)
+    return x @ (w.float() * ws).T
+
+
+def far_from_torch(y, args):
+    ref = torch_reference(*args)
+    limit = 2.0**-7 * ref.abs() + 1e-4 * ref.abs().max()
+    return int(((y.float() - ref).abs() > limit).sum())
+
+
 def bits_differ_outside_nan(a, b):
     bits = a.view(torch.int16) != b.view(torch.int16)
     return int((bits & ~(a.isnan() & b.isnan())).sum())
@@ -80,41 +94,71 @@ def untuned(m, n, k):
     return g.get_CKGEMM_config(m, n, k, table) is None
 
 
+def tuned_as(row, m, n, k):
+    listed = {"ck_v3": {}, "flydsl": {}}
+    if kind := large._tuned_kind(row):
+        listed[kind] = {(n, k): (m,)}
+    large._plan.cache_clear()
+    return (
+        mock.patch.object(large, "_FASTER_THAN_TUNED", listed),
+        mock.patch.object(g, "get_CKGEMM_config", lambda *a: row),
+    )
+
+
+def compare(name, args, plan_args, tile, ran, padded=False, finite=True):
+    (m, k), n = args[0].shape, args[1].shape[0]
+    ref, tiles = reference(*args), large._TILES
+    large._TILES = (tile,)
+    large._plan.cache_clear()
+    plan = large._plan(m, n, k, *plan_args)
+    if plan is None:
+        print(f"FAIL {name} M={m} N={n} K={k} {tile[:2]}: not covered")
+    else:
+        weight = pad_rows(args[1]) if padded else args[1]
+        got = aiter.gemm_a8w8_blockscale(args[0], weight, *args[2:], dtypes.bf16)
+        bits = bits_differ_outside_nan(got, ref)
+        far = far_from_torch(got, args) if finite else 0
+        ran.add(plan.symbol)
+        if bits or far:
+            print(
+                f"FAIL {name} {plan.symbol}: {bits} bits differ, {far} far from torch"
+            )
+    large._TILES = tiles
+    large._plan.cache_clear()
+    return int(plan is None or bits > 0 or far > 0)
+
+
+def check_kernels():
+    fails, ran, ck = 0, set(), large._CK_FALLBACK
+    large._CK_FALLBACK = ck._replace(round_us=1e9)
+    for tile, k in itertools.product(large._TILES, KS):
+        for m, n in ((300, 896), (2500, 1152)):
+            assert untuned(m, n, k)
+            args = make(m, n, k, "randn", m + n + k)
+            fails += compare("untuned", args, (m >= 2048,), tile, ran)
+    for kind in ("range", "zero", "special"):
+        args = make(300, 896, 512, kind, 1)
+        tile, finite = large._TILES[0], kind != "special"
+        fails += compare(kind, args, (False,), tile, ran, kind != "zero", finite)
+    large._CK_FALLBACK = ck
+    cases = [(CK_ROW, tile, k) for tile in large._TILES for k in KS]
+    for row, tile, k in cases + [(FLYDSL_ROW, large._TILES[0], 512)]:
+        listed, tuned = tuned_as(row, 300, 896, k)
+        with listed, tuned:
+            args = make(300, 896, k, "randn", k)
+            plan_args = (False, large._tuned_kind(row))
+            fails += compare(row["libtype"], args, plan_args, tile, ran)
+    want = len(large._TILES) * len(KS) * 3
+    print(f"{len(ran)} of {want} kernels ran, {fails} failures")
+    return fails + (len(ran) != want)
+
+
 def main():
     if get_gfx() != "gfx942" or get_cu_num() != large._CUS:
         print("SKIP: gemm_a8w8_blockscale_large_m is built for MI300X (304 CUs) only")
         return 0
     torch.set_default_device("cuda")
-    fails, tiles, ran = 0, large._TILES, set()
-    ck = large._CK_FALLBACK
-    large._CK_FALLBACK = ck._replace(round_us=1e9)
-
-    for (m, n), k, kind in itertools.product(MN, KS, KINDS):
-        if not untuned(m, n, k):
-            continue
-        args = make(m, n, k, kind, m + n + k)
-        ref = reference(*args)
-        if kind in PADDED:
-            args = (args[0], pad_rows(args[1]), *args[2:])
-        for tile in tiles:
-            large._TILES = (tile,)
-            large._plan.cache_clear()
-            plan = large._plan(m, n, k, m >= 2048)
-            if plan is None:
-                continue
-            ran.add(plan.symbol)
-            got = aiter.gemm_a8w8_blockscale(*args, dtypes.bf16)
-            d = bits_differ_outside_nan(got, ref)
-            fails += d != 0
-            if d:
-                print(
-                    f"FAIL M={m} N={n} K={k} {kind} {plan.symbol}: {d} elements differ"
-                )
-    large._TILES, large._CK_FALLBACK = tiles, ck
-    large._plan.cache_clear()
-    want = len(tiles) * 4 * 2
-    fails += len(ran) != want
-    print(f"{len(ran)} of {want} kernels ran, {fails} failures")
+    fails = check_kernels()
 
     args = make(1024, 4096, 1024, "randn", 1)
     xq, w, xs, ws = args
@@ -143,8 +187,30 @@ def main():
         fails += used
         print(f"{'FAIL' if used else 'ok'} default kernel for: {name}")
 
+    row, m, n, k = CK_ROW, 1024, 4096, 1024
+    v1 = row["kernelName"].replace("intrawave_v3", "intrawave_v1")
+    rows = {
+        "listed shape with a CK v3 row": (row, m, True),
+        "listed shape with a FlyDSL row": (FLYDSL_ROW, m, True),
+        "shape that is not listed": (row, m + 1, False),
+        "row with split K": ({**row, "splitK": 2}, m, False),
+        "CK v1 row": ({**row, "kernelName": v1}, m, False),
+    }
+    for name, (row, listed_m, want_new) in rows.items():
+        listed, tuned = tuned_as(row, listed_m, n, k)
+        with listed, tuned:
+            used = large.gemm_a8w8_blockscale_large_m(*args, False, row) is not None
+        fails += used != want_new
+        ok = "ok" if used == want_new else "FAIL"
+        print(f"{ok} {'new' if want_new else 'tuned'} kernel for: {name}")
+    large._plan.cache_clear()
+
     print(f"{'PASSED' if fails == 0 else 'FAILED'} fails={fails}")
     return 1 if fails else 0
+
+
+def test_large_m():
+    assert main() == 0
 
 
 if __name__ == "__main__":

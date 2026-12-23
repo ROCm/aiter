@@ -16,6 +16,7 @@ from aiter.utility import dtypes
 
 _NAME = "gemm_a8w8_blockscale_large_m"
 _CO = os.path.join(AITER_ASM_DIR, "gfx942", _NAME, f"{_NAME}.co")
+_CO_V3 = os.path.join(AITER_ASM_DIR, "gfx942", _NAME, f"{_NAME}_v3.co")
 _CUS, _DIES = 304, 8
 
 
@@ -37,6 +38,90 @@ _TILES = (
 )
 _CK_FALLBACK = _Tile(16, 128, 4, 1.1, 0.37, 0.53)
 _CALL_US = 10.0
+
+_FASTER_THAN_TUNED = {
+    "ck_v3": {
+        (512, 4096): (13824,),
+        (512, 7168): (10776, 13824),
+        (1024, 4096): (5144, 7112),
+        (1536, 7168): (1614, 1744, 1792, 1920, 2048, 3226),
+        (3072, 6144): (1024,),
+        (4096, 1536): (576, 640, 1536, 1792, 3072),
+        (6144, 1536): (1024, 4096),
+        (6144, 3072): (512,),
+        (7168, 2048): (768, 832, 896, 1024),
+        (7168, 2304): (307, 320, 644, 768, 896, 960, 1024),
+        (8192, 1536): (576, 768, 896),
+    },
+    "flydsl": {
+        (512, 7168): (18432,),
+        (576, 7168): (9216,),
+        (1024, 4096): (9864, 10776, 12288, 13824),
+        (1536, 4096): (16384,),
+        (1536, 7168): (4608, 5144, 5430, 6144, 12926, 13824, 14784, 15360, 16384),
+        (2560, 5120): (3904, 16384),
+        (3072, 1536): (3072, 4096),
+        (3072, 4096): (3264, 3648, 8192),
+        (3072, 6144): (8192,),
+        (3584, 512): (8192, 16384),
+        (3584, 5120): (2752,),
+        (4096, 512): (
+            3072,
+            4096,
+            6144,
+            8192,
+            9216,
+            10240,
+            12288,
+            16384,
+            18432,
+            24576,
+            27648,
+            32768,
+        ),
+        (4096, 1536): (2944, 3584, 5144, 5376, 6144, 7112, 9864, 10776),
+        (4608, 4096): (2112, 8704),
+        (4608, 7168): (2150,),
+        (5120, 768): (2880, 13312, 16384),
+        (5120, 1536): (1984, 8832, 16384),
+        (5120, 12800): (4608,),
+        (6144, 1536): (2048, 16384),
+        (6144, 2048): (1600, 4736),
+        (6144, 3072): (1536, 2048, 4096),
+        (7168, 2048): (
+            1152,
+            1280,
+            1408,
+            1536,
+            1744,
+            1792,
+            1920,
+            2048,
+            2944,
+            3072,
+            3584,
+            4096,
+            6144,
+        ),
+        (7168, 2304): (1075, 1152, 1536, 2816, 3072, 3456, 4096, 6144),
+        (8192, 1536): (
+            1152,
+            1280,
+            1408,
+            1536,
+            1744,
+            1792,
+            2420,
+            2944,
+            3072,
+            3584,
+            5144,
+            5376,
+            9864,
+            12288,
+        ),
+    },
+}
 
 
 class _Plan(NamedTuple):
@@ -77,6 +162,14 @@ def _triton_order_matches(m: int, n: int, k: int) -> bool:
     )
 
 
+def _tuned_kind(row: dict) -> str | None:
+    if row["libtype"] == "flydsl":
+        return "flydsl"
+    name = str(row.get("kernelName", ""))
+    v3 = "_32x32_" in name and name.endswith("_v3") and not int(row.get("splitK", 0))
+    return "ck_v3" if row["libtype"] == "ck" and v3 else None
+
+
 def _groups_per_die(tile: _Tile) -> int:
     return _CUS // _DIES * 4 // tile.waves
 
@@ -93,7 +186,9 @@ def _estimate_us(m: int, n: int, k: int, tile: _Tile) -> float:
 
 
 @functools.lru_cache(maxsize=1024)
-def _plan(m: int, n: int, k: int, triton: bool) -> _Plan | None:
+def _plan(
+    m: int, n: int, k: int, triton: bool, tuned: str | None = None
+) -> _Plan | None:
     body = 512 if k % 512 == 0 else 384 if k % 384 == 0 else 0
     fits = {
         tile: _estimate_us(m, n, k, tile)
@@ -103,7 +198,12 @@ def _plan(m: int, n: int, k: int, triton: bool) -> _Plan | None:
     if m < 128 or not body or not fits or max(m * k, n * k, 2 * m * n) >= 1 << 32:
         return None
     tile = min(fits, key=fits.get)
-    if triton:
+    order = "" if triton else "_ftz"
+    if tuned is not None:
+        if m not in _FASTER_THAN_TUNED[tuned].get((n, k), ()):
+            return None
+        order = {"ck_v3": "_v3_ftz", "flydsl": ""}[tuned]
+    elif triton:
         if not _triton_order_matches(m, n, k):
             return None
     elif fits[tile] > 0.8 * _estimate_us(m, n, k, _CK_FALLBACK):
@@ -113,7 +213,7 @@ def _plan(m: int, n: int, k: int, triton: bool) -> _Plan | None:
     slots = _groups_per_die(tile)
     symbol = f"{_NAME}_{tile.m}x{tile.n}_k{body}{'' if k == body else 'n'}"
     return _Plan(
-        symbol=symbol if triton else f"{symbol}_ftz",
+        symbol=symbol + order,
         groups=min(tiles, slots * _DIES),
         threads=64 * tile.waves,
         tiles_m=tiles_m,
@@ -128,8 +228,12 @@ def gemm_a8w8_blockscale_large_m(
     x_scale: torch.Tensor,
     w_scale: torch.Tensor,
     triton: bool,
+    tuned_row: dict | None = None,
 ) -> torch.Tensor | None:
-    """XQ @ WQ^T with the bits of the default kernel, or None if not covered."""
+    """XQ @ WQ^T with the bits of the kernel it replaces, or None if not covered."""
+    tuned = None
+    if tuned_row is not None and (tuned := _tuned_kind(tuned_row)) is None:
+        return None
     flydsl_aot_dry_run = "COMPILE_ONLY" in os.environ
     if flydsl_aot_dry_run or get_gfx_runtime() != "gfx942" or get_cu_num() != _CUS:
         return None
@@ -151,7 +255,7 @@ def gemm_a8w8_blockscale_large_m(
         and dev.index == torch.cuda.current_device()
     ):
         return None
-    plan = _plan(m, n, k, triton)
+    plan = _plan(m, n, k, triton, tuned)
     if plan is None:
         return None
     Y = torch.empty(m, n, dtype=dtypes.bf16, device=dev)
@@ -171,7 +275,7 @@ def gemm_a8w8_blockscale_large_m(
         plan.groups_per_die,
     )
     launch_co(
-        get_function(_CO, plan.symbol, dev.index),
+        get_function(_CO_V3 if tuned == "ck_v3" else _CO, plan.symbol, dev.index),
         (plan.groups, 1, 1),
         (plan.threads, 1, 1),
         args,

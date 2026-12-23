@@ -2046,6 +2046,10 @@ def _gemm_a8w8_blockscale_native(
             _warn_blockscale_split_k_row_not_bf16(n, k, dtype)
             splitK = 0
         kernelName = str(config.get("kernelName", ""))
+        if dtype == dtypes.bf16:
+            Y = gemm_a8w8_blockscale_large_m(XQ, WQ, x_scale, w_scale, False, config)
+            if Y is not None:
+                return Y
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
         if libtype == "ck":
             return gemm_a8w8_blockscale_ck(
