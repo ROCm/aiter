@@ -1497,7 +1497,8 @@ def reduce_decode_slots(
     valid = slots * tiles_per_segment < num_tiles
     offsets = row * STRIDE + slots
     maxima = tl.load(segm_max_ptr + offsets, mask=valid, other=float("-inf"))
-    maximum = tl.where(num_tiles > 0, tl.max(maxima), 0.0)
+    maximum = tl.max(maxima)
+    maximum = tl.where(maximum > float("-inf"), maximum, 0.0)
     weights = tl.math.exp2(maxima - maximum)
     sums = tl.load(segm_expsum_ptr + offsets, mask=valid, other=0.0)
     partials = tl.load(
