@@ -953,6 +953,7 @@ def run_variant_count(args):
         args.fp8_pv,
         args.backend,
         args.bidirectional_query_block,
+        causal=not args.non_causal,
     )
 
     compiles = collections.Counter()
