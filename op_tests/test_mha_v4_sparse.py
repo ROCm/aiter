@@ -357,6 +357,24 @@ def test_mha_v4_block_mask_without_a_sparse_row_names_the_recipe():
                 block_mask=tiled,
                 block_tile=(256, 128),
             )
+    # MXFP8's fused quantize chain would run before the row check; its predicate keeps every arch
+    # but gfx950 on the stock calls, which reach the check.
+    if _lacks_sparse_row("mxfp8"):
+        qk_format, v_format, scales = SPARSE_RECIPES["mxfp8"]
+        operand = torch.zeros((1, 256, 2, 128), device="cuda", dtype=torch.bfloat16)
+        tiled = torch.ones((1, 2, 1, 2), device="cuda", dtype=torch.bool)
+        with expect_raises(NotImplementedError, match="has no .* row for"):
+            mha_v4(
+                operand,
+                operand,
+                operand,
+                qk_format,
+                qk_format,
+                v_format,
+                block_mask=tiled,
+                block_tile=(256, 128),
+                **scales,
+            )
 
     packed = q.cuda()
     lut = torch.zeros(2, device="cuda", dtype=torch.int32)

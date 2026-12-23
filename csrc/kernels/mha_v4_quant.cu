@@ -252,20 +252,23 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
     }
 }
 
-template <typename DTYPE_I, int vec_size = 16, bool Hd256Records = false>
-__global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
-    opus::fp8_t* __restrict__ out,
-    uint8_t* __restrict__ scale,
-    DTYPE_I const* __restrict__ input,
-    const int32_t m,
-    const int32_t stride,
-    const float multiplier,
-    float const* __restrict__ mean = nullptr,
-    const int32_t heads           = 0,
-    const int32_t seq_heads       = 0,
-    const int32_t sequence        = 0,
-    const int32_t half_heads      = 0,
-    const int32_t tiles           = 0)
+// One wave's MXFP8 rotate-quant of the m_block rows from row_base; `tid` is the thread's lane in
+// the wave. The hd128 kernel below runs one wave per block; the quantize chain runs several.
+template <typename DTYPE_I, int vec_size, bool Hd256Records>
+__device__ __forceinline__ void rotate_mxfp8_quant_rows(opus::fp8_t* __restrict__ out,
+                                                        uint8_t* __restrict__ scale,
+                                                        DTYPE_I const* __restrict__ input,
+                                                        const int32_t m,
+                                                        const int32_t stride,
+                                                        const float multiplier,
+                                                        float const* __restrict__ mean,
+                                                        const int32_t heads,
+                                                        const int32_t seq_heads,
+                                                        const int32_t sequence,
+                                                        const int32_t half_heads,
+                                                        const int32_t tiles,
+                                                        const int32_t row_base,
+                                                        const int32_t tid)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -274,10 +277,9 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
     using floatxvec_t         = opus::vector_t<float, vec_size>;
     using fp8xvec_t           = opus::vector_t<opus::fp8_t, vec_size>;
 
-    const int32_t row_base    = blockIdx.x * m_block;
-    const int32_t row         = row_base + threadIdx.x / (dim / vec_size);
-    const int32_t lane        = threadIdx.x % (dim / vec_size);
-    const int32_t load_offset = threadIdx.x * vec_size;
+    const int32_t row         = row_base + tid / (dim / vec_size);
+    const int32_t lane        = tid % (dim / vec_size);
+    const int32_t load_offset = tid * vec_size;
     const int32_t m_oob       = m - row_base < m_block ? m - row_base : m_block;
     auto g_a = opus::make_gmem<DTYPE_I>(
         input + static_cast<int64_t>(row_base) * stride,
@@ -311,8 +313,8 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
         constexpr int group_size = 2 << i.value;
         opus::static_for<vec_size>([&](auto j) {
             float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
+            af[j.value] = tid % group_size < group_size / 2 ? af[j.value] + x
+                                                            : x - af[j.value];
         });
     });
 
@@ -378,6 +380,38 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
         if((lane & 1) == 0)
             scale[static_cast<int64_t>(row) * 4 + lane / 2] = scale_exp;
     }
+}
+
+template <typename DTYPE_I, int vec_size = 16, bool Hd256Records = false>
+__global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
+    opus::fp8_t* __restrict__ out,
+    uint8_t* __restrict__ scale,
+    DTYPE_I const* __restrict__ input,
+    const int32_t m,
+    const int32_t stride,
+    const float multiplier,
+    float const* __restrict__ mean = nullptr,
+    const int32_t heads           = 0,
+    const int32_t seq_heads       = 0,
+    const int32_t sequence        = 0,
+    const int32_t half_heads      = 0,
+    const int32_t tiles           = 0)
+{
+    constexpr int m_block = vec_size * opus::get_warp_size() / 128;
+    rotate_mxfp8_quant_rows<DTYPE_I, vec_size, Hd256Records>(out,
+                                                             scale,
+                                                             input,
+                                                             m,
+                                                             stride,
+                                                             multiplier,
+                                                             mean,
+                                                             heads,
+                                                             seq_heads,
+                                                             sequence,
+                                                             half_heads,
+                                                             tiles,
+                                                             blockIdx.x * m_block,
+                                                             threadIdx.x);
 }
 
 template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
@@ -879,19 +913,23 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
         out[groups * 24 + group_idx] = 0;
 }
 
-// K-mean gate, pass 1: one (batch*head, chunk) block sums its rows of the strided sample into
-// HEAD_DIM per-channel sums plus one sum of squares. Fixed-order reductions keep it deterministic.
+// K-mean gate, pass 1: one 256-thread block per (batch*head `bh`, `chunk`) sums its rows of the
+// strided sample into HEAD_DIM per-channel sums plus one sum of squares. Fixed-order reductions
+// keep it deterministic. `chunk` and `chunks` are unsigned like blockIdx.y and gridDim.y, so the
+// stock kernel keeps its index arithmetic.
 template <typename DTYPE_I, int kDim, int kVec>
-__global__
-    __launch_bounds__(256) void k_smooth_mean_moments_kernel(float* __restrict__ partial,
-                                                             DTYPE_I const* __restrict__ input,
-                                                             const int64_t stride_b,
-                                                             const int64_t stride_s,
-                                                             const int64_t stride_h,
-                                                             const int32_t heads,
-                                                             const int32_t rows,
-                                                             const int32_t row_step,
-                                                             const int32_t chunk_rows)
+__device__ __forceinline__ void k_smooth_mean_moments_block(float* __restrict__ partial,
+                                                            DTYPE_I const* __restrict__ input,
+                                                            const int64_t stride_b,
+                                                            const int64_t stride_s,
+                                                            const int64_t stride_h,
+                                                            const int32_t heads,
+                                                            const int32_t rows,
+                                                            const int32_t row_step,
+                                                            const int32_t chunk_rows,
+                                                            const int32_t bh,
+                                                            const uint32_t chunk,
+                                                            const uint32_t chunks)
 {
     constexpr int32_t kLanes       = kDim / kVec;
     constexpr int32_t kRowsPerPass = 256 / kLanes;
@@ -900,13 +938,12 @@ __global__
     __shared__ float sums[kRowsPerPass][kDim];
     __shared__ float squares[kWaves];
 
-    const int32_t bh    = blockIdx.x;
     const int32_t lane  = threadIdx.x % kLanes;
     const int32_t sub   = threadIdx.x / kLanes;
     DTYPE_I const* base = input + (bh / heads) * stride_b + (bh % heads) * stride_h + lane * kVec;
     float sum[kVec]     = {};
     float sq            = 0.0f;
-    const int32_t first = blockIdx.y * chunk_rows;
+    const int32_t first = chunk * chunk_rows;
     const int32_t last  = first + chunk_rows < rows ? first + chunk_rows : rows;
     for(int32_t r = first + sub; r < last; r += kRowsPerPass)
     {
@@ -930,7 +967,7 @@ __global__
         squares[threadIdx.x / WARP_SIZE] = sq;
     __syncthreads();
 
-    float* out = partial + (static_cast<int64_t>(bh) * gridDim.y + blockIdx.y) * (kDim + 1);
+    float* out = partial + (static_cast<int64_t>(bh) * chunks + chunk) * (kDim + 1);
     for(int32_t c = threadIdx.x; c < kDim; c += 256)
     {
         float total = 0.0f;
@@ -949,20 +986,48 @@ __global__
     }
 }
 
-// K-mean gate, pass 2: one block per (batch, head) folds the chunks and keeps the mean only where
-// its squared norm exceeds min_common_sq times the mean squared row norm.
+template <typename DTYPE_I, int kDim, int kVec>
+__global__
+    __launch_bounds__(256) void k_smooth_mean_moments_kernel(float* __restrict__ partial,
+                                                             DTYPE_I const* __restrict__ input,
+                                                             const int64_t stride_b,
+                                                             const int64_t stride_s,
+                                                             const int64_t stride_h,
+                                                             const int32_t heads,
+                                                             const int32_t rows,
+                                                             const int32_t row_step,
+                                                             const int32_t chunk_rows)
+{
+    k_smooth_mean_moments_block<DTYPE_I, kDim, kVec>(partial,
+                                                     input,
+                                                     stride_b,
+                                                     stride_s,
+                                                     stride_h,
+                                                     heads,
+                                                     rows,
+                                                     row_step,
+                                                     chunk_rows,
+                                                     blockIdx.x,
+                                                     blockIdx.y,
+                                                     gridDim.y);
+}
+
+// K-mean gate, pass 2: one 256-thread block per (batch, head) `bh` folds the chunks and keeps the
+// mean only where its squared norm exceeds min_common_sq times the mean squared row norm. `bh` is
+// unsigned like blockIdx.x, so the stock kernel keeps its index arithmetic.
 template <int kDim>
-__global__ __launch_bounds__(256) void k_smooth_mean_gate_kernel(float* __restrict__ mean,
-                                                                 float const* __restrict__ partial,
-                                                                 const int32_t chunks,
-                                                                 const int32_t rows,
-                                                                 const float min_common_sq)
+__device__ __forceinline__ void k_smooth_mean_gate_block(float* __restrict__ mean,
+                                                         float const* __restrict__ partial,
+                                                         const int32_t chunks,
+                                                         const int32_t rows,
+                                                         const float min_common_sq,
+                                                         const uint32_t bh)
 {
     static_assert(kDim <= 256, "one thread per channel");
     __shared__ float norm[256];
     __shared__ float row_sq[256];
     __shared__ bool gate;
-    float const* p = partial + static_cast<int64_t>(blockIdx.x) * chunks * (kDim + 1);
+    float const* p = partial + static_cast<int64_t>(bh) * chunks * (kDim + 1);
     float value    = 0.0f;
     float local    = 0.0f;
     if(threadIdx.x < kDim)
@@ -1001,7 +1066,256 @@ __global__ __launch_bounds__(256) void k_smooth_mean_gate_kernel(float* __restri
     }
     __syncthreads();
     if(threadIdx.x < kDim)
-        mean[static_cast<int64_t>(blockIdx.x) * kDim + threadIdx.x] = gate ? value : 0.0f;
+        mean[static_cast<int64_t>(bh) * kDim + threadIdx.x] = gate ? value : 0.0f;
+}
+
+template <int kDim>
+__global__ __launch_bounds__(256) void k_smooth_mean_gate_kernel(float* __restrict__ mean,
+                                                                 float const* __restrict__ partial,
+                                                                 const int32_t chunks,
+                                                                 const int32_t rows,
+                                                                 const float min_common_sq)
+{
+    k_smooth_mean_gate_block<kDim>(mean, partial, chunks, rows, min_common_sq, blockIdx.x);
+}
+
+// MXFP8 hd128 quantize chain: what mha_v4 computes with k_smooth_mean, quantize_fp8(v),
+// quantize_mxfp8_q and quantize_mxfp8_k (7 launches, 8 with the Q-scale slack fill), in 3
+// launches. Each part runs the device code of its stock kernel, or, for V, the arithmetic of the
+// Triton per-tensor kernels (sage_attention_quant.py): a per-8192-element |v| max, scale = max /
+// dtype_max (0 -> 1), codes v * (1 / scale) rounded to nearest even. The outputs are bitwise the
+// stock ones for finite inputs whose largest |v| is above about 5.4e-33: below that the Triton
+// kernels keep subnormal V values and scales, which these kernels flush.
+//   stats: K moments blocks, then V |v|-max blocks, which also zero the Q-scale slack
+//   gate:  K gate blocks, the V scale block, then Q rotate-quant blocks
+//   kv:    V code blocks, then K rotate-quant blocks with the gated mean
+template <typename DTYPE_I>
+struct Mxfp8QuantChainArgs
+{
+    DTYPE_I const* q;
+    DTYPE_I const* k;
+    DTYPE_I const* v;
+    opus::fp8_t* q_out;
+    uint8_t* q_scale;
+    opus::fp8_t* k_out;
+    uint8_t* k_scale;
+    uint8_t* v_out;
+    float* v_scale;
+    float* k_mean;
+    float* k_partial;      // (batch * heads, chunks, 129)
+    float* v_partial;      // v_blocks per-block |v| maxima
+    uint32_t* q_slack;     // zeroed words after the Q scales
+    int64_t q_slack_words;
+    int64_t numel;         // batch * sequence * heads * 128, per tensor
+    int32_t m;             // batch * sequence * heads rows
+    int32_t heads;
+    int32_t seq_heads;     // sequence * heads
+    int32_t bh;            // batch * heads
+    int32_t chunks;
+    int32_t rows;
+    int32_t row_step;
+    int32_t chunk_rows;
+    int32_t v_blocks;      // ceil(numel / 8192)
+    int32_t rot_blocks;    // ceil(m / 32): 4 waves of 8 rows
+    float multiplier;
+    float k_multiplier; // 1, read at run time on fp16 (chain_rotate_block)
+    float min_common_sq;
+    float dtype_max;
+};
+
+constexpr int32_t kChainThreads     = 256;
+constexpr int32_t kChainVBlock      = 8192; // MHA_V4_PER_TENSOR_BLOCK_SIZE
+constexpr int32_t kChainVIters      = kChainVBlock / (kChainThreads * 8);
+// gfx950 runs 64-lane waves; the host sizes the grid with the same literal (WARP_SIZE is not a
+// host constant).
+constexpr int32_t kChainWave        = 64;
+constexpr int32_t kChainRotWaveRows = 16 * kChainWave / kHeadDim;
+constexpr int32_t kChainRotRows     = kChainRotWaveRows * (kChainThreads / kChainWave);
+
+template <typename DTYPE_I>
+__device__ __forceinline__ void chain_v_amax_block(const Mxfp8QuantChainArgs<DTYPE_I>& a,
+                                                   const int32_t blk)
+{
+    using vec8_t = opus::vector_t<DTYPE_I, 8>;
+    __shared__ float red[kChainThreads / WARP_SIZE];
+    const int64_t base = static_cast<int64_t>(blk) * kChainVBlock;
+    float local        = 0.0f;
+#pragma unroll
+    for(int32_t it = 0; it < kChainVIters; it++)
+    {
+        const int64_t off = base + it * (kChainThreads * 8) + threadIdx.x * 8;
+        if(off < a.numel)
+        {
+            const vec8_t x = *reinterpret_cast<const vec8_t*>(a.v + off);
+#pragma unroll
+            for(int32_t j = 0; j < 8; j++)
+                local = fmaxf(local, fabsf(static_cast<float>(x[j])));
+        }
+    }
+#pragma unroll
+    for(int32_t width = WARP_SIZE / 2; width > 0; width /= 2)
+        local = fmaxf(local, __shfl_xor(local, width));
+    if(threadIdx.x % WARP_SIZE == 0)
+        red[threadIdx.x / WARP_SIZE] = local;
+    // The ASM kernel's Q-scale gather reads these bytes for the last partial 256-row tile; the
+    // stock path zeroes them when it allocates the scales (block_scale_storage).
+    for(int64_t w = static_cast<int64_t>(blk) * kChainThreads + threadIdx.x; w < a.q_slack_words;
+        w += static_cast<int64_t>(a.v_blocks) * kChainThreads)
+        a.q_slack[w] = 0u;
+    __syncthreads();
+    if(threadIdx.x == 0)
+    {
+        float r = red[0];
+#pragma unroll
+        for(int32_t i = 1; i < kChainThreads / WARP_SIZE; i++)
+            r = fmaxf(r, red[i]);
+        a.v_partial[blk] = r;
+    }
+}
+
+template <typename DTYPE_I>
+__device__ __forceinline__ void chain_v_scale_block(const Mxfp8QuantChainArgs<DTYPE_I>& a)
+{
+    __shared__ float red[kChainThreads / WARP_SIZE];
+    float vmax = 0.0f;
+    for(int32_t i = threadIdx.x; i < a.v_blocks; i += kChainThreads)
+        vmax = fmaxf(vmax, a.v_partial[i]);
+#pragma unroll
+    for(int32_t width = WARP_SIZE / 2; width > 0; width /= 2)
+        vmax = fmaxf(vmax, __shfl_xor(vmax, width));
+    if(threadIdx.x % WARP_SIZE == 0)
+        red[threadIdx.x / WARP_SIZE] = vmax;
+    __syncthreads();
+    if(threadIdx.x == 0)
+    {
+        float r = red[0];
+#pragma unroll
+        for(int32_t i = 1; i < kChainThreads / WARP_SIZE; i++)
+            r = fmaxf(r, red[i]);
+        const float s = r / a.dtype_max;
+        *a.v_scale    = s > 0.0f ? s : 1.0f;
+    }
+}
+
+template <typename DTYPE_I>
+__device__ __forceinline__ void chain_v_quant_block(const Mxfp8QuantChainArgs<DTYPE_I>& a,
+                                                    const int32_t blk)
+{
+    using vec8_t = opus::vector_t<DTYPE_I, 8>;
+    // The Triton kernel's 1.0 / scale is an IEEE division; a reciprocal can round differently.
+    const float inv    = 1.0f / *a.v_scale;
+    const int64_t base = static_cast<int64_t>(blk) * kChainVBlock;
+#pragma unroll
+    for(int32_t it = 0; it < kChainVIters; it++)
+    {
+        const int64_t off = base + it * (kChainThreads * 8) + threadIdx.x * 8;
+        if(off < a.numel)
+        {
+            const vec8_t x = *reinterpret_cast<const vec8_t*>(a.v + off);
+            float f[8];
+#pragma unroll
+            for(int32_t j = 0; j < 8; j++)
+                f[j] = static_cast<float>(x[j]) * inv;
+            int w0 = 0;
+            int w1 = 0;
+            w0     = __builtin_amdgcn_cvt_pk_fp8_f32(f[0], f[1], w0, false);
+            w0     = __builtin_amdgcn_cvt_pk_fp8_f32(f[2], f[3], w0, true);
+            w1     = __builtin_amdgcn_cvt_pk_fp8_f32(f[4], f[5], w1, false);
+            w1     = __builtin_amdgcn_cvt_pk_fp8_f32(f[6], f[7], w1, true);
+            uint2 packed;
+            packed.x = static_cast<uint32_t>(w0);
+            packed.y = static_cast<uint32_t>(w1);
+            *reinterpret_cast<uint2*>(a.v_out + off) = packed;
+        }
+    }
+}
+
+// Four waves, each the stock kernel's one-wave block of 8 rows.
+template <typename DTYPE_I>
+__device__ __forceinline__ void chain_rotate_block(const Mxfp8QuantChainArgs<DTYPE_I>& a,
+                                                   const int32_t blk,
+                                                   const bool is_k)
+{
+    const int32_t row_base =
+        blk * kChainRotRows + static_cast<int32_t>(threadIdx.x / kChainWave) * kChainRotWaveRows;
+    // K's multiplier is 1. The stock fp16 kernel multiplies by it in an FMA with a +0 addend, which
+    // turns -0 into +0, so fp16 reads it at run time as the stock launch does: a constant 1 would
+    // let the compiler drop that step. The stock bf16 multiply is exact, so bf16 takes the constant.
+    const float k_multiplier = std::is_same_v<DTYPE_I, opus::fp16_t> ? a.k_multiplier : 1.0f;
+    if(row_base >= a.m)
+        return;
+    rotate_mxfp8_quant_rows<DTYPE_I, 16, false>(is_k ? a.k_out : a.q_out,
+                                                is_k ? a.k_scale : a.q_scale,
+                                                is_k ? a.k : a.q,
+                                                a.m,
+                                                kHeadDim,
+                                                is_k ? k_multiplier : a.multiplier,
+                                                is_k ? a.k_mean : nullptr,
+                                                is_k ? a.heads : 1,
+                                                is_k ? a.seq_heads : a.m,
+                                                0,
+                                                0,
+                                                0,
+                                                row_base,
+                                                threadIdx.x % kChainWave);
+}
+
+// The chain runs on gfx950 only (the launcher checks the arch). Other targets compile its kernels
+// empty, so the gfx950-only conversions in chain_v_quant_block are never built for them.
+template <typename DTYPE_I, int kVec>
+__global__ __launch_bounds__(256) void mxfp8_quant_chain_stats_kernel(
+    const Mxfp8QuantChainArgs<DTYPE_I> a)
+{
+#if defined(__gfx950__)
+    const int32_t moments = a.bh * a.chunks;
+    const int32_t blk     = blockIdx.x;
+    if(blk < moments)
+        k_smooth_mean_moments_block<DTYPE_I, kHeadDim, kVec>(a.k_partial,
+                                                             a.k,
+                                                             static_cast<int64_t>(a.seq_heads) *
+                                                                 kHeadDim,
+                                                             static_cast<int64_t>(a.heads) *
+                                                                 kHeadDim,
+                                                             kHeadDim,
+                                                             a.heads,
+                                                             a.rows,
+                                                             a.row_step,
+                                                             a.chunk_rows,
+                                                             blk / a.chunks,
+                                                             blk % a.chunks,
+                                                             a.chunks);
+    else
+        chain_v_amax_block(a, blk - moments);
+#endif
+}
+
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void mxfp8_quant_chain_gate_kernel(
+    const Mxfp8QuantChainArgs<DTYPE_I> a)
+{
+#if defined(__gfx950__)
+    const int32_t blk = blockIdx.x;
+    if(blk < a.bh)
+        k_smooth_mean_gate_block<kHeadDim>(a.k_mean, a.k_partial, a.chunks, a.rows,
+                                           a.min_common_sq, blk);
+    else if(blk == a.bh)
+        chain_v_scale_block(a);
+    else
+        chain_rotate_block(a, blk - a.bh - 1, false);
+#endif
+}
+
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void mxfp8_quant_chain_kv_kernel(
+    const Mxfp8QuantChainArgs<DTYPE_I> a)
+{
+#if defined(__gfx950__)
+    const int32_t blk = blockIdx.x;
+    if(blk < a.v_blocks)
+        chain_v_quant_block(a, blk);
+    else
+        chain_rotate_block(a, blk - a.v_blocks, true);
+#endif
 }
 
 template <typename DTYPE_I, int kDim, int kVec>
@@ -1568,6 +1882,128 @@ void k_smooth_mean(aiter_tensor_t& out,
         else
             launch_k_smooth_mean_dim<DTYPE_I, 256>(
                 out, partial, input, rows, row_step, min_common_sq, stream);
+    });
+}
+
+void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
+                              aiter_tensor_t& q_scale,
+                              aiter_tensor_t& k_out,
+                              aiter_tensor_t& k_scale,
+                              aiter_tensor_t& v_out,
+                              aiter_tensor_t& v_scale,
+                              aiter_tensor_t& k_mean,
+                              aiter_tensor_t& k_partial,
+                              aiter_tensor_t& v_partial,
+                              const aiter_tensor_t& q,
+                              const aiter_tensor_t& k,
+                              const aiter_tensor_t& v,
+                              double multiplier,
+                              int64_t sample_rows,
+                              double min_common,
+                              double dtype_max)
+{
+    AITER_CHECK(get_gpu_arch() == "gfx950", "MHA v4 MX quantization requires gfx950");
+    AITER_CHECK(q.dim() == 4 && q.size(3) == kHeadDim, "q must be BSHD with head dimension 128");
+    for(const aiter_tensor_t* t : {&q, &k, &v})
+    {
+        AITER_CHECK(t->is_gpu() && t->device_id == q.device_id, "q, k and v must be on one GPU");
+        AITER_CHECK(t->is_contiguous(), "q, k and v must be contiguous");
+        AITER_CHECK(t->dtype() == q.dtype(), "q, k and v must have one dtype");
+        AITER_CHECK(t->dim() == 4 && t->size(0) == q.size(0) && t->size(1) == q.size(1) &&
+                        t->size(2) == q.size(2) && t->size(3) == kHeadDim,
+                    "q, k and v must have one shape");
+    }
+    AITER_CHECK(q.dtype() == AITER_DTYPE_fp16 || q.dtype() == AITER_DTYPE_bf16,
+                "input must be fp16 or bf16");
+    AITER_CHECK(reinterpret_cast<uintptr_t>(v.data_ptr()) % 16 == 0, "v must be 16-byte aligned");
+    const int64_t batch    = q.size(0);
+    const int64_t sequence = q.size(1);
+    const int64_t heads    = q.size(2);
+    const int64_t m64      = batch * sequence * heads;
+    AITER_CHECK(m64 > 0 && m64 <= INT32_MAX, "batch * sequence * heads must be in [1, 2^31)");
+    AITER_CHECK(sample_rows > 0, "sample_rows must be positive");
+    const int64_t numel    = m64 * kHeadDim;
+    const int32_t v_blocks = static_cast<int32_t>((numel + kChainVBlock - 1) / kChainVBlock);
+    for(aiter_tensor_t* t : {&q_out, &k_out, &v_out})
+        AITER_CHECK(t->dtype() == AITER_DTYPE_fp8 && t->is_contiguous() && t->numel() == numel &&
+                        t->device_id == q.device_id,
+                    "quantized outputs must be contiguous fp8 tensors the size of q");
+    AITER_CHECK(q_scale.dtype() == AITER_DTYPE_u8 && q_scale.is_contiguous() &&
+                    q_scale.numel() >= m64 * 4 && (q_scale.numel() - m64 * 4) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(q_scale.data_ptr()) % 4 == 0,
+                "q_scale must be 4-byte aligned uint8 storage of 4 bytes per row plus whole "
+                "words of slack");
+    AITER_CHECK(k_scale.dtype() == AITER_DTYPE_u8 && k_scale.is_contiguous() &&
+                    k_scale.numel() == m64 * 4,
+                "k_scale must be contiguous uint8 with 4 bytes per row");
+    AITER_CHECK(v_scale.dtype() == AITER_DTYPE_fp32 && v_scale.numel() == 1,
+                "v_scale must be one fp32 value");
+    AITER_CHECK(k_mean.dtype() == AITER_DTYPE_fp32 && k_mean.is_contiguous() &&
+                    k_mean.numel() == batch * heads * kHeadDim,
+                "k_mean must be a contiguous fp32 (batch, heads, 128) tensor");
+    AITER_CHECK(k_partial.dtype() == AITER_DTYPE_fp32 && k_partial.is_contiguous() &&
+                    k_partial.dim() == 3 && k_partial.size(0) == batch * heads &&
+                    k_partial.size(1) >= 1 && k_partial.size(2) == kHeadDim + 1,
+                "k_partial must be a contiguous fp32 (batch * heads, chunks, 129) tensor");
+    AITER_CHECK(v_partial.dtype() == AITER_DTYPE_fp32 && v_partial.numel() >= v_blocks,
+                "v_partial must hold one fp32 per 8192 elements of v");
+    for(const aiter_tensor_t* t :
+        {&q_scale, &k_scale, &v_scale, &k_mean, &k_partial, &v_partial})
+        AITER_CHECK(t->device_id == q.device_id, "every tensor must be on q's device");
+    AITER_CHECK(sequence <= INT32_MAX, "sequence must be below 2^31");
+
+    // As k_smooth_mean and launch_k_smooth_mean: the sample, its chunks and their rows.
+    const int32_t row_step = static_cast<int32_t>(std::max<int64_t>(1, sequence / sample_rows));
+    const int32_t rows     = static_cast<int32_t>((sequence + row_step - 1) / row_step);
+    const int32_t chunks   = static_cast<int32_t>(k_partial.size(1));
+
+    HipDeviceGuard device_guard(q.device_id);
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    AITER_DISPATCH_FLOATING16_TYPES_rmTorch(q.dtype(), "mha_v4_mxfp8_quant_chain", [&] {
+        using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
+        Mxfp8QuantChainArgs<DTYPE_I> a;
+        a.q             = reinterpret_cast<DTYPE_I const*>(q.data_ptr());
+        a.k             = reinterpret_cast<DTYPE_I const*>(k.data_ptr());
+        a.v             = reinterpret_cast<DTYPE_I const*>(v.data_ptr());
+        a.q_out         = reinterpret_cast<opus::fp8_t*>(q_out.data_ptr());
+        a.q_scale       = reinterpret_cast<uint8_t*>(q_scale.data_ptr());
+        a.k_out         = reinterpret_cast<opus::fp8_t*>(k_out.data_ptr());
+        a.k_scale       = reinterpret_cast<uint8_t*>(k_scale.data_ptr());
+        a.v_out         = reinterpret_cast<uint8_t*>(v_out.data_ptr());
+        a.v_scale       = reinterpret_cast<float*>(v_scale.data_ptr());
+        a.k_mean        = reinterpret_cast<float*>(k_mean.data_ptr());
+        a.k_partial     = reinterpret_cast<float*>(k_partial.data_ptr());
+        a.v_partial     = reinterpret_cast<float*>(v_partial.data_ptr());
+        a.q_slack       = reinterpret_cast<uint32_t*>(a.q_scale + m64 * 4);
+        a.q_slack_words = (q_scale.numel() - m64 * 4) / 4;
+        a.numel         = numel;
+        a.m             = static_cast<int32_t>(m64);
+        a.heads         = static_cast<int32_t>(heads);
+        a.seq_heads     = static_cast<int32_t>(sequence * heads);
+        a.bh            = static_cast<int32_t>(batch * heads);
+        a.chunks        = chunks;
+        a.rows          = rows;
+        a.row_step      = row_step;
+        a.chunk_rows    = (rows + chunks - 1) / chunks;
+        a.v_blocks      = v_blocks;
+        a.rot_blocks    = (a.m + kChainRotRows - 1) / kChainRotRows;
+        a.multiplier    = static_cast<float>(multiplier);
+        a.k_multiplier  = 1.0f;
+        a.min_common_sq = static_cast<float>(min_common * min_common);
+        a.dtype_max     = static_cast<float>(dtype_max);
+
+        // The moments kernel's 16-byte row loads need 16-byte aligned rows (launch_k_smooth_mean_dim).
+        const dim3 block(kChainThreads);
+        const dim3 stats_grid(a.bh * chunks + v_blocks);
+        if(reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0)
+            mxfp8_quant_chain_stats_kernel<DTYPE_I, 16 / sizeof(DTYPE_I)>
+                <<<stats_grid, block, 0, stream>>>(a);
+        else
+            mxfp8_quant_chain_stats_kernel<DTYPE_I, 1><<<stats_grid, block, 0, stream>>>(a);
+        mxfp8_quant_chain_gate_kernel<DTYPE_I>
+            <<<dim3(a.bh + 1 + a.rot_blocks), block, 0, stream>>>(a);
+        mxfp8_quant_chain_kv_kernel<DTYPE_I>
+            <<<dim3(v_blocks + a.rot_blocks), block, 0, stream>>>(a);
     });
 }
 

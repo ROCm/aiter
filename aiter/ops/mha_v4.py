@@ -40,6 +40,7 @@ from aiter.ops.mha_v4_quant import (
     mxfp6_k_view_hd256,
     mxfp8_hd256_k_tiles,
     mxfp8_k_view_hd256,
+    mxfp8_quant_chain_applies,
     quantize_fp8,
     quantize_fp8_rotated,
     quantize_int8,
@@ -55,6 +56,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_mxfp8_k_hd256,
     quantize_mxfp8_q,
     quantize_mxfp8_q_hd256,
+    quantize_mxfp8_qkv,
     quantize_v_fp8,
     quantize_v_mxfp4_fp6_p,
     quantize_v_mxfp4_fp6_p_hd256,
@@ -3346,9 +3348,27 @@ def mha_v4(
         return_lse,
     )
 
-    # Every quantized K path fuses the subtraction into its rotation kernel, except INT8, whose
-    # quantizer is still Triton and so needs a materialised K.
-    k_mean = _k_mean(k, recipe.kind)
+    # MXFP8 at head dim 128 takes its operands and the K mean from one fused chain where it
+    # applies; the recipe's branch below unpacks them.
+    mxfp8_operands = None
+    if recipe.kind == _RawRecipeKind.MXFP8 and mxfp8_quant_chain_applies(
+        q, k, v, _K_SMOOTH_SAMPLE_ROWS
+    ):
+        mxfp8_operands = quantize_mxfp8_qkv(
+            q,
+            k,
+            v,
+            mha_v4_q_multiplier(
+                q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+            ),
+            _K_SMOOTH_SAMPLE_ROWS,
+            _K_SMOOTH_MIN_COMMON,
+        )
+        k_mean = mxfp8_operands[6]
+    else:
+        # Every quantized K path fuses the subtraction into its rotation kernel, except INT8,
+        # whose quantizer is still Triton and so needs a materialised K.
+        k_mean = _k_mean(k, recipe.kind)
     # INT8 materialises the subtraction below and drops k_mean, so keep it for the LSE correction.
     k_mean_lse = k_mean
     if k_mean is not None and recipe.kind is _RawRecipeKind.INT8_FP8:
@@ -3399,8 +3419,12 @@ def mha_v4(
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
         multiplier = mha_v4_q_multiplier(softmax_scale)
-        v_quantized, v_descale = quantize_fp8(v)
-        if q.shape[-1] == MHA_V4_HD256:
+        if mxfp8_operands is not None:
+            q_quantized, q_descale, k_quantized, k_descale, v_quantized, v_descale = (
+                mxfp8_operands[:6]
+            )
+        elif q.shape[-1] == MHA_V4_HD256:
+            v_quantized, v_descale = quantize_fp8(v)
             q_quantized, q_descale = quantize_mxfp8_q_hd256(q, multiplier)
             k_records, k_descale = quantize_mxfp8_k_hd256(k, k_mean)
             launch = functools.partial(
@@ -3418,6 +3442,7 @@ def mha_v4(
                 seqlens_k,
             )
         else:
+            v_quantized, v_descale = quantize_fp8(v)
             q_quantized, q_descale = quantize_mxfp8_q(q, multiplier)
             k_quantized, k_descale = quantize_mxfp8_k(k, k_mean)
     elif recipe.kind == _RawRecipeKind.INT8_FP8:
