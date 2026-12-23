@@ -766,6 +766,7 @@ def make_megakernel(
             raw_drain=True,
             defer_c_wait=False,
             tdm_snop=True,
+            megakernel=True,
         )
 
         def pair(height, rep, mv1, mv2):

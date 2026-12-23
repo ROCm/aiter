@@ -24,6 +24,7 @@ from .gemm_common_gfx1250 import (
     INST_PREFETCH,
     batched_silu_swiglu,
     batched_situv2,
+    batched_situv2_gfx1250,
     flush_lds_store,
     fused_silu_swiglu_elem,
     fused_situv2_elem,
@@ -70,8 +71,8 @@ AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE = bool(
 sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
-def place_vgpr(storage, start):
-    """Prefer the register partition without constraining every SSA copy."""
+def place_vgpr(storage, start, *, soft=False):
+    """Keep strict placement for the standalone and staged kernels."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
@@ -82,10 +83,7 @@ def place_vgpr(storage, start):
             self.start = start
 
         def load(self):
-            # FlyDSL 0.5.5 ties strict pins before register allocation. DSV4.1
-            # M256 S1F spills 336 VGPRs (84 scratch stores/loads) with strict
-            # pins; advisory placement retains its layout without scratch.
-            return Vec(sched_vgpr(self.storage.load(), self.start, soft=True))
+            return Vec(sched_vgpr(self.storage.load(), self.start, soft=soft))
 
         def store(self, value):
             return self.storage.store(value)
@@ -273,6 +271,7 @@ def build_gemm_a8w4_tdm_task(
     loc_group=1,
     ep4_phase=0,
     ep4_handoff=False,
+    megakernel=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -356,6 +355,7 @@ def build_gemm_a8w4_tdm_task(
       helper could see a new row in peer scratch on every launch.
     - ``ep4_handoff``: overlap BF16 scatter with the next explicit tile,
       which can belong to either GEMM. Both use the same LDS boundary.
+    - ``megakernel``: use the gfx1250 single-kernel SiTUv2 and advisory VGPR pins.
     """
     task_inline = bool(persistent_workers or inline_task)
     if b_placed:
@@ -1984,7 +1984,9 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(USE_EXPLICIT_VGPR_PARTITION):
             assert n_acc * WMMA_VECTOR_DWORDS <= 512
             for idx in range_constexpr(n_acc):
-                c_frags[idx] = place_vgpr(c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS)
+                c_frags[idx] = place_vgpr(
+                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=megakernel
+                )
 
         def init_accumulators():
             # Cover prologue TDM latency before the first pipeline wait.
@@ -2162,10 +2164,10 @@ def build_gemm_a8w4_tdm_task(
                 assert slot_width <= 128
                 reg = 256 + slot_idx * 128
                 for wm in range_constexpr(wmma_m_rep):
-                    a[wm] = place_vgpr(a[wm], reg)
+                    a[wm] = place_vgpr(a[wm], reg, soft=megakernel)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
-                    b[wn] = place_vgpr(b[wn], reg)
+                    b[wn] = place_vgpr(b[wn], reg, soft=megakernel)
                     reg += WMMA_VECTOR_DWORDS
                 assert reg <= 256 + (slot_idx + 1) * 128
                 # Scales remain free in v0-v255.
@@ -2975,7 +2977,13 @@ def build_gemm_a8w4_tdm_task(
                                 for p in range_constexpr(4):
                                     pairs.append((acc[2 * p], acc[2 * p + 1]))
 
-                            if const_expr(is_situv2):
+                            if const_expr(is_situv2 and megakernel):
+                                all_vals = batched_situv2_gfx1250(
+                                    pairs,
+                                    consts=situ_c,
+                                    range_constexpr=range_constexpr,
+                                )
+                            elif const_expr(is_situv2):
                                 all_vals = batched_situv2(
                                     pairs,
                                     consts=situ_c,

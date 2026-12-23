@@ -52,7 +52,13 @@ AMAX_FLOOR = 1e-10
 CTL_ENTRY = 0  # u64 entry tickets: N_TICKET of them, TICKET_STRIDE words apart
 N_TICKET = 64
 TICKET_STRIDE = 16
+# Shared task claim heads belong to the common launch protocol. A routed-only
+# launch also advances parity, so it must reset the next launch's heads.
+CTL_SH_HEAD = CTL_ENTRY + N_TICKET * TICKET_STRIDE
+SH_NXCC = 8
+SH_HEAD_STRIDE = 32  # one 128-byte line per (XCC, parity)
 CTL_PROD = 2048  # + 32 * parity: routes produced
+assert CTL_SH_HEAD + SH_NXCC * 2 * SH_HEAD_STRIDE <= CTL_PROD
 CTL_CLOSE = 3072  # + 32 * parity: GEMM2 units closed (+1 for the counter reset)
 CTL_QHEAD = 4096  # + 32 * parity: the GEMM work queue head
 CTL_ERR = 5120  # routes dropped for a full expert slot (never expected)
@@ -249,6 +255,12 @@ def ctl_words(**kw) -> int:
     return ctl_layout(**kw)["words"]
 
 
+def shared_head_word(xcc, parity):
+    return fx.Int32(CTL_SH_HEAD) + (xcc * fx.Int32(2) + parity) * fx.Int32(
+        SH_HEAD_STRIDE
+    )
+
+
 def _vote_word(base, index):
     """One local line per wave lane; word 0 is QDONE, word 1 is CLOSE."""
     return fx.Int32(base) + (index & fx.Int32(WAVE - 1)) * fx.Int32(GATE_STRIDE)
@@ -419,6 +431,13 @@ def start(kc):
                     )
                 )
                 + other * fx.Int32(32),
+                cache_modifier=SCOPE_DEV,
+            )
+        if lane < fx.Int32(SH_NXCC):
+            buffer_store(
+                fx.Int32(0),
+                rsrc_ctl,
+                shared_head_word(lane, other),
                 cache_modifier=SCOPE_DEV,
             )
         reset_xq = STREAM and (kc.XQ or kc.EP4_RING)

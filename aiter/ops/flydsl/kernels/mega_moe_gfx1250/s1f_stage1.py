@@ -109,7 +109,7 @@ from .compact_plan import (
     compact_tile_capacity,
 )
 from .config import _WAVE_SIZE as WAVE
-from .config import route_weight_bits
+from .config import read_megakernel, route_weight_bits
 from .s1f_ctl import s1f_packed_a_fits, s1f_packed_a_op_stores
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
@@ -532,6 +532,7 @@ def s1f_produce(pc):
         pc.OP_STORES,
     )
     PAY_ITERS, R, RBK, S = pc.PAY_ITERS, pc.R, pc.RBK, pc.S
+    round_weights = pc.ROUND_WEIGHTS
     # Read below inside dynamic ifs, where R itself is traced as Int32.
     R_SH = int(R).bit_length() - 1
     SC_CHUNKS, SC_ITERS, ST_CAP, WAIT_STEPS = (
@@ -880,7 +881,8 @@ def s1f_produce(pc):
                             vec_width=1,
                             dtype=T.i32,
                             mask=live,
-                        )
+                        ),
+                        round_weights,
                     )
                 )
             if owned:
@@ -1365,6 +1367,7 @@ def make_s1f_stage1(
     """
     if WAVE != 32:
         raise ValueError("S1F requires gfx1250 wave32")
+    round_weights = read_megakernel()
     R, S, D = int(run_rows), S1F_SLOTS, int(depth)
     if not 1 <= R <= 15:
         raise ValueError(f"run_rows={R} must fit the plan's 4-bit run field")
@@ -1747,6 +1750,7 @@ def make_s1f_stage1(
                 s1f_produce(
                     _PCtx(
                         APRE=APRE,
+                        ROUND_WEIGHTS=round_weights,
                         APRE_SCALE_OFF=APRE_SCALE_OFF,
                         FSH=FSH,
                         OP_STORES=OP_STORES,

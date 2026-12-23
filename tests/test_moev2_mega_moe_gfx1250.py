@@ -139,6 +139,10 @@ class _Stream:
 class _Ep:
     """`_EpDispatcher` as `forward` uses it, recording each call."""
 
+    def megakernel_for(self, recv_token_bound):
+        # Differential tests exercise the staged path on both sides.
+        return None
+
     def __init__(self, config, s1f=False):
         self.config = config
         self.log = []
@@ -903,24 +907,28 @@ def test_engine_refuses_counts_above_the_pipeline_capacity(h, monkeypatch):
     assert mega._ep.log == []
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("bound", [None, 16])
-def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound):
+def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound, enabled):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1" if enabled else "0")
     bounds = {} if bound is None else {b: bound for b in eng.buckets(MAXT)}
     template = _template(_recipe(dispatch="compact"), recv_token_bound=bounds)
     with simulated_arch("gfx1250"):
         engine, mega = _engine(template, monkeypatch, capture=4)
         warmed = []
         monkeypatch.setattr(
-            mega._ep, "warmup", lambda b, t: warmed.append((b, t)), raising=False
+            mega._ep, "warmup", lambda b, t, **kw: warmed.append((b, t)), raising=False
         )
         engine.capture()
     captured = sorted(engine.captured)
-    if bound is None:
+    if bound is None and not enabled:
+        assert warmed == [(None, t) for t in range(1, max(captured) + 1)]
+    elif bound is None:
         # Unbound buckets warm the busiest rank's bound: world x the largest count.
         assert sorted(warmed) == sorted(
-            (template._recv_bound(b), None) for b in captured
+            (template.world_size * min(eng.bucket_range(b)[1] or MAXT, MAXT), None)
+            for b in captured
         )
-        assert all(b <= template.world_size * MAXT for b, _ in warmed)
     else:
         assert warmed == [(bound, None)] * len(captured)
 

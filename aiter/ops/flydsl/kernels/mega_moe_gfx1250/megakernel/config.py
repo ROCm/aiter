@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 from ..config import _WAVE_SIZE as WAVE
+from ..config import read_megakernel
 from .protocol import (
     COMPACT_SCRATCH_MAX,
     SEG_BITS,
@@ -504,10 +505,6 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             if tile["tile_m"] == 32:
                 tile["weight_th"] = (1, 1)
     return tile
-
-
-def read_megakernel() -> bool:
-    return os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")
 
 
 def slots_reason(config) -> str | None:

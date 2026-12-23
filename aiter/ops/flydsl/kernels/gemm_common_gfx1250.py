@@ -382,6 +382,45 @@ def fused_situv2_elem(g, u, *, consts):
 
 
 def batched_situv2(pairs, *, consts, range_constexpr):
+    """Portable SiTUv2, also used by MegaMoEInternode on gfx950.
+
+    Issue the independent exp2s together, then the reciprocals. Do not use
+    v_tanh_f32 here: gfx950 does not have the tanh-insts target feature.
+    """
+    _one = fx.Float32(1.0)
+    _two = fx.Float32(2.0)
+    nlog2e = fx.Float32(-LOG2E)
+    N = len(pairs)
+    args = []
+    for i in range_constexpr(N):
+        g, u = pairs[i]
+        args.append(g * nlog2e)
+        args.append(g * consts.gate_tanh_mul)
+        args.append(u * consts.up_tanh_mul)
+    rocdl.sched_barrier(0)
+    exp_vals = []
+    for i in range_constexpr(3 * N):
+        exp_vals.append(fx.Float32(rocdl.exp2(T.f32, as_ir_value(args[i]))))
+    rocdl.sched_barrier(0)
+    sum_vals = []
+    for i in range_constexpr(3 * N):
+        sum_vals.append(_one + exp_vals[i])
+    rocdl.sched_barrier(0)
+    rcp_vals = []
+    for i in range_constexpr(3 * N):
+        rcp_vals.append(fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
+    rocdl.sched_barrier(0)
+    results = []
+    for i in range_constexpr(N):
+        sig = rcp_vals[3 * i]
+        gate_tanh = _two * rcp_vals[3 * i + 1] - _one
+        up_tanh = _two * rcp_vals[3 * i + 2] - _one
+        gate_act = consts.beta * gate_tanh * sig
+        results.append(gate_act * (consts.linear_beta * up_tanh))
+    return results
+
+
+def batched_situv2_gfx1250(pairs, *, consts, range_constexpr):
     """Batched SiTUv2 on v_tanh_f32: 3 TRANS ops an element.
 
         sigmoid(g) = 0.5 * (1 + tanh(g / 2))
@@ -499,6 +538,7 @@ __all__ = [
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "batched_situv2_gfx1250",
     "compute_kernel_k_pair",
     "fclamp_f32",
     "fmin_f32",

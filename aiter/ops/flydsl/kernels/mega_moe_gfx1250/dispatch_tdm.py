@@ -59,7 +59,7 @@ from .config import (
 from .config import (
     _WAVE_SIZE as WAVE,
 )
-from .config import route_weight_bits
+from .config import read_megakernel, route_weight_bits
 
 #: gfx1250 LDS per workgroup. The payload tiles are the whole budget.
 _LDS_BUDGET = 327680
@@ -172,6 +172,7 @@ def _make_dispatch_tdm(
     payload does not shrink the tile exactly when the metadata grew by a scale
     row. All three are 0 on a bf16 wire and the scale path disappears.
     """
+    round_weights = read_megakernel()
     compact_plan = bool(compact_plan)
     route_parallel = bool(route_parallel)
     if route_parallel and not compact_plan:
@@ -443,7 +444,8 @@ def _make_dispatch_tdm(
             ):
                 tok, act, expert, slot_off, dest_pe, keep = resolve(tok_base)
                 wt_bits_rt = route_weight_bits(
-                    buffer_load(rsrc_inp_wts, slot_off, vec_width=1, dtype=T.i32)
+                    buffer_load(rsrc_inp_wts, slot_off, vec_width=1, dtype=T.i32),
+                    round_weights,
                 )
                 j = arith.constant(0)
                 if keep:
@@ -794,7 +796,8 @@ def _make_dispatch_tdm(
                                 tok * topk + lane,
                                 vec_width=1,
                                 dtype=T.i32,
-                            )
+                            ),
+                            round_weights,
                         )
                         packed_meta = (
                             fx.Int32(rank) * fx.Int32(max_tok_slot_stride)

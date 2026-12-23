@@ -261,7 +261,8 @@ class MegaMoEGfx1250Template(PlanSource):
     Per bucket: `combine_wire`, the wire of the bucket's steps (one value for every
     bucket, or `{bucket: wire}` with "bf16" elsewhere; legacy's per-step argument), one
     of the recipe's `combine_wires`, and `recv_token_bound` (`{bucket: rows}`; elsewhere
-    `world_size` times the bucket's largest count, at most `max_tokens_per_rank`). Weights per call (`MoeWeights`: w1, w2, w1_scale,
+    unbound unless the compact megakernel is enabled). Weights per call
+    (`MoeWeights`: w1, w2, w1_scale,
     w2_scale, bias1, bias2); `side_inputs`: of a1_scale, a2_scale and
     post_gemm2_rms_weight (required exactly when the recipe has `post_expert_norm`; its
     eps is `post_gemm2_rms_eps`); optional side input `shared_add`, which the combine
@@ -407,14 +408,19 @@ class MegaMoEGfx1250Template(PlanSource):
         files = [f for f in grouped_config_path().split(os.pathsep) if f]
         return {"grouped_fmoe_tuned": [file_digest(f) for f in files]}
 
-    def _recv_bound(self, bucket: int) -> int:
-        """The bucket's receive bound: `recv_token_bound`'s, else the busiest rank's
+    def _recv_bound(self, bucket: int) -> int | None:
+        """Keep legacy defaults outside the opt-in compact megakernel.
+        For its unbound buckets, use the busiest rank's
         largest count in the bucket on every rank. The bucket comes from the agreed
         (largest) count, so every rank passes the same bound and none receives more.
         Without it the arena's capacity sized every step, so a real instance ran its
         decode steps on compact's largest tile or slots' 64-row one."""
         if bucket in self.recv_token_bound:
             return self.recv_token_bound[bucket]
+        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import read_megakernel
+
+        if not read_megakernel() or not self._compact():
+            return None
         highest = bucket_range(bucket)[1]
         if highest is None or highest > self.max_tokens_per_rank:
             highest = self.max_tokens_per_rank
@@ -427,9 +433,16 @@ class MegaMoEGfx1250Template(PlanSource):
         return tokens <= self.max_tokens_per_rank
 
     def _warmup(self, bucket, bound):
-        """The compact plan the bucket's steps compile (`warmup_compact_plan`): its
-        bound's."""
-        self._dispatch.mega.warmup_compact_plan(recv_token_bound=bound)
+        """Without a fixed bound the staged path infers a plan per count."""
+        mega = self._dispatch.mega
+        if bound is not None:
+            mega.warmup_compact_plan(recv_token_bound=bound)
+            return
+        lowest, highest = bucket_range(bucket)
+        if highest is None:
+            highest = self.max_tokens_per_rank
+        for tokens in range(lowest, min(highest, self.max_tokens_per_rank) + 1):
+            mega.warmup_compact_plan(token_count=tokens)
 
     def _run(self, bound, wire, x, topk_ids, topk_weights, weights, side, hints, out):
         dispatch, combine = self._segments()
