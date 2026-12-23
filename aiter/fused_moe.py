@@ -1886,6 +1886,19 @@ def _fused_moe_impl(
             f"a16w16 block_size_M={block_size_M} does not match kernel tile "
             f"{metadata.block_m}; moe_sorting and both gemm tiles share this size"
         )
+    # The a8w4 FlyDSL stage 1 (gfx950 and _g942) reads the sort in blocks of its
+    # tile, block_m, not the caller's block; a call without tokens runs no stage 1.
+    if (
+        M > 0
+        and _a16w16_kn1.startswith("flydsl_moe1_afp8_wfp4_")
+        and block_size_M is not None
+        and int(block_size_M) != int(metadata.block_m)
+    ):
+        raise ValueError(
+            f"a8w4 block_size_M={block_size_M} does not match the stage-1 kernel "
+            f"tile {metadata.block_m}; the FlyDSL stage 1 reads the sort in blocks "
+            "of its tile"
+        )
     if any(getattr(t, "a8w4_gfx942_layout", False) for t in (w1, w1_scale)) and not any(
         k in _a16w16_kn1 for k in ("pertokenMXfp4Fp8_g1u1_novs_situv2", "_g942")
     ):
