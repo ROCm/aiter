@@ -7,7 +7,8 @@ legacy fuses it.
 The kernels stay in `aiter.ops.flydsl.kernels.mega_moe_tp`. Both segments wrap one
 `MegaMoeTP` instance (`adopt`), which the caller builds and closes: `small` is its
 small-batch engine (`MegaMoeTPEngine`, graph-capturable), `bigm` its big-M kernel
-(`MegaMoeTPBigM`, chunked over SDMA, not capturable, set up on first use or by the
+(`MegaMoeTPBigM`, chunked over SDMA, capturable after `prepare()` though `MegaMoeTPTemplate`
+still keeps `graph_capturable=False` for BigM buckets, set up on first use or by the
 instance's `prepare`). A call runs the one legacy's switch picks (`serves`: the
 instance's `_big` of the call's local tokens). Structure: `comm_mode` (ag_rs or ar),
 `comm_dtype` (the wire, fp8 is lossy) and the capacity (`capacity`: the small engine's
@@ -48,6 +49,7 @@ def _engine_module():
 
 
 _LOSSY = FrozenMap({"comm_dtype": frozenset({"fp8"})})
+_LOSSY_ALL = FrozenMap({"comm_dtype": frozenset({"fp8", "int4"})})
 
 
 def _group_ranks(group) -> list:
@@ -63,7 +65,7 @@ class _MegaMoeTPSegment(Segment):
     covers = (Op.COMM_IN, Op.COMM_OUT)
     stateful = True
     output_lifetime = "until_next_forward"
-    lossy_values = _LOSSY
+    lossy_values = _LOSSY_ALL
     default_lossy = _LOSSY
 
     def __init__(self, mtp):
@@ -211,14 +213,14 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
             comm_mode=cfg.comm_mode,
             comm_dtype=cfg.comm_dtype,
             threshold=self.mtp.bigm_m,
-            capacity=cfg.max_local_tokens,
+            capacity=self.mtp.max_local_tokens,
         )
 
     def workspace_bytes(self) -> MemoryNeed:
         mtp = self.mtp
         if not mtp._big(mtp.cfg.max_local_tokens):
             return MemoryNeed()
-        return bigm_need(mtp.cfg)
+        return bigm_need(mtp.cfg, device=getattr(mtp.engine, "device", None))
 
     def check(self, x, topk_weights, topk_ids, out, tail) -> None:
         """The small engine's input checks up to `max_local_tokens` (ar batches need
@@ -228,7 +230,7 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
             x,
             topk_weights,
             topk_ids,
-            limit=self.mtp.cfg.max_local_tokens,
+            limit=self.mtp.max_local_tokens,
             uneven=True,
         )
         engine._check_out(out, x.shape[0])
@@ -259,52 +261,141 @@ class MegaMoeTPBigM(_MegaMoeTPSegment):
         return res
 
 
-def bigm_need(cfg) -> MemoryNeed:
+def bigm_need(cfg, *, device=None) -> MemoryNeed:
     """The bytes `MegaMoeTPBigM(...)` allocates for this `MegaMoeTPConfig`, as
     `MegaMoeTP.bigm()` builds it: its `SdmaComm` arena (`symmetric`) and the device
     buffers of its constructor and `SdmaComm.commit`."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
     from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp_config as c
-
-    tp, H, K1, NE = cfg.world_size, cfg.model_dim, cfg.topk, cfg.experts
-    T = -(-cfg.max_local_tokens // c.PAD) * c.PAD * tp
-    # the reduce-scatter rows: bf16 with comm_dtype "bf16" (AITER_BIGM_EB), else int8
-    RB = 2 * H if cfg.comm_dtype == "bf16" else c.i8_row_bytes(H)
-    ar = cfg.comm_mode == "ar"
-    regions = (
-        T * H // 2,
-        T * H // 32,
-        T * K1 * 4,
-        T * K1 * 4,
-        T * RB,
-        T * RB,
-        T * H * (2 if ar else 1),
-        T * 4,
-        2 * T * H * 2,
-        tp * 64,
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import (
+        SORT_BLOCK_M,
+        max_sorted_tiles,
     )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_gemm import (
+        hq_tile_bytes,
+        hss_tile_bytes,
+        s8_row_stride,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_kernel import (
+        BIGM_V2_NQ,
+        BigMV2FusedCtrlLayout,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_sort import (
+        bigm_sort_workspace_groups,
+    )
+
+    tp, H, I, K1, NE = (
+        cfg.world_size,
+        cfg.model_dim,
+        cfg.inter_dim,
+        cfg.topk,
+        cfg.experts,
+    )
+    T = -(-cfg.max_local_tokens // c.PAD) * c.PAD * tp
+    ar = cfg.comm_mode == "ar"
+    a8 = cfg.act_dtype == "fp8"
+    h4 = a8 and cfg.h_dtype == "fp4"
+    h_dtype = "fp4" if (not a8 or h4) else "fp8"
+    p_dtype = cfg.p_dtype
+    rs_fmt, ar_fmt = bc._resolve_wire_fmts(cfg.comm_dtype, cfg.ar_gather, ar)
+    if H >= 512 and H % 256 == 0:
+        T, wins = bc.bigm_p8_plan(H, T, K1, tp, p_dtype=p_dtype)
+        regions = bc.bigm_region_sizes(
+            H, T, K1, tp, rs_fmt=rs_fmt, ar_fmt=ar_fmt, ygather=ar, a8=a8, windows=wins
+        ).values()
+    else:
+        wins = (H,)
+        from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_v2_frontend import AG_FLAG_BYTES
+
+        rs_rb = (
+            H * 2
+            if rs_fmt == "bf16"
+            else (
+                H // 2 + max(H // 16, 1) + max(H // 512, 1)
+                if rs_fmt == "int4"
+                else H + max(H // 32, 1)
+            )
+        )
+        ar_rb = (
+            0
+            if not ar
+            else (
+                H * 2
+                if ar_fmt == "bf16"
+                else (
+                    H // 2 + max(H // 16, 1) + max(H // 512, 1)
+                    if ar_fmt == "int4"
+                    else H + max(H // 32, 1)
+                )
+            )
+        )
+        m_s = T // tp
+        regions = (
+            T * (H if a8 else H // 2),
+            T * max(H // 32, 1),
+            T * K1 * 4,
+            T * K1 * 4,
+            AG_FLAG_BYTES,
+            T * rs_rb,
+            T * rs_rb,
+            T * rs_rb,
+            m_s * ar_rb if ar else 1,
+            T * ar_rb if ar else 1,
+            T * ar_rb if ar else 1,
+            T * H if not ar else 1,
+            T * 4 if not ar else 1,
+            T * H * 2 if not ar else 1,
+            2 * tp * 64,
+        )
     align = _engine_module()._ALIGN
     cursor = 0
     for n in regions:
         cursor = -(-cursor // align) * align + max(n, 1)
     m = T // tp
-    uslots = 2 * (-(-tp * m * K1 // c.UNIT_ROWS) // 8) + c.CMAX * (
-        -(-NE // 8) + c.UQ + 2
+    n_tiles_max = max_sorted_tiles(T, NE, K1)
+    ctrl_max_tiles = bc.bigm_ctrl_max_tiles(n_tiles_max)
+    dev = torch.device(device) if device is not None else None
+    if dev is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    cu = (
+        int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        if dev is not None and dev.type == "cuda"
+        else c.NCTA_MAX
     )
-    device = (
+    ctrl_lay = BigMV2FusedCtrlLayout(
+        num_windows=len(wins), max_tiles=ctrl_max_tiles, grid=2 * cu
+    )
+    n_wins = len(wins)
+    device_bytes = (
         tp * 8  # bases
-        + 2 * tp * c.NQ * 4  # consumed
+        + 2 * tp * BIGM_V2_NQ * 4  # consumed
         + 8 * 8  # offs
         + 3 * m * H * 2  # normed, resout, ybuf
-        + T * K1 * (H * 2 + 4 + 4)  # routes, lrix, lwt
-        + 8 * uslots * 4 * 4  # utab
-        + (c.BIGM_CTRL_INTS + 32) * 4  # ctrl
+        + m * n_wins * 4  # ss_part
+        + (2 * T * H * 2 if ar else 0)  # _ar_out, _ar_pad
+        + (bigm_sort_workspace_groups(T * K1) + 1) * NE * 4  # sort scratch and totals
+        + n_tiles_max * SORT_BLOCK_M * 4  # sorted_ids
+        + n_tiles_max * SORT_BLOCK_M * 4  # sorted_weights
+        + n_tiles_max * 4  # sorted_expert_ids
+        + 2 * 4  # num_valid_ids
+        + n_tiles_max * hq_tile_bytes(I, h_dtype)  # h_q
+        + n_tiles_max * hss_tile_bytes(I)  # h_ss
+        + T * K1 * sum(wins) * (2 if p_dtype == "bf16" else 1)  # route payloads
+        + (
+            sum(
+                T * K1 * (s8_row_stride(d_w) if d_w >= 256 and d_w % 256 == 0 else 16)
+                for d_w in wins
+            )
+            if p_dtype == "fp8"
+            else 0
+        )  # route scales
+        + 2 * n_wins * 8  # p8_ptrs, s8_ptrs
+        + ctrl_lay.total_words * 4  # ctrl
         + m * H * 2
         + m * K1 * 4
         + m * K1 * 4
         + m * H * 2
         + T * H
-        + T * 4  # pads
-        # (ar, comm_dtype "int8": AITER_BIGM_YG8) the dequantized gathered y rows
-        + (T * H * 2 if ar and cfg.comm_dtype == "int8" else 0)
+        + T * 4  # _pads
     )
-    return MemoryNeed(device=device, symmetric=-(-cursor // align) * align)
+    return MemoryNeed(device=device_bytes, symmetric=-(-cursor // align) * align)
