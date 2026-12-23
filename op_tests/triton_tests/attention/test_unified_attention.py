@@ -2069,6 +2069,77 @@ def test_triton_unified_attn_packed_kv_over_2gib(backend: str) -> None:
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
 
 
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize(
+    "seq_lens, dtype, head_size, block_size, window",
+    [
+        # One page per tile. Decode copies the last tile at startup or in its loop.
+        pytest.param(
+            [(1, 15), (1, 64), (1, 129)], e4m3_dtype, 128, 64, None, id="decode"
+        ),
+        # The masked loop copies the last tile. K and V share their addresses.
+        pytest.param([(40, 100), (3, 193)], torch.bfloat16, 128, 64, None, id="chunk"),
+        # With a window the safe loop copies it. One block per sequence does not
+        # imply equal query lengths.
+        pytest.param(
+            [(2, 65), (4, 64), (3, 127)], torch.bfloat16, 64, 64, 2048, id="verify"
+        ),
+        # Several pages per tile. A split can end before the end of the sequence.
+        pytest.param(
+            [(1, 70), (2, 2049)], torch.bfloat16, 64, 16, None, id="gather-split"
+        ),
+        # Several tiles per page.
+        pytest.param([(65, 193), (1, 127)], e4m3_dtype, 64, 128, 128, id="prefill"),
+    ],
+)
+@torch.inference_mode()
+def test_gluon_unified_attn_ignores_kv_tail(
+    seq_lens, dtype, head_size, block_size, window
+):
+    """NaNs in unused rows of a live page must not affect the PV dot."""
+    kv_lens = [k for _, k in seq_lens]
+    data = generate_data(
+        seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max(kv_lens), block_size),
+        block_size=block_size,
+        head_size=head_size,
+        num_heads=(8, 1),
+        sliding_window=window,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+    )
+    clean = _call_unified_query_block_mode(data, backend="gluon").clone()
+    table = data[13]
+    # Each page belongs to one sequence. The padded-table test covers unused pages.
+    for i, length in enumerate(kv_lens):
+        page, used = divmod(length, block_size)
+        if used:
+            block = int(table[i, page])
+            for cache in data[3:5]:
+                cache[block, used:] = float("nan")
+
+    data[6].fill_(float("nan"))
+    actual = _call_unified_query_block_mode(data, backend="gluon")
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual.view(torch.int16), clean.view(torch.int16))
+    expected = ref_paged_attn(
+        data[0],
+        data[1],
+        data[2],
+        [q for q, _ in seq_lens],
+        kv_lens,
+        table,
+        data[11],
+        actual.dtype,
+        sliding_window=window,
+        q_descale=data[16],
+        k_descale=data[17],
+        v_descale=data[18],
+    )
+    atol, rtol = (0.15, 0.15) if dtype == e4m3_dtype else (0.015, 0.01)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
 # Sequence lengths that are not a multiple of the 64-token tile, so with 16-token
 # pages the last tile of each sequence overhangs its last page; 64-token pages
 # take the one-page-per-tile loader. The block table is padded with 0 and block
