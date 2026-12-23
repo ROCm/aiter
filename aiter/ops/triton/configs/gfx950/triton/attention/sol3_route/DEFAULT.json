@@ -1,0 +1,24 @@
+{
+    "_sol3_classify_kernel": {
+        "BLOCK_R": 16,
+        "BLOCK_J": 64,
+        "CHUNKS": 1,
+        "num_warps": 2
+    },
+    "_sol3_token_kernel": {
+        "BLOCK_I": 64,
+        "BLOCK_T": 64,
+        "CHUNKS": 16,
+        "num_warps": 4
+    },
+    "_sol3_ratio_kernel": {
+        "BLOCK_I": 64,
+        "SPLIT_KEYS": 512,
+        "num_warps": 4
+    },
+    "_sol3_finalize_kernel": {
+        "BLOCK_B": 128,
+        "SPLIT": 256,
+        "num_warps": 2
+    }
+}

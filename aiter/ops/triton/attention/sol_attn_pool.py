@@ -65,7 +65,10 @@ def _pool_tile(block: int, element_size: int, aux: int) -> tuple[int, int, int]:
     chunks of one head over four warps, within 10% of the best tile found in every case but an
     8-bit 64-token block, which is too small a program and wants two heads on one warp. With a
     second statistic, 32-row chunks and one warp per 128 bytes of block height stay within 7%,
-    except that an 8-bit input's two fp32 accumulators want shorter chunks as the block grows.
+    except that an 8-bit input's two fp32 accumulators want shorter chunks as the block grows, and
+    a bf16 128-token block, measured again at 5 to 40 heads and 32K to 76K tokens, pools 8-row
+    chunks over eight warps faster for either statistic: 25-33% for the variance, 4-8% for the
+    square mean.
 
     Marked constant so torch.compile reads the file eagerly rather than tracing the read.
     """
@@ -84,6 +87,7 @@ def sol_attn_pool(
     aux: int = POOL_AUX_NONE,
     aux_dtype: torch.dtype | None = None,
     aux_multiplier: float = 1.0,
+    absmax: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Pool BSHD `x` over each `block` tokens, returning (mean, aux), both contiguous
@@ -92,7 +96,8 @@ def sol_attn_pool(
     mean is stored in `mean_dtype`, rounded to nearest-even first when that is an integer dtype
     (a plain cast would truncate). aux is None for POOL_AUX_NONE; otherwise the per-block
     population variance (POOL_AUX_VARIANCE) or mean of squares (POOL_AUX_SQUARE_MEAN), times
-    `aux_multiplier`, in `aux_dtype`. Everything accumulates in fp32.
+    `aux_multiplier`, in `aux_dtype`. Everything accumulates in fp32. A given `absmax`, contiguous
+    fp32 (batch * nheads, ceil(seqlen / block), d), receives each block's channel |max|.
     """
     batch, seqlen, nheads, head_dim = x.shape
     if head_dim & (head_dim - 1):
@@ -107,6 +112,15 @@ def sol_attn_pool(
             (batch, num_blocks, nheads, head_dim), dtype=aux_dtype, device=x.device
         )
 
+    if absmax is not None and (
+        absmax.shape != (batch * nheads, num_blocks, head_dim)
+        or absmax.dtype != torch.float32
+        or not absmax.is_contiguous()
+    ):
+        raise ValueError(
+            "absmax must be contiguous fp32 (batch * nheads, num_blocks, head_dim)"
+        )
+
     rows, heads_per_program, num_warps = _pool_tile(block, x.element_size(), aux)
     rows = 1 << (rows.bit_length() - 1)
     # The kernel only masks the sequence end, so a chunk must not straddle two blocks.
@@ -117,6 +131,7 @@ def sol_attn_pool(
         x,
         mean,
         aux_out if aux_out is not None else mean,
+        absmax if absmax is not None else mean,
         seqlen,
         nheads,
         num_blocks,
@@ -131,6 +146,7 @@ def sol_attn_pool(
         HEADS_PER_PROGRAM=heads_per_program,
         AUX=aux,
         ROUND=not mean_dtype.is_floating_point,
+        ABSMAX=absmax is not None,
         num_warps=num_warps,
     )
     return mean, aux_out
