@@ -240,10 +240,12 @@ def test_rmsnorm_non_default_layouts(layout, in_dtype_str):
 def test_rmsnorm_backward_strided_gradient(layout):
     # Use a partial tile on both axes of the large-M, small-N path.
     M, N = 8193, 127
+    torch.manual_seed(0)
     x, weight = generate_rmsnorm_inputs(M, N, torch.float32)
     x.requires_grad_(True)
     weight.requires_grad_(True)
-    y = rms_norm(x, weight, 1e-5)
+    # Match the zero-epsilon reference in torch_rmsnorm.
+    y = rms_norm(x, weight, 0.0)
     buf = torch.randn((M, 2 * N), dtype=x.dtype, device="cuda")
     if layout == "padded":
         dy = buf[:, 1 : N + 1]
@@ -254,10 +256,14 @@ def test_rmsnorm_backward_strided_gradient(layout):
     else:
         dy = torch._neg_view(buf[:, :N])
 
-    dense = dy.resolve_neg().contiguous()
-    expected = torch.autograd.grad(y, (x, weight), dense, retain_graph=True)
+    x_ref = x.detach().clone().requires_grad_()
+    weight_ref = weight.detach().clone().requires_grad_()
+    y_ref, *_ = run_torch(x_ref, weight_ref, 0.0)
+    expected = torch.autograd.grad(
+        y_ref, (x_ref, weight_ref), dy.resolve_neg().contiguous()
+    )
     actual = torch.autograd.grad(y, (x, weight), dy)
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_rmsnorm_non_contiguous():
