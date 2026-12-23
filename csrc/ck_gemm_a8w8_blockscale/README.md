@@ -42,12 +42,9 @@ raise `NotImplementedError`. Both matrices must use `torch.float8_e4m3fnuz`
 or `uint8` views of native FNUZ bytes. Other dtypes raise `TypeError`.
 The op packs strided scales and matrices with non-unit inner strides.
 
-This bypasses providers and uses CK with `splitK=0`. Two projections select
-their kernels independently of the tuning tables: the 16x64x256 tile switches
-to 32x64x256 above M=144 for (N,K)=(2048,3072) and above M=64 for
-(5120,2048). Both use 16x16 MFMA and the same K order. Other projections
-use the M=1 CK kernel at every M, or the built-in CK default if the M=1
-lookup misses or selects another backend.
+This bypasses providers and uses CK with `splitK=0`. For every projection,
+the 16x64x256 tile switches to 32x64x256 above M=64, independently of the
+tuning tables. Both use 16x16 MFMA and the same K order.
 
 The default `deterministic=False` keeps normal M-dependent dispatch
 regardless of PyTorch's global deterministic setting.

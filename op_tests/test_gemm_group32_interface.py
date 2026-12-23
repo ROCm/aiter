@@ -165,26 +165,11 @@ def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     assert all(arg.alias_info is None for arg in schema.arguments)
 
 
-@pytest.mark.parametrize(
-    "deterministic,decode,expected",
-    [
-        (False, "ck", (2048, "prefill", 2)),
-        (True, "ck", (1, "decode", 0)),
-        (True, "triton", (1, "", 0)),
-        (True, None, (1, "", 0)),
-    ],
-)
-def test_blockscale_batch_invariant_dispatch(
-    monkeypatch, deterministic, decode, expected
-):
+def test_blockscale_normal_dispatch(monkeypatch):
     calls = []
 
     def config(m, n, k, path):
         calls.append(m)
-        if m == 1:
-            if decode is None:
-                return None
-            return {"libtype": decode, "kernelName": "decode", "splitK": 3}
         return {"libtype": "ck", "kernelName": "prefill", "splitK": 2}
 
     def ck(x, w, xs, ws, out, *, kernelName, splitK):
@@ -197,9 +182,9 @@ def test_blockscale_batch_invariant_dispatch(
     x = torch.empty((2048, 128), dtype=torch.float8_e4m3fnuz)
     w = torch.empty((128, 128), dtype=x.dtype)
     gemm_op_a8w8.gemm_a8w8_blockscale(
-        x, w, torch.empty(2048, 1), torch.empty(1, 1), deterministic=deterministic
+        x, w, torch.empty(2048, 1), torch.empty(1, 1), deterministic=False
     )
-    assert tuple(calls) == expected
+    assert tuple(calls) == (2048, "prefill", 2)
 
 
 @pytest.mark.parametrize(
@@ -269,8 +254,22 @@ def test_batch_invariant_ck_layouts(monkeypatch, raw_x, raw_w):
     )
 
 
-@pytest.mark.parametrize("n,k,threshold", [(2048, 3072, 144), (5120, 2048, 64)])
-def test_batch_invariant_ck_tiles(monkeypatch, n, k, threshold):
+def test_batch_invariant_ck_tiles(monkeypatch):
+    def no_lookup(*args, **kwargs):
+        pytest.fail("batch-invariant tile pair must not depend on tuning rows")
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
+    assert [gemm_op_a8w8._batch_invariant_ck_kernel(m) for m in (1, 64, 65, 2048)] == [
+        gemm_op_a8w8._BLOCKSCALE_CK16,
+        gemm_op_a8w8._BLOCKSCALE_CK16,
+        gemm_op_a8w8._BLOCKSCALE_CK32,
+        gemm_op_a8w8._BLOCKSCALE_CK32,
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP tensors")
+@pytest.mark.parametrize("n,k", [(2048, 3072), (5120, 2048), (1024, 1024)])
+def test_batch_invariant_ck_tile_dispatch(monkeypatch, n, k):
     def no_lookup(*args, **kwargs):
         pytest.fail("batch-invariant tile pair must not depend on tuning rows")
 
@@ -283,16 +282,17 @@ def test_batch_invariant_ck_tiles(monkeypatch, n, k, threshold):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", no_lookup)
     monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
-    w = torch.empty((n, k), dtype=torch.float8_e4m3fnuz)
-    ws = torch.empty(n // 128, k // 128)
-    for m in (1, threshold, threshold + 1):
-        x = torch.empty((m, k), dtype=w.dtype)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fnuz, device="cuda")
+    ws = torch.empty(n // 128, k // 128, device=w.device)
+    for m in (1, 64, 65, 145):
+        x = torch.empty((m, k), dtype=w.dtype, device=w.device)
         gemm_op_a8w8.gemm_a8w8_blockscale(
-            x, w, torch.empty(m, k // 128), ws, deterministic=True
+            x, w, torch.empty(m, k // 128, device=w.device), ws, deterministic=True
         )
     assert calls == [
         (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
         (gemm_op_a8w8._BLOCKSCALE_CK16, 0),
+        (gemm_op_a8w8._BLOCKSCALE_CK32, 0),
         (gemm_op_a8w8._BLOCKSCALE_CK32, 0),
     ]
 

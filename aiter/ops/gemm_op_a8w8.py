@@ -2090,26 +2090,15 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
-# MI300X: (N, K) -> last M using the smaller tile. CK instances 8 and 13
-# share 16x16 MFMA, BK=256 and the intrawave v1 pipeline. Both are built
-# independently of the normal tuning table by ck_gemm_a8w8_blockscale.
-_BLOCKSCALE_BM16_MAX_M = {(2048, 3072): 144, (5120, 2048): 64}
+# MI300X: CK instances 8 and 13 share 16x16 MFMA, BK=256 and the intrawave
+# v1 pipeline. Both are built independently of the normal tuning table by
+# ck_gemm_a8w8_blockscale.
 _BLOCKSCALE_CK16 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
 _BLOCKSCALE_CK32 = "a8w8_blockscale_1x128x128_256x32x64x256_16x16_16x16_2x1_16x16x1_16x16x1_1x32x1x8_8_2x1_intrawave_v1"
 
 
-def _batch_invariant_ck_kernel(m: int, n: int, k: int) -> str:
-    threshold = _BLOCKSCALE_BM16_MAX_M.get((n, k))
-    if threshold is not None:
-        return _BLOCKSCALE_CK16 if m <= threshold else _BLOCKSCALE_CK32
-
-    # For other projections use a single CK kernel across all batch sizes.
-    decode = get_CKGEMM_config(
-        1, n, k, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
-    )
-    if not decode or decode["libtype"] != "ck":
-        return ""  # Built-in CK default at every M.
-    return decode["kernelName"]
+def _batch_invariant_ck_kernel(m: int) -> str:
+    return _BLOCKSCALE_CK16 if m <= 64 else _BLOCKSCALE_CK32
 
 
 def _batch_invariant_ck_operand(tensor: Tensor, name: str) -> Tensor:
@@ -2231,7 +2220,7 @@ def _gemm_a8w8_blockscale_native(
                 w_scale.contiguous(),
                 torch.empty((m, n), dtype=dtype, device=XQ.device),
                 splitK=0,
-                kernelName=_batch_invariant_ck_kernel(m, n, k),
+                kernelName=_batch_invariant_ck_kernel(m),
             )
     tuned_file = (
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE

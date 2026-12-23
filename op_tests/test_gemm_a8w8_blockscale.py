@@ -438,7 +438,7 @@ def test_blockscale_batch_invariance(n, k):
             x[:m], weight, xs[:m], ws, dtypes.bf16, deterministic=True
         )
 
-    # Include both sides of the BM=16 -> 32 crossovers and partial tiles.
+    # Include both sides of the BM=16 -> 32 crossover and partial tiles.
     full = run(max_m)
     for m in (1, 8, 16, 24, 64, 65, 96, 128, 144, 145, 152, 256, 512, 1024, 2047):
         assert torch.equal(
@@ -788,7 +788,7 @@ def main():
         test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
 
     if get_gfx() == "gfx942":
-        for n, k in ((2048, 3072), (5120, 2048)):
+        for n, k in ((2048, 3072), (5120, 2048), (1024, 1024)):
             test_blockscale_batch_invariance(n, k)
 
     if get_gfx() == "gfx950":
