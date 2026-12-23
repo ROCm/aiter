@@ -62,7 +62,7 @@ from .transport import (
 #: Epilogues a kernel factory may be asked to build. ``"none"`` is the plain
 #: all-reduce, and is not a special case anywhere except in the factories'
 #: argument validation.
-FUSIONS = ("none", "rmsnorm", "attn_res")  # attn_res: research prototype
+FUSIONS = ("none", "rmsnorm")
 
 #: bf16 values in one 16 B atom, per thread.
 ATOM_ELEMS = 8
@@ -401,12 +401,18 @@ def make_row_io(
 
 
 def check_fusion_args(
-    fusion: str, hidden: int | None, h_pad: int | None, *, mxfp4: bool = False
+    fusion: str,
+    hidden: int | None,
+    h_pad: int | None,
+    *,
+    mxfp4: bool = False,
+    fusions: tuple[str, ...] = FUSIONS,
 ) -> None:
     """Reject a ``fusion``/``hidden``/``h_pad``/``mxfp4`` combination no factory
-    builds."""
-    if fusion not in FUSIONS:
-        raise ValueError(f"fusion must be one of {FUSIONS}, got {fusion!r}")
+    builds. *fusions*: the epilogues the calling factory has (the ring and the
+    mesh take ``FUSIONS``; the one-shot schedule adds its own)."""
+    if fusion not in fusions:
+        raise ValueError(f"fusion must be one of {fusions}, got {fusion!r}")
     if fusion != "none" and hidden is None:
         raise ValueError(f"fusion={fusion!r} requires hidden")
     if fusion == "none" and hidden is not None:

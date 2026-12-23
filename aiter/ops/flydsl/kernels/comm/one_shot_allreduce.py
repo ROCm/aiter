@@ -74,6 +74,9 @@ ATOM_I32 = ATOM_BYTES // 4
 # re-arms buffer ``c + 2`` (mod 3) with the sentinel. No peer can be writing that
 # one: a peer is at most one round ahead, and that round uses ``c + 1``.
 INBOX_BUFFERS = 3
+#: The epilogues the one-shot schedule builds: the shared ones and the AttnRes read, which only it has (the ring and
+#: the mesh refuse "attn_res", see quick_allreduce_fusions.FUSIONS).
+ONE_SHOT_FUSIONS = ("none", "rmsnorm", "attn_res")
 # The sentinel is bf16 (and fp16) NaN ``0xFFFF`` in every half-word, so an unused
 # inbox is just a ``0xFF`` memset. A sender rewrites a sentinel half-word in its
 # own payload to ``0x7FFF``, which is still NaN, so the result is unchanged.
@@ -196,7 +199,7 @@ def make_one_shot_allreduce_kernel(
     ``split`` (fused only) spreads each token row over that many workgroups;
     see ``one_shot_allreduce_rmsnorm``.
     """
-    check_fusion_args(fusion, hidden, h_pad)
+    check_fusion_args(fusion, hidden, h_pad, fusions=ONE_SHOT_FUSIONS)
     split = int(split)
     if split not in SUPPORTED_SPLITS:
         raise ValueError(f"split must be one of {SUPPORTED_SPLITS}, got {split!r}")
