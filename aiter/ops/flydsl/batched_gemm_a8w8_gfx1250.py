@@ -37,6 +37,7 @@ from torch import Tensor
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
 
 from .kernels.gemm_common_gfx1250 import (
+    COMPUTE_A8W8_PROFILES,
     cluster_dims_valid,
     compute_kernel_k_pair,
     gemm_a8w8_k_pipe_valid,
@@ -143,12 +144,21 @@ def _parse_bmm_mx32_kernel_name_cached(
             cfg["tile_k"],
             cfg["m_warp"],
             cfg["n_warp"],
+            cfg["num_buffers"],
         )
         <= 0
     ):
         return (
             cfg,
-            f"[FlyDSL gfx1250 bmm] non-positive tile/warp dimensions in {name!r}",
+            f"[FlyDSL gfx1250 bmm] non-positive tile, warp or buffer count in {name!r}",
+        )
+    if (
+        cfg["tile_m"] % (cfg["m_warp"] * 16) != 0
+        or cfg["tile_n"] % (cfg["n_warp"] * 16) != 0
+    ):
+        return (
+            cfg,
+            f"[FlyDSL gfx1250 bmm] invalid tile/warp dimensions in {name!r}",
         )
     if not gemm_a8w8_k_pipe_valid(
         cfg["tile_m"],
@@ -555,7 +565,7 @@ def _check_bmm_operands(
 
 
 @functools.lru_cache(maxsize=1024)
-def fused_quant_kernel_ok(name: str) -> bool:
+def fused_quant_kernel_ok(name: str, n: int | None = None) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
     the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
     mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
@@ -564,16 +574,39 @@ def fused_quant_kernel_ok(name: str) -> bool:
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
             cfg is not None
+            and (
+                cfg["tile_m"],
+                cfg["tile_n"],
+                cfg["tile_k"],
+                cfg["m_warp"],
+                cfg["n_warp"],
+                cfg["num_buffers"],
+            )
+            in COMPUTE_A8W8_PROFILES
             and cfg["split_k"] == 1
             and cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"])
+            and (
+                n is None
+                or (
+                    n % cfg["tile_n"] == 0
+                    and (n // cfg["tile_n"]) % cfg["cluster_n"] == 0
+                )
+            )
             and cfg["persistent_n_tiles"] == 1
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
         )
-    _, err = _parse_bmm_mx32_kernel_name_cached(name)
-    return err is None
+    cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
+    return err is None and (
+        n is None
+        or (
+            n % cfg["tile_n"] == 0
+            and cfg["tile_n"] % 32 == 0
+            and (n // cfg["tile_n"]) % cfg["cluster_n"] == 0
+        )
+    )
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(

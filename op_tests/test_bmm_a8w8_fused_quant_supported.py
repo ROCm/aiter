@@ -210,6 +210,18 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                         )
             for bad_bmm, pattern in (
                 (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb0_sk1_cm1_cn1",
+                    "non-positive",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t80x64x512_mw2_nw2_nb3_sk1_cm1_cn4",
+                    "invalid tile/warp",
+                ),
+                (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x80x512_mw2_nw2_nb3_sk1_cm1_cn4",
+                    "invalid tile/warp",
+                ),
+                (
                     "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
                     "split-K",
                 ),
@@ -251,7 +263,15 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                 "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4"
             )
         )
+        self.assertFalse(
+            fused_quant_kernel_ok(
+                "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn3_pd2",
+                n=1024,
+            )
+        )
         for bad_compute in (
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw0_nw2_nb3_sk1_cm3_cn4",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw0_nb3_sk1_cm3_cn4",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm1_cn16",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm4_cn5",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm0_cn1",

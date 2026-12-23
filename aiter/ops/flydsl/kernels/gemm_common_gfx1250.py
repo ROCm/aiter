@@ -550,6 +550,34 @@ def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
 
 
+COMPUTE_A8W8_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (256, 128, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 2),
+    (192, 128, 128, 2, 2, 3),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+
+
+def compute_quad_src_c(
+    tile_m: int,
+    tile_n: int,
+    k_pair: int,
+    w_scale_32x32: bool,
+    k_tiles_class: int,
+) -> bool:
+    return (
+        w_scale_32x32
+        and k_pair == 2
+        and tile_n == 128
+        and (tile_m == 192 or (tile_m == 128 and k_tiles_class in (-2, 1, 2)))
+    )
+
+
 # Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
 # issue order (bits 0x1 ALL_ALU, 0x8 MFMA/WMMA, and 0x400 TRANS cleared).
 SCHED_BARRIER_LOCK_WMMA = 0x3F6
@@ -580,6 +608,7 @@ def k_zigzag_quad_schedule(
 
 
 __all__ = [
+    "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
@@ -588,6 +617,7 @@ __all__ = [
     "batched_situv2",
     "cluster_dims_valid",
     "compute_kernel_k_pair",
+    "compute_quad_src_c",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
