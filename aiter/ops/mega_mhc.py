@@ -775,9 +775,29 @@ def mega_mhc(
             and _device_cus(device.index) == 256
             and not torch.cuda.is_current_stream_capturing()
         )
+        use_full_main = (
+            arch == "gfx1250"
+            and 384 <= t <= 16384 and t % 128 == 0
+            and h == 5120 and sinkhorn_repeat == 20
+            and pre_mix is not None and w_preshuffle_bf16
+            and not res_preshuffle
+            and (out_dtype == "bf16" or scale_row_major)
+            and (workspace is None or (
+                workspace.variant in ("gfx1250_split3", "gfx1250_large")
+                and workspace.partials.is_contiguous()
+                and workspace.partials.storage_offset() == 0
+                and (workspace.asm_partials is None
+                     or workspace.asm_partials.storage_offset() == 0)
+            ))
+            and not use_native_three
+            and os.environ.get("HSA_CU_MASK") is None
+            and os.environ.get("ROC_GLOBAL_CU_MASK") is None
+            and _device_cus(device.index) == 256
+        )
         if (
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
             and not use_native_three
+            and not use_full_main
             and arch == "gfx1250"
             and not res_preshuffle
             and w_preshuffle_bf16
@@ -928,7 +948,13 @@ def mega_mhc(
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
-            _mega_mhc_gfx1250_asm_launch(
+            if use_full_main:
+                from .flydsl.mhc_full_main import main_asm_packed_launch
+
+                launch_asm = main_asm_packed_launch
+            else:
+                launch_asm = _mega_mhc_gfx1250_asm_launch
+            launch_asm(
                 residual_out,
                 post_out,
                 comb_out,
@@ -991,6 +1017,10 @@ def mega_mhc(
             from .flydsl.mhc_native_three import launch_main_hip
 
             launch = launch_main_hip
+        elif use_full_main:
+            from .flydsl.mhc_full_main import main_hip_packed_launch
+
+            launch = main_hip_packed_launch
         else:
             launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
         launch(

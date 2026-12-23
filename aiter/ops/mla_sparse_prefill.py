@@ -1322,6 +1322,26 @@ def _mla_sparse_prefill_routed(
     only; the buffered form runs AITER's own kernel, which is what naming the
     buffer asked for.
     """
+    # Preserve main split selection before choosing the complete S1 primary.
+    if (
+        os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        and q.is_cuda and q.ndim == 3 and q.shape[0] >= 256
+        and q.shape[1:] == (64, 512) and q.dtype == torch.bfloat16
+        and num_kv_splits in (None, 1) and get_gfx_runtime() == "gfx1250"
+    ):
+        with torch.cuda.device(q.device):
+            nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
+            fit = _opus_split_fit("gfx1250", "v4_a16w16", 64)
+            selected_splits = _kv_splits(num_kv_splits, fit, q.shape[0], 64, nnz)
+            if selected_splits == 1:
+                from .flydsl.sparse_mla_main112_s1 import try_prefill
+
+                result = try_prefill(q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
+                                     kv, kv_indices_extend, kv_indptr_extend,
+                                     attn_sink, out, softmax_scale)
+                if result is not None:
+                    return result
+
     if out is None:
         return _mla_sparse_prefill_contract(
             q,

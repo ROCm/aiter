@@ -943,7 +943,7 @@ def mhc_post(
     if _FLYDSL_POST and x.is_cuda and get_gfx_runtime() == "gfx1250":
         from .flydsl.mhc_post import try_post
 
-        if try_post(out, x, residual, post_layer_mix, comb_res_mix):
+        if try_post(out, x, residual, post_layer_mix, comb_res_mix, store_nt=store_nt):
             return
     _mhc_post(out, x, residual, post_layer_mix, comb_res_mix, store_nt)
 

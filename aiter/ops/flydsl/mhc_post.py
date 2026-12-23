@@ -8,7 +8,7 @@ from .kernels.tensor_shim import _run_compiled, current_stream_arg
 from .kernels.mhc_post import build_post
 
 
-def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=None):
+def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=None, store_nt=-1):
     """Return False when the normal AITER implementation must handle this call."""
     if not hidden.is_cuda or hidden.ndim != 2 or residual.ndim != 3:
         return False
@@ -36,6 +36,11 @@ def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=N
             return False
         if index and torch._C._overlaps(output, tensor):
             return False
+    if mode == "post" and streams == 4 and width == 5120:
+        from .mhc_post_main_abi import try_post_main_abi
+
+        if try_post_main_abi(output, hidden, residual, post, combination, store_nt):
+            return True
     wide = ((mode == "post" and streams == 4 and rows <= 128 and width % 512 == 0)
             or (mode == "weighted" and streams == 4 and width == 5120 and rows > 64))
     profile = bisect_left((896, 2047, 2304, 4608, 8191, 16384), rows) if mode == "post" and streams == 4 and width == 5120 else -1
