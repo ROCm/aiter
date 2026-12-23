@@ -2364,9 +2364,9 @@
         "num_warps": 4
     },
     "bm16_n2048_k4096_large": {
-        "block_n": 256,
-        "block_k": 256,
-        "num_buffers": 2,
+        "block_n": 512,
+        "block_k": 512,
+        "num_buffers": 1,
         "num_warps": 4
     },
     "bm16_n2048_k4096_xlarge": {
@@ -2462,6 +2462,12 @@
     "bm16_n4096_k1024_medium": {
         "block_n": 256,
         "block_k": 256,
+        "num_buffers": 1,
+        "num_warps": 4
+    },
+    "bm16_n4096_k1024_m128": {
+        "block_n": 512,
+        "block_k": 128,
         "num_buffers": 1,
         "num_warps": 4
     },

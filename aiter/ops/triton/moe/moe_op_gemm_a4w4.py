@@ -208,7 +208,9 @@ def get_kernel_config_gluon(m, n, k, routing_data):
     arch = get_arch()
     bucket = m2bucket(m)
     tuned = get_moe_dispatch("A4W4", arch, "gluon")
-    key = f"bm{block_m}_n{n}_k{k}_{bucket}"
+    key = f"bm{block_m}_n{n}_k{k}_m{triton.next_power_of_2(m)}"
+    if key not in tuned:
+        key = f"bm{block_m}_n{n}_k{k}_{bucket}"
     if key not in tuned:
         key = f"bm{block_m}_any"
     cfg = tuned[key]
