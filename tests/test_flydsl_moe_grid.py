@@ -31,22 +31,28 @@ def test_stage1_grid_x(tile_n, mode):
         assert (gx - 1) * cols < consumed <= gx * cols
 
 
+@pytest.mark.parametrize("num_xcds", [4, 8])
 @pytest.mark.parametrize("group", [1, 4, 8])
-def test_xcd_grid_permutation(group):
-    # Exercise every remainder modulo eight, grids smaller than an XCD group,
-    # and a partial final M group. Static FlyDSL scalars need no device.
+def test_xcd_grid_permutation(group, num_xcds):
+    # Exercise every remainder modulo the XCD count, grids smaller than an XCD
+    # group, and a partial final M group. Static FlyDSL scalars need no device.
     for m, n in itertools.product(range(1, 10), (1, 5, 9, 10, 20)):
         grid = set(itertools.product(range(m), range(n)))
         actual = set()
         for row, col in grid:
             i, j = xcd_remap_grid(
-                fx.Int32(row), fx.Int32(col), fx.Int32(m), fx.Int32(n), fx.Int32(group)
+                fx.Int32(row),
+                fx.Int32(col),
+                fx.Int32(m),
+                fx.Int32(n),
+                fx.Int32(group),
+                num_xcds,
             )
             actual.add((int(i), int(j)))
-            if m * n % 8 == 0:
+            if m * n % num_xcds == 0:
                 # Preserve the established order on balanced grids.
-                local, xcd = divmod(row * n + col, 8)
-                rank = xcd * (m * n // 8) + local
+                local, xcd = divmod(row * n + col, num_xcds)
+                rank = xcd * (m * n // num_xcds) + local
                 first = rank // (group * n) * group
                 col_ref, row_offset = divmod(rank % (group * n), min(group, m - first))
                 assert (int(i), int(j)) == (first + row_offset, col_ref)

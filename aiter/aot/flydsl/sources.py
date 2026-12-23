@@ -464,15 +464,15 @@ AOT_CACHES = {
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gated_delta_h.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gated_delta_h.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "chunk_gdn_carry": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gdn_carry_gfx950.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },

@@ -534,6 +534,7 @@ def compile_gemm1_a16w4_port(
     act="silu",
     b_cache_mod=2,
     xcd_swizzle=0,
+    num_xcds: int = 8,
     waves_per_eu=None,
     w_dtype="fp4",
     w_layout="standard",
@@ -662,6 +663,8 @@ def compile_gemm1_a16w4_port(
         _act_tag += "_abf16"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"
     _xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if xcd_swizzle > 0 and num_xcds != 8:
+        _xcd_tag += f"_nxcd{num_xcds}"
     _wpe_tag = f"_w{waves_per_eu}" if waves_per_eu else ""
     _wd_tag = "" if w_dtype == "fp4" else f"_{w_dtype}"
     _wl_tag = "" if w_layout == "standard" else f"_{w_layout}"
@@ -737,7 +740,7 @@ def compile_gemm1_a16w4_port(
         # weight-load traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2
         # locality (group = xcd_swizzle m-blocks). No-op at 0.
         _SW = xcd_swizzle
-        _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW)
+        _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW, num_xcds)
 
         if bx_i32 < bound:
             if const_expr(_SW > 0):
@@ -880,7 +883,7 @@ def compile_gemm1_a16w4_port(
         cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
         total_m_blocks = cumsum0 // fx.Int32(BM)
         bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
-        _NXCD = 8
+        _NXCD = num_xcds
         _xq = _udiv(bound, _NXCD)
         _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle
