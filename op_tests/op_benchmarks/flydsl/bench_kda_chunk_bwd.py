@@ -10,7 +10,7 @@ intermediate recompute. Per shape the table reports the mean CUDA-event time
 over ``--iters`` calls per forward-prepare backend and nominal TFLOPS (the
 op_test's count); ``--save-fwd`` adds a call with the forward intermediates
 passed in, and one profiled call per shape prints the per-stage times
-(``AITER_KDA_FLYDSL_PROFILE``; ``--no-stages`` skips it). Accuracy is covered
+(the module constant ``_PROFILE``; ``--no-stages`` skips it). Accuracy is covered
 by ``op_tests/test_kda_chunk_bwd.py``; this script only times.
 
 Shapes are ``b,t,h,varlen``: ``varlen=1`` packs ``b`` sequences of ``t``

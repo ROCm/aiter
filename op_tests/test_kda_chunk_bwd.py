@@ -556,7 +556,8 @@ def _prepare_kw(args, kw, **extra):
 
 @needs_flydsl
 def test_flydsl_fwd_prepare_hook(monkeypatch):
-    """A registered prepare runs only when selected, by argument or environment."""
+    """A registered prepare runs only when selected, by argument or by the
+    module constant ``_PREPARE``."""
     calls = []
 
     def counting_prepare(**kw):
@@ -571,7 +572,7 @@ def test_flydsl_fwd_prepare_hook(monkeypatch):
     assert calls == [CHUNK]
     for a, b in zip(base, hooked):
         assert torch.equal(a, b)
-    monkeypatch.setenv("AITER_KDA_BWD_PREPARE", "counting")
+    monkeypatch.setattr(fb, "_PREPARE", "counting")
     fb.chunk_kda_bwd_flydsl(*args, **kw)
     assert calls == [CHUNK, CHUNK]
     with pytest.raises(ValueError, match="not registered"):
@@ -667,7 +668,7 @@ def test_chunk_bwd_contract_fwd_intermediates(varlen):
     ],
 )
 def test_flydsl_backward_dhu_affine(monkeypatch, route, lengths):
-    """The segmented dhu (forced, ``AITER_KDA_BWD_DHU_AFFINE=1``, and by the
+    """The segmented dhu (forced, ``_DHU_AFFINE = True``, and by the
     auto rule on long sequences) matches the unsegmented dhu (the serial walk,
     or the skew kernel for three sequences) on a training call
     (H 12, ``fwd_intermediates`` and ``fwd_state``). A slow gate keeps dh
@@ -691,15 +692,194 @@ def test_flydsl_backward_dhu_affine(monkeypatch, route, lengths):
     _, _, _, gc, w, u, _, kg, _, _ = inter
     state = fb.kda_bwd_fwd_h_flydsl(kg, w, u, gc, None, False, cu)
     extra = dict(kw, fwd_intermediates=inter, fwd_state=state)
-    monkeypatch.setattr(fb, "_DHU_AFFINE", "0")
+    monkeypatch.setattr(fb, "_DHU_AFFINE", False)
     ref = fb.chunk_kda_bwd_flydsl(*args, **extra)
-    monkeypatch.setattr(fb, "_DHU_AFFINE", route)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", True if route else None)
     P, _, min_nt = fb.dhu_affine_slots(len(lengths), T // CHUNK, 12, do.device)
     assert P > 0 and min_nt == (0 if route else fb._DHU_AFFINE_MIN_NT[len(lengths)])
     got = fb.chunk_kda_bwd_flydsl(*args, **extra)
     # Entry dh crosses a slot boundary in bf16: the routed walk differs a little.
     assert not torch.equal(ref[1], got[1])
     _assert_grads_close(ref, got)
+
+
+def _train_call(lengths, H=12, slow=True, seed=5):
+    """``(args, kw)`` of a varlen training call: ``fwd_intermediates`` from
+    the Triton prepare, ``fwd_state`` from the K5 recurrence on the bounded
+    schedule, ``device_tables=True``. ``slow``: a slow gate keeps dh alive
+    across segment boundaries."""
+    T = sum(lengths)
+    x, _ = _inputs(1, T, H, H, 128, 128, False, "none", precomputed_gate=False)
+    if slow:
+        x["A_log"], x["dt_bias"] = x["A_log"].abs() + 1, x["dt_bias"] - 4
+    bounds = [0] + list(itertools.accumulate(lengths))
+    cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    do = torch.randn(x["v"].shape, device="cuda", generator=gen).bfloat16()
+    k3 = {n: v for n, v in _FLASH.items() if n != "safe_gate"}
+    kw = dict(k3, A_log=x["A_log"], dt_bias=x["dt_bias"], cu_seqlens=cu)
+    args = (do, x["q"], x["k"], x["v"], x["g"], x["beta"], 128**-0.5, CHUNK)
+    inter = fb._triton_fwd_prepare(**_prepare_kw(args, kw, disable_recompute=True))
+    _, _, _, gc, w, u, _, kg, _, _ = inter
+    sched = fb._Varlen(cu, None, T, device_tables=True)
+    state = fb.kda_bwd_fwd_h_flydsl(kg, w, u, gc, None, False, cu, sched=sched)
+    kw.update(fwd_intermediates=inter, fwd_state=state, device_tables=True)
+    return args, kw
+
+
+def _assert_bit_identical(ref, got):
+    for name, a, b in zip(_GRAD_NAMES, ref, got):
+        assert (a is None and b is None) or torch.equal(a, b), name
+
+
+@needs_flydsl
+@pytest.mark.parametrize("lengths", [[3000, 2000, 0], [5000, 0]])
+def test_flydsl_backward_dhu_affine_empty_seq(monkeypatch, lengths):
+    """Forced segmented dhu with an empty last sequence and device tables,
+    against the unsegmented dhu (within tolerance). Empty first / middle
+    sequences are left out: main's Triton prepare, which builds this test's
+    intermediates, can leave non-finite values in w / qg / kg / Aqk around
+    them (seen after other calls reused the memory)."""
+    if not fb._MFMA:
+        pytest.skip("the segmented dhu runs on the MFMA path only")
+    args, kw = _train_call(lengths)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", False)
+    ref = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", True)
+    got = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    _assert_grads_close(ref, got)
+
+
+@needs_flydsl
+@pytest.mark.parametrize("lengths", [[9000, 3000, 2000], [12000, 300]])
+def test_flydsl_backward_dhu_affine_below_threshold(monkeypatch, lengths):
+    """Auto route with the longest sequence below its threshold (three
+    sequences under 304 chunks, two under 320): the serial / skew kernel
+    walks, bit-identical to ``_DHU_AFFINE = False``."""
+    if not fb._MFMA:
+        pytest.skip("the segmented dhu runs on the MFMA path only")
+    if fb._num_cus(torch.device("cuda")) < 256:
+        pytest.skip("the auto rule routes only on >= 256 CUs")
+    args, kw = _train_call(lengths)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", False)
+    ref = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", None)
+    assert fb.dhu_affine_slots(len(lengths), 2, 12, torch.device("cuda"))[2] > 0
+    _assert_bit_identical(ref, fb.chunk_kda_bwd_flydsl(*args, **kw))
+
+
+@needs_flydsl
+def test_flydsl_backward_dhu_affine_graph_capture(monkeypatch):
+    """A captured training call with the segmented dhu forced replays
+    bit-exact vs eager, also after ``cu_seqlens`` and the inputs change in
+    place (same N and T; the slot split is read on the device)."""
+    if not fb._MFMA:
+        pytest.skip("the segmented dhu runs on the MFMA path only")
+    monkeypatch.setattr(fb, "_DHU_AFFINE", True)
+    args, kw = _train_call([3000, 2000])
+
+    def run():
+        return fb.chunk_kda_bwd_flydsl(*args, **kw)
+
+    eager = run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_bit_identical(eager, captured)
+    args2, kw2 = _train_call([1000, 4000])
+    kw["cu_seqlens"].copy_(kw2["cu_seqlens"])
+    for dst, src in zip(kw["fwd_intermediates"], kw2["fwd_intermediates"]):
+        if dst is not None:
+            dst.copy_(src)
+    for dst, src in zip(kw["fwd_state"], kw2["fwd_state"]):
+        dst.copy_(src)
+    for name in ("A_log", "dt_bias"):
+        kw[name].copy_(kw2[name])
+    for dst, src in zip(args[:6], args2[:6]):
+        dst.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_bit_identical(fb.chunk_kda_bwd_flydsl(*args2, **kw2), captured)
+
+
+@needs_flydsl
+@pytest.mark.parametrize(
+    "switch", ["_INTRA_OPT", "_INTRA_PRIO", "_INTRA_DRAIN", "_INTRA_PERSIST"]
+)
+def test_flydsl_backward_intra_switches(monkeypatch, switch):
+    """The backward intra kernel with one of its options off is bit-identical
+    to all on (same products in the same order)."""
+    if not fb._MFMA:
+        pytest.skip("intra options apply to the MFMA kernel")
+    args, kw = _train_call([1500, 2600], slow=False)
+    ref = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    monkeypatch.setattr(fb, switch, False)
+    _assert_bit_identical(ref, fb.chunk_kda_bwd_flydsl(*args, **kw))
+
+
+@needs_flydsl
+@pytest.mark.parametrize("H", [3, 6])
+def test_flydsl_backward_gate_cumsum_heads(H):
+    """gate_cumsum walks 4 heads per workgroup: H odd and H = 2 mod 4 leave a
+    partial group. Gradients against autograd through the fp32 reference."""
+    x, cu = _inputs(2, 300, H, H, 128, 128, True, "none", precomputed_gate=False)
+    k3 = {n: v for n, v in _FLASH.items() if n != "safe_gate"}
+    ref, do, _ = _reference_no_state(dict(x), dict(_FLASH, cu_seqlens=cu))
+    got = fb.chunk_kda_bwd_flydsl(
+        do.bfloat16(),
+        x["q"],
+        x["k"],
+        x["v"],
+        x["g"],
+        x["beta"],
+        128**-0.5,
+        CHUNK,
+        cu_seqlens=cu,
+        A_log=x["A_log"],
+        dt_bias=x["dt_bias"],
+        **k3,
+    )
+    names = ("q", "k", "v", "g", "beta", "A_log", "dt_bias")
+    _assert_matches_reference(x, dict(zip(names, got)), ref)
+
+
+@needs_flydsl
+def test_flydsl_backward_dav_fp32_vnew():
+    """dav's fp32 staging path (fp32 ``do`` / ``v_new``) against the bf16
+    one on the same values."""
+    H, T = 4, 300
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    vn = torch.randn(1, H, T, 128, device="cuda", generator=gen).bfloat16()
+    do = torch.randn(1, T, H, 128, device="cuda", generator=gen).bfloat16()
+    A = torch.randn(1, T, H, CHUNK, device="cuda", generator=gen)
+    _, i32 = fb._placeholder_pair(do.device)
+    out = {}
+    for dt in (torch.bfloat16, torch.float32):
+        dA = torch.empty(1, T, H, CHUNK, device="cuda")
+        dv = torch.empty(1, T, H, 128, device="cuda", dtype=dt)
+        compile_ = fb.compile_dav_mfma if fb._MFMA else fb.compile_dav
+        fb._run_compiled(
+            compile_(H, dt, A.dtype, False),
+            vn.to(dt),
+            A,
+            do.to(dt),
+            dA,
+            dv,
+            i32,
+            i32,
+            T,
+            128**-0.5,
+            (T + CHUNK - 1) // CHUNK,
+            H,
+            torch.cuda.current_stream(),
+            specialization_key=do.device.index,
+        )
+        out[dt] = (dA, dv.float())
+    for a, b in zip(out[torch.bfloat16], out[torch.float32]):
+        assert _err_ratio(b, a) < 1e-2
 
 
 def _host_tables(cu, T, nt_bound):
