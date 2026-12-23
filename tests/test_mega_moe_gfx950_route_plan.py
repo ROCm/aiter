@@ -1104,9 +1104,8 @@ def _shape_of(net):
 
 @pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
 def test_borrowed_tune_layouts(name):
-    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused at A4W4
-    MTPR 32768: V4-Pro's former A4W4 tune without skip_pad, _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another
-    top-k is untuned: fused on the default configs."""
+    """Fused with both quants; every config is the borrowed tune's. Each on 2 ranks or with another top-k is
+    untuned: fused on the default configs."""
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
@@ -1139,22 +1138,6 @@ def test_borrowed_tune_layouts(name):
                         expected,
                         gemm1=replace(expected.gemm1, sort_block_m=block_m),
                         gemm2=replace(expected.gemm2, block_m=block_m),
-                    )
-                elif (name, quant) == ("v4_pro_shared", "a4w4") and mtpr > 16384:
-                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there, which the A8W4
-                    # tune's 128-row GEMM2 units need: V4-Pro's former A4W4 tune without skip_pad, with the default
-                    # shared expert plan.
-                    former = cfg._fit_skip_pad(
-                        cfg._tune_v4_pro_large(cfg._large_m_config(1), bucket),
-                        (cfg.V4_PRO_SHARED_FUSED_LAYOUT,),
-                        mtpr,
-                    )
-                    expected = replace(
-                        former,
-                        gemm1_knobs=replace(
-                            former.gemm1_knobs,
-                            shared_fused=cfg._default_shared_fused(former),
-                        ),
                     )
                 assert (
                     select_fused_config(

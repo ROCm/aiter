@@ -2307,7 +2307,7 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
-    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
+    if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
         # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
@@ -2348,9 +2348,9 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A4W4 large-input kernel where the A8W4 tune it takes does not fit (above a borrowing
-    layout's _SKIP_PAD_MAX_MTPR capacity), measured on gfx950 (8 ranks, MTPR 16384, routes suite); EP8 Kimi-K2.6
-    A4W4, MiniMax-M3.1 and Muse Spark build on it."""
+    """The former EP8 DeepSeek-V4-Pro A4W4 large-input tune (measured on gfx950, 8 ranks, MTPR 16384, routes suite),
+    which EP8 Kimi-K2.6 A4W4, EP4 / EP2 V4-Pro, MiniMax-M3.1 and Muse Spark build on. EP8 V4-Pro A4W4 takes its A8W4
+    tune (_with_v4_pro_a4w4_large)."""
     # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
     # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
@@ -2390,19 +2390,19 @@ def _tune_v4_pro_narrow_large(
 
 
 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; above these capacities the routes of these layouts
-# give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark,
-# and the top-7 ones of EP8 V4-Pro with its shared expert fused (on V4-Pro's top-6 tune, which fits).
+# give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark.
+# The tunes with 128-row GEMM2 units only (unit128 1) keep one byte an m-tile, which fits at every capacity.
 _SKIP_PAD_MAX_MTPR = {
     K26_EP8_LAYOUT: 16384,
     MUSE_SPARK_EP8_LAYOUT: 16384,
-    V4_PRO_SHARED_FUSED_LAYOUT: 16384,
 }
 
 
-def _fit_skip_pad(config: MegaMoEConfig, layouts, mtpr: int) -> MegaMoEConfig:
-    """``config`` without skip_pad above the _SKIP_PAD_MAX_MTPR capacity of any of ``layouts`` (its tune's layout
-    and its fused layout)."""
-    if all(mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr) for layout in layouts):
+def _fit_skip_pad(
+    config: MegaMoEConfig, layout: tuple[int, int, int, int], mtpr: int
+) -> MegaMoEConfig:
+    """``config`` without skip_pad above the _SKIP_PAD_MAX_MTPR capacity of ``layout`` (its tune's layout)."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
         return config
     return replace(config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False))
 
@@ -2941,16 +2941,12 @@ def _layout_fused_config(
             return config
         # EP8 DeepSeek-V4-Pro A4W4 takes the A8W4 tune unchanged (outputs equal bit for bit to its former
         # EP4-V4.1-Flash-based tune; measured on gfx950 at MTPR 16384: 1.2x uniform, 1.7-2.1x faster on zipf routes,
-        # whose hot experts the xcd_n / ordered_rows / skew_gate schedule spreads). Above a borrowing layout's
-        # _SKIP_PAD_MAX_MTPR capacity it keeps that former tune: the A8W4 tune's 128-row GEMM2 units need skip_pad.
-        if quant == "a4w4" and (
-            layout != V4_PRO_EP8_LAYOUT
-            or mtpr > _SKIP_PAD_MAX_MTPR.get(fused_layout, mtpr)
-        ):
+        # whose hot experts the xcd_n / ordered_rows / skew_gate schedule spreads), at every capacity: its 128-row
+        # GEMM2 units keep one skip_pad class byte an m-tile, so the top-7 routes of the layout with the shared
+        # expert fused fit at MTPR 32768 too.
+        if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
             return _fit_skip_pad(
-                _tune_a4w4_large(config, layout, bucket, mtpr),
-                (layout, fused_layout),
-                mtpr,
+                _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
             )
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
