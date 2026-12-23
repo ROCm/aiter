@@ -380,6 +380,22 @@ def assert_nccl_path_on_pynccl(rows):
     assert not wrong, f"NCCL path not exact or not on PyNccl: {wrong}"
 
 
+def test_all_gather_disabled_ca_comm_falls_back():
+    """CPU only: a disabled custom communicator is skipped, the regular path runs."""
+    from types import SimpleNamespace
+
+    from aiter.dist.parallel_state import GroupCoordinator
+
+    g = object.__new__(GroupCoordinator)
+    g.world_size, g.unique_name = 2, "g"
+    g.device_communicator = SimpleNamespace(ca_comm=SimpleNamespace(disabled=True))
+    g._pynccl_comm = lambda dtype: SimpleNamespace(
+        all_gather=lambda out, inp: out.copy_(inp.repeat(2, 1))
+    )
+    x = torch.arange(32.0).view(4, 8)
+    assert torch.equal(g.all_gather(x, use_custom=True, dim=0), x.repeat(2, 1))
+
+
 l_dtype = ["bf16"]
 l_shape = [
     (1345,),
@@ -449,6 +465,7 @@ parser.add_argument(
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
+    test_all_gather_disabled_ca_comm_falls_back()  # CI runs this file as a script
     if args.dtype is None:
         l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
     else:
