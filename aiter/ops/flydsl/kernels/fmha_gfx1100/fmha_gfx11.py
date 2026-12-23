@@ -537,9 +537,8 @@ def _gfx11_varlen_rope_config(
     - KV tile: 64 keys (4-12% faster than 32) unless there are more than four
       sequences of under 512 tokens, where 32 keys keep more blocks resident.
 
-    The caller builds this kernel with ``vt_rows=2``: with the rotation in the
-    loop, 2 keys per V transpose write beat 4 by 0.3-0.6% at 64 keys on every
-    tile, and by 2-3% on the short sequences.
+    The default uses two keys per V transpose write. The caller adjusts
+    this for FP16 tables on gfx1151.
     """
     block_n = 32 if max_seqlen < 512 and batch > 4 else 64
     if max_seqlen < 512:
@@ -816,6 +815,9 @@ def flash_attn_varlen_func_gfx11(
     return (o, lse) if return_lse else o
 
 
+_ROPE_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+
+
 def flash_attn_varlen_qkv_rope_fwd_gfx11(
     qkv: torch.Tensor,
     num_heads: int,
@@ -829,7 +831,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     """``flydsl_flash_attn_varlen_qkv_rope_fwd`` for a gfx11 device: the caller
     has checked the arch. Returns ``[total, H, D]`` (``out`` if given), or None
     when the call is not supported here, so the caller keeps its unfused path:
-    bf16 / f16 qkv, ``head_dim % 16 == 0``, int32 ``cu_seqlens``, bf16 or fp32
+    bf16 / f16 qkv, ``head_dim % 16 == 0``, int32 ``cu_seqlens``, bf16, f16 or fp32
     ``cos`` / ``sin`` of ``[total, D/2]``, a float ``softmax_scale`` of at least
     1e-28."""
     if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
@@ -866,7 +868,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             not torch.is_tensor(t)
             or t.dim() != 2
             or t.shape != (total, head_dim // 2)
-            or t.dtype not in (torch.bfloat16, torch.float32)
+            or t.dtype not in _ROPE_DTYPES
             or t.device != qkv.device
             or t.stride(1) != 1
             or (t.stride(0) * t.element_size()) % 16 != 0
@@ -908,6 +910,24 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
 
     batch = cu_seqlens.numel() - 1
     num_waves, block_n = _gfx11_varlen_rope_config(max_seqlen, num_heads, batch)
+    rope = _ROPE_DTYPES[cos.dtype]
+    vt_rows = 2
+    if (
+        rope == "f16"
+        and num_waves == 12
+        and batch == 1
+        and num_heads == 16
+        and head_dim == 64
+    ):
+        from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+        # With FP16 tables, four keys per transpose write help on gfx1151.
+        # Fit at most five query blocks per head (16 rows per wave) up to
+        # 16 waves. Above that range keep the original query tile.
+        if get_gfx_runtime_for_device(qkv.device) == "gfx1151":
+            vt_rows = 4
+            if max_seqlen <= 5 * 16 * 16:
+                num_waves = max(8, -(-max_seqlen // (5 * 16)))
     # Wide heads can fit a single 32-key tile even when 64 keys exceed LDS.
     if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         block_n = 32
@@ -938,14 +958,12 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             softmax_scale=softmax_scale,
             num_waves=num_waves,
             block_n=block_n,
-            # With RoPE in the loop, 2 keys per V transpose write measured
-            # faster than 4 at 64 keys (see _gfx11_varlen_rope_config).
-            vt_rows=2,
+            vt_rows=vt_rows,
             head_group=head_group,
             guard_idle=2 * total < batch * max_seqlen,
             token_strides=(tok, tok, tok),
             return_lse=False,
-            rope="bf16" if cos.dtype == torch.bfloat16 else "f32",
+            rope=rope,
         )
         cu = cu_seqlens.contiguous()
         exe(

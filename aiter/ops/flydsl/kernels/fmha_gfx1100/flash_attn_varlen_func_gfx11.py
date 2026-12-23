@@ -120,7 +120,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             ``h // (num_heads // num_kv_heads)``; ``num_heads`` must be a multiple.
         return_lse: also write the natural-log softmax log-sum-exp of every query
             row, fp32 ``[num_heads, total_q]``, to the ``LSE`` launch argument.
-        rope: ``None``, or the dtype of the RoPE tables (``"bf16"`` / ``"f32"``)
+        rope: ``None`` or the RoPE table dtype ("bf16", "f16", "f32")
             to rotate Q and K in the kernel before the attention: NeoX style
             over the whole head, ``x[d] * cos[d] - x[d + D/2] * sin[d]`` and
             ``x[d + D/2] * cos[d] + x[d] * sin[d]`` for ``d < D/2``, in fp32,
@@ -133,8 +133,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         ``launch(Q, K, V, O, cu_seqlens_q, cu_seqlens_k, batch, max_seqlen_q,
         stream=..., lse=..., cos=..., sin=...)``; the ``cu_seqlens`` are int32
         device tensors of ``batch + 1`` entries, ``lse`` is required with
-        ``return_lse``, ``cos`` / ``sin`` (row stride a multiple of 8 elements,
-        16-byte aligned) with ``rope``.
+        ``return_lse``, ``cos`` / ``sin`` (16-byte aligned rows) with ``rope``.
 
     The builder does not check launch arguments. The public wrapper
     ``flydsl_flash_attn_varlen_func`` checks tensor metadata. Callers must ensure
@@ -150,8 +149,8 @@ def build_flash_attn_varlen_func_module_gfx11(
         raise ValueError(f"dtype_str must be bf16 or f16, got {dtype_str!r}")
     if block_n % WMMA_MNK != 0 or vt_rows not in (2, 4, 8) or block_n % vt_rows != 0:
         raise ValueError(f"unsupported block_n={block_n} / vt_rows={vt_rows}")
-    if rope not in (None, "bf16", "f32"):
-        raise ValueError(f"rope must be None, 'bf16' or 'f32', got {rope!r}")
+    if rope not in (None, "bf16", "f16", "f32"):
+        raise ValueError(f"unsupported RoPE table dtype {rope!r}")
     if rope is not None and head_dim % 16 != 0:
         # The rotation pairs 8-element chunks d and d + D/2.
         raise ValueError(f"rope needs head_dim % 16 == 0, got {head_dim}")
@@ -184,6 +183,7 @@ def build_flash_attn_varlen_func_module_gfx11(
             )
     is_bf16 = dtype_str == "bf16"
     elem = fx.BFloat16 if is_bf16 else fx.Float16
+    cs_elem = {"bf16": fx.BFloat16, "f16": fx.Float16, "f32": fx.Float32}.get(rope)
 
     if lds_bytes(D, BLOCK_N, False) > LDS_LIMIT_BYTES:
         # A launch over the LDS limit leaves the HIP context unusable; refuse here.
@@ -345,9 +345,8 @@ def build_flash_attn_varlen_func_module_gfx11(
         if const_expr(rope is not None):
             # RoPE tables, [total, D/2] rows cs_stride elements apart, bounded
             # per sequence like Q / K (rope implies q_start == kv_start).
-            cs_elem = fx.BFloat16 if rope == "bf16" else fx.Float32
-            cs_bytes = 2 if rope == "bf16" else 4
-            cs_unit = 8 if rope == "bf16" else 4  # 16-byte loads
+            cs_bytes = 4 if rope == "f32" else 2
+            cs_unit = 16 // cs_bytes
 
             def cs_buf(ptr):
                 rows_bytes = (
@@ -369,7 +368,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 """cos or sin of token `tok`, columns d0 .. d0 + 7, as loaded
                 (kept narrow while a prefetch is in flight)."""
                 off = tok * cs_stride + d0
-                if const_expr(rope == "bf16"):
+                if const_expr(rope != "f32"):
                     return [buf_copy_load(buf, off, elem=cs_elem, unit_elems=VEC_ELEMS)]
                 return [
                     buf_copy_load(buf, off + 4 * h, elem=cs_elem, unit_elems=4)
@@ -377,7 +376,7 @@ def build_flash_attn_varlen_func_module_gfx11(
                 ]
 
             def cs_f32(raw):
-                if const_expr(rope == "bf16"):
+                if const_expr(rope != "f32"):
                     return Vec(raw[0]).to(fx.Float32)
                 return Vec(raw[0]).shuffle(Vec(raw[1]), list(range(8)))
 

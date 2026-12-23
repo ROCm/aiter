@@ -1984,6 +1984,11 @@ def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
         ([208], 16, 64, "bf16", "f32", "s_w"),  # fp32 tables
         ([600, 1024], 16, 80, "bf16", "bf16", "s_w"),  # Qwen2.5-VL head_dim
         ([500, 700], 8, 64, "f16", "f32", "s_w"),
+        ([512], 16, 64, "f16", "f16", "s_1_w"),
+        ([840], 16, 64, "f16", "f16", "s_w"),
+        ([1280], 16, 64, "f16", "f16", "s_3_h_d"),
+        ([500, 700], 8, 64, "f16", "f16", "s_1_w"),
+        ([264, 0, 17], 16, 80, "bf16", "f16", "s_3_h_d"),
         ([100, 0, 50], 4, 64, "bf16", "bf16", "s_w"),  # empty sequence
         ([128] * 4, 4, 256, "bf16", "bf16", "s_w"),  # 64 keys exceed LDS
     ],
@@ -1992,7 +1997,9 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope(
     lens, num_heads, head_dim, dtype_str, cs_dtype_str, layout
 ):
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float16
-    cs_dtype = torch.bfloat16 if cs_dtype_str == "bf16" else torch.float32
+    cs_dtype = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32}[
+        cs_dtype_str
+    ]
     x, qkv, cos, sin = _rope_inputs(lens, num_heads, head_dim, dtype, cs_dtype, layout)
     cu = _cu_seqlens(lens)
     out = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
