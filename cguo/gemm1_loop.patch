@@ -1,0 +1,149 @@
+diff --git a/cguo/naive_gemm.py b/cguo/naive_gemm.py
+index c247b6aac..71205d44f 100644
+--- a/cguo/naive_gemm.py
++++ b/cguo/naive_gemm.py
+@@ -11,6 +11,8 @@ pairs gate with up. GEMM2 pairs adjacent blocks of hidden columns.
+ Three LDS stages hold activation tiles. The prologue loads all activation
+ scales into the LDS space after the ring, where they stay for the K loop.
+ The two 128-K steps use separate VGPR slots and share the weight scale dwords.
++GEMM1 prefetches W1 two steps ahead and emits two tiles per loop iteration
++so the compiler can eliminate the register copies at the tile boundary.
+ 
+ MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
+ the activations as operand B (FP8), so one instruction is a 16 (weight rows) x
+@@ -71,8 +73,6 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+     M_BLOCKS = bm // 16
+     gate_up = len(w_rows) == 2  # two paired blocks in GEMM1, four independent blocks in GEMM2
+     N_BLOCKS = 2 * len(w_rows) if gate_up else len(w_rows)
+-    ws_cache = W_CACHE if gate_up else 0
+-    pair_dwords = K_TILES * WAVE
+     STEP_BYTES = bm * MFMA_K
+     STAGE_BYTES = K_STEPS * STEP_BYTES
+     SC_BASE = LDS_STAGES * STAGE_BYTES
+@@ -148,19 +148,31 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+         rocdl.s_waitcnt(lgkmcnt=0)
+         fx.barrier()
+ 
+-    def load_step(slot, kt, ks, newer_tiles=None):
+-        """Load one MFMA step into VGPRs from GMEM (W) and the LDS ring (A)."""
+-        a_frag, a_scales, w_frag = slot
+-        step = kt * K_STEPS + ks
++    def load_scale(pair, kt):
++        idx = pair * (K_TILES * WAVE) + kt * WAVE + lane
++        cache = W_CACHE if gate_up else 0
++        value = buf_copy_load(ws_t, idx, cache_modifier=cache)
++        return fx.Vector.from_elements([value], fx.Int32)
++
++    def load_weight(pair, side, step):
++        idx = (2 * pair + side) * (k // 2) + step * WAVE + lane
++        return buf_copy_load(w_t, idx, unit_elems=4, cache_modifier=W_CACHE)
++
++    def load_weights(kt, ks):
++        w_frag = slots[ks][2]
+         for j in range_constexpr(N_BLOCKS // 2):
+             pair = w_rows[j] // 16 if const_expr(gate_up) else w_rows[2 * j] // 32
+             if const_expr(ks == 0):
+-                s_idx = pair * pair_dwords + kt * WAVE + lane
+-                dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
+-                w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
++                w_scales[j].store(load_scale(pair, kt))
+             for side in range_constexpr(2):
+-                w_idx = (pair * 2 + side) * (k // 2) + step * WAVE + lane
+-                w_frag[2 * j + side].store(buf_copy_load(w_t, w_idx, unit_elems=4, cache_modifier=W_CACHE))
++                w_frag[2 * j + side].store(load_weight(pair, side, kt * K_STEPS + ks))
++
++    def load_step(slot, kt, ks, newer_tiles=None):
++        """GEMM1 already has its weights. GEMM2 loads them with each step."""
++        a_frag, a_scales, _ = slot
++        step = kt * K_STEPS + ks
++        if const_expr(not gate_up):
++            load_weights(kt, ks)
+ 
+         # Issue the independent GMEM weight loads before waiting on the tile's A DMA.
+         if const_expr(newer_tiles is not None):
+@@ -175,38 +187,71 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+     def scale_of(fragment):
+         return (fx.Vector(fragment.load())[0] >> (g * 8)) & 0xFF
+ 
+-    def mma_step(slot, parity):
+-        a_frag, a_scales, w_frag = slot
++    def mma_step(slot, kt, parity, prefetch):
++        a_frag, a_scales, w_cur = slot
+         for m in range_constexpr(M_BLOCKS):
+             for j in range_constexpr(N_BLOCKS // 2):
+                 sw = fx.Vector(w_scales[j].load())[0]
+                 for side in range_constexpr(2):
+-                    # GEMM1 accumulates gate blocks first. GEMM2 keeps adjacent columns together.
+-                    idx = j + side * len(w_rows) if const_expr(gate_up) else 2 * j + side
++                    pos = 2 * j + side
++                    # Interleave W1 reads with the first M block's MFMAs. The
++                    # second block fetches the scales shared by both K steps.
++                    if const_expr(gate_up and prefetch):
++                        pair = w_rows[j] // 16
++                        if const_expr(m == 0):
++                            w_next[parity][pos].store(load_weight(pair, side, (kt + 1) * K_STEPS + parity))
++                        if const_expr(m == 1 and parity == 0 and side == 0):
++                            next_scales[j].store(load_scale(pair, kt + 1))
++                    idx = j + side * len(w_rows) if const_expr(gate_up) else pos
+                     fx.gemm(
+-                        atoms[2 * parity + side], acc[idx][m], w_frag[2 * j + side], a_frag[m], acc[idx][m],
++                        atoms[2 * parity + side], acc[idx][m], w_cur[pos], a_frag[m], acc[idx][m],
+                         scale_a=sw, scale_b=scale_of(a_scales[m]),
+                     )  # fmt: skip
++                    if const_expr(gate_up):
++                        rocdl.sched_barrier(0)
+ 
+     def compute(kt, next_newer):
+-        """Use the two halves of this tile's scale dwords, then prime the next tile."""
+-        mma_step(slots[0], 0)
++        """Use both steps of the current tile before advancing the weights."""
++        prefetch = next_newer is not None
++        mma_step(slots[0], kt, 0, prefetch)
+         load_step(slots[1], kt, 1)
+-        mma_step(slots[1], 1)
+-        if const_expr(next_newer is not None):
++        mma_step(slots[1], kt, 1, prefetch)
++        if const_expr(prefetch):
++            if const_expr(gate_up):
++                # Both K steps are done with the current weights and scales.
++                for ks in range_constexpr(K_STEPS):
++                    w_cur = slots[ks][2]
++                    for j in range_constexpr(N_BLOCKS):
++                        w_cur[j].store(w_next[ks][j].load())
++                for j in range_constexpr(N_BLOCKS // 2):
++                    w_scales[j].store(next_scales[j].load())
+             load_step(slots[0], kt + 1, 0, next_newer)
+ 
++    if const_expr(gate_up):
++        w_next = [
++            [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(N_BLOCKS)]
++            for _ in range_constexpr(K_STEPS)
++        ]
++        next_scales = [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_BLOCKS // 2)]
++        for ks in range_constexpr(K_STEPS):
++            load_weights(0, ks)
++
+     # Prologue: the scale DMA shares the first tile's asyncmark and wait.
+     issue_ascales()
+     for t in range_constexpr(AHEAD):
+         issue(t, t)
+     load_step(slots[0], 0, 0, AHEAD - 1)
+ 
+-    # Steady state: one 256-K tile per iteration.
+-    for kt in range(STEADY):
+-        nxt = fx.Int32(kt) + AHEAD
+-        issue(nxt, nxt % LDS_STAGES)
+-        compute(fx.Int32(kt), AHEAD - 1)
++    # Two GEMM1 tiles let the compiler coalesce both W1 buffers at the loop backedge.
++    # GEMM1 has an even tile count (the gathered scale rows are 16-byte aligned).
++    unroll = 2 if gate_up else 1
++    assert STEADY % unroll == 0
++    for group in range(STEADY // unroll):
++        for i in range_constexpr(unroll):
++            kt = fx.Int32(group) * unroll + i
++            nxt = kt + AHEAD
++            issue(nxt, nxt % LDS_STAGES)
++            compute(kt, AHEAD - 1)
+ 
+     # Epilogue: drain the remaining tiles.
+     for j in range_constexpr(AHEAD):

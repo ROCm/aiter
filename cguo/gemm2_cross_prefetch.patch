@@ -1,0 +1,284 @@
+diff --git a/cguo/naive_gemm.py b/cguo/naive_gemm.py
+index c247b6aac..27b76c221 100644
+--- a/cguo/naive_gemm.py
++++ b/cguo/naive_gemm.py
+@@ -51,8 +51,28 @@ def cat8(lo, hi):
+     return fx.Vector(lo).shuffle(fx.Vector(hi), list(range(8)))
+ 
+ 
++def load_weights(w_t, ws_t, w_rows, w_frag, w_scales, lane, k, kt, ks):
++    """Emit one 128-K weight load step shared by gemm and the GEMM2 prefetch.
++
++    kt indexes 256-K tiles. Only ks=0 needs the two scale dwords for both steps.
++    """
++    gate_up = len(w_rows) == 2
++    ws_cache = W_CACHE if gate_up else 0
++    pair_dwords = (k // (2 * MFMA_K)) * WAVE
++    step = kt * 2 + ks
++    for j in range(len(w_scales)):
++        pair = w_rows[j] // 16 if gate_up else w_rows[2 * j] // 32
++        if ks == 0:
++            s_idx = pair * pair_dwords + kt * WAVE + lane
++            dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
++            w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
++        for side in range(2):
++            w_idx = (pair * 2 + side) * (k // 2) + step * WAVE + lane
++            w_frag[2 * j + side].store(buf_copy_load(w_t, w_idx, unit_elems=4, cache_modifier=W_CACHE))
++
++
+ @flyc.jit
+-def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
++def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm, w_head=None):
+     """One M tile x this wave's weight rows, over all of K.
+ 
+     stage          LDS byte address of at least stage_bytes(tile_k, k) free bytes
+@@ -61,6 +81,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+     w, w_scale     this expert's FP4 weights [N, k / 2] and E8M0 [N, k / 32]
+     w_rows         first rows of two gate/up pairs (GEMM1) or four independent blocks (GEMM2)
+     bm             compute height selected for this tile
++    w_head         optional W2 fragments and scales prefetched for the first 128-K step
+ 
+     Returns acc[j][m], 4 fp32 per lane in the layout of the module docstring.
+     """
+@@ -71,8 +92,6 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+     M_BLOCKS = bm // 16
+     gate_up = len(w_rows) == 2  # two paired blocks in GEMM1, four independent blocks in GEMM2
+     N_BLOCKS = 2 * len(w_rows) if gate_up else len(w_rows)
+-    ws_cache = W_CACHE if gate_up else 0
+-    pair_dwords = K_TILES * WAVE
+     STEP_BYTES = bm * MFMA_K
+     STAGE_BYTES = K_STEPS * STEP_BYTES
+     SC_BASE = LDS_STAGES * STAGE_BYTES
+@@ -148,19 +167,18 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+         rocdl.s_waitcnt(lgkmcnt=0)
+         fx.barrier()
+ 
+-    def load_step(slot, kt, ks, newer_tiles=None):
+-        """Load one MFMA step into VGPRs from GMEM (W) and the LDS ring (A)."""
++    def load_step(slot, kt, ks, newer_tiles=None, prefetched=None):
++        """Load A from LDS and take W from GMEM or the prefetched registers."""
+         a_frag, a_scales, w_frag = slot
+         step = kt * K_STEPS + ks
+-        for j in range_constexpr(N_BLOCKS // 2):
+-            pair = w_rows[j] // 16 if const_expr(gate_up) else w_rows[2 * j] // 32
+-            if const_expr(ks == 0):
+-                s_idx = pair * pair_dwords + kt * WAVE + lane
+-                dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
+-                w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
+-            for side in range_constexpr(2):
+-                w_idx = (pair * 2 + side) * (k // 2) + step * WAVE + lane
+-                w_frag[2 * j + side].store(buf_copy_load(w_t, w_idx, unit_elems=4, cache_modifier=W_CACHE))
++        if const_expr(prefetched is None):
++            load_weights(w_t, ws_t, w_rows, w_frag, w_scales, lane, k, kt, ks)
++        else:
++            head_w, head_s = prefetched
++            for j in range_constexpr(N_BLOCKS):
++                w_frag[j].store(head_w[j].load())
++            for j in range_constexpr(N_BLOCKS // 2):
++                w_scales[j].store(head_s[j].load())
+ 
+         # Issue the independent GMEM weight loads before waiting on the tile's A DMA.
+         if const_expr(newer_tiles is not None):
+@@ -200,7 +218,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+     issue_ascales()
+     for t in range_constexpr(AHEAD):
+         issue(t, t)
+-    load_step(slots[0], 0, 0, AHEAD - 1)
++    load_step(slots[0], 0, 0, AHEAD - 1, w_head)
+ 
+     # Steady state: one 256-K tile per iteration.
+     for kt in range(STEADY):
+diff --git a/cguo/naive_mega_moe.py b/cguo/naive_mega_moe.py
+index 3f3dbef22..9c6ae618d 100644
+--- a/cguo/naive_mega_moe.py
++++ b/cguo/naive_mega_moe.py
+@@ -22,6 +22,8 @@ combine -- in the phases of small_m::
+ 
+ GEMM1 and GEMM2 share naive_gemm.gemm. Both select BM32 for up to 32 live
+ rows in a tile and BM64 otherwise. The plan and a2 keep a 64-row tile stride.
++Before scattering, GEMM2 prefetches the next unit's routes, first 128 K of
++W2 and corresponding scales into registers. Only the current unit uses LDS.
+ 
+ Input layouts at bind_weights:
+ 
+@@ -67,7 +69,7 @@ from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+ from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, stage_bytes  # noqa: E402
++from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, load_weights, stage_bytes  # noqa: E402
+ 
+ TILE_K = 256  # two 128-K MFMA steps share a packed weight scale dword
+ G1_COLS = 128  # activated columns of one GEMM1 unit (its 128 gate and 128 up weight rows)
+@@ -222,9 +224,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+         if const_expr(local_gemms):
+             half = fx.Int32(0)  # one prefilled set of route counts, reused by every replay
+ 
+-        def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
+-            """Fill the LDS row tables and return the expert and half-height predicate.
+-            (The tables are parameters: an LDS store inside a runtime branch needs them local.)"""
++        def tile_info(m_tile):
++            """Find the expert and the round-robin row assignment for an M tile."""
+             # Its expert = the number of experts whose tiles end at or before it (a lane per expert).
+             hits = (incl[lane] <= m_tile).select(1, 0)
+             for s in range_constexpr(6):
+@@ -236,26 +237,31 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+             tile = m_tile - (_uniform(incl[e]) - tiles)
+             # BM32 fits when the tile's 33rd row is past the end of the expert.
+             half_height = tile + (TILE_M // 2) * tiles >= e_rows
++            return e, e_rows, tiles, tile, half_height
++
++        def read_route(e, e_rows, tiles, tile):
++            """Wave 0 reads one route per lane. Mask the placeholder slot before use."""
++            i = tile + tid * tiles
++            src = fx.Int32(0)
++            start = fx.Int32(0)
++            for s in range_constexpr(1, npes):
++                b = before[e * npes + s]
++                past = i >= b
++                src = past.select(s, src)
++                start = past.select(b, start)
++            ok = i < e_rows
++            slot = ok.select(e * CAP + src * mtpr + i - start, 0)
++            return ok, srcmap_t[slot], route_w_t[slot]
++
++        def load_g1_rows(m_tile, a_rows, route, route_wt):
++            e, count, tiles, tile, short = tile_info(m_tile)
+             if tid < TILE_M:
+-                i = tile + tid * tiles
+-                src = fx.Int32(0)
+-                start = fx.Int32(0)
+-                for s in range_constexpr(1, npes):
+-                    b = before[e * npes + s]
+-                    past = i >= b
+-                    src = past.select(s, src)
+-                    start = past.select(b, start)
+-                ok = i < e_rows
+-                slot = ok.select(e * CAP + src * mtpr + i - start, 0)
+-                info = ok.select(srcmap_t[slot], -1)
+-                route[tid] = info
+-                route_wt[tid] = ok.select(route_w_t[slot], fx.Float32(0.0))
+-                if const_expr(a_is_a2):  # GEMM2: GEMM1 wrote the tile's rows at m_tile * 64
+-                    a_rows[tid] = m_tile * TILE_M + tid
+-                else:  # GEMM1: the received token row (row 0 for an empty row)
+-                    a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
++                ok, info, wt = read_route(e, count, tiles, tile)
++                route[tid] = ok.select(info, -1)
++                route_wt[tid] = ok.select(wt, fx.Float32(0.0))
++                a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
+             fx.barrier()
+-            return e, half_height
++            return e, short
+ 
+         def dispatch():
+             # Wave 0 of workgroups 1..producers takes tokens bid - 1, bid - 1 + producers, ... For each:
+@@ -405,6 +411,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                     r = m * 16 + row16
+                     val = Vec(acc[j][m].load()) * route_wt[r]
+                     st128(stage, (r * C2_PITCH + wave * 64 + j * 16 + g * 4) * 4, val.bitcast(fx.Int32))
++            # Finish the loads before the peer stores enter the same VM counter.
++            rocdl.s_waitcnt(vmcnt=0)
+             fx.barrier()
+             # Thread t sends pieces t, t + BLOCK, ... of 8 BF16 values each.
+             for p in range_constexpr(bm * G2_COLS // 8 // BLOCK):
+@@ -431,16 +439,60 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                 a, a_scale = addr(a2), addr(a2s)
+                 weights, scales = addr(w2), addr(w2s)
+                 weight_rows = D
++                # One register buffer per WG thread. The first 128-K step needs
++                # four W2 fragments and two scale dwords shared with step 1.
++                w_head = (
++                    [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(4)],
++                    [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(2)],
++                )
++                tile_meta = fx.make_rmem_tensor(2, fx.Int32)  # expert, half height
++                route_head = fx.make_rmem_tensor(3, fx.Int32)  # packed route, weight bits, valid
+             else:
+                 n_tiles = N1
+                 k = D
+                 a, a_scale = addr(tok_rows), addr(tok_scales)
+                 weights, scales = addr(w1), addr(w1s)
+                 weight_rows = 2 * I
++                w_head = None
+                 a2_t = ptr_buf_tensor(a2, fx.Int32, unit_elems=4)
+                 a2s_t = ptr_buf_tensor(a2s, fx.Int8)
+ 
+-            for unit in range(bid, num_tiles * n_tiles, fx.Int32(grid)):
++            end = num_tiles * n_tiles
++
++            def w2_rows(n):
++                col = n * G2_COLS + wave * 64
++                return [col + 16 * j for j in range_constexpr(4)]
++
++            def preload_g2(work, pending):
++                """Prime this WG's first GEMM2 unit or its next unit, grid positions ahead."""
++                m = _uniform(work // N2)
++                n = _uniform(work % N2)
++                expert, count, tiles, tile, short = tile_info(m)
++                tile_meta.store(Vec.from_elements([expert, short.select(1, 0)], fx.Int32))
++                if tid < TILE_M:
++                    ok, info, wt = read_route(expert, count, tiles, tile)
++                    pending.store(Vec.from_elements([info, wt.bitcast(fx.Int32), ok.select(1, 0)], fx.Int32))
++                e = fx.Int64(expert)
++                wbuf = ptr_buf_tensor(weights + e * (D * I // 2), fx.Int32, unit_elems=4)
++                sbuf = ptr_buf_tensor(scales + e * (D * I // 32))
++                load_weights(wbuf, sbuf, w2_rows(n), w_head[0], w_head[1], lane, I, kt=0, ks=0)
++                rocdl.sched_barrier(0)  # keep these loads ahead of scatter
++
++            def publish_g2(m_tile, a_rows, route, route_wt, pending):
++                # Scatter has finished reading the previous tile's LDS tables.
++                if tid < TILE_M:
++                    row = Vec(pending.load())
++                    ok = row[2] != 0
++                    route[tid] = ok.select(row[0], -1)
++                    route_wt[tid] = ok.select(row[1].bitcast(fx.Float32), fx.Float32(0.0))
++                    a_rows[tid] = m_tile * TILE_M + tid
++                fx.barrier()
++
++            if const_expr(use_a2):
++                if bid < end:  # WGs with no GEMM2 work must not read the tile tables
++                    preload_g2(bid, route_head)
++
++            for unit in range(bid, end, fx.Int32(grid)):
+                 if const_expr(use_a2):
+                     ktrace.range_push("g2_unit")
+                     ktrace.mark("g2_go")
+@@ -449,15 +501,19 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+ 
+                 m_tile = _uniform(unit // n_tiles)
+                 n_tile = _uniform(unit % n_tiles)
+-                expert, half_height = tile_rows(m_tile, use_a2, a_rows, route, route_wt)
+-                e = fx.Int64(expert)
+                 if const_expr(use_a2):
+-                    col0 = n_tile * G2_COLS + wave * 64
+-                    w_rows = [col0 + 16 * j for j in range_constexpr(4)]
++                    data = Vec(tile_meta.load())
++                    expert = _uniform(data[0])
++                    half_height = _uniform(data[1]) != 0
++                    publish_g2(m_tile, a_rows, route, route_wt, route_head)
++                    w_rows = w2_rows(n_tile)
+                 else:
++                    expert, half_height = load_g1_rows(m_tile, a_rows, route, route_wt)
+                     col0 = n_tile * G1_COLS + wave * 32
+                     w_rows = [col0, col0 + 16]  # each block supplies both gate and up
+ 
++                e = fx.Int64(expert)
++
+                 def run_tile(bm):
+                     if const_expr(local_gemms):
+                         ktrace.mark("compute_m", bm)
+@@ -465,9 +521,13 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                         stage, a, a_scale, a_rows,
+                         weights + e * (weight_rows * k // 2),
+                         scales + e * (weight_rows * (k // 32)),
+-                        w_rows, k=k, tile_k=TILE_K, bm=bm,
++                        w_rows, k=k, tile_k=TILE_K, bm=bm, w_head=w_head,
+                     )  # fmt: skip
+                     if const_expr(use_a2):
++                        # K is complete. The next tile can reuse the registers,
++                        # but scatter still reads the current tile's LDS tables.
++                        if unit + grid < end:
++                            preload_g2(unit + grid, route_head)
+                         scatter_bf16(acc, bm, n_tile, route, route_wt)
+                     else:
+                         store_a2_mxfp8(acc, bm, m_tile, n_tile, a2_t, a2s_t)
