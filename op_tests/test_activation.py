@@ -1,6 +1,7 @@
 import argparse
 import functools
 import math
+import os
 
 import pandas as pd
 import torch
@@ -26,6 +27,32 @@ def torch_silu_and_mul(input: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
         y = torch.clamp(y, min=-limit, max=limit)
     out = F.silu(x) * y
     return out
+
+
+def _bf16_round_bias(out, ref32, msg):
+    """The signed error of a BF16 output against its FP32 result, relative to
+    the mean magnitude; None for another output type or fewer than 512 outputs.
+    ``ref32`` is the FP32 result, or a function that returns it, called only
+    when the check runs.
+
+    A BF16 output must be rounded to nearest, not toward zero (as test_mhc.py
+    checks for mhc_post). Truncation stays inside the tolerance checks but moves
+    every output toward zero: a bias of -1.1e-3 to -3.2e-3 here (gelu_fast's
+    saturated outputs are exact, so its bias is the smallest). Rounding to
+    nearest gives at most 4.3e-4, with a spread of 1.4e-4 at 512 outputs: 1e-3
+    is 7 sigma there. Not asserted when the module was built to truncate on
+    purpose (OPUS_FP32_to_BF16_DEFAULT 1 or 2)."""
+    if out.dtype != dtypes.bf16 or out.numel() < 512:
+        return None
+    if callable(ref32):
+        ref32 = ref32()
+    ref32 = ref32.to(dtypes.fp32)
+    bias = (((out.float() - ref32) * ref32.sign()).mean() / ref32.abs().mean()).item()
+    if os.environ.get("OPUS_FP32_to_BF16_DEFAULT") not in ("1", "2"):
+        assert (
+            abs(bias) <= 1e-3
+        ), f"{msg}: rounding bias {bias:.2e} (outputs rounded toward zero?)"
+    return bias
 
 
 @benchmark()
@@ -121,11 +148,6 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
     out_dtype = output_dtype if output_dtype is not None else dtype
     out = torch.empty((m, n // 2), dtype=out_dtype, device="cuda")
 
-    # Reference: compute in input dtype, convert to output dtype if needed
-    ref = torch_silu_and_mul(input, limit=limit)
-    if output_dtype is not None:
-        ref = ref.to(output_dtype)
-
     _, us_aiter = run_perftest(
         aiter.silu_and_mul,
         out,
@@ -133,8 +155,22 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
         limit,
     )
 
+    # Reference: compute in input dtype, convert to output dtype if needed
+    ref_in = torch_silu_and_mul(input, limit=limit)
+    ref = ref_in if output_dtype is None else ref_in.to(output_dtype)
+
     # Check if the results are close
     err = checkAllclose(ref, out)
+    round_bias = _bf16_round_bias(
+        out,
+        # an fp32 input's reference already is the fp32 result
+        lambda: (
+            ref_in
+            if dtype == dtypes.fp32
+            else torch_silu_and_mul(input.float(), limit=limit)
+        ),
+        f"silu_and_mul m={m} n={n} {dtype}->{out_dtype}",
+    )
 
     # Record input/output types for clarity
     dtype_map = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
@@ -149,6 +185,7 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
     ret["RD TB/s"] = (input.nbytes) / us_aiter / 1e6
     ret["WR TB/s"] = (out.nbytes) / us_aiter / 1e6
     ret["err"] = err
+    ret["round_bias"] = round_bias
     return ret
 
 
@@ -210,6 +247,9 @@ def test_gelu_fast(m, n, dtype, output_dtype=None):
 
     # Check if the results are close
     err = checkAllclose(ref, out)
+    round_bias = _bf16_round_bias(
+        out, lambda: torch_gelu_ref(input.float()), f"gelu_fast m={m} n={n} {dtype}"
+    )
 
     # Record input/output types for clarity
     dtype_map = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
@@ -226,6 +266,7 @@ def test_gelu_fast(m, n, dtype, output_dtype=None):
     ret["RD TB/s"] = (input.nbytes) / us_aiter / 1e6
     ret["WR TB/s"] = (out.nbytes) / us_aiter / 1e6
     ret["err"] = err
+    ret["round_bias"] = round_bias
     return ret
 
 
@@ -257,6 +298,7 @@ def test_relu2(m, n, dtype, output_dtype=None):
     out, us_aiter = run_perftest(relu2_wrapper, input)
     ref, us_torch = run_perftest(torch_relu2_ref, input)
 
+    round_bias = _bf16_round_bias(out, ref, f"relu2 m={m} n={n} {dtype}")
     # Always cast the fp32 reference down to the kernel's output dtype
     # before comparing (torch_relu2_ref computes in fp32 via x.float()).
     ref = ref.to(out_dtype)
@@ -276,6 +318,7 @@ def test_relu2(m, n, dtype, output_dtype=None):
     ret["RD TB/s"] = (input.nbytes) / us_aiter / 1e6
     ret["WR TB/s"] = (out.nbytes) / us_aiter / 1e6
     ret["err"] = err
+    ret["round_bias"] = round_bias
     return ret
 
 
@@ -379,6 +422,7 @@ def test_gelu_fast_bounds(numel, dtype):
     ret = {"dtype": _DTYPE_NAMES.get(dtype, str(dtype))}
     ret.update(_perf_columns(us, x.nbytes, out.nbytes))
     ret["err"] = err
+    ret["round_bias"] = _bf16_round_bias(out, ref, f"gelu_fast {numel=}")
     return ret
 
 
@@ -414,6 +458,7 @@ def test_act_and_mul_row_bound(op, dtype, m, d):
     ret = {"dtype": _DTYPE_NAMES.get(dtype, str(dtype))}
     ret.update(_perf_columns(us, read_bytes, out.nbytes))
     ret["err"] = err
+    ret["round_bias"] = _bf16_round_bias(out, ref, f"{op} {m=} {d=}")
     return ret
 
 
@@ -679,7 +724,18 @@ for output_dtype in [torch.float16, torch.bfloat16]:
             df.append(ret)
 df = pd.DataFrame(df)
 df = df[
-    ["M", "N", "input_dtype", "output_dtype", "us", "TB/s", "RD TB/s", "WR TB/s", "err"]
+    [
+        "M",
+        "N",
+        "input_dtype",
+        "output_dtype",
+        "us",
+        "TB/s",
+        "RD TB/s",
+        "WR TB/s",
+        "err",
+        "round_bias",
+    ]
 ]
 
 df_md = df.to_markdown(index=False)
@@ -704,6 +760,7 @@ df = df[
         "RD TB/s",
         "WR TB/s",
         "err",
+        "round_bias",
     ]
 ]
 df_md = df.to_markdown(index=False)
@@ -808,6 +865,7 @@ df = df[
         "RD TB/s",
         "WR TB/s",
         "err",
+        "round_bias",
     ]
 ]
 df_md = df.to_markdown(index=False)
@@ -834,6 +892,7 @@ df = df[
         "RD TB/s",
         "WR TB/s",
         "err",
+        "round_bias",
     ]
 ]
 df_md = df.to_markdown(index=False)
