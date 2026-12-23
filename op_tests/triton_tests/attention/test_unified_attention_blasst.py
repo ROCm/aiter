@@ -278,9 +278,9 @@ def _blasst_golden(d, threshold, block_m, block_q, tile_size, split_unmasked_loo
 
             # softmax_update + compute_pv
             m_j = torch.maximum(M, s_max)
-            m_j = torch.where(m_j > neg_inf, m_j, 0.0)
-            P = torch.exp2(S - m_j[..., None])
-            alpha = torch.exp2(M - m_j)
+            m_safe = torch.where(m_j > neg_inf, m_j, 0.0)
+            P = torch.exp2(S - m_safe[..., None])
+            alpha = torch.exp2(M - m_safe)
             pv = torch.matmul(
                 P.to(d.value_cache.dtype).float().view(num_kv_heads, -1, tile_size),
                 v[:, tile],
