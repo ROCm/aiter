@@ -158,6 +158,7 @@ def _launch(co: str, name: str, groups: int, threads: int, *args):
 
 
 _main = functools.partial(_launch, "moe_w4a16.co")
+_main_f32 = functools.partial(_launch, "moe_w4a16_f32.co")
 _aux = functools.partial(_launch, "moe_w4a16_aux.co")
 
 
@@ -194,6 +195,7 @@ def moe_w4a16(
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    use_index_add: bool = False,
 ) -> torch.Tensor:
     """MXFP4 experts on BF16 tokens, weights rewritten by `moe_w4a16_prepare`."""
     out = torch.empty_like(x) if out is None else out
@@ -211,34 +213,55 @@ def moe_w4a16(
     def buf(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=x.device)
 
+    direct = use_index_add and emap is None
+    parts = buf(slots, hidden, dtype=torch.float32 if direct else x.dtype)
     blocks = 2 * (_EXPERTS + slots // kset.rows) + 64
     row_token = buf(slots + 144)
     row_gate = buf(slots + 144, dtype=torch.float32)
-    slot_row = buf(slots)
+    if use_index_add:
+        index = buf(slots, dtype=torch.int64)
+        source_row = None if direct else buf(slots)
+        rows = (row_token, row_gate, index, source_row, parts if direct else None)
+    else:
+        slot_row = buf(slots)
+        rows = (row_token, row_gate, slot_row)
     up = buf(blocks * kset.up, 4)
     down = buf(blocks * kset.down, 4)
     ends = buf(32)
-    rows = (row_token, row_gate, slot_row)
     mid = buf(slots, inter, dtype=x.dtype)
-    parts = buf(slots, hidden, dtype=x.dtype)
     spread = slots * w1.shape[0] >= _SPREAD_MIN_ROWS[inter] * _EXPERTS
     grid = (kset.groups, kset.threads)
+    order = "_ix" if use_index_add else ""
     with device_guard(x.device.index):
         if kset.name == "l" or (kset.name == "m" and spread):
             segs = 16 * ((slots + 65535) // 65536)
             seg = ((slots + segs - 1) // segs + 1023) // 1024 * 1024
-            hist = buf(_EXPERTS * segs)
+            hist = buf((_EXPERTS + 1) * segs)
             tail = (segs, kset.rows // 16, kset.up, kset.down, 0)
-            _aux("count", segs, 256, ids, emap, hist, m, segs, seg)
+            place = (ids, gates, emap, hist, *rows, m, segs, seg)
+            _aux(f"count{order}", segs, 256, ids, emap, hist, m, segs, seg)
             _aux("plan", 1, 512, hist, up, down, ends, *tail)
-            _aux("place", segs, 256, ids, gates, emap, hist, *rows, m, segs, seg)
+            _aux(f"place{order}", segs, 256, *place)
         else:
-            route = ("route_few", 1, 256) if m <= 16 else ("route", 1, 1024)
+            name, threads = ("route_few", 256) if m <= 16 else ("route", 1024)
             tail = (m, kset.rows, kset.up, kset.down)
-            _aux(*route, ids, gates, emap, *rows, up, down, ends, *tail)
+            args = (ids, gates, emap, *rows, up, down, ends, *tail)
+            _aux(name + order, 1, threads, *args)
         name = f"up_i{inter}_{kset.name}"
         _main(name, *grid, x, w1, w1_scale, up, row_token, mid, ends, 0)
         name = f"down_i{inter}_{kset.name}"
-        _main(name, *grid, mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
-        _aux("sum", (7 * m + 1) // 2, 256, parts, slot_row, gates, out, m, 0)
-    return out
+        args = (mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
+        if direct:
+            _main_f32(f"{name}_f32", *grid, *args)
+        else:
+            _main(name, *grid, *args)
+        if not use_index_add:
+            _aux("sum", (7 * m + 1) // 2, 256, parts, slot_row, gates, out, m, 0)
+            return out
+        source = parts
+        if not direct:
+            source = buf(slots, hidden, dtype=torch.float32)
+            grid = ((7 * slots + 1) // 2, 256)
+            _aux("widen", *grid, parts, source_row, source, slots)
+    acc = torch.zeros((m, hidden), dtype=torch.float32, device=x.device)
+    return out.copy_(acc.index_add_(0, index, source))
