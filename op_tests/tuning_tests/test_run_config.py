@@ -100,10 +100,15 @@ def _count_rows_for_device(config_csv):
 
     tuner = TunerCommon("run_config_rows", ["gfx", "cu_num"], [])
     paths = [p for p in config_csv.split(os.pathsep) if os.path.exists(p)]
-    tunedf = pd.concat(
-        [tuner._normalize_tuned_identity(_read_csv(p)) for p in paths],
-        ignore_index=True,
-    )
+    try:
+        tables = [tuner._normalize_tuned_identity(_read_csv(p)) for p in paths]
+    except pd.errors.EmptyDataError:
+        # The tuner loads a single empty file as an empty table; its merge of
+        # several files raises on one.
+        if len(paths) > 1:
+            raise
+        return 0, {}
+    tunedf = pd.concat(tables, ignore_index=True)
     return len(tuner._rows_for_device(tunedf)), tuner._count_tuned_target_rows(tunedf)
 
 
@@ -432,6 +437,16 @@ class TestNothingRan(unittest.TestCase):
         ):
             with self.subTest(csv_text=csv_text), self.assertRaises(unittest.SkipTest):
                 self._check(csv_text)
+
+    def test_skips_with_a_single_empty_csv(self):
+        with self.assertRaises(unittest.SkipTest):
+            self._check("")
+
+    def test_raises_with_an_empty_csv_among_several(self):
+        import pandas as pd
+
+        with self.assertRaises(pd.errors.EmptyDataError):
+            self._check("", "gfx,cu_num,M\ngfx950,256,1\n")
 
     def test_fails_with_normalized_rows_for_the_device(self):
         # A legacy row without gfx (gfx950 from cu_num 256) and a cu_num
