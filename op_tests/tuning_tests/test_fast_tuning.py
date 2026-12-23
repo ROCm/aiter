@@ -300,6 +300,35 @@ class TestCkBlockscaleSplitkCandidates(unittest.TestCase):
                 self.assertFalse([t[0][2] for t in tasks if "_sk" in t[0][2]])
 
 
+class TestCkA8w8BlockscaleTuneTasks(unittest.TestCase):
+    def test_gfx950_tasks_use_the_sparse_kernel_ids(self):
+        blockscale_dir = str(REPO_ROOT / "csrc" / "ck_gemm_a8w8_blockscale")
+        # These modules put their own directories first on sys.path.
+        with mock.patch.object(sys, "path", [*sys.path, blockscale_dir]):
+            import gemm_a8w8_blockscale_instance as instances
+
+            from csrc.ck_gemm_a8w8_blockscale import gemm_a8w8_blockscale_tune as tune
+
+        # The gfx950 kernel list, whose slice-K kernel IDs are not contiguous.
+        slicek = instances.slicek_kernels_dict
+        kernels = {**instances.candidate_kernels_dict, **slicek}
+        tuner = tune.GemmA8W8BlockScaleTuner.__new__(tune.GemmA8W8BlockScaleTuner)
+        with (
+            mock.patch.object(tune, "candidate_kernels_dict", kernels),
+            mock.patch.object(tune.aiter, "compute_gemm_SplitK", return_value=1),
+        ):
+            tasks = tuner.get_gemm_a8w8_blockscale_tune_task(
+                ("gfx950", 256, 16, 2048, 3072), True, 0, False, {}
+            )
+            names = {i: tuner.getKernelName(i) for i in kernels}
+
+        splits = {}
+        for task in tasks:
+            splits.setdefault(task[0][1], []).append(task[0][2])
+        self.assertEqual(splits, {i: [0] if i in slicek else [0, 1] for i in kernels})
+        self.assertEqual(names, {i: kernel.name for i, kernel in kernels.items()})
+
+
 class TestMxfp4AccuracyFunnel(unittest.TestCase):
     @staticmethod
     def _candidate(name):
