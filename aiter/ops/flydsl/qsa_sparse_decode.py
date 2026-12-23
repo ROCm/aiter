@@ -19,6 +19,8 @@ import functools
 import flydsl.expr as fx
 import torch
 
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+
 from .kernels.qsa.sparse_decode_attn import (
     HEAD_DIM,
     LOG2E,
@@ -30,6 +32,7 @@ from .kernels.qsa.sparse_decode_attn_fp8 import (
 )
 from .kernels.qsa.sparse_decode_attn_fp8 import (
     build_sparse_decode_attn_fp8,
+    max_tokens_per_split,
 )
 from .kernels.qsa.sparse_decode_reduce import build_sparse_decode_reduce
 from .kernels.tensor_shim import _run_compiled, ptr_arg
@@ -148,8 +151,9 @@ def flydsl_qsa_sparse_decode(
     ``0 <= pos < seq_lens[row]``, and maps to slot
     ``req_to_token[row_req_pool_indices[row], pos]``. ``workspace``: flat f32
     ``(part_m, part_l, part_o)`` holding at least ``rows * num_q_heads * splits``
-    (times 256 for ``part_o``) entries, needed only when ``num_splits > 1``;
-    allocated here when omitted. Returns ``[rows, num_q_heads, 256]`` bf16.
+    (times 256 for ``part_o``) entries, needed only when more than one split runs
+    (an fp8 split too long for the kernel's LDS runs as several); allocated here
+    when omitted. Returns ``[rows, num_q_heads, 256]`` bf16.
     """
     if not can_use_flydsl_qsa_sparse_decode(q, k_cache, v_cache):
         raise ValueError("unsupported operands for the gfx950 QSA sparse decode")
@@ -191,6 +195,12 @@ def flydsl_qsa_sparse_decode(
     tokens_per_split, num_splits = _split_layout(
         topk, num_splits, SPLIT_TOKEN_ALIGN_FP8 if kv_fp8 else SPLIT_TOKEN_ALIGN
     )
+    if kv_fp8:
+        # The fp8 kernel stages a split's pool slots in LDS: a split longer than
+        # that fits is cut into more splits.
+        cap = max_tokens_per_split(group_size, get_lds_capacity_bytes("gfx950"))
+        if tokens_per_split > cap:
+            tokens_per_split, num_splits = cap, -(-topk // cap)
     # The fp8 kernel keeps its running maxima in the unscaled sign-normalized
     # logit domain (a negative scale tracks the extremum of sign(scale) * QK),
     # so the reduce applies |scale * log2(e)| to its split differences; the

@@ -46,6 +46,33 @@ K_TILE_BYTES = TILE_TOKENS * HEAD_DIM
 MERGE_STRIDE = HEAD_DIM + 4
 
 
+def _lds_layout(group_size: int, tokens_per_split: int) -> tuple[int, ...]:
+    """Byte offsets of the LDS regions (slots, Q, denominators, V and K tiles,
+    maxima, sums, tile bounds) and the total."""
+    slot_bytes = _round_up(tokens_per_split * 4, 16)
+    q_off = slot_bytes
+    q_bytes = 16 * HEAD_DIM * 2  # bf16 Q
+    denom_off = q_off + q_bytes  # single-split inverse denominator, per head
+    denom_bytes = 16 * 4
+    v_off = _round_up(denom_off + denom_bytes, 16)
+    k_off = v_off + NUM_WAVES * V_TILE_BYTES
+    merge_bytes = NUM_WAVES * group_size * MERGE_STRIDE * 4
+    # K and V tiles are both dead by the epilogue, so the merge reuses them.
+    v_region = max(NUM_WAVES * (V_TILE_BYTES + K_TILE_BYTES), merge_bytes)
+    m_off = v_off + v_region
+    l_off = m_off + NUM_WAVES * 16 * 4
+    hi_off = l_off + NUM_WAVES * 16 * 4
+    total_bytes = _round_up(hi_off + NUM_WAVES * 4, 16)
+    return 0, q_off, denom_off, v_off, k_off, m_off, l_off, hi_off, total_bytes
+
+
+def max_tokens_per_split(group_size: int, lds_bytes: int) -> int:
+    """The longest split, in whole 128-token rounds, whose staged pool slots (4
+    bytes a token) fit in ``lds_bytes`` next to the kernel's other LDS."""
+    fixed = _lds_layout(group_size, 0)[-1]
+    return (lds_bytes - fixed) // 4 // SPLIT_TOKEN_ALIGN * SPLIT_TOKEN_ALIGN
+
+
 def _mem_barrier():
     # Pin LDS loads ahead of the async copies; without a barrier LLVM sinks
     # each slot load next to its DMA and serializes the whole gather stream.
@@ -75,22 +102,9 @@ def build_sparse_decode_attn_fp8(
     PIPELINE = TPS > SPLIT_TOKEN_ALIGN
     HROUNDS = (G + NUM_WAVES - 1) // NUM_WAVES
 
-    # ---- LDS layout ----
-    slot_off = 0
-    slot_bytes = _round_up(TPS * 4, 16)
-    q_off = slot_bytes
-    q_bytes = 16 * HEAD_DIM * 2  # bf16 Q
-    denom_off = q_off + q_bytes  # single-split inverse denominator, per head
-    denom_bytes = 16 * 4
-    v_off = _round_up(denom_off + denom_bytes, 16)
-    k_off = v_off + NUM_WAVES * V_TILE_BYTES
-    merge_bytes = NUM_WAVES * G * MERGE_STRIDE * 4
-    # K and V tiles are both dead by the epilogue, so the merge reuses them.
-    v_region = max(NUM_WAVES * (V_TILE_BYTES + K_TILE_BYTES), merge_bytes)
-    m_off = v_off + v_region
-    l_off = m_off + NUM_WAVES * 16 * 4
-    hi_off = l_off + NUM_WAVES * 16 * 4
-    total_bytes = _round_up(hi_off + NUM_WAVES * 4, 16)
+    slot_off, q_off, denom_off, v_off, k_off, m_off, l_off, hi_off, total_bytes = (
+        _lds_layout(G, TPS)
+    )
 
     @fx.struct
     class SharedStorage:

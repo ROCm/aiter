@@ -247,6 +247,26 @@ def test_fp8_split_tiles(topk, num_splits):
     assert check(inputs, out, scale, msg=f"fp8 topk={topk} splits={num_splits}") == 0
 
 
+def test_fp8_long_split_fits_lds():
+    """One fp8 split of 24576 tokens: its staged pool slots (96 KB) next to the
+    K/V tiles would exceed gfx950's 160 KB of LDS, so the entry runs it as
+    shorter splits."""
+    topk, ctx = 24576, 30000
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    q = torch.randn(1, 1, HEAD_DIM, generator=gen).to(dtypes.bf16)
+    k = torch.randn(NUM_SLOTS, 1, HEAD_DIM, generator=gen).to(dtypes.fp8)
+    v = torch.randn(NUM_SLOTS, 1, HEAD_DIM, generator=gen).to(dtypes.fp8)
+    slots = torch.randperm(NUM_SLOTS - 1, generator=gen)[:ctx] + 1
+    req_to_token = slots.to(dtypes.i32)[None]
+    row_req = torch.zeros(1, dtype=dtypes.i32)
+    seq_lens = torch.full((1,), ctx, dtype=dtypes.i32)
+    indices = torch.randperm(ctx, generator=gen)[:topk].sort().values
+    inputs = (q, k, v, req_to_token, row_req, indices.to(dtypes.i32)[None], seq_lens)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    assert check(inputs, out, scale, msg="fp8 topk=24576 one split") == 0
+
+
 def test_fp8_split_merge_keeps_fp32_partials():
     """Two 128-token fp8 splits whose outputs nearly cancel. With K zero every
     weight is equal; dim 0 of V is 127 x 448 and one 416 in the first split and
