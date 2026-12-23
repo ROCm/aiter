@@ -15,9 +15,9 @@ tables (AITER's guard of every compile).
     warm-invariant  the same with batch_invariant=True in both
     cold            the sweep alone: its first call compiles (the counter works)
 
-gfx950 only: the cache (K|V records, strided rows) is read in place there only,
-and the layouts below are those of gfx950's 1536-row union gate; other architectures
-skip.
+gfx942 and gfx950 only (other architectures skip): SWEEP holds layouts on both sides of
+each one's union gate (gfx942: 384 rows, or 64 per Q head per KV head if more; gfx950:
+1536 rows).
 
 Usage:
     python op_tests/test_flydsl_qsa_sparse_prefill_warmup.py [-g 12 6 3]
@@ -37,8 +37,10 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 PAGE, PITCH, DIM = 1568, 19992, 256
 SCALE = DIM**-0.5
 TOPK = 512
-# Each layout class of the warmup has a call here (one full prefill takes the wide tile
-# at 6 and 3 query heads per KV head).
+# Each layout class of the warmup has a call here. 256 rows run direct only on both
+# architectures. The full prefills take the wide tiles at 6 and 3 query heads per KV
+# head: 8192 rows on gfx950, and on gfx942, where BQ42 starts at 42 rows per CU, 16384
+# rows up to 390 CUs.
 SWEEP = (
     ((768,), (0,)),
     ((1024,), (0,)),
@@ -48,6 +50,8 @@ SWEEP = (
     ((4096,), (32768,)),
     ((1000, 3096), (0, 0)),
     ((1000, 2500, 700), (0, 16384, 3000)),
+    ((256,), (0,)),
+    ((16384,), (0,)),
 )
 
 
@@ -210,8 +214,10 @@ def main():
         mode, group, wide, cache_dir = args.child
         return child(mode, int(group), bool(int(wide)), cache_dir)
     arch = get_gfx_runtime()
-    if arch != "gfx950":
-        print(f"qsa_sparse_prefill_warmup test needs gfx950, got {arch}; skipping")
+    if arch not in ("gfx942", "gfx950"):
+        print(
+            f"qsa_sparse_prefill_warmup test needs gfx942/gfx950, got {arch}; skipping"
+        )
         return
     for group in args.group:
         check(group, False)

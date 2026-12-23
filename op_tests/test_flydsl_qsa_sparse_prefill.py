@@ -38,13 +38,12 @@ The paged case stores a layout's K/V in a paged cache [pages, page, HK, 256] on 
 pages (NaN elsewhere). Its K and V are the halves of one K|V record per token, with
 pages further apart than they are long (1568-token pages 19,992 rows apart).
 qsa_paged_kv_pool and qsa_paged_kv_slots must give the packed K/V back row for row, and
-the op over them must equal the packed call bit for bit; on gfx942 the case must report
-the gfx950-only stride rule instead.
-On gfx950 the strided cases store the same layouts' K/V as interleaved K|V
+the op over them must equal the packed call bit for bit.
+The strided cases store the same layouts' K/V as interleaved K|V
 records (one per token, as vLLM's QSA cache does) or as padded rows and read them
 in place, packed and through kv_slots (past 4 GiB for the ``pool_4g`` cases); the
 result must equal the call on the rows gathered into contiguous K/V bit for bit.
-Elsewhere strided rows must be rejected. The UNION_LAYOUTS and RAW_DIRECT_LAYOUTS
+Strided FP8 K/V must be rejected. The UNION_LAYOUTS and RAW_DIRECT_LAYOUTS
 cases (1536 rows or more) clear gfx950's 1536-row union gate (and gfx942's). The
 summaries report the union tiles of each call (``union tiles``) and how its direct
 side read K/V (``direct``); on gfx950, whose entry proposes union for every tile,
@@ -441,7 +440,7 @@ KV_STRIDE_LIMIT = 2**28
 # elements, Q's element step along dims (2: not contiguous), the rejection's message):
 # K/V or Q the kernels cannot read, and interleaved rows whose span passes
 # 4 GiB - 1 MiB although the request's K values alone would fit. The K/V messages are
-# the row check's own, so that off gfx950 the strided-row rejection cannot stand in.
+# the row check's own, so that no other rejection can stand in.
 DENSE = (HEAD_DIM, HEAD_DIM, 1)
 ROWS = "dense [heads, 256]"
 STRIDE_REJECT_CASES = {
@@ -1523,17 +1522,6 @@ def mismatched_bits(a, b, msg):
     return int((a.view(torch.int16) != b.view(torch.int16)).sum().item())
 
 
-def rejected_off_gfx950(label, *args, **kwargs):
-    """Strided K/V rows are validated on gfx950 only: elsewhere the call must raise."""
-    try:
-        qsa_sparse_prefill(*args, **kwargs)
-        message = ""
-    except ValueError as error:
-        message = str(error)
-    assert "gfx950 only" in message, f"{label}: strided K/V gave {message!r}"
-    return {"gfx": get_gfx_runtime(), "rejected off gfx950": True}
-
-
 @benchmark()
 def test_qsa_sparse_attention(case, heads):
     query_lens, prefix_lens, kv_heads, _, topk = CASES[case]
@@ -1843,10 +1831,6 @@ def test_qsa_paged_kv(case, heads):
         "kv_tokens": slots.numel(),
         "pages": k_cache.shape[0],
     }
-    if get_gfx_runtime() != "gfx950":
-        # Interleaved rows are strided: the op reads them on gfx950 only.
-        assert problem == "Strided K/V rows are supported on gfx950 only", problem
-        return ret
     assert problem is None, f"{case}: {problem}"
     ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
     packed = qsa_sparse_prefill(q, k, v, indices, **kwargs)
@@ -1889,9 +1873,7 @@ def test_qsa_strided_kv(case, heads):
     query_lens, prefix_lens, kv_heads, *_ = CASES[layout]
     generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
     q, k, v, indices = make_inputs(layout, heads, generator)
-    ref = None
-    if get_gfx_runtime() == "gfx950":
-        ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
+    ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
     if pool_rows is None:
         slots, pool_rows = None, k.shape[0]
         rows = torch.arange(pool_rows)
@@ -1908,16 +1890,6 @@ def test_qsa_strided_kv(case, heads):
         "prefix_lens": prefix_lens,
         "softmax_scale": SCALE,
     }
-    if get_gfx_runtime() != "gfx950":
-        return rejected_off_gfx950(
-            f"{case} H{heads}",
-            q,
-            strided_k,
-            strided_v,
-            indices,
-            **kwargs,
-            kv_slots=slots,
-        )
 
     def gather(q, k, v, indices):
         return qsa_sparse_prefill(q, k[rows], v[rows], indices, **kwargs)
@@ -2093,16 +2065,6 @@ def test_qsa_max_stride(case, heads):
         "softmax_scale": SCALE,
     }
     slots = (first + torch.arange(tokens) % 4).to(dtypes.i32) if slotted else None
-    if get_gfx_runtime() != "gfx950":
-        return rejected_off_gfx950(
-            f"{case} H{heads}",
-            q,
-            strided_k,
-            strided_v,
-            indices,
-            kv_slots=slots,
-            **kwargs,
-        )
     ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
     ret = {
         "gfx": get_gfx_runtime(),
@@ -3089,6 +3051,8 @@ def test_qsa_fp8_input_errors(case, heads):
     buffer = torch.zeros(q.numel(), dtype=dtypes.bf16)
     alias = buffer.view(dtypes.fp32)[: ks.numel()].view(ks.shape)
     e4m3fn = [x.view(torch.uint8).view(torch.float8_e4m3fn) for x in (k8, v8)]
+    records = torch.stack([x.view(torch.uint8) for x in (k8, v8)], 1).view(FP8)
+    interleaved = (records[:, 0], records[:, 1])
     bad = {
         "BF16 K/V with scales": ((kb, vb), {"k_scale": one, "v_scale": one}),
         "FP8 K/V without scales": ((k8, v8), {}),
@@ -3109,6 +3073,11 @@ def test_qsa_fp8_input_errors(case, heads):
         'compute="fp16"': ((k8, v8), {**scales, "compute": "fp16"}),
         "FP8 K, BF16 V": ((k8, vb), scales),
         "float8_e4m3fn K/V": (e4m3fn, scales),
+        "interleaved K|V rows": (interleaved, scales),
+        'interleaved K|V rows, compute="bf16"': (
+            interleaved,
+            {**scales, "compute": "bf16"},
+        ),
         "out overlapping k_scale": (
             (k8, v8),
             {**scales, "k_scale": alias, "out": buffer.view(q.shape)},
@@ -3124,8 +3093,10 @@ def test_qsa_fp8_input_errors(case, heads):
         try:
             qsa_sparse_prefill(q, *kv, indices, **{**kwargs, **extra})
             accepted.append(label)
-        except ValueError:
-            pass
+        except ValueError as error:
+            # The interleaved rows break the strided FP8 rule and no other.
+            if label.startswith("interleaved"):
+                assert str(error) == "Strided K/V rows must be BF16", (label, error)
     # Q passed again as K (one BF16 tensor) with FP8 V: K must be FP8 as well.
     alias = q[:4].clone()
     try:

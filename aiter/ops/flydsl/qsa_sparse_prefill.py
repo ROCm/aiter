@@ -8,8 +8,7 @@ the union kernel (queries of a tile share one compact block list with exact
 per-query membership) or to the direct kernel (one query per wave over its own
 blocks), and writes O in place. Plans and scratch are private. K/V may also be a
 token pool read in place through a slot table, FP8 (E4M3FNUZ) with FP32 scales on
-gfx942, and on gfx950 their rows may be strided (an interleaved K|V cache read in
-place).
+gfx942, and BF16 K/V rows may be strided (an interleaved K|V cache read in place).
 """
 
 import math
@@ -565,9 +564,9 @@ def _check_call(
         )
     if not flydsl_qsa_sparse_prefill_available():
         return _Rejected(ValueError, "QSA sparse attention requires gfx942 or gfx950")
-    # Strided rows are validated on gfx950 only.
-    if stride != k.shape[1] * 256 and get_gfx_runtime() != "gfx950":
-        return _Rejected(ValueError, "Strided K/V rows are supported on gfx950 only")
+    # The FP8 kernels read dense rows.
+    if stride != k.shape[1] * 256 and fp8 is not None:
+        return _Rejected(ValueError, "Strided K/V rows must be BF16")
     if (
         indices.ndim != 2
         or indices.shape[0] != q.shape[0]
@@ -787,7 +786,7 @@ def flydsl_qsa_sparse_prefill(
     at a multiple of four (paged pools whose pages are a multiple of four tokens
     satisfy this), and the result is the same as for K/V packed by those slots. A
     pool may exceed 4 GiB (raw direct then uses 64-bit loads); slot values are not
-    validated. On gfx950, K/V may be strided views: every row holds dense [HK, 256]
+    validated. BF16 K/V may be strided views: every row holds dense [HK, 256]
     values and rows sit one 16-byte aligned stride >= HK x 256 and < 2**28 elements
     apart, the same for K and V (e.g. the halves of one interleaved K|V record per
     token, read in place); each stride compiles its own kernels. Hot calls rebuild the
@@ -821,7 +820,8 @@ def flydsl_qsa_sparse_prefill(
     On gfx942, K/V may also be FP8 (its E4M3FNUZ, torch.float8_e4m3fnuz: aiter's
     dtypes.fp8 there) with FP32 dequantization scales k_scale / v_scale, both per token
     and KV head ([N,HK], with kv_slots [P,HK]) or both per tensor ([1]); K/V values are
-    K8 * k_scale and V8 * v_scale. compute="fp8" (default) runs FP8 MFMA kernels: Q is
+    K8 * k_scale and V8 * v_scale. FP8 rows must be dense: strided FP8 K/V are rejected
+    with either compute. compute="fp8" (default) runs FP8 MFMA kernels: Q is
     quantized per (query, head) row with scale max(amax, 2**-118) / 240 and the
     probabilities in FP8 (relative output error of a few percent on random data), and
     per-token V scales are clamped to [2**-60, 2**60] (they join the probabilities); as

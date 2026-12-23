@@ -65,7 +65,7 @@ KV_STRIDE = (
 GROUP_LIMIT = "At most 16 Q heads per KV head fit the direct fallback wave"
 SPAN = "Q and each request's K/V require byte spans <= 2**32 - 2**20"
 GFX = "QSA sparse attention requires gfx942 or gfx950"
-STRIDED_GFX = "Strided K/V rows are supported on gfx950 only"
+STRIDED_FP8 = "Strided K/V rows must be BF16"
 FP8_GFX = "FP8 K/V are supported on gfx942 only"
 INDICES = (
     "indices must be contiguous device int32 [M,4T+3], T = 256/512/768/1024, "
@@ -132,6 +132,12 @@ def interleaved():
     """K and V as the two halves of a [ROWS, 2, DIM] record per token (row stride 2 DIM)."""
     kv = zeros(ROWS, 2, DIM)
     return {**packed(), "k": kv[:, 0:1], "v": kv[:, 1:2]}
+
+
+def fp8_interleaved():
+    """fp8()'s K/V as the two halves of a [ROWS, 2, DIM] record per token."""
+    kv = zeros(ROWS, 2, DIM, dtype=torch.float8_e4m3fnuz)
+    return {**fp8(), "k": kv[:, 0:1], "v": kv[:, 1:2]}
 
 
 def rows_of(stride, dtype=torch.bfloat16):
@@ -393,7 +399,14 @@ REJECTED = [
         constants=SPAN_OF_Q,
     ),
     case("arch_unsupported", dict, GFX, gfx="gfx90a"),
-    case("strided_on_gfx942", dict, STRIDED_GFX, gfx="gfx942", base=interleaved),
+    case("strided_fp8", dict, STRIDED_FP8, gfx="gfx942", base=fp8_interleaved),
+    case(
+        "strided_fp8_compute_bf16",
+        lambda: {"compute": "bf16"},
+        STRIDED_FP8,
+        gfx="gfx942",
+        base=fp8_interleaved,
+    ),
     # indices [M, 4T + 3]: T = 256, 512, 768 or 1024.
     case(
         "indices_extra_column",
@@ -492,15 +505,15 @@ REJECTED = [
         base=fp8,
         constants=SPAN_OF_Q,
     ),
-    # The first broken rule wins: the span rule precedes the strided-row rule, the
+    # The first broken rule wins: the span rule precedes the strided FP8 rule, the
     # host lengths the device rule, the ranks the scale's type, the device the FP8
     # architecture rule, which precedes the dtypes.
     case(
-        "order_span_before_arch",
+        "order_span_before_strided_fp8",
         dict,
         SPAN,
         gfx="gfx942",
-        base=interleaved,
+        base=fp8_interleaved,
         constants=(("_MAX_SPAN", 1024),),
     ),
     case("order_lens_before_device", lambda: {"prefix_lens": (1,)}, LENS, rocm=False),
@@ -552,7 +565,8 @@ REJECTED = [
         lambda: {"q": zeros(ROWS, 17, DIM), "k": rows_of(260), "v": rows_of(260)},
         KV_STRIDE,
     ),
-    case("order_arch_before_strided", dict, GFX, gfx="gfx90a", base=interleaved),
+    # Strided FP8 K/V on gfx950: the FP8 architecture rule comes first.
+    case("order_fp8_arch_before_strided_fp8", dict, FP8_GFX, base=fp8_interleaved),
     # K and V that differ in shape, over rows whose stride is not a multiple of 8.
     case(
         "order_kv_heads_before_stride",
@@ -631,6 +645,7 @@ ACCEPTED = [
     ),
     accepted("out_apart", lambda: {"out": zeros(ROWS, GROUP, DIM)}),
     accepted("interleaved_on_gfx950", dict, base=interleaved),
+    accepted("interleaved_on_gfx942", dict, gfx="gfx942", base=interleaved),
     accepted("out_in_the_gap_between_kv_rows", out_in_kv_gap),
     accepted("group_16", lambda: {"q": zeros(ROWS, 16, DIM)}),
     accepted("batch_invariant", lambda: {"batch_invariant": True}),
