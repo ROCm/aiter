@@ -1,7 +1,7 @@
 {
     "WORLD_LEQ_4": {
         "SUB": 2,
-        "Q_MIN_ROWS": 192
+        "Q_MIN_ROWS": 224
     },
     "any": {
         "SUB": 2,

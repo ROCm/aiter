@@ -4,7 +4,8 @@
 """
 Fused all-reduce + residual add + RMSNorm for gfx950 (TlLamport2RMSNorm):
 
-    residual_out = all_reduce(x) + residual        (fp32 sum, rounded once)
+    residual_out = all_reduce(x) + residual        (exact mode)
+    residual_out = dequantize(quantize(all_reduce(x))) + residual  (FP8 gather)
     out          = RMSNorm(residual_out) * weight  (bf16, or static per-tensor fp8)
 
 Two plain-Triton kernels (aiter/ops/triton/_triton_kernels/comms/fused/
@@ -14,7 +15,7 @@ all_reduce_add_rmsnorm.py):
      data is the arrival signal (inboxes start as 0xFFFF), 3 rotating buffers
      replace barriers. One-shot for few rows, two-shot (reduce-scatter push,
      then all-gather push) above. Each wave handles one GPU. Optional FP8
-     all-gather quantizes and dequantizes residual_out before normalization.
+     all-gather compresses the reduced sum before the local residual add.
   2. a local RMSNorm of residual_out, one program per row, with the static fp8
      quantization fused in.
 All ranks get the same bits. HIP graphs need no buffer registration.
@@ -28,19 +29,19 @@ Usage:
 
 Requirements: bf16 input; hidden a power of 2 from 512 to 16384; 2, 4 or 8
 ranks; residual and weight identical on all ranks, as in tensor parallelism
-(two-shot mode adds the owner's residual before rounding once and sends the
-result to every rank). TL2_CHECK_REPLICATED=1 checks this on every eager call
-(debug only, slow).
+(TL2_CHECK_REPLICATED=1 checks this on every eager call for debugging).
 
-Config: WS_BLK (words per wave row of the wave-split kernels) comes from
+POLL_INTERVAL sets the number of retries between timeout checks in all modes.
+It and WS_BLK (words per wave row) come from
 configs/gfx950/triton/fusions/all_reduce_add_rmsnorm/DEFAULT.json, or the
 constructor's config argument. 64 was the fastest of 64 / 128 / 256 / 512 in
 a sweep on 4x MI355X; benchmark with
 op_tests/op_benchmarks/triton/bench_all_reduce_add_rmsnorm.py (--sweep).
 
 For FP8 all-gather, all_reduce_add_rmsnorm_compressed/DEFAULT.json selects
-Q_MIN_ROWS and SUB by group size. Use --sweep Q_MIN_ROWS=1 in
-bench_all_reduce_add_rmsnorm_compressed.py to measure the crossover.
+Q_MIN_ROWS and SUB by group size. Run bench_all_reduce_add_rmsnorm.py with
+--fp8-all-gather to compare tuned defaults. Add --sweep Q_MIN_ROWS=1 to
+measure the crossover.
 
 Results (4x MI355X, H=8192, us/call, bf16): 5.62 / 15.47 / 79.26 / 293.68 at
 1 / 64 / 512 / 2048 rows, vs aiter CAR + rmsnorm2d_fwd_with_add 6.32 / 15.67 /
@@ -131,12 +132,12 @@ class _LamportInbox(IpcCommBuffers):
     """This rank's uncached Lamport inbox and the peers', from the shared
     IpcCommBuffers (the allocation, 2 MiB rounding and handle exchange of the
     comms/fused ops). The inbox starts after the error record, and is filled
-    with 0xFF, the empty value of every Lamport slot. Only FP8 all-gather
-    mode uses the error record.
+    with 0xFF, the empty value of every Lamport slot.
     """
 
-    def __init__(self, group, nbytes):
-        super().__init__(group, timeout_s=1.0)
+    def __init__(self, group, nbytes, timeout_s):
+        super().__init__(group, timeout_s)
+        self.ticks = self.timeout_us * 100  # The kernels use a 100 MHz clock.
         # Lamport uses per-program round counters instead of IPC launch colours.
         self._open(ERROR_BYTES + nbytes, blocks=0, fill=0xFF)
 
@@ -157,14 +158,16 @@ class TlLamport2RMSNorm:
     Set fp8_all_gather=True to use the tuned Q_MIN_ROWS threshold on 4 or 8
     GPUs, or supply Q_MIN_ROWS in config to override it. Two GPUs always use
     exact mode. FP8 communication changes residual_out independently of out_scale.
-    timeout_s bounds each wait in compressed mode.
+    Only finite values in the reduced sum set the group scale. NaNs and either
+    infinity in the sum become NaN in the FP8 all-gather. Each rank adds its
+    residual to the decoded sum in FP32, then rounds to BF16.
 
-    residual and weight must be identical on all ranks, as in tensor
-    parallelism (the residual stream is replicated). In two-shot mode the
-    owner of each part adds its residual before rounding once, and the result
-    goes to every rank; adding each rank's own residual afterwards would round
-    twice. TL2_CHECK_REPLICATED=1 checks this on every eager call (slow:
-    a gloo all-gather; debug only)."""
+    timeout_s bounds each wait in every mode. IPC stores the timeout in whole
+    microseconds (minimum 1, maximum 2**31 - 1). If error() reports a timeout,
+    discard the outputs and call reset() on all ranks before reuse.
+
+    Residual and weight must be identical on all ranks. TL2_CHECK_REPLICATED=1
+    checks this on every eager call with a Gloo all-gather (debug only)."""
 
     def __init__(
         self,
@@ -202,14 +205,16 @@ class TlLamport2RMSNorm:
         # The exact tile depends on hidden size, while FP8 settings depend on group size.
         use_q_config = fp8_all_gather or (config is not None and "Q_MIN_ROWS" in config)
         self.q_enabled = nGPU >= 4 and use_q_config
-        if use_q_config:
-            self.config = {
-                **_get_compressed_config(nGPU),
-                **_get_config(hidden),
-                **(config or {}),
-            }
-        else:
-            self.config = _get_config(hidden) if config is None else dict(config)
+        self.config = {
+            **(_get_compressed_config(nGPU) if use_q_config else {}),
+            **_get_config(hidden),
+            **(config or {}),
+        }
+        self.poll_interval = int(self.config["POLL_INTERVAL"])
+        assert (
+            self.poll_interval > 0
+            and self.poll_interval & (self.poll_interval - 1) == 0
+        ), "POLL_INTERVAL must be a positive power of two"
         self.ws_blk = int(self.config["WS_BLK"])
         assert self.ws_blk in (64, 128, 256, 512), f"WS_BLK {self.ws_blk} not supported"
         # slots: the words a source writes at most, one-shot (one_max rows) and
@@ -234,12 +239,10 @@ class TlLamport2RMSNorm:
 
         self._qinbox = None
         self._qbases = None
-        self.ticks = 0
+        self.timeout_s = timeout_s
         if self.q_enabled:
             self.q_min = int(self.config["Q_MIN_ROWS"])
             assert self.q_min >= 1, f"Q_MIN_ROWS {self.q_min} must be >= 1"
-            self.ticks = max(1, int(timeout_s * 1e8))
-            assert self.ticks < 2**63, "timeout_s is too large"
             self.sub = int(self.config["SUB"])
             # Each chunk contributes one scale per 64 packed words.
             assert (
@@ -270,13 +273,15 @@ class TlLamport2RMSNorm:
         assert dist.get_world_size(gloo_group) == self.nGPU, "nGPU != group size"
         self._group = gloo_group
         with torch.cuda.device(self.device):
-            self._inbox = _LamportInbox(gloo_group, self.inbox_bytes)
+            self._inbox = _LamportInbox(gloo_group, self.inbox_bytes, self.timeout_s)
         b = self._inbox.bases()
         self._bases = b + [b[self.rank]] * (MAX_GPUS - len(b))
 
         if self.q_enabled:
             with torch.cuda.device(self.device):
-                self._qinbox = _LamportInbox(gloo_group, self.qinbox_bytes)
+                self._qinbox = _LamportInbox(
+                    gloo_group, self.qinbox_bytes, self.timeout_s
+                )
             b = self._qinbox.bases()
             self._qbases = b + [b[self.rank]] * (MAX_GPUS - len(b))
 
@@ -290,20 +295,26 @@ class TlLamport2RMSNorm:
             self._inbox = None
 
     def error(self):
-        """Return zeros or [1, rank, program, site] after a compressed wait times out.
-        Sites 1, 2 and 3 identify reduction, scales and payload. Synchronizes the device.
+        """Synchronize and return zeros or [1, rank, program, site] after a timeout.
+
+        Sites 1 to 5 are reduce-scatter, FP8 scales, FP8 data, one-shot and exact gather.
         """
-        if self._qinbox is None:
-            return [0, 0, 0, 0]
-        return self._qinbox.error()
+        for inbox in (self._inbox, self._qinbox):
+            if inbox is not None:
+                record = inbox.error()
+                if record[0]:
+                    return record
+        return [0, 0, 0, 0]
 
     def reset(self):
-        """Clears the compression inbox, its error record and round counters, after a
-        wait timed out. Collective, with no launch in flight."""
-        if self._qinbox is None:
+        """Clear all inboxes, error records and counters collectively with no launch in flight."""
+        if self._inbox is None:
             return
-        self._qinbox.reset()
-        self._clear_counters(self.qcnt)
+        self._inbox.reset()
+        self._clear_counters(self.cnt)
+        if self._qinbox is not None:
+            self._qinbox.reset()
+            self._clear_counters(self.qcnt)
         torch.cuda.synchronize(self.device)
 
     def compressed(self, rows):
@@ -376,7 +387,7 @@ class TlLamport2RMSNorm:
             if any(int(p) != int(parts[0]) for p in parts):
                 raise ValueError(
                     f"{name} differs between ranks: TlLamport2RMSNorm needs it "
-                    "identical on all ranks (two-shot mode adds the owner's)"
+                    "identical on all ranks"
                 )
 
     def _launch(
@@ -403,12 +414,14 @@ class TlLamport2RMSNorm:
                 iv(res_out),
                 self.cnt[0],
                 nw,
+                self._inbox.ticks,
                 *self._bases,
                 RANK=self.rank,
                 NGPU=self.nGPU,
                 SLOT=self.slot1,
                 BLK=self.ws_blk,
                 HAS_RES=residual is not None,
+                POLL_INTERVAL=self.poll_interval,
                 num_warps=self.nGPU,
             )
         elif "ar" in parts:
@@ -423,13 +436,14 @@ class TlLamport2RMSNorm:
                 self.qcnt if fp8 else self.cnt[1],
                 nw,
                 programs * unit,
-                self.ticks if fp8 else 0,
+                self._qinbox.ticks if fp8 else self._inbox.ticks,
                 *(self._qbases if fp8 else self._bases),
                 RANK=self.rank,
                 NGPU=self.nGPU,
                 SLOT=self.qslot1 if fp8 else self.slot2,
                 BLK=blk,
                 HAS_RES=residual is not None,
+                POLL_INTERVAL=self.poll_interval,
                 BASE=0 if fp8 else self.base2,
                 FP8_GATHER=fp8,
                 SUB=sub,

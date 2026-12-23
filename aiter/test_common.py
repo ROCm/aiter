@@ -50,21 +50,6 @@ def ensure_spawn_method():
         pass
 
 
-def ranks_differ(out: torch.Tensor, res_out: torch.Tensor) -> bool:
-    """Check whether any output or residual bits differ across the Gloo group."""
-    import torch.distributed as dist
-
-    mine = torch.cat(
-        [
-            out.view(torch.uint8).flatten().int(),
-            res_out.view(torch.uint8).flatten().int(),
-        ]
-    ).cpu()
-    parts = [torch.empty_like(mine) for _ in range(dist.get_world_size())]
-    dist.all_gather(parts, mine)  # gloo: CPU tensors
-    return not all(torch.equal(parts[0], p) for p in parts)
-
-
 # ---- multi-GPU test arguments ----
 # CI runs op_tests/multigpu_tests/ one file after another in a single 8-GPU job with a
 # 120-minute step timeout. A test that loops over world sizes, dtypes or scenarios and

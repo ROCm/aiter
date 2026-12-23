@@ -1,5 +1,6 @@
 {
     "any": {
-        "WS_BLK": 64
+        "WS_BLK": 64,
+        "POLL_INTERVAL": 4
     }
 }

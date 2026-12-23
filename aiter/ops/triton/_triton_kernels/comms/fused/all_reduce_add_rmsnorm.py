@@ -11,9 +11,10 @@ Kernel 1, the Lamport all-reduce of x plus the residual, writes residual_out
   _ar_ws_kernel (one-shot): every rank pushes its chunk to every peer, then sums
             all ranks + the residual.
   _ar_ws2_kernel (two-shot): the flat tensor is cut into NGPU parts; rank p owns
-            part p. Phase 1 pushes chunk j of part p to rank p; the owner sums
-            it + the residual and pushes the result to every peer (phase 2).
-            FP8_GATHER packs phase 2 with one fp32 scale per 128 values.
+            part p. Phase 1 pushes chunk j of part p to rank p. In phase 2
+            the owner sends the sum plus residual in exact mode. FP8_GATHER
+            sends only the sum with one fp32 scale per 128 values. Each rank
+            then adds its local copy of the residual.
             Every rank receives ~2 (n-1)/n of the data instead of n-1 copies.
 Both use a wave split, as aiter CAR: a [NGPU, BLK] tile with num_warps = NGPU,
 so wave g handles GPU g (one push, one poll, one re-arm a lane).
@@ -55,6 +56,8 @@ SCALE_TILE: tl.constexpr = tl.constexpr(32)
 SITE_REDUCE_SCATTER: tl.constexpr = tl.constexpr(1)
 SITE_SCALES: tl.constexpr = tl.constexpr(2)
 SITE_DATA: tl.constexpr = tl.constexpr(3)
+SITE_ONE_SHOT: tl.constexpr = tl.constexpr(4)
+SITE_EXACT_GATHER: tl.constexpr = tl.constexpr(5)
 
 
 @triton.jit(repr=make_kernel_repr("_clear_round_counters", ["BLOCK"]))
@@ -94,8 +97,46 @@ def _hint(offs):
 
 
 @triton.jit
-def _sentinel(w):
+def _sentinel(w, SITE: tl.constexpr):
+    # FP8 payload and scale slots use a full word. BF16 reserves each half.
+    if SITE == SITE_SCALES or SITE == SITE_DATA:
+        return w == -1
     return ((w & 0xFFFF) == 0xFFFF) | ((w & -65536) == -65536)
+
+
+@triton.jit
+def _poll_words(
+    src,
+    peer,
+    err_me,
+    err_all,
+    ticks,
+    pid,
+    RANK: tl.constexpr,
+    SITE: tl.constexpr,
+    POLL_INTERVAL: tl.constexpr,
+):
+    # Poll full slots. A masked load miscompiled for partial tiles on gfx950.
+    w = tl.load(src, cache_modifier=".cv")
+    failed = pid * 0
+    deadline = no_deadline(ticks)
+    retries = pid * 0
+    while (
+        tl.sum(tl.sum((_sentinel(w, SITE) & peer).to(tl.int32), axis=1), axis=0) > 0
+    ) & (failed == 0):
+        tl.debug_barrier()  # The next test reuses the reduction scratch.
+        w = tl.load(src, cache_modifier=".cv")
+        # Short waits can finish without reading the clock or the IPC error flag.
+        if retries == POLL_INTERVAL - 1:
+            wave_failed, deadline = wait_state(err_me, deadline, ticks)
+            # Take one vote per wave so all waves exit the barrier loop together.
+            # An existing error (2) takes priority over a new timeout (1).
+            WAVE_SIZE: tl.constexpr = 64  # gfx950, one wave per rank
+            lanes = tl.arange(0, src.shape[0] * WAVE_SIZE)
+            failed = tl.max(tl.where(lanes % WAVE_SIZE == 0, wave_failed, 0), axis=0)
+        retries = (retries + 1) & (POLL_INTERVAL - 1)
+    fail_record(err_all, RANK, pid, SITE, failed)
+    return w
 
 
 @triton.jit
@@ -141,7 +182,9 @@ def _bases_vec(B0, B1, B2, B3, B4, B5, B6, B7, NGPU: tl.constexpr):
 
 
 # repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
-_ar_ws_kernel_repr = make_kernel_repr("_ar_ws_kernel", ["NGPU", "BLK", "HAS_RES"])
+_ar_ws_kernel_repr = make_kernel_repr(
+    "_ar_ws_kernel", ["NGPU", "BLK", "HAS_RES", "POLL_INTERVAL"]
+)
 
 
 @triton.jit(repr=_ar_ws_kernel_repr)
@@ -151,6 +194,7 @@ def _ar_ws_kernel(
     res_out_ptr,
     cnt_ptr,
     nw,
+    ticks,
     B0,
     B1,
     B2,
@@ -164,6 +208,7 @@ def _ar_ws_kernel(
     SLOT: tl.constexpr,
     BLK: tl.constexpr,
     HAS_RES: tl.constexpr,
+    POLL_INTERVAL: tl.constexpr,
 ):
     # One-shot with aiter's wave split: a [NGPU, BLK] tile, row g = GPU g.
     # With num_warps = NGPU and 4 words per lane, wave g owns row g, so each
@@ -178,8 +223,12 @@ def _ar_ws_kernel(
     peer = (g != RANK) & m2
     c = tl.load(cnt_ptr + pid)
     BUF: tl.constexpr = NGPU * SLOT
-    bases = _bases_vec(B0, B1, B2, B3, B4, B5, B6, B7, NGPU)[:, None]
-    me = _aptr(_pick(B0, B1, B2, B3, B4, B5, B6, B7, RANK))
+    addrs = _bases_vec(B0, B1, B2, B3, B4, B5, B6, B7, NGPU)
+    bases = addrs[:, None]
+    addr = _pick(B0, B1, B2, B3, B4, B5, B6, B7, RANK)
+    me = _aptr(addr)
+    err_me = (addr - ERROR_BYTES).to(tl.pointer_type(tl.int32))
+    err_all = addrs - ERROR_BYTES
 
     xw = tl.load(x_ptr + loc, mask=m, other=0)  # [BLK]
     x2 = g * 0 + xw[None, :]  # [NGPU, BLK]
@@ -190,12 +239,9 @@ def _ar_ws_kernel(
     tl.store(dst + loc2, _canon(x2), mask=peer, cache_modifier=".wt")
     # poll: wave g reads slot [c][g] of my inbox; carry the values
     src = me + c * BUF + g * SLOT + loc2
-    # unmasked polls (slots are allocated in full; a tail mask miscompiled,
-    # see aiter/ops/triton/triton_ar), a barrier per iteration (shared reduction scratch)
-    w = tl.load(src, cache_modifier=".cv")
-    while tl.sum(tl.sum((_sentinel(w) & peer).to(tl.int32), axis=1), axis=0) > 0:
-        tl.debug_barrier()
-        w = tl.load(src, cache_modifier=".cv")
+    w = _poll_words(
+        src, peer, err_me, err_all, ticks, pid, RANK, SITE_ONE_SHOT, POLL_INTERVAL
+    )
     w = tl.where(g == RANK, x2, w)
     lo = tl.sum(_lo(w), axis=0)  # [BLK]
     hi = tl.sum(_hi(w), axis=0)
@@ -217,37 +263,78 @@ def _ar_ws_kernel(
 
 
 @triton.jit
-def _pack_fp8_chunk(red, res_out_ptr, gme, active, BLK: tl.constexpr):
-    """Round-trip the owner's output through the same FP8 representation as its peers."""
+def _fp8_byte(qv, shift):
+    return (
+        ((qv >> shift) & 0xFF)
+        .to(tl.int8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+
+
+@triton.jit
+def _fp8_bits(q, valid):
+    # Map invalid lanes and 0xFF to canonical E4M3 NaN (0x7F) after the cast.
+    # Four NaNs then pack to 0x7F7F7F7F, never the Lamport empty word 0xFFFFFFFF.
+    byte = q.to(tl.int8, bitcast=True).to(tl.int32) & 0xFF
+    return tl.where(valid & (byte != 0xFF), byte, 0x7F)
+
+
+@triton.jit
+def _store_fp8_pairs(
+    bits, scale, res_ptr, res_out_ptr, pos, mask, HAS_RES: tl.constexpr
+):
+    lo = _fp8_byte(bits, 0)
+    hi = _fp8_byte(bits, 8)
+    if HAS_RES:
+        # Use the same FP32 rounding on the owner and peers for the local residual add.
+        rw = tl.load(res_ptr + pos, mask=mask, other=0)
+        scale = tl.broadcast_to(scale, bits.shape)
+        lo = tl.fma(lo, scale, _lo(rw))
+        hi = tl.fma(hi, scale, _hi(rw))
+    else:
+        lo *= scale
+        hi *= scale
+    tl.store(res_out_ptr + pos, _pack(lo, hi), mask=mask)
+
+
+@triton.jit
+def _pack_fp8_chunk(
+    lo, hi, res_ptr, res_out_ptr, gme, active, BLK: tl.constexpr, HAS_RES: tl.constexpr
+):
+    """Quantize the FP32 sum and decode the owner's copy like its peers."""
     G: tl.constexpr = BLK // 64
     QW: tl.constexpr = BLK // 2
-    lo2 = tl.reshape(_lo(red), [G, 64])
-    hi2 = tl.reshape(_hi(red), [G, 64])
+    lo2 = tl.reshape(lo, [G, 64])
+    hi2 = tl.reshape(hi, [G, 64])
+    finite_lo = (lo2.to(tl.int32, bitcast=True) & 0x7F800000) != 0x7F800000
+    finite_hi = (hi2.to(tl.int32, bitcast=True) & 0x7F800000) != 0x7F800000
+    lo2 = tl.where(finite_lo, lo2, 0.0)
+    hi2 = tl.where(finite_hi, hi2, 0.0)
     amax = tl.maximum(tl.max(tl.abs(lo2), axis=1), tl.max(tl.abs(hi2), axis=1))
     scale = amax / 448.0
     scale = tl.where(scale > 0, scale, 1.0)
     qlo = tl.clamp(lo2 / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
     qhi = tl.clamp(hi2 / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
-    dq = _pack(qlo.to(tl.float32) * scale[:, None], qhi.to(tl.float32) * scale[:, None])
-    # the owner writes the dequantized values: the same bits as the peers
-    tl.store(res_out_ptr + gme, tl.reshape(dq, [BLK]), mask=active)
-    b16 = (qlo.to(tl.int8, bitcast=True).to(tl.int32) & 0xFF) | (
-        (qhi.to(tl.int8, bitcast=True).to(tl.int32) & 0xFF) << 8
-    )  # [G, 64]
+    # E4M3 has no infinities. Encode all non-finite lanes as NaN for every rank.
+    b16 = _fp8_bits(qlo, finite_lo) | (_fp8_bits(qhi, finite_hi) << 8)
+    _store_fp8_pairs(
+        b16,
+        scale[:, None],
+        res_ptr,
+        res_out_ptr,
+        tl.reshape(gme, [G, 64]),
+        active,
+        HAS_RES,
+    )
     a, b = tl.split(tl.reshape(b16, [G, 32, 2]))
     qword = tl.reshape(a | (b << 16), [QW])  # values 4j..4j+3 of the chunk
     return qword, scale
 
 
 @triton.jit
-def _fp8_byte(qv, shift, sc):
-    return ((qv >> shift) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(
-        tl.float32
-    ) * sc
-
-
-@triton.jit
 def _gather_fp8(
+    res_ptr,
     res_out_ptr,
     me,
     qdst,
@@ -267,6 +354,8 @@ def _gather_fp8(
     BLK: tl.constexpr,
     SUB: tl.constexpr,
     QSLOT: tl.constexpr,
+    HAS_RES: tl.constexpr,
+    POLL_INTERVAL: tl.constexpr,
 ):
     """Send the scales, receive the payload and re-arm the FP8 inbox."""
     QW: tl.constexpr = BLK // 2
@@ -289,16 +378,17 @@ def _gather_fp8(
     # Wait for the scales before receiving the FP8 payload.
     speer = (g != RANK) & (g * (PART // BLK) + scale_chunk < nw // BLK)
     sbase = me + R2 + c * QBUF + g * QSLOT + QD
-    sv = tl.load(sbase + sloc2, cache_modifier=".cv")
-    failed = pid * 0
-    deadline = no_deadline(ticks)
-    while (tl.sum(tl.sum(((sv == -1) & speer).to(tl.int32), axis=1), axis=0) > 0) & (
-        failed == 0
-    ):
-        tl.debug_barrier()
-        sv = tl.load(sbase + sloc2, cache_modifier=".cv")
-        failed, deadline = wait_state(err_me, deadline, ticks)
-    fail_record(err_all, RANK, pid, SITE_SCALES, failed)
+    _poll_words(
+        sbase + sloc2,
+        speer,
+        err_me,
+        err_all,
+        ticks,
+        pid,
+        RANK,
+        SITE_SCALES,
+        POLL_INTERVAL,
+    )
     # All peers send their scales last. Poll the full payload in one tile.
     rx = tl.arange(0, SUB * QW)
     ox = tl.arange(0, SUB * BLK)
@@ -309,25 +399,24 @@ def _gather_fp8(
     peer_chunks = nw // BLK - g * (PART // BLK) - ch
     qpeer = (g != RANK) & ((rx // QW)[None, :] < peer_chunks)
     qsrc = me + R2 + c * QBUF + g * QSLOT + qloc
-    qv = tl.load(qsrc, cache_modifier=".cv")
-    failed = pid * 0
-    deadline = no_deadline(ticks)
-    while (tl.sum(tl.sum(((qv == -1) & qpeer).to(tl.int32), axis=1), axis=0) > 0) & (
-        failed == 0
-    ):
-        tl.debug_barrier()
-        qv = tl.load(qsrc, cache_modifier=".cv")
-        failed, deadline = wait_state(err_me, deadline, ticks)
-    fail_record(err_all, RANK, pid, SITE_DATA, failed)
+    qv = _poll_words(
+        qsrc, qpeer, err_me, err_all, ticks, pid, RANK, SITE_DATA, POLL_INTERVAL
+    )
     # Keep the loop value live and reload the ready payload.
     qv = tl.where(qpeer, tl.load(qsrc, cache_modifier=".cv"), qv)
     sc = tl.load(sbase + (pid * SG + rx // 32)[None, :], cache_modifier=".cv").to(
         tl.float32, bitcast=True
     )
-    lo = _pack(_fp8_byte(qv, 0, sc), _fp8_byte(qv, 8, sc))
-    hi = _pack(_fp8_byte(qv, 16, sc), _fp8_byte(qv, 24, sc))
     out_mask = (g != RANK) & ((ox // BLK)[None, :] < peer_chunks)
-    tl.store(res_out_ptr + opos, tl.interleave(lo, hi), mask=out_mask)
+    _store_fp8_pairs(
+        tl.interleave(qv, qv >> 16),
+        tl.interleave(sc, sc),
+        res_ptr,
+        res_out_ptr,
+        opos,
+        out_mask,
+        HAS_RES,
+    )
 
     # Re-arm both tiles in the previous round's buffer.
     r = (c + 2) % 3
@@ -346,7 +435,7 @@ def _gather_fp8(
 
 
 _ar_ws2_kernel_repr = make_kernel_repr(
-    "_ar_ws2_kernel", ["NGPU", "BLK", "HAS_RES", "FP8_GATHER", "SUB"]
+    "_ar_ws2_kernel", ["NGPU", "BLK", "HAS_RES", "FP8_GATHER", "SUB", "POLL_INTERVAL"]
 )
 
 
@@ -375,6 +464,7 @@ def _ar_ws2_kernel(
     BASE: tl.constexpr,
     FP8_GATHER: tl.constexpr,
     SUB: tl.constexpr,
+    POLL_INTERVAL: tl.constexpr,
 ):
     # Each wave handles one GPU. FP8 groups SUB complete chunks per program.
     pid = tl.program_id(0)
@@ -387,6 +477,8 @@ def _ar_ws2_kernel(
     bases = addrs[:, None]
     addr = _pick(B0, B1, B2, B3, B4, B5, B6, B7, RANK)
     me = _aptr(addr)
+    err_me = (addr - ERROR_BYTES).to(tl.pointer_type(tl.int32))
+    err_all = addrs - ERROR_BYTES
     dst1 = tl.multiple_of(
         (bases + (BASE + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
         [16, 1],
@@ -408,8 +500,6 @@ def _ar_ws2_kernel(
         QW: tl.constexpr = BLK // 2
         QSLOT: tl.constexpr = SLOT // 2 + SLOT // 64
         QBUF: tl.constexpr = NGPU * QSLOT
-        err_me = (addr - ERROR_BYTES).to(tl.pointer_type(tl.int32))
-        err_all = addrs - ERROR_BYTES
         svec = tl.zeros([SUB, G], dtype=tl.float32)
         srow = tl.arange(0, SUB)[:, None]
         qdst = tl.multiple_of(
@@ -431,37 +521,38 @@ def _ar_ws2_kernel(
             mine = (g != RANK) & active[None, :]
             own = (g == RANK) & active[None, :]
         src1 = me + BASE + c * BUF + g * SLOT + loc2
-        w = tl.load(src1, cache_modifier=".cv")
-        failed = pid * 0
+        w = _poll_words(
+            src1,
+            mine,
+            err_me,
+            err_all,
+            ticks,
+            pid,
+            RANK,
+            SITE_REDUCE_SCATTER,
+            POLL_INTERVAL,
+        )
         if FP8_GATHER:
-            deadline = no_deadline(ticks)
-        while (
-            tl.sum(tl.sum((_sentinel(w) & mine).to(tl.int32), axis=1), axis=0) > 0
-        ) & (failed == 0):
-            tl.debug_barrier()
-            w = tl.load(src1, cache_modifier=".cv")
-            if FP8_GATHER:
-                failed, deadline = wait_state(err_me, deadline, ticks)
-        if FP8_GATHER:
-            fail_record(err_all, RANK, pid, SITE_REDUCE_SCATTER, failed)
             w = tl.where(mine, w, 0)
         xme = tl.load(x_ptr + (g * 0 + gme[None, :]), mask=own, other=0)
         w = tl.where(g == RANK, xme, w)
         lo = tl.sum(_lo(w), axis=0)
         hi = tl.sum(_hi(w), axis=0)
-        if HAS_RES:
-            rw = tl.load(res_ptr + gme, mask=active, other=0)
-            lo += _lo(rw)
-            hi += _hi(rw)
-        red = _pack(lo, hi)
         if FP8_GATHER:
-            qword, scale = _pack_fp8_chunk(red, res_out_ptr, gme, active, BLK)
+            qword, scale = _pack_fp8_chunk(
+                lo, hi, res_ptr, res_out_ptr, gme, active, BLK, HAS_RES
+            )
             svec = tl.where(srow == s, scale[None, :], svec)
             qloc2 = g * 0 + _hint(ch * QW + tl.arange(0, QW))[None, :]
             tl.store(
                 qdst + qloc2, g * 0 + qword[None, :], mask=mine, cache_modifier=".wt"
             )
         else:
+            if HAS_RES:
+                rw = tl.load(res_ptr + gme, mask=active, other=0)
+                lo += _lo(rw)
+                hi += _hi(rw)
+            red = _pack(lo, hi)
             tl.store(res_out_ptr + gme, red, mask=active)
             # phase 2 push: my reduced chunk to every GPU
             red2 = g * 0 + _canon(red)[None, :]
@@ -474,17 +565,23 @@ def _ar_ws2_kernel(
             tl.store(dst2 + loc2, red2, mask=mine, cache_modifier=".wt")
             # receive: row g = GPU g's reduced chunk of part g
             src2 = me + R2 + c * BUF + g * SLOT + loc2
-            v = tl.load(src2, cache_modifier=".cv")
-            while (
-                tl.sum(tl.sum((_sentinel(v) & send).to(tl.int32), axis=1), axis=0) > 0
-            ):
-                tl.debug_barrier()
-                v = tl.load(src2, cache_modifier=".cv")
+            v = _poll_words(
+                src2,
+                send,
+                err_me,
+                err_all,
+                ticks,
+                pid,
+                RANK,
+                SITE_EXACT_GATHER,
+                POLL_INTERVAL,
+            )
             tl.store(res_out_ptr + pos, v, mask=send)
 
     r = (c + 2) % 3
     if FP8_GATHER:
         _gather_fp8(
+            res_ptr,
             res_out_ptr,
             me,
             qdst,
@@ -504,6 +601,8 @@ def _ar_ws2_kernel(
             BLK,
             SUB,
             QSLOT,
+            HAS_RES,
+            POLL_INTERVAL,
         )
     else:
         tl.store(
@@ -551,8 +650,13 @@ def _norm_kernel(
         inv = 1.0 / tl.load(scale_ptr)
         q_lo = tl.minimum(tl.maximum(y_lo * inv, -FP8_MAX), FP8_MAX).to(tl.float8e4nv)
         q_hi = tl.minimum(tl.maximum(y_hi * inv, -FP8_MAX), FP8_MAX).to(tl.float8e4nv)
-        b_lo = q_lo.to(tl.int8, bitcast=True).to(tl.int32) & 0xFF
-        b_hi = q_hi.to(tl.int8, bitcast=True).to(tl.int32) & 0xFF
+        # Saturation can turn NaN into a finite endpoint. Preserve NaN in the output.
+        b_lo = _fp8_bits(
+            q_lo, (y_lo.to(tl.int32, bitcast=True) & 0x7FFFFFFF) <= 0x7F800000
+        )
+        b_hi = _fp8_bits(
+            q_hi, (y_hi.to(tl.int32, bitcast=True) & 0x7FFFFFFF) <= 0x7F800000
+        )
         tl.store(out_ptr + offs, ((b_hi << 8) | b_lo).to(tl.int16))
     else:
         tl.store(out_ptr + offs, _pack(y_lo, y_hi))

@@ -25,20 +25,25 @@ Arguments (script; pytest runs every case of CASES):
 import argparse
 import multiprocessing as mp
 import os
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+
+# Direct script runs need the checkout root to import test utilities.
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[3]))
 
 from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import (
     add_multigpu_args,
-    ensure_spawn_method,
-    ranks_differ,
     resolve_multigpu_args,
 )
+from op_tests.triton_tests.utils.comms import ranks_differ
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
 # Row counts: one-shot is <= 4 rows by default. The second list has odd counts
@@ -54,7 +59,7 @@ SKIP = arch_info.get_arch() != "gfx950"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
 
 
-def _worker(rank, world, init_method, rows_list, offset):
+def _worker(rank, world, init_method, rows_idx, offset):
     from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
 
     torch.cuda.set_device(rank + offset)
@@ -63,9 +68,15 @@ def _worker(rank, world, init_method, rows_list, offset):
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
+        rows_list = ROW_LISTS[rows_idx]
+        # The second TP2 case must still give exact results when FP8 is requested.
         op = TlLamport2RMSNorm(
-            rank, world, H, max(rows_list)
-        )  # device: the current one
+            rank,
+            world,
+            H,
+            max(rows_list),
+            fp8_all_gather=(world == 2 and rows_idx == 1),
+        )
         op.register(dist.group.WORLD)
         w = (
             torch.rand(
@@ -186,12 +197,11 @@ def _worker(rank, world, init_method, rows_list, offset):
         dist.destroy_process_group()
 
 
-def _run(world, rows_list, offset):
-    ensure_spawn_method()
+def _run(world, rows_idx, offset):
     init_method = get_distributed_init_method(get_ip(), get_open_port())
-    with mp.Pool(processes=world) as pool:
+    with mp.get_context("spawn").Pool(processes=world) as pool:
         results = [
-            pool.apply_async(_worker, (r, world, init_method, rows_list, offset))
+            pool.apply_async(_worker, (r, world, init_method, rows_idx, offset))
             for r in range(world)
         ]
         return [f for r in results for f in r.get(timeout=1800)]
@@ -201,7 +211,7 @@ def _run(world, rows_list, offset):
 def test_all_reduce_add_rmsnorm(world, rows_idx, offset):
     if torch.cuda.device_count() < world + offset:
         pytest.skip(f"needs {world + offset} GPUs")
-    failures = _run(world, ROW_LISTS[rows_idx], offset)
+    failures = _run(world, rows_idx, offset)
     assert not failures, "\n".join(failures[:20])
 
 
