@@ -35,6 +35,8 @@ def fwd(
     softcap: float,
     return_softmax: bool,
     gen_: torch.Tensor | None = None,
+    softmax_lse: torch.Tensor | None = None,
+    sd_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
 
     # Reject FP8 tensors (FA2 AMD path does not support FP8)
@@ -99,75 +101,61 @@ def fwd(
     nheads_k = k.shape[2]
     assert (nheads_q % nheads_k) == 0
 
-    # Create output tensors based on shape expectations
-    if SHAPE_EXPECTATIONS == "rounded":
+    # The caller can pass softmax_lse and sd_mask. Otherwise make them in FA2's shapes.
+    rounded = SHAPE_EXPECTATIONS == "rounded"
+    seqlen_q_out = round_multiple(max_seqlen_q, 128) if rounded else max_seqlen_q
+    seqlen_k_out = round_multiple(max_seqlen_k, 128) if rounded else max_seqlen_k
+    if softmax_lse is None:
         softmax_lse = torch.zeros(
-            (batch, nheads_q, round_multiple(max_seqlen_q, 128)),
-            device=q.device,
-            dtype=torch.float32,
+            (batch, nheads_q, seqlen_q_out), device=q.device, dtype=torch.float32
         )
-        if dropout_p > 0.0 or return_softmax:
-            sd_mask = torch.zeros(
-                (
-                    batch,
-                    nheads_q,
-                    round_multiple(max_seqlen_q, 128),
-                    round_multiple(max_seqlen_k, 128),
-                ),
-                device=q.device,
-                dtype=torch.float32,
-            )
-        else:
-            sd_mask = None
+    if not return_softmax:
+        sd_mask = None
+    elif sd_mask is None:
+        sd_mask = torch.zeros(
+            (batch, nheads_q, seqlen_q_out, seqlen_k_out),
+            device=q.device,
+            dtype=q.dtype,
+        )
     else:
-        softmax_lse = torch.zeros(
-            (batch, nheads_q, max_seqlen_q),
-            device=q.device,
-            dtype=torch.float32,
-        )
-        if dropout_p > 0.0 or return_softmax:
-            sd_mask = torch.zeros(
-                (batch, nheads_q, max_seqlen_q, max_seqlen_k),
-                device=q.device,
-                dtype=torch.float32,
-            )
-        else:
-            sd_mask = None
+        # The kernel writes only the allowed positions.
+        sd_mask.zero_()
 
     # call implementation
     if DEBUG:
         print("Using Triton implementation")
-    attention_forward_prefill_triton_impl(
-        q,
-        k,
-        v,
-        out,
-        softmax_lse,
-        sd_mask,
-        softmax_scale,
-        alibi_slopes,
-        causal,
-        window_size_left,
-        window_size_right,
-        None,
-        layout,
-        None,
-        None,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p,
-        philox_seed,
-        philox_offset,
-        return_softmax,
-        USE_EXP2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    with torch.cuda.device(q.get_device()):
+        attention_forward_prefill_triton_impl(
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            sd_mask,
+            softmax_scale,
+            alibi_slopes,
+            causal,
+            window_size_left,
+            window_size_right,
+            None,
+            layout,
+            None,
+            None,
+            max_seqlen_q,
+            max_seqlen_k,
+            dropout_p,
+            philox_seed,
+            philox_offset,
+            return_softmax,
+            USE_EXP2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
     if DEBUG:
         print("flash_attn_triton_amd.py::fwd outputs")
@@ -298,33 +286,34 @@ def bwd(
             raise ValueError("Alibi can be (nheads,) or (batch_size, nheads).")
 
     # call implementation
-    attention_backward_triton_impl(
-        do=dout,
-        q=q,
-        k=k,
-        v=v,
-        o=out,
-        softmax_lse=softmax_lse,
-        dq=dq,
-        dk=dk,
-        dv=dv,
-        delta=delta,
-        sm_scale=softmax_scale,
-        alibi_slopes=alibi_slopes,
-        causal=causal,
-        layout="bshd",
-        cu_seqlens_q=None,
-        cu_seqlens_k=None,
-        max_seqlen_q=seqlen_q,
-        max_seqlen_k=k.shape[1],
-        seqused_q=None,
-        seqused_k=None,
-        dropout_p=dropout_p,
-        rng_state=rng_state,
-        use_exp2=USE_EXP2,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-    )
+    with torch.cuda.device(q.get_device()):
+        attention_backward_triton_impl(
+            do=dout,
+            q=q,
+            k=k,
+            v=v,
+            o=out,
+            softmax_lse=softmax_lse,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            delta=delta,
+            sm_scale=softmax_scale,
+            alibi_slopes=alibi_slopes,
+            causal=causal,
+            layout="bshd",
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            max_seqlen_q=seqlen_q,
+            max_seqlen_k=k.shape[1],
+            seqused_q=None,
+            seqused_k=None,
+            dropout_p=dropout_p,
+            rng_state=rng_state,
+            use_exp2=USE_EXP2,
+            window_size_left=window_size_left,
+            window_size_right=window_size_right,
+        )
 
     if DEBUG:
         print("flash_attn_triton_amd.py::bwd outputs")
@@ -369,6 +358,8 @@ def varlen_fwd(
     return_softmax: bool,
     gen_: torch.Tensor | None = None,
     num_splits: int = 0,
+    softmax_lse: torch.Tensor | None = None,
+    sd_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
 
     if str(q.dtype).startswith("torch.float8"):
@@ -421,31 +412,29 @@ def varlen_fwd(
     batch = len(cu_seqlens_q) - 1
     total_q, nheads_q, _ = q.shape
 
-    # Create softmax_lse tensor - varlen always uses exact shape (Hq, Total_Q)
-    softmax_lse = torch.zeros((nheads_q, total_q), device=q.device, dtype=torch.float32)
-
-    # Create sd_mask tensor if needed
-    if return_softmax:
-        # sd_mask: (B, Hq, Sq, Sk) - shape based on expectations
-        if SHAPE_EXPECTATIONS == "rounded":
-            sd_mask = torch.zeros(
-                (
-                    batch,
-                    nheads_q,
-                    round_multiple(max_seqlen_q, 128),
-                    round_multiple(max_seqlen_k, 128),
-                ),
-                device=q.device,
-                dtype=q.dtype,
-            )
-        else:
-            sd_mask = torch.zeros(
-                (batch, nheads_q, max_seqlen_q, max_seqlen_k),
-                device=q.device,
-                dtype=q.dtype,
-            )
-    else:
+    # The caller can pass softmax_lse and sd_mask. Otherwise make them in FA2's shapes:
+    # softmax_lse is always the exact (Hq, total_q), sd_mask (B, Hq, Sq, Sk) can be rounded.
+    if softmax_lse is None:
+        softmax_lse = torch.zeros(
+            (nheads_q, total_q), device=q.device, dtype=torch.float32
+        )
+    rounded = SHAPE_EXPECTATIONS == "rounded"
+    if not return_softmax:
         sd_mask = None
+    elif sd_mask is None:
+        sd_mask = torch.zeros(
+            (
+                batch,
+                nheads_q,
+                round_multiple(max_seqlen_q, 128) if rounded else max_seqlen_q,
+                round_multiple(max_seqlen_k, 128) if rounded else max_seqlen_k,
+            ),
+            device=q.device,
+            dtype=q.dtype,
+        )
+    else:
+        # The kernel writes only the allowed positions.
+        sd_mask.zero_()
 
     if alibi_slopes is not None:
         if alibi_slopes.dim() == 1:
@@ -471,33 +460,34 @@ def varlen_fwd(
     # call implementation
     if DEBUG:
         print("Using Triton implementation")
-    attention_forward_prefill_triton_impl(
-        q,
-        k,
-        v,
-        out,
-        softmax_lse,
-        sd_mask,
-        softmax_scale,
-        alibi_slopes,
-        causal,
-        window_size_left,
-        window_size_right,
-        None,
-        layout,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p,
-        philox_seed,
-        philox_offset,
-        return_softmax,
-        USE_EXP2,
-        None,
-        None,
-        None,
-    )
+    with torch.cuda.device(q.get_device()):
+        attention_forward_prefill_triton_impl(
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            sd_mask,
+            softmax_scale,
+            alibi_slopes,
+            causal,
+            window_size_left,
+            window_size_right,
+            None,
+            layout,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            dropout_p,
+            philox_seed,
+            philox_offset,
+            return_softmax,
+            USE_EXP2,
+            None,
+            None,
+            None,
+        )
 
     if DEBUG:
         print("varlen_fwd outputs")
@@ -637,33 +627,34 @@ def varlen_bwd(
             raise ValueError("Alibi can be (nheads,) or (batch_size, nheads).")
 
     # call implementation
-    attention_backward_triton_impl(
-        do=dout,
-        q=q,
-        k=k,
-        v=v,
-        o=out,
-        softmax_lse=softmax_lse,
-        dq=dq,
-        dk=dk,
-        dv=dv,
-        delta=delta,
-        sm_scale=softmax_scale,
-        alibi_slopes=alibi_slopes,
-        causal=causal,
-        layout="thd",
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        seqused_q=None,
-        seqused_k=None,
-        dropout_p=dropout_p,
-        rng_state=rng_state,
-        use_exp2=USE_EXP2,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-    )
+    with torch.cuda.device(q.get_device()):
+        attention_backward_triton_impl(
+            do=dout,
+            q=q,
+            k=k,
+            v=v,
+            o=out,
+            softmax_lse=softmax_lse,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            delta=delta,
+            sm_scale=softmax_scale,
+            alibi_slopes=alibi_slopes,
+            causal=causal,
+            layout="thd",
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            seqused_q=None,
+            seqused_k=None,
+            dropout_p=dropout_p,
+            rng_state=rng_state,
+            use_exp2=USE_EXP2,
+            window_size_left=window_size_left,
+            window_size_right=window_size_right,
+        )
 
     if DEBUG:
         print("varlen_bwd outputs")
@@ -785,30 +776,31 @@ def fwd_kvcache(
     # launch kernel
     if DEBUG:
         print("Using Triton implementation")
-    attention_forward_decode_triton_impl(
-        q,
-        k_cache,
-        v_cache,
-        k_new,
-        v_new,
-        out,
-        softmax_lse,
-        softmax_scale,
-        causal,
-        window_left,
-        window_right,
-        alibi_slopes,
-        layout,
-        cache_seqlens_tensor,
-        cache_batch_idx,
-        block_table,
-        None,
-        None,
-        None,
-        rotary_cos=rotary_cos,
-        rotary_sin=rotary_sin,
-        rotary_interleaved=rotary_interleaved,
-    )
+    with torch.cuda.device(q.get_device()):
+        attention_forward_decode_triton_impl(
+            q,
+            k_cache,
+            v_cache,
+            k_new,
+            v_new,
+            out,
+            softmax_lse,
+            softmax_scale,
+            causal,
+            window_left,
+            window_right,
+            alibi_slopes,
+            layout,
+            cache_seqlens_tensor,
+            cache_batch_idx,
+            block_table,
+            None,
+            None,
+            None,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            rotary_interleaved=rotary_interleaved,
+        )
 
     if DEBUG:
         print("out:", out, out.shape)
