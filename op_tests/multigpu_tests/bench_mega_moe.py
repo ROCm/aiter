@@ -1,6 +1,33 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Multi-layer EP MoE end-to-end perf + accuracy on the mori v2 cco/FlyDSL op-layer.
+"""MegaMoE benchmarks: gfx1250 MegaMoEGfx1250 (default) and gfx950 MegaMoEV2 (--mode).
+
+``--mode gfx1250`` (the default, below) is the multi-layer EP MoE end-to-end
+perf + accuracy on the mori v2 cco/FlyDSL op-layer. The gfx950 modes run
+MegaMoEV2 on its fused routes, an instance of a network of
+test_mega_moe_v2.NETWORKS (``--network``) at ``--mtpr``, each call with
+``forward(max_tokens=)``; ``--mode mori --help`` / ``--mode capture --help``
+list their flags:
+
+  * ``--mode mori``: ATOM's online Mori EP (dispatch in MANUAL mode with the
+    phase's launch geometry, fused_moe, combine) against MegaMoEV2, A8W4, at
+    each ``--tokens`` size (by default one on the small-input and one on the
+    large-input route) on synthetic ``--route`` routing: graph-replay time of
+    one call and MegaMoEV2's relL2 against Mori's output.
+  * ``--mode capture``: MegaMoEV2 at decode points (requests per rank) on
+    routing captured from a server, against an emulation of its activation
+    quantization and the fp32 reference; ``--baseline`` gates the emulation
+    error on a previous run's. The capture is a directory of part*.pt files,
+    each a list of per-MoE-call records {"layer", "rows", "hidden",
+    "topk_ids", "topk_w"}.
+
+    torchrun --nproc-per-node 8 bench_mega_moe.py --mode mori --phase auto
+    torchrun --nproc-per-node 8 bench_mega_moe.py --mode mori --tokens 512 \
+        --route rank-mixed-skew
+    torchrun --nproc-per-node 4 bench_mega_moe.py --mode capture --network m31 \
+        --capture DIR --act silu --out base.json
+    torchrun --nproc-per-node 4 bench_mega_moe.py --mode capture --network m31 \
+        --capture DIR --baseline base.json --out oai.json
 
 N (default 61, DeepSeek-V4-Pro) MoE layers are chained, each one a
 ``MegaMoEGfx1250`` forward plus residual. Two switches pick its path:
@@ -75,9 +102,11 @@ generated weights, never drawn independently.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
+import random
 import sys
 import tempfile
 import time
@@ -109,10 +138,12 @@ except Exception:  # noqa: BLE001 # pragma: no cover
 # AITER_FORCE_A8W4 picks the ACTIVATION dtype of the grouped kernel: 0 -> fp4
 # (a4w4), 1 -> fp8 (a8w4). The weights are mxfp4 either way; -q only decides how
 # they are laid out. main() sets this from -q; the default below is the fallback.
-os.environ.setdefault("ENABLE_CK", "0")
-os.environ.setdefault("AITER_FORCE_A8W4", "0")
-os.environ.setdefault("AITER_USE_GROUPED_GEMM", "1")
-os.environ.setdefault("AITER_BF16_FP8_MOE_BOUND", "0")
+# The gfx950 modes run aiter's own defaults (the Mori baseline is ATOM's fused_moe).
+if get_gfx() == "gfx1250":
+    os.environ.setdefault("ENABLE_CK", "0")
+    os.environ.setdefault("AITER_FORCE_A8W4", "0")
+    os.environ.setdefault("AITER_USE_GROUPED_GEMM", "1")
+    os.environ.setdefault("AITER_BF16_FP8_MOE_BOUND", "0")
 
 os.environ.setdefault("FLYDSL_GPU_ARCH", get_gfx())
 
@@ -1196,8 +1227,8 @@ def _take_profiling_pass_results():
 
 
 # Driver
-def main():
-    args = _parse_args()
+def main(argv=None):
+    args = _parse_args(argv)
     # HIP reads its debug flags once, when the runtime starts, and importing
     # aiter has already started it -- so the graph path only changes in a fresh
     # interpreter. Only a stage1_fused graph has the parallel branch that gets
@@ -1600,7 +1631,7 @@ def main():
         raise AssertionError("MegaMoE accuracy check failed -- " + "; ".join(failures))
 
 
-def _parse_args():
+def _parse_args(argv=None):
     # Imported here, not at module scope: pulling in the mega package before
     # FLYDSL_GPU_ARCH is set below would hand flydsl the wrong arch.
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import read_dispatch_wire_env
@@ -1739,7 +1770,7 @@ def _parse_args():
         "combine (stage2_fused=false) has no mxfp8 and runs those rows on bf16. "
         "Falls back to $COMBINE_QUANT.",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "
@@ -1749,5 +1780,417 @@ def _parse_args():
     return args
 
 
+# gfx950: MegaMoEV2 (aiter.ops.flydsl.kernels.mega_moe) on its fused routes. The helpers of
+# test_mega_moe_v2.py (its networks, weights, fp32 reference and graph-replay timing) are shared.
+
+# (network, ranks) -> its recorded decode points (requests per rank), which join the uniform
+# points of --mode capture.
+_DECODE_POINTS = {
+    # MiniMax-M3.1 EP4: the c140 / c150 decode points (mean and p90 batch over 4 DP ranks under
+    # least-requests routing).
+    ("m31", 4): {
+        "c140_mean": [13, 13, 12, 12],
+        "c150_mean": [13, 13, 13, 13],
+        "c150_p90": [18, 17, 17, 17],
+        "c140_p90": [19, 18, 18, 18],
+    },
+}
+_V2_ROUTES = ("uniform", "hot-rank0", "rank-balanced-hot", "rank-mixed-skew")
+
+
+def make_inputs(tokens, rank, world, model_dim, experts, topk, route, hot_bias, device):
+    """Activations and routes of one rank: ``route`` picks the generator (hot-rank0, rank-balanced-hot,
+    rank-mixed-skew; any other: uniform top-k), ``hot_bias`` its skew.
+    """
+    local_experts = experts // world
+    generator = torch.Generator(device=device).manual_seed(1234 + rank)
+    x = torch.randn(
+        (tokens, model_dim), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    scores = torch.randn(
+        (tokens, experts), dtype=torch.float32, device=device, generator=generator
+    )
+    if route == "hot-rank0":
+        scores[:, :local_experts] += hot_bias
+    values, ids = torch.topk(scores, topk, dim=-1)
+    if route in ("rank-balanced-hot", "rank-mixed-skew"):
+        destination_scores = torch.rand(
+            (tokens, world), device=device, generator=generator
+        )
+        destination = torch.topk(destination_scores, topk, dim=-1).indices
+        if route == "rank-mixed-skew":
+            hot = destination < world // 2
+        else:
+            hot = (
+                torch.rand((tokens, topk), device=device, generator=generator)
+                < hot_bias
+            )
+        cold_expert = torch.randint(
+            1, local_experts, (tokens, topk), device=device, generator=generator
+        )
+        ids = destination * local_experts + torch.where(hot, 0, cold_expert)
+        values = torch.randn(
+            (tokens, topk), dtype=torch.float32, device=device, generator=generator
+        )
+    return (
+        x.contiguous(),
+        values.softmax(dim=-1).contiguous(),
+        ids.to(torch.int32).contiguous(),
+    )
+
+
+def online_mori_launch_config(phase):
+    """(blocks, warps per block) of ATOM MoriPrepareAndFinalize._get_dispatch_config()."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    if phase == "prefill":
+        return min(128, get_cu_num()), 16
+    return min(64, get_cu_num()), 4
+
+
+def _v2_instance(T, args, net, rank, world, device):
+    """This rank's MegaMoEV2 of ``net`` (random MXFP4 weights: the op streams them, its time does not
+    depend on their values), its kernel weights and its fp32 reference weights."""
+    from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
+
+    w1, w1s, w2, w2s, *ref_w = T._quantize_weights(
+        net["model_dim"], net["inter_dim"], net["experts"] // world, rank, 0, device
+    )
+    moe = MegaMoEV2(
+        rank=rank,
+        world_size=world,
+        quant=args.quant,
+        w1=w1,
+        w1_scale=w1s,
+        w2=w2,
+        w2_scale=w2s,
+        max_tok_per_rank=args.mtpr,
+        combine_wire=args.combine_wire,
+        **net,
+    )
+    return moe, (w1, w1s, w2, w2s), ref_w
+
+
+def _mori_vs_v2(T, args, net, rank, world, device):
+    """--mode mori: ATOM's online Mori EP (dispatch, fused_moe, combine) against MegaMoEV2 on the
+    route forward(max_tokens=) picks, at each size."""
+    import mori
+
+    from aiter import QuantType
+    from aiter.fused_moe import fused_moe
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import ROUTE_SMALL_M
+
+    if net.get("act", "silu") != "silu":
+        raise ValueError(f"--mode mori compares SiLU networks, not {args.network}")
+    if args.quant != "a8w4" and not args.mega_only:
+        raise ValueError(
+            "--mode mori compares A8W4 (ATOM's MXFP8-activation fused_moe)"
+        )
+    # ATOM leaves Mori in MANUAL mode and passes the phase's launch geometry to every call, and
+    # takes the MXFP8-activation A8W4 fused_moe for every batch.
+    os.environ["MORI_EP_LAUNCH_CONFIG_MODE"] = "MANUAL"
+    os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
+    if args.rank_tokens:
+        sizes = [[int(v) for v in args.rank_tokens.split(",")]]
+        if len(sizes[0]) != world:
+            raise ValueError(f"--rank-tokens needs {world} comma-separated counts")
+    else:
+        sizes = [[int(v)] * world for v in args.tokens.split(",")]
+    moe, (w1, w1s, w2, w2s), _ = _v2_instance(T, args, net, rank, world, device)
+    epr = moe.epr
+    mori_op = None
+    if not args.mega_only:
+        mori_op = mori.ops.EpDispatchCombineOp(
+            mori.ops.EpDispatchCombineConfig(
+                data_type=torch.bfloat16,
+                rank=rank,
+                world_size=world,
+                hidden_dim=net["model_dim"],
+                scale_dim=0,
+                scale_type_size=torch.float32.itemsize,
+                max_token_type_size=torch.bfloat16.itemsize,
+                max_num_inp_token_per_rank=args.mtpr,
+                num_experts_per_rank=epr,
+                num_experts_per_token=net["topk"],
+                warp_num_per_block=16,
+                block_num=80,
+                rdma_block_num=0,
+                kernel_type=mori.ops.EpDispatchCombineKernelType.IntraNode,
+                gpu_per_node=world,
+            )
+        )
+    # ATOM's EP layout without a shared expert; the last entry is AITER's non-local-token sentinel.
+    expert_mask = torch.zeros(net["experts"] + 1, dtype=torch.int32, device=device)
+    expert_mask[rank * epr : (rank + 1) * epr] = 1
+    for counts in sizes:
+        tokens, max_tokens = counts[rank], max(counts)
+        if max_tokens > args.mtpr:
+            raise ValueError(f"{max_tokens} tokens a rank exceed --mtpr {args.mtpr}")
+        x, wts, ids = make_inputs(
+            tokens,
+            rank,
+            world,
+            net["model_dim"],
+            net["experts"],
+            net["topk"],
+            args.route,
+            args.hot_bias,
+            device,
+        )
+        route = moe._route(tokens, max_tokens)[0]
+        phase = args.phase
+        if phase == "auto":
+            phase = "decode" if route == ROUTE_SMALL_M else "prefill"
+        blocks, warps = online_mori_launch_config(phase)
+        # ATOM trims the receive buffer of a uniform decode graph only: Mori sends a token once per
+        # destination rank, so the static bound is graph_bs x DP without a top-k factor.
+        trim = (
+            max_tokens * world if phase == "decode" and len(set(counts)) == 1 else None
+        )
+
+        def mega(x=x, wts=wts, ids=ids, max_tokens=max_tokens):
+            return moe.forward(x, wts, ids, max_tokens=max_tokens)
+
+        def mori_call(
+            x=x, wts=wts, ids=ids, tokens=tokens, blocks=blocks, warps=warps, trim=trim
+        ):
+            rows, recv_wts, _, recv_ids, recv_tokens = mori_op.dispatch(
+                x, wts, None, ids, block_num=blocks, warp_per_block=warps
+            )
+            if trim is not None:
+                rows, recv_wts, recv_ids = rows[:trim], recv_wts[:trim], recv_ids[:trim]
+            out = fused_moe(
+                rows,
+                w1,
+                w2,
+                recv_wts,
+                recv_ids,
+                expert_mask,
+                quant_type=QuantType.per_1x32,
+                num_local_tokens=recv_tokens,
+                w1_scale=w1s,
+                w2_scale=w2s,
+                a1_scale=None,
+                dtype=torch.bfloat16,
+                swiglu_limit=net["swiglu_limit"],
+                gate_mode=GateMode.INTERLEAVE.value,
+            )
+            return mori_op.combine(
+                out, None, ids, block_num=blocks, warp_per_block=warps
+            )[0][:tokens]
+
+        out = mega()[:tokens].clone()
+        T._barrier()
+        mega_us = T._time_replays(mega, args.calls, args.trials, device)
+        mori_us = rel = float("nan")
+        if mori_op is not None:
+            rel = T._rel_l2(out, mori_call().clone())
+            T._barrier()
+            mori_us = T._time_replays(mori_call, args.calls, args.trials, device)
+        if rank == 0:
+            print(
+                f"[MORI-VS-V2] {args.network} {args.route} tokens={counts} route={route} "
+                f"phase={phase} mori_us={mori_us:.1f} mega_us={mega_us:.1f} "
+                f"speedup={mori_us / mega_us:.2f}x relL2_vs_mori={rel:.4f}",
+                flush=True,
+            )
+
+
+def load_requests(capture, layer, topk, rows_per_request):
+    """The requests of ``layer`` in a capture directory: (hidden, topk weights, topk ids) of
+    ``rows_per_request`` rows each."""
+    reqs = []
+    for path in sorted(glob.glob(f"{capture}/part*.pt")):
+        for rec in torch.load(path):
+            if rec["layer"] != layer or "hidden" not in rec or "topk_ids" not in rec:
+                continue
+            h = rec["hidden"]
+            w = rec["topk_w"][:, :topk]
+            i = rec["topk_ids"][:, :topk]
+            for s in range(0, rec["rows"] - rows_per_request + 1, rows_per_request):
+                e = s + rows_per_request
+                reqs.append((h[s:e], w[s:e], i[s:e]))
+    if not reqs:
+        raise ValueError(f"no captured requests of layer {layer} in {capture}")
+    return reqs
+
+
+def point_inputs(reqs, counts, rank, seed, device):
+    """This rank's requests of a point: a seeded shuffle, split by rank, no request shared."""
+    order = list(range(len(reqs)))
+    random.Random(seed).shuffle(order)
+    need = sum(counts)
+    # shortcut: a capture smaller than the point reuses requests; capture more to avoid it.
+    order = (order * (need // len(order) + 1))[:need]
+    start = sum(counts[:rank])
+    mine = [reqs[j] for j in order[start : start + counts[rank]]]
+    x = torch.cat([m[0] for m in mine]).to(device).contiguous()
+    w = torch.cat([m[1] for m in mine]).to(device).float().contiguous()
+    ids = torch.cat([m[2] for m in mine]).to(device).to(torch.int32).contiguous()
+    return x, w, ids
+
+
+def _captured_routing(T, args, net, rank, world, device):
+    """--mode capture: MegaMoEV2 at decode points on captured routing, as ATOM builds the instance.
+
+    Each point gives the decode requests per rank (--rows-per-request rows each: 8 DSpark verify
+    rows). Every rank takes distinct captured requests of the layer (MoE input hidden states, topk
+    ids and weights as the server routed them), so the cross-rank routing is real. Per point: the
+    graph-replay time of one call (median of --trials replays of a --calls-call graph, max over
+    ranks), the relL2 against an emulation of the op's own activation quantization (MXFP8 input and
+    GEMM1 output; a4w4: MXFP4 input and an MXFP8 GEMM1 output), the relL2 against the fp32 reference
+    and the rows each rank receives. With --baseline, a point whose emulation error exceeds the
+    baseline run's largest one fails the run.
+    """
+    points = {f"u{n}": [n] * world for n in (4, 8, 12, 16, 24, 32, 40)}
+    points.update(_DECODE_POINTS.get((args.network, world), {}))
+    if args.points:
+        points = json.loads(args.points)
+    if any(len(c) != world for c in points.values()):
+        raise ValueError(f"every point needs {world} request counts, one a rank")
+    emul_limit = None
+    if args.baseline:
+        with open(args.baseline) as f:
+            emul_limit = max(r["relL2_vs_emul"] for r in json.load(f)["results"])
+    moe, _, ref_w = _v2_instance(T, args, net, rank, world, device)
+    results = []
+    for layer in (int(v) for v in args.layers.split(",")):
+        reqs = load_requests(args.capture, layer, net["topk"], args.rows_per_request)
+        for name, counts in points.items():
+            x, w, ids = point_inputs(reqs, counts, rank, args.seed, device)
+            max_tokens = max(counts) * args.rows_per_request
+
+            def fn(x=x, w=w, ids=ids, max_tokens=max_tokens):
+                return moe.forward(x, w, ids, max_tokens=max_tokens)
+
+            out = fn()[: x.shape[0]].clone()
+            T._barrier()
+            route = moe._route(x.shape[0], max_tokens)[0]
+            quantize = (moe._a_dtype, "fp8")
+            rel = T._rel_l2(out, T._moe_reference(moe, x, w, ids, ref_w))
+            emul = T._rel_l2(out, T._moe_reference(moe, x, w, ids, ref_w, quantize))
+            us = T._time_replays(fn, args.calls, args.trials, device)
+            recv = torch.bincount((ids.long() // moe.epr).flatten(), minlength=world)
+            dist.all_reduce(recv)
+            results.append(
+                {
+                    "layer": layer,
+                    "point": name,
+                    "route": route,
+                    "requests_per_rank": counts,
+                    "max_tokens": max_tokens,
+                    "us": round(us, 1),
+                    "relL2_vs_emul": round(emul, 6),
+                    "relL2_vs_fp32": round(rel, 6),
+                    "recv_rows_per_rank": recv.tolist(),
+                }
+            )
+            if rank == 0:
+                print(
+                    f"[CAPTURE] {args.network} {args.quant} act={moe.act} layer={layer} "
+                    f"{name:<10} rows={max_tokens:>3} us={us:7.1f} emul={emul:.5f} "
+                    f"relL2={rel:.4f}",
+                    flush=True,
+                )
+    if rank == 0:
+        with open(args.out, "w") as f:
+            json.dump({"args": vars(args), "results": results}, f, indent=1)
+    worse = [
+        f"layer {r['layer']} {r['point']}"
+        for r in results
+        if emul_limit is not None and r["relL2_vs_emul"] > emul_limit
+    ]
+    return (
+        f"relL2_vs_emul above the baseline's {emul_limit} at {', '.join(worse)}"
+        if worse
+        else None
+    )
+
+
+def v2_main(mode, argv):
+    """--mode mori / capture: MegaMoEV2 on gfx950 (torchrun, one process a rank)."""
+    p = argparse.ArgumentParser(
+        prog=f"bench_mega_moe.py --mode {mode}",
+        description=(_mori_vs_v2 if mode == "mori" else _captured_routing).__doc__,
+    )
+    p.add_argument("--network", default="v4_pro" if mode == "mori" else "m31")
+    p.add_argument("--quant", choices=("a8w4", "a4w4"), default="a8w4")
+    p.add_argument(
+        "--mtpr",
+        type=int,
+        default=8192 if mode == "mori" else 512,
+        help="MegaMoEV2(max_tok_per_rank=)",
+    )
+    p.add_argument(
+        "--combine-wire",
+        choices=("auto", "bf16"),
+        default="auto",
+        help="MegaMoEV2(combine_wire=...)",
+    )
+    p.add_argument("--calls", type=int, default=50, help="calls a timed graph")
+    p.add_argument("--trials", type=int, default=15, help="timed graph replays")
+    p.add_argument("--seed", type=int, default=0)
+    if mode == "mori":
+        p.add_argument(
+            "--tokens",
+            default="128,4096",
+            help="tokens a rank, one size each (default: a small- and a large-input route)",
+        )
+        p.add_argument(
+            "--rank-tokens", default="", help="one size of a count per rank instead"
+        )
+        p.add_argument(
+            "--phase",
+            choices=("auto", "decode", "prefill"),
+            default="auto",
+            help="Mori's online phase: its launch geometry and decode buffer trim; auto: "
+            "decode on the small-input route, else prefill",
+        )
+        p.add_argument("--route", choices=_V2_ROUTES, default="uniform")
+        p.add_argument("--hot-bias", type=float, default=0.6)
+        p.add_argument("--mega-only", action="store_true", help="time MegaMoEV2 alone")
+    else:
+        p.add_argument(
+            "--capture", required=True, help="directory of part*.pt captures"
+        )
+        p.add_argument(
+            "--act",
+            choices=("silu", "swigluoai"),
+            help="MegaMoEV2(act=); default: the network's",
+        )
+        p.add_argument("--layers", default="3,20,40,59")
+        p.add_argument("--points", default="", help="JSON {name: [requests per rank]}")
+        p.add_argument("--rows-per-request", type=int, default=8)
+        p.add_argument("--out", required=True, help="JSON results (rank 0)")
+        p.add_argument(
+            "--baseline", help="JSON of a baseline run: gate relL2_vs_emul on its max"
+        )
+    args = p.parse_args(argv)
+    os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "17179869184")
+    import test_mega_moe_v2 as T
+
+    net = dict(T.NETWORKS[args.network])
+    if getattr(args, "act", None):
+        net["act"] = args.act
+    rank, world, device = T._setup_dist()
+    failure = None
+    if mode == "mori":
+        _mori_vs_v2(T, args, net, rank, world, device)
+    else:
+        failure = _captured_routing(T, args, net, rank, world, device)
+    T._barrier()
+    T._cleanup()
+    if failure:
+        raise AssertionError(failure)
+
+
 if __name__ == "__main__":
-    main()
+    mode_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    mode_parser.add_argument(
+        "--mode", choices=("gfx1250", "mori", "capture"), default="gfx1250"
+    )
+    mode, argv = mode_parser.parse_known_args()
+    if mode.mode == "gfx1250":
+        main(argv)
+    else:
+        v2_main(mode.mode, argv)

@@ -141,13 +141,23 @@ def compile_preshuffle_gemm(
     enable_scheduler: bool = True,
     use_async_copy: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     lds_stage: int = 2,
     split_k: int = 1,
+    xtile_prefetch: int = 0,
+    xtile_tail: int = 0,
 ):
     """Compile preshuffle GEMM (fp8/int8/fp16/bf16).
     Signature: fn(C, out, semaphore, A, B, scale_a, scale_b, bias, M, N, stream).
     For split_k > 1, C is an fp32 partial workspace and the last arriving split
     performs the reduction and final conversion inside the same kernel launch.
+
+    xtile_prefetch > 0 (gfx950 FP8, async A copy, lds_stage=2, tile_k=128)
+    overlaps each K tile's A reads from LDS with the previous tile: before
+    the last ``xtile_tail`` MFMAs of a tile, the next tile's A DMA is waited
+    on and fenced, and the first ``xtile_prefetch`` 16-row blocks of its A
+    are read into a second A fragment, so the next tile's MFMAs start on
+    data already in VGPRs instead of waiting out an LDS read after the barrier.
     """
     if in_dtype not in ("fp8", "int8", "fp16", "bf16"):
         raise ValueError(f"in_dtype must be fp8/int8/fp16/bf16, got {in_dtype!r}")
@@ -229,6 +239,27 @@ def compile_preshuffle_gemm(
     num_b_loads = (tile_n * tile_k * elem_bytes) // total_threads // 16
     num_ds_load = (tile_m * tile_k * elem_bytes) // 64 // 16  # A LDS reads per wave
     num_gmem_loads = num_a_loads + num_b_loads
+
+    use_xtile_prefetch = xtile_prefetch > 0
+    if use_xtile_prefetch:
+        # One 128-deep scaled-MFMA K step per tile, A through the async DMA into
+        # two LDS stages: the pipeline fences the next stage mid-tile.
+        if not (use_mfma_scale_128 and k_iters in (1, 2)):
+            raise ValueError(
+                "xtile_prefetch needs gfx950 FP8 with tile_k 128 or 256, got "
+                f"in_dtype={in_dtype}, tile_k={tile_k}"
+            )
+        if not (use_async_copy and lds_stage == 2):
+            raise ValueError("xtile_prefetch needs use_async_copy and lds_stage=2")
+        if not (
+            xtile_prefetch <= m_repeat
+            and 0 < xtile_tail <= m_repeat * num_acc_n * k_iters
+        ):
+            raise ValueError(
+                f"xtile_prefetch={xtile_prefetch} must be at most tile_m/16="
+                f"{m_repeat} and xtile_tail={xtile_tail} in "
+                f"(0, {m_repeat * num_acc_n * k_iters}]"
+            )
     if is_8bit and is_gfx950:
         dsrd_preload, dvmem_preload = _get_preload(tile_m, tile_n, tile_k)
     else:
@@ -273,6 +304,7 @@ def compile_preshuffle_gemm(
                 tile_n=tile_n,
                 N=N,
                 xcd_swizzle=xcd_swizzle,
+                num_xcds=num_xcds,
             )
             bid_x, bid_y = Int32(_bx), Int32(_by)
 
@@ -381,6 +413,11 @@ def compile_preshuffle_gemm(
         ]
         frag_C = thr_mma.make_fragment_C(tC)
         frag_A_retile = thr_s2r.retile(frag_A)
+        if const_expr(use_xtile_prefetch):
+            # Two A fragments, alternating per K tile: one holds the tile being
+            # multiplied, the other receives the next tile's prefetched rows.
+            frag_A_x = [frag_A, thr_mma.make_fragment_A(sA_stages[0])]
+            frag_A_x_rt = [frag_A_retile, thr_s2r.retile(frag_A_x[1])]
         frag_B_retile_stages = [thr_g2r_B.retile(b) for b in frag_B_stages]
         out_cpol = CPOL_COHERENT if split_k > 1 else 0
         copy_op = fx.rocdl.BufferCopy32b if split_k > 1 else fx.rocdl.BufferCopy16b
@@ -620,6 +657,93 @@ def compile_preshuffle_gemm(
             if const_expr(do_next):
                 gpu.barrier()
 
+        # ── Cross-tile A prefetch pipeline (xtile_prefetch > 0) ───────────
+        def _flat1(t):
+            return fx.make_view(fx.get_iter(t), fx.coalesce(t.layout))
+
+        def _mma1(fa, cur_B, ki, mi, ni):
+            # One MFMA: K step ki of the (mi, ni) accumulator tile.
+            c = _flat1(frag_C[None, mi, ni])
+            fx.gemm(
+                tiled_mma, c, _flat1(fa[None, mi, ki]), _flat1(cur_B[None, ni, ki]), c
+            )
+
+        def pipeline_xtile(t, read_stage, next_k_val):
+            """K tile ``t`` from ``read_stage``; ``next_k_val`` None on the last."""
+            write_stage = read_stage ^ 1
+            fa, fa_rt = frag_A_x[t % 2], frag_A_x_rt[t % 2]
+            fn_rt = frag_A_x_rt[(t + 1) % 2]
+            cur_B = frag_B_stages[read_stage]
+            do_next = next_k_val is not None
+            if const_expr(do_next):
+                dma_a_to_lds(next_k_val, write_stage)
+                rocdl.sched_barrier(0)
+                fx.copy(
+                    buf_copy,
+                    pB_g[None, None, None, k_off + next_k_val],
+                    frag_B_retile_stages[write_stage],
+                )
+            # Rows of K step 0 the previous tile already prefetched are not
+            # read again.
+            start = xtile_prefetch if t > 0 else 0
+            reads = [
+                (ki, mi)
+                for ki in range_constexpr(k_iters)
+                for mi in range_constexpr(m_repeat)
+                if ki > 0 or mi >= start
+            ]
+            for ki, mi in reads:
+                fx.copy(
+                    uni_copy,
+                    pA_s2r_stages[read_stage][None, mi, ki],
+                    fa_rt[None, mi, ki],
+                )
+            order = [
+                (ki, mi, ni)
+                for ki in range_constexpr(k_iters)
+                for mi in range_constexpr(m_repeat)
+                for ni in range_constexpr(num_acc_n)
+            ]
+            split = len(order) - xtile_tail if do_next else len(order)
+            for ki, mi, ni in order[:split]:
+                _mma1(fa, cur_B, ki, mi, ni)
+            if const_expr(enable_scheduler):
+                # Spread this tile's remaining A reads and the next tile's B
+                # loads over the MFMAs ahead of the fence.
+                n_rd = len(reads) * 2
+                n_vm = num_b_loads if do_next else 0
+                rd_pre = min(2, n_rd)
+                if const_expr(rd_pre):
+                    rocdl.sched_dsrd(rd_pre)
+                rd_s = build_scheduler(n_rd - rd_pre, split)
+                vm_s = build_scheduler(n_vm, split)
+                for i in range_constexpr(split):
+                    rocdl.sched_mfma(1)
+                    if const_expr(rd_s[i]):
+                        rocdl.sched_dsrd(rd_s[i])
+                    if const_expr(vm_s[i]):
+                        rocdl.sched_vmem(vm_s[i])
+                rocdl.sched_barrier(0)
+            if const_expr(do_next):
+                # vmcnt(num_b_loads) drains the A DMA, issued before the B loads;
+                # the raw bitfield also waits lgkmcnt(0), so this wave's reads of
+                # read_stage are back before the barrier lets a DMA overwrite it.
+                rocdl.s_waitcnt(num_b_loads)
+                gpu.barrier()
+                for mi in range_constexpr(xtile_prefetch):
+                    fx.copy(
+                        uni_copy,
+                        pA_s2r_stages[write_stage][None, mi, 0],
+                        fn_rt[None, mi, 0],
+                    )
+                for ki, mi, ni in order[split:]:
+                    _mma1(fa, cur_B, ki, mi, ni)
+                if const_expr(enable_scheduler):
+                    # The next tile's prefix reads go out under the tail MFMAs.
+                    rocdl.sched_dsrd(xtile_prefetch * 2)
+                    rocdl.sched_mfma(len(order) - split)
+                    rocdl.sched_barrier(0)
+
         # ── Prologue ──────────────────────────────────────────────
         acc_zero = (
             fx.full(acc_size, 0, Int32)
@@ -669,6 +793,10 @@ def compile_preshuffle_gemm(
                 gpu.barrier()
                 results = yield [frag_C.load()]
             frag_C.store(results)
+        elif const_expr(use_xtile_prefetch):
+            # The last tile runs in the final MMA stage below.
+            for t in range_constexpr(num_tiles - 1):
+                pipeline_xtile(t, t % 2, fx.Int32(t + 1))
         elif const_expr(lds_stage == 2):
             # 2-tile/iter ping-pong: middle loop runs 2 tiles/iter
             is_odd_tiles = (num_tiles % 2) == 1
@@ -791,6 +919,8 @@ def compile_preshuffle_gemm(
         # Final MMA stage — overlaps the epilogue-operand loads when issued above.
         if const_expr(lds_stage == 1):
             mma_kloop(0, frag_B_stages[0])
+        elif const_expr(use_xtile_prefetch):
+            pipeline_xtile(num_tiles - 1, (num_tiles - 1) % 2, None)
         else:
             pipeline_2stage(read_stage=(num_tiles - 1) % 2, read_next=False)
 

@@ -29,6 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -39,6 +40,7 @@ from ..segments.ck_tile import (
     flydsl_mxfp4,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
 
@@ -143,6 +145,15 @@ def _fmoe_1stage(p) -> bool:
     return _fmoe_1stage_key(p) in fmoe_1stage_keys(p.arch)
 
 
+def _swiglu_other_clamp(p) -> bool:
+    """A Swiglu clamp other than the 7.0 CK, CK-Tile and ASM build in (a finite limit,
+    or none: inf)."""
+    return (
+        p.activation.kind == "swiglu"
+        and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
 def _inter_dim_128(p) -> bool:
     return p.shape.inter_dim % 128 == 0
 
@@ -199,6 +210,8 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "flydsl_clamps_by_default": flydsl_clamps_by_default,
+    "swiglu_other_clamp": _swiglu_other_clamp,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}
@@ -393,6 +406,8 @@ def _structures(texts) -> tuple:
 
 @dataclass(frozen=True)
 class Region:
+    """The part of an `Entry`'s class where `when` holds, and what serves it."""
+
     when: When
     prefer: tuple = ()  # structures (segment-name tuples), best first
     # Instead of `prefer`: what the legacy code runs here (not ported yet); the problems
@@ -411,6 +426,9 @@ class Region:
 
 @dataclass(frozen=True)
 class Entry:
+    """One class of problems (`match`), split into `Region`s. Not
+    `call_cache.Entry`, a cached decision."""
+
     name: str
     match: Match
     regions: tuple = ()
@@ -483,14 +501,20 @@ def best(problem, plans, table=None, tuned_row=False):
 
 
 def rankable(plans):
-    """The plans the ranking chooses among: whole-graph plans have reach "tuned"."""
-    return [plan for plan in plans if len(plan) > 1]
+    """The plans the ranking chooses among: a whole-graph plan only of a ranked
+    segment."""
+    return [plan for plan in plans if len(plan) > 1 or plan[0].reach == "ranked"]
 
 
 def _shape_free(segment) -> bool:
-    """Feasibility comes only from `Cap`s, which have no shape condition."""
+    """Feasibility comes only from `Cap`s, which have no shape condition, and none
+    requires a call fact."""
     cls = type(segment)
-    return cls.reject_reason is Segment.reject_reason and cls.accepts is Segment.accepts
+    return (
+        cls.reject_reason is Segment.reject_reason
+        and cls.accepts is Segment.accepts
+        and not any(cap.facts for cap in segment.capabilities)
+    )
 
 
 def _structure_errors(label, names, segments):
@@ -552,7 +576,8 @@ def check_table(table, segments) -> list:
                 if n in by_name and not _shape_free(by_name[n]):
                     errors.append(
                         f"{label}: the last structure is not always feasible: "
-                        f"{n} decides feasibility beyond its capabilities"
+                        f"{n} decides feasibility beyond its capabilities, or "
+                        "by call facts"
                     )
     return errors
 

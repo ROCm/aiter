@@ -33,6 +33,7 @@ NAME = "mega_moe_tp"
 
 # The fused tail's side inputs (`MegaMoeTP.forward`'s `tail`, in its order).
 TAIL = ("res_in", "res_out", "norm_w")
+# The side-input flag of the bf16 variant of the fused tail.
 TAIL_BF16 = "tail_bf16"
 
 
@@ -65,7 +66,7 @@ def run(call):
 
 # AITER_MOEV2=mega_moe_tp until its TP differential (big-M included) passes and it is
 # asked to graduate.
-PATH = paths.Path(NAME, claims, run, entry="mega_tp")
+PATH = paths.Path(NAME, claims, run, entry="mega_tp", tuned_tables=None)
 paths.register(PATH)
 
 
