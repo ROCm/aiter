@@ -21,6 +21,7 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
 from aiter.ops.flydsl.moe_common import GateMode
 
+from . import ep4
 from .arena import (
     _CCO_VMM_GRANULARITY,
     SymmetricArena,
@@ -269,7 +270,11 @@ class MegaMoEGfx1250:
                 if stage1_fused
                 else dispatch.regions(config, caps)
             )
-            layout = _ArenaLayout.merge(dispatch_regions, combine.regions(config, caps))
+            layout = _ArenaLayout.merge(
+                dispatch_regions,
+                combine.regions(config, caps),
+                ep4.regions(config, legacy=True),
+            )
             sizes.append(layout.total_bytes)
         if not sizes:
             raise ValueError(
@@ -391,6 +396,24 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             # The tile is fixed before the stage-1 verdict, which is per tile.
             disp.prepare_step(recv_token_bound)
+            # A prefetched plan owns one of the two staged slots. Consume
+            # it on the path that issued it; never carry it across a layer.
+            if (
+                ep.stream is not None
+                and not disp._plan_pending
+                and next_topk_ids is None
+                and next_recv_token_bound is None
+                and disp._step.recv_bound == self._config.max_recv
+                and not quant_bits
+                and bias1 is None
+                and bias2 is None
+                and a2_scale is None
+                and shared_add is None
+                and shared_ready is None
+            ):
+                return ep.stream(
+                    hidden_states, topk_ids, topk_weights, w1, w1_scale, w2, w2_scale
+                )
             s1f = disp.fusion.eligible(bias1, bias2)
             if s1f:
                 # No in-forward plan prefetch under S1F: without the dispatch
