@@ -30,7 +30,7 @@ small-input capacities, the large-input kernel at the capacities past them), and
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
     # DSpark draft layers and their prefill with EPLB redundant experts (EP4 R=64, EP2 R=32), Kimi-K2.6,
-    # MiniMax-M3.1 EP4 / EP8, Muse Spark and DeepSeek-R1 / V3)
+    # MiniMax-M3.1 EP4 / EP8, Muse Spark (also with expert replicas) and DeepSeek-R1 / V3)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -122,6 +122,10 @@ MUSE_SPARK_MODEL_DIM = 4096
 MUSE_SPARK_INTER_DIM = 4096
 MUSE_SPARK_QUANTS = ("a4w4",)
 MUSE_SPARK_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# (world_size, experts_per_rank) of the Muse Spark expert-replica layouts vLLM's prefill recipe runs: 4 replicas a rank
+# on EP8 and EP4, at the capacities of 16k and 32k batched tokens. Other R compile on first use.
+MUSE_SPARK_REPLICA_PROFILES = ((8, 36), (4, 68))
+MUSE_SPARK_REPLICA_MTPRS = (2048, 4096, 8192)
 # DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
@@ -227,6 +231,7 @@ def production_jobs(
     v41_flash_redundant_mtprs=V41_FLASH_REDUNDANT_MTPRS,
     m31_mtprs=M31_MTPRS,
     muse_spark_mtprs=MUSE_SPARK_MTPRS,
+    muse_spark_replica_mtprs=MUSE_SPARK_REPLICA_MTPRS,
 ):
     """Every geometry the service ships: V4-Pro (default shape), Kimi-K3,
     V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
@@ -234,7 +239,8 @@ def production_jobs(
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
     MiniMax-M3.1 EP4 / EP8 (``m31_mtprs``), DeepSeek-R1 / V3 and Muse Spark
-    (a4w4 in ``quants`` only, ``muse_spark_mtprs``). The V4.1-Flash target
+    (a4w4 in ``quants`` only, ``muse_spark_mtprs``; with expert replicas,
+    ``muse_spark_replica_mtprs``). The V4.1-Flash target
     layers' and the M3.1 A8W4 profiles pass ``shared_in`` (ATOM's
     ``attach_mega_shared_expert``); the draft layers and the other models keep
     their shared expert apart.
@@ -329,9 +335,15 @@ def production_jobs(
         inter_dim=R1_INTER_DIM,
         swiglu_limit=0.0,
     )
-    for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
+    for (muse_world_size, muse_experts_per_rank), muse_mtprs in (
+        *((profile, muse_spark_mtprs) for profile in MUSE_SPARK_PROFILES),
+        *(
+            (profile, muse_spark_replica_mtprs)
+            for profile in MUSE_SPARK_REPLICA_PROFILES
+        ),
+    ):
         jobs += default_jobs(
-            muse_spark_mtprs,
+            muse_mtprs,
             (muse_experts_per_rank,),
             quants=tuple(q for q in quants if q in MUSE_SPARK_QUANTS),
             world_size=muse_world_size,
@@ -542,6 +554,9 @@ def main():
             ),
             m31_mtprs=M31_MTPRS if default_mtprs else tuple(args.mtpr),
             muse_spark_mtprs=MUSE_SPARK_MTPRS if default_mtprs else tuple(args.mtpr),
+            muse_spark_replica_mtprs=(
+                MUSE_SPARK_REPLICA_MTPRS if default_mtprs else tuple(args.mtpr)
+            ),
         )
     else:
         jobs = default_jobs(

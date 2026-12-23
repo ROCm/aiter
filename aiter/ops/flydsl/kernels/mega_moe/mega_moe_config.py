@@ -88,6 +88,9 @@ MUSE_SPARK_EP4_LAYOUT = (
     MUSE_SPARK_MODEL_DIM,
     MUSE_SPARK_INTER_DIM,
 )
+# Expert replicas a rank the tuned EP8 / EP4 Muse Spark layouts take on top of its 32 / 64 experts: the copies are
+# more local experts, with the R=0 tune (fused_base_layout).
+MUSE_SPARK_REPLICAS_PER_RANK = tuple(range(9))
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -166,9 +169,15 @@ TUNED_LAYOUTS = frozenset(
     }
 )
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts whose A4W4 large-input configs alone are tuned
-# (_tune_muse_spark_large): EP8 / EP4 Muse Spark. Their other configs are the default ones.
+# (_tune_muse_spark_large): EP8 / EP4 Muse Spark, with MUSE_SPARK_REPLICAS_PER_RANK. Their other configs are the
+# default ones.
 A4W4_LARGE_M_TUNED_LAYOUTS = frozenset(
-    {MUSE_SPARK_FUSED_LAYOUT, MUSE_SPARK_EP4_FUSED_LAYOUT}
+    (world, *dims, experts + world * replicas, topk)
+    for world, *dims, experts, topk in (
+        MUSE_SPARK_FUSED_LAYOUT,
+        MUSE_SPARK_EP4_FUSED_LAYOUT,
+    )
+    for replicas in MUSE_SPARK_REPLICAS_PER_RANK
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
@@ -885,7 +894,8 @@ def fused_base_layout(
     """The layout whose fused tune a layout takes: the R=0 layout of a V4.1-Flash or EP8 V4-Pro layout with 384 + R
     experts (0 <= R <= 64; the replicas, or V4-Pro's fused shared expert, are more local experts), the EP8 Kimi-K2.6
     layout for EP8 / EP4 GLM-5.2 (top-8 SiLU without a clamp, 2048 intermediate columns, 32 / 64 experts a rank: one
-    GEMM1 expert wave as K2.6's 48), else the layout itself.
+    GEMM1 expert wave as K2.6's 48), the R=0 layout of an EP8 / EP4 Muse Spark one with R more experts a rank
+    (MUSE_SPARK_REPLICAS_PER_RANK), else the layout itself.
     """
     layout = (world_size, experts_per_rank, model_dim, inter_dim)
     base = v41_flash_base_layout(*layout)
@@ -899,6 +909,11 @@ def fused_base_layout(
         V4_INTER_DIM,
     ) and 0 <= world_size * experts_per_rank - 384 <= 64:
         return V4_PRO_EP8_LAYOUT
+    for muse in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
+        if (world_size, model_dim, inter_dim) == (muse[0], *muse[2:]) and (
+            experts_per_rank - muse[1] in MUSE_SPARK_REPLICAS_PER_RANK
+        ):
+            return muse
     return layout
 
 

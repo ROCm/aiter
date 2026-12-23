@@ -166,9 +166,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4),
         # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each),
         # M3.1 EP4 / EP8 (2 x 2 each), DeepSeek-R1 / V3 (3 MTPRs x 2 quants) and Muse Spark
-        # EP8 / EP4 (6 MTPRs each, a4w4); one job serves every rank.
+        # EP8 / EP4 (6 MTPRs each, 3 with 4 expert replicas a rank, a4w4); one job serves every rank.
         self.assertEqual(
-            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 2 * 4 + 3 * 2 + 2 * 6
+            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 2 * 4 + 3 * 2 + 2 * (6 + 3)
         )
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
@@ -452,14 +452,16 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
     def test_muse_spark_profile(self):
         """Muse Spark as vLLM builds its MoE layers: A4W4 with the zero-centered post-GEMM2
         RMSNorm on separated gate/up W1 (AITER's 16x16 shuffle of [gate; up]), at every
-        large-input capacity of EP8 and EP4, and MegaMoEV2 built with them. No other profile
-        takes the norm or separated W1.
+        large-input capacity of EP8 and EP4, and with 4 expert replicas a rank at those of 16k
+        and 32k batched tokens, and MegaMoEV2 built with them. No other profile takes the norm
+        or separated W1.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             LARGE_M_MTPRS,
             MUSE_SPARK_EP4_LAYOUT,
             MUSE_SPARK_EP8_LAYOUT,
+            fused_base_layout,
         )
 
         jobs = mega_moe.production_jobs()
@@ -470,12 +472,19 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 (job["world_size"], job["experts_per_rank"], job["mtpr"])
                 for job in muse
             ),
-            sorted((*layout[:2], mtpr) for layout in layouts for mtpr in LARGE_M_MTPRS),
+            sorted(
+                [(*layout[:2], mtpr) for layout in layouts for mtpr in LARGE_M_MTPRS]
+                + [
+                    (world, epr + 4, mtpr)
+                    for world, epr, *_ in layouts
+                    for mtpr in (2048, 4096, 8192)
+                ]
+            ),
         )
         self.assertEqual(len({job["kernel_name"] for job in muse}), len(muse))
         for job in muse:
             self.assertIn(
-                (
+                fused_base_layout(
                     job["world_size"],
                     job["experts_per_rank"],
                     job["model_dim"],
@@ -496,7 +505,13 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                     kwargs["experts"],
                     kwargs["max_tok_per_rank"],
                 ),
-                (True, True, "separated", 256, job["mtpr"]),
+                (
+                    True,
+                    True,
+                    "separated",
+                    job["world_size"] * job["experts_per_rank"],
+                    job["mtpr"],
+                ),
             )
         self.assertTrue(
             all(
