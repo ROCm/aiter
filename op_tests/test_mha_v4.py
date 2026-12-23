@@ -26,6 +26,7 @@ from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
     MHA_V4_BLOCK_SPARSE_MODES,
+    MHA_V4_SOL3_MODE,
     MHA_V4_SOL_MODE,
     MHA_V4_SPARSE_MODE,
     AttentionFormat,
@@ -1264,11 +1265,14 @@ def test_mha_v4_dispatchable_objects_bound_their_scale_gathers(arch):
             if int(row[header.index("mode")]) not in MHA_V4_BLOCK_SPARSE_MODES
         ]
     # Skipped explicitly: the gfx942 Sol-Attn objects read the block LUT with global loads, and
-    # their recipes carry only per-tensor scales, so they have no scale gather to bound. Drop
-    # this exclusion if gfx942 gains MX or per-row scales.
+    # the Sol^3 objects each pooled column's block_remaining byte, inside the rows the launcher
+    # requires. Their recipes carry only per-tensor scales, so they have no scale gather to
+    # bound. Drop this exclusion if gfx942 gains MX or per-row scales.
     if arch == "gfx942":
         rows = [
-            row for row in rows if int(row[header.index("mode")]) != MHA_V4_SOL_MODE
+            row
+            for row in rows
+            if int(row[header.index("mode")]) not in (MHA_V4_SOL_MODE, MHA_V4_SOL3_MODE)
         ]
     co_names = sorted({row[header.index("co_name")] for row in rows})
     assert co_names, f"no dispatchable fmha_v4 rows for {arch}"

@@ -160,6 +160,48 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
                      int64_t tilt_plane_stride                      = 0,
                      const std::optional<at::Tensor>& tilt_shift = std::nullopt);
 
+// Sol^3 (manifest mode 4). The Sol-Attn exact pass over the LUT's Full blocks, then a token pass
+// over each work item's individually selected keys (token_ids from token_start[w], token_count[w]
+// of them), then the pooled pass with every block's column weighted by block_remaining, its keys
+// not computed exactly. aiter.ops.triton.attention.sol3_route.sol3_prepare() builds all of them.
+// The LSE is the one softmax the three passes share, as in fmha_v4_fwd_sol. sorted_dispatch as
+// there, ordering by exact blocks plus gathered key tiles. A block-scaled V (the MXFP6 row) also
+// takes its pooled scale image, mean_v_scale, and the FP8 copy of V the token pass gathers, v_tok
+// with one E8M0 scale per channel in v_tok_scale; other rows take none of the three. A block-scaled
+// K other than MXFP6 (MXFP8) takes its pooled scale image, mean_k_scale, as fmha_v4_fwd_sol does.
+void fmha_v4_fwd_sol3(const at::Tensor& q,
+                      const at::Tensor& k,
+                      const at::Tensor& v,
+                      const at::Tensor& q_descale,
+                      const at::Tensor& k_descale,
+                      const at::Tensor& v_descale,
+                      at::Tensor out,
+                      int64_t q_format,
+                      int64_t k_format,
+                      int64_t v_format,
+                      int64_t v_pack,
+                      int64_t q_scale_mode,
+                      int64_t k_scale_mode,
+                      int64_t v_scale_mode,
+                      double softmax_scale,
+                      const at::Tensor& kv_block_indices,
+                      const at::Tensor& lut_start,
+                      const at::Tensor& lut_count,
+                      const at::Tensor& mean_k,
+                      const at::Tensor& mean_v,
+                      const at::Tensor& block_remaining,
+                      const at::Tensor& token_ids,
+                      const at::Tensor& token_start,
+                      const at::Tensor& token_count,
+                      int64_t q_tile,
+                      int64_t kv_tile,
+                      std::optional<at::Tensor> lse,
+                      int64_t sorted_dispatch,
+                      const std::optional<at::Tensor>& mean_v_scale,
+                      const std::optional<at::Tensor>& v_tok,
+                      const std::optional<at::Tensor>& v_tok_scale,
+                      const std::optional<at::Tensor>& mean_k_scale);
+
 // The work table fmha_v4_fwd_sparse builds internally, exposed so its ordering can be tested.
 // Reordering a permutation costs only load balance, but the table must stay a permutation: each
 // entry names the tile one workgroup claims, so a duplicated entry leaves another tile unwritten.
