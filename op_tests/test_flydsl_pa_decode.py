@@ -4317,6 +4317,40 @@ def test_pa_decode_gfx950_wide_kv_select(monkeypatch, overrides, page_base, ilp,
             assert traits.STREAM_KV and traits.WIDE_KV_PAGE_BASE
 
 
+@pytest.mark.parametrize(
+    "head_dim, stream_busy",
+    [
+        # gfx942 windowed BF16 MTP4 rows stream only from three CTAs per CU;
+        # that was measured on D128 (MI308X).
+        pytest.param(128, False, id="d128"),
+        # D192/D256 windows stream on every busy grid (the rule ran 4-12%
+        # slower on MI300X).
+        pytest.param(192, True, id="d192"),
+        pytest.param(256, True, id="d256"),
+    ],
+)
+def test_pa_decode_gfx942_windowed_stream_busy(monkeypatch, head_dim, stream_busy):
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx942")
+    schedule = traits.PaDecodeSchedule.select(
+        head_dim=head_dim,
+        query_group_size=16,
+        block_size=64,
+        num_seqs=64,
+        num_kv_heads=1,
+        num_compute_units=304,
+        work_capacity=256,
+        query_length=4,
+        kv_dtype=torch.bfloat16,
+        query_dtype=torch.bfloat16,
+        sliding_window=1024,
+    )
+    key = schedule.cache_key
+    # 256 tasks split in two: 512 CTAs, a busy grid of 1.7 per CU.
+    assert key.busy_grid and key.query_splits == 2
+    assert key.stream_busy == stream_busy
+
+
 _FP8_PT_MTP4 = {
     "kv_dtype": "fp8",
     "scale_mode": "per-tensor",

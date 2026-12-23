@@ -778,11 +778,15 @@ class PaDecodeSchedule:
             and split_workgroups * query_splits >= 2 * num_compute_units
         )
         # gfx942: a sliding window bounds every task to a few tiles, so
-        # streaming them only pays from three CTAs per CU (BF16 MTP4 windows
-        # at 1.2-2.4 per CU ran 0.83-0.91x, from 3.6 per CU 1.15-1.27x).
+        # streaming them only pays from three CTAs per CU (BF16 MTP4 D128
+        # windows on MI308X at 1.2-2.4 per CU ran 0.83-0.91x, from 3.6 per CU
+        # 1.15-1.27x). Only D128 was measured: D192/D256 MTP4 G16 windows of
+        # 512-1024 tokens ran 4-12% slower with the rule on MI300X, so they
+        # stream on every busy grid as before.
         stream_busy = busy_grid and (
             sliding_window == 0
             or "gfx94" not in arch
+            or head_dim != 128
             or split_workgroups * query_splits > 3 * num_compute_units
         )
         # gfx942 one-partition decode on sparse grids walks each task in two
