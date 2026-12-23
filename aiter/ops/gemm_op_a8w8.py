@@ -167,16 +167,19 @@ def _ck_bpreshuffle_output_fits(m: int, n: int, out_elem_bytes: int) -> bool:
 @functools.cache
 def _parse_flydsl_kernel_name(kernel_name: str):
     """Parse a flydsl kernelName into ``(tile_m, tile_n, tile_k, async_copy,
-    waves_per_eu, xcd_swizzle, lds_stage, scheduler, k_split)``, or None on
-    failure. Legacy names lacking the xcd/lds/scheduler tokens default them to
-    ``0``/``2``/``"Default"``; the ``_ksN`` split-K suffix is only emitted for
-    k_split > 1, so every previously tuned name still parses to k_split=1.
+    waves_per_eu, xcd_swizzle, lds_stage, scheduler, k_split, xtile)``, or None
+    on failure. Legacy names lacking the xcd/lds/scheduler tokens default them
+    to ``0``/``2``/``"Default"``; the ``_ksN`` split-K suffix is only emitted
+    for k_split > 1, so every previously tuned name still parses to k_split=1.
+    ``xtile`` is the ``(xtile_prefetch, xtile_tail)`` of an ``_xpPxT`` suffix,
+    ``(0, 0)`` without one.
     """
     import re
 
     m = re.match(
         r"flydsl_bpreshuflle_(\d+)x(\d+)x(\d+)_\w+_\w+_\w+_(\d+)x(\d+)(?:x(\d+))?(?:x(\d+))?"
-        r"(?:_(?!ks\d+$)([A-Za-z][A-Za-z0-9]*))?(?:_ks(\d+))?$",
+        r"(?:_(?!ks\d+$|xp\d+x\d+(?:_|$))([A-Za-z][A-Za-z0-9]*))?"
+        r"(?:_xp(\d+)x(\d+))?(?:_ks(\d+))?$",
         kernel_name,
     )
     if m is None:
@@ -185,8 +188,80 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     xcd_swizzle = int(m.group(6)) if m.group(6) else 0
     lds_stage = int(m.group(7)) if m.group(7) else 2
     scheduler = m.group(8) if m.group(8) else "Default"
-    k_split = int(m.group(9)) if m.group(9) else 1
-    return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split)
+    xtile = (int(m.group(9)), int(m.group(10))) if m.group(9) else (0, 0)
+    k_split = int(m.group(11)) if m.group(11) else 1
+    return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split, xtile)
+
+
+@functools.cache
+def _gfx950_fp8_default_kernel(m: int, n: int, k: int) -> str:
+    """The FlyDSL kernelName gfx950 runs an FP8 shape with when no tuned row can
+    (logged once per shape)."""
+    from .flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+        default_fp8_kernel_name_gfx950,
+    )
+
+    name = default_fp8_kernel_name_gfx950(m, n, k, get_cu_num())
+    if name is None:
+        raise ValueError(
+            f"gemm_a8w8_bpreshuffle on gfx950 needs K to be a multiple of 128 and "
+            f"N of 16, got N={n}, K={k}; preshuffle the weight with "
+            f"shuffle_weight(w, layout=(16, 16), pad_k_to=128)"
+        )
+    logger.info(
+        f"[gfx950] gemm_a8w8_bpreshuffle M={m}, N={n}, K={k} runs the FlyDSL "
+        f"default kernel '{name}'."
+    )
+    return name
+
+
+@functools.cache
+def _warn_gfx950_k_pad(n: int, k: int, k_pad: int) -> None:
+    logger.warning(
+        f"[gfx950] gemm_a8w8_bpreshuffle N={n}: K={k} is not a multiple of 128, "
+        f"the smallest FlyDSL tile_k; the preshuffled weight is zero-padded to "
+        f"K={k_pad} on every call. Preshuffle it once with "
+        f"shuffle_weight(w, layout=(16, 16), pad_k_to=128) to avoid the copy. "
+        "(logged once per N/K)"
+    )
+
+
+def _gfx950_fp8_pad_k(XQ: Tensor, WQ: Tensor) -> tuple[Tensor, Tensor]:
+    """Zero-pad an FP8 bpreshuffle call to a K that is a multiple of 128, for
+    gfx950's FlyDSL kernels; a K that already is passes through.
+
+    ``shuffle_weight(layout=(16, 16))`` lays an FP8 weight out as
+    [N/16][K/32][2][16][16 B]: each 16-row group is a run of 512-byte K blocks,
+    so appending zero blocks to every group is the layout of the zero-padded
+    weight. ``XQ`` (already at the weight's K) gets zero columns to match.
+    """
+    n, k = WQ.shape[0], WQ.shape[-1]
+    if k % 128 == 0:
+        return XQ, WQ
+    if n % 16 or k % 32:
+        raise ValueError(
+            f"gemm_a8w8_bpreshuffle needs a (16, 16)-preshuffled FP8 weight with N "
+            f"a multiple of 16 and K of 32, got N={n}, K={k}"
+        )
+    k_pad = -(-k // 128) * 128
+    _warn_gfx950_k_pad(n, k, k_pad)
+    blocks = WQ.contiguous().view(torch.uint8).view(n // 16, k // 32, 512)
+    WQ = F.pad(blocks, (0, 0, 0, (k_pad - k) // 32)).view(n, k_pad).view(WQ.dtype)
+    XQ = F.pad(XQ.contiguous(), (0, k_pad - XQ.shape[-1]), value=0)
+    return XQ, WQ
+
+
+def _8wave_runs(m: int, n: int, k: int, out: Tensor) -> bool:
+    """Whether the 8-wave kernel takes this call: bf16 output only, and its A,
+    B and C buffer descriptors index bytes in signed 32 bits (the launcher's
+    ``_validate`` rejects an FP8 A or B, or a bf16 C, of 2 GiB or more)."""
+    limit = 1 << 31
+    return (
+        out.dtype == torch.bfloat16
+        and m * n * 2 < limit
+        and m * k < limit
+        and n * k < limit
+    )
 
 
 @functools.cache
@@ -234,25 +309,62 @@ def gemm_a8w8_bpreshuffle_flydsl(
             XQ, WQ, x_scale, w_scale, Out, kernel_name, bias
         )
 
-    if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
-        from .flydsl.gemm_a8w8_bpreshuffle_8wave import run_gemm_a8w8_bpreshuffle_8wave
+    m, n, k = XQ.shape[0], WQ.shape[0], XQ.shape[-1]
+    # gfx950 has no CK fallback: anything a tuned FlyDSL row cannot run goes to
+    # the FlyDSL default kernel for the shape instead.
+    flydsl_only = get_gfx() == "gfx950"
 
-        return run_gemm_a8w8_bpreshuffle_8wave(
-            XQ, WQ, x_scale, w_scale, Out, kernel_name
-        )
+    if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
+        if not (flydsl_only and not _8wave_runs(m, n, k, Out)):
+            from .flydsl.gemm_a8w8_bpreshuffle_8wave import (
+                run_gemm_a8w8_bpreshuffle_8wave,
+            )
+
+            return run_gemm_a8w8_bpreshuffle_8wave(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name
+            )
+        kernel_name = _gfx950_fp8_default_kernel(m, n, k)
 
     from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
 
     parsed = _parse_flydsl_kernel_name(kernel_name)
     if parsed is None:
-        return gemm_a8w8_bpreshuffle_ck(XQ, WQ, x_scale, w_scale, Out)
-    tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split = parsed
+        if not flydsl_only:
+            return gemm_a8w8_bpreshuffle_ck(XQ, WQ, x_scale, w_scale, Out)
+        parsed = _parse_flydsl_kernel_name(_gfx950_fp8_default_kernel(m, n, k))
+    tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split, xtile = parsed
+    if flydsl_only:
+        # A row tuned at another K (the padded-M or padded-K lookup) may not
+        # divide this K; the default kernel for the shape always does.
+        if k % k_split != 0 or (k // k_split) % tk != 0:
+            parsed = _parse_flydsl_kernel_name(_gfx950_fp8_default_kernel(m, n, k))
+            tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split, xtile = (
+                parsed
+            )
+        # The launcher runs an M past PRESHUFFLE_M_MAX over row blocks.
+        return flydsl_preshuffle_gemm_a8(
+            XQ.contiguous(),
+            WQ.contiguous(),
+            x_scale,
+            w_scale,
+            Out,
+            tm,
+            tn,
+            tk,
+            acp,
+            wpe,
+            xcd_swizzle,
+            lds_stage=lds_stage,
+            enable_scheduler=str(scheduler).lower() != "off",
+            split_k=k_split,
+            xtile_prefetch=xtile[0],
+            xtile_tail=xtile[1],
+        )
     # The launcher raises for M > PRESHUFFLE_M_MAX (the padded-M lookup serves
     # every M > 8192 with the M=8192 row when N > 4096) and for a K the tuned
     # split-K or tile_k does not divide (e.g. _ks7 on K=7168 padded to 8192).
     # Fall back to CK for those, but not past CK's own output limit, where it
     # writes wrong rows without an error and the FlyDSL error is the better one.
-    m, k = XQ.shape[0], XQ.shape[-1]
     launcher_rejects = (
         m > PRESHUFFLE_M_MAX or k % k_split != 0 or (k // k_split) % tk != 0
     )
@@ -284,6 +396,8 @@ def gemm_a8w8_bpreshuffle_flydsl(
         lds_stage=lds_stage,
         enable_scheduler=str(scheduler).lower() != "off",
         split_k=k_split,
+        xtile_prefetch=xtile[0],
+        xtile_tail=xtile[1],
     )
     return Out
 
@@ -1207,6 +1321,8 @@ def _gemm_a8w8_bpreshuffle_into(
         elif libtype == "cktile":
             return gemm_a8w8_bpreshuffle_cktile(XQ, WQ, x_scale, w_scale, Y, splitK)
         elif libtype == "flydsl":
+            if not is_int8 and get_gfx() == "gfx950":
+                XQ, WQ = _gfx950_fp8_pad_k(XQ, WQ)
             return gemm_a8w8_bpreshuffle_flydsl(
                 XQ, WQ, x_scale, w_scale, Y, config, bias
             )
@@ -1252,6 +1368,15 @@ def _gemm_a8w8_bpreshuffle_into(
             return gemm_a8w8_bpreshuffle_flydsl(
                 XQ, WQ, x_scale, w_scale, Y, {"kernelName": ki.name}, None
             )
+    if get_gfx() == "gfx950":
+        # No CK on gfx950: an untuned FP8 shape runs the FlyDSL default kernel
+        # at the launch K (XQ is already padded to a K-padded weight's K_w, and
+        # both to a multiple of 128 when K_w is not).
+        XQ, WQ = _gfx950_fp8_pad_k(XQ, WQ)
+        kernel_name = _gfx950_fp8_default_kernel(m, n, WQ.shape[-1])
+        return gemm_a8w8_bpreshuffle_flydsl(
+            XQ, WQ, x_scale, w_scale, Y, {"kernelName": kernel_name}, None
+        )
     try:
         if w_k > k:
             return gemm_a8w8_bpreshuffle_cktile(XQ, WQ, x_scale, w_scale, Y, 0)

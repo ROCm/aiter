@@ -13,7 +13,8 @@ call whatever M is.
 
 The down projection writes explicit split-K partials ``P``, a small second
 kernel reduces them once and applies the SiLU into a BF16 ``T``, and each up
-projection CTA copies ``T`` into LDS once so its waves share it rather than each
+projection CTA stages ``T`` in LDS once (16-byte global->LDS DMA with an XOR
+chunk swizzle when the shape allows) so its waves share it rather than each
 re-reading it from L2. No cross-CTA spinning is needed.
 
 ``fuse_reduce`` instead folds the reduction into the up projection's prologue
@@ -29,6 +30,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import const_expr, gpu, math, range_constexpr, rocdl
+from flydsl.expr.typing import T as _Ty
 
 from .kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
 from .kernels.tensor_shim import _run_compiled
@@ -375,6 +377,160 @@ def _hc_up_silu(
                 )
 
 
+@flyc.kernel
+def _hc_mix_up(
+    T: fx.Tensor,
+    U: fx.Tensor,
+    X: fx.Tensor,
+    O: fx.Tensor,
+    M: fx.Constexpr[int],
+    K: fx.Constexpr[int],
+    R: fx.Constexpr[int],
+    UPW: fx.Constexpr[int],
+    T_DMA: fx.Constexpr[int],
+):
+    """Up projection against T, then the HC gate and branch mean.
+
+    Grid: U_CTAS = (K / 16) / UPW CTAs, block 64 * UPW. Each CTA stages the
+    whole [rows, R] T tile in LDS once (16-byte global->LDS DMA with an XOR
+    chunk swizzle when T_DMA, else a padded copy) and its UPW waves each run
+    one 16-column output tile of the up projection against that operand.
+    """
+    tid = fx.Int32(gpu.thread_id("x"))
+    lane = fx.Int32(tid % 64)
+    wv = fx.Int32(tid // 64)
+    THREADS = 64 * UPW
+    mt = (M + _MFMA_M - 1) // _MFMA_M
+    rows = mt * _MFMA_M
+    ucta = fx.Int32(gpu.block_id("x"))
+    row_a = fx.Int32(lane % 16)
+    steps_r = R // 32
+    un = fx.Int32(ucta * UPW + wv)
+    col = fx.Int32(un * 16 + lane % 16)
+
+    x = fx.rocdl.make_buffer_tensor(X, max_size=False)
+    u = fx.rocdl.make_buffer_tensor(U, max_size=False)
+    t = fx.rocdl.make_buffer_tensor(T, max_size=False)
+    o = fx.rocdl.make_buffer_tensor(O, max_size=False)
+
+    # T_DMA swizzles 8-element chunks, so the row stride is the bare R there.
+    if const_expr(T_DMA == 1):
+        rpad = R
+    else:
+        rpad = R + _LDS_ROW_PAD
+    lds = fx.SharedAllocator().allocate(_up_shared(rows, rpad)).peek()
+    base = fx.Int32(fx.ptrtoint(lds.t.ptr))
+
+    # Neither the weights nor the gate's X operand depend on T, so put their
+    # loads in flight before the T staging copy. Issuing them after the barrier
+    # instead costs ~2x the up kernel at M=128, R=96 on cold per-layer weights.
+    bvs = []
+    for ki in range_constexpr(steps_r):
+        bvs.append(_load(u, (un * steps_r + ki) * 512 + lane * 8, 8, fx.BFloat16))
+    xvs = []
+    for tt in range_constexpr(mt):
+        for i in range_constexpr(4):
+            row = tt * _MFMA_M + lane // 16 * 4 + i
+            xv = _load(x, row * K + (col % 4) * (K // 4) + col // 4, 1, fx.BFloat16)
+            xvs.append(xv[0].to(fx.Float32))
+
+    cpr_t = R // 8
+    chunks = rows * cpr_t
+    if const_expr(T_DMA == 1):
+        rsrc_t = rocdl.get_buffer_rsrc(fx.get_iter(t))
+        # Every chunk this wave copies lands in the same 1 KB of LDS, so read
+        # lane 0's wave base once and step it 16 bytes per chunk.
+        wbs = fx.Int32(
+            rocdl.readfirstlane(_Ty.i32, (base + fx.Int32(wv * 64) * 16).ir_value())
+        )
+        for i0 in range_constexpr(0, chunks, THREADS):
+            c = fx.Int32(i0) + tid
+            if c < chunks:
+                row = fx.Int32(c // cpr_t)
+                pch = fx.Int32(c % cpr_t)
+                lch = pch ^ (row & 7)
+                # Padded rows >= M hold T row 0: MFMA rows are independent and
+                # the epilogue stores only rows < M.
+                safe_row = (row < M).select(row, fx.Int32(0))
+                voff = (safe_row * R + lch * 8) * 2
+                lptr = fx.inttoptr(
+                    fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16),
+                    fx.Int64(wbs + fx.Int32(i0 * 16)),
+                )
+                rocdl.raw_ptr_buffer_load_lds(
+                    rsrc_t,
+                    lptr.llvm_ptr,
+                    fx.Int32(16),
+                    fx.Int32(voff),
+                    fx.Int32(0),
+                    fx.Int32(0),
+                    fx.Int32(0),
+                )
+        gpu.barrier()
+    else:
+        cs = []
+        for c0 in range_constexpr(0, chunks, THREADS):
+            cs.append(_load(t, (fx.Int32(c0) + tid) * 8, 8, fx.BFloat16))
+        for j in range_constexpr(len(cs)):
+            c = fx.Int32(j * THREADS) + tid
+            ptr = lds_typed_ptr(
+                base,
+                fx.BFloat16.ir_type,
+                align=16,
+                byte_offset=(c + c // fx.Int32(cpr_t)) * 16,
+            )
+            if const_expr((j + 1) * THREADS <= chunks):  # noqa: SIM114
+                fx.ptr_store(cs[j].ir_value(), ptr)
+            elif c < chunks:
+                fx.ptr_store(cs[j].ir_value(), ptr)
+        gpu.barrier()
+
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32)] * mt
+    for ki in range_constexpr(steps_r):
+        for tt in range_constexpr(mt):
+            row = tt * _MFMA_M + row_a
+            if const_expr(T_DMA == 1):
+                lch_u = (ki * 4 + lane // 16) ^ (row & 7)
+                off = (row * cpr_t + lch_u) * 16
+            else:
+                off = (row * rpad + ki * 32 + (lane // 16) * 8) * 2
+            av = fx.Vector(
+                lds_vec_load(
+                    base,
+                    fx.Int32(off),
+                    fx.Vector.make_type(8, fx.BFloat16),
+                    fx.BFloat16,
+                    align=16,
+                )
+            )
+            accs[tt] = _mfma(av, bvs[ki], accs[tt])
+    eval_ = []
+    for tt in range_constexpr(mt):
+        for i in range_constexpr(4):
+            xvt = xvs[tt * 4 + i]
+            with fx.fastmath(fx.arith.FastMathFlags.fast):
+                ev = xvt / (fx.Float32(1.0) + math.exp(-accs[tt][i]))
+            eval_.append(ev)
+    for j in range_constexpr(mt * 4):
+        ev = eval_[j]
+        p1 = gpu.shuffle(ev, fx.Int32(1), fx.Int32(64), mode="xor")
+        ev = ev + fx.Float32(p1)
+        p2 = gpu.shuffle(ev, fx.Int32(2), fx.Int32(64), mode="xor")
+        ev = ev + fx.Float32(p2)
+        eval_[j] = ev
+    for tt in range_constexpr(mt):
+        for i in range_constexpr(4):
+            row = tt * _MFMA_M + lane // 16 * 4 + i
+            oidx = row * (K // 4) + col // 4
+            safe = ((row < M) & (lane % 4 == 0)).select(oidx, fx.Int32(M * (K // 4)))
+            _store(
+                o,
+                safe,
+                (eval_[tt * 4 + i] * fx.Float32(0.25)).to(fx.BFloat16),
+                fx.BFloat16,
+            )
+
+
 @flyc.jit
 def _launch(
     X: fx.Tensor,
@@ -405,9 +561,25 @@ def _launch(
             block=(_REDUCE_THREADS,),
             stream=stream,
         )
-        _hc_up_silu(T, U, X, O, M, K, R, S, W, False, STAGE).launch(
-            grid=(K // (16 * W),), block=(64 * W,), stream=stream
-        )
+        # _hc_mix_up keeps every B fragment live across its MFMA loop, so it
+        # only runs where R/32 fits one _PREFETCH batch; larger R stays on
+        # the batched _hc_up_silu.
+        if const_expr(STAGE and R // 32 <= _PREFETCH):
+            _hc_mix_up(
+                T,
+                U,
+                X,
+                O,
+                M,
+                K,
+                R,
+                W,
+                1 if (R // 8) % 8 == 0 else 0,
+            ).launch(grid=(K // (16 * W),), block=(64 * W,), stream=stream)
+        else:
+            _hc_up_silu(T, U, X, O, M, K, R, S, W, False, STAGE).launch(
+                grid=(K // (16 * W),), block=(64 * W,), stream=stream
+            )
 
 
 def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=False):
@@ -458,7 +630,9 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
     if fuse_reduce and m > _MFMA_M:
         raise ValueError("fuse_reduce stages a single 16-row tile; needs M <= 16")
     # The staged T tile is the up kernel's only LDS consumer. Unfused, a tile
-    # that does not fit is read from global memory instead.
+    # that does not fit is read from global memory instead. The padded bound is
+    # the right one for both up kernels: R <= 512 always fits (128 * 520 * 2 =
+    # 133,120 B), and above that only the padded _hc_up_silu runs.
     stage = _lds_tile_bytes(m, r) <= _LDS_BYTES
     if fuse_reduce and not stage:
         raise ValueError("R too large to stage the HC mix operand in LDS")

@@ -22,7 +22,7 @@ from torch import Tensor
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.enum import ActivationType
 
-from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import cluster_dims_valid, compute_kernel_k_pair
 from .moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -197,6 +197,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     c_vmem_store: bool = False,
     xcd_swizzle: int = 0,
     rotate_n: bool = False,
+    n_major: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -240,6 +241,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
 
     ``rotate_n`` (kernelName ``_rn``; compute, ``_ps``, batch 1): each cluster
     row starts its persistent N strip at a different tile.
+
+    ``n_major`` (kernelName ``_nm``; compute, split_k 1, batch 1,
+    non-persistent): remap launch clusters to traverse N before M while
+    preserving each workgroup's intra-cluster position.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
@@ -268,6 +273,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     c_vmem_store = bool(c_vmem_store)
     xcd_swizzle = int(xcd_swizzle)
     rotate_n = bool(rotate_n)
+    n_major = bool(n_major)
     if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
@@ -313,6 +319,13 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs a compute-bound nb2/nb4 "
             "persistent (_ps) split_k=1 batch-1 kernel"
+        )
+    if n_major and not (
+        compute_bound and int(split_k) == 1 and batch == 1 and persistent_n_tiles == 1
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] n_major (_nm) needs a compute-bound "
+            "split_k=1 batch-1 non-persistent kernel"
         )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
@@ -379,9 +392,12 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     split_k = int(split_k)
     cluster_m = int(cluster_m)
     cluster_n = int(cluster_n)
-    if split_k < 1 or not (1 <= cluster_m < 16 and 1 <= cluster_n < 16):
+    if split_k < 1:
+        raise RuntimeError("split_k must be positive")
+    if not cluster_dims_valid(cluster_m, cluster_n):
         raise RuntimeError(
-            "split_k must be positive and cluster dimensions must be 1..15"
+            f"[FlyDSL gfx1250 mxfp8] cluster dimensions must be 1..15 with "
+            f"cluster_m*cluster_n <= 16, got {cluster_m}x{cluster_n}"
         )
     if min(M, N, K, tile_m, tile_n, tile_k) < 1:
         raise RuntimeError("GEMM dimensions and tiles must be positive")
@@ -390,11 +406,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] N/K must be multiples of "
             f"{_BLOCK_N}/{BLOCK_K}, got N={N}, K={K}"
-        )
-    if cluster_m * cluster_n > 16:
-        raise RuntimeError(
-            f"[FlyDSL gfx1250 mxfp8] a gfx1250 cluster holds at most 16 "
-            f"workgroups, got {cluster_m}x{cluster_n}"
         )
     if N % (tile_n * cluster_n) != 0 and not cluster_n_pads(
         N,
@@ -657,7 +668,14 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             batch > 1,
         )
-        tail = (fuse_quant, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n)
+        tail = (
+            fuse_quant,
+            m_run_cap,
+            c_vmem_store,
+            xcd_swizzle,
+            rotate_n,
+            n_major,
+        )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
             *runtime_args,
@@ -732,6 +750,7 @@ NAME_SUFFIX_RE = (
     r"(?:_xcd(?P<xcd_swizzle>\d+))?"
     r"(?P<c_vmem_store>_cv)?"
     r"(?P<rotate_n>_rn)?"
+    r"(?P<n_major>_nm)?"
 )
 MX32_NAME_SUFFIX_RE = NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?"
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
@@ -755,6 +774,7 @@ def _parse_name(match):
     fused_splitk = groups.pop("fused_splitk", None) is not None
     c_vmem_store = groups.pop("c_vmem_store", None) is not None
     rotate_n = groups.pop("rotate_n", None) is not None
+    n_major = groups.pop("n_major", None) is not None
     persistent_n_tiles = groups.pop("persistent_n_tiles", None)
     m_run_cap = groups.pop("m_run_cap", None)
     xcd_swizzle = groups.pop("xcd_swizzle", None)
@@ -767,6 +787,7 @@ def _parse_name(match):
     cfg["xcd_swizzle"] = int(xcd_swizzle) if xcd_swizzle else 0
     cfg["c_vmem_store"] = c_vmem_store
     cfg["rotate_n"] = rotate_n
+    cfg["n_major"] = n_major
     return cfg
 
 
@@ -818,6 +839,7 @@ def cluster_n_pads(
     )
 
 
+@functools.lru_cache(maxsize=1024)
 def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
     """The tuned cluster_m if it tiles M, else the largest power of two that does."""
     for cm in range(max(1, int(cluster_m)), 0, -1):
@@ -826,6 +848,7 @@ def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
     return None
 
 
+@functools.lru_cache(maxsize=1024)
 def is_compute_wmma_kernel_name(name: str) -> bool:
     """Return whether ``name`` selects the compute-bound implementation."""
     return (
@@ -904,6 +927,7 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         c_vmem_store=cfg["c_vmem_store"],
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
+        n_major=cfg["n_major"],
     )
 
 
@@ -960,6 +984,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         c_vmem_store=cfg["c_vmem_store"],
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
+        n_major=cfg["n_major"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,
