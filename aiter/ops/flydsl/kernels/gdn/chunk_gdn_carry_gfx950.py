@@ -7,7 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
-from ..gdr_common import _gview, _load_vec
+from .gdr_common import _gview, _load_vec
 
 
 def _tiled_mma():

@@ -28,7 +28,7 @@ from aiter.ops.flydsl.gdn_decode import (
     fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl,
     gdn_fused_decode_supported,
 )
-from aiter.ops.flydsl.kernels.gdn_decode_verify import (
+from aiter.ops.flydsl.kernels.gdn.gdn_decode_verify import (
     create_gdn_decode_verify_kernel,
 )
 from aiter.ops.flydsl.linear_attention_kernels import (
