@@ -46,7 +46,8 @@
       "num_stages": 1
     },
     "mid_head_skip": [
-      {"max_seqlen_k": 2048}
+      {"max_seqlen_k": 2048},
+      {"causal": true}
     ],
     "pe": {
       "BLOCK_M": 64,
