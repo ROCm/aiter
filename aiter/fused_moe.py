@@ -5717,6 +5717,19 @@ def _clear_dispatch_caches():
 get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
+def _clear_model_key_caches():
+    global cfg_2stages, cfg_2stages_stage2_fp8
+    cfg_2stages = None
+    cfg_2stages_stage2_fp8 = None
+    cfg_2stages_by_file.clear()
+    cfg_2stages_by_limit_tag.clear()
+    _staged_2stage_cfgs.cache_clear()
+    _get_2stage_cfgs_cache_clear()
+
+
+AITER_CONFIGS.register_cache_clearer("aiter.fused_moe", _clear_model_key_caches)
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
 # its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
 # stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate

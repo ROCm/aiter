@@ -3779,3 +3779,17 @@ def gemm_a8w8_mxfp8_bpreshuffle(
         kernel_name + ("_aspre" if a_scale_preshuffled else ""),
         a_scale_preshuffled=a_scale_preshuffled,
     )
+
+
+def _clear_model_key_caches():
+    _CKGEMM_CONFIG_CACHE.clear()
+    _GEMM_QUANT_TYPE_CACHE.clear()
+    _MXFP8_GEMM_CONFIG_CACHE.clear()
+    get_CKGEMM_config.cache_clear()
+    get_GEMM_config_with_quant_type.cache_clear()
+    get_mxscale_bpreshuffle_config.cache_clear()
+    get_mxfp8_gemm_config.cache_clear()
+    _get_mxfp8_bpreshuffle_config.cache_clear()
+
+
+AITER_CONFIGS.register_cache_clearer("aiter.ops.gemm_op_a8w8", _clear_model_key_caches)

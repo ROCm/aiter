@@ -1129,7 +1129,7 @@ class TunedGemm:
         # self.extensions_created = False
         self.save_gemm = int(os.environ.get("AITER_TUNE_GEMM", "0"))
         self.untune_path = f"{this_dir}/configs/bf16_untuned_gemm.csv"
-        self.tune_path = AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE
+        self._tune_path = None
         if self.save_gemm == 1:
             self.tuned_df = pd.DataFrame(
                 columns=[
@@ -1180,5 +1180,26 @@ class TunedGemm:
         )
         return out
 
+    @property
+    def tune_path(self) -> str:
+        if self._tune_path is not None:
+            return self._tune_path
+        return AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE
+
+    @tune_path.setter
+    def tune_path(self, value: str | None) -> None:
+        self._tune_path = value
+
 
 tgemm = TunedGemm()
+
+
+def _clear_model_key_caches():
+    get_GEMM_A16W16_config_.cache_clear()
+    get_GEMM_A16W16_config.cache_clear()
+    gemm = globals().get("tgemm")
+    if gemm is not None:
+        gemm._tune_path = None
+
+
+AITER_CONFIGS.register_cache_clearer("aiter.tuned_gemm", _clear_model_key_caches)
