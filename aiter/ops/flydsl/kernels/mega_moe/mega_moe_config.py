@@ -540,9 +540,9 @@ class Gemm1Knobs:
     # complete while the later rows are in flight; the other consumers go to the plan wait. (): every consumer
     # sends its rows in token order. Rank-local.
     presend_order: tuple = ()
-    # Large-input kernel of EP8 V4.1-Flash A8W4 at capacity 1024: its decode schedule, in the launches without the shared
-    # expert (the others only follow its cross-rank protocol: tile counters, no completion queue).
-    # - The workgroups that wait for the plan quantize the BF16 rows (the bits of per_1x32_mx_quant), and the last 64
+    # Large-input kernel of EP8 V4.1-Flash A8W4 at capacity 1024: its decode schedule.
+    # - The workgroups that wait for the plan quantize the BF16 rows (the bits of per_1x32_mx_quant; a shared_in call
+    #   brings its rows quantized, and they take the shared expert's GEMM1 units: decode_shared), and the last 64
     #   send them from the epoch gate, eight a destination in (lowest expert, token) order; a wave an expert publishes
     #   the route headers in the same order. The m-tiles GEMM1 claims first are complete after their own rows.
     # - A tile's first W1 goes out before the wait for its rows. The hot 128-row bodies of both GEMMs issue half of the
@@ -550,6 +550,8 @@ class Gemm1Knobs:
     # - A 128-row GEMM2 unit starts after GEMM1's first n-tile; each K-step waits for the n-tile that wrote its columns.
     # - Isolated tiles of at most 16 rows run 16-row bodies; GEMM2's last grid of units has one common claim head.
     decode: bool = False
+    # shared_fused with decode (shared_fused itself serves the launches without it).
+    decode_shared: tuple = ()
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
@@ -570,7 +572,7 @@ class Gemm1Knobs:
     # Bit 1: SiLU as v_exp_f32 + v_rcp_f32 (no IEEE divide, no exp2 range fix).
     # Bit 2: the accumulator staging pass ahead of it takes its lane offsets from the tile as well (64 LDS address
     # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
-    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
+    # Bit 3: bit 2 in the kernels without the in-kernel shared expert, and with decode in every kernel.
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
     epi_lean: int = 0
     xcd_n: bool = False
@@ -2175,6 +2177,11 @@ def _tune_v41_flash_ep8_a8w4_large(
             claim_under=2,
             presend_order=(senders, 1, 8) if senders else (),
             decode=mtpr == 1024,
+            # The 95 workgroups that wait for the plan compute the shared GEMM1; the GEMM2 units follow the routed
+            # GEMM2, one a workgroup between the routed GEMMs where the routing looks even.
+            decode_shared=(
+                (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0) if mtpr == 1024 else ()
+            ),
             # The workgroups that stay in GEMM1 take a unit between their routed GEMM1 and GEMM2 only on a rank
             # whose plan kept the base schedule.
             shared_fused=(

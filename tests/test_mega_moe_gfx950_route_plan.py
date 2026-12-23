@@ -616,6 +616,11 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
                         decode=free,
+                        decode_shared=(
+                            (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0)
+                            if free
+                            else ()
+                        ),
                         shared_fused=(
                             128,
                             128,
@@ -1197,6 +1202,7 @@ _LATE_KNOBS = (
     "early_counts",
     "early_presend",
     "decode",
+    "decode_shared",
     "source_plan",
     "exact_chunks",
     "wave_tasks",

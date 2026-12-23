@@ -3888,12 +3888,14 @@ def compile_mega_moe_large_m(
     DISP_WAVE_TASKS = bool(_g2.get("disp_wave_tasks", 0))
     # disp_presend_order: (sender workgroups, rows at a time, expert classes).
     DISP_PRESEND_ORDER = tuple(_g2.get("disp_presend_order", ()))
-    # decode: the word its quantizing workgroups' flags start at. The launches that compute or add the shared expert keep
-    # their own schedule and follow the cross-rank protocol only (WAVE_HEADERS).
+    # decode: the word its quantizing workgroups' flags start at. A launch that computes or adds the shared expert gets
+    # its rows quantized (DECODE_QUANT False): its workgroups that wait for the plan take shared units instead.
     QUANT_FLAGS = int(_g2.get("decode", 0))
-    WAVE_HEADERS = QUANT_FLAGS > 0
-    DECODE = WAVE_HEADERS and not shared_add
+    DECODE = QUANT_FLAGS > 0
+    DECODE_QUANT = DECODE and not shared_add
     if DECODE:
+        assert not SH or (SH_FRONT + _DECODE_SENDERS < launch_grid_x - dispatch_blocks and not SH_PROD
+            and not SH_SKEW and SH_COMB_TILE)
         assert launch_grid_x == 256 and dispatch_blocks + _DECODE_SENDERS < launch_grid_x
         assert experts_per_rank <= (dispatch_blocks // fuse_npes) * NUM_WAVES
         assert fuse_mtpr * fuse_topk <= 63 * sort_block_m  # at most 64 tiles including an unaligned start
@@ -4034,8 +4036,8 @@ def compile_mega_moe_large_m(
     G1_AS_PACK = bool(_g2.get("g1_as_pack", 0))
     # g1_epi_lean: the GEMM1 epilogue's quantize/store pass without serial waits (SiluQuantEpilogue lean).
     G1_EPI_LEAN = int(_g2.get("g1_epi_lean", 0))
-    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
-    G1_EPI_LEAN = (G1_EPI_LEAN & 23) | (4 if G1_EPI_LEAN & 8 and not SH else 0)
+    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only, and with decode in those too.
+    G1_EPI_LEAN = (G1_EPI_LEAN & 23) | (4 if G1_EPI_LEAN & 8 and (DECODE or not SH) else 0)
     # disp_batch: with g1_dedup, a payload chunk resolves its routes one per thread, then copies the sent rows.
     DISP_BATCH = bool(_g2.get("disp_batch", 0))
     # disp_presend: with disp_batch, the consumer CTAs send the first payload round's token rows before the plan.
@@ -4055,7 +4057,8 @@ def compile_mega_moe_large_m(
         GATE_DEN = int(SCHED_GATE[3]) if len(SCHED_GATE) > 3 else 0
         # gate_order_tokens (the kernels with the in-kernel shared expert): the token range that takes the
         # ordered-send choice below big_tokens (the plan keeps big_tokens alone).
-        _got = tuple(_g2.get("gate_order_tokens", (0, 0))) if SH else (0, 0)
+        # decode sends every rank's rows the same way: its choice says only whether the routing looks skewed.
+        _got = tuple(_g2.get("gate_order_tokens", (0, 0))) if SH and not DECODE else (0, 0)
         GATE_ORDER_TOKENS = (int(_got[0]), int(_got[1]), GATE_BIG_TOKENS) if _got[0] else GATE_BIG_TOKENS
     # disp_pmb_small: (blocks, routes): a rank with at most that many routes gives each destination at least blocks
     # payload producers instead of payload_min_blocks.
@@ -4670,7 +4673,7 @@ def compile_mega_moe_large_m(
                 if (ticket > fx.Int32(dispatch_blocks)) & (ticket <= fx.Int32(dispatch_blocks + SH_FRONT)):
                     _sh_claims(SH_FRONT_UNITS, False, (gate_addr, gate_epoch) if SH_FRONT_GATE else None)
 
-        if const_expr(DECODE):
+        if const_expr(DECODE_QUANT):
             # addr_in_tok holds the BF16 rows; the workgroups between the producers and the row senders, idle until
             # the plan, quantize them into the runtime's buffers. A flag a workgroup, holding this launch's epoch.
             quant_workers = launch_grid_x - _DECODE_SENDERS - 1 - dispatch_blocks
@@ -4774,7 +4777,8 @@ def compile_mega_moe_large_m(
             # A (source, token) payload slot is independent of the receiver's expert plan.
             # Once the owner cleared tok_ready, overlap all its sends with the count exchange.
             def _send_epoch():
-                _wait_quant()
+                if const_expr(DECODE_QUANT):
+                    _wait_quant()
                 if tid == fx.Int32(0):
                     comm_ops.wait_i32_until_equals(gate_a_addr, gate_epoch)
                     comm_ops.fence_agent_acquire()
@@ -4788,7 +4792,8 @@ def compile_mega_moe_large_m(
                 # fmt: off
                 emit_presend_links(num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
                     fz_npes=fz_npes, fz_nbytes=fz_nbytes, fz_n_i32=fz_n_i32, fz_scale_n_i32=fz_scale_n_i32,
-                    addr_disp=addr_disp, addr_in_tok=quant_tok, addr_in_sc=addr_in_sc, addr_in_idx=addr_in_idx,
+                    addr_disp=addr_disp, addr_in_tok=quant_tok if DECODE_QUANT else addr_in_tok, addr_in_sc=addr_in_sc,
+                    addr_in_idx=addr_in_idx,
                     i32_cur_tok=i32_cur_tok, worker=ticket - fx.Int32(first_sender), senders=_DECODE_SENDERS,
                     epoch_gate=_send_epoch, lds_pool_ptr=lds.pool.ptr, fz_unit_i32=fz_unit_i32)
                 # fmt: on
@@ -5047,7 +5052,7 @@ def compile_mega_moe_large_m(
                 early_counts=PLAN_EARLY_COUNTS, src_plan=DISP_SRC_PLAN, count_parity=DISP_FREE_LAUNCH,
                 keep_group_done=bool(DISP_FAST_GATE),
                 exact_chunks=DISP_EXACT_CHUNKS,
-                plan_spread=PLAN_SPREAD, wave_headers=WAVE_HEADERS,
+                plan_spread=PLAN_SPREAD, wave_headers=DECODE,
             )
 
         presend_limit = None
@@ -5945,9 +5950,13 @@ def compile_mega_moe_large_m(
                 if ((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0):
                     _sh_claims(SH_MID_UNITS, "open" if SH_LOOP else True)
             elif const_expr(SH_MID == 3):
-                # 3: as 2, on a rank whose plan kept the base schedule.
+                # 3: as 2, on a rank whose plan kept the base schedule. decode: and whose own routes look even (else
+                # every rank waits for a hot one's rows, which these units would hold up), from a fourth shared m-tile.
                 assert SCHED_GATE is not None and G2_EARLY_K > 0 and G2_EARLY_XCD
-                if (((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0)) & (fx.Int32(
+                sh_even = fx.Int32(0) == fx.Int32(0)
+                if const_expr(DECODE):
+                    sh_even = (gate_choice != fx.Int32(2)) & (sh_tiles > fx.Int32(3))
+                if sh_even & (((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0)) & (fx.Int32(
                         fx.rocdl.readfirstlane(T.i32, fx.Int32(fx.ptr_load(
                             ctl + CTL_SCHED, result_type=T.i32)))) == fx.Int32(0)):
                     _sh_claims(SH_MID_UNITS, "open" if SH_LOOP else True)
@@ -6483,10 +6492,12 @@ def compile_mega_moe_large_m(
                 fx.barrier()
             else:
                 # Only a launch with ordered sends (a skewed rank) combines ahead of its last shared unit.
+                # (decode: every launch's rows leave ahead of the plan.)
                 assert gate_choice is not None and C_TOK_WAIT
-                if (tid == fx.Int32(0)) & (gate_choice != fx.Int32(2)):
-                    comm_ops.wait_i32_until_equals(_sh_word(_SH_ALL), fx.Int32(1))
-                fx.barrier()
+                if const_expr(not DECODE):
+                    if (tid == fx.Int32(0)) & (gate_choice != fx.Int32(2)):
+                        comm_ops.wait_i32_until_equals(_sh_word(_SH_ALL), fx.Int32(1))
+                    fx.barrier()
         if const_expr(not C_TOK_WAIT):
             c_gen = buf_copy_load(ptr_buf_tensor(c_comb_ctr, fx.Int32), fx.Int32(1), cache_modifier=_SC0_CACHE)
             fx.barrier()
@@ -7289,8 +7300,9 @@ class LargeMRuntime:
         sh_kw, sh_args, sh_split = {}, (), 0
         if shared is not None:
             sh_split, sh_in, sh_rows = shared
-            sh_kw = {"shared_ksplit": sh_split, "shared_plan": tuple(config.gemm1_knobs.shared_fused) + tuple(
-                config.gemm1_knobs.shared_fused_skew) + ((1,) if config.gemm1_knobs.shared_comb_tile else ())}
+            k1 = config.gemm1_knobs
+            plan = k1.decode_shared if k1.decode else (*k1.shared_fused, *k1.shared_fused_skew)
+            sh_kw = {"shared_ksplit": sh_split, "shared_plan": (*plan, *((1,) if k1.shared_comb_tile else ()))}
             sh_tensors = () if sh_in is None else (
                 sh_in.x_fp8, sh_in.x_scale, sh_in.gate_up, sh_in.gate_up_scale, sh_in.down, sh_in.down_scale,
                 *self._sh_workspace)
