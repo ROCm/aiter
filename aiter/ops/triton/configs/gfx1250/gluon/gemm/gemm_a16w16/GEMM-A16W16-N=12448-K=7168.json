@@ -63,7 +63,10 @@
         "SLICED_K": 1,
         "CLUSTER_M": 1,
         "CLUSTER_N": 1,
-        "SPLIT_TAIL": 0
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [88, 64, 128, 2, 4]
+        ]
     },
     "M_LEQ_256": {
         "BLOCK_M": 128,
@@ -75,7 +78,10 @@
         "waves_per_eu": 2,
         "num_ctas": 1,
         "GROUP_SIZE_M": 0,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [256, 128, 128, 2, 4]
+        ]
     },
     "M_LEQ_512": {
         "BLOCK_M": 256,
@@ -87,7 +93,11 @@
         "waves_per_eu": 1,
         "num_ctas": 1,
         "GROUP_SIZE_M": 8,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [384, 128, 160, 1, 4],
+            [512, 128, 224, 4, 2]
+        ]
     },
     "M_LEQ_1024": {
         "BLOCK_M": 256,
@@ -96,7 +106,12 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [768, 192, 224, 4, 2],
+            [896, 224, 224, 4, 2],
+            [1024, 256, 224, 4, 4]
+        ]
     },
     "M_LEQ_2048": {
         "BLOCK_M": 256,
@@ -105,7 +120,13 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "TDM_RING": [
+            [1280],
+            [1536, 128, 160, 4, 4],
+            [1792, 224, 224, 2, 4],
+            [2048, 128, 160, 4, 4]
+        ]
     },
     "M_LEQ_4096": {
         "BLOCK_M": 256,
@@ -114,7 +135,13 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "TDM_RING": [
+            [2304, 256, 224, 1, 4],
+            [3072, 192, 160, 4, 4],
+            [3584, 224, 160, 4, 2],
+            [4096, 128, 224, 4, 2]
+        ]
     },
     "M_LEQ_8192": {
         "BLOCK_M": 256,
@@ -123,7 +150,13 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "TDM_RING": [
+            [5632, 256, 224, 2, 2],
+            [6144, 192, 224, 4, 4],
+            [7168, 224, 224, 4, 2],
+            [8192, 256, 224, 4, 4]
+        ]
     },
     "any": {
         "BLOCK_M": 256,

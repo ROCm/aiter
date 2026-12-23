@@ -13,7 +13,10 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 7,
         "num_warps": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [8, 64, 16, 1, 2, 7, 2, 0]
+        ]
     },
     "M_LEQ_16": {
         "BLOCK_M": 16,
@@ -21,7 +24,10 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 7,
         "num_warps": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [16, 64, 16, 1, 2, 7, 2, 0]
+        ]
     },
     "M_LEQ_32": {
         "BLOCK_M": 16,
@@ -29,7 +35,10 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 7,
         "num_warps": 2,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [32, 64, 16, 1, 2, 7, 2, 0]
+        ]
     },
     "M_LEQ_64": {
         "BLOCK_M": 32,
@@ -37,7 +46,10 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 6,
         "num_warps": 4,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [64, 64, 16, 1, 2, 7, 2, 0]
+        ]
     },
     "M_LEQ_128": {
         "BLOCK_M": 128,
@@ -60,7 +72,10 @@
         "num_warps": 4,
         "kernel_type": "compute_bound_cluster",
         "CLUSTER_M": 4,
-        "CLUSTER_N": 2
+        "CLUSTER_N": 2,
+        "TDM_RING": [
+            [512, 64, 64, 4, 4]
+        ]
     },
     "M_LEQ_2048": {
         "BLOCK_M": 128,
@@ -69,7 +84,12 @@
         "NUM_BUFFERS": 3,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [1024, 128, 64, 2, 4],
+            [1536, 96, 128, 4, 4],
+            [2048, 128, 128, 2, 4]
+        ]
     },
     "M_LEQ_8192": {
         "BLOCK_M": 256,
@@ -78,7 +98,15 @@
         "NUM_BUFFERS": 2,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [3072, 192, 128, 4, 4],
+            [4096, 256, 128, 2, 4],
+            [6144, 192, 256, 4, 4],
+            [7168, 224, 256, 4, 4],
+            [7680, 160, 128, 4, 4],
+            [8192, 256, 128, 4, 4]
+        ]
     },
     "any": {
         "BLOCK_M": 256,
@@ -94,6 +122,9 @@
         "BLOCK_K": 128,
         "NUM_BUFFERS": 7,
         "num_warps": 4,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [256, 128, 16, 2, 2, 4, 4, 0]
+        ]
     }
 }

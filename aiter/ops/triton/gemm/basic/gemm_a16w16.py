@@ -551,6 +551,17 @@ def _gemm_a16w16_native(
                 "GEMM-A16W16", M, N, K, backend="gluon", layout=layout
             )
 
+        # "TDM_RING": [[largest M, tile_m, tile_n, cluster_m, cluster_n], ...] gives the tile of
+        # the FlyDSL ring kernel for the M where it is faster; an entry without a tile means Gluon.
+        # More fields, split_k, phases and pairs, select its split-K plan for small M.
+        ring = next((r[1:] for r in config.pop("TDM_RING", ()) if M <= r[0]), None)
+        if ring and layout == "TN" and bias is None and activation is None:
+            from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm_ring
+
+            out = gemm_a16w16_tdm_ring(x, w, y, dtype, *ring, add_residual=add_residual)
+            if out is not None:  # None: a call that it does not support
+                return out
+
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
             kernel_type = kernel_type_from_config

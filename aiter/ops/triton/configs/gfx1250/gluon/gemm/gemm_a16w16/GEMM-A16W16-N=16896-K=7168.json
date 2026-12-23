@@ -6,7 +6,10 @@
         "NUM_BUFFERS": 4,
         "num_warps": 1,
         "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [1, 64, 96, 1, 2]
+        ]
     },
     "M_LEQ_4": {
         "BLOCK_M": 16,
@@ -15,7 +18,10 @@
         "NUM_BUFFERS": 4,
         "num_warps": 2,
         "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [4, 64, 96, 1, 2]
+        ]
     },
     "M_LEQ_8": {
         "BLOCK_K": 256,
@@ -57,7 +63,10 @@
         "waves_per_eu": 1,
         "num_ctas": 1,
         "GROUP_SIZE_M": 0,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [64, 64, 96, 1, 4]
+        ]
     },
     "M_LEQ_128": {
         "BLOCK_M": 128,
@@ -69,7 +78,11 @@
         "waves_per_eu": 2,
         "num_ctas": 1,
         "GROUP_SIZE_M": 8,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [96, 96, 96, 1, 4],
+            [128, 96, 160, 2, 4]
+        ]
     },
     "M_LEQ_256": {
         "BLOCK_M": 128,
@@ -81,7 +94,11 @@
         "waves_per_eu": 0,
         "num_ctas": 1,
         "GROUP_SIZE_M": 8,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [192, 96, 160, 2, 4],
+            [256, 128, 160, 2, 4]
+        ]
     },
     "M_LEQ_512": {
         "BLOCK_K": 64,
@@ -90,7 +107,11 @@
         "NUM_BUFFERS": 4,
         "kernel_type": "compute_bound",
         "num_warps": 4,
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "TDM_RING": [
+            [384, 192, 160, 2, 4],
+            [512, 128, 160, 4, 4]
+        ]
     },
     "M_LEQ_1024": {
         "BLOCK_M": 128,
@@ -102,7 +123,12 @@
         "waves_per_eu": 2,
         "num_ctas": 2,
         "GROUP_SIZE_M": 8,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [640, 320, 160, 2, 4],
+            [768, 256, 224, 1, 4],
+            [1024, 128, 192, 4, 4]
+        ]
     },
     "M_LEQ_2048": {
         "BLOCK_M": 128,
@@ -114,7 +140,14 @@
         "waves_per_eu": 1,
         "num_ctas": 1,
         "GROUP_SIZE_M": 0,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [1280, 128, 224, 2, 4],
+            [1536, 192, 192, 4, 4],
+            [1664, 128, 224, 1, 4],
+            [1792, 224, 192, 4, 4],
+            [2048, 256, 192, 2, 4]
+        ]
     },
     "M_LEQ_4096": {
         "BLOCK_K": 128,
@@ -123,7 +156,12 @@
         "NUM_BUFFERS": 3,
         "kernel_type": "compute_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "TDM_RING": [
+            [2560, 256, 224, 2, 4],
+            [3840, 192, 192, 4, 4],
+            [4096, 256, 224, 4, 4]
+        ]
     },
     "M_LEQ_8192": {
         "BLOCK_K": 64,
@@ -132,7 +170,15 @@
         "NUM_BUFFERS": 4,
         "kernel_type": "compute_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "TDM_RING": [
+            [4608, 192, 192, 4, 4],
+            [5120, 256, 224, 2, 2],
+            [6912, 192, 192, 4, 4],
+            [7168, 256, 192, 4, 4],
+            [7680, 192, 192, 4, 4],
+            [8192, 256, 192, 2, 4]
+        ]
     },
     "any": {
         "BLOCK_K": 64,

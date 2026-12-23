@@ -6,6 +6,8 @@ import functools
 
 import torch
 
+from aiter.utility.graph_alloc import persistent_alloc
+
 from .aot_launch import aot_factory
 
 
@@ -17,6 +19,203 @@ def _tdm_launcher(device: torch.device, *config):
     from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_gfx1250
 
     return build_gemm_gfx1250(*config, device_id=device.index)
+
+
+@aot_factory("gemm_a16w16_tdm_ring_gfx1250")
+@functools.lru_cache(
+    maxsize=1024
+)  # an evicted launcher would break the CUDA graphs that captured it
+def _tdm_ring_launcher(device: torch.device, *config):
+    """``build_gemm_tdm_ring_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
+    from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_ring_gfx1250
+
+    return build_gemm_tdm_ring_gfx1250(*config, device_id=device.index)
+
+
+@aot_factory("gemm_a16w16_tdm_splitk_gfx1250")
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
+def _tdm_splitk_launcher(device: torch.device, *config):
+    """``build_gemm_tdm_splitk_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
+    from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_splitk_gfx1250
+
+    return build_gemm_tdm_splitk_gfx1250(*config, device_id=device.index)
+
+
+SUMS_RING_BYTES = 256 << 20
+_sums_rings = {}  # (device, stream) -> [buffer, next free element]
+_old_sums_rings = []  # CUDA graphs may still use a ring that was too small
+
+
+def _sums_workspace(size: int, device: torch.device) -> torch.Tensor:
+    """The next ``size`` bytes of a ring for the FP32 sums of a split-K launch.
+
+    Lines that a recent launch wrote and read are still in the caches of its CUs,
+    stores to them run at 5 TB/s. Lines that have left the caches take 14 TB/s.
+    Launches of other streams may still run, so every stream has its own ring.
+    """
+    count = -(-size // 4096) * 1024
+    key = device, torch.cuda.current_stream(device).cuda_stream
+    ring = _sums_rings.get(key)
+    if ring is None or ring[0].numel() < count:
+        elements = max(SUMS_RING_BYTES // 4, count)
+        with persistent_alloc(device):
+            buffer = torch.empty(elements, dtype=torch.float32, device=device)
+        _old_sums_rings.append(ring)
+        ring = _sums_rings[key] = [buffer, 0]
+    if ring[1] + count > ring[0].numel():
+        ring[1] = 0
+    ring[1] += count
+    return ring[0][ring[1] - count : ring[1]]
+
+
+@functools.lru_cache(maxsize=128)
+def _splitk_workspace_bytes(*config):
+    """Workspace bytes of a split-K plan, 0 if the shape has no plan."""
+    from .kernels.gemm_a16w16_tdm_gfx1250 import TdmSplitKPlan
+
+    try:
+        return TdmSplitKPlan(*config).workspace
+    except ValueError:
+        return 0
+
+
+@functools.lru_cache(maxsize=1024)
+def _has_ring_plan(*config):
+    """A tile tuned for BF16 can lack a schedule for FP32 or residual output."""
+    from .kernels.gemm_a16w16_tdm_gfx1250 import TdmRingPlan
+
+    try:
+        TdmRingPlan(*config)
+    except ValueError:
+        return False
+    return True
+
+
+def gemm_a16w16_tdm_ring(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor | None,
+    dtype: torch.dtype | None,
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    split_k: int = 1,
+    phases: int = 1,
+    pairs: bool = False,
+    add_residual: bool = False,
+) -> torch.Tensor | None:
+    """Y[M,N] = X[M,K] @ W[N,K]^T (Y += with ``add_residual``), or None if the
+    call does not fit the kernel.
+
+    It takes contiguous BF16 inputs with K % 128 == 0 and a row-major BF16 or
+    FP32 output (BF16 for a residual) on all 256 CUs. The rows of the output may
+    be padded. One workgroup of tile_m x tile_n runs on every CU, and
+    cluster_m x cluster_n of them share their tensor loads.
+
+    split_k > 1 selects the split-K plan for small M: a workgroup of tile_m rows
+    keeps a part of X in registers and streams W, split_k workgroups of a cluster
+    share K and add up their FP32 sums, with ``pairs`` two waves share their rows
+    and split K once more. It needs an unpadded output.
+    """
+    import flydsl.expr as fx
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import RING_CUS, RING_K, ring_workgroups
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    # Validate custom geometries before the first division in either plan.
+    dims = (tile_m, tile_n, cluster_m, cluster_n, split_k, phases)
+    if any(type(v) is not int or v <= 0 for v in dims) or pairs not in (0, 1):
+        return None
+    if split_k > 1:
+        if tile_m not in (64, 128) or tile_n != 16:
+            return None
+    elif tile_m < 64 or tile_n < 32 or tile_m % 32 or tile_n % 32:
+        return None
+
+    m, k = x.shape
+    n = w.shape[0]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    out = {torch.bfloat16: fx.BFloat16, torch.float32: fx.Float32}.get(dtype)
+    ldy = n if y is None else y.stride(0)
+    size = 4 if dtype is torch.float32 else 2
+    if (
+        out is None
+        or x.dtype is not torch.bfloat16
+        or w.dtype is not torch.bfloat16
+        or (add_residual and (y is None or dtype is not torch.bfloat16))
+        or n <= 0
+        or k <= 0
+        or w.shape[1] != k
+        or (split_k > 1 and n % 16)
+        or k % RING_K
+        or n * size % 16
+        or (
+            split_k <= 1 and n > 256 * tile_n * cluster_n
+        )  # 16-bit reciprocals of the ring tile order
+        or ldy < n
+        or ldy * size % 16
+        or not 0 < m * ldy * size < 0xE0000000  # stores past it are dropped
+        or get_gfx_runtime() != "gfx1250"
+        or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
+    ):
+        return None
+    # Even padded rows form i32 offsets before the buffer bounds check.
+    # Keep every tile in range and every RING_DROP plus local offset below 2^32.
+    span_m, span_n = tile_m * cluster_m, tile_n * cluster_n
+    rows = -(-m // span_m) * span_m
+    cols = -(-n // span_n) * span_n
+    local_rows = 16 if split_k > 1 else tile_m // 2
+    if ((rows - 1) * ldy + cols) * size > 0xE0000000 or (
+        (local_rows - 1) * ldy + tile_n
+    ) * size > 0x20000000:
+        return None
+    if y is None:
+        y = torch.empty((m, n), dtype=dtype, device=x.device)
+    if (
+        not x.is_contiguous()
+        or not w.is_contiguous()
+        or y.stride(1) != 1
+        or any(t.data_ptr() % 16 for t in (x, w, y))
+    ):
+        return None
+    if split_k > 1:
+        groups_m = -(-m // tile_m)
+        if add_residual or ldy != n or groups_m % cluster_m:
+            return None
+        cluster = (groups_m, tile_m, cluster_m, cluster_n, split_k, phases, bool(pairs))
+        workspace = _splitk_workspace_bytes(n, k, *cluster, size)
+        if not 0 < workspace < 1 << 32:
+            return None
+        with torch.cuda.device(x.device):
+            sums = _sums_workspace(workspace, x.device)
+            _run_compiled(
+                _tdm_splitk_launcher.lazy(x.device, n, k, *cluster, size == 4),
+                ptr_arg(x, fx.BFloat16),
+                ptr_arg(w, fx.BFloat16),
+                ptr_arg(y, out),
+                ptr_arg(sums, fx.Float32),
+                m,
+                fx.Stream(torch.cuda.current_stream().cuda_stream),
+            )
+        return y
+    tile = (tile_m, tile_n, cluster_m, cluster_n)
+    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy):
+        return None
+    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy)
+    with torch.cuda.device(x.device):
+        _run_compiled(
+            _tdm_ring_launcher.lazy(x.device, *config),
+            ptr_arg(x, fx.BFloat16),
+            ptr_arg(w, fx.BFloat16),
+            ptr_arg(y, out),
+            m,
+            ring_workgroups(m, n, *tile),
+            fx.Stream(torch.cuda.current_stream().cuda_stream),
+        )
+    return y
 
 
 def gemm_a16w16_tdm(

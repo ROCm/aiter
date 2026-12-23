@@ -1,20 +1,5 @@
 {
-    "M_BOUNDS": [
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        128,
-        256,
-        512,
-        1024,
-        2048,
-        4096,
-        8192
-    ],
+    "M_BOUNDS": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
     "M_LEQ_1": {
         "BLOCK_M": 16,
         "BLOCK_N": 32,
@@ -119,7 +104,10 @@
         "NUM_BUFFERS": 8,
         "num_warps": 4,
         "waves_per_eu": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [512, 64, 64, 4, 4]
+        ]
     },
     "M_LEQ_1024": {
         "BLOCK_M": 128,
@@ -128,7 +116,10 @@
         "NUM_BUFFERS": 5,
         "num_warps": 4,
         "waves_per_eu": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [1024, 64, 128, 4, 4]
+        ]
     },
     "M_LEQ_2048": {
         "BLOCK_M": 128,
@@ -137,7 +128,11 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "waves_per_eu": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [1728, 96, 128, 2, 2],
+            [2048, 128, 128, 4, 2]
+        ]
     },
     "M_LEQ_4096": {
         "BLOCK_M": 256,
@@ -147,7 +142,11 @@
         "num_warps": 4,
         "waves_per_eu": 1,
         "GROUP_SIZE_M": 8,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [3456, 192, 128, 2, 2],
+            [4096, 128, 224, 4, 4]
+        ]
     },
     "M_LEQ_8192": {
         "BLOCK_M": 256,
@@ -157,7 +156,14 @@
         "num_warps": 4,
         "waves_per_eu": 1,
         "GROUP_SIZE_M": 8,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "TDM_RING": [
+            [4608, 128, 128, 4, 2],
+            [5760, 160, 128, 2, 2],
+            [6144, 128, 224, 4, 4],
+            [6912, 192, 128, 4, 2],
+            [8192, 128, 224, 4, 4]
+        ]
     },
     "any": {
         "BLOCK_M": 256,

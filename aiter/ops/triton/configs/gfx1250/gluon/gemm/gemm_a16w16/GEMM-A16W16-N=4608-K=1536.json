@@ -87,7 +87,10 @@
         "SLICED_K": 1,
         "CLUSTER_M": 1,
         "CLUSTER_N": 1,
-        "SPLIT_TAIL": 0
+        "SPLIT_TAIL": 0,
+        "TDM_RING": [
+            [128, 128, 16, 1, 4, 4, 1, 0]
+        ]
     },
     "M_LEQ_256": {
         "BLOCK_M": 64,
@@ -99,7 +102,10 @@
         "waves_per_eu": 1,
         "num_ctas": 1,
         "GROUP_SIZE_M": 0,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "TDM_RING": [
+            [256, 64, 128, 4, 4]
+        ]
     },
     "M_LEQ_512": {
         "BLOCK_K": 128,
@@ -109,7 +115,11 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 2,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [384, 64, 128, 2, 4],
+            [512, 64, 160, 4, 4]
+        ]
     },
     "M_LEQ_1024": {
         "BLOCK_K": 128,
@@ -119,7 +129,11 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [768, 128, 128, 2, 4],
+            [1024, 128, 160, 2, 4]
+        ]
     },
     "M_LEQ_2048": {
         "BLOCK_K": 64,
@@ -129,7 +143,12 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 1,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [1536, 224, 128, 1, 4],
+            [1792, 128, 128, 2, 4],
+            [2048, 160, 256, 2, 2]
+        ]
     },
     "M_LEQ_4096": {
         "BLOCK_K": 128,
@@ -139,7 +158,13 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [2688, 192, 256, 2, 2],
+            [3072, 224, 256, 2, 2],
+            [3584, 256, 128, 2, 4],
+            [4096, 128, 192, 4, 4]
+        ]
     },
     "M_LEQ_8192": {
         "BLOCK_K": 64,
@@ -149,7 +174,13 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 1,
+        "TDM_RING": [
+            [5376, 192, 256, 2, 2],
+            [6144, 224, 256, 2, 2],
+            [7168, 224, 192, 4, 4],
+            [8192, 256, 192, 4, 4]
+        ]
     },
     "any": {
         "BLOCK_K": 64,
