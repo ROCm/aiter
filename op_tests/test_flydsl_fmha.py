@@ -1821,7 +1821,7 @@ def test_flydsl_fmha_gfx11_varlen_hook(causal):
     result = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
         q, k, v, cu, cu, 128, 128, causal=causal, return_lse=True
     )
-    if get_gfx_runtime() not in ("gfx1100", "gfx1101", "gfx1150", "gfx1151"):
+    if get_gfx_runtime() not in ("gfx1100", "gfx1151"):
         assert result is None
         return
     assert result is not None
