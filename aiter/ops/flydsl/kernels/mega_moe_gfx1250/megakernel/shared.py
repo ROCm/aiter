@@ -24,10 +24,10 @@ shared output to the routed sum once the last down tile retired
 Counters, past the route stamps of the local control tensor, ``SH_LINE``
 words a line, each word on its own 128 B line: line 0 counts the down tiles
 (word 0) and holds the launch generation the last one stores (``SH_READY``);
-line 1 + x XCC group x's claim heads, a parity each; line SU_LINE0 + e * MTS
+line SU_LINE0 + e * MTS
 + m the same as line 0 for the gate/up tiles of expert e's m-tile m. The
-last tile takes its count back to zero; CTA 0 zeroes the next launch's
-heads."""
+last tile takes its count back to zero. The XCC claim heads live in the
+common control block and are reset by protocol.start, even without sharing."""
 
 from __future__ import annotations
 
@@ -47,11 +47,13 @@ from ..s1f_stage1 import SCOPE_DEV, _uniform
 from .protocol import (
     GATE_STRIDE,
     POLL_SLEEP,
+    SH_NXCC,
     TR_SH0,
     TR_SH1,
     TR_SH2,
     _load_i32_dev,
     device_fn,
+    shared_head_word,
 )
 
 SH_LINE = 64
@@ -121,9 +123,9 @@ SH_SITE = 8
 #: LDS broadcast word of a claim (protocol's bc block).
 BC_CLAIM = 24
 #: XCC groups (bid % NXCC), a claim head each.
-NXCC = 8
-#: The first gate/up counter line (past the down line and the heads).
-SU_LINE0 = 1 + NXCC
+NXCC = SH_NXCC
+#: The first gate/up counter line (past the down line).
+SU_LINE0 = 1
 
 
 def shared_tile(
@@ -245,7 +247,7 @@ def build_shared_tasks(
 @device_fn
 def bind(kc):
     """kc.sh_work (claim and run shared items) and kc.sh_wait_done (after
-    bind_protocol); CTA 0 zeroes the next launch's claim head."""
+    bind_protocol)."""
     H, SE, SI = kc.H, kc.SE, kc.SI
     NTU, NTD, MTS, TMS, SH_BASE = kc.SH_NTU, kc.SH_NTD, kc.SH_MTS, kc.SH_TM, kc.SH_BASE
     SH_WORDS, COMPACT, STREAM = kc.SH_WORDS, kc.COMPACT, kc.STREAM
@@ -257,7 +259,7 @@ def bind(kc):
     )
     addr_ctl, alive, bc, bid, gen = kc.addr_ctl, kc.alive, kc.bc, kc.bid, kc.gen
     is_t0, par, rsrc_ctl, stamp, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.stamp, kc.tok
-    spin_end, spin_fail, tid = kc.spin_end, kc.spin_fail, kc.tid
+    spin_end, spin_fail = kc.spin_end, kc.spin_fail
     up_task, down_task = kc.sh_up, kc.sh_down
     a_x, a_xs, a_w1, a_w1s, a_w2, a_w2s, a_a2, a_a2s, a_out = kc.sh_args
 
@@ -273,20 +275,9 @@ def bind(kc):
     njd = (fx.Int32(NTD + NXCC - 1) - xcc) // fx.Int32(NXCC)
     n_up = fx.Int32(SE) * nju * mt
     total = n_up + fx.Int32(SE) * njd * mt
-    head_va = sh_va + fx.Int64(
-        ((fx.Int32(1) + xcc) * fx.Int32(SH_LINE) + par * fx.Int32(SH_READY)) * 4
-    )
+    head_va = addr_ctl + fx.Int64(shared_head_word(xcc, par) * 4)
     bc_claim = fx.Int64(bc + fx.Int32(BC_CLAIM))
     m64 = fx.Int64(tok)
-
-    if (bid == fx.Int32(0)) & (tid < fx.Int32(NXCC)):
-        buffer_store(
-            fx.Int32(0),
-            rsrc_sh,
-            (fx.Int32(1) + tid) * fx.Int32(SH_LINE)
-            + (fx.Int32(1) - par) * fx.Int32(SH_READY),
-            cache_modifier=SCOPE_DEV,
-        )
 
     def plan_out():
         """t0: whether this CTA's plan replica tag or gate is set (a hint:

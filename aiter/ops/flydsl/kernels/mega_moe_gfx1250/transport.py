@@ -169,11 +169,18 @@ class _EpDispatcher:
         if getattr(self._dispatch, "_plan_pending", False):
             self._dispatch._plan_pending = False
 
-    def warmup(self, recv_token_bound=None, token_count=None) -> None:
+    def warmup(
+        self,
+        recv_token_bound=None,
+        token_count=None,
+        *,
+        weights=None,
+        shared_experts=None,
+    ) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
         mk = self.megakernel_for(recv_token_bound)
         if mk is not None:
-            mk.warmup(recv_token_bound)
+            mk.warmup(recv_token_bound, weights=weights, shared_experts=shared_experts)
 
     def close(self):
         if self._closed:

@@ -1156,6 +1156,7 @@ def stream_produce(kc):
     s1f_produce(
         _PCtx(
             APRE=False,
+            ROUND_WEIGHTS=True,
             APRE_SCALE_OFF=0,
             FSH=FSH,
             OP_STORES=1,

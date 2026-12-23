@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import warnings
 
+from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+
 from .config import (
     SLOTS_CTAS_PER_CU,
     STREAM_PRODUCERS,
@@ -213,7 +215,35 @@ class MegaKernel:
             placed = (*placed, ready)
         return (tab1, tab2), placed
 
-    def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
+    def _shared_spec(self, se, tokens):
+        if se is None:
+            return ()
+        n_sh, m_sh, _ = se.output.shape
+        if not self.serves_shared(se, tokens):
+            raise ValueError(
+                f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts "
+                f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
+            )
+        inter = int(se.a2.shape[-1])
+        sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
+        tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
+        return (
+            int(n_sh),
+            inter,
+            sh_limit,
+            tile,
+            sh_oai,
+            *shared_set(
+                self.config.hidden_dim,
+                inter,
+                self.config.world_size,
+                0 if self.layout == "compact" else max(1, int(tokens)),
+                int(n_sh),
+                tile,
+            ),
+        )
+
+    def _launcher(self, stage1_act, placed, shared, args):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place), or (). A tile that does not
         fit the CU's LDS beside this kernel's arena falls back to the first of
@@ -221,27 +251,23 @@ class MegaKernel:
         sized for the tuned tile's items)."""
         key = (stage1_act, placed, shared, self._rung)
         if key not in self._launches:
+            from ...tensor_shim import _preload_compiled
+
             tiles = [tuple(shared[3])] if shared else [None]
             tiles += [t for t in SH_FALLBACK_TILES if shared and t != tiles[0]]
             for i, tile in enumerate(tiles):
+                spec = shared if i == 0 else (*shared[:3], tile, shared[4])
                 try:
-                    self._launches[key] = self._build(
-                        stage1_act,
-                        placed,
-                        (
-                            (
-                                (*shared[:3], tile, *shared[4:])
-                                if i == 0
-                                else (*shared[:3], tile, shared[4])
-                            )
-                            if shared
-                            else ()
-                        ),
-                    )
-                    break
+                    launch = self._build(stage1_act, placed, spec)
+                    # LDS is checked when FlyDSL traces the launcher, not when
+                    # the factory returns it. Never cache or execute a failed tile.
+                    _preload_compiled(launch, *args)
                 except ValueError as err:
                     if i + 1 == len(tiles) or "do not fit one CU" not in str(err):
                         raise
+                    continue
+                self._launches[key] = launch
+                break
         return self._launches[key]
 
     def _build(self, stage1_act, placed, shared):
@@ -331,15 +357,14 @@ class MegaKernel:
         )
         return stage1_act, sl
 
-    def _line_up(self, relaunch, args):
+    def _line_up(self, stage1_act, args, placed=(0, 1, 0, 1), shared=()):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
         start long before a peer's kernel does. Once per kernel, at its first
         forward or its warmup -- a point every rank reaches together. A
         launcher for another placement compiles at its own first launch.
 
-        ``relaunch`` returns the launcher for the current ``_rung``. The CU's
-        LDS (GEMM arena plus control words, 2 CTAs a CU or 4) is checked when
+        The CU's LDS (GEMM arena plus control words, 2 CTAs a CU or 4) is checked when
         the kernel is traced, here. The control words grow with the experts a
         rank holds (EPR_PAD: Kimi-K3 at EP4 holds 226, padded to 256) and the
         deepest tiles are sized to just fit a rank with fewer, so a kernel
@@ -347,13 +372,15 @@ class MegaKernel:
         ``_pipeline_ladder``. Every rank has the same geometry, so every rank
         takes the same rung. Raises the LDS error when the last one does not
         fit either. Returns the launcher that compiled."""
-        from ...tensor_shim import _preload_compiled
+        if self._lined_up:
+            # A later layer may use another placement or shared tile on
+            # this rank alone. Compile it locally, without a second barrier.
+            return self._launcher(stage1_act, placed, shared, args)
 
         ladder = self._pipeline_ladder()
         while True:
-            launch = relaunch()
             try:
-                _preload_compiled(launch, *args)
+                launch = self._launcher(stage1_act, placed, shared, args)
                 break
             except ValueError as err:
                 if "do not fit one CU" not in str(err) or self._rung + 1 >= len(ladder):
@@ -372,8 +399,10 @@ class MegaKernel:
         self._lined_up = True
         return launch
 
-    def warmup(self, recv_token_bound=None) -> None:
-        """Compile the kernel for unplaced weights and line the ranks up for
+    def warmup(
+        self, recv_token_bound=None, *, weights=None, shared_experts=None
+    ) -> None:
+        """Compile the requested layer variant and line the ranks up for
         its first launch, before any graph capture: a forward that reaches
         this kernel first inside a capture would do both there. Every rank
         warms the same bounds. Nothing is launched: the arguments stand in."""
@@ -381,9 +410,21 @@ class MegaKernel:
         import flydsl.expr as fx
         import torch
 
-        if self._lined_up or torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_current_stream_capturing():
             return
         stage1_act, sl = self._activation()
+        placed = (0, 1, 0, 1)
+        if weights is not None:
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import _grouped_weight_uint8
+
+            w1, w2, w1_scale, w2_scale = weights
+            _, placed = self._placement(
+                _grouped_weight_uint8(w1), w1_scale, _grouped_weight_uint8(w2), w2_scale
+            )
+        tokens = int(shared_experts.x.shape[0]) if shared_experts is not None else 0
+        shared = self._shared_spec(shared_experts, tokens)
+        if (stage1_act, placed, shared, self._rung) in self._launches:
+            return
         buf = self.ctl.data_ptr()
 
         def ptr(addr):
@@ -418,9 +459,9 @@ class MegaKernel:
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
-            self._line_up(lambda: self._launcher(stage1_act), args)
+            self._line_up(stage1_act, args, placed, shared)
         except ValueError as err:
-            if "do not fit one CU" not in str(err):
+            if self._lined_up or shared or "do not fit one CU" not in str(err):
                 raise
             # No pipeline depth fits: every rank got here alike, so every rank
             # runs this kernel's steps on the staged path.
@@ -442,7 +483,7 @@ class MegaKernel:
         w1_scale,
         w2_scale,
         recv_token_bound=None,
-        situ=(1.0, 1.0),
+        situ=(DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA),
         shared_experts=None,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
@@ -489,34 +530,11 @@ class MegaKernel:
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
+        shared = self._shared_spec(shared_experts, tokens)
         if shared_experts is None:
-            shared, sh_ptrs = (), [self.ctl.data_ptr()] * 9
+            sh_ptrs = [self.ctl.data_ptr()] * 9
         else:
             se = shared_experts
-            n_sh, m_sh, _ = se.output.shape
-            if not self.serves_shared(se, tokens):
-                raise ValueError(
-                    f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts "
-                    f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
-                )
-            inter = int(se.a2.shape[-1])
-            sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
-            sh_tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
-            shared = (
-                int(n_sh),
-                inter,
-                sh_limit,
-                sh_tile,
-                sh_oai,
-                *shared_set(
-                    self.config.hidden_dim,
-                    inter,
-                    self.config.world_size,
-                    0 if self.layout == "compact" else max(1, int(tokens)),
-                    int(n_sh),
-                    sh_tile,
-                ),
-            )
             sh_ptrs = [
                 t.data_ptr()
                 for t in (
@@ -531,7 +549,6 @@ class MegaKernel:
                     se.output,
                 )
             ]
-        launch = self._launcher(stage1_act, placed, shared)
         args = (
             ptr(self.a2.data_ptr()),
             ptr(disp),
@@ -559,10 +576,7 @@ class MegaKernel:
             *(ptr(p) for p in sh_ptrs),
             fx.Stream(torch.cuda.current_stream()),
         )
-        if not self._lined_up:
-            launch = self._line_up(
-                lambda: self._launcher(stage1_act, placed, shared), args
-            )
+        launch = self._line_up(stage1_act, args, placed, shared)
         _run_compiled(launch, *args)
         if tracing:
             self._traced += 1
@@ -723,10 +737,10 @@ class CompactMegaSet:
     def serves(self, recv_token_bound) -> bool:
         return self.for_bound(recv_token_bound) is not None
 
-    def warmup(self, recv_token_bound=None) -> None:
+    def warmup(self, recv_token_bound=None, **variant) -> None:
         mk = self.for_bound(recv_token_bound)
         if mk is not None:
-            mk.warmup(recv_token_bound)
+            mk.warmup(recv_token_bound, **variant)
 
     def forward(self, hidden_states, topk_weights, topk_ids, **kw):
         mk = self.for_bound(kw.get("recv_token_bound"))

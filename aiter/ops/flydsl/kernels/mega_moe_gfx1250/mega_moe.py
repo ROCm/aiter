@@ -19,7 +19,11 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_common import (
+    DEFAULT_SITUV2_BETA,
+    DEFAULT_SITUV2_LINEAR_BETA,
+    GateMode,
+)
 from aiter.ops.flydsl.shared_expert import SharedExperts
 
 from .arena import (
@@ -292,7 +296,10 @@ class MegaMoEGfx1250:
             if self.recipe.compute.activation == ActivationType.Situv2:
                 cached = tuple(
                     float(v) if v is not None else d
-                    for v, d in ((self.situ_beta, 1.0), (self.situ_linear_beta, 1.0))
+                    for v, d in (
+                        (self.situ_beta, DEFAULT_SITUV2_BETA),
+                        (self.situ_linear_beta, DEFAULT_SITUV2_LINEAR_BETA),
+                    )
                 )
             else:
                 cached = (1.0, 1.0)
@@ -759,6 +766,10 @@ class MegaMoEGfx1250:
         self,
         recv_token_bound: int | None = None,
         token_count: int | None = None,
+        *,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        | None = None,
+        shared_experts: SharedExperts | None = None,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
         ``token_count`` sizes the plan grid; the bound picks the tile.
@@ -772,9 +783,19 @@ class MegaMoEGfx1250:
         runs the staged path. A megakernel that serves the bound is compiled
         and lined up across the ranks here as well, so its first launch need
         not do either inside a capture; every rank warms the same bounds.
+
+        For IOD placement, pass the layer's ``weights=(w1, w2, w1_scale, w2_scale)``.
+        For fused FP8 shared experts pass the step's ``shared_experts`` as in
+        forward. Warm each distinct combination before capture; without either
+        argument this compiles the unplaced, routed-only variant.
         """
         self._situ_floats()
-        self._ep.warmup(recv_token_bound, token_count)
+        self._ep.warmup(
+            recv_token_bound,
+            token_count,
+            weights=weights,
+            shared_experts=shared_experts,
+        )
 
     def prefetch_compact_plan(
         self,
