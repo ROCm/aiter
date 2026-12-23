@@ -10,18 +10,16 @@ still time the 1-to-80 token range, including the 5-token crossover.
 """
 
 import contextlib
-import functools
 import math
-import os
 
 import torch
 
 from ..jit.core import compile_ops
-from ..jit.utils.build_targets import torch_processor_count_to_cu
 from ..jit.utils.chip_info import (
     get_cu_num,
+    get_cu_num_device,
     get_gfx_runtime,
-    get_gfx_runtime_for_device,
+    get_gfx_runtime_device,
 )
 
 _MD = "module_mla_sparse_v41_fp8kv_gfx942"
@@ -30,7 +28,6 @@ _GROUPS = _D // 32
 _MAX_HEADS = 16
 _HIP_CU_COUNT = 80
 _HIP_SPLITS = (20, 10, 5, 3, 2)
-_ENV = "AITER_MLA_SPARSE_V41_FP8KV_GFX942"
 
 
 def _optional_dtype(name: str):
@@ -80,32 +77,13 @@ def _device_index(device) -> int | None:
     return dev.index
 
 
-@functools.cache
-def _gfx_for_index(device_index: int) -> str:
-    return get_gfx_runtime_for_device(device_index)
-
-
 def _live_arch(device) -> str:
     if device is None:
         return get_gfx_runtime()
     index = _device_index(device)
     if index is None:
-        return get_gfx_runtime_for_device(device)
-    return _gfx_for_index(index)
-
-
-def _cu_cap() -> str:
-    return os.environ.get("CU_NUM", "0") or "0"
-
-
-@functools.cache
-def _cus_for_index(device_index: int, cu_cap: str) -> int:
-    props = torch.cuda.get_device_properties(device_index)
-    physical = torch_processor_count_to_cu(
-        props.gcnArchName, props.multi_processor_count
-    )
-    cap = int(cu_cap)
-    return min(cap, physical) if cap > 0 else physical
+        index = torch.cuda.current_device()
+    return get_gfx_runtime_device(index)
 
 
 def _live_cus(device) -> int:
@@ -114,7 +92,7 @@ def _live_cus(device) -> int:
     index = _device_index(device)
     if index is None:
         index = torch.cuda.current_device()
-    return _cus_for_index(index, _cu_cap())
+    return get_cu_num_device(index)
 
 
 def mla_sparse_v41_fp8kv_gfx942_supported(
@@ -128,12 +106,10 @@ def mla_sparse_v41_fp8kv_gfx942_supported(
     min_tokens: int = 6,
 ) -> bool:
     """True on an 80-CU gfx942 once ``tokens`` reaches ``min_tokens`` (default 6)."""
-    if os.environ.get(_ENV, "1") == "0":
-        return False
     if head_dim != _D or not 1 <= heads <= _MAX_HEADS or tokens < min_tokens:
         return False
     if arch is None:
-        if torch.version.hip is None or not torch.cuda.is_available():
+        if torch.version.hip is None or not _cuda_is_available():
             return False
         arch = _live_arch(device)
     if cu_count is None:
@@ -228,7 +204,7 @@ def mla_sparse_v41_fp8kv_gfx942_applies(
         tokens,
         heads,
         dim,
-        device=query.device if arch is None else None,
+        device=query.device if (arch is None or cu_count is None) else None,
         arch=arch,
         cu_count=cu_count,
         min_tokens=min_tokens,
@@ -325,7 +301,7 @@ def warm_up_mla_sparse_v41_fp8kv_gfx942(device=None) -> None:
 
 def _require_tensor(value, name: str) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
-        raise ValueError(f"{name} must be a tensor")  # noqa: TRY004
+        raise TypeError(f"{name} must be a tensor")
     return value
 
 

@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 import pytest
 import torch
@@ -136,9 +137,8 @@ def test_num_splits_rejects_negative_tokens():
         op.mla_sparse_v41_fp8kv_gfx942_num_splits(-1, 64)
 
 
-def test_supported_shape_arch_and_switch(monkeypatch):
+def test_supported_shape_and_arch():
     ok = {"arch": "gfx942", "cu_count": 80}
-    monkeypatch.delenv(op._ENV, raising=False)
     assert op.mla_sparse_v41_fp8kv_gfx942_supported(6, 16, **ok)
     assert op.mla_sparse_v41_fp8kv_gfx942_supported(80, 1, **ok)
     assert op.mla_sparse_v41_fp8kv_gfx942_supported(80, 8, **ok)
@@ -157,17 +157,11 @@ def test_supported_shape_arch_and_switch(monkeypatch):
     assert not op.mla_sparse_v41_fp8kv_gfx942_supported(
         8, 16, arch="gfx942", cu_count=304
     )
-    monkeypatch.setenv(op._ENV, "0")
-    assert not op.mla_sparse_v41_fp8kv_gfx942_supported(8, 16, **ok)
-    monkeypatch.setenv(op._ENV, "1")
-    assert op.mla_sparse_v41_fp8kv_gfx942_supported(8, 16, **ok)
 
 
-def test_supported_without_an_arch_needs_a_live_hip_device():
-    if torch.version.hip is None or not torch.cuda.is_available():
-        assert not op.mla_sparse_v41_fp8kv_gfx942_supported(8, 16)
-    else:
-        pytest.skip("live arch is checked on the gfx942 GPU")
+def test_supported_without_an_arch_needs_a_live_hip_device(monkeypatch):
+    monkeypatch.setattr(op, "_cuda_is_available", lambda: False)
+    assert not op.mla_sparse_v41_fp8kv_gfx942_supported(8, 16)
 
 
 def _planes(
@@ -366,10 +360,7 @@ def test_applies_refuses_a_short_indptr(index):
     assert not _applies(*args)
 
 
-def test_applies_refuses_the_env_switch_arch_and_cu_count(monkeypatch):
-    monkeypatch.setenv(op._ENV, "0")
-    assert not _applies(*_baseline())
-    monkeypatch.setenv(op._ENV, "1")
+def test_applies_refuses_arch_and_cu_count():
     assert not _applies(*_baseline(), arch="gfx950")
     assert not _applies(*_baseline(), cu_count=304)
 
@@ -467,6 +458,20 @@ def test_split_partials_rejects_bad_layouts(monkeypatch):
     assert calls == []
 
 
+def test_split_partials_rejects_non_tensor_inputs(monkeypatch):
+    calls = _mock_launch(monkeypatch)
+    good = _baseline()
+    with pytest.raises(TypeError, match="query"):
+        op.mla_sparse_v41_fp8kv_split_partials_gfx942(None, *good[1:], 0.1, 2)
+    with pytest.raises(TypeError, match="prefix_data"):
+        op.mla_sparse_v41_fp8kv_split_partials_gfx942(
+            good[0], object(), *good[2:], 0.1, 2
+        )
+    with pytest.raises(TypeError, match="part_acc"):
+        op.mla_sparse_v41_fp8kv_split_partials_gfx942(*good, 0.1, 2, "not-a-tensor")
+    assert calls == []
+
+
 def test_split_partials_empty_tokens_do_not_launch(monkeypatch):
     calls = _mock_launch(monkeypatch)
     query = torch.zeros(0, 8, DIM, dtype=torch.bfloat16)
@@ -558,12 +563,9 @@ def test_warm_up_calls_a_mocked_launcher_with_empty_tokens(monkeypatch):
 def _gfx942_ready() -> bool:
     if not torch.cuda.is_available():
         return False
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx_runtime() == "gfx942"
-    except (OSError, RuntimeError, KeyError, ValueError):
-        return False
+    return get_gfx_runtime() == "gfx942"
 
 
 gfx942_only = pytest.mark.skipif(not _gfx942_ready(), reason="gfx942 GPU required")
@@ -741,6 +743,20 @@ def test_split_partials_match_the_fp32_reference(heads, tokens, splits):
 
 
 @gfx942_only
+@pytest.mark.parametrize("heads", [1, 5, 7])
+@pytest.mark.parametrize("tokens, splits", [(8, 20), (16, 10)])
+def test_split_partials_match_the_fp32_reference_for_partial_head_counts(
+    heads, tokens, splits
+):
+    torch.manual_seed(17)
+    case = _case(tokens, heads, splits, seed=17 + tokens + heads)
+    acc, ml = _launch(case)
+    got = _combine(acc, ml, case[7], tokens, splits, heads)
+    expected = _reference(*case[:8], DIM**-0.5)
+    torch.testing.assert_close(got, expected, atol=2e-2, rtol=2e-2)
+
+
+@gfx942_only
 def test_uint8_and_fp8_plane_views_match_bitwise():
     case = _case(8, 16, 20, seed=3)
     acc_f, ml_f = _launch(case)
@@ -870,6 +886,7 @@ def test_cuda_graph_replay_matches_eager():
 
 @gfx942_only
 def test_two_devices_match_the_reference_with_the_current_device_left_at_zero():
+    """Local multi-GPU HipDeviceGuard check (non-distributed op; not for 8-GPU CI)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("need two gfx942 devices")
     torch.cuda.set_device(0)
@@ -894,6 +911,89 @@ def test_supported_follows_the_live_cu_count():
     assert op.mla_sparse_v41_fp8kv_gfx942_supported(16, 16) is (get_cu_num() == 80)
 
 
+def _case_tensors(case):
+    query, prefix, prefix_idx, prefix_ptr, extend, extend_idx, extend_ptr, _, _ = case
+    return (
+        query,
+        prefix[0],
+        prefix[1],
+        prefix_idx,
+        prefix_ptr,
+        extend[0],
+        extend[1],
+        extend_idx,
+        extend_ptr,
+    )
+
+
+@gfx942_only
+def test_applies_matches_live_supported_without_overrides():
+    from aiter.jit.utils.chip_info import get_cu_num_device
+
+    tensors = _case_tensors(_case(8, 16, 20, seed=23))
+    query = tensors[0]
+    assert op._live_arch(query.device) == "gfx942"
+    assert op._live_cus(query.device) == get_cu_num_device(query.device.index)
+    expected = op.mla_sparse_v41_fp8kv_gfx942_supported(8, 16, device=query.device)
+    assert op.mla_sparse_v41_fp8kv_gfx942_applies(*tensors) is expected
+
+
+test_applies_matches_live_supported_without_overrides._real_cuda_gate = True
+
+
+@gfx942_only
+def test_applies_during_capture_tracks_real_jit_module_cache(monkeypatch):
+    tensors = _case_tensors(_case(8, 16, 20, seed=29))
+    dummy = torch.zeros(1, device="cuda")
+    stream = torch.cuda.Stream()
+    monkeypatch.delitem(jit_core.__mds, op._MD, raising=False)
+    assert not op._jit_launcher_loaded()
+    torch.cuda.synchronize()
+    graph_before = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_before, stream=stream):
+        dummy.add_(1)
+        before = op.mla_sparse_v41_fp8kv_gfx942_applies(*tensors, cu_count=80)
+    assert before is False
+
+    monkeypatch.undo()
+    op.warm_up_mla_sparse_v41_fp8kv_gfx942()
+    assert op._MD in jit_core.__mds
+    assert op._jit_launcher_loaded() is True
+    torch.cuda.synchronize()
+    graph_after = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_after, stream=stream):
+        dummy.add_(1)
+        after = op.mla_sparse_v41_fp8kv_gfx942_applies(*tensors, cu_count=80)
+    assert after is True
+
+
+test_applies_during_capture_tracks_real_jit_module_cache._real_cuda_gate = True
+
+
+@gfx942_only
+def test_cpp_validation_rejects_invalid_inputs_directly():
+    op.warm_up_mla_sparse_v41_fp8kv_gfx942()
+    tokens, heads, splits = 4, 8, 2
+    tensors = _case_tensors(_case(tokens, heads, splits, seed=31))
+    rows = tokens * splits * heads
+    acc = torch.empty(rows, DIM, device="cuda")
+    ml = torch.empty(rows, 2, device="cuda")
+    scale = DIM**-0.5
+    base = (*tensors, acc, ml, scale, splits)
+
+    bad_cases = [
+        _replace(base, 0, tensors[0].float()),
+        _replace(base, 9, torch.empty(rows, DIM + 1, device="cuda")[:, :DIM]),
+        _replace(base, 10, torch.empty(rows, 3, device="cuda")),
+        _replace(base, 4, tensors[4][:-1]),
+        _replace(base, 11, float("nan")),
+        _replace(base, 12, 0),
+    ]
+    for args in bad_cases:
+        with pytest.raises(RuntimeError):
+            op._mla_sparse_v41_fp8kv_split_partials_gfx942_jit(*args)
+
+
 def _bench():
     from aiter.test_common import run_perftest
 
@@ -905,7 +1005,8 @@ def _bench():
     scale = DIM**-0.5
     print(
         "Triton 5-vs-6 crossover is measured against ATOM on a gfx942 GPU; "
-        "this bench reports AITER split_partials latency only."
+        "this bench reports AITER split_partials GPU kernel time (run_perftest) "
+        "and end-to-end host wall-clock latency over back-to-back calls."
     )
     for tokens in (1, 2, 4, 5, 6, 8, 16, 32, 64, 80):
         query = torch.randn(tokens, heads, DIM, device="cuda").bfloat16()
@@ -959,8 +1060,7 @@ def _bench():
                 part_ml,
             )
 
-        _, latency_us = run_perftest(
-            launch,
+        call_args = (
             query,
             prefix[0],
             prefix[1],
@@ -973,7 +1073,20 @@ def _bench():
             acc,
             ml,
         )
-        print(f"tokens={tokens} splits={splits} latency_us={latency_us:.3f}")
+        _, kernel_us = run_perftest(launch, *call_args)
+        for _ in range(20):
+            launch(*call_args)
+        torch.cuda.synchronize()
+        iters = 200
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            launch(*call_args)
+        torch.cuda.synchronize()
+        e2e_us = (time.perf_counter() - t0) * 1e6 / iters
+        print(
+            f"tokens={tokens} splits={splits} avg_keys={avg_keys} "
+            f"kernel_us={kernel_us:.3f} e2e_us={e2e_us:.3f}"
+        )
 
 
 if __name__ == "__main__":

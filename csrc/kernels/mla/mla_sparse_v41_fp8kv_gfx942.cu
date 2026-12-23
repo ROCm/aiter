@@ -8,10 +8,10 @@
 #define AITER_NO_TORCH_TYPES
 #include "aiter_hip_common.h"
 #include "aiter_stream.h"
+#include "gemm_dispatch_utils.h"
 #include "mla_sparse_v41_fp8kv_gfx942.h"
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 
 constexpr int kD = 512;
@@ -383,17 +383,6 @@ extern "C" __global__ void __launch_bounds__(256) mxfp8_sparse_attn_split_gfx942
 namespace aiter {
 namespace {
 
-// Same cache as get_warp_size_func: one properties query per device id.
-bool gfx942_device(int device_id)
-{
-    static SynchronizedCache<int, bool> cache;
-    return cache.get_or_create(device_id, [device_id]() {
-        hipDeviceProp_t prop{};
-        HIP_CALL(hipGetDeviceProperties(&prop, device_id));
-        return std::strncmp(prop.gcnArchName, "gfx942", 6) == 0;
-    });
-}
-
 void check_same_device(const aiter_tensor_t& t, int device_id, const char* name)
 {
     AITER_CHECK(t.is_gpu() && t.device_id == device_id, name, " must be on the query device");
@@ -489,7 +478,7 @@ void mla_sparse_v41_fp8kv_split_partials_gfx942(aiter_tensor_t& query,
     const HipDeviceGuard guard(query.device_id);
     AITER_CHECK(get_warp_size_func() == 64,
                 "mla_sparse_v41_fp8kv_split_partials_gfx942 requires wave64");
-    AITER_CHECK(gfx942_device(query.device_id),
+    AITER_CHECK(get_device_gfx() == "gfx942",
                 "mla_sparse_v41_fp8kv_split_partials_gfx942 requires a gfx942 GPU");
 
     AITER_CHECK(query.dim() == 3 && query.dtype() == AITER_DTYPE_bf16,
