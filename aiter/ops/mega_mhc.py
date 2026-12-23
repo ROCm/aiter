@@ -192,6 +192,14 @@ def _device_cus(index):
     return torch.cuda.get_device_properties(index).multi_processor_count
 
 
+@cache
+def _flydsl_split3_device_supported(index):
+    """The accepted complete split3 kernels use the observed CU256/XCC8 map."""
+    from ..jit.utils.chip_info import get_num_xcds
+
+    return _device_cus(index) == 256 and get_num_xcds(default=None) == 8
+
+
 def _asm_enabled(arch, hidden):
     """Whether the current device may run the asm kernels at all."""
     return (
@@ -758,6 +766,50 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        # Select the four accepted complete BF16/MXFP8 post modes.
+        # Keep original validation, outputs, scratch and raw31 call.
+        # The default scope is enabled without tuning environment flags.
+        flydsl_split3_post = False
+        flydsl_split3_bf16_post = False
+        if (
+            os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") == "1"
+            and arch == "gfx1250" and workspace is None
+            and w_preshuffle_bf16 is True and not res_preshuffle
+            and t in (1152, 1280) and h == 5120 and sinkhorn_repeat == 20
+            and pre_mix is not None
+            and rms_eps == norm_eps == 1e-20
+            and hc_pre_eps == hc_sinkhorn_eps == 1e-6
+            and hc_post_mult_value == 2.0
+            and type(residual).__name__ != "FakeTensor"
+            and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+            and not torch.cuda.is_current_stream_capturing()
+            and all(os.environ.get(name) is None
+                    for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"))
+            and _flydsl_split3_device_supported(device.index)
+        ):
+            if has_post and out_dtype == "mxfp8" and scale_row_major is True:
+                # The original public checks above already validate every
+                # input's shape, dtype, device, contiguity and residual alias.
+                # Retain the exact post specialization's remaining restrictions.
+                flydsl_split3_post = (
+                    type(sinkhorn_repeat) is int and res_preshuffle is False
+                    and tuple(post_layer_mix.shape) == (t, 4)
+                    and all(type(tensor).__name__ != "FakeTensor" for tensor in (
+                        residual, fn, hc_scale, hc_base, pre_mix, sublayer_out,
+                        post_layer_mix, comb_res_mix, norm_weight,
+                    ))
+                )
+            elif has_post and out_dtype == "bf16" and scale_row_major is False:
+                from .flydsl.mhc_pre_hip_bf16_post import supports_mhc_pre_hip_bf16_post
+
+                flydsl_split3_bf16_post = (
+                    tuple(post_layer_mix.shape) == (t, 4)
+                    and supports_mhc_pre_hip_bf16_post(
+                        residual, pre_mix, sinkhorn_repeat, has_post,
+                        pre_mix is None, False, res_preshuffle, scale_row_major,
+                    )
+                )
+
         use_native_three = (
             arch == "gfx1250"
             and t in (9728, 11008, 13568)
@@ -798,6 +850,7 @@ def mega_mhc(
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
             and not use_native_three
             and not use_full_main
+            and not (flydsl_split3_post or flydsl_split3_bf16_post)
             and arch == "gfx1250"
             and not res_preshuffle
             and w_preshuffle_bf16
@@ -944,6 +997,7 @@ def mega_mhc(
                 sinkhorn_repeat,
             )
             if scratch.asm_partials is not None
+            and not (flydsl_split3_post or flydsl_split3_bf16_post)
             else None
         )
         if tile is not None:
@@ -1013,7 +1067,14 @@ def mega_mhc(
             and arch == "gfx950"
         ):
             variant = "small_m"
-        if use_native_three:
+        if flydsl_split3_post or flydsl_split3_bf16_post:
+            if variant != "gfx1250_split3" or split_k != 3:
+                raise RuntimeError("Mega-MHC complete FlyDSL leaf requires the native split3 dispatch")
+            if flydsl_split3_post:
+                from .flydsl.mhc_hip_split3 import _main_hip_packed_launch_prevalidated as launch
+            else:
+                from .flydsl.mhc_pre_hip_bf16_post import main_hip_packed_launch as launch
+        elif use_native_three:
             from .flydsl.mhc_native_three import launch_main_hip
 
             launch = launch_main_hip
