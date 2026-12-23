@@ -2991,12 +2991,10 @@ def _layout_fused_config(
     elif layout == V4_PRO_EP8_LAYOUT:
         # A4W4 takes the A8W4 tune too (outputs equal bit for bit to its former EP8 V4.1-Flash tune; measured on
         # gfx950 at MTPR 512: geomean 0.94x the time, zipf 512 tokens 0.74x).
-        config = _tune_v41_flash_ep8_small(config, bucket)
-        # With EPLB redundant experts (52 / 56 a rank) its 256-token bucket keeps the former A4W4 tune: the
-        # hot-expert knobs took 1.03-1.04x the time on uniform routing there (measured on gfx950, R 32 / 64).
-        eplb = topk == 6 and experts_per_rank > V4_PRO_EP8_LAYOUT[1]
-        if not (eplb and quant == "a4w4" and bucket == 256):
-            config = _with_bucket_knobs(config, _V4_PRO_EP8_SMALL_KNOBS.get(bucket))
+        config = _with_bucket_knobs(
+            _tune_v41_flash_ep8_small(config, bucket),
+            _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
+        )
     elif layout in V41_FLASH_DRAFT_LAYOUTS:
         config = _tune_v41_flash_draft_small(config, bucket, world_size)
     elif layout == R1_EP8_LAYOUT:

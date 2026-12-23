@@ -411,10 +411,8 @@ def _v41_flash_shape(world, redundant):
 )
 def test_redundant_experts(world, net):
     """V4.1-Flash / EP8 V4-Pro with 384 + R experts take the fused routes for every R the world size divides, the
-    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs (V4-Pro A4W4's
-    256-token small-input bucket: the former A4W4 tune).
+    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs.
     """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
         TUNED_LAYOUTS,
@@ -452,24 +450,9 @@ def test_redundant_experts(world, net):
             for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
                 for quant in FUSED_QUANTS:
                     config = select_fused_config(bucket, mtpr, quant=quant, **shape)
-                    expected = select_fused_config(bucket, mtpr, quant=quant, **base)
-                    if (
-                        net == "v4_pro"
-                        and quant == "a4w4"
-                        and bucket == 256
-                        and mtpr not in LARGE_M_MTPRS
-                    ):
-                        # The former A4W4 tune, without the hot-expert knobs of the A8W4 one.
-                        block_m = cfg._small_m_block_m(bucket, world)
-                        expected = cfg._tune_a4w4_v4_pro_small(
-                            cfg.MegaMoEConfig(
-                                gemm1=cfg._small_m_gemm1(bucket, block_m, 1),
-                                gemm2=cfg._small_m_gemm2(block_m),
-                                p2p_quant="none",
-                            ),
-                            bucket,
-                        )
-                    assert config == expected, (redundant, mtpr, bucket, quant)
+                    assert config == select_fused_config(
+                        bucket, mtpr, quant=quant, **base
+                    ), (redundant, mtpr, bucket, quant)
                     # The large-input plan's waves each take at most 64 of the (now more) local experts.
                     if config.gemm1_knobs.bucket_pairs:
                         assert -(-epr // (config.gemm1.num_waves - 1)) <= 64
