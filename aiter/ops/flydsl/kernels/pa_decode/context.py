@@ -38,6 +38,8 @@ class PaDecodeContext:
         planned_end,
         planned_context,
         *,
+        planned_slot=None,
+        lds_buf=None,
         stride_k_block=None,
         stride_k_token=None,
         stride_k_head=None,
@@ -72,6 +74,8 @@ class PaDecodeContext:
         self.planned_start = planned_start
         self.planned_end = planned_end
         self.planned_context = planned_context
+        self.planned_slot = planned_slot
+        self.lds_buf = lds_buf
 
     def init_thread_mapping(self):
         """Resolve the physical grid to a sequence, KV head and partial slot."""
@@ -100,6 +104,8 @@ class PaDecodeContext:
             self.traits.query_splits * self.traits.DIM_SPLITS
         )
         self.part = fx.Int32(gpu.block_id(px))
+        if const_expr(self.traits.SLOT_ROUNDS):
+            self.part = self.planned_slot
         self.partial_slot = self.kv_h * fx.Int32(getattr(gpu.grid_dim, px)) + self.part
 
     def init_query_mapping(self):

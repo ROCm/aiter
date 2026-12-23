@@ -313,6 +313,7 @@ class PaDecodeCacheKey(NamedTuple):
     gfx942_two_per_cu: bool
     split_major: bool
     device_scope_partials: bool
+    slot_rounds: bool
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -587,6 +588,23 @@ class PaDecodeSchedule:
                 num_kv_heads == 1 or num_kv_heads * query_splits <= 3
             ):
                 dim_splits = 2
+        # A split page-1 grid launches the slots that ``max_context_length`` fills.
+        # The planner divides the real lengths. Unless the bound covers every slot
+        # the plan can fill, the CTAs also look for tasks past the grid.
+        slot_rounds = False
+        if (
+            is_gfx950
+            and block_size == 1
+            and num_kv_heads == 1
+            and query_splits * dim_splits > 1
+            and not direct_output
+            and max_context_length is not None
+        ):
+            planned = num_partitions
+            if sliding_window > 0:  # It bounds the tasks of any length.
+                planned = min(planned, window_tiles)
+            bounded = min(planned, max(1, -(-max_context_length // KV_COMPUTE_BLOCK)))
+            slot_rounds = num_seqs * bounded < min(work_capacity, num_seqs * planned)
         QUERIES_PER_CTA = query_length // query_splits
         TOTAL_ROWS = query_length * query_group_size
         CTA_ROWS = QUERIES_PER_CTA * query_group_size
@@ -660,6 +678,15 @@ class PaDecodeSchedule:
                 if single_tile_plan and per_token_kv
                 else 2 * num_compute_units - 1
             )
+            # Unwindowed tasks of at most one wave's tokens gain nothing from it:
+            # two such CTAs a CU run 258 x 17 tokens 1.18-1.25x as fast. Windows
+            # that small still lose with one buffer (0.85x at 280 tasks).
+            if (
+                sliding_window == 0
+                and max_context_length is not None
+                and max_context_length <= WAVE
+            ):
+                two_buf_tasks = num_compute_units
         one_v_buf = (
             nhd_layout
             and split_workgroups > two_buf_tasks
@@ -831,6 +858,7 @@ class PaDecodeSchedule:
             gfx942_two_per_cu=gfx942_two_per_cu,
             split_major=split_major,
             device_scope_partials=device_scope_partials,
+            slot_rounds=slot_rounds,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -918,6 +946,7 @@ class PaDecodeTraits:
     GFX942_Q_EARLY: bool
     PAGES_EARLY: bool
     SPLIT_MAJOR: bool
+    SLOT_ROUNDS: bool
     REUSE_KV_PAGES: bool
     SCALES_BEFORE_CURRENT_V: bool
     M1_SCALE_BEFORE_MASK: bool
@@ -1649,6 +1678,7 @@ class PaDecodeTraits:
                 )
             ),
             SPLIT_MAJOR=SPLIT_MAJOR,
+            SLOT_ROUNDS=cache_key.slot_rounds,
             GFX942_Q_EARLY=(
                 not is_gfx950 and kv_dtype != MXFP4_KV_DTYPE and not STREAM_KV
             ),

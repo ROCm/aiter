@@ -98,7 +98,7 @@ class PaDecodePipeline:
     def __init__(self, ctx):
         self.ctx = ctx
         self.traits = ctx.traits
-        self.lds = PaDecodeLds(ctx.traits, ctx.shared_storage)
+        self.lds = PaDecodeLds(ctx.traits, ctx.shared_storage, ctx.lds_buf)
         self.gemm = PaDecodeGemm(ctx.traits)
         self.query = PaDecodeQueryLoader(ctx, self.lds, self.gemm)
         self.kv = PaDecodeKVLoader(ctx, self.lds)

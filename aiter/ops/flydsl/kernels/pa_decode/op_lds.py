@@ -50,15 +50,18 @@ def _fp4_dword_to_bf16(word, scale_f32):
 class PaDecodeLds:
     """Typed views over the Q/P alias and the remaining shared scratch."""
 
-    def __init__(self, traits, storage_type):
+    def __init__(self, traits, storage_type, buf=None):
         self.traits = traits
         self.storage_type = storage_type
+        self.buf = buf  # The storage, when several tasks of a kernel share it.
 
     def allocate(self, group=None):
         # Keep an ir.Value pointer for use inside scf control flow;
         # the Python SharedStorage handle cannot cross that boundary.
-        lds = fx.SharedAllocator().allocate(self.storage_type).peek()
-        self.base = fx.recast_iter(fx.Uint8, lds.buf.ptr)  # byte-addressed base
+        buf = self.buf
+        if const_expr(buf is None):
+            buf = fx.SharedAllocator().allocate(self.storage_type).peek().buf.ptr
+        self.base = fx.recast_iter(fx.Uint8, buf)  # byte-addressed base
         self.root = self.base
         if group is not None:
             # Each dual group addresses its own copy of the layout.

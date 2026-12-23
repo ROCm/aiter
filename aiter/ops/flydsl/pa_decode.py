@@ -1901,10 +1901,14 @@ def pa_decode(
         )
     # The grid runs slots fastest, so the later splits of a page-1 task
     # would queue behind the plan's empty slots. Tasks are packed from slot 0, at
-    # most max_partitions a sequence: launch only those slots, in whole XCD
-    # rounds, so that all splits of a task share one XCD's L2 (batch 3 x 7000:
-    # 1.03x). Several KV heads keep every slot, because the tile strides each
-    # head's partials by the grid.
+    # most max_partitions a sequence within this call's bound: launch only those
+    # slots, in whole XCD rounds, so that all splits of a task share one XCD's L2
+    # (batch 3 x 7000: 1.03x). The planner divides the real lengths, so contexts
+    # past max_context_length fill more slots: a slot_rounds tile runs those too,
+    # up to the capacity it gets in place of the V token stride, which pages of
+    # one token never step. Launching the rest of the plan as empty CTAs instead
+    # costs 5-8% once the splits fill the CUs. Several KV heads keep every slot,
+    # because the tile strides each head's partials by the grid.
     grid_slots = work_plan.capacity
     if (
         block_size == 1
@@ -1913,6 +1917,8 @@ def pa_decode(
     ):
         xcds = max(1, get_num_xcds())
         grid_slots = min(grid_slots, -(-num_seqs * max_partitions // xcds) * xcds)
+        if compiled["slot_rounds"]:
+            nhd_strides = (*nhd_strides[:4], work_plan.capacity, nhd_strides[5])
 
     total_rows = query_length * query_group_size
     expected_scalar_shape = (num_kv_heads, work_plan.capacity, total_rows)

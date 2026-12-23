@@ -57,7 +57,10 @@ Logical layouts (not preshuffled):
                    the same shape: head_dim contiguous bytes per token, often the
                    head_dim bytes after K in one token row
 * ``block_tables`` [num_seqs, max_blocks_per_seq]  int32
-* ``work_info``    [capacity, 4]  int32 sequence/tile bounds/context length
+* ``work_info``    [capacity, 4]  int32 sequence/tile bounds/context length;
+                   where a split page-1 grid may hold fewer slots than the plan
+                   fills (``slot_rounds``), ``stride_v_token``, unused by pages of
+                   one token, passes the capacity
 * ``pmax``, ``psum`` [num_kv_heads, capacity, query_length * query_group_size] f32;
                    page 1 stores (sum, max) pairs: the first half of a slot's rows
                    in ``psum``, the second in ``pmax``
@@ -515,6 +518,8 @@ def compile_pa_decode_tile(
         planned_start: fx.Int32,
         planned_end: fx.Int32,
         planned_context: fx.Int32,
+        planned_slot,
+        lds_buf,
     ):
         ctx = PaDecodeContext(
             traits,
@@ -544,6 +549,8 @@ def compile_pa_decode_tile(
             stride_v_block=stride_v_block,
             stride_v_token=stride_v_token,
             stride_v_head=stride_v_head,
+            planned_slot=planned_slot,
+            lds_buf=lds_buf,
         )
         PaDecodePipeline(ctx).run()
 
@@ -590,7 +597,7 @@ def compile_pa_decode_tile(
         work_info_ptr: fx.Pointer,
         num_sequences: fx.Int32,
     ):
-        def _run_task(seq, start, end, context):
+        def _run_task(seq, start, end, context, slot=None, lds_buf=None):
             _pa_decode_tile_task(
                 pmax_ptr,
                 psum_ptr,
@@ -617,6 +624,8 @@ def compile_pa_decode_tile(
                 start,
                 end,
                 context,
+                slot,
+                lds_buf,
             )
 
         def _zero_rows(seq):
@@ -695,6 +704,42 @@ def compile_pa_decode_tile(
                     fx.ptr_store(
                         fx.full(8, 0.0, traits.OUT_DTYPE), fx.add_offset(out, offset)
                     )
+        elif const_expr(traits.SLOT_ROUNDS):
+            # The grid holds the slots that the call's length bound fills. Longer
+            # contexts fill more: a CTA then goes on to the slots a whole number
+            # of grids behind its own. It reads the first of them right after its
+            # own record, so finding it empty costs no round trip at the end.
+            record = fx.Vector.make_type(4, fx.Int32)
+            task = fx.ptr_load(fx.add_offset(work, slot * 4), result_type=record)
+            # An argument that does not preload: load it beside the record.
+            grid_slots, capacity = fx.Int32(gpu.grid_dim.x), stride_v_token
+            fx.rocdl.sched_barrier(0)  # Else the record's load waits for it.
+
+            def _load_task(slot):
+                return fx.ptr_load(
+                    fx.add_offset(work, fx.min(slot, capacity - 1) * 4),
+                    result_type=record,
+                )
+
+            lds_buf = fx.SharedAllocator().allocate(SharedStorage).peek().buf.ptr
+            later = slot + grid_slots
+            later_task = _load_task(later)
+            start = fx.Int32(task[1])
+            end = fx.Int32(task[2])
+            if start < end:
+                _run_task(
+                    fx.Int32(task[0]), start, end, fx.Int32(task[3]), slot, lds_buf
+                )
+            seq, start = fx.Int32(later_task[0]), fx.Int32(later_task[1])
+            end, context = fx.Int32(later_task[2]), fx.Int32(later_task[3])
+            # Tasks are packed from slot 0: the first empty record ends them.
+            while (later < capacity) & (start < end):
+                gpu.barrier()  # Every wave is done with the last task's LDS.
+                _run_task(seq, start, end, context, later, lds_buf)
+                later = later + grid_slots
+                later_task = _load_task(later)
+                seq, start = fx.Int32(later_task[0]), fx.Int32(later_task[1])
+                end, context = fx.Int32(later_task[2]), fx.Int32(later_task[3])
         else:
             task = fx.ptr_load(
                 fx.add_offset(work, slot * 4),
@@ -949,6 +994,7 @@ def compile_pa_decode_tile(
         "query_splits": traits.query_splits,
         "dim_splits": traits.DIM_SPLITS,
         "paired_row_state": traits.PAIRED_ROW_STATE,
+        "slot_rounds": traits.SLOT_ROUNDS,
     }
     return _PA_DECODE_TILE_CACHE.setdefault(traits.cache_key, compiled)
 
