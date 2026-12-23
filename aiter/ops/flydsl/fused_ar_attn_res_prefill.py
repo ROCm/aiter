@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Host side of the fused prefill all-reduce + AttnRes read. Kernels: kernels/comm/two_stage_allreduce.py (transport) and two_stage_allreduce_attn_res_prefill.py (row epilogue)."""
+"""Host side of the fused prefill all-reduce + AttnRes read: the IPC buffers and the launches. Kernels: kernels/comm/two_stage_allreduce.py (transport) and two_stage_allreduce_attn_res_prefill.py (row epilogue)."""
 
 import flydsl.compiler as flyc
 import torch
 
-from aiter.ops.flydsl.ar_2stage import FlyAR2Stage
 from aiter.ops.flydsl.graph_inputs import GraphInputTable
+from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import FLAG_WORDS
+from aiter.ops.flydsl.kernels.comm.transport import WORLD
 from aiter.ops.flydsl.kernels.comm.two_stage_allreduce_attn_res_prefill import (
     build,
     compile_hints,
@@ -28,22 +29,76 @@ def check_light_sync(knobs, data_mem, *, owner):
         )
 
 
-class FlyAllReduceAttnResPrefill(FlyAR2Stage):
+class FlyAllReduceAttnResPrefill:
     """Fused prefill all-reduce + AttnRes read on the exact two-stage transport.
 
     Outside a graph capture the input is copied into this rank's registered buffer (in the kernel with the cpq
     knob, else by the host). A call recorded inside ``capture()`` (every rank, the same captures in the same order)
     instead reads every rank's input in place: its kernel takes a row of the graph input table, filled with the
     ranks' input addresses when the capture ends, and runs without the copy (``graph_knobs``).
+
+    Construction is a collective: the IPC buffers (registered input, tmp, flags) on symmetric heaps, one set per
+    (group, max size). Flag layout: kernels/comm/fused_attn_res_layout.py.
     """
 
-    def _alloc_local(self):
-        self._graph = GraphInputTable(
-            self.group,
-            self.rank,
-            self.world,
-            self.device,
-        )
+    def __init__(
+        self, group, device, rank, max_numel, world=WORLD, data_mem="finegrained"
+    ):
+        from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
+
+        self.group = group
+        self.data_mem = data_mem
+        self.rank = int(rank)
+        self.device = device
+        self.max_numel = int(max_numel)
+        self.world = int(world)
+        if not 2 <= self.world <= WORLD:
+            raise ValueError(
+                f"FlyAllReduceAttnResPrefill: world size 2..{WORLD} (the flag layout has TP8 slots), got {self.world}"
+            )
+        if data_mem not in ("uncached", "finegrained"):
+            raise ValueError(
+                f"FlyAllReduceAttnResPrefill: data_mem must be 'uncached' or 'finegrained', got {data_mem!r}"
+            )
+
+        def heap(memory):
+            return IpcSymmetricHeap(
+                rank=rank,
+                world_size=self.world,
+                device=device,
+                group=group,
+                memory=memory,
+            )
+
+        self.heap_data = heap(data_mem)
+        self.heap_flag = heap("uncached")
+        self._heaps = [self.heap_data, self.heap_flag]
+        self._launch = {}
+        # An allocation that fails on one rank (an OOM) is passed into every heap's publish, which every rank
+        # joins: the failure is voted and raised on all of them instead of leaving the peers waiting in it.
+        error = None
+        try:
+            self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
+            self.tmp = self.heap_data.create_tensor(
+                (self.max_numel // self.world + 64,), torch.bfloat16
+            )
+            self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
+            self.flags.zero_()
+            # the graph input table (local), here so a failure is voted with the heaps' publish
+            self._graph = GraphInputTable(self.group, self.rank, self.world, device)
+            torch.cuda.synchronize(device)
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        try:
+            for h in self._heaps:
+                h.publish(error=error)
+        except Exception:
+            # every rank raised at the same publish, so closing (a collective) is safe on all of them
+            self.close()
+            raise
+        self.in_tab = self.heap_data.p2p_table(self.inbuf)
+        self.tmp_tab = self.heap_data.p2p_table(self.tmp)
+        self.flag_tab = self.heap_flag.p2p_table(self.flags)
 
     def capture(self):
         """Around a graph capture on every rank: registers the captured calls' inputs when it exits."""
@@ -68,7 +123,8 @@ class FlyAllReduceAttnResPrefill(FlyAR2Stage):
     def close(self):
         if getattr(self, "_graph", None) is not None:
             self._graph.close()
-        super().close()
+        for h in self._heaps:
+            h.close()
 
     def _launch_for(self, H, nvb, nwg, nwaves, kn, wpe, eps, out_eps):
         """(key, launch builder state) of one launch: one build per (H, nvb, launch); the token count M is a
