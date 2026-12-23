@@ -81,6 +81,7 @@ jobs:
           python3 .github/scripts/aiter_test_workflow_selftest.py
           python3 .github/scripts/aiter_run_ci_approval_selftest.py
           python3 .github/scripts/aiter_heavy_ci_status_selftest.py
+          python3 .github/scripts/aiter_build_input_hash_selftest.py
 
   black:
     name: Check Code Style with Black
