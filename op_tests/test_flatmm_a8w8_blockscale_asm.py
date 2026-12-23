@@ -8,15 +8,18 @@ products from some outputs of every tile."""
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 FP8 = torch.float8_e4m3fnuz
 M, N, K = 2048, 2048, 7168
 
 
 def main():
-    if get_gfx() != "gfx942":
-        aiter.logger.warning("flatmm_a8w8_blockscale_ASM is a gfx942 kernel, skipping on %s", get_gfx())
+    if get_gfx_runtime() != "gfx942":
+        aiter.logger.warning(
+            "flatmm_a8w8_blockscale_ASM is a gfx942 kernel, skipping on %s",
+            get_gfx_runtime(),
+        )
         return
     xq = torch.ones(M, K, device="cuda").to(FP8)
     wq = torch.ones(N, K, device="cuda").to(FP8)
@@ -25,8 +28,10 @@ def main():
     for i in range(10):
         y = aiter.flatmm_a8w8_blockscale_ASM(xq, wq, x_scale, w_scale)
         wrong = y.float() != K
-        print(f"launch {i}: {int(wrong.sum())} of {M * N} outputs differ from {K}"
-              + (f", for example {y[wrong][0].item()}" if wrong.any() else ""))
+        print(
+            f"launch {i}: {int(wrong.sum())} of {M * N} outputs differ from {K}"
+            + (f", for example {y[wrong][0].item()}" if wrong.any() else "")
+        )
         assert not wrong.any(), f"flatmm_a8w8_blockscale_ASM differs from K = {K}"
 
 
