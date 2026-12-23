@@ -24,7 +24,8 @@ from .protocol import (
 
 #: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
 #: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
-#: compact; larger steps run the staged path except for DSV4.1 EP4 below.
+#: compact; larger steps run the staged path except for eligible DSV4.1 Flash
+#: instances (see compact_variants).
 #: A step's size is its receive
 #: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
 #: the same on every rank, so every rank picks the same path. The caps are
@@ -116,13 +117,14 @@ def _dsv_ep4(config) -> bool:
     )
 
 
-def _dsv_ep8(config) -> bool:
-    """Eligibility for DSV4.1 Flash EP8 (32..32768 tpr, plain or IOD-placed)."""
+def _dsv_stream(config) -> bool:
+    """DSV4.1 Flash EP8/16 STREAM eligibility, independent of rank-local weights."""
     geo = config.geometry
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
     if (
-        (config.world_size, config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
-        != (8, 5120, 2304, 384, 6)
+        config.world_size not in (8, 16)
+        or (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+        != (5120, 2304, 384, 6)
         or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
         or not read_megakernel()
         or not STREAM
@@ -491,8 +493,16 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
             tile["tile_m"] = 32
-    elif _dsv_ep8(config):
-        tile["ep4"] = "iod" if placed else "plain"
+    elif _dsv_stream(config):
+        if config.world_size == 8:
+            tile["ep4"] = "iod" if placed else "plain"
+        else:
+            # EP16: stream the weights on small steps. The placed W2
+            # layout also serves 256x256 (b_placed=2).
+            if placed:
+                tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
+            if tile["tile_m"] == 32:
+                tile["weight_th"] = (1, 1)
     return tile
 
 
@@ -576,6 +586,10 @@ def _compact_tiles(config):
         return ((512, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
+    if config.world_size == 16 and _dsv_stream(config):
+        # At 384/512 the large STREAM tile wins for uniform and Zipf(1).
+        # The placed reader below skips the incompatible small tile.
+        rows = ((256, *rows[0][1:]), *rows[1:])
     if shape in COMPACT_LARGE_ONLY or (*shape, config.world_size) in COMPACT_LARGE_ONLY:
         rows = tuple(r for r in rows if r[0] is None)
     small = COMPACT_SMALL_ROWS_MAX.get(
@@ -694,6 +708,10 @@ def slots_variants(config) -> list:
     placed = iod_placement_reason() is not None
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
+    if placed and config.world_size == 16 and _dsv_stream(config):
+        # 24 rows/expert = 96 tokens/rank. Keep the 192-token placed cap:
+        # at 256, Zipf(1) already favours compact over fixed slots.
+        steps = ((24, 32), (None, 64))
     out, lo = [], -1
     if steps:
         for rows, tm in steps:
@@ -810,9 +828,21 @@ def compact_variants(config) -> list:
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
     top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     ep4 = _dsv_ep4(config)
-    ep8 = _dsv_ep8(config)
+    dsv_stream = _dsv_stream(config)
+    ep8 = config.world_size == 8 and dsv_stream
     if ep4 or ep8:
         top = config.max_recv
+    elif dsv_stream:
+        from ..s1f_ctl import iod_placement_reason
+
+        # EP16 has no helper protocol. The staged grouped GEMM cannot read
+        # placed weights, so cover the full instance with ordinary STREAM.
+        # Plain weights keep the staged fallback beyond the measured 8192.
+        top = (
+            config.max_recv
+            if iod_placement_reason() is not None
+            else min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS)
+        )
     out = []
     for upto, tile, ctas in _compact_tiles(config):
         if lo >= top:
