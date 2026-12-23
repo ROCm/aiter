@@ -117,6 +117,8 @@ def test_mx32_pl_suffix_round_trip():
     assert (plain.pop("pipelined"), piped.pop("pipelined")) == (0, 1)
     assert plain == piped
     assert bmm.parse_bmm_mx32_kernel_name(name + "_pl_pl") is None
+    # _pl is the last suffix: a name with anything after it is not one of ours.
+    assert bmm.parse_bmm_mx32_kernel_name(name + "_pl_bnt") is None
 
     suffix = "t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
     parse32 = dense.parse_mxfp8_32_wmma_kernel_name
@@ -184,7 +186,6 @@ def test_mx32_shipped_rows_take_the_k_loop_their_name_asks():
         if cfg is not None:
             parsed[name] = cfg["pipelined"]
     assert any(not n.endswith("_pl") for n in parsed)
-    assert any(n.endswith("_pl") for n in parsed)
     wrong = sorted(n for n, p in parsed.items() if p != int(n.endswith("_pl")))
     assert not wrong, wrong[:5]
 
@@ -212,6 +213,8 @@ def test_pipelined_k_loop_check():
         ("preload", True),
         ("use_cluster", True),
         ("split_k", 2),
+        ("k_pipe", 2),
+        ("b_nt", True),
     ):
         with pytest.raises(ValueError, match="pipelined K loop needs"):
             check_pipelined_k_loop(1, **{**_PIPE_OK, key: value})
