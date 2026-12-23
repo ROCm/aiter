@@ -20,7 +20,13 @@ from aiter.ops.triton._triton_kernels.attention.qsa import (
     _qsa_store_rows_fp4_kernel,
     _qsa_store_rows_fp8_kernel,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+try:  # A Triton without the Gluon AMD API keeps the Triton kernel.
+    from aiter.ops.triton._gluon_kernels.gfx950.attention import qsa as _gluon_qsa
+except (ImportError, AttributeError):
+    _gluon_qsa = None
 
 # Quantized cache rows: FP8 with one FP32 scale per row, or MXFP4 with one
 # E8M0 exponent for each FP4_GROUP dims (see the kernel module).
@@ -259,6 +265,13 @@ def _tuned_tile(kernel: str, case: str) -> dict | None:
     cfg_dir = resolve_config_dir("attention", "QSA", backend="triton")
     table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
     return None if table is None else table[kernel][case]
+
+
+@functools.cache
+def _gluon_config() -> dict:
+    """`configs/gfx950/gluon/attention/qsa/DEFAULT.json`."""
+    cfg_dir = resolve_config_dir("attention", "QSA", backend="gluon")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
 def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) -> None:
@@ -517,6 +530,150 @@ def qsa_expand_block_indices(
     return out
 
 
+_GLUON_GQA_REQUIREMENT = (
+    "gfx950, a Triton with the Gluon CDNA4 buffer API, BF16 q, BF16 or FP8 K/V, "
+    "head dim 256, at most 16 query heads for each KV head, 16-byte aligned "
+    "cache rows, an int32 block table, a selection 16 to 8192 wide and no "
+    "kv_splits"
+)
+
+
+def _gluon_gqa_supports(q, k_cache, v_cache, logical_indices, block_table, k_scale):
+    """Whether the gfx950 Gluon kernel can run this call. The caller has already
+    checked the shapes and dtypes that `qsa_sparse_paged_gqa` documents."""
+    if _gluon_qsa is None or not _gluon_qsa.GLUON_RUNTIME_OK:
+        return False
+    if arch_info.get_arch() != "gfx950" or k_cache.shape[0] == 0:
+        return False
+    _, page, heads, dim = k_cache.shape
+    if q.dtype != torch.bfloat16 or dim != 256 or q.shape[1] // heads > 16:
+        return False
+    if k_scale is None:
+        if k_cache.dtype != torch.bfloat16:
+            return False
+    elif k_scale.stride(0) != page * k_scale.stride(1):
+        return False
+    for cache in (k_cache, v_cache):
+        if cache.stride(3) != 1 or cache.stride(0) != page * cache.stride(1):
+            return False
+        # The kernel gathers whole rows as 16-byte words.
+        if (
+            cache.data_ptr() % 16
+            or (cache.stride(1) * cache.element_size()) % 16
+            or (cache.stride(2) * cache.element_size()) % 16
+        ):
+            return False
+    if q.stride(2) != 1 or logical_indices.stride(1) != 1:
+        return False
+    if block_table.dtype != torch.int32 or block_table.stride(1) != 1:
+        return False
+    return 16 <= logical_indices.shape[1] <= _gluon_qsa.MAX_WIDTH
+
+
+def _gluon_sparse_paged_gqa(
+    q,
+    k_cache,
+    v_cache,
+    logical_indices,
+    block_table,
+    token_to_request,
+    scale,
+    k_scale,
+    v_scale,
+):
+    """`qsa_sparse_paged_gqa` with the gfx950 Gluon kernel."""
+    rows, num_heads, head_dim = q.shape
+    pages, page, num_kv_heads, _ = k_cache.shape
+    width = logical_indices.shape[1]
+    config = _gluon_config()
+    gqa, merge = config["sparse_paged_gqa"], config["merge_splits"]
+    block_n = _gluon_qsa.BLOCK_N
+    if rows == 0:
+        return torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    # Fill the GPU in one round of workgroups: a partial second round leaves
+    # most CUs idle.
+    max_splits = min(gqa["max_splits"], triton.cdiv(width, block_n))
+    programs = rows * num_kv_heads
+    num_splits = max(
+        1, min(max_splits, gqa["workgroups_per_cu"] * get_cu_num() // programs)
+    )
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    split = num_splits > 1
+    if split:
+        partial_out = torch.empty(
+            (rows, num_heads, num_splits, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        partial_lse = torch.empty(
+            (rows, num_heads, num_splits), dtype=torch.float32, device=q.device
+        )
+    else:
+        partial_out = partial_lse = out
+    width_head = 1 << (width.bit_length() - 1)
+    width_tail = (
+        0 if width == width_head else triton.next_power_of_2(width - width_head)
+    )
+    has_scales = k_scale is not None
+    _gluon_qsa._qsa_sparse_paged_gqa_gluon_kernel[(programs * num_splits,)](
+        q,
+        k_cache,
+        v_cache,
+        k_scale if has_scales else out,
+        v_scale if has_scales else out,
+        logical_indices,
+        block_table,
+        token_to_request,
+        out,
+        partial_out,
+        partial_lse,
+        float(scale) * 1.4426950408889634,  # log2(e): the kernel uses exp2
+        num_splits,
+        rows,
+        pages,
+        block_table.shape[0],
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        k_scale.stride(1) if has_scales else 0,
+        k_scale.stride(2) if has_scales else 0,
+        logical_indices.stride(0),
+        block_table.stride(0),
+        out.stride(0),
+        out.stride(1),
+        GROUP=num_heads // num_kv_heads,
+        NUM_KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim,
+        VALUE_DIM=head_dim,
+        WIDTH=width,
+        WIDTH_HEAD=width_head,
+        WIDTH_TAIL=width_tail,
+        PAGE_SIZE=page,
+        TABLE_WIDTH=_table_width_bucket(block_table.shape[1]),
+        BLOCK_N=block_n,
+        SPLIT=split,
+        HAS_SCALES=has_scales,
+        num_warps=1,
+    )
+    if split:
+        _gluon_qsa._qsa_merge_splits_gluon_kernel[(rows, num_heads)](
+            partial_out,
+            partial_lse,
+            out,
+            num_splits,
+            out.stride(0),
+            out.stride(1),
+            NUM_HEADS=num_heads,
+            VALUE_DIM=head_dim,
+            MAX_SPLITS=triton.next_power_of_2(gqa["max_splits"]),
+            num_warps=merge["num_warps"],
+        )
+    return out
+
+
 def qsa_sparse_paged_gqa(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -529,12 +686,33 @@ def qsa_sparse_paged_gqa(
     num_decode_requests: int | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    backend: str | None = None,
 ) -> torch.Tensor:
     """Grouped-query attention restricted to `logical_indices` (-1 = padding).
 
     FP8 K/V come with `k_scale` / `v_scale`, FP32 `[pages, page, heads]`
     (see `qsa_store_quantized_rows`).
+
+    `kv_splits` sets the split count of the Triton kernel. The Gluon kernel
+    selects its own split count, so a call with `kv_splits` runs the Triton
+    kernel.
+
+    `backend` selects the kernel:
+
+    - None: the gfx950 Gluon kernel where it can run the call and tokens x KV
+      heads is at least `min_programs` of the gfx950 Gluon QSA config (smaller
+      batches are faster with the Triton kernel). The Triton kernel elsewhere.
+    - "triton": the Triton kernel.
+    - "gluon": the gfx950 Gluon kernel. It needs gfx950, a Triton with the
+      Gluon CDNA4 buffer API, BF16 q, BF16 or FP8 K/V, head dim 256, at most
+      16 query heads for each KV head, 16-byte aligned cache rows, an int32
+      block table, a selection 16 to 8192 wide and no `kv_splits`.
+
+    Raises ValueError for an unknown `backend`, and RuntimeError when
+    `backend="gluon"` cannot run the call.
     """
+    if backend not in (None, "triton", "gluon"):
+        raise ValueError(f"Unknown backend {backend!r}; use None, 'triton' or 'gluon'")
     if q.ndim != 3:
         raise ValueError("q must be [tokens, query_heads, head_dim]")
     if k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -569,6 +747,32 @@ def qsa_sparse_paged_gqa(
         raise ValueError("token_to_request must be contiguous int32/int64 [tokens]")
 
     scale = q.shape[2] ** -0.5 if softmax_scale is None else softmax_scale
+    use_gluon = False
+    if backend != "triton":
+        supported = kv_splits is None and _gluon_gqa_supports(
+            q, k_cache, v_cache, logical_indices, block_table, k_scale
+        )
+        if backend == "gluon" and not supported:
+            raise RuntimeError(f"The Gluon backend requires {_GLUON_GQA_REQUIREMENT}")
+        # Small batches are faster with the Triton kernel: it splits the
+        # selection over more workgroups.
+        use_gluon = supported and (
+            backend == "gluon"
+            or q.shape[0] * k_cache.shape[2]
+            >= _gluon_config()["sparse_paged_gqa"]["min_programs"]
+        )
+    if use_gluon:
+        return _gluon_sparse_paged_gqa(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_request,
+            scale,
+            k_scale,
+            v_scale,
+        )
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if q.shape[0] == 0:
         return out

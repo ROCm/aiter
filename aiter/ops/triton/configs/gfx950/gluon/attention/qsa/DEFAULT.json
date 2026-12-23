@@ -1,0 +1,10 @@
+{
+    "sparse_paged_gqa": {
+        "min_programs": 64,
+        "max_splits": 32,
+        "workgroups_per_cu": 4
+    },
+    "merge_splits": {
+        "num_warps": 2
+    }
+}

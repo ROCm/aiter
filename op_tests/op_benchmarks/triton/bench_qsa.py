@@ -444,10 +444,11 @@ _GQA_POOL_FIELDS = [
 _GQA_FIXED_FIELDS = ["keys", "values", "k_scale", "v_scale"]
 
 
-def _make_gqa_kernel_fn(batch, tokens_per_seq):
+def _make_gqa_kernel_fn(batch, tokens_per_seq, provider):
     def kernel_fn(
         query, keys, values, k_scale, v_scale, selected, tables, requests, **_
     ):
+        # "gqa" lets the wrapper select the kernel; "gqa_triton" forces Triton.
         qsa_sparse_paged_gqa(
             query,
             keys,
@@ -458,6 +459,7 @@ def _make_gqa_kernel_fn(batch, tokens_per_seq):
             num_decode_requests=batch if tokens_per_seq == 1 else None,
             k_scale=k_scale,
             v_scale=v_scale,
+            backend="triton" if provider == "gqa_triton" else None,
         )
 
     return kernel_fn
@@ -473,9 +475,12 @@ def bench_gqa(args):
         x_names=["batch", "tokens_per_seq", "context_len"],
         x_vals=_GQA_SHAPES,
         line_arg="provider",
-        line_vals=["gqa"],
-        line_names=[f"qsa_sparse_paged_gqa ({unit})"],
-        styles=[("green", "-")],
+        line_vals=["gqa", "gqa_triton"],
+        line_names=[
+            f"qsa_sparse_paged_gqa ({unit})",
+            f"qsa_sparse_paged_gqa, Triton kernel ({unit})",
+        ],
+        styles=[("green", "-"), ("blue", "-")],
         ylabel=unit,
         plot_name=get_caller_name_no_ext() + "_gqa",
         args={},
@@ -503,7 +508,7 @@ def bench_gqa(args):
         topk = rot_bufs[0]["selected"].shape[1]
         elem = 2  # bf16
 
-        kernel_fn = _make_gqa_kernel_fn(batch, tokens_per_seq)
+        kernel_fn = _make_gqa_kernel_fn(batch, tokens_per_seq, provider)
         ms = bencher.bench(kernel_fn)
         if args.metric == "time":
             return ms
