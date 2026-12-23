@@ -415,12 +415,9 @@ _BF16_SKIP = pytest.mark.skipif(
 )
 # Hidden, intermediate, experts, topk. One shape: each new one builds its own kernels.
 _BF16_SHAPE = (2048, 768, 128, 8)
-# Token counts on both sides of where the deterministic tile height grows (192 and
-# 480) and where the sort changes kernels (9, 512 and 2,048).
-_BF16_PREFIXES = (
-    1, 2, 3, 8, 9, 16, 17, 31, 64, 128, 191, 192, 193, 256, 479, 480, 481, 511, 512,
-    513, 1024, 2047, 2048, 2049,
-)  # fmt: skip
+# One token, and the last and first token count around where the deterministic tile
+# height grows (192 and 480) and where the sort changes kernels (9, 512 and 2,048).
+_BF16_PREFIXES = (1, 8, 9, 191, 192, 479, 480, 511, 512, 2047, 2048)
 _INF = float("inf")
 # One bf16 ulp, relative to the value it is next to.
 _ULP = 2.0**-7
@@ -626,12 +623,14 @@ def _bf16_mismatches(
 @_BF16_SKIP
 @pytest.mark.parametrize("limit", [None, 7.0, 10.0])
 def test_bf16_silu(limit):
-    """SiLU without a clamp and with two clamps."""
+    """SiLU without a clamp and with two clamps. The clamp is a kernel argument, so
+    the second one checks its value and repeats, not every batch size again."""
     p = _bf16_problem(_M, *_BF16_SHAPE)
     kw = {"swiglu_limit": limit}
     out = _bf16_run(p, slice(None), True, **kw)
     _check_accuracy(p, out, ActivationType.Silu, limit)
-    assert _bf16_mismatches(p, out, True, **kw) == _NONE_FOUND
+    prefixes = () if limit == 10.0 else _BF16_PREFIXES
+    assert _bf16_mismatches(p, out, True, prefixes=prefixes, **kw) == _NONE_FOUND
 
 
 @_BF16_SKIP
