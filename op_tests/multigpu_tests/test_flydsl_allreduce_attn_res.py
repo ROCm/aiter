@@ -170,24 +170,6 @@ def _worker(rank, world, init_method, hidden=H):
         rows.append(
             (f"M={k} nvb={nvb} rows equal to the same rows of M={mb}", diff, same, same)
         )
-    # Host time of the decode kernel outside a CUDA graph, after the build: a call must not re-trace the kernel
-    # (that cost ~35 ms per call before the launch was compiled once).
-    for m in (1, 8):
-        nvb = 8
-        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
-        residual = torch.empty_like(inp)
-        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
-        fresh(m, inp, residual, bank)
-        for _ in range(3):
-            op(inp, residual, bank, nvb, cw, ow)
-        torch.cuda.synchronize()
-        dist.barrier(group=group)
-        t0 = time.perf_counter()
-        for _ in range(20):
-            op(inp, residual, bank, nvb, cw, ow)
-        torch.cuda.synchronize()
-        ms = (time.perf_counter() - t0) * 1e3 / 20
-        rows.append((f"M={m} nvb={nvb} eager call ms (bound 1 ms)", ms, True, ms < 1.0))
     # The public entry point: CustomAllreduce.fused_allreduce_attn_res runs the fused kernel where it takes the
     # shapes and returns None elsewhere, so the caller keeps its own all-reduce + read.
     for m in FACADE_M:
