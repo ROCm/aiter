@@ -1288,6 +1288,7 @@ def _affine_varlen_state(
             varlen=True,
             store_last=bool(output_final_state),
             pin_prefetch=_SEGAB_PF and H == 12,
+            drain_first=_SEGAB_DRAIN,
         ),
         kg,
         w,
@@ -1659,6 +1660,9 @@ _A_BF16 = _truthy(os.environ.get("AITER_KDA_FWD_A_BF16", "1"))
 # Pin the packed H12 seg_ab producer's next-tile loads ahead of its MFMAs
 # (other head counts keep the old kernel); 0 = old everywhere.
 _SEGAB_PF = _truthy(os.environ.get("AITER_KDA_FWD_SEGAB_PF", "1"))
+# The seg_ab producer waits for its first tile before the chunk loop, so the
+# loop does not drain vmcnt each trip (same outputs); 0 = without.
+_SEGAB_DRAIN = _truthy(os.environ.get("AITER_KDA_FWD_SEGAB_DRAIN", "1"))
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 # rsolve 3 on the affine route (one dense sequence); off, it runs rsolve 0.
 _AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))

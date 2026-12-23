@@ -103,6 +103,7 @@ def compile_seg_rec(
     varlen: bool = False,
     store_last: bool = True,
     pin_prefetch: bool = False,
+    drain_first: bool = False,
 ):
     """Segment recurrence (see the module docstring); dense ``[B, T, H, *]``.
 
@@ -124,6 +125,11 @@ def compile_seg_rec(
     a scheduling barrier keeps the next tile's loads ahead of this chunk's
     MFMAs (the compiler otherwise sinks them to the loop end, and the next
     iteration opens on their full latency). Same products and order.
+
+    ``drain_first`` waits for the first tile's loads before the chunk loop,
+    so the loop header has no loads pending on entry and the compiler does
+    not drain vmcnt there (the loop then waits on its tile with partial
+    counts). Instruction order only.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
@@ -409,6 +415,8 @@ def compile_seg_rec(
             tile_store(tile_regs(c_lo), 0)
             gpu.barrier()
             init = st0 + sa0 + tile_regs(c_lo + 1)
+        if const_expr(drain_first):
+            rocdl.s_waitcnt(vmcnt=0)
         NST = len(st0) + len(sa0)
         a_w = (l16 * LQ + l4 * 4) * 2
         a_k = W_BYTES + (l16 * LT + l4 * 4) * 2
