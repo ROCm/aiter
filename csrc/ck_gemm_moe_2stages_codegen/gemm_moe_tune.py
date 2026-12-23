@@ -1059,7 +1059,8 @@ def dequantized_output_compare(
             scales.
         split_k: Whether the kernel is split-K.
         scale_headroom: The headroom of the kernel's scale rule. None selects
-            FP4_SCALE_HEADROOM or FUSED_FP8_SCALE_HEADROOM by the code format.
+            the fused epilogue's: FP4_SCALE_HEADROOM or FUSED_FP8_SCALE_HEADROOM
+            by the code format.
 
     Returns:
         0.0, or 1.0 on failure."""
@@ -4963,7 +4964,12 @@ class FmoeTuner(TunerCommon):
                         # byte for byte, and a byte count cannot tell a rounding
                         # tie from a value that moved by its whole block.
                         s1_compare_fn = functools.partial(
-                            dequantized_output_compare, split_k=is_splitk
+                            dequantized_output_compare,
+                            split_k=is_splitk,
+                            # Split-K quantizes after the GEMM, by RoundUp.
+                            scale_headroom=(
+                                ROUNDUP_SCALE_HEADROOM if is_splitk else None
+                            ),
                         )
                     # fp8-activation kernels read a1_qt cast to fp8; the reference
                     # reads the same.
