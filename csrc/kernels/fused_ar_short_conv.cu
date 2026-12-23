@@ -277,6 +277,15 @@ void fused_allreduce_short_conv(fptr_t _fa,
     if(!inp.is_gpu())
         throw std::runtime_error("fused_allreduce_short_conv: inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
+    // _fa is a CustomAllreduce of custom_all_reduce.cuh only on gfx942 and
+    // gfx950: on gfx1250 it is custom_all_reduce_gfx1250.cuh's class, a
+    // different layout. This op is exported on its own, so check inp's device
+    // here, before _fa is read; launch_fused_allreduce_short_conv checks the
+    // same list (FUSED_AR_SHORT_CONV_GFX) for its callers.
+    const std::string arch = get_gpu_arch();
+    if(arch != "gfx942" && arch != "gfx950")
+        throw std::runtime_error("fused_allreduce_short_conv runs on gfx942 and gfx950, not " +
+                                 arch);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa            = reinterpret_cast<CustomAllreduce*>(_fa);
     const int dev      = inp.device_id;

@@ -20,6 +20,7 @@ from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 from aiter.ops import custom_all_reduce as ops
 
 CUH = Path(__file__).resolve().parents[1] / "csrc/include/custom_all_reduce.cuh"
+FUSED_CU = Path(__file__).resolve().parents[1] / "csrc/kernels/fused_ar_short_conv.cu"
 
 
 def _comm(is_gfx1250, world_size):
@@ -265,6 +266,20 @@ def test_upcast_load_bytes_match_the_kernels():
     load = re.search(r"constexpr int kUpcastLoadBytes = kUpcastPack \* (\d+);", src)
     assert pack and load
     assert car._UPCAST_LOAD_BYTES == int(pack[1]) * int(load[1])
+
+
+def test_fused_native_entry_checks_the_arch_before_the_communicator():
+    """The exported aiter.fused_allreduce_short_conv rejects an arch outside
+    FUSED_AR_SHORT_CONV_GFX before it reads _fa (on gfx1250, _fa is another class
+    of another layout), not only through launch_fused_allreduce_short_conv:
+    its get_gpu_arch() check comes before the first read of fa, and names the
+    launcher's archs."""
+    src = FUSED_CU.read_text()
+    body = src[src.index("void fused_allreduce_short_conv(") :]
+    first_read = body.index("fa->")
+    assert "get_gpu_arch()" in body[:first_read], "arch check after the first read"
+    archs = set(re.findall(r'arch != "(gfx\d+)"', body[:first_read]))
+    assert archs == set(ops.FUSED_AR_SHORT_CONV_GFX)
 
 
 @pytest.mark.parametrize("out_dtype,checked", [(torch.bfloat16, 1), (torch.float32, 0)])
