@@ -41,6 +41,10 @@ four-stage/S1F backends and no profiler.
 ``--stage_pair_timing`` measures one complete real-input MoE call with HIP
 events at its entry, after routed GEMM1, and after Combine. Shared input quant
 is included in the front interval; token graphs retain explicit HIP event nodes.
+``--megamoe_backend a-front-b-rear --stage_pair_timing`` composes that unchanged
+four-stage front with the resolved S1F GEMM2/scatter/Combine. Its rear interval
+includes the bit-preserving intermediate-layout/route-map handoff and adds the
+front's shared output once. This comparison requires real ATOM snapshots.
 ``--fused_shared_experts N`` instead includes N local MXFP4 shared replicas in
 the routed GEMMs. All three counts default to zero (no shared experts), and
 positive counts are mutually exclusive; ``-q`` selects routed quantization.
@@ -208,8 +212,11 @@ def _configure_megamoe_backend(args):
         os.environ["AITER_MEGA_S1F"] = "1"
         # Large-token benchmarks must execute S1F instead of its recv-cap fallback.
         os.environ["AITER_S1F_MAX_RECV"] = "0"
-    elif args.megamoe_backend == "four-stage":
+    elif args.megamoe_backend in ("four-stage", "a-front-b-rear"):
         os.environ["AITER_MEGA_FOUR_STAGE"] = "1"
+        if args.megamoe_backend == "a-front-b-rear":
+            os.environ["AITER_MEGA_S1F"] = "1"
+            os.environ["AITER_S1F_MAX_RECV"] = "0"
     else:
         shared = args.fp8_shared_experts + args.mxfp4_shared_experts
         profile = (args.hidden, args.inter, args.expert, args.topk)
@@ -987,6 +994,10 @@ class DeviceMoEPipeline:
         )
         unique = getattr(self.mega, "_uniq", None)
         self.actual_backend = "four-stage" if unique is not None else "legacy"
+        if self.megamoe_backend == "a-front-b-rear":
+            if unique is None or not self.atom_call_path or self.real_inputs is None:
+                raise ValueError("A-front/B-rear requires a real ATOM routed-only snapshot")
+            self.actual_backend = "a-front-b-rear"
         if self.megamoe_backend == "four-stage" and unique is None:
             raise ValueError("The requested four-stage backend does not support this profile")
         if self.megamoe_backend == "s1f" or self.separate_s1f_shared:
@@ -996,6 +1007,9 @@ class DeviceMoEPipeline:
             self.actual_backend = "s1f"
         if self.atom_call_path:
             self._setup_atom_shared()
+            if self.actual_backend == "a-front-b-rear":
+                from op_tests.multigpu_tests.megamoe_front_a_rear_b import FrontARearB
+                self._front_a_rear_b = FrontARearB(self)
         elif self.separate_s1f_shared:
             self.fuse_dispatch_shared_expert = False
             self._setup_s1f_shared()
@@ -1074,7 +1088,7 @@ class DeviceMoEPipeline:
         self._atom_expert_type = Expert
         self._atom_shared_fused = Expert._gate_up_silu_applies(shared)
         self._atom_shared_accepts_prequant = self._atom_shared_fused and fuse_quant_supported()
-        if self.actual_backend == "four-stage":
+        if self.actual_backend in ("four-stage", "a-front-b-rear"):
             if not self.mega.supports_integrated_shared:
                 raise ValueError("ATOM's routed-only integrated shared ABI is unavailable")
             self.mega.bind_shared_expert(
@@ -1236,12 +1250,15 @@ class DeviceMoEPipeline:
                 w1_scale=self.w1_s, w2_scale=self.w2_s,
                 recv_token_bound=bound, combine_wire="bf16",
             )
-            if self.actual_backend == "four-stage":
+            if self.actual_backend in ("four-stage", "a-front-b-rear"):
                 self.mega.bind_shared_expert(
                     self.w1_a, self._atom_shared_weights,
                     routed_weights=(self.w1_a, self.w2_a, self.w1_s, self.w2_s),
                 )
                 with self.mega.use_integrated_shared(self.w1_a, self.token_counts):
+                    if self.actual_backend == "a-front-b-rear":
+                        with self._front_a_rear_b.bind():
+                            return self.mega(xn, wts, ids, **kwargs)
                     return self.mega(xn, wts, ids, **kwargs)
             shared = self._atom_shared_step(xn, prequant)
             shared_ready = torch.cuda.Event()
@@ -1425,7 +1442,7 @@ class DeviceMoEPipeline:
     def _stage_pair_call(self):
         """Bracket one unmodified production call without waiting at the split."""
         first, middle, last = self._stage_pair_events
-        if self.actual_backend == "four-stage":
+        if self.actual_backend in ("four-stage", "a-front-b-rear"):
             owner, method = self.mega._uniq, "_gemm"
         else:
             owner, method = self.mega._ep._dispatch.fusion, "gemm1"
@@ -1456,9 +1473,11 @@ class DeviceMoEPipeline:
         """Keep the snapshot's graph/eager mode and the same full MoE inputs."""
         if self.real_inputs is None or not self.atom_call_path:
             raise ValueError("Stage-pair timing requires a real ATOM MoE snapshot")
-        if self.actual_backend not in ("four-stage", "s1f"):
+        if self.actual_backend not in ("four-stage", "a-front-b-rear", "s1f"):
             raise ValueError("Stage-pair timing requires a verified four-stage/S1F backend")
         self.xn_megamoe_static = self._rmsnorm(x0)
+        if self.actual_backend == "a-front-b-rear":
+            self._front_a_rear_b.prepare()
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -2816,10 +2835,11 @@ def _parse_args(argv=None):
 
     p = argparse.ArgumentParser(description="multi-layer EP MoE perf + accuracy")
     p.add_argument(
-        "--megamoe_backend", choices=("auto", "four-stage", "s1f"), default="auto",
+        "--megamoe_backend", choices=("auto", "four-stage", "s1f", "a-front-b-rear"), default="auto",
         help="auto selects the supported four-stage shared profile; four-stage "
         "requires that path; s1f forces this branch's original S1F with no recv "
-        "cap fallback. Run each backend in a fresh process for its CCO implementation.",
+        "cap fallback; a-front-b-rear composes the two with real-input stage-pair "
+        "timing. Run each backend in a fresh process for its CCO implementation.",
     )
     p.add_argument(
         "--atom_call_path", action="store_true",
@@ -2991,10 +3011,12 @@ def _parse_args(argv=None):
     args = p.parse_args(argv)
     if args.stage_pair_timing and args.real_moe_input is None:
         p.error("--stage_pair_timing requires --real_moe_input")
+    if args.megamoe_backend == "a-front-b-rear" and not args.stage_pair_timing:
+        p.error("a-front-b-rear requires --real_moe_input and --stage_pair_timing")
     if args.real_moe_input is not None:
         args.atom_call_path = True
-        if args.megamoe_backend not in ("four-stage", "s1f") or args.iters != 20:
-            p.error("real MoE input requires an explicit four-stage/S1F backend and --iters 20")
+        if args.megamoe_backend not in ("four-stage", "s1f", "a-front-b-rear") or args.iters != 20:
+            p.error("real MoE input requires an explicit four-stage/S1F/hybrid backend and --iters 20")
     if args.atom_call_path and (
         (args.hidden, args.inter, args.expert, args.topk) != (5120, 2304, 384, 6)
         or args.fp8_shared_experts != 1 or args.mxfp4_shared_experts

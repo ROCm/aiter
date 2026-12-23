@@ -448,8 +448,10 @@ def _measure_real_stage_pairs(args, context, pipe, data):
         ),
         "shared_configuration": (
             dict(pipe.mega._uniq._active_plan["kernels"]["shared_dispatch"].fused_info)
-            if pipe.actual_backend == "four-stage" else pipe.uniq_shared_configuration
+            if pipe.actual_backend in ("four-stage", "a-front-b-rear") else pipe.uniq_shared_configuration
         ),
+        "hybrid_configuration": (pipe._front_a_rear_b.configuration
+                                 if pipe.actual_backend == "a-front-b-rear" else None),
     }
     gathered = context.gather_objects(rank)
     output_root = Path(args.real_moe_output) / replay_id if args.real_moe_output else None
