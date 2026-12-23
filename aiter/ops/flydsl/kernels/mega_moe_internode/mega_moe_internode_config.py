@@ -8,12 +8,22 @@ so Stage1 and Stage2 always follow the same row. There are no per-field
 environment overrides.
 
 The key follows the MegaMoE TP table naming: ``gfx, cu_num, model_dim,
-inter_dim, experts, topk, tokens, quant, world_size, gpus_per_node``. Legacy rows
+inter_dim, experts, topk, tokens, quant, world_size``. The bundled rows assume
+eight GPUs per node. Custom tables can override ``gpus_per_node``. Legacy rows
 without ``quant`` use A4W4; without topology columns they use EP16 on two
 eight-GPU nodes. A8W4 never selects an A4W4 row.
 ``tokens`` is the per-rank input capacity,
 not tokens*topk. ``experts`` is the routed-expert count per EP rank. Internal
 lookup functions still accept GEMM rows as ``token`` and divide by topk.
+
+Tile columns use MxNxK. The loader expands them to the selector fields below.
+* ``gemm1_mnk``: gemm1_tile_m x 256 x 256.
+* ``gemm2_mnk``: gemm2_bm x gemm2_bn x gemm2_bk. M=0 keeps dynamic selection.
+* ``shared_mnk``: shared_bm x shared_g2_bn x 256. For A8W8, 0x0x256
+  inherits the routed M and GEMM2 N before capacity and LDS adjustments.
+  Shared GEMM1 always uses N=256.
+
+Legacy scalar columns are accepted in place of their corresponding tile.
 
 Stage1 parameters:
 * ``gemm1_tile_m``: GMM1 M-tile rows (32, 64, 96 or 128); ``G = gemm1_tile_m // 32``
@@ -99,6 +109,29 @@ _SHAPE_FIELDS = ("gfx", "cu_num", "model_dim", "inter_dim", "experts", "topk", "
 _KEY_EXTRA = ("quant", "world_size", "gpus_per_node", "us")
 
 
+# Strings name selector fields. Integers are fixed kernel dimensions.
+_TILE_COLUMNS = {
+    "gemm1_mnk": ("gemm1_tile_m", 256, 256),
+    "gemm2_mnk": ("gemm2_bm", "gemm2_bn", "gemm2_bk"),
+    "shared_mnk": ("shared_bm", "shared_g2_bn", 256),
+}
+
+
+def _expand_tiles(raw: dict, tiles: dict, where: str) -> None:
+    for column, dims in tiles.items():
+        value = raw[column]
+        parts = (value or "").strip().lower().split("x")
+        if len(parts) != 3 or not all(part.isdecimal() for part in parts):
+            raise ValueError(f"{where}: {column} expects MxNxK (got {value!r})")
+        for axis, dim, part in zip("MNK", dims, parts):
+            if isinstance(dim, str):
+                raw[dim] = part
+            elif int(part) != dim:
+                raise ValueError(
+                    f"{where}: {column} requires {axis}={dim} (got {value!r})"
+                )
+
+
 def _quant_key(quant: str, where: str) -> str:
     quant = str(quant).strip().lower()
     if quant not in ("a4w4", "a8w4"):
@@ -142,17 +175,32 @@ class _TuneTable:
         with open(path, newline="") as handle:
             reader = csv.DictReader(handle)
             fields = _SHAPE_FIELDS + self.value_fields
-            missing = [f for f in fields if f not in (reader.fieldnames or ())]
+            header = set(reader.fieldnames or ())
+            tiles = {k: dims for k, dims in _TILE_COLUMNS.items() if k in header}
+            expanded = {
+                d for dims in tiles.values() for d in dims if isinstance(d, str)
+            }
+            if header & expanded:
+                raise ValueError(
+                    f"{path}: tile columns conflict with {sorted(header & expanded)}"
+                )
+            missing = [f for f in fields if f not in header and f not in expanded]
             if missing:
                 raise ValueError(f"{path}: tune table is missing columns {missing}")
             # A retired column would otherwise load and be silently ignored.
-            known = {*fields, *(f for f, _ in self.optional_fields), *_KEY_EXTRA}
+            known = {
+                *fields,
+                *(f for f, _ in self.optional_fields),
+                *_KEY_EXTRA,
+                *tiles,
+            }
             unknown = [f for f in reader.fieldnames or () if f not in known]
             if unknown:
                 raise ValueError(f"{path}: tune table has unknown columns {unknown}")
             for lineno, raw in enumerate(reader, start=2):
                 if not raw.get("gfx") or raw["gfx"].lstrip().startswith("#"):
                     continue
+                _expand_tiles(raw, tiles, f"{path}:{lineno}")
                 key = tuple(
                     raw["gfx"].strip() if f == "gfx" else int(raw[f])
                     for f in _SHAPE_FIELDS
@@ -514,11 +562,12 @@ def _validate_tune(row: dict, where: str) -> None:
 TUNE_TABLE = _TuneTable(
     "AITER_CONFIG_MEGAMOE_INTERNODE",
     "mega_moe_internode_tuned.csv",
-    ("gemm1_tile_m", "split_local", "return_chunk_tokens", "gemm2_bn", "gemm2_cu"),
+    ("gemm1_tile_m", "split_local", "return_chunk_tokens", "gemm2_bn"),
     _validate_tune,
     # 0 / "" = the built-in rule
     optional_fields=(
         ("fanout_ctas_per_dest", 0),
+        ("gemm2_cu", DEFAULT_GEMM2_CU),
         ("gemm2_bm", 0),
         ("gemm2_bk", 0),
         ("intra_comm", ""),
