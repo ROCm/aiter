@@ -249,20 +249,34 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
         self.assertIs(self.lookup(32768, topk=-1), ep)
         self.assertIsNone(self.lookup(8192, topk=-1))
 
-    def test_flash_ep4_fused_uses_retuned_tiles(self):
+    def test_flash_ep4_scatter_tiles_by_bucket(self):
         path = (
             Path(__file__).resolve().parents[2]
             / "aiter/configs/model_configs/dsv41_flash_tuned_grouped_fmoe.csv"
         )
         with path.open() as stream:
             self.rows.extend(csv.DictReader(stream))
-        fields = ("tile_m", "tile_m2", "tile_n2", "tile_k2", "tdm_as_in_prologue")
-        for token, expected in (
-            (2048, (64, 64, 512, 128, 1)),
-            (4096, (96, 96, 256, 256, 1)),
+        fields = (
+            "tile_m",
+            "tile_m2",
+            "tile_n2",
+            "tile_k2",
+            "num_buffers",
+            "num_buffer_stage2",
+            "tdm_as_in_prologue",
+            "tdm_b_th",
+            "persistent_workers2",
+        )
+        # Only the 2048 scatter path needs a dedicated row. At 4096 the
+        # shared 96-row tile beats the previous 128-row scatter override.
+        for token, fused, expected in (
+            (2048, True, (64, 64, 256, 256, 3, 3, 0, 0, 512)),
+            (2048, False, (64, 64, 512, 128, 2, 2, 1, 1, 0)),
+            (4096, True, (96, 96, 256, 256, 3, 3, 1, 1, 0)),
         ):
-            with self.subTest(token=token):
-                row = self.lookup(token, topk=-1, ep_fused=True, split_m=token)
+            with self.subTest(token=token, fused=fused):
+                row = self.lookup(token, topk=-1, ep_fused=fused, split_m=token)
+                self.assertIsNotNone(row)
                 self.assertEqual(tuple(int(row[k]) for k in fields), expected)
 
     def test_flash_csv_32768_uses_16384(self):
