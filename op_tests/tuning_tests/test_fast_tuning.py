@@ -1685,6 +1685,40 @@ class TestFusedStage1DequantizedCompare(unittest.TestCase):
                     )
                     self.assertEqual(compare(ref, res, printLog=False), 0.0)
 
+    def test_scale_one_exponent_above_the_rule_fails(self):
+        """The fp4 rule gives a block with amax 5.5 scale 1.0. At scale 2.0 its
+        0.4s round to zero, as does the reference rounded on that grid."""
+        import torch
+
+        x = torch.full((64,), 0.4)
+        x[0] = x[32] = 5.5
+        for name, compare in self._compare_modes():
+            with self.subTest(name):
+                ref, res = self._block_output("fp4", x, [127, 127])
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+                ref, res = self._block_output("fp4", x, [127, 128])
+                self.assertEqual(compare(ref, res, printLog=False), 1.0)
+
+    def test_scale_headroom_follows_the_scale_rule(self):
+        """An fp8 block with amax 200 at scale 1.0 fits the fused epilogue's
+        rule; RoundUp gives it scale 0.5."""
+        import functools
+
+        import torch
+
+        tune = self._tune()
+        x = torch.full((64,), 3.0)
+        x[0] = x[32] = 200.0
+        roundup = functools.partial(
+            tune.dequantized_output_compare,
+            scale_headroom=tune.ROUNDUP_SCALE_HEADROOM,
+        )
+        ref, res = self._block_output("fp8", x, [127, 127])
+        self.assertEqual(tune.dequantized_output_compare(ref, res, printLog=False), 0.0)
+        self.assertEqual(roundup(ref, res, printLog=False), 1.0)
+        ref, res = self._block_output("fp8", x, [126, 126])
+        self.assertEqual(roundup(ref, res, printLog=False), 0.0)
+
     def test_split_k_within_one_step_passes(self):
         compare = self._split_k_compare()
         for name, quant in self._quantizers().items():

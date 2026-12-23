@@ -201,11 +201,22 @@ STAGE2_ROW_REL_L2_CAP = 3e-2
 # torch's in the last bits, which can carry a value across a rounding boundary,
 # and near zero the code grid is finer than that difference.
 DEQUANT_BLOCK_FLOOR = 2.0**-12
-# Largest ratio of a scale's largest code to its block's largest reference
-# magnitude. The kernels' scale rules keep it below 2.4 (448 / 192 for the fused
-# fp8 epilogue, 2 for RoundUp and the fp4 epilogue), and a rule one exponent
-# higher puts it between 2 and 4.7.
-MAX_SCALE_HEADROOM = 2.5
+# For a nonzero block, headroom is (largest_code * scale) / amax, where
+# amax is the largest absolute value in the reference block.
+# - The fp4 epilogue keeps amax / scale in [3, 6), so headroom is at most 6 / 3.
+# - The fused fp8 epilogue keeps amax / scale in [192, 384), so headroom
+#   is at most 448 / 192.
+# - RoundUp picks the smallest power-of-two scale that avoids clipping,
+#   so headroom is at least 1 and strictly less than 2.
+# An e8m0 exponent one step too high doubles the headroom, reaching or
+# exceeding the rule's upper bound before the checker applies its tolerance.
+FP4_SCALE_HEADROOM = 2.0
+FUSED_FP8_SCALE_HEADROOM = 448 / 192
+ROUNDUP_SCALE_HEADROOM = 2.0
+# Fraction by which a split-K kernel's block amax may differ from the
+# reference's: the kernel takes it from a bf16 sum of partials. The value is
+# empirical, set above the largest difference seen on real kernels.
+SPLIT_K_AMAX_SLACK = 2.0**-4
 
 
 _TUNE_EXCLUDE_KERNEL_PATTERNS = [
@@ -1016,22 +1027,42 @@ def _mxfp8_quant(x, scale_fn=None, code_dtype=torch.float8_e4m3fn):
 
 
 @compares_whole_output
-def dequantized_output_compare(ref, res, msg="", printLog=True, split_k=False):
-    """compare_fn for a fused stage-1 output, given the whole tuples:
-    res = (codes, sorted e8m0 scales), ref = (fp32 stage-1 result, positions from
-    _route_scale_positions), plus (rows from _route_sorted_rows, code dtype) when
-    the codes sit in sorted rows, as the v2 or sorted-output kernels write them.
-    Every dequantized value must be the reference rounded on the kernel's grid
-    after a shift of at most DEQUANT_BLOCK_FLOOR of its block's largest magnitude,
-    so a value on a rounding boundary may take either neighbour. split_k allows
-    one step instead: split-K quantizes a bf16 sum of partials, which no rounding
-    of the reference reproduces.
-    Rounding on the kernel's grid follows the kernel's scale, so the scale is
-    bounded from both sides. The reference must fit its largest code, within the
-    shift (or half a step for split_k), so clipping to a too-small scale fails.
-    A block's largest reference magnitude must be above 1 / MAX_SCALE_HEADROOM
-    of that code, so a scale that rounds the block away fails.
-    The slope must be within SLOPE_BIAS_CAP of 1. Returns 0.0, or 1.0 on failure."""
+def dequantized_output_compare(
+    ref, res, msg="", printLog=True, split_k=False, scale_headroom=None
+):
+    """compare_fn for a fused stage-1 output, given the whole tuples.
+
+    Values: every dequantized value must be the reference rounded on the kernel's
+    grid after a shift of at most DEQUANT_BLOCK_FLOOR of its block's largest
+    magnitude, so a value on a rounding boundary may take either neighbour.
+    split_k allows one step instead: split-K quantizes a bf16 sum of partials,
+    which no rounding of the reference reproduces.
+
+    Scales: the grid follows the kernel's scale, so the scale is bounded from
+    both sides.
+    - Too small: the reference must fit the largest value the scale represents,
+      within the shift (half a step for split_k), so clipping fails.
+    - Too large: that value may be at most scale_headroom times the block's
+      largest reference magnitude, within the shift (SPLIT_K_AMAX_SLACK for
+      split_k), so a scale above the kernel's rule fails.
+
+    Slope: must be within SLOPE_BIAS_CAP of 1.
+
+    Args:
+        ref: The reference, a tuple of two items, or of four when the codes sit
+            in sorted rows, as the v2 and sorted-output kernels write them:
+            - the fp32 stage-1 result;
+            - each route's scale positions, from _route_scale_positions;
+            - each route's row in the codes, from _route_sorted_rows;
+            - the code dtype.
+        res: The kernel's output, a tuple of the codes and the sorted e8m0
+            scales.
+        split_k: Whether the kernel is split-K.
+        scale_headroom: The headroom of the kernel's scale rule. None selects
+            FP4_SCALE_HEADROOM or FUSED_FP8_SCALE_HEADROOM by the code format.
+
+    Returns:
+        0.0, or 1.0 on failure."""
     from aiter import logger
 
     ref1, positions, *sorted_layout = ref
@@ -1044,6 +1075,9 @@ def dequantized_output_compare(ref, res, msg="", printLog=True, split_k=False):
             codes.view(torch.uint8).reshape(-1, row_bytes)[route_rows].view(code_dtype)
         )
     fp4 = codes.dtype == dtypes.fp4x2
+    if scale_headroom is None:
+        scale_headroom = FP4_SCALE_HEADROOM if fp4 else FUSED_FP8_SCALE_HEADROOM
+    amax_slack = SPLIT_K_AMAX_SLACK if split_k else DEQUANT_BLOCK_FLOOR
     x = ref1.float().reshape(routes, groups, 32)
     scale = fp4_utils.e8m0_to_f32(
         scales.view(torch.uint8).reshape(-1)[positions.reshape(-1)]
@@ -1087,7 +1121,7 @@ def dequantized_output_compare(ref, res, msg="", printLog=True, split_k=False):
             & (dequant >= nearest_code(x - floor))
             & (dequant <= nearest_code(x + floor))
         )
-    beyond |= (amax > 0) & (top >= MAX_SCALE_HEADROOM * amax)
+    beyond |= (amax > 0) & (top > scale_headroom * (1 + amax_slack) * amax)
     mismatch = beyond.float().mean().item()
     # Fit on the reference rounded to the same grid: the raw reference would
     # carry the format's own rounding bias.
@@ -5492,6 +5526,10 @@ class FmoeTuner(TunerCommon):
             "bias",
         ]
         sorted_run_keys = ["a2_qt_sorted", *run_keys[1:]]
+        # The opus fused stage 1 picks its block scales by RoundUp.
+        opus_s1_compare_fn = functools.partial(
+            dequantized_output_compare, scale_headroom=ROUNDUP_SCALE_HEADROOM
+        )
 
         for blockM in blockMs:
             if blockM not in (16, 32, 64, 128):
@@ -5548,7 +5586,7 @@ class FmoeTuner(TunerCommon):
                             None,
                             0.01,
                             0.01,
-                            dequantized_output_compare,
+                            opus_s1_compare_fn,
                         )
                     )
                     tasks_opus.append(
@@ -5597,7 +5635,7 @@ class FmoeTuner(TunerCommon):
                             None,
                             0.01,
                             0.01,
-                            dequantized_output_compare,
+                            opus_s1_compare_fn,
                         )
                     )
             for kname, kparams in get_opus_a8w4_stage2_kernels(token=token).items():
