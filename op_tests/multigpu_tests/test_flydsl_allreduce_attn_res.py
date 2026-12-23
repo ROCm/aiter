@@ -28,13 +28,19 @@ from torch.multiprocessing import Pool, set_start_method
 H = 7168  # --hidden; the policy has rules for 7168 (Kimi-K3) only, other widths never fuse there
 NB = 9
 TOL = 3e-2
-CASES_M = (1, 3, 8, 9, 28, 32)
-CASES_NVB = tuple(range(1, 9))
+# The default run (CI) takes one case per path the dispatch runs (decode M <= 8, prefill M > 8, a declined call);
+# --full adds the sweeps (aiter PR #9516's convention for multi-GPU tests).
+CASES_M_FULL = (1, 3, 8, 9, 28, 32)
+CASES_NVB_FULL = tuple(range(1, 9))
+CASES_M = (1, 8, 9)
+CASES_NVB = (1, 8)
 GRAPH_M = (1, 8)
-GRAPH_NVB = (1, 5, 8)  # one call each, captured in one graph
-FACADE_M = (1, 8, 9)
+GRAPH_NVB_FULL = (1, 5, 8)  # one call each, captured in one graph
+GRAPH_NVB = (1, 8)
+FACADE_M_FULL = (1, 8, 9)
+FACADE_M = (1, 9)
 # Eager calls through the entry point and its policy (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
-POLICY_CASES = (
+POLICY_CASES_FULL = (
     ("after_attention", 1024, 1, True),
     ("after_attention", 64, 8, True),
     ("after_attention", 2048, 2, False),
@@ -51,6 +57,15 @@ POLICY_CASES = (
     ("after_moe", 2055, 8, True),
     ("after_attention", 4001, 8, True),
 )
+# default run: a fused prefill, one the policy declines, one past its largest M, a decode call it declines, and an M
+# that is not a multiple of the world size
+POLICY_CASES = (
+    ("after_attention", 1024, 1, True),
+    ("after_attention", 2048, 2, False),
+    ("after_moe", 4096, 8, False),
+    ("after_moe", 4, 8, False),
+    ("after_attention", 2049, 3, True),
+)
 
 
 def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
@@ -64,9 +79,12 @@ def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
     return out, prefix
 
 
-def _worker(rank, world, init_method, hidden=H):
-    global H
+def _worker(rank, world, init_method, hidden=H, full=False):
+    global H, CASES_M, CASES_NVB, GRAPH_NVB, FACADE_M, POLICY_CASES
     H = hidden
+    if full:
+        CASES_M, CASES_NVB, GRAPH_NVB = CASES_M_FULL, CASES_NVB_FULL, GRAPH_NVB_FULL
+        FACADE_M, POLICY_CASES = FACADE_M_FULL, POLICY_CASES_FULL
     torch.cuda.set_device(rank)
     dev = torch.device(f"cuda:{rank}")
     dist.init_process_group(
@@ -290,9 +308,14 @@ def _worker(rank, world, init_method, hidden=H):
         def boom(*a, **k):
             raise RuntimeError("injected failure on rank 1")
 
+        from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
+            FlyQuickAllReduceAttnResPrefill as pf_cls,
+        )
+
         for what, owner, name in (
             ("kernel build (local, before the engines' collectives)", dec_cls, "_spec"),
             ("compile", dec_cls, "compile_only"),
+            ("prefill compile", pf_cls, "compile_only"),
             ("IPC allocation", IpcSymmetricHeap, "create_tensor"),
         ):
             torch.cuda.synchronize()
@@ -810,6 +833,12 @@ def main():
     )
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help="test: also the M x nvb, graph and policy sweeps (the default run, which CI runs, takes one case per "
+        "dispatched path)",
+    )
+    parser.add_argument(
         "--hidden", type=int, default=H, help="hidden size, a multiple of 512"
     )
     parser.add_argument(
@@ -842,7 +871,8 @@ def main():
         return
     with Pool(processes=args.tp) as pool:
         results = pool.starmap(
-            _worker, [(r, args.tp, init_method, args.hidden) for r in range(args.tp)]
+            _worker,
+            [(r, args.tp, init_method, args.hidden, args.full) for r in range(args.tp)],
         )
     # every rank graded: a case passes when it passes on all ranks; the error shown is the largest over the ranks
     max_fused = results[0][1]
