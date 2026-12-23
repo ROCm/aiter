@@ -1661,7 +1661,7 @@ def mha_varlen_fwd(
 @torch_compile_guard(
     mutates_args=["out"], device="cuda", gen_fake=gen_mha_varlen_fwd_fake_tensor
 )
-def _gfx950_varlen_fwd(
+def _flydsl_varlen_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1692,7 +1692,7 @@ def _gfx950_varlen_fwd(
     sink_ptr: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     if not _FLYDSL_AVAILABLE:
-        raise RuntimeError("gfx950 varlen forward requires FlyDSL")
+        raise RuntimeError(f"{_FMHA_ARCH} varlen forward requires FlyDSL")
     from .flydsl.fmha_kernels import flydsl_mha_varlen_fwd
 
     result = flydsl_mha_varlen_fwd(
@@ -1725,7 +1725,7 @@ def _gfx950_varlen_fwd(
         zero_tensors=zero_tensors,
     )
     if result is None:
-        raise RuntimeError("FlyDSL declined the gfx950 varlen forward")
+        raise RuntimeError(f"FlyDSL declined the {_FMHA_ARCH} varlen forward")
     return result
 
 
@@ -4594,13 +4594,12 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
-        fallback = (
-            _gfx950_varlen_fwd
-            if _FMHA_ARCH == "gfx950" and not is_grad
-            else mha_varlen_fwd
+        use_flydsl = not is_grad and (
+            _FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype)
         )
+        fallback = _flydsl_varlen_fwd if use_flydsl else mha_varlen_fwd
         if (
-            fallback is _gfx950_varlen_fwd
+            use_flydsl
             and type(q) is torch.Tensor
             and not torch.compiler.is_compiling()
             and not torch._C._len_torch_dispatch_stack()
@@ -4991,8 +4990,13 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             v = torch.nn.functional.pad(v, [0, pad_v])
             if (
                 not is_grad
-                and _FMHA_ARCH == "gfx950"
-                and q.dtype in (dtypes.bf16, dtypes.fp16, dtypes.fp8)
+                and (
+                    (
+                        _FMHA_ARCH == "gfx950"
+                        and q.dtype in (dtypes.bf16, dtypes.fp16, dtypes.fp8)
+                    )
+                    or _use_gfx942_varlen_flydsl(q.dtype)
+                )
                 and out is not None
                 and out.size(-1) == head_size_v_og
             ):
@@ -5231,6 +5235,14 @@ def _pack_varlen_for_triton(cu, padded, *tensors):
     return packed, index, valid
 
 
+def _use_gfx942_varlen_flydsl(dtype):
+    return (
+        _FMHA_ARCH == "gfx942"
+        and _FLYDSL_AVAILABLE
+        and dtype in (dtypes.bf16, dtypes.fp16, dtypes.fp8)
+    )
+
+
 # Routed on the public entry: callers (vLLM's MLA prefill, SGLang's aiter
 # backend) use this name, and the gfx1250 ASM, FlyDSL, Triton and CK choices are
 # all made beneath it. A provider serves the forward only; see the docstring.
@@ -5300,6 +5312,10 @@ def flash_attn_varlen_func(
     ASM v3 before FlyDSL. E4M3 inputs produce BF16 outputs. Use three FP32
     descales, each scalar or shaped (batch, nheads_k), or omit all three
     for unit scales. Training keeps the CK dispatch when ENABLE_CK is set.
+    On gfx942 with FlyDSL installed, inference selects ASM v3 or FlyDSL
+    independently of ENABLE_CK. Eligible FP8 D128 calls use ASM v3 for
+    both full and causal attention. FP8 E4M3 FNUZ inputs produce BF16
+    outputs and require packed KV on gfx942.
     The gfx950 Triton fallback does not support paged KV, logit soft caps
     or sink tokens. Its default implementation also rejects a zero left window.
 
@@ -5365,6 +5381,8 @@ def flash_attn_varlen_func(
         k,
         v,
     )
+    if block_table is not None and _FMHA_ARCH == "gfx942" and q.dtype == dtypes.fp8:
+        raise NotImplementedError("gfx942 varlen does not support paged FP8 KV")
     if block_table is not None and (
         cu_seqlens_q_padded is not None or cu_seqlens_k_padded is not None
     ):
@@ -5450,16 +5468,19 @@ def flash_attn_varlen_func(
             )
 
     gfx950_inference = _FMHA_ARCH == "gfx950" and not is_grad
-    gfx950_varlen = gfx950_inference and q.dtype in (
+    gfx942_inference = _FMHA_ARCH == "gfx942" and not is_grad and _FLYDSL_AVAILABLE
+    cdna_varlen = (gfx950_inference or gfx942_inference) and q.dtype in (
         dtypes.bf16,
         dtypes.fp16,
         dtypes.fp8,
     )
-    if gfx950_varlen:
+    if cdna_varlen:
         # All packed launchers read flat int32 arrays. Normalize once before
         # dispatch while preserving shared offsets for THD.
         if cu_seqlens_k is None:
-            raise ValueError("cu_seqlens_k is required for gfx950 varlen attention")
+            raise ValueError(
+                f"cu_seqlens_k is required for {_FMHA_ARCH} varlen attention"
+            )
         same_cu = cu_seqlens_q is cu_seqlens_k
         cu_seqlens_q = cu_seqlens_q.contiguous()
         cu_seqlens_k = cu_seqlens_q if same_cu else cu_seqlens_k.contiguous()
@@ -5467,10 +5488,10 @@ def flash_attn_varlen_func(
         cu_seqlens_k_padded = maybe_contiguous(cu_seqlens_k_padded)
         alibi_slopes = maybe_contiguous(alibi_slopes)
 
-    # gfx950 always tries its specialized kernels before FlyDSL.
+    # gfx942/gfx950 try their specialized kernels before the FlyDSL fallback.
     if (
         _FLYDSL_AVAILABLE
-        and not gfx950_varlen
+        and not cdna_varlen
         and not is_grad
         and cu_seqlens_q_padded is None
         and cu_seqlens_k_padded is None
@@ -5506,9 +5527,9 @@ def flash_attn_varlen_func(
             return _flydsl_result
 
     if gfx950_inference:
-        use_triton = not _FLYDSL_AVAILABLE or not gfx950_varlen
+        use_triton = not _FLYDSL_AVAILABLE or not cdna_varlen
     else:
-        use_triton = not ENABLE_CK
+        use_triton = not cdna_varlen and not ENABLE_CK
     if use_triton:
         if has_all_descales:
             raise RuntimeError(
@@ -5567,11 +5588,11 @@ def flash_attn_varlen_func(
         # Triton only reads logical offsets. Pack padded inputs
         # and restore Q's physical layout on return.
         q_index = None
-        if gfx950_varlen and cu_seqlens_q_padded is not None:
+        if cdna_varlen and cu_seqlens_q_padded is not None:
             (q,), q_index, valid = _pack_varlen_for_triton(
                 cu_seqlens_q, cu_seqlens_q_padded, q
             )
-        if gfx950_varlen and cu_seqlens_k_padded is not None:
+        if cdna_varlen and cu_seqlens_k_padded is not None:
             (k, v), _, _ = _pack_varlen_for_triton(
                 cu_seqlens_k, cu_seqlens_k_padded, k, v
             )
@@ -6202,7 +6223,9 @@ def flash_attn_varlen_fp8_pertensor_func(
     softmax_scale=None,
     sink_ptr=None,
 ):
-    if _FMHA_ARCH == "gfx950" and _FLYDSL_AVAILABLE:
+    if (_FMHA_ARCH == "gfx950" and _FLYDSL_AVAILABLE) or _use_gfx942_varlen_flydsl(
+        q.dtype
+    ):
         return flash_attn_varlen_func(
             q,
             k,
