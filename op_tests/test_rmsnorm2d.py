@@ -2,17 +2,115 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import itertools
 import os
+import time
 from unittest import mock
 
+import pandas as pd
 import torch
 import torch.nn.functional as F
+import torch.profiler as tpf
+from torch.autograd import DeviceType
 
 import aiter
 import aiter.ops.rmsnorm as rmsnorm_ops
-from aiter import dtypes
+from aiter import dtypes, logger
 from aiter.jit.utils import chip_info
-from aiter.test_common import checkAllclose, perftest
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import (
+    benchmark,
+    checkAllclose,
+    perftest,
+    run_perftest,
+)
+
+# rmsnorm() runs its whole-row kernels for bf16 rows of hidden <= 8192 (n % 8 == 0) on these archs, except rows that
+# are not whole 128-byte lines (n % 64 != 0 here) whose input (m * n * 2 bytes) fills the L2 (128 KiB per CU on
+# gfx950). One-wave rows (n <= 512) run four to a workgroup (row_rmsnorm_rows_kernel) once m >= 8 * the CU count
+# (3 * the CU count on gfx942);
+# otherwise row_rmsnorm_kernel runs one row per workgroup: one 16-byte chunk per thread while m <= the CU count, above
+# it two where that takes fewer waves, the thread count rounded up to whole 64-lane waves. On gfx942 below
+# SMALL_GFX942_CUS CUs, rows wider than one wave run the other kernel past SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * the
+# CU count rows unless two chunks per thread fill 1, 2, 4 or 8 whole waves. Must match rmsnorm() and
+# row_rmsnorm::launch in csrc/kernels/rmsnorm_quant_kernels.cu.
+ROW_KERNEL_GFX = ("gfx950", "gfx942")
+ROWS_MIN_ROWS_PER_CU = 8
+ROWS_MIN_ROWS_PER_CU_GFX942 = 3
+SMALL_GFX942_CUS = 160
+SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU = 8
+
+
+def kernels_launched(fn, fresh=None, label="", pattern=""):
+    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
+    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
+    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
+    # expected one is taken as it is.
+    call = fn
+    for attempt in range(4):
+        if attempt:
+            logger.warning(
+                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
+                label,
+                attempt + 1,
+            )
+            call = fresh()
+            time.sleep(0.075)
+        torch.cuda.synchronize()
+        with tpf.profile(activities=[tpf.ProfilerActivity.CUDA]) as prof:
+            res = call()
+            torch.cuda.synchronize()
+        if attempt == 0:
+            out = res
+        events = prof.key_averages()
+        names = [e.key for e in events if pattern in e.key]
+        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
+            break
+    return out, names
+
+
+def rows_min_rows_per_cu(gfx=None):
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    return ROWS_MIN_ROWS_PER_CU_GFX942 if gfx == "gfx942" else ROWS_MIN_ROWS_PER_CU
+
+
+def cu_count():
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+
+
+def row_kernel_config(dtype, m, n, gfx=None, cu_num=None):
+    """(kernel, template arguments, summary label) of the whole-row kernel rms_norm runs for a contiguous or
+    row-strided (m, n) input, or None when it runs another kernel. gfx and cu_num are the device's by default.
+    """
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    if dtype != dtypes.bf16 or n % 8 or n > 8192 or gfx not in ROW_KERNEL_GFX:
+        return None
+    cu_num = cu_count() if cu_num is None else cu_num
+    if n % 64 and m * n * 2 >= cu_num * (128 << 10):
+        return None
+    waves1, waves2 = -(-n // (8 * 64)), -(-n // (16 * 64))
+    if waves1 == 1 and m >= rows_min_rows_per_cu(gfx) * cu_num:
+        return "row_rmsnorm_rows_kernel", (4,), "4 rows x 64"
+    if (
+        gfx == "gfx942"
+        and cu_num < SMALL_GFX942_CUS
+        and waves1 > 1
+        and m > SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * cu_num
+        and (n % 1024 or (n // 1024) & (n // 1024 - 1))
+    ):
+        return None
+    cpt, nt = (2, waves2 * 64) if m > cu_num and waves2 < waves1 else (1, waves1 * 64)
+    return "row_rmsnorm_kernel", (cpt, nt), f"{cpt} x {nt}"
+
+
+def is_kernel(key, kernel, args):
+    """Whether a profiler kernel name is aiter::row_rmsnorm::<kernel><args...>, demangled or mangled (the profiler
+    reports either, depending on the stack)."""
+    demangled = f"row_rmsnorm::{kernel}<{', '.join(map(str, args))}>"
+    mangled = f"11row_rmsnorm{len(kernel)}{kernel}I{''.join(f'Li{a}E' for a in args)}E"
+    return demangled in key or mangled in key
 
 
 @perftest()
@@ -64,20 +162,6 @@ def run_cu(input, weight, eps, residual=None):
         output = input
         residual_out = residual
     return output, residual_out
-
-
-def test_rmsnorm2d(dtype, m, n):
-    dim = (m, n)
-    input = torch.randn(dim, dtype=dtype, device="cuda")
-    weight = torch.randn(n, dtype=dtype, device="cuda")
-    # q, k, v = torch.split(hidden_stats, [6*n, n, n], dim=1)
-    # input = k
-    (a, *_), avg_a = run_torch(input, weight, 1e-5)
-    (b, *_), avg_b = run_ck(input, weight, 1e-5)
-    (c, *_), avg_c = run_cu(input, weight, 1e-5)
-    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, cu avg: {avg_c:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
-    checkAllclose(a, b, msg=msg)
-    checkAllclose(a, c, msg="cu")
 
 
 def test_rmsnorm2d_fuseAdd(dtype, m, n):
@@ -287,6 +371,56 @@ def test_rmsnorm2d_fuseAdd_deterministic(dtype, m, n, runs=5):
             ), f"[deterministic] dim: {(m, n)}, {bad_rows} rows differ"
 
 
+def test_rmsnorm2d_repeatable(dtype, m, n, runs=5):
+    """rms_norm gives the same bits on every call with the same input. A store whose data registers are overwritten
+    before it has read them gives a different wrong result from run to run, at large M.
+    """
+    x = torch.randn((m, n), dtype=dtype, device="cuda")
+    weight = torch.randn(n, dtype=dtype, device="cuda")
+    first = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
+    for i in range(1, runs):
+        out = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
+        bad = (out != first).sum().item()
+        assert (
+            bad == 0
+        ), f"[repeatable] dim: {(m, n)}, run {i}: {bad} elements differ from run 0"
+
+
+def test_rmsnorm2d_extremes(m, n):
+    """bf16 rows at both ends of the range against torch, which forms (x * r) * w. Near the bf16 maximum the sum of
+    squares overflows, r is 0 and the output is 0; with a weight above 1, x * w formed first overflows to inf and
+    gives NaN. Tiny rows (all below 1e-37) with weights below 1 keep their values, scaled up by r; x * w formed first
+    falls below the smallest normal float and is flushed to 0. Denormal inputs are left out: the module is built to
+    flush them to zero, which rms_norm's kernels all do and torch does not."""
+    dtype = dtypes.bf16
+    big = torch.finfo(dtype).max
+    g = torch.Generator(device="cuda").manual_seed(m * n)
+    p = torch.randn((6, n), generator=g, device="cuda")
+    sign = torch.where(p[5] < 0, -1.0, 1.0)
+    p[0] = big
+    p[1] = big
+    p[1, 1::2] = -big
+    p[2] = p[2] * 0.01
+    p[2, n - 1] = big
+    p[3] = 1.2e-38
+    p[4] = torch.finfo(torch.float32).tiny
+    p[5] = (1.2e-38 + torch.rand(n, generator=g, device="cuda") * 8.8e-38) * sign
+    u = torch.rand(n, generator=g, device="cuda")
+    for name, rows, wname, w, rtol in (
+        ("near max", p[:3], "w = 2", torch.full((n,), 2.0, device="cuda"), 0),
+        ("near max", p[:3], "w in [1, 2)", 1 + u, 0),
+        ("tiny", p[3:], "w = 0.5", torch.full((n,), 0.5, device="cuda"), 1e-2),
+        ("tiny", p[3:], "w in [0.25, 1)", 0.25 + 0.75 * u, 1e-2),
+    ):
+        x = rows.to(dtype).repeat(-(-m // 3), 1)[:m].contiguous()
+        w = w.to(dtype)
+        out = aiter.rms_norm(x, w, 1e-5).float()
+        ref = F.rms_norm(x.float(), (n,), w.float(), 1e-5)
+        msg = f"[extremes] dim: {(m, n)!s:<12}, {name}, {wname}"
+        err = checkAllclose(ref, out, rtol=rtol, atol=0, tol_err_ratio=0, msg=msg)
+        assert err == 0, msg
+
+
 def test_rmsnorm2d_tail_dispatch_follows_device():
     """GPU_ARCHS names the build target. A gfx1250 device keeps rows with N % 8 != 0
     off the HIP kernel whatever GPU_ARCHS says."""
@@ -323,73 +457,243 @@ def test_rmsnorm2d_tail_dispatch_follows_device():
         chip_info.get_gfx_custom_op_core.cache_clear()
 
 
-# for dtype in [dtypes.fp16, dtypes.bf16]:
-#     for m in [1, 2, 4, 8, 16, 32, 64, 128, 256]:
-#         for n in [4096, 8192, 16384, 32768, 65536]:
-#             test_rmsnorm2d(dtype, m, n)
+@benchmark()
+def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
+    """aiter.rms_norm and the Opus RMSNorm (rms_norm_cu) against torch in fp32, on a contiguous or a row-strided
+    input (the first n columns of an (m, n + 64) tensor); asserts that the whole-row kernel runs exactly where it
+    should, in the configuration the dispatch rule gives. unaligned breaks the whole-row kernel's alignment gate:
+    "x stride" (rows n + 4 elements apart), "x offset" or "w offset" (the tensor starts 8 bytes into its buffer).
+    """
 
-l_dtype = ["fp16", "bf16", "fp32"]
-l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
-l_n = [4096, 8192, 16384, 32768, 65536]
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="config input of test",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    nargs="?",
-    const=None,
-    default=None,
-    help="""Data type.
-    e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-m",
-    "--m",
-    type=int,
-    nargs="?",
-    default=None,
-    help="""M of mnk.
-    e.g.: -m 32""",
-)
-parser.add_argument(
-    "-n",
-    "--n",
-    type=int,
-    nargs="?",
-    default=None,
-    help="""N of mnk.
-    e.g.: -n 1024""",
-)
+    def make_x():
+        if unaligned == "x stride":
+            return torch.randn((m, n + 4), dtype=dtype, device="cuda")[:, :n]
+        if unaligned == "x offset":
+            return torch.randn(m * n + 4, dtype=dtype, device="cuda")[4:].view(m, n)
+        return (
+            torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n]
+            if strided
+            else torch.randn((m, n), dtype=dtype, device="cuda")
+        )
 
-args = parser.parse_args()
-if args.dtype is None:
-    l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
-else:
-    l_dtype = [dtypes.d_dtypes[args.dtype]]
-if args.m is not None:
-    l_m = [args.m]
-if args.n is not None:
-    l_n = [args.n]
+    x = make_x()
+    if unaligned == "w offset":
+        weight = torch.randn(n + 4, dtype=dtype, device="cuda")[4:]
+    else:
+        weight = torch.randn(n, dtype=dtype, device="cuda")
+    ref = F.rms_norm(x.float(), (n,), weight.float(), 1e-5)
+    label = f"rms_norm {dtype} ({m}, {n}){' strided' if strided else ''}{f' {unaligned}' if unaligned else ''}"
+    out_cu = torch.empty_like(x)
 
-print("\nstart fuse add test")
-for dtype in l_dtype:
-    for m in l_m:
-        for n in l_n:
-            test_rmsnorm2d_fuseAdd(dtype, m, n)
+    def opus(x, weight, eps):
+        aiter.rms_norm_cu(out_cu, x, weight, eps)
+        return out_cu
 
-print("\nstart row tail and determinism tests")
-test_rmsnorm2d_tail_dispatch_follows_device()
-for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
-    for m in [1, 64]:
-        for n in [1002, 4094, 8190]:
-            test_rmsnorm2d_row_tail(dtype, m, n)
-    for m in [1, 4, 64]:
-        for n in [255, 257, 1001, 1002, 1003, 4095]:
-            test_rmsnorm2d_row_bound(dtype, m, n)
-    test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
-    test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
-test_rmsnorm_hip_refuses_partial_words()
+    # rms_norm_opus takes a 2-D row-strided input as it is, so both layouts here run on Opus
+    candidates = {"aiter": aiter.rms_norm, "opus": opus}
+    cfg = None if unaligned else row_kernel_config(dtype, m, n)
+    nbytes = (2 * m * n + n) * x.element_size()
+    ret = {"row kernel": "" if cfg is None else cfg[2]}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn, x, weight, 1e-5)
+        err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
+        # checkAllclose only logs an out-of-tolerance result; every element must be within tolerance
+        assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = m * (4 * n + 3) / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+
+    def fresh():
+        x2 = make_x()
+        return lambda: aiter.rms_norm(x2, weight, 1e-5)
+
+    _, names = kernels_launched(
+        lambda: aiter.rms_norm(x, weight, 1e-5),
+        fresh,
+        label=label,
+        pattern="row_rmsnorm",
+    )
+    ok = (
+        not names
+        if cfg is None
+        else len(names) == 1 and is_kernel(names[0], cfg[0], cfg[1])
+    )
+    assert (
+        ok
+    ), f"{label}: expected {'no row kernel' if cfg is None else f'{cfg[0]}{list(cfg[1])}'}, got {names}"
+    return ret
+
+
+def main():
+    l_dtype = ["fp16", "bf16", "fp32"]
+    l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    l_n = [4096, 8192, 16384, 32768, 65536]
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
+    )
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=str,
+        choices=l_dtype,
+        nargs="?",
+        const=None,
+        default=None,
+        help="""Data type.
+        e.g.: -d bf16""",
+    )
+    parser.add_argument(
+        "-m",
+        "--m",
+        type=int,
+        nargs="?",
+        default=None,
+        help="""M of mnk.
+        e.g.: -m 32""",
+    )
+    parser.add_argument(
+        "-n",
+        "--n",
+        type=int,
+        nargs="?",
+        default=None,
+        help="""N of mnk.
+        e.g.: -n 1024""",
+    )
+
+    args = parser.parse_args()
+    if args.dtype is None:
+        l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
+    else:
+        l_dtype = [dtypes.d_dtypes[args.dtype]]
+    if args.m is not None:
+        l_m = [args.m]
+    if args.n is not None:
+        l_n = [args.n]
+
+    print("\nstart fuse add test")
+    for dtype in l_dtype:
+        for m in l_m:
+            for n in l_n:
+                test_rmsnorm2d_fuseAdd(dtype, m, n)
+
+    print("\nstart row tail and determinism tests")
+    test_rmsnorm2d_tail_dispatch_follows_device()
+    for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
+        for m in [1, 64]:
+            for n in [1002, 4094, 8190]:
+                test_rmsnorm2d_row_tail(dtype, m, n)
+        for m in [1, 4, 64]:
+            for n in [255, 257, 1001, 1002, 1003, 4095]:
+                test_rmsnorm2d_row_bound(dtype, m, n)
+        test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
+        test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
+    test_rmsnorm_hip_refuses_partial_words()
+
+    print("\nstart plain rms_norm test")
+    l_n_plain = (
+        l_n
+        if args.n is not None
+        else [
+            512,
+            1024,
+            1536,
+            2048,
+            2560,
+            3072,
+            3584,
+            4096,
+            5120,
+            5376,
+            6144,
+            7168,
+            8192,
+            16384,
+            32768,
+            65536,
+        ]
+    )
+    l_m_plain = l_m if args.m is not None else [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024]
+    # row-strided inputs at fewer M, to keep the run short
+    l_m_strided = l_m_plain if args.m is not None else [1, 16, 64, 128, 256, 1024]
+    # the copy of the gfx942 rule on both sides of the 160-CU split, on any device: below it, rows wider than one
+    # wave take two chunks per thread past 8 rows per CU only when that fills 1, 2, 4 or 8 whole waves
+    for cu_num, m, n, kernel in (
+        (159, 8 * 159, 5120, "row_rmsnorm_kernel"),
+        (159, 8 * 159 + 1, 5120, None),
+        (160, 8 * 160 + 1, 5120, "row_rmsnorm_kernel"),
+        (159, 8 * 159 + 1, 1536, None),
+        (159, 8 * 159 + 1, 4096, "row_rmsnorm_kernel"),
+        (159, 16384, 8192, "row_rmsnorm_kernel"),
+        (159, 16384, 512, "row_rmsnorm_rows_kernel"),
+    ):
+        cfg = row_kernel_config(dtypes.bf16, m, n, gfx="gfx942", cu_num=cu_num)
+        assert (cfg and cfg[0]) == kernel, (cu_num, m, n, cfg)
+    rows = [
+        test_rmsnorm2d(dtype, m, n, strided)
+        for dtype, m, n, strided in itertools.product(
+            l_dtype, l_m_plain, l_n_plain, (False, True)
+        )
+        if not strided or m in l_m_strided
+    ]
+    if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
+        # the most rows at which widths that are not 1024 * 2^j (3584, 8184) still take two chunks per thread: 8 per
+        # CU below 160 CUs on gfx942
+        small_gfx942 = get_gfx_runtime() == "gfx942" and cu_count() < SMALL_GFX942_CUS
+        m_two = (
+            SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * cu_count() if small_gfx942 else 16384
+        )
+        # rows that are not whole 128-byte lines: the whole-row kernel at the last row count whose input fits the L2
+        # (and m_two), the other one from the first that does not fit
+        m_l2 = -(-cu_count() * (128 << 10) // (2 * 8184))
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (min(m_l2 - 1, m_two), m_l2)
+        ]
+        # a prefill-size batch at a latent-MoE width: two chunks per thread, 256 threads (from 160 CUs on; below 160
+        # CUs on gfx942 the other kernel)
+        rows += [test_rmsnorm2d(dtypes.bf16, 16384, 3584)]
+        # the same bits on every call at large M: two chunks per thread (3584 at m_two rows, and 1024 in one wave)
+        # and four rows per workgroup (512)
+        for m, n in ((m_two, 3584), (4096, 1024), (16384, 512)):
+            test_rmsnorm2d_repeatable(dtypes.bf16, m, n)
+        # rows near the bf16 maximum and tiny rows: one chunk per thread at 512, 3584 and 7168, two at 3584, and four
+        # rows per workgroup at 512 and 264
+        for m, n in ((8, 512), (8, 3584), (8, 7168), (min(1024, m_two), 3584)) + tuple(
+            (rows_min_rows_per_cu() * cu_count(), n) for n in (512, 264)
+        ):
+            test_rmsnorm2d_extremes(m, n)
+        # one-wave rows around the four-row threshold: one row per workgroup just below it, four from it on, also with
+        # a partial last workgroup; 520 (two waves) stays on one row per workgroup
+        m_rows = rows_min_rows_per_cu() * cu_count()
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, m_rows + dm, n, strided)
+            for n, dm, strided in itertools.product(
+                (256, 264, 512), (-1, 0, 1, 2, 3), (False, True)
+            )
+        ]
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, m_rows, 520, strided)
+            for strided in (False, True)
+        ]
+        if get_gfx_runtime() == "gfx942":
+            # rows wider than one wave at 8 rows per CU and one row more: below 160 CUs only the whole-wave widths
+            # (1024, 2048, 4096, 8192) keep the row kernel past it; from 160 CUs on every width does
+            rows += [
+                test_rmsnorm2d(dtypes.bf16, 8 * cu_count() + dm, n)
+                for n in (1024, 2048, 4096, 8192, 1536, 3584, 5120, 7168)
+                for dm in (0, 1)
+            ]
+        # inputs the alignment gate keeps off the whole-row kernel
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, 16, 4096, unaligned=u)
+            for u in ("x stride", "x offset", "w offset")
+        ]
+    aiter.logger.info(
+        "rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False)
+    )
+
+
+if __name__ == "__main__":
+    main()

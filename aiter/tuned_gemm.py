@@ -31,12 +31,19 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m
+from aiter.ops.opus import _arch as _opus_arch
 from aiter.plugin import route as _route
 
 try:
     from aiter.ops.opus import opus_gemm as _opus_launch
+    from aiter.ops.opus.gemm_op_a16w16 import (
+        _launch_a16w16_gemm_resolved as _opus_launch_resolved,
+    )
 except Exception:  # noqa: BLE001  blanket catch is intentional here
     _opus_launch = None
+    _opus_launch_resolved = None
+
+_DEFAULT_OPUS_LAUNCH = _opus_launch
 
 
 @functools.lru_cache(maxsize=1)
@@ -165,10 +172,9 @@ def get_GEMM_A16W16_tuned_config(
         )
         if config is not None:
             if config["libtype"] == "flydsl":
-                flydsl_config = (
-                    _get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
-                        config["kernelName"]
-                    )
+                kernels = _get_flydsl_gemm_kernels()
+                flydsl_config = kernels.get_flydsl_hgemm_kernel_params(
+                    config["kernelName"]
                 )
                 # None means the tuned CSV names a kernel absent from this
                 # catalog version; it is unrelated to FlyDSL import availability.
@@ -193,20 +199,34 @@ def get_GEMM_A16W16_tuned_config(
                     )
                     config = None
                 elif (
-                    flydsl_config["policy"]
-                    in _get_flydsl_gemm_kernels().SMALL_M_POLICIES
+                    flydsl_config["policy"] in kernels.SMALL_M_POLICIES
                     and padded_M != M
                 ):
                     # Small-M kernels are compiled for an exact M; a padded-M
                     # row of another M does not apply.
                     config = None
-                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
+                elif not kernels.flydsl_hgemm_policy_runs_on(
                     flydsl_config["policy"], runtime_gfx
                 ):
                     # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
                     logger.warning(
                         f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
                         f"run on {runtime_gfx}; falling back to next candidate."
+                    )
+                    config = None
+                elif flydsl_config["use_split_k_workspace"] and (
+                    runtime_gfx != "gfx950"
+                    or bias
+                    or str(dtype) != str(dtypes.bf16)
+                    or str(otype) != str(dtypes.bf16)
+                    or not kernels.flydsl_hgemm_workspace_shape_supported(
+                        flydsl_config, M, N, K
+                    )
+                ):
+                    logger.warning(
+                        f"FlyDSL workspace kernel '{config['kernelName']}' does not "
+                        f"support shape ({M}, {N}, {K}) or the requested dtype, bias, "
+                        f"or device; falling back to next candidate."
                     )
                     config = None
             elif (
@@ -289,6 +309,7 @@ def get_GEMM_A16W16_tuned_config(
                     continue
                 config = dict(config)
                 config["solidx"] = int(resolved.resolved_kid)
+                config["_opus_plan"] = resolved
             if AITER_LOG_TUNED_CONFIG:
                 kernelName = (
                     config["kernelName"] if config["libtype"] != "hipblaslt" else ""
@@ -408,13 +429,16 @@ def get_GEMM_A16W16_config(
     N: int,
     K: int,
     bias: bool,
-    dtype: str,
-    otype: str,
+    dtype: torch.dtype | str,
+    otype: torch.dtype | str,
     scaleAB: bool = False,
     bpreshuffle: bool = False,
     gfx: str | None = None,
     cu_num: int | None = None,
 ):
+    # Tensor callers key the LRU with dtype objects; CSV strings are needed only
+    # on a miss. Keep accepting the string keys used by tuning tools.
+    dtype, otype = str(dtype), str(otype)
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
         gfx = get_gfx_runtime()
@@ -505,6 +529,12 @@ def get_GEMM_A16W16_config(
     return config
 
 
+@functools.cache
+def _record_gemm_shapes() -> bool:
+    """AITER_TUNE_GEMM, read once: shape recording is on or off for the run."""
+    return bool(int(os.environ.get("AITER_TUNE_GEMM", "0")))
+
+
 def save_shapes(
     M,
     N,
@@ -515,9 +545,8 @@ def save_shapes(
     scaleAB,
     bpreshuffle,
 ):
-    save_gemm = int(os.environ.get("AITER_TUNE_GEMM", "0"))
     global tuned_df
-    if save_gemm:
+    if _record_gemm_shapes():
         tuned_df = pd.concat(
             [
                 tuned_df,
@@ -696,17 +725,15 @@ def _gemm_a16w16(
         if out is not None:
             return out.view(shape)
         return torch.empty(shape, dtype=otype, device=A.device)
-    from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
-
     try:
-        gfx, cu_num = _device_arch_and_cu(inp_view.device)
+        gfx, cu_num = _opus_arch._device_arch_and_cu(inp_view.device)
     except RuntimeError:
         # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
         if inp_view.is_cuda:
             raise
         config = {"libtype": "torch", "solidx": 0}
     else:
-        if gfx not in SUPPORTED_OPUS_ARCHES:
+        if gfx not in _opus_arch.SUPPORTED_OPUS_ARCHES:
             gfx = get_gfx_runtime()
             cu_num = get_cu_num()
         config = get_GEMM_A16W16_config(
@@ -714,15 +741,17 @@ def _gemm_a16w16(
             N=n,
             K=k,
             bias=use_bias,
-            dtype=str(inp_view.dtype),
-            otype=str(otype),
+            dtype=inp_view.dtype,
+            otype=otype,
             scaleAB=scale_a is not None or scale_b is not None,
             bpreshuffle=bpreshuffle,
             gfx=gfx,
             cu_num=cu_num,
         )
         if config["libtype"] == "opus" and not (
-            _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
+            _opus_reads_layout(inp_view, k)
+            and _opus_reads_layout(B, k)
+            and (out is None or out.is_contiguous())
         ):
             # Both backends read arbitrary strides, and an OPUS row implies no
             # scales and no bpreshuffle, which is all Triton requires.
@@ -1013,6 +1042,7 @@ def flydsl_gemm(
         policy=policy,
         out_dtype=None if skinny else otype,
         bpreshuffle=bpreshuffle,
+        split_k_workspace=flydsl_config["use_split_k_workspace"],
         **flydsl_gemm_kernels.small_m_hgemm_kwargs(flydsl_config),
     )
 
@@ -1062,6 +1092,18 @@ def opus_gemm(
     m, _k = inp.shape
     n = weights.shape[0]
     Y = _result_buffer(out, m, n, otype or inp.dtype, inp.device)
+    plan = config.get("_opus_plan") if config is not None else None
+    if (
+        _opus_launch is _DEFAULT_OPUS_LAUNCH
+        and _opus_launch_resolved is not None
+        and plan is not None
+        and weights.shape == (n, _k)
+        and weights.dtype == inp.dtype
+        and (out is None or (Y.shape == (m, n) and Y.is_contiguous()))
+        and (bias is None or (bias.shape == (n,) and bias.is_contiguous()))
+    ):
+        _opus_launch_resolved(inp, weights, Y, bias, plan)
+        return Y
     _opus_launch(
         inp,
         weights,
