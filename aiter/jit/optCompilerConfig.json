@@ -1306,6 +1306,19 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_gemm_a8w8_bpreshuffle_fused_quant": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/gemm_a8w8_bpreshuffle_fused_quant_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/gemm_a8w8_bpreshuffle_fused_quant.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_kpool_compress": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/kpool_compress_pybind.cu'",
