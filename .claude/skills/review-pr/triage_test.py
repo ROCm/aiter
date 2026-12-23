@@ -951,3 +951,29 @@ def test_a_category_s_intro_comes_with_its_rules():
     assert emitted == ["G1b"]
     assert "What to look for: a stream created or handed off" in text
     assert text.index("### G") < text.index("What to look for") < text.index("**G1b")
+
+
+@pytest.mark.parametrize(
+    "files, added, one_pass, words",
+    [
+        (11, 0, True, "11 files / 0 non-test added lines -- within one review pass"),
+        (12, 0, False, "BEYOND ONE PASS -- 12 files (p90"),
+        (1, 500, True, "1 files / 500 non-test added lines -- within one review pass"),
+        (1, 501, False, "BEYOND ONE PASS -- 501 non-test added lines (p90"),
+        (12, 501, False, "BEYOND ONE PASS -- 12 files (p90"),
+    ],
+)
+def test_one_pass_ends_past_eleven_files_or_five_hundred_added_lines(
+    files, added, one_pass, words
+):
+    """coverage_of's two axes, each at and past its threshold; a diff past both names
+    both. Tests count on neither."""
+    changes = {
+        f"aiter/ops/f{i}.py": {"status": "M", "added": added if i == 0 else 0, "from": None}
+        for i in range(files)
+    }
+    changes["op_tests/test_big.py"] = {"status": "A", "added": 5000, "from": None}
+    got, text = triage.coverage_of(changes)
+    assert got is one_pass and text.startswith(words), text
+    if files > 11 and added > 500:
+        assert "; 501 non-test added lines" in text

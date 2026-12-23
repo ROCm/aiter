@@ -101,7 +101,9 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
   "api user") echo me ;;
   # The base branch's tip; NOBRANCH: GitHub cannot be asked.
   "api repos/x/y/branches/main")
-    [ -z "\${NOBRANCH:-}" ] || { echo "HTTP 502" >&2; exit 1; }; echo "$BASE" ;;
+    [ -z "\${NOBRANCH:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+    # NULLBRANCH: an answer that is no commit (jq's null where the sha is absent).
+    [ -z "\${NULLBRANCH:-}" ] || { echo null; exit 0; }; echo "$BASE" ;;
   # A commit git could not fetch: GitHub has none (gh 2.87's text for its 422), or with
   # HELD, GitHub has it; with DOWN, GitHub cannot be asked.
   "api repos/x/y/commits/"*)
@@ -257,6 +259,7 @@ check "one GitHub has that git did not fetch is no answer" \
   "$(has "$(printf 'e%.0s' {1..40})" HELD=1)" "2"
 check "one GitHub cannot be asked about is no answer" \
   "$(has "$(printf 'e%.0s' {1..40})" DOWN=1)" "2"
+check "a name that is no full sha is no answer, never resolved" "$(has "${HEAD:0:12}")" "2"
 # Held is the clone's answer as every later step asks it: a commit seen only through
 # the caller's GIT_* environment, or one whose object git cannot read, is not held.
 A="$T/alt"; git init -q "$A"
@@ -304,6 +307,25 @@ rc=0; (cd "$P" && PATH="$T/nowt:$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WT" 
   bash "$S/fetch.sh" 'x/y#1') > "$T/out-nowt" 2>&1 || rc=$?
 check "a merge target git cannot check out is said unavailable, and the fetch finishes" \
   "$rc:$(grep -c '^MERGE TARGET: unavailable' "$WT/merge_target.txt"):$([ -f "$WT/artifacts.txt" ] && echo done)" "0:1:done"
+# A base tip GitHub answers with no commit id stops the fetch before it is recorded.
+WN="$T/work-null"; mkdir -p "$WN"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WN" NULLBRANCH=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-null" 2>&1 || rc=$?
+check "a base tip that is no commit id stops the fetch" \
+  "$rc:$(grep -c "base branch's tip of PR #1 could not be read" "$T/out-null")" "1:1"
+check "and nothing records it" \
+  "$(ls "$WN" | grep -cE '^(base_head.txt|artifacts.txt)$')" "0"
+# A REVIEW_WORK that is a file, and a fetch outside any repository, are refused.
+: > "$T/afile"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" REVIEW_WORK="$T/afile" bash "$S/fetch.sh" 'x/y#1') \
+  > "$T/out-file" 2>&1 || rc=$?
+check "a REVIEW_WORK that is no directory is refused" \
+  "$rc:$(grep -c 'is not a directory' "$T/out-file")" "1:1"
+mkdir -p "$T/norepo" "$T/work-norepo"
+rc=0; (cd "$T/norepo" && PATH="$T/bin:$PATH" GIT_CEILING_DIRECTORIES="$T" REVIEW_WORK="$T/work-norepo" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-norepo" 2>&1 || rc=$?
+check "a fetch outside any repository is refused" \
+  "$rc:$(grep -c 'must run inside the repository it reviews' "$T/out-norepo")" "1:1"
 # Too old a git or Python is refused before anything is written: a git that names
 # itself 2.42 (every other call goes to the real one), a python3 whose version probe
 # fails; and render.sh refuses that python3 too.
