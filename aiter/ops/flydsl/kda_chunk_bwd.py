@@ -225,8 +225,8 @@ DEFAULT_FWD_H_BV = 64
 # XCDs of the device (gfx942 / gfx950: 8); fwd_h keeps the V blocks of one
 # state on one XCD so they share its L2.
 _NUM_XCDS = 8
-# _DHU_WCOL: True / False forces the wave-column dhu kernel or not (A/B aid);
-# None: ``_dhu_wave_columns`` decides.
+# _DHU_WCOL (True / False / None only): True / False forces the wave-column
+# dhu kernel or not (A/B aid); None: ``_dhu_wave_columns`` decides.
 _DHU_WCOL = None
 # Dense inputs run fwd_h on the KDA kernel (``compile_fwd_h_mfma``, state in
 # registers; kernel trace, gfx950, B1 H96: T1000 47 -> 46, T2048 117 -> 101,
@@ -294,9 +294,9 @@ def _auto_dhu_bv(n_states: int, device) -> int:
     return DEFAULT_DHU_BV
 
 
-# Segmented ("affine") dhu for few long varlen states: _DHU_AFFINE False keeps
-# the serial walk, True forces the segmented one, None: the measured rule of
-# ``dhu_affine_slots``.
+# Segmented ("affine") dhu for few long varlen states: _DHU_AFFINE (True /
+# False / None only) False keeps the serial walk, True forces the segmented
+# one, None: the measured rule of ``dhu_affine_slots``.
 _DHU_AFFINE = None
 # Longest sequence (chunks) from which the segmented dhu walks, by sequence
 # count; shorter, the serial walk does (both are launched, see
