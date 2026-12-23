@@ -368,7 +368,7 @@ def _gemm2_body_a16w4(
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
         swizzle=True,
-        a_ptr=fx.Int64(arg_a) + fx.Int64(m_row) * fx.Int64(c_k_div4 * 4),
+        a_ptr=arg_a + fx.Int64(m_row) * fx.Int64(c_k_div4 * 4),
         a_num_bytes=_a_num_bytes,
         a_load_threads=256,
         row_base_dwords=lambda row_local: row_local * fx.Int32(c_k_div4),

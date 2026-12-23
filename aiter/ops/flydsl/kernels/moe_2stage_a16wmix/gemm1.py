@@ -161,7 +161,7 @@ def _gemm1_body_a16w4(
         _out_rows = _global_i32_at(arg_cumsum, fx.Int32(0))
     _tile_rows = rows_in_tile(_out_rows, bx_m, BM)
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-        _raw(fx.Int64(arg_out) + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
+        _raw(arg_out + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
         num_records_bytes=_raw(fx.Int64(_tile_rows) * fx.Int64(INTER * 2)),
     )
 

@@ -48,9 +48,7 @@ def _umod(a, c):
 
 def rows_in_tile(rows, first_row, BM):
     """``clamp(rows - first_row, 0, BM)``: the rows of a tile below row ``rows``."""
-    n = rows - first_row
-    n = (n < fx.Int32(BM)).select(n, fx.Int32(BM))
-    return (n < fx.Int32(0)).select(fx.Int32(0), n)
+    return fx.max(fx.min(rows - first_row, fx.Int32(BM)), fx.Int32(0))
 
 
 # XCDs per die on gfx942 / gfx950 (MI300 / MI350 class); the stage-1 tile map below
@@ -460,9 +458,7 @@ def make_a_loader(
                 [v0[0], v0[1], v1[0], v1[1]], fx.Int32
             ).bitcast(fx.BFloat16)
         r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-        fx.copy_atom_call(
-            lds_atom, fx.slice(tiles, (None, byte_off // fx.Int32(16))), r
-        )
+        fx.copy(lds_atom, fx.slice(tiles, (None, byte_off // fx.Int32(16))), r)
         return fx.memref_load_vec(r).bitcast(fx.BFloat16)  # v8bf16
 
     def issue_a_tile(base_k):
