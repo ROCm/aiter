@@ -4,8 +4,8 @@ aiter/_version.py
 # aiter install mode
 aiter/install_mode
 
-# FlyDSL AOT cache entries (aiter/ops/flydsl/aot_cache.py)
-aiter/jit/flydsl_aot/
+# FlyDSL cache a prebuild writes: JIT artifacts and AOT entries
+aiter/jit/flydsl_cache/
 
 # Prerequisites
 *.d

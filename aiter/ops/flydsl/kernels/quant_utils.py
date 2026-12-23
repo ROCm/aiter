@@ -37,6 +37,7 @@ from __future__ import annotations
 import flydsl.expr as fx
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 from aiter.utility.mx_types import (
@@ -372,3 +373,45 @@ def emit_cvt_scalef32_pk8_fp4_bf16(src_v8bf16, scale_f32, *, i32_ty):
         _raw(src_v8bf16),
         _raw(scale_f32),
     )
+
+
+def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
+    """Group-32 MXFP8 (e4m3, RoundUp) quant of bf16 values two to an i32 dword: the fused
+    output-quant epilogue of the gfx950 4-wave and bmm GEMMs, bit-identical to
+    ``per_1x32_mx_quant_hip`` of the bf16 output.
+
+    ``words``: this lane's share of one 32-value group, an even count of ``fx.Int32``;
+    ``reduce_amax(amax)`` folds in the other lanes' amax when the group spans several.
+    Returns ``(codes, e8)``: the e4m3 bytes four to an ``fx.Int32`` (one per two words, in
+    order) and the group's e8m0 byte as ``fx.Int32``. The scale is capped at 2^127 (0xFE)
+    as ``mxfp8_cap_scale`` (csrc/include/mx_quant_utils.h) does, so a group holding an Inf
+    (bf16 overflow) still matches the standalone quant byte for byte."""
+    assert len(words) % 2 == 0, len(words)
+    amax = fx.Float32(0.0)
+    for w in words:
+        # a bf16's f32 value: low half << 16, high half masked in place (exact)
+        lo = (w << fx.Int32(16)).bitcast(fx.Float32)
+        hi = (w & fx.Int32(-65536)).bitcast(fx.Float32)
+        amax = fx.maxnumf(amax, abs(lo))
+        amax = fx.maxnumf(amax, abs(hi))
+    if reduce_amax is not None:
+        amax = reduce_amax(amax)
+    amax = fx.maxnumf(amax, fx.Float32(1e-10))
+    e8 = emit_mx_e8m0_scale(amax, mode=_M.RoundUp, dtype=_D.FP8_E4M3)
+    e8 = fx.min(fx.Int32(e8), fx.Int32(254))
+    scale = (e8 << fx.Int32(23)).bitcast(fx.Float32)
+    codes = []
+    for d in range(len(words) // 2):
+        pk = fx.full(2, 0, fx.Int16).ir_value()
+        for half in range(2):
+            pair = Vec.from_elements([words[2 * d + half]], fx.Int32).bitcast(
+                fx.BFloat16
+            )
+            # raw rocdl: FlyDSL has no typed scaled bf16 -> fp8 convert; gfx950's
+            # v_cvt_scalef32_pk_fp8_bf16 divides the pair by the power-of-two scale and
+            # RNE-packs two e4m3 bytes into one half of the dword
+            pk = rocdl.cvt_scalef32_pk_fp8_bf16(
+                T.vec(2, T.i16), pk, pair.ir_value(), scale.ir_value(), half
+            )
+        codes.append(Vec(pk).bitcast(fx.Int32)[0])
+    return codes, e8

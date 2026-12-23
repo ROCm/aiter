@@ -4,6 +4,7 @@ import os
 from collections import namedtuple
 
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.expr import as_ir_value, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
@@ -11,6 +12,68 @@ from flydsl.expr.typing import T
 
 from .act import sigmoid_f32
 from .kernels_common import LOG2E
+
+
+def get_flush_lds_size(num_waves: int) -> int:
+    """Return scratch bytes for flush_lds_store, with a private dword per wave."""
+    FLUSH_LANES = 5
+    BANKS = 64
+    DWORD_BYTES = 4
+    STRIDE_BYTES = BANKS * DWORD_BYTES
+    ALIGNMENT = 16
+    assert 1 <= num_waves <= BANKS
+    size = (FLUSH_LANES - 1) * STRIDE_BYTES + num_waves * DWORD_BYTES
+    return (size + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+
+
+def flush_lds_store(flush_addr):
+    """Flush gfx1250 wave32 LDS stores before a subsequent TDM store.
+
+    Working hypothesis: DS loads may see pending stores through forwarding,
+    while TDM may not share that path and can observe stale LDS data. This is
+    not yet a confirmed hardware explanation for the concurrent replay failure.
+
+    Call convergently after the payload stores and before the workgroup barrier
+    handing LDS to TDM. This does not replace cross-wave synchronization.
+
+    Args:
+        flush_addr: Uniform LDS byte address, aligned to four bytes. The caller
+            must reserve five unused dwords at offsets 0, 256, 512, 768, 1024,
+            disjoint from live data and every other wave's scratch addresses.
+
+    """
+    # TODO: Record the first verified compiler fix version; none exists yet.
+    _FLYDSL_LDS_STORE_FIX_VERSION = None
+    FLUSH_LANES = 5
+    STRIDE_BYTES = 64 * 4
+    # No stable FlyDSL API expresses this hardware workaround: five deliberately
+    # bank-conflicting stores followed by a read and drain. Keep EXEC changes
+    # and the DS sequence in one asm, with memory ordering visible to LLVM.
+    # EXEC is restored inside the asm, so it is not an outgoing clobber.
+    # LLVM cannot insert waits within inline asm: address dependencies need
+    # explicit ALU waits, including in expert scheduling mode.
+    llvm_dialect.InlineAsmOp(
+        res=ir.Type.parse("!llvm.struct<(i32, i32, i32)>"),
+        operands_=[as_ir_value(fx.Int32(flush_addr))],
+        asm_string=(
+            "s_mov_b32 $0, exec_lo\n"
+            f"s_mov_b32 exec_lo, 0x{(1 << FLUSH_LANES) - 1:x}\n"
+            "v_mbcnt_lo_u32_b32 $1, -1, 0\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            f"v_lshlrev_b32 $1, {STRIDE_BYTES.bit_length() - 1}, $1\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            "v_add_nc_u32 $1, $3, $1\n"
+            "v_mov_b32 $2, 0\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            "ds_store_b32 $1, $2\n"
+            "ds_load_b32 $2, $1\n"
+            "s_mov_b32 exec_lo, $0\n"
+            "s_wait_dscnt 0"
+        ),
+        constraints="=&s,=&v,=&v,s,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
 
 
 def make_lds_copy_ops(bits):
@@ -436,15 +499,102 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
     return results
 
 
+# 6-bit s_wait_dscnt hardware counter ceiling on gfx1250.
+DS_WAIT_LIMIT = 63
+
+
+def cluster_dims_valid(cluster_m: int, cluster_n: int) -> bool:
+    """Whether ``(cluster_m, cluster_n)`` fits a gfx1250 2-D cluster (<=16 WGs)."""
+    return 1 <= cluster_m < 16 and 1 <= cluster_n < 16 and cluster_m * cluster_n <= 16
+
+
+def gemm_a8w8_use_quadrant(wmma_m_rep: int, wmma_n_rep: int) -> bool:
+    """Whether ``launch_gemm_a8w8`` selects its quadrant compute path."""
+    return (
+        (wmma_m_rep % 2 == 0)
+        and (wmma_n_rep % 2 == 0)
+        and (wmma_m_rep * wmma_n_rep >= 8)
+    )
+
+
+def gemm_a8w8_k_pipe_valid(
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    m_warp: int,
+    n_warp: int,
+    k_pipe: int,
+    is_mxscale: bool = True,
+) -> bool:
+    """Whether ``k_pipe`` is valid for ``launch_gemm_a8w8``'s mxscale row path."""
+    if not k_pipe:
+        return True
+    if (
+        not is_mxscale
+        or k_pipe < 0
+        or min(tile_m, tile_n, tile_k, m_warp, n_warp) <= 0
+        or tile_k % 128 != 0
+    ):
+        return False
+    wmma_m_rep = tile_m // (m_warp * 16)
+    wmma_n_rep = tile_n // (n_warp * 16)
+    if wmma_m_rep <= 0 or wmma_n_rep <= 0:
+        return False
+    return (
+        not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep) and k_pipe <= tile_k // 128
+    )
+
+
+def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
+    """K-tiles the compute-bound kernel stages per TDM super."""
+    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+
+
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
+# issue order (bits 0x1 ALL_ALU, 0x8 MFMA/WMMA, and 0x400 TRANS cleared).
+SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def k_zigzag_quad_schedule(
+    n_m: int, n_n: int, n_fast: bool, k_group: int = 2
+) -> list[tuple[int, int, int]]:
+    """Return ``(local_k, i, j)`` WMMA issue order for one quadrant.
+
+    Pairs ``k_group`` consecutive K-steps on each accumulator (d1 Source C
+    Reuse) with K-zigzag serpentine traversal across the inner axis to preserve
+    A/B operand reuse while keeping each outer index contiguous for safe
+    rolling fragment overwrite.
+    """
+    n_outer, n_inner = (n_m, n_n) if n_fast else (n_n, n_m)
+    sched: list[tuple[int, int, int]] = []
+    tile_pos = 0
+    for outer in range(n_outer):
+        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
+        for inner in inners:
+            i, j = (outer, inner) if n_fast else (inner, outer)
+            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
+            for lk in ks:
+                sched.append((lk, i, j))
+            tile_pos += 1
+    return sched
+
+
 __all__ = [
+    "DS_WAIT_LIMIT",
     "LOG2E",
+    "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "cluster_dims_valid",
+    "compute_kernel_k_pair",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
+    "gemm_a8w8_k_pipe_valid",
+    "gemm_a8w8_use_quadrant",
+    "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
     "lds_load_b128_raw",
     "lds_store_b128_raw",

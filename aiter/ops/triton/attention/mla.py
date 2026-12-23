@@ -122,7 +122,13 @@ def select_3d_config(
         if tuned is not None:
             tuned = tuned.get(str(kv_dtype).removeprefix("torch."))
         if tuned is not None:
-            attn_num_warps = tuned["attn"]["num_warps"]
+            # Optional per-tile override: {block_size: {BLOCK_M: num_warps}}.
+            attn_num_warps = (
+                tuned["attn"]
+                .get("num_warps_by_block_size_block_m", {})
+                .get(str(block_size), {})
+                .get(str(BLOCK_M), tuned["attn"]["num_warps"])
+            )
             seg_cap = tuned["attn"]["MAX_SEGMENTS"]
 
     MAX_SEGMENTS = min(128, math.ceil(max_seqlen_k / TILE_SIZE))
@@ -139,7 +145,12 @@ def select_3d_config(
         if tuned is not None:
             # The reduce kernel holds a [NUM_SEGMENTS, KV_LORA_RANK] fp32 tile.
             # One warp spills it to scratch from 16 segments, much more from 32.
-            reduce_num_warps = tuned["reduce"]["num_warps"]
+            # Use the per-segment-count value if listed, else the tuned default.
+            reduce_num_warps = (
+                tuned["reduce"]
+                .get("num_warps_by_num_segments", {})
+                .get(str(num_segments), tuned["reduce"]["num_warps"])
+            )
 
     attn_config = {
         "TILE_SIZE": TILE_SIZE,
@@ -319,14 +330,20 @@ def _tuned_decode_config(
 ):
     """Measured overrides of select_3d_config's attention config, keyed on query
     heads per KV head (H), sequences (B) and max_seqlen_kv (KV). Empty where
-    nothing was measured."""
-    # Zero means max_seqlen_kv is unknown (graph capture), not a short context.
-    if max_seqlen_kv == 0:
-        return {}
+    nothing was measured. Only the 96-CU gfx1250 tree has a table."""
     cfg_dir = resolve_config_dir(
         "attention", "MLA-DECODE", backend="gluon", arch=DEVICE_ARCH
     )
-    table = load_config_json(f"{cfg_dir}/DEFAULT.json")
+    table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    if table is None:
+        return {}
+    # Zero means max_seqlen_kv is unknown (graph capture), not a short context.
+    # The kernel reads each sequence length at run time. Thus the table can
+    # supply the entry of a fixed KV, if the arch's table gives that KV.
+    if max_seqlen_kv == 0:
+        max_seqlen_kv = table.get("unknown_max_seqlen_kv", {}).get("KV", 0)
+        if max_seqlen_kv == 0:
+            return {}
     entries = table.get(kernel, {}).get(f"{query_dtype}_{kv_cache_dtype}")
     if entries is None:
         return {}
@@ -368,6 +385,7 @@ def mla_decode_fwd(
     out_scale=None,
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
+    pages_per_block: int = 1,
 ):
     assert causal, "Only causal attention is supported"
     q_dtype = q.dtype
@@ -420,6 +438,14 @@ def mla_decode_fwd(
     else:
         num_blocks, block_size, num_kv_heads, _ = kv_buffer.shape
         K_WIDTH = 16 if kv_buffer_dtype == e4m3_dtype else 8
+
+    page_kwargs = {}
+    if pages_per_block != 1:
+        assert IS_DEVICE_ARCH_GFX12 and not shuffled_kv_cache
+        assert pages_per_block > 1 and block_size % pages_per_block == 0
+        block_size //= pages_per_block
+        num_blocks *= pages_per_block
+        page_kwargs["PAGES_PER_BLOCK"] = pages_per_block
 
     num_seqs = len(seqused_k)
     num_tokens_per_seq = total_num_tokens // num_seqs
@@ -497,6 +523,8 @@ def mla_decode_fwd(
     use_pipelined_unshuffled = (
         IS_DEVICE_ARCH_GFX12
         and not shuffled_kv_cache
+        # Strided blocks (pages_per_block > 1) are read by the non-pipelined kernel only.
+        and pages_per_block == 1
         and ALL_DECODE
         and KV_CACHE_DTYPE in ("bf16", "fp8")
         and block_size in (64, 128)
@@ -520,6 +548,7 @@ def mla_decode_fwd(
         )
         <= 256 * 1024
     )
+    use_bf16_partial_output = False
     if use_pipelined_unshuffled:
         tuned = _tuned_decode_config(
             "pipelined_unshuffled",
@@ -529,6 +558,22 @@ def mla_decode_fwd(
             num_seqs,
             max_seqlen_kv,
         )
+        # The keys below apply only to page 64, rank 512 and RoPE 64.
+        # Other geometries keep NUM_SEGMENTS_PER_SEQ and the default path.
+        exact_num_segments = tuned.pop("EXACT_NUM_SEGMENTS_PER_SEQ", 0)
+        use_bf16_partial_output = bool(tuned.pop("USE_BF16_PARTIAL_OUTPUT", False))
+        if (block_size, kv_lora_rank, qk_rope_head_dim) != (64, 512, 64):
+            for key in (
+                "FUSED_P_ALPHA_LDS_EXCHANGE",
+                "PREFETCH_KV_BEFORE_Q_LOAD",
+                "A16W8_FP8_WMMA_SPLIT",
+            ):
+                tuned.pop(key, None)
+            exact_num_segments, use_bf16_partial_output = 0, False
+        if exact_num_segments:
+            tuned["NUM_SEGMENTS_PER_SEQ"] = exact_num_segments
+        # skip_reduce returns the partials to the caller, so keep them FP32.
+        use_bf16_partial_output = use_bf16_partial_output and not skip_reduce
         # Overrides may increase stages or Q padding even when the heuristic fits.
         # Reject the whole override before changing tiles or either segment count.
         if (
@@ -545,6 +590,7 @@ def mla_decode_fwd(
             > 256 * 1024
         ):
             tuned = {}
+            exact_num_segments, use_bf16_partial_output = 0, False
         if "BLOCK_M" in tuned:
             # A smaller head tile needs less LDS, so the gate above still holds.
             assert (
@@ -554,13 +600,31 @@ def mla_decode_fwd(
             BLOCK_Q = max(BLOCK_M // num_queries_per_kv, 1)
             NUM_HEAD_BLOCKS = (num_queries_per_kv + BLOCK_M - 1) // BLOCK_M
             total_num_q_blocks = num_seqs * NUM_HEAD_BLOCKS
+        # A16W8_FP8_WMMA_SPLIT puts the lo split parts in the padding rows 8-15
+        # of a 16-row tile: valid only for A16W8, one query token per sequence,
+        # and 8 query heads per KV head.
+        if tuned.get("A16W8_FP8_WMMA_SPLIT") and not (
+            QUERY_DTYPE == "bf16"
+            and KV_CACHE_DTYPE == "fp8"
+            and total_num_tokens == num_seqs
+            and BLOCK_M == 16
+            and num_query_heads == 8 * num_kv_heads
+            and tuned.get("PREFETCH_KV_BEFORE_Q_LOAD")
+            and tuned.get("num_stages", attn_config["num_stages"]) == 2
+        ):
+            tuned.pop("A16W8_FP8_WMMA_SPLIT")
         if "NUM_SEGMENTS_PER_SEQ" in tuned:
-            # The reduce kernel indexes segments with tl.arange: keep a power of 2.
-            tuned["NUM_SEGMENTS_PER_SEQ"] = triton.next_power_of_2(
-                min(
-                    tuned["NUM_SEGMENTS_PER_SEQ"],
-                    triton.cdiv(max_seqlen_kv, block_size),
-                )
+            # EXACT_NUM_SEGMENTS_PER_SEQ keeps its count. Else use a power of 2.
+            # The reduce kernel pads its segment aranges to a power of 2.
+            num_segments = tuned["NUM_SEGMENTS_PER_SEQ"]
+            # An unknown length (zero) gives no limit. Splits after the end of
+            # a sequence do not run, and the reduce does not read them.
+            if max_seqlen_kv > 0:
+                num_segments = min(num_segments, triton.cdiv(max_seqlen_kv, block_size))
+            tuned["NUM_SEGMENTS_PER_SEQ"] = (
+                num_segments
+                if exact_num_segments
+                else triton.next_power_of_2(num_segments)
             )
             reduce_config["NUM_SEGMENTS_PER_SEQ"] = tuned["NUM_SEGMENTS_PER_SEQ"]
         attn_config.update(tuned)
@@ -585,7 +649,8 @@ def mla_decode_fwd(
             num_query_heads,
             NUM_SEGMENTS,
             triton.next_power_of_2(kv_lora_rank),
-            dtype=torch.float32,
+            # USE_BF16_PARTIAL_OUTPUT: store BF16 partial outputs.
+            dtype=torch.bfloat16 if use_bf16_partial_output else torch.float32,
             device=q.device,
         )
         segm_max = torch.empty(
@@ -673,6 +738,7 @@ def mla_decode_fwd(
             KV_CACHE_DTYPE=KV_CACHE_DTYPE,
             BLOCK_SCALES_SIZE=BLOCK_SCALES_SIZE,
             NUM_HEAD_BLOCKS=NUM_HEAD_BLOCKS,
+            **page_kwargs,
             **attn_config,
         )
     else:
@@ -744,6 +810,7 @@ def mla_decode_fwd(
         query_start_len_ptr=cu_seqlens_q,
         BLOCK_Q=BLOCK_Q,
         ALL_DECODE=ALL_DECODE,
+        NUM_SEGMENTS_POW2=triton.next_power_of_2(reduce_config["NUM_SEGMENTS_PER_SEQ"]),
         **reduce_config,
     )
     return out

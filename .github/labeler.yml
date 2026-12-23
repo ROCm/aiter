@@ -1,0 +1,6 @@
+# Auto-label PRs by changed-file paths. See .github/workflows/labeler.yml.
+# Labels consumed by aiter-test.yaml (detect_aiter_test_scope) to opt a PR
+# into CI lanes that do not run for pull requests by default.
+ci:multi-gpu:
+  - changed-files:
+      - any-glob-to-any-file: "op_tests/multigpu_tests/**"

@@ -9,6 +9,7 @@
 #include "aiter_opus_plus.h"
 #include "aiter_stream.h"
 #include "mega_mhc.h"
+#include "mxfp8_group32_store.h"
 #include "opus/opus.hpp"
 #include <cstdlib>
 #include <limits>
@@ -53,15 +54,23 @@ inline constexpr Options options[] = {
 template <int H, int ID, bool POST = false>
 struct Tuning
 {
-    static_assert(ID >= 0 && (ID < 14 || ID == 24 || ID == 25));
-    static_assert((ID != 24 && ID != 25) || H == 5120);
+    static_assert(ID >= 0 && (ID < 14 || (ID >= 24 && ID <= 29 && ID != 26)));
+    static_assert(ID < 24 || ID >= 28 || H == 5120);
     static_assert(H >= 0 && H <= 65536 && H % 32 == 0);
     static_assert(ID == 13 || tuned_hidden<H>);
     static constexpr Options base_options()
     {
         // ID 24 is the 768-token, H=5120 specialization. Its five splits
         // occupy 240 CUs; two K chunks reduce the live tile and LDS footprint.
-        Options result = ID == 24 ? Options{5, 2, 2, 2, 0, 0, 2, false} : options[ID == 25 ? 6 : ID];
+        // ID 27 (mid640) is the same kernel with six ragged splits for 37..40
+        // token tiles: at most five tiles per XCD, so 30 of its 32 CUs. ID 28
+        // (mid576) deals seven splits of 33..36 tiles over all XCDs, and ID 29
+        // (mid1360) three splits of 65..85 tiles (mid2048 runs two).
+        Options result = ID == 24   ? Options{5, 2, 2, 2, 0, 0, 2, false}
+                         : ID == 27 ? Options{6, 2, 2, 2, 0, 0, 2, false}
+                         : ID == 28 ? Options{7, 2, 2, 2, 0, 0, 2, false}
+                         : ID == 29 ? Options{3, 2, 2, 2, 0, 0, 4, false}
+                                    : options[ID == 25 ? 6 : ID];
         if constexpr(H != 5120)
         {
             if constexpr(ID <= 5)
@@ -84,7 +93,7 @@ struct Tuning
             }
             // At split=2, a full collapse tile already takes 96/112 KiB.
             // Four waves keep post exchange plus reduction below 160 KiB.
-            if constexpr(ID == 10 && H > 5120)
+            if constexpr((ID == 10 || ID == 29) && H > 5120)
             {
                 result.groups  = 1;
                 result.segment = true;
@@ -94,11 +103,16 @@ struct Tuning
     }
     // The workspace reserves the base split count; a post call can use a
     // smaller prefix. Explicit split_k requests select generic instead.
+    // mid768 / mid640 / mid576 / mid1360 post: 128 B-line segments (8 lanes per
+    // row line) are 3-5% faster than the element layout; no-post keeps the
+    // element layout unless the variant's base options already segment.
     static constexpr Options selected =
         POST && ID >= 3 && ID <= 5
             ? Options{H == 5120 ? 20 : 16, 2, H == 7168 ? 1 : 2, 2, 0, 0, 5, true}
         : POST && ID == 10 && H <= 5120 ? Options{2, 2, 2, 2, 0, 0, 5, true}
-                                        : base_options();
+        : POST && (ID == 24 || ID >= 27)
+            ? Options{base_options().split, 2, base_options().groups, 2, 0, 0, 2, true}
+            : base_options();
     // Keep all four post streams in registers for the 1025..2048-token
     // range. Eight waves cover independent column stripes without a
     // workgroup barrier for every post/collapse step.
@@ -112,11 +126,19 @@ struct Tuning
     static constexpr int decode_rows      = selected.decode_rows;
     static constexpr int prefetch         = selected.prefetch;
     static constexpr bool segment         = selected.segment;
-    static constexpr bool distributed     = ID <= 10 || ID == 24 || ID == 25;
-    static_assert(!distributed || H % (split * groups * 32) == 0);
+    static constexpr bool distributed     = ID <= 10 || ID >= 24;
+    // Ragged splits deal whole workgroup column units (groups x 64 columns);
+    // the first H / unit % split splits take one unit more.
+    static constexpr bool ragged = ID >= 27;
+    // Cross-XCD splits: workgroup b is split b % split of tile b / split, so a
+    // tile's splits land on different XCDs. Partials are then written and read
+    // at agent scope (sc1) instead of through one XCD's L2.
+    static constexpr bool cross_xcd = ID >= 28;
+    static_assert(!distributed || ragged || H % (split * groups * 32) == 0);
     // The distributed staging loop is tuned for complete K tiles. Keep that
     // invariant when choosing hidden-specific chunks and wave groups.
-    static_assert(!distributed || H % (split * groups * streams_per_wave * chunks * 32) == 0);
+    static_assert(!distributed ||
+                  H % ((ragged ? 1 : split) * groups * streams_per_wave * chunks * 32) == 0);
 };
 
 } // namespace aiter::mega_mhc_stream
@@ -142,64 +164,8 @@ struct MegaMHCQuantOutput
     template <int LANE_STRIDE = 1>
     __device__ __forceinline__ void store(opus::vector_t<opus::bf16_t, 8> norm, int i)
     {
-#if defined(__gfx950__)
         if constexpr(MXFP8)
-        {
-            // Quantize the rounded BF16 norm, matching FlyDSL ue8m0_quant.
-            // Reinterpret its bits so the compiler cannot bypass that rounding.
-            using u32x4      = opus::vector_t<unsigned, 4>;
-            const auto words = __builtin_bit_cast(u32x4, norm);
-            float amax       = 1e-10f;
-#pragma unroll
-            for(int k = 0; k < 4; ++k)
-            {
-                amax = fmaxf(amax, __uint_as_float((words[k] & 0x7fff) << 16));
-                amax = fmaxf(amax, __uint_as_float(words[k] & 0x7fff0000));
-            }
-            if constexpr(LANE_STRIDE == 16)
-            {
-                amax = fmaxf(amax, __shfl_xor(amax, 16, 64));
-                amax = fmaxf(amax, __shfl_xor(amax, 32, 64));
-            }
-            else
-            {
-                amax = fmaxf(amax,
-                             __int_as_float(__builtin_amdgcn_mov_dpp(
-                                 __float_as_int(amax), 0xb1, 15, 15, false)));
-                amax = fmaxf(amax,
-                             __int_as_float(__builtin_amdgcn_mov_dpp(
-                                 __float_as_int(amax), 0x4e, 15, 15, false)));
-            }
-            const unsigned bits = __float_as_uint(amax * (1.0f / 448.0f));
-            const int exponent  = min(max(static_cast<int>((bits + 0x7fffff) >> 23), 1), 254);
-            const float scale   = __uint_as_float(exponent << 23);
-            using bf16x2        = __bf16 __attribute__((ext_vector_type(2)));
-            using i16x2         = short __attribute__((ext_vector_type(2)));
-            opus::vector_t<unsigned, 2> packed;
-#pragma unroll
-            for(int d = 0; d < 2; ++d)
-            {
-                i16x2 pair{};
-                // Materialize scalars: HIP Clang can miscompile bit_cast directly
-                // on an ext_vector subscript by using the first element instead.
-                const unsigned lo = words[2 * d], hi = words[2 * d + 1];
-                pair = __builtin_amdgcn_cvt_scalef32_pk_fp8_bf16(
-                    pair, __builtin_bit_cast(bf16x2, lo), scale, false);
-                pair = __builtin_amdgcn_cvt_scalef32_pk_fp8_bf16(
-                    pair, __builtin_bit_cast(bf16x2, hi), scale, true);
-                packed[d] = __builtin_bit_cast(unsigned, pair);
-            }
-            const auto bytes = __builtin_bit_cast(opus::vector_t<uint8_t, 8>, packed);
-            // Temporal stores keep q/scale available to the following GEMM.
-            store_vector_nbytes<uint8_t, uint8_t, 8, 8>(codes, bytes, i);
-            opus::vector_t<uint8_t, 1> e;
-            e[0] = exponent;
-            // Only the lane owning the start of group32 writes its exponent. Buffer bounds
-            // discard the other lanes and any padded rows without divergent EXEC.
-            store_vector_nbytes<uint8_t, uint8_t, 1, 1>(
-                scales, e, i % 32 == 0 ? i / 32 : elements / 32);
-        }
-#endif
+            store_mxfp8_group32<LANE_STRIDE>(codes, scales, norm, i, elements);
     }
 };
 
@@ -1179,7 +1145,18 @@ __device__ __forceinline__ void post192_tiles(const bf16* residual,
 
 #endif
 }
-template <int H, int VARIANT, bool MXFP8, class C, bool HAS_POST, bool IDENTITY_PRE>
+// GATES_ONLY: the tile half of the small-M launch (mega_mhc_small_m_kernel). The
+// workgroups still post-mix their columns for the projection and reduce the split
+// partials, and the last split to arrive runs the gates and Sinkhorn, but none
+// stores residual_out, collapses or normalizes (the row workgroups own those), and
+// a split that is not the last retires as soon as its partials are published.
+template <int H,
+          int VARIANT,
+          bool MXFP8,
+          class C,
+          bool HAS_POST,
+          bool IDENTITY_PRE,
+          bool GATES_ONLY = false>
 __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                                                   const bf16* sublayer,
                                                   const float* post_mix,
@@ -1212,8 +1189,13 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     constexpr int hidden = H, split_k = C::split, sinkhorn_repeat = 20;
     constexpr int THREADS = C::threads;
     const int tokens      = C::fixed_tokens ? C::fixed_tokens : tokens_arg;
+    constexpr bool CROSS  = C::cross_xcd;
+    // Partials/collapse cache policy: sc0 (bypass L1) within an XCD's L2, plus
+    // sc1 (agent scope, past the non-coherent L2s) when splits span XCDs.
+    constexpr int PART_LD = CROSS ? 17 : 1, PART_ST = CROSS ? 16 : 0;
     const int token_block_arg =
-        split_k > 1 ? (blockIdx.x / 8 / split_k) * 8 + blockIdx.x % 8 : blockIdx.x;
+        split_k > 1 ? CROSS ? blockIdx.x / split_k : (blockIdx.x / 8 / split_k) * 8 + blockIdx.x % 8
+                    : blockIdx.x;
     if(token_block_arg * BM >= tokens)
         return;
     const int token_block        = C::fixed_tokens && C::fixed_tokens <= BM ? 0 : token_block_arg;
@@ -1233,6 +1215,9 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                               C::groups == 2 && !C::decode_rows && C::prefetch == 4 &&
                               C::split == 16;
     static_assert(!FAST_FIN || THREADS == 512);
+    static_assert(!GATES_ONLY || (HAS_POST && !IDENTITY_PRE && C::segment && STREAMS == 1 &&
+                                  split_k > 1 && !C::fixed_tokens && !C::decode_rows &&
+                                  !FAST_FIN));
     const int wave = wid % WAVES, wg = GROUPS == 1 ? 0 : wid / WAVES;
     const int lane                = tid % 64;
     constexpr bool ELEMENT_LAYOUT = C::segment || HAS_POST || !IDENTITY_PRE;
@@ -1241,10 +1226,28 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                                     : ELEMENT_LAYOUT ? (lane % 4) * 8
                                                      : lane / 16 * 8;
     const int token               = token_block * BM + row;
-    const int split               = split_k > 1 ? (blockIdx.x / 8) % split_k : 0;
-    const int hidden_part         = hidden / (split_k * GROUPS);
-    const int begin               = (split * GROUPS + wg) * hidden_part;
-    const int nblocks             = (tokens + BM - 1) / BM;
+    const int split = split_k > 1 ? CROSS ? blockIdx.x % split_k : (blockIdx.x / 8) % split_k : 0;
+    // Each wave group owns hidden_part columns. A ragged split count deals
+    // whole workgroup units of GROUPS x 64 columns, so every wave group of a
+    // workgroup runs the same loop trip count; MAX_PART sizes LDS and the loop,
+    // whose steps of NC x BK columns mask whatever lies past a group's part.
+    constexpr int STEP_COLS = 2 * BK;
+    constexpr int WG_UNITS  = hidden / (GROUPS * STEP_COLS);
+    constexpr bool RAGGED   = C::ragged && WG_UNITS % split_k != 0;
+    static_assert(!RAGGED || (split_k > 1 && STREAMS == 1 && !FAST_FIN && C::chunks % 2 == 0));
+    constexpr int MAX_PART =
+        RAGGED ? (WG_UNITS + split_k - 1) / split_k * STEP_COLS : hidden / (split_k * GROUPS);
+    // Ragged split s owns columns [split_begin(s), split_begin(s) + GROUPS * split_part(s)).
+    auto split_part = [](int s) {
+        return (WG_UNITS / split_k + (s < WG_UNITS % split_k ? 1 : 0)) * STEP_COLS;
+    };
+    auto split_begin = [](int s) {
+        return (s * (WG_UNITS / split_k) + min(s, WG_UNITS % split_k)) * GROUPS * STEP_COLS;
+    };
+    const int hidden_part = RAGGED ? split_part(split) : hidden / (split_k * GROUPS);
+    const int begin =
+        RAGGED ? split_begin(split) + wg * hidden_part : (split * GROUPS + wg) * hidden_part;
+    const int nblocks = (tokens + BM - 1) / BM;
 
     const int tile_token    = token_block * BM;
     const int tile_rows     = C::fixed_tokens ? (C::fixed_tokens < BM ? C::fixed_tokens : BM)
@@ -1292,7 +1295,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     }();
     __shared__ float total[BM][SLOTS];
     __shared__ unsigned int last, ready, handed_mask, handoff_state;
-    __shared__ bf16 staged_x[GROUPS][BM][hidden / (split_k * GROUPS)];
+    __shared__ bf16 staged_x[GROUPS][BM][MAX_PART];
 
     constexpr int ROW_GROUPS        = C::segment ? 2 : 1;
     float post[ROW_GROUPS][STREAMS] = {}, comb[ROW_GROUPS][STREAMS][4] = {},
@@ -1362,11 +1365,13 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     // The four-stream path already holds all gates and residual streams.
     // Prefetching another residual tile would spill; overlap the first fn
     // chunk with the current tile, then load later fn chunks at their MFMAs.
+    // A ragged split shorter than MAX_PART runs its last step fully masked
+    // (no loads or stores), keeping a constant, fully unrolled trip count.
     Tile current{};
     if constexpr(!LOCAL_STREAMS)
         current = load_tile(begin);
-#pragma unroll(LOCAL_STREAMS ? 1 : STREAMS > 1 ? 2 : (hidden_part + NC * BK - 1) / (NC * BK))
-    for(int ki = 0; ki < hidden_part; ki += NC * BK)
+#pragma unroll(LOCAL_STREAMS ? 1 : STREAMS > 1 ? 2 : (MAX_PART + NC * BK - 1) / (NC * BK))
+    for(int ki = 0; ki < MAX_PART; ki += NC * BK)
     {
         const int k = begin + ki;
         bf16x8 fn[STREAMS][NC][3];
@@ -1450,12 +1455,14 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                             r[st][c][e] = opus::fp32_to_bf16(v);
                         }
                     }
-                    store_vector_nbytes<bf16, bf16, 8, 16, (C::segment ? 2 : 0)>(
-                        g_out,
-                        r[st][c],
-                        tile_valid(k, c) ? tile_row(c) * 4 * hidden +
-                                               (wave * STREAMS + st) * hidden + k + tile_col(c)
-                                         : DEAD);
+                    if constexpr(!GATES_ONLY)
+                        store_vector_nbytes<bf16, bf16, 8, 16, (C::segment ? 2 : 0)>(
+                            g_out,
+                            r[st][c],
+                            tile_valid(k, c) ? tile_row(c) * 4 * hidden +
+                                                   (wave * STREAMS + st) * hidden + k +
+                                                   tile_col(c)
+                                             : DEAD);
                 }
             }
 #pragma unroll
@@ -1479,7 +1486,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
         for(int c = 0; c < NC; ++c)
         {
             constexpr bool LOCAL_IDENTITY = !C::segment && !HAS_POST && IDENTITY_PRE;
-            if(wave == (LOCAL_IDENTITY ? 0 : c % WAVES))
+            if(!GATES_ONLY && wave == (LOCAL_IDENTITY ? 0 : c % WAVES))
             {
                 bf16x8 new_regs[4], collapsed;
                 if constexpr(LOCAL_IDENTITY)
@@ -1622,7 +1629,19 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
             total[r][c] = v;
         if(split_k > 1)
             if(i / SLOTS < tile_rows)
-                partials[(static_cast<int64_t>(split) * tokens + tile_token) * SLOTS + i] = v;
+            {
+                if constexpr(CROSS)
+                {
+                    auto g_pst = opus::make_gmem<float>(
+                        partials, static_cast<size_t>(split_k) * tokens * SLOTS * sizeof(float));
+                    opus::vector_t<float, 1> pv;
+                    pv[0] = v;
+                    store_vector_nbytes<float, float, 1, 4, PART_ST>(
+                        g_pst, pv, (split * tokens + tile_token) * SLOTS + i);
+                }
+                else
+                    partials[(static_cast<int64_t>(split) * tokens + tile_token) * SLOTS + i] = v;
+            }
     }
     // Idle state keeps the generation in the upper 24 counter bits.
     // The lower eight arrival bits are zero between ordered launches.
@@ -1631,7 +1650,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
         // The two-split variant streams final normalized stores as well as
         // the local-stream post path's residual/sublayer traffic.
         constexpr int norm_store_policy =
-            C::split == 2 || (VARIANT == 24 && !HAS_POST) ? GROUP_NT : RT;
+            C::split == 2 || (VARIANT >= 24 && VARIANT != 25 && !HAS_POST) ? GROUP_NT : RT;
         for(int i = (tid % (256 / STREAMS)) * 8; i < active_rows * hidden_part;
             i += (256 / STREAMS) * 8)
         {
@@ -1661,11 +1680,12 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     // (the arithmetic of normalize_own_columns).
     auto normalize_all_groups = [&](int t0) {
         constexpr int norm_store_policy =
-            C::split == 2 || (VARIANT == 24 && !HAS_POST) ? GROUP_NT : RT;
+            C::split == 2 || (VARIANT >= 24 && VARIANT != 25 && !HAS_POST) ? GROUP_NT : RT;
 #pragma unroll
         for(int g2 = 0; g2 < GROUPS; ++g2)
         {
-            const int b2 = (split * GROUPS + g2) * hidden_part;
+            const int b2 = RAGGED ? split_begin(split) + g2 * hidden_part
+                                  : (split * GROUPS + g2) * hidden_part;
             for(int i = t0 * 8; i < active_rows * hidden_part; i += 256 * 8)
             {
                 const int r = i / hidden_part, col = i % hidden_part;
@@ -1700,6 +1720,9 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
         __syncthreads();
         if((last & 255u) != static_cast<unsigned>(split_k - 1))
         {
+            // GATES_ONLY: the partials are published; nothing else is this split's job.
+            if constexpr(GATES_ONLY)
+                return;
             if(tid == 0)
             {
                 unsigned value = 0;
@@ -1782,7 +1805,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                     const int s = j / active_rows, r = j % active_rows;
                     const int off =
                         r < tile_rows ? (s * tokens + tile_token + r) * SLOTS + 25 : (1 << 29);
-                    sq_buf[j] = load_vector_nbytes<float, 1, 4, 1>(g_ready, off)[0];
+                    sq_buf[j] = load_vector_nbytes<float, 1, 4, PART_LD>(g_ready, off)[0];
                 }
                 __syncthreads();
                 if(tid < active_rows)
@@ -1834,7 +1857,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                 const int off = s + u * GROUPS < split_k && i / SLOTS < tile_rows
                                     ? ((s + u * GROUPS) * tokens + tile_token) * SLOTS + i
                                     : (1 << 29);
-                p[u]          = load_vector_nbytes<float, 4, 16, 1>(g_part, off);
+                p[u]          = load_vector_nbytes<float, 4, 16, PART_LD>(g_part, off);
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -1946,18 +1969,22 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
 
     if constexpr(FAST_FIN)
         __syncthreads(); // handed_mask was written by wave 4 without a barrier.
-    else
+    else if constexpr(!GATES_ONLY)
         normalize_own_columns();
-    if(handed_mask != 0)
+    // GATES_ONLY: no split stages columns or hands them off.
+    if(!GATES_ONLY && handed_mask != 0)
     {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        const int full_part = hidden / split_k;
+        const int even_part = hidden / split_k;
         for(int s = 0; s < split_k; ++s)
             if(handed_mask & (1u << s))
             {
+                // A split's columns are contiguous: GROUPS wave-group parts.
+                const int full_part = RAGGED ? GROUPS * split_part(s) : even_part;
+                const int s_begin   = RAGGED ? split_begin(s) : s * full_part;
                 for(int i = tid * 8; i < tile_rows * full_part; i += THREADS * 8)
                 {
-                    const int r = i / full_part, col = s * full_part + i % full_part;
+                    const int r = i / full_part, col = s_begin + i % full_part;
                     bf16x8 x = load_vector_nbytes<bf16, 8, 16, 3>(g_norm, r * hidden + col);
                     bf16x8 w = load_vector_nbytes<bf16, 8, 16>(g_weight, col), y;
 #pragma unroll
@@ -3070,6 +3097,253 @@ __global__ __launch_bounds__((launch_threads<H, VARIANT, HAS_POST, POST_STREAMS>
     }
 #endif
 }
+// Small-M launch: H = 5120 calls with post-mix and pre-mix of 9..128 tokens (the
+// small16 / small128 / small variants). In the standard launch every split of a
+// token block stores its residual_out columns, collapses them and then needs the
+// block's rstd before it normalizes them. Here the first 8 * split workgroups are
+// that launch's tiles in their GATES_ONLY form (projection, split reduction, gates,
+// Sinkhorn), and each later workgroup owns ONE token row over all H columns:
+// post-mix, residual_out, collapse, the row's square sum, rstd, normalization and
+// quantization, with one workgroup barrier and no cross-workgroup wait.
+//
+// Arithmetic = the standard small/post path's, element for element:
+//  * post-mix: distributed_tiles' packed multiply / FMA chain;
+//  * collapse: four scalar FMAs from zero in stream order (collapse_fma<true>),
+//    one BF16 rounding;
+//  * the collapse square sum keeps the standard association. A unit = the 128
+//    columns of one wave group of one split. Eight adjacent lanes own a unit:
+//    lane j holds columns {8 j .. 8 j + 7} and {64 + 8 j ..} of it as ONE dot2
+//    chain (the standard wave's two k steps), the eight lanes fold with the same
+//    DPP tree, a split adds its two units in order from zero, the splits fold in
+//    four interleaved chains from zero, then (c0 + c1) + (c2 + c3): what the
+//    finisher and every self-rstd split compute from the partials (the zeros the
+//    standard path adds for the waves that hold no collapse rows do not change a
+//    non-negative sum);
+//  * rstd, normalization and MXFP8: the standard expressions; four adjacent lanes
+//    own a group of 32 columns.
+// Every output is bit for bit the standard launch's (op_tests/test_mega_mhc.py).
+// Ported from the plugin_poc Mega-MHC small-M kernel
+// (https://github.com/coderfeli/plugin_poc/pull/129).
+template <int H, bool MXFP8>
+__device__ __forceinline__ void small_m_rows(const bf16* residual,
+                                             const bf16* sublayer,
+                                             const float* post_mix,
+                                             const float* comb_mix,
+                                             const float* pre_mix,
+                                             int token,
+                                             bf16* residual_out,
+                                             bf16* layer_input,
+                                             uint8_t* quant_out,
+                                             uint8_t* quant_scale,
+                                             const bf16* norm_weight,
+                                             float norm_eps)
+{
+#if defined(__gfx950__)
+    using C              = KernelTuning<H, 5, true>;
+    constexpr int SPLITS = C::split, UNIT = H / (SPLITS * C::groups);
+    constexpr int UNITS = H / UNIT, ROW_WAVES = UNITS * 8 / 64;
+    static_assert(C::segment && C::chunks == 2 && C::groups == 2 && UNIT == 128 &&
+                  SPLITS % 4 == 0 && UNITS % 8 == 0 && ROW_WAVES <= 8);
+    __shared__ float unit_sq[UNITS];
+    const int tid          = threadIdx.x;
+    const int wid          = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int unit         = tid / 8, k_lane = (tid % 8) * 8;
+    const int64_t row_base = static_cast<int64_t>(token) * H;
+    auto g_res =
+        opus::make_gmem<bf16>(const_cast<bf16*>(residual) + row_base * 4, 4 * H * sizeof(bf16));
+    auto g_out = opus::make_gmem<bf16>(residual_out + row_base * 4, 4 * H * sizeof(bf16));
+    auto g_sub = opus::make_gmem<bf16>(const_cast<bf16*>(sublayer) + row_base, H * sizeof(bf16));
+    auto g_norm   = opus::make_gmem<bf16>(layer_input + row_base, H * sizeof(bf16));
+    auto g_weight = opus::make_gmem<bf16>(const_cast<bf16*>(norm_weight), H * sizeof(bf16));
+    MegaMHCQuantOutput<MXFP8> quant(quant_out, quant_scale, row_base, H);
+    bf16x8 collapsed[2] = {}, w[2] = {};
+    if(wid < ROW_WAVES)
+    {
+        float post[4], pre[4], comb[4][4]; // comb[st][h] = comb_mix[token][h][st]
+#pragma unroll
+        for(int st = 0; st < 4; ++st)
+        {
+            post[st] = post_mix[token * 4 + st];
+            pre[st]  = pre_mix[token * 4 + st];
+#pragma unroll
+            for(int h = 0; h < 4; ++h)
+                comb[st][h] = comb_mix[token * 16 + h * 4 + st];
+        }
+        bf16x8 old_regs[2][4], x[2];
+#pragma unroll
+        for(int n = 0; n < 2; ++n)
+        {
+            const int col = unit * UNIT + n * 64 + k_lane;
+#pragma unroll
+            for(int h = 0; h < 4; ++h)
+                old_regs[n][h] = load_vector_nbytes<bf16, 8, 16>(g_res, h * H + col);
+            x[n] = load_vector_nbytes<bf16, 8, 16>(g_sub, col);
+            // Needed after the barrier only; requested with the row.
+            w[n] = load_vector_nbytes<bf16, 8, 16>(g_weight, col);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        float sq_x = 0;
+#pragma unroll
+        for(int n = 0; n < 2; ++n)
+        {
+            const int col = unit * UNIT + n * 64 + k_lane;
+            bf16x8 r[4];
+#pragma unroll
+            for(int st = 0; st < 4; ++st)
+            {
+#pragma unroll
+                for(int e = 0; e < 8; e += 2)
+                {
+                    f32x2 v = mul_float_pair(bf16_pair_to_float(x[n], e), post[st]);
+#pragma unroll
+                    for(int h = 0; h < 4; ++h)
+                        v = fma_float_pair(bf16_pair_to_float(old_regs[n][h], e), comb[st][h], v);
+                    r[st][e]     = opus::fp32_to_bf16(v[0]);
+                    r[st][e + 1] = opus::fp32_to_bf16(v[1]);
+                }
+                store_vector_nbytes<bf16, bf16, 8, 16, 2>(g_out, r[st], st * H + col);
+            }
+#pragma unroll
+            for(int e = 0; e < 8; ++e)
+            {
+                float v = 0;
+#pragma unroll
+                for(int h = 0; h < 4; ++h)
+                    v = collapse_fma<true>(static_cast<float>(r[h][e]), pre[h], v);
+                collapsed[n][e] = opus::fp32_to_bf16(v);
+            }
+            sq_x = bf16_sqsum<5>(collapsed[n], sq_x);
+        }
+        sq_x = sum_element_lanes<8>(sq_x);
+        if(tid % 8 == 0)
+            unit_sq[unit] = sq_x;
+    }
+    __syncthreads();
+    if(wid < ROW_WAVES)
+    {
+        // Scalar adds: packed FP32 adds would pair the sums and read the high
+        // dword (the gfx950 lanes 48..63 MFMA hazard, see collapse_fma).
+        auto add = [](float a, float b) {
+            float r = a + b;
+            asm("" : "+v"(r));
+            return r;
+        };
+        float group_sum[4];
+#pragma unroll
+        for(int g = 0; g < 4; ++g)
+        {
+            float v = 0.0f;
+#pragma unroll
+            for(int s = g; s < SPLITS; s += 4)
+            {
+                // A split's partial: zero plus its two units, in wave-group order.
+                float p = add(0.0f, unit_sq[2 * s]);
+                p       = add(p, unit_sq[2 * s + 1]);
+                v       = add(v, p);
+            }
+            group_sum[g] = v;
+        }
+        const float sq   = add(add(group_sum[0], group_sum[1]), add(group_sum[2], group_sum[3]));
+        const float rstd = rsqrtf(sq * (1.0f / H) + norm_eps);
+#pragma unroll
+        for(int n = 0; n < 2; ++n)
+        {
+            const int col = unit * UNIT + n * 64 + k_lane;
+            bf16x8 out;
+#pragma unroll
+            for(int e = 0; e < 8; ++e)
+                out[e] = opus::fp32_to_bf16(static_cast<float>(collapsed[n][e]) * rstd *
+                                            static_cast<float>(w[n][e]));
+            store_vector_nbytes<bf16, bf16, 8, 16, RT>(g_norm, out, col);
+            quant.store(out, col);
+        }
+    }
+#endif
+}
+
+// Grid: 8 * split tile workgroups (the standard block index -> token block / split
+// map), then one row workgroup per token.
+template <int H, bool MXFP8>
+__global__ __launch_bounds__(512, 1) void mega_mhc_small_m_kernel(const bf16* residual,
+                                                                  const bf16* sublayer,
+                                                                  const float* post_mix,
+                                                                  const float* comb_mix,
+                                                                  const float* pre_mix,
+                                                                  const bf16* fn_packed,
+                                                                  int tokens,
+                                                                  int split_arg,
+                                                                  bf16* residual_out,
+                                                                  float* post_out,
+                                                                  float* comb_out,
+                                                                  bf16* layer_input,
+                                                                  uint8_t* quant_out,
+                                                                  uint8_t* quant_scale,
+                                                                  float* next_pre,
+                                                                  const float* hc_scale,
+                                                                  const float* hc_base,
+                                                                  const bf16* norm_weight,
+                                                                  float* partials,
+                                                                  unsigned int* counters,
+                                                                  int hidden_arg,
+                                                                  float rms_eps,
+                                                                  float pre_eps,
+                                                                  float sinkhorn_eps,
+                                                                  float post_mult,
+                                                                  float norm_eps,
+                                                                  int sinkhorn_repeat_arg)
+{
+#if defined(__gfx950__)
+    using Tiles               = KernelTuning<H, 5, true>;
+    constexpr int TILE_BLOCKS = 8 * Tiles::split;
+    static_assert(Tiles::threads == 512);
+    if(blockIdx.x < TILE_BLOCKS)
+        distributed_tiles<H, 5, MXFP8, Tiles, true, false, true>(residual,
+                                                                 sublayer,
+                                                                 post_mix,
+                                                                 comb_mix,
+                                                                 pre_mix,
+                                                                 fn_packed,
+                                                                 tokens,
+                                                                 split_arg,
+                                                                 residual_out,
+                                                                 post_out,
+                                                                 comb_out,
+                                                                 layer_input,
+                                                                 quant_out,
+                                                                 quant_scale,
+                                                                 next_pre,
+                                                                 hc_scale,
+                                                                 hc_base,
+                                                                 norm_weight,
+                                                                 partials,
+                                                                 counters,
+                                                                 hidden_arg,
+                                                                 rms_eps,
+                                                                 pre_eps,
+                                                                 sinkhorn_eps,
+                                                                 post_mult,
+                                                                 norm_eps,
+                                                                 sinkhorn_repeat_arg);
+    else
+    {
+        const int token = blockIdx.x - TILE_BLOCKS;
+        if(token < tokens)
+            small_m_rows<H, MXFP8>(residual,
+                                   sublayer,
+                                   post_mix,
+                                   comb_mix,
+                                   pre_mix,
+                                   token,
+                                   residual_out,
+                                   layer_input,
+                                   quant_out,
+                                   quant_scale,
+                                   norm_weight,
+                                   norm_eps);
+    }
+#endif
+}
+
 void check_tensor(const aiter_tensor_t& t,
                   const aiter_tensor_t& ref,
                   AiterDtype dtype,
@@ -3112,7 +3386,8 @@ void launch_mega_mhc(aiter_tensor_t& residual_out,
                      int sinkhorn_repeat,
                      int split_k,
                      bool has_post,
-                     bool identity_pre)
+                     bool identity_pre,
+                     bool small_m = false)
 {
     using StreamTuning = mega_mhc_stream::Tuning<H, VARIANT>;
     AITER_CHECK(residual.is_gpu() && residual.dim() == 3 && residual.size(1) == 4,
@@ -3183,7 +3458,12 @@ void launch_mega_mhc(aiter_tensor_t& residual_out,
         AITER_CHECK(arch == "gfx950", "tuned stream kernels require gfx950; use generic on gfx942");
     if constexpr(StreamTuning::distributed)
     {
-        AITER_CHECK(((blocks + 7) / 8) * split_k <= 32, "distributed grid exceeds one WG per CU");
+        // Round-robin dispatch puts workgroup b on XCD b % 8 (32 CUs each).
+        if constexpr(StreamTuning::cross_xcd)
+            AITER_CHECK(blocks * split_k <= 256, "distributed grid exceeds one WG per CU");
+        else
+            AITER_CHECK(((blocks + 7) / 8) * split_k <= 32,
+                        "distributed grid exceeds one WG per CU");
         AITER_CHECK(getenv("HSA_CU_MASK") == nullptr && getenv("ROC_GLOBAL_CU_MASK") == nullptr,
                     "distributed path requires all CUs visible");
         hipDeviceProp_t properties{};
@@ -3200,13 +3480,59 @@ void launch_mega_mhc(aiter_tensor_t& residual_out,
     if(t == 0)
         return;
     const hipStream_t stream = getCurrentHIPStream();
+    if(small_m)
+    {
+        // The small-M launch (variant small_m, see mega_mhc_small_m_kernel): the
+        // small variants' workspace, H = 5120 post + pre calls of 9..128 tokens.
+        if constexpr(H == 5120 && VARIANT == 5)
+        {
+            AITER_CHECK(has_post && !identity_pre && t > 8 && t <= 128,
+                        "small-M Mega-MHC requires post-mix, pre-mix and 9..128 tokens");
+            constexpr int tile_split = KernelTuning<H, VARIANT, true>::split;
+            mega_mhc_small_m_kernel<H, MXFP8><<<dim3(8 * tile_split + t), 512, 0, stream>>>(
+                static_cast<const bf16*>(residual.data_ptr()),
+                static_cast<const bf16*>(sublayer_out.data_ptr()),
+                static_cast<const float*>(post_mix.data_ptr()),
+                static_cast<const float*>(comb_mix.data_ptr()),
+                static_cast<const float*>(pre_mix.data_ptr()),
+                static_cast<const bf16*>(fn_packed.data_ptr()),
+                t,
+                tile_split,
+                static_cast<bf16*>(residual_out.data_ptr()),
+                static_cast<float*>(post_out.data_ptr()),
+                static_cast<float*>(comb_out.data_ptr()),
+                static_cast<bf16*>(layer_input.data_ptr()),
+                static_cast<uint8_t*>(quant_out.data_ptr()),
+                static_cast<uint8_t*>(quant_scale.data_ptr()),
+                static_cast<float*>(next_pre.data_ptr()),
+                static_cast<const float*>(hc_scale.data_ptr()),
+                static_cast<const float*>(hc_base.data_ptr()),
+                static_cast<const bf16*>(norm_weight.data_ptr()),
+                static_cast<float*>(partials.data_ptr()),
+                static_cast<unsigned int*>(counters.data_ptr()),
+                h,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult,
+                norm_eps,
+                sinkhorn_repeat);
+            HIP_CALL(hipGetLastError());
+            return;
+        }
+        else
+            AITER_CHECK(false, "small-M Mega-MHC requires H=5120");
+    }
 // Automatic post tuning uses a prefix of the workspace split capacity.
 #define KERNEL_SPLIT(POST) \
     (KernelTuning<H, VARIANT, POST>::distributed ? KernelTuning<H, VARIANT, POST>::split : split_k)
+// Split grids: tile-major across XCDs, or eight tiles (one per XCD) per group.
+#define SPLIT_GRID_TILES(POST) \
+    (KernelTuning<H, VARIANT, POST>::cross_xcd ? blocks : ((blocks + 7) / 8) * 8)
 #define LAUNCH(POST, IDENTITY, ROWS, STAGE, STREAMS)                                   \
     mega_mhc_kernel<H, VARIANT, MXFP8, POST, IDENTITY, ROWS, STAGE, STREAMS>           \
         <<<dim3(VARIANT == 12            ? blocks / 256 * 256 + (POST ? 256 : 0)       \
-                : KERNEL_SPLIT(POST) > 1 ? ((blocks + 7) / 8) * 8 * KERNEL_SPLIT(POST) \
+                : KERNEL_SPLIT(POST) > 1 ? SPLIT_GRID_TILES(POST) * KERNEL_SPLIT(POST) \
                                          : (t + ROWS - 1) / ROWS),                     \
            (launch_threads<H, VARIANT, POST, STREAMS>),                                \
            0,                                                                          \
@@ -3299,6 +3625,7 @@ void launch_mega_mhc(aiter_tensor_t& residual_out,
     }
 #undef DISPATCH
 #undef LAUNCH
+#undef SPLIT_GRID_TILES
 #undef KERNEL_SPLIT
     HIP_CALL(hipGetLastError());
 }
@@ -3378,7 +3705,7 @@ void mega_mhc_bf16(aiter_tensor_t& residual_out,
         }
     }
     AITER_CHECK(!res_preshuffle, "Mega-MHC res_preshuffle requires gfx1250");
-    auto launch = [&]<int H, int VARIANT, bool MXFP8>() {
+    auto launch = [&]<int H, int VARIANT, bool MXFP8, bool SMALL_M = false>() {
         launch_mega_mhc<H, VARIANT, MXFP8>(residual_out,
                                            post_out,
                                            comb_out,
@@ -3405,7 +3732,8 @@ void mega_mhc_bf16(aiter_tensor_t& residual_out,
                                            sinkhorn_repeat,
                                            split_k,
                                            has_post,
-                                           identity_pre);
+                                           identity_pre,
+                                           SMALL_M);
     };
     auto select_variant = [&]<int H, bool MXFP8>() {
         if constexpr(mega_mhc_stream::tuned_hidden<H>)
@@ -3438,6 +3766,31 @@ void mega_mhc_bf16(aiter_tensor_t& residual_out,
                     launch.template operator()<H, 24, MXFP8>();
                 else
                     AITER_CHECK(false, "mid768 requires H=5120");
+                return;
+            case 27:
+                if constexpr(H == 5120)
+                    launch.template operator()<H, 27, MXFP8>();
+                else
+                    AITER_CHECK(false, "mid640 requires H=5120");
+                return;
+            case 28:
+                if constexpr(H == 5120 || H == 7168)
+                    launch.template operator()<H, 28, MXFP8>();
+                else
+                    AITER_CHECK(false, "mid576 requires H=5120 or 7168");
+                return;
+            case 29:
+                if constexpr(H == 5120 || H == 7168)
+                    launch.template operator()<H, 29, MXFP8>();
+                else
+                    AITER_CHECK(false, "mid1360 requires H=5120 or 7168");
+                return;
+            case 26:
+                // small_m: the small variants' tiling and workspace (ID 5).
+                if constexpr(H == 5120)
+                    launch.template operator()<H, 5, MXFP8, true>();
+                else
+                    AITER_CHECK(false, "small_m requires H=5120");
                 return;
             }
 #undef VARIANT_CASE
