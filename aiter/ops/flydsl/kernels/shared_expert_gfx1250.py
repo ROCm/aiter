@@ -47,10 +47,14 @@ def build_shared_task(
     use the supplied runtime rows. Returns (task, block, name, layout,
     tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
     """
-    if len(spec) not in (7, 8):
+    if len(spec) not in (7, 8, 9):
         raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
     m, n, k, tm, tn, tk, nb = spec[:7]
-    experts = spec[7] if len(spec) == 8 else 1
+    experts = spec[7] if len(spec) >= 8 else 1
+    # spec[8]: the weight scale is the 1x32 n32k4 one, not raw 32x32 blocks
+    b_1x32 = len(spec) == 9 and bool(spec[8])
+    if b_1x32 and spec[2] % spec[5]:
+        raise ValueError("a 1x32 weight scale needs K divisible by tile_k")
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
     if swiglu_limit < 0:
@@ -88,7 +92,7 @@ def build_shared_task(
         cluster_n=1,
         is_mxscale=True,
         block_size=32,
-        b_scale_32x32=True,
+        b_scale_32x32=not b_1x32,
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
         gate_up=gate_up,

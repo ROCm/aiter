@@ -97,6 +97,8 @@ class _FusedScatterCombine:
     needs_aggregated_reservation = False
     # finish() can fold a bf16 [tokens, hidden] tensor into the reduce.
     adds_shared = True
+    # finish() can scale the routed sum in the bf16-wire reduce.
+    scales_routed = True
     supports_post_norm = True
 
     def __init__(self, config: MegaMoEConfig, caps=None):
@@ -155,9 +157,45 @@ class _FusedScatterCombine:
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
 
-    def _reduce(self, bits: int, shared_count: int, *, post_norm: bool = False):
-        """Cache a reducer per wire and number of local shared experts."""
-        key = (bits, shared_count, post_norm)
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE combine", self._preload)
+
+    def _preload(self):
+        """Compile the combine launchers locally: no barrier or peer writes."""
+        from ...tensor_shim import preload_launches
+
+        config, res = self.config, self.res
+        if self._post_norm:
+            from ...rmsnorm_gfx1250 import preload_rmsnorm_gfx1250
+
+            preload_rmsnorm_gfx1250(config.hidden_dim)
+        with preload_launches():
+            stream = fx.Stream(torch.cuda.current_stream())
+            _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
+            # Without and with one shared expert; a larger stack compiles its
+            # reducer at its first launch.
+            for bits in (0,) if self._post_norm else self._tiles:
+                for shared_count in (0, 1):
+                    launch = self._reduce(bits, shared_count, post_norm=self._post_norm)
+                    # Both the direct and MX launchers take five scalar
+                    # arguments plus the stream.
+                    _run_compiled(launch, 0, 0, 0, 0, 0, stream)
+
+    def _reduce(
+        self,
+        bits: int,
+        shared_count: int,
+        *,
+        post_norm: bool = False,
+        routed_scale: float = 1.0,
+    ):
+        """Cache a reducer per wire, number of local shared experts and routed
+        scale (bf16 wire without post norm only)."""
+        key = (bits, shared_count, post_norm, float(routed_scale))
         if key not in self._reduces:
             config = self.config
             common = {
@@ -171,8 +209,14 @@ class _FusedScatterCombine:
                 "add_shared": shared_count,
             }
             if bits == 0 and not post_norm:
-                self._reduces[key] = _make_combine_direct_reduce(**common)
+                self._reduces[key] = _make_combine_direct_reduce(
+                    **common, routed_scale=float(routed_scale)
+                )
             else:
+                if float(routed_scale) != 1.0:
+                    raise ValueError(
+                        "routed_scale is applied only by the bf16-wire reduce"
+                    )
                 toks, chunks = self._tiles[bits]
                 lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
                 self._reduces[key] = _make_combine_fused_reduce(
@@ -211,6 +255,7 @@ class _FusedScatterCombine:
         expert_out=None,
         shared_add=None,
         post_norm=None,
+        routed_scale=1.0,
     ) -> torch.Tensor:
         """The gemm2 epilogue has already scattered the results into the peers'
         slots, packed as the ``quant_bits`` wire; reduce them.
@@ -221,6 +266,9 @@ class _FusedScatterCombine:
 
         ``post_norm``: ``(weight, eps, topk_weights)``. Required when the recipe
         enables ``post_expert_norm``.
+
+        ``routed_scale`` multiplies each token's routed sum before the shared
+        add (bf16 wire without ``post_norm`` only).
         """
         res = self.res
         shared_count = 0
@@ -261,6 +309,8 @@ class _FusedScatterCombine:
             stream,
         )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
+        if (post_norm is not None or quant_bits) and float(routed_scale) != 1.0:
+            raise ValueError("routed_scale is applied only by the bf16-wire reduce")
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(
@@ -275,7 +325,7 @@ class _FusedScatterCombine:
             return res.output(routing.token_count)
         if quant_bits == 0:
             _run_compiled(
-                self._reduce(0, shared_count),
+                self._reduce(0, shared_count, routed_scale=routed_scale),
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 routing.token_count,

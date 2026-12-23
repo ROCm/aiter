@@ -2008,6 +2008,8 @@ def reduce_rows(kc, comb_base):
                 v = fx.Vector(loads[k * 2 + j]).bitcast(fx.BFloat16).to(fx.Float32)
                 accum[j] = accum[j] + v
         for j in range_constexpr(2):
+            if const_expr(kc.RED_SCALE != 1.0):
+                accum[j] = accum[j] * fx.Float32(kc.RED_SCALE)
             buffer_store(
                 accum[j].to(fx.BFloat16).bitcast(fx.Int32),
                 out,
@@ -2183,6 +2185,9 @@ def reduce(kc):
                 for j in range_constexpr(2):
                     # The staged combine's rounding: bf16(sum), then
                     # bf16(f32(that) + f32(shared[e])) per shared expert.
+                    # The routed scale goes on the fp32 sum.
+                    if const_expr(kc.RED_SCALE != 1.0):
+                        accs[j] = accs[j] * fx.Float32(kc.RED_SCALE)
                     res = accs[j].to(fx.BFloat16)
                     for e in range_constexpr(SE):
                         res = (

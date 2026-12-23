@@ -140,6 +140,7 @@ def _make_combine_direct_reduce(
     hidden_dim,
     slot_stride_nbytes,
     add_shared=False,
+    routed_scale=1.0,
 ):
     """Stage B for the bf16 wire without the LDS round trip.
 
@@ -148,7 +149,8 @@ def _make_combine_direct_reduce(
     element in the same order: an f32 zero, plus each slot k = 0..topk-1 in
     turn, rounded to bf16, then ``bf16(f32(that) + f32(shared[e]))``
     for each of the ``add_shared`` local experts. So the two
-    are bit-identical.
+    are bit-identical. ``routed_scale`` (compile-time) multiplies the fp32
+    topk sum before it is rounded.
 
     Each lane owns 8 consecutive elements of one token: it loads them from all
     topk slots and the shared row straight into registers, sums, and stores
@@ -218,6 +220,8 @@ def _make_combine_direct_reduce(
             acc = fx.full(8, 0.0, fx.Float32)
             for k in range_constexpr(topk):
                 acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
+            if const_expr(float(routed_scale) != 1.0):
+                acc = acc * fx.Float32(float(routed_scale))
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
                 for e in range_constexpr(int(add_shared)):

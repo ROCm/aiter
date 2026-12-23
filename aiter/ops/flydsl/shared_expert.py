@@ -41,13 +41,20 @@ class SharedExperts:
             raise ValueError("shared inputs require x[M,H], w1[E,2I,H], w2[E,H,I]")
         m, hidden = x.shape
         experts, output_hidden, inter = w2.shape
+        # Weight scales: raw 32x32 block E8M0 ([E,N/32,K/32]) or the 1x32 scale in
+        # the n32k4 layout ([E,N,K/32], shuffle_mxfp8_bpreshuffle_scale), both
+        # stages alike. Gate/up rows interleave, so a checkpoint with per-row
+        # scales has no 32x32 form without a requantization.
+        self.w_scale_1x32 = tuple(w1_scale.shape) == (experts, 2 * inter, hidden // 32)
+        s1 = 2 * inter if self.w_scale_1x32 else 2 * inter // 32
+        s2 = hidden if self.w_scale_1x32 else hidden // 32
         expected = (
             (x, (m, hidden), fp8),
             (x_scale, (m, hidden // 32), torch.uint8),
             (w1, (experts, 2 * inter, hidden), fp8),
-            (w1_scale, (experts, 2 * inter // 32, hidden // 32), torch.uint8),
+            (w1_scale, (experts, s1, hidden // 32), torch.uint8),
             (w2, (experts, hidden, inter), fp8),
-            (w2_scale, (experts, hidden // 32, inter // 32), torch.uint8),
+            (w2_scale, (experts, s2, inter // 32), torch.uint8),
         )
         if (
             experts < 1
@@ -101,7 +108,9 @@ class SharedExperts:
         experts, m, hidden = self.output.shape
         inter = self.a2.shape[-1]
         n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
-        return self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
+        spec = self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
+        # a 9th element marks the 1x32 (n32k4) weight scale for build_shared_task
+        return spec + (1,) if self.w_scale_1x32 else spec
 
     def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
         """Output, activation, weight, input/weight scales, output scales."""
