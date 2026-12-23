@@ -798,3 +798,16 @@ class GeometryTuningTable:
             return tbl[num_tokens]
         candidates = [k for k in tbl if k >= num_tokens]
         return tbl[min(candidates)] if candidates else tbl[max(tbl)]
+
+
+@flyc.jit
+def spin_from_until_eq_i32(addr_i64, val, cur):
+    """spin_until_eq_i32 from a first read ``cur`` of the flag issued earlier."""
+    while cur != fx.Int32(val):
+        cur = fx.Int32(load_i32_acquire(addr_i64))
+    return cur
+
+
+def store_i32_global(addr_i64, val):
+    """Plain (non-atomic) global i32 store to ``addr_i64``."""
+    fx.ptr_store(fx.Int32(val), _to_ptr_global(addr_i64))

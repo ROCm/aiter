@@ -206,9 +206,23 @@ class MegaMoEGfx1250:
         """
         if recipe is None:
             return cls._legacy_vmm_bound(granularity, **legacy)
+        private = None
+        if os.environ.get("AITER_MEGA_FOUR_STAGE", "1") != "0":
+            from aiter.ops.flydsl.uniq_moe_gfx1250 import (
+                required_unique_vmm,
+                supports_unique_comm,
+            )
+            from aiter.ops.flydsl.uniq_inference import inference_shared_geometry
+
+            if supports_unique_comm(recipe, geometry):
+                return required_unique_vmm(geometry, granularity)
+            private = inference_shared_geometry(recipe, geometry)
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         layout = _arena_layout(config, _capabilities_for(recipe))
-        return _cco_alloc_bytes(layout.total_bytes, granularity)
+        size = _cco_alloc_bytes(layout.total_bytes, granularity)
+        if private is not None:
+            size += required_unique_vmm(private, granularity) + granularity
+        return size
 
     @classmethod
     def _legacy_vmm_bound(
@@ -289,11 +303,62 @@ class MegaMoEGfx1250:
         first_expert = geometry.rank * geometry.experts_per_rank
         self.expert_mask[first_expert : first_expert + geometry.experts_per_rank] = 1
         self._config = config
-        self._ep = _EpDispatcher(config, communicator)
+        self._uniq = None
+        self._inference_shared = None
+        self._closed = False
+        if os.environ.get("AITER_MEGA_FOUR_STAGE", "1") == "0":
+            self._ep = _EpDispatcher(config, communicator)
+            return
+        from aiter.ops.flydsl.uniq_moe_gfx1250 import UniqueCommMoE, supports_unique_comm
+
+        if supports_unique_comm(recipe, geometry):
+            self._uniq = UniqueCommMoE(geometry, communicator)
+            self._ep = None
+        else:
+            self._ep = _EpDispatcher(config, communicator)
+            from aiter.ops.flydsl.uniq_inference import (
+                InferenceSharedPipeline,
+                inference_shared_geometry,
+            )
+
+            private = inference_shared_geometry(recipe, geometry)
+            if private is not None:
+                try:
+                    self._uniq = UniqueCommMoE(
+                        private, communicator, routed_only=True,
+                        swiglu_limit=recipe.compute.swiglu_limit,
+                    )
+                    self._inference_shared = InferenceSharedPipeline(self._uniq, geometry)
+                except BaseException:
+                    if self._uniq is not None:
+                        self._uniq.close()
+                    self._ep.close()
+                    raise
 
     @property
     def compute(self) -> ExpertComputeConfig:
         return self.recipe.compute
+
+    @property
+    def supports_integrated_shared(self) -> bool:
+        """Whether separate native-MXFP8 shared weights can use four-stage EP4."""
+        return self._inference_shared is not None
+
+    def integrated_shared_runs(self, token_counts) -> bool:
+        """Use the EP group's host row counts, never a rank-local shape or GPU read."""
+        return self.supports_integrated_shared and self._inference_shared.runs(token_counts)
+
+    def bind_shared_expert(self, routed_w1, shared_weights, *, routed_weights=None) -> None:
+        """Register shared weights and precompile the finite inference configurations."""
+        if not self.supports_integrated_shared:
+            raise ValueError("This MegaMoE recipe does not support integrated MXFP8 shared experts")
+        self._inference_shared.bind(routed_w1, shared_weights, routed_weights=routed_weights)
+
+    def use_integrated_shared(self, routed_w1, token_counts):
+        """Scope integrated shared ownership to the caller's routed-only invocation."""
+        if not self.supports_integrated_shared:
+            raise ValueError("This MegaMoE recipe does not support integrated MXFP8 shared experts")
+        return self._inference_shared.use(routed_w1, token_counts)
 
     def forward(
         self,
@@ -350,6 +415,10 @@ class MegaMoEGfx1250:
         needs no separate add. ``shared_ready``, when given, is waited on by
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
+
+        The retained EP4 shared-expert profiles use the four-stage pipeline by
+        default. Set AITER_MEGA_FOUR_STAGE=0 before construction to keep the
+        existing dispatch/S1F and combine implementation.
         """
         if combine_wire is not None:
             if combine_quant is not None:
@@ -364,6 +433,17 @@ class MegaMoEGfx1250:
         self._check_inputs(
             hidden_states, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, a1_scale
         )
+        owns_shared = (
+            self._inference_shared is not None and self._inference_shared.active is not None
+        )
+        if self._uniq is not None and (self._inference_shared is None or owns_shared):
+            if any(v is not None for v in (bias1, bias2, a1_scale, a2_scale, shared_add, shared_ready)):
+                raise ValueError("unique-comm owns quantization and the local shared expert")
+            pipeline = self._inference_shared if owns_shared else self._uniq
+            return pipeline.forward(
+                hidden_states, topk_weights, topk_ids,
+                w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale,
+            )
         ep = self._ep
         step_kw = {}
         s1f = False
@@ -598,7 +678,8 @@ class MegaMoEGfx1250:
         caller that captures a ladder of batch sizes warms every rung through
         here first. A no-op off the compact path.
         """
-        self._ep.warmup(recv_token_bound, token_count)
+        if self._ep is not None:
+            self._ep.warmup(recv_token_bound, token_count)
 
     def prefetch_compact_plan(
         self,
@@ -610,12 +691,16 @@ class MegaMoEGfx1250:
         The plan only needs ``topk_ids``, so the caller may issue it before the
         first layer's RMSNorm. A no-op off the compact path.
         """
-        self._ep.prefetch(topk_ids, recv_token_bound)
+        owns_shared = (
+            self._inference_shared is not None and self._inference_shared.active is not None
+        )
+        if self._ep is not None and not owns_shared:
+            self._ep.prefetch(topk_ids, recv_token_bound)
 
     # -- for callers that drive the transport themselves (ATOM's Triton experts)
     @property
     def _arena(self) -> SymmetricArena:
-        return self._ep.arena
+        return self._ep.arena if self._ep is not None else self._uniq.arena
 
     def _dispatch(
         self,
@@ -652,4 +737,12 @@ class MegaMoEGfx1250:
         self.close()
 
     def close(self):
-        self._ep.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._uniq is not None:
+                self._uniq.close()
+        finally:
+            if self._ep is not None:
+                self._ep.close()

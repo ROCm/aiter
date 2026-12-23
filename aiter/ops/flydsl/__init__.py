@@ -5,6 +5,14 @@
 
 from importlib import import_module
 from types import ModuleType
+import os
+
+# ATOM imports CCO before constructing MegaMoE. Only a four-stage process
+# needs the private SDMA ABI; S1F keeps the branch's original CCO library.
+if os.environ.get("AITER_MEGA_FOUR_STAGE") == "1":
+    from .uniq_native import preload_sdma_cco
+
+    preload_sdma_cco()
 
 import flydsl as _flydsl
 from packaging.version import Version
