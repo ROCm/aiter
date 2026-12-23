@@ -758,11 +758,35 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        use_native_three = (
+            arch == "gfx1250"
+            and t in (9728, 11008, 13568)
+            and h == 5120
+            and sinkhorn_repeat == 20
+            and out_dtype == "mxfp8"
+            and scale_row_major
+            and not has_post
+            and pre_mix is not None
+            and w_preshuffle_bf16
+            and not res_preshuffle
+            and workspace is None
+            and os.environ.get("HSA_CU_MASK") is None
+            and os.environ.get("ROC_GLOBAL_CU_MASK") is None
+            and _device_cus(device.index) == 256
+            and not torch.cuda.is_current_stream_capturing()
+        )
         if (
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
-            and arch == "gfx1250" and not res_preshuffle and w_preshuffle_bf16
-            and pre_mix is not None and workspace is None and t > 0
-            and h % 256 == 0 and h <= 8192 and 1 <= sinkhorn_repeat <= 32
+            and not use_native_three
+            and arch == "gfx1250"
+            and not res_preshuffle
+            and w_preshuffle_bf16
+            and pre_mix is not None
+            and workspace is None
+            and t > 0
+            and h % 256 == 0
+            and h <= 8192
+            and 1 <= sinkhorn_repeat <= 32
             and (out_dtype == "bf16" or scale_row_major)
         ):
             from .flydsl.kernels.mhc_wave32 import build_mhc
@@ -963,7 +987,12 @@ def mega_mhc(
             and arch == "gfx950"
         ):
             variant = "small_m"
-        launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
+        if use_native_three:
+            from .flydsl.mhc_native_three import launch_main_hip
+
+            launch = launch_main_hip
+        else:
+            launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
         launch(
             residual_out,
             post_out,
