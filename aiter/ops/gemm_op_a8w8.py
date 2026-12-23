@@ -2151,6 +2151,15 @@ def _gemm_a8w8_blockscale_native(
             or w_scale.dtype != dtypes.fp32
             or split_k is not None
             or get_gfx() != "gfx942"
+            or XQ.ndim != 2
+            or WQ.ndim != 2
+            or XQ.shape[1] != WQ.shape[1]
+            or tuple(x_scale.shape) != (XQ.shape[0], (XQ.shape[1] + 127) // 128)
+            or tuple(w_scale.shape)
+            != (
+                (WQ.shape[0] + 127) // 128,
+                (XQ.shape[1] + 127) // 128,
+            )
         ):
             raise NotImplementedError(
                 "deterministic=True requires gfx942, unshuffled weights, FP32 "
