@@ -291,6 +291,26 @@ def test_deterministic_zero_routing_weights(M):
 
 
 @_SKIP
+def test_deterministic_out_of_range_experts_are_dropped():
+    """The sort leaves out expert ids of E and above, so their routes are never
+    written: they must give the bits of a dropped route (-1), whatever the memory
+    the call is given held before."""
+    model_dim, inter_dim, E, topk = 1024, 512, 32, 4
+    for M in (1, 64, 300):
+        p = _problem(M, model_dim, inter_dim, E, topk)
+        p["topk_ids"][0, 3] = -1
+        want = _run(p, slice(None), ActivationType.Swiglu, True).clone()
+        for expert in (E, 2 * E, 2**31 - 1):
+            p["topk_ids"][0, 3] = expert
+            # Leave NaN in the freed memory that the call's allocations reuse.
+            torch.full(
+                (8 * M * topk * model_dim,), torch.nan, dtype=dtypes.bf16, device="cuda"
+            )
+            got = _run(p, slice(None), ActivationType.Swiglu, True)
+            assert torch.equal(got, want), f"{M} tokens, expert id {expert}"
+
+
+@_SKIP
 @pytest.mark.parametrize("use_mask", [False, True])
 def test_reduction_skips_dropped_routes(use_mask):
     """The stage-2 reduction with skip_dropped leaves out slots whose topk_ids

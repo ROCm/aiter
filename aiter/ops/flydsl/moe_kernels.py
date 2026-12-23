@@ -1378,11 +1378,13 @@ def _run_moe_reduction(
     *,
     streaming_loads=False,
     skip_dropped=False,
+    route_experts=0,
 ):
     """Topk reduction epilogue for stage2 reduce mode.
 
     skip_dropped: leave out slots whose topk_ids are negative (dropped routes),
-    whose rows of target the stage-2 GEMM never writes.
+    whose rows of target the stage-2 GEMM never writes. With route_experts > 0
+    also leave out ids at or above it, which the sort drops too.
     """
     use_mask = expert_mask is not None
     if (use_mask or skip_dropped) and topk_ids is None:
@@ -1455,7 +1457,7 @@ def _run_moe_reduction(
     if stream is None:
         stream = torch.cuda.current_stream()
     # expert_mask is sized by the global expert count (!= w2.shape[0] under EP).
-    num_experts = int(expert_mask.numel()) if use_mask else 0
+    num_experts = int(expert_mask.numel()) if use_mask else route_experts
     reduce_exe = compile_moe_reduction(
         topk=topk,
         model_dim=model_dim,
@@ -2818,6 +2820,7 @@ def _flydsl_moe_stage2_impl(
             fp8_scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
             fp8_pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
             skip_dropped=skip_dropped_routes,
+            route_experts=E if skip_dropped_routes else 0,
         )
     return out
 
@@ -2887,6 +2890,7 @@ def flydsl_moe_stage2(
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
         negative (dropped routes), whose per-slot rows the GEMM never writes.
+        Except with the a16w-mix kernels, also those at or above the expert count.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
 
