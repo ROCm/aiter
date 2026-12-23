@@ -18,6 +18,7 @@ from aiter.ops.triton.attention.mha_v3 import (
     flash_attn_with_kvcache,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref as _mha_common_attention_ref,
 )
@@ -488,6 +489,54 @@ def test_flash_attn_kvcache_sliding_window(
         f"Output max diff {our_max_diff:.6e} exceeds "
         f"{mult}x Pytorch baseline diff {pt_max_diff:.6e} + 1e-5"
     )
+
+
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("softmax_scale", [None, 1.0])
+def test_flash_attn_kvcache_fp8_softmax_scale(d, softmax_scale):
+    """The FP8 kvcache path applies softmax_scale to the scores, not to the FP8 Q.
+
+    A Q multiplied by softmax_scale * log2(e) and rounded back to FP8 moves every
+    score. With the default scale and a Q of 1, -5.2 in log2 units becomes -5.41
+    (d = 64) or -5.10 (d = 128); with a scale of 1, the largest FP8 value times
+    log2(e) does not fit in FP8 at all. Each query has one score of 0 and 32 of
+    -5.2; with V = 0 at the peak and 1 elsewhere the output is the share of those
+    32. The operands themselves are exact in FP8.
+    """
+    if not _supports_fp8:
+        pytest.skip(f"FP8 not supported on {_arch}")
+
+    fp8 = get_fp8_e4m3_dtype()
+    heads, seqlen_q, seqlen_k = 2, 16, 33
+    scale = d**-0.5 if softmax_scale is None else softmax_scale
+    q_value = 1.0 if softmax_scale is None else torch.finfo(fp8).max
+    q = torch.zeros((1, seqlen_q, heads, d), device="cuda")
+    k = torch.zeros((1, seqlen_k, heads, d), device="cuda")
+    v = torch.ones((1, seqlen_k, heads, d), device="cuda")
+    q[..., 0] = q_value
+    k[:, 1:, :, 0] = -1.0
+    v[:, 0] = 0.0
+    # score = q8 . k8 * q_descale * k_descale * scale = -5.2 * ln(2) off the peak
+    q_descale = torch.full(
+        (1, heads), 5.2 * math.log(2.0) / (q_value * scale), device="cuda"
+    )
+    ones = torch.ones((1, heads), device="cuda")
+
+    out = flash_attn_with_kvcache(
+        q.to(fp8),
+        k.to(fp8),
+        v.to(fp8),
+        cache_seqlens=seqlen_k,
+        causal=False,
+        softmax_scale=softmax_scale,
+        q_descale=q_descale,
+        k_descale=ones,
+        v_descale=ones,
+    )
+
+    tail = (seqlen_k - 1) * 2.0**-5.2
+    expected = torch.full_like(out.float(), tail / (1.0 + tail))
+    torch.testing.assert_close(out.float(), expected, atol=0.01, rtol=0.0)
 
 
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
