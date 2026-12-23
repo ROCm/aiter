@@ -108,6 +108,27 @@ def test_correctness(m, k, r):
     assert check(x, d, u, hc_mix(x, *pack_hc_weights(d, u))) == 0
 
 
+# Shapes the default sweep never runs: the padded staged copy when
+# (R/8) % 8 != 0 with R > 32, the R = 512 prefetch bound, R > 512 (kept on the
+# previous up kernel) and M = 48 at the production K, R.
+@pytest.mark.parametrize("m", [4, 48, 128])
+@pytest.mark.parametrize(
+    "k,r", [(2048, 96), (2048, 512), (10240, 512), (2048, 640), (10240, 320)]
+)
+def test_correctness_shapes(m, k, r):
+    torch.manual_seed(SEED)
+    x, d, u = make_inputs(m, k, r)
+    assert check(x, d, u, hc_mix(x, *pack_hc_weights(d, u))) == 0
+
+
+@pytest.mark.parametrize("up_waves", [2, 8])
+@pytest.mark.parametrize("m,k,r", [(4, 2048, 96), (48, 10240, 320)])
+def test_correctness_up_waves(m, k, r, up_waves):
+    torch.manual_seed(SEED)
+    x, d, u = make_inputs(m, k, r)
+    assert check(x, d, u, hc_mix(x, *pack_hc_weights(d, u), up_waves=up_waves)) == 0
+
+
 @pytest.mark.parametrize("m", [5, 128])
 def test_unstaged_operand(monkeypatch, m):
     # Tiles too large for LDS make the up projection read T from global memory.
@@ -163,6 +184,35 @@ def test_graph_and_stream_isolation(m):
     torch.cuda.synchronize()
     for a, b in zip(snapshots, outputs):
         assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("m", [4, 48])
+def test_graph_same_stream_two_graphs(m):
+    # Two graphs captured on the SAME stream; replaying them concurrently on
+    # two streams must still keep every call's scratch and output separate.
+    data = [make_inputs(m), make_inputs(m)]
+    capture = torch.cuda.Stream()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    packed = [pack_hc_weights(d, u) for _, d, u in data]
+    for (x, _, _), (dp, up) in zip(data, packed):
+        hc_mix(x, dp, up)
+    torch.cuda.synchronize()
+    graphs, outputs = [], []
+    with torch.cuda.stream(capture):
+        for (x, _, _), (dp, up) in zip(data, packed):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture):
+                outputs.append(hc_mix(x, dp, up))
+            graphs.append(graph)
+    assert outputs[0].data_ptr() != outputs[1].data_ptr()
+    for _ in range(12):
+        for (x, _, _), stream, graph in zip(data, streams, graphs):
+            with torch.cuda.stream(stream):
+                x.normal_()
+                graph.replay()
+        torch.cuda.synchronize()
+        for (x, d, u), y in zip(data, outputs):
+            assert check(x, d, u, y, msg="hc_mix same-stream graph replay") == 0
 
 
 @pytest.mark.parametrize("m", [0, 129])
