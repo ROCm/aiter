@@ -45,9 +45,11 @@ def _sol_q_tile_absmax_kernel(
 ):
     """max |q| per (tile, head, dim), stored in out_ptr's dtype.
 
-    HAS_SCALE dequantizes by an E8M0 byte per 32 dims first; ROTATE takes |q R| for R = rot_gain
-    times the MX packers' hd128 Hadamard matrix, H[i, j] = (-1)^popcount(i & j), instead of |q|.
+    HAS_SCALE dequantizes by an E8M0 byte per 32 dims; ROTATE takes |q R| for R = rot_gain times
+    the MX packers' hd128 Hadamard matrix, H[i, j] = (-1)^popcount(i & j), instead of |q|. The
+    rotation mixes the 32-dim scale groups, so the two cannot be combined.
     """
+    tl.static_assert(not (HAS_SCALE and ROTATE))
     rot_gain = tl.cast(rot_gain, tl.float32)
     t = tl.program_id(0)
     h = tl.program_id(1)
@@ -137,6 +139,8 @@ _sol_jensen_cap_kernel_repr = make_kernel_repr(
         "HAS_DESCALE",
         "HAS_VAR_SCALE",
         "EXPONENT_GAIN",
+        "STORE_SCALE",
+        "STORE_VAR",
         "TILE_CHUNK",
         "HEAD_DIM",
     ],
@@ -177,14 +181,15 @@ def _sol_jensen_cap_kernel(
     HAS_DESCALE: tl.constexpr,
     HAS_VAR_SCALE: tl.constexpr,
     EXPONENT_GAIN: tl.constexpr,
+    STORE_SCALE: tl.constexpr,
+    STORE_VAR: tl.constexpr,
     TILE_CHUNK: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
     """Per block: J_max = per_nat (qd kd)^2 max over pooling tiles of sum_d qmax_d^2 var_d; gain = min(1, L / J_max).
 
-    HAS_VAR_SCALE decodes var by the E8M0 bytes at var_scale_ptr, one per 32 dims. EXPONENT_GAIN
-    applies 2^floor(log2 gain) to those bytes instead of scaling var, which stays as it is, and
-    stores that power of two as the gain.
+    HAS_VAR_SCALE and EXPONENT_GAIN apply the gain to the E8M0 scale bytes, which STORE_SCALE
+    stores. STORE_VAR stores var * gain in out_var_ptr's dtype.
     """
     per_nat = tl.cast(per_nat, tl.float32)
     log_kv_tile = tl.cast(log_kv_tile, tl.float32)
@@ -196,7 +201,7 @@ def _sol_jensen_cap_kernel(
     var = tl.load(var_ptr + var_off).to(tl.float32)
     groups = tl.arange(0, HEAD_DIM // 32)
     scale_off = b * stride_sb + n * stride_sn + h * stride_sh + groups
-    if HAS_VAR_SCALE or EXPONENT_GAIN:
+    if HAS_VAR_SCALE or STORE_SCALE:
         scale = tl.load(var_scale_ptr + scale_off).to(tl.int32)
     if HAS_VAR_SCALE:
         var = (
@@ -241,11 +246,12 @@ def _sol_jensen_cap_kernel(
     if EXPONENT_GAIN:
         shift = tl.floor(tl.log2(gain))
         gain = tl.exp2(shift)
-        tl.store(
-            out_scale_ptr + scale_off,
-            tl.minimum(tl.maximum(scale + shift.to(tl.int32), 0), 254).to(tl.uint8),
-        )
-    else:
+        if STORE_SCALE:
+            tl.store(
+                out_scale_ptr + scale_off,
+                tl.minimum(tl.maximum(scale + shift.to(tl.int32), 0), 254).to(tl.uint8),
+            )
+    if STORE_VAR:
         tl.store(out_var_ptr + var_off, (var * gain).to(out_var_ptr.dtype.element_ty))
     tl.store(gain_ptr + b * stride_gb + n * stride_gn + h * stride_gh, gain)
 
@@ -662,17 +668,23 @@ _sol_tilt_stack_kernel_repr = make_kernel_repr("_sol_tilt_stack_kernel", ["BLOCK
 
 @triton.jit(repr=_sol_tilt_stack_kernel_repr)
 def _sol_tilt_stack_kernel(
-    plane0_ptr, planes_ptr, out_ptr, size, width, BLOCK: tl.constexpr
+    plane0_ptr, planes_ptr, out_ptr, size, width, rows, tail, BLOCK: tl.constexpr
 ):
-    """Row p of out_ptr's (1 + rank, width) gets plane0 for p = 0, else plane p - 1 of planes.
+    """Row p of out_ptr's (rows, width) gets plane0 for p = 0, else plane p - 1 of planes.
 
-    Each plane holds `size` elements of out_ptr's dtype; the rest of the row is left as it is.
+    Each plane holds `size` elements of out_ptr's dtype and the rest of its row is zeroed.
+    Program row `rows` zeroes the `tail` elements after the last row.
     """
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     p = tl.program_id(1)
-    live = i < size
-    if p == 0:
-        x = tl.load(plane0_ptr + i, mask=live)
+    out = out_ptr + p.to(tl.int64) * width
+    zero = tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty)
+    if p == rows:
+        tl.store(out + i, zero, mask=i < tail)
     else:
-        x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
-    tl.store(out_ptr + p.to(tl.int64) * width + i, x, mask=live)
+        live = i < size
+        if p == 0:
+            x = tl.load(plane0_ptr + i, mask=live)
+        else:
+            x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
+        tl.store(out + i, tl.where(live, x, zero), mask=i < width)
