@@ -1186,7 +1186,7 @@ def _run_aot_with(
     import threading
     import time
 
-    from aiter.aot.flydsl import common, mega_moe
+    from aiter.aot.flydsl import common, mega_moe, mxfp6_moe
     from aiter.aot.flydsl import moe as moe_module
 
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
@@ -1194,9 +1194,10 @@ def _run_aot_with(
         # A build that was asked to prebuild the tuned GEMM tables too
         # (AITER_FLYDSL_AOT_PREBUILD_GEMM=1); by default it runs no module.
         monkeypatch.setattr(common, "AOT_MODULES", common.GEMM_MODULES)
-    # The MoE and MegaMoE stages are opt-in.
+    # The MoE, MegaMoE and MXFP6 MoE stages are opt-in.
     monkeypatch.setenv(common.PREBUILD_MOE_ENV, "1")
     monkeypatch.setenv(common.PREBUILD_MEGA_MOE_ENV, "1")
+    monkeypatch.setenv(common.PREBUILD_MXFP6_MOE_ENV, "1")
     seen = []
     lock = threading.Lock()
     built = threading.Event()
@@ -1221,14 +1222,19 @@ def _run_aot_with(
             together_barrier.wait()
 
     together_parties = (
-        1 + len(common.AOT_MODULES)
-        if workers >= 8 * (2 + len(common.AOT_MODULES))
+        2 + len(common.AOT_MODULES)
+        if workers >= 8 * (3 + len(common.AOT_MODULES))
         else 0
     )
     together_barrier = threading.Barrier(max(1, together_parties), timeout=30)
 
     def run_mega():
         note("mega_moe")
+        together()
+        return 0
+
+    def run_mxfp6():
+        note("mxfp6_moe")
         together()
         return 0
 
@@ -1248,6 +1254,7 @@ def _run_aot_with(
 
     monkeypatch.setattr(moe_module, "run", run_moe)
     monkeypatch.setattr(mega_moe, "run", run_mega)
+    monkeypatch.setattr(mxfp6_moe, "run", run_mxfp6)
     monkeypatch.setattr(replay, "default_replay", default_replay)
     monkeypatch.setattr(replay, "run", run_replay)
     monkeypatch.setattr(common, "get_max_workers", lambda *_: workers)
@@ -1271,7 +1278,11 @@ def test_run_aot_starts_the_other_stages_once_moe_built_the_host_modules(
     stages = [stage for stage, _, _ in seen]
     assert stages[0] == "moe"
     assert sorted(stages[1:]) == sorted(
-        ["mega_moe", *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES)]
+        [
+            "mega_moe",
+            "mxfp6_moe",
+            *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES),
+        ]
     )
     assert all(built for _, built, _ in seen[1:])
     slot_dirs = {slots for _, _, slots in seen}
@@ -1303,7 +1314,7 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
         assert out.stdout.strip().splitlines()[-1] == repr(modules), out.stderr
     seen, error = _run_aot_with(monkeypatch, tmp_path, workers=64, gemm=False)
     assert error is None
-    assert sorted(stage for stage, _, _ in seen) == ["mega_moe", "moe"]
+    assert sorted(stage for stage, _, _ in seen) == ["mega_moe", "moe", "mxfp6_moe"]
 
 
 def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path):
@@ -1314,6 +1325,7 @@ def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path
     assert [stage for stage, _, _ in seen] == [
         "moe",
         "mega_moe",
+        "mxfp6_moe",
         *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES),
     ]
 
@@ -1327,7 +1339,7 @@ def test_run_aot_reports_every_failed_stage_after_all_ran(monkeypatch, tmp_path)
         workers=64,
         module=lambda name: 2 if name.endswith(".gemm") else 0,
     )
-    assert len(seen) == 2 + len(common.AOT_MODULES)
+    assert len(seen) == 3 + len(common.AOT_MODULES)
     assert isinstance(error, AssertionError)
     assert "FlyDSL GEMM replay failed for 2 arch(es)" in str(error)
     assert "CONV" not in str(error)
@@ -1346,7 +1358,7 @@ def test_run_aot_lets_the_other_stages_run_when_moe_raises(monkeypatch, tmp_path
         moe=moe,
         module=lambda name: 2 if name.endswith(".gemm") else 0,
     )
-    assert len(seen) == 2 + len(common.AOT_MODULES)
+    assert len(seen) == 3 + len(common.AOT_MODULES)
     # Both the stage that raised and the one that failed are reported.
     assert isinstance(error, AssertionError)
     assert "RuntimeError: no toolchain" in str(error)
@@ -1368,6 +1380,7 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
     assert [stage for stage, _, _ in seen] == [
         "moe",
         "mega_moe",
+        "mxfp6_moe",
         *(
             name.rsplit(".", 1)[-1]
             for name in common.AOT_MODULES
