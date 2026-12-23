@@ -7,6 +7,7 @@ import functools
 import torch
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.ops.flydsl import moe_kernels as _moe_kernels
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
@@ -36,6 +37,7 @@ def _get_compiled_mxfp4_gemm1_port(
     num_waves=4,
     k_wave=1,
     bf16_act_quant=False,
+    num_xcds=8,
     unsorted_topk=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
@@ -63,6 +65,7 @@ def _get_compiled_mxfp4_gemm1_port(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=bf16_act_quant,
+        num_xcds=num_xcds,
         unsorted_topk=unsorted_topk,
     )
 
@@ -240,6 +243,7 @@ def flydsl_mxfp4_gemm1(
     situ_linear_beta=1.0,
     swiglu_limit=7.0,
     bias=None,
+    num_xcds=None,
     stream=None,
     num_waves=4,
     k_wave=1,
@@ -280,6 +284,8 @@ def flydsl_mxfp4_gemm1(
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
 
+    if num_xcds is None:
+        num_xcds = get_num_xcds(device_index=a_quant.device.index)
     launch = _get_compiled_mxfp4_gemm1_port(
         BM,
         use_nt,
@@ -303,6 +309,7 @@ def flydsl_mxfp4_gemm1(
         num_waves,
         k_wave,
         bf16_act_quant,
+        num_xcds,
         topk if unsorted else 0,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
