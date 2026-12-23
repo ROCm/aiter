@@ -1135,6 +1135,11 @@ class TestFusedStage1DequantizedCompare(unittest.TestCase):
 
     token_num, topk, inter = 37, 3, 256
 
+    def setUp(self):
+        # Importing the tuner sets torch's default device, which every tensor a
+        # test builds must share.
+        self._tune()
+
     @staticmethod
     def _tune():
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
