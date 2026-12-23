@@ -1,0 +1,42 @@
+{
+    "B_LEQ_2": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "NUM_SPLITS": 32,
+        "num_warps": 4,
+        "num_stages": 1,
+        "reduce_num_warps": 4
+    },
+    "B_LEQ_4": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "NUM_SPLITS": 32,
+        "num_warps": 2,
+        "num_stages": 1,
+        "reduce_num_warps": 4
+    },
+    "B_LEQ_8": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "NUM_SPLITS": 32,
+        "num_warps": 2,
+        "num_stages": 1,
+        "reduce_num_warps": 4
+    },
+    "B_LEQ_16": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "NUM_SPLITS": 16,
+        "num_warps": 2,
+        "num_stages": 1,
+        "reduce_num_warps": 4
+    },
+    "any": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "NUM_SPLITS": 8,
+        "num_warps": 2,
+        "num_stages": 1,
+        "reduce_num_warps": 4
+    }
+}
