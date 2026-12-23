@@ -258,6 +258,29 @@ COMPUTE_CASES = (
         5120,
         "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
     ),
+    # 192x256 profiles (nb2 persistent _cv_rn, nb4 batched _PF_AB4 _l2pf) and
+    # batched 192x128 nb3 _PF_PAIR _l2pf.
+    (
+        1,
+        768,
+        32768,
+        1280,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2_xcd1_cv_rn",
+    ),
+    (
+        8,
+        768,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf",
+    ),
+    (
+        8,
+        576,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf",
+    ),
 )
 
 # (b, m, n, k, kernelName, other kernelName): wo_a on two compute kernels. A compute kernel must run as fast right
@@ -1141,6 +1164,20 @@ FUSED_TUNED_CASES = tuple(
             ),
         ),
         (
+            (561, 576),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf"
+            ),
+        ),
+        (
+            (753, 768),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf"
+            ),
+        ),
+        (
             (993, 1024),
             (
                 "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
@@ -1202,6 +1239,30 @@ def test_m576_graph_replay():
             "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
             False,
         ),
+        (
+            1,
+            768,
+            32768,
+            1280,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2_xcd1_cv_rn",
+            False,
+        ),
+        (
+            8,
+            576,
+            1024,
+            4096,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf",
+            True,
+        ),
+        (
+            8,
+            768,
+            1024,
+            4096,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf",
+            True,
+        ),
     )
     for b, m, n, k, kname, fq in cases:
         torch.manual_seed(SEED)
@@ -1258,6 +1319,22 @@ def test_m576_graph_replay():
         assert torch.equal(out, ref_out), kname
         if fq:
             assert torch.equal(ys, ref_ys), kname
+        if kname.endswith("_l2pf"):
+            nopf_out = torch.empty_like(out)
+            nopf_ys = torch.empty_like(ys) if fq else None
+            run_bmm_a8w8_mxfp8(
+                x2,
+                w_shuf,
+                xs2,
+                ws8,
+                nopf_out,
+                kernel_name=kname[:-5],
+                y_scale_out=nopf_ys,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(out, nopf_out), f"{kname} vs non-_l2pf"
+            if fq:
+                assert torch.equal(ys, nopf_ys), f"{kname} scale vs non-_l2pf"
 
 
 def summarize(title: str, rows: list) -> None:
@@ -1330,6 +1407,7 @@ def main():
     if gfx in COMPUTE_GFX:
         test_compute_operand_guards()
         test_compute_vmem_epilogue()
+        test_single_batch_k2048_fused_quant_and_l2pf_parity()
         summarize(
             "batched_gemm a8w8 on explicit compute kernelNames",
             [test_batched_gemm_a8w8_compute(*case) for case in COMPUTE_CASES],
