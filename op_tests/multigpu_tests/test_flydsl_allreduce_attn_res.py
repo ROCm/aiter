@@ -451,6 +451,27 @@ def _worker(rank, world, init_method, hidden=H):
                         e_out <= TOL and exact,
                     )
                 )
+    # A prefill grid that cannot be resident (every workgroup waits for all others at the grid barrier) is
+    # refused before its first launch instead of hanging: nwg 640 at nvb 3 on gfx950 (512 fit).
+    if pf is not None:
+        import aiter.ops.flydsl.allreduce_policy as policy
+
+        cfg = policy.fused_attn_res_prefill_config(hidden=H, **ca._fly_attn_res._cell)
+        try:
+            pf.compile_only(
+                H, 3, 640, cfg["nwaves"], knobs=cfg["knobs"], wpe=cfg["wpe"]
+            )
+            refused = False
+        except RuntimeError as e:
+            refused = "would hang" in str(e)
+        rows.append(
+            (
+                "prefill nwg 640 (not resident) refused before launch",
+                0.0,
+                True,
+                refused,
+            )
+        )
     for m in GRAPH_M:
         calls = []
         for nvb in GRAPH_NVB:

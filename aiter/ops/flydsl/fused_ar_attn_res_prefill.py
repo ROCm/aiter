@@ -125,15 +125,33 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         key, gb = self._launch_for(H, nvb, nwg, nwaves, kn, wpe, eps, out_eps)
         if key in self._launch:
             return
-        from aiter.ops.flydsl.comm_collectives_host_shared import preload_launcher
-
         launch = self.__dict__.setdefault("_built", {}).get(key)
         if launch is None:
             launch = self._built[key] = build(
                 H, nvb, nwg, nwaves, self.rank, eps, out_eps, self.world, kn, gb
             )
         with compile_hints(wpe), torch.cuda.device(self.device):
-            preload_launcher(launch, *self._args(*self._zeros(H, nvb)))
+            self._load_checked(launch, self._args(*self._zeros(H, nvb)), nwg)
+
+    def _load_checked(self, launch, args, nwg):
+        """Compile and load *launch* without running it, and raise unless its nwg workgroups fit on the GPU at
+        once: every workgroup waits for all the others at the grid barrier, so a grid that cannot be resident
+        hangs (nwg 640 and 768 at nvb 3, gfx950, 256 CUs: 2 workgroups of 4 waves per CU fit).
+        """
+        from aiter.ops.flydsl.comm_collectives_host_shared import (
+            check_resident_grid,
+            load_launcher,
+        )
+
+        cu_count = torch.cuda.get_device_properties(self.device).multi_processor_count
+        check_resident_grid(
+            launch,
+            load_launcher(launch, *args),
+            grid=int(nwg),
+            cu_count=int(cu_count),
+            owner="FlyQuickAllReduceAttnResPrefill",
+            fix="lower nwg (or nwaves) in the prefill launch config",
+        )
 
     def warm(
         self,
@@ -206,6 +224,8 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
                     gb,
                 )
             with compile_hints(wpe):
+                # a launch not compiled by compile_only: check its grid fits before it can hang
+                self._load_checked(launch, args, nwg)
                 # compiles (or finds the compile_only binary) and runs this first call; later calls only launch
                 self._launch[key] = flyc.compile(launch, *args)
         else:
