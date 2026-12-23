@@ -2215,15 +2215,24 @@ def _gemm_a8w8_blockscale_native(
     if deterministic:
         # Changing the K partition or MFMA shape with M can change a row's bits.
         # Unlike the matrices, CK reads both scale arrays without strides.
-        return gemm_a8w8_blockscale_ck(
-            XQ,
-            WQ,
-            x_scale.contiguous(),
-            w_scale.contiguous(),
-            torch.empty((m, n), dtype=dtype, device=XQ.device),
-            splitK=0,
-            kernelName=_batch_invariant_ck_kernel(m, n, k),
-        )
+        if XQ.device.type != "cuda":
+            raise ValueError(f"XQ must be a CUDA/HIP tensor, got device {XQ.device}")
+        if any(t.device != XQ.device for t in (WQ, x_scale, w_scale)):
+            raise ValueError(
+                "XQ, WQ, x_scale and w_scale must be on the same device; got "
+                f"XQ={XQ.device}, WQ={WQ.device}, "
+                f"x_scale={x_scale.device}, w_scale={w_scale.device}"
+            )
+        with torch.cuda.device(XQ.device):
+            return gemm_a8w8_blockscale_ck(
+                XQ,
+                WQ,
+                x_scale.contiguous(),
+                w_scale.contiguous(),
+                torch.empty((m, n), dtype=dtype, device=XQ.device),
+                splitK=0,
+                kernelName=_batch_invariant_ck_kernel(m, n, k),
+            )
     tuned_file = (
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
         if is_group32
