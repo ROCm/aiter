@@ -1868,6 +1868,9 @@ def flydsl_mha_varlen_fwd(
     fp8 = in_dtype == (torch.float8_e4m3fnuz if gfx942 else torch.float8_e4m3fn)
     native_fp8 = fp8 and not gfx942
     paged = block_table is not None
+    if gfx942 and paged and fp8:
+        # The 16-bit fallback would convert the entire KV pool for every call.
+        return reject("paged FP8 KV is unsupported")
     if (
         (in_dtype not in _VARLEN_16BIT_DTYPES and not fp8)
         or device.type != "cuda"

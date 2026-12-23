@@ -4177,7 +4177,6 @@ def _flash_attn_varlen_forward(
     window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
     window_size_right = -1 if window_size_right >= max_seqlen_k else window_size_right
     sink_size = 0 if sink_size >= max_seqlen_k else sink_size
-    gfx942_flydsl = not is_grad and _use_gfx942_varlen_flydsl(q.dtype)
 
     def is_fmha_v3_fp8():
         if q.dtype != dtypes.fp8 or hdim_q != hdim_v:
@@ -4192,10 +4191,6 @@ def _flash_attn_varlen_forward(
                 t.shape == (1,) and t.dtype == torch.float32 and t.device == q.device
                 for t in scales
             )
-        # gfx942 FP8 ASM exceeds the reference tolerance for causal D128.
-        # A zero right window also requests a causal mask.
-        if gfx942_flydsl and (causal or window_size_right == 0):
-            return False
         return (
             _FMHA_ARCH == "gfx942"
             and hdim_q == 128
@@ -4551,13 +4546,12 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
-        fallback = (
-            _flydsl_varlen_fwd
-            if gfx942_flydsl or (_FMHA_ARCH == "gfx950" and not is_grad)
-            else mha_varlen_fwd
+        use_flydsl = not is_grad and (
+            _FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype)
         )
+        fallback = _flydsl_varlen_fwd if use_flydsl else mha_varlen_fwd
         if (
-            fallback is _flydsl_varlen_fwd
+            use_flydsl
             and type(q) is torch.Tensor
             and not torch.compiler.is_compiling()
             and not torch._C._len_torch_dispatch_stack()
@@ -5271,8 +5265,9 @@ def flash_attn_varlen_func(
     descales, each scalar or shaped (batch, nheads_k), or omit all three
     for unit scales. Training keeps the CK dispatch when ENABLE_CK is set.
     On gfx942 with FlyDSL installed, inference selects ASM v3 or FlyDSL
-    independently of ENABLE_CK. Causal FP8 D128 uses FlyDSL. FP8 E4M3 FNUZ
-    inputs produce BF16 outputs.
+    independently of ENABLE_CK. Eligible FP8 D128 calls use ASM v3 for
+    both full and causal attention. FP8 E4M3 FNUZ inputs produce BF16
+    outputs and require packed KV on gfx942.
     The gfx950 Triton fallback does not support paged KV, logit soft caps
     or sink tokens. Its default implementation also rejects a zero left window.
 
@@ -5338,6 +5333,8 @@ def flash_attn_varlen_func(
         k,
         v,
     )
+    if block_table is not None and _FMHA_ARCH == "gfx942" and q.dtype == dtypes.fp8:
+        raise NotImplementedError("gfx942 varlen does not support paged FP8 KV")
     if block_table is not None and (
         cu_seqlens_q_padded is not None or cu_seqlens_k_padded is not None
     ):
