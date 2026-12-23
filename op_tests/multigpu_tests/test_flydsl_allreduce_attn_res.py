@@ -18,6 +18,7 @@ CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must giv
 """
 
 import argparse
+import os
 import time
 
 import torch
@@ -433,6 +434,21 @@ def _worker(rank, world, init_method, hidden=H):
                         e_out <= TOL and exact,
                     )
                 )
+    # The kill switch: without AITER_FLY_AR=1 the backend is off on every rank (it still votes), like the other
+    # FlyDSL backends.
+    from aiter.dist.device_communicators.flydsl_backends import (
+        FlyDSLAllReduceAttnRes as _Backend,
+    )
+
+    saved = os.environ.pop("AITER_FLY_AR", None)
+    try:
+        off = _Backend(group=group, device=dev)
+        switched_off = off.disabled and not off.ready(H)
+        off.close()
+    finally:
+        if saved is not None:
+            os.environ["AITER_FLY_AR"] = saved
+    rows.append(("AITER_FLY_AR unset: the backend is off", 0.0, True, switched_off))
     # Light sync (lsync, cpq_l) is correct only on the uncached data heap: a policy entry or a launch that pairs it
     # with finegrained memory is refused instead of corrupting the output.
     import copy
@@ -786,6 +802,8 @@ def main():
     )
     args = parser.parse_args()
     set_start_method("spawn", force=True)
+    # the FlyDSL backends are off unless AITER_FLY_AR=1; the spawned ranks inherit it
+    os.environ.setdefault("AITER_FLY_AR", "1")
     from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 
     init_method = get_distributed_init_method(get_ip(), get_open_port())

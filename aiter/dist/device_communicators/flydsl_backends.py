@@ -838,6 +838,9 @@ class FlyDSLAllReduceAttnRes:
         arch = link = platform = None
         if not _FLY_IMPORT_OK:
             logger.debug("%s disabled: flydsl is not importable.", self._tag)
+        elif not fly_policy.enabled():
+            # off unless AITER_FLY_AR=1, like the other FlyDSL backends; the vote below still runs on every rank
+            logger.debug("%s disabled: AITER_FLY_AR is not 1.", self._tag)
         else:
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
