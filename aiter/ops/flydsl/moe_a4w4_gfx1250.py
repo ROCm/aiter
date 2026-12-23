@@ -5,7 +5,7 @@ Choice by rows M (every output value equal to forward_routed_a4w4 of the a4w4_pr
   2048 < M <= 8192: FlyDSL router with fused job lists, FlyDSL GEMM1 and GEMM2, a4w4_prefill combine;
   M > 8192, bf16 router logits or fewer than 256 compute units: forward_routed_a4w4 itself.
 No host syncs: safe to capture in a CUDA graph and replay with new inputs.
-One stream at a time per device (as vLLM runs): the router state is shared by all calls on a device.
+Every call has its own zeroed router state and metadata block: no state is shared between calls or streams.
 """
 
 import torch
@@ -61,23 +61,12 @@ def _run(dev, key, build, args):
 def _device_state(dev):
     st = _state.get(dev)
     if st is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "moe_a4w4_forward: run it once outside CUDA graph capture first "
-                "(it allocates its persistent router state then)"
-            )
         props = torch.cuda.get_device_properties(dev)
         if not props.gcnArchName.startswith("gfx1250"):
             raise RuntimeError(
                 f"moe_a4w4_forward needs gfx1250, got {props.gcnArchName}"
             )
-        st = dict(
-            # Router counters and grid-wide wait words; the router leaves them zero
-            state=torch.zeros(router.state_words(E), dtype=torch.int32, device=dev),
-            zero_bias=torch.zeros(E, dtype=torch.float32, device=dev),
-            dbg=torch.zeros(16, dtype=torch.int64, device=dev),
-            fly=props.multi_processor_count >= N_WG,
-        )
+        st = dict(fly=props.multi_processor_count >= N_WG)
         _state[dev] = st
     return st
 
@@ -174,18 +163,18 @@ def moe_a4w4_forward(
     if M == 0:
         return hidden_states.new_empty((0, D))
     dev = hidden_states.device
-    st = _device_state(dev)
-    if M > FLY_MAX_M or router_logits.dtype != torch.float32 or not st["fly"]:
-        return forward_routed_a4w4(
-            hidden_states, router_logits, e_score_correction_bias, weights
+    others = [router_logits, *weights.values()]
+    if e_score_correction_bias is not None:
+        others.append(e_score_correction_bias)
+    if any(t.device != dev for t in others):
+        raise ValueError(
+            "moe_a4w4_forward: all tensors must be on the device of hidden_states"
         )
-
+    st = _device_state(dev)
     x, lg = _dense(hidden_states), _dense(router_logits)
-    b = (
-        st["zero_bias"]
-        if e_score_correction_bias is None
-        else _dense(e_score_correction_bias.float())
-    )
+    bias = None if e_score_correction_bias is None else _dense(e_score_correction_bias)
+    if M > FLY_MAX_M or lg.dtype != torch.float32 or not st["fly"]:
+        return forward_routed_a4w4(x, lg, bias, weights)
     n = M * TOPK
     bm = 16 if M <= 256 else 32 if M <= 768 else 64 if M <= 3600 else 128
     fly = M >= FLY_MIN_M
@@ -203,17 +192,29 @@ def moe_a4w4_forward(
     c13, c2 = ((6 * tiles + 256 + 255) // 256) * 256, ((7 * tiles + 255) // 256) * 256
     nt, no, nj = pid0.shape[0], -(-(E + 1) // blk) * blk, (c13 + c2) * 4 if fly else 0
     # regions start 256-byte aligned
-    ntp, ep = -(-nt // 64) * 64, -(-E // 64) * 64
-    # one zeroed block for everything later kernels index with: a router watchdog stop leaves no undefined entry
-    meta = torch.zeros(2 * no + ntp + ep + 2 * n + nj, dtype=torch.int32, device=dev)
-    offs, offs_pad = meta[: E + 1], meta[no : no + E + 1]
-    pid_map, hist = meta[2 * no : 2 * no + nt], meta[2 * no + ntp : 2 * no + ntp + E]
+    ntp, ep, sw = (
+        -(-nt // 64) * 64,
+        -(-E // 64) * 64,
+        -(-router.state_words(E) // 64) * 64,
+    )
+    # one zeroed block per call: router state, zero bias, debug words and everything later kernels index with
+    # (a router watchdog stop leaves no undefined entry; calls on different streams share nothing)
+    m0 = sw + ep + 64
+    meta = torch.zeros(
+        m0 + 2 * no + ntp + ep + 2 * n + nj, dtype=torch.int32, device=dev
+    )
+    state, dbg = meta[:sw], meta[sw + ep : sw + ep + 32]
+    b = meta[sw : sw + E].view(torch.float32) if bias is None else bias.float()
+    b = _dense(b)
+    offs, offs_pad = meta[m0 : m0 + E + 1], meta[m0 + no : m0 + no + E + 1]
+    p0 = m0 + 2 * no
+    pid_map, hist = meta[p0 : p0 + nt], meta[p0 + ntp : p0 + ntp + E]
     # GEMM1 of the a4w4_prefill package reads gather and scatter as one 2 n buffer
-    g0 = 2 * no + ntp + ep
+    g0 = p0 + ntp + ep
     gath, scat = meta[g0 : g0 + n], meta[g0 + n : g0 + 2 * n]
     s = fx.Stream(torch.cuda.current_stream(dev).cuda_stream)
     args = [
-        _ptr(lg), _ptr(x), _ptr(b), _ptr(st["state"]), _ptr(hq), _ptr(hs), _ptr(ids),
+        _ptr(lg), _ptr(x), _ptr(b), _ptr(state), _ptr(hq), _ptr(hs), _ptr(ids),
         _ptr(hist), _ptr(offs), _ptr(offs_pad), _ptr(pid_map), _ptr(gath), _ptr(scat),
         _ptr(gate), M, n_wg, lg.stride(0) * 4, x.stride(0) * 2, bm_log2, pid_map.shape[0],
     ]  # fmt: skip
@@ -279,12 +280,12 @@ def moe_a4w4_forward(
     _run(
         di, ("gemm1", exact_situ), lambda: gemm1.build(exact=exact_situ),
         (_ptr(hq), _ptr(hs), _ptr(weights["w13"]), _ptr(weights["w13_scale"]), _ptr(gath), _ptr(j13),
-         _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), _ptr(st["dbg"]), s),
+         _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), _ptr(dbg), s),
     )  # fmt: skip
     _run(
         di, ("gemm2",), lambda: gemm2.build(3, 0),
         (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), _ptr(gate), _ptr(j2),
-         _ptr(o), c2, N_WG, _ptr(st["dbg"]), s),
+         _ptr(o), c2, N_WG, _ptr(dbg), s),
     )  # fmt: skip
     return rv2.launch_reduce_exact_split(
         o.view(torch.bfloat16), scat, n_split=14, num_warps=1, cache_mod=".cv"
