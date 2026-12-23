@@ -32,6 +32,10 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
+from csrc.opus_moe.opus_moe_common import (
+    OPUS_A8W4_STAGE1_INSTANCES,
+    opus_a8w4_stage1_output_cols_per_tile,
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -39,6 +43,70 @@ def _get_flydsl_moe_kernels():
     from aiter.ops.flydsl import moe_kernels
 
     return moe_kernels
+
+
+def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_bias):
+    """The trailing columns of `intermediate_pad` that stage 1 may leave unwritten.
+
+    Stage 1 leaves its uninitialized output unwritten in those columns, so it gets only
+    the columns its stage 2 skips: the Opus stage 2 reads the unpadded width, the v1
+    FlyDSL one skips whole 128-column blocks of the last K tile it runs with
+    (resolve_flydsl_stage2_tile_k), and the v2 layout, CK, bf16-activation v1 FlyDSL
+    (a16w-mix) and biased v1 FlyDSL (_get_padding_for_flydsl) ones read every column.
+    CK-Tile gets 0 too: its fp8-activation (a8w4) pipeline takes no k_pad_zeros, and its
+    bf16-activation one skips them only in the tail of an even number of K loops. Stage
+    1 computes the columns it is not given: zero from w1's zero padding, times w2's zero
+    padding.
+    """
+    if not intermediate_pad:
+        return 0
+    if _opus_a8w4.is_opus_a8w4_stage2_kernel(kernelName2):
+        return intermediate_pad
+    if not isinstance(kernelName2, str):
+        return 0
+    if kernelName2.startswith("flydsl_") and not kernelName2.startswith(
+        "flydsl_moe2_layout_"
+    ):
+        flydsl_moe_kernels = _get_flydsl_moe_kernels()
+        params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
+        if params2 is None:
+            raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
+        if params2["a_dtype"] == "bf16" or has_stage2_bias:
+            return 0
+        tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
+            inter_dim, params2["tile_k"], warn=False
+        )
+        return min(tile_k2, intermediate_pad // 128 * 128)
+    return 0
+
+
+_OPUS_STAGE1_BY_NAME = {
+    name: inst
+    for inst in OPUS_A8W4_STAGE1_INSTANCES
+    for name in (inst.name, inst.profile_name)
+}
+
+
+def _opus_stage1_inter_dim_pad(
+    kernelName1, kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+):
+    """`_stage1_inter_dim_pad` for the Opus stage 1 `kernelName1`.
+
+    It writes `inter_dim - inter_dim_pad` columns in whole tiles of output columns,
+    and its host check rejects a pad that leaves a partial tile. Where
+    `_stage1_inter_dim_pad` is below `intermediate_pad`, this is the largest pad up to
+    it that leaves whole tiles, so stage 1 still writes every column stage 2 reads. A
+    tuned row has one: its tuner ran the kernel at pad 0. Without one, the host check
+    rejects the launch.
+    """
+    pad = _stage1_inter_dim_pad(
+        kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+    )
+    inst = _OPUS_STAGE1_BY_NAME.get(kernelName1)
+    if pad == intermediate_pad or inst is None:
+        return pad
+    fit = pad - (pad - inter_dim) % opus_a8w4_stage1_output_cols_per_tile(inst)
+    return fit if fit >= 0 else pad
 
 
 def _is_flydsl_stage2(stage2: Callable) -> bool:
