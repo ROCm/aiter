@@ -28,13 +28,7 @@ for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py
   - Non-causal cross-attention with independent Q and KV sequence lengths.
 On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``;
 ``flydsl_flash_attn_varlen_func`` and ``flydsl_flash_attn_varlen_qkv_rope_fwd`` are
-the explicit gfx11 varlen and ViT entry points. They JIT-compile in the calling process.
-Optionally warm up the expected calls before graph capture::
-
-    from aiter.ops.flydsl import flydsl_flash_attn_varlen_warmup as warmup
-
-    warmup(flydsl_flash_attn_varlen_func, q, k, v, cu, cu, n, n)
-    warmup(flydsl_flash_attn_varlen_qkv_rope_fwd, qkv, heads, cos, sin, cu, n)
+the explicit gfx11 varlen and ViT entry points. They share the gfx11 varlen AOT cache.
 """
 
 from __future__ import annotations
@@ -95,7 +89,6 @@ __all__ = [
     "flydsl_flash_attn_varlen_func",
     "flydsl_flash_attn_varlen_fwd",
     "flydsl_flash_attn_varlen_qkv_rope_fwd",
-    "flydsl_flash_attn_varlen_warmup",
     "flydsl_mha_batch_prefill",
     "flydsl_mha_fwd",
     "flydsl_mha_varlen_fwd",
@@ -612,6 +605,14 @@ def flydsl_flash_attn_func(
     return result
 
 
+@cache
+def _gfx11_varlen_ops():
+    # Keep the kernel import lazy and off the hot path on subsequent calls.
+    from .kernels.fmha_gfx1100 import fmha_gfx11
+
+    return fmha_gfx11
+
+
 def flydsl_flash_attn_varlen_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -646,17 +647,13 @@ def flydsl_flash_attn_varlen_func(
     With the gfx1151 tiles, this kernel ran slower than PyTorch SDPA on
     gfx1100 for a single 840-token BF16 image (16 heads, head dim 64).
     """
-    from ...jit.utils.chip_info import get_gfx_runtime
-
-    arch_base = get_gfx_runtime() if torch.is_tensor(q) and q.is_cuda else ""
+    arch_base = chip_info.get_gfx_runtime() if torch.is_tensor(q) and q.is_cuda else ""
     if not arch_base.startswith(("gfx110", "gfx115")):
         raise ValueError(
             "flydsl_flash_attn_varlen_func requires gfx110x / gfx115x, "
             f"got {arch_base or 'no CUDA device'!r}"
         )
-    from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_func_gfx11
-
-    return flash_attn_varlen_func_gfx11(
+    return _gfx11_varlen_ops().flash_attn_varlen_func_gfx11(
         q,
         k,
         v,
@@ -974,9 +971,7 @@ def flydsl_flash_attn_varlen_fwd(
             or any(d is not None for d in (q_descale, k_descale, v_descale))
         ):
             return None
-        from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_func_gfx11
-
-        return flash_attn_varlen_func_gfx11(
+        return _gfx11_varlen_ops().flash_attn_varlen_func_gfx11(
             q,
             k,
             v,
@@ -1031,13 +1026,9 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     """
     if not (torch.is_tensor(qkv) and qkv.is_cuda):
         return None
-    from ...jit.utils.chip_info import get_gfx_runtime
-
-    if not get_gfx_runtime().startswith(("gfx110", "gfx115")):
+    if not chip_info.get_gfx_runtime().startswith(("gfx110", "gfx115")):
         return None
-    from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_qkv_rope_fwd_gfx11
-
-    return flash_attn_varlen_qkv_rope_fwd_gfx11(
+    return _gfx11_varlen_ops().flash_attn_varlen_qkv_rope_fwd_gfx11(
         qkv,
         num_heads,
         cos,
@@ -1047,41 +1038,6 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         softmax_scale=softmax_scale,
         out=out,
     )
-
-
-def flydsl_flash_attn_varlen_warmup(op, /, *args, **kwargs) -> None:
-    """Precompile one gfx11 packed attention call before graph capture.
-
-    Pass either varlen entry shown above and its usual arguments. Repeat for
-    representative lengths, layouts and options on each worker and device.
-    The regular calls reuse the same in-process cache. Unseen or evicted
-    variants still compile on demand. Any supplied ``out`` is ignored.
-    """
-    from inspect import signature
-
-    from ...aot.flydsl import call_warm_up
-    from .kernels.tensor_shim import preload_launches
-
-    if op is flydsl_flash_attn_varlen_func:
-        input_name = "q"
-    elif op is flydsl_flash_attn_varlen_qkv_rope_fwd:
-        input_name = "qkv"
-    else:
-        raise ValueError("expected a gfx11 FlyDSL varlen or fused QKV + RoPE entry")
-
-    call = signature(op).bind(*args, **kwargs)
-    x = call.arguments[input_name]
-    if not torch.is_tensor(x) or not x.is_cuda:
-        raise ValueError("warm-up requires a GPU input")
-    # A strided out would copy an uninitialized temporary back to the caller.
-    # Output layout does not select the launcher.
-    call.arguments.pop("out", None)
-    with torch.cuda.device(x.device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("warm up before graph capture")
-        with call_warm_up.not_a_launch(), preload_launches():
-            if op(*call.args, **call.kwargs) is None:
-                raise ValueError("unsupported gfx11 fused QKV + RoPE call")
 
 
 def flydsl_flash_attn_paged_fwd(

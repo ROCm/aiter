@@ -273,6 +273,14 @@ GEMM entries beneath their routed custom ops.
   `fused_moe_op` and `fhmoe_op` are declared `outermost=True`: inside an entry call (an eager `fused_moe`)
   they note nothing, the outer call's replay covering what they launch.
 
+- **Packed gfx11 attention.** The total query count alone cannot distinguish
+  one long sequence from a batch of shorter ones. The `variants` hook replays
+  the captured call first and then supplies additional FakeTensor arguments
+  instead of sweeping the token count alone. It varies the batch, padding and
+  sequence bounds together, retaining the input head geometry, layout and
+  dtype. The runtime selector still chooses the tile. The first cache miss
+  starts replay without a separate call from the application.
+
 - **Signature** (`call_signature.py`): every parameter of the entry by
   name, defaults applied, except the token count M, plus the device. Tensors
   are recorded by shape (token dimension blanked), dtype, layout, address
@@ -869,6 +877,7 @@ and gfx950:
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdr_prefill/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
+| call replay | gfx11 | `fmha_varlen_gfx11` | `kernels/fmha_gfx1100/fmha_gfx11.py:_get_varlen_kernel_gfx11` | Varlen and fused RoPE share a lazy launcher keyed by head geometry, dtype, scale, tile, token strides, causal mask, idle guard, LSE, RoPE, LDS skew and prefetch. |
 | `fmha_fp8` | gfx950 | `flash_attn_fp8_gfx950` | `kernels/flash_attn_func_fp8_gfx950.py:_build_fp8` | `bind_aot` of the builder's `@flyc.jit` launcher (now `_launch.launcher`) under `_build_fp8`'s arguments |
 
 Each cache declares the files its builder runs as sources (the conv plans in
@@ -1303,7 +1312,7 @@ path's). Issue 4 is in the JIT path and remains.
   intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
   QKV front, ring HGEMMs and gfx1250 conv3d (§5.9), and LayerNorm, plain
   and fused (§5.10). Other FlyDSL kernels,
-  e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
+  e.g. the gfx1250, TP and internode MegaMoE, the remaining uncached attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay
   that prebuilds them first. (`moe_reduction` is not

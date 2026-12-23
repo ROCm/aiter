@@ -479,6 +479,28 @@ def test_a_mega_moe_replay_prepares_shared_in_only_for_its_state():
     assert stated.calls == ["prepare_shared_in", "preload_aot_bundles"]
 
 
+def test_replay_keeps_the_captured_call_and_visits_related_shapes(monkeypatch):
+    from aiter.aot.flydsl import call_replay, call_signature, call_warm_up
+
+    signature = _signature()
+    entry = call_warm_up.Entry(
+        signature.entry, "m", "f", tokens=("q",), variants="m:variants"
+    )
+    seen = []
+
+    def variants(args):
+        yield dict(args, batch=2, max_q=4)
+
+    monkeypatch.setitem(call_warm_up.ENTRIES, entry.name, entry)
+    monkeypatch.setitem(call_warm_up._wrapped, entry.name, lambda **kw: seen.append(kw))
+    monkeypatch.setattr(call_signature, "resolve", lambda name: variants)
+    monkeypatch.setattr(
+        call_signature, "remake_call", lambda sig, m: dict(q=m, batch=1, max_q=m)
+    )
+    call_replay._run(signature, signature.m)
+    assert seen == [dict(q=8, batch=1, max_q=8), dict(q=8, batch=2, max_q=4)]
+
+
 def _signature():
     from aiter.aot.flydsl.call_signature import CallSignature
 

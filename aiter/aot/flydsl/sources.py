@@ -469,6 +469,7 @@ AOT_CACHES = {
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "gdn_fused_prefill": {},
+    "fmha_varlen_gfx11": {"sources": ("kernels/fmha_gfx1100",)},
     "flash_attn_fp8_gfx950": {
         "sources": ("kernels/fmha_gfx950",),
     },

@@ -134,10 +134,8 @@ def build_flash_attn_varlen_func_module_gfx11(
             rotated in registers; K while it is staged into LDS.
 
     Returns:
-        ``launch(Q, K, V, O, cu_seqlens_q, cu_seqlens_k, batch, max_seqlen_q,
-        stream=..., lse=..., cos=..., sin=...)``; the ``cu_seqlens`` are int32
-        device tensors of ``batch + 1`` entries, ``lse`` is required with
-        ``return_lse``, ``cos`` / ``sin`` (16-byte aligned rows) with ``rope``.
+        The FlyDSL JIT launcher. Use ``launch_varlen`` to pass runtime
+        pointers, sizes and stream to it or to its cached AOT handle.
 
     The builder does not check launch arguments. The public wrapper
     ``flydsl_flash_attn_varlen_func`` checks tensor metadata. Callers must ensure
@@ -721,7 +719,9 @@ def build_flash_attn_varlen_func_module_gfx11(
                     o_acc[dc] = Vec(_wmma(a, p_vecs[kb], o_acc[dc], is_bf16))
 
                 pipelined(
-                    [(kb, dc) for kb in range(NK) for dc in range(ND)], v_operand, o_step
+                    [(kb, dc) for kb in range(NK) for dc in range(ND)],
+                    v_operand,
+                    o_step,
                 )
 
             if const_expr(double_buffer):
@@ -858,46 +858,40 @@ def build_flash_attn_varlen_func_module_gfx11(
         "unsafe_fp_math": True,
     }
 
-    def _launch(
-        Q,
-        K,
-        V,
-        O,
-        cu_seqlens_q,
-        cu_seqlens_k,
+    return launch_flash_attn_varlen_func
+
+
+def launch_varlen(
+    launcher,
+    Q,
+    K,
+    V,
+    O,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    batch_size,
+    max_seqlen_q,
+    stream=None,
+    lse=None,
+    cos=None,
+    sin=None,
+):
+    o_ptr = ptr_arg(O)
+    _run_compiled(
+        launcher,
+        ptr_arg(Q),
+        ptr_arg(K),
+        ptr_arg(V),
+        o_ptr,
+        o_ptr if lse is None else ptr_arg(lse),  # not read unless return_lse
+        # int32 tables: the kernel indexes them in elements
+        ptr_arg(cu_seqlens_q, fx.Int32),
+        ptr_arg(cu_seqlens_k, fx.Int32),
+        o_ptr if cos is None else ptr_arg(cos),  # not read unless rope
+        o_ptr if sin is None else ptr_arg(sin),
         batch_size,
         max_seqlen_q,
-        stream=None,
-        lse=None,
-        cos=None,
-        sin=None,
-    ):
-        if return_lse and lse is None:
-            raise ValueError(
-                "built with return_lse=True: pass lse=, fp32 [num_heads, total_q]"
-            )
-        if rope is not None and (cos is None or sin is None):
-            raise ValueError(
-                "built with rope: pass cos= and sin=, [total, head_dim / 2]"
-            )
-        o_ptr = ptr_arg(O)
-        _run_compiled(
-            launch_flash_attn_varlen_func,
-            ptr_arg(Q),
-            ptr_arg(K),
-            ptr_arg(V),
-            o_ptr,
-            o_ptr if lse is None else ptr_arg(lse),  # not read unless return_lse
-            # int32 tables: the kernel indexes them in elements
-            ptr_arg(cu_seqlens_q, fx.Int32),
-            ptr_arg(cu_seqlens_k, fx.Int32),
-            o_ptr if cos is None else ptr_arg(cos),  # not read unless rope
-            o_ptr if sin is None else ptr_arg(sin),
-            batch_size,
-            max_seqlen_q,
-            0 if lse is None else lse.shape[-1],
-            0 if cos is None else cos.stride(0),
-            fx.Stream(None) if stream is None else stream,
-        )
-
-    return _launch
+        0 if lse is None else lse.shape[-1],
+        0 if cos is None else cos.stride(0),
+        fx.Stream(None) if stream is None else stream,
+    )

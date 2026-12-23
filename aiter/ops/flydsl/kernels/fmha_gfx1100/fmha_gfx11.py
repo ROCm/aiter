@@ -28,6 +28,9 @@ from functools import lru_cache
 
 import torch
 
+from aiter.aot.flydsl import call_warm_up
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from ...fmha_kernels import (
     _FP8_DTYPES,
     _has_unsupported_internal_overlap,
@@ -39,9 +42,7 @@ from .flash_attn_func_gfx11 import (
     build_flash_attn_func_module_gfx11,
     lds_bytes,
 )
-from .flash_attn_varlen_func_gfx11 import (
-    build_flash_attn_varlen_func_module_gfx11,
-)
+from .flash_attn_varlen_func_gfx11 import launch_varlen
 
 __all__ = [
     "flash_attn_func_gfx11",
@@ -394,9 +395,10 @@ def flash_attn_func_gfx11(
 # ---------------------------------------------------------------------------
 
 
+@aot_factory("fmha_varlen_gfx11")
 @lru_cache(maxsize=64)
 def _get_varlen_kernel_gfx11(
-    device_index: int,
+    device: torch.device,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -414,7 +416,11 @@ def _get_varlen_kernel_gfx11(
     skew_v: bool = False,
     prefetch: bool = False,
 ):
-    # device_index intentionally participates in the cache key.
+    # Separate JIT launchers by device while sharing the exported object on disk.
+    from .flash_attn_varlen_func_gfx11 import (
+        build_flash_attn_varlen_func_module_gfx11,
+    )
+
     return build_flash_attn_varlen_func_module_gfx11(
         rope=rope,
         skew_v=skew_v,
@@ -569,7 +575,7 @@ def _valid_cu_seqlens(cu, device):
 def _varlen_output(out, shape, source):
     if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0:
         return out
-    return torch.empty(shape, dtype=source.dtype, device=source.device)
+    return source.new_empty(shape)
 
 
 def _gfx11_varlen_unsupported_reason(
@@ -591,7 +597,8 @@ def _gfx11_varlen_unsupported_reason(
     separate tables: the mask is bottom-right aligned, as in flash-attn."""
     if not (torch.is_tensor(q) and q.is_cuda):
         return "q must be a CUDA tensor"
-    if not (k.device == q.device and v.device == q.device):
+    device = q.device
+    if not (k.device == device and v.device == device):
         return "q / k / v must be on one device"
     if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
         return "q / k / v must be packed [total, heads, head_dim]"
@@ -607,12 +614,10 @@ def _gfx11_varlen_unsupported_reason(
         return f"head_dim {head_dim} / {k.shape[2]} (must match and be a multiple of 8)"
     if num_kv_heads < 1 or num_heads % num_kv_heads != 0:
         return f"{num_heads} heads over {num_kv_heads} K/V heads"
-    if not _valid_cu_seqlens(cu_seqlens_q, q.device):
-        return f"cu_seqlens_q must be a 1-D int32 tensor of 2+ entries on {q.device}"
-    if cu_seqlens_k is not cu_seqlens_q and not _valid_cu_seqlens(
-        cu_seqlens_k, q.device
-    ):
-        return f"cu_seqlens_k must be a 1-D int32 tensor of 2+ entries on {q.device}"
+    if not _valid_cu_seqlens(cu_seqlens_q, device):
+        return f"cu_seqlens_q must be a 1-D int32 tensor of 2+ entries on {device}"
+    if cu_seqlens_k is not cu_seqlens_q and not _valid_cu_seqlens(cu_seqlens_k, device):
+        return f"cu_seqlens_k must be a 1-D int32 tensor of 2+ entries on {device}"
     if cu_seqlens_q.numel() != cu_seqlens_k.numel():
         return "cu_seqlens_q / cu_seqlens_k lengths differ"
     try:
@@ -632,7 +637,7 @@ def _gfx11_varlen_unsupported_reason(
             "afterwards, so a smaller scale lets masked keys leak probability"
         )
     if out is not None:
-        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+        if out.shape != q.shape or out.dtype != q.dtype or out.device != device:
             return "out must have q's shape, dtype and device"
         if _has_unsupported_internal_overlap(out):
             return "out must not have internal overlap or unsupported striding"
@@ -644,6 +649,12 @@ def _gfx11_varlen_unsupported_reason(
     return None
 
 
+@call_warm_up.replayed_entry(
+    "flydsl_flash_attn_varlen_func",
+    tokens=("q",),
+    maybe_tokens=("out",),
+    variants=f"{__package__}.varlen_replay:variants",
+)
 def flash_attn_varlen_func_gfx11(
     q,
     k,
@@ -743,13 +754,14 @@ def flash_attn_varlen_func_gfx11(
         return None
     # Switching the current device costs several microseconds; a 208-token ViT
     # image takes 13. Only do it when q lives on another device.
+    device = q.device
     device_ctx = (
         nullcontext()
-        if q.device.index == torch.cuda.current_device()
-        else torch.cuda.device(q.device.index)
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device.index)
     )
     with device_ctx:
-        stream = torch.cuda.current_stream(q.device)
+        stream = torch.cuda.current_stream(device.index)
         # Inputs may have been allocated on a different stream.
         for tensor in (q, k, v, cu_seqlens_q):
             tensor.record_stream(stream)
@@ -785,12 +797,12 @@ def flash_attn_varlen_func_gfx11(
                 stacklevel=3,
             )
         lse = (
-            torch.empty(num_heads, total_q, dtype=torch.float32, device=q.device)
+            torch.empty(num_heads, total_q, dtype=torch.float32, device=device)
             if return_lse
             else None
         )
-        exe = _get_varlen_kernel_gfx11(
-            device_index=q.device.index,
+        exe = _get_varlen_kernel_gfx11.lazy(
+            device=device,
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
@@ -823,7 +835,19 @@ def flash_attn_varlen_func_gfx11(
             token_strides=(q_stride, k_stride, v_stride),
             return_lse=return_lse,
         )
-        exe(q_c, k_c, v_c, o, cu_q, cu_k, batch, max_seqlen_q, stream=stream, lse=lse)
+        launch_varlen(
+            exe,
+            q_c,
+            k_c,
+            v_c,
+            o,
+            cu_q,
+            cu_k,
+            batch,
+            max_seqlen_q,
+            stream=stream,
+            lse=lse,
+        )
         if out is not None and o is not out:
             out.copy_(o)
             o = out
@@ -846,6 +870,12 @@ _GFX1151_ROPE_TILES = {
 _ROPE_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 
 
+@call_warm_up.replayed_entry(
+    "flydsl_flash_attn_varlen_qkv_rope_fwd",
+    tokens=("qkv", "cos", "sin"),
+    maybe_tokens=("out",),
+    variants=f"{__package__}.varlen_replay:variants",
+)
 def flash_attn_varlen_qkv_rope_fwd_gfx11(
     qkv: torch.Tensor,
     num_heads: int,
@@ -866,16 +896,14 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
         return None
     if qkv.dim() == 0 or qkv.dtype not in (torch.bfloat16, torch.float16):
         return None
-    total = qkv.shape[0]
-    if qkv.dim() == 4:
-        if qkv.shape[1] != 3 or qkv.shape[2] != num_heads:
+    device = qkv.device
+    shape = qkv.shape
+    total = shape[0]
+    if len(shape) == 4:
+        if shape[1] != 3 or shape[2] != num_heads:
             return None
-        head_dim = qkv.shape[3]
-        inner_ok = (
-            qkv.stride(3) == 1
-            and qkv.stride(2) == head_dim
-            and qkv.stride(1) == num_heads * head_dim
-        )
+        head_dim = shape[3]
+        inner_ok = qkv.stride()[1:] == (num_heads * head_dim, head_dim, 1)
     elif qkv.dim() in (2, 3):
         if qkv.dim() == 3 and qkv.shape[1] != 1:
             return None
@@ -897,7 +925,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             or t.dim() != 2
             or t.shape != (total, head_dim // 2)
             or t.dtype not in _ROPE_DTYPES
-            or t.device != qkv.device
+            or t.device != device
             or t.stride(1) != 1
             or (t.stride(0) * t.element_size()) % 16 != 0
             or t.data_ptr() % 16 != 0
@@ -905,7 +933,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             return None
     if cos.dtype != sin.dtype or cos.stride(0) != sin.stride(0):
         return None
-    if not _valid_cu_seqlens(cu_seqlens, qkv.device):
+    if not _valid_cu_seqlens(cu_seqlens, device):
         return None
     try:
         max_seqlen = int(max_seqlen)
@@ -923,7 +951,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     if out is not None and (
         out.shape != (total, num_heads, head_dim)
         or out.dtype != qkv.dtype
-        or out.device != qkv.device
+        or out.device != device
         or _has_unsupported_internal_overlap(out)
         or any(_storage_overlaps(out, t) for t in (qkv, cos, sin, cu_seqlens))
     ):
@@ -949,7 +977,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     ):
         from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 
-        if get_gfx_runtime_for_device(qkv.device) == "gfx1151":
+        if get_gfx_runtime_for_device(device) == "gfx1151":
             if rope == "f16":
                 # Fit up to five query blocks per head with at most 16 waves.
                 vt_rows = 4
@@ -976,18 +1004,18 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     q, k, v = qkv.view(total, 3, num_heads, head_dim).unbind(1)
     device_ctx = (
         nullcontext()
-        if qkv.device.index == torch.cuda.current_device()
-        else torch.cuda.device(qkv.device.index)
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device.index)
     )
     with device_ctx:
-        stream = torch.cuda.current_stream(qkv.device)
+        stream = torch.cuda.current_stream(device.index)
         for tensor in (qkv, cu_seqlens, cos, sin):
             tensor.record_stream(stream)
         if out is not None:
             out.record_stream(stream)
         o = _varlen_output(out, (total, num_heads, head_dim), qkv)
-        exe = _get_varlen_kernel_gfx11(
-            device_index=qkv.device.index,
+        exe = _get_varlen_kernel_gfx11.lazy(
+            device=device,
             num_heads=num_heads,
             num_kv_heads=num_heads,
             head_dim=head_dim,
@@ -1004,7 +1032,8 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             rope=rope,
         )
         cu = cu_seqlens.contiguous()
-        exe(
+        launch_varlen(
+            exe,
             q,
             k,
             v,

@@ -315,6 +315,9 @@ def _run(signature, m) -> None:
         resolve(entry.load)(target(**kwargs), **dict(signature.state))
         return
     target(**kwargs)
+    if entry.variants:
+        for variant in resolve(entry.variants)(kwargs):
+            target(**variant)
 
 
 _REFUSED = "refused"  # the runtime refuses this M
@@ -598,7 +601,7 @@ def _replay(signature, entry) -> bool:
     named = {captured_m: _replay_point(captured_m)}
     _note_deps()
     capped = False
-    if entry.kind != "instance":
+    if entry.kind != "instance" and not entry.variants:
         from .call_signature import resolve
 
         extra_edges = resolve(entry.edges)(signature, _ARCH, _CU) if entry.edges else ()

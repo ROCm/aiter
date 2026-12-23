@@ -81,7 +81,8 @@ class Entry:
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
     every tile edge; ``edges``: ``module:fn`` of extra replay points
     (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
-    (empty: all);
+    (empty: all); ``variants``: ``module:fn`` yielding additional fake calls
+    from the captured kwargs instead of sweeping a single token dimension;
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -104,6 +105,7 @@ class Entry:
     context: str | None = None
     load: str | None = None
     probes: str | None = None
+    variants: str | None = None
 
     def parameters(self) -> tuple:
         return (
