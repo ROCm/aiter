@@ -4433,14 +4433,9 @@ def test_mha_v4_fp8_p_keeps_the_keys_after_a_strong_first_tile(
     assert error < 0.13, f"relative error {error:.3f}"
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 MXFP8 P range")
-@parametrize("causal", [False, True])
-@parametrize("every_tile", [False, True], ids=["one", "every_tile"])
-def test_mha_v4_mxfp8_keeps_the_keys_around_a_sink(causal, every_tile):
-    """A sink key takes most of the weight but has almost no V, so the keys far below it are the output.
-
-    P is scaled by the max of each 128-key tile, the sink's here: a P range that drops the keys 8 nats
-    below it gives an error of 11% or more, the recipe's own quantization 7-8%.
+def _sink_error(recipe, causal, sinks, nats):
+    """Relative output error on 2048 keys of score spread 1, where the keys `sinks` score `nats` and
+    have almost no V: they take most of the weight, so the keys far below them are the output.
     """
     torch.manual_seed(61)
     keys = 2048
@@ -4450,21 +4445,38 @@ def test_mha_v4_mxfp8_keeps_the_keys_around_a_sink(causal, every_tile):
     q += (8 - q @ axis)[..., None] * axis
     k -= (k @ axis)[..., None] * axis
     v = torch.randn_like(k)
-    sinks = torch.arange(133, keys, 128) if every_tile else torch.tensor([1029])
-    k[:, sinks] = (
-        8 * 128**0.5 / 8 * axis
-    )  # a score of 8 nats; the other keys' spread is 1
+    k[:, sinks] = nats * 128**0.5 / 8 * axis
     v[:, sinks] *= 0.01
     q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
-    formats, scale_modes = _causal_recipe_args("mxfp8")
+    formats, scale_modes = _causal_recipe_args(recipe)
     mask = {"causal": True, "causal_block": keys} if causal else {}
 
     out = mha_v4(q, k, v, *formats, **mask, **scale_modes)
     torch.cuda.synchronize()
 
     reference = _dense_reference(q.float(), k.float(), v.float(), keys)
-    error = ((out.float() - reference).norm() / reference.norm()).item()
+    return ((out.float() - reference).norm() / reference.norm()).item()
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 MXFP8 P range")
+@parametrize("causal", [False, True])
+@parametrize("sinks", [[1029], list(range(133, 2048, 128))], ids=["one", "every_tile"])
+def test_mha_v4_mxfp8_keeps_the_keys_around_a_sink(causal, sinks):
+    """P is scaled by the max of each 128-key tile, the sink's here: a P range that drops the keys
+    8 nats below it gives an error of 11% or more, the recipe's own quantization 7-8%.
+    """
+    error = _sink_error("mxfp8", causal, sinks, nats=8)
     assert error < 0.09, f"relative error {error:.3f}"
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 FP8 P range")
+@parametrize("causal", [False, True])
+@parametrize(("recipe", "bound"), [("fp8", 0.08), ("i8fp8", 0.06), ("mxfp8", 0.08)])
+def test_mha_v4_fp8_p_keeps_the_keys_after_a_first_token_sink(recipe, bound, causal):
+    """The first tile packs P with a constant, not with a scale per row: that constant decides
+    whether the keys 9 nats below a sink on the first token survive."""
+    error = _sink_error(recipe, causal, [0], nats=9)
+    assert error < bound, f"relative error {error:.3f}"
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
