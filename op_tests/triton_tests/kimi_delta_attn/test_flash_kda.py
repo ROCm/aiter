@@ -546,6 +546,65 @@ def test_segmented_agrees_with_unsegmented():
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
 
 
+def _slow_decay_inputs(T, H, seed=0, dev=device):
+    """Heads with half their channels decaying by 0.99999 to 0.999999 per token
+    and barely reached by the keys, and an initial state."""
+    torch.manual_seed(seed)
+    K = V = K_DIM
+    f32 = {"device": dev, "dtype": torch.float32}
+    slow = torch.rand(H, K, **f32) < 0.5
+    q = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    k = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    key_scale = torch.where(slow, torch.tensor(0.03, **f32), torch.tensor(1.0, **f32))
+    k = k * key_scale.to(dtype)
+    v = torch.randn(1, T, H, V, device=dev, dtype=dtype)
+    g = torch.randn(1, T, H, K, device=dev, dtype=dtype) * 0.3
+    beta = torch.randn(1, T, H, **f32)
+    A_log = torch.zeros(H, **f32)
+    # lower_bound * sigmoid(x) decays by 0.99999 per token at x = -13.1 and by
+    # 0.999999 at x = -15.4.
+    dt_bias = torch.where(
+        slow,
+        -13.1 - 2.3 * torch.rand(H, K, **f32),
+        -6.0 + 7.0 * torch.rand(H, K, **f32),
+    ).flatten()
+    h0 = torch.randn(1, H, K, V, **f32)
+    return (q, k, v, g, beta, A_log, dt_bias, K**-0.5), h0
+
+
+# Gaussian keys reach every channel, so the delta rule damps the whole state and
+# hides how the scan rounds A_seg. Here A_seg stays within 2^-9 of I on the slow
+# channels, where bf16 and fp8 both round it to I.
+@pytest.mark.parametrize(
+    "calls,chunks_per_seg", [(1, 12), (8, 2)], ids=["one_call", "chunked_prefill"]
+)
+def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
+    """One sequence in ``calls`` segmented calls threaded through
+    ``initial_state``, as a chunked prefill runs, against the fp32 token
+    recurrence."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
+    T, H = 4096, 2
+    args, h = _slow_decay_inputs(T, H)
+    kw = {"output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h)
+    outs, step = [], T // calls
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches,
+    ):
+        for lo in range(0, T, step):
+            part = [x[:, lo : lo + step] for x in args[:5]]
+            o, h = run_flash(
+                *part, *args[5:], **kw, initial_state=h, chunks_per_seg=chunks_per_seg
+            )
+            outs.append(o)
+    assert launches["k2_ab_fused_fast"] == calls
+    e_ht, e_o = rel_err(h, ht_gold), rel_err(torch.cat(outs, dim=1), o_gold)
+    assert e_ht < 1e-3, f"final state {e_ht:.2e} against the fp32 recurrence"
+    assert e_o < 1e-2, f"output {e_o:.2e} against the fp32 recurrence"
+
+
 def _patch_gluon_schedule(monkeypatch, replace):
     """Make ``_published_gluon_schedule`` return ``replace[name]`` for those names."""
     published = _flash_kda._published_gluon_schedule

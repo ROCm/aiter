@@ -25,7 +25,10 @@ def _ck_targets_flag() -> str:
     archs, and when the arch detection fails, return "" to keep the default.
     """
     try:
-        from chip_info import get_gfx, get_gfx_list
+        if __package__:
+            from .chip_info import get_gfx, get_gfx_list
+        else:  # Standalone build scripts load these modules directly.
+            from chip_info import get_gfx, get_gfx_list
 
         gfx = get_gfx()
         build_archs = get_gfx_list()

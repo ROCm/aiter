@@ -990,9 +990,9 @@ def test_gdn_prefill_front_metadata_and_placement():
     tail = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
         (2, 1 << 30), (1 << 10, 1)
     )
-    from aiter.ops.flydsl import gdn_prefill
+    from aiter.ops.flydsl.kernels.tensor_shim import span_bytes
 
-    assert gdn_prefill._span_bytes(tail) >= 2**31 > gdn_prefill._span_bytes(qkvz)
+    assert span_bytes(tail) >= 2**31 > span_bytes(qkvz)
     # flags of another rank or dtype are rejected before the launch
     for bad in (hi.view(-1, 1), hi.float()):
         with pytest.raises(ValueError, match="has_initial_state"):
