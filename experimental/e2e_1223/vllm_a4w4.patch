@@ -1,0 +1,54 @@
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -501,6 +501,11 @@
+     """With moe_backend="aiter_gluon_a8w4": batches with fewer tokens run the
+     AITER FlyDSL MoE kernel (same weights) instead of the Gluon chain."""
+ 
++    aiter_gluon_moe_a4w4: bool = False
++    """With moe_backend="aiter_gluon_a8w4": run the routed experts with MXFP4
++    activations (AITER moe_a4w4_forward) instead of MXFP8. Same weights and
++    layout; the outputs differ from a8w4, so check accuracy before serving."""
++
+     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
+     """Backend for the DSA sparse indexer top-k kernel. Available options:
+ 
+--- a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+@@ -49,9 +49,9 @@
+         super().__init__(moe_config, quant_config)
+         self.topk = moe_config.experts_per_token
+         self.flydsl = AiterFlydslMxfp4Experts(moe_config, quant_config)
+-        self.gluon_min_tokens = (
+-            get_current_vllm_config().kernel_config.aiter_gluon_moe_min_tokens
+-        )
++        kernel_config = get_current_vllm_config().kernel_config
++        self.gluon_min_tokens = kernel_config.aiter_gluon_moe_min_tokens
++        self.use_a4w4 = kernel_config.aiter_gluon_moe_a4w4
+         from aiter.ops.triton.moe import moe_op_gemm_a8w4
+ 
+         # AITER builds with moe_a8w4_forward build the omar maps on the GPU.
+@@ -212,13 +212,21 @@
+             )
+             return output
+ 
+-        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_a8w4_forward
++        if self.use_a4w4:
++            from aiter.ops.flydsl.moe_a4w4_gfx1250 import (
++                moe_a4w4_forward as moe_forward,
++            )
++        else:
++            from aiter.ops.triton.moe.moe_op_gemm_a8w4 import (
++                moe_a8w4_forward as moe_forward,
++            )
+ 
+         logger.info_once(
+-            "Kimi-K3 routed MoE: AITER Gluon a8w4 chain (moe_a8w4_forward)",
++            "Kimi-K3 routed MoE: AITER %s chain",
++            "a4w4 (moe_a4w4_forward)" if self.use_a4w4 else "Gluon a8w4",
+             scope="global",
+         )
+-        return moe_a8w4_forward(
++        return moe_forward(
+             hidden_states,
+             router_logits,
+             self.gluon_weights,
