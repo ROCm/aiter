@@ -24,8 +24,10 @@ from .gemm_a16w16_cat_x_ring import (
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
 from .gemm_a16w16_ring import gemm_a16w16_ring, ring_name_tiling
 from .kernels.gemm_a16w16_gfx950 import (
+    GEMM_A16W16_DTYPE_BF16,
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
+    validate_gemm_a16w16_candidate,
 )
 from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
 from .kernels.gemm_a16w16_small_m import (
@@ -55,7 +57,7 @@ _HGEMM_KERNEL_RE = re.compile(
     r"a(?P<dtype>bf16|fp16|f16)_w(?P=dtype)"
     r"_(?P<out_dtype>bf16|fp16|f16|fp32)_"
     r"t(?P<block_m>\d+)x(?P<block_n>\d+)x(?P<block_k>\d+)"
-    r"x(?P<stages>\d+)_ks(?P<split_k>\d+)_"
+    r"x(?P<stages>\d+)_ks(?P<split_k>\d+)(?P<split_k_workspace>ws)?_"
     r"w(?P<m_waves>\d+)x(?P<n_waves>\d+)x(?P<k_waves>\d+)_"
     r"bias(?P<has_bias>[01])_ktail(?P<has_k_tail>[01])_"
     r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?"
@@ -150,20 +152,22 @@ def flydsl_hgemm_kernel_name(
             + ("_lds" if config.get("a_lds") else "")
             + ("_pn" if config.get("persistent_n") else "")
         )
+    # No marker means the atomic split-K reduction used by older tuned names.
+    workspace = "ws" if config.get("use_split_k_workspace") else ""
     name = (
         f"flydsl_hgemm_a{dtype_name}_w{dtype_name}_{out_dtype_name}_"
         f"t{config['block_m']}x{config['block_n']}x{config['block_k']}"
-        f"x{config['stages']}_ks{config['split_k']}_"
+        f"x{config['stages']}_ks{config['split_k']}{workspace}_"
         f"w{config['m_waves']}x{config['n_waves']}x{config['k_waves']}_"
         f"bias{int(has_bias)}_ktail0_gm{config['group_m']}{stagger_suffix}{memory_suffix}"
         f"{small_m_suffix}_p{policy}_"
         f"{gfx}"
     )
     if (
-        policy
+        workspace
+        or policy
         in ("bs", RING_POLICY, RING_SPLITK_POLICY, *SMALL_M_POLICIES, *TDM_POLICIES)
-        and get_flydsl_hgemm_kernel_params(name) is None
-    ):
+    ) and get_flydsl_hgemm_kernel_params(name) is None:
         raise ValueError("unsupported FlyDSL kernel configuration")
     return name
 
@@ -181,6 +185,17 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         return None
     policy = match.group("policy")
     policy = _REMOVED_TDM_POLICIES.get(policy, policy)
+    split_k = int(match.group("split_k"))
+    has_bias = match.group("has_bias") == "1"
+    use_split_k_workspace = match.group("split_k_workspace") is not None
+    if use_split_k_workspace and (
+        match.group("target_gfx") != "gfx950"
+        or policy not in ("ft", "ht", "hti")
+        or split_k <= 1
+        or out_dtype != "bf16"
+        or has_bias
+    ):
+        return None
     k_stagger = int(match.group("k_stagger") or 0)
     b_non_temporal = match.group("b_non_temporal") is not None
     small_m = policy in SMALL_M_POLICIES
@@ -214,7 +229,7 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "block_n": int(match.group("block_n")),
         "block_k": int(match.group("block_k")),
         "stages": int(match.group("stages")),
-        "split_k": int(match.group("split_k")),
+        "split_k": split_k,
         "m_waves": int(match.group("m_waves")),
         "n_waves": int(match.group("n_waves")),
         "k_waves": int(match.group("k_waves")),
@@ -223,7 +238,8 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "b_non_temporal": b_non_temporal,
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "policy": policy,
-        "has_bias": match.group("has_bias") == "1",
+        "use_split_k_workspace": use_split_k_workspace,
+        "has_bias": has_bias,
         "dtype": dtype,
         "out_dtype": out_dtype,
         "target_gfx": match.group("target_gfx"),
@@ -337,6 +353,19 @@ def flydsl_hgemm_policy_runs_on(policy: str, gfx: str) -> bool:
     return gfx in ("gfx950", "gfx1250", "gfx1250-strict")
 
 
+def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int):
+    """Check a parsed workspace name against the actual GEMM shape."""
+    config = {
+        key: value
+        for key, value in params.items()
+        if key not in ("dtype", "out_dtype", "policy", "target_gfx")
+    }
+    config.update(
+        in_dtype_id=GEMM_A16W16_DTYPE_BF16, out_dtype_id=GEMM_A16W16_DTYPE_BF16
+    )
+    return validate_gemm_a16w16_candidate(m, n, k, config) is not None
+
+
 def flydsl_hgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -360,8 +389,12 @@ def flydsl_hgemm(
     waves_per_eu: int | None = None,
     a_lds: bool = False,
     persistent_n: bool = False,
+    split_k_workspace: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
+
+    ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
+    instead of atomics (gfx950 only).
 
     On gfx950 ft/ht/hti, ``k_stagger`` rotates each workgroup's K traversal
     by ``(block_idx.x * k_stagger) % partition_k_tiles`` tiles, within its
@@ -421,6 +454,8 @@ def flydsl_hgemm(
         raise ValueError(f"`stream` must be on {a.device}, got {launch_stream.device}")
 
     gfx = get_gfx_runtime()
+    if split_k_workspace and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
+        raise ValueError("FlyDSL split-K workspace requires gfx950 ft/ht/hti policy")
     if bpreshuffle and (
         gfx != "gfx950"
         or policy not in ("ft", "sk", RING_POLICY, RING_SPLITK_POLICY)
@@ -688,6 +723,7 @@ def flydsl_hgemm(
         "b_non_temporal": b_non_temporal,
         "bpreshuffle": bpreshuffle,
         "use_half_tile_interleaved": policy in ("ht", "hti"),
+        "use_split_k_workspace": split_k_workspace,
     }
     return gemm_a16w16(
         a,
@@ -829,6 +865,24 @@ def _check_preshuffle_split_capacity(
         )
 
 
+def _preshuffle_row_block(
+    n: int, k: int, a_bytes: int, out_bytes: int, tile_m: int
+) -> int:
+    """Rows one preshuffle launch takes: at most PRESHUFFLE_M_MAX, and few
+    enough that A and C stay below the 4 GiB flat-buffer limit over every row
+    the launch's M tiles cover, not only the rows it owns.
+
+    The kernel drops the rows its last M tile computes past M at the buffer
+    descriptor, but their 32-bit byte offsets wrap past 4 GiB and land inside
+    the buffer: a tail row would overwrite the first rows of C. The byte limit
+    is therefore applied in whole M tiles. A block of PRESHUFFLE_M_MAX rows
+    stays within it, as the tile-aligned limit is then above it.
+    """
+    limit = PRESHUFFLE_FLAT_BUFFER_LIMIT_BYTES - 1
+    rows = min(limit // max(1, n * out_bytes), limit // max(1, k * a_bytes))
+    return min(PRESHUFFLE_M_MAX, rows // tile_m * tile_m)
+
+
 def flydsl_preshuffle_gemm_a8(
     XQ: Tensor,
     WQ: Tensor,
@@ -844,8 +898,78 @@ def flydsl_preshuffle_gemm_a8(
     lds_stage: int = 2,
     enable_scheduler: bool = True,
     split_k: int = 1,
+    xtile_prefetch: int = 0,
+    xtile_tail: int = 0,
 ) -> Tensor:
-    """Compile and run FlyDSL preshuffle GEMM, optionally with fp32 split-K."""
+    """Compile and run FlyDSL preshuffle GEMM, optionally with fp32 split-K.
+
+    An M past PRESHUFFLE_M_MAX, or an A or C past the 4 GiB flat-buffer limit,
+    runs as consecutive launches over row blocks: rows are independent, so a
+    block is the same GEMM on fewer tokens. Such a call drops split-K, whose
+    fp32 workspace is sized for decode M.
+    """
+    m, k = XQ.shape[0], XQ.shape[-1]
+    n = WQ.shape[0]
+    block = _preshuffle_row_block(n, k, XQ.element_size(), Out.element_size(), tile_m)
+    tile = (tile_m, tile_n, tile_k, use_async_copy, waves_per_eu, xcd_swizzle)
+    if m <= block or block < 1:
+        _flydsl_preshuffle_gemm_a8_block(
+            XQ,
+            WQ,
+            x_scale,
+            w_scale,
+            Out,
+            *tile,
+            lds_stage=lds_stage,
+            enable_scheduler=enable_scheduler,
+            split_k=split_k,
+            xtile_prefetch=xtile_prefetch,
+            xtile_tail=xtile_tail,
+        )
+        return Out
+    x_scales = x_scale.reshape(-1)
+    if x_scales.numel() != m:
+        raise ValueError(
+            f"[FlyDSL] per-token x_scale must have M={m} elements, got "
+            f"{tuple(x_scale.shape)}"
+        )
+    for s in range(0, m, block):
+        e = min(m, s + block)
+        _flydsl_preshuffle_gemm_a8_block(
+            XQ[s:e],
+            WQ,
+            x_scales[s:e],
+            w_scale,
+            Out[s:e],
+            *tile,
+            lds_stage=lds_stage,
+            enable_scheduler=enable_scheduler,
+            split_k=1,
+            xtile_prefetch=xtile_prefetch,
+            xtile_tail=xtile_tail,
+        )
+    return Out
+
+
+def _flydsl_preshuffle_gemm_a8_block(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    use_async_copy: int = 0,
+    waves_per_eu: int = 0,
+    xcd_swizzle: int = 0,
+    lds_stage: int = 2,
+    enable_scheduler: bool = True,
+    split_k: int = 1,
+    xtile_prefetch: int = 0,
+    xtile_tail: int = 0,
+) -> Tensor:
+    """One preshuffle launch: M within PRESHUFFLE_M_MAX."""
     from aiter.utility import dtypes
 
     m, k = XQ.shape[0], XQ.shape[-1]
@@ -919,6 +1043,10 @@ def flydsl_preshuffle_gemm_a8(
         "lds_stage": int(lds_stage),
         "split_k": int(split_k),
     }
+    if xtile_prefetch:
+        # Only in the key when set, so every other launcher keeps its AOT key.
+        compile_kwargs["xtile_prefetch"] = int(xtile_prefetch)
+        compile_kwargs["xtile_tail"] = int(xtile_tail)
 
     def _as_i8(t):
         return t.view(torch.int8) if "float8" in str(t.dtype) else t
