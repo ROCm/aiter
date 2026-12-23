@@ -1594,6 +1594,7 @@ def pa_decode(
             )
         # Payloads that are not contiguous arrays are fields of one pool.
         strided_kv = not (key_cache.is_contiguous() and value_cache.is_contiguous())
+        # Block and KV-head strides of the HND planes; size-1 axes are masked.
         if strided_kv and not (
             _nhd_strides(key_cache)[:2]
             == _nhd_strides(value_cache)[:2]

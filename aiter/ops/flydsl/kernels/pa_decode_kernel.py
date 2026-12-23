@@ -1088,7 +1088,7 @@ def gfx1250_tile_traits(
         quant_dtype=quant_dtype,
         store_output=store_output,
         plan_free=plan_free,
-        strided_kv=strided_kv,
+        strided_kv=strided_kv and nvfp4,
         fuse_tasks=fuse_tasks,
         wave_partials=wave_partials,
         wave_pairs=wave_pairs,
