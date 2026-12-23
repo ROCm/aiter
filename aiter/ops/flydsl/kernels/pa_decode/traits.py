@@ -534,7 +534,7 @@ class PaDecodeSchedule:
             ):
                 # Page-1 MTP whose tasks leave half the CUs idle: each CTA takes
                 # one full M-tile, which halves its QK, softmax, PV and store
-                # work, and both read the task's K/V (8K B4 MTP4: 1.15-1.18x).
+                # work, and both read the task's K/V (8K B4 MTP4: 1.11-1.13x).
                 # The splits must fit the CUs: 264 split CTAs ran at 0.76-0.80x.
                 # So did 8 KV heads, whose grid keeps the plan's empty slots; 2
                 # and 4 heads gain 1.13-1.21x with them.

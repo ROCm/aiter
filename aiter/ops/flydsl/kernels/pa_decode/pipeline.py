@@ -1387,7 +1387,7 @@ class PaDecodePipeline:
             # This tile's id lookups are done, and QK's wait for K retired the
             # next tile's ids: stage them. The scheduler would hoist the store
             # above QK, where its wait holds the first MFMA until all of K has
-            # landed. (Whole-row plans ran this QK at the end of the last tile.)
+            # landed. (Whole-row plans ran this QK at the end of the previous one.)
             fx.rocdl.sched_barrier(0)
             self.kv.store_page1_ids(v_page_cur)
         v_after_qk = self.traits.DECODE_LAST_V_AFTER_QK and not has_next
@@ -1701,7 +1701,7 @@ class PaDecodePipeline:
         Behind all of PV the stores wait for head chunks that finished long before,
         and the tasks of an even grid send them in one burst. So each pair of chunks
         reads its V, runs PV and is stored before the next pair's reads; the fences
-        keep that order. Reading all of V first instead ran at 0.99x.
+        keep that order. Reading all of V first instead ran at 0.995x.
         """
         t = self.traits
         slot = self.epilogue.partial_slot_buffer()

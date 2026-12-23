@@ -2049,6 +2049,7 @@ def pa_decode(
             output_5d = output.reshape(
                 num_seqs, query_length, num_kv_heads, query_group_size, head_dim
             )
+            paired_stats = compiled.get("paired_row_state", False)
             launch_pa_decode_ps_reduce(
                 output_5d,
                 psum,
@@ -2060,7 +2061,9 @@ def pa_decode(
                 output_5d.stride(2),
                 output_5d.stride(3),
                 pmax.stride(0),
-                pmax.stride(1),
+                # Paired statistics split a slot's rows by this stride, and torch
+                # leaves the stride of a plan's only slot to the caller.
+                total_rows if paired_stats else pmax.stride(1),
                 pout.stride(0),
                 pout.stride(1),
                 pout.stride(2),
@@ -2071,7 +2074,7 @@ def pa_decode(
                 stream=s,
                 reduce_info=work_plan.reduce_info,
                 split_dims=block_size == 1 and arch == "gfx950",
-                paired_stats=compiled.get("paired_row_state", False),
+                paired_stats=paired_stats,
                 **reduce_mx,
             )
         if quant_after_output:

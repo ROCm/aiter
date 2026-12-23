@@ -4174,6 +4174,8 @@ def test_pa_decode_unowned_kv_rows(
         # that the query rows fill by half.
         pytest.param(3, 20, 4, 33, 0, 2, False, (1, 1), id="q3-busy"),
         pytest.param(3, 30, 32, 33, 257, 2, False, (1, 1), id="q3-busy-window"),
+        # 520 one-tile tasks: a window with one V buffer.
+        pytest.param(1, 260, 4, 33, 1, 2, False, (1, 1), id="q1-window-one-buffer"),
     ],
 )
 @pytest.mark.parametrize("wide", [False, True], ids=["i32", "i64"])
@@ -4402,28 +4404,35 @@ def test_pa_decode_page1_token_pool(
 @pytest.mark.parametrize("scale_mode", ["per-tensor", "per-token"])
 @pytest.mark.parametrize("query_length", [1, 4], ids=["q1", "q4"])
 @pytest.mark.parametrize(
-    "lengths, bound, max_partitions, budget, window, whole",
+    "lengths, bound, max_partitions, budget, window, whole, rounds",
     [
         # 118 tasks against the 80 the bound allows, then one task too many.
-        pytest.param([30208], 20480, 256, 256, 0, [0], id="b1"),
-        pytest.param([20481], 20480, 256, 256, 0, [0], id="b1-one-token"),
+        pytest.param([30208], 20480, 256, 256, 0, [0], 2, id="b1"),
+        pytest.param([20481], 20480, 256, 256, 0, [0], 2, id="b1-one-token"),
         # The first sequence passes the bound. With a bound of at most 64 partitions
         # the reducer truncates it, so only the others are compared. Their tasks
         # sit behind the extra ones.
-        pytest.param([16384, 8000], 8192, 256, 256, 0, [1], id="b2-neighbour"),
+        pytest.param([16384, 8000], 8192, 256, 256, 0, [1], 2, id="b2-neighbour"),
         # Plans with fewer slots than the CUs, and with an uneven slot count.
-        pytest.param([15000, 8000], 8192, 64, 256, 0, [1], id="b2-64-partitions"),
-        pytest.param([16384, 8000], 8192, 256, 100, 0, [1], id="b2-100-slots"),
+        pytest.param([15000, 8000], 8192, 64, 256, 0, [1], 2, id="b2-64-partitions"),
+        pytest.param([16384, 8000], 8192, 256, 100, 0, [1], 2, id="b2-100-slots"),
         pytest.param(
-            [8193, 8000, 8192, 8192], 8192, 256, 256, 0, [1, 2, 3], id="b4-neighbours"
+            [8193, 8000, 8192, 8192],
+            8192,
+            256,
+            256,
+            0,
+            [1, 2, 3],
+            2,
+            id="b4-neighbours",
         ),
         # 134 tasks on 32 slots: up to four later rounds a slot, the second
         # sequence only in the last two. Four dim splits at q1.
-        pytest.param([30208, 4000], 4096, 256, 256, 0, [1], id="b2-five-rounds"),
+        pytest.param([30208, 4000], 4096, 256, 256, 0, [1], 5, id="b2-five-rounds"),
         # Windows wider than the bound: 41 tasks on 16 slots, 97 on 80. The
         # second compares a windowed sequence, whose last tasks run later.
-        pytest.param([30208, 2000], 2048, 256, 256, 8193, [1], id="b2-window"),
-        pytest.param([30208], 20480, 256, 256, 24577, [0], id="b1-window"),
+        pytest.param([30208, 2000], 2048, 256, 256, 8193, [1], 3, id="b2-window"),
+        pytest.param([30208], 20480, 256, 256, 24577, [0], 2, id="b1-window"),
     ],
 )
 def test_pa_decode_page1_past_bound(
@@ -4433,9 +4442,11 @@ def test_pa_decode_page1_past_bound(
     budget,
     window,
     whole,
+    rounds,
     query_length,
     scale_mode,
     device,
+    monkeypatch,
 ):
     """Split page-1 grids run every planned task, also past ``max_context_length``.
 
@@ -4443,11 +4454,30 @@ def test_pa_decode_page1_past_bound(
     bound owns more tasks than the bound suggests. The scratch starts as NaN:
     a task that no CTA runs shows in the output. ``whole`` lists the sequences
     whose rows must be as close to the fp32 reference as with a bound that covers
-    every length.
+    every length. ``rounds`` times the launched slots cover the plan's tasks.
     """
     if get_gfx_runtime() != "gfx950":
         pytest.skip("page-1 pa_decode is gfx950 only")
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    compile_tile, run_compiled, tiles, grids = (
+        pa.compile_pa_decode_tile,
+        pa._run_compiled,
+        set(),
+        [],
+    )
+
+    def spy_tile(**kwargs):
+        compiled = compile_tile(**kwargs)
+        tiles.add(compiled["launch"])
+        return compiled
+
+    def spy_launch(launch, *args, **kwargs):
+        if launch in tiles:
+            grids.append(args[-2])  # The launch's last two arguments: slots, stream.
+        return run_compiled(launch, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "compile_pa_decode_tile", spy_tile)
+    monkeypatch.setattr(pa, "_run_compiled", spy_launch)
     torch.manual_seed(3)
     batch, group, dim, nan = len(lengths), 8, 256, float("nan")
     width = max(lengths)
@@ -4507,9 +4537,12 @@ def test_pa_decode_page1_past_bound(
 
     twin = decode(width)
     logical = [pool.float() * scale for pool, scale in zip(pools, scales)]
-    reference = _reference(query, *logical, table, context, query_length, 0, None)
+    reference = _reference(query, *logical, table, context, query_length, window, None)
     reference = reference.view(batch, -1)[whole]
     _check_err_ok(decode(bound), twin, reference)
+    if torch.cuda.get_device_properties(device).multi_processor_count >= 256:
+        tasks = (plan.work_info[:, 2] > plan.work_info[:, 1]).sum().item()
+        assert -(-tasks // grids[-1]) == rounds
 
     # Captured within the bound, replayed past it on a plan refreshed in place.
     context.clamp_(max=bound)
@@ -4986,6 +5019,66 @@ def test_pa_decode_page1_row_state(
     reference = _reference(query, *logical, blocks, context, query_length, 0, None)
     assert reference.abs().max() > 0
     _check_err_ok(output, twin, reference)
+
+
+@pytest.mark.parametrize("query_length", [1, 4])
+def test_pa_decode_page1_one_slot_scratch(query_length, device):
+    """A one-slot plan takes contiguous scratch whose size-1 axes have any stride.
+
+    The scratch lies in a buffer of NaN, so a statistic read outside it shows.
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("page-1 pa_decode is gfx950 only")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    torch.manual_seed(5)
+    tokens, rows, dim, nan = 700, 8 * query_length, 256, float("nan")
+    query = torch.empty(
+        (query_length, 8, dim), dtype=torch.bfloat16, device=device
+    ).uniform_(-2, 2)
+    pools = [
+        torch.empty((tokens, 1, 1, dim), device=device)
+        .uniform_(-0.5, 0.5)
+        .to(dtypes.fp8)
+        for _ in range(2)
+    ]
+    table = torch.randperm(tokens, device=device).int().view(1, tokens)
+    context = torch.tensor([tokens], dtype=torch.int32, device=device)
+    plan = pa.plan_pa_decode(context, 1, query_length=query_length, workgroup_budget=1)
+    assert plan.capacity == 1
+
+    def decode(permuted):
+        stats = [torch.full((4 * rows,), nan, device=device)[:rows] for _ in range(2)]
+        stats = [
+            (
+                stat.view(rows, 1, 1).permute(2, 1, 0)
+                if permuted
+                else stat.view(1, 1, rows)
+            )
+            for stat in stats
+        ]
+        output = torch.full_like(query, nan)
+        pa.pa_decode(
+            output,
+            query,
+            *pools,
+            context,
+            table,
+            dim**-0.5,
+            query_length,
+            key_scale=1.0,
+            value_scale=1.0,
+            exp_sums=stats[0],
+            max_logits=stats[1],
+            # Sinks go through the reducer, which reads the statistics.
+            sinks=torch.zeros(8, device=device),
+            work_plan=plan,
+        )
+        return output
+
+    logical = [pool.float() for pool in pools]
+    sinks = torch.zeros(8, device=device)
+    reference = _reference(query, *logical, table, context, query_length, 0, sinks)
+    _check_err_ok(decode(permuted=True), decode(permuted=False), reference)
 
 
 def test_pa_decode_nhd_partial_tile_zero_logits(device):
