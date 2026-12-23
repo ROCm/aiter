@@ -29,6 +29,7 @@ IMPL = "impl"  # impl__<name>__<config>: a whole-graph implementation
 GROUPED_GEMM = "grouped_gemm"  # grouped_gemm{1,2}_...
 NULL = "null"  # the literal "Null" some 1-stage rows carry in kernelName2
 
+# The families `parse` knows; a segment's `prefixes` names those whose rows it runs.
 FAMILIES = (
     ASM,
     CK2STAGES,
@@ -44,11 +45,14 @@ FAMILIES = (
 
 
 class KernelNameError(ValueError):
-    pass
+    """A kernel name of no known family, or malformed for its family."""
 
 
 @dataclass(frozen=True)
 class KernelName:
+    """A tuned row's kernel name, parsed (`parse`): its family, its stage and the
+    fields its family's pattern names. `format()` gives the name back."""
+
     family: str
     stage: int | None  # 1 or 2 for one GEMM stage; None for 1-stage and whole graph
     fields: FrozenMap

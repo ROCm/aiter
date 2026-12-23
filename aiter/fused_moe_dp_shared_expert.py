@@ -3,6 +3,7 @@
 
 import functools
 import os
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -164,6 +165,24 @@ def fused_moe_dp_share_expert(
     q_dtype_a = w1.dtype if w1.dtype != torch.uint32 else dtypes.fp8
     q_dtype_a = dtypes.fp4x2 if quant_type == QuantType.per_1x32 else q_dtype_a
 
+    if moe_buf is None:
+        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below: this path never reads `metadata`.
+        return moe_buf
+
+    if w2.dtype != w1.dtype:
+        # Same w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+        # fused_moe_2stages (see #9818), for every quant type including
+        # per_1x32 (its C++ dispatch has an unguarded fp8-XQ fall-through).
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
     metadata = get_2stage_cfgs(
         get_padded_M(M),  # consider token_num > 1024 as prefill
         model_dim,
@@ -180,12 +199,7 @@ def fused_moe_dp_share_expert(
     )
 
     block_size_M = metadata.block_m if block_size_M is None else block_size_M
-
-    if moe_buf is None:
-        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
     moe_buf_dp = moe_buf[start:end]
-    if M == 0:
-        return moe_buf
     fused_moe_2stages(
         hidden_states_dp,
         w1,
@@ -447,8 +461,22 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
-            f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
+        # No shell: the command has no shell features, and the list form keeps
+        # the required security scan's B605 (start_process_with_a_shell) gate
+        # green for every PR that touches this file.
+        subprocess.run(
+            [
+                PY,
+                f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py",
+                "-i",
+                untune_file,
+                "-o",
+                tune_file,
+                "-o2",
+                profile_file,
+                "--last",
+            ],
+            check=False,
         )
 
     def FinalFunc():
@@ -585,6 +613,16 @@ def fused_moe_2stages(
     dtype = moe_out.dtype
     device = hidden_states.device
 
+    if w2.dtype != w1.dtype:
+        # Same w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+        # fused_moe_2stages (see #9818), for every quant type including
+        # per_1x32 (its C++ dispatch has an unguarded fp8-XQ fall-through).
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
     metadata = get_2stage_cfgs(
         get_padded_M(token_num),  # consider token_num > 1024 as prefill
         model_dim,

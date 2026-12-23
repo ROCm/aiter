@@ -9,6 +9,7 @@ import re
 
 import torch
 
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled as _dispatch_compiled,
 )
@@ -123,8 +124,12 @@ def resolve_flydsl_stage2_mode(
     *,
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> str:
-    """Resolve runtime reduce overrides shared by sorting and stage 2."""
+    """Resolve runtime reduce overrides shared by sorting and stage 2.
+
+    `requires_reduce`: `requires_flydsl_stage2_reduce` of the call, if already known
+    (`token_num` is then not read)."""
     if force_reduce is None:
         force_reduce = os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1"
     if stage2_fp8 is None:
@@ -135,7 +140,11 @@ def resolve_flydsl_stage2_mode(
     if (
         mode != "reduce"
         and not return_per_slot
-        and requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+        and (
+            requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+            if requires_reduce is None
+            else requires_reduce
+        )
     ):
         return "reduce"
     return mode
@@ -146,7 +155,7 @@ def requires_flydsl_stage2_global_a(a: torch.Tensor) -> bool:
     return a.numel() * a.element_size() >= (1 << 32)
 
 
-def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
+def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int, warn: bool = True) -> int:
     """Return a ``tile_k`` that divides ``inter_dim``, preferring the caller value.
 
     For non-256-aligned ``inter_dim`` (e.g. DSV4 ``inter=640``) the stage2 K axis
@@ -155,6 +164,7 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
     default but logs a one-time warning, because it means ``tile_k=256`` is NOT
     tunable for such shapes: a tuned config that names a 256 kernel here actually
     runs 128. Tuners should not offer 256 candidates for non-256 ``inter_dim``.
+    Dispatch passes ``warn=False``: it only predicts the tile, and the launch warns.
     """
     inter_dim = int(inter_dim)
     tile_k = int(tile_k)
@@ -162,7 +172,8 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
         return tile_k
     auto = pick_flydsl_stage2_tile_k(inter_dim)
     if inter_dim % auto == 0:
-        _warn_tile_override("tile_k", inter_dim, tile_k, auto)
+        if warn:
+            _warn_tile_override("tile_k", inter_dim, tile_k, auto)
         return auto
     return tile_k
 
@@ -962,6 +973,7 @@ def compile_flydsl_moe_stage1(
     enable_bias: bool = False,
     a_scale_one: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
@@ -993,6 +1005,7 @@ def compile_flydsl_moe_stage1(
             act=act,
             b_cache_mod=b_nt,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
             w_layout="standard",
@@ -1029,6 +1042,7 @@ def compile_flydsl_moe_stage1(
             enable_bias=enable_bias,
             a_scale_one=a_scale_one,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
         )
@@ -1060,6 +1074,7 @@ def compile_flydsl_moe_stage2(
     model_dim_pad: int = 0,
     inter_dim_pad: int = 0,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
@@ -1081,6 +1096,7 @@ def compile_flydsl_moe_stage2(
             TILE_N=tile_n,
             TILE_K=tile_k,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             b_cache_mod=b_nt,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
@@ -1112,13 +1128,13 @@ def compile_flydsl_moe_stage2(
             use_async_copy=use_async_copy,
             use_global_a=use_global_a,
             cu_num_mul=cu_num_mul,
-            # API parity (reviewer #3): forward `b_nt` and `xcd_swizzle`
-            # from the kernel-name parser. They are accepted as ignored
-            # kwargs on the fp4xfp4 path so callers parsing the
-            # `_bnt{N}` / `_xcd{N}` registry suffixes don't need
-            # per-dtype special cases.
+            # Forward `b_nt` and `xcd_swizzle` from the kernel-name parser
+            # so callers parsing the `_bnt{N}` / `_xcd{N}` registry suffixes
+            # don't need per-dtype special cases. This builder ignores
+            # `b_nt`; `xcd_swizzle` selects the XCD workgroup remap.
             b_nt=b_nt,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
@@ -1676,13 +1692,13 @@ def _get_compiled_silu_fused(
     """Compile and cache the fused gate activation + quant + scale-sort kernel."""
     from aiter.ops.flydsl.kernels.silu_and_mul_fq import build_silu_and_mul_fq_module
 
-    return build_silu_and_mul_fq_module(
-        inter_dim,
-        topk,
-        quant_mode,
-        gui_layout,
-        act=act,
-        enable_bias=enable_bias,
+    return build_silu_and_mul_fq_module.lazy(
+        int(inter_dim),
+        int(topk),
+        str(quant_mode),
+        bool(gui_layout),
+        act=str(act),
+        enable_bias=bool(enable_bias),
     )
 
 
@@ -1691,7 +1707,7 @@ def _get_compiled_swiglu(inter_dim: int):
     """Compile and cache the fused swiglu_and_mul kernel (interleaved input)."""
     from aiter.ops.flydsl.kernels.swiglu_and_mul import build_swiglu_and_mul_module
 
-    return build_swiglu_and_mul_module(inter_dim)
+    return build_swiglu_and_mul_module.lazy(int(inter_dim))
 
 
 def flydsl_swiglu_and_mul_interleaved(
@@ -2167,6 +2183,7 @@ def _flydsl_moe_stage1_impl(
             _grid_y,
         )
 
+    num_xcds = get_num_xcds(device_index=a.device.index)
     compile_kwargs = {
         "model_dim": model_dim,
         "inter_dim": inter_dim,
@@ -2191,6 +2208,7 @@ def _flydsl_moe_stage1_impl(
         "enable_bias": kernel_bias is not None,
         "a_scale_one": a_scale_one,
         "xcd_swizzle": xcd_swizzle,
+        "num_xcds": num_xcds,
         "k_wave": k_wave,
     }
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
@@ -2489,6 +2507,9 @@ def _flydsl_moe_stage2_impl(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2601,6 +2622,8 @@ def _flydsl_moe_stage2_impl(
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
 
+    if stage2_fp8 is None:
+        stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
     mode = resolve_flydsl_stage2_mode(
         mode,
         token_num,
@@ -2608,6 +2631,9 @@ def _flydsl_moe_stage2_impl(
         2,
         b_dtype,
         return_per_slot,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
     accumulate = mode != "reduce" and not return_per_slot
@@ -2680,10 +2706,7 @@ def _flydsl_moe_stage2_impl(
 
     target = out
     _s2_fp8_inter = (
-        (not accumulate)
-        and (not return_per_slot)
-        and use_mx_gemm
-        and os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
+        (not accumulate) and (not return_per_slot) and use_mx_gemm and stage2_fp8
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
@@ -2747,7 +2770,9 @@ def _flydsl_moe_stage2_impl(
             m_blocks,
         )
 
+    num_xcds = get_num_xcds(device_index=inter_states.device.index)
     exe = _compile_kernel(
+        num_xcds=num_xcds,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,
@@ -2835,6 +2860,9 @@ def flydsl_moe_stage2(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2861,6 +2889,11 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
+
+    force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
+        takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
+        here. A caller whose sort zeroed `out` (or not) by an earlier reading passes
+        that reading, so that the mode here agrees with it.
     """
     return _flydsl_moe_stage2_impl(
         inter_states=inter_states,
@@ -2899,6 +2932,9 @@ def flydsl_moe_stage2(
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 

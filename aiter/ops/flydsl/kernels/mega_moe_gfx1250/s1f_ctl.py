@@ -151,15 +151,19 @@ def _s1f_gemm_opts(config, tile_m: int) -> dict:
     return opts
 
 
+def s1f_prefill_min_recv(config) -> int:
+    env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
+    shape = (int(config.world_size), int(config.topk), int(config.hidden_dim))
+    return int(env) if env else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get(shape, 0)
+
+
 def s1f_prefill_tile(config, recv_bound: int) -> int:
     """GEMM1 tile_m the stage-1 kernel runs for this recv bound instead of the
     CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off).
     Never widens a shape whose packed A does not fit."""
     if not read_s1f_mode() or not _s1f_packed_a_ok(config):
         return 0
-    env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
-    shape = (int(config.world_size), int(config.topk), int(config.hidden_dim))
-    lo = int(env) if env else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get(shape, 0)
+    lo = s1f_prefill_min_recv(config)
     return 256 if lo > 0 and int(recv_bound) >= lo else 0
 
 
@@ -187,6 +191,16 @@ def read_s1f_mode() -> bool:
     if mode not in ("0", "1"):
         raise ValueError(f"AITER_MEGA_S1F must be 0 or 1, got {mode!r}")
     return mode == "1"
+
+
+def gemm1_requant_disabled() -> bool:
+    """``AITER_FLYDSL_DISABLE_GEMM1_REQUANT``: the stage-1 kernel needs that epilogue."""
+    return os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT", "0") not in (
+        "",
+        "0",
+        "false",
+        "False",
+    )
 
 
 def _s1f_cu_num() -> int:
@@ -376,8 +390,6 @@ class _Stage1Fusion:
 
     def tile_reasons(self, align_m: int) -> list:
         """Why a step aligned to ``align_m`` cannot run the stage-1 kernel."""
-        from .s1f_stage1 import s1f_flag_m
-
         reasons = []
         if int(align_m) not in _S1F_VARIANTS:
             reasons.append(f"step tile_m {align_m} not in {sorted(_S1F_VARIANTS)}")
@@ -386,10 +398,9 @@ class _Stage1Fusion:
                 f"stage-1 tile {align_m} does not fit model_dim "
                 f"{self.d.config.hidden_dim} on {self.cu} CUs"
             )
-        elif int(align_m) > s1f_flag_m(align_m) and self.d.config.world_size > 8:
-            # An m-tile of several flag tiles keeps its flags in one lane per
-            # flag tile, up to two b128s (8 sources); tile_info's 16-bit mask
-            # (npes > 8) is not joined across flag tiles.
+        elif int(align_m) > 128 and self.d.config.world_size > 8:
+            # tile_info of more than 8 sources keeps a tile's rows in 8 bits,
+            # which holds an m-tile of two flag tiles (128 rows) and no more.
             reasons.append(
                 f"step tile_m {align_m} with {self.d.config.world_size} ranks > 8"
             )
@@ -446,12 +457,7 @@ class _Stage1Fusion:
         act = self.d.config.recipe.compute.activation
         if act not in (ActivationType.Silu, ActivationType.Swiglu):
             reasons.append(f"activation {act} is not supported")
-        if os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT", "0") not in (
-            "",
-            "0",
-            "false",
-            "False",
-        ):
+        if gemm1_requant_disabled():
             reasons.append("needs the fused GEMM1 requant epilogue")
         self.other_ok = not reasons
         reasons += self.step_reasons(self.d._step)
@@ -618,12 +624,83 @@ class _Stage1Fusion:
             ).view(torch.int32)
         return self._packed_sc
 
+    def _variants(self):
+        # The same ordered policy for startup and the first collective.
+        return sorted(
+            {self._variant(n) for n in range(self.d.config.max_tokens_per_rank + 1)}
+        )
+
+    def preload(self):
+        """Compile each reachable launch locally, without touching peer memory.
+
+        The first eager collective still runs on every rank. Keeping it separate
+        prevents a local compilation failure from changing the barrier order.
+        """
+        from ..tensor_shim import _compile_only
+
+        act = self.d.config.recipe.compute.activation
+        if (
+            not self.enabled
+            or not self.launch_keys
+            or gemm1_requant_disabled()
+            or act not in (ActivationType.Silu, ActivationType.Swiglu)
+        ):
+            return
+        # The launcher only takes the iterators of its layout-dynamic tensors.
+        # Use the actual scale view and small buffers of matching rank and dtype.
+        data = torch.empty((2, 2, 16), device=self.ctl.device, dtype=torch.uint8)
+        scales = self.d.recv_scales.view(torch.int32)
+        args = (
+            data,
+            ptr_arg(self.d.recv_x),
+            ptr_arg(data),
+            scales,
+            data.view(torch.int32).flatten(),
+            data,
+            ptr_arg(self.ctl),
+            self.d.res.arena.handle,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            self.ctl.data_ptr(),
+            1,
+            0,
+            7.0,
+            fx.Stream(torch.cuda.current_stream()),
+        )
+        spec = self._spec(args)
+        variants = self._variants()
+        for tile, q, b in sorted(self.launch_keys):
+            for producers, block_runs in variants:
+                launch = self._launcher(
+                    tile_m=tile,
+                    producers=producers,
+                    group_m=_S1F_GROUP_M,
+                    stage1_act=2 if act == ActivationType.Swiglu else 1,
+                    quant_wmma_rep=q,
+                    block_runs=block_runs,
+                    tdm_b_th=b,
+                )
+                # _launcher owns each JitFunction for this dispatch and device.
+                cache = vars(launch).setdefault("_cf_by_specialization", {})
+                if spec not in cache:
+                    compiled = _compile_only(launch, *args)
+                    if compiled is not None:
+                        cache[spec] = compiled
+
+    @staticmethod
+    def _spec(args):
+        return tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+
     @staticmethod
     def _run(launch, args) -> None:
         # Calling the @flyc.jit launcher rebuilds its cache key on every launch
         # (~110 us/layer of host time in eager prefill). Its tensor arguments
         # are layout-dynamic, so only their dtype and rank pick the artifact.
-        spec = tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+        spec = _Stage1Fusion._spec(args)
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
@@ -648,9 +725,7 @@ class _Stage1Fusion:
         psum = torch.zeros(
             max(1, config.experts_per_rank), dtype=torch.int32, device=dev
         )
-        seen = set()
-        for tok in (1, 129, 1025, 2049):
-            producers, block_runs = self._variant(tok)
+        for producers, block_runs in self._variants():
             launch = self._launcher(
                 tile_m=tile_m,
                 producers=producers,
@@ -660,9 +735,7 @@ class _Stage1Fusion:
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
             )
-            if id(launch) not in seen:
-                seen.add(id(launch))
-                self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
+            self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
         torch.cuda.synchronize()
         d.res.arena._communicator.barrier()
 
@@ -744,6 +817,17 @@ class _Stage1Fusion:
         if prefill == align_m and int(tile_m) <= align_m:
             # fused_moe keeps the CSV GEMM1 tile; this step widened it.
             got["tile"] = (align_m,)
+        elif int(tile_m) < align_m:
+            # _compact_gemm_tiles also raises GEMM1 when the compact plan's LDS
+            # would not fit (EP16 decode); fused_moe then still holds the tile
+            # resolved before that raise. Accept exactly that case.
+            from .stages.dispatch_compact import _compact_gemm_tiles
+
+            bound = self.d._step.recv_bound
+            pre = _compact_gemm_tiles(config, bound, lds_cap=False)[0]
+            post = _compact_gemm_tiles(config, bound)[0]
+            if int(tile_m) == pre and post == align_m:
+                got["tile"] = (align_m,)
         bad = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
         if bad or stage1_act not in (1, 2) or quant_scale is None:
             raise RuntimeError(
@@ -793,7 +877,6 @@ class _Stage1Fusion:
             not torch.cuda.is_current_stream_capturing()
         ):
             for t, act, q, b in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b))
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -802,6 +885,7 @@ class _Stage1Fusion:
                     quant_wmma_rep=q,
                     tdm_b_th=b,
                 )
+                self.precompiled.add((t, act, q, b))
         launch = self._launcher(
             tile_m=align_m,
             producers=producers,

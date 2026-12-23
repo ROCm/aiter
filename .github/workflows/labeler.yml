@@ -1,0 +1,26 @@
+name: labeler
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  # contents: read is required to fetch .github/labeler.yml via the contents
+  # API (the job has no checkout step); a permissions block that names any
+  # scope sets every unlisted scope to none.
+  contents: read
+  pull-requests: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    # Fork PRs get a read-only GITHUB_TOKEN on pull_request events, so the
+    # add-label call would 403; maintainers can label fork PRs by hand.
+    if: github.event.pull_request.head.repo.fork == false
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          # Never remove labels: a maintainer may add ci:multi-gpu by hand to a
+          # PR that does not touch op_tests/multigpu_tests/**, and sync would
+          # silently strip it on the next push, killing the in-flight run too.
+          sync-labels: false

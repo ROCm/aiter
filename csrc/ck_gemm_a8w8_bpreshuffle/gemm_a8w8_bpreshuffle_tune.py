@@ -26,6 +26,7 @@ sys.path.insert(0, f"{AITER_CSRC_DIR}/cktile_gemm_a8w8_bpreshuffle/")
 from gemm_a8w8_bpreshuffle_cktile_common import (
     BLOCK_PER_CU_MAX,
     DEFAULT_PIPELINE,
+    filter_lds_kernels,
 )
 from gemm_a8w8_bpreshuffle_cktile_common import (
     kernels_list as kernels_list_cktile,
@@ -39,6 +40,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     ensure_int8_4wave_candidates,
     k_split_candidates,
     kernel_name_for_quant_dtype,
+    kernel_runs_quant_dtype,
 )
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     kernels_list as kernels_list_flydsl,
@@ -141,6 +143,8 @@ def run_gemm_flydsl(x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split
         ki.lds_stage,
         ki.enable_scheduler,
         split_k=k_split,
+        xtile_prefetch=ki.xtile_prefetch,
+        xtile_tail=ki.xtile_tail,
     )
     return out
 
@@ -177,7 +181,7 @@ def run_gemm_flydsl_int8_4wave(
     ensure_int8_4wave_candidates(get_cu_num(), x.shape[-1])
     ki = kernels_list_flydsl_int8_4wave[kernel_id]
     return run_gemm_a8w8_bpreshuffle_4wave(
-        x, weight_shuffle, x_scale, w_scale, out, ki.name
+        x, weight_shuffle, x_scale, w_scale, out, ki.name, None
     )
 
 
@@ -410,7 +414,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
             return []
         filtered_cktile = {
             k: v
-            for k, v in kernels_list_cktile.items()
+            for k, v in filter_lds_kernels(kernels_list_cktile).items()
             if v.BlockPerCu in args.blockPerCu
         }
         # Every cktile pipeline consumes the same host-side data: B preshuffled
@@ -567,6 +571,8 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                 if hasattr(ki, "cu_num") and ki.cu_num != cu_num:
                     continue
                 if not pipe.fits(ki, M, N, K):
+                    continue
+                if not kernel_runs_quant_dtype(ki, q_dtype_name):
                     continue
                 for ks in [1] + (
                     k_split_candidates(ki, M, N, K, cu_num=self.get_cu_num())

@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _preload_compiled, _run_compiled
+from ...tensor_shim import _preload_compiled, _run_compiled, preload_launches
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -75,34 +75,34 @@ def _env_int(name: str) -> int | None:
 
 
 def _compact_gemm_tiles(
-    config: "MegaMoEConfig", recv_bound: int | None = None
+    config: "MegaMoEConfig", recv_bound: int | None = None, lds_cap: bool = True
 ) -> tuple[int, int, int, int]:
     """``(tile_m, tile_m2, m_warp2, tdm_b_th)`` fused_moe resolves for this recv
     bound, before it clamps both tiles to the plan alignment. ``tdm_b_th`` is
     the row's weight TDM temporal hint after ``AITER_TDM_B_TH``, which the
     stage-1 kernel's embedded GEMM1 takes too.
 
-    Same precedence as ``grouped_gemm_gfx1250_a8w4``: the grouped-GEMM CSV row
-    for ``_get_padded_m(recv_bound)``, or a row that splits that bucket at a
-    token >= recv_bound (64 / 64 / 1 when it misses), then
-    ``AITER_TDM_TILE_M{,2}`` and ``AITER_TDM_M_WARP{,2}``, the stage-2 value
-    following the stage-1 one when only that is set. The stage-1 kernel's
-    verdict and its launcher key are computed from this, so it has to name the
-    tiles GEMM1 later receives; the GEMM1 hook rejects a launch where it does not.
+    A thin caller of ``resolve_tdm_tiles``, the same CSV row + ``AITER_TDM_*``
+    env overrides ``grouped_gemm_gfx1250_a8w4`` resolves (off this recv bound,
+    EP-agnostic ``topk=-1``, and a ``q_dtype_a`` fixed by the wire -- compact
+    never carries the bf16 one, where that function instead leaves it to
+    ``resolve_activation_dtype``), with a default per missing key matching
+    ``_grouped_a8w4_tdm_moe``'s own (64 / 1 / tile_m / m_warp). Then this
+    dispatch's own step: the fp4 wire's stage-1 kernel widens GEMM1 (and so the
+    plan alignment) to its S1F prefill tile, unless the caller already asked for
+    a tile_m with ``AITER_TDM_TILE_M``. The stage-1 kernel's verdict and its
+    launcher key are computed from this, so it has to name the tiles GEMM1
+    later receives; the GEMM1 hook rejects a launch where it does not.
     """
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import _select_tdm_b_th
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        _as_int,
-        _find_grouped_config,
-        _get_padded_m,
-    )
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_tdm_tiles
 
-    row = None
+    tile_m, m_warp, tile_m2, m_warp2, b_th = 64, 1, None, None, 0
     if config.dispatch_wire in ("fp4", "fp8"):
         csv_m = config.max_recv if recv_bound is None else int(recv_bound)
-        row = _find_grouped_config(
-            token_num=_get_padded_m(csv_m),
-            split_m=int(csv_m),
+        _, tdm_kw = resolve_tdm_tiles(
+            csv_token_count=csv_m,
+            split_m=csv_m,
             model_dim=config.hidden_dim,
             inter_dim=config.geometry.inter_dim,
             experts=config.experts_per_rank,
@@ -114,18 +114,15 @@ def _compact_gemm_tiles(
             quant_type=config.recipe.compute.quant_type,
             ep_fused=True,
         )
-    tile_m, m_warp, b_th = 64, 1, 0
-    tile_m2 = m_warp2 = None
-    if row is not None:
-        tile_m = _as_int(row.get("tile_m"), tile_m) or tile_m
-        tile_m2 = _as_int(row.get("tile_m2"), tile_m) or tile_m
-        m_warp = _as_int(row.get("m_warp"), m_warp) or m_warp
-        m_warp2 = _as_int(row.get("m_warp2"), m_warp) or m_warp
-        b_th = _as_int(row.get("tdm_b_th"), 0)
+        tile_m = tdm_kw.get("tile_m", tile_m)
+        m_warp = tdm_kw.get("m_warp", m_warp)
+        tile_m2 = tdm_kw.get("tile_m2", tile_m)
+        m_warp2 = tdm_kw.get("m_warp2", m_warp)
+        b_th = tdm_kw.get("tdm_b_th", b_th)
+    tile_m2 = tile_m if tile_m2 is None else tile_m2
+    m_warp2 = m_warp if m_warp2 is None else m_warp2
     ov_m, ov_m2 = _env_int("AITER_TDM_TILE_M"), _env_int("AITER_TDM_TILE_M2")
     if ov_m is not None or ov_m2 is not None:
-        tile_m = tile_m if ov_m is None else ov_m
-        tile_m2 = tile_m if ov_m2 is None else ov_m2
         sig = (ov_m, ov_m2, tile_m, tile_m2)
         if sig not in _OVERRIDE_LOGGED:
             _OVERRIDE_LOGGED.add(sig)
@@ -134,12 +131,6 @@ def _compact_gemm_tiles(
                 "AITER_TDM_TILE_M2=%s -> %d / %d",
                 *sig,
             )
-    ov_mw, ov_mw2 = _env_int("AITER_TDM_M_WARP"), _env_int("AITER_TDM_M_WARP2")
-    if ov_mw is not None or ov_mw2 is not None:
-        m_warp = m_warp if ov_mw is None else ov_mw
-        m_warp2 = m_warp if ov_mw2 is None else ov_mw2
-    tile_m2 = tile_m if tile_m2 is None else tile_m2
-    m_warp2 = m_warp if m_warp2 is None else m_warp2
     if ov_m is None and config.dispatch_wire == "fp4":
         from ..s1f_ctl import s1f_prefill_tile
 
@@ -147,10 +138,115 @@ def _compact_gemm_tiles(
         # prefill tile; fused_moe's own GEMM1 tile is then clamped below it.
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config, bound))
+        if lds_cap:
+            tile_m = _s1f_plan_lds_tile(config, tile_m, tile_m2, bound)
     return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th)
 
 
 _OVERRIDE_LOGGED: set = set()
+
+_LDS_WARNED: set = set()
+
+
+def _lds_raise_candidates(tile_m: int, tile_m2: int, variants) -> tuple:
+    """GEMM1 tiles the LDS cap may resolve a step to, in the order it tries them.
+
+    The step's own tile comes first and is never dropped: a tile whose plan fits
+    stays as the CSV row (or the prefill widening) gave it, whether or not it is
+    a stage-1 variant. After it come the stage-1 tiles above it, and only those
+    that keep the step consistent: fused_moe clamps the row's ``tile_m`` /
+    ``tile_m2`` to the plan alignment ``max(GEMM1 tile, tile_m2)`` and rejects
+    an alignment either does not divide, so a candidate has to leave that
+    alignment a multiple of both.
+    """
+    tile_m, tile_m2 = int(tile_m), int(tile_m2)
+    out = [tile_m]
+    for cand in sorted(int(v) for v in variants):
+        align = max(cand, tile_m2)
+        if cand > tile_m and align % tile_m == 0 and align % tile_m2 == 0:
+            out.append(cand)
+    return tuple(out)
+
+
+def _s1f_plan_lds_tile(
+    config: "MegaMoEConfig", tile_m: int, tile_m2: int, bound: int
+) -> int:
+    """``tile_m``, or the smallest stage-1 tile above it (see
+    ``_lds_raise_candidates``) whose ``tdm_compact_plan`` fits in LDS.
+
+    The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
+    arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
+    and the launch fails with hipErrorInvalidValue; 32 rows fit. The estimate
+    mirrors what ``_plan_for`` compiles: the plan's flag tile, the arena cap
+    (bounded by the widest tile), the sparse layout, and every workgroup count
+    the step can launch (the LDS is not monotonic in it). Only the S1F plan
+    allocates t2e, so with S1F off the tile is left alone.
+    """
+    from ..compact_plan import (
+        compact_hist_layout,
+        compact_plan_blocks,
+        compact_plan_lds_bytes,
+        compact_plan_lds_limit,
+        compact_row_capacity,
+    )
+    from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode
+    from ..s1f_stage1 import s1f_flag_m
+
+    if not read_s1f_mode():
+        return tile_m
+    npes = int(config.world_size)
+    epr = int(config.experts_per_rank)
+    topk = int(config.topk)
+    max_routes = int(config.max_tokens_per_rank) * topk
+    _, _, use_sparse = compact_hist_layout(
+        npes=npes, experts_per_rank=epr, max_routes=max_routes
+    )
+    # A rank sends at most its own tokens, which the step's recv bound and the
+    # rank capacity both bound; the plan runs compact_plan_blocks(routes) groups.
+    step_tokens = max(1, min(int(config.max_tokens_per_rank), int(bound)))
+    max_blocks = compact_plan_blocks(step_tokens * topk)
+    cap = compact_row_capacity(
+        max_recv=config.max_recv,
+        topk=topk,
+        experts_per_rank=epr,
+        tile_m=max(_S1F_VARIANTS),
+    )
+    limit = compact_plan_lds_limit()
+    need = 0
+    tile_m = int(tile_m)
+    for cand in _lds_raise_candidates(tile_m, tile_m2, _S1F_VARIANTS):
+        need = max(
+            compact_plan_lds_bytes(
+                npes=npes,
+                experts_per_rank=epr,
+                compact_cap=cap,
+                max_routes=max_routes,
+                tile_m=s1f_flag_m(cand),
+                plan_blocks=blocks,
+                emit_runs=True,
+                s1f=True,
+                use_sparse=use_sparse,
+            )
+            for blocks in range(1, max_blocks + 1)
+        )
+        if need <= limit:
+            return cand
+    key = (npes, epr, int(config.max_recv), int(tile_m), max_blocks)
+    if need and key not in _LDS_WARNED:
+        _LDS_WARNED.add(key)
+        logger.warning(
+            "MegaMoE S1F compact plan needs %d B LDS at every tile >= %d "
+            "(limit %d B, %d ranks x %d experts, max_recv %d, %d plan blocks); "
+            "its launch will fail",
+            need,
+            tile_m,
+            limit,
+            npes,
+            epr,
+            int(config.max_recv),
+            max_blocks,
+        )
+    return tile_m
 
 
 # The widest compact tile a grouped-GEMM CSV row names; bounds the compact
@@ -403,7 +499,7 @@ class _CompactDispatch(_Dispatch):
                         tok_map=False,
                         quant_blocks=_QUANT_FUSE_BLOCKS,
                     )
-        self._precompile_s1f_plans()
+        self._precompile_plans()
         self._kernels = self._build_kernels()
         # Width in whatever recv_dtype counts: bytes on both quantizing wires.
         width = (
@@ -508,6 +604,26 @@ class _CompactDispatch(_Dispatch):
                     route_parallel=route_parallel,
                 )
             kernels[spec] = built[geom]
+        # The schedule picks a different dispatch for prefill. Its only
+        # runtime inputs are addresses, integers and a stream.
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
+
+        def preload():
+            with preload_launches():
+                for kernel in built.values():
+                    _run_compiled(
+                        kernel,
+                        arena.handle,
+                        *(0,) * 13,
+                        config.rank,
+                        1,
+                        fx.Stream(torch.cuda.current_stream()),
+                    )
+
+        if _enabled():
+            try_preload("the gfx1250 MegaMoE dispatch", preload)
         return kernels
 
     def prepare_step(self, recv_token_bound: int | None) -> None:
@@ -718,53 +834,87 @@ class _CompactDispatch(_Dispatch):
             g1_tdm_b_th=b_th,
         )
 
-    def _precompile_s1f_plans(self) -> None:
-        """Compile every stage-1 plan variant before serving.
+    def step_geometry(self, recv_token_bound: int | None) -> _CompactStep:
+        """The step geometry ``forward(recv_token_bound=recv_token_bound)`` runs,
+        without touching this dispatch's own step state."""
+        return self._step_for(self._recv_bound(recv_token_bound))
 
-        With S1F on (the default) the plan is keyed by (align_m, slot, waves,
-        blocks, tok_map, fused quant), and waves/blocks follow the step's token
-        count, so eager steps (prefill, or any width the warmup never ran)
-        reached the JIT inside the serving loop (the first ~100 s of a c512
-        run had 250-470 ms prefill steps). This walks every recv bound a
-        fused step can have (<= the S1F max recv), takes the
-        alignments they map to, and one token count per distinct
-        (waves, blocks), and compiles all variants (compile only, no launch).
+    def align_m_for(self, recv_token_bound: int | None) -> int:
+        """The per-expert row alignment ``forward(recv_token_bound=recv_token_bound)``
+        writes (``step_geometry``'s ``align_m``)."""
+        return self.step_geometry(recv_token_bound).align_m
+
+    def _precompile_plans(self) -> None:
+        """The S1F plans, required before graph capture as on main, then,
+        with the warm-up on, the plain plans of the recv bounds above the S1F
+        cutoff (or of every bound with S1F off). The latter only save a
+        first-launch compile: a failure there is logged once and its plans
+        compile at their first launch; ``AITER_FLYDSL_AOT_STRICT=1`` raises.
         """
-        if not self.fusion.enabled:
-            return
-        from ..compact_plan import compact_plan_blocks
-        from ..s1f_ctl import _QUANT_FUSE_BLOCKS as _qfb
+        from aiter.aot.flydsl.call_warm_up import _enabled
 
+        self._precompile_s1f_plans(fused=True)
+        if _enabled():
+            from ..warmup import try_preload
+
+            try_preload(
+                "the gfx1250 MegaMoE dispatch plans",
+                self._precompile_s1f_plans,
+                False,
+            )
+
+    def _precompile_s1f_plans(self, fused: bool = True) -> None:
+        """Compile the plans of one side of the S1F cutoff, even at alignments
+        the other side shares.
+
+        ``fused``: the recv bounds a fused step can have (S1F on only); else
+        the bounds above them. A plain plan uses (alignment, slot). Below the
+        cutoff even a tile ineligible for S1F has a width-dependent plan.
+        Resolve widths with the corresponding step installed, never the arena
+        capacity step.
+        """
+        from ..compact_plan import compact_plan_blocks
+        from ..warmup import recv_bounds
+
+        if fused and not self.fusion.enabled:
+            return
         config = self.config
-        limit = min(int(config.max_recv), self.fusion.max_recv())
         saved = self._step
-        bounds = sorted(set(range(16, limit + 1, 16)) | {1, limit})
         steps = {}
-        for b in bounds:
+        limit = self.fusion.max_recv() if self.fusion.enabled else 0
+        for b in recv_bounds(config):
+            if (b <= limit) != fused:
+                continue
             st = self._step_for(b)
-            steps.setdefault(int(st.align_m), st)
-            if not self.fusion.step_reasons(st):
+            steps.setdefault(st.align_m, st)
+            if fused and not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
                     (int(st.align_m), int(st.quant_wmma_rep), int(st.g1_tdm_b_th))
                 )
-        max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}
-        for tok in range(1, max_tok + 1):
-            routes = tok * int(config.topk)
-            wb = (self._plan_waves_for(tok), compact_plan_blocks(routes))
-            widths.setdefault(wb, tok)
+        if fused and steps:
+            for tok in range(1, int(config.max_tokens_per_rank) + 1):
+                wb = (
+                    self._plan_waves_for(tok),
+                    compact_plan_blocks(tok * int(config.topk)),
+                )
+                widths.setdefault(wb, tok)
         try:
-            for align_m, st in sorted(steps.items()):
+            for align_m, st in steps.items():
                 self._step = st
-                if not self.fusion.plan_mode(align_m):
-                    continue
-                for tok in sorted(widths.values()):
+                for tok in widths.values() if fused else (None,):
                     for slot in range(self._PLAN_SLOTS):
                         self._plan_for(align_m, slot, tok)
+                        if not fused or not self.fusion.plan_mode(align_m):
+                            continue
                         self._plan_for(align_m, slot, tok, tok_map=False)
-                        if _qfb:
+                        if _QUANT_FUSE_BLOCKS:
                             self._plan_for(
-                                align_m, slot, tok, tok_map=False, quant_blocks=_qfb
+                                align_m,
+                                slot,
+                                tok,
+                                tok_map=False,
+                                quant_blocks=_QUANT_FUSE_BLOCKS,
                             )
         finally:
             self._step = saved

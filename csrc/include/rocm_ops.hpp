@@ -190,7 +190,8 @@ namespace py = pybind11;
     m.def("add_", &aiter_add_, "apply for add_ with transpose and broadcast."); \
     m.def("mul_", &aiter_mul_, "apply for mul_ with transpose and broadcast."); \
     m.def("sub_", &aiter_sub_, "apply for sub_ with transpose and broadcast."); \
-    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast.");
+    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast."); \
+    m.def("binary_host_scalar", &binary_host_scalar, "apply add / sub / mul with a host scalar.");
 #define AITER_UNARY_PYBIND                                                        \
     AITER_SET_STREAM_PYBIND;                                                      \
     m.def(                                                                        \
@@ -349,6 +350,45 @@ namespace py = pybind11;
           py::arg("Y"),                                     \
           py::arg("kid"),                                     \
           py::arg("workspace") = std::nullopt);
+
+#define OPUS_GEMM_A8W8_BLOCKSCALE_MXFP8_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          &opus_gemm_a8w8_blockscale_mxfp8_launch,    \
+          "opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          py::arg("XQ"),                              \
+          py::arg("WQ"),                              \
+          py::arg("x_scale"),                         \
+          py::arg("w_scale"),                         \
+          py::arg("Y"),                               \
+          py::arg("kid"));
+
+#define OPUS_GEMM_A4W4_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_launch",       \
+          &opus_gemm_a4w4_launch,        \
+          "opus_gemm_a4w4_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_K_GROUPED_LAUNCH_PYBIND \
+    m.def("opus_gemm_a4w4_k_grouped_launch",   \
+          &opus_gemm_a4w4_k_grouped_launch,    \
+          "opus_gemm_a4w4_k_grouped_launch",   \
+          py::arg("XQ"),                       \
+          py::arg("WQ"),                       \
+          py::arg("Y"),                        \
+          py::arg("x_scale"),                  \
+          py::arg("w_scale"),                  \
+          py::arg("grouped_layout"),           \
+          py::arg("C"),                        \
+          py::arg("workspace"),                \
+          py::arg("kid"),                      \
+          py::arg("seg_len"));
 
 #define OPUS_GEMM_A8W8_MXSCALE_BMM_LAUNCH_PYBIND          \
     m.def("opus_gemm_a8w8_mxscale_bmm_launch",           \
@@ -1553,6 +1593,39 @@ namespace py = pybind11;
           py::arg("num_valid_rows")        = std::nullopt,   \
           "Fused topk gating: score_func='sqrtsoftplus'|'sigmoid'|'softmax'.");
 
+#define FUSED_MOE_ROUTER_PYBIND                                                \
+    m.def("fused_moe_router_impl",                                             \
+          &aiter::fused_moe_router_impl,                                       \
+          py::arg("gating"),                                                   \
+          py::arg("bias"),                                                     \
+          py::arg("hidden"),                                                   \
+          py::arg("topk_ids"),                                                 \
+          py::arg("topk_weights"),                                             \
+          py::arg("sorted_ids"),                                               \
+          py::arg("sorted_weights"),                                           \
+          py::arg("sorted_expert_ids"),                                        \
+          py::arg("num_valid_ids"),                                            \
+          py::arg("out_fp4"),                                                  \
+          py::arg("out_scale"),                                                \
+          py::arg("num_experts"),                                              \
+          py::arg("topk"),                                                     \
+          py::arg("unit_size"),                                                \
+          py::arg("group_size"),                                               \
+          py::arg("need_renorm"),                                              \
+          py::arg("routed_scaling_factor"),                                    \
+          py::arg("workspace"),                                                \
+          py::arg("expert_mask")              = std::nullopt,                  \
+          py::arg("moe_buf")                  = std::nullopt,                  \
+          py::arg("num_fused_shared_experts") = 0,                             \
+          py::arg("shared_expert_weight")     = 1.0,                           \
+          py::arg("ep_rank")                  = 0,                             \
+          py::arg("ep_size")                  = 1,                             \
+          "Fused MoE routing preamble: topk + moe_sort + MXFP4 quant.");       \
+    m.def("fused_moe_router_workspace_size",                                   \
+          &aiter::fused_moe_router_workspace_size,                             \
+          py::arg("max_tokens"),                                               \
+          "workspace bytes for up to max_tokens tokens");
+
 #define MOE_TOPK_CK_PYBIND          \
     m.def("topk_sigmoid",           \
           &aiter::topk_sigmoid,     \
@@ -1616,6 +1689,21 @@ namespace py = pybind11;
           py::arg("activation_quant"),                 \
           py::arg("activation_scale_token"),           \
           py::arg("num_experts"),                      \
+          py::arg("num_local_tokens") = std::nullopt); \
+    m.def("fp8_1x128_moe_sort_quant_fwd",              \
+          &fp8_1x128_moe_sort_quant_fwd,               \
+          py::arg("hidden_states"),                    \
+          py::arg("topk_ids"),                         \
+          py::arg("topk_weights"),                     \
+          py::arg("sorted_token_ids"),                 \
+          py::arg("sorted_weights"),                   \
+          py::arg("sorted_expert_ids"),                \
+          py::arg("num_valid_ids"),                    \
+          py::arg("moe_buf"),                          \
+          py::arg("activation_quant"),                 \
+          py::arg("activation_scale"),                 \
+          py::arg("num_experts"),                      \
+          py::arg("block_m"),                          \
           py::arg("num_local_tokens") = std::nullopt);
 
 #define MQA_LOGITS_MXFP4_PYBIND                          \
@@ -2422,11 +2510,17 @@ namespace py = pybind11;
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"),                         \
           py::arg("cos_cache") = std::nullopt,       \
-          py::arg("sin_cache") = std::nullopt);
-
-#define SMOOTHQUANT_PYBIND                      \
-    m.def("smoothquant_fwd", &smoothquant_fwd); \
-    m.def("moe_smoothquant_fwd", &moe_smoothquant_fwd);
+          py::arg("sin_cache") = std::nullopt);      \
+    m.def("mla_nvfp4_prefill_update_cache",          \
+          &aiter::mla_nvfp4_prefill_update_cache,    \
+          py::arg("k_nope"),                         \
+          py::arg("k_rope"),                         \
+          py::arg("gather"),                         \
+          py::arg("page_ids"),                       \
+          py::arg("tile_ids"),                       \
+          py::arg("valid_tokens"),                   \
+          py::arg("kv_nope"),                        \
+          py::arg("kv_aux"));
 
 #define SAMPLE_PYBIND                                                                \
     AITER_SET_STREAM_PYBIND;                                                         \
@@ -3228,3 +3322,13 @@ namespace py = pybind11;
           py::arg("decode_gate")               = py::none(),                                  \
           py::arg("decode_slot_mapping")       = py::none(),                                  \
           py::arg("decode_positions")          = py::none());
+
+#define FUSED_INDEXED_GATED_RESIDUAL_PYBIND        \
+    m.def("fused_indexed_gated_residual_hip",      \
+          &fused_indexed_gated_residual,           \
+          py::arg("residual"),                     \
+          py::arg("x"),                            \
+          py::arg("gate"),                         \
+          py::arg("indices"),                      \
+          py::arg("out"),                          \
+          py::arg("round_intermediate"));
