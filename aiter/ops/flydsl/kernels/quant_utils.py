@@ -277,6 +277,17 @@ def emit_f32_to_e2m3_native(first, second, scale):
     )
 
 
+def emit_bf16_to_e2m3_native(values, scale):
+    """Convert one 32-value bf16 vector to six packed FP6 dwords on gfx950."""
+    from flydsl._mlir.dialects import rocdl as rocdl_dialect
+
+    return fx.Vector(
+        rocdl_dialect.cvt_scalef32_pk32_fp6_bf16(
+            T.vec(6, T.i32), _raw(values), _raw(scale)
+        )
+    )
+
+
 def emit_amax_e8m0_native_scale(
     all_vals, *, wave_size, dtype=_D.FP8_E4M3, amax_gain=None
 ):

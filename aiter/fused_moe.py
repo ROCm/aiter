@@ -3780,6 +3780,14 @@ def _blockscale_fallback_name(ck_cfg):
     return f"the CK block-scale pair (block_m={ck_cfg['block_m']})"
 
 
+def _mxmoe_g1_xcd_suffix(token, topk, expert, block_m):
+    """XCD-swizzle suffix of a default MXMOE GEMM1 name: one XCD group per
+    block_m rows an expert gets, at most 6."""
+    rows_per_expert = -(-token * topk // expert)
+    swz = min(6, max(1, -(-rows_per_expert // block_m)))
+    return f"_xcd{swz}" if swz > 1 else ""
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -4988,6 +4996,89 @@ def get_2stage_cfgs(
         else:
             cfg_flat = AsmMoeMode.SORTED
 
+    if q_dtype_a == dtypes.fp6:
+        # W4A6 is implemented and tested for this configuration only: the
+        # conditions of the MXMOE fallback below, with SwiGLU instead of SiTUv2 and
+        # W4A8's gate/up interleaved weights.
+        if not (
+            dtype == dtypes.bf16
+            and q_type == QuantType.per_1x32
+            and q_dtype_w == dtypes.fp4x2
+            and activation == ActivationType.Swiglu
+            and is_shuffled
+            and use_g1u1
+            and not doweight_stage1
+            and _flydsl_mxfp4_layout_is_compatible(
+                q_dtype_a, gate_mode, gate_up_interleave
+            )
+            and not (has_stage1_bias or has_stage2_bias)
+            and not (is_ep or has_num_local_tokens or has_stage2_scatter)
+            and not hidden_pad
+            and not intermediate_pad
+            and model_dim % 256 == 0
+            and inter_dim % 128 == 0
+            and aiter.is_mxfp4_moe_shape_supported(expert, model_dim, inter_dim, topk)
+        ):
+            raise NotImplementedError(
+                "W4A6 (quant_dtype_a=dtypes.fp6) needs bf16 activations, shuffled "
+                "per_1x32 MXFP4 weights with gate/up interleaved, SwiGLU, a shape "
+                "the MXFP4 MoE kernels support, and no bias, doweight_stage1, "
+                "expert parallelism, num_local_tokens, stage2_scatter or padding; "
+                f"got dtype={dtype}, activation={activation}, gate_mode={gate_mode}, "
+                f"(expert, model_dim, inter_dim, topk)=({expert}, {model_dim}, "
+                f"{inter_dim}, {topk})"
+            )
+        if not (
+            _is_mxfp4_kname(kernelName1)
+            and _parse_mxfp4_g1_kname(kernelName1)["a_dtype"] == "fp6"
+        ):
+            if os.environ.get("AITER_MXMOE_FALLBACK", "1") != "1":
+                raise NotImplementedError(
+                    "W4A6 has no tuned row for this shape and AITER_MXMOE_FALLBACK=0 "
+                    "turns off its default MXMOE kernels"
+                )
+            # No usable tuned row: default a6w4 MXMOE kernels by token count, valid
+            # for any expert count / top-k. Rows: (from token count, block_m,
+            # GEMM1 tile and flags, GEMM2 tile N, GEMM2 epilogue, GEMM2
+            # non-temporal loads).
+            from aiter.ops.flydsl.moe_kernels import build_flydslv2_gemm2_name
+
+            _a6w4_default_tiles = (
+                (16384, 128, "128x256x256", 256, "reduce", False),
+                (2048, 64, "64x256x256", 256, "reduce", False),
+                (1024, 64, "64x128x256_nt", 128, "atomic", True),
+                (512, 32, "32x128x256_nt", 256, "atomic", True),
+                (0, 16, "16x128x256_f16in_hpf_nt", 256, "atomic", True),
+            )
+            _bm, _g1, _tn2, _epi2, _nt2 = next(
+                row[1:] for row in _a6w4_default_tiles if token >= row[0]
+            )
+            _g1_sfx = _mxmoe_g1_xcd_suffix(token, topk, expert, _bm)
+            _kn1 = f"flydsl_mxmoe_g1_a6w4_{_g1}_fp6out_swiglu{_g1_sfx}"
+            _kn2 = build_flydslv2_gemm2_name(
+                "fp6",
+                "fp4",
+                "bf16",
+                tm=_bm,
+                tn=_tn2,
+                tk=128,
+                epilog=_epi2,
+                persist=False,
+                use_nt=_nt2,
+                sbm=_bm,
+            )
+            _warn_untuned_flydsl(
+                keys, f"default a6w4 MXMOE kernels (kn1={_kn1!r}, kn2={_kn2!r})"
+            )
+            return _make_mxfp4_metadata(
+                _kn1,
+                _kn2,
+                gate_mode,
+                0,
+                block_m=_bm,
+                has_stage1_bias=has_stage1_bias,
+                has_stage2_bias=has_stage2_bias,
+            )
     is_opus_cfg = cfg is not None and _opus_a8w4.is_opus_a8w4_stage2_kernel(
         cfg.get("kernelName2", "")
     )
@@ -5432,9 +5523,7 @@ def get_2stage_cfgs(
     )
     if _mxmoe_fallback_ok and cfg is None:
         _bm = 64 if token < 512 else 128
-        _rows_per_expert = -(-token * topk // expert)
-        _g1_swz = min(6, max(1, -(-_rows_per_expert // _bm)))
-        _g1_sfx = f"_xcd{_g1_swz}" if _g1_swz > 1 else ""
+        _g1_sfx = _mxmoe_g1_xcd_suffix(token, topk, expert, _bm)
         _kn1 = f"flydsl_mxmoe_g1_a4w4_{_bm}x256x256_situv2{_g1_sfx}"
         _kn2 = f"flydsl_moe2_layout_afp4_wfp4_bf16_t{_bm}x256x128_reduce_sbm{_bm}"
         _warn_untuned_flydsl(
@@ -5939,6 +6028,18 @@ def fused_moe_2stages(
     elif (
         quant_type == QuantType.per_1x32
         and dtype in [dtypes.bf16, dtypes.fp16]
+        and q_dtype_a == dtypes.fp6
+        and w1.dtype == dtypes.fp4x2
+    ):
+        # W4A6: MXFP6 E2M3 activations (packed, 24 B per 32 values) + mxfp4 weights.
+        from aiter.ops.flydsl.moe_a6w4 import moe_a6w4_quant_moe_sort
+
+        a1, a1_scale = moe_a6w4_quant_moe_sort(
+            hidden_states, sorted_ids, num_valid_ids, token_num
+        )
+    elif (
+        quant_type == QuantType.per_1x32
+        and dtype in [dtypes.bf16, dtypes.fp16]
         and q_dtype_a == dtypes.fp8
         and w1.dtype in (dtypes.fp4x2, dtypes.fp8)
     ):
@@ -6191,7 +6292,7 @@ def fused_moe_2stages(
             .view(dtypes.fp4x2)
             .reshape(token_num, topk, -1)
         )
-    elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
+    elif metadata.fuse_quant in ("fp8", "fp6") and isinstance(a2, tuple):
         a2, a2_scale = a2[0], a2[1]
         a2 = a2.view(token_num, topk, -1)
     elif (
