@@ -29,8 +29,6 @@ from __future__ import annotations
 import torch
 
 from . import (
-    kernels_bf16_front_tail as kft,
-    kernels_bf16_gluon as kbg,
     kernels_halfk_lowreg as khl,
     kernels_persist_w2_v2 as kpw2,
     kernels_v2 as kv2,
@@ -195,6 +193,8 @@ def forward_front_bf16(h_in: torch.Tensor, w_front_inter: torch.Tensor):
     """Single-launch Mixed-Dtype + Fused-SiTUv2 Gluon TDM Front GEMM (0/M exact FP32 router mismatches!).
     w_front_inter = cat([interleave(w_sg, w_su) (3072); w_down (3584); w_gate (896)], dim=0) [7552, 7168] bf16.
     Returns (s_act [M, 1536] bf16, logits [M, 896] fp32, routed_in [M, 3584] bf16)."""
+    from . import kernels_bf16_gluon as kbg
+
     m = h_in.shape[0]
     if m <= 512:
         return kbg.launch_gluon_front_mixed(
@@ -214,6 +214,9 @@ def forward_front_bf16(h_in: torch.Tensor, w_front_inter: torch.Tensor):
 
 def forward_tail_tp4_bf16(y_routed: torch.Tensor, w_up_tp4_eff: torch.Tensor, eps: float = 1e-5):
     """Fused inv_rms + Folded-w_norm + SPLIT_TAIL=1 Gluon TDM TP4 Tail GEMM ([M, 3584] @ [3584, 1792])."""
+    from . import kernels_bf16_front_tail as kft
+    from . import kernels_bf16_gluon as kbg
+
     m = y_routed.shape[0]
     inv_rms = kft.compute_inv_rms(y_routed, eps)
     if m <= 2560:
