@@ -3,6 +3,7 @@
 
 import argparse
 import itertools
+import math
 import os
 import random
 from pathlib import Path
@@ -1522,17 +1523,21 @@ def test_mla(
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
+            cal_diff(split_out_ref, out_asm, "split_out", False)
             if partial_out_ref.shape[0] > 0 and partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                partial_ref_valid = partial_out_ref[partial_mask]
+                partial_act_valid = partial_act[partial_mask]
                 assertAllclose(
-                    partial_out_ref[partial_mask],
-                    partial_act[partial_mask],
+                    partial_ref_valid,
+                    partial_act_valid,
                     rtol=1e-2,
                     atol=1e-2,
                     tol_err_ratio=0.01,
                     catastrophic_check=True,
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+                cal_diff(partial_ref_valid, partial_act_valid, "partial_out", False)
         cal_diff(out_ref_fp8, out_asm, "out", False)
         return err, us_asm_decode
 
@@ -1636,17 +1641,21 @@ def test_mla(
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb    [golden split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
+            cal_diff(split_out_ref, out_asm, "split_out", False)
             if partial_out_ref.shape[0] > 0 and partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                partial_ref_valid = partial_out_ref[partial_mask]
+                partial_act_valid = partial_act[partial_mask]
                 assertAllclose(
-                    partial_out_ref[partial_mask],
-                    partial_act[partial_mask],
+                    partial_ref_valid,
+                    partial_act_valid,
                     rtol=1e-2,
                     atol=1e-2,
                     tol_err_ratio=0.01,
                     catastrophic_check=True,
                     msg=f"mla_decode-absorb    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+                cal_diff(partial_ref_valid, partial_act_valid, "partial_out", False)
         cal_diff(out_ref, out_asm, "out", False)
         return err, us_asm_decode
 
@@ -1903,15 +1912,19 @@ def test_mla(
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
+            cal_diff(split_out_ref, out_asm, "split_out", True)
 
             if partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                partial_ref_valid = partial_out_ref[partial_mask]
+                partial_act_valid = partial_act[partial_mask]
                 assertAllclose(
-                    partial_out_ref[partial_mask],
-                    partial_act[partial_mask],
+                    partial_ref_valid,
+                    partial_act_valid,
                     catastrophic_check=True,
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+                cal_diff(partial_ref_valid, partial_act_valid, "partial_out", True)
 
         cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
@@ -2008,6 +2021,34 @@ def test_mla(
     ret["decode:TB/s"] = bytes / us_asm_decode / 1e6
 
     return ret
+
+
+def check_mla_reduce_direct_output():
+    # Exercise a v1_0 direct write, a two-way reduction, and a normal singleton.
+    device = "cpu"
+    partial_output = torch.tensor([0.0, 2.0, 4.0, 5.0], device=device).reshape(4, 1, 1)
+    partial_lse = torch.tensor([0.0, 0.0, 0.0, 2.0], device=device).reshape(4, 1)
+    reduce_indptr = torch.tensor([0, 1, 3, 4], device=device)
+    reduce_final_map = torch.tensor([[0, 1], [1, 2], [2, 3]], device=device)
+    reduce_partial_map = torch.tensor([-1, 1, 2, 3], device=device)
+    final_output = torch.tensor([7.0, -1.0, -1.0], device=device).reshape(3, 1, 1)
+    final_lse = torch.tensor([8.0, -1.0, -1.0], device=device).reshape(3, 1)
+    torch_mla_reduce_v1(
+        partial_output,
+        partial_lse,
+        reduce_indptr,
+        reduce_final_map,
+        reduce_partial_map,
+        max_seqlen_q=1,
+        final_output=final_output,
+        final_lse=final_lse,
+    )
+    torch.testing.assert_close(
+        final_output.flatten(), torch.tensor([7.0, 3.0, 5.0], device=device)
+    )
+    torch.testing.assert_close(
+        final_lse.flatten(), torch.tensor([8.0, math.log(2.0), 2.0], device=device)
+    )
 
 
 def test_mla_v1_0_kv_tail():
@@ -2718,6 +2759,8 @@ def main():
         return
     if args.cp_world_size != 1:
         parser.error("--cp-world-size is only supported with --softmax-underflow")
+    check_mla_reduce_direct_output()
+    aiter.logger.info("v1_0 reference preserves direct output and LSE: passed")
     for nhead, decode_qlen in args.nhead:
         df = []
         for (
