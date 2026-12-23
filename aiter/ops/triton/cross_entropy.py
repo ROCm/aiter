@@ -17,6 +17,7 @@ from aiter.ops.triton._triton_kernels.cross_entropy import (
     _ce_fused_loss_grad_kernel,
     _ce_grad_scale_kernel,
     _ce_local_softmax_stats_kernel,
+    _ce_single_block_kernel,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -79,9 +80,6 @@ def cross_entropy_forward(
         raise ValueError(f"target.numel() ({target.numel()}) != B*SQ ({n_rows})")
     BLOCK_SIZE, num_warps = _block_size_and_warps(_input.element_size(), V)
 
-    loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=_input.device)
-    m_d_Xy = torch.zeros(n_rows * 3, dtype=torch.float32, device=_input.device)
-
     # Full contiguity, not just stride(-1) == 1: both kernels flatten B*SQ with
     # a single row stride, so a tensor sliced along SQ (inner stride still 1 but
     # batch stride != SQ*stride(-2)) would make later programs read wrong rows.
@@ -126,6 +124,40 @@ def cross_entropy_forward(
     else:
         n_valid = torch.ones((), dtype=torch.int64, device=_input.device)
 
+    # Only a complete, unsharded row can supply its own normalizer.
+    # Wide tiles need aligned BF16 loads to limit register spills.
+    fits_tile = V <= 16384 or (
+        _input.dtype == torch.bfloat16
+        and V % 16 == 0
+        and _input.storage_offset() % 8 == 0
+    )
+    if (
+        world_size == 1
+        and 0 < V <= BLOCK_SIZE
+        and fits_tile
+        and n_rows > 0
+        and _input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        loss_1d = torch.empty(n_rows, dtype=torch.float32, device=_input.device)
+        _ce_single_block_kernel[(n_rows,)](
+            _input,
+            target,
+            loss_1d,
+            n_valid,
+            V,
+            ignore_idx,
+            reduce_loss=reduce_loss,
+            label_smoothing=label_smoothing,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+            waves_per_eu=_WAVES_PER_EU,
+            num_stages=_NUM_STAGES,
+        )
+        loss = loss_1d.sum() / n_valid if reduce_loss else loss_1d.reshape(B, SQ)
+        return loss, _input
+
+    loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=_input.device)
+    m_d_Xy = torch.zeros(n_rows * 3, dtype=torch.float32, device=_input.device)
     _ce_local_softmax_stats_kernel[(n_rows,)](
         _input,
         _input.stride(-2),

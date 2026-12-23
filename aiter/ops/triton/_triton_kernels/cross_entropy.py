@@ -5,7 +5,8 @@
 
 """Triton JIT kernels for vocab-parallel cross-entropy loss.
 
-Three kernels are provided:
+When one rank holds a row that fits in one block, the single-block kernel
+computes the loss and gradient together. The general path uses these kernels:
 
 1. ``_ce_local_softmax_stats_kernel`` — per-rank online softmax to compute local
    ``max``, ``denominator``, and ``X_y`` (the logit at the target index).
@@ -31,6 +32,56 @@ _ce_fused_loss_grad_kernel_repr = make_kernel_repr(
     "_ce_fused_loss_grad_kernel", ["BLOCK_SIZE", "reduce_loss"]
 )
 _ce_grad_scale_kernel_repr = make_kernel_repr("_ce_grad_scale_kernel", ["BLOCK_SIZE"])
+
+
+_ce_single_block_kernel_repr = make_kernel_repr(
+    "_ce_single_block_kernel", ["BLOCK_SIZE", "reduce_loss"]
+)
+
+
+@triton.jit(repr=_ce_single_block_kernel_repr)
+def _ce_single_block_kernel(
+    X_ptr,
+    Y_ptr,
+    loss_ptr,
+    n_valid_ptr,
+    n_cols,
+    ignore_idx,
+    reduce_loss: tl.constexpr,
+    label_smoothing: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Read one full row once. Reuse its exponentials for the in-place gradient."""
+    row = tl.program_id(0).to(tl.int64)
+    y = tl.load(Y_ptr + row)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+    ptr = X_ptr + row * n_cols + cols
+    if y == ignore_idx:
+        tl.store(ptr, 0.0, mask=mask)
+        tl.store(loss_ptr + row, 0.0)
+        return
+
+    x = tl.load(ptr, mask=mask, other=float("-inf")).to(tl.float32)
+    maximum = tl.max(x, axis=0)
+    numer = tl.exp(x - maximum)
+    denom = tl.sum(numer, axis=0)
+    target = tl.max(tl.where(cols == y, x, float("-inf")), axis=0)
+    log_d = tl.log(denom)
+    loss = (maximum - target) + log_d
+    grad = numer / denom
+    if label_smoothing > 0:
+        eps = label_smoothing / n_cols
+        smooth = tl.sum(tl.where(mask, -eps * x, 0.0), axis=0)
+        loss = (1.0 - label_smoothing) * loss + (
+            smooth + label_smoothing * (maximum + log_d)
+        )
+        grad -= eps
+    grad -= tl.where(cols == y, 1.0 - label_smoothing, 0.0)
+    if reduce_loss:
+        grad /= tl.load(n_valid_ptr).to(tl.float32)
+    tl.store(ptr, grad, mask=mask)
+    tl.store(loss_ptr + row, loss)
 
 
 @triton.jit(repr=_ce_local_softmax_stats_kernel_repr)

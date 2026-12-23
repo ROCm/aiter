@@ -2,9 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Benchmark for the vocab-parallel cross-entropy Triton kernels.
 
-Single-GPU (dist_group=None) path. The forward provider exercises the
-``_ce_local_softmax_stats_kernel`` + ``_ce_fused_loss_grad_kernel`` pair; the
-backward provider exercises ``_ce_grad_scale_kernel``.
+Single-GPU (dist_group=None) path. The forward provider covers both the
+single-block and general paths. The backward provider scales the gradient.
 """
 
 import functools
@@ -29,7 +28,7 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 
 
 def _bytes_moved(B_SQ, V, dtype):
-    # forward reads logits once and writes the gradient in-place once.
+    # Effective bandwidth counts the input and output, independent of the path.
     return 2 * B_SQ * V * torch.tensor([], dtype=dtype, device="cuda").element_size()
 
 
@@ -54,7 +53,7 @@ def benchmark(args):
     x_names = ["B_SQ", "V"]
     x_vals_list = [
         (bsq, v)
-        for v in [32000, 128256, 151936]  # Llama / Qwen-class vocab sizes
+        for v in [4096, 16384, 32000, 32768, 32769, 128256, 151936]
         for bsq in [4096, 8192, 16384]
     ]
     unit = "ms" if args.metric == "time" else "GB/s"
