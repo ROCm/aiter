@@ -63,9 +63,9 @@ def gemm_a16w8_blockscale(
     assert x.shape[1] == w.shape[1], "Incompatible dimensions!!!"
 
     if w_scale.ndim == 1:
-        assert w_scale.shape[0] == N, (
-            f"Per-channel w_scale must have shape ({N},), got {tuple(w_scale.shape)}"
-        )
+        assert (
+            w_scale.shape[0] == N
+        ), f"Per-channel w_scale must have shape ({N},), got {tuple(w_scale.shape)}"
         w_scale_t = w_scale.unsqueeze(0)
         resolved_group_k = K
         group_n = 1
@@ -73,9 +73,9 @@ def gemm_a16w8_blockscale(
         w_scale_t = w_scale.T
         scale_k, scale_n = w_scale_t.shape
         if group_k is not None:
-            assert group_k > 0 and scale_k == triton.cdiv(K, group_k), (
-                f"group_k={group_k} does not match w_scale.shape[1]={scale_k} for K={K}"
-            )
+            assert group_k > 0 and scale_k == triton.cdiv(
+                K, group_k
+            ), f"group_k={group_k} does not match w_scale.shape[1]={scale_k} for K={K}"
             resolved_group_k = group_k
         elif scale_k == 1:
             resolved_group_k = K
@@ -88,18 +88,19 @@ def gemm_a16w8_blockscale(
         )
 
     if bias is not None:
-        assert bias.ndim == 1 and bias.shape[0] == N, (
-            f"bias must have shape ({N},), got {tuple(bias.shape)}"
-        )
+        assert (
+            bias.ndim == 1 and bias.shape[0] == N
+        ), f"bias must have shape ({N},), got {tuple(bias.shape)}"
         assert bias.stride(0) == 1, "bias must be contiguous (stride(0) == 1)"
 
     if y is not None:
-        assert y.ndim == 2 and y.shape == (M, N), (
-            f"y must have shape ({M}, {N}), got {tuple(y.shape)}"
-        )
-        assert y.device == x.device, (
-            f"y.device ({y.device}) must match x.device ({x.device})"
-        )
+        assert y.ndim == 2 and y.shape == (
+            M,
+            N,
+        ), f"y must have shape ({M}, {N}), got {tuple(y.shape)}"
+        assert (
+            y.device == x.device
+        ), f"y.device ({y.device}) must match x.device ({x.device})"
 
     # Transpose w
     w = w.T
