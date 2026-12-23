@@ -28,6 +28,7 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
     xcd_tile_map,
 )
 
@@ -106,7 +107,8 @@ def _gemm1_body_a16w4(
     a_load_threads = num_n_waves * 64
     k_blocks16 = KH_TILE_BYTES // 16
     # Software pipeline (aiter-aligned): A-LDS double-buffered (tile K+1 DMA -> pong while
-    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. A-DMA
+    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. gfx942
+    # loads A for K+1 into registers instead and writes it to pong after K's MFMAs. A-DMA
     # completes on lgkmcnt, so only rocdl.s_waitcnt(lgkmcnt=0) + one barrier gate the ds_read.
     _PIPE = K_TILES_TOTAL > 1
     A_LDS_STAGES = 2 if _PIPE else 1
@@ -150,16 +152,14 @@ def _gemm1_body_a16w4(
     # row (64-bit base) and covers its rows below cumsum0, so store offsets stay below
     # BM*inter*2 bytes and masked stores (offset 0x7FFFFFFF) land OOB. A resource at the
     # buffer start overflows the 32-bit offset and truncates num_records past 4 GiB.
-    # KEPT RAW: the output resource + masked buffer_store need a dynamic (runtime
-    # cumsum0) num_records and per-store predication; the fx.copy layout API does not
-    # express the masked scalar scatter this epilogue relies on.
+    # KEPT RAW: buffer_store predicates each scalar store with an out-of-range offset
+    # (mask=), without a branch. _reduce_bf16_epilog in gemm2 stores with fx.copy under a
+    # runtime ``if`` instead; the two forms have not been compared for this kernel.
     if const_expr(dense):
         _out_rows = i32_ntok
     else:
         _out_rows = _global_i32_at(arg_cumsum, fx.Int32(0))
-    _tile_rows = _out_rows - bx_m
-    _tile_rows = (_tile_rows < fx.Int32(BM)).select(_tile_rows, fx.Int32(BM))
-    _tile_rows = (_tile_rows < fx.Int32(0)).select(fx.Int32(0), _tile_rows)
+    _tile_rows = rows_in_tile(_out_rows, bx_m, BM)
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(
         _raw(fx.Int64(arg_out) + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
         num_records_bytes=_raw(fx.Int64(_tile_rows) * fx.Int64(INTER * 2)),

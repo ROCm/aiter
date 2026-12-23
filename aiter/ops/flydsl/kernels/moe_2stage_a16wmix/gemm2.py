@@ -24,6 +24,7 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
 )
 
 # gfx950 CU count; caps the persistent gemm2 grid so high-expert launches (E896) do
@@ -351,10 +352,9 @@ def _gemm2_body_a16w4(
     # load offsets do not wrap when sorted_size * K * 2 exceeds 4 GiB.
     c_k_div4 = (K * elem_bytes) // 4
     if const_expr(dense):
-        _a_tile_rows = a_rows - m_row
-        _a_tile_rows = (_a_tile_rows < fx.Int32(BM)).select(_a_tile_rows, fx.Int32(BM))
-        _a_tile_rows = (_a_tile_rows < fx.Int32(0)).select(fx.Int32(0), _a_tile_rows)
-        _a_num_bytes = fx.Int64(_a_tile_rows) * fx.Int64(c_k_div4 * 4)
+        _a_num_bytes = fx.Int64(rows_in_tile(a_rows, m_row, BM)) * fx.Int64(
+            c_k_div4 * 4
+        )
     else:
         _a_num_bytes = fx.Int64(BM * c_k_div4 * 4)
     a_loader = make_a_loader(

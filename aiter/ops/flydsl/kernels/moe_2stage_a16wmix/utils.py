@@ -46,6 +46,13 @@ def _umod(a, c):
     return fx.Int32(fx.Uint32(a) % fx.Uint32(c))
 
 
+def rows_in_tile(rows, first_row, BM):
+    """``clamp(rows - first_row, 0, BM)``: the rows of a tile below row ``rows``."""
+    n = rows - first_row
+    n = (n < fx.Int32(BM)).select(n, fx.Int32(BM))
+    return (n < fx.Int32(0)).select(fx.Int32(0), n)
+
+
 # XCDs per die on gfx942 / gfx950 (MI300 / MI350 class); the stage-1 tile map below
 # round-robins over them.
 NUM_XCD = 8
@@ -193,9 +200,9 @@ def _int4_nibble_to_bf16x8(raw_i32, scale_f32, *, is_gfx942=False, old_pack=Fals
 def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
     """A-LDS bank-conflict XOR swizzle (aiter swizzle_xor16: col ^ ((row&(kb16-1))*16)).
 
-    Both the DMA write and the LDS read go through this helper so the physical layout
-    stays consistent. gemm2 enables it; gemm1 does on gfx942 when k_blocks16 is a
-    power of two, and keeps linear (enable=False) otherwise.
+    Both the DMA write and the LDS read apply it. gemm2 enables it; gemm1 does on
+    gfx942 when k_blocks16 is a power of two, and keeps linear (enable=False)
+    otherwise. gfx942 also swaps 8-byte halves: ``make_a_loader`` has the full layout.
     """
     if not enable:
         return col_bytes
@@ -287,7 +294,11 @@ def make_a_loader(
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
                              ``load`` applies the SAME swizzle on the read. gemm1
                              does so on gfx942 when ``k_blocks16`` is a power of two
-                             and is linear otherwise.
+                             and is linear otherwise. On gfx942 with ``k_blocks16`` >=
+                             8, rows with bit 3 set also hold the 8-byte halves of each
+                             16 B slot swapped (``_write_lds_16b`` swaps, ``load``
+                             selects). There, 8-byte column ``c`` of row ``r`` is at
+                             ``c ^ (((r & (k_blocks16-1)) << 1) | ((r >> 3) & 1))``.
       * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
                              ``A_SLOT_BYTES`` and the per-call ``slot`` it selects the
                              double-buffer ping/pong slot. None (gemm2) omits the term
@@ -329,7 +340,8 @@ def make_a_loader(
     # because buffer_load_dword...lds writes lane L to M0+L*width -- four 4 B copies
     # cannot reproduce the 16 B/lane layout the 128b copy (and the ds_read_b128 A-read)
     # expect. So stage via VGPRs like the legacy kernel: buffer_load 16 B gmem->regs
-    # then ds_write 16 B regs->LDS (both b128, valid on CDNA3), same LDS layout.
+    # then ds_write 16 B regs->LDS (both b128, valid on CDNA3). The LDS layout is that
+    # of the direct copy, up to the half swap below (_b64_swz).
     if const_expr(dma_via_vgpr):
         x_dma_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(dma_cache_mod), fx.Int32)
     else:
@@ -390,7 +402,8 @@ def make_a_loader(
             slot_byte = k_grp_base_bytes + fx.Int32(slot * A_SLOT_BYTES)
         for i in range_constexpr(num_x_loads):
             col_bytes = x_col_dw[i] * fx.Int32(4)
-            # Swizzle the GMEM source column; the LDS destination stays linear.
+            # Swizzle the GMEM source column, not the LDS destination of the 16 B slot.
+            # With _b64_swz, _write_lds_16b also swaps halves inside the slot.
             col_sw = _a16w4_swizzle_xor16(
                 x_row_local[i], col_bytes, fx.Int32(k_blocks16), enable=swizzle
             )
@@ -434,8 +447,8 @@ def make_a_loader(
             idx8 = byte_off // fx.Int32(8)
             r0 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
             r1 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
-            fx.copy_atom_call(lds_atom64, fx.slice(tiles2, (None, idx8 + _half_sw)), r0)
-            fx.copy_atom_call(
+            fx.copy(lds_atom64, fx.slice(tiles2, (None, idx8 + _half_sw)), r0)
+            fx.copy(
                 lds_atom64,
                 fx.slice(tiles2, (None, idx8 + (fx.Int32(1) - _half_sw))),
                 r1,
