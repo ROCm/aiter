@@ -79,11 +79,6 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
-        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
-        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
-        # its own factory arguments (v41_shared, its tile, shared_add).
-        "AITER_MEGA_SHARED_IN",
-        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -147,6 +142,11 @@ _QKV_FRONT = (
     "kernels/qkv_chain_cooperative.py",
     "kernels/qkv_front_common.py",
 )
+# The default HGEMM and the reduction of its split-K workspace partials.
+_GFX950_A16W16_GEMM = (
+    "kernels/gemm_a16w16_gfx950_utils.py",
+    "kernels/gemm_a8w8_splitk_reduce_gfx1250.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
@@ -167,7 +167,9 @@ AOT_CACHES = {
     "gemm_a8w8_blockscale": {
         "sources": (
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
-            "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx942.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx950.py",
+            "kernels/gemm_a8w8_blockscale_utils.py",
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
@@ -201,6 +203,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/gemm_hooks.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -231,7 +234,11 @@ AOT_CACHES = {
     },
     "gemm_a8w8_mxfp8_kwave": {
         # the MFMA / operand helpers come from the QKV front chain
-        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
+    },
+    # the decode split-K (decsk) rows, in the same decode files (gemm_a8w8_mxfp8_decode.py)
+    "gemm_a8w8_mxfp8_decsk": {
+        "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -248,10 +255,15 @@ AOT_CACHES = {
         "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
-        "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
+        "sources": _GFX950_A16W16_GEMM,
+    },
+    "gemm_a16w16_splitk_reduce_gfx950": {
+        "sources": _GFX950_A16W16_GEMM,
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
+    "gemm_a16w16_small_m_wave": {},
+    "gemm_a16w16_small_m_block_mfma": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
@@ -484,28 +496,7 @@ AOT_CACHES = {
         ),
     },
     # gfx950 intranode MegaMoE
-    "mega_moe_prepare": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/quant_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/quant.py",
-        ),
-    },
-    "mega_moe_stage1_bundle": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/gemm1.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_config.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_small_m_stage1": {
+    "mega_moe_small_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -522,15 +513,13 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
-    "mega_moe_large_m_stage1": {
+    "mega_moe_large_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -547,45 +536,14 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_stage2": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-        ),
-    },
-    "mega_moe_stage2_aligned_pair": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
         ),
     },
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
-    },
-    "mega_moe_combine": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/flydsl_dispatch_combine_intranode_kernel.py",
-        ),
     },
 }
 

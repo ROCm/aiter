@@ -30,6 +30,7 @@ TRITON_TEST_RESULT_JOB = "Triton Test Results"
 HEAVY_SUCCESS_JOB_NAMES = {"Standard Test Results"}
 HEAVY_SUCCESS_JOB_PREFIXES = (
     "build_aiter_wheels",
+    "Build Aiter wheel",
     "Standard Tests (1 GPU)",
     "Multi-GPU Tests (8 GPU)",
 )

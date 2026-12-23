@@ -125,8 +125,8 @@ def test_the_registered_segments_hold_their_reach():
     assert coverage.segment_errors(registered, tested=set(hibernating.TESTS)) == []
     ranked = coverage.ranked_segments()
     segments = {s.name: s for p in registered for s in p.segments}
-    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2"} <= ranked
-    assert {"impl.whole_graph", "mxmoe.gemm1_unsorted", "sort.flat"} <= {
+    assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2", "impl.whole_graph"} <= ranked
+    assert {"mxmoe.gemm1_unsorted", "sort.flat"} <= {
         name for name, s in segments.items() if s.reach == "tuned"
     }
 
@@ -179,6 +179,7 @@ def test_known_declines_match_path_reason_and_problem():
     registered = set(paths.registered())
     for known in known_declines.KNOWN:
         assert known.paths <= registered and known.why, known.name
+        assert known.triage in ("pending", "port", "legacy bug"), known.name
     g1u0 = _problem(QuantType.No, dtypes.bf16, g1u1=False)
     reason = "ranking a16w16_g1u0[not fmoe_1stage]: CK 2-stage g1u0 is not ported"
     found = known_declines.find("a16w16", g1u0, reason)
