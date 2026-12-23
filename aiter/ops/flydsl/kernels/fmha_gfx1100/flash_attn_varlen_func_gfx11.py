@@ -94,6 +94,7 @@ def build_flash_attn_varlen_func_module_gfx11(
     return_lse=False,
     rope=None,
     guard_idle=True,
+    skew_v=False,
 ):
     """Build the gfx11 Flash Attention varlen forward kernel.
 
@@ -107,6 +108,7 @@ def build_flash_attn_varlen_func_module_gfx11(
         guard_idle: skip the first K/V load in blocks with no visible keys.
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
+        skew_v: offset each group of 16 transposed V rows by eight elements.
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
         head_group: heads walked fastest in the block order (``None`` = all of
             them, 1 = one head at a time). See the block mapping in the kernel.
@@ -197,6 +199,14 @@ def build_flash_attn_varlen_func_module_gfx11(
     V_ROW = BLOCK_N + LDS_PAD
     K_SIZE = BLOCK_N * K_ROW
     BUF = K_SIZE + DP * V_ROW
+    # Shift consecutive 16-row groups of V transposed by one 128-bit
+    # vector to spread staging stores over LDS banks. Keep buffer count.
+    skew = VEC_ELEMS if skew_v else 0
+    extra = (ND - 1) * skew
+    if (BUF + extra) * NBUF * 2 <= LDS_LIMIT_BYTES:
+        BUF += extra
+    else:
+        skew = 0
 
     DBLKS = D // VEC_ELEMS
     # K staging unit: one 8-element chunk per (key, d0); with rope a pair of
@@ -395,7 +405,9 @@ def build_flash_attn_varlen_func_module_gfx11(
         q_rows = fx.make_layout((MAX_I32, num_waves, WMMA_MNK), (BLOCK_M, WMMA_MNK, 1))
         q_row = fx.get_scalar(q_rows(qblk, wave, l16))
         k_read = fx.make_layout((NK, WMMA_MNK, ND), (WMMA_MNK * K_ROW, K_ROW, WMMA_MNK))
-        v_read = fx.make_layout((ND, WMMA_MNK, NK), (WMMA_MNK * V_ROW, V_ROW, WMMA_MNK))
+        v_read = fx.make_layout(
+            (ND, WMMA_MNK, NK), (WMMA_MNK * V_ROW + skew, V_ROW, WMMA_MNK)
+        )
         keys = fx.make_layout(
             (MAX_I32, NK, WMMA_MNK // 2, 2), (BLOCK_N, WMMA_MNK, 2, 1)
         )
@@ -527,6 +539,9 @@ def build_flash_attn_varlen_func_module_gfx11(
                         )
                     for half, ws in ((0, lo_w), (1, hi_w)):
                         dst = bb + K_SIZE + (d0 + 2 * t + half) * V_ROW + krow0
+                        # Each 8-column chunk stays within one 16-row group.
+                        if const_expr(skew > 0):
+                            dst = dst + (d0 // WMMA_MNK) * skew
                         lds_view(dst, vt_rows).store(
                             Vec.from_elements(ws, fx.Int32).bitcast(elem)
                         )
