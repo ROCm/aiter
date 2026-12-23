@@ -23,7 +23,6 @@ from .kernels.topk.sqrtsoftplus_topk import (
     SQRTSOFTPLUS_TOPK_SHAPES,
     build_sqrtsoftplus_topk_module,
 )
-from .kernels.topk.topk_launch import _launcher_on
 
 
 def _plain_tensors(tensors) -> bool:
@@ -258,10 +257,8 @@ def sqrtsoftplus_topk(
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
-    # One launcher a GPU: a FlyDSL build is loaded on the GPU that first ran it.
-    exe = _launcher_on(launcher, device)
     _run_compiled(
-        exe,
+        launcher,
         gating_output.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),
@@ -324,12 +321,11 @@ def _launch_placed(
         experts, topk, num_valid_rows is not None, bool(need_renorm), True, record
     )
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
-    exe = _launcher_on(launcher, device)
     # Unread without a record; the dispatch table stands in.
     if not record:
         load = record_on = dispatch
     _run_compiled(
-        exe,
+        launcher,
         gating_output.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),
