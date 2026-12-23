@@ -510,17 +510,20 @@ def test_flash_attn_kvcache_fp8_softmax_scale(d, softmax_scale):
     heads, seqlen_q, seqlen_k = 2, 16, 33
     scale = d**-0.5 if softmax_scale is None else softmax_scale
     q_value = 1.0 if softmax_scale is None else torch.finfo(fp8).max
-    q = torch.zeros((1, seqlen_q, heads, d), device="cuda")
-    k = torch.zeros((1, seqlen_k, heads, d), device="cuda")
-    v = torch.ones((1, seqlen_k, heads, d), device="cuda")
+    q = torch.zeros((1, seqlen_q, heads, d), dtype=torch.float32, device="cuda")
+    k = torch.zeros((1, seqlen_k, heads, d), dtype=torch.float32, device="cuda")
+    v = torch.ones((1, seqlen_k, heads, d), dtype=torch.float32, device="cuda")
     q[..., 0] = q_value
     k[:, 1:, :, 0] = -1.0
     v[:, 0] = 0.0
     # score = q8 . k8 * q_descale * k_descale * scale = -5.2 * ln(2) off the peak
     q_descale = torch.full(
-        (1, heads), 5.2 * math.log(2.0) / (q_value * scale), device="cuda"
+        (1, heads),
+        5.2 * math.log(2.0) / (q_value * scale),
+        dtype=torch.float32,
+        device="cuda",
     )
-    ones = torch.ones((1, heads), device="cuda")
+    ones = torch.ones((1, heads), dtype=torch.float32, device="cuda")
 
     out = flash_attn_with_kvcache(
         q.to(fp8),
