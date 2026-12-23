@@ -824,6 +824,38 @@ def test_a_one_token_call_with_a_one_element_token_argument_waits(
     assert dict(signature.args)["x_scale"].token_dim is None
 
 
+@pytest.mark.parametrize(
+    "arch, processors, wgp, expected",
+    [
+        ("gfx1151", 20, "1", 40),
+        ("gfx1151", 40, "0", 40),
+        ("gfx1201", 32, "1", 64),
+        ("gfx942", 304, "1", 304),
+        ("gfx1250", 64, "1", 64),
+    ],
+)
+def test_call_device_cu_count(monkeypatch, arch, processors, wgp, expected):
+    from types import SimpleNamespace
+
+    import torch
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.jit.utils import chip_info
+
+    props = SimpleNamespace(
+        gcnArchName=arch, multi_processor_count=processors, name=arch
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
+    monkeypatch.setenv("GPU_ENABLE_WGP_MODE", wgp)
+    monkeypatch.delenv("CU_NUM", raising=False)
+    # Bypass the two device caches so this test cannot affect later GPU tests.
+    monkeypatch.setattr(
+        chip_info, "get_cu_num_device", chip_info.get_cu_num_device.__wrapped__
+    )
+    info = call_warm_up._device_info_cached.__wrapped__(0)
+    assert dict(info)["cu_num"] == expected
+
+
 def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
     import torch
 

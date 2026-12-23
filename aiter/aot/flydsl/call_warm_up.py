@@ -596,11 +596,14 @@ def _replay_process(
 def _device_info_cached(index: int) -> tuple:
     import torch
 
+    from aiter.jit.utils.chip_info import get_cu_num_device
+
     props = torch.cuda.get_device_properties(index)
     arch = getattr(props, "gcnArchName", "").split(":")[0]
     return (
         ("arch", arch),
-        ("cu_num", int(props.multi_processor_count)),
+        # HIP may report two-CU WGPs on RDNA. Use the cache units.
+        ("cu_num", get_cu_num_device(index)),
         ("name", str(props.name)),
     )
 
