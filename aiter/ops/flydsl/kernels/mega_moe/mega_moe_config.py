@@ -2182,6 +2182,9 @@ def _tune_v41_flash_ep8_a8w4_large(
             decode_shared=(
                 (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0) if mtpr == 1024 else ()
             ),
+            # Experts placed by load (EPLB) leave no rank an expert of 1/8 of its m-tiles, but full m-tiles all the same:
+            # from 1/16 a rank takes the skewed schedule, whose GEMM2 runs them as 128-row units.
+            skew_den=16 if mtpr == 1024 else config.gemm1_knobs.skew_den,
             # The workgroups that stay in GEMM1 take a unit between their routed GEMM1 and GEMM2 only on a rank
             # whose plan kept the base schedule.
             shared_fused=(

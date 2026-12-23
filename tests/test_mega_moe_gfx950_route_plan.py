@@ -616,6 +616,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
                         decode=free,
+                        skew_den=16 if free else a4w4.gemm1_knobs.skew_den,
                         decode_shared=(
                             (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0)
                             if free
