@@ -1289,6 +1289,7 @@ def test_fp8_default_does_not_reach_deterministic_code(quant, monkeypatch):
 
     for name in (
         "_check_deterministic_fp8_supported",
+        "_check_deterministic_fp8_channel_scales",
         "_deterministic_fp8_metadata",
         "_deterministic_fp8_config",
         "_deterministic_fp8_tiles",
@@ -1309,7 +1310,8 @@ def test_fp8_default_does_not_reach_deterministic_code(quant, monkeypatch):
 @_SKIP_FP8
 def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     """Calls the deterministic path cannot run raise instead of running a path
-    whose results would depend on the batch, or returning wrong rows."""
+    whose results would depend on the batch, returning wrong rows, or reading a
+    weight scale buffer past its end."""
     E, topk = 8, 2
     p = _fp8_rows(_fp8_problem("per_Token", 1024, 256, E, topk), slice(0, 8))
 
@@ -1424,6 +1426,24 @@ def test_fp8_deterministic_rejects_unsupported(monkeypatch):
     # does not change them, nor does is_guinterleave without gate_up.
     for kw in ({"layout": (16, 32)}, {"is_guinterleave": True}):
         assert _fp8_same_bits(call(**shuffled(**kw)), call()), kw
+
+    # The kernels read the PTPC scales by position, one fp32 scale per output
+    # channel of an expert. A buffer too short for those reads, or of another
+    # dtype, is refused for either weight before a kernel is launched on it; a
+    # flat buffer of the full length is read as the quantizer's [E, N, 1].
+    for name, channels in (("w1_scale", 2 * 256), ("w2_scale", 1024)):
+        scale = p[name]
+        assert scale.dtype == dtypes.fp32 and scale.numel() == E * channels
+        reads = rf"reads {name} as {E * channels} float32 scales"
+        for short in (scale.flatten()[:1].clone(), scale.flatten()[:-1].clone()):
+            with pytest.raises(ValueError, match=rf"{reads}.*got {short.numel()} el"):
+                _fp8_run(dict(p, **{name: short}), slice(None), True)
+        with pytest.raises(TypeError, match=rf"{reads}.*got dtype torch.bfloat16"):
+            _fp8_run(dict(p, **{name: scale.to(dtypes.bf16)}), slice(None), True)
+        with pytest.raises(ValueError, match=rf"{reads}.*got None"):
+            _fp8_run(dict(p, **{name: None}), slice(None), True)
+        flat = _fp8_run(dict(p, **{name: scale.flatten()}), slice(None), True)
+        assert _fp8_same_bits(flat, call()), name
 
     # One scale per tensor is not one of the two FP8 schemes: the message names
     # them, with or without an activation dtype, and no MXFP4 requirement.

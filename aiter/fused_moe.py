@@ -462,13 +462,16 @@ def fused_moe(
     pipeline's row blocks (16, 32 or 64 rows) follows the token count; it
     changes how many rows a workgroup computes, not a row's result. The
     activations are FP8 at every token count, so the caller has no activation
-    dtype to choose. A batch the pipeline cannot address is refused: the Gate/Up
-    kernel reads its FP8 input (``tokens * hidden`` bytes) and writes its output
-    with 32-bit byte offsets, and a launch takes 65536 row blocks. At hidden
-    2048, intermediate 768 and top-k 8 that is 349,524 tokens at most (the
-    output); the input is the limit for a hidden size that is large against
-    top-k times the intermediate size, e.g. 1,048,575 tokens at hidden 4096,
-    intermediate 256 and top-k 2.
+    dtype to choose. The PTPC scales are fp32, one per output channel of an
+    expert, read by position whatever the shape (``E * 2 * intermediate`` for
+    ``w1_scale``, ``E * hidden`` for ``w2_scale``); a buffer of another dtype or
+    too short for those reads is refused. A batch the pipeline cannot address is
+    refused: the Gate/Up kernel reads its FP8 input (``tokens * hidden`` bytes)
+    and writes its output with 32-bit byte offsets, and a launch takes 65536 row
+    blocks. At hidden 2048, intermediate 768 and top-k 8 that is 349,524 tokens
+    at most (the output); the input is the limit for a hidden size that is large
+    against top-k times the intermediate size, e.g. 1,048,575 tokens at hidden
+    4096, intermediate 256 and top-k 2.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1407,6 +1410,10 @@ def _fused_moe_impl(
             has_bias=bias1 is not None or bias2 is not None,
             staged=_stage2_override is not None,
         )
+        if quant_type == QuantType.per_Token:
+            _check_deterministic_fp8_channel_scales(
+                w1_scale, w2_scale, E, model_dim, inter_dim
+            )
         q_dtype_a = dtypes.fp8
     elif deterministic:
         if not (quant_type == QuantType.per_1x32 and q_dtype_w == dtypes.fp4x2):
@@ -3964,6 +3971,36 @@ def _check_deterministic_fp8_supported(
         raise NotImplementedError(
             "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
         )
+
+
+def _check_deterministic_fp8_channel_scales(
+    w1_scale, w2_scale, experts, model_dim, inter_dim
+):
+    """Raise unless the PTPC (QuantType.per_Token) weight scales can serve the
+    reads of the prefill kernels: one fp32 scale per output channel of an
+    expert, read by position whatever the buffer's shape, Gate/Up at
+    ``expert * (2 * inter_dim) + channel`` and Down at
+    ``expert * model_dim + channel``. A shorter buffer, or one of another
+    dtype, would be read past its end. The backend checks the block scales of
+    per_1x128 itself."""
+    for name, scale, channels in (
+        ("w1_scale", w1_scale, 2 * inter_dim),
+        ("w2_scale", w2_scale, model_dim),
+    ):
+        need = experts * channels
+        reads = (
+            f"fused_moe(deterministic=True) with QuantType.per_Token reads {name} "
+            f"as {need} float32 scales ({experts} experts x {channels} output "
+            "channels, by position)"
+        )
+        if scale is None:
+            raise ValueError(f"{reads}, got None")
+        if scale.dtype != dtypes.fp32:
+            raise TypeError(f"{reads}, got dtype {scale.dtype}")
+        if scale.numel() < need:
+            raise ValueError(
+                f"{reads}, got {scale.numel()} elements in shape {tuple(scale.shape)}"
+            )
 
 
 def _deterministic_fp8_metadata(
