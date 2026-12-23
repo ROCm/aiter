@@ -200,12 +200,20 @@ def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
 
     Both the DMA write and the LDS read apply it. gemm2 enables it; gemm1 does on
     gfx942 when k_blocks16 is a power of two, and keeps linear (enable=False)
-    otherwise. gfx942 also swaps 8-byte halves: ``make_a_loader`` has the full layout.
+    otherwise. gfx942 adds ``_a16w4_half_swap``; ``make_a_loader`` has the full layout.
     """
     if not enable:
         return col_bytes
     rem = row & fx.Int32(k_blocks16 - 1)
     return col_bytes ^ (rem * fx.Int32(16))
+
+
+def _a16w4_half_swap(row):
+    """1 where ``row`` holds the 8-byte halves of its 16 B A-LDS slots swapped, else 0.
+
+    The gfx942 part of the layout, for ``k_blocks16`` >= 8: the write and the read
+    both use it."""
+    return (row >> fx.Int32(3)) & fx.Int32(1)
 
 
 def _bf16_frag8(v8):
@@ -362,10 +370,11 @@ def make_a_loader(
     )
     row_a_lds = lane_mod_16
     col_base_bytes_L = lane_div_16 * fx.Int32(64)  # 32 bf16 * 2 B
-    _half_sw = (lane_mod_16 >> fx.Int32(3)) & fx.Int32(1) if _b64_swz else None
+    # The rows a lane reads are lane_mod_16 + mi * 16, so one value serves them all.
+    _half_sw = _a16w4_half_swap(lane_mod_16) if _b64_swz else None
     _x_swap_hi = (
         [
-            ((x_row_local[i] & fx.Int32(8)) != fx.Int32(0))
+            _a16w4_half_swap(x_row_local[i]) != fx.Int32(0)
             for i in range_constexpr(num_x_loads)
         ]
         if _b64_swz
