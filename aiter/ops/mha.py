@@ -1459,6 +1459,8 @@ def cmdGenFunc_mha_varlen_fwd(
     cu_seqlens_q_padded: torch.Tensor | None = None,
     cu_seqlens_k_padded: torch.Tensor | None = None,
     sink_ptr: torch.Tensor | None = None,
+    *,
+    fixed_d128: bool = False,
 ):
     # causal=true is the same as causal=false in this case
     causal = is_causal
@@ -1497,6 +1499,7 @@ def cmdGenFunc_mha_varlen_fwd(
             dropout_zero=dropout_zero,
             skip_zero=skip_zero,
             has_qscale=has_qscale,
+            fixed_d128=fixed_d128,
         )
         md_name = f"mha_varlen_fwd{suffix}"
         variants = get_mha_varlen_prebuild_variants_by_names([md_name], CK_DIR)
@@ -1624,6 +1627,45 @@ def gen_mha_varlen_fwd_fake_tensor(
     gen_fake=gen_mha_varlen_fwd_fake_tensor,
 )
 def mha_varlen_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor | None,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    min_seqlen_q: int,
+    dropout_p: float,
+    softmax_scale: float,
+    logits_soft_cap: float,
+    zero_tensors: bool,
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    sink_size: int,
+    return_softmax_lse: bool,
+    return_dropout_randval: bool,
+    out: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+    q_descale: torch.Tensor | None = None,
+    k_descale: torch.Tensor | None = None,
+    v_descale: torch.Tensor | None = None,
+    gen: torch.Generator | None = None,
+    cu_seqlens_q_padded: torch.Tensor | None = None,
+    cu_seqlens_k_padded: torch.Tensor | None = None,
+    sink_ptr: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
+
+
+@compile_ops(
+    "module_mha_varlen_fwd",
+    fc_name="mha_varlen_fwd",
+    gen_func=functools.partial(cmdGenFunc_mha_varlen_fwd, fixed_d128=True),
+    gen_fake=gen_mha_varlen_fwd_fake_tensor,
+)
+def mha_varlen_fwd_fixed_d128(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -4179,6 +4221,47 @@ def _fmha_v4_thd_kv_splits(max_seqlen: int, causal: bool, q_tile: int):
     return max(1, min(int(env), q_tiles + 1 if causal else q_tiles))
 
 
+def flash_attn_varlen_deterministic_supported(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    window_size=(-1, -1),
+    dropout_p=0.0,
+    logits_soft_cap=0.0,
+    bias=None,
+    alibi_slopes=None,
+    sink_ptr=None,
+    block_table=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+) -> bool:
+    """Whether deterministic=True covers this valid varlen inference call.
+
+    This guarantees batch invariance, not invariance across different prefill
+    chunk boundaries. Pass the same optional features as flash_attn_varlen_func.
+    Unsupported calls retain their existing behavior without a batch-invariance
+    guarantee.
+    """
+    return (
+        ENABLE_CK
+        and _FMHA_ARCH == "gfx942"
+        and not (torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)))
+        and q.dtype == k.dtype == v.dtype == dtypes.bf16
+        and q.size(-1) == k.size(-1) == v.size(-1) == 128
+        and dropout_p == logits_soft_cap == 0
+        and (len(window_size) < 3 or window_size[2] == 0)
+        and bias is None
+        and alibi_slopes is None
+        and sink_ptr is None
+        and block_table is None
+        and q_descale is None
+        and k_descale is None
+        and v_descale is None
+    )
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4210,6 +4293,7 @@ def _flash_attn_varlen_forward(
     zero_tensors: bool = False,
     sink_ptr: Tensor | None = None,
     is_grad: bool = False,
+    deterministic_d128: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _, nhead_q, hdim_q = q.shape
     batch_size = cu_seqlens_q.numel() - 1
@@ -4221,6 +4305,9 @@ def _flash_attn_varlen_forward(
         assert sink_ptr.shape[0] == nhead_q, "sink_ptr has incorrect shape"
         if sink_ptr.dtype != torch.float32:
             sink_ptr = sink_ptr.to(torch.float32)
+    # A short batch can normalize a local window to full attention. Keep the
+    # original mask so only genuinely full/causal requests can use ASM.
+    windowed = window_size_left != -1 or window_size_right not in (-1, 0)
     # mask
     window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
     window_size_right = -1 if window_size_right >= max_seqlen_k else window_size_right
@@ -4546,7 +4633,7 @@ def _flash_attn_varlen_forward(
             softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_v3_fwd():
+    elif not (deterministic_d128 and windowed) and can_impl_fmha_v3_fwd():
         out, softmax_lse, S_dmask, rng_state = fmha_v3_varlen_fwd(
             q,
             k,
@@ -4594,10 +4681,14 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
-        use_flydsl = not is_grad and (
-            _FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype)
+        use_flydsl = (
+            not deterministic_d128
+            and not is_grad
+            and (_FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype))
         )
         fallback = _flydsl_varlen_fwd if use_flydsl else mha_varlen_fwd
+        if deterministic_d128:
+            fallback = mha_varlen_fwd_fixed_d128
         if (
             use_flydsl
             and type(q) is torch.Tensor
@@ -4979,6 +5070,25 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
+        deterministic_d128 = (
+            deterministic
+            and not is_grad
+            and flash_attn_varlen_deterministic_supported(
+                q,
+                k,
+                v,
+                window_size=window_size,
+                dropout_p=dropout_p,
+                logits_soft_cap=logits_soft_cap,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+                sink_ptr=sink_ptr,
+                block_table=block_table,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
+        )
         head_size_q_og = q.size(-1)
         head_size_v_og = v.size(-1)
         if head_size_q_og % 8 != 0:
@@ -5038,6 +5148,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             out=out,
             sink_ptr=sink_ptr,
             is_grad=is_grad,
+            deterministic_d128=deterministic_d128,
         )
         if is_grad:
             assert return_lse
@@ -5342,7 +5453,13 @@ def flash_attn_varlen_func(
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
+            which is slightly slower and uses more memory. With CK enabled on gfx942,
+            plain BF16 D128 inference keeps eligible full attention on ASM and uses
+            a fixed CK tile for sliding windows and other CK fallbacks.
+            See flash_attn_varlen_deterministic_supported for eligibility.
+            Batch invariance requires unchanged per-request Q, K, V and mask.
+            Splitting a prefill into multiple extend calls can change the KV
+            accumulation order in the ASM kernel and produce different output bits.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
