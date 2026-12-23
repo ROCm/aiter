@@ -455,15 +455,18 @@ def _native_launcher(hidden):
 
 # gfx942 prefill rows path (csrc/kernels/mega_mhc_rows_gfx942.cu): a row kernel,
 # one hipBLASLt GEMM of the updated residual against the hi/lo pack of fn, and a
-# gate kernel. Measured and checked at H=5120 only; AITER_MEGA_MHC_GFX942_ROWS=0
-# keeps the ASM seam. On MI308X, with post-mix and a prebuilt rows_pack, the rows
-# path beats the ASM seam from 4096 tokens on and is slower below. Without
-# rows_pack, fn is packed on every call: at 4096 tokens that costs ~22 us and
-# the rows path is ~2% slower than the ASM seam; it wins from 6144 (the smallest
-# size measured above 4096). No post-mix has no ASM seam and the rows path
-# beats the generic stream kernel at every size from 512 to 4096 tokens
-# measured, with or without rows_pack, so it starts at 1024.
+# gate kernel. Measured and checked at H=5120 only. Default dispatch is limited
+# to unmasked 80-CU gfx942 (MI308X), where the rows path beats the ASM seam
+# from 4096 tokens with a prebuilt rows_pack, from 6144 tokens without
+# rows_pack (per-call packing costs ~22 us, ~2% slower than the ASM seam at
+# 4096), and beats the generic stream kernel without post-mix from 512 to 4096
+# tokens measured (threshold 1024). On 304-CU gfx942 (MI300X/MI325X), the ASM
+# seam scales faster with CUs and beats the rows path in post-mix even with
+# rows_pack, so non-80-CU and CU-masked gfx942 devices keep the fallback unless
+# AITER_MEGA_MHC_GFX942_ROWS=1 opts in; AITER_MEGA_MHC_GFX942_ROWS=0 disables
+# it everywhere.
 _ROWS_GFX942_HIDDEN = 5120
+_ROWS_GFX942_DEFAULT_CUS = 80
 _ROWS_GFX942_POST_MIN_TOKENS = 4096
 _ROWS_GFX942_POST_NO_PACK_MIN_TOKENS = 6144
 _ROWS_GFX942_NO_POST_MIN_TOKENS = 1024
@@ -473,22 +476,43 @@ _ROWS_GFX942_TRANSPOSED_MIN_TOKENS = 12288
 _ROWS_GFX942_PACK_ROWS = 64
 
 
+def _current_device_cus() -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    return _device_cus(torch.cuda.current_device())
+
+
 def mega_mhc_gfx942_rows_supported(
-    hidden_size: int, hc_mult: int = 4, arch: str | None = None
+    hidden_size: int,
+    hc_mult: int = 4,
+    arch: str | None = None,
+    cu_count: int | None = None,
 ) -> bool:
     """Whether the gfx942 prefill rows path of mega_mhc can run.
 
-    True on gfx942 for H=5120 and hc_mult=4, unless AITER_MEGA_MHC_GFX942_ROWS=0.
-    arch defaults to the current device's.
+    True on gfx942 for H=5120 and hc_mult=4 when AITER_MEGA_MHC_GFX942_ROWS=1,
+    or when the variable is unset/empty on an unmasked 80-CU gfx942 device
+    (MI308X). False when AITER_MEGA_MHC_GFX942_ROWS=0, on other architectures
+    or shapes, or by default on other CU counts (such as 304-CU MI300X/MI325X)
+    and CU-masked devices. arch and cu_count default to the current device's.
     """
     if arch is None:
         arch = get_gfx_runtime()
-    return (
-        arch == "gfx942"
-        and hc_mult == 4
-        and hidden_size == _ROWS_GFX942_HIDDEN
-        and os.environ.get("AITER_MEGA_MHC_GFX942_ROWS", "1") != "0"
-    )
+    if arch != "gfx942" or hc_mult != 4 or hidden_size != _ROWS_GFX942_HIDDEN:
+        return False
+    env = os.environ.get("AITER_MEGA_MHC_GFX942_ROWS")
+    if env == "0":
+        return False
+    if env == "1":
+        return True
+    if any(
+        os.environ.get(name) is not None
+        for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+    ):
+        return False
+    if cu_count is None:
+        cu_count = _current_device_cus()
+    return cu_count == _ROWS_GFX942_DEFAULT_CUS
 
 
 def _rows_pack_values(fn):
@@ -1003,25 +1027,28 @@ def mega_mhc(
     w_preshuffle_bf16=False takes the raw FP32 fn (24, 4*H) instead. On gfx942
     with H=5120, post-mix and BF16 output it runs the ASM seam kernels
     (aiter.mhc_fused_post_pre_delayed) and aiter.rms_norm, writing into
-    residual_out, below the token thresholds of the rows path described below;
+    residual_out, whenever the rows path described below does not run;
     workspace is unused there. The norm then rounds the layer input to BF16
     before RMSNorm, so it can differ by one BF16 ulp. Elsewhere
     fn is packed with mega_mhc_shuffle_fn on every call before the HIP kernel;
     pack once and pass w_preshuffle_bf16=True to avoid that cost.
 
-    On gfx942 with H=5120, BF16 output and w_preshuffle_bf16=False, every
-    post/pre mode runs the rows path instead from T >= 4096 with rows_pack,
-    T >= 6144 with post-mix and no rows_pack, and T >= 1024 without post-mix
-    (see mega_mhc_gfx942_rows_supported): a row kernel, one hipBLASLt GEMM
-    against the hi/lo pack of fn, and a gate kernel. It needs raw FP32 fn and
-    Sinkhorn repeat >= 1, and ignores workspace. It takes the pack from
-    rows_pack, a (64, 4*H) BF16 tensor built once with mega_mhc_pack_rows_fn;
-    without rows_pack it packs fn on every call, which is why post-mix needs
-    more tokens before it beats the ASM seam. w_preshuffle_bf16=True opts out of
-    the rows path. It also needs a torch build whose mm takes out_dtype. Fewer
-    tokens and AITER_MEGA_MHC_GFX942_ROWS=0 keep the ASM seam (post-mix) or the
-    generic stream kernel (no post-mix). Results are not bitwise equal to the
-    ASM seam.
+    On unmasked 80-CU gfx942 (MI308X) by default, or on any gfx942 with
+    AITER_MEGA_MHC_GFX942_ROWS=1, with H=5120, BF16 output and
+    w_preshuffle_bf16=False, every post/pre mode runs the rows path instead
+    from T >= 4096 with rows_pack, T >= 6144 with post-mix and no rows_pack,
+    and T >= 1024 without post-mix (see mega_mhc_gfx942_rows_supported): a row
+    kernel, one hipBLASLt GEMM against the hi/lo pack of fn, and a gate kernel.
+    It needs raw FP32 fn and Sinkhorn repeat >= 1, and ignores workspace. It
+    takes the pack from rows_pack, a (64, 4*H) BF16 tensor built once with
+    mega_mhc_pack_rows_fn; without rows_pack it packs fn on every call, which
+    is why post-mix needs more tokens before it beats the ASM seam.
+    w_preshuffle_bf16=True opts out of the rows path. It also needs a torch
+    build whose mm takes out_dtype. Other gfx942 CU counts (such as 304-CU
+    MI300X/MI325X, where the ASM seam scales better with CUs), CU-masked
+    devices, fewer tokens, and AITER_MEGA_MHC_GFX942_ROWS=0 keep the ASM seam
+    (post-mix) or the generic stream kernel (no post-mix). Results are not
+    bitwise equal to the ASM seam.
     H=5120/7168 on gfx950 and gfx1250 uses stream dispatch for Sinkhorn=20;
     other positive repeat counts use the generic stream kernel with the same
     pack.

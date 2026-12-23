@@ -166,15 +166,16 @@ needs_gfx942 = pytest.mark.skipif(not _host_is_gfx942(), reason="needs a gfx942 
 
 
 @contextlib.contextmanager
-def fake_gpu(arch="gfx942"):
+def fake_gpu(arch="gfx942", cus=mod._ROWS_GFX942_DEFAULT_CUS):
     """Run mega_mhc on CPU tensors: they report as GPU tensors, the device
-    context is a no-op and the architecture is `arch`."""
+    context is a no-op, the architecture is `arch` and CU count is `cus`."""
     with (
         mock.patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
         mock.patch.object(
             torch.cuda, "device", lambda device: contextlib.nullcontext()
         ),
         mock.patch.object(mod, "get_gfx_runtime", lambda: arch),
+        mock.patch.object(mod, "_current_device_cus", lambda: cus),
     ):
         yield
 
@@ -185,31 +186,48 @@ def rows_env(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "arch, hidden, hc, expected",
+    "arch, hidden, hc, cus, expected",
     [
-        ("gfx942", 5120, 4, True),
-        ("gfx950", 5120, 4, False),
-        ("gfx90a", 5120, 4, False),
-        ("gfx942", 7168, 4, False),
-        ("gfx942", 4096, 4, False),
-        ("gfx942", 5120, 8, False),
-        ("gfx942", 5120, 2, False),
+        ("gfx942", 5120, 4, 80, True),
+        ("gfx942", 5120, 4, 304, False),
+        ("gfx942", 5120, 4, 64, False),
+        ("gfx950", 5120, 4, 80, False),
+        ("gfx90a", 5120, 4, 80, False),
+        ("gfx942", 7168, 4, 80, False),
+        ("gfx942", 4096, 4, 80, False),
+        ("gfx942", 5120, 8, 80, False),
+        ("gfx942", 5120, 2, 80, False),
     ],
 )
-def test_supported_matrix(arch, hidden, hc, expected):
-    assert mod.mega_mhc_gfx942_rows_supported(hidden, hc, arch) is expected
+def test_supported_matrix(arch, hidden, hc, cus, expected):
+    assert mod.mega_mhc_gfx942_rows_supported(hidden, hc, arch, cus) is expected
 
 
 def test_supported_env_switch(monkeypatch):
-    for value, expected in (("0", False), ("1", True), ("", True)):
-        monkeypatch.setenv("AITER_MEGA_MHC_GFX942_ROWS", value)
-        assert mod.mega_mhc_gfx942_rows_supported(H, 4, "gfx942") is expected
+    for cus, empty_expected in ((80, True), (304, False)):
+        for value, expected in (("0", False), ("1", True), ("", empty_expected)):
+            monkeypatch.setenv("AITER_MEGA_MHC_GFX942_ROWS", value)
+            assert mod.mega_mhc_gfx942_rows_supported(H, 4, "gfx942", cus) is expected
+    monkeypatch.setenv("AITER_MEGA_MHC_GFX942_ROWS", "1")
+    assert not mod.mega_mhc_gfx942_rows_supported(H, 4, "gfx950", 80)
 
 
-def test_supported_defaults_to_current_arch():
-    with fake_gpu("gfx942"):
+@pytest.mark.parametrize("mask_var", ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"))
+def test_supported_cu_mask_blocks_default(mask_var, monkeypatch):
+    monkeypatch.setenv(mask_var, "0xff")
+    assert not mod.mega_mhc_gfx942_rows_supported(H, 4, "gfx942", 80)
+    monkeypatch.setenv("AITER_MEGA_MHC_GFX942_ROWS", "1")
+    assert mod.mega_mhc_gfx942_rows_supported(H, 4, "gfx942", 80)
+
+
+def test_supported_defaults_to_current_arch_and_cus():
+    with fake_gpu("gfx942", cus=80):
         assert mod.mega_mhc_gfx942_rows_supported(H)
-    with fake_gpu("gfx950"):
+    with fake_gpu("gfx942", cus=304):
+        assert not mod.mega_mhc_gfx942_rows_supported(H)
+    with fake_gpu("gfx942", cus=None):
+        assert not mod.mega_mhc_gfx942_rows_supported(H)
+    with fake_gpu("gfx950", cus=80):
         assert not mod.mega_mhc_gfx942_rows_supported(H)
 
 
@@ -529,6 +547,28 @@ def test_other_arch_skips_rows_path(arch):
     assert not rec.row_calls
 
 
+@pytest.mark.parametrize("use_pack", (False, True), ids=PACK_IDS)
+@pytest.mark.parametrize("mode", MODES)
+def test_304cu_gfx942_skips_by_default_and_runs_with_opt_in(
+    mode, use_pack, monkeypatch
+):
+    pack = cpu_pack() if use_pack else None
+    for t in (POST_NO_PACK_MIN, TRANSPOSED_MIN):
+        rec = Recorder()
+        args, kwargs = call_args(t, mode, rows_pack=pack)
+        with fake_gpu("gfx942", cus=304), rec.patched(), pytest.raises(Fell) as fell:
+            mod.mega_mhc(*args, **kwargs)
+        has_post = "no_post" not in mode
+        assert not rec.row_calls and not rec.mm_calls
+        assert fell.value.args == ("asm" if has_post else "stream",)
+    monkeypatch.setenv("AITER_MEGA_MHC_GFX942_ROWS", "1")
+    rec = Recorder()
+    args, kwargs = call_args(POST_NO_PACK_MIN, mode, rows_pack=pack)
+    with fake_gpu("gfx942", cus=304), rec.patched():
+        mod.mega_mhc(*args, **kwargs)
+    assert len(rec.row_calls) == 1 and not rec.asm_calls
+
+
 def test_other_calls_skip_rows_path():
     cases = (
         ("mxfp8 output", {"out_dtype": "mxfp8"}, "gfx942"),
@@ -697,12 +737,22 @@ def _check(out, reference):
     _base().check(out, reference)
 
 
+@contextlib.contextmanager
+def _rows_opt_in():
+    """Opt in to the rows path on any gfx942 GPU (including 304-CU MI300X CI)."""
+    with mock.patch.dict(os.environ, {"AITER_MEGA_MHC_GFX942_ROWS": "1"}):
+        yield
+
+
 def _call_rows(args, kwargs, rows_pack=None):
-    """mega_mhc, asserting that the rows path ran."""
+    """mega_mhc with explicit rows opt-in, asserting that the rows path ran."""
     _require_real_aiter()
-    with mock.patch.object(
-        mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
-    ) as rows:
+    with (
+        _rows_opt_in(),
+        mock.patch.object(
+            mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
+        ) as rows,
+    ):
         out = mod.mega_mhc(*args, **kwargs, rows_pack=rows_pack)
     rows.assert_called_once()
     return out
@@ -711,6 +761,27 @@ def _call_rows(args, kwargs, rows_pack=None):
 @needs_gfx942
 def test_real_aiter_imported_on_gfx942():
     _require_real_aiter()
+
+
+@needs_gfx942
+def test_gpu_default_dispatch_matches_cu_count():
+    """Unset AITER_MEGA_MHC_GFX942_ROWS enables rows only on unmasked 80-CU gfx942."""
+    _require_real_aiter()
+    cu = torch.cuda.get_device_properties(0).multi_processor_count
+    masked = any(
+        os.environ.get(name) is not None
+        for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+    )
+    expected = cu == mod._ROWS_GFX942_DEFAULT_CUS and not masked
+    assert mod.mega_mhc_gfx942_rows_supported(H) is expected
+    args, kwargs, _ = _reference_case(POST_NO_PACK_MIN, "post")
+    pack = mod.mega_mhc_pack_rows_fn(args[1])
+    for rows_pack in (None, pack):
+        with mock.patch.object(
+            mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
+        ) as rows:
+            mod.mega_mhc(*args, **kwargs, rows_pack=rows_pack)
+        assert rows.called is expected
 
 
 @needs_gfx942
@@ -764,8 +835,15 @@ def test_gpu_weight_update_in_place_eager_and_graph():
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with (
+        _rows_opt_in(),
+        mock.patch.object(
+            mod, "_mega_mhc_rows_gfx942", wraps=mod._mega_mhc_rows_gfx942
+        ) as rows,
+        torch.cuda.graph(graph, stream=stream),
+    ):
         captured = mod.mega_mhc(*args, **kwargs, rows_pack=pack)
+    rows.assert_called_once()
     torch.cuda.current_stream().wait_stream(stream)
     # The weights change after the capture; the pack is refreshed in place.
     fn.data.copy_(torch.randn_like(fn) * 0.02)
