@@ -60,7 +60,7 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split")
+_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split")
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -229,6 +229,7 @@ def compute_segment_params(config: dict, params) -> dict:
     mfma_dim = config.pop("MFMA_DIM", None)
     min_tiles = config.pop("SPLIT_MIN_TILES", 0)
     min_share = config.pop("SPLIT_MIN_SHARE", 0)
+    min_fill = config.pop("SPLIT_MIN_FILL", 0)
     fit_budget = config.pop("SPLIT_FIT_BUDGET", False)
     seqs_per_tile = config.pop("SPLIT_SEQS_PER_TILE", 0)
 
@@ -257,7 +258,8 @@ def compute_segment_params(config: dict, params) -> dict:
         share = triton.cdiv(budget, prgms)
         if fit_budget:
             share = 1 << ((budget // prgms).bit_length() - 1) if budget >= prgms else 0
-        if limit <= min_tiles or share < min_share or too_many_seqs:
+        too_full = budget < min_fill * prgms
+        if limit <= min_tiles or share < min_share or too_full or too_many_seqs:
             return 1
         claim = max(min(lo, limit), min(limit, max(1, share)))
         return triton.next_power_of_2(claim)
@@ -426,7 +428,7 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.

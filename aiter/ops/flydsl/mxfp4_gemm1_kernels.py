@@ -6,8 +6,8 @@ import functools
 
 import torch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl import moe_kernels as _moe_kernels
-from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
 

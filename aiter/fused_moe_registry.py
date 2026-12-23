@@ -41,6 +41,9 @@ class FusedMoeRequest:
     q_dtype_w: torch.dtype | None = None
     w1_global_scale: torch.Tensor | None = None
     w2_global_scale: torch.Tensor | None = None
+    # The caller's output= buffer: an implementation may write the result into
+    # it and return it, which saves fused_moe the copy.
+    output: torch.Tensor | None = None
 
 
 FusedMoeImpl = Callable[[FusedMoeRequest, str], torch.Tensor]

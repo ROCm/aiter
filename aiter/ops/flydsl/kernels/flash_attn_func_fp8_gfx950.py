@@ -16,8 +16,8 @@ import math
 
 import torch
 
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.ops.flydsl.kernels.fmha_gfx950.op_combine import (
     dualwave_splitk_workspace_elems,
 )

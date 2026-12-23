@@ -226,7 +226,7 @@ def _mxfp4_scale_from_amax(amax):
     # A biased value of 255 is E8M0 NaN, so 254 is the largest finite scale.
     scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
 
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
     quant_scale = tl.exp2(-scale_e8m0_unbiased)
     return bs_e8m0, quant_scale
 

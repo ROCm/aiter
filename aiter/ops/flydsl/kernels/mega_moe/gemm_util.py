@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
-"""A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
+"""A8W4/A4W4 GEMM1 utilities of the fused MegaMoEV2 kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -388,7 +388,16 @@ class AS2RLoader:
 class BWeightLoader:
     """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
 
-    def __init__(self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0):
+    def __init__(
+        self,
+        *,
+        w_rsrc,
+        num_acc_n,
+        model_dim,
+        cache_modifier=0,
+        inter_dim=None,
+        w1_gate_up_separated=False,
+    ):
         self._w_rsrc = w_rsrc
         self._num_acc_n = num_acc_n
         self._cache_modifier = int(cache_modifier)
@@ -397,12 +406,33 @@ class BWeightLoader:
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
+        self._separated_inter = inter_dim if w1_gate_up_separated else None
+
+    def _stripe(self, row_base_i32, ni):
+        """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
+
+        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
+        ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
+        loaded ``[gate; up]`` rows instead: the same stripes, with gate stripe j at j
+        and up stripe j at inter_dim // 16 + j.
+        """
+        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        if const_expr(self._separated_inter is None):
+            return n_blk
+        per_expert = 2 * self._separated_inter // 16
+        expert = n_blk // fx.Int32(per_expert)
+        local = n_blk - expert * fx.Int32(per_expert)
+        return (
+            expert * fx.Int32(per_expert)
+            + (local % fx.Int32(2)) * fx.Int32(self._separated_inter // 16)
+            + local // fx.Int32(2)
+        )
 
     def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
         """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
-        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
         byte = (
             n_blk * fx.Int32(self._stride_n0)
@@ -987,11 +1017,39 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
     return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
 
 
-def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False):
-    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
-    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
+    """SiTUv2 (Kimi-K3 hidden_act="situ") of gate g and up u, with compile-time beta / linear_beta:
+    beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta). No hard clamp (tanh
+    self-saturates). The large-input GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the ring GEMM1
+    (gated_act_f32) share it.
+    """
+    return situ_mul(
+        g,
+        u,
+        fx.Float32(float(situ_beta)),
+        fx.Float32(1.0 / float(situ_beta)),
+        fx.Float32(float(situ_linear_beta)),
+        fx.Float32(1.0 / float(situ_linear_beta)),
+        tanh=tanh_via_sigmoid_f32,
+    )
+
+
+def situv2_name_suffix(situ_beta, situ_linear_beta):
+    """Kernel-name suffix of SiTUv2 with compile-time (beta, linear_beta), the fused small- and large-input
+    kernels' alike: "_situv2b4lb25" for Kimi-K3's (4, 25); a '.' is spelt 'p', a '-' 'm'.
+    """
+    name = f"_situv2b{float(situ_beta):g}lb{float(situ_linear_beta):g}"
+    return name.replace(".", "p").replace("-", "m")
+
+
+def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False, situ=(1.0, 1.0)):
+    """``act`` of gate g and up u: silu_mul_f32, SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1)), or SiTUv2 ("situv2": situv2_mul_f32 with
+    ``situ`` = (beta, linear_beta))."""
     if act == "swigluoai":
         return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit))[0]
+    if act == "situv2":
+        return situv2_mul_f32(g, u, *situ)
     assert act == "silu", f"unsupported gated act {act!r}"
     return silu_mul_f32(g, u, swiglu_limit, fast, afn)
 
@@ -1039,7 +1097,7 @@ class SiluQuantEpilogue:
         assert evec in (2, 8)
         # FP4 output is only implemented in the evec==2 store branch; the evec==8
         # vectorized store (_store_quant_vec8) is FP8-only.  Force evec=2 for FP4
-        # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
+        # so GEMM1's evec=8 never routes FP4 to the FP8 store path (which would
         # write FP8 words into the Int8 FP4 buffer).
         self._evec = 2 if self._is_fp4 else evec
         # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
@@ -1047,7 +1105,7 @@ class SiluQuantEpilogue:
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
         assert not lean or (fused_v8 and self._evec == 8)
         self._fused_v8 = fused_v8
-        # under: (..., thread 0's call before the staging pass's barrier), see FusedStage1Knobs.claim_under.
+        # under: (..., thread 0's call before the staging pass's barrier), see Gemm1Knobs.claim_under.
         self._under = under
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)
@@ -1075,18 +1133,11 @@ class SiluQuantEpilogue:
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
         if const_expr(self._act == "situv2"):
-            # SiTUv2 (Kimi-K3 hidden_act="situ"):
-            #   situ(g)    = beta * tanh(g / beta) * sigmoid(g)
-            #   situ_up(u) = linear_beta * tanh(u / linear_beta)
-            # No hard clamp -- tanh self-saturates, matching SGLang SituAndMul and
-            # the split-K silu_and_mul_fq situv2 path.  beta/linear_beta are baked
-            # per network (one K3 value), so they stay compile-time here.
-            b = fx.Float32(self._situ_beta)
-            br = fx.Float32(1.0 / self._situ_beta)
-            lb = fx.Float32(self._situ_linear_beta)
-            lbr = fx.Float32(1.0 / self._situ_linear_beta)
+            # SiTUv2 (Kimi-K3 hidden_act="situ"), situv2_mul_f32: no hard clamp -- tanh self-saturates, matching
+            # SGLang SituAndMul and the split-K silu_and_mul_fq situv2 path. beta/linear_beta are baked per network
+            # (one K3 value), so they stay compile-time here.
             elems = [
-                situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
+                situv2_mul_f32(gv[i], uv[i], self._situ_beta, self._situ_linear_beta)
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)

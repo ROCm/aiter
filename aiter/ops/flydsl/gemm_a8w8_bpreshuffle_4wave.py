@@ -11,12 +11,12 @@ import re
 import torch
 from torch import Tensor
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import (
     get_cdna4_num_xcds,
     get_cu_num,
     get_gfx_runtime,
 )
-from aiter.ops.flydsl.aot_launch import aot_factory
 
 BLOCK_M = 256
 BLOCK_N = 256

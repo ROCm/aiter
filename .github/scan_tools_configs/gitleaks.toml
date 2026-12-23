@@ -38,9 +38,10 @@ useDefault = true
 # from a manifest, and the high-entropy strings they carry are artifact
 # digests rather than credentials. Add vendored third-party trees here as
 # callers bring them in, one explicit path per entry.
-description = "Generated dependency lock files"
+description = "Generated dependency and artifact manifest files"
 paths = [
   '''.*\.lock$''',
+  '''experimental/monokernel/.*/work/.*/(?:ARCHIVE_MANIFEST|ARTIFACT_SHA256|DEPENDENCY_MANIFEST|MANIFEST\.sha256|PACKAGE_MANIFEST|SOURCE_SHA256)\.json$''',
 ]
 
 [[allowlists]]
@@ -101,4 +102,13 @@ description = "Python keyword arguments"
 # plain identifier, never an opaque value.
 regexes = [
   '''^[a-z_][a-z0-9_]*=(?:True|False|None|[a-z_][a-z0-9_]*)$''',
+]
+
+[[allowlists]]
+description = "Generated kernel source filenames"
+# Code generation scripts keep generated C++ filenames in variables with
+# names like *_API_FILENAME. These are deterministic source filenames, not
+# API keys.
+regexes = [
+  '''^asm_[a-z0-9_]+\.cpp$''',
 ]
