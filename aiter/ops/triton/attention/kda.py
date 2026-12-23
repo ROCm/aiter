@@ -27,6 +27,8 @@ elif _ARCH == "gfx950":
         fused_recurrent_kda_packed_decode_kernel,
         get_kda_config,
     )
+elif _ARCH == "gfx942":
+    from aiter.ops.asm.kda_packed_decode import kda_packed_decode
 
 
 # Routed on the public entry: it takes no backend pin, and the gfx950 and
@@ -487,8 +489,26 @@ def fused_recurrent_kda_packed_decode(
         config: AITER's tuning dict; a provider may ignore it.
 
     Writes ``out`` in place and returns it; updates ``initial_state``'s slabs
-    and ``conv_state`` in place.
+    and ``conv_state`` in place. gfx942 takes bf16 states only, with ``K == 128``
+    and a packed fp32 ``[3, 4, H * K]`` ``conv_weight``.
     """
+    if _ARCH == "gfx942":
+        return kda_packed_decode(
+            mixed_qkv,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            initial_state,
+            ssm_state_indices,
+            conv_state,
+            conv_weight,
+            out_gate,
+            norm_weight,
+            norm_eps,
+            out,
+        )
     n, H, K = g.shape
     s = mixed_qkv.stride(0)
 

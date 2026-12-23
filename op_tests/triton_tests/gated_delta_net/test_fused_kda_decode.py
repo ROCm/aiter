@@ -7,10 +7,12 @@ import pytest
 import torch
 from einops import rearrange
 
+from aiter.ops.triton.attention.kda import fused_recurrent_kda_packed_decode
 from aiter.ops.triton.gated_delta_net.causal_conv1d_decode import (
     causal_conv1d_update_split_qkv,
 )
 from aiter.ops.triton.gated_delta_net.fused_kda_decode import fused_kda_decode
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.triton_tests.gated_delta_net.test_fused_kda_decode_unified import (
     _ref_decode as _shared_ref_decode,
 )
@@ -755,3 +757,57 @@ def test_spec_decode_span_past_index_width_drops_surplus_tokens():
     )
     torch.testing.assert_close(fused_cs, ref_cs, atol=0, rtol=0)
     torch.testing.assert_close(fused_ss, ref_ss, atol=0.05, rtol=0.02)
+
+
+@pytest.mark.skipif(get_arch() != "gfx942", reason="gfx942 kernel for bf16 states")
+@pytest.mark.parametrize("batch, Hloc", [(1, 12), (7, 24)])
+def test_packed_decode_bf16_state(batch, Hloc):
+    torch.manual_seed(42)
+    D, W, lp = 128, 4, Hloc * 128
+    inp = _make_inputs(batch, Hloc, D)
+    slots = inp["ssm_state_indices"] + 1
+    slots[-1] = 0 if batch > 1 else 1  # a padded sequence
+    A_log, dt_bias = inp["A_log"].float(), inp["dt_bias"].float()
+    start = inp["ssm_state"].to(torch.bfloat16)
+    ref_cs, ref_ss = inp["conv_state"].clone(), start.clone()
+    ref = _ref_kda_decode(
+        inp["mixed_qkv"],
+        ref_cs,
+        inp["conv_weight"],
+        inp["gate"],
+        inp["beta"],
+        inp["out_gate"],
+        A_log,
+        dt_bias,
+        ref_ss,
+        slots,
+        inp["cu_seqlens"],
+        inp["norm_weight"],
+        1e-6,
+        D,
+        Hloc,
+        -5.0,
+    )
+    cs = inp["conv_state"].transpose(1, 2).contiguous().transpose(1, 2)
+    ss, out = start.clone(), torch.empty(batch, Hloc, D, dtype=start.dtype).to(device)
+    fused_recurrent_kda_packed_decode(
+        inp["mixed_qkv"],
+        inp["gate"][0],
+        inp["beta"][0],
+        A_log,
+        dt_bias,
+        -5.0,
+        ss,
+        slots,
+        cs,
+        inp["conv_weight"].float().view(3, lp, W).transpose(1, 2).contiguous(),
+        inp["out_gate"].view(batch, Hloc, D),
+        inp["norm_weight"],
+        1e-6,
+        out,
+    )
+    n = int((slots > 0).sum())
+    assert (out[n:] == 0).all() and torch.equal(ss[0], start[0])
+    torch.testing.assert_close(out[:n].flatten(1), ref[:n], atol=ATOL, rtol=0)
+    torch.testing.assert_close(ss[1:], ref_ss[1:], atol=ATOL, rtol=0)
+    assert torch.equal(cs[1:], ref_cs[1:])
