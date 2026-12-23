@@ -52,6 +52,7 @@ from aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill import (
 from aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill import (
     geometry as prefill_geometry,
 )
+from aiter.ops.msa_block_select import pa_sparse_block_score_prefill
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from op_tests.flydsl_tests.test_flydsl_minimax_m3_index_score import (
     aiter_scores,
