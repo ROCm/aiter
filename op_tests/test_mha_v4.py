@@ -4403,6 +4403,36 @@ def test_mha_v4_causal_block_past_the_keys_is_dense(head_dim, recipe):
     assert torch.equal(dense, causal)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 FP8 P range")
+@parametrize("recipe", ["fp8", "i8fp8", "mxfp8"])
+@parametrize("causal", [False, True])
+@parametrize(("strong_keys", "gain"), [(128, 1.6), (1, 4.0)], ids=["tile", "sink"])
+def test_mha_v4_fp8_p_keeps_the_keys_after_a_strong_first_tile(
+    recipe, causal, strong_keys, gain
+):
+    """Keys far below the first tile's max still count: together they hold much of a row's mass.
+
+    A P scaled by the first tile's max flushes them to zero in FP8, an error of 16% or more here;
+    the recipes' own quantization leaves less than 10%.
+    """
+    torch.manual_seed(59)
+    keys = 16384
+    q = torch.randn((1, 512, 4, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, keys, 4, 128), device="cuda") * 2
+    k[:, :strong_keys] *= gain
+    k = k.to(torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _causal_recipe_args(recipe)
+    mask = {"causal": True, "causal_block": keys} if causal else {}
+
+    out = mha_v4(q, k, v, *formats, **mask, **scale_modes)
+    torch.cuda.synchronize()
+
+    reference = _dense_reference(q.float(), k.float(), v.float(), keys)
+    error = ((out.float() - reference).norm() / reference.norm()).item()
+    assert error < 0.13, f"relative error {error:.3f}"
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_compile_parity(head_dim, recipe):
