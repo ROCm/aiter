@@ -42,15 +42,14 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, Params, RowRejection
+from .base import FIXED_SWIGLU, Cap, DefaultKernels, Params, RowRejection, with_clamps
 from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
-    _flydsl_mxfp4_layout_is_compatible,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
-from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .mxfp4 import A16W4_ARCHS, a16w4, flydsl_mxfp4_runs, mxfp4, mxfp8, swiglu_bias
 from .stage import Stage1, Stage2
 
 
@@ -420,20 +419,11 @@ def flydsl_mxfp4(p) -> bool:
     (bf16 activations: `_is_a16w4`). Legacy also tests it with a tuned row whose kernels
     are neither FlyDSL nor Opus."""
     return flydsl_a16w4(p) or (
-        p.out_dtype in (dtypes.bf16, dtypes.fp16)
-        and p.quant_type == QuantType.per_1x32
+        flydsl_mxfp4_runs(p)
         and (
             p.activation.activation in (ActivationType.Swiglu, ActivationType.Situv2)
             or overrides.flydsl_force()
         )
-        and p.act_in.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and p.w1.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and _flydsl_mxfp4_layout_is_compatible(
-            p.act_in.dtype, p.gate_mode, p.layout.gate_up_interleave
-        )
-        and p.any_shuffled
-        and p.layout.g1u1
-        and "doweight_stage1" not in p.features
     )
 
 
@@ -645,7 +635,7 @@ class CktileGemm1(Stage1):
 
     @property
     def capabilities(self):
-        return cktile_caps()
+        return with_clamps(cktile_caps(), FIXED_SWIGLU)
 
     def stage1_args(self, run, activation):
         if run.stage1_func is not cktile_moe_stage1:
@@ -656,11 +646,6 @@ class CktileGemm1(Stage1):
             and run.metadata.has_bias
         ):
             args["topk_ids"] = run.values["sorted"].topk_ids
-        if activation.silu_limit is not None:
-            raise NotImplementedError(
-                f"CK-Tile MoE stage1 cannot apply swiglu_limit={run.c['swiglu_limit']!r}; "
-                "the selected kernel has no clamp."
-            )
         return args
 
     def owns(self, kernel) -> bool:
