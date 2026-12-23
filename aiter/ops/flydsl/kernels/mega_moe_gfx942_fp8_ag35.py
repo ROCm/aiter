@@ -93,9 +93,10 @@ class Layout:
     def __init__(self, H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         self.NBLK = 8 * NB
         rpe = W * MAXT  # rows one expert can receive (every source rank's tokens once)
-        # max row tiles per call: 128-row tiles, or (when they give fewer GEMM1 units than blocks, i.e. fewer than
-        # (NBLK - 1) // NC1 64-row tiles) 64 / 32-row tiles; 32-row tiles are up to 4x the 64-row ones (an expert with
-        # 97-127 rows is 1 tile of 64 rows, 4 of 32), so at most 4 ((NBLK - 1) // NC1)
+        # max row tiles per call: 128-row tiles; 64-row tiles only when the 128-row ones give fewer GEMM1 units than
+        # blocks, and 32-row tiles only when the 64-row ones do too, i.e. at most (NBLK - 1) // NC1 of them. An
+        # expert's 32-row tiles are at most 4x its 64-row ones (97-127 rows: 1 tile of 64, 4 of 32), so at most
+        # 4 ((NBLK - 1) // NC1); a 64-row plan has at most 2x its 128-row tiles, below the same bound
         self.MT = max(
             NL + (W * MAXT * TOPK + 127) // 128,
             4 * ((self.NBLK - 1) // (INTER // 64)),
