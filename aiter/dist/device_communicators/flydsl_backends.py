@@ -797,7 +797,7 @@ class FlyDSLAllReduceRMSNorm:
 class FlyDSLAllReduceAttnRes:
     """FlyDSL all-reduce with the attention-residual (AttnRes) read fused on:
     ``OneShotAllReduceAttnRes`` up to ``FUSED_MAX_TOKENS`` tokens,
-    ``FlyQuickAllReduceAttnResPrefill`` above, where the measured policy
+    ``FlyAllReduceAttnResPrefill`` above, where the measured policy
     (``allreduce_policy.fused_attn_res_takes``) says it pays.
 
     The same contract as ``FlyDSLAllReduceRMSNorm``:
@@ -1021,7 +1021,7 @@ class FlyDSLAllReduceAttnRes:
         ok, plan = True, None
         try:
             from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
-                FlyQuickAllReduceAttnResPrefill,
+                FlyAllReduceAttnResPrefill,
             )
             from aiter.ops.flydsl.one_shot_allreduce import (
                 OneShotAllReduceAttnRes,
@@ -1075,7 +1075,7 @@ class FlyDSLAllReduceAttnRes:
 
         def prefill_heaps():
             if state["pf"] is None:
-                state["pf"] = self._prefill[hidden] = FlyQuickAllReduceAttnResPrefill(
+                state["pf"] = self._prefill[hidden] = FlyAllReduceAttnResPrefill(
                     self.group,
                     self.device,
                     self.rank,
@@ -1135,7 +1135,7 @@ class FlyDSLAllReduceAttnRes:
     def _pf_launch(cfg, eps, graph=False):
         """The prefill launch arguments; graph: the in-place launch a captured call runs (no copy-in)."""
         from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
-            FlyQuickAllReduceAttnResPrefill as P,
+            FlyAllReduceAttnResPrefill as P,
         )
 
         knobs = P._knobs(cfg["knobs"])

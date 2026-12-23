@@ -28,7 +28,7 @@ def check_light_sync(knobs, data_mem, *, owner):
         )
 
 
-class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
+class FlyAllReduceAttnResPrefill(FlyAR2Stage):
     """Fused prefill all-reduce + AttnRes read on the exact two-stage transport.
 
     Outside a graph capture the input is copied into this rank's registered buffer (in the kernel with the cpq
@@ -74,12 +74,12 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         """(key, launch builder state) of one launch: one build per (H, nvb, launch); the token count M is a
         launch argument, so a new prompt length does not build again (the kernel reads only base addresses and
         the strides passed in)."""
-        check_light_sync(kn, self.data_mem, owner="FlyQuickAllReduceAttnResPrefill")
+        check_light_sync(kn, self.data_mem, owner="FlyAllReduceAttnResPrefill")
         slots = self.__dict__.setdefault("_gslot", {})
         if int(nwg) not in slots:
             if len(slots) >= 64:
                 raise ValueError(
-                    "FlyQuickAllReduceAttnResPrefill: grid-barrier slots exhausted (64 geometries)"
+                    "FlyAllReduceAttnResPrefill: grid-barrier slots exhausted (64 geometries)"
                 )
             # In first-call order, so two ranks could number interleaved geometries differently; harmless, a
             # slot only indexes this rank's own flag heap.
@@ -165,7 +165,7 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
             load_launcher(launch, *args),
             grid=int(nwg),
             cu_count=int(cu_count),
-            owner="FlyQuickAllReduceAttnResPrefill",
+            owner="FlyAllReduceAttnResPrefill",
             fix="lower nwg (or nwaves) in the prefill launch config",
         )
 
@@ -253,14 +253,14 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         out of place without an error."""
         if inp.dim() != 2:
             raise ValueError(
-                f"FlyQuickAllReduceAttnResPrefill: inp must be [M, H], got {tuple(inp.shape)}"
+                f"FlyAllReduceAttnResPrefill: inp must be [M, H], got {tuple(inp.shape)}"
             )
         m, h = inp.shape
         # the rows are split over the ranks as M padded up to a multiple of the world size: the input buffer holds those
         mp = -(-m // self.world) * self.world
         if h % 512 or mp * h > self.max_numel:
             raise ValueError(
-                f"FlyQuickAllReduceAttnResPrefill: H % 512 == 0 and M (padded to a multiple of {self.world}) * H <= "
+                f"FlyAllReduceAttnResPrefill: H % 512 == 0 and M (padded to a multiple of {self.world}) * H <= "
                 f"{self.max_numel} needed, got M={m} H={h}"
             )
         bf16, f32 = torch.bfloat16, torch.float32
@@ -274,12 +274,12 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         ):
             if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
                 raise ValueError(
-                    f"FlyQuickAllReduceAttnResPrefill: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"FlyAllReduceAttnResPrefill: {name} must be a contiguous {dtype} tensor of shape {shape}, "
                     f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
                 )
             if t.device != inp.device:
                 raise ValueError(
-                    f"FlyQuickAllReduceAttnResPrefill: {name} is on {t.device}, inp on {inp.device}"
+                    f"FlyAllReduceAttnResPrefill: {name} is on {t.device}, inp on {inp.device}"
                 )
         if (
             bank.dtype != bf16
@@ -292,6 +292,6 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
             or bank.device != inp.device
         ):
             raise ValueError(
-                f"FlyQuickAllReduceAttnResPrefill: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
+                f"FlyAllReduceAttnResPrefill: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
                 f"on {inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
             )

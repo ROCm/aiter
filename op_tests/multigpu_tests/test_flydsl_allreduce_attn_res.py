@@ -220,7 +220,7 @@ def _worker(rank, world, init_method, hidden=H, full=False):
         bank = torch.zeros(m, NB, H, dtype=torch.bfloat16, device=dev)
         got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
         rows.append((f"M={m} nvb={nvb} {tag} returns None", 0.0, True, got is None))
-    # The policy, eager calls: prefill through FlyQuickAllReduceAttnResPrefill where it pays, None elsewhere, at both places of a layer.
+    # The policy, eager calls: prefill through FlyAllReduceAttnResPrefill where it pays, None elsewhere, at both places of a layer.
     for place, m, nvb, fused in POLICY_CASES:
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
         residual = torch.empty_like(inp)
@@ -309,7 +309,7 @@ def _worker(rank, world, init_method, hidden=H, full=False):
             raise RuntimeError("injected failure on rank 1")
 
         from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
-            FlyQuickAllReduceAttnResPrefill as pf_cls,
+            FlyAllReduceAttnResPrefill as pf_cls,
         )
 
         for what, owner, name in (

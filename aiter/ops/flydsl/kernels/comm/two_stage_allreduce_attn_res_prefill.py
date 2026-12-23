@@ -11,7 +11,7 @@ iarg0 bank stride per token, iarg1 bank stride per bank row (elements).
 
 Knob (besides the transport's):
   ps_round  round ps to bf16 before scoring and mixing, as the reference and SGLang's attn_res_hip do (changes out,
-            closer to the reference); FlyQuickAllReduceAttnResPrefill.fused() turns it on unless knobs sets ps_round=0
+            closer to the reference); FlyAllReduceAttnResPrefill.fused() turns it on unless knobs sets ps_round=0
 """
 
 import flydsl.compiler as flyc

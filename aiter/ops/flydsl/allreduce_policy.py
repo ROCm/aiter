@@ -2379,7 +2379,7 @@ _PREFILL_BY_NVB_FIELDS = ("nwg", "nwaves", "wpe", "knobs")
 def fused_attn_res_prefill_config(
     *, arch: str, link: str, world_size: int, hidden: int, nvb: int | None = None
 ) -> dict | None:
-    """The tuned FlyQuickAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None.
+    """The tuned FlyAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None.
 
     With *nvb*, the launch for that many valid blocks: the first ``by_nvb`` entry (in order) with
     ``nvb <= max_nvb`` replaces its fields; above every entry, the base launch."""

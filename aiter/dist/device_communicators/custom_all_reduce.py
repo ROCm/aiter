@@ -4016,7 +4016,7 @@ class CustomAllreduce:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The all-reduce of ``inp`` and the AttnRes read of the new residual in
         one FlyDSL kernel: ``OneShotAllReduceAttnRes`` up to 8 tokens,
-        ``FlyQuickAllReduceAttnResPrefill`` above. Returns ``(out, prefix)``, the
+        ``FlyAllReduceAttnResPrefill`` above. Returns ``(out, prefix)``, the
         normed read and ``residual + all_reduce(inp)``, or None where the
         policy (``allreduce_policy.fused_attn_res_takes``) does not fuse,
         with separate rules under CUDA graph capture and eager; the caller
