@@ -34,7 +34,8 @@ triton are gfx1250-only here and drop out of the sweep elsewhere.
 
 Routine performance comparisons use ``--num_kv_splits auto`` so each backend
 uses its host-selected split count. Explicit split sweeps remain available for
-manual tuning and functional checks.
+manual tuning and functional checks. For v41_fp4, ``asm split`` reports S{k}
+for a uniform split of k or M{k} for an S1 body and a split-k tail.
 
 Example CLI usage::
 
@@ -70,7 +71,7 @@ from aiter.ops.mla_sparse_prefill import (
 )
 from aiter.ops.mla_sparse_prefill_v41_asm import (
     _asm_sparse_prefill_v41,
-    _auto_v41_asm_splits,
+    _auto_v41_plan,
 )
 from aiter.test_common import (
     benchmark,
@@ -774,7 +775,7 @@ _PREC_BACKENDS = {
 
 # Baked into the asm code object; its Q address math needs gridDim.y == 1.
 _ASM_HEADS = 128
-# The fused V4.1 code object covers all 64 heads of one query per workgroup.
+# The fused V4.1 ASM kernels require 64 query heads.
 _ASM_V41_HEADS = 64
 
 # Only gfx1250's pa_prefill_sparse reads a second KV source; the rest reject it.
@@ -809,6 +810,22 @@ _ATOL = 1e-2
 # ---------------------------------------------------------------------------
 # Single-case driver
 # ---------------------------------------------------------------------------
+
+
+def _v41_asm_split_label(
+    n: int,
+    prefix_nnz: int,
+    extend_nnz: int,
+    prefix_rows: int,
+    num_kv_splits: int | None,
+) -> str:
+    if n == 0:
+        return "no launch"
+    if num_kv_splits is not None:
+        return f"S{num_kv_splits}"
+    # The benchmark lets the fused wrapper allocate its own partial workspace.
+    body_clusters, width = _auto_v41_plan(n, prefix_nnz, extend_nnz, prefix_rows)
+    return f"M{width}" if body_clusters else f"S{width}"
 
 
 @benchmark()
@@ -1017,15 +1034,12 @@ def run_mla_sparse_prefill(
                         + n * (128 + 8)  # two BF16 coefficient rows + int64 position
                     )
                     row["asm boundary"] = "BF16 Q -> FP8 O/E8M0"
-                    row["asm split"] = (
-                        _auto_v41_asm_splits(
-                            n,
-                            total_nnz,
-                            prefix_nnz=prefix_nnz,
-                            prefix_rows=kernel_inputs["unified_kv"].shape[0],
-                        )
-                        if num_kv_splits is None
-                        else num_kv_splits
+                    row["asm split"] = _v41_asm_split_label(
+                        n,
+                        prefix_nnz,
+                        extend_nnz,
+                        kernel_inputs["unified_kv"].shape[0],
+                        num_kv_splits,
                     )
                 else:
                     # V4 packs its NoPE scales/padding into the 512-byte row.
