@@ -349,6 +349,23 @@ def test_situ_defaults_match_grouped(beta, linear, expected):
     assert mega._situ_floats() == expected
 
 
+def test_staged_warmup_does_not_read_device_betas():
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import transport
+
+    warmed = []
+    ep = object.__new__(transport._EpDispatcher)
+    ep._dispatch = types.SimpleNamespace(warmup=lambda *args: warmed.append(args))
+    ep.slots = ep.compact = None
+    mega = object.__new__(MM.MegaMoEGfx1250)
+    mega.recipe, mega._ep = _k3(8).recipe, ep
+    # Meta tensors fail on the same scalar read that synchronizes a GPU.
+    mega.situ_beta = mega.situ_linear_beta = torch.empty((), device="meta")
+    mega.warmup_compact_plan(1536)
+    assert warmed == [(1536, None)]
+
+
 def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     import torch
 
@@ -390,6 +407,42 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     for _ in range(2):
         mega.warmup_compact_plan(1536, weights=weights, shared_experts=se)
     assert k.compiled == [((0, 1, 0, 1), ()), (placed, k._shared_spec(se, 192))]
+    assert mega._situ_cached == (4, 25)
+
+
+def test_portable_situv2_compiles_for_gfx950(monkeypatch):
+    """Exercise LLVM instruction selection for MegaMoEInternode without a GPU."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr import range_constexpr
+
+    from aiter.ops.flydsl.kernels.buffer_ops import (
+        buffer_store,
+        create_buffer_resource_from_addr,
+    )
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+        batched_situv2,
+        situv2_consts,
+    )
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+
+    @flyc.kernel
+    def probe(out: fx.Int64, gate: fx.Float32, up: fx.Float32):
+        # Runtime operands and an observable store keep LLVM from folding
+        # away the activation before checking target features.
+        consts = situv2_consts(fx.Float32(4.0), fx.Float32(25.0))
+        values = batched_situv2(
+            [(gate, up)], consts=consts, range_constexpr=range_constexpr
+        )
+        buffer_store(values[0], create_buffer_resource_from_addr(out), fx.Int32(0))
+
+    @flyc.jit
+    def run(out: fx.Int64, gate: fx.Float32, up: fx.Float32):
+        probe(out, gate, up).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+    assert flyc.get_backend().target.arch == "gfx950"
+    assert flyc.compile(run, 0, 1.0, 2.0, compile_only=True) is not None
 
 
 def test_portable_situv2_does_not_require_native_tanh(monkeypatch):

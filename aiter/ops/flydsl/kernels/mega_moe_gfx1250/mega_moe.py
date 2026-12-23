@@ -767,8 +767,9 @@ class MegaMoEGfx1250:
         recv_token_bound: int | None = None,
         token_count: int | None = None,
         *,
-        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        | None = None,
+        weights: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None,
         shared_experts: SharedExperts | None = None,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
@@ -789,13 +790,16 @@ class MegaMoEGfx1250:
         forward. Warm each distinct combination before capture; without either
         argument this compiles the unplaced, routed-only variant.
         """
-        self._situ_floats()
         self._ep.warmup(
             recv_token_bound,
             token_count,
             weights=weights,
             shared_experts=shared_experts,
         )
+        # Only a megakernel needs host scalars. Reading the staged path's
+        # device betas would synchronize even when the megakernel is off.
+        if self._ep.megakernel_for(recv_token_bound) is not None:
+            self._situ_floats()
 
     def prefetch_compact_plan(
         self,
