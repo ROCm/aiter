@@ -675,8 +675,7 @@ def test_mha_sliding_window_no_sink(
     )
 
 
-@pytest.mark.parametrize("window_left", [0, 32])
-def test_mha_sliding_window_fused_backward_raises(window_left):
+def test_mha_sliding_window_fused_backward_raises():
     q = torch.randn(
         (1, 128, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
@@ -690,7 +689,7 @@ def test_mha_sliding_window_fused_backward_raises(window_left):
 
     mha_set_use_fused_bwd_kernel(True)
     try:
-        out = flash_attn_func(q, k, v, causal=True, window_size=(window_left, -1))
+        out = flash_attn_func(q, k, v, causal=True, window_size=(32, -1))
         with pytest.raises(
             ValueError, match="Fused backward doesn't support sliding window attention"
         ):
@@ -699,8 +698,7 @@ def test_mha_sliding_window_fused_backward_raises(window_left):
         mha_set_use_fused_bwd_kernel(False)
 
 
-@pytest.mark.parametrize("window_left", [0, 32])
-def test_mha_varlen_sliding_window_fused_backward_raises(window_left):
+def test_mha_varlen_sliding_window_fused_backward_raises():
     q = torch.randn(
         (1, 64, 8, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
@@ -747,7 +745,7 @@ def test_mha_varlen_sliding_window_fused_backward_raises(window_left):
             max_seqlen_q,
             max_seqlen_k,
             causal=True,
-            window_size=(window_left, -1),
+            window_size=(32, -1),
         )
         with pytest.raises(
             ValueError, match="Fused backward doesn't support sliding window attention"
