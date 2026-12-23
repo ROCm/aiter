@@ -4192,6 +4192,11 @@ def compile_mega_moe_large_m(
     # the barrier ending its K-loop, and the next tile stages them after the barrier ending the C-shuffle.
     # g2_skip_pad class bytes: one a claimed "m", an m-tile with ungated g2_u128 (a gated rank may walk m-blocks).
     G2_CLASS_N = ceildiv(MAX_G2_M_BLOCKS, G2_CM) if G2_U128 and not G2_U128_GATE else MAX_G2_M_BLOCKS
+    # G2_U128 mode 1 only classes a tile as skipped or not: when a byte each does not fit, a bit each, a byte holding
+    # the 8 tiles one thread classes in a row.
+    G2_CLASS_BITS = bool(G2_U128 and not G2_U128_MIX and G2_CLASS_BYTE + G2_CLASS_N > n_scale_bytes)
+    if G2_CLASS_BITS:
+        G2_CLASS_N = ceildiv(G2_CLASS_N, 8 * TOTAL_THREADS) * TOTAL_THREADS
     # A folded tile's A scales (sort_block_m + g1_fold_tail rows) fit the g1_short_rows extra rows.
     assert not G1_FOLD or G1_FOLD <= G1_SHORT_ROWS
     G1_AS_ROWS = sort_block_m + (G1_SHORT_ROWS if G1_FOLD else 0)
@@ -6165,7 +6170,7 @@ def compile_mega_moe_large_m(
                 g2_desc = fx.Int32(-1)
                 if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] != fx.Int32(0):
                     g2_am = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)[0]
-                    g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
+                    g2_acls = _g2_class_load(g2_am)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
                         g2_actr = fx.Int32(comm_ops.load_i32_acquire(
                             addr_mtile_ctr + fx.Int64(g2_am * fx.Int32(G2_BM) // fx.Int32(G2_SBM)) * fx.Int64(4)))
@@ -6188,7 +6193,7 @@ def compile_mega_moe_large_m(
                 if g2_next[1] != fx.Int32(0):
                     g2_amn = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)
                     g2_am = g2_amn[0]
-                    g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
+                    g2_acls = _g2_class_load(g2_am)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
                         g2_ae = ptr_buf_tensor(g2_eids, fx.Int32)[g2_am]
                         g2_arow = ptr_buf_tensor(g2_trb, fx.Int32)[g2_am]
@@ -6216,7 +6221,7 @@ def compile_mega_moe_large_m(
             n_m = _g2_group_decode(n_unit, g2_total_m, g2_tile_order)[0]
             n_cls = fx.Int32(0)
             if n_has != fx.Int32(0):
-                n_cls = fx.ptr_load(g2_class + n_m).to(fx.Int32)
+                n_cls = _g2_class_load(n_m)
                 if (n_cls & fx.Int32(1)) != fx.Int32(0):
                     n_has = fx.Int32(2)
             n_go = n_has == fx.Int32(1)
@@ -6240,6 +6245,19 @@ def compile_mega_moe_large_m(
             # m-block are marked real): one pass over the m-blocks here leaves each claim an LDS byte, bit 0 skipped,
             # bit 1 folding its expert's tail, bit 2 its expert's only m-block. The loop head's barrier orders it.
             g2_class = fx.recast_iter(fx.Int8, a_scale_lds.ptr) + G2_CLASS_BYTE
+
+            def _g2_class_slot(c_m):
+                # G2_CLASS_BITS: tile c_m's byte and bit.
+                c_round = c_m // fx.Int32(TOTAL_THREADS)
+                c_byte = (c_round // fx.Int32(8)) * fx.Int32(TOTAL_THREADS) + c_m % fx.Int32(TOTAL_THREADS)
+                return c_byte, c_round & fx.Int32(7)
+
+            def _g2_class_load(c_m):
+                if const_expr(G2_CLASS_BITS):
+                    c_byte, c_bit = _g2_class_slot(c_m)
+                    return (fx.ptr_load(g2_class + c_byte).to(fx.Int32) >> c_bit) & fx.Int32(1)
+                return fx.ptr_load(g2_class + c_m).to(fx.Int32)
+
             g2_sm = AddrBuffer(_disp_ptr(DispatchSlot.SRCMAP))
 
             def _g2_class_mix(g2_cm, pc_cls, pc_pad_row):
@@ -6312,7 +6330,12 @@ def compile_mega_moe_large_m(
                     tiny = ((pc_cls & fx.Int32(11)) == fx.Int32(0)) & (
                         (row16 & fx.Int32(0xFFFFFF)) >= fx.Int32(fz_npes * fz_mtpr))
                     pc_cls = tiny.select(fx.Int32(16), pc_cls)
-                fx.ptr_store(pc_cls.to(fx.Int8), g2_class + g2_cm)
+                if const_expr(G2_CLASS_BITS):
+                    pc_byte, pc_bit = _g2_class_slot(g2_cm)
+                    pc_old = fx.Int32((pc_bit == fx.Int32(0)).select(fx.Int32(0), fx.ptr_load(g2_class + pc_byte).to(fx.Int32)))
+                    fx.ptr_store(fx.Int32(pc_old | (fx.Int32(pc_cls) << pc_bit)).to(fx.Int8), g2_class + pc_byte)
+                else:
+                    fx.ptr_store(pc_cls.to(fx.Int8), g2_class + g2_cm)
 
         # decode: the claimed m-tile's GEMM1 word as the head saw it.
         g2_kword = g2_scratch + 1
@@ -6353,7 +6376,7 @@ def compile_mega_moe_large_m(
                     # 2: claimed but skipped. All of an m-block's units skip, so none touches its close counter.
                     g2_cls = fx.Int32(0)
                     if g2_has != fx.Int32(0):
-                        g2_cls = fx.ptr_load(g2_class + g2_wait_m).to(fx.Int32)
+                        g2_cls = _g2_class_load(g2_wait_m)
                         if (g2_cls & fx.Int32(1)) != fx.Int32(0):
                             g2_has = fx.Int32(2)
                     g2_go = g2_has == fx.Int32(1)

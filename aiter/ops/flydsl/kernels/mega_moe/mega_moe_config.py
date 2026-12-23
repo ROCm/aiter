@@ -1628,8 +1628,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     plus 32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
     ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
     GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
-    the top-8 routes (K2.6, R1 / V3) at MTPR 32768 too (not K3's top-16 ones: _tune_kimi_k3_ep8_large drops
-    skip_pad there).
+    the top-8 routes (K2.6, R1 / V3) at MTPR 32768 too; K3's top-16 ones are packed to bits there.
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
@@ -2380,8 +2379,13 @@ def _tune_a4w4_large(
     if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
-        # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
-        return replace(config, gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True))
+        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier. Outputs unchanged
+        # bit for bit.
+        return replace(
+            config,
+            gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True, epi_lean=19),
+            gemm2_knobs=replace(config.gemm2_knobs, early_p=6),
+        )
     if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
         return _tune_v4_pro_narrow_large(config, layout, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
@@ -2800,15 +2804,23 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
 # Per-bucket small-input knobs of EP8 Kimi-K3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local, so the outputs are those of
 # the tune without the table, bit for bit, and ranks of a launch may pick different buckets.
-#   - en_order 7 from 16 to 256 tokens: an expert's m-tiles read each weight tile together;
-#   - at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT (n_major 2, flat FP8 combine loads, wide FP8
-#     stores), at 512 without its en_order.
+#   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together;
+#   - at 256 and 512 tokens: EP8 R1's 512-token knobs with the early GEMM2 CTAs they need and cached GEMM1 outputs.
 _K3_EP8_SMALL_KNOBS = {
     **{bucket: {"gemm1_knobs": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
-    256: _EP8_SMALL_HOT,
-    512: {
-        "gemm1_knobs": {"n_major": 2},
-        "gemm2_knobs": _EP8_SMALL_HOT["gemm2_knobs"],
+    **{
+        bucket: {
+            "gemm1_knobs": {
+                **_R1_EP8_SMALL_KNOBS[512]["gemm1_knobs"],
+                "g1_cache_follow": True,
+            },
+            "gemm2_knobs": {
+                **_R1_EP8_SMALL_KNOBS[512]["gemm2_knobs"],
+                "early_k": 2,
+                "early_p": 12,
+            },
+        }
+        for bucket in (256, 512)
     },
 }
 
@@ -2821,23 +2833,31 @@ def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig
 
 
 def _tune_kimi_k3_ep8_large(
-    config: MegaMoEConfig, expert_waves: int, mtpr: int
+    config: MegaMoEConfig, expert_waves: int, bucket: int
 ) -> MegaMoEConfig:
-    """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4, every
-    capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its expert_waves) with the two-column xcd_n
-    schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At 32768 the GEMM2 skip_pad class bytes of the top-16
-    m-tiles do not fit the LDS next to the 3584-wide A scales: that capacity runs without skip_pad and the 128-row
-    GEMM2 units that need it.
+    """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
+    (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
+    expert_waves) with the two-column xcd_n schedule (xcd_n2: K3's GEMM1 has 12 n-tiles), the leaner epilogues
+    (_epi_tight) and the claims taken ahead (claim_under, unit128_pre). Up to 4096 tokens an expert has few m-tiles:
+    its last one runs only the row groups it holds, and from 1024 to 2048 every plan takes the skewed schedule. The
+    outputs are those of the tune without them, bit for bit.
     """
-    config = _tune_ep8_h7168_large(config, expert_waves)
-    config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, xcd_n2=True))
-    if mtpr < LARGE_M_MTPRS[-1]:
-        return config
+    config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
+    trim = bucket <= 4096
+    # The accumulator staging's lane offsets per tile (epi_lean bit 2) gain on full tiles only.
+    epi_lean = config.gemm1_knobs.epi_lean | (0 if trim else 4)
     return replace(
         config,
-        gemm2_knobs=replace(
-            config.gemm2_knobs, skip_pad=False, unit128=0, unit128_a_look=0
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
+            xcd_n2=True,
+            claim_under=2,
+            epi_lean=epi_lean,
+            mid_tail_rows=64 if trim else 0,
+            trim_groups=trim,
+            plan_tokens=1024 if bucket <= 2048 else 0,
         ),
+        gemm2_knobs=replace(config.gemm2_knobs, unit128_pre=True, early_p=9),
     )
 
 
@@ -2988,7 +3008,7 @@ def _layout_fused_config(
         elif layout == R1_EP8_LAYOUT:
             config = _tune_r1_ep8_large(config, expert_waves)
         elif layout == K3_EP8_LAYOUT:
-            config = _tune_kimi_k3_ep8_large(config, expert_waves, mtpr)
+            config = _tune_kimi_k3_ep8_large(config, expert_waves, bucket)
         if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
             # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
             config = _tune_v4_pro_large(config, bucket)

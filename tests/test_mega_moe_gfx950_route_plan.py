@@ -325,8 +325,9 @@ def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match
 def test_skip_pad_fits_ascale_lds():
     """Every large-input config with g2_skip_pad, on every tuned layout, quant, capacity and
     bucket, keeps its class bytes after 32 bytes of the A-scale LDS bytes (asserted where the
-    kernel compiles): one a GEMM2 m-block, or an m-tile with ungated g2_u128, in SBM rows, plus
-    the GEMM1 fold_tail's short rows, of model_dim / 32 bytes."""
+    kernel compiles): one a GEMM2 m-block, or an m-tile with ungated g2_u128 (a bit an m-tile with
+    g2_u128 mode 1 where bytes do not fit), in SBM rows, plus the GEMM1 fold_tail's short rows, of
+    model_dim / 32 bytes."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         A4W4_LARGE_M_TUNED_LAYOUTS,
         TUNED_LAYOUTS,
@@ -337,6 +338,7 @@ def test_skip_pad_fits_ascale_lds():
     )
 
     checked = 0
+    packed = set()
     layouts = sorted(TUNED_LAYOUTS | A4W4_LARGE_M_TUNED_LAYOUTS)
     for world, model_dim, inter_dim, experts, topk in layouts:
         epr = experts // world
@@ -381,7 +383,12 @@ def test_skip_pad_fits_ascale_lds():
                     rows = g2["SBM"] + (
                         g2["g1_short_rows"] if g2.get("g1_fold_tail") else 0
                     )
-                    assert 32 + class_bytes <= rows * model_dim // 32, (
+                    room = rows * model_dim // 32
+                    if u128 and u128[0] == 1 and 32 + class_bytes > room:
+                        threads = g2["NW"] * 64
+                        class_bytes = -(-class_bytes // (8 * threads)) * threads
+                        packed.add((world, epr, model_dim, mtpr))
+                    assert 32 + class_bytes <= room, (
                         world,
                         epr,
                         model_dim,
@@ -391,6 +398,7 @@ def test_skip_pad_fits_ascale_lds():
                     )
                     checked += 1
     assert checked
+    assert packed == {(8, 112, 3584, 32768)}
 
 
 # DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts of ATOM's profiles.
@@ -633,9 +641,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
-    the symmetric heap. EP8 Kimi-K3 (both quants) takes _tune_ep8_h7168_large with xcd_n2 (A4W4 also khalf_pipe);
-    at 32768 it runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime
-    knobs; the digests pin the rest).
+    the symmetric heap. EP8 Kimi-K3 (both quants) takes _tune_ep8_h7168_large with xcd_n2 (A4W4 also khalf_pipe)
+    and its own knobs a bucket (the digests pin them).
     """
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
@@ -801,11 +808,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 k1, k2 = config.gemm1_knobs, config.gemm2_knobs
                 assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
                 assert k1.khalf_pipe == (quant == "a4w4")
-                if mtpr == LARGE_M_MTPRS[-1]:
-                    assert not k2.skip_pad and not k2.unit128, bucket
-                    config = replace(config, gemm2_knobs=reference.gemm2_knobs)
-                else:
-                    assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+                assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
             assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
@@ -2346,10 +2349,10 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
-    "kimi_k3_ep8": "af86d264ad8dc04a31d7d697ec2545f1aaa84c83a4804fa378b1948be077eec2",
+    "kimi_k3_ep8": "360a1b0957c2bf5c09263552d865968dc777c6f5b3958b41b03f8f66d964191b",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "a752d62a2ae2e467d252fccfd2449fb6e2a53731523c60cee7e038a4c89ebeca",
+    "kimi_k3_ep8": "eb74a5e35c09f2ce3421c4fc1845a9be6b9eff17c410443d759327d752cbf593",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
@@ -2497,7 +2500,7 @@ KIMI_K3 = dict(
 def test_kimi_k3_fused_layout():
     """EP8 Kimi-K3 takes the fused routes on its tune with A8W4 and A4W4 (SiTUv2 without a clamp): the large-input
     route at every capacity past the small-input ones, one payload row a token and destination (dedup_rows), and
-    GEMM2 without skip_pad at 32768 only, where the class bytes of its top-16 m-tiles do not fit.
+    GEMM2 with skip_pad.
     """
     for quant in ("a8w4", "a4w4"):
         assert fused_layout_supported(**dict(KIMI_K3, quant=quant), act="situv2")
@@ -2516,7 +2519,7 @@ def test_kimi_k3_fused_layout():
                     bucket, mtpr, **shape, topk=16, quant=quant
                 )
                 assert config.gemm1_knobs.dedup_rows
-                assert config.gemm2_knobs.skip_pad == (mtpr < LARGE_M_MTPRS[-1])
+                assert config.gemm2_knobs.skip_pad
 
 
 # Layouts without a tune (world_size, experts, topk, model_dim, inter_dim): one a world size, top-1 .. top-16, model
