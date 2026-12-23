@@ -1726,6 +1726,16 @@ def k5_even_cost(N, NT, H, bv, num_cus):
     return 2.05 * -(-NT // max(N, 1)) * max(1.0, N * H * (128 // bv) / num_cus)
 
 
+# (H, N) shapes whose varlen training forward takes the affine route even where
+# k5_even_cost (which assumes equal sequence lengths) prefers K5: the model
+# misses that K5 runs as long as the longest sequence. MI355X, H12, 32K tokens:
+# all 12 five-sequence packs of the Kimi steps 1 - 60 (longest 8.5K - 23K)
+# 900 - 1250 -> 700 - 740 us per call, and the even 5 x 6.5K split 833 -> 667,
+# with h / v_new / o bit-identical. Not H24 (slower on three of four of those
+# packs) and not six sequences (the even 6 x 5.5K split loses 66 us).
+_AFFINE_VARLEN_ALWAYS = frozenset({(12, 5)})
+
+
 def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
     """Target slot count ``P`` of a varlen affine call, or 0 to keep K5.
 
@@ -1733,9 +1743,10 @@ def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
     ``_AFFINE_VARLEN_WAVES`` workgroup rounds and segments of at least 16
     chunks; taken where that beats ``k5_even_cost``, so for any packing of
     the ``NT`` chunks (``force``: whenever there is room for one slot per
-    sequence). Depends only on the sequence and chunk counts: no device
-    reads, and captured calls (chunk bound in place of the count) pick the
-    route the same way."""
+    sequence), and for the shapes in ``_AFFINE_VARLEN_ALWAYS`` whatever the
+    model says. Depends only on the head, sequence and chunk counts: no
+    device reads, and captured calls (chunk bound in place of the count) pick
+    the route the same way."""
     if N > _TABLES_MAX_N or NT < 2:
         return 0
     cus = _num_cus(device)
@@ -1751,6 +1762,8 @@ def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
     # Under 128 chunks the extra launches cancel the gain (gfx950, H12 / H24
     # 4K tokens: 1.00 - 1.02x K5).
     if force or (NT >= 128 and best < k5_even_cost(N, NT, H, k5_bv or 16, cus)):
+        return best_p
+    if NT >= 128 and (H, N) in _AFFINE_VARLEN_ALWAYS:
         return best_p
     return 0
 
