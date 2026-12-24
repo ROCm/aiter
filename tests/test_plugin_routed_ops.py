@@ -924,7 +924,11 @@ def test_measured_selection_follows_real_timings(monkeypatch):
     )
     winner.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("loser", "winner"), source="test")
+    plugin.configure(
+        enable=("loser", "winner"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",
@@ -966,7 +970,11 @@ def test_a_reporting_provider_that_lost_leaves_the_call_native(monkeypatch):
         _reporting("loser", _torch_rmsnorm, torch_us, native_us, "aiter native"),
     )
     loser.op_versions = {"rmsnorm": {2}}
-    plugin.configure(enable=("loser",), source="test")
+    plugin.configure(
+        enable=("loser",),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("l", loser),))
 
     small = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
@@ -995,7 +1003,11 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
     )
     faster.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("slower", "faster"), source="test")
+    plugin.configure(
+        enable=("slower", "faster"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",

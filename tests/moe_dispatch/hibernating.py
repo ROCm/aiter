@@ -21,4 +21,8 @@ TESTS: dict = {
     "asm.stage1_1x128": (
         "tests/test_moev2_differential.py::test_an_asm_1x128_stage1_row_runs_as_legacy_does"
     ),
+    # It writes the A1 scales `asm.stage1_1x128` reads.
+    "quant.a1_transposed": (
+        "tests/test_moev2_differential.py::test_an_asm_1x128_stage1_row_runs_as_legacy_does"
+    ),
 }
