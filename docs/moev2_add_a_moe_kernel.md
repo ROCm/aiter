@@ -332,8 +332,8 @@ They are for debugging and comparisons, not for deployment:
   structure and params:
   - **The structure**: of the feasible structures that contain every named segment, the
     one the default ranking (step e) picks, else the first. So naming a segment the
-    ranking never picks (`impl.whole_graph`, a `reach = "tuned"` variant) selects a
-    structure with it.
+    ranking does not pick (a `reach = "tuned"` variant, or `impl.whole_graph` outside
+    its one ranked region) selects a structure with it.
   - **Each segment's params**: the forced ones, then those every `param_space(p)`
     candidate with the forced values agrees on (a forced kernel brings its `block_m`),
     then its `default_params`. Each forced value must be some candidate's: forcing
@@ -594,7 +594,8 @@ dispatch would run.
    the executor launches, usually a `functools.partial` of the wrapper with the kernel
    name and the problem's constants bound; the executor adds the tensors (section 3.7).
    The sort and quant segments are chosen like any other, but they are not built.
-   Which variant runs (`sort`, `sort.aux`, `sort.flat` or `sort.quant_a1`; `quant.a1`;
+   Which variant runs (`sort`, `sort.aux`, `sort.flat`, `sort.quant_a1` or
+   `sort.quant_a1_fp8`; `quant.a1`;
    `quant.inter`, or none where the stage 1 quantizes its own input or output) is part
    of the structure, decided in steps a to e. Beyond that they
    have nothing to choose: no kernel name and no `param_space`, only the plan's
@@ -682,7 +683,9 @@ legacy does, since taking them may raise), and a stage 2 may replace the launch
 (`Stage2.launch`). What legacy decides on every MXFP4 call, the resolver decides from
 the problem's call facts (`resolver.for_call`): the fused decode sort with quant
 (`sort.quant_a1` in place of `sort` and `quant.a1`), whether stage 2 writes a row per
-route and reduces them, and the rank-local topk ids. The inline-sort fallback (a tuned
+route and reduces them, and the rank-local topk ids. It does the same for the fp8
+per-1x128 fused decode sort of a `per_1x128` CK 2-stage plan (`sort.quant_a1_fp8` in
+place of `sort` and `quant.a1`). The inline-sort fallback (a tuned
 inline-sort row this call cannot run is discarded with a warning, and the problem is
 resolved again without inline-sort rows) happens before the run, in `LocalDispatch`. A
 1-stage plan runs the sort and its 1-stage segment, a whole-graph plan its one segment.
@@ -1249,13 +1252,13 @@ What each part is for:
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
 - **Not a whole-graph implementation.** `WholeGraph` (`segments/whole_graph.py`) runs
-  the shipped `impl__flydsl_gfx942__*` rows as legacy does, and is deleted with the
-  legacy code. Do not register a new kernel in `aiter.fused_moe_registry`: a
-  whole-graph implementation picks its own algorithm and launches out of v2's sight
-  (one segment from the sort to the reduction), so the plan, the ranking and the tuner
-  cannot see its parts. Write a kernel of several launches as a chain of segments,
-  each covering its ops and declaring its boundary `Buf`s (a new arrangement is a new
-  `ROWS` or `SCALES` value), each with its `execute`
+  the shipped `impl__flydsl_gfx942__*` rows, and legacy's default one for a clamped
+  SiLU, as legacy does, and is deleted with the legacy code. Do not register a new
+  kernel in `aiter.fused_moe_registry`: a whole-graph implementation picks its own
+  algorithm and launches out of v2's sight (one segment from the sort to the reduction),
+  so the plan, the ranking and the tuner cannot see its parts. Write a kernel of several
+  launches as a chain of segments, each covering its ops and declaring its boundary
+  `Buf`s (a new arrangement is a new `ROWS` or `SCALES` value), each with its `execute`
   (above).
 
 ### 6.4 Add it to a path
