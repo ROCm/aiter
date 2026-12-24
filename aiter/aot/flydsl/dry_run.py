@@ -361,8 +361,17 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        chip_info.get_cu_num_device,
         moe_sorting_opus._kept_workspace_bytes,
     )
+
+    # Varlen caches its CU count by device. A replay can import it for the
+    # first time inside the context, so look it up again when leaving.
+    def clear_varlen_cus():
+        fmha = sys.modules.get("aiter.ops.flydsl.fmha_kernels")
+        if fmha is not None:
+            fmha._varlen_cus.cache_clear()
+
     env = {
         "COMPILE_ONLY": "1",
         "FLYDSL_GPU_ARCH": arch,
@@ -372,6 +381,8 @@ def dry_run(
     env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
+        clear_varlen_cus()
+        stack.callback(clear_varlen_cus)
         for function in cached:
             function.cache_clear()
             stack.callback(function.cache_clear)

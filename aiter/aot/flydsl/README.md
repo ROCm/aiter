@@ -13,6 +13,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
 | `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below). Built only with `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` |
+| `fmha.py` | gfx942 and gfx950 dense, packed varlen and paged batch prefill forward, with per-worker preload |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
@@ -259,6 +260,51 @@ python -m aiter.aot.flydsl.mega_moe
 # Restrict the deployment profiles when building a smaller custom image.
 python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48
 ```
+
+### Dense, varlen and batch prefill
+
+For gfx942 and gfx950, prebuild the FlyDSL forward kernels before serving.
+Use the target device's CU count, for example 80 for MI308X, 304 for MI300X
+or 256 for MI355X. Use the same cache directory for the prebuild and workers.
+The wheel build does not compile these shapes.
+
+```bash
+export AITER_FLYDSL_AOT_CACHE_DIR=/var/tmp/aiter-fmha
+export AITER_FLYDSL_AOT_FMHA_SHAPES="dense:1:8:2:128:128:512:512 varlen:1:32:8:64:64:128:128 prefill:1:8:2:128:128:8:4097"
+GPU_ARCHS=gfx942 python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only
+```
+
+The format is `op:B:H:Hkv:D:Dv:Q:KV[:page_size]`. Use per-rank head counts
+and per-request sequence lengths. `dense` uses BSHD, `varlen` uses packed
+THD, and `prefill` uses linear paged KV with packed page indices (page size
+1 by default). Repeat `--shape` to override the space-separated environment
+list. With neither, the CLI builds the example GQA shapes in `DEFAULT_SHAPES`.
+The default is causal BF16 without LSE. The CLI also accepts `--dtype fp16`,
+`--non-causal` and `--return-lse`. The replay calls the FlyDSL wrappers
+directly. Include shapes that reach FlyDSL in your model. Public dispatch
+to ASM or another backend is unchanged.
+
+To remove disk loads from the first request, run this **once per worker**
+after selecting its device and before graph capture. It uses temporary
+device buffers for one shape at a time and preloads the launchers without
+running attention. It can also build missing entries.
+
+```python
+from aiter.aot.flydsl.fmha import warmup
+
+warmup()  # Uses AITER_FLYDSL_AOT_FMHA_SHAPES or DEFAULT_SHAPES.
+# Or supply the model shapes and options explicitly.
+warmup(["varlen:1:32:8:128:64:8:1024"], dtype="fp16", causal=False, return_lse=True)
+```
+
+With `AITER_FLYDSL_AOT_FMHA_SHAPES` set, the first disk miss can also trigger
+a synchronous subprocess replay of this list for causal BF16 without LSE.
+`AITER_FLYDSL_AOT_WARM_UP=0` disables automatic replay. Without a list,
+an ordinary miss only builds the requested entry. Other layouts, options
+or tile selections may require additional entries. Use
+`AITER_FLYDSL_AOT_CACHE=0` to run the original JIT path.
+
+### FP8 flash attention
 
 The FP8 flash-attention kernel picks its tile, rescale threshold and split-K
 factor per call, so a serving process JIT-compiles each new combination on the

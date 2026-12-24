@@ -1005,7 +1005,9 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
         # The profiler can report a zero grid for FlyDSL. Record the split
         # count passed to the real kernel builder and check the output below.
         with patch.object(
-            fmha_kernels, "build_varlen_fwd", wraps=fmha_kernels.build_varlen_fwd
+            fmha_kernels.build_varlen_fwd,
+            "lazy",
+            wraps=fmha_kernels.build_varlen_fwd.lazy,
         ) as build:
             out = call()
         build.assert_called_once()

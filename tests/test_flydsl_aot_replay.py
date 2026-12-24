@@ -1532,6 +1532,70 @@ def test_a_build_s_replay_bisects_by_replaying(monkeypatch):
     assert sizes[:2] == [64, 1] and 2 in sizes
 
 
+@pytest.mark.parametrize("arch,cu", [("gfx942", 80), ("gfx950", 256)])
+def test_fmha_forward_requests_the_runtime_entries(arch, cu, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+
+    monkeypatch.delenv(fmha.SHAPES_ENV, raising=False)
+    jobs = fmha.collect_jobs([], SimpleNamespace(cu_num=cu))
+    jobs = [job for job in jobs if job["gfx"] == arch]
+    assert {job["cu_num"] for job in jobs} == {cu}
+    with dry_run(arch, cu), aot_cache.requested_entries() as entries:
+        for job in jobs:
+            fmha.replay(job)
+    assert {name for name, _ in entries} == {
+        "fmha_dense_fwd",
+        "fmha_varlen_fwd",
+        "fmha_batch_prefill_fwd",
+    }
+    if arch == "gfx942":
+        # The short queries need two different split-KV launchers.
+        assert sum(name == "fmha_batch_prefill_fwd" for name, _ in entries) >= 3
+    else:
+        args = SimpleNamespace(
+            shape=["dense:1:16:4:128:128:4096:4096"], non_causal=True
+        )
+        job = next(j for j in fmha.collect_jobs([], args) if j["gfx"] == arch)
+        with dry_run(arch, cu), aot_cache.requested_entries() as entries:
+            fmha.replay(job)
+        assert {name for name, _ in entries} == {"fmha_dense_long_gfx950"}
+
+
+def test_fmha_worker_preloads_without_executing_attention():
+    from aiter.aot.flydsl import aot_cache, fmha
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    shapes = [
+        "dense:1:8:2:128:128:512:512",
+        "varlen:1:8:2:128:64:8:1024",
+        "prefill:1:8:2:128:128:8:129:16",
+    ]
+    with (
+        dry_run("gfx942", 80),
+        aot_cache.requested_entries() as launches,
+        mock.patch.object(tensor_shim, "_preload_launch") as preload,
+    ):
+        fmha.warmup(shapes, dtype="fp16", causal=False, return_lse=True)
+    assert preload.call_count == len(shapes)
+    assert not launches  # The temporary page indices have no values.
+
+
+def test_fmha_model_shapes_and_cli_override(monkeypatch):
+    from aiter.aot.flydsl import fmha
+
+    spec = "varlen:2:32:8:128:64:8:1024"
+    monkeypatch.setenv(fmha.SHAPES_ENV, f"{spec} {spec}")
+    jobs = fmha.collect_jobs([], None)
+    assert [(j["gfx"], j["cu_num"]) for j in jobs] == list(fmha.AOT_ARCHS.items())
+    assert all(j["op"] == "varlen" and j["dv"] == 64 for j in jobs)
+    args = SimpleNamespace(shape=["prefill:2:8:2:128:128:64:129:16"], dtype="fp16")
+    jobs = fmha.collect_jobs([], args)
+    assert all(j["page"] == 16 and j["dtype"] == "fp16" for j in jobs)
+    for bad in ("dense:1:8", "varlen:1:8:3:64:64:1:1", "prefill:1:8:2:64:64:1:1:0"):
+        with pytest.raises(ValueError):
+            fmha.parse_shape(bad)
+
+
 def test_requested_entries_names_an_entry_without_building_it(monkeypatch, tmp_path):
     from aiter.aot.flydsl import aot_cache
 
@@ -1666,6 +1730,25 @@ def test_a_warm_up_replays_its_module_once_and_stamps_it(
     warm_up_env.new_process()
     aot_warm_up.warm_up_module("pa_decode_plan")
     assert warm_up_env.commands[-1][0][-2:] == ["--cu-num", "80"]
+
+
+def test_fmha_only_replays_configured_model_on_miss(warm_up_env, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+
+    def miss():
+        cache = aot_cache.FlyDSLAotCache("test_fmha_warm_up")
+        cache._warm_up_module = "fmha"
+        return cache._warm_up()
+
+    monkeypatch.delenv(fmha.SHAPES_ENV, raising=False)
+    assert not miss() and not warm_up_env.commands
+    for length, expected in ((128, 1), (128, 1), (1024, 2)):
+        warm_up_env.new_process()
+        spec = f"dense:1:8:2:128:128:{length}:{length}"
+        monkeypatch.setenv(fmha.SHAPES_ENV, spec)
+        assert miss()
+        assert len(warm_up_env.commands) == expected
+        assert warm_up_env.commands[-1][1][fmha.SHAPES_ENV] == spec
 
 
 def test_a_module_with_a_tuned_table_replays_the_one_the_runtime_reads(warm_up_env):
@@ -2104,6 +2187,7 @@ def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     assert aot_cache._WARM_UP_OF_CACHE["conv3d_implicit_gfx950"] == "conv"
     for name, spec in WARM_UP_MODULES.items():
         module = importlib.import_module(f"aiter.aot.flydsl.{name}")
+        assert callable(module.main), name  # aot_warm_up_child calls it directly
         table = spec.get("table")
         tables = [getattr(AITER_CONFIGS, table)] if table else []
         assert list(module.DEFAULT_CSVS) == tables, name

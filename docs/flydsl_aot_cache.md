@@ -206,6 +206,11 @@ waits for it, and looks the entry up again; a key the replay does not cover
 is built at its launch, as before. The serving process never enters
 `COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
 
+- **Model-specific attention.** The `fmha` replay runs automatically only
+  when `AITER_FLYDSL_AOT_FMHA_SHAPES` supplies a model's shape list. The
+  warm-up stamp includes this list. An ordinary miss without a list builds
+  only the missing entry. The [FMHA instructions](../aiter/aot/flydsl/README.md#dense-varlen-and-batch-prefill)
+  cover offline replay and `fmha.warmup()` for preloading a serving worker.
 - **What it builds.** The module's whole job list for this device, not only
   what the launch asked for: the rows of its tuned table for this GPU's arch
   and CU count (the table the runtime reads: the merged table of every model
@@ -862,7 +867,7 @@ built on every call:
 The HGEMM row is a launcher of the HGEMM's argument shape run on gfx942; it
 gives the same results on both paths for row- and column-major tensors.
 
-### 5.5 gfx942 / gfx950: the planner, GDN, conv and FP8 attention replays
+### 5.5 gfx942 / gfx950: the planner, GDN, conv and attention replays
 
 The replays no build runs (`aiter/aot/flydsl/sources.py`, `WARM_UP_MODULES`;
 they run at first use, §4) build these launchers, which now launch through this cache on gfx942
@@ -876,6 +881,10 @@ and gfx950:
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdn/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
+| `fmha` | gfx942, gfx950 | `fmha_dense_fwd` | `kernels/fmha_dense_fwd.py:build_dense_fwd` | `aot_factory` + `.lazy`, including the selected tile, layout and feature flags |
+| `fmha` | gfx950 | `fmha_dense_long_gfx950` | `kernels/fmha_dense_long_gfx950.py:build_long_fwd` | `aot_factory` + `.lazy` for aligned unmasked long BF16 |
+| `fmha` | gfx942, gfx950 | `fmha_varlen_fwd` | `kernels/fmha_varlen_fwd.py:build_varlen_fwd` | `aot_factory` + `.lazy`, including KV layout, tile, split count and flags |
+| `fmha` | gfx942, gfx950 | `fmha_batch_prefill_fwd` | `kernels/fmha_batch_prefill_fwd.py:build_batch_prefill` | `aot_factory` + `.lazy`, including page layout, tile, split count and flags |
 | `fmha_fp8` | gfx950 | `flash_attn_fp8_gfx950` | `kernels/flash_attn_func_fp8_gfx950.py:_build_fp8` | `bind_aot` of the builder's `@flyc.jit` launcher (now `_launch.launcher`) under `_build_fp8`'s arguments |
 
 Each cache declares the files its builder runs as sources (the conv plans in
