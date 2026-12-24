@@ -7,7 +7,12 @@ import os
 import torch
 
 from aiter.jit.core import AITER_ASM_DIR
-from aiter.ops.asm.asm_utils import current_raw_stream, get_function, launch_co
+from aiter.ops.asm.asm_utils import (
+    current_raw_stream,
+    device_guard,
+    get_function,
+    launch_co,
+)
 from aiter.utility import dtypes
 
 _CO = os.path.join(
@@ -80,10 +85,11 @@ def gemm_a8w8_blockscale_small_m(
         n,
         WQ.stride(0),
     )
-    launch_co(
-        get_function(_CO, _KERNEL, dev),
-        (n // _COLS, 1, 1),
-        (_THREADS, 1, 1),
-        args,
-        stream=current_raw_stream(dev),
-    )
+    with device_guard(dev):
+        launch_co(
+            get_function(_CO, _KERNEL, dev),
+            (n // _COLS, 1, 1),
+            (_THREADS, 1, 1),
+            args,
+            stream=current_raw_stream(dev),
+        )
