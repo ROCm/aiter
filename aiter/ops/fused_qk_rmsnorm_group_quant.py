@@ -32,6 +32,7 @@ def _fused_qk_rmsnorm_group_quant_kernel(
     group_size: int = 128,
     transpose_scale: bool = False,
     gemma_norm: bool = False,
+    floor_1e30: bool = False,
 ) -> None: ...
 
 
@@ -73,7 +74,15 @@ def fused_qk_rmsnorm_group_quant(
     group_size: int = 128,
     transpose_scale: bool = False,
     gemma_norm: bool = False,
+    floor_1e30: bool = False,
 ) -> None:
+    """Fused QK RMSNorm with per-group quantization on ``q``.
+
+    When ``floor_1e30=True`` (gfx950, BF16, FP8, E8M0 ``group_size=32``,
+    no residual, ``gemma_norm=False``), floors group amax at ``1e-30`` and
+    clamps scaled values to ``[-448, 448]`` without ``v_rcp_f32``. The
+    ``fused_qk_rmsnorm`` wrapper intentionally omits ``floor_1e30``.
+    """
     # No-quant mode: when q_out_scale is None we only do RMSNorm and write to q_out_unquantized.
     no_quant = q_out_scale is None
     if no_quant:
@@ -138,6 +147,7 @@ def fused_qk_rmsnorm_group_quant(
         group_size,
         transpose_scale,
         gemma_norm,
+        floor_1e30,
     )
 
 
