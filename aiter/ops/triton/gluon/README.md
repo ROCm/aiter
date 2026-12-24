@@ -188,7 +188,7 @@ Modified from [FlashMLA](https://github.com/deepseek-ai/FlashMLA/blob/main/bench
 | Q dtype | bf16 | bf16 or fp8 (decode) | bf16 | bf16 |
 | KV dtype | bf16 | fp8 | bf16 | bf16, `[N, 512]` |
 | Output | bf16 | bf16 | bf16 | bf16 |
-| batch_size | 64, 128, or 256 | 1 | &ge; 1 | > CUs / 2 (nhead 32); any that `bh64` cannot run (nhead 64) |
+| batch_size | 64, 128, or 256 | 1 | &ge; 1 | &ge; CUs (nhead 32); any that `bh64` cannot run (nhead 64) |
 | nhead | 64 or 128 | &le; 16 (tested: 4, 8, 16) | &le; 16 (tested: 4, 8, 16) | 32 or 64 |
 | Page size | 1 | 1 | 1 | 1 |
 | BLOCK_H | 64 | 16 | 16 | 32 |
