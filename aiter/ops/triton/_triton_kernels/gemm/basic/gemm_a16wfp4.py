@@ -133,13 +133,10 @@ def _gemm_a16wfp4_kernel(
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        # Unroll a full tile followed by a partial tile so the first mask folds away.
+        # Unroll short loops with a tail so full tiles need no scale mask.
+        tiles: tl.constexpr = tl.cdiv(SPLITK_BLOCK_SIZE, BLOCK_SIZE_K)
         unroll: tl.constexpr = (
-            2
-            if NUM_KSPLIT == 1
-            and not EVEN_K
-            and tl.cdiv(SPLITK_BLOCK_SIZE, BLOCK_SIZE_K) == 2
-            else 1
+            tiles if NUM_KSPLIT == 1 and not EVEN_K and tiles <= 3 else 1
         )
         for k in tl.range(
             pid_k * num_k_iter, (pid_k + 1) * num_k_iter, loop_unroll_factor=unroll
@@ -162,12 +159,12 @@ def _gemm_a16wfp4_kernel(
                 )
                 a_bf16 = tl.load(
                     a_ptrs,
-                    mask=offs_k_bf16[None, :] < remaining_k,
+                    mask=offs_k_bf16[None, :] < 2 * K - k * BLOCK_SIZE_K,
                     other=0,
                 )
                 b = tl.load(
                     b_ptrs,
-                    mask=offs_k[:, None] < remaining_k // 2,
+                    mask=offs_k[:, None] < K - k * (BLOCK_SIZE_K // 2),
                     other=0,
                     cache_modifier=cache_modifier,
                 )
