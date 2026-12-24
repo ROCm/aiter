@@ -573,6 +573,28 @@ MXSCALE_KERNEL_ID = "mxfp8"
 KERNEL_ID_BASE_MXPSH_XCD = 7_000_000
 MXPSH_XCD_SEED_VALUES = (0, 1, 2, 4, 8)
 
+# mxpsh catalog entries the gfx950 tuner skips unless --full_space: tile_m 256,
+# tile_n 512, split_k 2/6/8+ (104,022 of the 118,818 fp8 entries, about half
+# of the candidates that fit a shape). On 53 full-space-tuned shapes the
+# pruned-space best is within 0.18% of the full-space best. Kept here, not in
+# the kernel catalog module, so re-measuring the prune leaves the mxscale GEMM
+# AOT cache valid. Kernel ids are unchanged: tuned rows naming a pruned kernel
+# still run. Only --mxscale_table times mxpsh seeds (tuned rows of nearby M);
+# the 1x32 path seeds only bmm kernels, so a 1x32 re-tune cannot pick a pruned
+# mxpsh kernel again.
+MXPSH_PRUNED_TILE_M = (256,)
+MXPSH_PRUNED_TILE_N = (512,)
+MXPSH_DEFAULT_SPLIT_K = (1, 3, 4, 5, 7)
+
+
+def mxpsh_in_default_space(ki):
+    """Whether the tuner times this mxpsh catalog entry without --full_space."""
+    return (
+        ki.tile_m not in MXPSH_PRUNED_TILE_M
+        and ki.tile_n not in MXPSH_PRUNED_TILE_N
+        and ki.split_k in MXPSH_DEFAULT_SPLIT_K
+    )
+
 
 def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
     """kernelNames of the seed mxpsh rows with each xcd_swizzle of
@@ -750,6 +772,12 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             "batched GEMM at B = 1) joins on 1x32 / 32x32 / 128x128; OPUS JIT/CO "
             "joins on 128x128. FlyDSL kernelId names mxfp8 or bmm; "
             "OPUS IDs are numeric.",
+        )
+        self.parser.add_argument(
+            "--full_space",
+            action="store_true",
+            help="Time the whole gfx950 mxpsh catalog; by default the entries "
+            "mxpsh_in_default_space rejects are skipped.",
         )
         self.parser.add_argument(
             "--libtype",
@@ -1086,7 +1114,13 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                     (kernel_id, ki)
                     for pipe in PIPELINES_BY_W_SCALE_BLOCK[block]
                     for kernel_id, ki in pipe.kernels_list.items()
-                    if args.libtype != "opus" and pipe.fits(ki, M, N, K)
+                    if args.libtype != "opus"
+                    and (
+                        args.full_space
+                        or pipe.name != "mxpsh"
+                        or mxpsh_in_default_space(ki)
+                    )
+                    and pipe.fits(ki, M, N, K)
                 ]
             )
             run_fn = run_gemm_flydsl_gfx1250 if gfx == "gfx1250" else run_gemm_flydsl
