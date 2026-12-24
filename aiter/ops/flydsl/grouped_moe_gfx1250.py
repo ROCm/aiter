@@ -2474,7 +2474,13 @@ def grouped_a8w8_gate_misses(
     has_doweight_stage1: bool = False,
 ) -> tuple[str, ...]:
     """The conditions of the grouped a8w8 path that a call with MXFP8 weights
-    does not meet. Empty: the call takes the a8w8 GEMMs."""
+    does not meet. Empty: the call takes the a8w8 GEMMs.
+
+    This is the supported gate of MXFP8 weights on gfx1250: fp8 activations,
+    SwiGLU, ``model_dim`` and ``inter_dim`` in multiples of 128, and none of
+    the listed options. A call with a miss is not supported there: it goes to
+    the remaining dispatch, which has no kernel for it on gfx1250.
+    """
     misses = []
     if q_dtype_a != dtypes.fp8:
         misses.append(f"activation dtype {q_dtype_a}, need fp8")
@@ -2500,7 +2506,8 @@ def _warn_a8w8_gate_miss(reasons: str) -> None:
     """One warning for each set of reasons."""
     logger.warning(
         "[grouped-moe] MXFP8 weights do not take the gfx1250 grouped a8w8 path "
-        "(%s); the call goes to the remaining dispatch",
+        "(%s); the call goes to the remaining dispatch, which is not a "
+        "supported path for this format on gfx1250",
         reasons,
     )
 
