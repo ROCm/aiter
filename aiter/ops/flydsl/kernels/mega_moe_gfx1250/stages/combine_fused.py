@@ -3,6 +3,7 @@
 
 """The gemm2 epilogue's P2P scatter and the FlyDSL reduce as a combine stage."""
 
+import logging
 import os
 import threading
 
@@ -112,6 +113,7 @@ _COMBINE_STATS: dict[str, int] = {
 }
 _COMBINE_BT_HITS: dict[int, int] = {}
 _T2A_TLS = threading.local()
+_MHC_EPILOGUE_ARMED_EVER = False
 
 
 class _CombineMhcEpilogueSlot:
@@ -208,6 +210,8 @@ def arm_combine_mhc_epilogue(
         pre_ptr=pre_ptr,
         expects_shared=expects_shared,
     )
+    global _MHC_EPILOGUE_ARMED_EVER
+    _MHC_EPILOGUE_ARMED_EVER = True
     _T2A_TLS.slot = slot
     return slot
 
@@ -240,8 +244,11 @@ def reset_combine_stats() -> None:
 
 
 def _in_dep4_decode_scope() -> bool:
-    if os.environ.get("AITER_DEP4_PHASE2", "0") != "1":
+    val = os.environ.get("AITER_DEP4_PHASE2")
+    if val is None or not val.strip():
         return True
+    if val.strip().lower() in ("0", "false", "no", "off"):
+        return False
     from aiter.ops.flydsl import dep4
 
     return dep4.active()
@@ -458,7 +465,13 @@ class _FusedScatterCombine:
             )
         return min(1008, self._max_persistent_blocks * scale)
 
+    def _has_preload_failed(self, fn) -> bool:
+        failed = getattr(self, "_preload_failed", None)
+        return failed is not None and id(fn) in failed
+
     def _is_capture_ready(self, fn) -> bool:
+        if self._has_preload_failed(fn):
+            return False
         preloaded = getattr(self, "_preloaded", None)
         return (preloaded is not None and id(fn) in preloaded) or getattr(fn, "_cf", None) is not None
 
@@ -499,16 +512,32 @@ class _FusedScatterCombine:
             self._direct_reduces_t2a[key] = fn
         return fn
 
-    def _preload_once(self, fn, *args) -> None:
+    def _preload_once(self, fn, *args, optional: bool = False) -> None:
+        failed = getattr(self, "_preload_failed", None)
+        if failed is None:
+            failed = set()
+            self._preload_failed = failed
+        key = id(fn)
+        if key in failed:
+            return
         preloaded = getattr(self, "_preloaded", None)
         if preloaded is None:
             preloaded = set()
             self._preloaded = preloaded
-        key = id(fn)
         if key in preloaded or getattr(fn, "_cf", None) is not None:
             preloaded.add(key)
             return
-        cf = _preload_compiled(fn, *args)
+        try:
+            cf = _preload_compiled(fn, *args)
+        except Exception as exc:
+            if not optional:
+                raise
+            failed.add(key)
+            logging.getLogger(__name__).warning(
+                "Optional combine launcher preload failed (%s); falling back to plain reduce",
+                exc,
+            )
+            return
         if callable(cf):
             fn._cf = cf
         preloaded.add(key)
@@ -538,12 +567,14 @@ class _FusedScatterCombine:
             and by_bt is not None
             and os.environ.get("AITER_COMBINE_ADAPTIVE_BLOCK", "0") == "1"
         )
+        mhc_ep_env = os.environ.get("AITER_COMBINE_MHC_EPILOGUE")
         mhc_ep_enabled = (
             quant_bits == 0
             and not fuse_v1
             and getattr(self.config, "hidden_dim", 0) == 5120
             and getattr(self, "_direct_reduces_t2a", None) is not None
-            and os.environ.get("AITER_COMBINE_MHC_EPILOGUE", "1") == "1"
+            and (_MHC_EPILOGUE_ARMED_EVER or mhc_ep_env == "1")
+            and (mhc_ep_env is None or mhc_ep_env == "1")
         )
         want_t2a = mhc_ep_enabled
         want_tickets = fuse_v1 and quant_bits == 0
@@ -600,6 +631,7 @@ class _FusedScatterCombine:
                         0 if not sh_f else res.combine_output.data_ptr(),
                         1,
                         st,
+                        optional=(bt != DIRECT_BLOCK_THREADS),
                     )
         if want_t2a:
             dummy_ptr = res.combine_output.data_ptr()
@@ -619,6 +651,7 @@ class _FusedScatterCombine:
                             dummy_ptr if ep_t == 2 else 0,
                             1,
                             st,
+                            optional=True,
                         )
         if want_v2_tickets:
             dummy_ptr = res.combine_output.data_ptr()
@@ -660,6 +693,7 @@ class _FusedScatterCombine:
                             dummy_ptr if ep_m == 2 else 0,
                             1,
                             st,
+                            optional=True,
                         )
         if want_tickets:
             self._preload_once(
@@ -727,11 +761,18 @@ class _FusedScatterCombine:
         with preload_launches():
             stream = fx.Stream(torch.cuda.current_stream())
             _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
-            if self._sync_with_shared is not None:
+            if (
+                self._sync_with_shared is not None
+                and os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
+            ):
                 _run_compiled(
                     self._sync_with_shared, res.arena.handle, 0, config.rank, stream
                 )
-            if self._sync_with_shared_fast is not None:
+            if (
+                self._sync_with_shared_fast is not None
+                and os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
+                and os.environ.get("AITER_COMBINE_FAST_SYNC", "0") == "1"
+            ):
                 _run_compiled(
                     self._sync_with_shared_fast, res.arena.handle, 0, config.rank, stream
                 )
@@ -739,8 +780,12 @@ class _FusedScatterCombine:
                 for launch in self._norm_reduces.values():
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
             else:
-                for launch in self._direct_reduces_by_bt.values():
-                    _run_compiled(launch, 0, 0, 0, 0, 0, stream)
+                adaptive_on = (
+                    os.environ.get("AITER_COMBINE_ADAPTIVE_BLOCK", "0") == "1"
+                )
+                for (_has_sh, bt), launch in self._direct_reduces_by_bt.items():
+                    if bt == DIRECT_BLOCK_THREADS or adaptive_on:
+                        _run_compiled(launch, 0, 0, 0, 0, 0, stream)
                 for launch in self._reduces.values():
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
 
@@ -849,6 +894,7 @@ class _FusedScatterCombine:
             if (
                 v2_p_blocks > 0
                 and v2_cnt_0_max <= SYNC_TICKET_SPAN
+                and not self._has_preload_failed(v2_fn)
                 and (
                     not torch.cuda.is_current_stream_capturing()
                     or self._is_capture_ready(v2_fn)
@@ -1006,7 +1052,7 @@ class _FusedScatterCombine:
                 t2a_fn = self._get_t2a_reduce(
                     t2a_slot.ep_mode, shared_add is not None, bt
                 )
-                if (
+                if not self._has_preload_failed(t2a_fn) and (
                     not torch.cuda.is_current_stream_capturing()
                     or self._is_capture_ready(t2a_fn)
                 ):

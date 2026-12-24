@@ -120,6 +120,7 @@ class TestCombineFuseSyncV2(unittest.TestCase):
                 "_COMBINE_STATS",
                 "_COMBINE_BT_HITS",
                 "_T2A_TLS",
+                "_MHC_EPILOGUE_ARMED_EVER",
                 "_CombineMhcEpilogueSlot",
                 "arm_combine_mhc_epilogue",
                 "clear_combine_mhc_epilogue",
@@ -128,6 +129,7 @@ class TestCombineFuseSyncV2(unittest.TestCase):
                 "_FusedScatterCombine",
             },
             os=os,
+            logging=__import__("logging"),
             threading=threading,
             torch=torch,
             fx=NS(Stream=lambda s: s),
@@ -664,6 +666,108 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         w0.device = x0.device
         self.assertIsNone(pw4_defs.try_rmsnorm_mxfp8_bf16(x0, w0, 1e-6))
         self.assertEqual(reached_ext, [1])
+
+        # M-9: try_mhc_post_reduce_mxfp8_tap rejects undersized out_codes/out_scales
+        def _numel_from_shape(sh):
+            p = 1
+            for d in sh:
+                p *= d
+            return p
+
+        _DevTensor.numel = lambda self: _numel_from_shape(self.shape)
+        dev = x0.device
+        x_mhc = _DevTensor("cuda:0", (4, 5120))
+        res_mhc = _DevTensor("cuda:0", (4, 4, 5120))
+        pm_mhc = _DevTensor("cuda:0", (4, 4))
+        pm_mhc.dtype = "f32"
+        cm_mhc = _DevTensor("cuda:0", (4, 16))
+        cm_mhc.dtype = "f32"
+        bad_codes = _DevTensor("cuda:0", (4, 5120))
+        good_scales = _DevTensor("cuda:0", (4, 3 * (5120 // 32)))
+        for t in (x_mhc, res_mhc, pm_mhc, cm_mhc, bad_codes, good_scales):
+            t.device = dev
+        reached_ext.clear()
+        self.assertFalse(
+            pw4_defs.try_mhc_post_reduce_mxfp8_tap(
+                out_bf16=None,
+                out_codes=bad_codes,
+                out_scales=good_scales,
+                x=x_mhc,
+                residual=res_mhc,
+                post_mix=pm_mhc,
+                comb_mix=cm_mhc,
+                tap_col_offset=5120,
+            )
+        )
+        self.assertEqual(reached_ext, [])
+
+    def test_phase2_zero_disables_decode_scope_and_unarmed_epilogue_skips_preload(self):
+        cf_path = ROOT / "aiter/ops/flydsl/kernels/mega_moe_gfx1250/stages/combine_fused.py"
+        gg_path = ROOT / "aiter/ops/flydsl/grouped_gemm_mxfp4.py"
+        cf_defs = _load_ast_defs(cf_path, {"_in_dep4_decode_scope"}, os=os)
+        gg_defs = _load_ast_defs(gg_path, {"_in_dep4_decode_scope"}, os=os)
+        for fn in (cf_defs._in_dep4_decode_scope, gg_defs._in_dep4_decode_scope):
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(fn())
+            for off_val in ("0", "false", "off", "no"):
+                with patch.dict(os.environ, {"AITER_DEP4_PHASE2": off_val}, clear=True):
+                    self.assertFalse(fn())
+
+        # I-2: hidden_dim=5120 compiles 0 mhc_t2a launchers unless armed or explicitly enabled
+        tree = ast.parse(cf_path.read_text(encoding="utf-8"))
+        cls_node = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_FusedScatterCombine"
+        )
+        methods = {
+            n.name: n
+            for n in cls_node.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name in ("_has_preload_failed", "_is_capture_ready", "_preload_once", "ensure_compiled")
+        }
+        preloaded = []
+        ns = {
+            "os": os,
+            "logging": __import__("logging"),
+            "torch": NS(cuda=NS(is_current_stream_capturing=lambda: False, current_stream=lambda: 0)),
+            "fx": NS(Stream=lambda s: s),
+            "_preload_compiled": lambda fn, *a: (preloaded.append(fn) or (lambda *x: None)),
+            "_MHC_EPILOGUE_ARMED_EVER": False,
+            "DIRECT_BLOCK_THREADS": 256,
+            "DIRECT_ADAPTIVE_WIDTHS": (64, 128, 256, 512),
+        }
+        for m in methods.values():
+            exec(compile(ast.Module(body=[m], type_ignores=[]), str(cf_path), "exec"), ns)
+        comb = NS(
+            _post_norm=False,
+            _fuse_sync_v1=False,
+            _fuse_sync_v2=False,
+            supports_shared_ready_publish=True,
+            _track_tickets=False,
+            _direct_reduces_by_bt={},
+            _direct_reduces_t2a={(1, False): NS(), (1, True): NS(), (2, False): NS(), (2, True): NS()},
+            _get_t2a_reduce=lambda ep, sh, bt: NS(tag=(ep, sh, bt), _cf=None),
+            config=NS(hidden_dim=5120, rank=0),
+            res=NS(arena=NS(handle=1, local_ptr=lambda _k: 0), combine_output=NS(data_ptr=lambda: 0)),
+            _sync_state=NS(data_ptr=lambda: 0),
+        )
+        comb._has_preload_failed = lambda fn: ns["_has_preload_failed"](comb, fn)
+        comb._is_capture_ready = lambda fn: ns["_is_capture_ready"](comb, fn)
+        comb._preload_once = lambda fn, *a, **kw: ns["_preload_once"](comb, fn, *a, **kw)
+        with patch.dict(os.environ, {}, clear=True):
+            ns["ensure_compiled"](comb, 0, False, False)
+        self.assertEqual(preloaded, [])
+        ns["_MHC_EPILOGUE_ARMED_EVER"] = True
+        with patch.dict(os.environ, {}, clear=True):
+            ns["ensure_compiled"](comb, 0, False, False)
+        self.assertEqual(len(preloaded), 2)
+
+        # R-1: failed optional preload marks _preload_failed and _is_capture_ready returns False
+        ns["_preload_compiled"] = lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))
+        bad_fn = NS(_cf=None)
+        comb._preload_once(bad_fn, optional=True)
+        self.assertFalse(comb._is_capture_ready(bad_fn))
+        with self.assertRaises(RuntimeError):
+            comb._preload_once(NS(_cf=None), optional=False)
 
 
 if __name__ == "__main__":

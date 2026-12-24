@@ -44,8 +44,11 @@ def reset_eps_direct_stats() -> None:
 
 def _in_dep4_decode_scope() -> bool:
     """Restrict DEP4 decode-only MoE paths out of prefill/draft when Phase-2 is on."""
-    if os.environ.get("AITER_DEP4_PHASE2", "0") != "1":
+    val = os.environ.get("AITER_DEP4_PHASE2")
+    if val is None or not val.strip():
         return True
+    if val.strip().lower() in ("0", "false", "no", "off"):
+        return False
     from . import dep4
 
     return dep4.active()

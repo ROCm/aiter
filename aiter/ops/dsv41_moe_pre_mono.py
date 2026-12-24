@@ -92,6 +92,8 @@ _manifest_cache: dict | None = None
 _states: dict[int, "_DeviceState"] = {}
 _sealed = False
 _disabled = False
+_sealed_devices: set[int] = set()
+_disabled_devices: set[int] = set()
 _hits_rtk: dict[int, int] = {}
 _hits_r2: dict[int, int] = {}
 _fallbacks: dict[str, int] = {}
@@ -209,7 +211,8 @@ def note_fallback(reason: str, rows: int = 0) -> None:
 def stats() -> dict:
     return {
         "prepared_devices": sorted(_states.keys()),
-        "sealed": _sealed,
+        "sealed": _sealed or bool(_sealed_devices),
+        "sealed_devices": sorted(_sealed_devices),
         "hits_total": sum(_hits_rtk.values()) + sum(_hits_r2.values()),
         "hits_rtk_by_rows": dict(sorted(_hits_rtk.items())),
         "hits_r2_by_rows": dict(sorted(_hits_r2.items())),
@@ -224,9 +227,12 @@ def reset_stats() -> None:
     _fallbacks.clear()
 
 
-def seal() -> None:
+def seal(device_index: int | None = None) -> None:
     global _sealed
-    _sealed = True
+    if device_index is None:
+        _sealed = True
+    else:
+        _sealed_devices.add(int(device_index))
 
 
 def _load_manifest() -> dict:
@@ -300,7 +306,13 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
     with _lock:
         if idx in _states:
             return True
-        if _sealed or _disabled or torch.cuda.is_current_stream_capturing():
+        if (
+            _sealed
+            or _disabled
+            or idx in _sealed_devices
+            or idx in _disabled_devices
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return False
         try:
             asset_dir = _resolve_asset_dir()
@@ -409,14 +421,15 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
             )
             return True
         except Exception as exc:  # noqa: BLE001
-            _disabled = True
-            logger.warning("dsv41_moe_pre_mono disabled (%s); falling back to stock kernels", exc)
+            _disabled_devices.add(idx)
+            logger.warning("dsv41_moe_pre_mono disabled on dev=%d (%s); falling back to stock kernels", idx, exc)
             return False
 
 
 def finish_capture(device_index: int | None = None, rank: int = 0) -> dict:
     """Seal allocations and return capture statistics for logging."""
-    seal()
+    del rank
+    seal(device_index)
     return stats()
 
 
@@ -603,7 +616,7 @@ def try_rtk_mono(
     idx = torch.cuda.current_device() if dev.index is None else dev.index
     state = _states.get(idx)
     if state is None:
-        if _sealed or torch.cuda.is_current_stream_capturing():
+        if _sealed or idx in _sealed_devices or idx in _disabled_devices or torch.cuda.is_current_stream_capturing():
             note_fallback("rtk_not_prepared", rows)
             return None
         if not prepare_moe_pre_mono(dev):
@@ -760,7 +773,7 @@ def try_moe_pre_mono(
     idx = torch.cuda.current_device() if dev.index is None else dev.index
     state = _states.get(idx)
     if state is None:
-        if _sealed or torch.cuda.is_current_stream_capturing():
+        if _sealed or idx in _sealed_devices or idx in _disabled_devices or torch.cuda.is_current_stream_capturing():
             note_fallback("r2_not_prepared", rows)
             return None
         if not prepare_moe_pre_mono(dev):

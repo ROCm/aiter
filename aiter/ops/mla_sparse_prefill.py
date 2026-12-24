@@ -553,8 +553,13 @@ def _v41_asm_eligible(gfx, shape, dtypes_, layout, scale, num_kv_splits=None):
         kv_scale_dtype,
     ) = dtypes_
     if h == 16:
+        import os as _os
+
         return (
             gfx == "gfx1250"
+            and _os.environ.get("AITER_MLA_SPARSE_V41_H16_ASM", "1") == "1"
+            and (_os.environ.get("ATOM_DSV41_OPT") or "1").strip().lower()
+            not in ("0", "false", "no", "off")
             and d == 512
             and 0 <= n <= 2**31 - 1
             and layout == "contiguous"
@@ -1472,12 +1477,17 @@ def mla_sparse_prefill_v41(
     def native_fallback(*native_args, **native_kwargs):
         selected = backend
         if selected is None:
+            import os as _os
+
             if (
                 num_kv_splits is not None
                 and q.dim() == 3
                 and q.size(1) == 16
                 and unified_kv.dtype in (torch.uint8, dtypes.fp4x2)
                 and _v41_runtime_arch(q.device) == "gfx1250"
+                and _os.environ.get("AITER_MLA_SPARSE_V41_H16_ASM", "1") == "1"
+                and (_os.environ.get("ATOM_DSV41_OPT") or "1").strip().lower()
+                not in ("0", "false", "no", "off")
             ):
                 _check_v41_h16_splits(num_kv_splits)
             selected = get_mla_sparse_prefill_v41_backend(

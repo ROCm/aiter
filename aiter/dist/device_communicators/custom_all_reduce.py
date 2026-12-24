@@ -2312,21 +2312,27 @@ class CustomAllreduce:
         when ``ATOM_DP_LOGITS_PEER_EXCHANGE=1`` and ``ATOM_DP_LM_HEAD_MODE=allgather``."""
         if self.disabled or not self._is_gfx1250:
             return
+        peer_ex_env = os.environ.get("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").strip().lower()
+        if peer_ex_env not in ("1", "true"):
+            return
         _COARSE_GRAIN = 2 * 1024 * 1024
-        raw_bytes = int(
-            os.environ.get(
-                "AITER_DP_LOGITS_EXCHANGE_BYTES", str(208 * 1024 * 1024)
+        try:
+            raw_bytes = int(
+                os.environ.get(
+                    "AITER_DP_LOGITS_EXCHANGE_BYTES", str(208 * 1024 * 1024)
+                )
+                or str(208 * 1024 * 1024)
             )
-            or str(208 * 1024 * 1024)
-        )
+            max_iters = max(
+                0, int(os.environ.get("AITER_DP_LOGITS_SYNC_MAX_ITERS", "0") or "0")
+            )
+        except ValueError:
+            raw_bytes = 0
+            max_iters = 0
         size = (
             (max(0, raw_bytes) + _COARSE_GRAIN - 1) // _COARSE_GRAIN
         ) * _COARSE_GRAIN
-        max_iters = max(
-            0, int(os.environ.get("AITER_DP_LOGITS_SYNC_MAX_ITERS", "0") or "0")
-        )
         lm_mode = os.environ.get("ATOM_DP_LM_HEAD_MODE", "all2all").lower()
-        peer_ex_env = os.environ.get("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").strip().lower()
         aiter_peer_ex_env = (
             os.environ.get("AITER_DP_LOGITS_PEER_EXCHANGE", "1").strip().lower()
         )

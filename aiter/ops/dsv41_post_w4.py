@@ -536,7 +536,14 @@ def try_mhc_post_reduce_mxfp8_tap(
         or residual.numel() != m * 4 * hidden
         or post_mix.numel() != m * 4
         or comb_mix.numel() != m * 16
+        or tap_col_offset < 0
         or tap_col_offset % 32 != 0
+        or out_codes.ndim < 2
+        or out_scales.ndim < 2
+        or out_codes.shape[0] < m
+        or out_scales.shape[0] < m
+        or out_codes.shape[-1] < tap_col_offset + hidden
+        or out_scales.shape[-1] < (tap_col_offset + hidden) // 32
         or out_codes.stride(-1) != 1
         or out_scales.stride(-1) != 1
         or any(t.data_ptr() % 16 for t in (x, residual, out_codes))
