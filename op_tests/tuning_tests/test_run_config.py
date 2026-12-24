@@ -20,6 +20,8 @@ import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from types import SimpleNamespace
+from unittest import mock
 
 AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,13 +48,32 @@ def _gpu_available():
         return False
 
 
-def _gpu_count():
-    try:
-        import torch
+def _shard_devices():
+    """Only split a single gfx/CU workload across interchangeable devices."""
+    import torch
 
-        return torch.cuda.device_count() if torch.cuda.is_available() else 0
-    except ImportError:
-        return 0
+    devices = [
+        torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())
+    ]
+    if (
+        len(devices) < 2
+        or len({(p.gcnArchName, p.multi_processor_count) for p in devices}) != 1
+    ):
+        return []
+
+    # HIP/CUDA ordinals index into the outer ROCR mask. Keep that outer mask
+    # intact when narrowing an inner mask. With ROCR alone, preserve its UUIDs.
+    masks = [
+        k for k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES") if k in os.environ
+    ]
+    if not masks:
+        masks = ["ROCR_VISIBLE_DEVICES"] if "ROCR_VISIBLE_DEVICES" in os.environ else []
+    if not masks:
+        return [{"HIP_VISIBLE_DEVICES": str(i)} for i in range(len(devices))]
+    tokens = [os.environ[key].split(",") for key in masks]
+    if any(len(t) != len(devices) or t != tokens[0] for t in tokens):
+        return []
+    return [{key: token for key in masks} for token in tokens[0]]
 
 
 def _find_tuned_csvs(pattern):
@@ -91,45 +112,6 @@ def _resolve_config_via_aiter(config_property):
 def _merge_config_paths(csv_list):
     """Merge multiple CSV paths with os.pathsep (like AITER_CONFIG_* env)."""
     return os.pathsep.join(csv_list)
-
-
-def _csv_row_count(path):
-    with open(path, newline="") as f:
-        return sum(1 for _ in csv.DictReader(f))
-
-
-def _balance_csv_shards(csvs, shard_count):
-    """Greedily balance whole CSVs across shards by data-row count."""
-    shards = [{"rows": 0, "csvs": []} for _ in range(min(shard_count, len(csvs)))]
-    weighted_csvs = sorted(
-        ((_csv_row_count(path), path) for path in csvs), reverse=True
-    )
-    for rows, path in weighted_csvs:
-        shard = min(shards, key=lambda item: item["rows"])
-        shard["rows"] += rows
-        shard["csvs"].append(path)
-    return shards
-
-
-def _shard_timeout(cfg, rows, total_rows):
-    """Scale the full-run budget by row count, retaining JIT headroom per shard."""
-    full_timeout = cfg.get("timeout", 600)
-    minimum = cfg.get("sharded_timeout", full_timeout)
-    return max(minimum, math.ceil(full_timeout * rows / max(total_rows, 1)))
-
-
-class TestShardTimeout(unittest.TestCase):
-    def test_small_gpu_counts_get_more_time(self):
-        cfg = {"timeout": 6000, "sharded_timeout": 1200}
-        self.assertEqual(_shard_timeout(cfg, 1825, 3644), 3005)
-        self.assertEqual(_shard_timeout(cfg, 915, 3644), 1507)
-        self.assertEqual(_shard_timeout(cfg, 617, 3644), 1200)
-
-    def test_empty_shard_retains_jit_budget(self):
-        self.assertEqual(
-            _shard_timeout({"timeout": 6000, "sharded_timeout": 1200}, 0, 0),
-            1200,
-        )
 
 
 def _run_config(script, config_csv, timeout=600, extra_args=None, env_overrides=None):
@@ -415,48 +397,74 @@ TUNER_FAMILIES = {
 }
 
 
+class TestRunConfigSharding(unittest.TestCase):
+    def test_visible_devices_and_full_dispatch_config(self):
+        props = SimpleNamespace(gcnArchName="gfx950", multi_processor_count=256)
+        cuda = mock.Mock()
+        cuda.device_count.return_value = 2
+        cuda.get_device_properties.return_value = props
+        for mask, expected in (
+            ({"HIP_VISIBLE_DEVICES": "2,5"}, ["2", "5"]),
+            ({"CUDA_VISIBLE_DEVICES": "5,2"}, ["5", "2"]),
+            ({"ROCR_VISIBLE_DEVICES": "GPU-b,GPU-a"}, ["GPU-b", "GPU-a"]),
+        ):
+            key = next(iter(mask))
+            with (
+                self.subTest(mask=mask),
+                mock.patch.dict(os.environ, mask, clear=True),
+                mock.patch.dict(sys.modules, {"torch": SimpleNamespace(cuda=cuda)}),
+                mock.patch(
+                    __name__ + "._resolve_config_via_aiter", return_value="chosen.csv"
+                ),
+                mock.patch(
+                    __name__ + "._run_config",
+                    return_value=subprocess.CompletedProcess([], 0, "", ""),
+                ) as run,
+                mock.patch(__name__ + "._format_failures", return_value=[]),
+            ):
+                TestRunConfig("test_fmoe").test_fmoe()
+                calls = sorted(
+                    run.call_args_list, key=lambda c: c.kwargs["extra_args"][-2]
+                )
+                self.assertEqual(len(calls), 2)
+                for index, call in enumerate(calls):
+                    self.assertEqual(call.args[1], "chosen.csv")
+                    self.assertEqual(
+                        call.kwargs["env_overrides"], {key: expected[index]}
+                    )
+                    self.assertEqual(
+                        call.kwargs["extra_args"],
+                        ["--run_config_shard", str(index), "2"],
+                    )
+                    self.assertEqual(call.kwargs["timeout"], 3000)
+
+
 @unittest.skipUnless(_gpu_available(), "No GPU available")
 class TestRunConfig(unittest.TestCase):
     """Run --run_config on all existing tuned CSVs to verify production ops."""
 
-    def _test_family_sharded(self, name, shard_count):
+    def _test_family_sharded(self, name, merged, devices):
         cfg = TUNER_FAMILIES[name]
-        pattern = cfg["csv_pattern"]
-        excludes = cfg.get("exclude_patterns", [])
-        csvs = [
-            path
-            for path in _find_tuned_csvs(pattern)
-            if not any(ex in os.path.basename(path) for ex in excludes)
-        ]
-        if not csvs:
-            self.skipTest(f"No tuned CSVs found for {name} (pattern={pattern})")
-
-        shards = _balance_csv_shards(csvs, shard_count)
-        total_rows = sum(shard["rows"] for shard in shards)
-        print(
-            f"\nRunning {name} across {len(shards)} GPUs: "
-            f"{len(csvs)} CSVs / {sum(s['rows'] for s in shards)} rows"
-        )
-        for gpu, shard in enumerate(shards):
-            print(f"  GPU {gpu}: {len(shard['csvs'])} CSVs / {shard['rows']} rows")
-
-        def run_shard(gpu, shard):
-            result = _run_config(
-                cfg["script"],
-                _merge_config_paths(shard["csvs"]),
-                timeout=_shard_timeout(cfg, shard["rows"], total_rows),
-                extra_args=cfg.get("extra_args"),
-                env_overrides={"HIP_VISIBLE_DEVICES": str(gpu)},
-            )
-            return gpu, shard, result
-
-        shard_results = []
-        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-            futures = [
-                pool.submit(run_shard, gpu, shard) for gpu, shard in enumerate(shards)
-            ]
-            for future in as_completed(futures):
-                shard_results.append(future.result())
+        count = len(devices)
+        timeout = max(cfg["sharded_timeout"], math.ceil(cfg["timeout"] / count))
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = {
+                pool.submit(
+                    _run_config,
+                    cfg["script"],
+                    merged,
+                    timeout=timeout,
+                    extra_args=[
+                        *cfg.get("extra_args", []),
+                        "--run_config_shard",
+                        str(i),
+                        str(count),
+                    ],
+                    env_overrides=device,
+                ): i
+                for i, device in enumerate(devices)
+            }
+            shard_results = [(futures[f], f.result()) for f in as_completed(futures)]
 
         all_results = []
         all_errors = []
@@ -465,7 +473,7 @@ class TestRunConfig(unittest.TestCase):
         returncode_failures = []
         total_ok = 0
         total_skip = 0
-        for gpu, shard, result in sorted(shard_results):
+        for gpu, result in sorted(shard_results):
             output = result.stdout + result.stderr
             lines = output.splitlines()
             errors, mismatches, ok_count, skip_count = _parse_benchmark_results(lines)
@@ -475,8 +483,7 @@ class TestRunConfig(unittest.TestCase):
             )
             if result.returncode != 0:
                 returncode_failures.append(
-                    f"GPU {gpu} exited {result.returncode} "
-                    f"({len(shard['csvs'])} CSVs)\n{output[-3000:]}"
+                    f"GPU {gpu} exited {result.returncode}\n{output[-3000:]}"
                 )
             all_results.extend(_parse_all_benchmark_results(lines))
             all_errors.extend(f"[GPU {gpu}] {item}" for item in errors)
@@ -499,7 +506,7 @@ class TestRunConfig(unittest.TestCase):
             + "\n".join(returncode_failures + failures),
         )
 
-    def _test_family(self, name):
+    def _test_family(self, name, devices=None):
         cfg = TUNER_FAMILIES[name]
         timeout = cfg.get("timeout", 600)
         extra_args = cfg.get("extra_args", None)
@@ -520,6 +527,9 @@ class TestRunConfig(unittest.TestCase):
                 self.skipTest(f"No tuned CSVs found for {name} (pattern={pattern})")
             merged = _merge_config_paths(csvs)
             csv_names = [os.path.basename(c) for c in csvs]
+
+        if devices:
+            return self._test_family_sharded(name, merged, devices)
 
         result = _run_config(
             cfg["script"], merged, timeout=timeout, extra_args=extra_args
@@ -588,11 +598,7 @@ class TestRunConfig(unittest.TestCase):
         self._test_family("batched_bf16")
 
     def test_fmoe(self):
-        gpu_count = _gpu_count()
-        if gpu_count > 1:
-            self._test_family_sharded("fmoe", gpu_count)
-        else:
-            self._test_family("fmoe")
+        self._test_family("fmoe", devices=_shard_devices())
 
     def test_mqa_logits(self):
         self._test_family("mqa_logits")

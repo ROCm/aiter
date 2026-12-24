@@ -285,6 +285,14 @@ class TunerCommon:
             "otherwise read shapes from -i and run with default kernels.",
         )
         self.parser.add_argument(
+            "--run_config_shard",
+            nargs=2,
+            type=int,
+            metavar=("INDEX", "COUNT"),
+            help="With --run_config FILE, benchmark every COUNT-th shape starting at "
+            "zero-based INDEX. Dispatch still uses the complete config.",
+        )
+        self.parser.add_argument(
             "--e2e_tune",
             action="store_true",
             required=False,
@@ -2024,6 +2032,15 @@ class TunerCommon:
                 self.untunedf = tunedf.drop_duplicates(subset=self.keys).reset_index(
                     drop=True
                 )
+
+        shard = getattr(args, "run_config_shard", None)
+        if shard is not None:
+            index, count = shard
+            if not run_config_file or not 0 <= index < count:
+                raise ValueError(
+                    "--run_config_shard requires --run_config FILE and 0 <= INDEX < COUNT"
+                )
+            self.untunedf = self.untunedf.iloc[index::count].reset_index(drop=True)
 
         print(self.untunedf)
         output_file = self.get_out_file(args.tune_file)

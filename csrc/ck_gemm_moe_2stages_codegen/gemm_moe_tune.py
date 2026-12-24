@@ -7449,7 +7449,23 @@ class FmoeTuner(TunerCommon):
         # fused_moe arguments of run_config that the backend does not take
         unused = ("quant_type", "doweight_stage1", "dtype", "beta", "linear_beta")
 
-        def target(*args, config_string, swiglu_limit=None, **kwargs):
+        def target(
+            *args,
+            config_string,
+            swiglu_limit=None,
+            gate_mode=GateMode.SEPARATED.value,
+            bias1=None,
+            bias2=None,
+            **kwargs,
+        ):
+            if GateMode(gate_mode) != GateMode.SEPARATED:
+                raise NotImplementedError(
+                    "the FP8 block-scale backend requires separated gate mode"
+                )
+            if bias1 is not None or bias2 is not None:
+                raise NotImplementedError(
+                    "the FP8 block-scale backend does not support expert bias"
+                )
             if swiglu_limit:
                 raise NotImplementedError("the FP8 block-scale backend does not clamp")
             for name in unused:

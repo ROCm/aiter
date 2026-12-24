@@ -69,10 +69,10 @@ from aiter.moev2.execute.output import (
 )
 from aiter.moev2.policy import (  # noqa: F401
     FmoeRuntimePolicy,
-    fmoe_runtime_env,
-    fmoe_runtime_policy,
     _bound_split,
     _normalize_mxfp4_activation_params,
+    fmoe_runtime_env,
+    fmoe_runtime_policy,
     quant_remap,
     resolve_activation_dtype,
 )

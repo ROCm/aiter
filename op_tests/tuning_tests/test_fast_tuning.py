@@ -15,6 +15,80 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 
+class TestFmoeRunConfig(unittest.TestCase):
+    def test_shards_partition_filtered_keys_and_keep_dispatch_table(self):
+        import pandas as pd
+
+        from aiter.utility.base_tuner import TunerCommon
+
+        rows = pd.DataFrame(
+            {
+                "gfx": ["gfx950"] * 5 + ["gfx942"],
+                "cu_num": [256] * 4 + [80, 304],
+                "m": [7, 7, 1, 3, 4, 8],
+            }
+        )
+        tuner = mock.Mock(keys=["m"], tunedf=None)
+        tuner.get_tuned_gemm_list.return_value = rows
+        tuner.get_gfx.return_value = "gfx950"
+        tuner.get_cu_num.return_value = 256
+        tuner._set_config_env_for_run_config.return_value = (None, 0)
+        for i, expected in enumerate(([7, 3], [1])):
+            args = SimpleNamespace(
+                run_config="chosen.csv",
+                run_config_shard=(i, 2),
+                verbose=False,
+                tune_file="other.csv",
+            )
+            TunerCommon._run_selected(tuner, args)
+            self.assertEqual(tuner.untunedf["m"].tolist(), expected)
+            tuner._set_config_env_for_run_config.assert_called_with(
+                args, config_file="chosen.csv"
+            )
+
+    def test_blockscale_candidate_runtime_arguments(self):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        def launch(*args, config_string, expert_mask):
+            return config_string, expert_mask
+
+        backend = SimpleNamespace(
+            IMPL_NAME="blockscale",
+            SORT_BLOCK_M=256,
+            get_tune_space=lambda: ["atomic"],
+            run_flydsl_moe_fp8_blockscale_gfx942=launch,
+        )
+        with (
+            mock.patch.object(moe, "get_gfx_runtime", return_value="gfx942"),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "aiter.ops.flydsl": SimpleNamespace(
+                        fused_moe_fp8_blockscale_gfx942=backend
+                    )
+                },
+            ),
+        ):
+            target = moe.FmoeTuner._flydsl_blockscale_e2e_candidates()[0][3]
+        kwargs = {
+            "gate_mode": moe.GateMode.SEPARATED.value,
+            "bias1": None,
+            "bias2": None,
+            "expert_mask": object(),
+        }
+        self.assertEqual(target(**kwargs), ("atomic", kwargs["expert_mask"]))
+        for override in (
+            {"gate_mode": moe.GateMode.INTERLEAVE.value},
+            {"bias1": 1},
+            {"bias2": 1},
+        ):
+            with (
+                self.subTest(override=override),
+                self.assertRaises(NotImplementedError),
+            ):
+                target(**(kwargs | override))
+
+
 class TestFastScanCliSafety(unittest.TestCase):
     def test_generic_fmoe_rejects_fast_scan_before_dispatch(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
