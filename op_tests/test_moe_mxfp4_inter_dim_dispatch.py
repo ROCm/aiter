@@ -220,8 +220,8 @@ def test_unsafe_tuned_cktile_stage2_is_discarded(monkeypatch, kernel_name2):
     assert _stage_backend(meta.stage2) == "flydsl"
 
 
-# Tuned FlyDSL a16w4 rows: the a16w4 port ignores per-expert bias and reads W1 in the
-# standard gate/up layout, and neither is part of the row key.
+# Tuned FlyDSL a16w4 rows: the a16w4 port reads W1 in the standard gate/up layout and
+# adds a per-expert bias only for Swiglu, and neither is part of the row key.
 A16W4_INTER = 1536
 A16W4_ROW = {
     "block_m": 16,
@@ -514,10 +514,40 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
 
 @_SKIP
 @pytest.mark.parametrize(
+    "call",
+    [
+        {"has_stage1_bias": True},
+        {"has_stage2_bias": True},
+        {"has_stage1_bias": True, "has_stage2_bias": True},
+    ],
+    ids=["bias1", "bias2", "bias1-bias2"],
+)
+def test_a16w4_flydsl_tuned_row_is_kept_for_swiglu_bias(monkeypatch, call):
+    meta, discarded = _dispatch_tuned(monkeypatch, A16W4_ROW, **call)
+    if fused_moe_module.get_gfx_runtime() == "gfx942":
+        assert len(discarded) == 1
+        return
+    assert not discarded
+    assert meta.stage1.keywords["kernelName"] == A16W4_ROW["kernelName1"]
+    assert meta.stage2.keywords["kernelName"] == A16W4_ROW["kernelName2"]
+    # fused_moe hands bias1/bias2 to the stages when these are set.
+    assert (meta.has_bias, meta.stage2_has_bias) == (True, True)
+
+
+@_SKIP
+def test_a16w4_flydsl_tuned_row_is_discarded_for_bias2_without_a16w4_stage2(
+    monkeypatch,
+):
+    # Only the a16w4 FlyDSL stage 2 adds bias2 after an a16w4 stage 1.
+    row = {**A16W4_ROW, "kernelName2": A4W4_ROW["kernelName2"]}
+    _, discarded = _dispatch_tuned(monkeypatch, row, has_stage2_bias=True)
+    assert len(discarded) == 1
+
+
+@_SKIP
+@pytest.mark.parametrize(
     ("call", "want_bias", "want_backend"),
     [
-        ({"has_stage1_bias": True}, (True, False), ("cktile", "cktile")),
-        ({"has_stage2_bias": True}, (False, True), ("cktile", "cktile")),
         (
             {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True},
             (False, False),
@@ -530,8 +560,14 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
             (True, False),
             ("cktile", "cktile"),
         ),
-        # The a16w4 stage 1 launches with w_layout="standard" and no bias
-        # argument for every activation, so non-Swiglu callers discard too.
+        (
+            {"has_stage2_bias": True, "both_weights_shuffled": False},
+            (False, True),
+            ("cktile", "cktile"),
+        ),
+        # The a16w4 stage 1 launches with w_layout="standard" for every
+        # activation, and fused_moe hands a bias to the stages only for Swiglu,
+        # so non-Swiglu callers discard too.
         # Each keeps the default route it had without a row (the SiTUv2
         # default is FlyDSL with default block_m and no bias in the metadata;
         # the kernel-name assertion distinguishes the discard from a kept row).
@@ -547,17 +583,16 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
         ),
     ],
     ids=[
-        "bias1",
-        "bias2",
         "interleave",
         "interleave-mode-only",
         "interleave-tag-only",
         "bias1-and-override",
+        "bias2-partly-shuffled",
         "situv2-bias1",
         "silu-interleave",
     ],
 )
-def test_a16w4_flydsl_tuned_row_is_discarded_for_bias_or_interleave(
+def test_a16w4_flydsl_tuned_row_is_discarded_for_interleave_or_unserved_bias(
     monkeypatch, call, want_bias, want_backend
 ):
     meta, discarded = _dispatch_tuned(monkeypatch, A16W4_ROW, **call)
@@ -703,6 +738,91 @@ def test_fused_moe_2stages_selects_by_block_size(
         get_2stage_cfgs.cache_clear()
     assert seen == [(want, want)]
     assert len(_a16w4_discards(warnings)) == n_discards
+
+
+# A Swiglu a16w4 call whose inter_dim CK-Tile cannot take runs the FlyDSL a16w4
+# kernels, which add the per-expert bias. SiTUv2 gets no bias from fused_moe_2stages,
+# so fused_moe still refuses that call.
+@_SKIP
+@pytest.mark.parametrize(
+    ("gfx", "activation", "gate_mode", "reaches_lookup"),
+    [
+        ("gfx950", ActivationType.Swiglu, GateMode.SEPARATED, True),
+        ("gfx950", ActivationType.Swiglu, GateMode.INTERLEAVE, False),
+        ("gfx950", ActivationType.Situv2, GateMode.SEPARATED, False),
+        ("gfx942", ActivationType.Swiglu, GateMode.SEPARATED, False),
+    ],
+    ids=["swiglu", "interleaved-swiglu", "situv2", "gfx942"],
+)
+def test_fused_moe_rerouted_a16w4_bias(
+    monkeypatch, gfx, activation, gate_mode, reaches_lookup
+):
+    experts, topk, model_dim, inter_dim = 4, 2, 256, 384
+    seen = []
+
+    def lookup(*args, **kwargs):
+        seen.append((kwargs["has_stage1_bias"], kwargs["has_stage2_bias"]))
+        raise _Lookup
+
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", lookup)
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: gfx)
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(
+        experts=experts, topk=topk, model_dim=model_dim, inter_dim=inter_dim
+    )
+    w1.gate_up_interleave = gate_mode == GateMode.INTERLEAVE
+    raised = (
+        pytest.raises(_Lookup)
+        if reaches_lookup
+        else pytest.raises(NotImplementedError, match="per-expert bias")
+    )
+    with raised:
+        fused_moe_module._fused_moe_impl(
+            hidden,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation=activation.value,
+            gate_mode=gate_mode.value,
+            quant_type=QuantType.per_1x32.value,
+            dtype=dtypes.bf16,
+            quant_dtype_a=dtypes.bf16,
+            bias1=torch.zeros((experts, 2 * inter_dim), dtype=torch.float32),
+            bias2=torch.zeros((experts, model_dim), dtype=torch.float32),
+        )
+    assert seen == ([(True, True)] if reaches_lookup else [])
+
+
+@_SKIP
+def test_rerouted_a16w4_rejects_mismatched_sort_before_stage1(monkeypatch):
+    from aiter.ops.flydsl import moe_kernels
+
+    # CK-Tile cannot run I=384. The untuned FlyDSL stage 1 uses 32 rows
+    # per expert ID, even when the caller asks for a different sort size.
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    monkeypatch.setattr(
+        moe_kernels,
+        "flydsl_moe_stage1",
+        lambda **kwargs: pytest.fail("stage 1 ran on a mismatched sorting layout"),
+    )
+    try:
+        meta = _dispatch(inter_dim=384, has_stage1_bias=True, block_size_M=64)
+        assert meta.block_m == 32
+        with pytest.raises(ValueError, match="stage1 sorting layout mismatch"):
+            meta.stage1(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                TOPK,
+                block_m=64,
+                bias1=torch.zeros(E, 2 * 384),
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
 
 
 @_SKIP
@@ -919,8 +1039,8 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
     return meta, _a16w4_discards(warnings)
 
 
-# The a16w4 stage 1 launches with w_layout="standard" and no bias argument for
-# every activation, so a cross-activation fallback match must be rejected when
+# The a16w4 stage 1 launches with w_layout="standard" for every activation, so a
+# cross-activation fallback match must be rejected when
 # the caller's weights are interleaved -- and kept when the layout matches.
 # A SiLU caller is rejected outright: the a16w4 operand preparation keeps A in
 # bf16 only for SiTUv2 and re-routed Swiglu, so a SiLU match would hand packed
@@ -934,7 +1054,7 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
             ActivationType.Situv2,
             {"gate_up_interleave": True, "gate_mode": GateMode.INTERLEAVE},
             1,
-            "bias or interleaved",
+            "interleaved gate/up weights",
         ),
         (ActivationType.Silu, {}, 1, "supports only Swiglu and SiTUv2"),
     ],

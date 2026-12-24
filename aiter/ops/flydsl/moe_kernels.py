@@ -274,6 +274,15 @@ def a16w4_shared_tile_from_params(params: dict) -> dict:
     return {k: params[k] for k in keys if params.get(k) is not None}
 
 
+def _a16w4_bias_kwargs(
+    b_dtype: str, bias: torch.Tensor | None
+) -> dict[str, torch.Tensor]:
+    """Only the FP4 port reads the per-expert bias, as contiguous float32."""
+    if b_dtype != "fp4" or bias is None:
+        return {}
+    return {"bias": bias.to(torch.float32).contiguous()}
+
+
 def _a16w4_shared_tile(shared_tile: dict | None, stage: int) -> dict:
     """Return the ``flydsl_a16w4_gemm{stage}`` shared-tile kwargs (stage 2: no k_wave)."""
     tile = dict(shared_tile or {})
@@ -997,6 +1006,7 @@ def compile_flydsl_moe_stage1(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
+        from .kernels.moe_2stage_a16wmix import _a16w4_compile_kwargs
         from .kernels.moe_2stage_a16wmix.gemm1 import compile_gemm1_a16w4_port
 
         return compile_gemm1_a16w4_port(
@@ -1019,6 +1029,7 @@ def compile_flydsl_moe_stage1(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, LDS staging) from this arch string.
             rocm_arch=str(get_rocm_arch()),
+            **_a16w4_compile_kwargs(b_dtype, None, enable_bias),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
@@ -1091,6 +1102,7 @@ def compile_flydsl_moe_stage2(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
+        from .kernels.moe_2stage_a16wmix import _a16w4_compile_kwargs
         from .kernels.moe_2stage_a16wmix.gemm2 import compile_gemm2_a16w4_port
 
         return compile_gemm2_a16w4_port(
@@ -1110,6 +1122,7 @@ def compile_flydsl_moe_stage2(
             rocm_arch=str(get_rocm_arch()),
             epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
             topk=topk,
+            **_a16w4_compile_kwargs(b_dtype, None, enable_bias),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
@@ -1960,6 +1973,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
             **_a16w4_shared_tile(shared_tile, 1),
+            **_a16w4_bias_kwargs(b_dtype, bias),
         )
         return inter_sorted
     # gfx942 a8w4 (MXFP8 A x MXFP4 W), the `_g942` names (in_dtype="a8w4_gfx942"). The
@@ -2615,6 +2629,7 @@ def _flydsl_moe_stage2_impl(
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
             **_a16w4_shared_tile(shared_tile, 2),
+            **_a16w4_bias_kwargs(b_dtype, bias),
         )
         if _epilog == "reduce":
             _run_moe_reduction(

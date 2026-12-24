@@ -2913,18 +2913,36 @@ def test_a16w4_flydsl_rows_discarded_as_legacy(monkeypatch):
         warnings = [text for level, text in res.logs if level == logging.WARNING]
         return res.metadata.stage1.keywords.get("kernelName"), warnings
 
-    # Kept for a plain call and for a caller block size equal to the row's.
-    for kwargs in ({}, {"block_size_M": 16}):
+    # Kept for a plain call, for a caller block size equal to the row's and for a
+    # Swiglu call with a per-expert bias (both stages are the a16w4 FlyDSL kernels).
+    for kwargs in (
+        {},
+        {"block_size_M": 16},
+        {"has_stage1_bias": True},
+        {"has_stage2_bias": True},
+    ):
         assert resolve(swiglu(**kwargs)) == (row["kernelName1"], []), kwargs
     discards = (
-        ({"has_stage1_bias": True}, "per-expert bias or interleaved gate/up"),
-        ({"gate_up_interleave": True}, "per-expert bias or interleaved gate/up"),
+        ({"gate_up_interleave": True}, "interleaved gate/up weights"),
+        ({"has_stage2_bias": True, "opus_weights_shuffled": False}, "per-expert bias"),
         ({"block_size_M": 32}, "block_size_M=32 differs from the row's block_m=16"),
     )
     for kwargs, warning in discards:
         kernel1, warnings = resolve(swiglu(**kwargs))
         assert kernel1 != row["kernelName1"], kwargs
         assert warning in warnings[0], (kwargs, warnings)
+
+    # A custom table may name an A16W4 kernel with FP16 output or
+    # stage-1 routing weights. The biased port implements neither.
+    from aiter.moev2.segments.mxfp4 import _legacy_row_rejection
+
+    for dtype, weight_first in ((dtypes.fp16, False), (dtypes.bf16, True)):
+        args = (8, 6144, 768, 129, 5, dtype, dtypes.bf16, dtypes.fp4x2)
+        args += (QuantType.per_1x32, True, ActivationType.Swiglu, weight_first, 0, 0)
+        problem = MoeProblem.from_legacy_key(
+            *args, is_shuffled=True, has_stage1_bias=True, arch="gfx950", cu_num=256
+        )
+        assert _legacy_row_rejection(problem, row) is not None
 
 
 def test_a4w4_cktile_alias_rows_follow_the_legacy_branch_order(monkeypatch):

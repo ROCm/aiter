@@ -109,6 +109,7 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
@@ -1651,18 +1652,26 @@ def _fused_moe_impl(
         )
     )
     if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted:
+        arch = get_gfx_runtime()
         _a16w4_why = (
             "SiTUv2" if _is_a16w4_situv2 else f"Swiglu with inter_dim={inter_dim}"
         )
         for _bad, _why in (
             (
-                get_gfx() not in ("gfx942", "gfx950"),
-                (
-                    f"requires the FlyDSL kernel on CDNA gfx942/gfx950 "
-                    f"(gfx={get_gfx()!r})"
-                ),
+                arch not in ("gfx942", "gfx950"),
+                f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
             ),
-            (bias1 is not None or bias2 is not None, "per-expert bias"),
+            # Biased SwiGLU needs separated weights. The largest default
+            # tile needs 128 KiB of LDS, more than gfx942 provides.
+            (
+                (
+                    arch != "gfx950"
+                    or _is_a16w4_situv2
+                    or gate_mode != GateMode.SEPARATED
+                )
+                and (bias1 is not None or bias2 is not None),
+                "per-expert bias",
+            ),
             (expert_mask is not None, "expert-parallel masking"),
             (
                 not (isShuffled and isG1U1 and not doweight_stage1),
@@ -4828,17 +4837,25 @@ def get_2stage_cfgs(
                 f"activation {activation}; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_") and (
-            has_stage1_bias
-            or has_stage2_bias
-            or gate_mode == GateMode.INTERLEAVE
+            gate_mode == GateMode.INTERLEAVE
             or gate_up_interleave is True
+            or (
+                (has_stage1_bias or has_stage2_bias)
+                and not _a16w4_flydsl_row_takes_bias(
+                    gfx,
+                    kn1,
+                    kn2,
+                    activation,
+                    has_stage2_bias,
+                    opus_weights_shuffled,
+                    dtype,
+                    doweight_stage1,
+                )
+            )
         ):
-            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" and no
-            # bias argument for every activation (moe_kernels.py), and neither
-            # property is part of the row key, so the check covers every caller
-            # -- including non-Swiglu matches through the activation-disabled
-            # fallback. CK-Tile handles both, so these calls keep the route
-            # they had without a row.
+            # The row key omits bias and gate/up layout. Only the A16W4
+            # SwiGLU kernels can take a bias, and stage 1 reads separated
+            # weights even for a match through the activation-disabled lookup.
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "

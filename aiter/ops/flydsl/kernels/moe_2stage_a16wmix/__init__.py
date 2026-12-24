@@ -41,6 +41,7 @@ import torch
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.chip_info import get_num_xcds
+from aiter.jit.utils.hip_runtime import get_current_hip_device
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from .gemm1 import (
@@ -142,6 +143,74 @@ def _check_shared(device, **tensors):
 # compile with moe_kernels.py's AOT/runtime direct calls.
 
 
+def _check_bias(
+    bias: torch.Tensor | None, numel: int, like: torch.Tensor, w_dtype: str
+) -> None:
+    """Validate an optional per-expert bias: the kernels read it as flat f32 on the
+    device of ``like`` (a tensor of the same launch)."""
+    if bias is None:
+        return
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        raise NotImplementedError("A16W4 expert bias is supported on gfx950 only")
+    if w_dtype != "fp4":
+        raise ValueError("per-expert bias requires FP4 weights")
+    if like.dtype != torch.bfloat16:
+        raise ValueError("A16W4 expert bias requires BF16 activations and output")
+    if (
+        bias.dtype != torch.float32
+        or bias.numel() != numel
+        or not bias.is_contiguous()
+        or bias.device != like.device
+    ):
+        raise ValueError(
+            f"bias must be a contiguous float32 tensor of {numel} elements on "
+            f"{like.device}, got dtype={bias.dtype}, shape={tuple(bias.shape)}, "
+            f"device={bias.device}"
+        )
+
+
+def _a16w4_compile_kwargs(
+    w_dtype: str, device: torch.device | None, enable_bias: bool
+) -> dict:
+    """Keep the original builder arguments for BF16 and INT4 weights.
+
+    AOT records the device type. The FP4 runtime cache also needs the
+    device index because a compiled HIP handle is local to one device.
+    """
+    if w_dtype != "fp4":
+        return {}
+    if device is None:
+        # The direct compiler has no input tensor to supply the device.
+        device = torch.device("cuda", get_current_hip_device())
+    if enable_bias:
+        return {"enable_bias": True, "device": device}
+    return {"device": device}
+
+
+def _launch_xcds(w_dtype: str, like: torch.Tensor, num_xcds: int | None) -> int:
+    if num_xcds is not None:
+        return num_xcds
+    if w_dtype == "fp4":
+        return get_num_xcds(device_index=like.device.index)
+    return get_num_xcds()
+
+
+def _launch_stream(
+    w_dtype: str, like: torch.Tensor, stream: torch.cuda.Stream | None
+) -> torch.cuda.Stream:
+    if stream is not None:
+        return stream
+    if w_dtype == "fp4":
+        return torch.cuda.current_stream(like.device)
+    return torch.cuda.current_stream()
+
+
+def _bias_ptrs(bias: torch.Tensor | None) -> tuple[int, ...]:
+    return () if bias is None else (bias.data_ptr(),)
+
+
 def flydsl_a16w4_gemm1(
     *,
     a_bf16,
@@ -182,6 +251,7 @@ def flydsl_a16w4_gemm1(
     shared_tile_k=None,
     shared_k_wave=None,
     fused_shared_w1_scale=None,
+    bias=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
 
@@ -217,6 +287,9 @@ def flydsl_a16w4_gemm1(
     ``fused_shared_w1`` / ``shared_inter_bf16`` (together): the shared-expert prologue (see
     the module docstring); bf16 ``fused_shared_w1``, or fp8 e4m3 with ``fused_shared_w1_scale``
     (MXFP8). ``shared_tile_n`` defaults to ``a16w4_default_shared_tile_n``.
+
+    ``bias`` (FP4 only): per-expert f32 ``[NE, 2*D_INTER]`` in logical order (gate
+    columns, then up columns) for either ``w_layout``, added before the activation.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm1 only supports k_batch=1, got {k_batch}")
@@ -277,6 +350,7 @@ def flydsl_a16w4_gemm1(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=n_tokens, N=D_INTER, shared_tile_n=sh_tn
         )
+    _check_bias(bias, NE * 2 * D_INTER, a_bf16, w_dtype)
     launch = compile_gemm1_a16w4_port(
         BM=BM,
         D_HIDDEN=D_HIDDEN,
@@ -288,7 +362,7 @@ def flydsl_a16w4_gemm1(
         act=act,
         b_cache_mod=b_cache_mod,
         xcd_swizzle=xcd_swizzle,
-        num_xcds=get_num_xcds() if num_xcds is None else num_xcds,
+        num_xcds=_launch_xcds(w_dtype, a_bf16, num_xcds),
         waves_per_eu=waves_per_eu,
         w_dtype=w_dtype,
         w_layout=w_layout,
@@ -303,6 +377,7 @@ def flydsl_a16w4_gemm1(
             shared_k_wave=shared_k_wave,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
+        **_a16w4_compile_kwargs(w_dtype, a_bf16.device, bias is not None),
     )
     max_m_blocks = int(sorted_expert_ids.numel())
     grid = gemm1_a16w4_grid(
@@ -349,7 +424,8 @@ def flydsl_a16w4_gemm1(
         float(swiglu_limit),
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
-        torch.cuda.current_stream() if stream is None else stream,
+        *_bias_ptrs(bias),
+        _launch_stream(w_dtype, a_bf16, stream),
     )
     return inter_sorted_bf16
 
@@ -390,6 +466,7 @@ def flydsl_a16w4_gemm2(
     shared_tile_m=None,
     shared_tile_k=None,
     fused_shared_w2_scale=None,
+    bias=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
     D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
@@ -409,6 +486,9 @@ def flydsl_a16w4_gemm2(
     prologue adds ``shared_inter_bf16 [M_logical, D_INTER] @ fused_shared_w2^T`` into every
     token; bf16 ``fused_shared_w2``, or fp8 e4m3 with ``fused_shared_w2_scale`` (MXFP8).
     ``shared_tile_n`` defaults to ``a16w4_default_shared_tile_n``.
+
+    ``bias`` (FP4 only): per-expert f32 ``[NE, D_HIDDEN]``, added to the GEMM result
+    before the routing weight.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm2 only supports k_batch=1, got {k_batch}")
@@ -462,6 +542,7 @@ def flydsl_a16w4_gemm2(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=M_logical, N=D_HIDDEN, shared_tile_n=sh_tn
         )
+    _check_bias(bias, NE * D_HIDDEN, flat_out, w_dtype)
     launch = compile_gemm2_a16w4_port(
         BM=BM,
         NE=NE,
@@ -471,7 +552,7 @@ def flydsl_a16w4_gemm2(
         TILE_K=TILE_K,
         b_cache_mod=_b_cache_mod,
         xcd_swizzle=xcd_swizzle,
-        num_xcds=get_num_xcds() if num_xcds is None else num_xcds,
+        num_xcds=_launch_xcds(w_dtype, flat_out, num_xcds),
         waves_per_eu=waves_per_eu,
         w_dtype=w_dtype,
         persist=_persist,
@@ -486,6 +567,7 @@ def flydsl_a16w4_gemm2(
             shared_tile_k=shared_tile_k,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
+        **_a16w4_compile_kwargs(w_dtype, flat_out.device, bias is not None),
     )
     grid = gemm2_a16w4_grid(
         BM,
@@ -519,7 +601,8 @@ def flydsl_a16w4_gemm2(
         int(grid),
         flat_out.data_ptr(),
         *shared_ptrs,
-        torch.cuda.current_stream() if stream is None else stream,
+        *_bias_ptrs(bias),
+        _launch_stream(w_dtype, flat_out, stream),
     )
     return flat_out
 

@@ -307,6 +307,7 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    block_m: int | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -316,6 +317,17 @@ def _flydsl_stage1_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    # A16W4 stage 1 reads one expert ID per M tile. A different sort
+    # block can make it read the wrong expert's weights and bias.
+    if (
+        kernelName.startswith("flydsl_moe1_abf16_wfp4_")
+        and block_m is not None
+        and int(block_m) != parsed["tile_m"]
+    ):
+        raise ValueError(
+            f"FlyDSL stage1 sorting layout mismatch: moe_sorting uses "
+            f"block_m={block_m}, but {kernelName} expects {parsed['tile_m']}"
+        )
     if out_dtype is not None:
         parsed = {**parsed, "out_dtype": out_dtype}
     if activation == ActivationType.Swiglu:
@@ -946,6 +958,34 @@ def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=No
     return (
         f"it reads {kernel_gate_mode} gate/up weights, got "
         f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
+def _a16w4_flydsl_row_takes_bias(
+    gfx: str,
+    kn1: str,
+    kn2: str,
+    activation: ActivationType,
+    has_stage2_bias: bool,
+    fully_shuffled: bool,
+    out_dtype: torch.dtype,
+    doweight_stage1: bool,
+) -> bool:
+    """Whether a tuned a16w4 FlyDSL row serves a call with a per-expert bias.
+
+    Both weights must be preshuffled. The a16w4 (`abf16_wfp4`) stage 1 adds
+    bias1. Stage 2 adds bias2 before applying the route weight and writing BF16.
+    fused_moe hands a bias to the stages only for Swiglu, so any other activation
+    would run the row without it.
+    """
+    return (
+        gfx == "gfx950"
+        and fully_shuffled
+        and out_dtype == dtypes.bf16
+        and not doweight_stage1
+        and kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and activation == ActivationType.Swiglu
+        and (not has_stage2_bias or kn2.startswith("flydsl_moe2_abf16_wfp4_"))
     )
 
 

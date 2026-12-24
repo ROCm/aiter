@@ -54,6 +54,7 @@ from .base import (
 from .ck import a16w16_caps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_stage1_layout_mismatch,
@@ -301,13 +302,24 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
         )
-    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
-    # and neither is in the row key.
+    # Bias and gate/up layout are absent from the row key. A16W4 stage 1
+    # reads separated weights, and only SwiGLU forwards the bias.
     if kn1.startswith("flydsl_moe1_abf16_") and (
-        "bias1" in p.features
-        or "bias2" in p.features
-        or p.gate_mode == GateMode.INTERLEAVE
+        p.gate_mode == GateMode.INTERLEAVE
         or p.layout.gate_up_interleave is True
+        or (
+            ("bias1" in p.features or "bias2" in p.features)
+            and not _a16w4_flydsl_row_takes_bias(
+                p.arch,
+                kn1,
+                kn2,
+                activation,
+                "bias2" in p.features,
+                p.fully_shuffled,
+                p.out_dtype,
+                "doweight_stage1" in p.features,
+            )
+        )
     ):
         return RowRejection(
             "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
