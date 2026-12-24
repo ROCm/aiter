@@ -85,9 +85,7 @@ _DENSE = {
         **dict.fromkeys(
             (480, 520, 560, 576), ("96x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)
         ),
-        **dict.fromkeys(
-            (512, 600, 640), ("128x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)
-        ),
+        **dict.fromkeys((512, 600, 640), ("128x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)),
     },
     _GATE: {
         **dict.fromkeys(
@@ -107,9 +105,7 @@ _DENSE = {
         **dict.fromkeys(
             (480, 520, 560, 576), ("96x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)
         ),
-        **dict.fromkeys(
-            (512, 600, 640), ("128x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl", 3)
-        ),
+        **dict.fromkeys((512, 600, 640), ("128x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl", 3)),
     },
 }
 
@@ -160,9 +156,7 @@ _OVERRIDES = {
         **dict.fromkeys((18, 24), ("32x128x256_mw1_nw4_nb3_sk1_cm1_cn1_pl", 0)),
         **dict.fromkeys((30, 35, 36, 40, 42, 48, 576, 768), None),
         **dict.fromkeys((72, 80, 96), ("96x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)),
-        **dict.fromkeys(
-            (144, 160, 192), ("192x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl", 0)
-        ),
+        **dict.fromkeys((144, 160, 192), ("192x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl", 0)),
         **dict.fromkeys((240, 672), ("128x256x128_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)),
     },
     _O: {
@@ -183,9 +177,7 @@ _OVERRIDES = {
         **dict.fromkeys(
             (35, 36, 40, 42, 48), ("32x64x512_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0)
         ),
-        **dict.fromkeys(
-            (144, 160, 192), ("64x128x512_mw2_nw2_nb3_sk1_cm1_cn1_pl", 1)
-        ),
+        **dict.fromkeys((144, 160, 192), ("64x128x512_mw2_nw2_nb3_sk1_cm1_cn1_pl", 1)),
         **dict.fromkeys(
             (280, 288, 320, 336, 360, 384),
             ("96x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl", 0),
@@ -329,7 +321,9 @@ def stats(index: int | None = None) -> dict:
             "used_bytes": used,
             "captured_segments": len(_captures),
             "hits_total": sum(_hits.values()),
-            "hits_by_bucket": {f"{s}:{r}:pf{d}": c for (s, r, d), c in sorted(_hits.items())},
+            "hits_by_bucket": {
+                f"{s}:{r}:pf{d}": c for (s, r, d), c in sorted(_hits.items())
+            },
             "fallbacks_total": sum(_fallbacks.values()),
             "fallbacks_by_reason": dict(sorted(_fallbacks.items())),
         }
@@ -369,7 +363,8 @@ def finish_capture(index: int | None = None, rank: int = 0) -> None:
         pass
     prefill_iod_report = None
     try:
-        from aiter.ops.gemm_iod_prefill import seal_prefill_iod, stats as prefill_iod_stats
+        from aiter.ops.gemm_iod_prefill import seal_prefill_iod
+        from aiter.ops.gemm_iod_prefill import stats as prefill_iod_stats
 
         seal_prefill_iod(True, index=index)
         prefill_iod_report = prefill_iod_stats(index)
@@ -380,7 +375,7 @@ def finish_capture(index: int | None = None, rank: int = 0) -> None:
         from .kernels.dspark_rtk_gfx1250 import dspark_rtk_stats
 
         dspark_rtk_report = dspark_rtk_stats()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     logger = logging.getLogger("aiter")
     report = {
@@ -400,7 +395,9 @@ def finish_capture(index: int | None = None, rank: int = 0) -> None:
                 encoding="utf-8",
             )
         except (OSError, TypeError, ValueError) as exc:
-            logger.warning("[dep4] could not write per-rank capture statistics: %s", exc)
+            logger.warning(
+                "[dep4] could not write per-rank capture statistics: %s", exc
+            )
     if rank == 0:
         logger.warning("[dep4] capture summary: %s", report)
         if prefill_iod_report is not None:
@@ -470,9 +467,7 @@ def invalidate(ptr: int | None = None) -> None:
                 view = placed_cache.pop(key)
                 index = view.source.device.index
                 charged = (
-                    view.cost
-                    if view.cost is not None
-                    else view.weight.nbytes + _PAGE
+                    view.cost if view.cost is not None else view.weight.nbytes + _PAGE
                 )
                 _used[index] -= charged
                 if not _used[index]:

@@ -469,10 +469,6 @@ _EXACT = {
 
 _LAYOUTS = {
     role: [(m, names[role]) for m, names in NAMES.items() if role in names]
-    + [
-        (m, entry[0])
-        for m, entry in _EXACT.get(role, {}).items()
-        if entry is not None
-    ]
+    + [(m, entry[0]) for m, entry in _EXACT.get(role, {}).items() if entry is not None]
     for role in SHAPES
 }

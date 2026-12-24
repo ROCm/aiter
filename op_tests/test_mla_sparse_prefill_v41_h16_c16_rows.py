@@ -16,7 +16,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from op_tests.test_mla_sparse_prefill_v41_h16 import (  # noqa: E402
+from op_tests.test_mla_sparse_prefill_v41_h16 import (
     _case,
     _invoke_and_check,
     get_mla_sparse_prefill_v41_backend,
@@ -30,9 +30,12 @@ C16_ROWS = [6 * b for b in (1, 2, 3, 4, 5, 6, 7, 8, 12, 16)]
 @pytest.mark.parametrize("n", C16_ROWS)
 @pytest.mark.parametrize("ragged", [False, True])
 def test_c16_rows(n, ragged):
-    assert get_mla_sparse_prefill_v41_backend(
-        "cuda", (n, 16, 512), unified_kv_dtype=torch.uint8
-    ) == "asm"
+    assert (
+        get_mla_sparse_prefill_v41_backend(
+            "cuda", (n, 16, 512), unified_kv_dtype=torch.uint8
+        )
+        == "asm"
+    )
     _invoke_and_check(_case(n, 512, 128, ragged=ragged))
 
 

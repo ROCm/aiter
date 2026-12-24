@@ -701,15 +701,12 @@ def get_mla_sparse_prefill_v41_backend(
         return None
     gfx = _v41_runtime_arch(device)
     if (
-        (
-            q_shape[1] == 16
-            or (
-                rope_dim == _V41_ASM_ROPE_DIM
-                and cos_dtype == sin_dtype == _V41_ASM_ROPE_DTYPE
-            )
+        q_shape[1] == 16
+        or (
+            rope_dim == _V41_ASM_ROPE_DIM
+            and cos_dtype == sin_dtype == _V41_ASM_ROPE_DTYPE
         )
-        and _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale, num_kv_splits)
-    ):
+    ) and _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale, num_kv_splits):
         return "asm"
     if _v41_opus_eligible(gfx, q_shape, dtype_spec, layout):
         return "opus"
@@ -1646,8 +1643,17 @@ def try_mla_v41_h16_inv_rope(
     if cos_cache.dim() != 2 or not 0 < cos_cache.size(0) <= 2**31 - 1:
         return False
     inputs = (
-        q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
-        kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+        q,
+        q_scale,
+        unified_kv,
+        unified_kv_scale,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv,
+        kv_scale,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
     )
     table_shape = (cos_cache.size(0), 32)
     extra = (
@@ -1664,7 +1670,12 @@ def try_mla_v41_h16_inv_rope(
             if tensor.numel() and tensor.data_ptr() % alignment:
                 return False
         _v41_asm._check_disjoint(
-            reads + [("positions", positions), ("cos_cache", cos_cache), ("sin_cache", sin_cache)],
+            reads
+            + [
+                ("positions", positions),
+                ("cos_cache", cos_cache),
+                ("sin_cache", sin_cache),
+            ],
             [("x_fp8", x_fp8), ("x_scale", x_scale)],
         )
         # All six planes have passed dense layout and alignment checks.

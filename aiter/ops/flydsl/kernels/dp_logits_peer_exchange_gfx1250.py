@@ -44,7 +44,9 @@ N_BLOCKS = 256
 BLOCK_THREADS = 256
 BLOCKS_PER_ROW = 16
 ROWS_PER_STEP = N_BLOCKS // BLOCKS_PER_ROW
-COL_STRIDE = BLOCKS_PER_ROW * BLOCK_THREADS  # 4096 16-byte packs = 32768 fp16/bf16 elems
+COL_STRIDE = (
+    BLOCKS_PER_ROW * BLOCK_THREADS
+)  # 4096 16-byte packs = 32768 fp16/bf16 elems
 N_XCD_LEADERS = 8  # blocks 0..7 map across all 8 XCDs (both AID0 and AID1)
 
 # Sync state offsets at sync_offset (total 4 KiB; 256 B GL2 lines / 64 B sectors):

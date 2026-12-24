@@ -12,7 +12,7 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 
-from .communication_ops_utils import *  # noqa: F401,F403
+from .communication_ops_utils import *
 from .communication_ops_utils import _device_trap, _to_ptr_global
 
 

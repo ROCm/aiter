@@ -191,7 +191,7 @@ def _preload_eps(exe, args, key):
             shim.ir.Context.current.__exit__(None, None, None)
         raise
     if not callable(cf):
-        raise RuntimeError("EPS preload did not return a callable")
+        raise RuntimeError("EPS preload did not return a callable")  # noqa: TRY004
     artifact = getattr(cf, "_keepalive", None)
     if artifact is not None and hasattr(artifact, "_get_func_exe"):
         artifact._get_func_exe()
@@ -685,6 +685,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
+
     def _pack_base_args(spec, q_scale_t):
         gemm_s, route_s, quant_s, tdm_s, ep_s, layout_s, group, moe_s = spec
         return (
@@ -729,6 +730,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     if c16_direct or eps_mode or (K % 128 and mxfp4_ext_ok):
         from .kernels.mxfp4_preshuffle_gfx1250_tdm_ext import (
             launch_gemm_a8w4_tdm as _launch_gemm_a8w4_tdm_ext,
+        )
+        from .kernels.mxfp4_preshuffle_gfx1250_tdm_ext import (
             launch_gemm_a8w4_tdm_ep as _launch_gemm_a8w4_tdm_ep_ext,
         )
 
@@ -817,7 +820,10 @@ def flydsl_grouped_gemm_a8w4_masked(
                 )
                 if callable(stock):
                     stock_handles = getattr(stock, "_cf_by_specialization", None)
-                    if stock_handles is None or stock_handles.get(base_spec_key) is None:
+                    if (
+                        stock_handles is None
+                        or stock_handles.get(base_spec_key) is None
+                    ):
                         cold_key = f"{state}_stock_cold_tm{int(tile_m)}"
                         _EPS_FALLBACKS[cold_key] = _EPS_FALLBACKS.get(cold_key, 0) + 1
                         if is_capturing:

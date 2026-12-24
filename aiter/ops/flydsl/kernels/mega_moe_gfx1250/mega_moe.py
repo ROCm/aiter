@@ -537,7 +537,11 @@ class MegaMoEGfx1250:
             and in_decode_scope
             and getattr(ep, "waits_shared_ready_after_sync", False)
         )
-        if shared_ready is not None and not shared_ready_published and not defer_shared_wait:
+        if (
+            shared_ready is not None
+            and not shared_ready_published
+            and not defer_shared_wait
+        ):
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (
             None

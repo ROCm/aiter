@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
+import torch
 import triton
 import triton.language as tl
-import torch
 
 
 @triton.jit(do_not_specialize=["ROWS"])

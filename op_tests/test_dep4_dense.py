@@ -13,6 +13,7 @@ import torch
 
 if torch.version.hip is None:
     import sys
+
     from op_tests.test_dep4_decode import _cpu_modules
 
     bmm, _, _, dp, _, _cpu_pkgs = _cpu_modules()
@@ -29,9 +30,12 @@ else:
 class DensePlacement(unittest.TestCase):
     def setUp(self):
         if _cpu_pkgs is not None:
-            p = patch.dict(sys.modules, {**_cpu_pkgs, bmm.__name__: bmm, dp.__name__: dp})
+            p = patch.dict(
+                sys.modules, {**_cpu_pkgs, bmm.__name__: bmm, dp.__name__: dp}
+            )
             p.start()
             self.addCleanup(p.stop)
+
     def test_exact_rows_and_fusion(self):
         for shape, entries in dp._DENSE.items():
             w = torch.empty(shape, device="meta", dtype=torch.uint8)
@@ -96,7 +100,9 @@ class DensePlacement(unittest.TestCase):
             fused = shape in (dp._A, dp._GATE)
             for m in buckets:
                 entry = dp._select_entry(m, shape)
-                stock = "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl"
+                stock = (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1_pl"
+                )
                 name = dp.projection_name(w, m, fused, stock, parse)
                 self.assertEqual(bool(entry), name is not None, (shape, m))
                 if not entry:
@@ -152,7 +158,9 @@ class DensePlacement(unittest.TestCase):
     def test_rank_zero_stats(self):
         from aiter.ops.flydsl import grouped_gemm_mxfp4 as grouped
 
-        with TemporaryDirectory() as directory, patch.object(grouped, "seal_eps_direct"):
+        with TemporaryDirectory() as directory, patch.object(
+            grouped, "seal_eps_direct"
+        ):
             path = Path(directory) / "summary.json"
             with patch.dict(os.environ, AITER_DEP4_STATS_FILE=str(path)):
                 dp.finish_capture(rank=1)
@@ -160,28 +168,42 @@ class DensePlacement(unittest.TestCase):
                 with self.assertLogs("aiter", level="WARNING"):
                     dp.finish_capture(rank=0)
                 saved = json.loads(path.read_text())
-                self.assertEqual(
-                    saved["dep4"], json.loads(json.dumps(dp.stats()))
-                )
+                self.assertEqual(saved["dep4"], json.loads(json.dumps(dp.stats())))
                 self.assertEqual(
                     saved["eps_direct"],
                     json.loads(json.dumps(grouped.eps_direct_stats())),
                 )
-            with patch.dict(os.environ, AITER_DEP4_STATS_FILE=directory):
-                with self.assertLogs("aiter", level="WARNING"):
-                    dp.finish_capture(rank=0)
+            with (
+                patch.dict(os.environ, AITER_DEP4_STATS_FILE=directory),
+                self.assertLogs("aiter", level="WARNING"),
+            ):
+                dp.finish_capture(rank=0)
 
     def test_gate_tile_and_flag_guard(self):
         cfg = parse("flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl")
         self.assertTrue(dp._eligible(dp._GATE, 144, True, cfg))
-        for change in (dict(tile_n=64, tile_k=512), dict(tile_k=512), dict(n_warp=4)):
+        for change in (
+            {"tile_n": 64, "tile_k": 512},
+            {"tile_k": 512},
+            {"n_warp": 4},
+        ):
             self.assertFalse(dp._eligible(dp._GATE, 144, True, dict(cfg, **change)))
-        with patch.dict(os.environ, AITER_DEP4_PHASE2="1"), dp.decode_scope(prepare=True):
+        with patch.dict(os.environ, AITER_DEP4_PHASE2="1"), dp.decode_scope(
+            prepare=True
+        ):
             x_gate = SimpleNamespace(shape=(48, 1, 5120), device=torch.device("cpu"))
             w_gate = SimpleNamespace(shape=dp._GATE)
             self.assertFalse(
                 bmm._run_placed_projection(
-                    x_gate, w_gate, None, None, object(), object(), "", "bf16", gate=False
+                    x_gate,
+                    w_gate,
+                    None,
+                    None,
+                    object(),
+                    object(),
+                    "",
+                    "bf16",
+                    gate=False,
                 )
             )
             x_down = SimpleNamespace(shape=(48, 1, 2304), device=torch.device("cpu"))
@@ -203,7 +225,9 @@ class DensePlacement(unittest.TestCase):
                         if raw >= gx & -8:
                             col = raw
                         else:
-                            self.assertEqual(col & 1, ((row * gx + raw + phase) >> 2) & 1)
+                            self.assertEqual(
+                                col & 1, ((row * gx + raw + phase) >> 2) & 1
+                            )
                         cols.append(col)
                     self.assertEqual(sorted(cols), list(range(gx)))
 
@@ -238,7 +262,9 @@ class DensePlacement(unittest.TestCase):
                 self.assertIn(view.cost, (buf.nbytes, buf.nbytes + dp._PAGE))
             q = torch.arange(w.nbytes // 32768, device=w.device)
             first = ((q >> 2) ^ (q >> 5) ^ (q >> 6) ^ 1) & 1
-            indices = 2 * q[:, None] + (first[:, None] ^ torch.arange(2, device=w.device))
+            indices = 2 * q[:, None] + (
+                first[:, None] ^ torch.arange(2, device=w.device)
+            )
             restored = view.weight.view(-1, 16384)[indices].transpose(0, 1)
             k = shape[-1]
             restored = restored.reshape(2, -1, k // tk, tn // 16, tk * 16)
@@ -260,15 +286,21 @@ class DensePlacement(unittest.TestCase):
         wqkv = torch.randn((1792, 5120), device="cuda", dtype=torch.float16).to(
             torch.float8_e4m3fn
         )
-        sqkv = torch.randint(123, 130, (1792 // 32, 5120 // 32), dtype=torch.uint8, device="cuda")
+        sqkv = torch.randint(
+            123, 130, (1792 // 32, 5120 // 32), dtype=torch.uint8, device="cuda"
+        )
         w13 = torch.randn((4608, 5120), device="cuda", dtype=torch.float16).to(
             torch.float8_e4m3fn
         )
-        s13 = torch.randint(123, 130, (4608 // 32, 5120 // 32), dtype=torch.uint8, device="cuda")
+        s13 = torch.randint(
+            123, 130, (4608 // 32, 5120 // 32), dtype=torch.uint8, device="cuda"
+        )
         w2 = torch.randn((5120, 2304), device="cuda", dtype=torch.float16).to(
             torch.float8_e4m3fn
         )
-        s2 = torch.randint(123, 130, (5120 // 32, 2304 // 32), dtype=torch.uint8, device="cuda")
+        s2 = torch.randint(
+            123, 130, (5120 // 32, 2304 // 32), dtype=torch.uint8, device="cuda"
+        )
 
         has_gate_up = hasattr(bmm, "run_gate_up_silu_mxfp8_32_gfx1250")
         guard = 8
@@ -281,20 +313,36 @@ class DensePlacement(unittest.TestCase):
             x = torch.randn((m, 5120), device="cuda", dtype=torch.float16).to(
                 torch.float8_e4m3fn
             )
-            sx = torch.randint(123, 130, (m, 5120 // 32), dtype=torch.uint8, device="cuda")
+            sx = torch.randint(
+                123, 130, (m, 5120 // 32), dtype=torch.uint8, device="cuda"
+            )
 
-            qkv_full = torch.empty((m + guard, 1792), device="cuda", dtype=torch.bfloat16)
+            qkv_full = torch.empty(
+                (m + guard, 1792), device="cuda", dtype=torch.bfloat16
+            )
             inter_full = torch.randn(
                 (m + guard, 2304), device="cuda", dtype=torch.float16
             ).to(torch.float8_e4m3fn)
             sinter_full = torch.randint(
                 123, 130, (m + guard, 2304 // 32), device="cuda", dtype=torch.uint8
             )
-            down_full = torch.empty((m + guard, 5120), device="cuda", dtype=torch.bfloat16)
+            down_full = torch.empty(
+                (m + guard, 5120), device="cuda", dtype=torch.bfloat16
+            )
             inter_init = inter_full[:m].clone()
             sinter_init = sinter_full[:m].clone()
 
-            def step():
+            def step(
+                x=x,
+                sx=sx,
+                qkv_full=qkv_full,
+                inter_full=inter_full,
+                sinter_full=sinter_full,
+                inter_init=inter_init,
+                sinter_init=sinter_init,
+                down_full=down_full,
+                m=m,
+            ):
                 _gemm_mxscale_bpreshuffle(x, wqkv, sx, sqkv, qkv_full[:m])
                 alt_s.wait_stream(main_s)
                 with torch.cuda.stream(alt_s):
@@ -310,7 +358,9 @@ class DensePlacement(unittest.TestCase):
                     )
                 main_s.wait_stream(alt_s)
 
-            with patch.dict(os.environ, AITER_DEP4_PHASE2="0"), torch.cuda.stream(main_s):
+            with patch.dict(os.environ, AITER_DEP4_PHASE2="0"), torch.cuda.stream(
+                main_s
+            ):
                 step()
                 main_s.synchronize()
                 ref_qkv = qkv_full[:m].view(torch.uint8).clone()
@@ -318,7 +368,9 @@ class DensePlacement(unittest.TestCase):
                 ref_sinter = sinter_full[:m].clone()
                 ref_down = down_full[:m].view(torch.uint8).clone()
 
-            with patch.dict(os.environ, AITER_DEP4_PHASE2="1"), torch.cuda.stream(main_s):
+            with patch.dict(os.environ, AITER_DEP4_PHASE2="1"), torch.cuda.stream(
+                main_s
+            ):
                 dp.reset_stats()
                 before_caps = len(dp._captures)
                 with dp.decode_scope(prepare=True):
@@ -344,13 +396,23 @@ class DensePlacement(unittest.TestCase):
                 main_s.synchronize()
 
                 self.assertTrue(torch.equal(qkv_full[:m].view(torch.uint8), ref_qkv), m)
-                self.assertTrue(torch.equal(inter_full[:m].view(torch.uint8), ref_inter), m)
+                self.assertTrue(
+                    torch.equal(inter_full[:m].view(torch.uint8), ref_inter), m
+                )
                 self.assertTrue(torch.equal(sinter_full[:m], ref_sinter), m)
-                self.assertTrue(torch.equal(down_full[:m].view(torch.uint8), ref_down), m)
-                self.assertTrue((qkv_full[m:].view(torch.uint8) == 0xDE).all().item(), m)
-                self.assertTrue((inter_full[m:].view(torch.uint8) == 0xAD).all().item(), m)
+                self.assertTrue(
+                    torch.equal(down_full[:m].view(torch.uint8), ref_down), m
+                )
+                self.assertTrue(
+                    (qkv_full[m:].view(torch.uint8) == 0xDE).all().item(), m
+                )
+                self.assertTrue(
+                    (inter_full[m:].view(torch.uint8) == 0xAD).all().item(), m
+                )
                 self.assertTrue((sinter_full[m:] == 0xBE).all().item(), m)
-                self.assertTrue((down_full[m:].view(torch.uint8) == 0xEF).all().item(), m)
+                self.assertTrue(
+                    (down_full[m:].view(torch.uint8) == 0xEF).all().item(), m
+                )
 
 
 if __name__ == "__main__":

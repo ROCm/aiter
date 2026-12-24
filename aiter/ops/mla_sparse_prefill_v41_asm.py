@@ -508,13 +508,24 @@ def _check_v41_h16_splits(num_kv_splits):
 
 
 def _check_h16_inputs(
-    q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
-    kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+    q,
+    q_scale,
+    unified_kv,
+    unified_kv_scale,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_scale,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
 ):
     if not isinstance(q, torch.Tensor) or q.dim() != 3:
         raise ValueError("mla_sparse_prefill_v41 H16 asm: q must have shape [N,16,512]")
     if q.device.type != "cuda" or torch.version.hip is None:
-        raise ValueError("mla_sparse_prefill_v41 H16 asm: q must be a HIP device tensor")
+        raise ValueError(
+            "mla_sparse_prefill_v41 H16 asm: q must be a HIP device tensor"
+        )
     n = q.size(0)
     # s_seq advances by 256 in u32; this API bound also prevents loop wraparound.
     if not 0 <= n <= 2**31 - 1:
@@ -542,9 +553,13 @@ def _check_h16_inputs(
                 f"mla_sparse_prefill_v41 H16 asm: {name} must be {alignment}-byte aligned"
             )
     if unified_kv.size(0) != unified_kv_scale.size(0):
-        raise ValueError("mla_sparse_prefill_v41 H16 asm: CSA data/scale row counts differ")
+        raise ValueError(
+            "mla_sparse_prefill_v41 H16 asm: CSA data/scale row counts differ"
+        )
     if kv.size(0) != kv_scale.size(0):
-        raise ValueError("mla_sparse_prefill_v41 H16 asm: SWA data/scale row counts differ")
+        raise ValueError(
+            "mla_sparse_prefill_v41 H16 asm: SWA data/scale row counts differ"
+        )
     for name, indices in (
         ("kv_indices_prefix", kv_indices_prefix),
         ("kv_indices_extend", kv_indices_extend),
@@ -558,7 +573,9 @@ def _check_h16_inputs(
     if attn_sink is not None:
         _check_tensor("attn_sink", attn_sink, (16,), (torch.float32,), device)
         if attn_sink.data_ptr() % 4:
-            raise ValueError("mla_sparse_prefill_v41 H16 asm: attn_sink must be 4-byte aligned")
+            raise ValueError(
+                "mla_sparse_prefill_v41 H16 asm: attn_sink must be 4-byte aligned"
+            )
     return [(name, value) for name, value, _, _ in specs] + [("attn_sink", attn_sink)]
 
 
@@ -581,8 +598,17 @@ def _asm_sparse_prefill_v41_h16(
     """Run persistent H16 attention with a CSA prefix and an SWA extension."""
     _check_v41_h16_splits(num_kv_splits)
     reads = _check_h16_inputs(
-        q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
-        kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+        q,
+        q_scale,
+        unified_kv,
+        unified_kv_scale,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv,
+        kv_scale,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
     )
     n, device = q.size(0), q.device
     if out is None:
@@ -611,7 +637,9 @@ def _asm_sparse_prefill_v41_h16(
     with torch.cuda.device(device):
         gfx = get_gfx_runtime()
         if gfx != "gfx1250":
-            raise RuntimeError(f"mla_sparse_prefill_v41 H16 asm requires gfx1250, got {gfx}")
+            raise RuntimeError(
+                f"mla_sparse_prefill_v41 H16 asm requires gfx1250, got {gfx}"
+            )
         require_gfx1250_asm("mla_sparse_prefill_v41 H16")
         if attn_sink is None:
             attn_sink = torch.full((16,), -math.inf, dtype=torch.float32, device=device)

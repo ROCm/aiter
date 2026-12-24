@@ -21,6 +21,7 @@ from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
 from ..iod_locality import domain_tile, schedule_run
 from .buffer_ops import buffer_store, create_buffer_resource_from_addr
+from .dep4 import read_phi_slot as c16_read_phi
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
     batched_silu_swiglu,
@@ -35,7 +36,6 @@ from .gemm_common_gfx1250 import (
     situv2_consts,
     workgroup_barrier,
 )
-from .dep4 import read_phi_slot as c16_read_phi
 from .iod.device import launch_rotation, loc_sel, unit_offsets
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (

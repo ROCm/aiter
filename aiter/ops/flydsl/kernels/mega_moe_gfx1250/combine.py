@@ -74,7 +74,9 @@ SYNC_OFF_SH_TICKETS = 4096
 SYNC_OFF_XCD_READY = 6144
 SYNC_OFF_XCD_CLAIM = 7168
 SYNC_STATE_I64_WORDS = 1024
-DIRECT_PERSISTENT_BLOCKS_RESERVED_PER_XCC = 1  # reserve >=1 512-thread slot on every XCC
+DIRECT_PERSISTENT_BLOCKS_RESERVED_PER_XCC = (
+    1  # reserve >=1 512-thread slot on every XCC
+)
 
 
 # The cross-device xdb barrier is combine's own, not shared with dispatch's: it
@@ -201,7 +203,7 @@ def _make_combine_fused_sync(
                         + fx.Int64(off_xdb_mem + rank * 8)
                     )
                     comm_ops.store_i64_global_system(xdb_remote, phase)
-                if const_expr(track_tickets):
+                if const_expr(track_tickets):  # noqa: SIM102
                     if tid < SYNC_TICKET_SHARDS:
                         comm_ops.store_i64_global_agent_monotonic(
                             addr_sync_state
@@ -294,7 +296,9 @@ def _make_shared_ready_publish():
     def ep_shared_ready_publish(addr_sync_state: Int64):
         if fx.thread_idx.x == 0:
             pub_addr = addr_sync_state + fx.Int64(SYNC_OFF_SHARED_PUB)
-            ph = comm_ops.load_i64_global_agent(pub_addr) + arith.constant(1, type=T.i64)
+            ph = comm_ops.load_i64_global_agent(pub_addr) + arith.constant(
+                1, type=T.i64
+            )
             comm_ops.store_i64_global_agent_release(pub_addr, ph)
 
     @flyc.jit
@@ -596,10 +600,8 @@ def _make_combine_direct_reduce_t2a(
                 s_bf16 = v_w.to(fx.BFloat16)
                 if const_expr(ep_mode == 1):
                     out_w_off = (
-                        (fx.Int64(tok) * fx.Int64(hc_mult) + fx.Int64(w))
-                        * fx.Int64(hidden_dim)
-                        + fx.Int64(e0)
-                    )
+                        fx.Int64(tok) * fx.Int64(hc_mult) + fx.Int64(w)
+                    ) * fx.Int64(hidden_dim) + fx.Int64(e0)
                     fx.ptr_store(
                         s_bf16.bitcast(fx.Int16).ir_value(),
                         fx.add_offset(out_iter, out_w_off),
@@ -769,9 +771,7 @@ def _make_combine_direct_fused_sync_reduce(
                         + fx.Int64(SYNC_OFF_XCD_CLAIM)
                         + fx.Int64(phys_xcd) * fx.Int64(128)
                     )
-                    cnt_s = (
-                        (n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS
-                    ) + 1
+                    cnt_s = ((n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS) + 1
                     xdb_delta = (bid < SYNC_TICKET_SHARDS).select(
                         fx.Int64(SYNC_TICKET_SPAN + 1) - fx.Int64(cnt_s),
                         fx.Int64(1),
@@ -806,8 +806,7 @@ def _make_combine_direct_fused_sync_reduce(
                     if is_xcd_leader != 0:
                         if tid == 0:
                             comm_ops.spin_until_ge_i64_agent(
-                                addr_sync_state
-                                + fx.Int64(SYNC_OFF_LOCAL_XDB_READY),
+                                addr_sync_state + fx.Int64(SYNC_OFF_LOCAL_XDB_READY),
                                 req_phase,
                                 max_iters=max_iters,
                             )
@@ -823,12 +822,10 @@ def _make_combine_direct_fused_sync_reduce(
                                 req_phase,
                                 max_iters=max_iters,
                             )
-        if const_expr(wait_shared_flag):
+        if const_expr(wait_shared_flag):  # noqa: SIM102
             if wave_id == 0:
                 if tid == 0:
-                    cnt_sh = (
-                        (n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS
-                    ) + 1
+                    cnt_sh = ((n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS) + 1
                     sh_delta = (bid < SYNC_TICKET_SHARDS).select(
                         fx.Int64(SYNC_TICKET_SPAN + 1) - fx.Int64(cnt_sh),
                         fx.Int64(1),
@@ -898,9 +895,9 @@ def _make_combine_direct_fused_sync_reduce(
                 acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
-                res = (
-                    res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)
-                ).to(fx.BFloat16)
+                res = (res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)).to(
+                    fx.BFloat16
+                )
             fx.ptr_store(
                 res.bitcast(fx.Int16).ir_value(), fx.add_offset(out_iter, row_off)
             )
@@ -975,7 +972,9 @@ def _make_combine_direct_fused_sync_reduce_v2(
     if slot_stride_nbytes % 16:
         raise ValueError("the slot stride must keep each lane's b128 aligned")
     if lanes not in DIRECT_ADAPTIVE_WIDTHS:
-        raise ValueError(f"block_threads must be in {DIRECT_ADAPTIVE_WIDTHS}, got {lanes}")
+        raise ValueError(
+            f"block_threads must be in {DIRECT_ADAPTIVE_WIDTHS}, got {lanes}"
+        )
     if ep_mode not in (0, 1, 2):
         raise ValueError(f"ep_mode must be 0, 1, or 2, got {ep_mode}")
     stride_e = slot_stride_nbytes // 2
@@ -1081,9 +1080,7 @@ def _make_combine_direct_fused_sync_reduce_v2(
                         + fx.Int64(SYNC_OFF_XCD_CLAIM)
                         + fx.Int64(phys_xcd) * fx.Int64(128)
                     )
-                    cnt_s = (
-                        (n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS
-                    ) + 1
+                    cnt_s = ((n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS) + 1
                     xdb_delta = (bid < SYNC_TICKET_SHARDS).select(
                         fx.Int64(SYNC_TICKET_SPAN + 1) - fx.Int64(cnt_s),
                         fx.Int64(1),
@@ -1113,8 +1110,7 @@ def _make_combine_direct_fused_sync_reduce_v2(
                     if is_xcd_leader != 0:
                         if tid == 0:
                             comm_ops.spin_until_ge_i64_agent(
-                                addr_sync_state
-                                + fx.Int64(SYNC_OFF_LOCAL_XDB_READY),
+                                addr_sync_state + fx.Int64(SYNC_OFF_LOCAL_XDB_READY),
                                 req_phase,
                                 max_iters=max_iters,
                             )
@@ -1130,12 +1126,10 @@ def _make_combine_direct_fused_sync_reduce_v2(
                                 req_phase,
                                 max_iters=max_iters,
                             )
-        if const_expr(wait_shared_flag):
+        if const_expr(wait_shared_flag):  # noqa: SIM102
             if wave_id == 0:
                 if tid == 0:
-                    cnt_sh = (
-                        (n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS
-                    ) + 1
+                    cnt_sh = ((n_blocks - 1 - shard) >> SYNC_TICKET_LOG2_SHARDS) + 1
                     sh_delta = (bid < SYNC_TICKET_SHARDS).select(
                         fx.Int64(SYNC_TICKET_SPAN + 1) - fx.Int64(cnt_sh),
                         fx.Int64(1),
@@ -1246,9 +1240,7 @@ def _make_combine_direct_fused_sync_reduce_v2(
                 if const_expr(ep_mode == 2):
                     pre_vec = fx.Vector(
                         fx.generic_load(
-                            fx.add_offset(
-                                prm_iter, fx.Int64(tok) * fx.Int64(hc_mult)
-                            ),
+                            fx.add_offset(prm_iter, fx.Int64(tok) * fx.Int64(hc_mult)),
                             count=4,
                         )
                     )
@@ -1277,10 +1269,8 @@ def _make_combine_direct_fused_sync_reduce_v2(
                     s_bf16 = v_w.to(fx.BFloat16)
                     if const_expr(ep_mode == 1):
                         out_w_off = (
-                            (fx.Int64(tok) * fx.Int64(hc_mult) + fx.Int64(w))
-                            * fx.Int64(hidden_dim)
-                            + fx.Int64(e0)
-                        )
+                            fx.Int64(tok) * fx.Int64(hc_mult) + fx.Int64(w)
+                        ) * fx.Int64(hidden_dim) + fx.Int64(e0)
                         fx.ptr_store(
                             s_bf16.bitcast(fx.Int16).ir_value(),
                             fx.add_offset(out_iter, out_w_off),

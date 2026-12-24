@@ -20,6 +20,7 @@ if _REPO_ROOT not in sys.path:
 
 try:
     import torch
+
     from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
     from aiter.ops.mla_sparse_prefill import (
         get_mla_sparse_prefill_v41_backend,
@@ -29,7 +30,9 @@ try:
 
     _HAS_GPU = torch.version.hip is not None and torch.cuda.is_available()
     _GFX = (
-        torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+        torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(
+            ":"
+        )[0]
         if _HAS_GPU
         else None
     )
@@ -64,11 +67,15 @@ def _case(n, csa_rows=65, swa_rows=65, *, ragged=False, sink="finite", high_rows
             if high_rows:
                 selected = [65535, 65536]
             else:
-                length = min(rows, (0, 1, 63, 64, 65, rows)[token % 6]) if ragged else rows
+                length = (
+                    min(rows, (0, 1, 63, 64, 65, rows)[token % 6]) if ragged else rows
+                )
                 selected = [(i + token * 17) % rows for i in range(length)]
             indices.extend(selected)
             indptr.append(len(indices))
-        return torch.tensor(indices, dtype=torch.int32), torch.tensor(indptr, dtype=torch.int32)
+        return torch.tensor(indices, dtype=torch.int32), torch.tensor(
+            indptr, dtype=torch.int32
+        )
 
     prefix, pptr = csr(csa_rows)
     extend, eptr = csr(swa_rows)
@@ -82,7 +89,9 @@ def _case(n, csa_rows=65, swa_rows=65, *, ragged=False, sink="finite", high_rows
     inputs = {
         "q": fp8((n, 16, 512)),
         "q_scale": e8m0((n, 16, 16)),
-        "unified_kv": torch.randint(0, 256, (csa_rows, 256), generator=gen, dtype=torch.uint8),
+        "unified_kv": torch.randint(
+            0, 256, (csa_rows, 256), generator=gen, dtype=torch.uint8
+        ),
         "unified_kv_scale": csa_scale.view(torch.uint8),
         "kv_indices_prefix": prefix,
         "kv_indptr_prefix": pptr,
@@ -170,16 +179,28 @@ def _invoke_and_check(inputs, *, splits=None, backend=None):
 @pytest.mark.parametrize("n", [0, 1, 96, 255, 256, 257, 513, 769])
 @pytest.mark.parametrize("splits", [None, 1])
 def test_persistent_query_loop(n, splits):
-    assert get_mla_sparse_prefill_v41_backend(
-        "cuda", (n, 16, 512), unified_kv_dtype=torch.uint8, num_kv_splits=splits
-    ) == "asm"
+    assert (
+        get_mla_sparse_prefill_v41_backend(
+            "cuda", (n, 16, 512), unified_kv_dtype=torch.uint8, num_kv_splits=splits
+        )
+        == "asm"
+    )
     _invoke_and_check(_case(n), splits=splits)
 
 
-@pytest.mark.parametrize("csa_rows,swa_rows", [
-    (0, 0), (0, 1), (1, 0), (63, 63), (64, 64), (129, 128),
-    (512, 128), (1025, 128),
-])
+@pytest.mark.parametrize(
+    "csa_rows,swa_rows",
+    [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (63, 63),
+        (64, 64),
+        (129, 128),
+        (512, 128),
+        (1025, 128),
+    ],
+)
 def test_sources_and_tile_tails(csa_rows, swa_rows):
     _invoke_and_check(_case(96, csa_rows, swa_rows), backend="asm")
 

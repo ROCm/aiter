@@ -18,10 +18,10 @@ Bit-for-bit identical (strict 0-ULP) to stock ``gemm_a16w16_tdm_gfx1250`` +
 
 import functools
 import os
-import torch
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import Float32, Int32, const_expr, range_constexpr, rocdl, tdm_ops
 from flydsl.expr.rocdl.cluster import cluster_barrier
@@ -29,6 +29,7 @@ from flydsl.expr.typing import T
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
 from .gemm_a16w16_kernel_gfx1250 import CPOL_DEV
 from .tensor_shim import _preload_compiled, _run_compiled, current_stream_arg, ptr_arg
 
@@ -75,7 +76,9 @@ def _wave32_reduce_max(value: Float32) -> Float32:
             llvm.inline_asm(
                 T.f32,
                 [value.ir_value()],
-                "v_max_num_f32 $0, $1, $1 " + control + " row_mask:0xf bank_mask:0xf bound_ctrl:1",
+                "v_max_num_f32 $0, $1, $1 "
+                + control
+                + " row_mask:0xf bank_mask:0xf bound_ctrl:1",
                 "=v,v",
                 has_side_effects=False,
                 is_align_stack=False,
@@ -178,8 +181,12 @@ def build_dspark_rtk_gfx1250(
         shared_b = shared_a + stages * a_stage_size
         shared_out = shared_a
 
-        def tdm_operand(global_pointer, global_shape, global_stride, tile_shape, tile_stride):
-            global_view = fx.make_view(global_pointer, fx.make_layout(global_shape, global_stride))
+        def tdm_operand(
+            global_pointer, global_shape, global_stride, tile_shape, tile_stride
+        ):
+            global_view = fx.make_view(
+                global_pointer, fx.make_layout(global_shape, global_stride)
+            )
             atom, coords = rocdl.cdna5.make_tiled_tdm_atom(
                 rocdl.TensorLoad(),
                 global_view,
@@ -196,7 +203,16 @@ def build_dspark_rtk_gfx1250(
             b, (HIDDEN, EXPERTS), (1, HIDDEN), (block_k, block_n), b_tile_stride
         )
 
-        def copy_operand(atom, shared_pointer, tile_shape, tile_stride, stage_size, dst_stage, src_stage, coord):
+        def copy_operand(
+            atom,
+            shared_pointer,
+            tile_shape,
+            tile_stride,
+            stage_size,
+            dst_stage,
+            src_stage,
+            coord,
+        ):
             shared_view = fx.make_view(
                 shared_pointer,
                 fx.make_layout((tile_shape, stages), (tile_stride, stage_size)),
@@ -208,12 +224,24 @@ def build_dspark_rtk_gfx1250(
 
         def copy_tile(dst_stage, src_stage):
             copy_operand(
-                atom_b, shared_b, (block_k, block_n), b_tile_stride,
-                b_stage_size, dst_stage, src_stage, coords_b[None, (None, 0)],
+                atom_b,
+                shared_b,
+                (block_k, block_n),
+                b_tile_stride,
+                b_stage_size,
+                dst_stage,
+                src_stage,
+                coords_b[None, (None, 0)],
             )
             copy_operand(
-                atom_a, shared_a, (block_m, block_k), a_tile_stride,
-                a_stage_size, dst_stage, src_stage, coords_a[None, (block_row, None)],
+                atom_a,
+                shared_a,
+                (block_m, block_k),
+                a_tile_stride,
+                a_stage_size,
+                dst_stage,
+                src_stage,
+                coords_a[None, (block_row, None)],
             )
             rocdl.sched_barrier(0)
 
@@ -252,7 +280,9 @@ def build_dspark_rtk_gfx1250(
         def compute_tile(stage):
             for ki in range_constexpr(block_k // mma_k):
                 b_fragments = [
-                    load_fragment(shared_b, b_stage_size, stage, wave_col + ni * mma_n, ki * mma_k)
+                    load_fragment(
+                        shared_b, b_stage_size, stage, wave_col + ni * mma_n, ki * mma_k
+                    )
                     for ni in range_constexpr(n_steps)
                 ]
                 for mi in range_constexpr(m_steps):
@@ -322,20 +352,23 @@ def build_dspark_rtk_gfx1250(
                     idxs = []
                     for i in range_constexpr(4):
                         e_idx = i * WAVE_SIZE + lane
-                        xv = fx.ptr_load(shared_out + r_local * block_n + e_idx).to(Float32)
-                        xv = (xv > Float32(_FLT_MAX)).select(Float32(_FLT_MAX), xv)
-                        sp_small = (
-                            _hw_f32(
-                                Float32(1.0)
-                                + _hw_f32(xv * Float32(1.4426950408889634), "llvm.amdgcn.exp2.f32"),
-                                "llvm.amdgcn.log.f32",
-                            )
-                            * Float32(0.6931471805599453)
+                        xv = fx.ptr_load(shared_out + r_local * block_n + e_idx).to(
+                            Float32
                         )
+                        xv = (xv > Float32(_FLT_MAX)).select(Float32(_FLT_MAX), xv)
+                        sp_small = _hw_f32(
+                            Float32(1.0)
+                            + _hw_f32(
+                                xv * Float32(1.4426950408889634), "llvm.amdgcn.exp2.f32"
+                            ),
+                            "llvm.amdgcn.log.f32",
+                        ) * Float32(0.6931471805599453)
                         sp = (xv > Float32(20.0)).select(xv, sp_small)
                         sc = _sqrt_ieee_rn(sp)
                         orig.append(fx.isnan(sc).select(Float32(0.0), sc))
-                        vals.append(fx.maxnumf(sc + bias_vals[i], Float32(float("-inf"))))
+                        vals.append(
+                            fx.maxnumf(sc + bias_vals[i], Float32(float("-inf")))
+                        )
                         idxs.append(e_idx)
 
                     for p_idx, q_idx in _SORT4:
@@ -365,9 +398,15 @@ def build_dspark_rtk_gfx1250(
                         win_lane = Int32(fx.cttz(mask))
                         win_lane = (mask == Int32(0)).select(Int32(0), win_lane)
                         w_sel = Int32(
-                            rocdl.readlane(T.i32, cwt.bitcast(Int32).ir_value(), win_lane.ir_value())
+                            rocdl.readlane(
+                                T.i32,
+                                cwt.bitcast(Int32).ir_value(),
+                                win_lane.ir_value(),
+                            )
                         ).bitcast(Float32)
-                        id_sel = Int32(rocdl.readlane(T.i32, ci.ir_value(), win_lane.ir_value()))
+                        id_sel = Int32(
+                            rocdl.readlane(T.i32, ci.ir_value(), win_lane.ir_value())
+                        )
 
                         won = lane == win_lane
                         for j in range_constexpr(3):
@@ -410,7 +449,9 @@ def build_dspark_rtk_gfx1250(
             tile_elems = block_m * block_n
             tile_base = fx.Int64(block_row) * (split_k * tile_elems)
             ws = rocdl.make_buffer_tensor(
-                fx.make_view(workspace + tile_base, fx.make_layout(split_k * tile_elems, 1)),
+                fx.make_view(
+                    workspace + tile_base, fx.make_layout(split_k * tile_elems, 1)
+                ),
                 max_size=False,
                 num_records_bytes=split_k * tile_elems * 4,
             )
@@ -423,7 +464,9 @@ def build_dspark_rtk_gfx1250(
                 for half in range_constexpr(acc_elems // 4):
                     frag = fx.make_rmem_tensor(vec4_layout, fx.Float32)
                     frag.store(
-                        fx.Vector.from_elements([values[half * 4 + e] for e in range_constexpr(4)])
+                        fx.Vector.from_elements(
+                            [values[half * 4 + e] for e in range_constexpr(4)]
+                        )
                     )
                     dst = fx.make_view(fx.get_iter(ws) + offset + half * 4, vec4_layout)
                     fx.copy(ws_atom, frag, dst)
@@ -435,7 +478,11 @@ def build_dspark_rtk_gfx1250(
                     frags = []
                     for half in range_constexpr(acc_elems // 4):
                         for part in range_constexpr(split_k):
-                            offset = part * tile_elems + (ai * threads + tid) * acc_elems + half * 4
+                            offset = (
+                                part * tile_elems
+                                + (ai * threads + tid) * acc_elems
+                                + half * 4
+                            )
                             frag = fx.make_rmem_tensor(vec4_layout, fx.Float32)
                             src = fx.make_view(fx.get_iter(ws) + offset, vec4_layout)
                             fx.copy(ws_atom, src, frag)
@@ -468,13 +515,31 @@ def build_dspark_rtk_gfx1250(
         m_tiles = (m + block_m - 1) // block_m
         if split_k == 1:
             kernel(
-                a, b, corr_bias, out_w, out_ids, num_valid_ptr, workspace,
-                m, a_leading_stride, out_stride, routed_scale,
+                a,
+                b,
+                corr_bias,
+                out_w,
+                out_ids,
+                num_valid_ptr,
+                workspace,
+                m,
+                a_leading_stride,
+                out_stride,
+                routed_scale,
             ).launch(grid=(m_tiles, 1, 1), block=(threads, 1, 1), stream=stream)
         else:
             kernel(
-                a, b, corr_bias, out_w, out_ids, num_valid_ptr, workspace,
-                m, a_leading_stride, out_stride, routed_scale,
+                a,
+                b,
+                corr_bias,
+                out_w,
+                out_ids,
+                num_valid_ptr,
+                workspace,
+                m,
+                a_leading_stride,
+                out_stride,
+                routed_scale,
                 value_attrs={"rocdl.cluster_dims": f"1,{split_k},1"},
             ).launch(
                 grid=(m_tiles, split_k, 1),
@@ -500,9 +565,16 @@ def _get_ws(dev: torch.device, min_floats: int) -> torch.Tensor:
 @functools.lru_cache(maxsize=512)
 def _stock_tdm_split_k(m: int, cu_num: int) -> int | None:
     cfg = get_GEMM_A16W16_tuned_config(
-        M=m, N=EXPERTS, K=HIDDEN, bias=False,
-        dtype="torch.bfloat16", otype="torch.bfloat16",
-        scaleAB=False, bpreshuffle=False, gfx="gfx1250", cu_num=cu_num,
+        M=m,
+        N=EXPERTS,
+        K=HIDDEN,
+        bias=False,
+        dtype="torch.bfloat16",
+        otype="torch.bfloat16",
+        scaleAB=False,
+        bpreshuffle=False,
+        gfx="gfx1250",
+        cu_num=cu_num,
     )
     if cfg is None or cfg.get("libtype") != "flydsl":
         return None
@@ -635,7 +707,9 @@ def try_dspark_rtk_gfx1250(
     stages = 6 if sk == 8 else 5
     dev_idx = x.device.index or 0
     has_valid = num_valid_rows is not None
-    exe = build_dspark_rtk_gfx1250(block_m, block_k, stages, 1, sk, has_valid, True, dev_idx)
+    exe = build_dspark_rtk_gfx1250(
+        block_m, block_k, stages, 1, sk, has_valid, True, dev_idx
+    )
     capturing = torch.cuda.is_current_stream_capturing()
     if capturing and (not _exe_capture_ready(exe) or dev_idx not in _WS_CACHE):
         _STATS["fallbacks"] += 1

@@ -9,7 +9,7 @@ import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -46,9 +46,11 @@ def host(monkeypatch):
         Int32=torch.int32,
         Int64=torch.int64,
     )
-    module("flydsl.expr.typing", T=SimpleNamespace(i32="i32")) if "SimpleNamespace" in globals() else module("flydsl.expr.typing", T=type("T", (), {"i32": "i32"}))
+    module("flydsl.expr.typing", T=SimpleNamespace(i32="i32"))
     mlir = module("flydsl._mlir")
-    dialects = module("flydsl._mlir.dialects", llvm=module("flydsl._mlir.dialects.llvm"))
+    dialects = module(
+        "flydsl._mlir.dialects", llvm=module("flydsl._mlir.dialects.llvm")
+    )
     mlir.dialects = dialects
     fx.typing = sys.modules["flydsl.expr.typing"]
     module("flydsl", expr=fx, _mlir=mlir)
@@ -71,7 +73,7 @@ def host(monkeypatch):
         )
         or (isinstance(n, ast.FunctionDef) and n.name == "s1f_flag_m")
     ]
-    exec(compile(tree, "s1f_stage1.py", "exec"), vars(stage))
+    exec(compile(tree, "s1f_stage1.py", "exec"), vars(stage))  # noqa: S102
     module(
         prefix + ".kernels.tensor_shim",
         _run_compiled=Mock(),
@@ -277,9 +279,7 @@ def test_decode_preload_and_seal(host, monkeypatch, first):
     ext.launch_gemm_a8w4_tdm_ep = lambda: exe
     stock_mod.launch_gemm_a8w4_tdm_ep = lambda: stock_exe
     shim.PointerJitArg = FakePtr
-    monkeypatch.setattr(
-        grouped, "ptr_arg", lambda t, dt=torch.uint8: FakePtr(dt, t)
-    )
+    monkeypatch.setattr(grouped, "ptr_arg", lambda t, dt=torch.uint8: FakePtr(dt, t))
     active = Mock(return_value=True)
     preparing = Mock(return_value=True)
     scope = ModuleType(prefix + ".dep4")
@@ -429,23 +429,23 @@ def test_c16_launch_identity(host, up, placed):
     grouped, iod, _, _ = host
     ids = torch.empty(3072 if placed else 896, dtype=torch.int32)
     slot = torch.empty(1, dtype=torch.int32) if placed else None
-    opts = dict(
-        n_experts=384,
-        contiguous_m=6336,
-        N=1152 if up else 5120,
-        K=5120 if up else 576,
-        tile_m=16,
-        tile_n=128 if up else 256,
-        tile_k=128,
-        n_warp=2,
-        num_buffers=2,
-        stage1_act=int(up),
-        stage1_quant_out=int(up),
-        quant_scale=ids if up else None,
-        c16_direct=True,
-        c16_slot=slot,
-        stream=0,
-    )
+    opts = {
+        "n_experts": 384,
+        "contiguous_m": 6336,
+        "N": 1152 if up else 5120,
+        "K": 5120 if up else 576,
+        "tile_m": 16,
+        "tile_n": 128 if up else 256,
+        "tile_k": 128,
+        "n_warp": 2,
+        "num_buffers": 2,
+        "stage1_act": int(up),
+        "stage1_quant_out": int(up),
+        "quant_scale": ids if up else None,
+        "c16_direct": True,
+        "c16_slot": slot,
+        "stream": 0,
+    }
 
     def call(**extra):
         grouped.flydsl_grouped_gemm_a8w4_masked(*([ids] * 6), **(opts | extra))
@@ -457,12 +457,12 @@ def test_c16_launch_identity(host, up, placed):
     if placed:
         assert args[22] is slot
     for extra in (
-        dict(m_expert_tile_map=ids),
-        dict(packed_expert_map=1),
-        dict(n_warp=4),
-        dict(contiguous_m=8208),
-        dict(tile_m=32),
-        dict(c16_slot=None if placed else torch.empty(1, dtype=torch.int32)),
+        {"m_expert_tile_map": ids},
+        {"packed_expert_map": 1},
+        {"n_warp": 4},
+        {"contiguous_m": 8208},
+        {"tile_m": 32},
+        {"c16_slot": None if placed else torch.empty(1, dtype=torch.int32)},
     ):
         with pytest.raises(ValueError):
             call(**extra)
@@ -480,7 +480,7 @@ def test_c16_tile_policy(rows):
         if isinstance(node, ast.FunctionDef) and node.name == "_tp4_tiles"
     ]
     ns = {}
-    exec(compile(tree, "grouped_moe_gfx1250.py", "exec"), ns)
+    exec(compile(tree, "grouped_moe_gfx1250.py", "exec"), ns)  # noqa: S102
     tiles = ns["_tp4_tiles"]
     cfg = tiles(rows, True)
     assert cfg["c16_direct"] == (rows in (48, 72, 96))
@@ -813,7 +813,14 @@ def test_tp4_compact_byte_replay(monkeypatch):
                 )
                 count = torch.full((1,), m, device="cuda", dtype=torch.int32)
 
-                def run(decode):
+                def run(
+                    decode,
+                    payload=payload,
+                    route_w=route_w,
+                    ids=ids,
+                    count=count,
+                    scale=scale,
+                ):
                     return tp4_compact_moe(
                         payload,
                         w1,

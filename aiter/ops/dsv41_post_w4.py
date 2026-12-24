@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """0-ULP Wave-4 Post/Tap seam fusions for DeepSeek-V4.1 on gfx1250:
-  - P1: ``mhc_post_reduce_mxfp8_tap`` (stream_mean + 32-elem MXFP8 quant in 1 launch)
-  - P2: ``rmsnorm_mxfp8_bf16`` (BlockSize=256, td=24 RMSNorm + BF16 RNE + 32-elem MXFP8 quant)
+- P1: ``mhc_post_reduce_mxfp8_tap`` (stream_mean + 32-elem MXFP8 quant in 1 launch)
+- P2: ``rmsnorm_mxfp8_bf16`` (BlockSize=256, td=24 RMSNorm + BF16 RNE + 32-elem MXFP8 quant)
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import fcntl
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
 import threading
+from pathlib import Path
 
 import torch
 
@@ -390,7 +390,9 @@ def get_post_w4_ext(allow_compile: bool = True):
             return _EXT
         if _COMPILE_FAILED:
             return None
-        abi_sig = f"{_HIP_SRC}|{torch.__version__}|{torch.version.hip}|{' '.join(_CFLAGS)}"
+        abi_sig = (
+            f"{_HIP_SRC}|{torch.__version__}|{torch.version.hip}|{' '.join(_CFLAGS)}"
+        )
         src_hash = hashlib.sha256(abi_sig.encode("utf-8")).hexdigest()[:12]
         mod_name = f"module_dsv41_post_w4_{src_hash}"
         jit_root = _default_jit_dir()
@@ -402,7 +404,7 @@ def get_post_w4_ext(allow_compile: bool = True):
             try:
                 _EXT = _load_direct_so(so_path, mod_name)
                 return _EXT
-            except Exception:
+            except Exception:  # noqa: BLE001
                 _COMPILE_FAILED = True
                 return None
         if not allow_compile or torch.cuda.is_current_stream_capturing():
@@ -432,7 +434,7 @@ def get_post_w4_ext(allow_compile: bool = True):
                     os.replace(tmp_ready, ready_marker)
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             import logging
 
             logging.getLogger("aiter").warning("dsv41_post_w4 build failed: %s", exc)
@@ -483,7 +485,7 @@ def try_rmsnorm_mxfp8_bf16(
         )
         if ext is None:
             return None
-        m, n = flat.shape
+        _m, n = flat.shape
         out_q = torch.empty(
             (*x.shape[:-1], n), dtype=torch.float8_e4m3fn, device=x.device
         )
@@ -547,7 +549,10 @@ def try_mhc_post_reduce_mxfp8_tap(
         or out_codes.stride(-1) != 1
         or out_scales.stride(-1) != 1
         or any(t.data_ptr() % 16 for t in (x, residual, out_codes))
-        or (out_bf16 is not None and (not out_bf16.is_contiguous() or out_bf16.data_ptr() % 16 != 0))
+        or (
+            out_bf16 is not None
+            and (not out_bf16.is_contiguous() or out_bf16.data_ptr() % 16 != 0)
+        )
         or not _is_gfx1250(x.device)
     ):
         return False

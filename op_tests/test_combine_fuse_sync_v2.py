@@ -14,6 +14,7 @@ from unittest.mock import patch
 try:
     import torch
 except ImportError:  # pragma: no cover - CPU control-plane fallback without torch
+
     class _FakeTensor:
         def __init__(self, shape, dtype=None, device="cuda:0", ptr=65536):
             self.shape = tuple(shape if isinstance(shape, (tuple, list)) else (shape,))
@@ -65,10 +66,13 @@ def _load_ast_defs(path: Path, wanted: set[str], **bindings):
                 if getattr(tgt, "id", None) in wanted:
                     selected.append(node)
                     break
-        elif isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) in wanted:
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and getattr(node.target, "id", None) in wanted
+        ):
             selected.append(node)
     tree.body = selected
-    exec(compile(tree, str(path), "exec"), bindings)
+    exec(compile(tree, str(path), "exec"), bindings)  # noqa: S102
     return NS(**bindings)
 
 
@@ -169,7 +173,9 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         )
         return stage_ns, calls
 
-    def test_v2_fuses_adaptive_bt_and_t2a_and_falls_back_safely_on_unwarmed_capture(self):
+    def test_v2_fuses_adaptive_bt_and_t2a_and_falls_back_safely_on_unwarmed_capture(
+        self,
+    ):
         stage_ns, calls = self._build_stage_env()
         capturing = {"val": False}
         cfg = NS(
@@ -196,12 +202,12 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         fake_stream = NS(waited=[])
         fake_stream.wait_event = lambda ev: fake_stream.waited.append(ev)
 
-        env = dict(
-            AITER_COMBINE_FUSE_SYNC="0",
-            AITER_COMBINE_FUSE_SYNC_V2="1",
-            AITER_COMBINE_ADAPTIVE_BLOCK="1",
-            AITER_COMBINE_MHC_EPILOGUE="1",
-        )
+        env = {
+            "AITER_COMBINE_FUSE_SYNC": "0",
+            "AITER_COMBINE_FUSE_SYNC_V2": "1",
+            "AITER_COMBINE_ADAPTIVE_BLOCK": "1",
+            "AITER_COMBINE_MHC_EPILOGUE": "1",
+        }
         with (
             patch.dict(
                 "sys.modules",
@@ -220,7 +226,11 @@ class TestCombineFuseSyncV2(unittest.TestCase):
                 },
             ),
             patch.dict(os.environ, env, clear=False),
-            patch.object(torch.cuda, "is_current_stream_capturing", side_effect=lambda: capturing["val"]),
+            patch.object(
+                torch.cuda,
+                "is_current_stream_capturing",
+                side_effect=lambda: capturing["val"],
+            ),
             patch.object(torch.cuda, "current_stream", return_value=fake_stream),
         ):
             stage_ns.reset_combine_stats()
@@ -235,9 +245,25 @@ class TestCombineFuseSyncV2(unittest.TestCase):
             comb.ensure_compiled(0, True, False)
 
             capturing["val"] = True
-            expected_bt = {48: 64, 80: 64, 96: 64, 192: 128, 320: 256, 384: 256, 640: 512}
+            expected_bt = {
+                48: 64,
+                80: 64,
+                96: 64,
+                192: 128,
+                320: 256,
+                384: 256,
+                640: 512,
+            }
             # M3 fix: bt=512 caps at self._max_persistent_blocks (504 at cu=256) to preserve CU reservation.
-            expected_blks = {48: 480, 80: 800, 96: 960, 192: 960, 320: 800, 384: 960, 640: 504}
+            expected_blks = {
+                48: 480,
+                80: 800,
+                96: 960,
+                192: 960,
+                320: 800,
+                384: 960,
+                640: 504,
+            }
             sh = torch.zeros((640, 5120), dtype=torch.bfloat16)
             for m, bt in expected_bt.items():
                 calls.clear()
@@ -283,7 +309,7 @@ class TestCombineFuseSyncV2(unittest.TestCase):
 
     def test_unbuilt_stage_instance_compat_for_wave1_ut(self):
         """Regression for object.__new__(_FusedScatterCombine) in test_mega_moe_comm_wave1.py."""
-        stage_ns, calls = self._build_stage_env()
+        stage_ns, _calls = self._build_stage_env()
         preloaded = []
         stage_ns._FusedScatterCombine._preload_once.__globals__["_preload_compiled"] = (
             lambda fn, *_a, **_k: preloaded.append(fn)
@@ -302,12 +328,23 @@ class TestCombineFuseSyncV2(unittest.TestCase):
             combine_output=torch.zeros((4, 16), dtype=torch.bfloat16),
         )
         with (
-            patch.dict(os.environ, {"AITER_MEGA_EVENTLESS_SHARED": "1", "AITER_COMBINE_FAST_SYNC": "1", "AITER_COMBINE_ADAPTIVE_BLOCK": "0"}, clear=False),
+            patch.dict(
+                os.environ,
+                {
+                    "AITER_MEGA_EVENTLESS_SHARED": "1",
+                    "AITER_COMBINE_FAST_SYNC": "1",
+                    "AITER_COMBINE_ADAPTIVE_BLOCK": "0",
+                },
+                clear=False,
+            ),
             patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
             patch.object(torch.cuda, "current_stream", return_value=None),
         ):
             st.ensure_compiled(0, True, wait_shared_flag=False)
-        self.assertEqual([x.name for x in preloaded], ["shared_publish", "sync_with_shared", "sync_with_shared_fast"])
+        self.assertEqual(
+            [x.name for x in preloaded],
+            ["shared_publish", "sync_with_shared", "sync_with_shared_fast"],
+        )
 
     def test_dspark_rtk_strict_0ulp_split_k_and_max_rows(self):
         import csv
@@ -317,7 +354,11 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         csv_path = ROOT / "aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv"
         with csv_path.open(encoding="utf-8") as fh:
             for row in csv.DictReader(fh):
-                if row["gfx"] == "gfx1250" and int(row["N"]) == 128 and int(row["K"]) == 5120:
+                if (
+                    row["gfx"] == "gfx1250"
+                    and int(row["N"]) == 128
+                    and int(row["K"]) == 5120
+                ):
                     csv_rows[int(row["M"])] = row
 
         def fake_tuned(**kw):
@@ -430,29 +471,62 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         import ast
         from types import SimpleNamespace as NS
 
-        root = Path(__file__).resolve().parents[1] / "aiter/ops/flydsl/kernels/mega_moe_gfx1250"
+        root = (
+            Path(__file__).resolve().parents[1]
+            / "aiter/ops/flydsl/kernels/mega_moe_gfx1250"
+        )
         s1f_stage_tree = ast.parse((root / "s1f_stage1.py").read_text(encoding="utf-8"))
-        st_names = {"_tpr_bucket", "s1f_producers", "s1f_block_runs", "S1F_PRODUCERS", "S1F_BLOCK_RUNS", "N_XCC", "s1f_domain_queues_fit"}
+        st_names = {
+            "_tpr_bucket",
+            "s1f_producers",
+            "s1f_block_runs",
+            "S1F_PRODUCERS",
+            "S1F_BLOCK_RUNS",
+            "N_XCC",
+            "s1f_domain_queues_fit",
+        }
         s1f_stage_tree.body = [
-            n for n in s1f_stage_tree.body
+            n
+            for n in s1f_stage_tree.body
             if getattr(n, "name", None) in st_names
-            or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) in st_names)
+            or (
+                isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) in st_names
+            )
         ]
         st_ns = {"make_s1f_stage1": lambda **kw: NS(kw=kw)}
-        exec(compile(s1f_stage_tree, "s1f_stage1.py", "exec"), st_ns)
+        exec(compile(s1f_stage_tree, "s1f_stage1.py", "exec"), st_ns)  # noqa: S102
         stage = NS(**st_ns)
 
         ctl_tree = ast.parse((root / "s1f_ctl.py").read_text(encoding="utf-8"))
         ctl_names = {
-            "_Stage1Fusion", "_s1f_packed_a_ok", "s1f_packed_a_fits", "s1f_packed_a_op_stores",
-            "_S1F_RUN_ROWS", "_S1F_STORECNT_MAX", "_S1F_TILE_N", "_S1F_TILE_K", "_S1F_VARIANTS",
-            "_S1F_WARPS", "_S1F_GEMM_OPTS", "_s1f_gemm_opts", "_s1f_warps", "_s1f_mode",
-            "_s1f_xcc_queues", "_s1f_loc_queues", "_s1f_loc_static", "_S1F_XCC_QUEUE_MAX_TILE_M",
-            "_S1F_LOC_QUEUE_MIN_TILE_M", "_S1F_LOC_STATIC_MAX_TOKENS", "_S1F_LOC_STATIC_MAX_TILE_M",
-            "_S1F_GROUP_M", "_DEP4_S1F_ROWS",
+            "_Stage1Fusion",
+            "_s1f_packed_a_ok",
+            "s1f_packed_a_fits",
+            "s1f_packed_a_op_stores",
+            "_S1F_RUN_ROWS",
+            "_S1F_STORECNT_MAX",
+            "_S1F_TILE_N",
+            "_S1F_TILE_K",
+            "_S1F_VARIANTS",
+            "_S1F_WARPS",
+            "_S1F_GEMM_OPTS",
+            "_s1f_gemm_opts",
+            "_s1f_warps",
+            "_s1f_mode",
+            "_s1f_xcc_queues",
+            "_s1f_loc_queues",
+            "_s1f_loc_static",
+            "_S1F_XCC_QUEUE_MAX_TILE_M",
+            "_S1F_LOC_QUEUE_MIN_TILE_M",
+            "_S1F_LOC_STATIC_MAX_TOKENS",
+            "_S1F_LOC_STATIC_MAX_TILE_M",
+            "_S1F_GROUP_M",
+            "_DEP4_S1F_ROWS",
         }
         ctl_tree.body = [
-            n for n in ctl_tree.body
+            n
+            for n in ctl_tree.body
             if getattr(n, "name", None) in ctl_names
             or (
                 isinstance(n, ast.Assign)
@@ -462,23 +536,37 @@ class TestCombineFuseSyncV2(unittest.TestCase):
                     for e in getattr(t, "elts", [t])
                 )
             )
-            or (isinstance(n, ast.AnnAssign) and getattr(n.target, "id", None) in ctl_names)
+            or (
+                isinstance(n, ast.AnnAssign)
+                and getattr(n.target, "id", None) in ctl_names
+            )
         ]
         ctl_ns = {
             "__package__": "aiter.ops.flydsl.kernels.mega_moe_gfx1250",
             "os": os,
             "_WAVE_SIZE": 32,
         }
-        exec(compile(ctl_tree, "s1f_ctl.py", "exec"), ctl_ns)
+        exec(compile(ctl_tree, "s1f_ctl.py", "exec"), ctl_ns)  # noqa: S102
         mod = NS(**ctl_ns)
 
         dep = NS(active=lambda: True)
         cfg = NS(
-            rank=0, world_size=4, experts_per_rank=96, topk=6, hidden_dim=5120,
-            geometry=NS(inter_dim=2304), dispatch_wire="fp4", max_tokens_per_rank=1024,
-            dispatch_token_nbytes=2560, dispatch_scale_nbytes=160,
+            rank=0,
+            world_size=4,
+            experts_per_rank=96,
+            topk=6,
+            hidden_dim=5120,
+            geometry=NS(inter_dim=2304),
+            dispatch_wire="fp4",
+            max_tokens_per_rank=1024,
+            dispatch_token_nbytes=2560,
+            dispatch_scale_nbytes=160,
         )
-        disp = NS(config=cfg, compact=NS(max_routes=24576, cap=16384, wire_row=2816), res=NS(arena=NS(offset=lambda _: 0)))
+        disp = NS(
+            config=cfg,
+            compact=NS(max_routes=24576, cap=16384, wire_row=2816),
+            res=NS(arena=NS(offset=lambda _: 0)),
+        )
         mods = {
             "aiter.ops.flydsl.kernels.mega_moe_gfx1250": NS(),
             "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_stage1": stage,
@@ -488,18 +576,26 @@ class TestCombineFuseSyncV2(unittest.TestCase):
                 _compile_only=lambda fn, *a: fn.kw
             ),
         }
-        with patch.dict("sys.modules", mods), patch.dict(os.environ, {"AITER_DEP4_PHASE2": "1"}, clear=True):
+        with patch.dict("sys.modules", mods), patch.dict(
+            os.environ, {"AITER_DEP4_PHASE2": "1"}, clear=True
+        ):
             f = mod._Stage1Fusion(disp)
             f.cu, f.ticket_span, f.ctl = 256, 512, NS(device=0)
             keys = {(16, 1, 1, 0, 0, 4), (16, 1, 1, 1, 0, 4), (32, 1, 2, 1, 0, 4)}
             f._precompile(keys, lambda tile, loc: ())
             for decode in (True, False):
-                dep.active = lambda: decode
+                dep.active = lambda _d=decode: _d
                 for t in (6, 32, 48, 96, 144, 192, 240, 288, 336, 384):
                     m, bth = (16, 0) if t <= 32 else (16, 1) if t <= 128 else (32, 1)
                     got = f._launcher(
-                        tile_m=m, tokens=t, group_m=8, stage1_act=1,
-                        quant_wmma_rep=m // 16, tdm_b_th=bth, tdm_as_in_prologue=0, iod_loc=4,
+                        tile_m=m,
+                        tokens=t,
+                        group_m=8,
+                        stage1_act=1,
+                        quant_wmma_rep=m // 16,
+                        tdm_b_th=bth,
+                        tdm_as_in_prologue=0,
+                        iod_loc=4,
                     ).kw
                     tuned = decode and (1 <= t <= 128 or t in {288, 336, 384})
                     self.assertEqual(got["group_m"], 16 if tuned else 8, (decode, t))
@@ -558,23 +654,31 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         car_path = ROOT / "aiter/dist/device_communicators/custom_all_reduce.py"
         tree = ast.parse(car_path.read_text(encoding="utf-8"))
         cls_node = next(
-            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CustomAllreduce"
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "CustomAllreduce"
         )
         fn_node = next(
-            n for n in cls_node.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_init_dp_logits_peer_exchange"
+            n
+            for n in cls_node.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name == "_init_dp_logits_peer_exchange"
         )
         mod_tree = ast.Module(body=[fn_node], type_ignores=[])
         collective_calls = []
         ns = {
             "os": os,
             "_FLY_IMPORT_OK": True,
-            "all_ranks_agree_on_plan": lambda *a, **k: (collective_calls.append((a, k)) or False),
+            "all_ranks_agree_on_plan": lambda *a, **k: (
+                collective_calls.append((a, k)) or False
+            ),
         }
-        exec(compile(mod_tree, str(car_path), "exec"), ns)
+        exec(compile(mod_tree, str(car_path), "exec"), ns)  # noqa: S102
         init_fn = ns["_init_dp_logits_peer_exchange"]
 
-        stub_gfx942 = NS(disabled=False, _is_gfx1250=False, fully_connected=True, group="g")
+        stub_gfx942 = NS(
+            disabled=False, _is_gfx1250=False, fully_connected=True, group="g"
+        )
         with patch.dict(
             os.environ,
             {"ATOM_DP_LM_HEAD_MODE": "allgather", "ATOM_DP_LOGITS_PEER_EXCHANGE": "1"},
@@ -583,7 +687,9 @@ class TestCombineFuseSyncV2(unittest.TestCase):
             init_fn(stub_gfx942, 4)
         self.assertEqual(collective_calls, [])
 
-        stub_gfx1250 = NS(disabled=False, _is_gfx1250=True, fully_connected=True, group="g")
+        stub_gfx1250 = NS(
+            disabled=False, _is_gfx1250=True, fully_connected=True, group="g"
+        )
         with patch.dict(
             os.environ,
             {
@@ -650,12 +756,20 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         )
         pw4_defs = _load_ast_defs(
             pw4_path,
-            {"_CFLAGS", "_STATS", "_is_gfx1250", "try_rmsnorm_mxfp8_bf16", "try_mhc_post_reduce_mxfp8_tap"},
+            {
+                "_CFLAGS",
+                "_STATS",
+                "_is_gfx1250",
+                "try_rmsnorm_mxfp8_bf16",
+                "try_mhc_post_reduce_mxfp8_tap",
+            },
             os=os,
             torch=fake_torch,
             get_post_w4_ext=lambda **_k: (reached_ext.append(1) and None),
         )
-        self.assertEqual(pw4_defs._CFLAGS, ["-O3", "-ffast-math", "-fno-finite-math-only"])
+        self.assertEqual(
+            pw4_defs._CFLAGS, ["-O3", "-ffast-math", "-fno-finite-math-only"]
+        )
 
         x0 = _DevTensor("cuda:0", (4, 5120))
         w1 = _DevTensor("cuda:1", (5120,))
@@ -702,7 +816,9 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         self.assertEqual(reached_ext, [])
 
     def test_phase2_zero_disables_decode_scope_and_unarmed_epilogue_skips_preload(self):
-        cf_path = ROOT / "aiter/ops/flydsl/kernels/mega_moe_gfx1250/stages/combine_fused.py"
+        cf_path = (
+            ROOT / "aiter/ops/flydsl/kernels/mega_moe_gfx1250/stages/combine_fused.py"
+        )
         gg_path = ROOT / "aiter/ops/flydsl/grouped_gemm_mxfp4.py"
         cf_defs = _load_ast_defs(cf_path, {"_in_dep4_decode_scope"}, os=os)
         gg_defs = _load_ast_defs(gg_path, {"_in_dep4_decode_scope"}, os=os)
@@ -716,27 +832,43 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         # I-2: hidden_dim=5120 compiles 0 mhc_t2a launchers unless armed or explicitly enabled
         tree = ast.parse(cf_path.read_text(encoding="utf-8"))
         cls_node = next(
-            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_FusedScatterCombine"
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "_FusedScatterCombine"
         )
         methods = {
             n.name: n
             for n in cls_node.body
             if isinstance(n, ast.FunctionDef)
-            and n.name in ("_has_preload_failed", "_is_capture_ready", "_preload_once", "ensure_compiled")
+            and n.name
+            in (
+                "_has_preload_failed",
+                "_is_capture_ready",
+                "_preload_once",
+                "ensure_compiled",
+            )
         }
         preloaded = []
         ns = {
             "os": os,
             "logging": __import__("logging"),
-            "torch": NS(cuda=NS(is_current_stream_capturing=lambda: False, current_stream=lambda: 0)),
+            "torch": NS(
+                cuda=NS(
+                    is_current_stream_capturing=lambda: False, current_stream=lambda: 0
+                )
+            ),
             "fx": NS(Stream=lambda s: s),
-            "_preload_compiled": lambda fn, *a: (preloaded.append(fn) or (lambda *x: None)),
+            "_preload_compiled": lambda fn, *a: (
+                preloaded.append(fn) or (lambda *x: None)
+            ),
             "_MHC_EPILOGUE_ARMED_EVER": False,
             "DIRECT_BLOCK_THREADS": 256,
             "DIRECT_ADAPTIVE_WIDTHS": (64, 128, 256, 512),
         }
         for m in methods.values():
-            exec(compile(ast.Module(body=[m], type_ignores=[]), str(cf_path), "exec"), ns)
+            exec(  # noqa: S102
+                compile(ast.Module(body=[m], type_ignores=[]), str(cf_path), "exec"), ns
+            )
         comb = NS(
             _post_norm=False,
             _fuse_sync_v1=False,
@@ -744,15 +876,25 @@ class TestCombineFuseSyncV2(unittest.TestCase):
             supports_shared_ready_publish=True,
             _track_tickets=False,
             _direct_reduces_by_bt={},
-            _direct_reduces_t2a={(1, False): NS(), (1, True): NS(), (2, False): NS(), (2, True): NS()},
+            _direct_reduces_t2a={
+                (1, False): NS(),
+                (1, True): NS(),
+                (2, False): NS(),
+                (2, True): NS(),
+            },
             _get_t2a_reduce=lambda ep, sh, bt: NS(tag=(ep, sh, bt), _cf=None),
             config=NS(hidden_dim=5120, rank=0),
-            res=NS(arena=NS(handle=1, local_ptr=lambda _k: 0), combine_output=NS(data_ptr=lambda: 0)),
+            res=NS(
+                arena=NS(handle=1, local_ptr=lambda _k: 0),
+                combine_output=NS(data_ptr=lambda: 0),
+            ),
             _sync_state=NS(data_ptr=lambda: 0),
         )
         comb._has_preload_failed = lambda fn: ns["_has_preload_failed"](comb, fn)
         comb._is_capture_ready = lambda fn: ns["_is_capture_ready"](comb, fn)
-        comb._preload_once = lambda fn, *a, **kw: ns["_preload_once"](comb, fn, *a, **kw)
+        comb._preload_once = lambda fn, *a, **kw: ns["_preload_once"](
+            comb, fn, *a, **kw
+        )
         with patch.dict(os.environ, {}, clear=True):
             ns["ensure_compiled"](comb, 0, False, False)
         self.assertEqual(preloaded, [])
@@ -762,7 +904,9 @@ class TestCombineFuseSyncV2(unittest.TestCase):
         self.assertEqual(len(preloaded), 2)
 
         # R-1: failed optional preload marks _preload_failed and _is_capture_ready returns False
-        ns["_preload_compiled"] = lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))
+        ns["_preload_compiled"] = lambda *_a: (_ for _ in ()).throw(
+            RuntimeError("boom")
+        )
         bad_fn = NS(_cf=None)
         comb._preload_once(bad_fn, optional=True)
         self.assertFalse(comb._is_capture_ready(bad_fn))

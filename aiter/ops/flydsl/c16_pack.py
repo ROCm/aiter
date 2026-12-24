@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """C16 pair-major placement. Pack only before graph capture; never mutate source weights."""
 
-import torch
 import numpy as np
+import torch
 
 PAGE = 1 << 21
 G = 1 << 14
@@ -37,7 +37,6 @@ def unpack_stage(x, i):
         )
     nt, kt, nr, w = [(9, 40, 8, 1024), None, (9, 40, 4, 128), (20, 5, 8, 128)][i]
     return x.view(384, nt, kt, nr, w).transpose(2, 3).contiguous()
-
 
 
 _XCC_PROBE_FN = None

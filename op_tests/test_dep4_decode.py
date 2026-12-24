@@ -105,7 +105,7 @@ def _cpu_modules():
             )
         ]
         gc_mod = ModuleType("aiter.ops.flydsl.kernels.gemm_common_gfx1250")
-        exec(compile(gc_tree, str(gc_src), "exec"), vars(gc_mod))
+        exec(compile(gc_tree, str(gc_src), "exec"), vars(gc_mod))  # noqa: S102
         mp.setitem(
             sys.modules,
             "aiter.ops.flydsl.kernels.gemm_common_gfx1250",
@@ -139,6 +139,7 @@ if torch.version.hip is None:
             monkeypatch.setitem(sys.modules, name, module)
         for module in (bmm, c16_attn_bank, c16_phase2, dep4, graph_alloc):
             monkeypatch.setitem(sys.modules, module.__name__, module)
+
 else:
     from aiter.ops.flydsl import batched_gemm_a8w8_gfx1250 as bmm
     from aiter.ops.flydsl import c16_attn_bank, c16_phase2, dep4
@@ -567,9 +568,9 @@ def test_all_gfx1250_32x32_bmm_csv_rows_parse_cleanly():
                 if bmm.is_compute_wmma_kernel_name(name):
                     continue
                 cfg, err = bmm._parse_bmm_mx32_kernel_name_cached(name)
-                assert err is None and cfg is not None, (
-                    f"{csv_path.name}:{line_no} failed stock BMM parse: {err}"
-                )
+                assert (
+                    err is None and cfg is not None
+                ), f"{csv_path.name}:{line_no} failed stock BMM parse: {err}"
     assert checked > 0
 
 
@@ -871,7 +872,9 @@ def test_c16_projection_bytes(monkeypatch, role):
     b, n, k = c16_attn_bank.SHAPES[role]
     fp8 = torch.float8_e4m3fn
     w = torch.randn((b, n, k), device="cuda", dtype=torch.bfloat16).to(fp8)
-    ws = torch.randint(123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8)
+    ws = torch.randint(
+        123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8
+    )
     calls = []
     launch = bmm._run_placed_projection
 
@@ -902,7 +905,7 @@ def test_c16_projection_bytes(monkeypatch, role):
             )
             buffers = [out.view(torch.uint8)] + ([] if scales is None else [scales])
 
-            def run():
+            def run(x=x, xs=xs, out=out, scales=scales):
                 bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
                     x,
                     w,
@@ -944,6 +947,7 @@ def test_c16_projection_bytes(monkeypatch, role):
 )
 def test_probe_pages_under_stream_traffic():
     from threading import Event
+
     from aiter.ops.flydsl.dep4 import probe_pages
 
     dev = torch.cuda.current_device()
@@ -992,9 +996,13 @@ def test_dep4_wo_a_concurrent_replay_bytes(monkeypatch):
     b, n, k = dep4._A  # (8, 1024, 4096)
     fp8 = torch.float8_e4m3fn
     w0 = torch.randn((b, n, k), device="cuda", dtype=torch.bfloat16).to(fp8)
-    ws0 = torch.randint(123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8)
+    ws0 = torch.randint(
+        123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8
+    )
     w1 = torch.randn((b, n, k), device="cuda", dtype=torch.bfloat16).to(fp8)
-    ws1 = torch.randint(123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8)
+    ws1 = torch.randint(
+        123, 130, (b, n // 32, k // 32), device="cuda", dtype=torch.uint8
+    )
     calls = []
     launch = bmm._run_placed_projection
 
@@ -1019,12 +1027,12 @@ def test_dep4_wo_a_concurrent_replay_bytes(monkeypatch):
         out1 = torch.empty((m + 2, b, n), device="cuda", dtype=fp8)
         sc1 = torch.empty((m + 2, b * n // 32), device="cuda", dtype=torch.uint8)
 
-        def run0():
+        def run0(x0=x0, xs0=xs0, out0=out0, sc0=sc0):
             bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
                 x0, w0, xs0, ws0, out0[1:-1], None, True, sc0[1:-1]
             )
 
-        def run1():
+        def run1(x1=x1, xs1=xs1, out1=out1, sc1=sc1):
             bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
                 x1, w1, xs1, ws1, out1[1:-1], None, True, sc1[1:-1]
             )

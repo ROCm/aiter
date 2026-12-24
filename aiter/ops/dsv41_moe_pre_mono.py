@@ -17,17 +17,21 @@ import base64
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import struct
 import threading
 from pathlib import Path
 
-import logging
-
 import torch
 
 from ..jit.utils.asm_guard import is_gfx1250_asm_supported
-from .asm.asm_utils import current_raw_stream, get_function, get_gfx_from_device, launch_co
+from .asm.asm_utils import (
+    current_raw_stream,
+    get_function,
+    get_gfx_from_device,
+    launch_co,
+)
 
 logger = logging.getLogger("aiter")
 
@@ -52,6 +56,7 @@ PROBE_SYMBOL = "mono_alignment_probe"
 PROBE_BLOCK = (64, 1, 1)
 PROBE_PC_AFTER = 12
 
+
 def _resolve_asset_dir() -> Path:
     env_asm = os.environ.get("AITER_ASM_DIR")
     if env_asm:
@@ -73,6 +78,7 @@ def _resolve_asset_dir() -> Path:
             return cand
     return pkg_root / "hsa" / "gfx1250" / "dsv41_mono" / "moe_pre"
 
+
 _MHC_PACK = struct.Struct("<6Q2i10Qi5f2i2QI2i")
 _ROUTER_PACK = struct.Struct("<6Q4i")
 _TOPK_EXP_PACK = struct.Struct("<5Q2if3iQ")
@@ -89,7 +95,7 @@ assert _JOIN2_PACK.size == 32
 
 _lock = threading.Lock()
 _manifest_cache: dict | None = None
-_states: dict[int, "_DeviceState"] = {}
+_states: dict[int, _DeviceState] = {}
 _sealed = False
 _disabled = False
 _sealed_devices: set[int] = set()
@@ -101,19 +107,19 @@ _fallbacks: dict[str, int] = {}
 
 class _BucketEntry:
     __slots__ = (
-        "rows",
+        "eager_seq",
+        "eager_sync_counters",
+        "eager_sync_ptr",
+        "func",
+        "graph_seq",
+        "graph_sync_ptr",
         "kind",
-        "threads",
         "mhc_split_k",
         "n_virtual",
         "records_off",
-        "func",
+        "rows",
+        "threads",
         "thunks",
-        "eager_sync_counters",
-        "eager_sync_ptr",
-        "graph_sync_ptr",
-        "eager_seq",
-        "graph_seq",
     )
 
     def __init__(
@@ -247,7 +253,9 @@ def _load_manifest() -> dict:
             or man.get("rtk_kernarg_bytes") != RTK_KERNARG_BYTES
             or man.get("r2_kernarg_bytes") != R2_KERNARG_BYTES
         ):
-            raise ValueError(f"Incompatible moe_pre_mono manifest schema in {manifest_path}")
+            raise ValueError(
+                f"Incompatible moe_pre_mono manifest schema in {manifest_path}"
+            )
         _manifest_cache = man
     return _manifest_cache
 
@@ -265,7 +273,9 @@ def _elf_symbol_offsets(co_bytes: bytes) -> dict[str, int]:
             continue
         stroff = secs[s[6]][4]
         for o in range(s[4], s[4] + s[5], 24):
-            nm, _info, _other, _shndx, value, _size = struct.unpack_from("<IBBHQQ", co_bytes, o)
+            nm, _info, _other, _shndx, value, _size = struct.unpack_from(
+                "<IBBHQQ", co_bytes, o
+            )
             end = co_bytes.index(b"\0", stroff + nm)
             out[co_bytes[stroff + nm : end].decode()] = value
     return out
@@ -284,9 +294,15 @@ def _alloc_aligned_bytes(nbytes: int, align: int, device: torch.device) -> torch
 def supported_device(device: torch.device | int | None = None) -> bool:
     if torch.version.hip is None or not torch.cuda.is_available():
         return False
-    if any(os.environ.get(k) is not None for k in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")):
+    if any(
+        os.environ.get(k) is not None for k in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+    ):
         return False
-    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
     if dev.type != "cuda":
         return False
     idx = torch.cuda.current_device() if dev.index is None else dev.index
@@ -295,12 +311,17 @@ def supported_device(device: torch.device | int | None = None) -> bool:
     return int(torch.cuda.get_device_properties(idx).multi_processor_count) == TGS
 
 
-def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int = MAX_ROWS) -> bool:
+def prepare_moe_pre_mono(
+    device: torch.device | int | None = None, max_rows: int = MAX_ROWS
+) -> bool:
     """Preload all 2-op RTK and 3-op R2 bucket code objects and preallocate workspaces."""
-    global _disabled
     if not enabled() or not supported_device(device):
         return False
-    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
     idx = torch.cuda.current_device() if dev.index is None else dev.index
     dev = torch.device("cuda", idx)
     with _lock:
@@ -336,7 +357,9 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
             gating_raw = _alloc_aligned_bytes(MAX_ROWS * EXPERTS * 2, 256, dev)
             gating_scratch = gating_raw.view(torch.bfloat16).view(MAX_ROWS, EXPERTS)
             probe_buf = torch.full((256,), -1, dtype=torch.int64, device=dev)
-            probe_karg = (ctypes.c_ubyte * 8).from_buffer_copy(struct.pack("<Q", int(probe_buf.data_ptr())))
+            probe_karg = (ctypes.c_ubyte * 8).from_buffer_copy(
+                struct.pack("<Q", int(probe_buf.data_ptr()))
+            )
 
             rtk_map: dict[int, _BucketEntry] = {}
             r2_map: dict[int, _BucketEntry] = {}
@@ -355,14 +378,25 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
                             raise RuntimeError(f"SHA256 mismatch for {co_path}")
                         kname = f"{sym_prefix}{r}"
                         func = get_function(str(co_path), kname, idx)
-                        thunks = tuple(get_function(str(co_path), t, idx) for t in binfo["thunks"])
+                        thunks = tuple(
+                            get_function(str(co_path), t, idx) for t in binfo["thunks"]
+                        )
 
                         syms = _elf_symbol_offsets(co_bytes)
                         probe_fn = get_function(str(co_path), PROBE_SYMBOL, idx)
-                        launch_co(probe_fn, (1, 1, 1), PROBE_BLOCK, probe_karg, stream=raw_stream, shared_mem=0)
+                        launch_co(
+                            probe_fn,
+                            (1, 1, 1),
+                            PROBE_BLOCK,
+                            probe_karg,
+                            stream=raw_stream,
+                            shared_mem=0,
+                        )
                         torch.cuda.synchronize(dev)
                         pc = int(probe_buf[0].item()) & ((1 << 64) - 1)
-                        entry_addr = pc - PROBE_PC_AFTER - (syms[PROBE_SYMBOL] - syms[kname])
+                        entry_addr = (
+                            pc - PROBE_PC_AFTER - (syms[PROBE_SYMBOL] - syms[kname])
+                        )
                         if entry_addr % 16384 != 0:
                             raise RuntimeError(
                                 f"{kname} runtime entry {entry_addr:#x} is not 16 KiB aligned"
@@ -376,10 +410,15 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
                             rec_bytes = base64.b64decode(binfo["records_b64"])
                             if (
                                 len(rec_bytes) != R2_RECORD_BYTES
-                                or hashlib.sha256(rec_bytes).hexdigest() != binfo["records_sha256"]
+                                or hashlib.sha256(rec_bytes).hexdigest()
+                                != binfo["records_sha256"]
                             ):
-                                raise RuntimeError(f"Invalid R2 record table for rows={r}")
-                            src_t = torch.frombuffer(bytearray(rec_bytes), dtype=torch.uint8)
+                                raise RuntimeError(
+                                    f"Invalid R2 record table for rows={r}"
+                                )
+                            src_t = torch.frombuffer(
+                                bytearray(rec_bytes), dtype=torch.uint8
+                            )
                             eager_arena[slot_idx, SYNC_COUNTER_BYTES:].copy_(src_t)
                             graph_arena[slot_idx, SYNC_COUNTER_BYTES:].copy_(src_t)
                             split_k = int(binfo["mhc_split_k"])
@@ -399,7 +438,9 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
                             records_off=records_off,
                             func=func,
                             thunks=thunks,
-                            eager_sync_counters=e_slot[:SYNC_COUNTER_BYTES].view(torch.int32),
+                            eager_sync_counters=e_slot[:SYNC_COUNTER_BYTES].view(
+                                torch.int32
+                            ),
                             eager_sync_ptr=int(e_slot.data_ptr()),
                             graph_sync_ptr=int(g_slot.data_ptr()),
                         )
@@ -422,7 +463,11 @@ def prepare_moe_pre_mono(device: torch.device | int | None = None, max_rows: int
             return True
         except Exception as exc:  # noqa: BLE001
             _disabled_devices.add(idx)
-            logger.warning("dsv41_moe_pre_mono disabled on dev=%d (%s); falling back to stock kernels", idx, exc)
+            logger.warning(
+                "dsv41_moe_pre_mono disabled on dev=%d (%s); falling back to stock kernels",
+                idx,
+                exc,
+            )
             return False
 
 
@@ -440,7 +485,15 @@ def reset_moe_pre_mono_step(device: torch.device | int | None = None) -> None:
     idx = (
         torch.cuda.current_device()
         if device is None
-        else (device if isinstance(device, int) else (device.index if device.index is not None else torch.cuda.current_device()))
+        else (
+            device
+            if isinstance(device, int)
+            else (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        )
     )
     state = _states.get(idx)
     if state is None:
@@ -463,7 +516,15 @@ def end_moe_pre_mono_step(device: torch.device | int | None = None) -> None:
     idx = (
         torch.cuda.current_device()
         if device is None
-        else (device if isinstance(device, int) else (device.index if device.index is not None else torch.cuda.current_device()))
+        else (
+            device
+            if isinstance(device, int)
+            else (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        )
     )
     state = _states.get(idx)
     if state is not None:
@@ -616,7 +677,12 @@ def try_rtk_mono(
     idx = torch.cuda.current_device() if dev.index is None else dev.index
     state = _states.get(idx)
     if state is None:
-        if _sealed or idx in _sealed_devices or idx in _disabled_devices or torch.cuda.is_current_stream_capturing():
+        if (
+            _sealed
+            or idx in _sealed_devices
+            or idx in _disabled_devices
+            or torch.cuda.is_current_stream_capturing()
+        ):
             note_fallback("rtk_not_prepared", rows)
             return None
         if not prepare_moe_pre_mono(dev):
@@ -640,7 +706,11 @@ def try_rtk_mono(
         or int(correction_bias.data_ptr()) % 8 != 0
         or not (x.is_cuda and gate_weight.is_cuda and correction_bias.is_cuda)
         or not (x.device == gate_weight.device == correction_bias.device)
-        or not (x.is_contiguous() and gate_weight.is_contiguous() and correction_bias.is_contiguous())
+        or not (
+            x.is_contiguous()
+            and gate_weight.is_contiguous()
+            and correction_bias.is_contiguous()
+        )
     ):
         note_fallback("rtk_config_or_dtype", rows)
         return None
@@ -704,7 +774,9 @@ def try_rtk_mono(
 
     cbuf = (ctypes.c_ubyte * RTK_KERNARG_BYTES).from_buffer_copy(karg)
     if bentry.thunks:
-        thunk_idx = (layer_id if layer_id >= 0 else state.thunk_cursor) % len(bentry.thunks)
+        thunk_idx = (layer_id if layer_id >= 0 else state.thunk_cursor) % len(
+            bentry.thunks
+        )
         fn = bentry.thunks[thunk_idx]
     else:
         fn = bentry.func
@@ -751,17 +823,20 @@ def try_moe_pre_mono(
     num_fused_shared_experts: int,
     num_valid_rows: torch.Tensor | None,
     layer_id: int = 0,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-] | None:
+) -> (
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]
+    | None
+):
     """Run fused 3-op `ffn_mhc + router_r2 + top_k` for `rows in R2_BUCKETS`; return None otherwise."""
     if not enabled():
         return None
@@ -773,7 +848,12 @@ def try_moe_pre_mono(
     idx = torch.cuda.current_device() if dev.index is None else dev.index
     state = _states.get(idx)
     if state is None:
-        if _sealed or idx in _sealed_devices or idx in _disabled_devices or torch.cuda.is_current_stream_capturing():
+        if (
+            _sealed
+            or idx in _sealed_devices
+            or idx in _disabled_devices
+            or torch.cuda.is_current_stream_capturing()
+        ):
             note_fallback("r2_not_prepared", rows)
             return None
         if not prepare_moe_pre_mono(dev):
@@ -900,7 +980,9 @@ def try_moe_pre_mono(
         correction_bias_ptr=int(correction_bias.data_ptr()),
         topk_weights_ptr=int(topk_weights.data_ptr()),
         topk_ids_ptr=int(topk_ids.data_ptr()),
-        num_valid_rows_ptr=0 if num_valid_rows is None else int(num_valid_rows.data_ptr()),
+        num_valid_rows_ptr=(
+            0 if num_valid_rows is None else int(num_valid_rows.data_ptr())
+        ),
         rms_eps=float(rms_eps),
         hc_eps=float(hc_eps),
         post_mult=float(post_mult),
@@ -911,7 +993,9 @@ def try_moe_pre_mono(
 
     cbuf = (ctypes.c_ubyte * R2_KERNARG_BYTES).from_buffer_copy(karg)
     if bentry.thunks:
-        thunk_idx = (layer_id if layer_id >= 0 else state.thunk_cursor) % len(bentry.thunks)
+        thunk_idx = (layer_id if layer_id >= 0 else state.thunk_cursor) % len(
+            bentry.thunks
+        )
         fn = bentry.thunks[thunk_idx]
     else:
         fn = bentry.func

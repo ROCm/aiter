@@ -232,7 +232,9 @@ def test_ensure_compiled_preloads_shared_publish_for_decode_graph_capture(monkey
 
 
 def test_mega_moe_deferred_shared_producer_modes(monkeypatch):
-    assert getattr(mega_moe_mod.MegaMoEGfx1250, "accepts_shared_producer", False) is True
+    assert (
+        getattr(mega_moe_mod.MegaMoEGfx1250, "accepts_shared_producer", False) is True
+    )
 
     seq: list[str] = []
     cur_stream = MagicMock()
@@ -347,4 +349,3 @@ def test_mega_moe_deferred_shared_producer_modes(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
-

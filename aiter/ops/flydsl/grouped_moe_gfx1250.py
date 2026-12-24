@@ -2105,31 +2105,31 @@ def _tp4_tiles(rows, decode):
     m = 16 if rows <= 512 else 64
     nw2 = 2 if m == 16 else 4
     nt, buffers = (384, 3) if rows >= 4096 else (128, 2)
-    return dict(
-        tile_m=m,
-        tile_m2=m,
-        tile_n=nt,
-        tile_n2=256,
-        tile_k=128,
-        tile_k2=128,
-        m_warp=1,
-        n_warp=2,
-        m_warp2=1,
-        n_warp2=nw2,
-        num_buffers=buffers,
-        num_buffers2=buffers,
-        cluster_m=1,
-        cluster_n=1,
-        cluster_m2=1,
-        cluster_n2=1,
-        waves_per_tensor_tdm=2,
-        waves_per_tensor_tdm2=2,
-        k_waves1=1,
-        k_waves2=1,
-        persistent_workers=0,
-        persistent_workers2=0,
-        c16_direct=direct,
-    )
+    return {
+        "tile_m": m,
+        "tile_m2": m,
+        "tile_n": nt,
+        "tile_n2": 256,
+        "tile_k": 128,
+        "tile_k2": 128,
+        "m_warp": 1,
+        "n_warp": 2,
+        "m_warp2": 1,
+        "n_warp2": nw2,
+        "num_buffers": buffers,
+        "num_buffers2": buffers,
+        "cluster_m": 1,
+        "cluster_n": 1,
+        "cluster_m2": 1,
+        "cluster_n2": 1,
+        "waves_per_tensor_tdm": 2,
+        "waves_per_tensor_tdm2": 2,
+        "k_waves1": 1,
+        "k_waves2": 1,
+        "persistent_workers": 0,
+        "persistent_workers2": 0,
+        "c16_direct": direct,
+    }
 
 
 def tp4_compact_moe(
@@ -2271,7 +2271,6 @@ def tp4_compact_moe(
         defer_gather_reduce=defer_gather_reduce,
         **config,
     )
-
 
 
 def _is_gfx1250_strict(gfx: str) -> bool:

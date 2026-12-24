@@ -14,7 +14,8 @@ import pathlib
 import subprocess
 import threading
 import weakref
-from typing import Callable, NamedTuple
+from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 
@@ -28,7 +29,9 @@ _MAX_SLABS_PER_DEV = 8  # 8 * 1.0 GiB = 8.0 GiB
 _SLAB_CHUNK_BYTES = 1024 * 1024 * 1024  # 1.0 GiB (fits inside 4 GiB VA window cleanly)
 _SA_SCRATCH_BYTES = 16 * 1024 * 1024  # Covers up to M=32768, K=8192
 _SCRATCH_SLOTS_PER_DEV = 8  # Pre-allocated static pool without wraparound
-_MAX_SUPPORTED_M = 32768  # Safe 32-bit byte offset bound (32768 * 32768 * 2 == 2 GiB < 2^32)
+_MAX_SUPPORTED_M = (
+    32768  # Safe 32-bit byte offset bound (32768 * 32768 * 2 == 2 GiB < 2^32)
+)
 
 _KNL_4X4 = "_ZN5aiter57f8gemm_bf16_mxfp8fp8_BpreShuffle_256x256_4x4_ps_iod_n32k4E"
 _CO_4X4 = "f8gemm_bf16_mxfp8fp8_BpreShuffle_256x256_4x4_ps_iod_n32k4.co"
@@ -463,7 +466,9 @@ extern "C" int iod_prefill_launch(
 
 
 class _Slab:
-    def __init__(self, tensor: torch.Tensor, base_lo: int, capacity: int, raw_bytes: int):
+    def __init__(
+        self, tensor: torch.Tensor, base_lo: int, capacity: int, raw_bytes: int
+    ):
         self.tensor = tensor
         self.base_lo = int(base_lo)
         self.capacity = int(capacity)
@@ -512,9 +517,7 @@ def set_draft_checker(fn: Callable[[], bool] | None) -> None:
 
 
 def _atomic_write_json(target: pathlib.Path, payload: str) -> None:
-    tmp = target.with_name(
-        f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    )
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(payload)
         os.replace(tmp, target)
@@ -544,7 +547,7 @@ def _dump_stats_file(index: int | None = None) -> None:
                     sidecar = p.with_name(f"{p.stem}.dev{d}{p.suffix}")
                     _atomic_write_json(sidecar, d_payload)
             _atomic_write_json(p, json.dumps(stats(None), indent=2))
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -650,7 +653,7 @@ def _load_lib():
         return _LIB
     try:
         rocm_path = pathlib.Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
-        key = f"{_C_SRC}\n{rocm_path}\n{torch.version.hip}".encode("utf-8")
+        key = f"{_C_SRC}\n{rocm_path}\n{torch.version.hip}".encode()
         digest = hashlib.sha256(key).hexdigest()[:12]
         jit_dir = pathlib.Path(get_user_jit_dir()) / "gemm_iod_prefill"
         jit_dir.mkdir(parents=True, exist_ok=True)
@@ -680,7 +683,9 @@ def _load_lib():
                 )
                 loaded_hip = None
                 try:
-                    for line in pathlib.Path("/proc/self/maps").read_text().splitlines():
+                    for line in (
+                        pathlib.Path("/proc/self/maps").read_text().splitlines()
+                    ):
                         if "libamdhip64.so.7" in line:
                             cand = line.strip().split()[-1]
                             if pathlib.Path(cand).is_file():
@@ -753,7 +758,7 @@ def _load_lib():
         lib.iod_prefill_launch.restype = ctypes.c_int
         _LIB = lib
         return _LIB
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _LOG.warning("[prefill_iod] helper compilation/load skipped: %s", exc)
         return None
 
@@ -810,7 +815,7 @@ def _ensure_device_ready(dev_idx: int) -> bool:
             lib.iod_prefill_stream_unmasked(ctypes.c_void_p(int(probe_s.cuda_stream)))
         _PARTITION_OK[dev_idx] = True
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _LOG.warning("[prefill_iod] device readiness check failed: %s", exc)
         _PARTITION_OK[dev_idx] = False
         return False
@@ -961,7 +966,7 @@ def _pack_weight_locked(
             sl.base_lo,
             total_needed,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         sl.offset = prev_offset
         _LOG.warning("[prefill_iod] weight pack rolled back for %sx%s: %s", N, K, exc)
         return None
@@ -1047,12 +1052,7 @@ def try_run_prefill_iod(
     cy = select_cluster_y(M, N, K)
     if cy is None:
         # Eager pre-warm of ASM-eligible weights at M >= 256 before sealing so TokenGraph capture hits 100%
-        if (
-            (N, K) in _SUPPORTED_NK_MIN_M
-            and M >= 256
-            and not _SEALED
-            and not capturing
-        ):
+        if (N, K) in _SUPPORTED_NK_MIN_M and M >= 256 and not _SEALED and not capturing:
             w_key = (dev_idx, int(WQ.data_ptr()), N, K)
             if w_key not in _PACKED:
                 with _LOCK:

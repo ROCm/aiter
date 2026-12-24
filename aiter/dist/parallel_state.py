@@ -961,11 +961,7 @@ class GroupCoordinator:
                 flydsl_moe_gather_reduce,
             )
 
-            g3d = (
-                grouped_out.unsqueeze(0)
-                if grouped_out.dim() == 2
-                else grouped_out
-            )
+            g3d = grouped_out.unsqueeze(0) if grouped_out.dim() == 2 else grouped_out
             routed = flydsl_moe_gather_reduce(g3d, topids_to_rows, gather_w)
             return routed if other is None else routed + other
         if self.device_communicator is None:

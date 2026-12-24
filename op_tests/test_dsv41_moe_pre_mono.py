@@ -21,19 +21,38 @@ from aiter.ops.topk import topk_gating
 def _make_inputs(rows: int, device: torch.device, seed: int):
     g = torch.Generator(device=device)
     g.manual_seed(seed)
-    residual = torch.randn((rows, 4, 5120), dtype=torch.bfloat16, device=device, generator=g) * 0.25
-    sublayer = torch.randn((rows, 5120), dtype=torch.bfloat16, device=device, generator=g) * 0.25
-    pre_mix = torch.sigmoid(torch.randn((rows, 4), dtype=torch.float32, device=device, generator=g))
-    post_mix = torch.sigmoid(torch.randn((rows, 4), dtype=torch.float32, device=device, generator=g))
-    comb = torch.softmax(torch.randn((rows, 4, 4), dtype=torch.float32, device=device, generator=g), dim=-1)
-    hc_fn = torch.randn((24, 4 * 5120), dtype=torch.float32, device=device, generator=g) * 0.02
+    residual = (
+        torch.randn((rows, 4, 5120), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.25
+    )
+    sublayer = (
+        torch.randn((rows, 5120), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.25
+    )
+    pre_mix = torch.sigmoid(
+        torch.randn((rows, 4), dtype=torch.float32, device=device, generator=g)
+    )
+    post_mix = torch.sigmoid(
+        torch.randn((rows, 4), dtype=torch.float32, device=device, generator=g)
+    )
+    comb = torch.softmax(
+        torch.randn((rows, 4, 4), dtype=torch.float32, device=device, generator=g),
+        dim=-1,
+    )
+    hc_fn = (
+        torch.randn((24, 4 * 5120), dtype=torch.float32, device=device, generator=g)
+        * 0.02
+    )
     hc_fn_packed = mega_mhc_shuffle_fn(hc_fn)
     hc_scale = torch.tensor([0.8, 0.9, 1.1], dtype=torch.float32, device=device)
     hc_base = torch.randn((24,), dtype=torch.float32, device=device, generator=g) * 0.1
-    norm_w = torch.ones((5120,), dtype=torch.bfloat16, device=device) + 0.05 * torch.randn(
-        (5120,), dtype=torch.bfloat16, device=device, generator=g
+    norm_w = torch.ones(
+        (5120,), dtype=torch.bfloat16, device=device
+    ) + 0.05 * torch.randn((5120,), dtype=torch.bfloat16, device=device, generator=g)
+    gate_w = (
+        torch.randn((384, 5120), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.05
     )
-    gate_w = torch.randn((384, 5120), dtype=torch.bfloat16, device=device, generator=g) * 0.05
     bias = torch.randn((384,), dtype=torch.float32, device=device, generator=g) * 0.1
     return {
         "residual": residual,
@@ -50,7 +69,9 @@ def _make_inputs(rows: int, device: torch.device, seed: int):
     }
 
 
-def _ref_forward(inp: dict, num_valid_rows: torch.Tensor | None, hip_mhc_only: bool = True):
+def _ref_forward(
+    inp: dict, num_valid_rows: torch.Tensor | None, hip_mhc_only: bool = True
+):
     rows = inp["residual"].shape[0]
     old_asm = os.environ.get("AITER_MEGA_MHC_ASM")
     if hip_mhc_only:
@@ -96,7 +117,17 @@ def _ref_forward(inp: dict, num_valid_rows: torch.Tensor | None, hip_mhc_only: b
         num_shared_experts=0,
         num_valid_rows=num_valid_rows,
     )
-    return res_out, normed, q_out, q_scale.view(torch.float8_e8m0fnu), next_pre, post_out, comb_out, tw, ti
+    return (
+        res_out,
+        normed,
+        q_out,
+        q_scale.view(torch.float8_e8m0fnu),
+        next_pre,
+        post_out,
+        comb_out,
+        tw,
+        ti,
+    )
 
 
 class TestDsv41MoePreMono(unittest.TestCase):
@@ -152,12 +183,18 @@ class TestDsv41MoePreMono(unittest.TestCase):
                 if eff_valid > 0:
                     torch.testing.assert_close(
                         got[0][:eff_valid].sum(dim=-1),
-                        torch.full((eff_valid,), 1.5, dtype=torch.float32, device=self.device),
+                        torch.full(
+                            (eff_valid,), 1.5, dtype=torch.float32, device=self.device
+                        ),
                         atol=1e-5,
                         rtol=1e-5,
                     )
-                    match_rate = (got[1][:eff_valid] == ti_ref[:eff_valid]).float().mean().item()
-                    self.assertGreater(match_rate, 0.98, f"RTK match {match_rate:.4f} at rows={rows}")
+                    match_rate = (
+                        (got[1][:eff_valid] == ti_ref[:eff_valid]).float().mean().item()
+                    )
+                    self.assertGreater(
+                        match_rate, 0.98, f"RTK match {match_rate:.4f} at rows={rows}"
+                    )
 
     def test_r2_3op_buckets_and_padding_masks(self):
         for rows in mono.R2_BUCKETS:
@@ -217,8 +254,12 @@ class TestDsv41MoePreMono(unittest.TestCase):
                     self.assertTrue(torch.all(got[8][eff_valid:] == -1).item())
                     self.assertTrue(torch.all(got[7][eff_valid:] == 0.0).item())
                 if eff_valid > 0:
-                    match_rate = (got[8][:eff_valid] == ref[8][:eff_valid]).float().mean().item()
-                    self.assertGreater(match_rate, 0.98, f"R2 match {match_rate:.4f} at rows={rows}")
+                    match_rate = (
+                        (got[8][:eff_valid] == ref[8][:eff_valid]).float().mean().item()
+                    )
+                    self.assertGreater(
+                        match_rate, 0.98, f"R2 match {match_rate:.4f} at rows={rows}"
+                    )
 
     def test_40_layer_cudagraph_replay_both_tiers(self):
         # Declined unbucketed row counts (e.g. 54) return None cleanly
@@ -233,7 +274,10 @@ class TestDsv41MoePreMono(unittest.TestCase):
         )
         # Test 40-layer CUDAGraph + changing-input replay + eager interleave for RTK (30, 42, 48, 72) and R2 (336)
         for r_cg in (30, 42, 48, 72):
-            layers_rtk = [_make_inputs(r_cg, self.device, seed=3000 + 100 * r_cg + l) for l in range(8)]
+            layers_rtk = [
+                _make_inputs(r_cg, self.device, seed=3000 + 100 * r_cg + l)
+                for l in range(8)
+            ]
             sx_rtk = layers_rtk[0]["sublayer"].clone()
             nvr_rtk = torch.tensor([r_cg - 6], dtype=torch.int32, device=self.device)
             g_rtk = torch.cuda.CUDAGraph()
@@ -268,7 +312,9 @@ class TestDsv41MoePreMono(unittest.TestCase):
                 )
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(got_ids, e_out[1]))
-                self.assertTrue(torch.equal(got_w.view(torch.uint8), e_out[0].view(torch.uint8)))
+                self.assertTrue(
+                    torch.equal(got_w.view(torch.uint8), e_out[0].view(torch.uint8))
+                )
 
         layers336 = [_make_inputs(336, self.device, seed=4000 + l) for l in range(4)]
         sres = layers336[0]["residual"].clone()
@@ -345,7 +391,9 @@ class TestDsv41MoePreMono(unittest.TestCase):
                 )
                 cur_e = oe[0]
             torch.cuda.synchronize()
-            self.assertTrue(torch.equal(got_r.view(torch.uint8), cur_e.view(torch.uint8)))
+            self.assertTrue(
+                torch.equal(got_r.view(torch.uint8), cur_e.view(torch.uint8))
+            )
 
 
 if __name__ == "__main__":

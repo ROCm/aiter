@@ -145,7 +145,11 @@ class _EpDispatcher:
             and self.waits_shared_ready_after_sync
         )
         if post_norm is not None:
-            if shared_ready is not None and not shared_ready_published and not defer_wait:
+            if (
+                shared_ready is not None
+                and not shared_ready_published
+                and not defer_wait
+            ):
                 torch.cuda.current_stream().wait_event(shared_ready)
             kw = {"shared_ready": shared_ready} if defer_wait else {}
             return self._combine.finish(

@@ -141,7 +141,9 @@ def test_gpu_zero_ulp_and_cudagraph_replay(monkeypatch):
     payload_bytes = 96 * 1024 * 1024
     sync_off = payload_bytes
     bufs = [
-        torch.zeros(payload_bytes + dp_ex.SYNC_REGION_BYTES, dtype=torch.uint8, device=dev)
+        torch.zeros(
+            payload_bytes + dp_ex.SYNC_REGION_BYTES, dtype=torch.uint8, device=dev
+        )
         for _ in range(ws)
     ]
     ptrs = [b.data_ptr() for b in bufs]
@@ -160,7 +162,9 @@ def test_gpu_zero_ulp_and_cudagraph_replay(monkeypatch):
         for max_rows, loc_rows in [(36, [36, 24, 0, 1]), (144, [144, 120, 144, 96])]:
             shards = []
             for p in range(ws):
-                sh = torch.randn((ws * max_rows, vshard), dtype=torch.bfloat16, device=dev)
+                sh = torch.randn(
+                    (ws * max_rows, vshard), dtype=torch.bfloat16, device=dev
+                )
                 bufs[p][: sh.nbytes].copy_(sh.view(torch.uint8).reshape(-1))
                 shards.append(sh)
             ref = torch.cat(shards, dim=1)

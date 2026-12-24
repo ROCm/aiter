@@ -35,7 +35,12 @@ from pathlib import Path
 import torch
 
 from ..jit.utils.asm_guard import is_gfx1250_asm_supported
-from .asm.asm_utils import current_raw_stream, get_function, get_gfx_from_device, launch_co
+from .asm.asm_utils import (
+    current_raw_stream,
+    get_function,
+    get_gfx_from_device,
+    launch_co,
+)
 from .dsv41_moe_pre_mono import _elf_symbol_offsets
 
 logger = logging.getLogger("aiter")
@@ -98,7 +103,7 @@ assert _JOIN_PACK.size == 16
 
 _lock = threading.Lock()
 _manifest_cache: dict | None = None
-_states: dict[int, "_DeviceState"] = {}
+_states: dict[int, _DeviceState] = {}
 _disabled_devices: set[int] = set()
 _sealed_devices: set[int] = set()
 _global_disabled = False
@@ -111,7 +116,10 @@ _fallbacks: dict[str, int] = {}
 def _resolve_asset_dir() -> Path:
     env_asm = os.environ.get("AITER_ASM_DIR")
     if env_asm:
-        for sub in (Path(env_asm) / "dsv41_mono" / "attn", Path(env_asm) / "gfx1250" / "dsv41_mono" / "attn"):
+        for sub in (
+            Path(env_asm) / "dsv41_mono" / "attn",
+            Path(env_asm) / "gfx1250" / "dsv41_mono" / "attn",
+        ):
             if sub.is_dir():
                 return sub
     env_meta = os.environ.get("AITER_META_DIR")
@@ -128,19 +136,22 @@ def _resolve_asset_dir() -> Path:
 def enabled(dev_idx: int | None = None) -> bool:
     if _global_disabled or os.environ.get("ATOM_DSV41_ATTN_MONO", "1") != "1":
         return False
-    if dev_idx is not None and dev_idx in _disabled_devices:
-        return False
-    return True
+    return not (dev_idx is not None and dev_idx in _disabled_devices)
 
 
 def sandwich_iod_enabled(dev_idx: int | None = None) -> bool:
     """Gate for long-KV-immune 3-op `qkv_q_iod` (+ optional 2-op `wo_ab_iod`) fusion."""
-    return enabled(dev_idx) and os.environ.get("ATOM_DSV41_ATTN_SANDWICH_IOD", "1") == "1"
+    return (
+        enabled(dev_idx) and os.environ.get("ATOM_DSV41_ATTN_SANDWICH_IOD", "1") == "1"
+    )
 
 
 def wo_ab_iod_enabled(dev_idx: int | None = None) -> bool:
     """Opt-in gate for 2-op `wo_ab_iod` (off by default: dep4 placed wo_a+wo_b is faster across all buckets)."""
-    return sandwich_iod_enabled(dev_idx) and os.environ.get("ATOM_DSV41_ATTN_WO_AB_IOD", "0") == "1"
+    return (
+        sandwich_iod_enabled(dev_idx)
+        and os.environ.get("ATOM_DSV41_ATTN_WO_AB_IOD", "0") == "1"
+    )
 
 
 def note_hit(rows: int) -> None:
@@ -166,7 +177,9 @@ def stats() -> dict:
         "disabled_devices": sorted(_disabled_devices),
         "sealed_devices": sorted(_sealed_devices),
         "sealed": bool(_sealed_devices),
-        "hits_total": sum(_hits.values()) + sum(_hits_qkv_q.values()) + sum(_hits_wo_ab.values()),
+        "hits_total": sum(_hits.values())
+        + sum(_hits_qkv_q.values())
+        + sum(_hits_wo_ab.values()),
         "hits_by_rows": dict(sorted(_hits.items())),
         "hits_qkv_q_by_rows": dict(sorted(_hits_qkv_q.items())),
         "hits_wo_ab_by_rows": dict(sorted(_hits_wo_ab.items())),
@@ -179,20 +192,20 @@ class _ScratchBank:
     """Reusable intermediate activation buffers sized independently per sub-stage."""
 
     __slots__ = (
-        "mono_rows",
-        "front_rows",
         "back_rows",
-        "qkv",
-        "yq",
-        "sq",
-        "yk",
+        "front_rows",
+        "mono_rows",
+        "o_fp8",
+        "o_scl",
         "q_bf16",
         "q_fp8",
         "q_scl",
-        "o_fp8",
-        "o_scl",
+        "qkv",
+        "sq",
         "woa_fp8",
         "woa_scl",
+        "yk",
+        "yq",
     )
 
     def __init__(
@@ -209,36 +222,56 @@ class _ScratchBank:
         r_front = max(mono_rows, front_rows)
         r_back = max(mono_rows, back_rows)
         self.qkv = torch.empty((r_front, QKV_OUT), dtype=torch.bfloat16, device=device)
-        self.yq = torch.empty((r_front, Q_LORA_RANK), dtype=torch.float8_e4m3fn, device=device)
-        self.sq = torch.empty((r_front, Q_LORA_RANK // 32), dtype=torch.uint8, device=device)
-        self.yk = torch.empty((r_front, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
-        self.q_bf16 = torch.empty((mono_rows, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
-        self.q_fp8 = torch.empty((mono_rows, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
-        self.q_scl = torch.empty((mono_rows, HEADS, HEAD_DIM // 32), dtype=torch.uint8, device=device)
-        self.o_fp8 = torch.empty((mono_rows, GROUPS, 8 * HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
-        self.o_scl = torch.empty((mono_rows, GROUPS, (8 * HEAD_DIM) // 32), dtype=torch.uint8, device=device)
-        self.woa_fp8 = torch.empty((r_back, GROUPS, O_RANK), dtype=torch.float8_e4m3fn, device=device)
-        self.woa_scl = torch.empty((r_back, GROUPS, O_RANK // 32), dtype=torch.uint8, device=device)
+        self.yq = torch.empty(
+            (r_front, Q_LORA_RANK), dtype=torch.float8_e4m3fn, device=device
+        )
+        self.sq = torch.empty(
+            (r_front, Q_LORA_RANK // 32), dtype=torch.uint8, device=device
+        )
+        self.yk = torch.empty(
+            (r_front, KV_LORA_RANK), dtype=torch.bfloat16, device=device
+        )
+        self.q_bf16 = torch.empty(
+            (mono_rows, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device
+        )
+        self.q_fp8 = torch.empty(
+            (mono_rows, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+        )
+        self.q_scl = torch.empty(
+            (mono_rows, HEADS, HEAD_DIM // 32), dtype=torch.uint8, device=device
+        )
+        self.o_fp8 = torch.empty(
+            (mono_rows, GROUPS, 8 * HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+        )
+        self.o_scl = torch.empty(
+            (mono_rows, GROUPS, (8 * HEAD_DIM) // 32), dtype=torch.uint8, device=device
+        )
+        self.woa_fp8 = torch.empty(
+            (r_back, GROUPS, O_RANK), dtype=torch.float8_e4m3fn, device=device
+        )
+        self.woa_scl = torch.empty(
+            (r_back, GROUPS, O_RANK // 32), dtype=torch.uint8, device=device
+        )
 
 
 class _BucketEntry:
     __slots__ = (
-        "rows",
-        "kind",
-        "kernarg_bytes",
-        "template",
-        "seg_offsets",
-        "iod_keys",
-        "mla_multi_flag",
-        "rope_group_params",
-        "thunks",
-        "join_plan",
-        "n_cnt_aid",
+        "eager_seq",
         "eager_sync_i32",
         "eager_sync_ptr",
-        "graph_sync_ptr",
-        "eager_seq",
         "graph_seq",
+        "graph_sync_ptr",
+        "iod_keys",
+        "join_plan",
+        "kernarg_bytes",
+        "kind",
+        "mla_multi_flag",
+        "n_cnt_aid",
+        "rope_group_params",
+        "rows",
+        "seg_offsets",
+        "template",
+        "thunks",
     )
 
     def __init__(
@@ -311,7 +344,9 @@ def _load_manifest() -> tuple[Path, dict]:
     if _manifest_cache is None:
         manifest_path = asset_dir / "manifest.json"
         if not manifest_path.is_file():
-            raise FileNotFoundError(f"Missing dsv41_attn_mono manifest: {manifest_path}")
+            raise FileNotFoundError(
+                f"Missing dsv41_attn_mono manifest: {manifest_path}"
+            )
         man = json.loads(manifest_path.read_text(encoding="utf-8"))
         if (
             man.get("schema") != 4
@@ -319,12 +354,16 @@ def _load_manifest() -> tuple[Path, dict]:
             or int(man.get("qkv_q_kernarg_bytes", 0)) != QKV_Q_KERNARG_BYTES
             or int(man.get("wo_ab_kernarg_bytes", 0)) != WO_AB_KERNARG_BYTES
         ):
-            raise ValueError(f"Incompatible dsv41_attn_mono manifest schema in {manifest_path}")
+            raise ValueError(
+                f"Incompatible dsv41_attn_mono manifest schema in {manifest_path}"
+            )
         _manifest_cache = man
     return asset_dir, _manifest_cache
 
 
-def _alloc_aligned_arena(num_slots: int, slot_bytes: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _alloc_aligned_arena(
+    num_slots: int, slot_bytes: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
     total = num_slots * slot_bytes
     raw = torch.zeros((total + 256,), dtype=torch.uint8, device=device)
     mis = int(raw.data_ptr()) % 256
@@ -334,11 +373,15 @@ def _alloc_aligned_arena(num_slots: int, slot_bytes: int, device: torch.device) 
     return raw, aligned
 
 
-def _verify_runtime_alignment(co_path: Path, co_bytes: bytes, kname: str, dev_idx: int, dev: torch.device) -> None:
+def _verify_runtime_alignment(
+    co_path: Path, co_bytes: bytes, kname: str, dev_idx: int, dev: torch.device
+) -> None:
     syms = _elf_symbol_offsets(co_bytes)
     probe_fn = get_function(str(co_path), PROBE_SYMBOL, dev_idx)
     probe_buf = torch.full((256,), -1, dtype=torch.int64, device=dev)
-    probe_karg = (ctypes.c_ubyte * 8).from_buffer_copy(struct.pack("<Q", int(probe_buf.data_ptr())))
+    probe_karg = (ctypes.c_ubyte * 8).from_buffer_copy(
+        struct.pack("<Q", int(probe_buf.data_ptr()))
+    )
     launch_co(
         probe_fn,
         (1, 1, 1),
@@ -362,7 +405,11 @@ def _resolve_iod_view(w_3d: torch.Tensor, tn: int, tk: int, *, capturing: bool):
 
     if not dep4.active():
         return None
-    dev_idx = w_3d.device.index if w_3d.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        w_3d.device.index
+        if w_3d.device.index is not None
+        else torch.cuda.current_device()
+    )
     if torch.cuda.current_device() != dev_idx:
         return None
     key = (int(w_3d.data_ptr()), int(tn), int(tk))
@@ -381,14 +428,19 @@ def _resolve_iod_view(w_3d: torch.Tensor, tn: int, tk: int, *, capturing: bool):
         if capturing:
             if view is None:
                 return None
-            dep4._captures.setdefault((dev_idx, torch.cuda.current_stream(dev_idx).cuda_stream), True)
+            dep4._captures.setdefault(
+                (dev_idx, torch.cuda.current_stream(dev_idx).cuda_stream), True
+            )
             return view
         if view is not None:
             return view
         if dev_idx in _sealed_devices or not dep4.preparing():
             return None
         cost = (dep4._pages(w_3d.nbytes) + 1) * dep4._PAGE
-        if not dep4.partition_supported(dev_idx) or dep4._used.get(dev_idx, 0) + cost > dep4._CACHE_LIMIT:
+        if (
+            not dep4.partition_supported(dev_idx)
+            or dep4._used.get(dev_idx, 0) + cost > dep4._CACHE_LIMIT
+        ):
             return None
         try:
             with torch.cuda.device(dev_idx):
@@ -416,7 +468,9 @@ def _build_entry(
     g_slot: torch.Tensor,
 ) -> _BucketEntry:
     if not info.get("pass7_passed"):
-        raise RuntimeError(f"Missing pass7_passed verification in manifest for {family} r={rows}")
+        raise RuntimeError(
+            f"Missing pass7_passed verification in manifest for {family} r={rows}"
+        )
     kbytes = int(info["kernarg_bytes"])
     if family == "mono7":
         kind = "plain"
@@ -437,7 +491,9 @@ def _build_entry(
         raise ValueError(family)
 
     if kbytes != exp_kb:
-        raise RuntimeError(f"Unexpected kernarg_bytes for {family} r={rows}: {kbytes} != {exp_kb}")
+        raise RuntimeError(
+            f"Unexpected kernarg_bytes for {family} r={rows}: {kbytes} != {exp_kb}"
+        )
 
     co_path = asset_dir / info["co"]
     if not co_path.is_file():
@@ -445,17 +501,23 @@ def _build_entry(
     co_bytes = co_path.read_bytes()
     digest = hashlib.sha256(co_bytes).hexdigest()
     if digest != info["co_sha256"]:
-        raise RuntimeError(f"SHA-256 mismatch for {co_path}: {digest} != {info['co_sha256']}")
+        raise RuntimeError(
+            f"SHA-256 mismatch for {co_path}: {digest} != {info['co_sha256']}"
+        )
 
     kname = str(info.get("kernel_symbol", f"attn_mono_r{rows}"))
-    thunks = tuple(get_function(str(co_path), sym, dev_idx) for sym in info["fake_pc_thunks"])
+    thunks = tuple(
+        get_function(str(co_path), sym, dev_idx) for sym in info["fake_pc_thunks"]
+    )
     if not thunks:
         raise RuntimeError(f"Empty fake_pc_thunks for {family} r={rows}")
     _verify_runtime_alignment(co_path, co_bytes, kname, dev_idx, dev)
 
     seg_offsets = {str(s["op"]): int(s["offset"]) for s in info["op_segments"]}
     if any(op not in seg_offsets for op in req_ops):
-        raise RuntimeError(f"Missing op_segments in {family} r={rows}: {sorted(seg_offsets)}")
+        raise RuntimeError(
+            f"Missing op_segments in {family} r={rows}: {sorted(seg_offsets)}"
+        )
 
     mla_multi_flag = bool(info.get("mla_multi_flag", False))
     if family == "mono7" and mla_multi_flag != (rows > TGS):
@@ -470,14 +532,18 @@ def _build_entry(
         if rope_gp[0] != 5 * rows or rope_gp[1] <= 0 or rope_gp[2] <= 0:
             raise RuntimeError(f"Invalid rope_group_mode {rope_gp} for r={rows}")
         rope_off = seg_offsets["rope"]
-        _ROPE_HID_HEAD.pack_into(tmpl, rope_off + 144, TGS, 1, 1, THREADS, 1, 1, 0, 0, 0)
+        _ROPE_HID_HEAD.pack_into(
+            tmpl, rope_off + 144, TGS, 1, 1, THREADS, 1, 1, 0, 0, 0
+        )
         _ROPE_HID_DIMS.pack_into(tmpl, rope_off + 144 + 64, 3)
         _ROPE_HID_LDS.pack_into(tmpl, rope_off + 144 + 120, rope_gp[2])
 
     if req_ik:
         raw_ik = info["iod_keys"]
         if any(k not in raw_ik for k in req_ik):
-            raise RuntimeError(f"Missing iod_keys in {family} r={rows}: {sorted(raw_ik)}")
+            raise RuntimeError(
+                f"Missing iod_keys in {family} r={rows}: {sorted(raw_ik)}"
+            )
         iod_keys_parsed = {
             k: (None if v is None else (int(v[0]), int(v[1])))
             for k, v in raw_ik.items()
@@ -491,7 +557,9 @@ def _build_entry(
         elif proto == "AID_LOCAL_EPOCH_B8":
             join_plan_list.append((int(jm["offset"]), False))
         else:
-            raise RuntimeError(f"Unsupported join protocol {proto!r} in {family} r={rows}")
+            raise RuntimeError(
+                f"Unsupported join protocol {proto!r} in {family} r={rows}"
+            )
 
     return _BucketEntry(
         rows=rows,
@@ -520,7 +588,9 @@ def prepare_attn_mono(
     if not enabled():
         return False
     if os.environ.get("HSA_CU_MASK") or os.environ.get("ROC_GLOBAL_CU_MASK"):
-        logger.warning("Disabling dsv41_attn_mono because HSA_CU_MASK / ROC_GLOBAL_CU_MASK is set")
+        logger.warning(
+            "Disabling dsv41_attn_mono because HSA_CU_MASK / ROC_GLOBAL_CU_MASK is set"
+        )
         _global_disabled = True
         return False
     if not torch.cuda.is_available() or not is_gfx1250_asm_supported():
@@ -546,7 +616,11 @@ def prepare_attn_mono(
     with _lock:
         if dev_idx in _states:
             return True
-        if dev_idx in _sealed_devices or dev_idx in _disabled_devices or torch.cuda.is_current_stream_capturing():
+        if (
+            dev_idx in _sealed_devices
+            or dev_idx in _disabled_devices
+            or torch.cuda.is_current_stream_capturing()
+        ):
             note_fallback("prepare_after_seal_or_capture", 0)
             return False
         try:
@@ -559,15 +633,27 @@ def prepare_attn_mono(
             mono7_cands = [
                 r for r in PLAIN_BUCKETS if r <= min(PLAIN_MAX_ROWS, req_max)
             ]
-            qkvq_cands = [r for r in QKV_Q_BUCKETS if sand_on and r <= min(QKV_Q_MAX_ROWS, req_max)]
-            woab_cands = [r for r in WO_AB_BUCKETS if woab_on and r <= min(WO_AB_MAX_ROWS, req_max)]
+            qkvq_cands = [
+                r
+                for r in QKV_Q_BUCKETS
+                if sand_on and r <= min(QKV_Q_MAX_ROWS, req_max)
+            ]
+            woab_cands = [
+                r
+                for r in WO_AB_BUCKETS
+                if woab_on and r <= min(WO_AB_MAX_ROWS, req_max)
+            ]
 
             total_slots = len(mono7_cands) + len(qkvq_cands) + len(woab_cands)
             if total_slots == 0:
                 return False
 
-            _raw_eager, eager_arena = _alloc_aligned_arena(total_slots, SYNC_SLICE_BYTES, dev)
-            _raw_graph, graph_arena = _alloc_aligned_arena(total_slots, SYNC_SLICE_BYTES, dev)
+            _raw_eager, eager_arena = _alloc_aligned_arena(
+                total_slots, SYNC_SLICE_BYTES, dev
+            )
+            _raw_graph, graph_arena = _alloc_aligned_arena(
+                total_slots, SYNC_SLICE_BYTES, dev
+            )
 
             bucket_map: dict[int, _BucketEntry] = {}
             qkvq_map: dict[int, _BucketEntry] = {}
@@ -581,8 +667,14 @@ def prepare_attn_mono(
                     g_slot = graph_arena[slot_idx]
                     slot_idx += 1
                     bucket_map[rows] = _build_entry(
-                        rows=rows, family="mono7", info=info, asset_dir=asset_dir,
-                        dev_idx=dev_idx, dev=dev, e_slot=e_slot, g_slot=g_slot,
+                        rows=rows,
+                        family="mono7",
+                        info=info,
+                        asset_dir=asset_dir,
+                        dev_idx=dev_idx,
+                        dev=dev,
+                        e_slot=e_slot,
+                        g_slot=g_slot,
                     )
 
                 for rows in qkvq_cands:
@@ -592,11 +684,22 @@ def prepare_attn_mono(
                     slot_idx += 1
                     try:
                         qkvq_map[rows] = _build_entry(
-                            rows=rows, family="qkv_q", info=info, asset_dir=asset_dir,
-                            dev_idx=dev_idx, dev=dev, e_slot=e_slot, g_slot=g_slot,
+                            rows=rows,
+                            family="qkv_q",
+                            info=info,
+                            asset_dir=asset_dir,
+                            dev_idx=dev_idx,
+                            dev=dev,
+                            e_slot=e_slot,
+                            g_slot=g_slot,
                         )
                     except Exception as qq_exc:  # noqa: BLE001
-                        logger.warning("Skipping qkv_q_iod r=%d on cuda:%d: %s", rows, dev_idx, qq_exc)
+                        logger.warning(
+                            "Skipping qkv_q_iod r=%d on cuda:%d: %s",
+                            rows,
+                            dev_idx,
+                            qq_exc,
+                        )
 
                 for rows in woab_cands:
                     info = manifest["wo_ab_buckets"][str(rows)]
@@ -605,17 +708,32 @@ def prepare_attn_mono(
                     slot_idx += 1
                     try:
                         woab_map[rows] = _build_entry(
-                            rows=rows, family="wo_ab", info=info, asset_dir=asset_dir,
-                            dev_idx=dev_idx, dev=dev, e_slot=e_slot, g_slot=g_slot,
+                            rows=rows,
+                            family="wo_ab",
+                            info=info,
+                            asset_dir=asset_dir,
+                            dev_idx=dev_idx,
+                            dev=dev,
+                            e_slot=e_slot,
+                            g_slot=g_slot,
                         )
                     except Exception as wb_exc:  # noqa: BLE001
-                        logger.warning("Skipping wo_ab_iod r=%d on cuda:%d: %s", rows, dev_idx, wb_exc)
+                        logger.warning(
+                            "Skipping wo_ab_iod r=%d on cuda:%d: %s",
+                            rows,
+                            dev_idx,
+                            wb_exc,
+                        )
 
             mono_r = max(bucket_map.keys()) if bucket_map else PLAIN_MAX_ROWS
             front_r = max(qkvq_map.keys()) if qkvq_map else mono_r
             back_r = max(woab_map.keys()) if woab_map else mono_r
-            eager_scratch = _ScratchBank(mono_rows=mono_r, front_rows=front_r, back_rows=back_r, device=dev)
-            graph_scratch = _ScratchBank(mono_rows=mono_r, front_rows=front_r, back_rows=back_r, device=dev)
+            eager_scratch = _ScratchBank(
+                mono_rows=mono_r, front_rows=front_r, back_rows=back_r, device=dev
+            )
+            graph_scratch = _ScratchBank(
+                mono_rows=mono_r, front_rows=front_r, back_rows=back_r, device=dev
+            )
 
             st = _DeviceState(
                 device=dev,
@@ -638,7 +756,11 @@ def prepare_attn_mono(
             )
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Disabling dsv41_attn_mono on cuda:%d due to init error: %s", dev_idx, exc)
+            logger.warning(
+                "Disabling dsv41_attn_mono on cuda:%d due to init error: %s",
+                dev_idx,
+                exc,
+            )
             _disabled_devices.add(dev_idx)
             return False
 
@@ -658,7 +780,15 @@ def reset_attn_mono_step(device: torch.device | int | None = None) -> None:
     dev_idx = (
         torch.cuda.current_device()
         if device is None
-        else (device if isinstance(device, int) else (device.index if device.index is not None else torch.cuda.current_device()))
+        else (
+            device
+            if isinstance(device, int)
+            else (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        )
     )
     if not enabled(dev_idx):
         return
@@ -682,14 +812,24 @@ def end_attn_mono_step(device: torch.device | int | None = None) -> None:
     dev_idx = (
         torch.cuda.current_device()
         if device is None
-        else (device if isinstance(device, int) else (device.index if device.index is not None else torch.cuda.current_device()))
+        else (
+            device
+            if isinstance(device, int)
+            else (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        )
     )
     st = _states.get(dev_idx)
     if st is not None:
         st.capture_reset_ok = False
 
 
-def _peek_sync_seq(st: _DeviceState, entry: _BucketEntry, capturing: bool) -> tuple[int, int]:
+def _peek_sync_seq(
+    st: _DeviceState, entry: _BucketEntry, capturing: bool
+) -> tuple[int, int]:
     if capturing:
         if not st.capture_reset_ok:
             raise RuntimeError(
@@ -753,7 +893,11 @@ def try_qkv_q_iod_mono(
     leading_shape: tuple[int, ...],
 ) -> torch.Tensor | None:
     """Execute 3-op `qkv_q_iod_r<rows>` (`wqkv_a -> dual_rmsnorm_fused_kv_ring -> wq_b_iod4_s102`)."""
-    dev_idx = x_fp8.device.index if x_fp8.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        x_fp8.device.index
+        if x_fp8.device.index is not None
+        else torch.cuda.current_device()
+    )
     if not sandwich_iod_enabled(dev_idx):
         return None
     if x_fp8.ndim != 2 or x_fp8.shape[1] != HIDDEN:
@@ -859,7 +1003,9 @@ def try_qkv_q_iod_mono(
     sq_ptr = int(sc.sq.data_ptr())
     yk_ptr = int(sc.yk.data_ptr())
 
-    q_out = torch.empty((*leading_shape, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=x_fp8.device)
+    q_out = torch.empty(
+        (*leading_shape, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=x_fp8.device
+    )
     q_out_ptr = int(q_out.data_ptr())
 
     sync_ptr, idx = _peek_sync_seq(st, entry, capturing)
@@ -867,27 +1013,58 @@ def try_qkv_q_iod_mono(
     seg = entry.seg_offsets
 
     _GEMM_PACK.pack_into(
-        kb, seg["wqkv_a"],
-        qkv_ptr, int(x_fp8.data_ptr()), int(wqkv_w.data_ptr()),
-        int(x_scale.data_ptr()), int(wqkv_ws.data_ptr()), qkv_ptr,
+        kb,
+        seg["wqkv_a"],
+        qkv_ptr,
+        int(x_fp8.data_ptr()),
+        int(wqkv_w.data_ptr()),
+        int(x_scale.data_ptr()),
+        int(wqkv_ws.data_ptr()),
+        qkv_ptr,
     )
     _DUALKV_PACK.pack_into(
-        kb, seg["dual_rmsnorm"],
-        qkv_ptr, qkv_ptr + Q_LORA_RANK * 2,
-        int(q_norm_w.data_ptr()), int(k_norm_w.data_ptr()),
-        yq_ptr, sq_ptr, yk_ptr,
-        int(cos_cache.data_ptr()), int(sin_cache.data_ptr()), int(positions.data_ptr()),
-        int(ring_data.data_ptr()), int(ring_scale.data_ptr()),
-        int(batch_ids.data_ptr()), int(cu_seqlens_q.data_ptr()), int(slots.data_ptr()),
+        kb,
+        seg["dual_rmsnorm"],
+        qkv_ptr,
+        qkv_ptr + Q_LORA_RANK * 2,
+        int(q_norm_w.data_ptr()),
+        int(k_norm_w.data_ptr()),
+        yq_ptr,
+        sq_ptr,
+        yk_ptr,
+        int(cos_cache.data_ptr()),
+        int(sin_cache.data_ptr()),
+        int(positions.data_ptr()),
+        int(ring_data.data_ptr()),
+        int(ring_scale.data_ptr()),
+        int(batch_ids.data_ptr()),
+        int(cu_seqlens_q.data_ptr()),
+        int(slots.data_ptr()),
         int(ring_start),
-        rows, Q_LORA_RANK, KV_LORA_RANK,
-        QKV_OUT, QKV_OUT, Q_LORA_RANK, Q_LORA_RANK // 32, KV_LORA_RANK,
-        float(eps_q), float(eps_k), TGS, 0, 0,
+        rows,
+        Q_LORA_RANK,
+        KV_LORA_RANK,
+        QKV_OUT,
+        QKV_OUT,
+        Q_LORA_RANK,
+        Q_LORA_RANK // 32,
+        KV_LORA_RANK,
+        float(eps_q),
+        float(eps_k),
+        TGS,
+        0,
+        0,
     )
     _GEMM_IOD4_PACK.pack_into(
-        kb, seg["wq_b"],
-        q_out_ptr, yq_ptr, int(v_wqb.weight.data_ptr()),
-        sq_ptr, int(wqb_ws.data_ptr()), q_out_ptr, int(v_wqb.mask),
+        kb,
+        seg["wq_b"],
+        q_out_ptr,
+        yq_ptr,
+        int(v_wqb.weight.data_ptr()),
+        sq_ptr,
+        int(wqb_ws.data_ptr()),
+        q_out_ptr,
+        int(v_wqb.mask),
     )
 
     n_cnt = entry.n_cnt_aid
@@ -928,7 +1105,11 @@ def try_wo_ab_iod_mono(
     leading_shape: tuple[int, ...],
 ) -> torch.Tensor | None:
     """Execute 2-op `wo_ab_iod_r<rows>` (`wo_a_iod4 -> [s102 + wob1_hoist] -> wo_b_iod4_s102`)."""
-    dev_idx = x_fp8.device.index if x_fp8.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        x_fp8.device.index
+        if x_fp8.device.index is not None
+        else torch.cuda.current_device()
+    )
     if not wo_ab_iod_enabled(dev_idx):
         return None
     if x_fp8.ndim != 3 or x_fp8.shape[1:] != (GROUPS, 8 * HEAD_DIM):
@@ -1002,7 +1183,9 @@ def try_wo_ab_iod_mono(
     woa_f_ptr = int(sc.woa_fp8.data_ptr())
     woa_s_ptr = int(sc.woa_scl.data_ptr())
 
-    out = torch.empty((*leading_shape, HIDDEN), dtype=torch.bfloat16, device=x_fp8.device)
+    out = torch.empty(
+        (*leading_shape, HIDDEN), dtype=torch.bfloat16, device=x_fp8.device
+    )
     out_ptr = int(out.data_ptr())
 
     sync_ptr, idx = _peek_sync_seq(st, entry, capturing)
@@ -1010,14 +1193,26 @@ def try_wo_ab_iod_mono(
     seg = entry.seg_offsets
 
     _GEMM_IOD4_PACK.pack_into(
-        kb, seg["wo_a"],
-        woa_f_ptr, int(x_fp8.data_ptr()), int(v_woa.weight.data_ptr()),
-        int(x_scale.data_ptr()), int(woa_ws.data_ptr()), woa_s_ptr, int(v_woa.mask),
+        kb,
+        seg["wo_a"],
+        woa_f_ptr,
+        int(x_fp8.data_ptr()),
+        int(v_woa.weight.data_ptr()),
+        int(x_scale.data_ptr()),
+        int(woa_ws.data_ptr()),
+        woa_s_ptr,
+        int(v_woa.mask),
     )
     _GEMM_IOD4_PACK.pack_into(
-        kb, seg["wo_b"],
-        out_ptr, woa_f_ptr, int(v_wob.weight.data_ptr()),
-        woa_s_ptr, int(wob_ws.data_ptr()), out_ptr, int(v_wob.mask),
+        kb,
+        seg["wo_b"],
+        out_ptr,
+        woa_f_ptr,
+        int(v_wob.weight.data_ptr()),
+        woa_s_ptr,
+        int(wob_ws.data_ptr()),
+        out_ptr,
+        int(v_wob.mask),
     )
 
     n_cnt = entry.n_cnt_aid
@@ -1088,7 +1283,11 @@ def try_attn_mono(
     leading_shape: tuple[int, ...],
 ) -> torch.Tensor | None:
     """Execute 7-op `attn_mono` if all invariants hold; else `None`."""
-    dev_idx = x_fp8.device.index if x_fp8.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        x_fp8.device.index
+        if x_fp8.device.index is not None
+        else torch.cuda.current_device()
+    )
     if not enabled(dev_idx):
         return None
     if x_fp8.ndim != 2 or x_fp8.shape[1] != HIDDEN:
@@ -1220,22 +1419,34 @@ def try_attn_mono(
         ik = entry.iod_keys
         assert ik is not None
         if ik["wqkv_a"] is not None:
-            v_wqkv = _resolve_iod_view(wqkv_w.view(1, QKV_OUT, HIDDEN), *ik["wqkv_a"], capturing=capturing)
+            v_wqkv = _resolve_iod_view(
+                wqkv_w.view(1, QKV_OUT, HIDDEN), *ik["wqkv_a"], capturing=capturing
+            )
             if v_wqkv is None:
                 note_fallback("iod_view_wqkv_a", rows)
                 return None
         if ik["wq_b"] is not None:
-            v_wqb = _resolve_iod_view(wqb_w.view(1, HEADS * HEAD_DIM, Q_LORA_RANK), *ik["wq_b"], capturing=capturing)
+            v_wqb = _resolve_iod_view(
+                wqb_w.view(1, HEADS * HEAD_DIM, Q_LORA_RANK),
+                *ik["wq_b"],
+                capturing=capturing,
+            )
             if v_wqb is None:
                 note_fallback("iod_view_wq_b", rows)
                 return None
         if ik["wo_a"] is not None:
-            v_woa = _resolve_iod_view(woa_w.view(GROUPS, O_RANK, 8 * HEAD_DIM), *ik["wo_a"], capturing=capturing)
+            v_woa = _resolve_iod_view(
+                woa_w.view(GROUPS, O_RANK, 8 * HEAD_DIM),
+                *ik["wo_a"],
+                capturing=capturing,
+            )
             if v_woa is None:
                 note_fallback("iod_view_wo_a", rows)
                 return None
         if ik["wo_b"] is not None:
-            v_wob = _resolve_iod_view(wob_w.view(1, HIDDEN, GROUPS * O_RANK), *ik["wo_b"], capturing=capturing)
+            v_wob = _resolve_iod_view(
+                wob_w.view(1, HIDDEN, GROUPS * O_RANK), *ik["wo_b"], capturing=capturing
+            )
             if v_wob is None:
                 note_fallback("iod_view_wo_b", rows)
                 return None
@@ -1252,7 +1463,9 @@ def try_attn_mono(
     woa_f_ptr = int(sc.woa_fp8.data_ptr())
     woa_s_ptr = int(sc.woa_scl.data_ptr())
 
-    out = torch.empty((*leading_shape, HIDDEN), dtype=torch.bfloat16, device=x_fp8.device)
+    out = torch.empty(
+        (*leading_shape, HIDDEN), dtype=torch.bfloat16, device=x_fp8.device
+    )
     out_ptr = int(out.data_ptr())
 
     sync_ptr, idx = _peek_sync_seq(st, entry, capturing)
@@ -1261,38 +1474,75 @@ def try_attn_mono(
 
     if v_wqkv is not None:
         _GEMM_IOD4_PACK.pack_into(
-            kb, seg["wqkv_a"],
-            qkv_ptr, int(x_fp8.data_ptr()), int(v_wqkv.weight.data_ptr()),
-            int(x_scale.data_ptr()), int(wqkv_ws.data_ptr()), qkv_ptr, int(v_wqkv.mask),
+            kb,
+            seg["wqkv_a"],
+            qkv_ptr,
+            int(x_fp8.data_ptr()),
+            int(v_wqkv.weight.data_ptr()),
+            int(x_scale.data_ptr()),
+            int(wqkv_ws.data_ptr()),
+            qkv_ptr,
+            int(v_wqkv.mask),
         )
     else:
         _GEMM_PACK.pack_into(
-            kb, seg["wqkv_a"],
-            qkv_ptr, int(x_fp8.data_ptr()), int(wqkv_w.data_ptr()),
-            int(x_scale.data_ptr()), int(wqkv_ws.data_ptr()), qkv_ptr,
+            kb,
+            seg["wqkv_a"],
+            qkv_ptr,
+            int(x_fp8.data_ptr()),
+            int(wqkv_w.data_ptr()),
+            int(x_scale.data_ptr()),
+            int(wqkv_ws.data_ptr()),
+            qkv_ptr,
         )
 
     _DUAL_PACK.pack_into(
-        kb, seg["dual_rmsnorm"],
-        qkv_ptr, qkv_ptr + Q_LORA_RANK * 2,
-        int(q_norm_w.data_ptr()), int(k_norm_w.data_ptr()),
-        yq_ptr, sq_ptr, yk_ptr,
-        rows, Q_LORA_RANK, KV_LORA_RANK,
-        QKV_OUT, QKV_OUT, Q_LORA_RANK, Q_LORA_RANK // 32, KV_LORA_RANK,
-        float(eps_q), float(eps_k), TGS, 0, 0,
+        kb,
+        seg["dual_rmsnorm"],
+        qkv_ptr,
+        qkv_ptr + Q_LORA_RANK * 2,
+        int(q_norm_w.data_ptr()),
+        int(k_norm_w.data_ptr()),
+        yq_ptr,
+        sq_ptr,
+        yk_ptr,
+        rows,
+        Q_LORA_RANK,
+        KV_LORA_RANK,
+        QKV_OUT,
+        QKV_OUT,
+        Q_LORA_RANK,
+        Q_LORA_RANK // 32,
+        KV_LORA_RANK,
+        float(eps_q),
+        float(eps_k),
+        TGS,
+        0,
+        0,
     )
 
     if v_wqb is not None:
         _GEMM_IOD4_PACK.pack_into(
-            kb, seg["wq_b"],
-            qb_ptr, yq_ptr, int(v_wqb.weight.data_ptr()),
-            sq_ptr, int(wqb_ws.data_ptr()), qb_ptr, int(v_wqb.mask),
+            kb,
+            seg["wq_b"],
+            qb_ptr,
+            yq_ptr,
+            int(v_wqb.weight.data_ptr()),
+            sq_ptr,
+            int(wqb_ws.data_ptr()),
+            qb_ptr,
+            int(v_wqb.mask),
         )
     else:
         _GEMM_PACK.pack_into(
-            kb, seg["wq_b"],
-            qb_ptr, yq_ptr, int(wqb_w.data_ptr()),
-            sq_ptr, int(wqb_ws.data_ptr()), qb_ptr,
+            kb,
+            seg["wq_b"],
+            qb_ptr,
+            yq_ptr,
+            int(wqb_w.data_ptr()),
+            sq_ptr,
+            int(wqb_ws.data_ptr()),
+            qb_ptr,
         )
 
     if entry.rope_group_params is not None:
@@ -1301,48 +1551,104 @@ def try_attn_mono(
         num_tasks = rows * (HEADS + 1)
         rows_per_tg = -(-num_tasks // TGS)
     _ROPE_PACK.pack_into(
-        kb, seg["rope"],
-        qb_ptr, yk_ptr, int(cos_cache.data_ptr()), int(sin_cache.data_ptr()), int(positions.data_ptr()),
-        0, 0, qf_ptr, qs_ptr,
-        int(ring_data.data_ptr()), int(ring_scale.data_ptr()),
-        int(batch_ids.data_ptr()), int(cu_seqlens_q.data_ptr()), int(slots.data_ptr()),
-        int(ring_start), KV_LORA_RANK, rows, num_tasks, rows_per_tg, 0, 0,
+        kb,
+        seg["rope"],
+        qb_ptr,
+        yk_ptr,
+        int(cos_cache.data_ptr()),
+        int(sin_cache.data_ptr()),
+        int(positions.data_ptr()),
+        0,
+        0,
+        qf_ptr,
+        qs_ptr,
+        int(ring_data.data_ptr()),
+        int(ring_scale.data_ptr()),
+        int(batch_ids.data_ptr()),
+        int(cu_seqlens_q.data_ptr()),
+        int(slots.data_ptr()),
+        int(ring_start),
+        KV_LORA_RANK,
+        rows,
+        num_tasks,
+        rows_per_tg,
+        0,
+        0,
     )
 
     _MLA_FIR2_PACK.pack_into(
-        kb, seg["h64_mla"],
-        qf_ptr, qs_ptr, csa_ptr, int(csa_scale.data_ptr()),
-        int(ring_data.data_ptr()), int(ring_scale.data_ptr()), int(attn_sink.data_ptr()), of_ptr,
-        int(kv_indptr_prefix.data_ptr()), int(kv_indices_prefix.data_ptr()),
-        int(kv_indptr_extend.data_ptr()), int(kv_indices_extend.data_ptr()),
-        float(softmax_scale), 1, rows, TGS, 0, 0,
-        os_ptr, int(positions.data_ptr()), int(cos_cache.data_ptr()), int(sin_cache.data_ptr()),
+        kb,
+        seg["h64_mla"],
+        qf_ptr,
+        qs_ptr,
+        csa_ptr,
+        int(csa_scale.data_ptr()),
+        int(ring_data.data_ptr()),
+        int(ring_scale.data_ptr()),
+        int(attn_sink.data_ptr()),
+        of_ptr,
+        int(kv_indptr_prefix.data_ptr()),
+        int(kv_indices_prefix.data_ptr()),
+        int(kv_indptr_extend.data_ptr()),
+        int(kv_indices_extend.data_ptr()),
+        float(softmax_scale),
+        1,
+        rows,
+        TGS,
+        0,
+        0,
+        os_ptr,
+        int(positions.data_ptr()),
+        int(cos_cache.data_ptr()),
+        int(sin_cache.data_ptr()),
     )
 
     if v_woa is not None:
         _GEMM_IOD4_PACK.pack_into(
-            kb, seg["wo_a"],
-            woa_f_ptr, of_ptr, int(v_woa.weight.data_ptr()),
-            os_ptr, int(woa_ws.data_ptr()), woa_s_ptr, int(v_woa.mask),
+            kb,
+            seg["wo_a"],
+            woa_f_ptr,
+            of_ptr,
+            int(v_woa.weight.data_ptr()),
+            os_ptr,
+            int(woa_ws.data_ptr()),
+            woa_s_ptr,
+            int(v_woa.mask),
         )
     else:
         _GEMM_PACK.pack_into(
-            kb, seg["wo_a"],
-            woa_f_ptr, of_ptr, int(woa_w.data_ptr()),
-            os_ptr, int(woa_ws.data_ptr()), woa_s_ptr,
+            kb,
+            seg["wo_a"],
+            woa_f_ptr,
+            of_ptr,
+            int(woa_w.data_ptr()),
+            os_ptr,
+            int(woa_ws.data_ptr()),
+            woa_s_ptr,
         )
 
     if v_wob is not None:
         _GEMM_IOD4_PACK.pack_into(
-            kb, seg["wo_b"],
-            out_ptr, woa_f_ptr, int(v_wob.weight.data_ptr()),
-            woa_s_ptr, int(wob_ws.data_ptr()), out_ptr, int(v_wob.mask),
+            kb,
+            seg["wo_b"],
+            out_ptr,
+            woa_f_ptr,
+            int(v_wob.weight.data_ptr()),
+            woa_s_ptr,
+            int(wob_ws.data_ptr()),
+            out_ptr,
+            int(v_wob.mask),
         )
     else:
         _GEMM_PACK.pack_into(
-            kb, seg["wo_b"],
-            out_ptr, woa_f_ptr, int(wob_w.data_ptr()),
-            woa_s_ptr, int(wob_ws.data_ptr()), out_ptr,
+            kb,
+            seg["wo_b"],
+            out_ptr,
+            woa_f_ptr,
+            int(wob_w.data_ptr()),
+            woa_s_ptr,
+            int(wob_ws.data_ptr()),
+            out_ptr,
         )
 
     n_cnt = entry.n_cnt_aid

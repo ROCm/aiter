@@ -118,15 +118,15 @@ _MHC_EPILOGUE_ARMED_EVER = False
 
 class _CombineMhcEpilogueSlot:
     __slots__ = (
-        "ep_mode",
-        "tokens",
-        "out_ptr",
-        "res_ptr",
-        "pm_ptr",
         "cm_ptr",
-        "pre_ptr",
-        "expects_shared",
         "consumed",
+        "ep_mode",
+        "expects_shared",
+        "out_ptr",
+        "pm_ptr",
+        "pre_ptr",
+        "res_ptr",
+        "tokens",
     )
 
     def __init__(
@@ -167,7 +167,12 @@ def arm_combine_mhc_epilogue(
     if ep_mode not in (1, 2):
         return None
     hidden = residual.shape[-1]
-    if residual.ndim < 2 or residual.shape[-2] != 4 or hidden != 5120 or residual.numel() % (4 * hidden) != 0:
+    if (
+        residual.ndim < 2
+        or residual.shape[-2] != 4
+        or hidden != 5120
+        or residual.numel() % (4 * hidden) != 0
+    ):
         return None
     tokens = residual.numel() // (4 * hidden)
     if (
@@ -193,7 +198,12 @@ def arm_combine_mhc_epilogue(
         or pre_mix.numel() != tokens * 4
     ):
         return None
-    ptrs = [ep_out.data_ptr(), residual.data_ptr(), post_mix.data_ptr(), comb_mix.data_ptr()]
+    ptrs = [
+        ep_out.data_ptr(),
+        residual.data_ptr(),
+        post_mix.data_ptr(),
+        comb_mix.data_ptr(),
+    ]
     pre_ptr = 0
     if ep_mode == 2 and pre_mix is not None:
         pre_ptr = pre_mix.data_ptr()
@@ -473,7 +483,9 @@ class _FusedScatterCombine:
         if self._has_preload_failed(fn):
             return False
         preloaded = getattr(self, "_preloaded", None)
-        return (preloaded is not None and id(fn) in preloaded) or getattr(fn, "_cf", None) is not None
+        return (preloaded is not None and id(fn) in preloaded) or getattr(
+            fn, "_cf", None
+        ) is not None
 
     def _get_fused_v2_reduce(
         self, ep_mode: int, add_shared: bool, wait_sh: bool, bt: int
@@ -557,8 +569,7 @@ class _FusedScatterCombine:
         want_shared_pub = self.supports_shared_ready_publish and eventless_on
         want_shared_sync = not self._track_tickets and eventless_on
         want_fast_sync = (
-            want_shared_sync
-            and os.environ.get("AITER_COMBINE_FAST_SYNC", "0") == "1"
+            want_shared_sync and os.environ.get("AITER_COMBINE_FAST_SYNC", "0") == "1"
         )
         by_bt = getattr(self, "_direct_reduces_by_bt", None)
         want_adaptive_bt = (
@@ -635,7 +646,9 @@ class _FusedScatterCombine:
                     )
         if want_t2a:
             dummy_ptr = res.combine_output.data_ptr()
-            bt_list = DIRECT_ADAPTIVE_WIDTHS if want_adaptive_bt else (DIRECT_BLOCK_THREADS,)
+            bt_list = (
+                DIRECT_ADAPTIVE_WIDTHS if want_adaptive_bt else (DIRECT_BLOCK_THREADS,)
+            )
             for sh_f in sh_flags:
                 for ep_t in (1, 2):
                     for bt in bt_list:
@@ -655,7 +668,9 @@ class _FusedScatterCombine:
                         )
         if want_v2_tickets:
             dummy_ptr = res.combine_output.data_ptr()
-            bt_list = DIRECT_ADAPTIVE_WIDTHS if want_adaptive_bt else (DIRECT_BLOCK_THREADS,)
+            bt_list = (
+                DIRECT_ADAPTIVE_WIDTHS if want_adaptive_bt else (DIRECT_BLOCK_THREADS,)
+            )
             self._preload_once(
                 self._sync,
                 res.arena.handle,
@@ -774,15 +789,17 @@ class _FusedScatterCombine:
                 and os.environ.get("AITER_COMBINE_FAST_SYNC", "0") == "1"
             ):
                 _run_compiled(
-                    self._sync_with_shared_fast, res.arena.handle, 0, config.rank, stream
+                    self._sync_with_shared_fast,
+                    res.arena.handle,
+                    0,
+                    config.rank,
+                    stream,
                 )
             if self._post_norm:
                 for launch in self._norm_reduces.values():
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
             else:
-                adaptive_on = (
-                    os.environ.get("AITER_COMBINE_ADAPTIVE_BLOCK", "0") == "1"
-                )
+                adaptive_on = os.environ.get("AITER_COMBINE_ADAPTIVE_BLOCK", "0") == "1"
                 for (_has_sh, bt), launch in self._direct_reduces_by_bt.items():
                     if bt == DIRECT_BLOCK_THREADS or adaptive_on:
                         _run_compiled(launch, 0, 0, 0, 0, 0, stream)
@@ -874,9 +891,7 @@ class _FusedScatterCombine:
                 self._max_blocks_for_v2(bt_v2, shared_ready_published),
             )
             v2_cnt_0_max = (
-                ((v2_p_blocks - 1) // SYNC_TICKET_SHARDS) + 1
-                if v2_p_blocks > 0
-                else 0
+                ((v2_p_blocks - 1) // SYNC_TICKET_SHARDS) + 1 if v2_p_blocks > 0 else 0
             )
             t2a_slot = getattr(_T2A_TLS, "slot", None)
             use_v2_t2a = (
@@ -906,9 +921,7 @@ class _FusedScatterCombine:
                 if shared_ready is not None and not shared_ready_published:
                     cur_stream.wait_event(shared_ready)
                 out_ptr = (
-                    t2a_slot.out_ptr
-                    if use_v2_t2a
-                    else res.combine_output.data_ptr()
+                    t2a_slot.out_ptr if use_v2_t2a else res.combine_output.data_ptr()
                 )
                 res_ptr = t2a_slot.res_ptr if use_v2_t2a else 0
                 pm_ptr = t2a_slot.pm_ptr if use_v2_t2a else 0

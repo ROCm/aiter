@@ -9,20 +9,20 @@ This tests host control flow and ABI, not compiled HIP or GPU correctness.
 """
 
 import __future__
+
 import ast
 import ctypes
 import hashlib
 import itertools
 import math
-from numbers import Real
-from pathlib import Path
 import re
 import struct
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
 from contextlib import nullcontext
-
+from numbers import Real
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "aiter/ops/mla_sparse_prefill.py"
@@ -105,7 +105,7 @@ def load_functions(path, names, namespace):
         "exec",
         flags=__future__.annotations.compiler_flag,
     )
-    exec(code, namespace)
+    exec(code, namespace)  # noqa: S102
 
 
 class HostContractTests(unittest.TestCase):
@@ -133,8 +133,16 @@ class HostContractTests(unittest.TestCase):
             "Real": Real,
             "_E8M0": (DTYPES.uint8, DTYPES.fp8_e8m0),
             "_OPUS_V41_KERNELS": {
-                DTYPES.fp8: ((object(), object()), "v41_a8w8", (DTYPES.uint8, DTYPES.fp8_e8m0)),
-                DTYPES.fp4x2: ((object(), None), "v41_a8w4", (DTYPES.uint8, DTYPES.fp8)),
+                DTYPES.fp8: (
+                    (object(), object()),
+                    "v41_a8w8",
+                    (DTYPES.uint8, DTYPES.fp8_e8m0),
+                ),
+                DTYPES.fp4x2: (
+                    (object(), None),
+                    "v41_a8w4",
+                    (DTYPES.uint8, DTYPES.fp8),
+                ),
             },
             "_v41_runtime_arch": Mock(return_value="gfx1250"),
             "get_gfx_runtime": Mock(return_value="gfx1250"),
@@ -150,17 +158,24 @@ class HostContractTests(unittest.TestCase):
         load_functions(
             BACKEND,
             (
-                "_check_tensor", "_check_disjoint", "_check_h16_inputs",
-                "_check_v41_h16_splits", "_asm_sparse_prefill_v41_h16",
+                "_check_tensor",
+                "_check_disjoint",
+                "_check_h16_inputs",
+                "_check_v41_h16_splits",
+                "_asm_sparse_prefill_v41_h16",
             ),
             self.ns,
         )
         load_functions(
             PUBLIC,
             (
-                "_check_backend", "_v41_asm_eligible", "_v41_opus_eligible",
-                "get_mla_sparse_prefill_v41_backend", "_v41_tensor_layout",
-                "mla_sparse_prefill_v41", "try_mla_v41_h16_inv_rope",
+                "_check_backend",
+                "_v41_asm_eligible",
+                "_v41_opus_eligible",
+                "get_mla_sparse_prefill_v41_backend",
+                "_v41_tensor_layout",
+                "mla_sparse_prefill_v41",
+                "try_mla_v41_h16_inv_rope",
             ),
             self.ns,
         )
@@ -176,7 +191,9 @@ class HostContractTests(unittest.TestCase):
             __aiter_plugin_op__=operation
         )
         self.ns["_plugin"] = SimpleNamespace(
-            _config=Mock(return_value=SimpleNamespace(enabled=False, kill_switch=False)),
+            _config=Mock(
+                return_value=SimpleNamespace(enabled=False, kill_switch=False)
+            ),
             _routed_ops={operation.name: SimpleNamespace(canonicalize=None)},
             _dispatch=lambda op, canonicalize, native, args, kw: native(*args, **kw),
         )
@@ -209,11 +226,21 @@ class HostContractTests(unittest.TestCase):
 
     def test_query_counts_and_heads(self):
         for h, n, expected in [
-            (16, 0, "asm"), (16, 1, "asm"), (16, 96, "asm"),
-            (16, 255, "asm"), (16, 256, "asm"), (16, 257, "asm"),
-            (16, 513, "asm"), (16, 65537, "asm"), (16, 2**31 - 1, "asm"),
-            (16, 2**31, None), (64, 0, None), (64, 65536, None),
-            (64, 65537, None), (32, 96, None), (128, 96, None),
+            (16, 0, "asm"),
+            (16, 1, "asm"),
+            (16, 96, "asm"),
+            (16, 255, "asm"),
+            (16, 256, "asm"),
+            (16, 257, "asm"),
+            (16, 513, "asm"),
+            (16, 65537, "asm"),
+            (16, 2**31 - 1, "asm"),
+            (16, 2**31, None),
+            (64, 0, None),
+            (64, 65536, None),
+            (64, 65537, None),
+            (32, 96, None),
+            (128, 96, None),
         ]:
             with self.subTest(h=h, n=n):
                 self.assertEqual(self.query(n, h), expected)
@@ -222,12 +249,16 @@ class HostContractTests(unittest.TestCase):
         for splits in (None, 1, 2, 16, 0, -1, True, False, 1.0, "1"):
             accepted = splits is None or type(splits) is int and splits == 1
             with self.subTest(splits=splits):
-                self.assertEqual(self.query(num_kv_splits=splits), "asm" if accepted else None)
+                self.assertEqual(
+                    self.query(num_kv_splits=splits), "asm" if accepted else None
+                )
                 for backend in (None, "asm"):
                     if accepted:
                         self.invoke(num_kv_splits=splits, backend=backend)
                     else:
-                        with self.assertRaisesRegex(ValueError, "H16 asm supports S1 only"):
+                        with self.assertRaisesRegex(
+                            ValueError, "H16 asm supports S1 only"
+                        ):
                             self.invoke(num_kv_splits=splits, backend=backend)
         self.ns["_opus_sparse_prefill_v41"].assert_not_called()
         self.ns["_asm_sparse_prefill_v41"].assert_not_called()
@@ -262,7 +293,14 @@ class HostContractTests(unittest.TestCase):
 
     def test_dtype_rules_for_both_head_counts(self):
         eligible = self.ns["_v41_asm_eligible"]
-        base = [DTYPES.fp8, DTYPES.uint8, DTYPES.uint8, DTYPES.uint8, DTYPES.fp8, DTYPES.uint8]
+        base = [
+            DTYPES.fp8,
+            DTYPES.uint8,
+            DTYPES.uint8,
+            DTYPES.uint8,
+            DTYPES.fp8,
+            DTYPES.uint8,
+        ]
         for h in (16, 64):
             base[0] = DTYPES.fp8 if h == 16 else DTYPES.bfloat16
             for index in range(6):
@@ -271,17 +309,24 @@ class HostContractTests(unittest.TestCase):
                 bad = base.copy()
                 bad[index] = DTYPES.float16
                 with self.subTest(h=h, field=index):
-                    self.assertFalse(eligible("gfx1250", (96, h, 512), bad, "contiguous", SCALE))
+                    self.assertFalse(
+                        eligible("gfx1250", (96, h, 512), bad, "contiguous", SCALE)
+                    )
             for qs, p, ps, ks in itertools.product(
                 (DTYPES.uint8, DTYPES.fp8_e8m0),
                 (DTYPES.uint8, DTYPES.fp4x2),
                 (DTYPES.uint8, DTYPES.fp8),
                 (DTYPES.uint8, DTYPES.fp8_e8m0),
             ):
-                self.assertTrue(eligible(
-                    "gfx1250", (96, h, 512),
-                    (base[0], qs, p, ps, DTYPES.fp8, ks), "contiguous", SCALE,
-                ))
+                self.assertTrue(
+                    eligible(
+                        "gfx1250",
+                        (96, h, 512),
+                        (base[0], qs, p, ps, DTYPES.fp8, ks),
+                        "contiguous",
+                        SCALE,
+                    )
+                )
 
     def test_arch_layout_scale_and_gate(self):
         for gfx in (None, "gfx942", "gfx950"):
@@ -293,17 +338,28 @@ class HostContractTests(unittest.TestCase):
             self.assertIsNone(self.query(h=h, q_dtype=dtype, layout="row_strided"))
             self.assertIsNone(self.query(h=h, q_dtype=dtype, softmax_scale=0.04))
             fp32_scale = struct.unpack("<f", struct.pack("<f", SCALE))[0]
-            self.assertEqual(self.query(h=h, q_dtype=dtype, softmax_scale=fp32_scale), "asm")
+            self.assertEqual(
+                self.query(h=h, q_dtype=dtype, softmax_scale=fp32_scale), "asm"
+            )
             self.ns["is_gfx1250_asm_supported"].return_value = False
             self.assertIsNone(self.query(h=h, q_dtype=dtype))
             self.ns["is_gfx1250_asm_supported"].return_value = True
         for scale in (math.nan, math.inf, 1e100):
             with self.assertRaisesRegex(ValueError, "finite FP32"):
                 self.query(softmax_scale=scale)
-        spec = (DTYPES.fp8, DTYPES.uint8, DTYPES.uint8, DTYPES.uint8, DTYPES.fp8, DTYPES.uint8)
-        self.assertFalse(self.ns["_v41_asm_eligible"](
-            "gfx1250", (96, 16, 256), spec, "contiguous", SCALE
-        ))
+        spec = (
+            DTYPES.fp8,
+            DTYPES.uint8,
+            DTYPES.uint8,
+            DTYPES.uint8,
+            DTYPES.fp8,
+            DTYPES.uint8,
+        )
+        self.assertFalse(
+            self.ns["_v41_asm_eligible"](
+                "gfx1250", (96, 16, 256), spec, "contiguous", SCALE
+            )
+        )
 
     def test_capability_does_not_allocate_or_launch(self):
         self.assertEqual(self.query(), "asm")
@@ -392,7 +448,6 @@ class HostContractTests(unittest.TestCase):
         self.assertEqual(self.invoke(num_kv_splits=4), "provider")
         self.ns["_v41_runtime_arch"].assert_not_called()
 
-
     def test_buffered_call_bypasses_provider(self):
         self.ns["_plugin"]._dispatch = Mock(side_effect=AssertionError)
         out = Tensor((96, 16, 512), DTYPES.bfloat16)
@@ -400,13 +455,13 @@ class HostContractTests(unittest.TestCase):
         self.ns["_plugin"]._dispatch.assert_not_called()
 
     def inverse_args(self, n=6):
-        return dict(
-            positions=Tensor((n,), DTYPES.int64),
-            cos_cache=Tensor((128, 32), DTYPES.bfloat16),
-            sin_cache=Tensor((128, 32), DTYPES.bfloat16),
-            x_fp8=Tensor((n, 2, 4096), DTYPES.fp8),
-            x_scale=Tensor((n, 2, 128), DTYPES.fp8_e8m0),
-        )
+        return {
+            "positions": Tensor((n,), DTYPES.int64),
+            "cos_cache": Tensor((128, 32), DTYPES.bfloat16),
+            "sin_cache": Tensor((128, 32), DTYPES.bfloat16),
+            "x_fp8": Tensor((n, 2, 4096), DTYPES.fp8),
+            "x_scale": Tensor((n, 2, 128), DTYPES.fp8_e8m0),
+        }
 
     def test_inverse_launch_and_empty(self):
         run = self.ns["try_mla_v41_h16_inv_rope"]
@@ -416,8 +471,13 @@ class HostContractTests(unittest.TestCase):
             self.assertTrue(run(*args, SCALE, **kw, num_kv_splits=1))
             if n:
                 self.fused.assert_called_once_with(
-                    *args, kw["x_fp8"], kw["x_scale"], kw["positions"],
-                    kw["cos_cache"], kw["sin_cache"], SCALE,
+                    *args,
+                    kw["x_fp8"],
+                    kw["x_scale"],
+                    kw["positions"],
+                    kw["cos_cache"],
+                    kw["sin_cache"],
+                    SCALE,
                 )
             else:
                 self.fused.assert_not_called()
@@ -428,7 +488,8 @@ class HostContractTests(unittest.TestCase):
         run = self.ns["try_mla_v41_h16_inv_rope"]
         args, kw = self.args(6), self.inverse_args()
         for change in (
-            {"num_kv_splits": True}, {"num_kv_splits": 2},
+            {"num_kv_splits": True},
+            {"num_kv_splits": 2},
             {"positions": Tensor((6,), DTYPES.int32)},
             {"positions": Tensor((6,), DTYPES.int64, contiguous=False)},
             {"positions": Tensor((6,), DTYPES.int64, pointer=4100)},
@@ -438,7 +499,11 @@ class HostContractTests(unittest.TestCase):
             {"sin_cache": Tensor((128, 32), DTYPES.float32)},
             {"sin_cache": Tensor((127, 32), DTYPES.bfloat16)},
             {"x_fp8": Tensor((6, 2, 4096), DTYPES.fp8, pointer=args[0].data_ptr())},
-            {"x_scale": Tensor((6, 2, 128), DTYPES.fp8_e8m0, pointer=kw["x_fp8"].data_ptr()+4)},
+            {
+                "x_scale": Tensor(
+                    (6, 2, 128), DTYPES.fp8_e8m0, pointer=kw["x_fp8"].data_ptr() + 4
+                )
+            },
         ):
             with self.subTest(change=change):
                 self.assertFalse(run(*args, SCALE, **{**kw, **change}))
@@ -463,9 +528,11 @@ class HostContractTests(unittest.TestCase):
         standalone._eager_body = Mock()
         self.fused._eager_body = Mock()
         self.invoke()
-        self.assertTrue(self.ns["try_mla_v41_h16_inv_rope"](
-            *self.args(6), SCALE, **self.inverse_args()
-        ))
+        self.assertTrue(
+            self.ns["try_mla_v41_h16_inv_rope"](
+                *self.args(6), SCALE, **self.inverse_args()
+            )
+        )
         for entry in (standalone, self.fused):
             entry._eager_body.assert_called_once()
             entry.assert_not_called()
@@ -489,43 +556,69 @@ class AbiTests(unittest.TestCase):
         self.asm = ASM.read_text()
         body = re.search(
             r"struct __attribute__\(\(packed\)\) MlaV41H16Args\s*\{(.*?)\};",
-            self.cpp, re.S,
+            self.cpp,
+            re.DOTALL,
         )[1]
-        types = {"const void*": ctypes.c_uint64, "void*": ctypes.c_uint64,
-                 "float": ctypes.c_float, "uint32_t": ctypes.c_uint32}
+        types = {
+            "const void*": ctypes.c_uint64,
+            "void*": ctypes.c_uint64,
+            "float": ctypes.c_float,
+            "uint32_t": ctypes.c_uint32,
+        }
         fields = []
         for line in body.strip().splitlines():
-            match = re.fullmatch(r"\s*(const void\*|void\*|float|uint32_t)\s+(\w+);", line)
+            match = re.fullmatch(
+                r"\s*(const void\*|void\*|float|uint32_t)\s+(\w+);", line
+            )
             self.assertIsNotNone(match, line)
             fields.append((match[2], types[match[1]]))
-        self.args_type = type("H16Args", (ctypes.LittleEndianStructure,), {
-            "_pack_": 1, "_fields_": fields,
-        })
+        self.args_type = type(
+            "H16Args",
+            (ctypes.LittleEndianStructure,),
+            {
+                "_pack_": 1,
+                "_fields_": fields,
+            },
+        )
 
     def test_cpp_layout_matches_assembly_metadata_and_assertions(self):
         self.assertEqual(ctypes.sizeof(self.args_type), 128)
-        metadata = re.findall(r"\.name: (\w+), \.size: (\d+), \.offset: (\d+)", self.asm)
+        metadata = re.findall(
+            r"\.name: (\w+), \.size: (\d+), \.offset: (\d+)", self.asm
+        )
         aliases = {"q_nope": "q", "unified_kv_nope": "unified_kv", "kv_nope": "kv"}
         self.assertEqual(len(metadata), 18)
-        for (name, size, offset), (field, ctype) in zip(metadata, self.args_type._fields_):
+        for (name, size, offset), (field, ctype) in zip(
+            metadata, self.args_type._fields_
+        ):
             self.assertEqual(field, aliases.get(name, name))
             self.assertEqual(ctypes.sizeof(ctype), int(size))
             self.assertEqual(getattr(self.args_type, field).offset, int(offset))
             self.assertIn(f"CHECK_H16_OFFSET({field}, {offset});", self.cpp)
-        self.assertIn('static_assert(sizeof(MlaV41H16Args) == 128', self.cpp)
+        self.assertIn("static_assert(sizeof(MlaV41H16Args) == 128", self.cpp)
 
     def test_pointer_order_s1_constants_and_raw_packing(self):
         names = [field for field, _ in self.args_type._fields_[:12]]
-        init = re.search(r"MlaV41H16Args args\{(.*?)\};", self.cpp, re.S)[1]
+        init = re.search(r"MlaV41H16Args args\{(.*?)\};", self.cpp, re.DOTALL)[1]
         expressions = [part.strip() for part in init.split(",")]
-        self.assertEqual(expressions, [
-            *(f"{name}->data_ptr()" for name in names),
-            "softmax_scale", "1", "nullptr", "nullptr", "static_cast<uint32_t>(n)", "256",
-        ])
+        self.assertEqual(
+            expressions,
+            [
+                *(f"{name}->data_ptr()" for name in names),
+                "softmax_scale",
+                "1",
+                "nullptr",
+                "nullptr",
+                "static_cast<uint32_t>(n)",
+                "256",
+            ],
+        )
         pointers = [0x100000000 + i * 0x100 for i in range(12)]
         for n in (0, 96, 257, 2**31 - 1):
             packed = bytes(self.args_type(*pointers, SCALE, 1, 0, 0, n, 256))
-            self.assertEqual(packed, struct.pack("<12QfI2Q2I", *pointers, SCALE, 1, 0, 0, n, 256))
+            self.assertEqual(
+                packed, struct.pack("<12QfI2Q2I", *pointers, SCALE, 1, 0, 0, n, 256)
+            )
 
     def test_ctypes_signature_matches_cpp_entry(self):
         tree = ast.parse(BACKEND.read_text())
@@ -548,18 +641,24 @@ class AbiTests(unittest.TestCase):
         self.assertIn(".amdhsa_group_segment_fixed_size 327680", self.asm)
         self.assertIn(".amdhsa_kernarg_size 128", self.asm)
         self.assertIn("SP3_MD5(excl_stamp)=ae67f526c44a8e5978d2f081793edf9a", self.asm)
-        self.assertEqual(hashlib.sha256(ASM.read_bytes()).hexdigest(),
-                         "03b46abcd40877089233f0dff2c3e9acc5c7c9cbdf8deeda7fa3d42b42051f94")
+        self.assertEqual(
+            hashlib.sha256(ASM.read_bytes()).hexdigest(),
+            "03b46abcd40877089233f0dff2c3e9acc5c7c9cbdf8deeda7fa3d42b42051f94",
+        )
 
     def test_bounded_inverse_abi_and_assets(self):
         symbol = "mla_v41_qh16_ps_grid256x_fused_inv_rope_bounded_v2"
         asm = ASM.with_name(symbol + ".s")
         co = asm.with_suffix(".co").read_bytes()
         self.assertIn(symbol.encode() + b"\0", co)
-        self.assertEqual(hashlib.sha256(co).hexdigest(),
-                         "191d1df7371947bbda12598f7fc6d4f17762c0d5c6b09b51e9decf83c0767c9a")
-        self.assertEqual(hashlib.sha256(asm.read_bytes()).hexdigest(),
-                         "975c288dcbdafa264d5bcf15b1f09e342ba4ddd63c6aece7838ec68bdc28d933")
+        self.assertEqual(
+            hashlib.sha256(co).hexdigest(),
+            "191d1df7371947bbda12598f7fc6d4f17762c0d5c6b09b51e9decf83c0767c9a",
+        )
+        self.assertEqual(
+            hashlib.sha256(asm.read_bytes()).hexdigest(),
+            "975c288dcbdafa264d5bcf15b1f09e342ba4ddd63c6aece7838ec68bdc28d933",
+        )
         self.assertIn(f'"mla_v41/{symbol}.co"', self.cpp)
         self.assertIn("sizeof(MlaV41H16FusedInvRopeArgs) == 160", self.cpp)
         self.assertIn("unsigned char prefix[104]", self.cpp)
@@ -570,14 +669,24 @@ class AbiTests(unittest.TestCase):
         self.assertEqual(metadata[:14], re.findall(pattern, self.asm)[:14])
         self.assertEqual(len(metadata), 22)
         for field, size, offset in metadata[14:]:
-            self.assertIn(f"offsetof(MlaV41H16FusedInvRopeArgs, {field}) == {offset}", self.cpp)
-            self.assertEqual(size, "4" if field in ("query_count", "persistent_groups") else "8")
+            self.assertIn(
+                f"offsetof(MlaV41H16FusedInvRopeArgs, {field}) == {offset}", self.cpp
+            )
+            self.assertEqual(
+                size, "4" if field in ("query_count", "persistent_groups") else "8"
+            )
         name = "asm_mla_sparse_prefill_v41_h16_fused_inv_rope_fwd"
         entry = self.cpp.split(f"AITER_CTYPES_DEFINE_ENTRYPOINT_VOID({name},", 1)[1]
         signature = entry.split("hipStream_t stream)", 1)[0]
-        fn = next(n for n in ast.parse(BACKEND.read_text()).body if getattr(n, "name", None) == name)
-        self.assertEqual(re.findall(r"(?:aiter_tensor_t\*|float)\s+(\w+)", signature),
-                         [arg.arg for arg in fn.args.args])
+        fn = next(
+            n
+            for n in ast.parse(BACKEND.read_text()).body
+            if getattr(n, "name", None) == name
+        )
+        self.assertEqual(
+            re.findall(r"(?:aiter_tensor_t\*|float)\s+(\w+)", signature),
+            [arg.arg for arg in fn.args.args],
+        )
 
     def test_code_object_identity(self):
         code_object = ASM.with_suffix(".co")
@@ -592,18 +701,27 @@ class AbiTests(unittest.TestCase):
         self.assertEqual(data[:6], b"\x7fELF\x02\x01")
         offset = struct.unpack_from("<Q", data, 40)[0]
         size, count, names_index = struct.unpack_from("<HHH", data, 58)
-        sections = [struct.unpack_from("<IIQQQQIIQQ", data, offset + n * size)
-                    for n in range(count)]
+        sections = [
+            struct.unpack_from("<IIQQQQIIQQ", data, offset + n * size)
+            for n in range(count)
+        ]
         names = sections[names_index]
-        strings = data[names[4]:names[4] + names[5]]
-        text = next(s for s in sections if strings[s[0]:].split(b"\0", 1)[0] == b".text")
-        words = re.findall(r"^\s*\.long (0x[0-9a-f]+)\s*$",
-                           self.asm.split(".section  .rodata", 1)[0], re.M)
+        strings = data[names[4] : names[4] + names[5]]
+        text = next(
+            s for s in sections if strings[s[0] :].split(b"\0", 1)[0] == b".text"
+        )
+        words = re.findall(
+            r"^\s*\.long (0x[0-9a-f]+)\s*$",
+            self.asm.split(".section  .rodata", 1)[0],
+            re.MULTILINE,
+        )
         payload = b"".join(struct.pack("<I", int(w, 16)) for w in words)
         self.assertEqual(len(payload), 32768)
-        self.assertEqual(data[text[4]:text[4] + text[5]], payload)
-        self.assertEqual(hashlib.sha256(payload).hexdigest(),
-                         "2cc43b22bcea9b42695c08cfa8a3312aedd74fa28899252ddf73fd0ec8f1a639")
+        self.assertEqual(data[text[4] : text[4] + text[5]], payload)
+        self.assertEqual(
+            hashlib.sha256(payload).hexdigest(),
+            "2cc43b22bcea9b42695c08cfa8a3312aedd74fa28899252ddf73fd0ec8f1a639",
+        )
 
 
 if __name__ == "__main__":

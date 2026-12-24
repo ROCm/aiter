@@ -76,7 +76,9 @@ class PrefillIODTests(unittest.TestCase):
         ]
         try:
             for s in range(8):
-                buf, reason = pf._bind_stream_scratch(fake_dev, 2000 + s, capturing=True)
+                buf, reason = pf._bind_stream_scratch(
+                    fake_dev, 2000 + s, capturing=True
+                )
                 self.assertIsNotNone(buf)
                 self.assertEqual(reason, "")
             buf9, reason9 = pf._bind_stream_scratch(fake_dev, 2008, capturing=True)
@@ -121,7 +123,9 @@ class PrefillIODTests(unittest.TestCase):
     def test_stats_file_atomic_dump_and_invalidate(self):
         with tempfile.TemporaryDirectory() as td:
             sp = os.path.join(td, "pf_stats.json")
-            with patch.dict(os.environ, AITER_PREFILL_IOD="1", AITER_PREFILL_IOD_STATS_FILE=sp):
+            with patch.dict(
+                os.environ, AITER_PREFILL_IOD="1", AITER_PREFILL_IOD_STATS_FILE=sp
+            ):
                 pf.seal_prefill_iod(True, index=0)
                 self.assertTrue(pf.is_sealed())
                 self.assertTrue(os.path.isfile(sp))
@@ -133,10 +137,14 @@ class PrefillIODTests(unittest.TestCase):
                 self.assertFalse(pf.is_sealed())
 
     def test_invalidate_rejects_stream_capture_and_live_sealed_state(self):
-        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            with self.assertRaises(RuntimeError):
-                pf.invalidate()
-        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            self.assertRaises(RuntimeError),
+        ):
+            pf.invalidate()
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
             pf._SCRATCH[(99, 1234)] = torch.empty(16, dtype=torch.uint8)
             try:
                 pf.seal_prefill_iod(True, index=99)

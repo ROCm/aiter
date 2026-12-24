@@ -2309,18 +2309,19 @@ class CustomAllreduce:
 
     def _init_dp_logits_peer_exchange(self, world_size: int) -> None:
         """Set up and precompile the pure-FlyDSL DP logits peer-exchange inbox
-        when ``ATOM_DP_LOGITS_PEER_EXCHANGE=1`` and ``ATOM_DP_LM_HEAD_MODE=allgather``."""
+        when ``ATOM_DP_LOGITS_PEER_EXCHANGE=1`` and ``ATOM_DP_LM_HEAD_MODE=allgather``.
+        """
         if self.disabled or not self._is_gfx1250:
             return
-        peer_ex_env = os.environ.get("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").strip().lower()
+        peer_ex_env = (
+            os.environ.get("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").strip().lower()
+        )
         if peer_ex_env not in ("1", "true"):
             return
         _COARSE_GRAIN = 2 * 1024 * 1024
         try:
             raw_bytes = int(
-                os.environ.get(
-                    "AITER_DP_LOGITS_EXCHANGE_BYTES", str(208 * 1024 * 1024)
-                )
+                os.environ.get("AITER_DP_LOGITS_EXCHANGE_BYTES", str(208 * 1024 * 1024))
                 or str(208 * 1024 * 1024)
             )
             max_iters = max(
@@ -2421,7 +2422,9 @@ class CustomAllreduce:
             deadline = time.monotonic() + 30.0
             while not done_ev.query():
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("DP logits peer exchange init handshake timed out")
+                    raise TimeoutError(
+                        "DP logits peer exchange init handshake timed out"
+                    )
                 time.sleep(0.005)
             ok = bool(ok) and is_dp_logits_peer_exchange_compiled(world_size)
         except Exception:  # noqa: BLE001
@@ -3109,7 +3112,9 @@ class CustomAllreduce:
 
     def _lamport_1shot_cap_bytes(self) -> int:
         return min(
-            _LAMPORT_AR_1SHOT_MAX_BYTES.get(self.world_size, self._lamport_ar_max_bytes),
+            _LAMPORT_AR_1SHOT_MAX_BYTES.get(
+                self.world_size, self._lamport_ar_max_bytes
+            ),
             self._lamport_ar_max_bytes,
         )
 
@@ -3134,13 +3139,14 @@ class CustomAllreduce:
             or not (0 < nbytes <= cap)
         ):
             return False
-        if other is not None and (
-            other.dtype != moe_slots.dtype
-            or other.shape != (tokens, hidden)
-            or not other.is_contiguous()
-        ):
-            return False
-        return True
+        return not (
+            other is not None
+            and (
+                other.dtype != moe_slots.dtype
+                or other.shape != (tokens, hidden)
+                or not other.is_contiguous()
+            )
+        )
 
     def lamport_ar_moe_sum_add(
         self, moe_slots: torch.Tensor, other: torch.Tensor | None = None
@@ -3192,13 +3198,14 @@ class CustomAllreduce:
             or not (0 < nbytes <= cap)
         ):
             return False
-        if other is not None and (
-            other.dtype != grouped_out.dtype
-            or other.shape != (tokens, hidden)
-            or not other.is_contiguous()
-        ):
-            return False
-        return True
+        return not (
+            other is not None
+            and (
+                other.dtype != grouped_out.dtype
+                or other.shape != (tokens, hidden)
+                or not other.is_contiguous()
+            )
+        )
 
     def lamport_ar_gather_reduce_add(
         self,
@@ -5023,7 +5030,7 @@ class CustomAllreduce:
         if getattr(self, "_vmm_named_inboxes", None):
             try:
                 torch.cuda.synchronize(self.device)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110
                 pass
         self._dp_peer_ex_ptrs = None
         self._dp_peer_ex_inbox_u8 = None

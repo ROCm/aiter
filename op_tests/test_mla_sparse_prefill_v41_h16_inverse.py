@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """H16 S1 fused inverse RoPE: byte oracles and mutable graph inputs."""
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from op_tests.test_mla_sparse_prefill_v41_h16 import (  # noqa: E402  # isort: skip
+from op_tests.test_mla_sparse_prefill_v41_h16 import (  # isort: skip
     SCALE,
     _case,
     mla_sparse_prefill_v41,
@@ -133,9 +134,9 @@ def test_mutating_csr_replay():
     def snapshot(step):
         data = {"positions": rows + 97 * step}
         for source, capacity, shift in (("prefix", 512, 1), ("extend", 128, 3)):
-            lengths = torch.tensor(
-                [0, 1, 63, 64, 65, capacity, 17, 2], device="cuda"
-            )[(rows + shift * step) % 8]
+            lengths = torch.tensor([0, 1, 63, 64, 65, capacity, 17, 2], device="cuda")[
+                (rows + shift * step) % 8
+            ]
             ptr = torch.zeros(n + 1, dtype=torch.int32, device="cuda")
             torch.cumsum(lengths, 0, dtype=ptr.dtype, out=ptr[1:])
             ids = torch.arange(n * capacity, dtype=ptr.dtype, device="cuda")
@@ -148,7 +149,7 @@ def test_mutating_csr_replay():
     snapshots = [snapshot(i) for i in range(9)]
     staging = {key: value.clone() for key, value in snapshots[0].items()}
     addresses = {key: case[key].data_ptr() for key in staging}
-    for before, after in zip(snapshots, snapshots[1:]):
+    for before, after in itertools.pairwise(snapshots):
         for key in staging:
             assert not torch.equal(before[key], after[key]), key
 
@@ -202,7 +203,9 @@ def test_mutating_csr_replay():
             x, scale = reference(**{**case, **fresh})
             expected = project(x, scale)
             for key, addr in addresses.items():
-                assert case[key].data_ptr() == addr and torch.equal(case[key], fresh[key])
+                assert case[key].data_ptr() == addr and torch.equal(
+                    case[key], fresh[key]
+                )
             compare(case["x_fp8"], x)
             compare(case["x_scale"], scale)
             compare(wo_b, expected)

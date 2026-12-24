@@ -5,9 +5,9 @@
 
 import math
 
-from flydsl._mlir.dialects import llvm
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T
@@ -31,6 +31,8 @@ from aiter.ops.flydsl.kernels.kernels_common import format_kernel_name
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
     _to_raw as _raw_f32,
 )
 
@@ -484,7 +486,9 @@ def launch_gemm_a8w8_iod4(
                     blkSB = fx.zipped_divide(coordSB, SB_TDM_TILE)[None, (0, None)]
                 else:
                     sb_off0 = (blk_n64 // 32 + bz64 * (fx.Int64(i32_n) // 32)) * sb_row
-                    gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], i32_k // 32), (sb_row, 1))
+                    gSB = _gv(
+                        arg_scale_b, sb_off0, (SB_SHAPE[0], i32_k // 32), (sb_row, 1)
+                    )
                     atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
             else:
                 sb_off0 = blk_n64 // 128 * (k64 // 128)
