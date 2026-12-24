@@ -146,6 +146,16 @@ FEATURES = (
         "port",
     ),
     (
+        "SiLU",
+        lambda p: p.activation.kind == "silu",
+        {"a16w4"},
+        (
+            "path a16w4 takes Swiglu, SiTUv2 and Relu2 only; legacy runs SiLU on CK, "
+            "CK-Tile or, on gfx950, the FlyDSL a16w4 kernels"
+        ),
+        "port",
+    ),
+    (
         "int8 with doweight_stage1",
         _int8_doweight,
         {"a8w8_pt", "a8w8_ptok"},
