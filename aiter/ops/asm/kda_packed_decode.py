@@ -12,6 +12,7 @@ from aiter.ops.asm.asm_utils import (
     device_guard,
     get_function,
     launch_co,
+    register_asm_custom_op,
 )
 
 _CO = os.path.join(AITER_ASM_DIR, "gfx942", "kda_packed_decode", "kda_packed_decode.co")
@@ -56,6 +57,24 @@ def kda_packed_decode(
     out: torch.Tensor,
 ) -> torch.Tensor:
     """One KDA decode step with bf16 states on gfx942: conv1d, recurrence, gated norm."""
+    if torch.compiler.is_dynamo_compiling():
+        _compiled_decode(
+            mixed_qkv,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            initial_state,
+            ssm_state_indices,
+            conv_state,
+            conv_weight,
+            out_gate,
+            norm_weight,
+            norm_eps,
+            out,
+        )
+        return out
     n, h = g.shape[:2]
     dim = h * _D
     bf16 = (mixed_qkv, g, beta, initial_state, conv_state, out_gate, out)
@@ -128,3 +147,44 @@ def kda_packed_decode(
             stream=current_raw_stream(dev),
         )
     return out
+
+
+def _decode(
+    mixed_qkv: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float | None,
+    initial_state: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    out_gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    out: torch.Tensor,
+) -> None:
+    kda_packed_decode(
+        mixed_qkv,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        lower_bound,
+        initial_state,
+        ssm_state_indices,
+        conv_state,
+        conv_weight,
+        out_gate,
+        norm_weight,
+        norm_eps,
+        out,
+    )
+
+
+_compiled_decode = register_asm_custom_op(
+    "kda_packed_decode",
+    _decode,
+    mutates_args=["initial_state", "conv_state", "out"],
+)

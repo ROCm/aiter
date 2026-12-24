@@ -68,7 +68,10 @@ def reference(a):
     return out, conv_state, state
 
 
-@pytest.mark.skipif(get_gfx_runtime() != "gfx942", reason="gfx942 kernel")
+needs_gfx942 = pytest.mark.skipif(get_gfx_runtime() != "gfx942", reason="gfx942 kernel")
+
+
+@needs_gfx942
 @pytest.mark.parametrize(
     "n, h, norm_dtype", [(0, 12, BF16), (1, 12, torch.float32), (7, 24, BF16)]
 )
@@ -80,3 +83,21 @@ def test_kda_packed_decode(n, h, norm_dtype):
     assert torch.equal(args["conv_state"], ref_conv_state)
     torch.testing.assert_close(args["initial_state"], ref_state, atol=0.01, rtol=0.02)
     torch.testing.assert_close(out, ref_out, atol=0.05, rtol=0.02)
+
+
+@needs_gfx942
+def test_compiles():
+    def step(**a):
+        def read():
+            return [a[x] * 2 for x in ("initial_state", "conv_state", "out")]
+
+        before = read()
+        kda_packed_decode(**a)
+        return before + read()
+
+    args = make_inputs(4, 12, BF16, "cuda")
+    args["out"].zero_()
+    copy = {k: v.clone() if torch.is_tensor(v) else v for k, v in args.items()}
+    compiled = torch.compile(step, fullgraph=True)
+    for got, want in zip(compiled(**copy), step(**args), strict=True):
+        assert torch.equal(got, want)
