@@ -23,17 +23,26 @@ A KV head has 64 (query row, query head) rows in 4 row tiles of 16. A workgroup 
 `row_tiles` of them, so different workgroups write different output rows. With KV
 splits, several workgroups share the window; the last one to finish merges the partial
 sums, in the same launch. The `large` kernel does not split the window. It steps by whole
-pages, and does not read the rows of the first and the last page outside the window. `_CONFIGS` in `aiter/ops/paged_block_attention.py` holds the selection.
+pages, and does not read the rows of the first and the last page outside the window.
+For batches not divisible by 8, it pairs the two readers of each KV head 8 workgroups
+apart for XCD-local reuse. An incomplete group at the end needs no padding or extra
+launch. `_CONFIGS` in `aiter/ops/paged_block_attention.py` holds the selection.
 
 ## Launch and ABI
 
+Use the matching Python wrapper and rebuild `module_paged_block_attention_asm` when
+updating the code objects. The old split-counter buffer is too small for this layout.
+
 - Grid `(batch, 8 / row_tiles, splits)`, block `(128, 1, 1)`: four wave32.
 - 120 bytes of arguments, all preloaded: `KernelArgs` in
-  `csrc/py_itfs_cu/asm_paged_block_attention.cu`.
+  `csrc/py_itfs_cu/asm_paged_block_attention.cu`. At byte 64, split kernels take the
+  partials pointer and the unsplit kernel takes the batch size as a `uint64_t`.
 - 278528 bytes of LDS, 1024 VGPRs: one workgroup fills a WGP.
 - KV splits only: FP32 partial sums, `640 * splits` words for each of the `batch * 32`
-  waves, without initialization; and one int32 counter a wave, 0 before a launch. A
-  launch leaves the counters at 0. Launches that overlap need different counters.
+  waves, without initialization; and one int32 counter every 32 words (128 bytes)
+  to avoid contention between unrelated atomics. Allocate `batch * 32 * 32` int32
+  words or more, initially zero. A launch leaves the counters at 0. Launches that
+  overlap need different counters.
 - The kernels prefetch up to 8 KB of a `block_tables` row, bounded by the row stride.
   That range must be mapped.
 

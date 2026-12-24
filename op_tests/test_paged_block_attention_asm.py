@@ -99,8 +99,8 @@ def _check(inputs):
     )
 
 
-# Both sides of every batch limit in _CONFIGS.
-@pytest.mark.parametrize("batch", [1, 2, 3, 8, 9, 16, 17, 64])
+# Both sides of each dispatch limit and all four tails of the unsplit WG permutation.
+@pytest.mark.parametrize("batch", [1, 2, 3, 8, 9, 16, 17, 18, 19, 20, 64, 65])
 def test_matches_reference(batch):
     torch.manual_seed(batch)
     if batch < 8:
@@ -186,6 +186,16 @@ def test_graph_replay_reads_new_lengths():
         torch.testing.assert_close(
             out.float(), _reference(**inputs), atol=0.012, rtol=0.012
         )
+
+
+def test_rejects_unpadded_split_counters(monkeypatch):
+    inputs = _inputs([2049])
+    counters = impl._get_counters(inputs["q"].device)
+    monkeypatch.setattr(
+        impl, "_get_counters", lambda device: counters[: impl._WAVES_PER_REQUEST]
+    )
+    with pytest.raises(RuntimeError, match="counters is too small"):
+        aiter.paged_block_attention_asm(**inputs)
 
 
 @pytest.fixture

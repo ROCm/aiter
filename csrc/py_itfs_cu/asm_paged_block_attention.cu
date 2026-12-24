@@ -26,7 +26,8 @@ constexpr int64_t ROW_TILES  = 4; // of 16 (query row, query head) rows, per KV 
 constexpr int64_t WAVES      = 4;
 constexpr int64_t WAVE_SIZE  = 32;
 // Partial sums of a wave: 4 x 16 bytes of output, then (-ref, denom), per lane.
-constexpr int64_t PART_WORDS = 5 * 128;
+constexpr int64_t PART_WORDS     = 5 * 128;
+constexpr int64_t COUNTER_STRIDE = 32; // int32 words between wave counters
 
 // The kernels preload all of it: 30 dwords.
 struct __attribute__((packed)) KernelArgs
@@ -39,7 +40,11 @@ struct __attribute__((packed)) KernelArgs
     const void* prefix_lens;
     const void* block_tables;
     void* out;
-    void* partials;
+    union
+    {
+        void* partials;      // split KV
+        uint64_t batch_size; // unsplit: pair the readers of a KV head on one XCD
+    };
     void* counters;
     // Strides in bytes.
     uint32_t q_row;
@@ -54,6 +59,7 @@ struct __attribute__((packed)) KernelArgs
     uint32_t window_log2_splits;
 };
 static_assert(sizeof(KernelArgs) == 120, "the kernels preload 30 dwords");
+static_assert(offsetof(KernelArgs, batch_size) == 64, "batch_size offset");
 static_assert(offsetof(KernelArgs, q_row) == 80, "q_row offset");
 static_assert(offsetof(KernelArgs, scale) == 112, "scale offset");
 
@@ -185,7 +191,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         AITER_CHECK(partials->is_contiguous() &&
                         static_cast<int64_t>(partials->numel()) >= waves * splits * PART_WORDS,
                     "partials is too small");
-        AITER_CHECK(counters->is_contiguous() && static_cast<int64_t>(counters->numel()) >= waves,
+        AITER_CHECK(counters->is_contiguous() &&
+                        static_cast<int64_t>(counters->numel()) >= waves * COUNTER_STRIDE,
                     "counters is too small");
     }
 
@@ -194,6 +201,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         ++log2_splits;
 
     KernelArgs args{};
+    if(splits > 1)
+        args.partials = partials->data_ptr();
+    else
+        args.batch_size = static_cast<uint64_t>(batch);
     args.q                  = q->data_ptr();
     args.k                  = k->data_ptr();
     args.v                  = v->data_ptr();
@@ -202,7 +213,6 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.prefix_lens        = prefix_lens->data_ptr();
     args.block_tables       = block_tables->data_ptr();
     args.out                = out->data_ptr();
-    args.partials           = splits > 1 ? partials->data_ptr() : nullptr;
     args.counters           = splits > 1 ? counters->data_ptr() : nullptr;
     args.q_row              = stride_bytes(q, 0, 2, "q");
     args.q_head             = stride_bytes(q, 1, 2, "q");

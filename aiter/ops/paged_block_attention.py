@@ -19,6 +19,7 @@ _CONFIGS = ((2, 1, 8), (8, 1, 4), (16, 2, 4), (None, 2, 1))
 _MAX_SPLIT_BATCH = 16
 _WAVES_PER_REQUEST = 32  # 2 KV heads, 4 row tiles, 4 waves
 _PART_WORDS = 640  # FP32 partial sums of a wave
+_COUNTER_STRIDE = 32  # int32 words; separate unrelated atomics by 128 bytes
 
 
 @compile_ops(
@@ -53,7 +54,7 @@ def _split_counters(device: torch.device, stream_id: int, capturing: bool) -> Te
     ``capturing`` keeps the eager counters of a stream out of its captures.
     """
     del stream_id, capturing  # cache keys
-    size = _MAX_SPLIT_BATCH * _WAVES_PER_REQUEST
+    size = _MAX_SPLIT_BATCH * _WAVES_PER_REQUEST * _COUNTER_STRIDE
     with persistent_alloc(device):
         return torch.zeros(size, dtype=torch.int32, device=device)
 
