@@ -10,13 +10,13 @@ import torch
 
 from ..jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
-# Causal packed-GQA calls (group 4/8/16) launch one workgroup per KV head and
-# compact q-block slot, with no KV split. Below this many workgroups per CU the
-# Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower below it, mostly
-# 0.70-0.90x at or above it). Known residual: Hq/Hkv 8/1 at one 8k prefill
-# launches 513 workgroups (2.0 per CU on 256 CUs) and is about 1.15-1.2x Gluon;
-# no workgroup-count, imbalance or tile-count threshold separates it without
-# misrouting other cells.
+# Causal packed-GQA calls (the adapter's packed BN64 groups) launch one workgroup
+# per KV head and compact q-block slot before any KV split. Below this many
+# workgroups per CU the Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower
+# below it, mostly 0.70-0.90x at or above it). Known residual: Hq/Hkv 8/1 at one
+# 8k prefill launches 513 workgroups (2.0 per CU on 256 CUs) and is about
+# 1.15-1.2x Gluon; no workgroup-count, imbalance or tile-count threshold
+# separates it without misrouting other cells.
 _FLYDSL_MIN_WGS_PER_CU = 2
 
 
@@ -30,21 +30,16 @@ def _device_of(q) -> tuple[str, int]:
     return _device_info(torch.cuda.current_device() if index is None else index)
 
 
-def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
+def _flydsl_may_serve(q) -> bool:
     """Host-only pre-check for auto routing, before FlyDSL is imported.
 
     FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
-    Its gate also declines a causal batch that may hold decode rows.
+    A causal batch that may hold decode rows runs on FlyDSL too: the packed body
+    is correct on length-1 rows.
     """
     if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
-    if _device_of(q)[0] != "gfx950":
-        return False
-    if not causal or max_seqlen_q == 1:
-        return True
-    # One length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
-    num_seqs = seqused_k.shape[0]
-    return num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
+    return _device_of(q)[0] == "gfx950"
 
 
 def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
@@ -55,7 +50,14 @@ def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> b
     """
     if not causal or max_seqlen_q == 1:
         return True
+    if q.shape[2] == 256:
+        return True  # measured: FlyDSL beats Gluon 1.09-1.63x at every low-occupancy D256 point
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
+    # Measured 2026-12-14: forced FlyDSL runs 0.30-0.65x Triton time on every D128
+    # G3/G6 low-occupancy shape (geomean ~0.51, stable over 3 repeats), so only
+    # groups 4, 8 and 16 take the occupancy decline.
+    if num_kv_heads > 0 and q.shape[1] // num_kv_heads in (3, 6):
+        return True
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
     # None: not a packed-GQA call; the occupancy rule does not apply.
     return wgs is None or wgs >= _FLYDSL_MIN_WGS_PER_CU * _device_of(q)[1]
@@ -123,10 +125,12 @@ def unified_attention(
 
     ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal decode
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
-    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
-    fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
+    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills (head
+    dim other than 256) launching fewer than two FlyDSL workgroups per CU;
+    explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Returns ``out`` written in place; with
+    supports causal attention only. Split-KV bf16 calls allocate a transient
+    partial-result workspace per call. Returns ``out`` written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
 
     FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
@@ -217,11 +221,7 @@ def unified_attention(
     unified_attention_flydsl = None
     if (
         backend == "flydsl"
-        or (
-            backend is None
-            and not auto_decode_to_triton
-            and _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k)
-        )
+        or (backend is None and not auto_decode_to_triton and _flydsl_may_serve(q))
     ) and not flydsl_unsupported:
         # FlyDSL is absent in AITER_TRITON_ONLY and Windows installs, where this
         # op ran Triton; only an explicit backend="flydsl" may fail on it.
