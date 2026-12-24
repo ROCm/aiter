@@ -2061,6 +2061,7 @@ def _fused_moe_impl(
     fp8_sort_quant_cfg = None
     if (
         not fused_sort_quant
+        and not fused_sort_quant_fp8
         and not herd_topk
         and not metadata.output_aux
         and metadata.prequant
@@ -2418,6 +2419,9 @@ def _fused_moe_impl(
             routing_num_experts=global_E,
             prequantized_a1=prequantized_a1,
             prequantized_a1_scale=prequantized_a1_scale,
+            prequantized_a1_scale_transposed=(
+                fp8_sort_quant_cfg is not None and stage1_func is asm_stage1
+            ),
         )
         return _return_output(ret, output)
 
@@ -6424,6 +6428,7 @@ def fused_moe_2stages(
     routing_num_experts: int | None = None,
     prequantized_a1: torch.Tensor | None = None,
     prequantized_a1_scale: torch.Tensor | None = None,
+    prequantized_a1_scale_transposed: bool = False,
     deterministic: bool = False,
     # Final config from a caller that already looked it up.
     _metadata: MOEMetadata | None = None,
@@ -6558,16 +6563,16 @@ def fused_moe_2stages(
         ),
     )
     if prequantized_a1 is not None:
-        # per_1x128: fp8 with the scales laid out as stage 1 reads them: row-major for
-        # the CK stage 1, transposed for the asm one (moe_sort_quant_fp8 writes either).
+        # per_1x128: the CK stage 1 reads row-major scales, the asm one transposed ones.
         if quant_type not in (QuantType.per_1x32, QuantType.per_1x128) or (
             quant_type == QuantType.per_1x128
             and getattr(metadata.stage1, "func", metadata.stage1)
-            not in (ck_moe_stage1, asm_stage1)
+            is not (asm_stage1 if prequantized_a1_scale_transposed else ck_moe_stage1)
         ):
             raise ValueError(
                 "prequantized_a1 is only supported for QuantType.per_1x32 and for "
-                f"QuantType.per_1x128 with the CK or asm stage 1, got {quant_type} with "
+                "QuantType.per_1x128 with the CK stage 1 (row-major scales) or the asm "
+                f"stage 1 (transposed scales), got {quant_type} with "
                 f"{getattr(metadata.stage1, 'func', metadata.stage1)}"
             )
         if prequantized_a1_scale is None:
