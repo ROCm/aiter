@@ -113,17 +113,20 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
+    _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_per_slot,
     _flydsl_v2_stage2_wrapper,
+    _fp8_gate_up_unsupported,
     _get_flydsl_moe_kernels,
     _get_padding_for_flydsl,
     _is_flydsl_stage2,
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _opus_a8w4_stage1_layout_mismatch,
     _opus_stage1_inter_dim_pad,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
@@ -4300,6 +4303,43 @@ def _blockscale_fallback_name(ck_cfg):
     return f"the CK block-scale pair (block_m={ck_cfg['block_m']})"
 
 
+def _mxfp8_unsupported(
+    gate_mode, gate_up_interleave, is_shuffled, use_g1u1, doweight_stage1, dtype
+):
+    return ValueError(
+        "MXFP8 MoE (per_1x32, fp8 weights) runs only on FlyDSL, which needs "
+        f"gate_mode={GateMode.INTERLEAVE.value!r} with a gate/up-interleaved "
+        "preshuffled w1, gated (g1u1) weights, doweight_stage1=False and a "
+        f"bf16 or fp16 output; got gate_mode={gate_mode.value!r}, "
+        f"w1 gate_up_interleave={gate_up_interleave}, is_shuffled={is_shuffled}, "
+        f"use_g1u1={use_g1u1}, doweight_stage1={doweight_stage1}, dtype={dtype}"
+    )
+
+
+def _fp8_gate_up_error(
+    q_dtype_w,
+    gate_mode,
+    gate_up_interleave,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    dtype,
+):
+    if q_dtype_w == dtypes.fp8:
+        return _mxfp8_unsupported(
+            gate_mode, gate_up_interleave, is_shuffled, use_g1u1, doweight_stage1, dtype
+        )
+    return ValueError(
+        "MXFP4 MoE with fp8 activations (per_1x32) on gfx950 has no kernel for "
+        "separated gate/up here; it needs "
+        f"gate_mode={GateMode.INTERLEAVE.value!r} with a gate/up-interleaved "
+        "preshuffled w1. Interleave gate/up, or use bf16 activations "
+        f"(quant_dtype_a=dtypes.bf16); got gate_mode={gate_mode.value!r}, "
+        f"w1 gate_up_interleave={gate_up_interleave}, is_shuffled={is_shuffled}, "
+        f"use_g1u1={use_g1u1}, doweight_stage1={doweight_stage1}, dtype={dtype}"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -4742,6 +4782,20 @@ def get_2stage_cfgs(
                 "MXFP8 input requires original per-token E8M0 activation scales"
             )
         has_opus = kn1.startswith("opus_") or kn2.startswith("opus_")
+        # fp8 activations only: no kernel reads interleaved a4w4 weights (CK reads
+        # them wrong too), and the a16w4 rows have their own layout check below.
+        layout_family, layout_mismatch = None, None
+        if q_type == QuantType.per_1x32 and q_dtype_a == dtypes.fp8:
+            if kn1.startswith("flydsl_moe1_"):
+                layout_family = "FlyDSL"
+                layout_mismatch = _flydsl_stage1_layout_mismatch(
+                    kn1, gate_mode, gate_up_interleave
+                )
+            elif kn1.startswith("opus_moe1_"):
+                layout_family = "Opus"
+                layout_mismatch = _opus_a8w4_stage1_layout_mismatch(
+                    gate_mode, gate_up_interleave
+                )
         if opus_weights_shuffled is None:
             opus_weights_shuffled = is_shuffled
         if has_opus and not opus_weights_shuffled:
@@ -4822,6 +4876,14 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
                 f"{block_size_M} differs from the row's block_m={cfg['block_m']}; "
                 "using default heuristics"
+            )
+            cfg = None
+        elif layout_mismatch:
+            # The row key has no gate_mode: a row tuned for one gate/up layout
+            # would read the other's w1 rows.
+            logger.warning(
+                f"[fused_moe] discarding {layout_family} tuned config for {keys}: "
+                f"{layout_mismatch}; using default heuristics"
             )
             cfg = None
         elif _disable_inline_sort and _is_inline_sort_cfg(kn1, kn2):
@@ -6037,6 +6099,18 @@ def get_2stage_cfgs(
             False,
             has_bias=enable_bias,
             stage2_has_bias=enable_bias,
+        )
+    if _fp8_gate_up_unsupported(
+        gfx, q_type, q_dtype_a, q_dtype_w, gate_mode, gate_up_interleave
+    ):
+        raise _fp8_gate_up_error(
+            q_dtype_w,
+            gate_mode,
+            gate_up_interleave,
+            is_shuffled,
+            use_g1u1,
+            doweight_stage1,
+            dtype,
         )
     if (
         dtype in [dtypes.bf16, dtypes.fp16]
