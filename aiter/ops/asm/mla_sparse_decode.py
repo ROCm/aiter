@@ -14,6 +14,7 @@ from aiter.ops.asm.asm_utils import (
     get_function,
     get_gfx_from_device,
     launch_co,
+    register_asm_custom_op,
 )
 
 _DIR = os.path.join(AITER_ASM_DIR, "gfx942", "mla_sparse_decode")
@@ -53,6 +54,9 @@ class _MainArgs(ctypes.Structure):
     ]
 
 
+assert ctypes.sizeof(_MainArgs) == 160
+
+
 class _ReduceArgs(ctypes.Structure):
     _fields_: ClassVar = [
         ("part_lse", ctypes.c_void_p),
@@ -64,6 +68,9 @@ class _ReduceArgs(ctypes.Structure):
         ("num_heads", ctypes.c_int32),
         ("cos_sin_stride", ctypes.c_int32),
     ]
+
+
+assert ctypes.sizeof(_ReduceArgs) == 56
 
 
 class _Kernel(NamedTuple):
@@ -89,14 +96,16 @@ def _select(heads: int, queries: int, splits: int, rows_per_split: float) -> _Ke
     return _Kernel("h64_l_out" if splits == 1 else "h64_l", 4, splits > 1)
 
 
-def _cache_supported(cache: torch.Tensor) -> bool:
-    rows = cache.shape[1]
+def _cache_supported(cache: torch.Tensor, device: torch.device) -> bool:
     return (
-        cache.dtype == torch.uint8
+        cache.device == device
+        and cache.dtype == torch.uint8
+        and cache.dim() == 3
         and cache.shape[2] == _ROW_BYTES
         and cache.stride()[1:] == (_ROW_BYTES, 1)
         and cache.stride(0) < 1 << 24
-        and rows & (rows - 1) == 0
+        and cache.shape[0] <= 1 << 24
+        and cache.shape[1].bit_count() == 1
     )
 
 
@@ -107,33 +116,36 @@ def mla_sparse_decode_supports(
     num_splits: int,
 ) -> bool:
     return (
-        get_gfx_from_device(q.device) == "gfx942"
+        q.is_cuda
+        and get_gfx_from_device(q.device) == "gfx942"
         and torch.cuda.get_device_properties(q.device).multi_processor_count == _NUM_CU
         and q.dtype == torch.bfloat16
         and q.is_contiguous()
+        and q.dim() == 3
         and q.shape[0] > 0
         and q.shape[1] in _HEADS
         and q.shape[2] == _HEAD_DIM
         and 1 <= num_splits <= _MAX_SPLITS
-        and _cache_supported(main_cache)
-        and _cache_supported(extra_cache)
+        and _cache_supported(main_cache, q.device)
+        and _cache_supported(extra_cache, q.device)
     )
 
 
 def _check_operands(q, caches, indices, indptrs, sink, positions, cos_sin, splits, out):
-    queries, heads = q.shape[0], q.shape[1]
+    ok = mla_sparse_decode_supports(q, *caches, splits)
+    queries, heads = q.shape[:2] if ok else (0, 0)
     want = [(out, q.shape, q.dtype), (sink, (heads,), torch.float32)]
     want += [(positions, (queries,), torch.int64)]
     want += [(t, (t.numel(),), torch.int32) for t in indices]
     want += [(t, (queries + 1,), torch.int32) for t in indptrs]
-    ok = all(
+    ok = ok and all(
         t.shape == shape and t.dtype == dtype and t.is_contiguous()
         for t, shape, dtype in want
     )
-    ok &= cos_sin.shape[1:] == (64,) and cos_sin.dtype == torch.float32
-    ok &= cos_sin.stride(1) == 1
-    ok &= all(t.device == q.device for t in (*caches, cos_sin, *(w[0] for w in want)))
-    if not (ok and mla_sparse_decode_supports(q, *caches, splits)):
+    ok = ok and cos_sin.shape[1:] == (64,) and cos_sin.dtype == torch.float32
+    ok = ok and cos_sin.stride(1) == 1 and cos_sin.stride(0) < 1 << 31
+    ok = ok and all(t.device == q.device for t in (cos_sin, *(w[0] for w in want)))
+    if not ok:
         raise ValueError(
             "mla_sparse_decode: operand shape, dtype or layout not supported"
         )
@@ -149,7 +161,8 @@ def _launch(co: str, name: str, grid, threads: int, args, dev: int):
     )
 
 
-def mla_sparse_decode(
+def _decode(
+    out: torch.Tensor,
     q: torch.Tensor,
     main_cache: torch.Tensor,
     main_indices: torch.Tensor,
@@ -162,10 +175,7 @@ def mla_sparse_decode(
     cos_sin: torch.Tensor,
     scale: float,
     num_splits: int,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """DeepSeek-V4 decode: FNUZ `main_cache`, OCP `extra_cache`, up to 2**18 rows."""
-    out = torch.empty_like(q) if out is None else out
+) -> None:
     _check_operands(
         q,
         (main_cache, extra_cache),
@@ -223,4 +233,44 @@ def mla_sparse_decode(
             )
             grid = (8, blocks, queries)
             _launch("reduce.co", f"reduce_{num_splits}", grid, 256, args, dev)
+
+
+_compiled_decode = register_asm_custom_op(
+    "mla_sparse_decode", _decode, mutates_args=["out"]
+)
+
+
+def mla_sparse_decode(
+    q: torch.Tensor,
+    main_cache: torch.Tensor,
+    main_indices: torch.Tensor,
+    main_indptr: torch.Tensor,
+    extra_cache: torch.Tensor,
+    extra_indices: torch.Tensor,
+    extra_indptr: torch.Tensor,
+    attn_sink: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    scale: float,
+    num_splits: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """DeepSeek-V4 decode: FNUZ `main_cache`, OCP `extra_cache`, up to 2**18 rows."""
+    out = torch.empty_like(q) if out is None else out
+    decode = _compiled_decode if torch.compiler.is_compiling() else _decode
+    decode(
+        out,
+        q,
+        main_cache,
+        main_indices,
+        main_indptr,
+        extra_cache,
+        extra_indices,
+        extra_indptr,
+        attn_sink,
+        positions,
+        cos_sin,
+        scale,
+        num_splits,
+    )
     return out

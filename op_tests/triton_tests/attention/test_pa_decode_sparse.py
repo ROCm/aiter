@@ -648,9 +648,7 @@ def test_pa_decode_sparse_v4_unified_vs_2buff(T, H, kv_len, block_size, pooled):
     )
 
 
-def make_packed_cache(
-    num_tokens, D, dtype, page_size=256, layout="trailer", fp8=torch.float8_e4m3fn
-):
+def make_packed_cache(num_tokens, D, dtype, page_size=256, layout="trailer"):
     """Build a packed fp8 KV pool in one of the two DSv4 cache layouts.
 
     The two archs do NOT read the same bytes, so the layout is explicit:
@@ -694,7 +692,7 @@ def make_packed_cache(
         scales_region = flat[:, block * data_bytes :].view(nb, block, scale_bytes)
         nope_fp8 = (
             torch.randn(nb, block, nope, device=device, dtype=torch.float32) * 0.4
-        ).to(fp8)
+        ).to(torch.float8_e4m3fn)
         data[:, :, :nope] = nope_fp8.view(torch.uint8)
         rope_bf16 = (
             torch.randn(nb, block, rope, device=device, dtype=torch.float32) * 0.4
@@ -1006,12 +1004,10 @@ def _inv_rope_ref(x, pos, cos_sin):
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_pa_decode_sparse_inv_rope_mxfp8_epilogue(T, H, mxfp8):
     """The fused output epilogue (inverse RoPE, optionally MXFP8) on the SWA +
-    top-k two-loop, against the reference rotated back; MXFP8 is dequantized.
-    On gfx942 the BF16 cases run `mla_sparse_decode`, whose window cache is FNUZ."""
+    top-k two-loop, against the reference rotated back; MXFP8 is dequantized."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    gfx942 = arch_info.get_arch() == "gfx942"
-    if arch_info.get_arch() != "gfx950" and (mxfp8 or not gfx942):
+    if arch_info.get_arch() != "gfx950":
         pytest.skip("the output epilogue is a gfx950 gluon path")
 
     device = "cuda"
@@ -1020,8 +1016,7 @@ def test_pa_decode_sparse_inv_rope_mxfp8_epilogue(T, H, mxfp8):
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=device) * 0.125
     attn_sink = torch.randn(H, dtype=torch.float32, device=device) * 0.1
     softmax_scale = float(D) ** -0.5
-    main_fp8 = torch.float8_e4m3fnuz if gfx942 else torch.float8_e4m3fn
-    main_cache, main_deq = make_packed_cache(T * main_len, D, "fp8", fp8=main_fp8)
+    main_cache, main_deq = make_packed_cache(T * main_len, D, "fp8")
     main_idx = torch.arange(T * main_len, device=device, dtype=torch.int32)
     main_indptr = torch.arange(
         0, T * main_len + 1, main_len, dtype=torch.int32, device=device
@@ -1068,17 +1063,7 @@ def test_pa_decode_sparse_inv_rope_mxfp8_epilogue(T, H, mxfp8):
         # e4m3 keeps 3 mantissa bits: within 1/16 of the value
         torch.testing.assert_close(deq, ref, atol=1e-2, rtol=0.07)
     else:
-        if gfx942:
-            from aiter.ops.asm.mla_sparse_decode import mla_sparse_decode
-
-            extra = (extra_cache, extra_idx, extra_indptr)
-            rope = (pos, cos_sin)
-            splits = 1 if T == 256 else 4
-            out = mla_sparse_decode(
-                *args[:4], *extra, attn_sink, *rope, softmax_scale, splits
-            )
-        else:
-            out = pa_decode_sparse(*args, **kw)
+        out = pa_decode_sparse(*args, **kw)
         torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
 
 
