@@ -155,7 +155,8 @@ def _supported_device() -> bool:
 
 
 def claims(call) -> bool:
-    if not _supported_device():
+    # This path handles an already computed shared_add, not a shared FFN.
+    if not _supported_device() or call.get("shared_experts") is not None:
         return False
     mega = call["mega"]
     if not _op_floats_ok(mega, call):
@@ -185,6 +186,15 @@ def forward(
         raise NotImplementedError(
             f"{NAME}: grouped_gfx1250 does not serve this call ({reason})"
         )
+    weights, scale = mega._staged_routed_scale(
+        call["topk_weights"],
+        float(call.get("routed_scale", 1.0)),
+        bits,
+        call["post_gemm2_rms_weight"],
+    )
+    if weights is not call["topk_weights"]:
+        # Both dispatch and the optional post-norm reducer use these weights.
+        call = {**call, "topk_weights": weights}
     step = dispatch.begin(call)
     batch = dispatch.dispatch(call, step)
     target = combine.target(batch, bits, step.hook)
@@ -221,7 +231,12 @@ def forward(
         else (weight, call["post_gemm2_rms_eps"], call["topk_weights"])
     )
     return combine.combine(
-        batch.routing, bits, expert_out, call["shared_add"], post_norm
+        batch.routing,
+        bits,
+        expert_out,
+        call["shared_add"],
+        post_norm,
+        routed_scale=scale,
     )
 
 

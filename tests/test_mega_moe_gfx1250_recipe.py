@@ -1805,8 +1805,16 @@ def test_combine_preload_builds_the_reducers_finish_launches(monkeypatch, post_n
     monkeypatch.setattr(combine_fused, "_run_compiled", lambda *a: ran.append(a))
     combine._preload()
     bits = (0,) if post_norm else (0, 8)
-    assert set(combine._reduces) == {(b, n, post_norm) for b in bits for n in (0, 1)}
+    assert set(combine._reduces) == {
+        (b, n, post_norm, 1.0) for b in bits for n in (0, 1)
+    }
     assert [a[0] for a in ran] == ["sync", *combine._reduces.values()]
+    if not post_norm:
+        scaled = combine._reduce(0, 1, routed_scale=2.0)
+        assert scaled is not combine._reduce(0, 1)
+        assert scaled is combine._reduce(0, 1, routed_scale=2.0)
+    with pytest.raises(ValueError, match="routed_scale"):
+        combine._reduce(0 if post_norm else 8, 0, post_norm=post_norm, routed_scale=2.0)
 
 
 @pytest.mark.parametrize("fused", [False, True])

@@ -14,6 +14,7 @@ grouped branch serves. Then the claims, the hook, the template and engines.
 
 import dataclasses
 import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -147,6 +148,9 @@ class _Ep:
         self.config = config
         self.log = []
         recipe = config.recipe
+        self._combine = SimpleNamespace(
+            scales_routed=recipe.combine == mm.CombineKind.FUSED_SCATTER
+        )
         if recipe.dispatch == mm.DispatchKind.COMPACT:
             self._dispatch = _Compact(config, self.log, s1f)
         else:
@@ -665,6 +669,36 @@ def test_forward_matches_legacy(h, monkeypatch, name):
     assert v2[4] == int(legacy_served == [True])
 
 
+@pytest.mark.parametrize(
+    "name,reduce_scale",
+    [
+        ("shared_add, shared_ready", 2.0),
+        ("compact fp4", 2.0),
+        ("combine_wire fp8", 1.0),
+        ("mori combine", 1.0),
+        ("post norm", 1.0),
+    ],
+)
+def test_routed_scale_applied_once(h, name, reduce_scale):
+    mega, args, _, _ = _case(name)
+    args["routed_scale"] = 2.0
+    original = args["topk_weights"].clone()
+    with simulated_arch("gfx1250"):
+        for mode in ("off", path.NAME):
+            with moev2_mode(mode):
+                result, log, _, _, launches, _ = _outcome(h, mega, args)
+            assert result[0] == "out", result
+            assert launches == int(mode == path.NAME)
+            weights = next(e[2] for e in log if e[0] == "dispatch")
+            kw = next(e[-1] for e in log if e[0] == "combine")
+            assert kw["routed_scale"] == reduce_scale
+            assert torch.equal(weights * reduce_scale, original * 2)
+            assert torch.equal(args["topk_weights"], original)
+            assert kw["shared_add"] is args.get("shared_add")
+            if kw["post_norm"] is not None:
+                assert kw["post_norm"][2] is weights
+
+
 def test_forward_consumes_a_registered_presort_as_legacy(h):
     """Legacy's nested fused_moe pops a registered presort (unread): v2 does too."""
     mega, args, _, _ = _case("mori fp8")
@@ -703,6 +737,10 @@ def _claims(name):
 def test_claims(h, monkeypatch):
     with simulated_arch("gfx1250"):
         assert _claims("mori fp8") and _claims("compact fp4")
+        mega, args, _, _ = _case("compact fp4")
+        assert not path.claims(
+            {"mega": mega, **_hook_call(args), "shared_experts": object()}
+        )
         assert _claims("situv2") and _claims("silu ignores the betas")
         assert _claims("situv2, tensor betas")
         assert not _claims("situv2, vector betas") and not _claims("eps vector")

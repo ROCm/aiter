@@ -202,7 +202,7 @@ def _kernel(fits, tile=None):
     k._activation = lambda: (3, float("inf"))
     k.compiled = []
 
-    def build(stage1_act, placed, shared):
+    def build(stage1_act, placed, shared, routed_scale):
         return dict(k.pipeline_tile())  # the "launcher" carries its tile
 
     k._build = build
@@ -303,9 +303,9 @@ def test_shared_lds_fallback_at_trace_time(monkeypatch, warm_plain_first):
     k = _kernel(None)
     calls, barriers = [], []
     k.res.arena._communicator.barrier = lambda: barriers.append(True)
-    k._build = lambda act, placed, shared: shared
+    k._build = lambda act, placed, shared, scale: shared
     tuned = (128, 256, 128, 3, 2)
-    spec = (1, 3072, 0.0, tuned, False, 24, True)
+    spec = (1, 3072, 0.0, tuned, False, 24, True, True)
 
     def preload(shared, *args):
         calls.append(shared)
@@ -317,7 +317,15 @@ def test_shared_lds_fallback_at_trace_time(monkeypatch, warm_plain_first):
         k._line_up(3, ())
     result = k._line_up(3, (), shared=spec)
     assert [s[3] for s in calls if s] == [tuned, *host.SH_FALLBACK_TILES]
-    assert result == (*spec[:3], host.SH_FALLBACK_TILES[-1], False)
+    # The fallback resets placement/CTA tuning, not the weight scale layout.
+    assert result == (
+        *spec[:3],
+        host.SH_FALLBACK_TILES[-1],
+        False,
+        host.SH_CTAS,
+        False,
+        True,
+    )
     assert k._rung == 0 and barriers == [True]
     calls.clear()
     assert k._line_up(3, (), shared=spec) is result
@@ -376,7 +384,7 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     k.ctl = k.a2 = k.a2_scale = k.route = torch.empty(16, dtype=torch.uint8)
     k.rows = 128
     k.res.arena.handle = 4096
-    k._build = lambda act, placed, shared: (placed, shared)
+    k._build = lambda act, placed, shared, scale: (placed, shared, scale)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
     monkeypatch.setattr(
@@ -406,7 +414,15 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     mega.warmup_compact_plan(1536)
     for _ in range(2):
         mega.warmup_compact_plan(1536, weights=weights, shared_experts=se)
-    assert k.compiled == [((0, 1, 0, 1), ()), (placed, k._shared_spec(se, 192))]
+        mega.warmup_compact_plan(
+            1536, weights=weights, shared_experts=se, routed_scale=2.0
+        )
+    spec = k._shared_spec(se, 192)
+    assert k.compiled == [
+        ((0, 1, 0, 1), (), 1.0),
+        (placed, spec, 1.0),
+        (placed, spec, 2.0),
+    ]
     assert mega._situ_cached == (4, 25)
 
 

@@ -475,14 +475,9 @@ class MegaMoEGfx1250:
                 shared_experts=shared_experts,
                 routed_scale=routed_scale,
             )
-        if routed_scale != 1.0 and not (
-            getattr(ep._combine, "scales_routed", False)
-            and not quant_bits
-            and post_gemm2_rms_weight is None
-        ):
-            # This step's reduce has no scale: fold it into the weights.
-            topk_weights = topk_weights * routed_scale
-            routed_scale = 1.0
+        topk_weights, routed_scale = self._staged_routed_scale(
+            topk_weights, routed_scale, quant_bits, post_gemm2_rms_weight
+        )
         step_kw = {}
         s1f = False
         hook = None
@@ -574,6 +569,16 @@ class MegaMoEGfx1250:
         )
 
     __call__ = forward
+
+    def _staged_routed_scale(self, weights, scale, quant_bits, post_norm_weight):
+        """Apply the scale exactly once on both legacy and moev2 staged paths."""
+        if scale != 1.0 and not (
+            getattr(self._ep._combine, "scales_routed", False)
+            and not quant_bits
+            and post_norm_weight is None
+        ):
+            return weights * scale, 1.0
+        return weights, scale
 
     def _moev2(self, args):
         """The output of the moev2 path that claims this forward (`args`: its
