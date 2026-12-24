@@ -102,7 +102,6 @@ def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
     q = torch.empty((M, topk, inter), dtype=dtypes.fp8, device=dev)
     s = torch.empty((M, topk, 1), dtype=dtypes.fp32, device=dev)
     p = [t.data_ptr() for t in (a1, a1_scale, topk_ids, w1, w1_scale, ws)]
-    # the kernel does not touch cnt in mode 10
     args = _S1Args(*p, 0, 0, q.data_ptr(), s.data_ptr(), 0)
     args.rows, args.nsp, args.mode, args.gsz, args.mp, args.xl, args.pre = (
         rows,
