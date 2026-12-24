@@ -4837,6 +4837,18 @@ def get_mla_metadata_v1(
     def _dtype_id(d):
         return _aiter_dtype_id(d) if d is not None else None
 
+    from aiter import mla_fast
+
+    mla_fast.plan(
+        seqlens_kv_indptr,
+        work_info_set,
+        num_heads_per_head_k == 16
+        and num_heads_k == 1
+        and page_size == 1
+        and max_seqlen_qo in (1, -1)
+        and dtype_kv_nope in (torch.float8_e4m3fnuz, torch.float8_e4m3fn),
+        topk,
+    )
     return _get_mla_metadata_v1_impl(
         seqlens_qo_indptr,
         seqlens_kv_indptr,
@@ -5103,6 +5115,14 @@ def decode_update_mla_metadata_v1(
         tile_reduce_cnt,
         num_reject_tokens,
         num_reject_tokens is not None,
+    )
+    from aiter import mla_fast
+
+    mla_fast.plan(
+        seqlens_kv_indptr,
+        work_info_set,
+        num_heads_per_head_k == 16
+        and dtype_kv in (torch.float8_e4m3fnuz, torch.float8_e4m3fn),
     )
 
 
