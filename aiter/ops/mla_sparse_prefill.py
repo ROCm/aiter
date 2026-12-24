@@ -818,414 +818,15 @@ def _mla_sparse_prefill_native(
     out: torch.Tensor | None = None,
     num_kv_splits: int | None = None,
 ) -> torch.Tensor:
-    """MLA sparse prefill over bf16/fp16 Q/KV (D = 512).
+    """Original Opus fallback; legacy custom partial interfaces are retired.
 
-    Shapes and meanings are those of :func:`mla_sparse_prefill`, minus its
-    ``backend`` argument. ``out`` is written in place when given and returned
-    either way, so a provider that allocates must still return what it wrote.
+    The public route owns complete main112/main144 selection. A structural
+    miss reaches the original Opus validation and kernel dispatch unchanged.
     """
-    # The accepted eager prefill scope keeps contiguous Q/O TDM and
-    # one QK chain. CSR row lengths remain device-side runtime values.
-    q_shape = q.shape
-    if (
-        num_kv_splits is None
-        and q_shape == (1024, 64, 512)
-        and kv_indices_prefix.numel() == 1024 * 128
-        and kv_indices_extend.numel() == 1024 * 128
-        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
-        and get_gfx_runtime() == "gfx1250"
-        and q.is_cuda
-        and q.dtype == torch.bfloat16
-        and attn_sink is not None
-        and attn_sink.shape == (64,)
-        and attn_sink.dtype == torch.float32
-        and unified_kv.ndim == 2
-        and kv.ndim == 2
-    ):
-        device = q.device
-        prefix_shape, extend_shape = unified_kv.shape, kv.shape
-        if (
-            prefix_shape[1] == 512
-            and extend_shape[1] == 512
-            and min(prefix_shape[0], extend_shape[0]) > 0
-            and unified_kv.dtype == torch.bfloat16
-            and kv.dtype == torch.bfloat16
-            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= 1025
-            and (out is None or (out.shape == q_shape and out.dtype == q.dtype))
-            and all(
-                tensor.ndim == 1 and tensor.dtype == torch.int32
-                for tensor in (
-                    kv_indices_prefix,
-                    kv_indptr_prefix,
-                    kv_indices_extend,
-                    kv_indptr_extend,
-                )
-            )
-            and all(
-                tensor.device == device and tensor.is_contiguous()
-                for tensor in (
-                    q,
-                    unified_kv,
-                    kv_indices_prefix,
-                    kv_indptr_prefix,
-                    kv,
-                    kv_indices_extend,
-                    kv_indptr_extend,
-                    attn_sink,
-                    out if out is not None else q,
-                )
-            )
-        ):
-            builder, run, stream_arg = _prefill_io_launch_tools()
-            if out is None:
-                out = torch.empty_like(q)
-            launch_args = (
-                q,
-                unified_kv,
-                kv_indices_prefix,
-                kv_indptr_prefix,
-                kv,
-                kv_indices_extend,
-                kv_indptr_extend,
-                attn_sink,
-                out,
-                float(softmax_scale),
-                1024,
-                attn_sink,
-                prefix_shape[0],
-                extend_shape[0],
-            )
-            # Keep the device guard for calls from another current device,
-            # including a cold compile. Eager callers normally already match.
-            if torch.cuda.current_device() == device.index:
-                run(builder(device.index, 512, 64), *launch_args, stream_arg(device))
-            else:
-                with torch.cuda.device(device):
-                    run(builder(device.index, 512, 64), *launch_args, stream_arg(device))
-            return out
-
-    # KV32 partitions and exact FP32 local partials are the accepted
-    # default for these short decode capacities. Runtime CSR rows remain
-    # device-side and may be uneven, invalid, empty or oversized.
-    if (
-        num_kv_splits is None
-        and q.ndim == 3 and q.shape[0] in (16, 32, 48, 64)
-        and q.shape[1:] == (64, 512)
-        and kv_indices_prefix.numel() == 0
-        and kv_indices_extend.numel() == q.shape[0] * 128
-        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
-        and get_gfx_runtime() == "gfx1250"
-        and q.is_cuda and q.dtype == torch.bfloat16
-        and attn_sink is not None and attn_sink.shape == (64,)
-        and attn_sink.dtype == torch.float32
-        and unified_kv.ndim == 2 and kv.ndim == 2
-    ):
-        device, tokens = q.device, q.shape[0]
-        prefix_shape, extend_shape = unified_kv.shape, kv.shape
-        if (
-            prefix_shape[1] == 512 and extend_shape[1] == 512
-            and min(prefix_shape[0], extend_shape[0]) > 0
-            and unified_kv.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
-            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= tokens + 1
-            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
-            and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
-                kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
-            ))
-            and all(tensor.device == device and tensor.is_contiguous() for tensor in (
-                q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
-                kv_indptr_extend, attn_sink, out if out is not None else q,
-            ))
-        ):
-            from .flydsl.kernels.sparse_mla_wave_decode import build_wave_decode_sparse_mla
-            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
-
-            with torch.cuda.device(device):
-                if out is None:
-                    out = torch.empty_like(q)
-                _run_compiled(
-                    build_wave_decode_sparse_mla(device.index, 512, 64),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), tokens, attn_sink,
-                    prefix_shape[0], extend_shape[0],
-                    current_stream_arg(device),
-                )
-                return out
-
-    # Short eager launches expose the generic dispatcher's repeated shape reads.
-    # Keep the full input contract, but resolve this accepted scope once.
-    if (
-        num_kv_splits is None and q.shape == (256, 64, 512)
-        and kv_indices_prefix.numel() == 256 * 640
-        and kv_indices_extend.numel() == 256 * 128
-        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
-        and get_gfx_runtime() == "gfx1250"
-        and q.is_cuda and q.dtype == torch.bfloat16
-        and attn_sink is not None and attn_sink.shape == (64,)
-        and attn_sink.dtype == torch.float32
-        and unified_kv.ndim == 2 and kv.ndim == 2
-    ):
-        device = q.device
-        prefix_shape, extend_shape = unified_kv.shape, kv.shape
-        if (
-            prefix_shape[1] == 512 and extend_shape[1] == 512
-            and min(prefix_shape[0], extend_shape[0]) > 0
-            and unified_kv.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
-            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= 257
-            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
-            and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
-                kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
-            ))
-            and all(tensor.device == device and tensor.is_contiguous() for tensor in (
-                q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
-                kv_indptr_extend, attn_sink, out if out is not None else q,
-            ))
-        ):
-            from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
-            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
-
-            with torch.cuda.device(device):
-                if out is None:
-                    out = torch.empty_like(q)
-                _run_compiled(
-                    build_tiled_sparse_mla(
-                        device.index, 512, 64, 4, 1,
-                        optimized_merge=False, optimized_prefill=False, pipelined_prefill=True,
-                    ),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), 256, attn_sink, prefix_shape[0],
-                    extend_shape[0], current_stream_arg(device),
-                )
-                return out
-
-    if (
-        os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
-        and num_kv_splits in (None, 1)
-        and get_gfx_runtime() == "gfx1250"
-        and q.is_cuda and q.ndim == 3 and q.numel() > 0
-        and 32 <= q.size(-1) <= 512 and q.size(-1) % 32 == 0
-        and attn_sink is not None and attn_sink.dtype == torch.float32
-        and attn_sink.shape == (q.size(1),)
-        and all(pool.ndim == 2 and pool.size(1) == q.size(2) and pool.size(0) > 0
-                for pool in (unified_kv, kv))
-        and all(tensor.dtype == torch.bfloat16 for tensor in (q, unified_kv, kv))
-        and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
-            kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
-        ))
-        and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= q.size(0) + 1
-        and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
-        and all(tensor.device == q.device and tensor.is_contiguous() for tensor in (
-            q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
-            kv_indptr_extend, attn_sink, out if out is not None else q,
-        ))
-    ):
-        from .flydsl.kernels.sparse_mla_csr import build_sparse_mla
-        from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
-
-        with torch.cuda.device(q.device):
-            if out is None:
-                out = torch.empty_like(q)
-            use_tile = q.size(0) > 32 or (
-                q.size(0) > 8 and q.size(2) % 256 == 0 and num_kv_splits is None
-            )
-            if use_tile and q.size(1) % 64 == 0:
-                if (
-                    num_kv_splits is None and q.size(0) in (16, 32, 48)
-                    and q.shape[1:] == (64, 512)
-                    and kv_indices_prefix.numel() == q.size(0) * 512
-                    and kv_indices_extend.numel() == q.size(0) * 128
-                ):
-                    # Fixed KV128 splits and continuous Q/O TDM transactions
-                    # are faster at these accepted decode sizes. CSR contents
-                    # stay on device; the kernel covers uneven/oversized rows.
-                    from .flydsl.kernels.sparse_mla_tile_oneshot import build_oneshot_sparse_mla
-
-                    partials = attn_sink.new_empty((q.size(0), 64, 5, 520), dtype=torch.bfloat16)
-                    _run_compiled(
-                        build_oneshot_sparse_mla(q.device.index, 512, 64),
-                        q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                        kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                        float(softmax_scale), q.size(0), partials,
-                        unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
-                    )
-                    return out
-                from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
-
-                splits = 1
-                query_heads = q.size(0) * q.size(1)
-                decode_layout = (
-                    num_kv_splits is None
-                    and q.shape[1:] == (64, 512)
-                    and kv_indices_prefix.numel() in (0, 512 * q.size(0))
-                    and kv_indices_extend.numel() == 128 * q.size(0)
-                )
-                pipeline_decode = decode_layout and (
-                    q.size(0) in (64, 96, 128, 192, 256)
-                    or (q.size(0) in (16, 32, 48) and not kv_indices_prefix.numel())
-                )
-                kv64_decode = decode_layout and q.size(0) in (320, 384, 448, 512)
-                if (
-                    not pipeline_decode and num_kv_splits is None
-                    and q.size(2) % 256 == 0 and query_heads <= 8192
-                ):
-                    entries = kv_indices_prefix.numel() + kv_indices_extend.numel()
-                    short_context = query_heads >= 3072 and entries <= q.size(0) * 256
-                    splits = 4 if query_heads > 4096 or short_context else 8
-                    if (
-                        q.size(1) == 64 and q.size(2) == 512 and q.size(0) <= 64
-                        and 256 * q.size(0) < entries <= 768 * q.size(0)
-                        and 0 < kv_indices_extend.numel() <= 64 * q.size(0)
-                    ):
-                        if q.size(0) < 30:
-                            splits = 9
-                        elif q.size(0) <= 32:
-                            splits = 7
-                        else:
-                            splits = 5
-                elif (
-                    num_kv_splits is None
-                    and q.size(2) == 512
-                    and query_heads <= 16384
-                    and kv_indices_prefix.numel() >= q.size(0) * 1024
-                ):
-                    splits = 2
-                partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
-                _run_compiled(
-                    build_tiled_sparse_mla(
-                        q.device.index, q.size(2), q.size(1), 4, splits,
-                        optimized_merge=q.size(0) <= 128 and q.size(1) == 64 and q.size(2) == 512,
-                        pipelined_prefill=pipeline_decode or (
-                            num_kv_splits is None and splits == 1
-                            and q.size(0) == 256 and q.size(1) == 64 and q.size(2) == 512
-                            and kv_indices_prefix.numel() == 256 * 640
-                            and kv_indices_extend.numel() == 256 * 128
-                        ),
-                        optimized_prefill=kv64_decode or (
-                            num_kv_splits is None and splits == 1
-                            and q.size(1) == 64 and q.size(2) == 512
-                            and kv_indices_extend.numel() == q.size(0) * 128
-                            and (
-                                (q.size(0) in _FLYDSL_KV64_P128_TOKENS
-                                 and kv_indices_prefix.numel() == q.size(0) * 128)
-                                or (q.size(0) in _FLYDSL_KV64_P640_TOKENS
-                                    and kv_indices_prefix.numel() == q.size(0) * 640)
-                            )
-                        ),
-                    ),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), q.size(0), partials, unified_kv.size(0),
-                    kv.size(0), current_stream_arg(q.device),
-                )
-                return out
-            if (
-                num_kv_splits is None
-                and q.size(1) == 64 and q.size(2) == 512
-                and kv_indices_extend.numel() <= q.size(0) * 128
-                and (
-                    (q.size(0) in (1, 2, 4)
-                     and kv_indices_prefix.numel() + kv_indices_extend.numel() <= q.size(0) * 768)
-                    or (q.size(0) == 8 and kv_indices_prefix.numel() == 0)
-                )
-            ):
-                from aiter.ops.flydsl.kernels.sparse_mla_csr_fused import build_fused_sparse_mla
-
-                # The validated N1/P512/E128 scope batches eight keys
-                # per wave across sixteen FP32 partials. Keep runtime CSR
-                # lengths, masks and all other fused defaults unchanged.
-                wide_keys = (
-                    q.size(0) == 1
-                    and kv_indices_prefix.numel() == 512
-                    and kv_indices_extend.numel() == 128
-                )
-                _run_compiled(
-                    build_fused_sparse_mla(
-                        q.device.index, q.size(2),
-                        16 if q.size(0) == 8 or wide_keys else 32,
-                        key_tile=8 if wide_keys else None,
-                    ), q, unified_kv,
-                    kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
-                    kv_indptr_extend, attn_sink, out, float(softmax_scale),
-                    q.size(0), q.size(1), unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
-                )
-                return out
-            if (
-                num_kv_splits is None and q.size(0) == 8
-                and q.size(1) == 64 and q.size(2) == 512
-                and kv_indices_prefix.numel() == 4096
-                and kv_indices_extend.numel() == 1024
-            ):
-                from .flydsl.kernels.sparse_mla_csr_wmma import build_wmma_sparse_mla
-
-                partials = attn_sink.new_empty((*q.shape[:2], 8, q.size(2) + 4))
-                _run_compiled(
-                    build_wmma_sparse_mla(q.device.index, q.size(2), q.size(1), 1, 8),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), q.size(0), partials, unified_kv.size(0),
-                    kv.size(0), current_stream_arg(q.device),
-                )
-                return out
-            if (
-                num_kv_splits is None and q.shape == (4, 64, 512)
-                and kv_indices_prefix.numel() == 327680
-                and kv_indices_extend.numel() == 65536
-            ):
-                from .flydsl.kernels.sparse_mla_csr_large import build_large_sparse_mla
-
-                partials = attn_sink.new_empty((4, 64, 64, 516))
-                _run_compiled(
-                    build_large_sparse_mla(q.device.index, 512, 64),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), 4, partials, unified_kv.size(0),
-                    kv.size(0), current_stream_arg(q.device),
-                )
-                return out
-            if (
-                num_kv_splits is None and q.size(0) in (1, 2)
-                and q.size(1) == 64 and q.size(2) == 512
-                and kv_indices_prefix.numel() == q.size(0) * 81920
-                and kv_indices_extend.numel() == q.size(0) * 16384
-            ):
-                from .flydsl.kernels.sparse_mla_csr_wmma import build_wmma_sparse_mla
-
-                partials = attn_sink.new_empty((*q.shape[:2], 128, q.size(2) + 4))
-                _run_compiled(
-                    build_wmma_sparse_mla(q.device.index, q.size(2), q.size(1), 2, 128, kv_tile=64),
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
-                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), q.size(0), partials, unified_kv.size(0),
-                    kv.size(0), current_stream_arg(q.device),
-                )
-                return out
-            splits = 1
-            if num_kv_splits is None and q.size(2) % 256 == 0 and q.size(0) <= 32:
-                splits = 32 if q.size(0) == 1 else (16 if q.size(0) <= 8 else 4)
-            partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
-            _run_compiled(
-                build_sparse_mla(
-                    q.device.index, q.size(2), splits,
-                    merge_heads=q.size(1) if q.size(0) <= 128 else None,
-                ), q, unified_kv,
-                kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
-                kv_indptr_extend, attn_sink, out, float(softmax_scale),
-                q.size(0), q.size(1), partials, current_stream_arg(q.device),
-            )
-        return out
     return _opus_sparse_prefill(
-        q,
-        unified_kv,
-        kv_indices_prefix,
-        kv_indptr_prefix,
-        kv,
-        kv_indices_extend,
-        kv_indptr_extend,
-        attn_sink,
-        softmax_scale,
-        out,
-        num_kv_splits,
+        q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
+        kv, kv_indices_extend, kv_indptr_extend, attn_sink,
+        softmax_scale, out, num_kv_splits,
     )
 
 
@@ -1323,17 +924,15 @@ def _mla_sparse_prefill_routed(
     only; the buffered form runs AITER's own kernel, which is what naming the
     buffer asked for.
     """
-    # Preserve main split selection before choosing the complete S1 primary.
+    # Preserve the actual original Opus split count before choosing a primary.
     if (
         os.getenv("AITER_FLYDSL_SPARSE_MLA", "1") == "1"
-        and q.is_cuda and q.ndim == 3 and (query_shape := q.shape)[0] >= 256
+        and q.is_cuda and q.ndim == 3 and (query_shape := q.shape)[0] >= 1
         and query_shape[1:] == (64, 512)
         and (query_dtype := q.dtype) == torch.bfloat16
-        and num_kv_splits in (None, 1) and get_gfx_runtime() == "gfx1250"
+        and get_gfx_runtime() == "gfx1250"
     ):
         query_device = q.device
-        # Preserve the query-device guard only when a switch is needed.
-        # The current stream is still fetched from this device per call.
         guard = (
             torch.cuda.device(query_device)
             if torch.cuda.current_device() != query_device.index
@@ -1343,16 +942,23 @@ def _mla_sparse_prefill_routed(
             nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
             fit = _opus_split_fit("gfx1250", "v4_a16w16", 64)
             selected_splits = _kv_splits(num_kv_splits, fit, query_shape[0], 64, nnz)
+            query_metadata = (query_shape, query_device, query_dtype)
             if selected_splits == 1:
                 from .flydsl.sparse_mla_main112_s1 import _try_prefill_query_validated
-
                 result = _try_prefill_query_validated(
                     q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
                     kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    softmax_scale, query_metadata=(query_shape, query_device, query_dtype),
+                    softmax_scale, query_metadata=query_metadata,
                 )
-                if result is not None:
-                    return result
+            else:
+                from .flydsl.sparse_mla_main144 import try_prefill
+                result = try_prefill(
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
+                    kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    softmax_scale, selected_splits, query_metadata=query_metadata,
+                )
+            if result is not None:
+                return result
 
     if out is None:
         return _mla_sparse_prefill_contract(

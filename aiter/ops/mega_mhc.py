@@ -807,6 +807,32 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        # Complete historical HIP30, including the three former aggregate rows.
+        from .flydsl.mhc_hip_contract import supports_metadata as _hip_contract_scope
+        from .flydsl.main_contract_device import device_attributes as _hip_contract_attributes
+        _hip_xccs, _hip_cus, _ = _hip_contract_attributes(device.index) if arch == "gfx1250" else (0, 0, 0)
+        use_flydsl_hip_contract = _hip_contract_scope(
+            rows=t, hidden=h, arch=arch, cus=_hip_cus, xccs=_hip_xccs,
+            has_post=has_post, identity_pre=pre_mix is None,
+            mxfp8=out_dtype == "mxfp8", scale_row_major=scale_row_major,
+            res_preshuffle=res_preshuffle, sinkhorn_repeat=sinkhorn_repeat,
+            w_preshuffle_bf16=w_preshuffle_bf16,
+        ) and type(residual).__name__ != "FakeTensor"
+        # Captured NS16 calls use one complete main ASM29 entry. Preserve
+        # original validation, native scratch, output allocation and raw lower.
+        # This scope is also valid during replay after ordinary warmup.
+        flydsl_ns16_main = (
+            os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") != "0"
+            and arch == "gfx1250" and h == 5120 and 0 < t <= 256
+            and sinkhorn_repeat == 20 and pre_mix is not None
+            and w_preshuffle_bf16 is True and res_preshuffle is False
+            and ((has_post and out_dtype == "bf16")
+                 or (out_dtype == "mxfp8" and scale_row_major is True))
+            and type(residual).__name__ != "FakeTensor"
+            and _asm_tile(arch, t, h, out_dtype, has_post, False,
+                          scale_row_major, res_preshuffle, sinkhorn_repeat) == 16
+        )
+
         # Select the two accepted eager MXFP8/nopost split3 signatures.
         # Keep the original public checks, output allocation and raw31 call.
         flydsl_split3_nopost = False
@@ -885,7 +911,8 @@ def mega_mhc(
                 )
 
         use_native_three = (
-            arch == "gfx1250"
+            not use_flydsl_hip_contract
+            and arch == "gfx1250"
             and t in (9728, 11008, 13568)
             and h == 5120
             and sinkhorn_repeat == 20
@@ -902,7 +929,8 @@ def mega_mhc(
             and not torch.cuda.is_current_stream_capturing()
         )
         use_full_main = (
-            arch == "gfx1250"
+            not use_flydsl_hip_contract
+            and arch == "gfx1250"
             and 384 <= t <= 16384 and t % 128 == 0
             and h == 5120 and sinkhorn_repeat == 20
             and pre_mix is not None and w_preshuffle_bf16
@@ -972,8 +1000,10 @@ def mega_mhc(
 
         if (
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
+            and not flydsl_ns16_main
             and not use_native_three
             and not use_full_main
+            and not use_flydsl_hip_contract
             and not (flydsl_split3_post or flydsl_split3_bf16_post)
             and arch == "gfx1250"
             and not res_preshuffle
@@ -1124,11 +1154,14 @@ def mega_mhc(
             and not (flydsl_split3_post or flydsl_split3_bf16_post)
             and not use_flydsl_hip_large97
             and not flydsl_split3_nopost
+            and not use_flydsl_hip_contract
             else None
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
-            if (
+            if tile == 16 and flydsl_ns16_main:
+                from .flydsl.mhc_ns16_main_abi import main_asm_launch as launch_asm
+            elif (
                 use_full_main and has_post and mxfp8
                 and scale_row_major is True and _ASM_CS == 2
                 and type(residual).__name__ != "FakeTensor"
@@ -1265,6 +1298,9 @@ def mega_mhc(
             launch = main_hip_packed_launch
         else:
             launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
+        if use_flydsl_hip_contract:
+            from .flydsl.mhc_hip_contract import main_hip_contract_launch
+            launch = main_hip_contract_launch
         launch(
             residual_out,
             post_out,

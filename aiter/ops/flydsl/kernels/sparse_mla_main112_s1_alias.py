@@ -44,7 +44,7 @@ def metadata_reads_disjoint_from_output(
     dimensions = (tokens, heads, width, qo_n, qo_h)
     if any(type(value) is not int for value in dimensions):
         return False
-    if tokens < 256 or (heads, width) != (64, 512) or min(qo_n, qo_h) < 0:
+    if tokens < 1 or (heads, width) != (64, 512) or min(qo_n, qo_h) < 0:
         return False
     metadata_bytes = 4 * (tokens + 1)
     # Include stride holes; comparing only starts or out.numel() is insufficient.

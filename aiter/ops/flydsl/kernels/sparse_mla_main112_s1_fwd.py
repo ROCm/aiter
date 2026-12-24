@@ -9,6 +9,7 @@ Combined and complete raw factories are ordinary modules in this package.
 
 import functools
 import math
+import struct
 from numbers import Real
 
 import torch
@@ -48,7 +49,7 @@ def _main112_metadata_disjoint(prefix_ptr, extend_ptr, output_ptr, tokens):
     if (
         type(prefix_ptr) is not int or type(extend_ptr) is not int
         or type(output_ptr) is not int or type(tokens) is not int
-        or not 256 <= tokens < (1 << 31)
+        or not 1 <= tokens < (1 << 31)
     ):
         return False
     metadata_bytes = 4 * (tokens + 1)
@@ -71,6 +72,22 @@ _POINTER_TYPES = (
     fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.BFloat16,
     fx.Int32, fx.Int32, fx.Int32, fx.Int32,
 )
+
+
+def _main112_storage_contains(tensor):
+    """Validate the metadata envelope without reading any device values."""
+    if tensor.numel() == 0:
+        return True
+    if any(type(value) is not int or value < 0 for value in (*tensor.shape, *tensor.stride())):
+        return False
+    size = tensor.element_size()
+    address = tensor.data_ptr()
+    extent = 1 + sum((dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride()))
+    storage = tensor.untyped_storage()
+    base = storage.data_ptr()
+    return (0 < address < _MAIN112_ADDRESS_END and address % size == 0
+            and base <= address <= address + extent * size <= base + storage.nbytes()
+            and address + extent * size <= _MAIN112_ADDRESS_END)
 
 
 def _validated_main112_s1_metadata(
@@ -101,7 +118,7 @@ def _validated_main112_s1_metadata(
     tokens, heads, width = query_shape
     if type(tokens) is not int or type(heads) is not int or type(width) is not int:
         return None
-    if tokens < 256 or (heads, width) != (64, 512):
+    if tokens < 1 or (heads, width) != (64, 512):
         return None
     query_stride = query.stride()
     if query_dtype != torch.bfloat16 or query_stride != (32768, 512, 1):
@@ -119,7 +136,7 @@ def _validated_main112_s1_metadata(
     prefix_stride, extend_stride = prefix.stride(), extend.stride()
     if prefix_stride != (512, 1) or extend_stride != (512, 1):
         return None
-    if sink is None or sink.shape != (64,) or sink.dtype != torch.float32:
+    if sink is not None and (sink.shape != (64,) or sink.dtype != torch.float32):
         return None
     if output is not None and (
         output.shape != query_shape or output.dtype != query_dtype
@@ -141,7 +158,7 @@ def _validated_main112_s1_metadata(
         and extend.device == query_device
         and extend_ids.device == query_device
         and extend_ptr.device == query_device
-        and sink.device == query_device and sink.is_contiguous()
+        and (sink is None or (sink.device == query_device and sink.is_contiguous()))
         and (output is None or output.device == query_device)
     ):
         return None
@@ -159,9 +176,16 @@ def _validated_main112_s1_metadata(
     if not isinstance(scale, Real):
         return None
     try:
-        if not math.isfinite(scale):
+        if not math.isfinite(struct.unpack("<f", struct.pack("<f", scale))[0]):
             return None
-    except (OverflowError, TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError, struct.error):
+        return None
+    tensors = (query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr)
+    if sink is not None:
+        tensors += (sink,)
+    if output is not None:
+        tensors += (output,)
+    if not all(_main112_storage_contains(tensor) for tensor in tensors):
         return None
     return (query_shape, query_stride, prefix_shape, extend_shape,
             prefix_stride, query_device)
@@ -235,7 +259,7 @@ def _launch_main112_s1_validated(
     query_address = query.data_ptr()
     prefix_address = prefix.data_ptr()
     extend_address = extend.data_ptr()
-    sink_address = sink.data_ptr()
+    sink_address = 0 if sink is None else sink.data_ptr()
     output_address = output.data_ptr()
     prefix_ptr_address = prefix_ptr.data_ptr()
     prefix_ids_address = prefix_ids.data_ptr()
