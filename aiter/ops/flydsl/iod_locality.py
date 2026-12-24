@@ -5,46 +5,46 @@
 
 A 16 KiB granule at ``addr`` is homed on IOD domain
 ``a14 ^ a17 ^ a20 ^ phase[addr >> 21]``; the per-2 MiB-page phase is
-physical, so it is probed once per allocation (``kernels/iod_loc_probe``).
+physical, so it is probed once per allocation (``kernels/iod/probe``).
 Workgroup b runs on domain ``((b + c) % 8) >= 4``, c the rotation of its
-launch, which the kernels read at run time (``launch_rotation``).
+launch, which the kernels read at run time (``launch_rotation``,
+``kernels/iod/device``).
 
-``place_w13`` / ``place_w2`` (``aiter.ops.shuffle.moe_shuffle_weight_iod``,
-at weight-load time) re-lay a preshuffled weight ([E, N/16, K/2*16] bytes)
-and its n32k4 scales ([E, N/32, K] bytes) in their own storage, for one
-tile_n x tile_k layout tiling (tile_n * tile_k = 64 Ki). Each storage is
-whole 32 KiB granule pairs, 64 KiB aligned, q0 pairs past a page start; a
-pair has one granule on each domain, so local granule g of domain d is the
-storage's granule 2 g + bit, bit = d ^ phase[q / 64] ^ (k >> 2) ^ (k >> 5)
-for q = g + q0, k = q % 64.
-The n-tiles of an expert run in domain groups of ``group`` (a power of two
-dividing the even NT): unit (expert e, n-tile nt) of group i = nt / group is
-on domain i % 2 with local index
-lu = e * NT/2 + (i / 2) * group + nt % group, so a cluster of consecutive
-n-tiles inside one group reads one domain. An odd last group splits: its
-first half on domain 0, the rest on domain 1, local index
-e * NT/2 + (NT / group / 2) * group + nt % (group / 2). An odd NT (E even)
-lays the first NT - 1 n-tiles of each expert out so, with S = NT - 1 for NT
-and (e / 2) NT + (e % 2) S/2 for e NT/2, and puts the last on domain e % 2
-at local index (e / 2) NT + S. In the weight, its local granules lu * 2 KT + j,
-j = 4 (m / 2) + 2 h + m % 2, hold B rows [tile_n/32 h, ... + tile_n/32)
-x tile_k*8 B of k-tile m (half h, one wave's share). In the scale, its
-2 KiB B-scale stages of k-tiles m sit at byte (lu * KT + m) * 2 KiB of the
-domain's local granules, back to back. A small table, which the kernels take
-as ``arg_loc_phase``, holds four 64-bit masks per unit id e * NT + nt: bit j
-of the first is ``bit`` of the unit's B pair lu * 2 KT + j, of the second
-``bit`` of its scale pair lu * KT * 2 KiB / 16 KiB + j, of the third ``bit``
-of B pair lu * 2 KT + 64 + j (the fourth is zero). A tile's B and scale
-addresses then follow from one table read and no page phases.
-The k-tile pairs 2i, 2i + 1 of a half sit 32 KiB apart (q0 even keeps
-them in pairs 2c, 2c + 1, which share a17 and a20), so a GEMM tiled
-tile_n/2 x 2 tile_k reads the same layout (``b_placed=2``) with one TDM load
-per wave and k-tile. Those two tilings are the only readers of a placed
-weight: ``lookup`` raises for any other.
+``place`` (``aiter.ops.shuffle.moe_shuffle_weight_scale``, at weight-load
+time) re-lays a preshuffled weight ([E, N/16, K*8] bytes: 16 n rows per row
+group, k element k at bytes [8 k, 8 k + 8)) and its n32k4 scales
+([E, N/32, K] bytes, 128 B per super-row and 128-k block) in their own
+storage, in one layout every grouped-MoE tiling reads. Its unit (expert e,
+column c, k-block a) is n rows [256 c, 256 c + 256) x k
+[128 a, 128 a + 128), the row groups' 1 KiB pieces back to back, one 16 KiB
+granule; its scales are the column's 8 super-rows' 128 B pieces, 1 KiB. A
+tile_n x tile_k tile, tile_k a multiple of 128 and tile_n a multiple of 256 or
+a divisor of it, is whole units or one contiguous row range of each.
+
+A column's units are on one domain. Runs of ``GROUP`` columns of an expert
+alternate domains (``column_domains``); the last runs balance: when the run
+count is odd the last run and the leftover columns, else the leftover
+columns, split in half, an odd middle column's k-blocks alternating domains.
+Each domain's units are numbered in (e, c, a) order: its local granule lu
+holds B unit lu, its local scale bytes [lu KiB, lu KiB + 1 KiB) the unit's
+scales. Local granule g of domain d in a storage that starts q0 granule pairs
+into its first 2 MiB page is the storage's granule 2 g + bit,
+bit = (d ^ phase[q / 64] ^ (k >> 2) ^ (k >> 5)) & 1, q = g + q0, k = q % 64.
+A storage must start on a 64 KiB boundary, and the probe needs a 256 KiB
+window of its allocation on every page it touches. The caching allocator only
+aligns segment starts (a tensor carved from a reused block is 512 B aligned),
+so ``moe_shuffle_weight_scale`` shuffles into ``aligned_empty`` storage; a
+tensor that still does not fit is first moved to such a copy, which the
+caller's tensor is rebound to (``_aligned_copy``).
+
+The phase table the kernels take as ``arg_loc_phase`` holds ``ENTRY`` int32
+per (e, c): the column's first local index on each domain (-1 where it has
+none), whether it is split, and the granule bits of its B and scale runs, so
+a tile's addresses follow from one entry per column and no page phases.
 """
 
 import logging
-import os
+import weakref
 
 import numpy as np
 import torch
@@ -53,45 +53,202 @@ logger = logging.getLogger("aiter")
 
 GRAN = 16384
 PAGE = 2 << 20
-LOCAL_PER_PAGE = PAGE // GRAN // 2
-SC_STAGE = 2048
+PAIRS_PER_PAGE = PAGE // GRAN // 2
+UNIT_N, UNIT_K = 256, 128
+ROWS = UNIT_N // 16
+SUPERS = UNIT_N // 32
+ROW_B = UNIT_K * 8
+SC_ROW_B = UNIT_K
+SC_UNIT = SUPERS * SC_ROW_B
+SC_PER_GRAN = GRAN // SC_UNIT
+# Columns per domain run: a 1024-wide cluster span (512 x 2 or 256 x 4) reads
+# one domain.
+GROUP = 4
+# Table entry, int32 words: start0, start1, split, 0, B bits of the domain-0
+# run (lo, hi), of the domain-1 run (lo, hi), scale bits of each run, 6 spare.
+ENTRY = 16
 
-# Placed weight address -> (phase table, weight, scale, N, K, layout tile).
-# Holding the tensors keeps their addresses, the key, from being reused.
+# Placed weight address -> (phase table, scale, N, K). The entry keeps the
+# placed scale alive while the weight's storage lives, and is dropped when
+# that storage is freed, before its address can be reused.
 _PLACED = {}
 
 
-#: Table words (int32) per unit: the B, scale and second B masks, a zero.
-TAB_WORDS = 8
-#: B pairs a unit's masks cover.
-B_MASK_PAIRS = 128
+def _drop(key, entry) -> None:
+    if _PLACED.get(key) is entry:
+        del _PLACED[key]
 
 
-def supported(N, K, tile_n, tile_k, group=1, E=2) -> bool:
-    """Whether a placed layout exists for this layout tiling and domain group."""
-    kt = K // tile_k
-    nt = N // tile_n
-    # An odd NT pairs experts up and groups its first NT - 1 n-tiles.
-    ns = nt - nt % 2
-    return (
-        tile_n * tile_k == 4 * GRAN
-        and tile_n % 128 == 0
-        and N % tile_n == 0
-        and (nt % 2 == 0 or (E % 2 == 0 and ns > 0))
-        and ns % group == 0
-        and (group % 2 == 0 or (ns // group) % 2 == 0)
-        and K % (2 * tile_k) == 0
-        and 2 * kt <= B_MASK_PAIRS
-        and kt * SC_STAGE // GRAN < 64
+def supported(N, K) -> bool:
+    """Whether a weight of N x K per expert has a placed layout."""
+    if not (N % UNIT_N == 0 and K % UNIT_K == 0 and K // UNIT_K <= 64):
+        return False
+    # A split column's k-blocks alternate domains: an odd count of them leaves
+    # the domains a unit apart per expert.
+    return (K // UNIT_K) % 2 == 0 or not (column_domains(N // UNIT_N) < 0).any()
+
+
+def fits(E, N, K) -> bool:
+    """Whether E experts' scale units (1 KiB each) fill whole granule pairs on
+    each domain; the B units (one granule each) then do too."""
+    return (E * (N // UNIT_N) * (K // UNIT_K)) % (2 * SC_PER_GRAN) == 0
+
+
+def readable(tile_n, tile_k) -> bool:
+    """Whether a grouped GEMM tiled tile_n x tile_k reads the placed layout."""
+    return tile_k % UNIT_K == 0 and (
+        tile_n % UNIT_N == 0 or (UNIT_N % tile_n == 0 and tile_n % 32 == 0)
     )
 
 
-def placed_ratio(layout, tile_n, tile_k):
-    """``b_placed`` for a GEMM tiled tile_n x tile_k on ``layout``, or 0."""
-    for r in (1, 2):
-        if (tile_n * r, tile_k) == (layout[0], layout[1] * r):
-            return r
-    return 0
+def column_domains(nc, group=GROUP):
+    """[nc] domain of each column (0, 1), -1 for a split column; balanced."""
+    group = max(1, min(group, nc))
+    dom = (np.arange(nc) // group) & 1
+    full = nc // group
+    tail0 = (full - 1) * group if full % 2 else full * group
+    tail = nc - tail0
+    if tail:
+        half = tail // 2
+        dom[tail0 : tail0 + half] = 0
+        dom[tail0 + tail - half :] = 1
+        if tail % 2:
+            dom[tail0 + half] = -1
+    return dom
+
+
+def domain_tile(t, d, n_mu, nt, run, cn, sel):
+    """(m-unit, first n-tile) of task t of domain d's persistent schedule.
+
+    n-tiles come ``run`` (a power of two, a multiple of ``cn``) to a domain
+    run; clusters of ``cn`` n-tiles, n fastest within an m-unit. Domain d takes
+    the clusters of its runs, then its half of the balancing tail (first half
+    domain 0), and m-units in turn of a middle tail cluster. ``sel(c, a, b)``
+    is ``a if c else b`` for the caller's integer type; ``nt`` may be traced.
+    Returns also the task count of domain d.
+    """
+    full = nt // run
+    nreg = full - (full & 1)
+    tu = (nt - nreg * run) // cn
+    ru = run // cn
+    creg = (nreg >> 1) * ru
+    own = creg + (tu >> 1)
+    shared = tu & 1
+    tasks = n_mu * own + shared * ((n_mu + 1 - d) >> 1)
+    own1 = sel(own > 0, own, own * 0 + 1)
+    mu = t // own1
+    c = t - mu * own1
+    r = c // ru
+    n_reg = ((r << 1) + d) * run + (c - r * ru) * cn
+    n_tail = nreg * run + (d * (tu - (tu >> 1)) + c - creg) * cn
+    n_own = sel(c < creg, n_reg, n_tail)
+    is_shared = t >= n_mu * own
+    k = t - n_mu * own
+    mu = sel(is_shared, (k << 1) + d, mu)
+    n = sel(is_shared, nreg * run + (tu >> 1) * cn, n_own)
+    return mu, n, tasks
+
+
+def schedule_run(tile_n, cn, group=GROUP):
+    """n-tiles per domain run of a tile_n-wide, cn-cluster schedule."""
+    return max(max(1, group * UNIT_N // tile_n), cn)
+
+
+def schedule_fits(tile_n, cn, group=GROUP) -> bool:
+    """Whether ``domain_tile`` covers a tile_n-wide, cn-cluster grid: its runs
+    must be whole clusters (not so for cn = 3 below tile_n 512)."""
+    return schedule_run(tile_n, cn, group) % cn == 0
+
+
+class Layout:
+    """Unit domains and local indices of E experts' N x K weight (numpy)."""
+
+    def __init__(self, E, N, K, group=GROUP):
+        assert supported(N, K), (N, K)
+        assert fits(E, N, K), "scales must fill whole granule pairs"
+        self.E, self.N, self.K, self.group = E, N, K, group
+        self.NC, self.KA = N // UNIT_N, K // UNIT_K
+        self.cdom = column_domains(self.NC, group)
+        a = np.arange(self.KA)
+        dom = np.where(self.cdom[:, None] >= 0, self.cdom[:, None], a[None, :] & 1)
+        dom = np.broadcast_to(dom, (E, self.NC, self.KA)).reshape(-1)
+        lu = np.empty_like(dom)
+        for d in range(2):
+            sel = dom == d
+            lu[sel] = np.arange(int(sel.sum()))
+        self.dom = dom.reshape(E, self.NC, self.KA)
+        self.lu = lu.reshape(E, self.NC, self.KA)
+        self.per_domain = int((dom == 0).sum())
+        assert 2 * self.per_domain == dom.size
+
+    def order(self):
+        """[2, per_domain] unit ids (e NC KA + c KA + a) of each domain by lu."""
+        o = np.empty((2, self.per_domain), dtype=np.int64)
+        o[self.dom.reshape(-1), self.lu.reshape(-1)] = np.arange(self.dom.size)
+        return o
+
+    def starts(self):
+        """[E, NC, 2] first local index of each column on each domain, or -1."""
+        st = np.full((self.E, self.NC, 2), -1, dtype=np.int64)
+        for d in range(2):
+            m = self.dom == d
+            first = np.take_along_axis(self.lu, np.argmax(m, 2)[..., None], 2)[..., 0]
+            st[..., d] = np.where(m.any(2), first, -1)
+        return st
+
+
+def granule_bit(d, g, phase, q0):
+    """Which granule of local granule g's pair is domain d's."""
+    q = np.asarray(g) + q0
+    k = q % PAIRS_PER_PAGE
+    ph = phase[np.minimum(q // PAIRS_PER_PAGE, phase.size - 1)]
+    return (np.asarray(d) ^ ph ^ (k >> 2) ^ (k >> 5)) & 1
+
+
+def _run_bits(d, g0, n, phase, q0):
+    """[...] uint64: bit j = granule_bit of local granule g0 + j, j < n <= 64."""
+    j = np.arange(64)
+    g0, n = np.asarray(g0)[..., None], np.asarray(n)[..., None]
+    bits = granule_bit(d, np.maximum(g0, 0) + j, phase, q0).astype(np.uint64)
+    bits = np.where((j < n) & (g0 >= 0), bits, np.uint64(0))
+    return (bits << j.astype(np.uint64)).sum(-1, dtype=np.uint64)
+
+
+def table(lay: Layout, b_phase, b_q0, s_phase, s_q0):
+    """[E, NC, ENTRY] int32 (see the module docstring)."""
+    st = lay.starts()
+    t = np.zeros((lay.E, lay.NC, ENTRY), dtype=np.uint32)
+    t[..., 0:2] = st.astype(np.uint32)
+    t[..., 2] = (lay.cdom < 0).astype(np.uint32)[None, :]
+    for d in range(2):
+        n = (lay.dom == d).sum(2)
+        bm = _run_bits(d, st[..., d], n, b_phase, b_q0)
+        t[..., 4 + 2 * d] = (bm & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+        t[..., 5 + 2 * d] = (bm >> np.uint64(32)).astype(np.uint32)
+        s0 = np.where(st[..., d] >= 0, st[..., d] * SC_UNIT // GRAN, -1)
+        s1 = ((st[..., d] + n) * SC_UNIT - 1) // GRAN
+        sm = _run_bits(d, s0, s1 - s0 + 1, s_phase, s_q0)
+        t[..., 8 + d] = sm.astype(np.uint32)
+    return t.view(np.int32)
+
+
+def unit_offsets(entry, a):
+    """(domain, B byte offset, scale byte offset) of k-block ``a`` of a column
+    from its table entry, the arithmetic the kernels do."""
+    e = entry.view(np.uint32).astype(np.int64)
+    split = e[2] != 0
+    d = (a & 1) if split else int(e[0] == 0xFFFFFFFF)
+    j = (a >> 1) if split else a
+    g = e[d] + j
+    mb = int(e[4 + 2 * d]) | (int(e[5 + 2 * d]) << 32)
+    b_off = (2 * g + ((mb >> j) & 1)) * GRAN
+    sg = g * SC_UNIT // GRAN
+    sbit = (int(e[8 + d]) >> (sg - e[d] * SC_UNIT // GRAN)) & 1
+    s_off = (2 * sg + sbit) * GRAN + (g * SC_UNIT) % GRAN
+    return d, b_off, s_off
+
+
+# ---- device placement ----
 
 
 def _span(t: torch.Tensor):
@@ -116,7 +273,7 @@ def _span(t: torch.Tensor):
 
 def _storage_unfit(t: torch.Tensor):
     """Why ``t``'s bytes cannot be placed in place, or None."""
-    from .kernels.iod_loc_probe import probe_windows
+    from .kernels.iod.probe import probe_windows
 
     nbytes = t.numel() * t.element_size()
     if t.data_ptr() % (4 * GRAN):
@@ -128,8 +285,40 @@ def _storage_unfit(t: torch.Tensor):
     return None
 
 
+def aligned_empty(shape, dtype, device=None) -> torch.Tensor:
+    """An uninitialized contiguous tensor ``place`` takes as it is: 64 KiB
+    aligned, with a probe window of its allocation on every page it touches.
+
+    The first try costs at most 64 KiB more than the tensor; when the caching
+    allocator puts it where a page lacks a window, the second is 256 KiB
+    aligned and padded to whole windows, so every page it touches has one of
+    its own bytes (at most 512 KiB more)."""
+    elem = torch.empty(0, dtype=dtype).element_size()
+    nbytes = int(np.prod(shape, dtype=np.int64)) * elem
+
+    def carve(align, size):
+        raw = torch.empty(size + align, dtype=torch.uint8, device=device)
+        off = (-raw.data_ptr()) % align
+        return raw[off : off + nbytes].view(dtype).view(shape)
+
+    out = carve(4 * GRAN, nbytes)
+    if nbytes % (2 * GRAN) == 0 and _storage_unfit(out) is not None:
+        from .kernels.iod.probe import WIN
+
+        out = carve(WIN, -(-nbytes // WIN) * WIN)
+    return out
+
+
+def _aligned_copy(t: torch.Tensor) -> torch.Tensor:
+    """A copy of contiguous ``t`` (shape, dtype, device and bytes) in
+    ``aligned_empty`` storage."""
+    out = aligned_empty(t.shape, t.dtype, t.device)
+    out.view(-1).view(torch.uint8).copy_(t.detach().reshape(-1).view(torch.uint8))
+    return out
+
+
 def _probe(t: torch.Tensor, npass: int = 4):
-    from .kernels.iod_loc_probe import probe_phase
+    from .kernels.iod.probe import probe_phase
 
     torch.cuda.synchronize()
     return probe_phase(t.view(torch.uint8).view(-1), npass, _span(t))
@@ -138,104 +327,16 @@ def _probe(t: torch.Tensor, npass: int = 4):
 def _scatter(dst: torch.Tensor, units: torch.Tensor, phase, q0) -> None:
     """Write ``units`` [2, n, 16 KiB] (domain, local granule) into ``dst``'s
     granules; ``q0`` granule pairs precede ``dst`` in its first page."""
-    n = units.shape[1]
-    g = np.arange(n)
-    q = g + q0
-    pg, k = q // LOCAL_PER_PAGE, q % LOCAL_PER_PAGE
+    g = np.arange(units.shape[1])
     dg = dst.view(-1, GRAN)
     for d in range(2):
-        bit = (d ^ phase[pg] ^ (k >> 2) ^ (k >> 5)) & 1
-        ids = torch.from_numpy((g << 1) | bit)
+        ids = torch.from_numpy(2 * g + granule_bit(d, g, phase, q0))
         dg[ids.to(dst.device)] = units[d]
 
 
-def _units(E, nt, group):
-    """Domain and local index of every unit id e nt + n-tile."""
-    u = np.arange(E * nt)
-    e, n = u // nt, u % nt
-    ns = nt - nt % 2
-    gi, r = n // group, n % group
-    d = gi & 1
-    lu = gi // 2 * group + r
-    ng = ns // group
-    if ng % 2:
-        last = gi == ng - 1
-        d = np.where(last, r // (group // 2), d)
-        lu = np.where(last, ng // 2 * group + r % (group // 2), lu)
-    if nt == ns:
-        return d, lu + e * (nt // 2)
-    odd = n == ns
-    base = e // 2 * nt
-    d = np.where(odd, e & 1, d)
-    lu = np.where(odd, base + ns, base + (e & 1) * (ns // 2) + lu)
-    return d, lu
-
-
-def _domain_order(E, nt, group):
-    """[2, E nt / 2] unit ids (e nt + n-tile) of each domain, by local index."""
-    d, lu = _units(E, nt, group)
-    order = np.empty((2, E * nt // 2), dtype=np.int64)
-    order[d, lu] = np.arange(E * nt)
-    return torch.from_numpy(order)
-
-
-def _masks(d, g0, phase, q0):
-    """[n] uint64: bit j picks which granule of pair g0 + j is domain d's
-    (``_scatter``'s bit), for each unit's d and first pair g0."""
-    q = g0[:, None] + q0 + np.arange(64)
-    k = q % LOCAL_PER_PAGE
-    ph = phase[np.minimum(q // LOCAL_PER_PAGE, phase.size - 1)]
-    bit = ((d[:, None] ^ ph ^ (k >> 2) ^ (k >> 5)) & 1).astype(np.uint64)
-    return (bit << np.arange(64, dtype=np.uint64)).sum(1, dtype=np.uint64)
-
-
-def _gather(units, order):
-    """[2, n, 16 KiB]: ``units`` [unit, ...] picked per domain by ``order``."""
-    out = units.new_empty((2, order.shape[1]) + tuple(units.shape[1:]))
-    for d in range(2):
-        torch.index_select(units, 0, order[d], out=out[d])
-    return out.view(2, -1, GRAN)
-
-
-def _ep4_phase_rows(table, lu, nt, kt):
-    """Local and helper indices for DSV4.1's 9/10 placed columns.
-
-    The ordinary phase table stays at offset zero (other kernels read it).
-    Each extra entry is four dwords: two B masks, a scale mask and the two
-    16-bit origins, in B pairs and local scale stages. Even for a 64 KiB
-    aligned, but not 128 KiB aligned, allocation the two *halves* of a B
-    quartet can have different home phases. Only adjacent pairs share a bit.
-    """
-    masks = table.view(np.uint32)
-    rows = np.zeros((len(lu), 4), dtype=np.uint32)
-    stages = lu * kt
-    for k in range(kt // 2):
-        word = k // 8 if k < 16 else 4
-        quartet = masks[:, word] >> (4 * (k % 8))
-        for half in (0, 1):
-            rows[:, half] |= ((quartet >> (2 * half)) & 1) << k
-        scale_bit = ((stages & 7) + 2 * k) >> 3
-        rows[:, 2] |= ((masks[:, 2] >> scale_bit.astype(np.uint32)) & 1) << k
-    rows[:, 3] = (2 * stages) | (stages << 16)
-    # The helper receives only this expert, not the sibling's first
-    # four W13 units. W2 retains the sub-granule offset of its first scale.
-    n = np.arange(len(lu)) % nt
-    local = np.minimum((n // 4) * 2 + (n & 1), 4) * kt
-    moved = rows.copy()
-    moved[:, 3] = (2 * local) | ((local + ((stages - local) & 7)) << 16)
-    return np.concatenate(
-        (
-            table,
-            rows.view(np.int32).reshape(-1, TAB_WORDS),
-            moved.view(np.int32).reshape(-1, TAB_WORDS),
-        )
-    )
-
-
-def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
-    """Re-lay ``w`` / ``w_scales`` (contiguous uint8) in place; their phase table, or None."""
-    nt, kt = N // tile_n, K // tile_k
-    bstage = tile_n * tile_k // 2
+def _place(w, w_scales, E, N, K):
+    """Re-lay ``w`` / ``w_scales`` (contiguous uint8) in place; their phase
+    table, or None."""
     probes = []
     for t in (w, w_scales):
         phase, weak, agree, rotations = _probe(t)
@@ -249,48 +350,31 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
             )
             return None
         probes.append((phase, weak, agree, rotations))
-
-    # [unit, half h, rows, KT/2, q, row] -> [unit, KT/2, h, q, 16 KiB]: local
-    # granule j = 4 i + 2 h + q of the unit; then each domain's units in local
-    # order. The gathers copy, so w can take the bytes back.
-    rows = tile_n // 32
+    lay = Layout(E, N, K)
     qb, qs = ((t.data_ptr() % PAGE) // (2 * GRAN) for t in (w, w_scales))
-    order = _domain_order(E, nt, group).to(w.device)
-    b = w.reshape(E * nt, 2, rows, kt // 2, 2, bstage // (2 * rows))
-    b = _gather(b.permute(0, 3, 1, 4, 2, 5), order)
-    _scatter(w, b, probes[0][0], qb)
-    del b
-    # [unit, rows, KT, row] -> [unit, KT, 2 KiB stage].
-    s = _gather(w_scales.reshape(E * nt, rows, kt, -1).permute(0, 2, 1, 3), order)
-    _scatter(w_scales, s, probes[1][0], qs)
-    del s
-    d, lu = _units(E, nt, group)
-    table = np.stack(
-        [
-            _masks(d, lu * 2 * kt, probes[0][0], qb),
-            _masks(d, lu * kt * SC_STAGE // GRAN, probes[1][0], qs),
-            _masks(d, lu * 2 * kt + 64, probes[0][0], qb),
-            np.zeros(d.shape, dtype=np.uint64),
-        ],
-        1,
-    ).view(np.int32)
-    if (
-        (E in (48, 96) or (E == 24 and os.environ.get("AITER_EP16_EPLB") == "1"))
-        and (tile_n, tile_k, group) == (512, 128, 2)
-        and (nt, kt) in ((9, 40), (10, 18))
-        and os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")
-        and os.environ.get("AITER_MOE_LOC", "0").strip() == "1"
+    # Units (e, c, a) of each domain in local order, gathered from the
+    # [e, c, row, a, row bytes] views into one temporary, which w takes back.
+    order = lay.order()
+    idx = [
+        [torch.from_numpy(i).to(w.device) for i in np.unravel_index(o, lay.dom.shape)]
+        for o in order
+    ]
+    for t, rows, row_b, q, ph in (
+        (w, ROWS, ROW_B, qb, probes[0][0]),
+        (w_scales, SUPERS, SC_ROW_B, qs, probes[1][0]),
     ):
-        # Reuse the existing upload and lifetime: no second probe, weight
-        # allocation, graph-time packing or per-launch host operation.
-        table = _ep4_phase_rows(table, lu, nt, kt)
+        v = t.view(E, lay.NC, rows, lay.KA, row_b)
+        units = t.new_empty((2, order.shape[1], rows, row_b))
+        for d, (e, c, a) in enumerate(idx):
+            units[d] = v[e, c, :, a, :]
+        _scatter(t, units.view(2, -1, GRAN), ph, q)
+        del units
+    tab = table(lay, probes[0][0], qb, probes[1][0], qs)
     torch.cuda.synchronize()
     logger.info(
-        "[iod_locality] placed weight %s in place for %dx%d tiles: %d + %d pages, "
-        "weak %d + %d, class agreement >= %.3f, launch rotations %s",
+        "[iod_locality] placed weight %s in place: %d + %d pages, weak %d + %d, "
+        "class agreement >= %.3f, launch rotations %s",
         tuple(w.shape),
-        tile_n,
-        tile_k,
         probes[0][0].size,
         probes[1][0].size,
         probes[0][1],
@@ -298,76 +382,81 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
         min(p[2].min() for p in probes),
         probes[0][3],
     )
-    return torch.from_numpy(np.ascontiguousarray(table)).to(w.device)
-
-
-# The layout tiling of each placed weight: every 16 KiB granule is one wave's
-# B half of a k-tile. It serves that tiling and the one with tile_n halved and
-# tile_k doubled (``placed_ratio``): GEMM1 runs 256 x 256 (or 512 x 128 on a
-# _W13_TILE_BY_SHAPE layout), GEMM2 512 x 128 or 256 x 256. A domain group (two layout n-tiles)
-# holds a cluster_n 2 GEMM1 cluster and a cluster_n 4 GEMM2 one at 256 x 256.
-W13_TILE, W13_GROUP = (256, 256), 2
-W2_TILE, W2_GROUP = (512, 128), 2
-#: W13 layouts by (N, K) whose slots GEMM1 runs 512-wide n tiles: the
-#: 512 x 128 layout serves those and 256 x 256 (b_placed 2). DSV4.1 Flash at
-#: EP2 (9 n-tiles an expert, an odd NT), MoE alone, us a layer, 256 x 256 ->
-#: 512 x 128 layout: 16 tokens per rank 104.3 -> 102.4, 128 213.6 -> 209.4,
-#: 512 239.2 -> 232.4, 1024 275.4 -> 260.7 (unplaced 512 x 256: 266.0).
-#: Compact reads it b_placed 2 and claims by domain (CLOC): unplaced ->
-#: placed, 2048 322.9 -> 301.9, 4096 508.8 -> 490.0, 6144 673.8 -> 656.1.
-_W13_TILE_BY_SHAPE = {(4608, 5120): (512, 128)}
-
-
-def w13_tile(N: int, K: int) -> tuple:
-    """Layout tiling ``place_w13`` uses for an N x K GEMM1 weight."""
-    return _W13_TILE_BY_SHAPE.get((int(N), int(K)), W13_TILE)
-
-
-#: W2 layouts by (N, K) where the tuned GEMM2 rows are 256 x 256 above decode.
-#: DeepSeek-R1 EP4 (N 7168, K 2048): on the 512 x 128 layout those rows run
-#: b_placed 2, 5-7% slower than unplaced at tpr 512-2048, while 256 x 256 is
-#: ~1-3% faster than unplaced there and ~3% slower than 512 x 128 at tpr 64.
-_W2_TILE_BY_SHAPE = {(7168, 2048): (256, 256)}
-
-
-def w2_tile(N: int, K: int) -> tuple:
-    """Layout tiling ``place_w2`` uses for an N x K GEMM2 weight."""
-    return _W2_TILE_BY_SHAPE.get((int(N), int(K)), W2_TILE)
+    return torch.from_numpy(np.ascontiguousarray(tab).reshape(-1)).to(w.device)
 
 
 def mode() -> int:
-    """``AITER_MOE_LOC`` on gfx1250, 0 on every other arch.
+    """1 on gfx1250 (place the MoE weights at load time and run the
+    domain-parity persistent schedule on the IOD-local B), 0 elsewhere or with
+    ``AITER_IOD_PLACE=0``: placed weights are readable only by the gfx1250
+    grouped MoE, so the switch keeps every other path open."""
+    import os
 
-    Every nonzero mode places the weights at load time; the grouped GEMM then
-    runs 1 the domain-parity persistent schedule (IOD-local B), 2 its
-    remote-only control, 3 the stock schedule.
-    """
-    m = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if m not in ("0", "1", "2", "3"):
-        raise ValueError(f"AITER_MOE_LOC must be 0, 1, 2 or 3, got {m!r}")
-    if m == "0":
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if os.environ.get("AITER_IOD_PLACE", "1") == "0":
         return 0
-    from aiter.jit.utils.chip_info import get_gfx
-
-    return int(m) if get_gfx() == "gfx1250" else 0
+    return 1 if get_gfx_runtime() == "gfx1250" else 0
 
 
-def _register(weight, scale, experts_cnt, tile, group):
+def is_packed_weight(weight: torch.Tensor, experts_cnt=None) -> bool:
+    """IOD units describe only [E, N, K/2] MXFP4 (also passed as bytes)."""
+    return (
+        weight.ndim == 3
+        and weight.numel() > 0
+        and weight.dtype in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
+        and (experts_cnt is None or experts_cnt == weight.shape[0])
+    )
+
+
+def place(weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None) -> bool:
+    """Re-lay a shuffled MoE weight and its n32k4 scale IOD-placed, in place.
+
+    ``weight`` / ``scale`` are one stage's, shuffled by
+    ``moe_shuffle_weight_scale``, which calls this. On success both keep their
+    shape and dtype but hold the placed layout, which only the gfx1250 grouped
+    MoE / S1F GEMMs read (``lookup``); one whose storage does not start on a
+    64 KiB boundary is rebound (``.data``) to a 64 KiB-aligned copy, its old
+    storage released, so the caller must not hold other views of it. Call once
+    per layer at weight-load time, outside CUDA graph capture. Returns False,
+    leaving both untouched, when the shape has no placed layout, a storage is
+    not whole granule pairs, or the probe finds pages whose IOD home does not
+    follow the address formula.
+    """
+    # Validate both views before probing: _place scatters the weight before
+    # reshaping the scale, so a late scale error would corrupt the pair.
+    if not is_packed_weight(weight, experts_cnt):
+        return False
+    E, N, packed_k = weight.shape
+    K = packed_k * 2
+    if (
+        scale.device != weight.device
+        or scale.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+        or scale.shape != (E, N // 32, K)
+    ):
+        return False
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("IOD placement must run before CUDA graph capture")
-    E = int(experts_cnt or weight.shape[0])
-    N = int(weight.shape[-2])
-    K = int(weight.shape[-1]) * 2
-    if weight.data_ptr() in _PLACED:
-        return True
+    hit = _PLACED.get(weight.data_ptr())
+    if hit is not None:
+        return hit[1].data_ptr() == scale.data_ptr() and hit[2:] == (N, K)
     why = None
-    if not supported(N, K, *tile, group, E):
-        why = f"no placed layout for {tile[0]}x{tile[1]} tiles in groups of {group}"
+    # The storages placed: the tensors' own, or a 64 KiB-aligned copy of one
+    # that is not (the bytes must still be whole granule pairs).
+    use = [weight.detach(), scale.detach()]
+    if not supported(N, K):
+        why = f"no placed layout for N={N} K={K}"
+    elif not fits(E, N, K):
+        why = f"{E} experts' scales do not fill whole granule pairs"
     elif not (weight.is_contiguous() and scale.is_contiguous()):
         why = "weight or scale is not contiguous"
     else:
-        for name, t in (("weight", weight), ("scale", scale)):
-            unfit = _storage_unfit(t)
+        for i, name in enumerate(("weight", "scale")):
+            unfit = _storage_unfit(use[i])
+            if unfit and (use[i].numel() * use[i].element_size()) % (2 * GRAN) == 0:
+                copy = _aligned_copy(use[i])
+                if _storage_unfit(copy) is None:
+                    use[i], unfit = copy, None
             if unfit:
                 why = f"its {name} {unfit}"
                 break
@@ -376,79 +465,55 @@ def _register(weight, scale, experts_cnt, tile, group):
             "[iod_locality] weight %s stays unplaced: %s", tuple(weight.shape), why
         )
         return False
-    table = _place(
-        weight.detach().view(torch.uint8),
-        scale.detach().view(torch.uint8),
-        E,
-        N,
-        K,
-        *tile,
-        group,
-    )
-    if table is None:
+    tab = _place(use[0].view(torch.uint8), use[1].view(torch.uint8), E, N, K)
+    if tab is None:
         return False
-    _PLACED[weight.data_ptr()] = (table, weight, scale, N, K, tile, group)
+    for t, u in ((weight, use[0]), (scale, use[1])):
+        if u.data_ptr() != t.data_ptr():
+            logger.info(
+                "[iod_locality] weight %s: its %s moved to a 64 KiB-aligned copy "
+                "(%d B)",
+                tuple(weight.shape),
+                "weight" if t is weight else "scale",
+                u.numel() * u.element_size(),
+            )
+            t.data = u
+    key = weight.data_ptr()
+    entry = (tab, use[1], N, K)
+    _PLACED[key] = entry
+    weakref.finalize(use[0].untyped_storage(), _drop, key, entry)
     return True
 
 
-def place_w13(w13: torch.Tensor, w13_scale: torch.Tensor, experts_cnt=None) -> bool:
-    """Re-lay a shuffled GEMM1 weight and its scale IOD-placed, in place.
-
-    ``w13`` / ``w13_scale`` are the outputs of ``moe_shuffle_weight`` /
-    ``moe_shuffle_scale`` (GUGU, gate_up). On success both keep their storage,
-    shape and dtype but hold the placed layout, which only the grouped GEMM /
-    S1F tilings that ``lookup`` serves can read. Call once per layer at
-    weight-load time, outside CUDA graph capture. Returns False, leaving both
-    untouched, when the shape has no placed layout, a storage is not 64 KiB
-    aligned whole granule pairs, or the probe finds pages whose IOD home does
-    not follow the address formula.
-    """
-    tile = w13_tile(w13.shape[-2], int(w13.shape[-1]) * 2)
-    return _register(w13, w13_scale, experts_cnt, tile, W13_GROUP)
-
-
-def place_w2(w2: torch.Tensor, w2_scale: torch.Tensor, experts_cnt=None) -> bool:
-    """``place_w13`` for the shuffled GEMM2 weight, laid out for ``w2_tile``:
-    512 x 128 tiles (served to 256 x 256 as well) unless its shape has its
-    own entry."""
-    tile = w2_tile(w2.shape[-2], int(w2.shape[-1]) * 2)
-    return _register(w2, w2_scale, experts_cnt, tile, W2_GROUP)
-
-
-def placed_tile(w):
-    """Layout (tile_n, tile_k) of ``w`` if it was placed, else None."""
-    if not _PLACED:
-        return None
-    hit = _PLACED.get(w.data_ptr())
-    return None if hit is None else hit[5]
-
-
-def pin_tile(w, tile_n=None):
-    """(tile_n, tile_k) a GEMM reading a placed ``w`` runs: the halved layout
-    tiling when the tuned tile_n already matches it, else the layout tiling.
-    None if ``w`` is not placed."""
-    layout = placed_tile(w)
-    if layout is None:
-        return None
-    ln, lk = layout
-    return (ln // 2, lk * 2) if tile_n == ln // 2 else (ln, lk)
+def is_placed(w) -> bool:
+    return bool(_PLACED) and w.data_ptr() in _PLACED
 
 
 def lookup(w, w_scales, N, K, tile_n, tile_k):
-    """(phase table, ``b_placed``, domain group) of ``w`` for a tile_n x tile_k
-    GEMM, or (None, 0, 0) when ``w`` was not placed. Raises when ``w`` was
-    placed but this GEMM cannot read it."""
+    """(phase table, 1, GROUP) of ``w`` for a tile_n x tile_k GEMM, or
+    (None, 0, 0) when ``w`` was not placed. Raises when ``w`` was placed but
+    this GEMM cannot read it."""
     if not _PLACED:
         return None, 0, 0
     hit = _PLACED.get(w.data_ptr())
     if hit is None:
         return None, 0, 0
-    table, _, scale, pn, pk, layout, group = hit
-    r = placed_ratio(layout, tile_n, tile_k)
-    if scale.data_ptr() != w_scales.data_ptr() or (pn, pk) != (N, K) or not r:
+    tab, scale, pn, pk = hit
+    why = None
+    if scale.data_ptr() != w_scales.data_ptr():
+        why = "the scale tensor is not the one placed with it"
+    elif (pn, pk) != (N, K):
+        why = f"it is placed for N={pn} K={pk}, not N={N} K={K}"
+    elif not readable(tile_n, tile_k):
+        why = f"a {tile_n}x{tile_k} tile does not read 256 x 128 units"
+    elif N % tile_n:
+        why = f"tile_n {tile_n} does not divide N={N}"
+    elif K % tile_k:
+        why = f"tile_k {tile_k} does not divide K={K}"
+    if why:
         raise ValueError(
-            f"[iod_locality] weight {tuple(w.shape)} is IOD-placed for N={pn} "
-            f"K={pk} {layout[0]}x{layout[1]} tiles; a N={N} K={K} "
-            f"{tile_n}x{tile_k} GEMM (or a different scale tensor) cannot read it"
+            f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
+            f"GEMM cannot read it: {why} (AITER_IOD_PLACE=0 at load time keeps "
+            "the shuffled layout)"
         )
-    return table, r, group
+    return tab, 1, GROUP

@@ -424,12 +424,25 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         store_valid_row()
 
 
+def p2p_stage_group(lds_acc_base, accs, i, half, wave, lane, *, BN, NW, zero):
+    """p2p_scatter_epilog's LDS staging of half the column groups of 16-row group i (``zero``: 0, opaque per unit)."""
+    wave_n = BN // NW
+    n = wave_n // 32
+    base = lds_typed_ptr(lds_acc_base, T.f32)
+    row_base = fx.Int32(i * 16) + lane // 16 * 4 + zero
+    for J in range(half * n, (half + 1) * n):
+        col = wave * fx.Int32(wave_n) + J * 16 + lane % 16
+        vec = fx.Vector(accs[J])
+        for v in range(4):
+            base[(row_base + v) * BN + col] = fx.Float32(vec[v])
+
+
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
     row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
-    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False):
+    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False, staged=()):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -467,6 +480,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
+    ``staged``: the 16-row groups p2p_stage_group already put in LDS.
     ``m31_unweighted``: the source rank applies the weights. Stage raw BF16 with a 16-byte row pad in LDS.
     """
     kMChunks = BM // 16
@@ -572,7 +586,10 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             else:
                 fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(
                     lds_acc_base, T.f32, align=16, byte_offset=offset * fx.Int32(4)))
+    assert not staged or not (acc_t or g2_bf16_lds)
     for i in range_constexpr(0 if acc_t else kMChunks):
+        if const_expr(i in staged):
+            continue
         row_base = fx.Int32(i * 16) + lane_div_16 * 4
         if const_expr(g2_bf16_lds):
             w_row = [meta.weight[row_base + v] for v in range_constexpr(4)]

@@ -37,7 +37,7 @@ from ..s1f_stage1 import (
     _uniform,
 )
 
-try:  # with IOD placement (aiter.ops.flydsl.iod_locality) only
+try:  # with IOD placement (aiter.ops.flydsl.mega_iod_locality) only
     from aiter.ops.flydsl.kernels.iod_loc_probe import launch_rotation
 except ImportError:
     launch_rotation = None
@@ -1274,7 +1274,7 @@ def gemm_queue(kc, n_mt):
             # IOD-placed W1 / W2: workgroup b runs on IOD domain
             # ((b + c) & 7) >> 2, c the launch's rotation, and each GEMM's
             # n-tiles come in runs of R alternating domains (an odd last run
-            # split in halves, iod_locality). XCC x of domain d takes run
+            # split in halves, mega_iod_locality). XCC x of domain d takes run
             # 2 (x & 3) + d of W1; GEMM2 has a head per domain over its own
             # n-tiles, NT2 / 2 of them.
             x_real = (xcc + _uniform(launch_rotation())) & fx.Int32(NXCC - 1)
@@ -1487,7 +1487,7 @@ def gemm_queue(kc, n_mt):
 
     def s_loc_n(d, k, R, NRUN):
         # The k-th n-tile of domain d: runs of R alternating domains, an odd
-        # last run split in halves (iod_locality's domain groups).
+        # last run split in halves (mega_iod_locality's domain groups).
         run = d + fx.Int32(2) * (k // fx.Int32(R))
         n = run * fx.Int32(R) + k % fx.Int32(R)
         if const_expr(NRUN % 2):

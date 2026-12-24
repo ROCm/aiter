@@ -30,7 +30,7 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
 )
 
 #: Whether the GEMM builder reads IOD-placed weights (``b_placed``,
-#: aiter.ops.flydsl.iod_locality); its task then takes their phase table.
+#: aiter.ops.flydsl.mega_iod_locality); its task then takes their phase table.
 BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).parameters
 
 

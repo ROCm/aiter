@@ -562,20 +562,20 @@ def compact_reason(config) -> str | None:
 
 def _placed_layouts(config) -> tuple:
     """The (tile_n, tile_k) layouts of this shape's IOD-placed W1 and W2."""
-    from aiter.ops.flydsl import iod_locality
+    from aiter.ops.flydsl import mega_iod_locality
 
     H, I = config.hidden_dim, config.geometry.inter_dim
-    return iod_locality.w13_tile(2 * I, H), iod_locality.w2_tile(H, I)
+    return mega_iod_locality.w13_tile(2 * I, H), mega_iod_locality.w2_tile(H, I)
 
 
 def _reads_placed(tile, config) -> bool:
     """Whether a tile's GEMMs read the IOD-placed W1 and W2."""
-    from aiter.ops.flydsl import iod_locality
+    from aiter.ops.flydsl import mega_iod_locality
 
     l1, l2 = _placed_layouts(config)
     return bool(
-        iod_locality.placed_ratio(l1, tile["tile_n"], tile["tile_k"])
-        and iod_locality.placed_ratio(l2, tile["tile_n2"], tile["tile_k2"])
+        mega_iod_locality.placed_ratio(l1, tile["tile_n"], tile["tile_k"])
+        and mega_iod_locality.placed_ratio(l2, tile["tile_n2"], tile["tile_k2"])
     )
 
 

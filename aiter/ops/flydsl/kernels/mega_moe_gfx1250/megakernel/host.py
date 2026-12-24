@@ -200,9 +200,16 @@ class MegaKernel:
         ``loc_group2``): zeros for a weight left unplaced. The EP4 launcher
         also keys on whether both tables have predecoded helper rows."""
         try:
-            from aiter.ops.flydsl.iod_locality import lookup
+            from aiter.ops.flydsl.mega_iod_locality import lookup
         except ImportError:
             return (None, None), (0, 1, 0, 1)
+        from aiter.ops.flydsl.iod_locality import is_placed
+
+        if is_placed(w1) or is_placed(w2):
+            raise ValueError(
+                "The megakernel requires moe_shuffle_weight_iod or unplaced weights. "
+                "Use allow_relayout=False with moe_shuffle_weight_scale."
+            )
         geo, t = self.config.geometry, self.tile
         h, i = self.config.hidden_dim, geo.inter_dim
         tab1, bp1, g1 = lookup(w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"])

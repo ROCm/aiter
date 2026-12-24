@@ -96,7 +96,7 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
 )
 
 #: Whether the GEMM builder reads IOD-placed weights (``b_placed``,
-#: aiter.ops.flydsl.iod_locality); its task then takes their phase table.
+#: aiter.ops.flydsl.mega_iod_locality); its task then takes their phase table.
 BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).parameters
 
 from . import tdm_prims as TDM
@@ -1303,6 +1303,8 @@ def make_s1f_stage1(
     lds_soa=0,
     out_preshuffled=0,
     a_preshuffled=0,
+    tdm_as_in_prologue=0,
+    grouped_layout=False,
     b_placed=0,
     loc_group=1,
     shared_up=(),
@@ -1500,6 +1502,73 @@ def make_s1f_stage1(
     MB_END = s1f_producer_lds(run_rows=R, row_stride=row_stride)["end"]
     assert S & (S - 1) == 0, S
 
+    g1_buffers = min(num_buffers, max(1, model_dim // tile_k))
+
+    def _build_g1(as_pro, lds_holder, ready_holder, meta_holder, hooks_holder):
+        return build_gemm_a8w4_tdm_task(
+            K=model_dim,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            m_warp=m_warp,
+            n_warp=n_warp,
+            out_is_f16=0,
+            num_buffers=g1_buffers,
+            a_is_fp4=1,
+            n_experts=epr,
+            stage1_act=stage1_act,
+            has_bias=0,
+            stage1_quant_out=1,
+            quant_wmma_rep=quant_wmma_rep,
+            cluster_n=1,
+            cluster_m=1,
+            next_stage_prefetch=next_stage_prefetch,
+            num_waves_per_tensor_tdm=2,
+            tdm_as_in_prologue=as_pro,
+            grouped_layout=grouped_layout,
+            tdm_b_th=tdm_b_th,
+            enable_ep_scatter=0,
+            ep_arena_handle=0,
+            ep_combine_input_offset=0,
+            ep_slot_stride_bytes=0,
+            ep_destination_stride=0,
+            ep_world_size=0,
+            ep_quant_bits=0,
+            row_major_ascale=1,
+            a_row_stride_bytes=0 if APRE else row_stride,
+            a_scale_row_stride_bytes=scale_bytes if APRE else row_stride,
+            lds_soa_load_interleave=lds_soa,
+            persistent_workers=G,
+            rolled_drain=0,
+            a_preshuffled=int(APRE),
+            m_align=0,
+            explicit_tile=1,
+            lds_base=lds_holder,
+            a_ready=ready_holder,
+            tile_meta=meta_holder,
+            item_hooks=hooks_holder,
+            raw_drain=True,
+            # Needs the mid-loop fence the GEMM body only has above 32 rows.
+            defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
+            tdm_snop=True,
+            out_preshuffled=out_preshuffled,
+            **_placed_kw(b_placed, loc_group),
+        )
+
+    def _g1_asprol():
+        # The resident A-scale region grows the arena; a variant whose CTAs
+        # would no longer share the CU keeps the rotating A-scale stages.
+        if not tdm_as_in_prologue or APRE:
+            return 0
+        try:
+            arena_ = int(_build_g1(1, [None], [None], [None], [None])[4]["arena"])
+        except AssertionError:
+            return 0
+        fits = int(ctas_per_cu) * (((arena_ + 256) + 2047) // 2048 * 2048) <= 327680
+        return int(MB_END <= arena_ and fits)
+
+    G1_ASPROL = _g1_asprol()
+
     @flyc.jit
     def launch(
         arg_a2: fx.Tensor,
@@ -1529,58 +1598,12 @@ def make_s1f_stage1(
         arg_shared_sc: fx.Pointer,
         stream: fx.Stream,
     ):
-        g1_buffers = min(num_buffers, max(1, model_dim // tile_k))
         lds_holder = [None]
         ready_holder = [None]
         meta_holder = [None]
         hooks_holder = [None]
-        g1_task, block, g1_name, _, lay = build_gemm_a8w4_tdm_task(
-            K=model_dim,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            m_warp=m_warp,
-            n_warp=n_warp,
-            out_is_f16=0,
-            num_buffers=g1_buffers,
-            a_is_fp4=1,
-            n_experts=epr,
-            stage1_act=stage1_act,
-            has_bias=0,
-            stage1_quant_out=1,
-            quant_wmma_rep=quant_wmma_rep,
-            cluster_n=1,
-            cluster_m=1,
-            next_stage_prefetch=next_stage_prefetch,
-            num_waves_per_tensor_tdm=2,
-            tdm_as_in_prologue=0,
-            tdm_b_th=tdm_b_th,
-            enable_ep_scatter=0,
-            ep_arena_handle=0,
-            ep_combine_input_offset=0,
-            ep_slot_stride_bytes=0,
-            ep_destination_stride=0,
-            ep_world_size=0,
-            ep_quant_bits=0,
-            row_major_ascale=1,
-            a_row_stride_bytes=0 if APRE else row_stride,
-            a_scale_row_stride_bytes=scale_bytes if APRE else row_stride,
-            lds_soa_load_interleave=lds_soa,
-            persistent_workers=G,
-            rolled_drain=0,
-            a_preshuffled=int(APRE),
-            m_align=0,
-            explicit_tile=1,
-            lds_base=lds_holder,
-            a_ready=ready_holder,
-            tile_meta=meta_holder,
-            item_hooks=hooks_holder,
-            raw_drain=True,
-            # Needs the mid-loop fence the GEMM body only has above 32 rows.
-            defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
-            tdm_snop=True,
-            out_preshuffled=out_preshuffled,
-            **_placed_kw(b_placed, loc_group),
+        g1_task, block, g1_name, _, lay = _build_g1(
+            G1_ASPROL, lds_holder, ready_holder, meta_holder, hooks_holder
         )
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
