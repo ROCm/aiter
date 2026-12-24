@@ -61,7 +61,8 @@ class MegaMoEV2:
         situ_linear_beta: float = 1.0, large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
-        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
+        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = (),
+        post_gemm2_rms_per_expert: bool = False):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -79,7 +80,15 @@ class MegaMoEV2:
         including the intermediate activation. The shared expert stays MXFP8.
         ``m31_rank_xor`` optionally sets a fixed placement: load both routed
         matrices and scales in ``weights.m31_ep8_expert_order`` order, but
-        keep the router IDs logical. The default placement is identity."""
+        keep the router IDs logical. The default placement is identity.
+
+        ``act="relu2"``: the gate-only ReLU² expert MLP, ``down(relu(gate(x))^2)``. ``w1`` is ``[E, inter_dim,
+        K]``, passed as w1_gate_up="separated" (its two row halves stand in for gate and up), and ``w1_scale``
+        the same gate_up=True scale shuffle of its ``[E, inter_dim, K // 32]`` scales.
+
+        ``post_gemm2_rms_per_expert`` (with ``post_gemm2_rmsnorm``): ``sum_k w_k * bf16(rms_norm(y_k) *
+        weight[e_k])``, ``weight`` fp32 ``[experts, model_dim]`` indexed by global expert and applied after the
+        norm (Ergo's expert output norm)."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         self._m31_full_a4w4 = bool(m31_full_a4w4)
@@ -101,6 +110,8 @@ class MegaMoEV2:
         self.combine_wire = combine_wire
         if w1_gate_up not in ("interleaved", "separated"):
             raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
+        if act == "relu2" and w1_gate_up != "separated":
+            raise ValueError("act='relu2' reads its gate-only W1 as w1_gate_up='separated'")
         self.w1_gate_up_separated = w1_gate_up == "separated"
         self._check_w1_tags(w1, w1_scale)
         if experts % world_size != 0:
@@ -125,19 +136,24 @@ class MegaMoEV2:
         self.act = act
         self.situ_beta = float(situ_beta)
         self.situ_linear_beta = float(situ_linear_beta)
-        if self.act not in ("silu", "situv2", "swigluoai"):
-            raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2' or 'swigluoai', got {self.act!r}")
+        if self.act not in ("silu", "situv2", "swigluoai", "relu2"):
+            raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2', 'swigluoai' or 'relu2', got {self.act!r}")
         if self.act == "situv2" and (self.situ_beta <= 0.0 or self.situ_linear_beta <= 0.0):
             raise ValueError("situv2 requires positive situ_beta / situ_linear_beta")
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         if self.act == "swigluoai" and self.swiglu_limit <= 0:
             raise ValueError("swigluoai requires a positive swiglu_limit")
+        if self.act == "relu2" and self.swiglu_limit:
+            raise ValueError("act='relu2' takes no swiglu_limit")
         # device: the CUDA device index of the launches and buffers; None: rank (one process per GPU, in rank
         # order). Construct the instance with it current: the symmetric buffers go to the current device.
         self.dev = torch.device("cuda", rank if device is None else device)
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
+        self.post_gemm2_rms_per_expert = bool(post_gemm2_rms_per_expert)
+        if self.post_gemm2_rms_per_expert and (not self.post_gemm2_rmsnorm or self.post_gemm2_rms_zero_centered):
+            raise ValueError("post_gemm2_rms_per_expert needs post_gemm2_rmsnorm, not zero-centered")
         if self.post_gemm2_rmsnorm:
             if small_m_mtprs:
                 raise ValueError("post_gemm2_rmsnorm: the small-input route has no post-GEMM2 RMSNorm")
@@ -203,6 +219,7 @@ class MegaMoEV2:
                 device=self.dev.index,
                 post_gemm2_rmsnorm=self.post_gemm2_rmsnorm,
                 post_gemm2_rms_zero_centered=self.post_gemm2_rms_zero_centered,
+                post_gemm2_rms_per_expert=self.post_gemm2_rms_per_expert,
                 w1_gate_up_separated=self.w1_gate_up_separated,
                 **act_kw,
             )
@@ -633,9 +650,15 @@ class MegaMoEV2:
             return None
         if weight is None:
             raise ValueError("post_gemm2_rms_weight is required: post_gemm2_rmsnorm=True")
-        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        if self.post_gemm2_rms_per_expert:
+            shape = (self.experts, self.model_dim)
+            if not isinstance(weight, torch.Tensor) or weight.dtype != torch.float32 or not weight.is_contiguous():
+                raise ValueError("per-expert post_gemm2_rms_weight must be a contiguous float32 tensor")
+            if tuple(weight.shape) != shape or weight.device != self.dev:
+                raise ValueError(f"per-expert post_gemm2_rms_weight must have shape {shape} on {self.dev}")
+        elif not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
             raise ValueError("post_gemm2_rms_weight must be a contiguous bfloat16 tensor")
-        if tuple(weight.shape) != (self.model_dim,) or weight.device != self.dev:
+        elif tuple(weight.shape) != (self.model_dim,) or weight.device != self.dev:
             raise ValueError(f"post_gemm2_rms_weight must have shape ({self.model_dim},) on {self.dev}")
         eps = float(eps)
         if not eps > 0:

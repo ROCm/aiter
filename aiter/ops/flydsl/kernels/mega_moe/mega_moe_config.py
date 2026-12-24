@@ -170,6 +170,15 @@ TUNED_LAYOUTS = frozenset(
 A4W4_LARGE_M_TUNED_LAYOUTS = frozenset(
     {MUSE_SPARK_FUSED_LAYOUT, MUSE_SPARK_EP4_FUSED_LAYOUT}
 )
+# Amazon Ergo EP8: 256 experts, top-8, hidden 8192, gate-only ReLU2 experts of I=4096 (act "relu2"), A8W4. The
+# I=2048 unclamped-SiLU layout is its timing proxy: Ergo's GEMM1 FLOPs with half its GEMM2.
+ERGO_FUSED_LAYOUT = (8, 8192, 4096, 256, 8)
+ERGO_PROXY_FUSED_LAYOUT = (8, 8192, 2048, 256, 8)
+# Their (world_size, experts_per_rank, model_dim, inter_dim).
+ERGO_EP8_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
+# (world_size, model_dim, inter_dim, experts, topk) of the layouts whose A8W4 large-input configs alone are tuned
+# (_tune_ergo_ep8_large): Ergo and its proxy. Their other configs are the default ones.
+A8W4_LARGE_M_TUNED_LAYOUTS = frozenset({ERGO_FUSED_LAYOUT, ERGO_PROXY_FUSED_LAYOUT})
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
@@ -275,7 +284,9 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 #   - model_dim a multiple of 512 (the ring GEMM cores' K, the half-1024-chunk row copy of the token rows, the
 #     512-column large-input GEMM2 tiles) up to 8192 (the small-input dispatch's 64 packed scale words a row);
 #     inter_dim a multiple of 256 (the GEMM1 tiles and the ring GEMM2 K).
-#   - acts silu / situv2 / swigluoai (swigluoai clamped: swiglu_limit > 0).
+#   - acts silu / situv2 / swigluoai (swigluoai clamped: swiglu_limit > 0), and relu2 (the gate-only ReLU², its
+#     W1 [E, inter_dim, model_dim] walked as a gated layer of inter_dim // 2: large-input kernel only, inter_dim a
+#     multiple of 2 x FUSED_INTER_DIM_ALIGN).
 #   - capacities (max_tok_per_rank) powers of two up to the largest LARGE_M_MTPRS (16-bit tagged counts), whose
 #     dispatched token rows (world_size x max_tok_per_rank rows of the quantized model_dim) sit within the 32-bit
 #     buffer offsets GEMM1 reads them through.
@@ -284,7 +295,7 @@ FUSED_MAX_EXPERTS_PER_RANK = 256
 FUSED_MAX_TOPK = 16
 FUSED_MODEL_DIM_ALIGN, FUSED_INTER_DIM_ALIGN = 512, 256
 FUSED_MAX_MODEL_DIM = 8192
-FUSED_ACTS = ("silu", "situv2", "swigluoai")
+FUSED_ACTS = ("silu", "situv2", "swigluoai", "relu2")
 FUSED_TOKEN_ROWS_ABI_BYTES = 1 << 31
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
 # small-input route does not take) launches this one's.
@@ -814,7 +825,8 @@ class Gemm2Knobs:
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
-    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
+    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2. With the per-expert
+    # post-norm a token's waves add their parts' sums of squares (one workgroup barrier a block).
     comb_split: int = 1
 
 
@@ -991,6 +1003,11 @@ def fused_limit_violation(
         )
     if inter_dim <= 0 or inter_dim % FUSED_INTER_DIM_ALIGN:
         return f"inter_dim={inter_dim}: a multiple of {FUSED_INTER_DIM_ALIGN} (GEMM1 tiles, GEMM2 K steps)"
+    if act == "relu2" and inter_dim % (2 * FUSED_INTER_DIM_ALIGN):
+        return (
+            f"inter_dim={inter_dim} with act='relu2': a multiple of {2 * FUSED_INTER_DIM_ALIGN} (GEMM1 walks the "
+            "gate-only W1 as a gated layer of inter_dim // 2)"
+        )
     if mtpr is not None and (
         mtpr <= 0 or mtpr & (mtpr - 1) or mtpr > LARGE_M_MTPRS[-1]
     ):
@@ -1125,8 +1142,8 @@ def instance_bundle_plan(
     """The fused routes of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds them, for
     any layout within the fused kernels' limits (a layout past one raises, naming it: fused_limit_violation).
     ``small_m_mtprs`` pins the small-input capacities (default: default_small_m_mtprs whose payload fits); a part
-    without the small-input kernel's CUs (small_m_cu_supported) builds none. The large-input kernel takes every
-    max_tokens up to ``mtpr`` past them (large_m_capacity).
+    without the small-input kernel's CUs (small_m_cu_supported), or act "relu2" (no small-input epilogue), builds
+    none. The large-input kernel takes every max_tokens up to ``mtpr`` past them (large_m_capacity).
     """
     violation = fused_limit_violation(
         arch=arch,
@@ -1165,7 +1182,7 @@ def instance_bundle_plan(
         if small
         else ()
     )
-    if not small_m_cu_supported(num_cu):
+    if not small_m_cu_supported(num_cu) or act == "relu2":
         small = ()
     return MegaMoEBundlePlan(
         mtpr=mtpr,
@@ -2319,6 +2336,38 @@ def _tune_a4w4_large(
     return config
 
 
+def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 Amazon Ergo large-input kernel (32 experts per rank, hidden 8192, top-8, A8W4) and its I=2048 proxy.
+
+    The EP8 hidden-7168 tune (_tune_ep8_h7168_large) without the knobs Ergo's BF16 combine rows exclude (the FP8
+    scale staging, the lean GEMM2 epilogue, int8 rows) and the 128-row GEMM2 units built on the staging. Measured on
+    gfx950 (8 ranks, MTPR 1024, relu2 with BF16 rows and the per-expert output norm, a layer alone), untuned ->
+    tuned: 699 -> 460 us at 64 rows a rank, 699 -> 480 at 128, 714 -> 545 at 256, 926 -> 633 at 512, 1331 -> 930 at
+    1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
+    takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
+    or slower.
+    Four waves a combine token (each a quarter of the row's norm sums and reduce): a token's per-expert norm reads
+    its 8 routes twice, one wave's serial chain; on Ergo serving routes 426 -> 374 us a layer at 128 rows a rank
+    (-12%), -10% at 256, -7% at 512, -2% at 1024.
+    K-half-major GEMM1 steps (no second W1 buffer: 33 instead of 57 spilled VGPRs, no W1 drain at the K-loop head):
+    -2.5% at 128 rows, -1.2% at 256, -0.7% at 512, -0.6% at 1024.
+    """
+    config = _tune_ep8_h7168_large(config, 1)
+    return replace(
+        config,
+        gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True),
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            scale_stage=False,
+            epi_lean=False,
+            route_i8=False,
+            unit128=0,
+            unit128_a_look=0,
+            comb_split=4,
+        ),
+    )
+
+
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
     return replace(
@@ -2889,7 +2938,13 @@ def _layout_fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     )
     if fused_layout not in TUNED_LAYOUTS and not (
-        large and quant == "a4w4" and fused_layout in A4W4_LARGE_M_TUNED_LAYOUTS
+        large
+        and fused_layout
+        in (
+            A4W4_LARGE_M_TUNED_LAYOUTS
+            if quant == "a4w4"
+            else A8W4_LARGE_M_TUNED_LAYOUTS
+        )
     ):
         return _default_fused_config(
             bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
@@ -2943,6 +2998,8 @@ def _layout_fused_config(
             return _tune_v4_pro_narrow_large(config, layout, bucket)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        if layout in ERGO_EP8_LAYOUTS:
+            return _tune_ergo_ep8_large(config)
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(

@@ -375,9 +375,13 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     """
     assert row_map is None or async_a_copy
     assert not khalf or (pipe_weights and not pair_k)
+    # relu2 (gate-only, W1 [E, inter_dim, K]): the tiles walk W1 as a gated layer of inter_dim // 2 whose
+    # gate and up halves are its rows [0, inter_dim // 2) and [inter_dim // 2, inter_dim).
+    w_inter = inter_dim // 2 if act == "relu2" else inter_dim
+    w1_gate_up_separated = w1_gate_up_separated or act == "relu2"
     sched = TileScheduler(
         expert_rsrc=expert_rsrc,
-        inter_dim=inter_dim,
+        inter_dim=w_inter,
         experts_per_rank=experts_per_rank,
     )
     n_wave_base = wave_id * fx.Int32(n_per_wave)
@@ -396,7 +400,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         num_acc_n=num_acc_n,
         model_dim=model_dim,
         cache_modifier=b_cache_modifier,
-        inter_dim=inter_dim,
+        inter_dim=w_inter,
         w1_gate_up_separated=w1_gate_up_separated,
     )
     b_scale = BScaleLoader(scale_rsrc=sw_rsrc, num_acc_n=num_acc_n, model_dim=model_dim)

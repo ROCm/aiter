@@ -396,8 +396,10 @@ def _weights(job: dict, device) -> dict:
     def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
-    w1 = empty(experts, 2 * inter_dim, model_dim // 2, dtype=dtypes.fp4x2)
-    w1_scale = empty(experts * 2 * inter_dim, model_dim // 32, dtype=dtypes.fp8_e8m0)
+    # The gate-only "relu2" W1 holds inter_dim rows (its halves read as gate and up).
+    w1_rows = inter_dim if job.get("act") == "relu2" else 2 * inter_dim
+    w1 = empty(experts, w1_rows, model_dim // 2, dtype=dtypes.fp4x2)
+    w1_scale = empty(experts * w1_rows, model_dim // 32, dtype=dtypes.fp8_e8m0)
     w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
