@@ -22,9 +22,7 @@ def _tdm_launcher(device: torch.device, *config):
 
 
 @aot_factory("gemm_a16w16_tdm_ring_gfx1250")
-@functools.lru_cache(
-    maxsize=1024
-)  # an evicted launcher would break the CUDA graphs that captured it
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
 def _tdm_ring_launcher(device: torch.device, *config):
     """``build_gemm_tdm_ring_gfx1250(*config)`` for ``device``, as in ``_tdm_launcher``."""
     from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_ring_gfx1250
@@ -129,6 +127,8 @@ def gemm_a16w16_tdm_ring(
     dims = (tile_m, tile_n, cluster_m, cluster_n, split_k, phases)
     if any(type(v) is not int or v <= 0 for v in dims) or pairs not in (0, 1):
         return None
+    if not {cluster_m, cluster_n} <= {1, 2, 4}:  # the cluster shapes run on the GPU
+        return None
     if split_k > 1:
         if tile_m not in (64, 128) or tile_n != 16:
             return None
@@ -149,6 +149,9 @@ def gemm_a16w16_tdm_ring(
         or n <= 0
         or k <= 0
         or w.shape[1] != k
+        or w.device != x.device
+        # the kernel writes all M rows of Y: a shorter or foreign Y is not ours to write
+        or (y is not None and (y.shape != (m, n) or y.device != x.device))
         or (split_k > 1 and n % 16)
         or k % RING_K
         or n * size % 16

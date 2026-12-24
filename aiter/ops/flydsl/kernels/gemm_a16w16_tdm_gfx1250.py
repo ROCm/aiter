@@ -1107,7 +1107,11 @@ class TdmRingPlan:
                 break
         self.lds = self.slots * self.slot + self.q * block_bytes
         self.nld = nld = self.nf  # load slots per K step, two 16-byte loads each
-        ok = self.slots > 1 and self.ks >= self.slots and self.cs in (1, 2, 4, 8, 16)
+        ok = (
+            self.slots > 1
+            and self.ks >= self.slots
+            and {cluster_m, cluster_n} <= {1, 2, 4}
+        )
         ok &= self.seg <= 32
         if not ok or k % RING_K or n * y_bytes % 16 or (residual and y_bytes != 2):
             raise ValueError(
@@ -2031,8 +2035,8 @@ class TdmSplitKPlan:
         # K step with the barrier wait for the next W tile
         self.wait = self.ks - self.ahead
         self.signal = max(self.wait - 4 + self.waves, 0)
-        self.send = min(
-            4, self.signal
+        self.send = (
+            min(1, max(0, self.signal - 1)) if not pairs else min(4, self.signal)
         )  # K step with the stores of the last block's sums
         # K steps that a used W fragment stays in its register
         self.hold = -(-4 // self.blocks)
@@ -2041,6 +2045,7 @@ class TdmSplitKPlan:
         self.workspace = self.clusters * cluster_m * cluster_n * self.group_bytes
         ok = (
             self.cs <= SPLITK_ARRAY
+            and {cluster_m, cluster_n} <= {1, 2, 4}
             and self.slots >= min(3, self.tiles)
             and (phases - 1) * self.part < self.lines
             and split_k > 1
@@ -2050,6 +2055,56 @@ class TdmSplitKPlan:
         if not ok or k % 64 or n % 16 or groups_m % cluster_m:
             config = f"{split_k=} {cluster_m=} {cluster_n=} {phases=} {pairs=}"
             raise ValueError(f"no TDM split-K plan for N={n} K={k} {config}")
+        # Stage-split deferred-own exchange pipeline (pairs=0): run all sends blocks across the last
+        # defer_ph phases first, then overlap deferred own WMMAs with store drain (n_pre) and partial loads (n_post).
+        self.defer_ph = 0
+        self.n_pre = 0
+        self.n_post = 0
+        if not pairs and self.own > 0 and self.sends > 0:
+            x_v = self.blocks * self.ks * 8
+            acc_v = self.nb * self.blocks * 8
+            rx_loads = (
+                self.extra * (self.s - 1) + (self.sends - self.extra) * self.mr
+            ) * 2
+            rx_v = rx_loads * 4
+            tile_cyc = self.ks * self.blocks * 8
+            best = (1, 0, 1)
+            for cand in range(1, self.ph + 1):
+                n_own = cand * self.own
+                slot_cap = n_own if self.slots >= self.tiles else max(0, self.slots - 2)
+                n_post = min(n_own, slot_cap, max(1, 1250 // max(tile_cyc, 1)))
+                n_pre = n_own - n_post
+                pre_ph = n_pre // self.own
+                peak_w3 = (
+                    (self.own + self.extra) * self.blocks * 8
+                    + rx_v
+                    + (cand - pre_ph) * x_v
+                    + 160
+                )
+                if (
+                    peak_w3 > 960
+                    and n_post > self.own
+                    and (n_pre + self.own) * tile_cyc <= 650
+                ):
+                    n_pre += self.own
+                    n_post -= self.own
+                    pre_ph = n_pre // self.own
+                    peak_w3 = (
+                        (self.own + self.extra) * self.blocks * 8
+                        + rx_v
+                        + (cand - pre_ph) * x_v
+                        + 160
+                    )
+                peak_s1 = acc_v + cand * x_v + 150
+                if cand == 1 or max(peak_s1, peak_w3) <= 985:
+                    best = (cand, n_pre, n_post)
+            self.defer_ph, self.n_pre, self.n_post = best
+        h0 = self.ph - self.defer_ph
+        self.schedule = (
+            [(h, t) for h in range(h0) for t in range(self.nb)]
+            + [(h, t) for h in range(h0, self.ph) for t in range(self.sends)]
+            + [(h, t) for h in range(h0, self.ph) for t in range(self.sends, self.nb)]
+        )
 
     def step(self, t):
         """What a workgroup does as its t-th block: (kind, round, index)."""
@@ -2069,8 +2124,14 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
     ptr3 = llvm.PointerType.get(address_space=3)
     order = lambda: rocdl.sched_barrier(0)
     policy = lambda v: ir.IntegerAttr.get(T.i32, v)
-    wave, lane = i32(rocdl.wave_id()), i32(fx.thread_idx.x) & (WAVE_SIZE - 1)
-    cluster_signal_once_per_wg()
+    wave = _local(i32(rocdl.wave_id()))
+    lane = i32(fx.thread_idx.x) & (WAVE_SIZE - 1)
+
+    def signal_cluster():
+        leader = _likely(_local(wave) == 0)
+        _if(leader, lambda: rocdl.s_barrier_signal(CLUSTER_BARRIER))
+
+    signal_cluster()
     cl, rank = i32(rocdl.cluster_id_x(T.i32)), i32(rocdl.cluster_workgroup_id_x())
     # ---- place of this workgroup: K peer, row group, column group
     peer, rest = rank % p.s, _udiv(rank, p.s)
@@ -2140,7 +2201,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         if p.cm > 1
         else i32(0)
     )
-    x_rows = fx.max(i32(0), fx.min(i32(16 * p.mr), m - row0))
+    x_rows = fx.max(i32(0), fx.min(_local(i32(16 * p.mr)), m - row0))
     x_base = (
         i64(fx.ptrtoint(x)) + i64((row0 < m).select(row0, i32(0))) * row_bytes + i64(k0)
     )
@@ -2161,7 +2222,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
 
     def issue_w(u):
         """W tile u, loaded by wave u % 4."""
-        h, t = divmod(u, p.nb)
+        h, t = p.schedule[u]
         place["w", u] = issued[u % 4]
         issued[u % 4] += 1
 
@@ -2214,12 +2275,14 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         issue_w(u)
     order()
 
-    # ---- LDS addresses: one register for 4 tiles, the rest is an instruction offset
+    # ---- LDS addresses: one register for as many tiles as fit in the 16-bit instruction offset
+    per_reg = max(1, min(4, 1 + (65535 - (p.ks * 64 + 32)) // p.tile))
     lane_at = (lane & 15) * p.pitch + (lane >> 4) * 16
     if p.pairs:
         lane_at = lane_at + (wave & 1) * (p.ks * 64)
     w_regs = [
-        _fence(lds + b * 4 * p.tile + lane_at) for b in range(-(-(p.xt + p.slots) // 4))
+        _fence(lds + b * per_reg * p.tile + lane_at)
+        for b in range(-(-(p.xt + p.slots) // per_reg))
     ]
     # the rows that this wave owns, then those of its partner
     x_regs = [_fence(x_lds + lane_at)]
@@ -2238,7 +2301,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         ]
 
     def w_fragment(u, j):
-        b, i = divmod(w_slot(u), 4)
+        b, i = divmod(w_slot(u), per_reg)
         return fragment(w_regs[b], i * p.tile + j * 64)
 
     join = lambda h: llvm.shufflevector(v16b, *h, list(range(16)))
@@ -2297,10 +2360,17 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             for h in range(2)
         ]
 
-    def output(t, a, total):
+    def _keep_s(v):
+        llvm.inline_asm(None, [raw(v)], "", "s", has_side_effects=True)
+
+    out_pins = []
+
+    def output(t, a, total, record=True):
         """Row block a of this wave; outside of Y the offset is past the buffer."""
         inside, col = column(t)
-        to = inside.select(col * p.yb + (row0 + a * 16) * ldy, i32(RING_DROP))
+        to = raw(
+            _local(inside.select(col * p.yb + (row0 + a * 16) * ldy, i32(RING_DROP)))
+        )
         v = (
             [llvm.bitcast(v4i, arith.truncf(v8b, total))]
             if p.yb == 2
@@ -2308,53 +2378,91 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         )
         for h, piece in enumerate(v):
             raw_rocdl.raw_ptr_buffer_store(
-                piece, y_rsrc, add(lane_y, h * 16), raw(to), aux=policy(0)
+                piece, y_rsrc, add(lane_y, h * 16), to, aux=policy(0)
             )
+            if record:
+                out_pins.append(("v", piece))
+        if record:
+            out_pins.append(("s", to))
+        return v, to
 
     # row block a of an extra block e belongs to peer (rows of the group before it + e) % split_k
-    mine = wrap(peer + p.s - (wave * p.mr) % p.s)
-    own_sums = [[None] * p.mr for _ in range(p.own)]
-    arrived = {}  # block -> loads on their way
+    mine = _local(wrap(peer + p.s - (wave * p.mr) % p.s))
+    arrived_extra = {}
+    arrived_other = [[[] for _ in range(p.mr)] for _ in range(p.own)]
+    rx_extra_plans = {}
+    rx_other_at = [[None] * (p.s - 1) for _ in range(p.own)]
+    rx_pins = []
 
-    def receive(t):
-        kind, _, i = p.step(t)
-        if kind == "other":  # exactly one peer worked on one of our own blocks
-            at = slot(t, wrap(peer + (p.s - 1 - i)))
-            arrived[t] = [fetch(at, a) for a in range(p.mr)]
-            return
-        have, a_own = mine == i % p.s, i32(0)
-        for a in range(1, p.mr):
-            hit = mine == (a + i) % p.s
-            have, a_own = have | hit, hit.select(i32(a), a_own)
-        at = [slot(t, wrap(peer + d)) + a_own * 1024 for d in range(1, p.s)]
-        types = [v4i] * (2 * len(at))
-        nothing = lambda: [llvm.mlir_poison(v4i)] * len(types)
-        arrived[t] = (
-            have,
-            a_own,
-            _if(have, lambda: [v for o in at for v in fetch(o, 0)], nothing, types),
-        )
+    def prep_receive():
+        """Compute partial-sum addresses before cluster_wait so SALU hides behind peer skew."""
+        for t in range(p.extra):
+            have, a_own = mine == t % p.s, i32(0)
+            for a in range(1, p.mr):
+                hit = mine == (a + t) % p.s
+                have, a_own = have | hit, hit.select(i32(a), a_own)
+            a_own_s = _local(a_own)
+            at = [
+                _local(slot(t, wrap(peer + d)) + a_own_s * 1024) for d in range(1, p.s)
+            ]
+            rx_extra_plans[t] = (have, a_own_s, at)
+        for t in range(p.extra, p.sends):
+            _, r, i = p.step(t)
+            rx_other_at[r][i] = _local(slot(t, wrap(peer + (p.s - 1 - i))))
 
-    def add_up(t):
-        kind, r, _ = p.step(t)
-        if kind == "other":
-            for a, got in enumerate(arrived[t]):
-                v = merge(*got)
-                own_sums[r][a] = (
-                    v if own_sums[r][a] is None else arith.addf(own_sums[r][a], v)
-                )
-            return
-        have, a_own, parts = arrived[t]
+    def issue_receive():
+        """Issue extra loads first, then other loads grouped by (own block r, row block a)."""
+        for t in range(p.extra):
+            have, a_own_s, at = rx_extra_plans[t]
+            types = [v4i] * (2 * len(at))
+            nothing = lambda types=types: [llvm.mlir_poison(v4i)] * len(types)
+            arrived_extra[t] = (
+                have,
+                a_own_s,
+                _if(
+                    have,
+                    lambda at=at: [v for o in at for v in fetch(o, 0)],
+                    nothing,
+                    types,
+                ),
+            )
+            rx_pins.extend(at)
+        for r in range(p.own):
+            for a in range(p.mr):
+                for i in range(p.s - 1):
+                    o = rx_other_at[r][i]
+                    arrived_other[r][a].append(fetch(o, a))
+                    rx_pins.append(o)
+
+    def add_up_extra(t):
+        have, a_own_s, parts = arrived_extra[t]
+        nv = 1 if p.yb == 2 else 2
+        res_types = [v4i] * nv + [T.i32]
 
         def total():
             v = accs[t][0]
             for a in range(1, p.mr):
-                v = arith.select(raw(a_own == a), accs[t][a], v)
+                v = arith.select(raw(a_own_s == a), accs[t][a], v)
             for lo, hi in zip(parts[::2], parts[1::2]):
                 v = arith.addf(v, merge(lo, hi))
-            output(t, a_own, v)
+            pieces, to = output(t, a_own_s, v, record=False)
+            return pieces + [to]
 
-        _if(have, total)
+        nothing = lambda: [llvm.mlir_poison(v4i)] * nv + [llvm.mlir_poison(T.i32)]
+        res = _if(have, total, nothing, res_types)
+        for piece in res[:nv]:
+            out_pins.append(("v", piece))
+        out_pins.append(("s", res[nv]))
+        order()
+
+    def finish_own(r, a):
+        t = p.nb - p.own + r
+        s_acc = None
+        for got in arrived_other[r][a]:
+            v = merge(*got)
+            s_acc = v if s_acc is None else arith.addf(s_acc, v)
+        output(t, a, arith.addf(accs[t][a], s_acc))
+        order()
 
     # ---- the stream
     zero = raw(fx.full(8, 0.0, fx.Float32))
@@ -2406,10 +2514,16 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             send(t, accs[t])
         order()
 
+    h_defer0 = p.ph - p.defer_ph
+    u_split = p.tiles - p.n_post
+    xs_saved = {}
+
     if p.pairs:
         wait_x(0)
     else:
         xs = x_to_registers(0)
+        if p.defer_ph and 0 >= h_defer0:
+            xs_saved[0] = xs
     wait_w(0)
     order()
     barrier()
@@ -2419,14 +2533,17 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
     order()
     # half: block whose two halves are on their way; ready: block without partner, its sums are ready to be sent
     held, half, got, ready = [], None, None, None
-    for u in range(p.tiles):
-        h, t = divmod(u, p.nb)
-        last = u == p.tiles - 1
+    for u in range(u_split):
+        h, t = p.schedule[u]
+        last = u == u_split - 1
         # with pairs all waves must have the X part in registers before the next one takes its tiles
         more_x = p.pairs and t == 0 and h + 1 < p.ph
         if t == 0 and h:
             order()
             xs = x_to_registers(h)
+            if p.defer_ph and h >= h_defer0:
+                xs_saved[h] = xs
+        xs_cur = xs_saved[h] if (p.defer_ph and t >= p.sends and h >= h_defer0) else xs
         for j in range(p.ks):
             if j == p.send and ready is not None:
                 order()
@@ -2457,6 +2574,10 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
                 if asked < p.tiles and asked <= u - 1 + p.slots:
                     issue_w(asked)
                     asked += 1
+                    if u == u_split - 2:
+                        while asked < p.tiles and asked <= u - 1 + p.slots:
+                            issue_w(asked)
+                            asked += 1
                     order()
             if got is not None and j == min(p.wait + 3, p.ks - 1):
                 order()
@@ -2465,13 +2586,13 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
             f = join(regs.pop((u, j)))
             for a in range(p.blocks):
                 accs[t][a] = raw_rocdl.wmma_f32_16x16x32_bf16_(
-                    v8f, f, xs[a][j], accs[t][a]
+                    v8f, f, xs_cur[a][j], accs[t][a]
                 )
             held.append(f)
             if len(held) > p.hold:
                 _pin(held.pop(0))
             nj = (u, j + p.ahead) if j + p.ahead < p.ks else (u + 1, j + p.ahead - p.ks)
-            if nj[0] < p.tiles:
+            if nj[0] < u_split:
                 regs[nj] = w_fragment(*nj)
             order()
         if h == p.ph - 1:
@@ -2482,28 +2603,85 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
                 ready = t
             order()
 
+    assert asked == p.tiles, f"unissued W tiles: {asked} < {p.tiles}"
+    if ready is not None:
+        order()
+        send(ready, accs[ready])
+        ready = None
+        order()
+    while held:
+        _pin(held.pop(0))
     for v in sent:
         _pin(v)
+    _keep_s(send_at)
     # ---- the sums of the own blocks: other half, then the peers
     if p.pairs:
         rocdl.s_wait_dscnt(0)
     rocdl.s_wait_storecnt(0)
+    if p.n_post > 0 and p.cm > 1:
+        # Multicast W for post-receive own tiles completes before cluster_signal
+        rocdl.s_wait_tensorcnt(0)
     barrier()
-    cluster_signal_once_per_wg()
+    signal_cluster()
     order()
     if p.pairs:
         finish(half, take_half(half))
+    prep_receive()
+    _pin(lane_y)
+    order()
     cluster_wait()
     order()
-    for t in range(p.sends):
-        receive(t)
+    issue_receive()
     order()
-    for t in range(p.sends):
-        add_up(t)
+    for v in rx_pins:
+        _keep_s(v)
+    order()
+
+    # ---- Post-receive own WMMAs overlapped with incoming partial-sum loads (zero WG barriers inside)
+    if p.n_post > 0:
+        if p.cm == 1:
+            # Unicast W for own tiles streamed during send ack + cluster wait; publish once to all 4 waves
+            rocdl.s_wait_tensorcnt(0)
+            barrier()
+        regs_post = {(u_split, j): w_fragment(u_split, j) for j in range(p.ahead)}
+        order()
+        held_post = []
+        for u in range(u_split, p.tiles):
+            h, t = p.schedule[u]
+            xs_cur = xs_saved[h]
+            for j in range(p.ks):
+                f = join(regs_post.pop((u, j)))
+                for a in range(p.blocks):
+                    accs[t][a] = raw_rocdl.wmma_f32_16x16x32_bf16_(
+                        v8f, f, xs_cur[a][j], accs[t][a]
+                    )
+                held_post.append(f)
+                if len(held_post) > p.hold:
+                    _pin(held_post.pop(0))
+                nj = (
+                    (u, j + p.ahead)
+                    if j + p.ahead < p.ks
+                    else (u + 1, j + p.ahead - p.ks)
+                )
+                if nj[0] < p.tiles:
+                    regs_post[nj] = w_fragment(*nj)
+                order()
+        while held_post:
+            _pin(held_post.pop(0))
+        order()
+    _pin(lane_sums)
+
+    for t in range(p.extra):
+        add_up_extra(t)
     for r in range(p.own):
-        t = p.nb - p.own + r
         for a in range(p.mr):
-            output(t, a, arith.addf(accs[t][a], own_sums[r][a]))
+            finish_own(r, a)
+    order()
+    for kind, v in out_pins:
+        if kind == "v":
+            _pin(v)
+        else:
+            _keep_s(v)
 
 
 def build_gemm_tdm_splitk_gfx1250(
