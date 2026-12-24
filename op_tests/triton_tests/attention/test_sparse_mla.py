@@ -502,13 +502,18 @@ def test_sparse_mla_fp8_kernel(H, C, topk, ragged, pool, opts):
     )
 
 
-@pytest.mark.parametrize("one_alloc", [True, False], ids=["one_alloc", "two_allocs"])
+@pytest.mark.parametrize(
+    "one_alloc,gap",
+    [(True, 0), (True, 192), (False, 0)],
+    ids=["one_alloc", "one_alloc_part_row_apart", "two_allocs"],
+)
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
+def test_sparse_mla_fp8_two_caches(one_alloc, gap, mxfp8, splits):
     """DSv4's SWA + top-k caches with the fused inverse-RoPE (and MXFP8) output on
-    the fp8 kernel: one allocation under one scale (one loop) or two with their own
-    scales (two loops)."""
+    the fp8 kernel: one allocation under one scale (one loop, or two if gap bytes
+    leave the caches a fraction of a row apart) or two with their own scales (two
+    loops)."""
     _skip_unless_supported("fp8", "tensor")
     _skip_unless_fp8_kernel()
     C, H, B, nb = 8, 64, 64, 512
@@ -518,8 +523,16 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
     kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
     if one_alloc:  # pages interleaved in one allocation, as vLLM allocates them
         u8, ks = quantize_flat_fp8(kv)
-        pool = torch.stack([u8[0].view(nb, B, -1), u8[1].view(nb, B, -1)], dim=1)
-        (main, extra), x_ks = (pool[:, 0], pool[:, 1]), ks
+        page = B * KV_LORA
+        pitch = 2 * page + (KV_LORA if gap else 0)
+        pool = torch.zeros(nb * pitch, dtype=torch.uint8, device="cuda")
+        main, extra = (
+            pool.as_strided((nb, B, KV_LORA), (pitch, KV_LORA, 1), off)
+            for off in (0, page + gap)
+        )
+        main.copy_(u8[0].view(nb, B, -1))
+        extra.copy_(u8[1].view(nb, B, -1))
+        x_ks = ks
     else:
         (u8, ks), (x_u8, x_ks) = quantize_flat_fp8(kv[0]), quantize_flat_fp8(kv[1] * 4)
         main, extra = u8.view(nb, B, -1), x_u8.view(nb, B, -1)
@@ -559,7 +572,7 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
         step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
     e = rel_err(out, ref)
-    assert e < 0.1, f"{one_alloc=} {mxfp8=} {splits=}: rel-err {e:.3e}"
+    assert e < 0.1, f"{one_alloc=} {gap=} {mxfp8=} {splits=}: rel-err {e:.3e}"
 
 
 def test_fp8_dots_keep_the_softmax_tail():
