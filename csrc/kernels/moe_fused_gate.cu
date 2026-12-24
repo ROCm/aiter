@@ -574,6 +574,15 @@ void moe_fused_gate(const aiter_tensor_t& input,
                 "topk_ids must be int32, got ",
                 AiterDtype_to_str(topk_ids.dtype()));
 
+    // Check 0: The kernel reduces over num_expert_group lanes of one wave, which needs a power
+    // of 2 no larger than the wave.
+    AITER_CHECK(num_expert_group > 0 && num_expert_group <= static_cast<int>(WARP_SIZE) &&
+                    (num_expert_group & (num_expert_group - 1)) == 0,
+                "num_expert_group must be a power of 2 and at most ",
+                static_cast<int>(WARP_SIZE),
+                ", but got ",
+                num_expert_group);
+
     // Compute grid dimensions based on runtime value for num_expert_group.
     int64_t rows_per_warp = std::max<int64_t>(1, WARP_SIZE / num_expert_group);
     int64_t num_warps     = (num_rows + rows_per_warp - 1) / rows_per_warp;
@@ -590,8 +599,7 @@ void moe_fused_gate(const aiter_tensor_t& input,
     //             "num_experts must be a power of 2, but got ",
     //             num_experts);
 
-    // Check 2: Ensure that num_experts is divisible by num_expert_group. (this also means
-    // num_expert_group is power of 2)
+    // Check 2: Ensure that num_experts is divisible by num_expert_group.
     AITER_CHECK(num_experts % num_expert_group == 0,
                 "num_experts must be divisible by num_expert_group, but got ",
                 num_experts,
