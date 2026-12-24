@@ -449,6 +449,7 @@ def torch_mla_extend(
     is_causal=True,
     q_scale=None,
     kv_scale=None,
+    fp8_p_scale=1.0,
 ):
     _num_page, page_size, _nhead_kv, _ = kvc_cache.shape
     is_fp8_q = q.dtype == dtypes.fp8
@@ -485,7 +486,7 @@ def torch_mla_extend(
             is_causal=is_causal,
             q_scale=q_scale,
             kv_scale=kv_scale,
-            fp8_p_scale=1.0 if is_fp8_q else None,
+            fp8_p_scale=fp8_p_scale if is_fp8_q else None,
         )
         os.append(o)
         lses.append(lse)
@@ -613,6 +614,7 @@ def torch_mla_extend_split_kv(
     fast_mode=True,
     intra_batch_mode=False,
     plan_dtypes=None,
+    fp8_p_scale=1.0,
 ):
 
     _num_page, page_size, _nhead_kv, _ = kvc_cache.shape
@@ -738,7 +740,7 @@ def torch_mla_extend_split_kv(
             q_scale=q_scale,
             kv_scale=kv_scale,
             causal_diagonal=causal_diagonal,
-            fp8_p_scale=1.0 if is_fp8_q else None,
+            fp8_p_scale=fp8_p_scale if is_fp8_q else None,
         )
 
         if partial_qo_loc == -1:
@@ -948,6 +950,7 @@ def torch_mla_split_kv_and_reduce(
     fast_mode=True,
     intra_batch_mode=False,
     plan_dtypes=None,
+    fp8_p_scale=1.0,
 ):
     total_q, nhead, _ = q.shape
     partial_out, partial_lse, split_out, split_lse, io_transformed = (
@@ -972,6 +975,7 @@ def torch_mla_split_kv_and_reduce(
             fast_mode=fast_mode,
             intra_batch_mode=intra_batch_mode,
             plan_dtypes=plan_dtypes,
+            fp8_p_scale=fp8_p_scale,
         )
     )
 
@@ -1569,6 +1573,10 @@ def test_mla(
             dtypeMax=0.5 * torch.finfo(dtypes.fp8).max,
         )
 
+        fp8_p_scale = _kernel_p_scale(
+            nhead, max_seqlen_qo, page_size, fast_mode, intra_batch_mode
+        )
+
         out_ref_fp8, lse_ref_fp8 = torch_mla_extend(
             q_fp8 if dtype == dtypes.fp8 else q,
             kv_buffer_fp8,
@@ -1583,6 +1591,7 @@ def test_mla(
             is_causal=causal,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            fp8_p_scale=fp8_p_scale,
         )
 
         (attn_logits, attn_lse), us_asm_decode = run_perftest(
@@ -1650,6 +1659,7 @@ def test_mla(
                     kv_scale=kv_scale,
                     fast_mode=fast_mode,
                     intra_batch_mode=intra_batch_mode,
+                    fp8_p_scale=fp8_p_scale,
                 )
             )
 
@@ -2157,7 +2167,23 @@ _FP8_P_SCALE = {"gfx942": 240.0, "gfx950": 448.0}
 _LONG_TAIL_SCORE = {"gfx942": -2.0, "gfx950": -1.75}
 # (nhead, q_len, persistent, page_size) per arch whose code objects scale P; others
 # are skipped. gfx942 uses its QH64 kernel only with page size 64 (16-head fold else).
-_P_SCALED = {"gfx942": {(16, 1, False, 1), (64, 1, True, 64)}}
+_P_SCALED = {"gfx942": {(16, 1, False, 1), (16, 1, True, 1), (64, 1, True, 64)}}
+
+
+def _kernel_p_scale(nhead, q_len, page_size, fast_mode, intra_batch_mode):
+    """Scale of P in the persistent FP8 kernel that runs this shape after the head fold."""
+    fold_factor = aiter.get_mla_decode_shape_support(
+        nhead,
+        q_len,
+        dtypes.fp8,
+        dtypes.fp8,
+        fast_mode=fast_mode,
+        intra_batch_mode=intra_batch_mode,
+        page_size=page_size,
+    ).fold_factor
+    gfx = get_gfx()
+    kernel = (nhead // fold_factor, q_len, True, page_size)
+    return _FP8_P_SCALE[gfx] if kernel in _P_SCALED.get(gfx, ()) else 1.0
 
 
 def _make_case(
