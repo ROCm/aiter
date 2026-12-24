@@ -3140,7 +3140,8 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     for row in (asm, {**asm, "ksplit": 2}):
         assert resolve(_a8w4_problem(), row).declined.startswith("no segments run ")
     # MXMOE a8w4 rows: quantizing inline or reading prequantized fp8, into a layout
-    # GEMM2; under EP, legacy discards BM16 rows and activations other than SiTUv2.
+    # GEMM2; under EP, legacy discards BM16 rows and the scatter epilog, for every
+    # activation.
     mxmoe = {
         "kernelName1": "flydsl_mxmoe_g1_a8w4_16x128x256_f16in_hpf_nt_fp8out",
         "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t16x256x128_atomic_sbm16",
@@ -3170,13 +3171,21 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     p = MoeProblem.from_legacy_key(
         *shape, is_shuffled=True, is_ep=True, **interleaved, arch="gfx950", cu_num=256
     )
+    scatter = {
+        **prequant,
+        "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x256_scatter_sbm64",
+    }
     for row, reason in (
         (mxmoe, "BM16 MXMOE is not supported under EP yet"),
-        (prequant, "MXMOE under EP is only validated for SiTUv2"),
+        (scatter, "the scatter GEMM2 epilog is not validated under EP"),
     ):
         res = resolve(p, row)
         assert res.plan.source != "tuned"
         assert any(reason in m for _, m in res.logs), row
+    res = resolve(p, prequant)
+    assert res.plan.source == "tuned"
+    assert res.plan.structure()[0][-2:] == ("mxmoe.gemm1", "mxmoe.gemm2")
+    assert res.metadata.stage1.keywords["kernelName1"] == prequant["kernelName1"]
 
 
 def test_flydsl_layout_check_leaves_gfx942_a8w4_stage1_to_its_input_check():
@@ -4214,7 +4223,7 @@ def test_a4w4_mxmoe_rows_discarded_as_legacy(monkeypatch):
         prefix(*bm128) + f"sort block_m=64 and GEMM2 {bm128[1]!r} must both match "
         "GEMM1 BM=128; using default heuristics"
     )
-    # Under EP, MXMOE runs SiTUv2 only.
+    # Under EP, a4w4 MXMOE runs SiTUv2 only (a8w4 also runs Silu and Swiglu).
     p = _a4w4_problem(
         token=4096, shape=(4096, 2048, 288, 8), is_shuffled=True, is_ep=True
     )

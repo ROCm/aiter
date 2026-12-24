@@ -3,20 +3,26 @@
 
 import argparse
 import csv
+import logging
 import os
+import re
 
 import torch
 
 import aiter
-from aiter import ActivationType, QuantType, dtypes, get_gfx, pertoken_quant
+from aiter import ActivationType, QuantType, dtypes, pertoken_quant
 from aiter.fused_moe import (
     fused_moe,
     fused_topk,
+    get_2stage_cfgs,
+    resolve_activation_dtype,
     torch_moe,
     torch_moe_stage1,
     torch_moe_stage2,
 )
 from aiter.fused_moe_bf16_asm import asm_moe
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2.dispatch import call_cache, tuned
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -391,6 +397,73 @@ def _randn_or_const(shape, *, const_init, scale=1.0, dtype=dtypes.bf16, device="
     return torch.randn(shape, dtype=dtype, device=device) * scale
 
 
+# EP restrictions that discard a tuned MXMOE row by design; any other discard under
+# EP is a tuned row lost to dispatch and fails the test.
+_EP_MXMOE_DISCARD_REASONS = (
+    "BM16 MXMOE is not supported under EP yet",
+    "EP requires a flydsl_moe2_layout_ GEMM2",
+    "the scatter GEMM2 epilog is not validated under EP",
+)
+
+
+class _FusedMoeLogCapture(logging.Handler):
+    """Collect the "[fused_moe]" dispatch messages logged while attached."""
+
+    def __init__(self):
+        super().__init__(level=logging.INFO)
+        self.messages = []
+
+    def __enter__(self):
+        # Both dispatchers log on a cache miss. The reference needs the
+        # selected stage 1 even when a sweep repeats the same shape.
+        get_2stage_cfgs.cache_clear()
+        tuned.clear_cache()
+        call_cache.clear()
+        self.previous_level = logger.level
+        logger.setLevel(logging.INFO)
+        logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc):
+        logger.removeHandler(self)
+        logger.setLevel(self.previous_level)
+
+    def emit(self, record):
+        message = record.getMessage()
+        if "[fused_moe]" in message:
+            self.messages.append(message)
+
+    def dispatch(self):
+        """Kernels of the last dispatch message; "" when the cached key logged none."""
+        for message in reversed(self.messages):
+            used = re.search(r"using \dstage\S* (.*?) for \(", message)
+            if used is None:
+                continue
+            names = re.findall(r"kernelName\d='([^']*)'", used.group(1))
+            return " + ".join(names) if names else used.group(1)
+        return ""
+
+    def unexpected_discards(self):
+        unexpected = []
+        for message in self.messages:
+            if "discarding MXMOE config" not in message:
+                continue
+            if any(reason in message for reason in _EP_MXMOE_DISCARD_REASONS):
+                continue
+            if (
+                "flydsl_mxmoe_g1_a4w4_" in message
+                and "MXMOE under EP is only validated for SiTUv2" in message
+            ):
+                continue
+            if "opus_moe2_" in message and (
+                "stage2_scatter/num_local_tokens is not supported" in message
+                or "EP expert_mask/topk_ids are not supported" in message
+            ):
+                continue
+            unexpected.append(message)
+        return unexpected
+
+
 def _calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
     """1 - cosine-similarity in double; matches test_moe_2stage.calc_diff."""
     x, y = x.double(), y.double()
@@ -478,6 +551,7 @@ def _run_ep_csv_file(args, csv_path):
                 ep=args.csv_ep,
                 ep_mode=args.ep_mode,
                 fake_ep_rank=args.fake_ep_rank,
+                ep_rank=args.ep_rank,
                 const_init=args.const_init,
                 activation=activation,
             )
@@ -509,6 +583,7 @@ def test_fmoe_ep_mxfp4(
     activation=ActivationType.Silu,
     beta=None,
     linear_beta=None,
+    ep_rank=None,
 ):
     """End-to-end EP fused_moe with per_1x32 mxfp4 weights.
     quant_label ∈ {"a8w4_mxfp4", "a4w4_mxfp4"}.
@@ -527,7 +602,8 @@ def test_fmoe_ep_mxfp4(
         rolling window, so all M*topk routes are local (no mask, no dedup) and the
         grouped GEMM runs the full M*topk load. total_recv == trim_M == M.
         fake_ep_rank selects the local block [rank*L,(rank+1)*L) (default 0, matches
-        ATOM_FAKE_EP_RANK); ignored in real mode (which uses ep-1).
+        ATOM_FAKE_EP_RANK); ignored in real mode, which simulates ep_rank
+        (default: the last rank, ep-1).
 
     `token` is the **global** token count (total across all EP ranks).
     The test mirrors ATOM's real MoriV2ModularKernel shapes after dispatch+trim:
@@ -551,7 +627,7 @@ def test_fmoe_ep_mxfp4(
     tail is dead padding (fused_moe uses `num_local_tokens` to skip it).
     expert_mask filters non-local experts so fused_moe only computes on this rank's
     experts."""
-    _gfx = get_gfx()
+    _gfx = get_gfx_runtime()
     if _gfx not in ["gfx950", "gfx1250"]:
         print(f"skip {quant_label}: mxfp4 requires gfx950/gfx1250, got {_gfx}")
         return
@@ -580,7 +656,10 @@ def test_fmoe_ep_mxfp4(
     # rank (ep-1); fake mode uses fake_ep_rank to match ATOM_FAKE_EP_RANK (default
     # 0) so the local expert block lines up block-for-block with the fake-EP
     # server (init_balance_router_logits' fake_ep_rank, moe.py:134).
-    ep_id = fake_ep_rank if ep_mode == "fake" else ep - 1
+    if ep_mode == "fake":
+        ep_id = fake_ep_rank
+    else:
+        ep_id = ep - 1 if ep_rank is None else ep_rank
     assert 0 <= ep_id < ep, f"ep_id={ep_id} out of range [0,{ep})"
     local_expert_start = ep_id * experts_per_rank
     local_expert_end = (ep_id + 1) * experts_per_rank
@@ -797,14 +876,28 @@ def test_fmoe_ep_mxfp4(
     w1_deq = _dequant(w1_qt, w1_scale, w1.shape)
     w2_deq = _dequant(w2_qt, w2_scale, w2.shape)
     if quant_label == "a4w4_mxfp4" and (
-        _gfx == "gfx1250" or activation == ActivationType.Situv2
+        _gfx == "gfx1250"
+        or activation == ActivationType.Situv2
+        # gfx950 Swiglu a4w4 runs BF16 activations below a token bound.
+        or resolve_activation_dtype(
+            QuantType.per_1x32,
+            dtypes.fp4x2,
+            activation=activation,
+            gate_mode=GateMode.SEPARATED,
+            M=trim_M,
+            gfx=_gfx,
+        )
+        == dtypes.fp4x2
     ):
 
         def _quant_act(x):
             return per_1x32_f4_quant(x, quant_dtype=dtypes.fp4x2, shuffle=False)
 
-    elif quant_label == "a8w4_mxfp4" and activation == ActivationType.Situv2:
-        # torch_moe has no SiTUv2, so the BF16 reference below cannot serve it.
+    elif quant_label == "a8w4_mxfp4" and (
+        _gfx == "gfx950" or activation == ActivationType.Situv2
+    ):
+        # The kernels quantize both activations to FP8 (per_1x32, e8m0 scales); the
+        # BF16 reference below would compare against A16W4, and has no SiTUv2.
         def _quant_act(x):
             return per_1x32_f8_scale_f8_quant(
                 x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
@@ -812,7 +905,10 @@ def test_fmoe_ep_mxfp4(
 
     else:
         _quant_act = None
-    if _quant_act is not None:
+    if total_recv == 0:
+        # The rank still runs fused_moe on the padded dispatch buffer below.
+        ref = ref_input.new_empty((0, model_dim))
+    elif _quant_act is not None:
         # Match both activation quantization points (A4W4: MXFP4, A8W4: FP8).
         # The generic BF16 reference below otherwise compares against A16W4
         # and overstates the numerical error from the two activation round trips.
@@ -826,36 +922,40 @@ def test_fmoe_ep_mxfp4(
             ),
         )
         a1_q, a1_scale = _quant_act(ref_input)
-        a2 = torch_moe_stage1(
-            a1_q,
-            w1_qt,
-            w2_qt,
-            ref_topk_weights,
-            local_topk_ids,
-            dtype=dtype,
-            activation=activation,
-            quant_type=QuantType.per_1x32,
-            a1_scale=a1_scale,
-            w1_scale=w1_scale,
-            situ_beta=beta,
-            situ_linear_beta=linear_beta,
-        )
-        ref_rows, ref_topk = local_topk_ids.shape
-        a2_q, a2_scale = _quant_act(
-            a2.contiguous().view(ref_rows * ref_topk, inter_dim)
-        )
-        ref = torch_moe_stage2(
-            a2_q.view(ref_rows, ref_topk, -1),
-            w1_qt,
-            w2_qt,
-            ref_topk_weights,
-            local_topk_ids,
-            dtype=dtype,
-            quant_type=QuantType.per_1x32,
-            w2_scale=w2_scale,
-            a2_scale=a2_scale,
-            doweight=True,
-        )
+
+        def _quantized_ref(stage1_dtype):
+            a2 = torch_moe_stage1(
+                a1_q,
+                w1_qt,
+                w2_qt,
+                ref_topk_weights,
+                local_topk_ids,
+                dtype=stage1_dtype,
+                activation=activation,
+                quant_type=QuantType.per_1x32,
+                a1_scale=a1_scale,
+                w1_scale=w1_scale,
+                situ_beta=beta,
+                situ_linear_beta=linear_beta,
+            )
+            ref_rows, ref_topk = local_topk_ids.shape
+            a2_q, a2_scale = _quant_act(
+                a2.contiguous().view(ref_rows * ref_topk, inter_dim)
+            )
+            return torch_moe_stage2(
+                a2_q.view(ref_rows, ref_topk, -1),
+                w1_qt,
+                w2_qt,
+                ref_topk_weights,
+                local_topk_ids,
+                dtype=dtype,
+                quant_type=QuantType.per_1x32,
+                w2_scale=w2_scale,
+                a2_scale=a2_scale,
+                doweight=True,
+            )
+
+        ref = _quantized_ref(dtype)
     else:
         ref, _ = torch_moe_test(
             ref_input,
@@ -946,13 +1046,48 @@ def test_fmoe_ep_mxfp4(
         if activation == ActivationType.Situv2
         else {}
     )
-    if _ep_kernel_bench and _gfx == "gfx1250":
-        from aiter.ops.flydsl import grouped_moe_gfx1250 as _grouped
+    with _FusedMoeLogCapture() as dispatch_log:
+        if _ep_kernel_bench and _gfx == "gfx1250":
+            from aiter.ops.flydsl import grouped_moe_gfx1250 as _grouped
 
-        _cap: list = []
-        _grouped.kernel_bench_callable = _cap
-        try:
-            out = fused_moe(
+            _cap: list = []
+            _grouped.kernel_bench_callable = _cap
+            try:
+                out = fused_moe(
+                    input_,
+                    w1_a,
+                    w2_a,
+                    topk_weights,
+                    topk_ids,
+                    expert_mask=expert_mask,
+                    activation=act,
+                    gate_mode=gate_mode,
+                    quant_type=QuantType.per_1x32,
+                    w1_scale=w1_s,
+                    w2_scale=w2_s,
+                    num_local_tokens=num_local_tokens,
+                    **activation_params,
+                )
+            finally:
+                _grouped.kernel_bench_callable = None
+            _ku = {}
+            for _name, _callable in _cap:
+                _, _u = run_perftest(
+                    _callable, num_warmup=50, num_iters=101, testGraph=False
+                )
+                _ku[_name] = _u
+            gemm1_us = _ku.get("gemm1")
+            gemm2_us = _ku.get("gemm2")
+            us = (gemm1_us or 0.0) + (gemm2_us or 0.0)
+            _g1s = "n/a" if gemm1_us is None else f"{gemm1_us:.2f}"
+            _g2s = "n/a" if gemm2_us is None else f"{gemm2_us:.2f}"
+            print(
+                f"[ep-kernel-bench] {quant_label} token={token}(local={total_recv}) "
+                f"gemm1 us = {_g1s} gemm2 us = {_g2s}"
+            )
+        else:
+            out, us = run_perftest(
+                fused_moe,
                 input_,
                 w1_a,
                 w2_a,
@@ -965,59 +1100,43 @@ def test_fmoe_ep_mxfp4(
                 w1_scale=w1_s,
                 w2_scale=w2_s,
                 num_local_tokens=num_local_tokens,
+                num_warmup=3,
+                num_iters=128,
                 **activation_params,
             )
-        finally:
-            _grouped.kernel_bench_callable = None
-        _ku = {}
-        for _name, _callable in _cap:
-            _, _u = run_perftest(
-                _callable, num_warmup=50, num_iters=101, testGraph=False
-            )
-            _ku[_name] = _u
-        gemm1_us = _ku.get("gemm1")
-        gemm2_us = _ku.get("gemm2")
-        us = (gemm1_us or 0.0) + (gemm2_us or 0.0)
-        _g1s = "n/a" if gemm1_us is None else f"{gemm1_us:.2f}"
-        _g2s = "n/a" if gemm2_us is None else f"{gemm2_us:.2f}"
-        print(
-            f"[ep-kernel-bench] {quant_label} token={token}(local={total_recv}) "
-            f"gemm1 us = {_g1s} gemm2 us = {_g2s}"
-        )
-    else:
-        out, us = run_perftest(
-            fused_moe,
-            input_,
-            w1_a,
-            w2_a,
-            topk_weights,
-            topk_ids,
-            expert_mask=expert_mask,
-            activation=act,
-            gate_mode=gate_mode,
-            quant_type=QuantType.per_1x32,
-            w1_scale=w1_s,
-            w2_scale=w2_s,
-            num_local_tokens=num_local_tokens,
-            num_warmup=3,
-            num_iters=128,
-            **activation_params,
-        )
+    dispatch = dispatch_log.dispatch()
+    if _gfx == "gfx950" and total_recv and _quant_act is not None:
+        assert dispatch, "missing EP dispatch for the quantized reference"
+    if (
+        total_recv
+        and quant_label == "a4w4_mxfp4"
+        and _quant_act is not None
+        and "flydsl_mxmoe_g1_" in dispatch
+    ):
+        # MXMOE GEMM1 quantizes its f32 activation to FP4 itself; the other paths
+        # quantize a BF16 buffer. test_moe_2stage keeps its fused reference at f32
+        # for the same reason.
+        ref = _quantized_ref(dtypes.fp32)
 
     # Trim to valid prefix (total_recv rows); the [total_recv, trim_M) tail is padding.
     out = out[:total_recv]
-    diff = (ref - out).float()
-    abs_err = diff.abs()
-    abs_mean = abs_err.mean().item()
-    abs_max = abs_err.max().item()
-    rel_mean = (abs_err / (ref.float().abs() + 1e-6)).mean().item()
-    logits_diff = _calc_diff(ref, out)
+    assert out.shape == ref.shape
+    if total_recv:
+        abs_err = (ref.float() - out.float()).abs()
+        abs_mean = abs_err.mean().item()
+        abs_max = abs_err.max().item()
+        rel_mean = (abs_err / (ref.float().abs() + 1e-6)).mean().item()
+        logits_diff = _calc_diff(ref, out)
+    else:
+        abs_mean = abs_max = rel_mean = logits_diff = 0.0
 
     _msg = (
         f"{quant_label} ep={ep} token={token}(recv={total_recv}, trim_M={trim_M}) "
         f"model_dim={model_dim} inter_dim={inter_dim} E={E} topk={topk}"
     )
-    if _gfx == "gfx1250":
+    if not total_recv:
+        err = 0.0
+    elif _gfx == "gfx1250":
         # The grouped a8w4 path quantizes activations to fp8, so the reference
         # (bf16 activations) differs elementwise by more than atol/rtol=5e-2
         # even without EP. Use the grouped tests' cosine criterion instead
@@ -1045,7 +1164,19 @@ def test_fmoe_ep_mxfp4(
         )
         assert _passed, f"{_msg}: checkAllclose_err={err}, logits_diff={logits_diff}"
     else:
-        err = checkAllclose(ref, out, atol=5e-2, rtol=5e-2, msg=_msg)
+        x, y = ref.float(), out.float()
+        err = checkAllclose(x, y, atol=5e-2, rtol=5e-2, msg=_msg)
+        assert logits_diff < 1e-3, f"{_msg}: logits_diff={logits_diff}"
+        if err:
+            # Apply the same relative error bound per token. A missed route
+            # on one token can be invisible in the batch-wide result.
+            energy = x.square().sum(-1) + y.square().sum(-1)
+            row_error = (x - y).square().sum(-1) / energy.masked_fill(energy == 0, 1)
+            worst = row_error.max().item()
+            assert worst < 1e-3, f"{_msg}: checkAllclose_err={err}, worst row={worst}"
+    assert not torch.isnan(out).any(), f"{_msg}: output contains NaN"
+    _discards = dispatch_log.unexpected_discards()
+    assert not _discards, f"{_msg}: tuned MXMOE row discarded under EP: {_discards}"
 
     summary_table.append(
         {
@@ -1069,6 +1200,7 @@ def test_fmoe_ep_mxfp4(
             "abs_max": round(abs_max, 4),
             "rel_mean": round(rel_mean, 4),
             "checkAllclose_err": err,
+            "dispatch": dispatch,
         }
     )
 
@@ -1213,7 +1345,14 @@ parser.add_argument(
     default=0,
     help="""EP rank to simulate in --ep-mode fake (matches ATOM_FAKE_EP_RANK,
     default 0). Selects the local expert block [rank*L, (rank+1)*L).
-    Ignored in --ep-mode real (which always uses ep-1).""",
+    Ignored in --ep-mode real (see --ep-rank).""",
+)
+parser.add_argument(
+    "--ep-rank",
+    type=int,
+    default=None,
+    help="""EP rank to simulate in --ep-mode real (default: the last rank, ep-1).
+    Ignored in --ep-mode fake (see --fake-ep-rank).""",
 )
 parser.add_argument(
     "--const-init",
@@ -1251,7 +1390,7 @@ parser.add_argument(
 )
 args = parser.parse_args()
 torch.manual_seed(args.seed)
-gpu_arch = get_gfx()
+gpu_arch = get_gfx_runtime()
 
 if "ep_csv" in args.test:
     if len(args.test) != 1:
@@ -1400,6 +1539,7 @@ for test in args.test:
                                 activation=activation,
                                 beta=args.beta,
                                 linear_beta=args.linear_beta,
+                                ep_rank=args.ep_rank,
                             )
     elif test == "g1u1_fp8smoothquant":
         for dtype in args.dtype:
