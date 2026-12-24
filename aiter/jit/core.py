@@ -11,11 +11,13 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 import types
 import typing
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Optional
 
 from packaging.version import Version, parse
@@ -341,6 +343,143 @@ def model_config_files(tuned_file_name: str) -> list[str]:
 
 
 class AITER_CONFIG:
+    # Process-level model scope, shared by AITER_CONFIGS and subclasses.
+    _model_key: str | None = None
+    _cache_clearers: list[tuple[str, Callable]] = []  # noqa: RUF012
+
+    @property
+    def model_key(self) -> str | None:
+        return AITER_CONFIG._model_key
+
+    def register_cache_clearer(self, name: str, fn: Callable) -> None:
+        self._cache_clearers[:] = [(n, f) for n, f in self._cache_clearers if n != name]
+        self._cache_clearers.append((name, fn))
+
+    def set_model_key(self, key: str | None) -> list[str]:
+        normalized = key.strip() if isinstance(key, str) else None
+        if key is not None and (
+            not normalized
+            or normalized in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", normalized)
+        ):
+            raise ValueError(f"invalid model_key {key!r}")
+        AITER_CONFIG._model_key = normalized
+        self.get_config_file.cache_clear()
+        cleared = [f"{__name__}.AITER_CONFIGS.get_config_file"]
+        first_error = None
+        for name, fn in list(self._cache_clearers):
+            try:
+                fn()
+                cleared.append(name)
+            except Exception as exc:  # noqa: BLE001 - finish invalidating other caches
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        return cleared
+
+    def _model_overlay_files(self, model_key: str, tuned_file_name: str) -> list[str]:
+        model_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/models")
+        model_dir = model_dir / model_key
+        if not model_dir.is_dir():
+            return []
+        return sorted(
+            str(p)
+            for p in model_dir.glob(f"*{tuned_file_name}*.csv")
+            if p.is_file() and "untuned" not in p.name
+        )
+
+    def _apply_model_overlay(
+        self,
+        base_file: str,
+        overlay_files: list[str],
+        tuned_file_name: str,
+        env_name: str | None,
+        model_key: str,
+    ) -> str:
+        import pandas as pd
+
+        fill_defaults = {"xbf16": 0, "run_1stage": 0, "ksplit": 0}
+        valid_overlays = [
+            path
+            for path in overlay_files
+            if os.path.exists(path) and os.path.getsize(path) > 0
+        ]
+        overlay_pairs = [
+            (path, pd.read_csv(path, dtype=str, keep_default_na=False))
+            for path in valid_overlays
+        ]
+        if not overlay_pairs:
+            return base_file
+        base_df = None
+        has_base = bool(
+            base_file and os.path.exists(base_file) and os.path.getsize(base_file) > 0
+        )
+        if has_base:
+            base_df = pd.read_csv(base_file, dtype=str, keep_default_na=False)
+        frames = [df for _, df in overlay_pairs]
+        if base_df is not None:
+            frames.append(base_df)
+        all_cols = list(frames[0].columns)
+        for df in frames:
+            for column in df.columns:
+                if column not in all_cols:
+                    insert_before = "tflops" if "tflops" in all_cols else all_cols[-1]
+                    all_cols.insert(all_cols.index(insert_before), column)
+
+        def align(df):
+            for column in all_cols:
+                if column not in df.columns:
+                    if column == "gfx" and "cu_num" in df.columns:
+                        from aiter.jit.utils.chip_info import gfx_from_cu_num
+
+                        cu_num = pd.to_numeric(df["cu_num"], errors="coerce")
+                        df[column] = cu_num.map(gfx_from_cu_num)
+                    elif tuned_file_name == "tuned_grouped_fmoe":
+                        df[column] = ""
+                    else:
+                        df[column] = str(fill_defaults.get(column, 0))
+            return df[all_cols]
+
+        aligned = [(path, align(df)) for path, df in overlay_pairs]
+        non_empty = [(path, df) for path, df in aligned if not df.empty]
+        overlay_df = (
+            pd.concat([df for _, df in non_empty], ignore_index=True)
+            if non_empty
+            else aligned[0][1].iloc[0:0].copy()
+        )
+        self._raise_on_duplicate_shapes(
+            overlay_df, non_empty, tuned_file_name, env_name
+        )
+        if base_df is not None:
+            merged = pd.concat([overlay_df, align(base_df)], ignore_index=True)
+        else:
+            merged = overlay_df
+        dedup_keys = self._shape_dedup_keys(merged, tuned_file_name)
+        if dedup_keys:
+            merged = merged.drop_duplicates(dedup_keys, keep="first")
+            merged = merged.reset_index(drop=True)
+        hasher = hashlib.sha256()
+        if has_base:
+            hasher.update(b"base\0")
+            hasher.update(Path(base_file).read_bytes())
+        for path in valid_overlays:
+            hasher.update(b"\0overlay\0")
+            hasher.update(Path(path).read_bytes())
+        digest = hasher.hexdigest()[:12]
+        config_path = Path(tempfile.gettempdir()) / "aiter_configs/models" / model_key
+        config_path.mkdir(parents=True, exist_ok=True)
+        new_file_path = str(config_path / f"{tuned_file_name}_{digest}.csv")
+        lock_path = f"{new_file_path}.lock"
+        tmp_file_path = f"{new_file_path}.tmp"
+
+        def write_config():
+            merged.to_csv(tmp_file_path, index=False)
+            os.replace(tmp_file_path, new_file_path)
+
+        mp_lock(lock_path, write_config)
+        return new_file_path
+
     @property
     def AITER_CONFIG_GEMM_A4W4_FILE(self):
         return self.get_config_file(
@@ -916,6 +1055,17 @@ class AITER_CONFIG:
                 config_file = self.update_config_files(
                     tuned_files, tuned_file_name, env_name
                 )
+            model_key = self.model_key
+            if model_key:
+                overlay_files = self._model_overlay_files(model_key, tuned_file_name)
+                if overlay_files:
+                    config_file = self._apply_model_overlay(
+                        config_file,
+                        overlay_files,
+                        tuned_file_name,
+                        env_name,
+                        model_key,
+                    )
             # Overlay only at runtime. The wheel build evaluates these
             # properties from ``jit.core`` with the aiter package not yet
             # imported, and apply_power_overlay is a no-op unless
