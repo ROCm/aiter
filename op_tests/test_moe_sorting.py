@@ -13,9 +13,13 @@ import aiter.fused_moe as fm
 # moe_sorting lives in aiter.moev2 (under development, not graduated; owners @qli88,
 # see aiter/moev2/README.md); its backend flags are patched there.
 import aiter.moev2.segments.sort as sorting
-from aiter import dtypes
+from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.fused_moe import fused_topk, moe_sorting
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.ops.asm.fused_decode_sort_quant_1x128 import (
+    fused_decode_sort_quant_1x128,
+    fused_decode_sort_quant_1x128_ok,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -900,6 +904,81 @@ def test_moe_sorting_opus_repeated_experts():
         ), f"kept weights at {where}"
 
 
+def test_moe_sorting_fused_quant_1x128():
+    """The gfx942 decode kernel that sorts and quantizes in one launch gives the routes
+    of moe_sorting and the activations of get_hip_quant, with ids outside [0, E) and a
+    token that names one expert twice, and its gate leaves the other calls to them."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    # tokens, experts, topk, tile height, masked
+    for m, E, topk, unit, masked in (
+        (1, 288, 8, 32, False),
+        (16, 288, 8, 16, True),
+        (7, 60, 5, 32, True),
+    ):
+        x = torch.randn((m, 4096), generator=gen).to(dtypes.bf16)
+        ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
+        ids = ids.to(dtypes.i32).contiguous()
+        ids[0, 0], ids[0, 1] = -1, E + 5
+        ids[m // 2, 3] = ids[m // 2, 2]
+        w = torch.rand((m, topk), generator=gen)
+        mask = (torch.arange(E) % 2).to(dtypes.i32) if masked else None
+        ref = moe_sorting(ids, w, E, 4096, dtypes.bf16, unit, mask)
+        out = fused_decode_sort_quant_1x128(
+            x,
+            ids,
+            w,
+            global_experts=E,
+            block_m=unit,
+            moebuf_dtype=dtypes.bf16,
+            accumulate=True,
+            expert_mask=mask,
+        )
+        where = f"M={m}, E={E}, topk={topk}, unit={unit}, masked={masked}"
+        n = int(ref[3][0])
+        assert torch.equal(out[3], ref[3]), f"num_valid_ids at {where}"
+        assert torch.equal(out[2][: n // unit], ref[2][: n // unit]), where
+        token, slot = out[0][:n] & 0xFFFFFF, out[0][:n] >> 24
+        assert torch.equal(token, ref[0][:n] & 0xFFFFFF), f"tokens at {where}"
+        # either route of a repeated expert may be kept, with its own weight
+        live = token < m
+        token, slot = token[live], slot[live]
+        local = torch.nonzero(mask)[:, 0] if masked else torch.arange(E)
+        expert = local[out[2][: n // unit].repeat_interleave(unit)[live]]
+        assert torch.equal(ids[token, slot], expert.to(dtypes.i32)), where
+        assert torch.equal(out[1][:n][live], w[token, slot]), f"weights at {where}"
+        assert not out[1][:n][~live].any() and not out[4].any(), where
+        a1, scale = get_hip_quant(QuantType.per_1x128)(x, quant_dtype=dtypes.fp8)
+        assert torch.equal(out[5].view(torch.uint8), a1.view(torch.uint8)), where
+        assert torch.equal(out[6].view(dtypes.i32), scale.view(dtypes.i32)), where
+
+    plan = {
+        "global_experts": E,
+        "block_m": unit,
+        "expert_mask": mask,
+        "num_local_tokens": None,
+        "q_dtype_a": dtypes.fp8,
+        "q_dtype_w": dtypes.fp8,
+        "activation": ActivationType.Silu,
+        "is_g1u1": True,
+        "has_a1_scale": False,
+        "need_local_topk_ids": False,
+        "run_1stage": False,
+        "stage1_is_ck": True,
+        "hidden_pad": 0,
+        "ksplit": 1,
+    }
+    ok = fused_decode_sort_quant_1x128_ok
+    assert ok(x, ids, w, **plan)
+    for change in ({"stage1_is_ck": False}, {"ksplit": 2}, {"has_a1_scale": True}):
+        assert not ok(x, ids, w, **{**plan, **change}), change
+    assert not ok(x, ids.long(), w, **plan)
+    assert not ok(*(t.repeat(3, 1)[:17] for t in (x, ids, w)), **plan)
+    odd = torch.zeros(x.numel() + 1, dtype=x.dtype)[1:].view(x.shape)
+    assert not ok(odd, ids, w, **plan)
+
+
 def test_moe_sorting_opus_topk_limit():
     """What the sort cannot serve raises instead of leaving the outputs unwritten.
 
@@ -1602,6 +1681,7 @@ def main():
     test_moe_sorting_opus_workspace_switches_arch_policy()
     test_moe_sorting_opus_contract()
     test_moe_sorting_opus_repeated_experts()
+    test_moe_sorting_fused_quant_1x128()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()
     for dtype in args.dtype:

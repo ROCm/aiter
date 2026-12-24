@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx942 decode: moe_sorting(expert_mask) + moe_buf zero + get_quant(per_1x128) in one launch."""
+"""gfx942 decode: moe_sorting(expert_mask) + moe_buf zero + get_quant(per_1x128) in one launch.
+
+`fused_moe` asks `fused_decode_sort_quant_1x128_ok` and then calls
+`fused_decode_sort_quant_1x128`. Routing follows moe_sorting: an id outside
+[0, global_experts) routes nowhere, and a token that names one expert twice keeps one
+route.
+"""
 
 import ctypes
 import functools
@@ -8,8 +14,9 @@ import os
 
 import torch
 
-from aiter import dtypes
+from aiter import ActivationType, dtypes
 from aiter.jit.core import AITER_ASM_DIR
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.asm.asm_utils import (
     current_raw_stream,
     device_guard,
@@ -17,6 +24,10 @@ from aiter.ops.asm.asm_utils import (
     launch_co,
     load_asm_cfg_csv,
 )
+
+# Temporary rollback switch, to be removed once the kernel has shipped in a release:
+# AITER_FUSED_SORT_QUANT_1X128=0 sends its calls back to moe_sorting + get_quant.
+_ENABLED = os.environ.get("AITER_FUSED_SORT_QUANT_1X128", "1") == "1"
 
 _P = ctypes.c_void_p
 _I = ctypes.c_int
@@ -74,25 +85,22 @@ def inputs_ok(
     hidden_states,
     topk_ids,
     topk_weights,
-    model_dim,
     global_experts,
     block_m,
     expert_mask=None,
-    num_local_tokens=None,
-    compact_scale=False,
 ):
+    """The tensors against the kernel's table row."""
     r = _row()[1]
     if hidden_states.dim() != 2 or topk_ids.dim() != 2:
         return False
     tokens, topk = topk_ids.shape
     dev = hidden_states.device
     return (
-        model_dim == int(r["model_dim"])
-        and hidden_states.shape == (tokens, model_dim)
+        1 <= tokens <= r["max_m"]
+        and hidden_states.shape == (tokens, r["model_dim"])
         and hidden_states.dtype == dtypes.bf16
-        and 1 <= tokens <= int(r["max_m"])
-        and 1 <= topk <= int(r["max_topk"])
-        and 1 <= global_experts <= int(r["max_experts"])
+        and 1 <= topk <= r["max_topk"]
+        and 1 <= global_experts <= r["max_experts"]
         and block_m in (16, 32)
         and topk_ids.dtype == dtypes.i32
         and topk_weights.dtype == dtypes.fp32
@@ -101,19 +109,62 @@ def inputs_ok(
             t.is_cuda and t.device == dev and t.is_contiguous()
             for t in (hidden_states, topk_ids, topk_weights)
         )
+        # the kernel loads the activations 8 bytes at a time
+        and hidden_states.data_ptr() % 8 == 0
         and (
-            expert_mask is None
-            or (
-                expert_mask.dtype == dtypes.i32
-                and expert_mask.numel() == global_experts
-                and expert_mask.device == dev
-                and expert_mask.is_contiguous()
-            )
+            all_experts_mask(global_experts, dev) is not None
+            if expert_mask is None
+            else expert_mask.dtype == dtypes.i32
+            and expert_mask.numel() == global_experts
+            and expert_mask.device == dev
+            and expert_mask.is_contiguous()
         )
-        and num_local_tokens is None
-        and not compact_scale
-        and (
-            expert_mask is not None or all_experts_mask(global_experts, dev) is not None
+    )
+
+
+def fused_decode_sort_quant_1x128_ok(
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    *,
+    global_experts,
+    block_m,
+    expert_mask,
+    num_local_tokens,
+    q_dtype_a,
+    q_dtype_w,
+    activation,
+    is_g1u1,
+    has_a1_scale,
+    need_local_topk_ids,
+    run_1stage,
+    stage1_is_ck,
+    hidden_pad,
+    ksplit,
+):
+    """Whether the kernel replaces the sort and the quant of a per_1x128 fused_moe call.
+    The rest of the plan is what stage 1 needs: CK 2-stage, which reads row-major scales,
+    and no split-K, which reads the bf16 activations. A caller's a1_scale stays with the
+    generic quant."""
+    if not _ENABLED or num_local_tokens is not None or has_a1_scale:
+        return False
+    try:
+        if get_gfx_runtime() != "gfx942":
+            return False
+    except (KeyError, OSError, RuntimeError):
+        return False
+    return (
+        q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp8
+        and activation == ActivationType.Silu
+        and is_g1u1
+        and not need_local_topk_ids
+        and not run_1stage
+        and stage1_is_ck
+        and hidden_pad == 0
+        and ksplit <= 1
+        and inputs_ok(
+            hidden_states, topk_ids, topk_weights, global_experts, block_m, expert_mask
         )
     )
 
@@ -123,31 +174,21 @@ def fused_decode_sort_quant_1x128(
     topk_ids,
     topk_weights,
     *,
-    model_dim,
     global_experts,
     block_m,
     moebuf_dtype,
     accumulate,
-    compact_scale=False,
-    num_local_tokens=None,
     expert_mask=None,
     dbg_flags=0,
 ):
     if not inputs_ok(
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        model_dim,
-        global_experts,
-        block_m,
-        expert_mask,
-        num_local_tokens,
-        compact_scale,
+        hidden_states, topk_ids, topk_weights, global_experts, block_m, expert_mask
     ):
         raise ValueError("fused_decode_sort_quant_1x128: unsupported inputs")
     co, r = _row()
     device = hidden_states.device
     tokens, topk = topk_ids.shape
+    model_dim = hidden_states.shape[1]
     max_sorted = topk_ids.numel() + global_experts * block_m - topk
     max_blocks = (max_sorted + block_m - 1) // block_m
     max_sorted = max_blocks * block_m
