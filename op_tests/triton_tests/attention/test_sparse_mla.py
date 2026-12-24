@@ -507,13 +507,20 @@ def test_sparse_mla_fp8_kernel(H, C, topk, ragged, pool, opts):
     [(True, 0), (True, 192), (False, 0)],
     ids=["one_alloc", "one_alloc_part_row_apart", "two_allocs"],
 )
-@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize(
+    "inv_rope,mxfp8",
+    [(False, False), (True, False), (True, True)],
+    ids=["plain", "inv_rope", "inv_rope_mxfp8"],
+)
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_fp8_two_caches(one_alloc, gap, mxfp8, splits):
-    """DSv4's SWA + top-k caches with the fused inverse-RoPE (and MXFP8) output on
-    the fp8 kernel: one allocation under one scale (one loop, or two if gap bytes
-    leave the caches a fraction of a row apart) or two with their own scales (two
-    loops)."""
+def test_sparse_mla_fp8_two_caches(
+    one_alloc, gap, inv_rope, mxfp8, splits, monkeypatch
+):
+    """DSv4's SWA + top-k caches with a plain or the fused inverse-RoPE (and MXFP8)
+    output on the fp8 kernel: one allocation under one scale (one loop, or two if
+    gap bytes leave the caches a fraction of a row apart) or two with their own
+    scales (two loops). Only a split launch with a plain output on caches a
+    fraction of a row apart goes to the generic kernel."""
     _skip_unless_supported("fp8", "tensor")
     _skip_unless_fp8_kernel()
     C, H, B, nb = 8, 64, 64, 512
@@ -546,7 +553,16 @@ def test_sparse_mla_fp8_two_caches(one_alloc, gap, mxfp8, splits):
     ang = torch.rand(4096, 32, device="cuda") * 6.2831853
     cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1)
     pos = torch.randint(0, 4096, (C,), device="cuda")
-    ref = _inv_rope_ref(ref, pos, cos_sin)
+    if inv_rope:
+        ref = _inv_rope_ref(ref, pos, cos_sin)
+    fp8_kernel, served = smd._sparse_mla_fwd_gfx950_fp8, []
+
+    def spy(*args, **kwargs):
+        res = fp8_kernel(*args, **kwargs)
+        served.append(res is not None)
+        return res
+
+    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", spy)
     data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
     scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
     out, _ = sparse_mla_fwd(
@@ -564,15 +580,18 @@ def test_sparse_mla_fp8_two_caches(one_alloc, gap, mxfp8, splits):
         extra_indptr=x_ptr,
         extra_indices=x_idx,
         extra_kv_scale=x_ks,
-        inv_rope_positions=pos,
-        inv_rope_cos_sin_cache=cos_sin,
+        inv_rope_positions=pos if inv_rope else None,
+        inv_rope_cos_sin_cache=cos_sin if inv_rope else None,
         out_mxfp8=(data, scale) if mxfp8 else None,
     )
+    assert served == [not (gap and splits > 1 and not inv_rope)]
     if mxfp8:
         step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
     e = rel_err(out, ref)
-    assert e < 0.1, f"{one_alloc=} {gap=} {mxfp8=} {splits=}: rel-err {e:.3e}"
+    assert (
+        e < 0.1
+    ), f"{one_alloc=} {gap=} {inv_rope=} {mxfp8=} {splits=}: rel-err {e:.3e}"
 
 
 def test_fp8_dots_keep_the_softmax_tail():
