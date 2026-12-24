@@ -79,6 +79,9 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # iod_locality.mode(): whether MoE weights are placed at load time; a
+        # GEMM reading a placed weight is keyed by its b_placed argument.
+        "AITER_IOD_PLACE",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -404,8 +407,10 @@ AOT_CACHES = {
             "kernels/shared_expert_gfx1250.py",
             "kernels/gemm_a8w8_gfx1250.py",
             "kernels/gfx1250_cluster.py",
+            "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/mega_moe_gfx1250/combine.py",
@@ -475,15 +480,15 @@ AOT_CACHES = {
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gated_delta_h.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gated_delta_h.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "chunk_gdn_carry": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gdn_carry_gfx950.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
