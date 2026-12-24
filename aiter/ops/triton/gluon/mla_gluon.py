@@ -1000,8 +1000,8 @@ def _mla_gluon_single_pass_groups(
     when another regime serves it. This is the only place that selects it.
 
     bh32bn64 serves a prefill call (has_pe=False) with a 3-D bf16 q_nope and o,
-    a bf16 [N, 512] kv_c, unit inner strides, no lse, no kv_split_info,
-    kv_scale 1 and sm_scale >= 0, with or without a sink:
+    a bf16 [N, 512] kv_c with N > 0, unit inner strides, no lse, no
+    kv_split_info, kv_scale 1 and sm_scale >= 0, with or without a sink:
     - nhead 32, when the query rows are at least the CUs, so that one program
       per row fills the GPU (below that, bh16bn64 is faster on MI350X);
     - nhead 64 (two programs per row), when the bh64 checks in
@@ -1014,6 +1014,8 @@ def _mla_gluon_single_pass_groups(
         batch_size > 0
         and q_nope.dtype == kv_c.dtype == o.dtype == torch.bfloat16
         and kv_c.dim() == 2
+        # the gather reads row 0 for a negative slot
+        and kv_c.shape[0] > 0
         and kv_c.shape[1] == 512
         and q_nope.stride(2) == 1
         and kv_c.stride(1) == 1
@@ -1081,10 +1083,10 @@ def mla_gluon(
 
     bh32bn64 (prefill, has_pe=False): one program computes a query row for 32
         heads over all its keys, with no KV split. It serves bf16 calls without
-        return_lse, with kv_c [N, 512], unit inner strides, kv_scale 1.0 and
-        sm_scale >= 0: nhead 32 when the query rows are at least the CUs, and
-        nhead 64 where bh64 cannot run (query rows not a multiple of 64, or
-        min_kv_seq_len not above its bound). It reads attn_sink with its
+        return_lse, with kv_c [N, 512] (N > 0), unit inner strides, kv_scale
+        1.0 and sm_scale >= 0: nhead 32 when the query rows are at least the
+        CUs, and nhead 64 where bh64 cannot run (query rows not a multiple of
+        64, or min_kv_seq_len not above its bound). It reads attn_sink with its
         stride. A query row with no keys gets zeros. Slots must be valid: a
         negative slot reads row 0 of kv_c, not memory before it.
 

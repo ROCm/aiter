@@ -690,6 +690,21 @@ def test_pa_prefill_sparse_gfx950_negative_slots_read_in_pool(H, has_invalid):
     torch.testing.assert_close(out[~bad], ref[~bad], atol=1e-2, rtol=1e-2)
 
 
+# An empty pool has no row 0 for bh32bn64 to read in place of a negative slot,
+# so another regime serves the call. The empty pool sits between NaN rows.
+def test_pa_prefill_sparse_gfx950_empty_pool_slots():
+    _gfx950_only()
+    T, H, D, guard, row_len, dev = get_num_sms(), 32, 512, 4, 8, "cuda"
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
+    rows = torch.full((2 * guard, D), float("nan"), dtype=torch.bfloat16, device=dev)
+    kv = rows[guard:guard]
+    indptr = torch.arange(0, (T + 1) * row_len, row_len, dtype=torch.int32, device=dev)
+    indices = torch.full((T * row_len,), -1, dtype=torch.int32, device=dev)
+    out = torch.full_like(q, float("nan"))
+    pa_prefill_sparse(q, kv, indices, indptr, None, None, None, None, D**-0.5, out=out)
+    assert torch.isfinite(out).all()
+
+
 # Head dims other than 512 take the autotuned launch on every arch; 576 also
 # needs the dim mask (BLOCK_D=1024).
 def test_pa_prefill_sparse_single_source_other_head_dims():
