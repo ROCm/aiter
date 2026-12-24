@@ -1253,6 +1253,7 @@ def test_triton_unified_attn(
             shuffled_kv_cache=shuffled_kv_cache,
             block_size=block_size,
             k_width=16 // kv_dtype.itemsize,
+            num_queries_per_kv=num_heads[0] // num_heads[1],
         ),
         backend,
     )
@@ -1886,6 +1887,87 @@ def test_triton_unified_attn_asym_head(
             msg=f"unified_attn asym head qk={head_size} v={v_head_size}",
         )
         <= tol_err_ratio
+    )
+
+
+# Query heads per KV head that are not a power of 2: 6 is Qwen2.5-1.5B, 7 is Qwen2.5-7B.
+@pytest.mark.parametrize("num_heads", [(12, 2), (28, 4)])
+@pytest.mark.parametrize("block_size", [1, 32])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [[(512, 512)], [(700, 900), (1, 130), (34, 345)]],
+)
+@torch.inference_mode()
+def test_unified_attn_prefill_non_pow2_queries_per_kv_gfx1250(
+    seq_lens: list[tuple[int, int]],
+    block_size: int,
+    num_heads: tuple[int, int],
+    monkeypatch,
+) -> None:
+    """The gfx1250 2D Gluon kernel cannot compile these head counts, so a prefill
+    must run on the Triton 2D kernel and match the reference."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 Gluon kernels")
+    if not _is_gluon_available():
+        pytest.skip("skip gluon backend, not available")
+    module = sys.modules["aiter.ops.triton.attention.unified_attention"]
+    calls = []
+    for name in ("_unified_attention_2d_gfx1250", "_unified_attention_2d_triton"):
+        launch = getattr(module, name)
+
+        def _spy(*args, _name=name, _launch=launch, **kwargs):
+            calls.append(_name)
+            return _launch(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, _spy)
+
+    data = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=4096,
+        block_size=block_size,
+        head_size=128,
+        num_heads=num_heads,
+    )
+    query, key_cache, value_cache = data[:3]
+    output, cu_query_lens, kv_lens, max_query_len, max_kv_len, scale = data[6:12]
+    window_size, block_tables = data[12:14]
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="gluon",
+    )
+    assert calls == ["_unified_attention_2d_triton"]
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[x[0] for x in seq_lens],
+        kv_lens=[x[1] for x in seq_lens],
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(
+        output.to(torch.float32),
+        ref_output.to(torch.float32),
+        atol=1.5e-2,
+        rtol=1e-2,
     )
 
 
