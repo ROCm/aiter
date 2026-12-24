@@ -1897,7 +1897,7 @@ def _fused_moe_impl(
         and not metadata.output_aux
         and metadata.prequant
         and _fp8_sort_quant.enabled()
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and quant_type == QuantType.per_1x128
         and q_dtype_a == dtypes.fp8
         and dtype == dtypes.bf16
@@ -6196,7 +6196,7 @@ def fused_moe_2stages(
     fp8_chain_cfg = None
     if (
         _fp8_expert_chain.enabled()
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and quant_type == QuantType.per_1x128
         and q_dtype_a == dtypes.fp8
         and dtype == dtypes.bf16

@@ -12,6 +12,7 @@ from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     DEFAULT_ASM_CSV_STR_COLS,
+    device_guard,
     get_function,
     launch_co,
     load_asm_cfg_csv,
@@ -88,11 +89,6 @@ def find_cfg(a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
     return None
 
 
-@functools.cache
-def _cnt(device):
-    return torch.zeros(4096, dtype=dtypes.i32, device=device)
-
-
 def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
     if not _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
         raise ValueError("moe_expert_chain.stage1: inputs do not match the kernel row")
@@ -106,7 +102,8 @@ def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
     q = torch.empty((M, topk, inter), dtype=dtypes.fp8, device=dev)
     s = torch.empty((M, topk, 1), dtype=dtypes.fp32, device=dev)
     p = [t.data_ptr() for t in (a1, a1_scale, topk_ids, w1, w1_scale, ws)]
-    args = _S1Args(*p, _cnt(dev).data_ptr(), 0, q.data_ptr(), s.data_ptr(), 0)
+    # the kernel does not touch cnt in mode 10
+    args = _S1Args(*p, 0, 0, q.data_ptr(), s.data_ptr(), 0)
     args.rows, args.nsp, args.mode, args.gsz, args.mp, args.xl, args.pre = (
         rows,
         nsp,
@@ -117,19 +114,20 @@ def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
         1,
     )
     co = os.path.join(_DIR, cfg["co_name"])
-    launch_co(
-        get_function(co, cfg["knl_name"]),
-        (rows * (8 // G) * nsp, 1, 1),
-        (64 * G * spw, 1, 1),
-        args,
-    )
     epi = _S1EpiArgs(ws.data_ptr(), q.data_ptr(), s.data_ptr(), rows, _bad_s1)
-    launch_co(
-        get_function(os.path.join(_DIR, cfg["co_epi"]), f"{cfg['knl_epi']}{nsp}"),
-        (rows, 1, 1),
-        (64, 1, 1),
-        epi,
-    )
+    with device_guard(dev.index):
+        launch_co(
+            get_function(co, cfg["knl_name"]),
+            (rows * (8 // G) * nsp, 1, 1),
+            (64 * G * spw, 1, 1),
+            args,
+        )
+        launch_co(
+            get_function(os.path.join(_DIR, cfg["co_epi"]), f"{cfg['knl_epi']}{nsp}"),
+            (rows, 1, 1),
+            (64, 1, 1),
+            epi,
+        )
     return q, s
 
 
@@ -139,7 +137,11 @@ def stage2(cfg, a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out):
     if not (
         cfg["spw"] > 0
         and all(
-            isinstance(t, torch.Tensor) and t.is_cuda and t.is_contiguous() for t in ts
+            isinstance(t, torch.Tensor)
+            and t.is_cuda
+            and t.device == topk_ids.device
+            and t.is_contiguous()
+            for t in ts
         )
         and M == cfg["m"]
         and topk == cfg["topk"]
@@ -155,10 +157,11 @@ def stage2(cfg, a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out):
     args = _S2Args(*[t.data_ptr() for t in ts], _bad_s2)
     co = os.path.join(_DIR, cfg["co_st2"])
     waves = (topk + cfg["spw"] - 1) // cfg["spw"]
-    launch_co(
-        get_function(co, cfg["knl_st2"]),
-        (M * (cfg["hidden"] // 16), 1, 1),
-        (64 * waves, 1, 1),
-        args,
-    )
+    with device_guard(topk_ids.device.index):
+        launch_co(
+            get_function(co, cfg["knl_st2"]),
+            (M * (cfg["hidden"] // 16), 1, 1),
+            (64 * waves, 1, 1),
+            args,
+        )
     return out
