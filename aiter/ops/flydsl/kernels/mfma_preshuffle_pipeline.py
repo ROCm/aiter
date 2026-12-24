@@ -386,17 +386,19 @@ def xcd_remap_bx_by(
     grid_n = (N + tile_n - 1) // tile_n if N % tile_n else N // tile_n
     _gy = (c_m + tile_m - 1) // tile_m
 
-    _linear_id = bx * grid_n + by
-    _num_wgs = grid_n * _gy
+    return xcd_remap_grid(bx, by, _gy, grid_n, fx.Index(xcd_swizzle), num_xcds)
 
-    _q = _num_wgs // num_xcds
-    _r = _num_wgs % num_xcds
-    _xcd = _linear_id % num_xcds
-    _in_xcd = _linear_id // num_xcds
-    _clip = (_xcd < _r).select(_xcd, _r)
-    _wgid = _xcd * _q + _clip + _in_xcd
 
-    return group_m_major(_wgid, _gy, grid_n, fx.Index(xcd_swizzle))
+def xcd_remap_grid(pid_m, pid_n, grid_m, grid_n, group_m, num_xcds=8):
+    """Map a round-robin XCD launch to contiguous ranges, then group by M."""
+    linear_id = pid_m * grid_n + pid_n
+    total = grid_m * grid_n
+    xcd = linear_id % num_xcds
+    # The first total % num_xcds ranges have one additional workgroup each.
+    remainder = total % num_xcds
+    extra = (xcd < remainder).select(xcd, remainder)
+    wgid = xcd * (total // num_xcds) + extra + linear_id // num_xcds
+    return group_m_major(wgid, grid_m, grid_n, group_m)
 
 
 def group_m_major(wgid, grid_m, grid_n, group):
@@ -425,4 +427,5 @@ __all__ = [
     "swizzle_xor16",
     "tile_chunk_coord_i32",
     "xcd_remap_bx_by",
+    "xcd_remap_grid",
 ]
