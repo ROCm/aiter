@@ -516,11 +516,8 @@ def test_sparse_mla_fp8_kernel(H, C, topk, ragged, pool, opts):
 def test_sparse_mla_fp8_two_caches(
     one_alloc, gap, inv_rope, mxfp8, splits, monkeypatch
 ):
-    """DSv4's SWA + top-k caches with a plain or the fused inverse-RoPE (and MXFP8)
-    output on the fp8 kernel: one allocation under one scale (one loop, or two if
-    gap bytes leave the caches a fraction of a row apart) or two with their own
-    scales (two loops). Only a split launch with a plain output on caches a
-    fraction of a row apart goes to the generic kernel."""
+    """The fp8 kernel reads DSv4's SWA and top-k caches from one or two allocations.
+    A split plain launch on caches a part row apart takes the generic kernel."""
     _skip_unless_supported("fp8", "tensor")
     _skip_unless_fp8_kernel()
     C, H, B, nb = 8, 64, 64, 512

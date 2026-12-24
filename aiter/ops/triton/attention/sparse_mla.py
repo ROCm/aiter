@@ -547,9 +547,9 @@ def _sparse_mla_fwd_gfx950_fp8(
 
     A flat pool is one list of row ids, a paged one maps slot ids to rows. With
     extra_kv (SWA cache as kv_buffer, the compressed top-k cache as
-    extra_kv), both caches in one allocation under one scale and whole rows apart
-    are read as one list in one loop, from the lower of the two; otherwise in two
-    loops, each from its own cache. Host metadata only (storage pointers, strides,
+    extra_kv), one loop reads both caches from the lower one. This needs one
+    allocation, one scale and whole rows between them. Otherwise two loops read
+    each cache from its own base. Host metadata only (storage pointers, strides,
     scale identity): safe under graph capture."""
     C, H, row = q.shape
     if cache.numel() == 0 or (extra_kv is not None and extra_kv.numel() == 0):
@@ -576,8 +576,8 @@ def _sparse_mla_fwd_gfx950_fp8(
             )
             main = _fp8_paged_map(main_u8, kv.data_ptr(), row)
             extra = _fp8_paged_map(x_u8, kv.data_ptr(), row)
-        # Pages of another size in the same block (an indexer's) can leave the two
-        # caches a fraction of a row apart: no common base, so one base each.
+        # Pages of another size in the block can put the caches a part row apart.
+        # Then they have no common base, so each cache gets its own.
         unaligned = one_alloc and one_scale and (main is None or extra is None)
         if unaligned or not (one_alloc and one_scale):
             kv, x_kv = main_u8, x_u8
@@ -675,8 +675,8 @@ def _sparse_mla_fwd_gfx950_fp8(
         BLOCK_H=block_h,
         ROPE_TAIL=rope,
         # how far (log2) a score may beat the running max before the max moves;
-        # most tiles then skip the accumulator rescale. 0 is the exact max: the top
-        # key's P is then exact in e4m3, as in the generic kernel this replaces.
+        # most tiles then skip the accumulator rescale. 0 is the exact max, for an
+        # error not above the generic kernel's.
         LAZY_LOG2=0 if unaligned else 8,
         ADDR64=addr64,
         MAIN_BLOCK_LOG2=main[2],
