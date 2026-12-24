@@ -6044,9 +6044,8 @@ def mha_paged_fwd_prefill(
     last page.
 
     Routes to the gfx1250 FlyDSL kernel when it can serve the configuration, and falls
-    back to ``mha_batch_prefill_func`` (FlyDSL or ASM on gfx950, CK on other
-    supported GPUs) otherwise. A separate
-    entry rather than part of ``mha_batch_prefill_func``'s gfx950 hook: that signature
+    back to ``mha_batch_prefill_func`` (FlyDSL on gfx942/gfx950, selected ASM
+    shapes on gfx950, CK on other supported GPUs) otherwise. Its signature
     carries options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
     that the gfx1250 path does not implement.
     """
