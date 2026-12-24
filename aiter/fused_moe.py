@@ -2069,7 +2069,7 @@ def _fused_moe_impl(
         and quant_type == QuantType.per_1x128
         and q_dtype_a == dtypes.fp8
         and dtype == dtypes.bf16
-        and all(x is None for x in (expert_mask, num_local_tokens))
+        and all(x is None for x in (a1_scale, expert_mask, num_local_tokens))
         and not hidden_pad
         and not need_local_topk_ids
         and not runtime_stage2_reduce
