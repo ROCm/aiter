@@ -10,7 +10,12 @@ import torch
 
 from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR
-from aiter.ops.asm.asm_utils import get_function, launch_co, load_asm_cfg_csv
+from aiter.ops.asm.asm_utils import (
+    device_guard,
+    get_function,
+    launch_co,
+    load_asm_cfg_csv,
+)
 
 _CSV = os.path.join(AITER_ASM_DIR, "gfx942", "moe_sort_quant", "moe_sort_quant.csv")
 _bad = 0
@@ -65,6 +70,7 @@ def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None)
             output is None
             or (
                 output.dtype == dtypes.bf16
+                and output.device == dev
                 and output.shape == shape
                 and output.is_contiguous()
             )
@@ -132,11 +138,12 @@ def moe_sort_quant_fp8(
         0,
         _bad,
     )
-    func = get_function(
-        os.path.join(os.path.dirname(_CSV), cfg["co_name"]),
-        cfg["knl_name"],
-    )
-    launch_co(func, (cfg["S"] + (M * 32 + 3) // 4, 1, 1), (256, 1, 1), args)
+    with device_guard(dev.index):
+        func = get_function(
+            os.path.join(os.path.dirname(_CSV), cfg["co_name"]),
+            cfg["knl_name"],
+        )
+        launch_co(func, (cfg["S"] + (M * 32 + 3) // 4, 1, 1), (256, 1, 1), args)
     return (
         sorted_ids,
         sorted_weights,
