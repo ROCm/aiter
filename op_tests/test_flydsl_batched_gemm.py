@@ -23,7 +23,7 @@ On gfx1250 (the mxfp8_32 GEMM) and gfx950 (the bmm) this file also checks
 the fused quant epilogue: ``y_scale_out`` must be byte-identical to
 quantize_fp8 of the unfused bf16 output. On gfx1250 it runs on the heuristic
 tile (M above 1024 is the compute-bound kernel) and on tuned tiles that pin
-each epilogue branch (FUSED_QUANT_TILES: two LDS-staged tiles and seven
+each epilogue branch (FUSED_QUANT_TILES: two LDS-staged tiles and eight
 accumulator tiles, including the tuned DSv4.1 wo_a rows). gfx1250-strict runs that check and the compute
 kernelName cases alone; gfx1250-strict also runs the gate_up check below.
 gfx1250 also checks that the pipelined K loop (kernelName suffix ``_pl``)
@@ -327,7 +327,7 @@ SWITCH_RATIO_MAX = 1.10
 # ATOM quantize_fp8's fp8 finite bound. The fused epilogue must match it.
 _FP8_MAX = 448.0
 # Tuned DSv4.1 tiles that pin both fused-quant epilogue branches: two
-# LDS-staged tiles and seven accumulator tiles. One 16-column WMMA tile per
+# LDS-staged tiles and eight accumulator tiles. One 16-column WMMA tile per
 # warp (t16x64 nw4, t32x32 nw2) keeps the LDS-staged quant; an even count
 # quantizes from the accumulators. t64x32 nw1 has one quant group per tile
 # row; t160x128 has more rows than threads, so its scale rows take a second
@@ -1533,8 +1533,8 @@ FUSED_TUNED_CASES = tuple(
 
 
 def test_m576_graph_replay():
-    """Verify sentinel overwrite and changed-input HIP Graph replay on the four
-    newly tuned M=576 kernels (bf16 and fused-quant)."""
+    """Verify sentinel overwrite and changed-input HIP Graph replay on the
+    newly tuned M=576/768 kernels (bf16 and fused-quant)."""
     cases = (
         (
             1,

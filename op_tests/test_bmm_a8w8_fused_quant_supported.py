@@ -33,13 +33,27 @@ _K2048_NAME = _COMPUTE_PREFIX + "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
 _FLYDSL_950 = "flydsl_bmm_mxfp8_mfma_t64x32x512_w2x2_nb3_sk1_nt"
 
 
-def _select_tuned(config, *, b=8, m=512, n=1024, k=4096, block="32x32"):
+def _select_tuned(
+    config,
+    *,
+    b=8,
+    m=512,
+    n=1024,
+    k=4096,
+    block="32x32",
+    gfx="gfx1250",
+    cu_num=256,
+    return_lookup=False,
+):
     from aiter.ops import batched_gemm_op_a8w8 as ops
 
     ops._fused_quant_tuned_kernel.cache_clear()
     try:
-        with patch.object(ops, "lookup_mxscale_bmm_config", return_value=config):
-            return ops._fused_quant_tuned_kernel(b, m, n, k, block, "gfx1250", 256)
+        with patch.object(
+            ops, "lookup_mxscale_bmm_config", return_value=config
+        ) as lookup:
+            name = ops._fused_quant_tuned_kernel(b, m, n, k, block, gfx, cu_num)
+        return (name, lookup) if return_lookup else name
     finally:
         ops._fused_quant_tuned_kernel.cache_clear()
 
@@ -132,20 +146,10 @@ class TestFusedQuantSupportedArch(unittest.TestCase):
 
 class TestFusedQuantTunedKernel(unittest.TestCase):
     def _select(self, config, m=512, block="32x32", gfx="gfx1250", cu_num=256):
-        from aiter.ops import batched_gemm_op_a8w8 as ops
-
-        ops._fused_quant_tuned_kernel.cache_clear()
-        try:
-            with patch.object(
-                ops, "lookup_mxscale_bmm_config", return_value=config
-            ) as lookup:
-                name = ops._fused_quant_tuned_kernel(
-                    8, m, 1024, 4096, block, gfx, cu_num
-                )
-            self._lookup = lookup
-            return name
-        finally:
-            ops._fused_quant_tuned_kernel.cache_clear()
+        name, self._lookup = _select_tuned(
+            config, m=m, block=block, gfx=gfx, cu_num=cu_num, return_lookup=True
+        )
+        return name
 
     def test_compute_tuned_rows_reach_fused_entry(self):
         for m, name in ((512, _COMPUTE_512), (1024, _COMPUTE_1024)):
@@ -178,6 +182,8 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
                 )
 
     def test_fused_splitk_flag_at_one_split_is_accepted(self):
+        # Fused split-K needs split_k > 1, so at sk1 the flag has no effect and
+        # the runner and kernel run the row like the plain one.
         name = _COMPUTE_1024 + "_fsk"
         self.assertEqual(_select_tuned({"libtype": "flydsl", "kernelName": name}), name)
 
@@ -208,9 +214,7 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
 
     def test_gfx950_flydsl_row_name_is_passed_through(self):
         row = {"libtype": "flydsl", "kernelName": _FLYDSL_950}
-        self.assertEqual(
-            self._select(row, 48, "32x32", "gfx950", 256), _FLYDSL_950
-        )
+        self.assertEqual(self._select(row, 48, "32x32", "gfx950", 256), _FLYDSL_950)
 
     def test_gfx950_opus_row_keeps_the_runner_choice(self):
         row = {"libtype": "opus", "kernelName": "opus_bmm_a8w8_mxscale_tile"}
@@ -332,6 +336,7 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                         run_bmm_a8w8_mxfp8_32_gfx1250(
                             bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
                         )
+
         self.assertTrue(
             fused_quant_kernel_ok(
                 _BMM_PREFIX + "t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4"
@@ -368,6 +373,25 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         )
         self.assertFalse(
             fused_quant_kernel_ok(_BAD_TILE_L2PF, n=1024, w_scale_32x32=True)
+        )
+        # _l2pf is compute-bound only: generic regexes must reject it (and _l2pf_pl).
+        suffix = "t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
+        self.assertIsNone(
+            mxfp8.parse_wmma_kernel_name(f"{mxfp8.WMMA_NAME_PREFIX}_{suffix}_l2pf")
+        )
+        for tail in ("_l2pf", "_l2pf_pl", "_l2pf_aspre_pl"):
+            self.assertIsNone(
+                mxfp8.parse_mxfp8_32_wmma_kernel_name(
+                    f"{mxfp8.MX32_WMMA_NAME_PREFIX}_{suffix}{tail}"
+                )
+            )
+        aspre_pf = mxfp8.parse_mxfp8_32_wmma_kernel_name(
+            f"{mxfp8.MX32_COMPUTE_WMMA_NAME_PREFIX}_{suffix}_l2pf_aspre"
+        )
+        self.assertTrue(
+            aspre_pf is not None
+            and aspre_pf["l2_prefetch"]
+            and aspre_pf["a_scale_preshuffled"]
         )
 
         self.assertTrue(compute_l2_prefetch_cfg_valid(192, w_scale_32x32=True))

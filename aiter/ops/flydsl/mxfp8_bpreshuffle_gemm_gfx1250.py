@@ -238,6 +238,13 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``n_major`` (kernelName ``_nm``; compute, split_k 1, batch 1,
     non-persistent): remap launch clusters to traverse N before M while
     preserving each workgroup's intra-cluster position.
+
+    ``l2_prefetch`` (kernelName ``_l2pf``; compute, non-persistent, split_k 1,
+    mxfp8_32 with 32x32 ``w_scale``, no A preshuffle, ``tile_m < 256``, no
+    ``_nm``): enable opt-in GL2 prefetching when runtime gating permits.
+
+    ``pipelined`` (kernelName ``_pl``; generic mxfp8_32 only): 1 selects the
+    software-pipelined K loop; 0 keeps the single-fence loop.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
@@ -253,6 +260,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     rotate_n = bool(rotate_n)
     n_major = bool(n_major)
     l2_prefetch = bool(l2_prefetch)
+    pipelined = int(pipelined)
     if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
@@ -747,21 +755,22 @@ NAME_SUFFIX_RE = (
     r"(?P<c_vmem_store>_cv)?"
     r"(?P<rotate_n>_rn)?"
     r"(?P<n_major>_nm)?"
-    r"(?P<l2_prefetch>_l2pf)?"
 )
+_COMPUTE_L2PF_RE = r"(?P<l2_prefetch>_l2pf)?"
 MX32_NAME_SUFFIX_RE = NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?"
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
 _COMPUTE_KERNEL_NAME_RE = re.compile(
-    rf"^{re.escape(COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
+    rf"^{re.escape(COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}{_COMPUTE_L2PF_RE}"
 )
 # A trailing ``_pl`` selects the software-pipelined K loop of the generic
 # mxfp8_32 kernel (see check_pipelined_k_loop); compute-bound names do not
-# take it.
+# take it. ``_l2pf`` is compute-bound only (before ``_aspre`` on mxfp8_32).
 _MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}(?P<pipelined>_pl)?"
 )
 _MX32_COMPUTE_KERNEL_NAME_RE = re.compile(
-    rf"^{re.escape(MX32_COMPUTE_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}"
+    rf"^{re.escape(MX32_COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
+    rf"{_COMPUTE_L2PF_RE}(?P<a_scale_preshuffled>_aspre)?"
 )
 
 
