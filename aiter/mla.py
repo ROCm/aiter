@@ -14,7 +14,7 @@ import triton.language as tl
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import is_experimental_enabled
+from aiter.jit.core import env_flag_atoi, is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
@@ -744,7 +744,7 @@ def _use_mla_decode_a16w8_qh16_gfx942(
     items = 16 * q.shape[0]
     return (
         not 192 < items <= work_indptr.numel() - 1
-        and os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
+        and env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
         and get_gfx_runtime() == "gfx942"
         and q.dtype == dtypes.bf16
         and kv_buffer.dtype == dtypes.fp8

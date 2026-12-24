@@ -64,6 +64,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(mla_decode_a16w8_qh16_gfx942_fwd,
     AITER_CHECK(kv->size(-1) == 576 && kv->numel() % 576 == 0,
                 __func__,
                 ": kv rows must be 576 wide, page_size 1.");
+    AITER_CHECK(
+        kv->numel() <= (size_t(1) << 32), __func__, ": kv must hold at most 2^32 elements.");
     AITER_CHECK(out->dim() == 3 && out->size(0) == q->size(0) && out->size(1) == 16 &&
                     out->size(2) == 512,
                 __func__,

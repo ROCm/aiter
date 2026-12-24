@@ -2050,6 +2050,28 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
 
     covered = run("1")
     assert calls[0] == 1, "covered call"
+    for value in ("false", "off", "00"):
+        run(value)
+        assert calls[0] == 0, f"AITER_MLA_DECODE_GFX942_HIP={value}"
+    big_kv = torch.zeros(((1 << 32) // 576 + 1, 1, 1, 576), dtype=kv.dtype)
+    big_kv[: kv.shape[0]] = kv
+    work = torch.zeros(8, dtype=torch.int)
+    try:
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd(
+            q,
+            big_kv,
+            kv_indices,
+            work[:1],
+            work.view(1, 8),
+            1.0,
+            *(torch.zeros((1, 1, nhead, n)) for n in (512, 1)),
+            torch.zeros((batch_size, nhead, 512), dtype=torch.bfloat16),
+            kv_scale,
+        )
+        direct = "accepted"
+    except RuntimeError as e:
+        direct = str(e)
+    assert "2^32" in direct, f"direct call, KV of more than 2^32 elements: {direct}"
     fp16 = run("0", dtype=torch.float16)
     assert (fp16.float() - covered.float()).abs().max() < 1e-2, "fp16 output, asm"
     for name, kwargs in (
@@ -2059,6 +2081,7 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
         ("extra output row", {"rows": batch_size + 1}),
         ("fp64 kv_scale", {"scale": kv_scale.double()}),
         ("g_kv_indptr", {"g_kv_indptr": kv_indptr}),
+        ("KV of more than 2^32 elements", {"kv": big_kv}),
     ):
         want, got = run("0", **kwargs), run("1", **kwargs)
         if isinstance(want, torch.Tensor):
@@ -2069,6 +2092,62 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
             same = got is want
         print(f"{name}: asm {want if isinstance(want, type) else 'runs'}")
         assert calls[0] == 0 and same, f"{name}: HIP stage 1 differs from asm"
+
+
+def _check_gfx942_hip_stage1_folded(kv_buffer, kv_scale, calls):
+    """32, 48 and 64 heads are folded to 16 and take the HIP stage 1: same bits as asm."""
+    kv = kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1])
+    for nhead, kv_lens, max_split in itertools.product(
+        (32, 48, 64),
+        ([8192], [1, 17, 4097], torch.randint(1, 9000, (32,)).tolist()),
+        (1, 16),
+    ):
+        batch_size = len(kv_lens)
+        kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+        kv_indices = torch.randint(0, kv.shape[0], (int(kv_indptr[-1]),)).int()
+        qo_indptr = torch.arange(batch_size + 1).int()
+        kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+        q = (torch.randn((batch_size, nhead, 576)) * 0.5).to(torch.bfloat16)
+        meta = _make_mla_metadata(
+            qo_indptr,
+            kv_indptr,
+            kv_last_page_lens,
+            nhead,
+            1,
+            dtypes.bf16,
+            dtypes.fp8,
+            1,
+            1,
+            1,
+            max_split,
+            metadata_mode="fast",
+        )
+        outs = []
+        for hip in ("0", "1"):
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+            calls[0] = 0
+            out = torch.full((batch_size, nhead, 512), math.nan, dtype=torch.bfloat16)
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv,
+                out,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=1.0 / math.sqrt(192),
+                kv_scale=kv_scale,
+                num_kv_splits=max_split,
+                **meta,
+            )
+            torch.cuda.synchronize()
+            name = f"{nhead} heads, batch {batch_size}, split {max_split}"
+            assert calls[0] == int(hip), f"{name}, HIP={hip}: {calls[0]} calls"
+            assert not out.isnan().any(), f"{name}, HIP={hip}: rows not written"
+            outs.append(out.view(torch.int16))
+        num_diff = int((outs[0] != outs[1]).sum())
+        assert num_diff == 0, f"{name}: {num_diff} output values differ from asm"
 
 
 def check_gfx942_bf16_fp8_hip_stage1():
@@ -2166,6 +2245,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
                 f"{num_diff} output values differ from the asm kernel"
             )
         aiter.mla_decode_a16w8_qh16_gfx942_fwd = counted
+        _check_gfx942_hip_stage1_folded(kv_buffer, kv_scale, calls)
         _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls)
     finally:
         aiter.mla_decode_a16w8_qh16_gfx942_fwd = hip_fwd
