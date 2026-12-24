@@ -215,7 +215,7 @@ def moe_w4a16(
 
     direct = use_index_add and emap is None
     parts = buf(slots, hidden, dtype=torch.float32 if direct else x.dtype)
-    blocks = 2 * (_EXPERTS + slots // kset.rows) + 64
+    blocks = 2 * _EXPERTS + 8 * (slots // kset.rows) + 64
     row_token = buf(slots + 144)
     row_gate = buf(slots + 144, dtype=torch.float32)
     if use_index_add:

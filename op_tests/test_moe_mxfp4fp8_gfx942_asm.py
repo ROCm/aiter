@@ -182,7 +182,7 @@ def test_fmoe_asm_mxfp4fp8(token, model_dim, inter_dim, dtype=dtypes.bf16):
     return ret
 
 
-def check_moe_w4a16(inter_dim, experts, token):
+def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
     """MXFP4 x BF16 SiLU experts (DeepSeek-V4-Pro) against torch; `experts` < 384: an EP rank."""
     hidden, total, topk, limit = 7168, 384, 6, 10.0
     assert moe_w4a16_supports(hidden, inter_dim, topk, total, limit)
@@ -202,6 +202,10 @@ def check_moe_w4a16(inter_dim, experts, token):
     (w1, s1), (w2, s2) = weight(2 * inter_dim, hidden), weight(hidden, inter_dim)
     x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
     gates, ids = torch.rand(token, total).topk(topk, -1)
+    ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice
+    ids[1::8] = ids[1::8, :1]  # or in every slot
+    if one_expert:
+        ids[:] = total - 1
     expert_map = torch.full((total,), -1, dtype=torch.int32)
     expert_map[-experts:] = torch.arange(experts, dtype=torch.int32)
     ref = torch.zeros(token, hidden)
@@ -213,7 +217,7 @@ def check_moe_w4a16(inter_dim, experts, token):
         ref.index_add_(0, row, mid @ dense(w2[e], s2[e]).T * gates[row, slot, None])
     assert moe_w4a16_prepare(w1, w2, s1, s2)
     expert_map = None if experts == total else expert_map
-    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=}"
+    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=}"
     for use_index_add in (False, True):
         out = moe_w4a16(
             x, w1, s1, w2, s2, gates, ids, expert_map, use_index_add=use_index_add
@@ -255,6 +259,7 @@ def main():
 
     check_moe_w4a16(384, 384, 256)
     check_moe_w4a16(3072, 48, 1024)
+    check_moe_w4a16(384, 384, 8192, one_expert=True)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(
