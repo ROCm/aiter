@@ -310,6 +310,55 @@ class _CompactStep:
     g1_tdm_b_th: int = 0  # GEMM1's weight TDM temporal hint
 
 
+def _resolve_compact_route_schedule(table):
+    """Apply ``AITER_TDM_COMPACT_ROUTE_*`` overrides to the generic schedule."""
+    upto_env = os.environ.get("AITER_TDM_COMPACT_ROUTE_UPTO", "").strip()
+    spec_env = os.environ.get("AITER_TDM_COMPACT_ROUTE_SPEC", "").strip()
+    if table is not _DISPATCH_COMPACT:
+        ignored = [
+            name
+            for name, val in (
+                ("AITER_TDM_COMPACT_ROUTE_UPTO", upto_env),
+                ("AITER_TDM_COMPACT_ROUTE_SPEC", spec_env),
+            )
+            if val
+        ]
+        if ignored:
+            logger.warning(
+                "Ignoring %s because this shape uses a dedicated compact dispatch table",
+                ", ".join(ignored),
+            )
+        return table
+
+    if upto_env:
+        upto = int(upto_env)
+        if upto <= 0:
+            raise ValueError(
+                f"AITER_TDM_COMPACT_ROUTE_UPTO must be a positive int, got {upto_env!r}"
+            )
+    else:
+        upto = _COMPACT_ROUTE_UPTO
+
+    if spec_env:
+        spec_parts = tuple(int(x) for x in spec_env.split(","))
+        if len(spec_parts) != 2:
+            raise ValueError(
+                "AITER_TDM_COMPACT_ROUTE_SPEC must be 'blocks,warps', "
+                f"got {spec_env!r}"
+            )
+        rb, rw = spec_parts
+        if rb <= 0 or rw <= 0:
+            raise ValueError(
+                "AITER_TDM_COMPACT_ROUTE_SPEC blocks and warps must be positive ints, "
+                f"got {spec_env!r}"
+            )
+    else:
+        rb, rw = _COMPACT_ROUTE_SPEC
+
+    head = tuple(e for e in table if e[0] is not None and e[0] < min(upto, 512))
+    return head + ((upto, rb, rw, True), table[-1])
+
+
 class _CompactDispatch(_Dispatch):
     """The FlyDSL compact plan, then its TDM dispatch: recv rows grouped per
     expert and padded to the GEMM tile, the layout the grouped GEMM reads in
@@ -353,15 +402,7 @@ class _CompactDispatch(_Dispatch):
             # EP2 top-6 and EP4 top-9 have their own tables. The generic table
             # still gets the mid-size route overlay from config.py.
             table = _compact_dispatch_schedule(config.world_size, config.topk)
-            if table is _DISPATCH_COMPACT:
-                upto = _COMPACT_ROUTE_UPTO
-                rb, rw = _COMPACT_ROUTE_SPEC
-                head = tuple(
-                    e for e in table if e[0] is not None and e[0] < min(upto, 512)
-                )
-                schedule = head + ((upto, rb, rw, True), table[-1])
-            else:
-                schedule = table
+            schedule = _resolve_compact_route_schedule(table)
         super().__init__(config, schedule)
         self.compact = _CompactGeometry.of(config)
         self.scale_stride = _align_up(config.dispatch_scale_nbytes, 128)
