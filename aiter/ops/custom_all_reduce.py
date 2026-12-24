@@ -5,6 +5,7 @@
 import torch
 
 from ..jit.core import compile_ops
+from ..jit.core import get_module as _get_module
 
 MD_NAME = "module_custom_all_reduce"
 GFX1250_MD_NAME = "module_custom_all_reduce_gfx1250"
@@ -421,6 +422,16 @@ def fused_allreduce_rmsnorm_quant_gfx1250(
 
 @compile_ops(GFX1250_MD_NAME, fc_name="lamport_ar_rms_buffer_size", develop=True)
 def lamport_ar_rms_buffer_size_gfx1250(world_size: int, max_bytes: int) -> int: ...
+
+
+def lamport_grid_capacities_gfx1250(_fa: int) -> list[int]:
+    """Host-only exact compiled capacities, after communicator initialization.
+
+    This list is initialization metadata, not a Torch operator return value.
+    get_module uses the module already loaded by initialization and does not
+    compile a cache miss while a collective may be outstanding.
+    """
+    return _get_module(GFX1250_MD_NAME).lamport_grid_capacities(_fa)
 
 
 @compile_ops(GFX1250_MD_NAME, fc_name="init_lamport_ar_rms", develop=True)

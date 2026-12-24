@@ -24,6 +24,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -1953,6 +1954,133 @@ __global__ void __launch_bounds__(BLOCK, 1)
     }
 }
 
+// Strided sibling; the one-tile kernel above retains the baseline body.
+template <typename T, int ngpus, int BLOCK, bool ADD>
+__global__ void __launch_bounds__(BLOCK, 1)
+    lamport_ar_1shot_gfx1250_strided(const T* __restrict__ input,
+                             const T* __restrict__ other, // ADD only
+                             T* __restrict__ output,
+                             uint32_t* __restrict__ round_counter, // [2][slot / 32]: tx, rx
+                             int slot,                             // inbox packs per sender
+                             int rank,
+                             int packs, // packs of the call
+                             void* p0,
+                             void* p1,
+                             void* p2,
+                             void* p3,
+                             void* p4,
+                             void* p5,
+                             void* p6,
+                             void* p7)
+{
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    static_assert(BLOCK % kLamportWave == 0, "blocks are whole waves");
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    union pack
+    {
+        P data;
+        lamport_u32x4 i;
+    };
+
+    // A physical wave visits whole logical waves; counters remain indexed by
+    // the logical pack, including inactive lanes that re-arm a partial wave.
+    const int stride = (int)gridDim.x * BLOCK;
+    for(int tid = (int)blockIdx.x * BLOCK + (int)threadIdx.x;
+        tid / kLamportWave * kLamportWave < packs; tid += stride)
+    {
+        const int wave = __builtin_amdgcn_readfirstlane(tid / kLamportWave);
+        // waves past the input sit the call out (no block-wide sync below)
+        if(wave * kLamportWave >= packs)
+            continue;
+        const uint32_t round = round_counter[wave];
+        const uint32_t rearm = (round + 2) % kLamportBuffers;
+        // static indices only: a runtime index into the inboxes is a scalar load
+        // in series before each remote store
+        void* const all[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+        char* own          = static_cast<char*>(all[0]);
+    #pragma unroll
+        for(int g = 1; g < ngpus; ++g)
+            own = g == rank ? static_cast<char*>(all[g]) : own;
+
+        if(tid < packs)
+        {
+            pack local;
+            local.data = reinterpret_cast<const P*>(input)[tid];
+            if constexpr(ADD)
+            {
+                const P b = reinterpret_cast<const P*>(other)[tid];
+    #pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                    local.data[j] = downcast_s<T>(upcast_s(local.data[j]) + upcast_s(b[j]));
+            }
+    #pragma unroll
+            for(int j = 0; j < 4; ++j)
+                local.i[j] = lamportCanonicalize(local.i[j]);
+
+            const int64_t sent = (int64_t)(round * ngpus + rank) * slot + tid;
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                if(g != rank)
+                    lamport_store_b128(static_cast<P*>(all[g]) + sent, local.i);
+
+            // slot[rank] stays the sentinel; loaded and masked out, see the RMSNorm kernel
+            const P* inbox = reinterpret_cast<const P*>(own) + (int64_t)round * ngpus * slot + tid;
+            pack scratch[ngpus];
+            bool pending;
+            do
+            {
+                asm volatile("" ::: "memory");
+    #pragma unroll
+                for(int g = 0; g < ngpus; ++g)
+                    scratch[g].i = lamport_load_b128(inbox + (int64_t)g * slot);
+                __builtin_amdgcn_sched_barrier(0);
+                uint32_t m = 0;
+    #pragma unroll
+                for(int g = 0; g < ngpus; ++g)
+                {
+                    uint32_t gm = 0;
+    #pragma unroll
+                    for(int j = 0; j < 4; ++j)
+                        gm |= lamportSentinelMask(scratch[g].i[j]);
+                    m |= g == rank ? 0u : gm;
+                }
+                pending = m != 0;
+            } while(pending);
+
+            float x[pack_size] = {};
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                const P v = g == rank ? local.data : scratch[g].data;
+    #pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                    x[j] += upcast_s(v[j]);
+            }
+            P o;
+    #pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                o[j] = downcast_s<T>(x[j]);
+            reinterpret_cast<P*>(output)[tid] = o;
+        }
+
+        const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    #pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+            if(g != rank)
+                lamport_store_b128(reinterpret_cast<P*>(own) + (int64_t)(rearm * ngpus + g) * slot +
+                                       tid,
+                                   sentinel);
+
+        if(threadIdx.x % kLamportWave == 0)
+        {
+            round_counter[wave]                       = (round + 1) % kLamportBuffers;
+            // and rx: a split lamport_ar_rmsnorm_gfx1250 call reads the rx counters
+            round_counter[slot / kLamportWave + wave] = (round + 1) % kLamportBuffers;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lamport two-shot all-reduce
 // ---------------------------------------------------------------------------
@@ -2235,6 +2363,239 @@ __global__ void __launch_bounds__(BLOCK, 1)
     }
 }
 
+// Strided sibling; the one-tile kernel above retains the baseline body.
+template <typename T, int ngpus, int BLOCK, int ROLES>
+__global__ void __launch_bounds__(BLOCK, 1)
+    lamport_ar_2shot_gfx1250_strided(const T* __restrict__ input,
+                             T* __restrict__ output,
+                             uint32_t* __restrict__ round_counter, // [2][slot / 32]: tx, rx
+                             int slot,                             // shared inbox packs per sender
+                             int rank,
+                             int packs, // packs of the message
+                             int part,  // packs a chunk, ceil(packs / ngpus)
+                             int delay, // split: s_sleep(16)s before reduce polls
+                             void* p0,
+                             void* p1,
+                             void* p2,
+                             void* p3,
+                             void* p4,
+                             void* p5,
+                             void* p6,
+                             void* p7)
+{
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "2- and 4-byte dtypes");
+    static_assert(ROLES >= 1 && ROLES <= 3, "fused, or two or three wave groups");
+    static_assert(BLOCK % kLamportWave == 0, "blocks are whole waves");
+    using Codec             = LamportArCodec<T>;
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    union pack
+    {
+        P data;
+        lamport_u32x4 i;
+    };
+
+    // W is a whole number of waves, so a wave has one role and one round
+    const int W    = ROLES == 1 ? BLOCK : (int)blockDim.x / ROLES;
+    const int role = ROLES == 1 ? 0 : __builtin_amdgcn_readfirstlane((int)threadIdx.x / W);
+    // The tile bound is block-uniform: every split role reaches every barrier,
+    // even when its final logical wave/chunk is empty. Both ranks visit tiles
+    // in the same order with the same grid and W.
+    const int stride = (int)gridDim.x * W;
+    for(int tile = (int)blockIdx.x * W; tile < part; tile += stride)
+    {
+        const int j = tile + (int)threadIdx.x - role * W;
+        const int wave = __builtin_amdgcn_readfirstlane(j / kLamportWave);
+        // a wave past the chunk sits the call out
+        const bool run = wave * kLamportWave < part;
+        if constexpr(ROLES == 1)
+            if(!run)
+                continue; // no block-wide sync below
+        const uint32_t round = run ? round_counter[wave] : 0u;
+        const uint32_t rearm = (round + 2) % kLamportBuffers;
+        void* const all[8]   = {p0, p1, p2, p3, p4, p5, p6, p7};
+        char* own            = static_cast<char*>(all[0]);
+    #pragma unroll
+        for(int g = 1; g < ngpus; ++g)
+            own = g == rank ? static_cast<char*>(all[g]) : own;
+        // the shared inbox, [kLamportBuffers][ngpus][slot], and a rank's all-gather
+        // inbox, [ngpus][slot]
+        const auto rs_inbox = [slot](void* base, uint32_t buf) {
+            return reinterpret_cast<P*>(base) + (int64_t)buf * ngpus * slot;
+        };
+        const int64_t ag_offset = lamport_two_shot_offset(ngpus, slot);
+        const auto ag_inbox     = [ag_offset](void* base) {
+            return reinterpret_cast<P*>(static_cast<char*>(base) + ag_offset);
+        };
+        const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        const int64_t own_p = (int64_t)rank * part + j;
+
+        // v[g] = the line at base + g * slot, once every source in `wanted` landed
+        const auto poll = [&](pack(&v)[ngpus], const P* base, uint32_t wanted) {
+            bool pending;
+            do
+            {
+                asm volatile("" ::: "memory");
+    #pragma unroll
+                for(int g = 0; g < ngpus; ++g)
+                    v[g].i = lamport_load_b128(base + (int64_t)g * slot);
+                __builtin_amdgcn_sched_barrier(0);
+                uint32_t m = 0;
+    #pragma unroll
+                for(int g = 0; g < ngpus; ++g)
+                {
+                    uint32_t gm = 0;
+    #pragma unroll
+                    for(int q = 0; q < 4; ++q)
+                        gm |= Codec::pending(v[g].i[q]);
+                    m |= (wanted >> g) & 1u ? gm : 0u;
+                }
+                pending = m != 0;
+            } while(pending);
+        };
+        // reduce-scatter: pack j of chunk g into slot[rank] of rank g's inbox, all
+        // loads first; mine is this rank's own pack j
+        const auto send = [&](pack& mine) {
+            pack v[ngpus];
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                const int64_t p = (int64_t)g * part + j;
+                v[g].i          = sentinel;
+                if(p < packs)
+                    v[g].data = reinterpret_cast<const P*>(input)[p];
+            }
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                if((int64_t)g * part + j >= packs)
+                    continue;
+    #pragma unroll
+                for(int q = 0; q < 4; ++q)
+                    v[g].i[q] = Codec::canonical(v[g].i[q]);
+                if(g == rank)
+                    mine = v[g];
+                else
+                    lamport_store_b128(rs_inbox(all[g], round) + (int64_t)rank * slot + j, v[g].i);
+            }
+        };
+        // this rank's chunk: the sum of pack j over the ranks, to every peer and to output
+        const auto reduce = [&](const pack& mine) {
+            // slot[rank] stays the sentinel; loaded and masked out, see the RMSNorm kernel
+            pack got[ngpus];
+            poll(got, rs_inbox(own, round) + j, ((1u << ngpus) - 1) & ~(1u << rank));
+            float x[pack_size] = {};
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                const P v = g == rank ? mine.data : got[g].data;
+    #pragma unroll
+                for(int e = 0; e < pack_size; ++e)
+                    x[e] += upcast_s(v[e]);
+            }
+            pack sum;
+    #pragma unroll
+            for(int e = 0; e < pack_size; ++e)
+            {
+                sum.data[e] = downcast_s<T>(x[e]);
+            }
+            // a peer would take the sentinel for "not arrived", and every rank
+            // writes the same bits
+    #pragma unroll
+            for(int q = 0; q < 4; ++q)
+                sum.i[q] = Codec::canonical(sum.i[q]);
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                if(g != rank)
+                    lamport_store_b128(ag_inbox(all[g]) + (int64_t)rank * slot + j, sum.i);
+            reinterpret_cast<P*>(output)[own_p] = sum.data;
+        };
+        // all-gather: the peers' sums of pack j of their chunks, each re-armed once read
+        const auto gather = [&]() {
+            uint32_t live = 0;
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                live |= g != rank && (int64_t)g * part + j < packs ? 1u << g : 0u;
+            P* const ag_own = ag_inbox(own) + j;
+            pack got[ngpus];
+            poll(got, ag_own, live);
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                if((live >> g) & 1u)
+                {
+                    reinterpret_cast<P*>(output)[(int64_t)g * part + j] = got[g].data;
+                    lamport_store_b128(ag_own + (int64_t)g * slot, sentinel);
+                }
+        };
+        // the shared inbox: re-arm last round's buffer, on every lane of a wave that runs
+        const auto rearm_inbox = [&]() {
+    #pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                if(g != rank)
+                    lamport_store_b128(rs_inbox(own, rearm) + (int64_t)g * slot + j, sentinel);
+        };
+        // the tx and the rx counter alike: a split lamport_ar_rmsnorm_gfx1250 call
+        // reads the rx counters
+        const auto advance_round = [&]() {
+            round_counter[wave]                       = (round + 1) % kLamportBuffers;
+            round_counter[slot / kLamportWave + wave] = (round + 1) % kLamportBuffers;
+        };
+
+        if constexpr(ROLES == 1)
+        {
+            if(j < part)
+            {
+                pack mine;
+                mine.i = sentinel;
+                send(mine);
+                if(own_p < packs)
+                    reduce(mine);
+                gather();
+            }
+            rearm_inbox();
+            if(threadIdx.x % kLamportWave == 0)
+                advance_round();
+        }
+        else
+        {
+            if(role == 0 && j < part)
+            {
+                pack mine;
+                send(mine);
+            }
+            if(role == 1)
+            {
+                if(run)
+                    rearm_inbox();
+                for(int d = 0; d < delay; ++d)
+                    __builtin_amdgcn_s_sleep(16);
+                if(j < part && own_p < packs)
+                {
+                    pack mine;
+                    mine.data = reinterpret_cast<const P*>(input)[own_p];
+    #pragma unroll
+                    for(int q = 0; q < 4; ++q)
+                        mine.i[q] = Codec::canonical(mine.i[q]);
+                    reduce(mine);
+                }
+            }
+            if(role == (ROLES == 3 ? 2 : 0))
+            {
+                if constexpr(ROLES == 3)
+                    for(int d = 0; d < 2 * delay; ++d)
+                        __builtin_amdgcn_s_sleep(16);
+                if(j < part)
+                    gather();
+            }
+            // every wave of the block has read its round counter by now; a counter
+            // advances once
+            __syncthreads();
+            if(role == 0 && run && threadIdx.x % kLamportWave == 0)
+                advance_round();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lamport one-shot all-gather
 // ---------------------------------------------------------------------------
@@ -2483,6 +2844,101 @@ struct LamportArRms
     int world_size    = 0;
     int num_cus       = 0; // run_2shot's split layout: a block a CU
 
+    // Prepare exact compiled variants on this communicator's device before any
+    // AR or graph capture. An occupancy query may load its code object, so a
+    // cache miss during an outstanding AR must never issue a new query.
+    std::map<std::pair<uintptr_t, int>, int> resident_grids;
+    std::vector<int> grid_capacities; // Deterministic order; no kernel pointers.
+    int bf16_one_shot_stride_budget = 0;
+
+    template <typename Kernel>
+    void prepare_grid(Kernel kernel, int threads)
+    {
+        int active = 0;
+        HIP_CALL(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, 0));
+        if(active <= 0 || num_cus <= 0)
+            throw std::runtime_error("Lamport grid: invalid occupancy or CU count");
+        const int resident = active * num_cus;
+        if(resident < 2)
+            throw std::runtime_error("Lamport grid: no resource headroom available");
+        grid_capacities.push_back(resident);
+        resident_grids.emplace(std::make_pair(reinterpret_cast<uintptr_t>(kernel), threads),
+                               resident);
+    }
+
+    template <typename Kernel>
+    int grid_budget(Kernel kernel, int threads) const
+    {
+        const auto key = std::make_pair(reinterpret_cast<uintptr_t>(kernel), threads);
+        const auto it = resident_grids.find(key);
+        if(it == resident_grids.end())
+            throw std::runtime_error("Lamport grid: variant was not prepared before first AR");
+        return it->second / 2;
+    }
+
+    // Only strided TP2 BF16 non-ADD was measured to need and sustain the
+    // larger budget. Leave a block per CU free for delayed-peer first use;
+    // other families retain half residency. Decide any fallback at init.
+    template <typename T, int NG, int B, bool ADD>
+    int one_shot_stride_budget(int unchanged) const
+    {
+        if constexpr(NG == 2 && B == 512 && !ADD && std::is_same_v<T, opus::bf16_t>)
+            return bf16_one_shot_stride_budget;
+        return unchanged;
+    }
+
+    template <typename T, int NG, bool STRIDED>
+    void prepare_dtype_grids()
+    {
+#define PREPARE_LAMPORT_B(B)                                                          \
+        if constexpr(sizeof(T) == 2)                                                  \
+        {                                                                             \
+            prepare_grid(STRIDED ? lamport_ar_1shot_gfx1250_strided<T, NG, B, false> : lamport_ar_1shot_gfx1250<T, NG, B, false>, B); \
+            prepare_grid(STRIDED ? lamport_ar_1shot_gfx1250_strided<T, NG, B, true> : lamport_ar_1shot_gfx1250<T, NG, B, true>, B);    \
+        }                                                                             \
+        prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, B, 1> : lamport_ar_2shot_gfx1250<T, NG, B, 1>, B)
+        PREPARE_LAMPORT_B(64);
+        PREPARE_LAMPORT_B(256);
+        PREPARE_LAMPORT_B(512);
+#undef PREPARE_LAMPORT_B
+        if constexpr(STRIDED && NG == 2 && std::is_same_v<T, opus::bf16_t>)
+        {
+            const auto key = std::make_pair(
+                reinterpret_cast<uintptr_t>(lamport_ar_1shot_gfx1250_strided<T, NG, 512, false>),
+                512);
+            const int resident = resident_grids.at(key);
+            bf16_one_shot_stride_budget = resident > num_cus ? resident - num_cus : resident / 2;
+            if(resident <= num_cus)
+                std::cerr << "Lamport BF16 one-shot: using half residency because a block "
+                             "per compute unit cannot be reserved" << '\n';
+        }
+        for(int W = kLamportWave; W <= 512; W += kLamportWave)
+        {
+            if(W <= 320)
+                prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 3> : lamport_ar_2shot_gfx1250<T, NG, 1024, 3>, 3 * W);
+            else
+                prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 2> : lamport_ar_2shot_gfx1250<T, NG, 1024, 2>, 2 * W);
+        }
+    }
+
+    void prepare_grids()
+    {
+        grid_capacities.push_back(num_cus);
+#define PREPARE_LAMPORT_NG(NG)                       \
+        prepare_dtype_grids<opus::fp16_t, NG, true>(); \
+        prepare_dtype_grids<opus::bf16_t, NG, true>(); \
+        prepare_dtype_grids<opus::fp32_t, NG, true>()
+        // Load both families before any outstanding collective or graph capture.
+        DISPATCH_NGPUS_1250(world_size, PREPARE_LAMPORT_NG);
+#undef PREPARE_LAMPORT_NG
+#define PREPARE_LAMPORT_NG(NG)                       \
+        prepare_dtype_grids<opus::fp16_t, NG, false>(); \
+        prepare_dtype_grids<opus::bf16_t, NG, false>(); \
+        prepare_dtype_grids<opus::fp32_t, NG, false>()
+        DISPATCH_NGPUS_1250(world_size, PREPARE_LAMPORT_NG);
+#undef PREPARE_LAMPORT_NG
+    }
+
     ~LamportArRms()
     {
         if(d_round)
@@ -2635,23 +3091,20 @@ struct LamportArRms
         if(packs == 0)
             return;
         const int threads = add_threads(packs);
-        const int blocks = (int)((packs + threads - 1) / threads);
-#define LAUNCH_LAMPORT_1SHOT_B(NG, B)                                                        \
-    lamport_ar_1shot_gfx1250<T, NG, B, ADD><<<blocks, B, 0, stream>>>(input,                 \
-                                                                    other,                 \
-                                                                    output,                \
-                                                                    d_round,               \
-                                                                    slot,                  \
-                                                                    rank,                  \
-                                                                    (int)packs,            \
-                                                                    peers.ptrs[0],         \
-                                                                    peers.ptrs[1],         \
-                                                                    peers.ptrs[2],         \
-                                                                    peers.ptrs[3],         \
-                                                                    peers.ptrs[4],         \
-                                                                    peers.ptrs[5],         \
-                                                                    peers.ptrs[6],         \
-                                                                    peers.ptrs[7])
+        const int required = (int)((packs + threads - 1) / threads);
+#define LAUNCH_LAMPORT_1SHOT_B(NG, B) \
+{ \
+    if(required <= grid_budget(lamport_ar_1shot_gfx1250<T, NG, B, ADD>, B)) \
+        lamport_ar_1shot_gfx1250<T, NG, B, ADD><<<required, B, 0, stream>>>(input, other, output, d_round, slot, rank, (int)packs, peers.ptrs[0], peers.ptrs[1], peers.ptrs[2], peers.ptrs[3], peers.ptrs[4], peers.ptrs[5], peers.ptrs[6], peers.ptrs[7]); \
+    else \
+    { \
+        const auto kernel = lamport_ar_1shot_gfx1250_strided<T, NG, B, ADD>; \
+        int cap = grid_budget(kernel, B); \
+        cap = one_shot_stride_budget<T, NG, B, ADD>(cap); \
+        const int blocks = std::min(required, cap); \
+        lamport_ar_1shot_gfx1250_strided<T, NG, B, ADD><<<blocks, B, 0, stream>>>(input, other, output, d_round, slot, rank, (int)packs, peers.ptrs[0], peers.ptrs[1], peers.ptrs[2], peers.ptrs[3], peers.ptrs[4], peers.ptrs[5], peers.ptrs[6], peers.ptrs[7]); \
+    } \
+}
 #define LAUNCH_LAMPORT_1SHOT(NG)                                                             \
     switch(threads)                                                                          \
     {                                                                                        \
@@ -2692,10 +3145,18 @@ struct LamportArRms
             const int W =
                 (int)std::min<int64_t>(512, (part + wave_cus - 1) / wave_cus * kLamportWave);
             const int roles  = W <= 320 ? 3 : 2;
-            const int blocks = (part + W - 1) / W;
+            const int required = (part + W - 1) / W;
             const int delay  = W <= 64 ? 4 : 8;
 #define LAUNCH_LAMPORT_2SHOT_SPLIT_R(NG, R) \
-    lamport_ar_2shot_gfx1250<T, NG, 1024, R><<<blocks, R * W, 0, stream>>>(LAMPORT_2SHOT_ARGS)
+{ \
+    if(required <= grid_budget(lamport_ar_2shot_gfx1250<T, NG, 1024, R>, R * W)) \
+        lamport_ar_2shot_gfx1250<T, NG, 1024, R><<<required, R * W, 0, stream>>>(LAMPORT_2SHOT_ARGS); \
+    else \
+    { \
+        const int blocks = std::min(required, grid_budget(lamport_ar_2shot_gfx1250_strided<T, NG, 1024, R>, R * W)); \
+        lamport_ar_2shot_gfx1250_strided<T, NG, 1024, R><<<blocks, R * W, 0, stream>>>(LAMPORT_2SHOT_ARGS); \
+    } \
+}
 #define LAUNCH_LAMPORT_2SHOT_SPLIT(NG)       \
     if(roles == 3)                           \
     {                                        \
@@ -2712,10 +3173,18 @@ struct LamportArRms
         else
         {
             const int threads = add_threads(part);
-            const int blocks  = (part + threads - 1) / threads;
+            const int required = (part + threads - 1) / threads;
             const int delay   = 0;
 #define LAUNCH_LAMPORT_2SHOT_B(NG, B) \
-    lamport_ar_2shot_gfx1250<T, NG, B, 1><<<blocks, B, 0, stream>>>(LAMPORT_2SHOT_ARGS)
+{ \
+    if(required <= grid_budget(lamport_ar_2shot_gfx1250<T, NG, B, 1>, B)) \
+        lamport_ar_2shot_gfx1250<T, NG, B, 1><<<required, B, 0, stream>>>(LAMPORT_2SHOT_ARGS); \
+    else \
+    { \
+        const int blocks = std::min(required, grid_budget(lamport_ar_2shot_gfx1250_strided<T, NG, B, 1>, B)); \
+        lamport_ar_2shot_gfx1250_strided<T, NG, B, 1><<<blocks, B, 0, stream>>>(LAMPORT_2SHOT_ARGS); \
+    } \
+}
 #define LAUNCH_LAMPORT_2SHOT(NG)                      \
     switch(threads)                                   \
     {                                                 \
@@ -3499,6 +3968,7 @@ public:
         HIP_CALL(hipGetDevice(&device));
         HIP_CALL(
             hipDeviceGetAttribute(&state->num_cus, hipDeviceAttributeMultiprocessorCount, device));
+        state->prepare_grids();
         for(int i = 0; i < world_size_; i++)
             state->peers.ptrs[i] = reinterpret_cast<void*>(all_ptrs[i]);
         HIP_CALL(hipMemset(
@@ -3569,6 +4039,13 @@ public:
             lamport_->run_1shot<T, false>(stream, input, nullptr, output, numel);
         else
             throw std::runtime_error("allreduce_lamport: the one-shot takes 2-byte dtypes");
+    }
+
+    std::vector<int> lamport_grid_capacities() const
+    {
+        if(!lamport_)
+            throw std::runtime_error("Lamport communicator is not initialized");
+        return lamport_->grid_capacities;
     }
 
     // Lamport all-gather on the same inbox, see lamport_ag_gfx1250.
