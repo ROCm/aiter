@@ -10,8 +10,8 @@ from aiter.ops.triton.moe.moe_routing import topk_align
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is None
-    or get_gfx() != "gfx1201",
-    reason="gfx1201 selected large-M BF16 G1U1 route alignment coverage",
+    or get_gfx() not in ("gfx1151", "gfx1201"),
+    reason="Large-M BF16 G1U1 route alignment requires gfx1151 or gfx1201",
 )
 
 
