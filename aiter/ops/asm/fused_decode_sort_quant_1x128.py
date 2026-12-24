@@ -60,9 +60,14 @@ def _row():
     return os.path.join(d, r["co_name"]), r
 
 
-@functools.cache
-def _all_experts(experts, device):
-    return torch.ones(experts, dtype=dtypes.i32, device=device)
+_ALL_EXPERTS: dict = {}
+
+
+def all_experts_mask(experts, device):
+    key = (experts, device)
+    if key not in _ALL_EXPERTS and not torch.cuda.is_current_stream_capturing():
+        _ALL_EXPERTS[key] = torch.ones(experts, dtype=dtypes.i32, device=device)
+    return _ALL_EXPERTS.get(key)
 
 
 def inputs_ok(
@@ -107,6 +112,9 @@ def inputs_ok(
         )
         and num_local_tokens is None
         and not compact_scale
+        and (
+            expert_mask is not None or all_experts_mask(global_experts, dev) is not None
+        )
     )
 
 
@@ -155,7 +163,9 @@ def fused_decode_sort_quant_1x128(
     zero_blocks = min(64, max(1, (nvec + 4095) // 4096))
     groups = tokens * model_dim // 128
     mask = (
-        expert_mask if expert_mask is not None else _all_experts(global_experts, device)
+        expert_mask
+        if expert_mask is not None
+        else all_experts_mask(global_experts, device)
     )
     args = _Args(
         topk_ids.data_ptr(),

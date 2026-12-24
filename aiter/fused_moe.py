@@ -343,7 +343,17 @@ def _fused_decode_sort_quant_1x128_ok(
         and hidden_pad == 0
         and ksplit <= 1
         and num_local_tokens is None
+        and (
+            expert_mask is not None
+            or _all_experts_mask(global_experts, hidden_states.device) is not None
+        )
     )
+
+
+def _all_experts_mask(experts, device):
+    from aiter.ops.asm.fused_decode_sort_quant_1x128 import all_experts_mask
+
+    return all_experts_mask(experts, device)
 
 
 def _fused_decode_sort_quant_for(quant_type, expert_mask):
