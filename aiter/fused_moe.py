@@ -68,9 +68,11 @@ from aiter.moev2.execute.output import (
     _validate_output_buffer_no_overlap,
 )
 from aiter.moev2.policy import (  # noqa: F401
-    _SWIGLU_MXFP4_BF16_BOUND,
+    FmoeRuntimePolicy,
     _bound_split,
     _normalize_mxfp4_activation_params,
+    fmoe_runtime_env,
+    fmoe_runtime_policy,
     quant_remap,
     resolve_activation_dtype,
 )

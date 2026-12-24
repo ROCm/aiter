@@ -11,7 +11,9 @@ behavior (`python tests/moe_dispatch/snapshot.py --check`) and should loop in th
 owners (@qli88). See aiter/moev2/README.md.
 """
 
+import contextlib
 import os
+from dataclasses import dataclass, field
 
 import torch
 
@@ -24,8 +26,116 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.utility import dtypes
 
-_SWIGLU_MXFP4_BF16_BOUND = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
 quant_remap = {QuantType.per_128x128: QuantType.per_1x128}
+
+
+@dataclass(frozen=True)
+class FmoeRuntimePolicy:
+    """Runtime knobs that make fused_moe dispatch to a given tuned config.
+
+    fused_moe derives the effective activation dtype -- and with it the tuned
+    config it looks up -- from the quant type, weight dtype, activation and gate
+    mode, plus a few env overrides. Callers that hand-build weights instead of
+    going through a serving stack (the tuner's --run_config benchmark,
+    op_tests/test_moe_2stage.py) have to reproduce that derivation exactly. Get
+    it wrong and the lookup misses, fused_moe falls back to its default kernel,
+    and the run reports a healthy number for a kernel nobody tuned.
+
+    gate_mode and w1_gate_up are one decision, not two: w1_gate_up is the
+    gate_up flag for shuffle_weight_a16w4 / shuffle_scale_a16w4, and the kernel
+    only reads that layout correctly under the matching gate_mode.
+    """
+
+    gate_mode: str
+    w1_gate_up: bool
+    # env overrides the caller must apply for the dispatch above to be reached.
+    env: dict = field(default_factory=dict)
+    # SiTUv2 gate/linear scales. None for every other activation.
+    situ_beta: float | None = None
+    situ_linear_beta: float | None = None
+
+
+def fmoe_runtime_policy(
+    quant_type,
+    q_dtype_a,
+    q_dtype_w,
+    activation=ActivationType.Silu,
+) -> FmoeRuntimePolicy:
+    """Return the runtime knobs for the (quant_type, dtypes, activation) config.
+
+    Mirrors resolve_activation_dtype() on gfx950; other archs pick the
+    activation dtype by arch rather than by these knobs.
+    """
+    activation = ActivationType(activation)
+    gate_mode = GateMode.SEPARATED.value
+    w1_gate_up = False
+    env: dict = {}
+    situ_beta = situ_linear_beta = None
+
+    if quant_type == QuantType.per_1x32:
+        if q_dtype_w == dtypes.fp8:
+            # mxfp8 (a8w8): gate-up interleaved fp8 weight.
+            gate_mode = GateMode.INTERLEAVE.value
+            w1_gate_up = True
+        elif q_dtype_w == dtypes.fp4x2:
+            if q_dtype_a == dtypes.fp8:
+                # a8w4 runs the GUGU layout, matching serving's ATOM_MOE_GU_ITLV=1.
+                gate_mode = GateMode.INTERLEAVE.value
+                w1_gate_up = True
+            # a16w4 (16-bit activation) and a4w4 keep the standard GGUU layout.
+
+            if activation == ActivationType.Situv2:
+                # SiTUv2 is tested ahead of the gate-mode branches and defaults to
+                # a bf16 activation; the fp8 / fp4 variants are opt-in. Write both
+                # flags: A8W4 wins over A4W4, so an inherited A8W4=1 would
+                # otherwise reroute a4w4 / a16w4 rows to fp8.
+                env["AITER_SITUV2_A8W4"] = "1" if q_dtype_a == dtypes.fp8 else "0"
+                env["AITER_SITUV2_A4W4"] = "1" if q_dtype_a == dtypes.fp4x2 else "0"
+                # Match the SiTUv2 defaults fused_moe normalizes before calling
+                # either the FlyDSL or Opus stage1 wrapper.
+                situ_beta = DEFAULT_SITUV2_BETA
+                situ_linear_beta = DEFAULT_SITUV2_LINEAR_BETA
+            elif q_dtype_a == dtypes.fp8:
+                # Under INTERLEAVE the picker only selects the fp8 activation once
+                # token >= AITER_BF16_FP8_MOE_BOUND (256 by default), so small-token
+                # rows would otherwise never reach the tuned a8w4 kernel.
+                env["AITER_BF16_FP8_MOE_BOUND"] = "0"
+            elif activation == ActivationType.Swiglu:
+                # Under SEPARATED, Swiglu picks bf16 below
+                # GPTOSS_SWIGLU_MXFP4_BF16_BOUND tokens and fp4 at or above it,
+                # so with the default bound a4w4 rows under 256 tokens and a16w4
+                # rows from 256 up would look up a config of the other dtype.
+                if q_dtype_a == dtypes.fp4x2:
+                    env["GPTOSS_SWIGLU_MXFP4_BF16_BOUND"] = "0"
+                elif q_dtype_a in (dtypes.bf16, dtypes.fp16):
+                    env["GPTOSS_SWIGLU_MXFP4_BF16_BOUND"] = str(1 << 31)
+
+    return FmoeRuntimePolicy(
+        gate_mode=gate_mode,
+        w1_gate_up=w1_gate_up,
+        env=env,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+    )
+
+
+@contextlib.contextmanager
+def fmoe_runtime_env(policy: FmoeRuntimePolicy):
+    """Apply policy.env for the duration of the block, then restore it.
+
+    Restoring matters when a process walks many configs in a row: a leaked
+    override silently changes which kernel later configs dispatch to.
+    """
+    saved = {key: os.environ.get(key) for key in policy.env}
+    os.environ.update(policy.env)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _bound_split(M, bound, below, at_or_above):
@@ -40,10 +150,14 @@ def _bf16_fp8_bound() -> int:
     return int(os.environ.get("AITER_BF16_FP8_MOE_BOUND", "256"))
 
 
+def _swiglu_mxfp4_bf16_bound() -> int:
+    return int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
+
+
 def activation_dtype_bounds() -> tuple:
     """The token counts where `resolve_activation_dtype` can change its answer: counts
     below a bound and counts at or above it may get different dtypes."""
-    return (_bf16_fp8_bound(), _SWIGLU_MXFP4_BF16_BOUND)
+    return (_bf16_fp8_bound(), _swiglu_mxfp4_bf16_bound())
 
 
 def resolve_activation_dtype(
@@ -110,7 +224,7 @@ def resolve_activation_dtype(
                 q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu and gate_mode == GateMode.SEPARATED:
             q_dtype_a = _bound_split(
-                M, _SWIGLU_MXFP4_BF16_BOUND, dtypes.bf16, dtypes.fp4x2
+                M, _swiglu_mxfp4_bf16_bound(), dtypes.bf16, dtypes.fp4x2
             )
         elif activation == ActivationType.Relu2:
             q_dtype_a = dtypes.bf16
