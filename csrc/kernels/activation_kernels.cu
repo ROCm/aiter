@@ -1923,11 +1923,6 @@ void scaled_silu_and_mul(const aiter_tensor_t& out,   // [..., d]
         dim3 block(256);                                                                         \
         LAUNCH_ACT_AND_MUL_QUANT_IMPL(KERNEL, DTYPE_O, 256, 16, HAS_LIMIT_VAL)                  \
     }                                                                                            \
-    else if(d <= 6144)                                                                           \
-    {                                                                                            \
-        dim3 block(256);                                                                         \
-        LAUNCH_ACT_AND_MUL_QUANT_IMPL(KERNEL, DTYPE_O, 256, 24, HAS_LIMIT_VAL)                  \
-    }                                                                                            \
     else if(d <= 8192)                                                                           \
     {                                                                                            \
         dim3 block(256);                                                                         \
@@ -1955,6 +1950,19 @@ void silu_and_mul_quant(const aiter_tensor_t& out,
     AITER_CHECK(d % group_size == 0, "silu_and_mul_quant: d must be divisible by group_size");
     AITER_CHECK((group_size & (group_size - 1)) == 0,
                 "silu_and_mul_quant: group_size must be power of 2");
+    // The kernel reduces a group over the threads of one wave, so a group must hold at least
+    // one thread and fit in a wave. vec_size follows LAUNCH_ACT_AND_MUL_QUANT_DISPATCH.
+    const int vec_size       = d <= 2048 ? 8 : (d <= 4096 ? 16 : 32);
+    const int max_group_size = static_cast<int>(WARP_SIZE) * vec_size;
+    AITER_CHECK(group_size >= vec_size && group_size <= max_group_size,
+                "silu_and_mul_quant: group_size must be between ",
+                vec_size,
+                " and ",
+                max_group_size,
+                " for d = ",
+                d,
+                ", got ",
+                group_size);
 
     bool has_limit = (limit > 0.0f);
 
