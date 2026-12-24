@@ -17,16 +17,22 @@ BF16 `q`, `k`, `v`, caches and output. 16 query heads, 2 KV heads, head dim 128,
 | `pa_dflash2_bf16_d128_page64_mt1` | 1-2 | 1 | 8 | `batch * 64` |
 | `pa_dflash2_bf16_d128_page64_mt1` | 3-8 | 1 | 4 | `batch * 32` |
 | `pa_dflash2_bf16_d128_page64_mt2` | 9-16 | 2 | 4 | `batch * 16` |
-| `pa_dflash2_bf16_d128_page64_large_mt2` | 17 and more | 2 | 1 | `batch * 4` |
+| `pa_dflash2_bf16_d128_page64_large_mt2` | 17 and more, except multiples of 128 | 2 | 1 | `batch * 4` |
+| `pa_dflash2_bf16_d128_page64_large_mt4` | positive multiples of 128 | 4 | 1 | `batch * 2` |
 
 A KV head has 64 (query row, query head) rows in 4 row tiles of 16. A workgroup owns
 `row_tiles` of them, so different workgroups write different output rows. With KV
-splits, several workgroups share the window; the last one to finish merges the partial
-sums, in the same launch. The `large` kernel does not split the window. It steps by whole
-pages, and does not read the rows of the first and the last page outside the window.
-For batches not divisible by 8, it pairs the two readers of each KV head 8 workgroups
-apart for XCD-local reuse. An incomplete group at the end needs no padding or extra
-launch. `_CONFIGS` in `aiter/ops/paged_block_attention.py` holds the selection.
+splits, several workgroups share the window. The last wave to arrive reuses its own
+partial from registers and reads the other splits in the same launch. It always
+reduces in split order.
+
+The `large` kernels step by whole pages without splitting the window or reading
+rows outside it. At batch 64 and for batches not divisible by 8, MT2 places
+the two readers of each KV head 8 workgroups apart for XCD-local reuse. A
+workgroup keeps its original position if the swap would cross the grid boundary.
+MT4 reads each KV head once and groups both heads of a request on the same XCD.
+Its grid fills the 256 WGPs in complete rounds at multiples of 128 requests.
+Other unsplit batches keep MT2 to avoid slowing down uneven prefix lengths.
 
 ## Launch and ABI
 

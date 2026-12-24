@@ -16,6 +16,7 @@ _HEAD_DIM = 128
 
 # (largest batch, row tiles of a workgroup, KV splits), measured with 50K prefixes.
 _CONFIGS = ((2, 1, 8), (8, 1, 4), (16, 2, 4), (None, 2, 1))
+_FULL_MT4_BATCH = 128  # two KV heads per request, one workgroup per WGP on 256 WGPs
 _MAX_SPLIT_BATCH = 16
 _WAVES_PER_REQUEST = 32  # 2 KV heads, 4 row tiles, 4 waves
 _PART_WORDS = 640  # FP32 partial sums of a wave
@@ -120,6 +121,8 @@ def paged_block_attention_asm(
     row_tiles, splits = next(
         config[1:] for config in _CONFIGS if config[0] is None or batch <= config[0]
     )
+    if batch > 0 and batch % _FULL_MT4_BATCH == 0:
+        row_tiles = 4
     partials = counters = None
     if splits > 1 and batch > 0:
         size = batch * _WAVES_PER_REQUEST * splits * _PART_WORDS

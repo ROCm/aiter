@@ -100,7 +100,9 @@ def _check(inputs):
 
 
 # Both sides of each dispatch limit and all four tails of the unsplit WG permutation.
-@pytest.mark.parametrize("batch", [1, 2, 3, 8, 9, 16, 17, 18, 19, 20, 64, 65])
+@pytest.mark.parametrize(
+    "batch", [1, 2, 3, 8, 9, 16, 17, 18, 19, 20, 64, 65, 127, 128, 129]
+)
 def test_matches_reference(batch):
     torch.manual_seed(batch)
     if batch < 8:
@@ -108,7 +110,7 @@ def test_matches_reference(batch):
         for start in range(0, len(_EDGE_LENS), batch):
             _check(_inputs((_EDGE_LENS * 2)[start : start + batch]))
     else:
-        _check(_inputs((_EDGE_LENS * 5)[:batch]))
+        _check(_inputs([_EDGE_LENS[i % len(_EDGE_LENS)] for i in range(batch)]))
 
 
 @pytest.mark.parametrize("batch", [2, 5, 16, 17])
@@ -145,7 +147,7 @@ def test_block_is_bidirectional_and_window_moves_with_row(batch):
     torch.testing.assert_close(got.float(), expected, atol=0, rtol=0.005)
 
 
-@pytest.mark.parametrize("batch", [1, 16, 33])
+@pytest.mark.parametrize("batch", [1, 16, 33, 128])
 def test_scores_rise_along_the_prefix(batch):
     # The maximum grows by far more than exp2 of FP32 can hold: the kernels must move
     # the reference of the running softmax.
