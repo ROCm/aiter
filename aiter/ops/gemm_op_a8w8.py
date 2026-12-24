@@ -2290,6 +2290,8 @@ def _blockscale_skinny_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
         1 <= m <= BLOCKSCALE_SKINNY_NKM.get((n, k), 0)
         and dtype == dtypes.bf16
         and XQ.dtype == WQ.dtype == dtypes.fp8
+        and XQ.is_cuda
+        and WQ.device == x_scale.device == w_scale.device == XQ.device
         and x_scale.dtype == w_scale.dtype == dtypes.fp32
         and WQ.shape[1] == k
         and tuple(x_scale.shape) == (m, k // 128)
@@ -2300,6 +2302,7 @@ def _blockscale_skinny_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
         and x_scale.is_contiguous()
         and w_scale.is_contiguous()
         and get_gfx() == "gfx942"
+        and get_cu_num() == 304
     )
 
 
