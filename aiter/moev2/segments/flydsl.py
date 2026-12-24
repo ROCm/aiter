@@ -610,6 +610,7 @@ def _flydsl_v2_stage2_wrapper(
     scatter_intermediate=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
+    clear_unwritten_routes: bool = False,
     **_kwargs,
 ):
     """``scatter_intermediate``: None (the default) or a dict. With a dict and the
@@ -787,10 +788,9 @@ def _flydsl_v2_stage2_wrapper(
             target = _stage2_scratch(
                 "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
             )
-        if expert_mask is not None:
-            # EP sorting omits remote and fake routes, so GEMM2 intentionally
-            # leaves their per-route slots unwritten. Zero them before the
-            # masked reduction to prevent speculative loads of stale NaN data.
+        if expert_mask is not None or clear_unwritten_routes:
+            # Sorting omits remote or invalid routes and can coalesce
+            # repeated experts. GEMM2 only writes the remaining slots.
             target.zero_()
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),

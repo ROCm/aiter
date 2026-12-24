@@ -1407,6 +1407,16 @@ def _run_moe_reduction(
         raise ValueError(
             "topk_ids is required when expert_mask or skip_dropped is set for reduce mode"
         )
+    if (use_mask or skip_dropped) and (
+        topk_ids.device != out.device or topk_ids.numel() < token_num * topk
+    ):
+        raise ValueError(
+            "MoE reduction needs one topk_id per route on the output device"
+        )
+    if use_mask and (expert_mask.device != out.device or not expert_mask.numel()):
+        raise ValueError(
+            "MoE reduction needs a nonempty expert mask on the output device"
+        )
     # Map torch dtype -> compile_moe_reduction dtype_str
     if out.dtype == torch.float16:
         _reduce_dtype_str = "f16"
@@ -1471,7 +1481,7 @@ def _run_moe_reduction(
         else torch.empty(0, device=out.device, dtype=torch.float32)
     )
     if stream is None:
-        stream = torch.cuda.current_stream()
+        stream = torch.cuda.current_stream(out.device)
     # expert_mask is sized by the global expert count (!= w2.shape[0] under EP).
     num_experts = int(expert_mask.numel()) if use_mask else 0
     reduce_exe = compile_moe_reduction(
@@ -1486,6 +1496,7 @@ def _run_moe_reduction(
         scale_blk=fp8_scale_blk if is_fp8 else None,
         pitch_align=fp8_pitch_align if (is_fp8 or is_fp4) else None,
         streaming_loads=streaming_loads,
+        device=out.device,
     )
     _run_compiled(
         reduce_exe,
@@ -2769,6 +2780,10 @@ def _flydsl_moe_stage2_impl(
                 device=out.device,
                 dtype=torch.uint8 if _s2_fp8_inter else out.dtype,
             )
+            if a_dtype == b_dtype == "fp4":
+                # An invalid or repeated expert can leave a slot unwritten.
+                # The original IDs alone cannot identify the surviving slot.
+                target.zero_()
 
     if use_mx_gemm:
         args = _build_mx_args(

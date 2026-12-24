@@ -691,6 +691,8 @@ def _flydsl_stage2_args(run):
             "flydsl_moe2_layout_"
         )
     )
+    if uses_flydsl_v2_stage2 and run.q_dtype_a == c["w1"].dtype == dtypes.fp4x2:
+        args["clear_unwritten_routes"] = True
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]

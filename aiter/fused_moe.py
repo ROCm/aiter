@@ -6761,6 +6761,9 @@ def fused_moe_2stages(
             "flydsl_moe2_layout_"
         )
     )
+    if uses_flydsl_v2_stage2 and q_dtype_a == w1.dtype == dtypes.fp4x2:
+        # A4W4 can use either FP4 or FP8 intermediate rows.
+        extra_stage2_args["clear_unwritten_routes"] = True
     if stage2_func in (
         _flydsl_stage2_wrapper,
         _flydsl_v2_stage2_wrapper,

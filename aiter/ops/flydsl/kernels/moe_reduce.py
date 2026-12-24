@@ -214,7 +214,7 @@ def _moe_reduction_body(
                 )
             if const_expr(use_mask):
                 idx = tk_ptr[k]
-                idx_valid = idx >= fx.Int32(0)
+                idx_valid = (idx >= fx.Int32(0)) & (idx < fx.Int32(num_experts))
                 safe_idx = idx_valid.select(idx, fx.Int32(0))
                 vk = (idx_valid & (em_ptr[safe_idx] != fx.Int32(0))).select(
                     vk, fx.full(V, 0.0, fx.Float32)
@@ -260,6 +260,7 @@ def compile_moe_reduction(
     scale_blk: int | None = None,
     pitch_align: int | None = None,
     streaming_loads: bool = False,
+    device=None,
 ):
     """Compile the topk-reduce launcher for one Constexpr set (cached per shape).
 
@@ -268,6 +269,7 @@ def compile_moe_reduction(
     launcher is a distinct object per shape, so the shim's per-exe ``_cf`` cache
     stays correct. streaming_loads opts into nontemporal contribution loads
     for buffers consumed once; the default retains the existing cache policy.
+    The device keeps cached JIT launchers local to their HIP device.
     """
     V = (
         FP8_VEC
