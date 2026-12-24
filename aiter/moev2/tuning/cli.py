@@ -9,10 +9,11 @@ token, model_dim, inter_dim, expert, topk, act_type, dtype, q_dtype_a, q_dtype_w
 q_type, use_g1u1, doweight_stage1), or from tuned tables (`--keys-from`; rows of
 another gfx or CU count are skipped). Values are read as written, as the legacy tuner
 does. A key is the call's key as dispatch looks it up, with the defaults of a plain call
-(shuffled weights, no bias, no expert mask); `--fhmoe` reads FHMoE keys (`gate_mode`
-from the row, else interleaved for fp8 activations), keyed in the FHMoE table
-(`--fhmoe-table`) where dispatch reads it (the DSV4 I384 contract), else in the main
-table. Rows with an empty `gfx` or `cu_num` are this GPU's. Each key is tuned on every registered path taking it. Keys already in the
+(shuffled weights, no bias, no expert mask; gate and up interleaved for fp8 activations
+with MXFP4 or MXFP8 weights on gfx950, `convert.problem_of`); `--fhmoe` reads FHMoE
+keys (`gate_mode` from the row, else interleaved for fp8 activations), keyed in the
+FHMoE table (`--fhmoe-table`) where dispatch reads it (the DSV4 I384 contract), else in
+the main table. Rows with an empty `gfx` or `cu_num` are this GPU's. Each key is tuned on every registered path taking it. Keys already in the
 output file (with that path) are skipped, so a stopped run resumes (an incomplete last
 row of the output or log file, from a run killed or failing mid-write, is dropped
 first); to retune a key, write another file. The output file gets each key's winner

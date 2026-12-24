@@ -1,0 +1,82 @@
+name: Upload Aiter Wheel to S3
+
+description: Upload one built Aiter wheel and a small manifest to a run-scoped S3 prefix.
+
+inputs:
+  wheel-dir:
+    description: Directory containing exactly one built Aiter wheel.
+    required: false
+    default: aiter_wheels
+  python-version:
+    description: Python version used to build the wheel, for example 3.12.
+    required: true
+  s3-staging:
+    description: Base S3 URI for Aiter CI artifacts.
+    required: true
+  s3-public:
+    description: Public HTTP base URL matching the S3 staging prefix.
+    required: true
+  retention-days:
+    description: Number of days before the object should expire.
+    required: false
+    default: "14"
+
+runs:
+  using: composite
+  steps:
+    - name: Upload wheel and manifest
+      shell: bash
+      env:
+        WHEEL_DIR: ${{ inputs.wheel-dir }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        S3_STAGING: ${{ inputs.s3-staging }}
+        S3_PUBLIC: ${{ inputs.s3-public }}
+        RETENTION_DAYS: ${{ inputs.retention-days }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+
+        wheels=("${WHEEL_DIR}"/*.whl)
+        if [ "${#wheels[@]}" -ne 1 ]; then
+          echo "::error::Expected exactly one wheel in ${WHEEL_DIR}, found ${#wheels[@]}"
+          exit 1
+        fi
+
+        wheel_path="${wheels[0]}"
+        wheel_name="$(basename "${wheel_path}")"
+        s3_prefix="${S3_STAGING}/runs/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/py${PYTHON_VERSION}"
+        public_prefix="${S3_PUBLIC}/runs/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/py${PYTHON_VERSION}"
+        expires="$(date -u -d "+${RETENTION_DAYS} days" +"%Y-%m-%dT%H:%M:%SZ")"
+
+        aws s3 cp "${wheel_path}" "${s3_prefix}/${wheel_name}" \
+          --cache-control "no-store, max-age=0, must-revalidate" \
+          --expires "${expires}"
+
+        export WHEEL_NAME="${wheel_name}"
+        export PUBLIC_PREFIX="${public_prefix}"
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        from urllib.parse import quote
+
+        wheel_name = os.environ["WHEEL_NAME"]
+        public_prefix = os.environ["PUBLIC_PREFIX"].rstrip("/")
+        manifest = {
+            "commit": os.environ["GITHUB_SHA"],
+            "run_id": os.environ["GITHUB_RUN_ID"],
+            "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+            "wheel_name": wheel_name,
+            "wheel_url": f"{public_prefix}/{quote(wheel_name, safe='')}",
+        }
+        Path("aiter-wheel-ci-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(json.dumps(manifest, indent=2))
+        PY
+
+        aws s3 cp aiter-wheel-ci-manifest.json "${s3_prefix}/manifest.json" \
+          --content-type application/json \
+          --cache-control "no-store, max-age=0, must-revalidate" \
+          --expires "${expires}"

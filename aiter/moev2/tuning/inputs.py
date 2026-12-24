@@ -4,7 +4,8 @@
 
 `build(problem)` makes the call as `op_tests/test_moe_2stage.py` does for the problem's
 format (random activations, softmax top-k routing, weights quantized and shuffled
-the way the kernels read them) and the reference output the same way that test does:
+the way the kernels read them: for a8w4 and MXFP8, w1's gate and up interleaved, which
+their problems name) and the reference output the same way that test does:
 `torch_moe_stage1`, the intermediate quantized as the format quantizes it, then
 `torch_moe_stage2`, on the quantized weights before shuffling. Weights are scaled by
 1/sqrt(K) so each GEMM keeps values near 1 (unscaled, fp16 outputs reach the fp16
@@ -36,6 +37,9 @@ from ..shapes import get_padded_M
 # The problem fields a call may differ in from a problem built from a tuned-table key:
 # the tables have no `gate_up_interleave` column, a shuffled call tags its weights.
 _UNKEYED_LAYOUT = ("gate_up_interleave",)
+# The formats whose w1 is built with gate and up interleaved (`_kernel_weight`), the
+# layout FlyDSL's fp8 stage 1 reads; the others are built separated.
+_INTERLEAVED_FORMATS = ("a8w4", "mxfp8")
 
 
 class Unsupported(ValueError):
@@ -123,8 +127,6 @@ def _format(problem):
         unsupported.append(f"features {sorted(extra)}")
     if problem.layout.shuffle != "16x16":
         unsupported.append(f"{problem.layout.shuffle} weights")
-    if problem.gate_mode.value != "separated":
-        unsupported.append(f"gate mode {problem.gate_mode.value}")
     if not problem.is_g1u1:
         unsupported.append("g1u0")
     a, w, q = problem.act_in.dtype, problem.w1.dtype, problem.quant_type
@@ -144,6 +146,9 @@ def _format(problem):
     }.get((q, a, w))
     if name is None:
         unsupported.append(f"format {q} {a} x {w}")
+    built = GateMode.INTERLEAVE if name in _INTERLEAVED_FORMATS else GateMode.SEPARATED
+    if problem.gate_mode != built:
+        unsupported.append(f"gate mode {problem.gate_mode.value}")
     if unsupported:
         raise Unsupported("no input builder for " + ", ".join(unsupported))
     return name
@@ -340,6 +345,7 @@ def build(problem, seed=0, device="cuda", weight_seed=None) -> Inputs:
         w2_scale=w2_kscale,
         dtype=dtype,
         swiglu_limit=limit,
+        gate_mode=problem.gate_mode.value,
     )
     if activation == ActivationType.Situv2:
         call.update(beta=act.situ_beta, linear_beta=act.situ_linear_beta)
