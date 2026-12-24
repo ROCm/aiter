@@ -87,6 +87,8 @@ def paged_mqa_scores(
 ) -> torch.Tensor:
     """`paged_mqa_logits` for decode, joined with the candidate-block step."""
     rows, page = q_fp8.shape[0], kv_cache.shape[1]
+    tensors = q_fp8, kv_cache, weights, out_logits, context_lens, kv_indices, candidates
+    devices = {t.device for t in tensors}
     if not (
         paged_mqa_scores_supports(rows, _HEADS, page, max_len, select)
         and _plain(q_fp8, (rows, 1, _HEADS, _DIM), torch.float8_e4m3fnuz)
@@ -102,14 +104,17 @@ def paged_mqa_scores(
         and kv_cache.shape[2:] == (1, _DIM + 4)
         and (kv_cache.stride(1), kv_cache.stride(3)) == (_DIM + 4, 1)
         and kv_cache.stride(0) % 16 == kv_cache.data_ptr() % 16 == 0
+        and kv_cache.stride(0) < 1 << 32
         and kv_indices.dtype == torch.int32
         and kv_indices.shape[0] == rows
         and kv_indices.shape[1] * page >= max_len
         and kv_indices.stride(1) == 1
         and kv_indices.stride(0) >= kv_indices.shape[1]
-        and kv_cache.device == kv_indices.device == out_logits.device == q_fp8.device
+        and len(devices) == 1
     ):
-        raise ValueError(f"{_NAME}: unsupported q {tuple(q_fp8.shape)}, page {page}")
+        raise ValueError(
+            f"{_NAME}: unsupported q {tuple(q_fp8.shape)}, page {page} or devices {devices}"
+        )
     if select and not (
         workspace is not None
         and workspace.device == q_fp8.device
