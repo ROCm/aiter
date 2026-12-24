@@ -78,9 +78,6 @@ jobs:
           private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
           owner: ROCm
           repositories: aiter
-          permission-contents: write
-          permission-issues: write
-          permission-pull-requests: write
 
       - name: Create Pull Request
         if: steps.update_times.outputs.changed == 'true'
