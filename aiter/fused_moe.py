@@ -2060,8 +2060,8 @@ def _fused_moe_impl(
     fused_compact_scale = False
     fp8_sort_quant_cfg = None
     if (
-        quant_type == QuantType.per_1x128
-        and _fp8_sort_quant.ENABLED
+        _fp8_sort_quant.has_row(global_E, M)
+        and quant_type == QuantType.per_1x128
         and not fused_sort_quant
         and not fused_sort_quant_fp8
         and not herd_topk
@@ -6829,8 +6829,9 @@ def fused_moe_2stages(
         extra_stage2_args["reverse_sorted"] = reverse_sorted
     fp8_chain_cfg = None
     if (
-        quant_type == QuantType.per_1x128
-        and _fp8_expert_chain.ENABLED
+        topk_ids is not None
+        and _fp8_expert_chain.has_row(w1.shape[0], topk_ids.shape[0])
+        and quant_type == QuantType.per_1x128
         and get_gfx_runtime() == "gfx942"
         and get_cu_num() == 304
         and q_dtype_a == dtypes.fp8
@@ -6849,7 +6850,6 @@ def fused_moe_2stages(
         and not intermediate_pad
         and not metadata.skip_inter_quant
         and not metadata.fuse_quant
-        and topk_ids is not None
         and topk_weights is not None
     ):
         fp8_chain_cfg = _fp8_expert_chain.find_cfg(
