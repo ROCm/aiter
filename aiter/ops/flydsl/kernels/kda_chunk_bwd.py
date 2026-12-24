@@ -2553,16 +2553,19 @@ def _affine_on(co, n, min_nt):
     return longest >= fx.Int32(min_nt)
 
 
-def _affine_slot_span(cu, co, n, slots, j):
+def _affine_slot_span(cu, co, n, slots, j, fwd_split=False):
     """Slot ``j`` of the segmented dhu: ``(row0, T_loc, boh, first, last,
     later)``. A sequence of ``nt`` chunks (``NT`` in all) gets ``S = ceil(nt
     / ceil(nt / c))`` non-empty slots of ``ceil(nt / c)`` chunks, ``c =
     clamp(ceil(slots * nt / NT), 1, nt)`` (``compile_affine_seg_tables``'
     split without its empty slots): at most ``slots + n`` in all, numbered
-    in sequence order. ``first`` / ``last`` (0 / 1) mark the sequence's
-    first / last slot, ``later`` counts the slots after ``j`` in it. Slots
-    past the used ones are empty. Integer-only, from ``cu`` / ``co``
-    (``n`` a compile-time constant), so graph replays follow the contents.
+    in sequence order. ``fwd_split`` keeps that split's numbering instead:
+    ``c`` slots per sequence (one for an empty sequence), the trailing ones
+    possibly empty, so slot ``j`` is the forward's slot ``j``. ``first`` /
+    ``last`` (0 / 1) mark the sequence's first / last slot, ``later`` counts
+    the slots after ``j`` in it. Slots past the used ones are empty.
+    Integer-only, from ``cu`` / ``co`` (``n`` a compile-time constant), so
+    graph replays follow the contents.
     """
     zero = fx.Int32(0)
     one = fx.Int32(1)
@@ -2580,7 +2583,8 @@ def _affine_slot_span(cu, co, n, slots, j):
         cnt = _min(_sel(cnt > one, cnt, one), _sel(nt > one, nt, one))
         seg_len = (nt + cnt - 1) // cnt
         seg_len = _sel(seg_len > zero, seg_len, one)
-        cnt = _sel(nt > zero, (nt + seg_len - 1) // seg_len, zero)
+        if const_expr(not fwd_split):
+            cnt = _sel(nt > zero, (nt + seg_len - 1) // seg_len, zero)
         s = j - start
         mine = (s >= zero) & (s < cnt)
         cs = s * seg_len
@@ -2614,6 +2618,7 @@ def compile_dhu_mfma(
     slots: int = 0,
     min_nt: int = 0,
     yield_nt: int = 0,
+    fwd_split: bool = False,
 ):
     """``compile_dhu`` with the per-chunk contractions on 16x16x32 bf16 MFMA.
 
@@ -2652,8 +2657,12 @@ def compile_dhu_mfma(
     each with its own dh^T, dv2^T and staging tile, and store what the two
     separate programs store, bit for bit (the same products in the same
     order). Its ``Smem`` holds both runs' tiles (one workgroup per CU).
+
+    ``fwd_split`` (``seg`` only) numbers the slots as the forward's
+    ``compile_affine_seg_tables`` (see ``_affine_slot_span``).
     """
     assert bv in (16, 32, 64), bv
+    assert not fwd_split or seg
     assert seg in ("", "a", "b", "r", "ab"), seg
     AB = seg == "ab"
     assert not AB or (bv == 64 and parts)
@@ -2761,7 +2770,7 @@ def compile_dhu_mfma(
             row0, T_loc, boh = span
         elif const_expr(bool(seg)):
             row0, T_loc, boh, s_first, s_last, s_later = _affine_slot_span(
-                _flat(cu, None), _flat(co, None), nseq, slots, b
+                _flat(cu, None), _flat(co, None), nseq, slots, b, fwd_split
             )
             seg_on = _affine_on(_flat(co, None), nseq, min_nt)
             T_loc = _sel(seg_on, T_loc, fx.Int32(0))
@@ -3552,7 +3561,13 @@ _DHU_MAPS_FUSED = True
 
 @functools.cache
 def compile_dhu_affine(
-    H: int, bv: int, nseq: int, slots: int, min_nt: int, num_xcds: int = 8
+    H: int,
+    bv: int,
+    nseq: int,
+    slots: int,
+    min_nt: int,
+    num_xcds: int = 8,
+    fwd_maps: bool = False,
 ):
     """Segmented dhu for ``nseq`` packed sequences: ``(maps, replay)``.
 
@@ -3572,12 +3587,20 @@ def compile_dhu_affine(
     ``(qg, kg, w, g, do, dv, dh, ab, bb, dv2, cu, co, T, scale, stream)``:
     ``ab`` bf16 ``[NS * H, K, K]`` (``A``), ``bb`` fp32 ``[NS * H, V, K]``
     (``B^T``).
+
+    ``fwd_maps``: ``ab`` holds the forward's maps of the same slots (its
+    ``compile_seg_rec("ab", store_at=True)``, the transposes of the forward
+    maps, which are the reverse recurrence's ``A``); the slots follow the
+    forward's split (``slots`` its target) and ``maps`` builds only ``B``
+    (``seg="b"``, one workgroup per slot, head and V block).
     """
     bf = torch.bfloat16
     NSH = (slots + nseq) * H
     NV = V // bv
     n_prog = NSH * NV
     kw = {"parts": True, "nseq": nseq, "slots": slots, "min_nt": min_nt}
+    if fwd_maps:
+        kw["fwd_split"] = True
     SA, body_a = compile_dhu_mfma(
         H, bf, bf, False, False, False, True, bv, num_xcds, seg="a", **kw
     )
@@ -3587,7 +3610,7 @@ def compile_dhu_affine(
     SR, body_r = compile_dhu_mfma(
         H, bf, bf, False, False, False, True, bv, num_xcds, seg="r", **kw
     )
-    fused = _DHU_MAPS_FUSED and bv == 64
+    fused = _DHU_MAPS_FUSED and bv == 64 and not fwd_maps
     if fused:
         SAB, body_ab = compile_dhu_mfma(
             H, bf, bf, False, False, False, True, bv, num_xcds, seg="ab", **kw
@@ -3616,10 +3639,12 @@ def compile_dhu_affine(
         scale: fx.Float32,
     ):
         pid = fx.Int32(fx.block_idx.x)
-        lds = fx.SharedAllocator().allocate(SAB if fused else Smem)
+        lds = fx.SharedAllocator().allocate(SB if fwd_maps else SAB if fused else Smem)
         args = (qg, kg, w, g, do, dv, bb, dh, ab, dv2, cu, co, T, scale, None)
         if _affine_on(_flat(co, None), nseq, min_nt):
-            if const_expr(fused):
+            if const_expr(fwd_maps):
+                body_b(lambda: lds, fx.Int32(n_prog), pid, *args)
+            elif const_expr(fused):
                 body_ab(lambda: lds, fx.Int32(n_prog), pid, *args)
             elif pid < n_prog:
                 body_a(lambda: lds.a, fx.Int32(n_prog), pid, *args)
@@ -3683,7 +3708,7 @@ def compile_dhu_affine(
         stream: fx.Stream,
     ):
         maps_kernel(qg, kg, w, g, do, dv, dh, ab, bb, dv2, cu, co, T, scale).launch(
-            grid=((1 if fused else 2) * n_prog, 1, 1),
+            grid=((1 if fused or fwd_maps else 2) * n_prog, 1, 1),
             block=(NUM_THREADS, 1, 1),
             stream=stream,
         )

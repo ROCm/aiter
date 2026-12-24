@@ -805,6 +805,68 @@ def test_flydsl_backward_dhu_affine_graph_capture(monkeypatch):
     _assert_bit_identical(fb.chunk_kda_bwd_flydsl(*args2, **kw2), captured)
 
 
+def _fwd_slot_maps(kg, w, gc, lengths, P):
+    """The forward affine route's slot maps for a target ``P`` as a ``fwd_state``
+    third element: bf16 ``[(P + N) * H, K, K]``, row ``[slot][h]`` the transposed
+    map ``A^T`` of the slot (``compile_affine_seg_tables``' split, identity for
+    an empty slot), built in fp32 from the intermediates."""
+    _, _, H, K = kg.shape
+    nts = [(n + CHUNK - 1) // CHUNK for n in lengths]
+    total = max(sum(nts), 1)
+    eye = torch.eye(K, device=kg.device).expand(H, K, K)
+    maps, bos = [], 0
+    for ln, nt in zip(lengths, nts):
+        cnt = min(max(-(-P * nt // total), 1), max(nt, 1))
+        seg = -(-nt // cnt) if nt else 1
+        for j in range(cnt):
+            a = eye
+            for c in range(j * seg, min((j + 1) * seg, nt)):
+                r0, r1 = bos + c * CHUNK, bos + min((c + 1) * CHUNK, ln)
+                kc = kg[0, r0:r1].float().transpose(0, 1)
+                wc = w[0, r0:r1].float().transpose(0, 1)
+                ac = torch.diag_embed(torch.exp2(gc[0, r1 - 1].float()))
+                a = (ac - kc.transpose(1, 2) @ wc) @ a
+            maps.append(a.transpose(1, 2))
+        bos += ln
+    maps += [eye] * (P + len(lengths) - len(maps))
+    return torch.stack(maps).reshape(-1, K, K).bfloat16().contiguous()
+
+
+@needs_flydsl
+@pytest.mark.parametrize(
+    "lengths,P", [([5000, 3000], 8), ([9000], 9), ([4000, 2500, 1500], 19)]
+)
+def test_flydsl_backward_dhu_fwd_maps(monkeypatch, lengths, P):
+    """``fwd_state``'s optional third element (the forward's slot maps): the
+    segmented dhu takes the forward's slots and builds only ``B``; the
+    gradients match the unsegmented dhu, ``_DHU_FWD_MAPS = False`` ignores the
+    maps (bit-identical to ``(h, v_new)`` alone), and malformed maps raise."""
+    if not fb._MFMA:
+        pytest.skip("the segmented dhu runs on the MFMA path only")
+    args, kw = _train_call(lengths)
+    _, _, _, gc, w, _, _, kg, _, _ = kw["fwd_intermediates"]
+    seg_a = _fwd_slot_maps(kg, w, gc, lengths, P)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", False)
+    ref = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    monkeypatch.setattr(fb, "_DHU_AFFINE", True)
+    plain = fb.chunk_kda_bwd_flydsl(*args, **kw)
+    got = fb.chunk_kda_bwd_flydsl(
+        *args, **dict(kw, fwd_state=(*kw["fwd_state"], seg_a))
+    )
+    _assert_grads_close(ref, got)
+    assert not torch.equal(plain[1], got[1])
+    monkeypatch.setattr(fb, "_DHU_FWD_MAPS", False)
+    off = fb.chunk_kda_bwd_flydsl(
+        *args, **dict(kw, fwd_state=(*kw["fwd_state"], seg_a))
+    )
+    _assert_bit_identical(plain, off)
+    monkeypatch.setattr(fb, "_DHU_FWD_MAPS", True)
+    with pytest.raises(ValueError):
+        fb.chunk_kda_bwd_flydsl(
+            *args, **dict(kw, fwd_state=(*kw["fwd_state"], seg_a.float()))
+        )
+
+
 @needs_flydsl
 @pytest.mark.parametrize(
     "switch", ["_INTRA_OPT", "_INTRA_PRIO", "_INTRA_DRAIN", "_INTRA_PERSIST"]

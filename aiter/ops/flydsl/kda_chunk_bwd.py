@@ -304,6 +304,11 @@ _DHU_AFFINE = None
 # ``dhu_affine_slots``).
 _DHU_AFFINE_MIN_NT = {1: 64, 2: 272, 3: 304}
 _DHU_AFFINE_BV = 64
+# With the forward's transposed slot maps in ``fwd_state`` (its third
+# element, see ``_fwd_seg_a``) the segmented dhu takes the forward's slots and
+# builds only the ``B`` half of its maps. False: build both halves on the
+# backward's own slots, as without them.
+_DHU_FWD_MAPS = True
 
 
 def dhu_affine_slots(N, NT, H, device):
@@ -343,18 +348,48 @@ def dhu_affine_slots(N, NT, H, device):
     return P, bv, 0 if _DHU_AFFINE is True else _DHU_AFFINE_MIN_NT[N]
 
 
-def _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, P, bv, min_nt):
+def _fwd_seg_a(fwd_state, N, H, K):
+    """The forward's transposed slot maps (``fwd_state[2]``, bf16 ``[NS * H,
+    K, K]``, NS = P + N slots of ``compile_affine_seg_tables`` for a target
+    ``P``) and ``P``, or ``(None, 0)``. These maps are the reverse
+    recurrence's ``A`` of the same slots, so the segmented dhu then builds
+    only ``B`` (``compile_dhu_affine(fwd_maps=True)``); the forward rounds
+    ``A`` to bf16 once, as the backward's own maps do, but sums its products in
+    another order, so dh and dv2 are within bf16 of the other route's."""
+    if not _DHU_FWD_MAPS or len(fwd_state) < 3 or fwd_state[2] is None:
+        return None, 0
+    seg_a = fwd_state[2]
+    ns, rem = divmod(seg_a.numel(), H * K * K)
+    if seg_a.dtype != torch.bfloat16 or not seg_a.is_contiguous() or rem or ns <= N:
+        raise ValueError(
+            f"fwd_state[2] must be bf16 [NS * {H}, {K}, {K}] with NS > N = {N}, "
+            f"got {seg_a.dtype} {tuple(seg_a.shape)}."
+        )
+    return seg_a, ns - N
+
+
+def _dhu_affine(
+    qg, kg, w, gc, do, dv, dh, dv2, sched, scale, P, bv, min_nt, seg_a=None
+):
     """Segmented dhu (``compile_dhu_affine``), the outputs of the serial walk
     (dh, dv2) at the same positions: one launch builds the slots' affine
     maps, a second chains each slot's entry dh from them and replays the
-    slots in parallel."""
+    slots in parallel. ``seg_a`` (the forward's transposed maps of ``P + N``
+    slots): the maps launch builds only ``B`` and the replay reads ``A``
+    from it."""
     _, T, H, K = kg.shape
     V = dv.shape[-1]
     dev = kg.device
     ns = (P + sched.N) * H
-    ab = torch.empty(ns * (K * K + 2 * V * K), device=dev, dtype=torch.bfloat16)
-    bb = ab[ns * K * K :].view(torch.float32)
-    maps, replay = compile_dhu_affine(H, bv, sched.N, P, min_nt, _NUM_XCDS)
+    if seg_a is not None:
+        ab = seg_a.view(-1)
+        bb = torch.empty(ns * V * K, device=dev, dtype=torch.float32)
+    else:
+        ab = torch.empty(ns * (K * K + 2 * V * K), device=dev, dtype=torch.bfloat16)
+        bb = ab[ns * K * K :].view(torch.float32)
+    maps, replay = compile_dhu_affine(
+        H, bv, sched.N, P, min_nt, _NUM_XCDS, fwd_maps=seg_a is not None
+    )
     stream = torch.cuda.current_stream()
     for fn in (maps, replay):
         _run_compiled(
@@ -917,7 +952,9 @@ def chunk_kda_bwd_flydsl_full(
     ``fwd_state`` (with ``fwd_intermediates``) is the ``(h, v_new)`` the
     training forward's recurrence wrote from the same intermediates (``h``
     ``[B, NT, H, V, K]`` bf16, ``v_new`` ``[B, H, T, V]``, no initial state):
-    the K5 recurrence is then skipped.
+    the K5 recurrence is then skipped. An optional third element ``seg_a``
+    (the FlyDSL forward's affine route returns it, see ``_fwd_seg_a``) lets
+    the segmented dhu reuse the forward's slot maps.
     """
 
     B, T, H, K = q.shape
@@ -1023,7 +1060,7 @@ def chunk_kda_bwd_flydsl_full(
     timer.mark("fwd_prepare")
     _check("fwd_prepare (Triton)", q=qn, k=kn, g=gc, w=w, u=u, qg=qg, kg=kg, Akk=Akk)
     if fwd_state is not None:
-        h, v_new = fwd_state
+        h, v_new = fwd_state[:2]
         if tuple(h.shape) != (B, NT, H, V, K) or tuple(v_new.shape) != (B, H, T, V):
             raise ValueError(
                 f"fwd_state h {tuple(h.shape)} / v_new {tuple(v_new.shape)} do not "
@@ -1132,8 +1169,15 @@ def chunk_kda_bwd_flydsl_full(
         else None
     )
     dv2 = alloc(dv.shape, device=dev, dtype=dv.dtype)
+    seg_a = None
+    if aff_p and aff_bv == 64:
+        seg_a, fwd_p = _fwd_seg_a(fwd_state, N, H, K)
+        if seg_a is not None:
+            aff_p = fwd_p
     if aff_p and not aff_nt:
-        _dhu_affine(qg, kg, w, gc, do, dv, dh, dv2, sched, scale, aff_p, aff_bv, aff_nt)
+        _dhu_affine(
+            qg, kg, w, gc, do, dv, dh, dv2, sched, scale, aff_p, aff_bv, aff_nt, seg_a
+        )
     elif fused:
         gk, h0 = _fwd_h_gate_state(gc, initial_state, state_v_first)
         _run_compiled(
@@ -1238,7 +1282,20 @@ def chunk_kda_bwd_flydsl_full(
         )
         if aff_p:
             _dhu_affine(
-                qg, kg, w, gc, do, dv, dh, dv2, sched, scale, aff_p, aff_bv, aff_nt
+                qg,
+                kg,
+                w,
+                gc,
+                do,
+                dv,
+                dh,
+                dv2,
+                sched,
+                scale,
+                aff_p,
+                aff_bv,
+                aff_nt,
+                seg_a,
             )
     _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
     timer.mark("dhu")
@@ -1472,8 +1529,9 @@ def chunk_kda_bwd_flydsl(
     ``prepare`` selects a registered forward-recompute backend
     (``register_fwd_prepare``). ``fwd_intermediates`` (opt-in, a training
     forward that keeps its activations) passes the prepare 10-tuple and skips
-    the recompute, and ``fwd_state`` (the forward's ``(h, v_new)``) also skips
-    the recurrence; see ``chunk_kda_bwd_flydsl_full``. q/k/v/do are computed in
+    the recompute, and ``fwd_state`` (the forward's ``(h, v_new)``, optionally
+    with its slot maps ``seg_a``) also skips the recurrence; see
+    ``chunk_kda_bwd_flydsl_full``. q/k/v/do are computed in
     bf16; each gradient comes back in its input's dtype. Raises
     ``NotImplementedError`` when the call is outside
     ``kda_bwd_flydsl_supported``; the caller picks another backend then.
