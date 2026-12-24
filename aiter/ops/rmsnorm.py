@@ -673,7 +673,20 @@ def add_rmsnorm_quant(
     shuffle_scale: bool = False,
     gemma_norm: bool = False,
     scale_layout_m32k4: bool = False,
-) -> None: ...
+    out_unquantized: Tensor | None = None,
+    bf16_input_quant: bool = False,
+    floor_1e30: bool = False,
+) -> None:
+    """Fused residual add + RMSNorm + quant.
+
+    With ``bf16_input_quant=True`` (gfx950, BF16 inputs, FP8 ``out``, contiguous
+    ``[M, N // 32]`` E8M0/``uint8`` ``scale``, ``group_size == 32``, ``N % 32 == 0``,
+    ``shuffle_scale=False``, ``scale_layout_m32k4=False``), activations are rounded
+    to BF16 before group-32 MXFP8 quantization. ``floor_1e30=True`` lowers the amax
+    floor to ``1e-30`` (min exponent ``0``) with ``[-448, 448]`` clamping, and
+    ``out_unquantized`` optionally writes that BF16 tensor (non-overlapping,
+    ``stride(0) >= N`` when ``M > 1``, ``stride(1) == 1``).
+    """
 
 
 @compile_ops("module_rmsnorm_quant", develop=True)
