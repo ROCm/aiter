@@ -62,6 +62,7 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.fp16_range import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
@@ -585,14 +586,19 @@ def _flash_kda_segment_kernel(
 
         cc = ws_idx * 2 * C * C + o_c[:, None] * C + o_c[None, :]
         b_inv = tl.load(ws_inv_mqk + cc)
+        # A large incoming state takes u and U past fp16 range (inf, then NaN).
+        b_u, b_e = scale_to_fp16_range(b_u, 0)
         b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
+        b_U *= tl.exp2(b_e)[None, :]
 
         if COMPUTE_OUTPUT:
             b_mqk = tl.load(ws_inv_mqk + cc + C * C)
             b_qd1 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k1[None, :])
             b_qd2 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k2[None, :])
             b_o = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
-            b_o += tl.dot(b_mqk, b_U.to(b_mqk.dtype))
+            b_Us, b_e = scale_to_fp16_range(b_U, 0)
+            b_o = tl.dot(b_mqk, b_Us.to(b_mqk.dtype), b_o * tl.exp2(-b_e)[None, :])
+            b_o *= tl.exp2(b_e)[None, :]
             tl.store(
                 out + vo_off,
                 b_o.to(out.dtype.element_ty),
