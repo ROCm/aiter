@@ -8,16 +8,23 @@ No host syncs: safe to capture in a CUDA graph and replay with new inputs.
 Every call has its own zeroed router state and metadata block: no state is shared between calls or streams.
 """
 
-import torch
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_halfk_lowreg as khl,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_persist_w2_v2 as kpw2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     kernels_v2 as kv2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     reduce_v2 as rv2,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill import (
     variant_model as k4,
 )
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill.moe_a4w4_fast import (
@@ -66,7 +73,7 @@ def _device_state(dev):
             raise RuntimeError(
                 f"moe_a4w4_forward needs gfx1250, got {props.gcnArchName}"
             )
-        st = dict(fly=props.multi_processor_count >= N_WG)
+        st = {"fly": props.multi_processor_count >= N_WG}
         _state[dev] = st
     return st
 
@@ -84,12 +91,12 @@ def _dense(t):
 
 
 def _check_weights(w):
-    want = dict(
-        w13=(E, D // 2 * 16, N13 // 16),
-        w2=(E, N13 // 4 * 16, D // 16),
-        w13_scale=(E, D, N13 // 32),
-        w2_scale=(E, N13 // 2, D // 32),
-    )
+    want = {
+        "w13": (E, D // 2 * 16, N13 // 16),
+        "w2": (E, N13 // 4 * 16, D // 16),
+        "w13_scale": (E, D, N13 // 32),
+        "w2_scale": (E, N13 // 2, D // 32),
+    }
     for k, shape in want.items():
         t = w[k]
         if t.dtype != torch.uint8 or tuple(t.shape) != shape:
@@ -182,7 +189,7 @@ def moe_a4w4_forward(
     nw = 8 if M <= 8 * n_wg else 16 if M <= 16 * n_wg else 32
     tree = M <= 256
 
-    e = lambda shape, dt: torch.empty(shape, dtype=dt, device=dev)  # noqa: E731
+    e = lambda shape, dt: torch.empty(shape, dtype=dt, device=dev)
     hq, hs = e((M, D // 2), torch.uint8), e((M, D // 32), torch.uint8)
     ids = e((M, TOPK), torch.int16)
     gate = e((n + 31) // 32 * 32, torch.float32)[:n]
@@ -223,7 +230,7 @@ def moe_a4w4_forward(
         _run(
             di,
             ("router", nw, False, tree),
-            lambda: router.build(nw, False, jobs=False, decode_tree=tree),
+            lambda: router.build(nw, jobs=False, decode_tree=tree),
             (*args, s),
         )
         rd = RoutingData(
@@ -274,7 +281,7 @@ def moe_a4w4_forward(
     _run(
         di,
         ("router", nw, True, False),
-        lambda: router.build(nw, False, jobs=True),
+        lambda: router.build(nw, jobs=True),
         (*args, _ptr(j13), _ptr(j2), c13, c2, s),
     )
     _run(
@@ -283,7 +290,7 @@ def moe_a4w4_forward(
          _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), _ptr(dbg), s),
     )  # fmt: skip
     _run(
-        di, ("gemm2",), lambda: gemm2.build(3, 0),
+        di, ("gemm2",), lambda: gemm2.build(),
         (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), _ptr(gate), _ptr(j2),
          _ptr(o), c2, N_WG, _ptr(dbg), s),
     )  # fmt: skip

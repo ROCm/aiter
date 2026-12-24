@@ -1,11 +1,9 @@
 """W2 (second MoE GEMM: FP4 x FP4, times the gate of the row, BF16 out) for gfx1250 in FlyDSL 0.5.4: a 1:1 port of moe/hip/w2.hip (PART 0, FIFO=1).
 One 8-wave workgroup per CU, persistent job list (expert, first row, rows <= 192, column chunk 0..6 of 512), K = 768 in 6 steps of 128, one LDS slot per
-step (weights 32 KB + scales 2 KB); the last `no` slots are lent to the output. Output: BF16 rows into LDS pieces, tensor stores from there.
+step (weights 32 KB + scales 2 KB); the last 3 slots are lent to the output. Output: BF16 rows into LDS pieces, tensor stores from there.
 Tensor operations of a wave are numbered (nq); waiting for number s = at most nq - s open (loads and stores complete in one order, FIFO=1).
 Every device branch is an explicit scf op; Python loops and ifs run at trace time (HIP #pragma unroll / if constexpr / template recursion).
 """
-
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -75,13 +73,6 @@ ARG = {
     "dbg": 64,
 }
 SQ = [[0, 1, 2, 3, 4, 2, 3, 4, 0, 1, 2, 3], [5, 6, 0, 1, 2, 3, 4, 2, 3, 4, 0, 1]]
-# tab=1 (no=3 only): no half piece is reused by the next row group; nrg <= 3 uses slots 4, 5, 3; nrg >= 4 reuses pieces stored three groups earlier
-# tab=2 (no=3 only): nrg <= 3 as tab 1; nrg >= 4 keeps slot 3 for group 0 only and waits for stores two groups back instead of one
-SQ_TAB = {
-    0: [list(SQ[0]), list(SQ[1])],
-    1: [[0, 1, 2, 3, 5, 6, 4, 2, 3, 4, 0, 1], [5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2]],
-    2: [[0, 1, 2, 3, 5, 6, 4, 2, 3, 4, 0, 1], [5, 6, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4]],
-}
 
 
 def one(v, i):
@@ -119,10 +110,8 @@ def slot(v, h):
     return 0 if SQ[v][h] == 4 else 3 if SQ[v][h] > 4 else 4 + SQ[v][h] // 2
 
 
-def body(lds, no, tab=0, cpol=0):
-    D = KS - no
-    assert tab == 0 or no == 3
-    SQ[0][:], SQ[1][:] = SQ_TAB[tab][0], SQ_TAB[tab][1]
+def body(lds):
+    D = KS - 3
     i8, i32, i64, f32 = T.i8, T.i32, T.i64, T.f32
     v4i, v2f, v16f = V(4, i32), V(2, f32), V(16, f32)
     v2bf = V(2, ir.BF16Type.get())
@@ -185,7 +174,7 @@ def body(lds, no, tab=0, cpol=0):
             [1, d, arith.trunci(i32, ga), arith.trunci(i32, arith.shrui(ga, c64(32)))],
         )
         g1 = vec(i32, 8, [0, 256 << 16, shl(rows, 16), 272 << 16, rows, YP, 1 << 16, 0])
-        rocdl.tensor_store_from_lds(g0, g1, z4, z4, z8, cache_policy=cpol)
+        rocdl.tensor_store_from_lds(g0, g1, z4, z4, z8, cache_policy=0)
 
     def job(r):
         p = add(bid, mul(r, K("n_wg")))
@@ -352,18 +341,16 @@ def body(lds, no, tab=0, cpol=0):
         """my output needs my part of slot k"""
         return arith.andi(
             cmp("eq", S["shrt"], 0),
-            cmp("sgt", S["nrg"], (2 if tab else 3) if k == 3 else k - 4),
+            cmp("sgt", S["nrg"], 3 if k == 3 else k - 4),
         )
 
     def late(k, S, t):
-        if k >= D:
+        def go(S):
+            wq(S[f"qs{k - 3}"], S)
+            load_w(t, k, S)
+            S[f"lt{k - 3}"] = c32(0)
 
-            def go(S):
-                wq(S[f"qs{k - 3}"], S)
-                load_w(t, k, S)
-                S[f"lt{k - 3}"] = c32(0)
-
-            IF(cmp("ne", S[f"lt{k - 3}"], 0), S, go)
+        IF(cmp("ne", S[f"lt{k - 3}"], 0), S, go)
 
     def step(k, S):
         """step k: wait for the others, load the next job into what they released, wait for my loads of step k + 1, signal"""
@@ -715,14 +702,13 @@ def body(lds, no, tab=0, cpol=0):
 
             def refill(k, S):
                 """called where my stores from slot k are (nearly) complete"""
-                if k >= D:
 
-                    def go(S):
-                        wq(S[f"qs{k - 3}"], S)
-                        load_w(S["nxt"], k, S)
-                        S[f"lt{k - 3}"] = c32(0)
+                def go(S):
+                    wq(S[f"qs{k - 3}"], S)
+                    load_w(S["nxt"], k, S)
+                    S[f"lt{k - 3}"] = c32(0)
 
-                    IF(cmp("ne", S[f"lt{k - 3}"], 0), S, go)
+                IF(cmp("ne", S[f"lt{k - 3}"], 0), S, go)
 
             def epi(v, I, S, back, hook):
                 def grp(S):
@@ -840,13 +826,6 @@ def body(lds, no, tab=0, cpol=0):
                 S[f"lt{k - 3}"] = arith.extui(i32, used(k, S))
 
             def v1(S):
-                if tab == 1:
-                    epi(1, 0, S, c32(0), lambda i, S: None)
-                    return
-                if tab == 2:
-                    epi(1, 0, S, c32(0), lambda i, S: refill(3, S) if i == 4 else None)
-                    refill(3, S)
-                    return
                 epi(1, 0, S, c32(0), lambda i, S: refill(3, S) if i == 4 else None)
                 refill(3, S)
                 IF(cmp("slt", S["nrg"], 6), S, lambda S: refill(4, S))
@@ -860,10 +839,7 @@ def body(lds, no, tab=0, cpol=0):
                 )
 
             def some(S):
-                if no > 2:
-                    IF(cmp("sgt", S["nrg"], 3), S, v1, v0)
-                else:
-                    v0(S)
+                IF(cmp("sgt", S["nrg"], 3), S, v1, v0)
 
             IF(cmp("eq", S["nrg"], 0), S, last, some)
             S["qe"] = S["nq"]
@@ -887,12 +863,8 @@ def body(lds, no, tab=0, cpol=0):
     IF(cmp("ne", ext(cur0, 2), 0), {}, main)
 
 
-def build(no=2, tab=0, cpol=0):
-    name = (
-        f"k_w2_fly_no{no}" + (f"_t{tab}" if tab else "") + (f"_c{cpol}" if cpol else "")
-    )
-
-    @flyc.kernel(name=name)
+def build():
+    @flyc.kernel(name="k_w2_fly_no3")
     def k_w2(
         x: fx.Pointer,
         xs: fx.Pointer,
@@ -909,7 +881,7 @@ def build(no=2, tab=0, cpol=0):
         lds = fx.as_ir_value(
             fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
         )
-        body(lds, no, tab, cpol)
+        body(lds)
 
     @flyc.jit
     def launch(
@@ -934,18 +906,3 @@ def build(no=2, tab=0, cpol=0):
     launch.compile_hints["waves_per_eu"] = (2, 2)
     launch.compile_hints["llvm_options"] = {"vectorize-slp": False}
     return launch
-
-
-def compile_args():
-    P = lambda: flyc.from_c_void_p(fx.Uint8, 0)
-    return [P(), P(), P(), P(), P(), P(), P(), 1, 256, P(), fx.Stream(0)]
-
-
-if __name__ == "__main__":
-    import sys
-
-    no = int(sys.argv[1]) if len(sys.argv) > 1 else 2
-    tab = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-    cpol = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-    flyc.compile(build(no, tab, cpol), *compile_args(), compile_only=True)
-    print(f"compiled w2 no={no}; dump dir: {os.environ.get('FLYDSL_DUMP_DIR')}")

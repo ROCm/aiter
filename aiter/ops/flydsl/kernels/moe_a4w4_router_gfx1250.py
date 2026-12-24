@@ -6,8 +6,6 @@ dropped by the buffer unit). The last workgroup to read the counters zeroes them
 Every device branch and loop is an explicit scf op; Python loops and ifs run at trace time.
 """
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -88,10 +86,7 @@ def body(
     lds,
     NE,
     NW,
-    idx16,
     J=None,
-    code_pf=True,
-    ss=False,
     decode_tree=False,
 ):
     i1, i16, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i16, T.i32, T.i64, T.f32
@@ -528,7 +523,7 @@ def body(
 
         IF(cmp("slt", lane, NK), E, rd)
         s = E["ws"]
-        for xm in ((8, 4, 2, 1) if decode_tree else (1, 8, 4, 2)):
+        for xm in (8, 4, 2, 1) if decode_tree else (1, 8, 4, 2):
             s = arith.addf(s, xf(s, xm))
         g = arith.divf(E["ws"], arith.addf(s, fcon(1e-20)))
         return E["e"], g
@@ -615,26 +610,23 @@ def body(
         rocdl.sched_barrier(0)
 
     IF(on, LX, ldl)
-    if code_pf:
-        # issue I$ prefetch AFTER kernargs & logits loads (avoids delaying s_load_kmcnt), capped at 8 KB <= .text size
+    # issue I$ prefetch AFTER kernargs & logits loads (avoids delaying s_load_kmcnt), capped at 8 KB <= .text size
+    llvm.call_intrinsic(
+        None, "llvm.amdgcn.s.setreg", [c32(1 | (24 << 6)), c32(1)], [], []
+    )
+    pc = llvm.inline_asm(i64, [], "s_getpc_b64 $0", "=s", has_side_effects=True)
+
+    def pf_code(_):
+        a_ = arith.addi(arith.andi(pc, c64(~127)), arith.extui(i64, mul(wave, 4096)))
         llvm.call_intrinsic(
-            None, "llvm.amdgcn.s.setreg", [c32(1 | (24 << 6)), c32(1)], [], []
+            None,
+            "llvm.amdgcn.s.prefetch.inst.p1",
+            [llvm.inttoptr(p1, a_), c32(31)],
+            [],
+            [],
         )
-        pc = llvm.inline_asm(i64, [], "s_getpc_b64 $0", "=s", has_side_effects=True)
 
-        def pf_code(_):
-            a_ = arith.addi(
-                arith.andi(pc, c64(~127)), arith.extui(i64, mul(wave, 4096))
-            )
-            llvm.call_intrinsic(
-                None,
-                "llvm.amdgcn.s.prefetch.inst.p1",
-                [llvm.inttoptr(p1, a_), c32(31)],
-                [],
-                [],
-            )
-
-        IF(cmp("slt", mul(wave, 4096), 8192), {}, pf_code)
+    IF(cmp("slt", mul(wave, 4096), 8192), {}, pf_code)
     cb()
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
@@ -973,19 +965,7 @@ def body(
         J13p, J2p = llvm.inttoptr(
             p1, fx.as_ir_value(fx.ptrtoint(J["j13"]))
         ), llvm.inttoptr(p1, fx.as_ir_value(fx.ptrtoint(J["j2"])))
-        SS = ss  # W13 list in sorted snake order (jobs_mc.sorted_snake) instead of round robin (jobs_simple.w13); only with NW = 8
-        RS = (
-            32 if SS else 16
-        )  # record bytes: (expert, first row, rows, one-tile flag) [+ (rows, earlier equal rows in the expert, 0, 0)]
-        MAPN = 64 if SS else NE // 4  # records that fit in the counter LDS
-        QMAX, O_SSC, O_SSQ = (
-            8,
-            2048,
-            2176,
-        )  # sorted snake: queries per workgroup, cut partials, query partials (inside the counter LDS)
-        sst = []  # per chunk k: (expert, in range, A, B, L, cA, cB, nt)
-        cmin = c32(NE)
-        total = add(mul(tall, 20000), mul(mul(T_, NK), 48))
+        MAPN = NE // 4  # records that fit in the counter LDS
 
         def put(Jp, pos, v):
             q_ = band(pos, 255)
@@ -1015,46 +995,13 @@ def body(
             t1 = sel(good, add(t0, tw[k]), t0)
             first, i0 = owned(t0)
             r0e = o_rows[k]
-            if SS:
-                hv_, nt_ = gc[k], tw[k]
-                g16_ = lshr(add(hv_, 15), 4)
-                qq_ = arith.divui(g16_, sel(cmp("eq", nt_, 0), 1, nt_))
-                rm_ = sub(g16_, mul(qq_, nt_))
-                lst = sel(cmp("sgt", nt_, 0), sub(nt_, 1), c32(0))
-                cA = sel(cmp("slt", rm_, lst), rm_, lst)
-                cB = sub(lst, cA)
-                Lr = sub(
-                    hv_,
-                    mul(add(mul(lst, qq_), sel(cmp("slt", lst, rm_), lst, rm_)), 16),
-                )
-                inr = arith.andi(cmp("slt", ex, NE), cmp("sgt", nt_, 0))
-                sst.append(
-                    (ex, inr, mul(add(qq_, 1), 16), mul(qq_, 16), Lr, cA, cB, nt_)
-                )
-                cand = arith.andi(
-                    cmp("slt", ex, NE),
-                    cmp("sge", mul(add(mul(t0, 20000), mul(r0e, 48)), 2), total),
-                )
-                cmin = arith.minui(cmin, sel(cand, ex, c32(NE)))
 
             def jobs_of(_, ex=ex, k=k, t0=t0, t1=t1, first=first, i0=i0, r0e=r0e):
                 hv, nt = gc[k], tw[k]
 
                 def one_tile(_):
                     def wr1(_):
-                        lset(
-                            O_CNT,
-                            mul(i0, RS // 16),
-                            vec(i32, 4, [ex, r0e, hv, c32(16)]),
-                            16,
-                        )
-                        if SS:
-                            lset(
-                                O_CNT,
-                                add(mul(i0, 2), 1),
-                                vec(i32, 4, [hv, c32(0), c32(0), c32(0)]),
-                                16,
-                            )
+                        lset(O_CNT, i0, vec(i32, 4, [ex, r0e, hv, c32(16)]), 16)
 
                     IF(cmp("slt", i0, MAPN), {}, wr1)
 
@@ -1075,30 +1022,10 @@ def body(
                         def wrm(_):
                             lset(
                                 O_CNT,
-                                mul(i, RS // 16),
+                                i,
                                 vec(i32, 4, [ex, add(r0e, ik), rk_, c32(0)]),
                                 16,
                             )
-                            if SS:
-                                _, _, A_, B_, L_, cA_, cB_, _ = sst[k]
-                                weq = sel(
-                                    cmp("slt", kk, cA_),
-                                    kk,
-                                    sel(
-                                        cmp("slt", kk, add(cA_, cB_)),
-                                        sub(kk, cA_),
-                                        add(
-                                            sel(cmp("eq", L_, A_), cA_, 0),
-                                            sel(cmp("eq", L_, B_), cB_, 0),
-                                        ),
-                                    ),
-                                )
-                                lset(
-                                    O_CNT,
-                                    add(mul(i, 2), 1),
-                                    vec(i32, 4, [rk_, weq, c32(0), c32(0)]),
-                                    16,
-                                )
 
                         IF(cmp("slt", i, MAPN), {}, wrm)
                         R["i"] = add(i, 1)
@@ -1108,64 +1035,10 @@ def body(
                 IF(cmp("eq", nt, 1), {}, one_tile, multi_tile)
 
             IF(cmp("slt", first, t1), {}, jobs_of)
-        if SS:
-            for d in (1, 2, 4, 8, 16):
-                cmin = arith.minui(cmin, shfl_xor(cmin, d))
-            IF(cmp("eq", lane, 0), {}, lambda _: lset(O_CNT + O_SSC, wave, cmin))
     bar_ds()
-    if J is not None and SS:
-        # sorted snake: sorted position of this workgroup's tiles in their half = tiles of the half with more rows + earlier tiles with as many
-        cut_e = c32(NE)
-        for wv in range(NW):
-            cut_e = arith.minui(cut_e, lget(O_CNT + O_SSC, c32(wv)))
-        n_my_ = sel(
-            cmp("slt", wg, tall), add(lshr(sub(sub(tall, 1), wg), n_wg_log2), 1), c32(0)
-        )
-        hs_ = [arith.extui(i32, cmp("sge", sst[k][0], cut_e)) for k in range(CH)]
-
-        def query(qi):
-            # tiles of the half with more rows (low 16 bits) + earlier tiles with as many rows (high 16 bits), summed over the workgroup
-            r1 = lget(O_CNT, c32(2 * qi + 1), v4i, 16)
-            r0_ = lget(O_CNT, c32(2 * qi), v4i, 16)
-            eq_, rq = ext(r0_, 0), ext(r1, 0)
-            hq = arith.extui(i32, cmp("sge", eq_, cut_e))
-            GE = c32(0)
-            for k in range(CH):
-                ex_, inr, A_, B_, L_, cA_, cB_, nt_ = sst[k]
-                same = arith.andi(inr, cmp("eq", hs_[k], hq))
-                gt = add(
-                    add(
-                        sel(cmp("sgt", A_, rq), cA_, 0), sel(cmp("sgt", B_, rq), cB_, 0)
-                    ),
-                    arith.extui(i32, cmp("sgt", L_, rq)),
-                )
-                eqc = add(
-                    add(sel(cmp("eq", A_, rq), cA_, 0), sel(cmp("eq", B_, rq), cB_, 0)),
-                    arith.extui(i32, cmp("eq", L_, rq)),
-                )
-                v = add(gt, sel(cmp("slt", ex_, eq_), shl(eqc, 16), 0))
-                GE = add(GE, sel(same, v, 0))
-            GE = rocdl.readlane(i32, wave_scan_inc(GE), c32(31))
-            IF(
-                cmp("eq", lane, 0),
-                {},
-                lambda _: lset(O_CNT + O_SSQ, add(mul(wave, QMAX), c32(qi)), GE),
-            )
-
-        for qi in range(QMAX):
-            IF(cmp("slt", c32(qi), n_my_), {}, lambda _, qi=qi: query(qi))
-        # tiles of half 0 (experts below the cut)
-        t_lo = c32(0)
-        for k in range(CH):
-            t_lo = add(
-                t_lo, sel(arith.andi(cmp("slt", sst[k][0], cut_e), sst[k][1]), tw[k], 0)
-            )
-        t_lo = rocdl.readlane(i32, wave_scan_inc(t_lo), c32(31))
-        IF(cmp("eq", lane, 0), {}, lambda _: lset(O_CNT + O_SSC + 64, wave, t_lo))
     n_pairs = mul(T_, NK)
-    isz = 2 if idx16 else 4
-    scat_r = make_rsrc("scatter", mul(n_pairs, isz))
-    gath_r = make_rsrc("gather", mul(n_pairs, isz))
+    scat_r = make_rsrc("scatter", mul(n_pairs, 4))
+    gath_r = make_rsrc("gather", mul(n_pairs, 4))
     gate_r = make_rsrc("gate", mul(n_pairs, 4))
     valid = arith.andi(arith.andi(on, cmp("slt", lane, NK)), cmp("eq", stop_, 0))
     ob_e = lget(O_BASE, e)
@@ -1174,11 +1047,7 @@ def body(
     pos = sel(valid, add(ob_e, rk), 0)
     lpos = sel(valid, add(olb_e, rk), 0)
     q = add(mul(row, NK), lane)
-
-    def idx(v):
-        return arith.trunci(i16, v) if idx16 else v
-
-    sc_off = sel(valid, mul(q, isz), RING_DROP)
+    sc_off = sel(valid, mul(q, 4), RING_DROP)
 
     def loc(_):
         lset(O_POS, lpos, pos)
@@ -1186,7 +1055,7 @@ def body(
         lset(O_G, lpos, bc_i(g))
 
     IF(valid, {}, loc)
-    bstore(idx(pos), scat_r, sc_off)
+    bstore(pos, scat_r, sc_off)
 
     def wr_last(_):
         old_r = llvm.inline_asm(
@@ -1211,7 +1080,7 @@ def body(
         sp = sel(ok, lget(O_POS, at), 0)
         sq = sel(ok, lget(O_Q, at), 0)
         sgv = sel(ok, bc_f(lget(O_G, at)), fcon(0.0))
-        bstore(idx(sq), gath_r, sel(ok, mul(sp, isz), RING_DROP))
+        bstore(sq, gath_r, sel(ok, mul(sp, 4), RING_DROP))
         bstore(sgv, gate_r, sel(ok, mul(sp, 4), RING_DROP))
 
     IF(
@@ -1264,30 +1133,12 @@ def body(
         n_my = sel(cmp("slt", n_my, MAPN), n_my, c32(MAPN))
         c_ = band(tid, 15)
 
-        if SS:
-            n_lo = c32(0)
-            for wv in range(NW):
-                n_lo = add(n_lo, lget(O_CNT + O_SSC + 64, c32(wv)))
-            N3 = [mul(n_lo, 3), mul(sub(tall, n_lo), 3)]
-
         def ent(p_, _):
             i = add(p_, lshr(tid, 4))
 
             def wr(_):
-                rec = lget(O_CNT, mul(i, RS // 16), v4i, 16)
+                rec = lget(O_CNT, i, v4i, 16)
                 t = add(wg, mul(i, n_wg))
-                if SS:
-                    rec1 = lget(O_CNT, add(mul(i, 2), 1), v4i, 16)
-                    GEs = c32(0)
-                    for wv in range(NW):
-                        GEs = add(GEs, lget(O_CNT + O_SSQ, add(c32(wv * QMAX), i)))
-                    Gs, Es = band(GEs, 0xFFFF), lshr(GEs, 16)
-                    hf = arith.extui(i32, cmp("sge", ext(rec, 0), cut_e))
-                    cw3 = sel(cmp("slt", c_, 3), c_, c32(0))
-                    js = add(mul(add(add(Gs, Es), ext(rec1, 1)), 3), cw3)
-                    kr, qr_ = lshr(js, 7), band(js, 127)
-                    qs = sel(cmp("ne", band(kr, 1), 0), sub(127, qr_), qr_)
-                    p13 = add(add(shl(kr, 8), shl(hf, 7)), qs)
                 w2 = cmp("sge", c_, 6)
                 h2 = arith.andi(cmp("sge", c_, 3), cmp("slt", c_, 6))
                 cw = sel(cmp("slt", c_, 3), c_, sub(c_, 3))
@@ -1300,15 +1151,6 @@ def body(
                     arith.andi(w2, cmp("slt", c_, 13)),
                     arith.ori(cmp("slt", c_, 3), arith.andi(h2, sp)),
                 )
-                if SS:
-                    # no split of a last round in the sorted snake list; positions only for the first QMAX records, inside the list
-                    a13 = arith.andi(
-                        arith.andi(cmp("slt", c_, 3), cmp("slt", i, QMAX)),
-                        cmp("slt", p13, J["cap13"]),
-                    )
-                    act = arith.ori(arith.andi(w2, cmp("slt", c_, 13)), a13)
-                    pos = sel(w2, pos, p13)
-                    w = sel(w2, w, bor(cw3, ext(rec, 3)))
                 IF(
                     act,
                     {},
@@ -1324,34 +1166,14 @@ def body(
         FOR_S(c32(0), n_my, NT // 16, {}, ent)
         z4_ = vec(i32, 4, [0, 0, 0, 0])
         g0_ = add(mul(wg, NT), tid)
-        if SS:
-
-            def z13(p_, _):
-                kr, qs = lshr(p_, 8), band(p_, 127)
-                hf = band(lshr(p_, 7), 1)
-                js = add(shl(kr, 7), sel(cmp("ne", band(kr, 1), 0), sub(127, qs), qs))
-                n3 = sel(cmp("eq", hf, 0), N3[0], N3[1])
-                IF(
-                    cmp("sge", js, n3), {}, lambda _: put(J13p, p_, z4_)
-                )  # p_ is a list position (round, half, slot), put maps it to its unit
-
-            FOR_S(
-                sel(good, g0_, J["cap13"]),
-                J["cap13"],
-                None,
-                {},
-                z13,
-                step_v=mul(n_wg, NT),
-            )
-        else:
-            FOR_S(
-                sel(good, add(J13n, g0_), J["cap13"]),
-                J["cap13"],
-                None,
-                {},
-                lambda i, _: put(J13p, i, z4_),
-                step_v=mul(n_wg, NT),
-            )
+        FOR_S(
+            sel(good, add(J13n, g0_), J["cap13"]),
+            J["cap13"],
+            None,
+            {},
+            lambda i, _: put(J13p, i, z4_),
+            step_v=mul(n_wg, NT),
+        )
         FOR_S(
             sel(good, add(mul(tall, 7), g0_), J["cap2"]),
             J["cap2"],
@@ -1422,22 +1244,12 @@ def lds_bytes(NE, NW):
     return 12 * NE + 256 + NW * 192 + 8 + 128
 
 
-def build(
-    NW=32,
-    idx16=False,
-    NE=896,
-    cs=16,
-    jobs=False,
-    code_pf=True,
-    ss=False,
-    decode_tree=False,
-):
-    assert not ss or (jobs and NW == 8)
+def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
+    # a cluster only groups the workgroups for the grid-wide wait: the router has no multicast load
+    assert cs in (1, 2, 4, 8, 16), cs
     name = (
-        f"k_route_fly_nw{NW}_{'u16' if idx16 else 'i32'}"
+        f"k_route_fly_nw{NW}_i32"
         + ("_jobs" if jobs else "")
-        + ("_ss" if ss else "")
-        + ("" if code_pf else "_nopf")
         + ("_tree0" if decode_tree else "")
     )
 
@@ -1508,16 +1320,13 @@ def build(
                 lds,
                 NE,
                 NW,
-                idx16,
                 J={
                     "j13": j13,
                     "j2": j2,
                     "cap13": fx.as_ir_value(cap13),
                     "cap2": fx.as_ir_value(cap2),
                 },
-                code_pf=code_pf,
                 decode_tree=decode_tree,
-                ss=ss,
             )
 
         @flyc.jit
@@ -1644,8 +1453,6 @@ def build(
             lds,
             NE,
             NW,
-            idx16,
-            code_pf=code_pf,
             decode_tree=decode_tree,
         )
 
@@ -1700,28 +1507,3 @@ def build(
         )
 
     return launch
-
-
-def compile_args(jobs=False):
-    P = lambda: flyc.from_c_void_p(fx.Uint8, 0)
-    return (
-        [P() for _ in ARG]
-        + [7770, 256, 3584, 7168, 7, 1024]
-        + ([P(), P(), 4096, 8192] if jobs else [])
-        + [fx.Stream(0)]
-    )
-
-
-if __name__ == "__main__":
-    import sys
-
-    nw = int(sys.argv[1]) if len(sys.argv) > 1 else 32
-    u16 = len(sys.argv) > 2 and sys.argv[2] == "u16"
-    jobs = "jobs" in sys.argv[2:]
-    ss = "ss" in sys.argv[2:]
-    flyc.compile(
-        build(nw, u16, jobs=jobs, ss=ss), *compile_args(jobs), compile_only=True
-    )
-    print(
-        f"compiled router nw={nw} u16={u16}; dump dir: {os.environ.get('FLYDSL_DUMP_DIR')}"
-    )
