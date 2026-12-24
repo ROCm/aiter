@@ -4,7 +4,7 @@
 import argparse
 import os
 import sys
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +20,7 @@ from aiter import benchmark_data_init as bench_init
 from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.jit.utils.chip_info import is_mi308x
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_blockscale_bpreshuffle_cktile,
     gemm_a8w8_blockscale_ck,
@@ -333,7 +334,10 @@ def test_splitk_deterministic(
         )
 
     first = run(splitK)
-    mismatches = sum(not torch.equal(run(splitK), first) for _ in range(repeats))
+    mismatches = sum(
+        not torch.equal(run(splitK).view(torch.int16), first.view(torch.int16))
+        for _ in range(repeats)
+    )
     err = checkAllclose(
         run(0),
         first,
@@ -398,13 +402,14 @@ def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays
             for _ in range(replays):
                 graph.replay()
                 stream.synchronize()
-                mismatches[i] += sum(not torch.equal(o, refs[i]) for o in outs)
+                mismatches[i] += sum(
+                    not torch.equal(o.view(torch.int16), refs[i].view(torch.int16))
+                    for o in outs
+                )
 
-    threads = [threading.Thread(target=replay, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    # Propagate replay errors: a failed worker must not count as zero mismatches.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(replay, range(2)))
     print(
         f"test_splitk_concurrent_graphs(m={m}, n={n}, k={k}, splitK={splitK}): "
         f"mismatching outputs={sum(mismatches)}/{2 * calls * replays}"
@@ -473,229 +478,211 @@ def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     )
 
 
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="config input of test",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=dtypes.str2Dtype,
-    choices=[dtypes.d_dtypes["bf16"]],
-    nargs="*",
-    default=[dtypes.d_dtypes["bf16"]],
-    metavar="{bf16}",
-    help="""Data type.
-    e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-m",
-    type=int,
-    nargs="*",
-    default=[
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        96,
-        128,
-        160,
-        192,
-        224,
-        256,
-        288,
-        320,
-        352,
-        384,
-        416,
-        448,
-        480,
-        512,
-        1024,
-        2048,
-        4096,
-        6144,
-        8192,
-        10240,
-    ],
-    help="""M of mnk.
-    e.g.: -m 32""",
-)
-parser.add_argument(
-    "-nk",
-    type=dtypes.str2tuple,
-    nargs="*",
-    default=[
-        (24576, 1536),
-        # (32768, 512),
-        # (7168, 16384),
-        # (36864, 7168),
-    ],
-    help="""N&K of mnk.
-    e.g.: -nk 24576,1536""",
-)
-parser.add_argument(
-    "--data-init",
-    dest="data_init",
-    nargs="+",
-    choices=bench_init.DATA_DISTS,
-    default=None,
-    help="DATA initialization distribution(s), paired position-wise with "
-    "--scale-init (length-1 broadcasts). Default: constant uniform",
-)
-parser.add_argument(
-    "--scale-init",
-    dest="scale_init",
-    nargs="+",
-    choices=bench_init.E8M0_SCALE_DISTS,
-    default=None,
-    help="E8M0 SCALE initialization distribution(s), paired position-wise "
-    "with --data-init (length-1 broadcasts). Default: constant auto",
-)
-parser.add_argument(
-    "--seed",
-    type=int,
-    default=0,
-    help="RNG seed for input, weight, and scales (default: 0)",
-)
-parser.add_argument(
-    "--ck_preshuffle",
-    type=dtypes.str2bool,
-    nargs="*",
-    default=None,
-    help="""weight ck_preshuffle or not.
-    e.g.: --ck_preshuffle True
-        or --ck_preshuffle False
-    """,
-)
-parser.add_argument(
-    "--flydsl",
-    action="store_true",
-    help="use flydsl fp8 e8m0 scale path (requires --ck_preshuffle True)",
-)
-parser.add_argument(
-    "--apre",
-    type=dtypes.str2bool,
-    nargs="*",
-    default=[False],
-    help="""also measure the FlyDSL A-preshuffle candidate (requires --flydsl
-    --ck_preshuffle True). Odd M is padded to M+1 rows for A only.
-    Sweeps like --ck_preshuffle.
-    e.g.: --apre True
-        or --apre True False""",
-)
-parser.add_argument(
-    "--w-scale-block",
-    dest="w_scale_block",
-    choices=["128x128", "32x32"],
-    default="128x128",
-    help="""Weight scale block. 32x32 runs native E8M0 group32 scales (1x32
-    row-major x_scale) on the preshuffled weight.
-    e.g.: --w-scale-block 32x32""",
-)
-parser.add_argument(
-    "--csv",
-    type=str,
-    default=None,
-    help="""CSV file containing M, N, K columns (one shape per row).
-    e.g.: --csv shapes.csv""",
-)
-parser.add_argument(
-    "--table",
-    action="store_true",
-    help="""Also print the summary as a human-readable table.
-    The default output is the single-line JSON record.""",
-)
-parser.add_argument(
-    "-o",
-    "--output",
-    type=str,
-    default=None,
-    help="""Directory to save results CSV.
-    e.g.: -o results/""",
-)
-parser.add_argument(
-    "--suffix",
-    type=str,
-    default="results",
-    help="""Suffix for output CSV filename.
-    e.g.: --suffix branch""",
-)
-
-args = parser.parse_args()
-
-data_init_list = args.data_init or ["constant", "uniform"]
-scale_init_list = args.scale_init or ["constant", "auto"]
-if len(data_init_list) == 1:
-    data_init_list *= len(scale_init_list)
-if len(scale_init_list) == 1:
-    scale_init_list *= len(data_init_list)
-if len(data_init_list) != len(scale_init_list):
-    parser.error(
-        "--data-init and --scale-init must have equal length "
-        "(or length 1 to broadcast)"
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
     )
-init_pairs = list(zip(data_init_list, scale_init_list))
-
-if args.ck_preshuffle is None:
-    args.ck_preshuffle = (
-        [True] if args.flydsl or args.w_scale_block == "32x32" else [True, False]
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        choices=[dtypes.d_dtypes["bf16"]],
+        nargs="*",
+        default=[dtypes.d_dtypes["bf16"]],
+        metavar="{bf16}",
+        help="""Data type.
+        e.g.: -d bf16""",
     )
-l_preshuffle = (
-    args.ck_preshuffle if isinstance(args.ck_preshuffle, list) else [args.ck_preshuffle]
-)
-l_apre = args.apre if isinstance(args.apre, list) else [args.apre]
-if args.w_scale_block == "32x32" and (False in l_preshuffle or True in l_apre):
-    parser.error("--w-scale-block 32x32 needs --ck_preshuffle True and no --apre")
-if args.w_scale_block == "32x32" and get_gfx() not in (
-    "gfx950",
-    "gfx1250",
-    "gfx1250-strict",
-):
-    print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
-    sys.exit(0)
+    parser.add_argument(
+        "-m",
+        type=int,
+        nargs="*",
+        default=[
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            64,
+            96,
+            128,
+            160,
+            192,
+            224,
+            256,
+            288,
+            320,
+            352,
+            384,
+            416,
+            448,
+            480,
+            512,
+            1024,
+            2048,
+            4096,
+            6144,
+            8192,
+            10240,
+        ],
+        help="""M of mnk.
+        e.g.: -m 32""",
+    )
+    parser.add_argument(
+        "-nk",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[
+            (24576, 1536),
+            # (32768, 512),
+            # (7168, 16384),
+            # (36864, 7168),
+        ],
+        help="""N&K of mnk.
+        e.g.: -nk 24576,1536""",
+    )
+    parser.add_argument(
+        "--data-init",
+        dest="data_init",
+        nargs="+",
+        choices=bench_init.DATA_DISTS,
+        default=None,
+        help="DATA initialization distribution(s), paired position-wise with "
+        "--scale-init (length-1 broadcasts). Default: constant uniform",
+    )
+    parser.add_argument(
+        "--scale-init",
+        dest="scale_init",
+        nargs="+",
+        choices=bench_init.E8M0_SCALE_DISTS,
+        default=None,
+        help="E8M0 SCALE initialization distribution(s), paired position-wise "
+        "with --data-init (length-1 broadcasts). Default: constant auto",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="RNG seed for input, weight, and scales (default: 0)",
+    )
+    parser.add_argument(
+        "--ck_preshuffle",
+        type=dtypes.str2bool,
+        nargs="*",
+        default=None,
+        help="""weight ck_preshuffle or not.
+        e.g.: --ck_preshuffle True
+            or --ck_preshuffle False
+        """,
+    )
+    parser.add_argument(
+        "--flydsl",
+        action="store_true",
+        help="use flydsl fp8 e8m0 scale path (requires --ck_preshuffle True)",
+    )
+    parser.add_argument(
+        "--apre",
+        type=dtypes.str2bool,
+        nargs="*",
+        default=[False],
+        help="""also measure the FlyDSL A-preshuffle candidate (requires --flydsl
+        --ck_preshuffle True). Odd M is padded to M+1 rows for A only.
+        Sweeps like --ck_preshuffle.
+        e.g.: --apre True
+            or --apre True False""",
+    )
+    parser.add_argument(
+        "--w-scale-block",
+        dest="w_scale_block",
+        choices=["128x128", "32x32"],
+        default="128x128",
+        help="""Weight scale block. 32x32 runs native E8M0 group32 scales (1x32
+        row-major x_scale) on the preshuffled weight.
+        e.g.: --w-scale-block 32x32""",
+    )
+    parser.add_argument(
+        "--csv",
+        type=str,
+        default=None,
+        help="""CSV file containing M, N, K columns (one shape per row).
+        e.g.: --csv shapes.csv""",
+    )
+    parser.add_argument(
+        "--table",
+        action="store_true",
+        help="""Also print the summary as a human-readable table.
+        The default output is the single-line JSON record.""",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        help="""Directory to save results CSV.
+        e.g.: -o results/""",
+    )
+    parser.add_argument(
+        "--suffix",
+        type=str,
+        default="results",
+        help="""Suffix for output CSV filename.
+        e.g.: --suffix branch""",
+    )
 
-df = []
-if args.csv is not None:
-    if not os.path.exists(args.csv):
-        raise FileNotFoundError(f"CSV file not found: {args.csv}")
-    shapes_df = pd.read_csv(args.csv)
-    print(f"Loaded {len(shapes_df)} shapes from {args.csv}", flush=True)
-    for dtype in args.dtype:
-        for preshuffle in l_preshuffle:
-            for data_init, scale_init in init_pairs:
-                for apre in l_apre:
-                    for _, row in shapes_df.iterrows():
-                        ret = test_gemm(
-                            dtype,
-                            int(row["M"]),
-                            int(row["N"]),
-                            int(row["K"]),
-                            ck_preshuffle=preshuffle,
-                            use_flydsl=args.flydsl,
-                            data_init=data_init,
-                            scale_init=scale_init,
-                            seed=args.seed,
-                            apre=apre,
-                            w_scale_block=args.w_scale_block,
-                        )
-                        df.append(ret)
-else:
-    for dtype in args.dtype:
-        for m in args.m:
-            for n, k in args.nk:
-                for ck_p in l_preshuffle:
+    args = parser.parse_args()
+
+    data_init_list = args.data_init or ["constant", "uniform"]
+    scale_init_list = args.scale_init or ["constant", "auto"]
+    if len(data_init_list) == 1:
+        data_init_list *= len(scale_init_list)
+    if len(scale_init_list) == 1:
+        scale_init_list *= len(data_init_list)
+    if len(data_init_list) != len(scale_init_list):
+        parser.error(
+            "--data-init and --scale-init must have equal length "
+            "(or length 1 to broadcast)"
+        )
+    init_pairs = list(zip(data_init_list, scale_init_list))
+
+    if args.ck_preshuffle is None:
+        args.ck_preshuffle = (
+            [True] if args.flydsl or args.w_scale_block == "32x32" else [True, False]
+        )
+    l_preshuffle = (
+        args.ck_preshuffle
+        if isinstance(args.ck_preshuffle, list)
+        else [args.ck_preshuffle]
+    )
+    l_apre = args.apre if isinstance(args.apre, list) else [args.apre]
+    if args.w_scale_block == "32x32" and (False in l_preshuffle or True in l_apre):
+        parser.error("--w-scale-block 32x32 needs --ck_preshuffle True and no --apre")
+    if args.w_scale_block == "32x32" and get_gfx() not in (
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
+        sys.exit(0)
+
+    df = []
+    if args.csv is not None:
+        if not os.path.exists(args.csv):
+            raise FileNotFoundError(f"CSV file not found: {args.csv}")
+        shapes_df = pd.read_csv(args.csv)
+        print(f"Loaded {len(shapes_df)} shapes from {args.csv}", flush=True)
+        for dtype in args.dtype:
+            for preshuffle in l_preshuffle:
+                for data_init, scale_init in init_pairs:
                     for apre in l_apre:
-                        for data_init, scale_init in init_pairs:
+                        for _, row in shapes_df.iterrows():
                             ret = test_gemm(
                                 dtype,
-                                m,
-                                n,
-                                k,
-                                ck_preshuffle=ck_p,
+                                int(row["M"]),
+                                int(row["N"]),
+                                int(row["K"]),
+                                ck_preshuffle=preshuffle,
                                 use_flydsl=args.flydsl,
                                 data_init=data_init,
                                 scale_init=scale_init,
@@ -704,57 +691,98 @@ else:
                                 w_scale_block=args.w_scale_block,
                             )
                             df.append(ret)
-
-df = pd.DataFrame([row for row in df if row is not None])
-print_json_table("gemm_a8w8_blockscale summary", df)
-if args.table and not df.empty:
-    print("\n" + "=" * 150)
-    print("COMPLETE PERFORMANCE SUMMARY (All Columns)")
-    print("=" * 150)
-    print(df.to_string(index=False))
-    print("=" * 150)
-
-# Correctness check: verify split-K produces matching results
-print("\nRunning split-K correctness checks ...")
-for splitK in [1, 2]:
-    test_splitk_correctness(m=4, n=512, k=16384, splitK=splitK)
-# Two K loops per split for the default CK-Tile tile, the shortest split it runs.
-for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
-    test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
-
-if get_gfx() == "gfx950":
-    print("\nRunning split-K determinism checks ...")
-    _ck16x64 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
-    _ck16x128 = "a8w8_blockscale_1x128x128_256x16x128x256_16x16_16x16_1x2_16x16x1_16x16x1_1x16x1x16_8_1x2_intrawave_v1"
-    _ck16x64k128 = "a8w8_blockscale_1x128x128_256x16x64x128_8x16_16x16_1x1_16x16x1_8x32x1_1x16x1x16_4_1x1_intrawave_v1"
-    _ck_v3 = "a8w8_blockscale_1x128x128_256x128x128x128_16x16_32x32_2x2_8x32x1_8x32x1_1x32x1x8_8_1x1_intrawave_v3"
-    _tile4w = "a8w8_blockscale_cktile_32x128x128_1x4x1_16x16x64_intrawave_0x1x0_4"
-    _tile8w = "a8w8_blockscale_cktile_192x256x128_4x2x1_16x16x128_intrawave_0x1x0_1"
-    # (M, N, K, splitK, backend, kernel): tuned gfx950 split-K rows plus a v3
-    # pipeline and an 8-wave CK-Tile kernel.
-    for m, n, k, splitK, backend, kernel_name in [
-        (1, 8192, 3072, 2, "ck", _ck16x128),
-        (6, 8192, 3072, 3, "ck", _ck16x64k128),
-        (1, 2048, 3072, 2, "ck", _ck16x64),
-        (64, 3072, 4096, 3, "ck", _ck16x64),
-        (64, 2048, 3072, 2, "ck", _ck_v3),
-        (6, 2048, 3072, 3, "cktile", _tile4w),
-        (16, 2048, 3072, 3, "cktile", _tile4w),
-        (64, 2048, 3072, 2, "cktile", _tile8w),
-        (64, 2048, 3072, 3, "cktile", _tile8w),
-    ]:
-        test_splitk_deterministic(m, n, k, splitK, backend, kernel_name)
-    # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
-    test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
-    test_splitk_concurrent_graphs(16, 34816, 5120, 2, _ck16x64)
-
-# Save results from benchmarks
-if args.output:
-    os.makedirs(args.output, exist_ok=True)
-    if args.csv:
-        csv_filename = os.path.basename(args.csv).replace(".csv", f"_{args.suffix}.csv")
     else:
-        csv_filename = f"gemm_a8w8_blockscale_{args.suffix}.csv"
-    out_path = os.path.join(args.output, csv_filename)
-    df.to_csv(out_path, index=False)
-    print(f"Saved results to: {out_path}")
+        for dtype in args.dtype:
+            for m in args.m:
+                for n, k in args.nk:
+                    for ck_p in l_preshuffle:
+                        for apre in l_apre:
+                            for data_init, scale_init in init_pairs:
+                                ret = test_gemm(
+                                    dtype,
+                                    m,
+                                    n,
+                                    k,
+                                    ck_preshuffle=ck_p,
+                                    use_flydsl=args.flydsl,
+                                    data_init=data_init,
+                                    scale_init=scale_init,
+                                    seed=args.seed,
+                                    apre=apre,
+                                    w_scale_block=args.w_scale_block,
+                                )
+                                df.append(ret)
+
+    df = pd.DataFrame([row for row in df if row is not None])
+    print_json_table("gemm_a8w8_blockscale summary", df)
+    if args.table and not df.empty:
+        print("\n" + "=" * 150)
+        print("COMPLETE PERFORMANCE SUMMARY (All Columns)")
+        print("=" * 150)
+        print(df.to_string(index=False))
+        print("=" * 150)
+
+    # Correctness check: verify split-K produces matching results
+    print("\nRunning split-K correctness checks ...")
+    for splitK in [1, 2]:
+        test_splitk_correctness(m=4, n=512, k=16384, splitK=splitK)
+    # Two K loops per split for the default CK-Tile tile, the shortest split it runs.
+    for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
+        test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
+
+    if is_mi308x():
+        # Native 80-CU builds have no tuned CK rows, only the default tile.
+        test_splitk_deterministic(16, 4096, 2048, 2, "ck", "")
+        test_splitk_concurrent_graphs(16, 4096, 2048, 2, "")
+    elif get_gfx() in ("gfx942", "gfx950"):
+        print("\nRunning split-K determinism checks ...")
+        _ck16x64 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
+        _ck16x128 = "a8w8_blockscale_1x128x128_256x16x128x256_16x16_16x16_1x2_16x16x1_16x16x1_1x16x1x16_8_1x2_intrawave_v1"
+        _ck16x64k128 = "a8w8_blockscale_1x128x128_256x16x64x128_8x16_16x16_1x1_16x16x1_8x32x1_1x16x1x16_4_1x1_intrawave_v1"
+        _ck_v3 = "a8w8_blockscale_1x128x128_256x128x128x128_16x16_32x32_2x2_8x32x1_8x32x1_1x32x1x8_8_1x1_intrawave_v3"
+        _tile4w = "a8w8_blockscale_cktile_32x128x128_1x4x1_16x16x64_intrawave_0x1x0_4"
+        _tile8w = "a8w8_blockscale_cktile_192x256x128_4x2x1_16x16x128_intrawave_0x1x0_1"
+        # (M, N, K, splitK, backend, kernel). The 8-wave tile is gfx950-only.
+        cases = [
+            (1, 8192, 3072, 2, "ck", _ck16x128),
+            (6, 8192, 3072, 3, "ck", _ck16x64k128),
+            (1, 2048, 3072, 2, "ck", _ck16x64),
+            (64, 3072, 4096, 3, "ck", _ck16x64),
+            (64, 2048, 3072, 2, "ck", _ck_v3),
+            (6, 2048, 3072, 3, "cktile", _tile4w),
+            (16, 2048, 3072, 3, "cktile", _tile4w),
+        ]
+        if get_gfx() == "gfx950":
+            cases.extend((64, 2048, 3072, s, "cktile", _tile8w) for s in (2, 3))
+        else:
+            cases.extend(
+                [
+                    (16, 4096, 2048, 2, "ck", _ck16x64),
+                    (16, 2048, 2048, 3, "ck", _ck16x64k128),
+                    (16, 5120, 2048, 2, "ck", _ck16x64),
+                    (1, 256, 4096, 4, "ck", _ck16x64),
+                ]
+            )
+            test_splitk_concurrent_graphs(16, 2048, 2048, 3, _ck16x64k128)
+        for m, n, k, splitK, backend, kernel_name in cases:
+            test_splitk_deterministic(m, n, k, splitK, backend, kernel_name)
+        # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
+        test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
+        test_splitk_concurrent_graphs(16, 34816, 5120, 2, _ck16x64)
+
+    # Save results from benchmarks
+    if args.output:
+        os.makedirs(args.output, exist_ok=True)
+        if args.csv:
+            csv_filename = os.path.basename(args.csv).replace(
+                ".csv", f"_{args.suffix}.csv"
+            )
+        else:
+            csv_filename = f"gemm_a8w8_blockscale_{args.suffix}.csv"
+        out_path = os.path.join(args.output, csv_filename)
+        df.to_csv(out_path, index=False)
+        print(f"Saved results to: {out_path}")
+
+
+if __name__ == "__main__":
+    main()

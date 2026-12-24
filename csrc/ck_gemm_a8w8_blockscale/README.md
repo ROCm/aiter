@@ -26,6 +26,15 @@ Test the performance, modify the test instance in `op_tests/test_gemm_a8w8_block
 `python3 op_tests/test_gemm_a8w8_blockscale.py`
 If you have built gemm_a8w8 kernels before tuning new GEMM shapes, please add `AITER_REBUILD=1` before your test cmd, such as `AITER_REBUILD=1 python3 op_tests/test_gemm_a8w8_blockscale.py`. It will rebuild kernels from `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE`, the default one will be results merged from `aiter/configs/a8w8_blockscale_tuned_gemm.csv` and tuned fmoe csv under `aiter/configs/model_configs/xx_a8w8_blockscale_tuned_gemm_xx.csv`, the merged result is store in `/tmp/aiter_configs/a8w8_blockscale_tuned_gemm.csv`.
 
+## Ordered split-K reduction on gfx942 and gfx950
+
+For `splitK=2`, `3` or `4` (four, eight or sixteen K partitions), the
+ordered kernels reduce FP32 partials in partition order and round once.
+CK fuses the reduction into the last workgroup for each tile; CK-Tile
+launches a separate reduction. The workspace must fit in `INT32_MAX` bytes
+(`4 * (1 << splitK) * M * N`). Unsupported CK launches and oversized
+workspaces retain the original atomic path.
+
 ## More Options
 
 ### FlyDSL blockscale (gfx950, gfx942)
