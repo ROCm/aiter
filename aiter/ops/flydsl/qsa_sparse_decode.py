@@ -149,7 +149,9 @@ def flydsl_qsa_sparse_decode(
     ``[num_slots, num_kv_heads, 256]`` bf16 or fp8 e4m3fn (no scales).
     ``indices``: ``[rows, topk]`` int32 logical positions; an entry is attended iff
     ``0 <= pos < seq_lens[row]``, and maps to slot
-    ``req_to_token[row_req_pool_indices[row], pos]``. ``workspace``: flat f32
+    ``req_to_token[row_req_pool_indices[row], pos]``. Every attended position
+    must map to a valid pool slot. An empty mapping or pool is only valid
+    when all positions are masked. ``workspace``: flat f32
     ``(part_m, part_l, part_o)``. A supplied workspace must hold the requested
     layout after tile alignment, before any extra splits for fp8 LDS. One
     split needs no storage, otherwise the three buffers need 1, 1 and 256
@@ -190,7 +192,7 @@ def flydsl_qsa_sparse_decode(
 
     out = torch.empty_like(q)
     topk = indices.shape[1]
-    if rows == 0 or topk == 0:
+    if rows == 0 or topk == 0 or k_cache.shape[0] == 0 or req_to_token.numel() == 0:
         # No selected tokens: the same zeros the kernel writes for an empty row.
         return out.zero_()
     kv_fp8 = k_cache.dtype == torch.float8_e4m3fn

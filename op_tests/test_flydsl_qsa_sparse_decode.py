@@ -229,6 +229,22 @@ def test_masking(rows, num_q_heads, num_kv_heads, kv_dtype, num_splits):
 
 
 @pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_empty_pool_or_mapping(kv_dtype):
+    q, k, v, req, row, indices, lengths = make_inputs(
+        1, 1, 1, topk=256, kv_dtype=kv_dtype, num_slots=2
+    )
+    lengths.zero_()
+    for keys, values, mapping in (
+        (k[:0], v[:0], req),
+        (k, v, req[:, :0]),
+        (k, v, req[:0]),
+    ):
+        inputs = (q, keys, values, mapping, row, indices, lengths)
+        out = flydsl_qsa_sparse_decode(*inputs, HEAD_DIM**-0.5, num_splits=2)
+        assert torch.equal(out, torch.zeros_like(q))
+
+
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
 @pytest.mark.parametrize("topk", [1, 64, 65, 512])
 def test_small_topk(topk, kv_dtype):
     inputs = make_inputs(6, 24, 2, topk=topk, kv_dtype=kv_dtype, mixed=True)
