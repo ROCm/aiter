@@ -42,9 +42,10 @@
 # (bf16 -> bh16bn64, fp8 -> bh16bn128), tiling heads into cdiv(nhead,16) blocks.
 # bh32bn64 takes the prefill calls that _mla_gluon_single_pass_groups selects.
 #
-# Full decode for all regimes. For NUM_KV_SPLITS>1 stage-1 writes per-split acc +
-# fp32 lse; stage-2 (_mla_softmax_reducev_kernel) reduces into O. RETURN_LSE also
-# returns the merged fp32 lse [B, H] (stage-2 for splits>1, else stage-1).
+# Full decode for the bh64 and bh16 regimes (bh32bn64 is prefill only). For
+# NUM_KV_SPLITS>1 stage-1 writes per-split acc + fp32 lse; stage-2
+# (_mla_softmax_reducev_kernel) reduces into O. RETURN_LSE also returns the
+# merged fp32 lse [B, H] (stage-2 for splits>1, else stage-1).
 #
 # 3-stage software pipeline (double-buffered, BLOCK_N with 2x(BLOCK_N/2) KV slices):
 #   AC = async_copy (global->LDS), LL = load (LDS->reg), P = page, K = K-cache, V = V-cache
@@ -989,7 +990,7 @@ def _mla_gluon_single_pass_groups(
     q_nope,
     kv_c,
     o,
-    has_pe,
+    attn_sink,
     return_lse,
     kv_split_info,
     sm_scale,
@@ -1001,13 +1002,15 @@ def _mla_gluon_single_pass_groups(
     is_mtp,
 ):
     """The programs per query row of the bh32bn64 regime for this call, or 0
-    when another regime serves it. This is the only place that selects it.
+    when another regime serves it. This is the only place that selects it;
+    _mla_gluon_launch calls it for prefill calls (has_pe=False) only.
 
-    bh32bn64 serves a prefill call (has_pe=False) with a 3-D bf16 q_nope and o,
-    a bf16 [N, 512] kv_c with N > 0, unit inner strides, no lse, no
-    kv_split_info, kv_scale 1 and sm_scale >= 0, with or without a sink:
+    bh32bn64 serves a prefill call with a 3-D bf16 q_nope and o, a bf16
+    [N, 512] kv_c with N > 0, unit inner strides, no lse, no kv_split_info,
+    kv_scale 1 and sm_scale >= 0, with no sink or a 1-D one:
     - nhead 32, when the query rows are at least the CUs, so that one program
-      per row fills the GPU (below that, bh16bn64 is faster on MI350X);
+      per row fills the GPU (on one MI350X, bh16bn64 was faster at 129 and
+      192 rows);
     - nhead 64 (two programs per row), when the bh64 checks in
       _mla_gluon_launch fail, where bh64 asserts.
 
@@ -1016,7 +1019,7 @@ def _mla_gluon_single_pass_groups(
     4-D). A call with few query rows is bound by its host time, so the
     selection reads no more than it needs.
     """
-    if has_pe or return_lse or kv_split_info is not None or is_mtp:
+    if return_lse or kv_split_info is not None or is_mtp:
         return 0
     # Rows and heads first: most calls of the other regimes return here, before
     # the tensor checks.
@@ -1047,6 +1050,9 @@ def _mla_gluon_single_pass_groups(
         # also False for NaN: the scores past a row's last key are -inf before
         # they are scaled
         and sm_scale >= 0
+        # the kernel reads the sink at attn_sink.stride(0): a [1, H] view
+        # would be read past its end
+        and (attn_sink is None or attn_sink.dim() == 1)
     ):
         return 0
     return groups
@@ -1102,9 +1108,10 @@ def mla_gluon(
         return_lse, with kv_c [N, 512] (N > 0), unit inner strides, kv_scale
         1.0 and sm_scale >= 0: nhead 32 when the query rows are at least the
         CUs, and nhead 64 where bh64 cannot run (query rows not a multiple of
-        64, or min_kv_seq_len not above its bound). It reads attn_sink with its
-        stride. A query row with no keys gets zeros. Slots must be valid: a
-        negative slot reads row 0 of kv_c, not memory before it.
+        64, or min_kv_seq_len not above its bound). It takes a 1-D attn_sink
+        and reads it with its stride; a sink of another shape leaves the call
+        to the other regimes. A query row with no keys gets zeros. Slots must
+        be valid: a negative slot reads row 0 of kv_c, not memory before it.
 
     kv_split_info (bh16 decode, has_pe=True): the split rebalance partition that
         mla_gluon_split_metadata returns for this seq_info. A long sequence then
@@ -1344,21 +1351,23 @@ def _mla_gluon_launch(
 
     # one CU count for the regime selection and the split rules of the call
     num_sms = get_num_sms()
-    single_pass_groups = _mla_gluon_single_pass_groups(
-        q_nope,
-        kv_c,
-        o,
-        has_pe,
-        return_lse,
-        kv_split_info,
-        sm_scale,
-        kv_scale,
-        min_kv_seq_len,
-        num_sms,
-        batch_size,
-        nhead,
-        IS_MTP,
-    )
+    single_pass_groups = 0
+    if not has_pe:  # bh32bn64 is prefill only: decode skips the selection
+        single_pass_groups = _mla_gluon_single_pass_groups(
+            q_nope,
+            kv_c,
+            o,
+            attn_sink,
+            return_lse,
+            kv_split_info,
+            sm_scale,
+            kv_scale,
+            min_kv_seq_len,
+            num_sms,
+            batch_size,
+            nhead,
+            IS_MTP,
+        )
     # attn sink: decode never sets one; prefill may pass a per-head [H] bias.
     has_attn_sink = attn_sink is not None
     if attn_sink is None:

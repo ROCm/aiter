@@ -575,9 +575,11 @@ def _gfx950_only():
         pytest.skip("covers the gfx950 single-source branch")
 
 
-def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None):
+def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None, sink_row=False):
     """Rows against the reference, written into a NaN-filled out: ragged rows
-    (partial last tiles, short and empty rows), or row_len slots in each row."""
+    (partial last tiles, short and empty rows), or row_len slots in each row.
+    sink_row passes the sink as a [1, H] view: the first row of an [H, H]
+    buffer whose other rows are NaN."""
     _gfx950_only()
     D, max_len, num_kv, dev = 512, 640, 4096, "cuda"
     torch.manual_seed(0)
@@ -602,6 +604,10 @@ def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None):
     ref = _sparse_prefill_attn_torch(
         q, kv, indices, indptr, None, None, None, sink, scale
     )
+    if sink_row:
+        rows = torch.full((H, H), float("nan"), dtype=torch.float32, device=dev)
+        rows[0] = sink
+        sink = rows[:1]
     out = torch.full_like(q, float("nan"))
     pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, scale, out=out)
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
@@ -644,6 +650,14 @@ def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
     _gfx950_only()
     T = (get_num_sms() - 1 if H == 32 else 256) + (side == "inside")
     _check_gfx950_single_source(T, H, True, 512**-0.5, row_len=256)
+
+
+# attn_sink is [H]; a [1, H] view of it must give the same result. The view is
+# the first row of a buffer whose other rows are NaN, so a read at its row
+# stride turns heads 1 to H-1 NaN. H=32 at T = CUs is a call that bh32bn64
+# serves with an [H] sink.
+def test_pa_prefill_sparse_gfx950_sink_row_view():
+    _check_gfx950_single_source(get_num_sms(), 32, True, 512**-0.5, sink_row=True)
 
 
 # gfx950 does not define the result of a negative slot, but no load may fall
