@@ -809,6 +809,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
                 assert k1.khalf_pipe == (quant == "a4w4")
                 assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+                # Buckets of an instance may not mix the handshake with the free launch.
+                assert k1.free_launch and k1.early_counts, (mtpr, bucket)
             # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
             assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
@@ -2350,10 +2352,10 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
-    "kimi_k3_ep8": "b4421451076b176e679097003634196a56bbfb613dc447f094a0d860df396ff7",
+    "kimi_k3_ep8": "507ccc7451e041f77ba0b3cf52a021f9bc6967ca687711c474a28b4bb51ae142",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "ed00f549315a817cea25262e8516330db45b996b5539cba9696f6685206e4e26",
+    "kimi_k3_ep8": "3ec1789a4c008d4380c1a3d9891fa3968fa24eebbe124aef2ca4ba96c83b2dde",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},

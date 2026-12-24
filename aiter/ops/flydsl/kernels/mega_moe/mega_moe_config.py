@@ -2845,13 +2845,18 @@ def _tune_kimi_k3_ep8_large(
     (unit128_trim). Up to 4096 tokens an expert has few m-tiles: its last GEMM1 one runs only the row groups it holds,
     and from 1024 to 2048 every plan takes the skewed schedule. All but the one-reciprocal SiTUv2 (epi_lean bit 5)
     leave the outputs bit for bit as they are.
+    Every bucket launches without the handshake (free_launch, early_counts): the count words of the two launch kinds
+    are not told apart, so no bucket of the instance may mix them. Up to 2048 tokens the dispatch is the long part:
+    more producers, only the payload rounds the counts need, every row by the presend, and two waves a reduce.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
     # The accumulator staging's lane offsets per tile (epi_lean bit 2) gain on full tiles only.
     epi_lean = config.gemm1_knobs.epi_lean | 32 | (0 if trim else 4)
+    few = bucket <= 2048
     return replace(
         config,
+        gemm1=replace(config.gemm1, num_dispatch_cu=128) if few else config.gemm1,
         gemm1_knobs=replace(
             config.gemm1_knobs,
             xcd_n2=True,
@@ -2859,13 +2864,18 @@ def _tune_kimi_k3_ep8_large(
             epi_lean=epi_lean,
             mid_tail_rows=64 if trim else 0,
             trim_groups=trim,
-            plan_tokens=1024 if bucket <= 2048 else 0,
+            plan_tokens=1024 if few else 0,
+            free_launch=True,
+            early_counts=True,
+            exact_chunks=few,
+            presend_all_tokens=2048 if few else 0,
         ),
         gemm2_knobs=replace(
             config.gemm2_knobs,
             unit128_pre=True,
             unit128_trim=(2, 4, 6),
             early_p=9,
+            comb_split=2 if few else config.gemm2_knobs.comb_split,
         ),
     )
 

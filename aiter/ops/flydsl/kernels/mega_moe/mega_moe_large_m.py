@@ -968,7 +968,7 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
     The launch gate does not wait for the owner's rank-local clears: every CTA reads what they clear (claim heads,
     completion counters, the combine generation) only after this rank's plan, which the owner runs after them.
     """
-    assert fz_npes <= num_waves and fz_total_experts <= (num_waves - 1) * 64, "one destination a wave, a wave apart"
+    assert fz_npes <= num_waves, "one destination a wave"
     rdisp = AddrBuffer(addr_disp)
 
     def dp(i):
@@ -991,13 +991,16 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
             return fx.Int32(fx.ptr_load(lds_hist + i, result_type=T.i32))
         return load_at(AddrBuffer(a_lh), i, fx.Int32, 1)
 
-    # One histogram word a thread; every load is issued before the stores (the last wave stores nothing).
-    is_sender = tid < fx.Int32(fz_total_experts)
-    ge = is_sender.select(tid, fx.Int32(0))
-    word = _hist(ge) | (tag << fx.Int32(16))
-    remote_row = load_at(AddrBuffer(p_bc), ge // fx.Int32(fz_epr), fx.Int64, 1) + fx.Int64(rank * fx.Int32(fz_epr * 4))
-    if const_expr(count_parity):
-        remote_row = remote_row + fx.Int64(parity) * fx.Int64(fz_npes * fz_epr * 4)
+    # One histogram word a thread and round; every load is issued before the stores (the last wave stores nothing).
+    sends = []
+    for first in range_constexpr(0, fz_total_experts, last):
+        is_sender = tid < fx.Int32(min(last, fz_total_experts - first))
+        ge = is_sender.select(tid + fx.Int32(first) if first else tid, fx.Int32(0))
+        word = _hist(ge) | (tag << fx.Int32(16))
+        remote_row = load_at(AddrBuffer(p_bc), ge // fx.Int32(fz_epr), fx.Int64, 1) + fx.Int64(rank * fx.Int32(fz_epr * 4))
+        if const_expr(count_parity):
+            remote_row = remote_row + fx.Int64(parity) * fx.Int64(fz_npes * fz_epr * 4)
+        sends.append((is_sender, ge, word, remote_row))
     peers = []
     if const_expr(broadcast is not None):
         p_all = dp(DispatchSlot.P2P_ALL_COUNTS)
@@ -1022,8 +1025,9 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
         lane_rows = lane_rows + count
         if const_expr(choice is not None):
             lane_tiles = lane_tiles + (count * fx.Int32(fz_npes) + fx.Int32(choice[0] - 1)) // fx.Int32(choice[0])
-    if is_sender:
-        store_at(word, AddrBuffer(remote_row), ge % fx.Int32(fz_epr), _SC0_SC1_CACHE)
+    for is_sender, ge, word, remote_row in sends:
+        if is_sender:
+            store_at(word, AddrBuffer(remote_row), ge % fx.Int32(fz_epr), _SC0_SC1_CACHE)
     row_max = _wave_reduce_max_i32(lane_max, lane)
     row_rows = fx.Int32(fx.rocdl.readlane(T.i32, _wave_inclusive_scan_i32(lane_rows, lane), 63))
     row_tiles = fx.Int32(fx.rocdl.readlane(T.i32, _wave_inclusive_scan_i32(lane_tiles, lane), 63))
@@ -1100,9 +1104,10 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
         if tid == fx.Int32(0):
             comm_ops.wait_i32_until_equals(broadcast[0], broadcast[1])
         fx.barrier()
-        if is_sender:
-            for peer_row in peers:
-                store_at(word, AddrBuffer(peer_row), ge, _SC0_SC1_CACHE)
+        for is_sender, ge, word, _ in sends:
+            if is_sender:
+                for peer_row in peers:
+                    store_at(word, AddrBuffer(peer_row), ge, _SC0_SC1_CACHE)
 
 
 # fmt: off
