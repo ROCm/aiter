@@ -2,12 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """paged_block_attention_asm against a torch reference.
 
-Run it as a script for the graph-replay time per call:
-    python op_tests/test_paged_block_attention_asm.py --batch 1 8 64 --prefix 50000
+As a script it runs the tests, or with --bench prints the graph-replay time per call:
+    python op_tests/test_paged_block_attention_asm.py --bench --batch 1 8 64
 """
 
 import argparse
 import statistics
+import sys
 
 import pytest
 import torch
@@ -27,7 +28,7 @@ _ROWS, _Q_HEADS, _KV_HEADS, _DIM, _PAGE, _WINDOW = 8, 16, 2, 128, 64, 2048
 _EDGE_LENS = [0, 1, 7, 8, 63, 64, 65, 129, 2039, 2040, 2047, 2048, 2049, 4097, 100003]
 
 
-def _inputs(prefix_lens, max_pages=None):
+def _inputs(prefix_lens, max_pages=None, window=_WINDOW):
     """Random inputs. Cache rows and table entries that no request owns are NaN and
     -1, so a read of them fails the comparison."""
     batch = len(prefix_lens)
@@ -35,7 +36,7 @@ def _inputs(prefix_lens, max_pages=None):
     owned = [(n + _PAGE - 1) // _PAGE for n in prefix_lens]
     max_pages = max_pages or max(max(owned), 1)
     # Only the pages that a window can reach get storage.
-    reach = [max(n - _WINDOW + 1, 0) // _PAGE for n in prefix_lens]
+    reach = [max(n - window + 1, 0) // _PAGE for n in prefix_lens]
     total = sum(o - r for o, r in zip(owned, reach))
     pages = torch.randperm(total + 1, dtype=torch.int32, device="cuda")
     caches = torch.full((2, total + 1, _PAGE, _KV_HEADS, _DIM), torch.nan, **opts)
@@ -66,17 +67,27 @@ def _inputs(prefix_lens, max_pages=None):
     }
 
 
-def _reference(q, k, v, k_cache, v_cache, prefix_lens, block_tables):
+def _reference(
+    q,
+    k,
+    v,
+    k_cache,
+    v_cache,
+    prefix_lens,
+    block_tables,
+    window=_WINDOW,
+    scale=_DIM**-0.5,
+):
     out = []
     for b, prefix in enumerate(prefix_lens.tolist()):
         block = slice(b * _ROWS, (b + 1) * _ROWS)
         for r in range(_ROWS):
-            pos = torch.arange(max(prefix + r - _WINDOW + 1, 0), prefix, device="cuda")
+            pos = torch.arange(max(prefix + r - window + 1, 0), prefix, device=q.device)
             page = block_tables[b, pos // _PAGE].long()
             keys = torch.cat([k_cache[page, pos % _PAGE], k[block]]).float()
             values = torch.cat([v_cache[page, pos % _PAGE], v[block]]).float()
             query = q[b * _ROWS + r].float().view(_KV_HEADS, -1, _DIM)
-            scores = torch.einsum("hgd,khd->hgk", query, keys) * _DIM**-0.5
+            scores = torch.einsum("hgd,khd->hgk", query, keys) * scale
             out.append(torch.einsum("hgk,khd->hgd", scores.softmax(-1), values))
     return torch.stack(out).flatten(1, 2)
 
@@ -98,6 +109,17 @@ def test_matches_reference(batch):
             _check(_inputs((_EDGE_LENS * 2)[start : start + batch]))
     else:
         _check(_inputs((_EDGE_LENS * 5)[:batch]))
+
+
+@pytest.mark.parametrize("batch", [2, 5, 16, 17])
+@pytest.mark.parametrize("window, scale", [(8, 0.05), (101, 0.02), (3000, 0.12)])
+def test_window_and_scale(batch, window, scale):
+    torch.manual_seed(batch)
+    lens = [(97 + 611 * i) % 7000 for i in range(batch)]
+    inputs = _inputs(lens, window=window)
+    got = aiter.paged_block_attention_asm(**inputs, window=window, softmax_scale=scale)
+    expected = _reference(**inputs, window=window, scale=scale)
+    torch.testing.assert_close(got.float(), expected, atol=0.012, rtol=0.012)
 
 
 @pytest.mark.parametrize("batch", [1, 16, 64])
@@ -140,10 +162,7 @@ def test_scores_rise_along_the_prefix(batch):
     _check(inputs)
 
 
-@pytest.mark.parametrize("warm", [True, False])
-def test_graph_replay_reads_new_lengths(warm, monkeypatch):
-    # Without an eager call before the capture, the graph clears its own counters.
-    monkeypatch.setattr(impl, "_counters", {})
+def test_graph_replay_reads_new_lengths():
     torch.manual_seed(7)
     lens = [[0, 2049, 65, 300], [4097, 3, 2040, 64]]
     first, second = (_inputs(n, max_pages=65) for n in lens)
@@ -158,27 +177,79 @@ def test_graph_replay_reads_new_lengths(warm, monkeypatch):
             live[name][: t.shape[0]].copy_(t)
 
     load(first)
-    if warm:
-        aiter.paged_block_attention_asm(**live, window=_WINDOW)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = aiter.paged_block_attention_asm(**live, window=_WINDOW)
-    assert bool(impl._counters) == warm
     for inputs in (second, first, second):
         load(inputs)
         graph.replay()
         torch.testing.assert_close(
             out.float(), _reference(**inputs), atol=0.012, rtol=0.012
         )
-    for counters in impl._counters.values():
-        assert not counters.any()
+
+
+@pytest.fixture
+def launched_counters(monkeypatch):
+    """The split counters of each launch, in order."""
+    seen, launch = [], impl._paged_block_attention_asm
+
+    def spy(*args):
+        seen.append(args[9])
+        launch(*args)
+
+    monkeypatch.setattr(impl, "_paged_block_attention_asm", spy)
+    return seen
+
+
+def test_overlapping_launches_have_their_own_counters(launched_counters):
+    # Splits that count on the same words merge too early.
+    inputs = _inputs([3000, 70])
+    expected = aiter.paged_block_attention_asm(**inputs)
+    side = torch.cuda.Stream()
+    graphs, outs = [], []
+    for _ in range(2):
+        graphs.append(torch.cuda.CUDAGraph())
+        with torch.cuda.graph(graphs[-1]):
+            outs.append(aiter.paged_block_attention_asm(**inputs))
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                outs.append(aiter.paged_block_attention_asm(**inputs))
+            outs.append(aiter.paged_block_attention_asm(**inputs))
+            torch.cuda.current_stream().wait_stream(side)
+    eager, *captured = launched_counters
+    addresses = [c.data_ptr() for c in captured]
+    assert addresses[0] == addresses[2] and addresses[3] == addresses[5]
+    owners = {eager.data_ptr(), *addresses[:2], *addresses[3:5]}
+    assert len(owners) == 5
+    for _ in range(3):
+        for graph in graphs:
+            graph.replay()
+        assert all(torch.equal(out, expected) for out in outs)
+    assert not any(c.any() for c in launched_counters)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_capture_is_checked_on_the_device_of_q(launched_counters):
+    inputs = {name: t.to("cuda:1") for name, t in _inputs([3000, 70]).items()}
+    stream = torch.cuda.Stream(device="cuda:1")
+    with torch.cuda.stream(stream):
+        expected = aiter.paged_block_attention_asm(**inputs)
+    graph = torch.cuda.CUDAGraph()
+    capture = torch.cuda.graph(graph, stream=stream)
+    with torch.cuda.device(1), capture, torch.cuda.device(0):
+        out = aiter.paged_block_attention_asm(**inputs)
+    with torch.cuda.device(1):
+        graph.replay()
+    torch.cuda.synchronize(1)
+    assert torch.equal(out, expected)
+    eager, captured = launched_counters
+    assert captured.data_ptr() != eager.data_ptr()
 
 
 def _bench(batch, prefix, calls):
     """Median microseconds per call. Each call of a replay has its own caches."""
     base = _inputs([prefix + 37 * i for i in range(batch)])
     pool = [{name: t.clone() for name, t in base.items()} for _ in range(calls)]
-    aiter.paged_block_attention_asm(**base, window=_WINDOW)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for inputs in pool:
@@ -196,11 +267,16 @@ def _bench(batch, prefix, calls):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--bench", action="store_true")
     parser.add_argument(
         "--batch", type=int, nargs="+", default=[1, 2, 4, 8, 16, 24, 32, 48, 64]
     )
     parser.add_argument("--prefix", type=int, default=50000)
     args = parser.parse_args()
+    if not args.bench:
+        raise SystemExit(pytest.main([__file__, "-v"]))
+    if get_gfx_runtime() != "gfx1250" or not aiter.is_gfx1250_asm_supported():
+        sys.exit("the asm kernels need gfx1250 B0 or later")
     for b in args.batch:
         calls = max(48, min(400, 1500 // b))
         print(f"batch {b:3d}: {_bench(b, args.prefix, calls):6.2f} us", flush=True)

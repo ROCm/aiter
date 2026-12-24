@@ -2,13 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Attention of a drafted block over its paged prefix and over itself (gfx1250 asm)."""
 
-import threading
-
 import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
 from ..jit.utils.asm_guard import require_gfx1250_asm
+from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 __all__ = ["paged_block_attention_asm"]
 
@@ -20,10 +19,6 @@ _CONFIGS = ((2, 1, 8), (8, 1, 4), (16, 2, 4), (None, 2, 1))
 _MAX_SPLIT_BATCH = 16
 _WAVES_PER_REQUEST = 32  # 2 KV heads, 4 row tiles, 4 waves
 _PART_WORDS = 640  # FP32 partial sums of a wave
-
-# Split counters: the kernels need them at 0 and leave them at 0.
-_counters: dict[tuple[int, int | str], Tensor] = {}
-_counters_lock = threading.Lock()
 
 
 @compile_ops(
@@ -49,28 +44,25 @@ def _paged_block_attention_asm(
 ) -> None: ...
 
 
-def _new_counters(device: torch.device) -> Tensor:
+@capture_scoped_cache
+def _split_counters(device: torch.device, stream_id: int, capturing: bool) -> Tensor:
+    """Counters of the KV splits. The kernels need them at 0 and leave them at 0.
+
+    Launches that can overlap must not share them: a stream has its own, and so has
+    each stream of a captured graph, which clears them once per replay.
+    ``capturing`` keeps the eager counters of a stream out of its captures.
+    """
+    del stream_id, capturing  # cache keys
     size = _MAX_SPLIT_BATCH * _WAVES_PER_REQUEST
-    return torch.zeros(size, dtype=torch.int32, device=device)
+    with persistent_alloc(device):
+        return torch.zeros(size, dtype=torch.int32, device=device)
 
 
 def _get_counters(device: torch.device) -> Tensor:
-    """Counters of the current stream, or those that all captured graphs share."""
-    if torch.cuda.is_current_stream_capturing():
-        shared = _counters.get((device.index, "graph"))
-        # Without an eager call before, every replay clears its own counters.
-        return _new_counters(device) if shared is None else shared
-    key = (device.index, torch.cuda.current_stream(device).stream_id)
-    counters = _counters.get(key)
-    if counters is None:
-        with _counters_lock:
-            for name in (key, (device.index, "graph")):
-                if name not in _counters:
-                    _counters[name] = _new_counters(device)
-            counters = _counters[key]
-        # A graph can replay on another stream before this one has cleared them.
-        torch.cuda.current_stream(device).synchronize()
-    return counters
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    stream_id = torch.cuda.current_stream(device).stream_id
+    return _split_counters(device, stream_id, capturing)
 
 
 def paged_block_attention_asm(
@@ -109,9 +101,7 @@ def paged_block_attention_asm(
         A contiguous tensor with the shape of ``q``.
 
     ``q``, ``k``, ``v``, the caches and the result are bfloat16. The op needs gfx1250
-    B0 or later. Call it once before a CUDA graph capture: otherwise the graph also
-    clears a workspace on every replay. Captured graphs of a device share that
-    workspace, so two of them must not replay at the same time on different streams.
+    B0 or later, and torch 2.10 or later in a CUDA graph capture.
     """
     require_gfx1250_asm("paged_block_attention_asm")
     if block_rows != _BLOCK_ROWS:

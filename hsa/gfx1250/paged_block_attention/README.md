@@ -50,5 +50,5 @@ with AITER.
 
 ```
 pytest op_tests/test_paged_block_attention_asm.py
-python op_tests/test_paged_block_attention_asm.py --batch 1 8 64 --prefix 50000
+python op_tests/test_paged_block_attention_asm.py --bench --batch 1 8 64
 ```
