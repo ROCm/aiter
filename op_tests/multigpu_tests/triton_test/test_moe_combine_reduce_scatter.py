@@ -296,10 +296,8 @@ def _check_timeout(rank, device, tp, failures):
     ref = _reference(
         _combine(inter, rev, sw, tokens, topk, experts, hidden), tokens, group
     )
-    # The last rank skips the first launch below, so its launch after reset would be
-    # its first of this kernel (RMAX differs from the other checks): the kernel load
-    # can keep it past the 0.05 s limit of the other ranks. A launch on a comm with
-    # the default limit loads the kernel on every rank first.
+    # Load this kernel on every rank first. The launch the last rank skips uses a
+    # 50 ms limit, so a compile on that launch would time out for the wrong reason.
     warm = MoeCombineReduceScatter(tp.cpu_group, tokens, hidden, topk)
     try:
         torch.cuda.synchronize()
@@ -308,10 +306,12 @@ def _check_timeout(rank, device, tp, failures):
             failures.append(f"rank {rank}: launch before the time-out is wrong")
     finally:
         warm.close()
-    comm = MoeCombineReduceScatter(tp.cpu_group, tokens, hidden, topk, timeout_s=0.05)
+    comm = MoeCombineReduceScatter(tp.cpu_group, tokens, hidden, topk)
+    limit = comm.timeout_us
     try:
         torch.cuda.synchronize()
         dist.barrier(group=tp.cpu_group)
+        comm.timeout_us = 50_000  # 50 ms for the launch that the last rank skips
         if rank != comm.world - 1:
             _run(inter, rev, sw, tokens, comm)
         torch.cuda.synchronize()
@@ -319,10 +319,17 @@ def _check_timeout(rank, device, tp, failures):
         record = comm.error()
         if record[0] != 1 or record[3] != 2:
             failures.append(f"rank {rank}: error record {record} after a time-out")
+        # The launch after reset has the default limit, so a slow rank does not
+        # stop the others.
+        comm.timeout_us = limit
         comm.reset()
         out = _run(inter, rev, sw, tokens, comm)
-        if _bad(out, ref) or comm.error() != [0, 0, 0, 0]:
-            failures.append(f"rank {rank}: launch after reset is wrong")
+        bad = _bad(out, ref)
+        err = comm.error()
+        if bad or err != [0, 0, 0, 0]:
+            failures.append(
+                f"rank {rank}: launch after reset is wrong: {bad} differ, error {err}"
+            )
     finally:
         comm.close()
 

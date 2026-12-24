@@ -29,7 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -40,6 +40,7 @@ from ..segments.ck_tile import (
     flydsl_mxfp4,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
 
@@ -144,6 +145,15 @@ def _fmoe_1stage(p) -> bool:
     return _fmoe_1stage_key(p) in fmoe_1stage_keys(p.arch)
 
 
+def _swiglu_other_clamp(p) -> bool:
+    """A Swiglu clamp other than the 7.0 CK, CK-Tile and ASM build in (a finite limit,
+    or none: inf)."""
+    return (
+        p.activation.kind == "swiglu"
+        and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
 def _inter_dim_128(p) -> bool:
     return p.shape.inter_dim % 128 == 0
 
@@ -184,16 +194,6 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
-def clamps_silu(p) -> bool:
-    """Legacy `clamp_silu_limit`: a SiLU call of a quant type whose CK stage 1 clamps at
-    a runtime limit, with a clamping limit. Legacy runs it 2-stage without split-K."""
-    return bool(
-        p.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
-        and p.activation.activation == ActivationType.Silu
-        and normalize_swiglu_limit(p.activation.swiglu_limit)
-    )
-
-
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -210,7 +210,8 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
-    "clamps_silu": clamps_silu,
+    "flydsl_clamps_by_default": flydsl_clamps_by_default,
+    "swiglu_other_clamp": _swiglu_other_clamp,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}
@@ -500,8 +501,9 @@ def best(problem, plans, table=None, tuned_row=False):
 
 
 def rankable(plans):
-    """The plans the ranking chooses among: whole-graph plans have reach "tuned"."""
-    return [plan for plan in plans if len(plan) > 1]
+    """The plans the ranking chooses among: a whole-graph plan only of a ranked
+    segment."""
+    return [plan for plan in plans if len(plan) > 1 or plan[0].reach == "ranked"]
 
 
 def _shape_free(segment) -> bool:
