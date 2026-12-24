@@ -1841,6 +1841,86 @@ def test_stage2_weight_formats(token, tile_m, weight_dtype):
     )
 
 
+@pytest.mark.skipif(
+    get_gfx_runtime() != "gfx942", reason="covers the gfx942 MXFP4 byte-table decode"
+)
+@pytest.mark.parametrize("tile_m,tile_n,tile_k", [(16, 256, 128), (32, 128, 256)])
+@pytest.mark.parametrize("epilog", ["atomic", "reduce"])
+def test_stage2_fp4_decode_is_exact(tile_m, tile_n, tile_k, epilog):
+    # Token t of expert e is one-hot at K = t, so its output row is column t of W2: a
+    # wrong nibble, scale or A/W K pairing changes bits instead of hiding in a tolerance.
+    experts, model_dim, inter_dim = 4, 1024, 256
+    torch.manual_seed(5)
+    codes = torch.randint(
+        0, 16, (experts, model_dim, inter_dim), dtype=torch.uint8, device="cuda"
+    )
+    scales = torch.randint(
+        2, 253, (experts, model_dim, inter_dim // 32), dtype=torch.uint8, device="cuda"
+    )
+    # An all-zero group (+0 and -0) must give 0 whatever its scale byte is.
+    codes[:, :256, :32] &= 8
+    scales[:, :256, 0] = torch.arange(256, dtype=torch.uint8, device="cuda")
+    # Nonzero weights outside the exact range: tiny for s = 0, inf or NaN for s = 255.
+    tiny, non_finite = slice(256, 384), slice(384, 512)
+    codes[:, tiny, :32] |= 1
+    codes[:, non_finite, :32] |= 4  # magnitudes 2 to 6, whose table bytes saturate
+    scales[:, tiny, 0] = 0
+    scales[:, non_finite, 0] = 255
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).view(dtypes.fp4x2)
+    weight = mxfp4_to_f32(packed).view(experts, model_dim, -1, 32)
+    exponents = (scales.int() - 127).unsqueeze(-1)
+    expected = torch.ldexp(weight, exponents).view(experts, model_dim, inter_dim)
+
+    tokens = experts * inter_dim
+    routing_ids = torch.arange(tokens, device="cuda", dtype=torch.int32) // inter_dim
+    routing_ids = routing_ids.view(-1, 1)
+    sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
+        routing_ids,
+        torch.ones((tokens, 1), device="cuda"),
+        experts,
+        model_dim,
+        dtypes.bf16,
+        tile_m,
+    )
+    sorted_size = sorted_experts.numel() * tile_m
+    rows = torch.arange(int(cumsum[0]), device="cuda")
+    sorted_tokens = sorted_ids[: rows.numel()].long() & 0x00FFFFFF
+    live = sorted_tokens < tokens
+    intermediate = torch.zeros(
+        (sorted_size, inter_dim), dtype=dtypes.bf16, device="cuda"
+    )
+    intermediate[rows[live], sorted_tokens[live] % inter_dim] = 1.0
+    output = torch.zeros((tokens, model_dim), dtype=dtypes.bf16, device="cuda")
+    flydsl_a16w4_gemm2(
+        inter_sorted_bf16=intermediate,
+        w2_u8=shuffle_weight_a16w4(packed, 16, False).view(torch.uint8),
+        w2_scale_u8=shuffle_scale_a16w4(scales.flatten(0, 1), experts, False),
+        sorted_expert_ids=sorted_experts,
+        cumsum_tensor=cumsum,
+        sorted_token_ids=sorted_ids,
+        sorted_weights=sorted_weights,
+        flat_out=output,
+        M_logical=tokens,
+        max_sorted=sorted_size,
+        NE=experts,
+        D_HIDDEN=model_dim,
+        D_INTER=inter_dim,
+        topk=1,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        epilog=epilog,
+    )
+    decoded = output.view(experts, inter_dim, model_dim).transpose(1, 2).float()
+    # A non-finite weight poisons its whole output column (0 * inf).
+    assert not decoded[:, non_finite].isfinite().any()
+    assert (decoded[:, tiny, :32].abs() <= 6 * 2.0**-126).all()
+    exact = torch.ones_like(decoded, dtype=torch.bool)
+    exact[:, non_finite] = False
+    exact[:, tiny, :32] = False
+    assert torch.equal(decoded[exact], expected[exact])
+
+
 # ---- Optional shared expert (bf16 or MXFP8) in the a16w4 gemm1/gemm2 launches ----
 
 _SHARED_SKIP = pytest.mark.skipif(

@@ -265,6 +265,7 @@ def make_a_loader(
     dma_via_vgpr,
     k_grp_base_bytes=None,
     A_SLOT_BYTES=0,
+    even_odd_k=False,
 ):
     """Build the shared A (activation) LDS path: global->LDS staging + fragment reads.
 
@@ -293,7 +294,12 @@ def make_a_loader(
       * ``a_load_threads``   threads cooperating on one tile (< 256 when k_wave > 1
                              splits the block into per-k-group loader sets).
       * ``dma_via_vgpr``     gfx942 staging fallback, see below.
+      * ``even_odd_k``       ``store_tile`` writes each group of 8 K as [K0, K2, K4, K6,
+                             K1, K3, K5, K7], the order of the ``byte_tables`` B decode.
+                             A is staged once per tile and read by every N column, so
+                             this costs less than reordering each decoded B fragment.
     """
+    assert not even_odd_k or dma_via_vgpr, "even_odd_k needs the VGPR staging path"
     elem_bytes = 2  # bf16
     # Per-thread A gather: each thread moves 16 B (v8bf16) per pass.
     bytes_per_thread = (BM * TILE_K * elem_bytes) // a_load_threads
@@ -366,6 +372,8 @@ def make_a_loader(
             if const_expr(dma_via_vgpr):
                 r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                 fx.copy(x_dma_atom, src, r)
+                if const_expr(even_odd_k):
+                    r.store(_bf16x8_to_even_odd(r.load()))
                 fx.copy(lds_atom, r, dst)
             else:
                 fx.copy(x_dma_atom, src, dst)
@@ -397,6 +405,7 @@ def make_a_loader(
 
     def issue_a_tile(base_k):
         assert dma_via_vgpr, "issue_tile is the gfx942 VGPR staging path"
+        assert not even_odd_k, "issue_tile stages A in K order"
         base_k_div4 = (base_k * fx.Int32(elem_bytes)) // fx.Int32(4)
         regs = []
         for i in range_constexpr(num_x_loads):
@@ -544,6 +553,91 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
     return v4i32.bitcast(fx.BFloat16)
 
 
+# K order of a decoded MXFP4 dword: the low nibbles, then the high nibbles.
+#   [K0, K2, K4, K6, K1, K3, K5, K7]
+# gfx942 v_perm_b32 selectors: the low / high bf16 of two dwords, and the byte pairs
+# (lo[0], hi[0], lo[1], hi[1]) / (lo[2], hi[2], lo[3], hi[3]).
+_PERM_SEL_BF16_LO_PAIR = 0x05040100
+_PERM_SEL_ZIP_LO = 0x05010400
+_PERM_SEL_ZIP_HI = 0x07030602
+
+
+def _perm(hi, lo, sel):
+    # No typed FlyDSL API for v_perm_b32.
+    return fx.Int32(rocdl.perm_b32(_raw(hi), _raw(lo), _raw(fx.Int32(sel))))
+
+
+def _bf16x8_to_even_odd(v4i32):
+    """v8bf16 in K order (as v4i32) -> [K0, K2, K4, K6, K1, K3, K5, K7]."""
+    d = [fx.Int32(v4i32[i]) for i in range(4)]
+    out = [
+        _perm(d[1], d[0], _PERM_SEL_BF16_LO_PAIR),
+        _perm(d[3], d[2], _PERM_SEL_BF16_LO_PAIR),
+        _perm(d[1], d[0], _PERM_SEL_BF16_HI_PAIR),
+        _perm(d[3], d[2], _PERM_SEL_BF16_HI_PAIR),
+    ]
+    return fx.Vector.from_elements([_raw(x) for x in out], fx.Int32)
+
+
+def _fp4_bf16_tables(packed_i32, byte_pos):
+    """Byte tables that map an E2M1 magnitude to bf16 ``mag * 2^(s - 127)``.
+
+    ``s`` is E8M0 byte ``byte_pos`` of ``packed_i32``. Returns the ``v_perm_b32`` pools
+    ``(hi_lo, hi_hi, lo_lo, lo_hi)``: the high bf16 byte for magnitude codes 0..3 and
+    4..7, then the low byte.
+
+    bf16 ``2^(s - 127)`` is ``s << 7``, so with ``x = s + d``, d = -1, 0, 0, 1, 1, 2, 2
+    for 0.5, 1, 1.5, 2, 3, 4, 6, the high byte is ``x >> 1`` and the low byte is
+    ``(x & 1) << 7``, plus 0x40 for the codes with a mantissa bit. Code 0 is 0x0000.
+
+    Exact for 2 <= s <= 252. ``x`` saturates instead of wrapping into the next byte, so
+    results below 2^-126 are 0 or subnormal, and those of 2^128 and up (or of the NaN
+    code 255) are inf or NaN.
+    """
+    # s in all four bytes, then two u16 adds: LLVM turns each min / max pair into one
+    # saturating v_pk_{sub,add}_u16.
+    s4 = _perm(packed_i32, packed_i32, byte_pos * fx.Int32(0x01010101))
+    s4 = fx.Vector.from_elements([_raw(s4)], fx.Int32).bitcast(fx.Uint16)
+
+    def _u16x2(lo, hi):
+        return fx.Vector.from_elements([fx.Uint16(lo), fx.Uint16(hi)], fx.Uint16)
+
+    d_lo = _u16x2(0x0100, 0)
+    d_hi = _u16x2(0x0101, 0x0202)
+    x_lo = (fx.max(s4, d_lo) - d_lo).bitcast(fx.Int32)[0]
+    x_hi = (fx.min(s4, _u16x2(0xFEFE, 0xFDFD)) + d_hi).bitcast(fx.Int32)[0]
+    one, seven = fx.Int32(1), fx.Int32(7)
+    return (
+        x_lo.shrui(one) & fx.Int32(0x7F7F7F00),
+        x_hi.shrui(one) & fx.Int32(0x7F7F7F7F),
+        ((x_lo << seven) & fx.Int32(0x80808000)) | fx.Int32(0x40000000),
+        ((x_hi << seven) & fx.Int32(0x80808080)) | fx.Int32(0x40004000),
+    )
+
+
+def _fp4_nibble_to_bf16x8_even_odd(raw_i32, tables):
+    """FP4 (E2M1) -> v8bf16 [K0, K2, K4, K6, K1, K3, K5, K7] via ``_fp4_bf16_tables``.
+
+    Nibble i is bits ``[4*i : 4*i+4)``. The scale is already in the tables, and the A
+    fragment must be in the same order (``make_a_loader(even_odd_k=True)``).
+    """
+    hi_lo, hi_hi, lo_lo, lo_hi = tables
+    raw = fx.Int32(raw_i32)
+    out = []
+    # Per 4 nibbles: their magnitudes, and their signs at bit 7 of each byte.
+    for mag, sign in (
+        (raw, raw << fx.Int32(4)),  # K0, K2, K4, K6
+        (raw.shrui(fx.Int32(4)), raw),  # K1, K3, K5, K7
+    ):
+        sel = mag & fx.Int32(0x07070707)
+        hi = _perm(hi_hi, hi_lo, sel) | (sign & fx.Int32(0x80808080))
+        lo = _perm(lo_hi, lo_lo, sel)
+        out.append(_perm(hi, lo, _PERM_SEL_ZIP_LO))
+        out.append(_perm(hi, lo, _PERM_SEL_ZIP_HI))
+    v4i32 = fx.Vector.from_elements([_raw(x) for x in out], fx.Int32)
+    return v4i32.bitcast(fx.BFloat16)
+
+
 def make_b_loader(
     arg_bq,
     arg_bscale,
@@ -558,6 +652,7 @@ def make_b_loader(
     w_dtype,
     b_cache_mod,
     rocm_arch,
+    byte_tables=False,
 ):
     """Build the shared B (weight) operand path for gemm1 and gemm2.
 
@@ -577,6 +672,11 @@ def make_b_loader(
                  ``upconvert`` scales the codes to bf16 exactly (e4m3 x 2^k fits bf16),
                  so the MMA operand equals the bf16 upcast of the weight.
 
+    ``byte_tables`` (gfx942 ``"fp4"`` only) decodes through ``_fp4_bf16_tables``:
+    ``load_scale`` then yields the tables of each K step instead of an f32 scale, and
+    ``upconvert`` returns its fragment in the even-odd K order, which the A loader must
+    match with ``even_odd_k=True``.
+
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
 
@@ -594,6 +694,9 @@ def make_b_loader(
     _is_fp4 = w_dtype == "fp4"
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     assert not (_is_fp8 and _is_gfx942), "fp8 (MXFP8) W needs gfx950 cvt_scalef32"
+    assert not byte_tables or (
+        _is_fp4 and _is_gfx942
+    ), "byte_tables is the gfx942 mxfp4 decode"
     assert not _is_fp8 or TILE_K % 128 == 0, "fp8 W needs TILE_K % 128 == 0"
     # 4-bit W bytes: one 32-bit buffer over them mis-addresses experts past 4 GiB.
     _w_bytes = NE * N_OUT * (K // 2)
@@ -901,6 +1004,22 @@ def make_b_loader(
             scales.append((n_pack == fx.Int32(0)).select(se, so))
         return scales
 
+    def load_b_tables(base_k, mni, n_pack):
+        # load_b_scale's e8m0 gather; one set of tables per 128-K block.
+        tables = []
+        for blk in range_constexpr(_k0_count):
+            k128 = base_k // fx.Int32(128) + fx.Int32(blk)
+            idx = (
+                mni * fx.Int32(sc_stride_n0)
+                + (k128 // fx.Int32(2)) * fx.Int32(sc_stride_k0)
+                + lane_div_16 * fx.Int32(sc_stride_klane)
+                + lane_mod_16
+            )
+            packed = _buffer_i32_scalar_read(sw_tiles, idx, sw_read_atom)
+            byte_pos = (k128 % fx.Int32(2)) * fx.Int32(2) + n_pack
+            tables += [_fp4_bf16_tables(packed, byte_pos)] * 4
+        return tables
+
     def load_b_scale_int4(base_k, n_full):
         # int4 groupwise (bf16-pair) scale, OLD-kernel (E, G//2, N, 2) layout: dword =
         # e*(G//2*N) + (adj_ku//2)*N + n_full, half by parity. N-major, so 16 consecutive
@@ -943,6 +1062,8 @@ def make_b_loader(
             return _int4_nibble_to_bf16x8(
                 fx.Int32(i32_val), scale_f32, is_gfx942=_is_gfx942, old_pack=True
             )
+        if const_expr(byte_tables):
+            return _fp4_nibble_to_bf16x8_even_odd(fx.Int32(i32_val), scale_f32)
         if const_expr(_is_gfx942):
             # gfx942: no v_cvt_scalef32_pk_bf16_fp4; fp8-LUT + cvt_pk_f32_fp8.
             return _fp4_nibble_to_bf16x8(fx.Int32(i32_val), scale_f32)
@@ -974,6 +1095,8 @@ def make_b_loader(
             return [None] * k_unroll
         if const_expr(_is_int4):
             return load_b_scale_int4(base_k, col.sc_n)
+        if const_expr(byte_tables):
+            return load_b_tables(base_k, col.sc_blk, col.sc_pack)
         return load_b_scale(base_k, col.sc_blk, col.sc_pack)
 
     def load_b_scale_raw(base_k, mni):
@@ -1010,6 +1133,7 @@ def make_b_loader(
 
     def load_scale_raw(base_k, col):
         assert not _is_int4 and not _is_bf16, "deferred scales are mxfp4-only"
+        assert not byte_tables, "byte_tables has no deferred scale load"
         return load_b_scale_raw(base_k, col.sc_blk)
 
     def convert_scale(base_k, col, raws):
