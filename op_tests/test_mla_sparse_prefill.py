@@ -29,10 +29,11 @@ The ``prec`` axis picks both the input format and the backends that run:
 
 ``triton`` is the ``pa_prefill_sparse`` dispatcher. On gfx1250 it runs as is, a
 gluon kernel that takes both KV sources natively. On gfx950 it runs as
-``mla_sparse_prefill(backend="triton")``, which serves ``H_Q`` 32 and 64 with no
-extend rows (``--window 0``). The v4 ``asm`` needs ``H_Q == 128``; the v4.1
-``asm`` needs ``H_Q == 64``; both are gfx1250-only. Each drops out of the sweep
-elsewhere.
+``mla_sparse_prefill(backend="triton")``, which serves the calls with no extend
+rows (``--window 0``) that ``mla_gluon`` runs single-pass: ``H_Q`` 32 from as
+many rows as CUs, and ``H_Q`` 64 where ``bh64`` cannot run. The v4 ``asm``
+needs ``H_Q == 128``; the v4.1 ``asm`` needs ``H_Q == 64``; both are
+gfx1250-only. Each drops out of the sweep elsewhere.
 
 Routine performance comparisons use ``--num_kv_splits auto`` so each backend
 uses its host-selected split count. Explicit split sweeps remain available for
@@ -68,6 +69,7 @@ import torch
 from aiter.benchmark_data_init import DATA_DISTS, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
 from aiter.ops.mla_sparse_prefill import (
+    _triton_unsupported,
     mla_sparse_prefill,
     mla_sparse_prefill_v4,
     mla_sparse_prefill_v41,
@@ -972,9 +974,16 @@ def run_mla_sparse_prefill(
                     )
                 )
             elif (
-                h in (32, 64)
-                and not kernel_inputs["kv_indices_extend"].numel()
-                and num_kv_splits in (None, 1)
+                _triton_unsupported(
+                    kernel_inputs["q"],
+                    kernel_inputs["unified_kv"],
+                    kernel_inputs["kv_indices_extend"],
+                    kernel_inputs["attn_sink"],
+                    softmax_scale,
+                    None,
+                    num_kv_splits,
+                )
+                is None
             ):
                 candidates.append(
                     (

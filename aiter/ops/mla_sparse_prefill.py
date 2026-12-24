@@ -10,7 +10,8 @@ introduced it) and the tensors' dtypes carry the precision, so a new precision o
 layout is a new dtype case, not a new entry.
 
 * :func:`mla_sparse_prefill`     -- unscaled rows (bf16): triton on gfx950 for sink-free
-  calls with H == 32, one source and at least 512 query rows, else opus.
+  calls with H == 32, one source and at least 512 query rows that its single-pass
+  regime serves, else opus.
 * :func:`mla_sparse_prefill_v4`  -- v4: NoPE with its E8M0 scales in the row, plus bf16
   RoPE (NoPE fp8): asm on gfx1250 with H == 128 (opus if it declines), else opus.
 * :func:`mla_sparse_prefill_v41` -- v4.1: rows with separate ``[*, 16]`` E8M0 scales
@@ -764,9 +765,10 @@ def _opus_sparse_prefill_v41(
 # triton (gfx950)
 # ---------------------------------------------------------------------------
 
-# backend=None takes the single-pass kernel where it beat opus on MI355X: H=32
-# from 512 query rows. With fewer rows it runs one program per row and 32 heads,
-# while opus splits each row's keys; at H=64 opus is faster.
+# The triton backend is pa_prefill_sparse where it runs mla_gluon's single-pass
+# regime bh32bn64: H=32 from as many query rows as CUs, and H=64 where bh64
+# cannot run. backend=None takes it where it beat opus on MI355X: H=32 from 512
+# query rows. At H=64 opus is faster.
 _TRITON_DEFAULT_HEADS = (32,)
 _TRITON_MIN_ROWS = 512
 
@@ -785,10 +787,10 @@ def _pa_prefill_sparse_module():
 
 
 def _triton_unsupported(
-    q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+    q, unified_kv, kv_indices_extend, attn_sink, softmax_scale, out, num_kv_splits
 ):
     """Why the triton backend cannot serve the call, or None: its own contract,
-    then what pa_prefill_sparse's single-pass kernel serves."""
+    then whether pa_prefill_sparse runs the call in mla_gluon's bh32bn64."""
     gfx = get_gfx_runtime()
     if gfx != "gfx950":
         return f"serves gfx950 only, got {gfx}"
@@ -800,12 +802,37 @@ def _triton_unsupported(
         out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
     ):
         return "needs out None or contiguous with q's shape and dtype"
+    if q.dim() != 3 or q.size(2) != 512:
+        return f"needs q of [T, H, 512], got {tuple(q.shape)}"
     pa = _pa_prefill_sparse_module()
     if isinstance(pa, ImportError):
         return f"cannot import pa_prefill_sparse: {pa}"
-    return pa._single_pass_unsupported(
-        q, unified_kv, has_invalid=False, softmax_scale=softmax_scale
-    )
+    # The arguments of pa_prefill_sparse's mla_gluon call on gfx950: q as q_nope,
+    # unified_kv as kv_c, out as o, min_kv_seq_len=inf, and return_lse,
+    # kv_split_info and kv_scale at their defaults. Without out, q stands in for
+    # the empty_like(q) that pa_prefill_sparse allocates: the selector reads only
+    # o's dtype.
+    mla_gluon = importlib.import_module(".triton.gluon.mla_gluon", __package__)
+    if not mla_gluon._mla_gluon_single_pass_groups(
+        q_nope=q,
+        kv_c=unified_kv,
+        o=q if out is None else out,
+        attn_sink=attn_sink,
+        return_lse=False,
+        kv_split_info=None,
+        sm_scale=float(softmax_scale),
+        kv_scale=1.0,
+        min_kv_seq_len=float("inf"),
+        num_sms=mla_gluon.get_num_sms(),
+        batch_size=q.size(0),
+        nhead=q.size(1),
+        is_mtp=False,
+    ):
+        return (
+            "runs only the calls that pa_prefill_sparse sends to mla_gluon's "
+            "single-pass regime bh32bn64 (see _mla_gluon_single_pass_groups)"
+        )
+    return None
 
 
 def get_mla_sparse_prefill_backend(
@@ -833,7 +860,13 @@ def get_mla_sparse_prefill_backend(
         and q.size(1) in _TRITON_DEFAULT_HEADS
         and q.size(0) >= _TRITON_MIN_ROWS
         and _triton_unsupported(
-            q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+            q,
+            unified_kv,
+            kv_indices_extend,
+            attn_sink,
+            softmax_scale,
+            out,
+            num_kv_splits,
         )
         is None
     ):
@@ -858,7 +891,13 @@ def _triton_sparse_prefill(
     num_kv_splits,
 ):
     reason = _triton_unsupported(
-        q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+        q,
+        unified_kv,
+        kv_indices_extend,
+        attn_sink,
+        softmax_scale,
+        out,
+        num_kv_splits,
     )
     if reason is not None:
         raise RuntimeError(f"the triton backend {reason}")
@@ -1112,10 +1151,11 @@ def mla_sparse_prefill(
         token, head and key counts.
       backend:           ``"opus"``, ``"triton"`` or ``None``. ``"triton"`` is
         :func:`aiter.ops.triton.attention.pa_prefill_sparse.pa_prefill_sparse`
-        on gfx950: bf16, H = 32 or 64, a 2-D ``unified_kv``, unit inner strides
-        on ``q`` and ``unified_kv``, an empty ``kv_indices_extend``, a
-        ``softmax_scale`` of at least 0, no split-K and ``out`` ``None`` or
-        contiguous; other calls raise RuntimeError.
+        on gfx950 for the calls it runs in ``mla_gluon``'s single-pass regime
+        ``bh32bn64``: H = 32 from as many query rows as CUs, and H = 64 where
+        ``bh64`` cannot run (``_mla_gluon_single_pass_groups`` lists the
+        conditions). It also needs an empty ``kv_indices_extend``, no split-K
+        and ``out`` ``None`` or contiguous; other calls raise RuntimeError.
         ``None`` takes it for such calls with H = 32, without a sink and with at
         least 512 query rows, else opus, which it also takes where
         ``pa_prefill_sparse`` cannot be imported;
