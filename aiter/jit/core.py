@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import hashlib
 import importlib
 import json
 import logging
@@ -19,23 +20,12 @@ from typing import Any, Optional
 
 from packaging.version import Version, parse
 
-this_dir = os.path.dirname(os.path.abspath(__file__))
-if __package__:
-    # The op modules import aiter.jit.utils.torch_guard and the imports below
-    # (chip_info's too) the top-level torch_guard: make both names one module,
-    # so its state (the switches, aiter_lib) exists once. That holds only when
-    # this file is aiter.jit.core: imported as jit.core with aiter/ on sys.path
-    # (setup.py and a few tools), the alias is jit.utils.torch_guard and the op
-    # modules still load their own copy (see aiter/aot/flydsl/dry_run.py).
-    from .utils import torch_guard as _torch_guard
-
-    sys.modules.setdefault("torch_guard", _torch_guard)
-sys.path.insert(0, f"{this_dir}/utils/")
-from build_targets import base_gfx_arch
-from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
-from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import FileBaton
-from jit_cache import (
+from .utils import torch_guard as _torch_guard
+from .utils.build_targets import base_gfx_arch
+from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
+from .utils.file_baton import FileBaton
+from .utils.jit_cache import (
     atomic_copy,
     publish_blob_sources,
     publish_compiled_kids,
@@ -43,7 +33,10 @@ from jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
-from torch_guard import torch_compile_guard
+from .utils.torch_guard import torch_compile_guard
+
+# Keep the top-level alias for tools that share the eager dispatch switches.
+sys.modules.setdefault("torch_guard", _torch_guard)
 
 AITER_REBUILD = int(os.environ.get("AITER_REBUILD", "0"))
 ENABLE_CK = int(os.environ.get("ENABLE_CK", "1")) != 0
@@ -1217,6 +1210,19 @@ def rename_cpp_to_cu(els, dst, hipify, recursive=False):
     return ret
 
 
+def _short_source(path, dst, max_name=128):
+    # ROCm 10.3's clang-linker-wrapper names its temporary files after the
+    # source, which fails past the 255-byte file name limit.
+    name = os.path.basename(path)
+    if len(name) <= max_name:
+        return path
+    stem, ext = os.path.splitext(name)
+    digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+    short = os.path.join(dst, f"{stem[:100]}_{digest}{ext}")
+    shutil.copy(path, short)
+    return short
+
+
 def _stage_blob_sources(
     blob_gen_cmd, op_dir, src_dir, sources, hipify, seed_files=None
 ):
@@ -1232,7 +1238,10 @@ def _stage_blob_sources(
     )
     if staging_dir is None:
         return sources, None, None
-    generated_sources = rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    generated_sources = [
+        _short_source(path, src_dir)
+        for path in rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    ]
     require_blob_generation(staging_dir, token)
     return sources + generated_sources, staging_dir, token
 
@@ -1345,8 +1354,10 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     # only bites when an aiter_tensor_t has to cross, and a develop op called
     # with none would otherwise still work.
     keys = _pybind11_abi_keys(md_name, so_path, core_so_path)
-    if keys is None or not has_tensor_arg():
-        return
+    if keys is None:
+        return True
+    if not has_tensor_arg():
+        return False
     mod_key, core_key = keys
     raise RuntimeError(
         f"[{md_name}] was built against a different pybind11 ABI than "
@@ -2476,11 +2487,6 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
-
-            # A direct_eager op keeps (module, bound entry) once loaded without
-            # build arguments, reused while that module is still the registered
-            # one, so a rebuild or a tuner clearing the registry looks the entry
-            # up again. Every other op takes main's path: bound stays None.
             cacheable = direct_eager and gen_func is None
             bound = None
 
@@ -2491,10 +2497,41 @@ def compile_ops(
                     bound is not None
                     and custom_build_args is None
                     and not AITER_REBUILD
+                    and AITER_LOG_MORE != 2
                     and __mds.get(_md_name) is bound[0]
+                    and (not develop or __mds.get("module_aiter_core") is bound[2])
                 ):
-                    module, op = bound
-                    md_name = _md_name
+                    if not develop:
+                        return bound[1](*args, **kwargs)
+                    (
+                        _mod,
+                        op,
+                        _core,
+                        set_stream,
+                        convert,
+                        tensor_cls,
+                        raw_stream,
+                        current_device,
+                    ) = bound
+                    args = [
+                        (
+                            convert(a)
+                            if type(a) is tensor_cls or isinstance(a, tensor_cls)
+                            else (
+                                _develop_arg(a, convert, tensor_cls)
+                                if isinstance(a, (list, tuple))
+                                else a
+                            )
+                        )
+                        for a in args
+                    ]
+                    if kwargs:
+                        kwargs = {
+                            k: _develop_arg(v, convert, tensor_cls)
+                            for k, v in kwargs.items()
+                        }
+                    set_stream(raw_stream(current_device()))
+                    return op(*args, **kwargs)
                 else:
                     if custom_build_args is None:
                         custom_build_args = {}
@@ -2570,8 +2607,6 @@ def compile_ops(
                         op = getattr(module, loadName)
                     else:
                         return None
-                    if cacheable and not custom_build_args:
-                        bound = (module, op)
 
                 def check_args():
                     import inspect
@@ -2764,7 +2799,7 @@ def compile_ops(
                     # tensor-argument sweep is passed as a thunk so it only runs
                     # on the broken path.
                     core_mod = __mds.get("module_aiter_core")
-                    if core_mod is not None:
+                    abi_ok = (
                         _raise_on_pybind11_abi_split(
                             md_name,
                             getattr(module, "__file__", "") or "",
@@ -2774,6 +2809,9 @@ def compile_ops(
                                 for a in (*args, *kwargs.values())
                             ),
                         )
+                        if core_mod is not None
+                        else False
+                    )
 
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
@@ -2783,6 +2821,24 @@ def compile_ops(
                         }
 
                     module._set_current_hip_stream(raw_stream(current_device()))
+                    if (
+                        cacheable
+                        and not custom_build_args
+                        and func.arg_checked
+                        and abi_ok
+                    ):
+                        bound = (
+                            module,
+                            op,
+                            core_mod,
+                            module._set_current_hip_stream,
+                            convert,
+                            tensor_cls,
+                            raw_stream,
+                            current_device,
+                        )
+                elif cacheable and not custom_build_args and func.arg_checked:
+                    bound = (module, op)
                 return op(*args, **kwargs)
 
             @torch_compile_guard(
