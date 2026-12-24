@@ -2,13 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """CPU tests for packing misaligned raw inputs into separate IOD buffers."""
 
-from contextlib import nullcontext
-from types import SimpleNamespace
 import gc
 import importlib.util
 import sys
 import weakref
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -19,7 +19,7 @@ _PATH = (
 
 
 @pytest.fixture
-def iod(monkeypatch):
+def iod_runtime(monkeypatch):
     # Load the module on its own: importing aiter.ops.flydsl needs a build.
     spec = importlib.util.spec_from_file_location(
         "_iod_locality_cpu", _PATH, submodule_search_locations=[str(_PATH.parent)]
@@ -41,7 +41,6 @@ def iod(monkeypatch):
         "aiter.jit.utils.hip_runtime",
         SimpleNamespace(get_hip_runtime_version=lambda: (7, 17, 26405)),
     )
-    monkeypatch.setattr(mod, "contiguous_empty", lambda n, device: _misaligned(n, 0))
     monkeypatch.setattr(mod, "misaligned", lambda t: "offset" if mod._fail else None)
     monkeypatch.setattr(mod, "pack", pack)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -49,6 +48,14 @@ def iod(monkeypatch):
     mod._fail = False
     mod._calls = placed
     return mod
+
+
+@pytest.fixture
+def iod(iod_runtime, monkeypatch):
+    monkeypatch.setattr(
+        iod_runtime, "contiguous_empty", lambda n, device: _misaligned(n, 0)
+    )
+    return iod_runtime
 
 
 def _misaligned(nbytes, skew, dtype=torch.uint8, shape=None):
@@ -188,12 +195,12 @@ def gfx1250(monkeypatch):
 
 
 @pytest.fixture
-def shuffle(iod, gfx1250, monkeypatch):
+def shuffle(iod_runtime, gfx1250, monkeypatch):
     # Load the production shuffles without importing aiter's GPU extensions.
     from types import SimpleNamespace as NS
 
     monkeypatch.setenv("AITER_IOD_PLACE", "1")
-    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", NS(iod_locality=iod))
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", NS(iod_locality=iod_runtime))
     monkeypatch.setitem(sys.modules, "aiter.ops.moe_nvfp4_common", NS(scale_gs=None))
     monkeypatch.setitem(
         sys.modules,
@@ -206,6 +213,73 @@ def shuffle(iod, gfx1250, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["weight", "scale"])
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_contiguous_oom_uses_stock_shuffles(
+    shuffle, iod_runtime, monkeypatch, fail_at, gate_up
+):
+    # Use the real HIP error handling on the failing call. A CPU tensor stands
+    # in for the successful first allocation so we can check its lifetime.
+    iod = iod_runtime
+    hip = sys.modules["aiter.jit.utils.hip_runtime"]
+    cleared = []
+    monkeypatch.setattr(
+        hip,
+        "load_hip_runtime",
+        lambda: SimpleNamespace(
+            hipExtMallocWithFlags=lambda *_: 2,  # hipErrorOutOfMemory
+            hipGetLastError=lambda: cleared.append(True),
+        ),
+        raising=False,
+    )
+    allocate = iod.contiguous_empty
+    calls, live = [], []
+
+    def fail_one(n, device):
+        calls.append(n)
+        if len(calls) == fail_at:
+            return allocate(n, device)
+        buf = torch.empty(n, dtype=torch.uint8)
+        live.append(weakref.ref(buf))
+        return buf
+
+    monkeypatch.setattr(iod, "contiguous_empty", fail_one)
+    w = torch.randint(256, (1, 4096, 128), dtype=torch.uint8)
+    s = torch.randint(256, (4096, 8), dtype=torch.uint8)
+    args = (w, s, 1, gate_up, gate_up)
+    expected = shuffle.moe_shuffle_weight_scale(*args, allow_relayout=False)
+    stock_weight = shuffle.moe_shuffle_weight
+
+    def check_released(*args, **kwargs):
+        assert all(ref() is None for ref in live)
+        return stock_weight(*args, **kwargs)
+
+    monkeypatch.setattr(shuffle, "moe_shuffle_weight", check_released)
+    out, scale = shuffle.moe_shuffle_weight_scale(*args)
+    assert calls == [w.numel(), s.numel()][:fail_at]
+    assert cleared == [True]
+    assert not iod._calls and not iod._PLACED
+    assert torch.equal(out, expected[0]) and torch.equal(scale, expected[1])
+
+
+@pytest.mark.parametrize("rc", [1, 0], ids=["invalid_value", "null_on_success"])
+def test_contiguous_non_oom_errors_propagate(shuffle, iod_runtime, monkeypatch, rc):
+    hip = sys.modules["aiter.jit.utils.hip_runtime"]
+    monkeypatch.setattr(
+        hip,
+        "load_hip_runtime",
+        lambda: SimpleNamespace(
+            hipExtMallocWithFlags=lambda *_: rc,
+        ),
+        raising=False,
+    )
+    w = torch.empty((1, 4096, 128), dtype=torch.uint8)
+    s = torch.empty((4096, 8), dtype=torch.uint8)
+    with pytest.raises(MemoryError, match=f"hipError {rc}"):
+        shuffle.moe_shuffle_weight_scale(w, s, 1)
+    assert not iod_runtime._calls and not iod_runtime._PLACED
 
 
 def test_gugu_and_placement_use_live_gpu(shuffle, iod):

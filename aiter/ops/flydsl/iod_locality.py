@@ -59,6 +59,7 @@ GROUP = 4
 # hipExtMallocWithFlags: physically contiguous; at least PERIOD bytes, so the
 # allocation starts on a home-hash period.
 _HIP_DEVICE_MALLOC_CONTIGUOUS = 0x4
+_HIP_ERROR_OUT_OF_MEMORY = 2
 PERIOD = 128 << 20
 PAGE = 2 << 20
 # Pages the alignment check probes per allocation, spread over it.
@@ -264,9 +265,10 @@ def _hip_free(hip, ptr: int) -> None:
     hip.hipFree(ctypes.c_void_p(ptr))
 
 
-def contiguous_empty(nbytes: int, device) -> torch.Tensor:
+def contiguous_empty(nbytes: int, device) -> torch.Tensor | None:
     """[nbytes] uint8 in a physically contiguous allocation of at least
-    ``PERIOD`` bytes on ``device``, freed with the tensor. The contiguous
+    ``PERIOD`` bytes on ``device``, freed with the tensor. Returns None only
+    when HIP reports an out-of-memory allocation failure. The contiguous
     flag is best effort: on fragmented VRAM the pages keep their homes but
     leave the formula, which costs locality, not correctness."""
     from aiter.jit.utils.hip_runtime import load_hip_runtime
@@ -279,6 +281,11 @@ def contiguous_empty(nbytes: int, device) -> torch.Tensor:
             ctypes.c_size_t(max(PERIOD, int(nbytes))),
             ctypes.c_uint(_HIP_DEVICE_MALLOC_CONTIGUOUS),
         )
+        if rc == _HIP_ERROR_OUT_OF_MEMORY:
+            # Consume this handled error before the stock shuffles launch.
+            hip.hipGetLastError()
+            _warn_once("out of memory allocating contiguous IOD storage")
+            return None
     if rc != 0 or not ptr.value:
         raise MemoryError(f"hipExtMallocWithFlags(contiguous) failed: hipError {rc}")
     holder = _DeviceBytes(ptr.value, int(nbytes))
@@ -331,7 +338,13 @@ def misaligned(t: torch.Tensor, nbytes=None):
 def _storage(b_bytes: int, s_bytes: int, device):
     """Allocate independent weight and scale storage, checking both if requested."""
     weight = contiguous_empty(b_bytes, device)
+    if weight is None:
+        return None
     scale = contiguous_empty(s_bytes, device)
+    if scale is None:
+        # Release the first allocation before the stock shuffles need VRAM.
+        del weight
+        return None
     if align_check_enabled():
         for a in (weight, scale):
             why = misaligned(a)
