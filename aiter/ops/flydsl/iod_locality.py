@@ -284,7 +284,6 @@ def contiguous_empty(nbytes: int, device) -> torch.Tensor | None:
         if rc == _HIP_ERROR_OUT_OF_MEMORY:
             # Consume this handled error before the stock shuffles launch.
             hip.hipGetLastError()
-            _warn_once("out of memory allocating contiguous IOD storage")
             return None
     if rc != 0 or not ptr.value:
         raise MemoryError(f"hipExtMallocWithFlags(contiguous) failed: hipError {rc}")
@@ -336,17 +335,30 @@ def misaligned(t: torch.Tensor, nbytes=None):
 
 
 def _storage(b_bytes: int, s_bytes: int, device):
-    """Allocate independent weight and scale storage, checking both if requested."""
+    """Keep the packed layout even if only the weight can get local storage."""
     weight = contiguous_empty(b_bytes, device)
     if weight is None:
+        _warn_once("out of memory allocating contiguous IOD weight storage")
         return None
     scale = contiguous_empty(s_bytes, device)
     if scale is None:
-        # Release the first allocation before the stock shuffles need VRAM.
-        del weight
-        return None
+        # The packer and GEMM agree on byte offsets for any base address.
+        # Ordinary storage loses only the scale's physical home guarantee.
+        try:
+            scale = torch.empty(s_bytes, dtype=torch.uint8, device=device)
+        except torch.OutOfMemoryError:
+            del weight
+            _warn_once("out of memory allocating IOD scales")
+            return None
+        _note_once(
+            "using ordinary device memory for packed scales after contiguous "
+            "allocation OOM; only the weight has IOD affinity"
+        )
+        check = (weight,)
+    else:
+        check = (weight, scale)
     if align_check_enabled():
-        for a in (weight, scale):
+        for a in check:
             why = misaligned(a)
             if why:
                 logger.warning(
@@ -451,7 +463,9 @@ def place(
     ``interleave`` takes the GGUU stage-1 rows as GUGU. The results have the
     shapes ``moe_shuffle_weight`` / ``moe_shuffle_scale`` return (weight
     dtype kept, scale [E, N/32, K] uint8) but hold the placed layout, which
-    only the gfx1250 grouped MoE / S1F GEMMs read (``lookup``). None, the
+    only the gfx1250 grouped MoE / S1F GEMMs read (``lookup``). On contiguous
+    scale allocation OOM, pack the same layout in ordinary device memory
+    and retain weight locality. None, the
     inputs untouched, when the shape has no placed layout, the runtime cannot
     allocate the storage cached, or the alignment check finds the storage off
     the home formula. Call at weight-load time, outside CUDA graph capture.

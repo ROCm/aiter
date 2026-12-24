@@ -215,13 +215,11 @@ def shuffle(iod_runtime, gfx1250, monkeypatch):
     return mod
 
 
-@pytest.mark.parametrize("fail_at", [1, 2], ids=["weight", "scale"])
+@pytest.mark.parametrize("failure", ["weight", "scale", "both_scale_allocations"])
 @pytest.mark.parametrize("gate_up", [False, True])
-def test_contiguous_oom_uses_stock_shuffles(
-    shuffle, iod_runtime, monkeypatch, fail_at, gate_up
-):
-    # Use the real HIP error handling on the failing call. A CPU tensor stands
-    # in for the successful first allocation so we can check its lifetime.
+def test_contiguous_oom_fallback(shuffle, iod_runtime, monkeypatch, failure, gate_up):
+    # Inject the HIP status on the failed call. Stand in for a successful
+    # weight allocation with a CPU tensor and track its storage lifetime.
     iod = iod_runtime
     hip = sys.modules["aiter.jit.utils.hip_runtime"]
     cleared = []
@@ -235,17 +233,18 @@ def test_contiguous_oom_uses_stock_shuffles(
         raising=False,
     )
     allocate = iod.contiguous_empty
-    calls, live = [], []
+    calls, live, checked = [], [], []
 
     def fail_one(n, device):
         calls.append(n)
-        if len(calls) == fail_at:
+        if failure == "weight" or len(calls) == 2:
             return allocate(n, device)
         buf = torch.empty(n, dtype=torch.uint8)
-        live.append(weakref.ref(buf))
+        live.append(weakref.ref(buf.untyped_storage()))
         return buf
 
     monkeypatch.setattr(iod, "contiguous_empty", fail_one)
+    monkeypatch.setattr(iod, "misaligned", lambda t: checked.append(t.numel()))
     w = torch.randint(256, (1, 4096, 128), dtype=torch.uint8)
     s = torch.randint(256, (4096, 8), dtype=torch.uint8)
     args = (w, s, 1, gate_up, gate_up)
@@ -257,11 +256,36 @@ def test_contiguous_oom_uses_stock_shuffles(
         return stock_weight(*args, **kwargs)
 
     monkeypatch.setattr(shuffle, "moe_shuffle_weight", check_released)
+    if failure == "both_scale_allocations":
+        empty = torch.empty
+
+        def fail_scale(size, *args, **kwargs):
+            if size == s.numel():
+                raise torch.OutOfMemoryError("ordinary scale")
+            return empty(size, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", fail_scale)
+
     out, scale = shuffle.moe_shuffle_weight_scale(*args)
-    assert calls == [w.numel(), s.numel()][:fail_at]
+    assert calls == ([w.numel()] if failure == "weight" else [w.numel(), s.numel()])
     assert cleared == [True]
-    assert not iod._calls and not iod._PLACED
-    assert torch.equal(out, expected[0]) and torch.equal(scale, expected[1])
+    if failure == "scale":
+        assert checked == [w.numel()]
+        assert live[0]() is out.untyped_storage()
+        assert scale.untyped_storage().nbytes() == s.numel()
+        assert iod.lookup(out, scale, 4096, 256, 256, 128) == (1, iod.GROUP)
+        ref_w, ref_s = torch.empty_like(out), torch.empty_like(scale)
+        iod.pack_reference(w, s, ref_w, ref_s, gate_up)
+        assert torch.equal(out, ref_w) and torch.equal(scale, ref_s)
+        scale_ref = weakref.ref(scale.untyped_storage())
+        del scale
+        assert scale_ref() is not None
+        del out
+        gc.collect()
+        assert not iod._PLACED and live[0]() is None and scale_ref() is None
+    else:
+        assert not iod._calls and not iod._PLACED
+        assert torch.equal(out, expected[0]) and torch.equal(scale, expected[1])
 
 
 @pytest.mark.parametrize("rc", [1, 0], ids=["invalid_value", "null_on_success"])
