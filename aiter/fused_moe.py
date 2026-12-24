@@ -910,8 +910,7 @@ _FP8_BS_M1_WORKSPACE: dict = {}
 
 
 def _fp8_blockscale_m1_workspace(device: torch.device):
-    # One set per stream: two streams running this path at once must not share it.
-    # None if a graph is being captured before the set exists: its zeros would be part of that graph only.
+    # One set per stream; None if a graph capture would have to create it.
     key = (device, torch.cuda.current_stream(device).cuda_stream)
     ws = _FP8_BS_M1_WORKSPACE.get(key)
     if ws is None and not torch.cuda.is_current_stream_capturing():
