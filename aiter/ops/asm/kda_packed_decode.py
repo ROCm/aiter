@@ -25,8 +25,12 @@ class _Args(ctypes.Structure):
         ("lower_bound", ctypes.c_float),
         ("scale", ctypes.c_float),
         ("norm_eps", ctypes.c_float),
+        ("_pad", ctypes.c_uint32),
         ("stride", ctypes.c_int64 * 6),
     ]
+
+
+assert ctypes.sizeof(_Args) == 208
 
 
 def _rows(t: torch.Tensor, *shape: int) -> bool:
@@ -51,7 +55,7 @@ def kda_packed_decode(
     norm_eps: float,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """gfx942 kernel for ``fused_recurrent_kda_packed_decode``."""
+    """One KDA decode step with bf16 states on gfx942: conv1d, recurrence, gated norm."""
     n, h = g.shape[:2]
     dim = h * _D
     bf16 = (mixed_qkv, g, beta, initial_state, conv_state, out_gate, out)
@@ -84,6 +88,8 @@ def kda_packed_decode(
             f"{tuple(initial_state.shape)} {initial_state.dtype}, conv_weight "
             f"{tuple(conv_weight.shape)} {conv_weight.dtype}"
         )
+    if n == 0:
+        return out
     q, w, c = mixed_qkv.data_ptr(), conv_weight.data_ptr(), conv_state.data_ptr()
     args = _Args(
         ptr=(
