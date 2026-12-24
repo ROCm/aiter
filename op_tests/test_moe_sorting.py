@@ -920,7 +920,7 @@ def test_moe_sorting_fused_quant_1x128():
         ids[0, 0], ids[0, 1] = -1, E + 5
         ids[m // 2, 3] = ids[m // 2, 2]
         w = torch.rand((m, topk), generator=gen)
-        mask = (torch.arange(E) % 2).to(dtypes.i32) if masked else None
+        mask = (torch.arange(E) % 4 - 1).to(dtypes.i32) if masked else None
         ref = moe_sorting(ids, w, E, 4096, dtypes.bf16, unit, mask)
         out = fused_decode_sort_quant_1x128(
             x,
@@ -928,8 +928,6 @@ def test_moe_sorting_fused_quant_1x128():
             w,
             global_experts=E,
             block_m=unit,
-            moebuf_dtype=dtypes.bf16,
-            accumulate=True,
             expert_mask=mask,
         )
         where = f"M={m}, E={E}, topk={topk}, unit={unit}, masked={masked}"
@@ -941,9 +939,11 @@ def test_moe_sorting_fused_quant_1x128():
         # either route of a repeated expert may be kept, with its own weight
         live = token < m
         token, slot = token[live], slot[live]
-        local = torch.nonzero(mask)[:, 0] if masked else torch.arange(E)
-        expert = local[out[2][: n // unit].repeat_interleave(unit)[live]]
-        assert torch.equal(ids[token, slot], expert.to(dtypes.i32)), where
+        expert = ids[token, slot].long()
+        local = torch.arange(E) if mask is None else mask.cumsum(0) - mask
+        assert mask is None or mask[expert].all(), f"masked experts at {where}"
+        block = out[2][: n // unit].repeat_interleave(unit)[live]
+        assert torch.equal(block, local[expert].to(dtypes.i32)), where
         assert torch.equal(out[1][:n][live], w[token, slot]), f"weights at {where}"
         assert not out[1][:n][~live].any() and not out[4].any(), where
         a1, scale = get_hip_quant(QuantType.per_1x128)(x, quant_dtype=dtypes.fp8)

@@ -2063,6 +2063,8 @@ def _fused_moe_impl(
         and not fused_sort_quant_fp8
         and not herd_topk
         and not metadata.output_aux
+        and not runtime_stage2_reduce
+        and dtype == dtypes.bf16
         and not _fused_decode_sort_quant_disabled
         and fused_decode_sort_quant_1x128_ok(
             hidden_states,
@@ -2287,8 +2289,6 @@ def _fused_moe_impl(
             topk_weight,
             global_experts=global_E,
             block_m=block_size_M,
-            moebuf_dtype=dtype,
-            accumulate=not runtime_stage2_reduce,
             expert_mask=expert_mask,
         )
         local_topk_ids = None

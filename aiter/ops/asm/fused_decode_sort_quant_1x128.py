@@ -162,10 +162,7 @@ def fused_decode_sort_quant_1x128(
     *,
     global_experts,
     block_m,
-    moebuf_dtype,
-    accumulate,
     expert_mask=None,
-    dbg_flags=0,
 ):
     if not inputs_ok(
         hidden_states, topk_ids, topk_weights, global_experts, block_m, expert_mask
@@ -182,12 +179,11 @@ def fused_decode_sort_quant_1x128(
     sorted_weights = torch.empty(max_sorted, dtype=dtypes.fp32, device=device)
     sorted_expert_ids = torch.empty(max_blocks, dtype=dtypes.i32, device=device)
     num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
-    shape = (tokens, model_dim) if accumulate else (0, 0)
-    moe_buf = torch.empty(shape, dtype=moebuf_dtype, device=device)
+    moe_buf = torch.empty((tokens, model_dim), dtype=dtypes.bf16, device=device)
     a1 = torch.empty((tokens, model_dim), dtype=dtypes.fp8, device=device)
     a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
-    nvec = moe_buf.numel() * moe_buf.element_size() // 16
-    zero_blocks = min(64, max(1, (nvec + 4095) // 4096))
+    nvec = tokens * model_dim // 8
+    zero_blocks = (nvec + 4095) // 4096
     groups = tokens * model_dim // 128
     mask = (
         expert_mask
@@ -213,7 +209,7 @@ def fused_decode_sort_quant_1x128(
         nvec,
         zero_blocks,
         groups,
-        dbg_flags,
+        0,
     )
     dev = device.index
     per_block = r["block_x"] // 32
