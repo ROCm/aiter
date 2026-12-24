@@ -191,7 +191,7 @@ def classify_job(job: dict[str, Any]) -> str:
     name = job.get("name", "")
     steps = " ".join(failed_steps(job)).lower()
     lower = name.lower()
-    if lower.startswith("build_aiter_wheels") or "build" in steps:
+    if lower.startswith(("build_aiter_wheels", "build aiter wheel")) or "build" in steps:
         return "Build"
     if "mori smoke" in steps:
         return "Multi-GPU smoke"
@@ -443,7 +443,7 @@ def build_failure_profile(
             if "MI350" in name or "MI35" in name:
                 hardware.add("mi350x")
                 hardware.add("gfx950")
-        if "build_aiter_wheels" in name:
+        if "build_aiter_wheels" in name or "Build Aiter wheel" in name:
             categories.add("build")
     for snippet in snippets:
         text_parts.append(snippet.get("context", ""))
