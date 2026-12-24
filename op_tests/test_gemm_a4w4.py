@@ -1333,6 +1333,7 @@ def check_a16w4_mxfp4():
         rows.append({"M": m, "N": n, "K": k, "max err": err, "F.linear": limit})
     _raises("unsupported x", gemm_a16w4_mxfp4, x.float(), packed, n)
     _raises("unsupported x", gemm_a16w4_mxfp4, x[:, : k // 2], packed, n)
+    _raises("unsupported x", gemm_a16w4_mxfp4, x[:, : k - 32], packed, n)
     return pd.DataFrame(rows)
 
 

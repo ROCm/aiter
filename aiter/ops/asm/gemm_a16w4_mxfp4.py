@@ -14,6 +14,7 @@ from aiter.ops.asm.asm_utils import (
     current_raw_stream,
     device_guard,
     get_function,
+    get_gfx_from_device,
     launch_co,
 )
 from aiter.ops.asm.gemm_a16w4_mxfp4_table import LARGE_M, SMALL_M, TUNED
@@ -33,6 +34,11 @@ _MAX_SCRATCH_BYTES = 256 << 20
 
 def _div_up(v: int, by: int) -> int:
     return -(-v // by)
+
+
+def _packed_bytes(n: int, k: int) -> int:
+    kp = _div_up(k, 256) * 256
+    return _SYNC_BYTES + n * (kp // 2 + kp // 32 + 4) + k // 32
 
 
 def _args(*pairs):
@@ -104,7 +110,8 @@ def _plan(m: int, n: int, k: int):
 def gemm_a16w4_mxfp4_supports(n: int, k: int) -> bool:
     cus = torch.cuda.get_device_properties(torch.cuda.current_device())
     return (
-        cus.multi_processor_count == _DIES * _DIE_CUS
+        get_gfx_from_device() == "gfx942"
+        and cus.multi_processor_count == _DIES * _DIE_CUS
         and 0 < n < 65536
         and n % 32 == 0
         and _MIN_K <= k <= _MAX_K
@@ -129,8 +136,7 @@ def gemm_a16w4_mxfp4_pack(
         )
     weight, weight_scale = weight.contiguous(), weight_scale.contiguous()
     kp, dev = _div_up(k, 256) * 256, weight.device.index
-    size = _SYNC_BYTES + n * (kp // 2 + kp // 32 + 4)
-    out = torch.zeros(size, dtype=torch.uint8, device=weight.device)
+    out = torch.zeros(_packed_bytes(n, k), dtype=torch.uint8, device=weight.device)
     w = out.data_ptr() + _SYNC_BYTES
     e = w + n * (kp // 2)
     with device_guard(dev):
@@ -159,7 +165,8 @@ def gemm_a16w4_mxfp4(x: torch.Tensor, weight: torch.Tensor, n: int) -> torch.Ten
         and x.is_cuda
         and x.device == weight.device
         and _MIN_K <= k <= _MAX_K
-        and weight.numel() == _SYNC_BYTES + n * (kp // 2 + kp // 32 + 4)
+        and k % 32 == 0
+        and weight.numel() == _packed_bytes(n, k)
     ):
         raise RuntimeError(
             f"gemm_a16w4_mxfp4: unsupported x {tuple(x.shape)} {x.dtype} for a "
