@@ -25,7 +25,10 @@ def _ck_targets_flag() -> str:
     archs, and when the arch detection fails, return "" to keep the default.
     """
     try:
-        from chip_info import get_gfx, get_gfx_list
+        if __package__:
+            from .chip_info import get_gfx, get_gfx_list
+        else:  # Standalone build scripts load these modules directly.
+            from chip_info import get_gfx, get_gfx_list
 
         gfx = get_gfx()
         build_archs = get_gfx_list()
@@ -49,6 +52,8 @@ def compose_mha_fwd_variant_suffix_and_filter(
     dropout_zero: bool,
     skip_zero: bool,
     has_qscale: bool,
+    *,
+    fixed_d128: bool = False,
 ) -> tuple[str, str]:
     dtype_token = f"_{dtype}"
     logits_token = "_logits" if logits_positive else "_nlogits"
@@ -75,9 +80,13 @@ def compose_mha_fwd_variant_suffix_and_filter(
         + qscale_token
     )
 
+    prefix = f"*{dtype}*"
+    if fixed_d128:
+        # Exclude the 64-row specialization selected by batch-dependent occupancy.
+        suffix += "_fixed_d128"
+        prefix = f"fmha_fwd_d128_{dtype}_group_b128x128*"
     filt = (
-        "*"
-        + f"{dtype}*"
+        prefix
         + ("_logits*" if logits_positive else "_nlogits*")
         + ("_bias*" if has_bias else ("_alibi*" if has_alibi else "_nbias*"))
         + ("_mask*" if use_mask else "_nmask*")
@@ -140,6 +149,7 @@ def get_mha_varlen_prebuild_variants_by_names(
             dropout_zero=dropout_zero,
             skip_zero=skip_zero,
             has_qscale=has_qscale,
+            fixed_d128=md_name.endswith("_fixed_d128"),
         )
         blob_gen_cmd = [
             f"{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd --receipt {receipt} --filter {filter_pattern} --output_dir {{}}{_ck_targets_flag()}",

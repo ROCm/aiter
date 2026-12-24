@@ -29,6 +29,7 @@ import flydsl.expr as fx
 import torch
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from . import gemm_a8w8_mxfp8_decode as _decode
@@ -41,8 +42,14 @@ from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
 )
 
 _OUT_DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "fp16"}
-# 256 CUs over 8 XCDs: the fused split-K l2_reduce grid's per-XCD budget.
+# CUs per XCD on every gfx950 part: the fused split-K l2_reduce grid's per-XCD budget.
 _GFX950_CUS_PER_XCD = 32
+
+
+def _device_num_xcds(device: torch.device) -> int:
+    """get_num_xcds for ``device``; a compile-only build's CPU tensors have no
+    index and read the current device, which the AOT dry run sets to the target."""
+    return get_num_xcds(device_index=device.index)
 
 
 @functools.cache
@@ -72,8 +79,11 @@ def _reduce_exe():
 
 
 @functools.cache
-def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True):
-    """``_gemm_exe(fused, kernarg_preload)`` with its Constexpr tail bound.
+def _bound_gemm_exe(
+    fused: bool, constexprs: tuple, kernarg_preload: bool, num_xcds: int
+):
+    """``_gemm_exe(fused, kernarg_preload)`` with its Constexpr tail and
+    ``num_xcds`` bound.
 
     The bound launcher takes only the runtime arguments, which is all an
     exported launcher can take. The call inlines while tracing, and the
@@ -107,6 +117,7 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
                 i32_n,
                 stream,
                 *constexprs,
+                num_xcds=num_xcds,
             )
 
     else:
@@ -132,6 +143,7 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
                 i32_n,
                 stream,
                 *constexprs,
+                num_xcds=num_xcds,
             )
 
     launch.compile_hints.update(exe.compile_hints)
@@ -140,14 +152,14 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
 
 @aot_factory("mxscale_preshuffle_gemm")
 @functools.cache
-def _gemm_launcher(constexprs: tuple, kernarg_preload: bool = True):
-    return _bound_gemm_exe(False, constexprs, kernarg_preload)
+def _gemm_launcher(constexprs: tuple, kernarg_preload: bool, num_xcds: int):
+    return _bound_gemm_exe(False, constexprs, kernarg_preload, num_xcds)
 
 
 @aot_factory("mxscale_preshuffle_gemm_fused")
 @functools.cache
-def _gemm_fused_launcher(constexprs: tuple, kernarg_preload: bool = True):
-    return _bound_gemm_exe(True, constexprs, kernarg_preload)
+def _gemm_fused_launcher(constexprs: tuple, kernarg_preload: bool, num_xcds: int):
+    return _bound_gemm_exe(True, constexprs, kernarg_preload, num_xcds)
 
 
 @aot_factory("mxscale_preshuffle_splitk_reduce")
@@ -407,6 +419,9 @@ def flydsl_mxscale_preshuffle_gemm(
     layouts = (a_scale_layout, b_scale_layout)  # launch_gemm's last Constexprs
     # launch_gemm's Constexpr tail but fused_split_k, which each launch appends.
     spec = (*cfg, multi_row, *layouts)
+    # The XCD swizzle remaps workgroups over the device's dies; unswizzled
+    # configs build one kernel for every die count.
+    num_xcds = _device_num_xcds(A.device) if int(xcd_swizzle) > 0 else 8
     if prefetch is True:
         from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import prefetch_depth
 
@@ -441,7 +456,7 @@ def flydsl_mxscale_preshuffle_gemm(
     if split_k == 1:
         constexprs = (*spec, False, *pf_tail)
         _run_compiled(
-            _gemm_launcher.lazy(constexprs, kernarg_preload),
+            _gemm_launcher.lazy(constexprs, kernarg_preload, num_xcds),
             out_ptr,
             a_ptr,
             b_ptr,
@@ -478,14 +493,17 @@ def flydsl_mxscale_preshuffle_gemm(
             semaphore = torch.zeros((num_tiles,), dtype=torch.int32, device=A.device)
 
         if l2_reduce is None:
-            l2_reduce = -(-num_tiles // 8) * split_k <= _GFX950_CUS_PER_XCD
+            # The l2_reduce grid pads the tiles to groups of 8 so a tile's splits
+            # share an XCD; it fits when each XCD's share is one workgroup per CU.
+            wgs = -(-num_tiles // 8) * 8 * split_k
+            l2_reduce = wgs <= _device_num_xcds(A.device) * _GFX950_CUS_PER_XCD
         if fused_f32 and l2_reduce:
             fused_tail = (depth, bool(b_nt), True, *sp_tail[1:])
         else:
             fused_tail = pf_tail
         constexprs = (*spec, fused_f32, *fused_tail)
         _run_compiled(
-            _gemm_fused_launcher.lazy(constexprs, kernarg_preload),
+            _gemm_fused_launcher.lazy(constexprs, kernarg_preload, num_xcds),
             ptr_arg(workspace),
             a_ptr,
             b_ptr,
@@ -508,7 +526,7 @@ def flydsl_mxscale_preshuffle_gemm(
     tmp_ptr = ptr_arg(tmp)
     constexprs = (*spec, False, *pf_tail)
     _run_compiled(
-        _gemm_launcher.lazy(constexprs, kernarg_preload),
+        _gemm_launcher.lazy(constexprs, kernarg_preload, num_xcds),
         tmp_ptr,
         a_ptr,
         b_ptr,

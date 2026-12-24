@@ -8,24 +8,36 @@ import re
 import subprocess
 import sys
 
-# The siblings below are imported as top-level modules, which only resolves once
-# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
-# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_targets import (
-    GFX_MAP,
-    _parse_gpu_archs_env,
-    filter_tune_df,
-    get_build_targets_env,
-    torch_processor_count_to_cu,
-)
-from cpp_extension import executable_path
-from hip_runtime import (
-    get_current_hip_device,
-    get_hip_runtime_version,
-    load_hip_runtime,
-)
-from torch_guard import torch_compile_guard
+if __package__:
+    from .build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from .hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from .rocm_tools import executable_path
+    from .torch_guard import torch_compile_guard
+else:  # Standalone build scripts load these modules directly.
+    from build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from rocm_tools import executable_path
+    from torch_guard import torch_compile_guard
 
 # These utilities are also imported by build tools without PyTorch installed.
 try:
@@ -872,8 +884,10 @@ def _warn_xcd_fallback(reason: str, default: int) -> None:
     )
 
 
-def get_num_xcds(default: int | None = 8) -> int:
-    """XCD (accelerator die) count of the device this thread is bound to.
+def get_num_xcds(default: int | None = 8, device_index: int | None = None) -> int:
+    """XCD (accelerator die) count of ``device_index``, or of the device this
+    thread is bound to. A per-launch caller that knows its device passes the
+    index, which skips the current-device query.
 
     Only the first successful lookup per device id is cached; a failed one is
     retried on the next call. On failure, the default is returned and the
@@ -888,7 +902,7 @@ def get_num_xcds(default: int | None = 8) -> int:
     if faked:
         return int(faked)
     try:
-        device_id = get_current_hip_device()
+        device_id = get_current_hip_device() if device_index is None else device_index
         if device_id is None:
             raise RuntimeError(
                 "hipGetDevice failed, so there is no current device to read the "
