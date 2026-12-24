@@ -8,9 +8,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from ..kernels_common import LOG2E as _LOG2E
+from ..tensor_shim import _to_raw
 from .gdr_common import _gview, _load_vec, _store_vec
-from .kernels_common import LOG2E as _LOG2E
-from .tensor_shim import _to_raw
 
 
 def _gview64(tensor, base, shape, stride):

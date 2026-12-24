@@ -33,11 +33,11 @@ from torch import Tensor
 
 from aiter import logger
 from aiter.aot.flydsl.aot_launch import aot_factory
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils import chip_info
+from aiter.jit.utils.chip_info import get_gfx, get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .kernels.bmm_a8w8_mxscale_gfx950 import (
-    PERSIST_WGS,
     SCALE_BLOCKS,
     W_SCALE_ROWS,
     bmm_config_name,
@@ -322,22 +322,44 @@ _SCALE_PARAMS = ("x_scale_k", "w_scale_n", "w_scale_k", "x_scale_transposed")
 
 @functools.lru_cache(maxsize=1024)
 def _constexprs(
-    name: str, n: int, k: int, b: int, *scale_args, fuse_quant_out: bool = False
+    name: str,
+    n: int,
+    k: int,
+    b: int,
+    *scale_args,
+    fuse_quant_out: bool = False,
+    num_xcds: int = 8,
+    cu_num: int,
 ) -> tuple:
     """A kernel's Constexpr arguments in parameter order, the key of its
     compiled launcher together with the kernarg-preload flag (``_launch``).
-    ``scale_args`` are the _SCALE_PARAMS values."""
+    ``scale_args`` are the _SCALE_PARAMS values. A persistent config launches
+    one workgroup per CU: ``cu_num``, the launch device's (an AOT build's
+    target), is an argument so that it is part of the cache key."""
+    cfg = _require_config(name)
     bound = inspect.signature(launch_bmm_a8w8_mxscale.func).bind(
         *(None,) * _RUNTIME_PARAMS,
         n,
         k,
         b,
-        **_require_config(name),
+        **cfg,
         **dict(zip(_SCALE_PARAMS, scale_args)),
         fuse_quant_out=fuse_quant_out,
+        num_xcds=num_xcds,
+        persist_wgs=cu_num if cfg["persist"] else 0,
     )
     bound.apply_defaults()
     return bound.args[_RUNTIME_PARAMS:]
+
+
+def _order_xcds(cfg, device: torch.device | None = None) -> int:
+    """The XCD count a config's xcd_order tile run is built for; every other
+    config (split-K included) keeps 8. ``device`` is the launch's; None (a
+    compile-only build, which has none) reads the current device, which the AOT
+    dry run sets to the target."""
+    if not cfg["xcd_order"] or cfg["splits"] > 1:
+        return 8
+    return get_num_xcds(device_index=None if device is None else device.index)
 
 
 @aot_factory("bmm_a8w8_mxscale_gfx950")
@@ -417,7 +439,16 @@ def compile_bmm_a8w8_mxfp8_gfx950(
     the name without ``_pst``, a separate entry. Call it under
     ``aiter.aot.flydsl.common.compile_only_env``."""
     constexprs = _constexprs(
-        kernel_name, n, k, b, x_scale_k, w_scale_n, w_scale_k, x_scale_transposed
+        kernel_name,
+        n,
+        k,
+        b,
+        x_scale_k,
+        w_scale_n,
+        w_scale_k,
+        x_scale_transposed,
+        num_xcds=_order_xcds(_require_config(kernel_name)),
+        cu_num=chip_info.get_cu_num(),
     )
     placeholder = torch.empty(0, dtype=torch.uint8)
     _launch(
@@ -566,7 +597,16 @@ def run_bmm_a8w8_mxfp8_gfx950(
         tensors,
         m,
         fx.Stream(stream),
-        _constexprs(name, n, k, b, *scale_args, fuse_quant_out=fuse),
+        _constexprs(
+            name,
+            n,
+            k,
+            b,
+            *scale_args,
+            fuse_quant_out=fuse,
+            num_xcds=_order_xcds(cfg, XQ.device),
+            cu_num=chip_info.get_cu_num(),
+        ),
         preload,
     )
     return Out
@@ -574,14 +614,13 @@ def run_bmm_a8w8_mxfp8_gfx950(
 
 def _persist_tiles(cfg, b: int, m: int, n: int) -> int:
     """Tiles per workgroup of cfg's persistent launch at this shape, or 0 where
-    its grid is not whole: batch 1 and PERSIST_WGS (= cu_num) workgroups of
-    the same number of tiles each."""
-    from aiter.jit.utils.chip_info import get_cu_num
-
+    its grid is not whole: batch 1 and one workgroup per CU, each with the same
+    number of tiles."""
     tiles = ceildiv(m, cfg["tile_m"]) * (n // cfg["tile_n"]) * b
-    if b != 1 or get_cu_num() != PERSIST_WGS or tiles % PERSIST_WGS:
+    cus = chip_info.get_cu_num()
+    if b != 1 or tiles % cus:
         return 0
-    return tiles // PERSIST_WGS
+    return tiles // cus
 
 
 def _persist_fallback(name: str, b: int, m: int, n: int, fuse: bool) -> str:
