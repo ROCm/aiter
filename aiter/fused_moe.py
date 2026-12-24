@@ -115,6 +115,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_per_slot,
     _flydsl_v2_stage2_wrapper,
     _get_flydsl_moe_kernels,
@@ -1565,6 +1566,14 @@ def _fused_moe_impl(
         raise NotImplementedError(
             "post-GEMM2 RMSNorm is currently drafted only for the gfx1250 "
             "grouped FlyDSL MoE path"
+        )
+    from aiter.ops.flydsl.iod_locality import is_placed
+
+    if is_placed(w1) or is_placed(w2):
+        raise ValueError(
+            "MoE weights placed by moe_shuffle_weight_scale are readable only by "
+            "the gfx1250 grouped MoE path, which this call does not take; load "
+            "them with AITER_IOD_PLACE=0 to keep the shuffled layout"
         )
     if herd_topk and get_gfx() == "gfx1250":
         raise ValueError(
@@ -6657,7 +6666,15 @@ def fused_moe_2stages(
     if (
         uses_flydsl_v2_stage2
         and not doweight_stage1
-        and (_flydsl_stage2_fp8_enabled() or _mxfp4_intermediate_enabled())
+        and (
+            _flydsl_v2_stage2_fp8_route_out(
+                parse_flydsl_v2_gemm2_kernel(
+                    stage2_keywords.get("kernelName")
+                    or stage2_keywords.get("kernelName2", "")
+                )
+            )
+            or _mxfp4_intermediate_enabled()
+        )
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         extra_stage2_args["topk_weights"] = topk_weights
