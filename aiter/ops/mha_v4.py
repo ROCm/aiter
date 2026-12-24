@@ -419,6 +419,32 @@ _MHA_V4_DENSE_SLICE_MERGE_KEYS_PER_ROW = 0.015
 _MHA_V4_DENSE_SLICE_FP8_KEY_TIME = 1.5
 
 
+class _CausalModel(NamedTuple):
+    load: float
+    round_load: float
+    round_keys: float
+    merge_keys: float
+    merge_keys_per_row: float
+    eight_bit_q_key_time: float
+
+
+# The constants above are MI355X's. On gfx942 the same model was refit on MI325X (graph replay,
+# hd128 BF16, BF16/FP8, FP8 and INT8/FP8, 173 shapes and causal blocks of 4 to 2048 work-groups):
+# its rounds and merge cost no keys beyond the merge's rows, and an 8-bit Q walks a key as fast
+# as BF16's. Other architectures take MI355X's.
+_MHA_V4_CAUSAL_MODELS = {
+    "gfx950": _CausalModel(
+        _MHA_V4_CAUSAL_LOAD,
+        _MHA_V4_CAUSAL_ROUND_LOAD,
+        _MHA_V4_CAUSAL_ROUND_KEYS,
+        _MHA_V4_CAUSAL_MERGE_KEYS,
+        _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW,
+        _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME,
+    ),
+    "gfx942": _CausalModel(1.15, 1.15, 0.0, 0.0, 0.015, 1.0),
+}
+
+
 def native_fp8_format() -> AttentionFormat:
     """Return the FP8 E4M3 encoding native to the active GPU architecture."""
     return (
@@ -2582,6 +2608,7 @@ def _causal_kv_splits(
     causal_block: int,
     cus: int,
     key_time: float,
+    model: _CausalModel,
 ) -> int:
     """The slice count with the least modelled time for a causal BSHD launch on `cus` CUs.
 
@@ -2604,7 +2631,7 @@ def _causal_kv_splits(
     if not ends:
         return 1
     heads = batch * query_heads
-    shared = _MHA_V4_CAUSAL_LOAD * heads * sum(ends) / cus
+    shared = model.load * heads * sum(ends) / cus
     rows = heads * query_length
     most = min(
         _MHA_V4_MAX_CAUSAL_KV_SPLITS, key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS
@@ -2617,13 +2644,13 @@ def _causal_kv_splits(
         for k in range(1, rounds):
             cost = max(
                 cost,
-                _MHA_V4_CAUSAL_ROUND_LOAD * (k + 1) * ends[k * cus // per_tile] / n,
+                model.round_load * (k + 1) * ends[k * cus // per_tile] / n,
             )
         if n > 1:
             cost += (
-                _MHA_V4_CAUSAL_ROUND_KEYS * (rounds - 1)
-                + _MHA_V4_CAUSAL_MERGE_KEYS
-                + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
+                model.round_keys * (rounds - 1)
+                + model.merge_keys
+                + model.merge_keys_per_row * rows * n
             ) / key_time
         if n == 1 or cost < best_cost:
             best, best_cost = n, cost
@@ -2705,13 +2732,21 @@ def mha_v4_kv_splits(
                 if cost < best_cost:
                     best, best_cost = n, cost
             return best
+        model = _MHA_V4_CAUSAL_MODELS.get(get_gfx(), _MHA_V4_CAUSAL_MODELS["gfx950"])
         key_time = 1.0
         if q_format in _MHA_V4_CAUSAL_8BIT_Q_FORMATS:
-            key_time *= _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME
+            key_time *= model.eight_bit_q_key_time
         if head_dim == MHA_V4_HD256:
             key_time *= _MHA_V4_CAUSAL_HD256_KEY_TIME
         return _causal_kv_splits(
-            batch, query_length, query_heads, key_length, causal_block, cus, key_time
+            batch,
+            query_length,
+            query_heads,
+            key_length,
+            causal_block,
+            cus,
+            key_time,
+            model,
         )
     if 2 * work_groups > cus:
         most = min(
