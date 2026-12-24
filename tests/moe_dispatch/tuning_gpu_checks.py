@@ -3,10 +3,11 @@
 """GPU check of the tuner's measuring (aiter.moev2.tuning, step 5.2b), on this GPU's arch.
 
 For a sample of the dispatch keys each single-GPU path serves (the shipped tuned tables
-plus the snapshot grid), the tuner builds its inputs (`tuning.inputs.build`: the call
-must key on the problem), then measures the plan dispatch resolves (`tuning.task.run`
-in a `tuning.pool` worker): its output must pass the acceptance rule against the torch
-reference. A key whose format has no builder, a call keying elsewhere, or a failing
+plus the snapshot grid; fp8 activations with MXFP4 or MXFP8 weights on gfx950 with gate
+and up interleaved, as the tuner keys them), the tuner builds its inputs
+(`tuning.inputs.build`: the call must key on the problem), then measures the plan
+dispatch resolves (`tuning.task.run` in a `tuning.pool` worker): its output must pass
+the acceptance rule against the torch reference. A key whose format has no builder, a call keying elsewhere, or a failing
 shipped plan is a problem. Listed apart: keys with no v2 plan (declined), table rows at
 a token count no call looks up (not a dispatch bucket), and plans the shared dispatch
 code refuses at the key (NotImplementedError, as legacy raises it), and the shipped
@@ -34,8 +35,6 @@ _SKIPPED = ("declined: ", "unsupported: M=")
 _LEGACY_FAILS = (
     # The gfx950 1-stage ASM row, which the kernel table does not serve.
     ("a16w4 M=1 H=6144 I=768 E=129 k=5 swiglu", "RuntimeError: fmoe_g1u1 failed"),
-    # The MXMOE Swiglu row; the Opus and FlyDSL plans pass on these inputs.
-    ("a8w4 M=1 H=3072 I=3072 E=128 k=4 swiglu", "mismatch: "),
 )
 
 
@@ -54,6 +53,8 @@ def collect(arch, out):
 
     snapshot._setup(frozen=False)
     from aiter.moev2 import api
+    from aiter.moev2.segments.flydsl import _fp8_gate_up_unsupported
+    from aiter.ops.flydsl.moe_common import GateMode
     from moe_dispatch import arch_sim
     from moe_dispatch.coverage_checks import _ROW_SECTIONS
     from moe_dispatch.differential import captured_logs
@@ -66,6 +67,10 @@ def collect(arch, out):
             if key.variant != "base" or fhmoe is None:
                 continue
             kwargs = key.call_kwargs()
+            # As the tuner keys a table row (`convert.problem_of`).
+            a = key.args
+            if _fp8_gate_up_unsupported(gfx, a[8], a[6], a[7], kwargs["gate_mode"]):
+                kwargs["gate_mode"] = GateMode.INTERLEAVE
             problem = api.problem_from_key(key.args, kwargs, fhmoe=fhmoe)
             for path in ranked_paths():
                 if path.takes(problem):
