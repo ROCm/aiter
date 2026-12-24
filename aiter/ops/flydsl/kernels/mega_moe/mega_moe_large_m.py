@@ -105,7 +105,7 @@ from .scatter_epilog import (
 
 __all__ = ["LargeMRuntime"]
 from .quant import _get_launcher as _get_quant_launcher
-from .quant import pack_mx_fp8_group, per_1x32_mx_quant
+from .quant import pack_mx_fp4_group, pack_mx_fp8_group, per_1x32_mx_quant
 from .shared_expert import (
     dense_gate_up_ksplit,
     make_shared_gemm1,
@@ -1813,10 +1813,11 @@ def emit_presend_ordered(
 
 # fmt: off
 @flyc.jit
-def emit_quant_rows(*, num_waves, addr_bf16, addr_fp8, addr_scale, groups_per_row, max_rows, rows, worker, workers):
+def emit_quant_rows(*, num_waves, addr_bf16, addr_out, addr_scale, groups_per_row, max_rows, rows,
+    worker, workers, fp4):
 # fmt: on
-    """per_1x32_mx_quant's rows (FP8, one E8M0 scale per 32 values) by `workers` workgroups, a 32-value group a lane and
-    round. The stores go past L2: the readers run on other XCDs.
+    """Quantize one group of 32 BF16 values per lane per round, as in per_1x32_mx_quant.
+    Store one 16-byte vector for FP4 or two for FP8, plus one E8M0 scale. Readers can be on other XCDs.
     """
     threads = workers * num_waves * 64
     groups = rows * fx.Int32(groups_per_row)
@@ -1828,14 +1829,18 @@ def emit_quant_rows(*, num_waves, addr_bf16, addr_fp8, addr_scale, groups_per_ro
         group = first + fx.Int32(r * threads)
         raw.append((group, [buf_copy_load(source, group * fx.Int32(4) + fx.Int32(q), unit_elems=4)
             for q in range_constexpr(4)]))
-    out = ptr_buf_tensor(addr_fp8, fx.Int32, unit_elems=4)
+    out = ptr_buf_tensor(addr_out, fx.Int32, unit_elems=4)
     out_scale = ptr_buf_tensor(addr_scale, fx.Int8)
     for r in range_constexpr(rounds):
         group, parts = raw[r]
         if group < groups:
-            e8m0, halves = pack_mx_fp8_group(parts)
-            for h in range_constexpr(2):
-                buf_copy_store(out, group * fx.Int32(2) + fx.Int32(h), halves[h], unit_elems=4,
+            if const_expr(fp4):
+                e8m0, words = pack_mx_fp4_group(parts)
+                packed = [words]
+            else:
+                e8m0, packed = pack_mx_fp8_group(parts)
+            for h in range_constexpr(len(packed)):
+                buf_copy_store(out, group * fx.Int32(len(packed)) + fx.Int32(h), packed[h], unit_elems=4,
                     cache_modifier=_SC0_SC1_CACHE)
             buf_copy_store(out_scale, group, e8m0.to(fx.Int8), fx.Int8, cache_modifier=_SC0_SC1_CACHE)
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
@@ -3449,6 +3454,11 @@ def quant_flags_offset(num_valid_max):
     return (num_valid_max + 15) // 16 + 8 * 16
 
 
+def _decode_quantizes(decode: bool, a_dtype: str, *, shared_add: bool) -> bool:
+    """The decode kernel takes BF16 unless it can reuse the shared expert's MXFP8 input."""
+    return decode and (a_dtype == "fp4" or not shared_add)
+
+
 def large_m_kernel_specs(
     config, *, model_dim, inter_dim, topk, npes, mtpr, experts_per_rank, num_valid_max, post_norm=False,
     post_norm_zero_centered=False,
@@ -3890,11 +3900,10 @@ def compile_mega_moe_large_m(
     DISP_WAVE_TASKS = bool(_g2.get("disp_wave_tasks", 0))
     # disp_presend_order: (sender workgroups, rows at a time, expert classes).
     DISP_PRESEND_ORDER = tuple(_g2.get("disp_presend_order", ()))
-    # decode: the word its quantizing workgroups' flags start at. A launch that computes or adds the shared expert gets
-    # its rows quantized (DECODE_QUANT False): its workgroups that wait for the plan take shared units instead.
+    # The decode spec holds the word offset of the quantizing workgroups' flags.
     QUANT_FLAGS = int(_g2.get("decode", 0))
     DECODE = QUANT_FLAGS > 0
-    DECODE_QUANT = DECODE and not shared_add
+    DECODE_QUANT = _decode_quantizes(DECODE, a_dtype, shared_add=shared_add)
     if DECODE:
         assert not SH or (SH_FRONT + _DECODE_SENDERS < launch_grid_x - dispatch_blocks and not SH_PROD
             and not SH_SKEW and SH_COMB_TILE)
@@ -4543,6 +4552,22 @@ def compile_mega_moe_large_m(
         producer = (ticket > fx.Int32(0)) & (ticket <= fx.Int32(dispatch_blocks))
         producer_slot = ticket - fx.Int32(1)
 
+        if const_expr(DECODE_QUANT):
+            # Publish the routed rows before taking shared GEMM1 work so senders can start immediately.
+            # The group count uses the BF16 input width, not the packed FP4 row size.
+            quant_workers = launch_grid_x - _DECODE_SENDERS - 1 - dispatch_blocks
+            assert 0 < quant_workers <= _QUANT_FLAGS
+            quant_flags = addr_mtile_ctr + fx.Int64(QUANT_FLAGS * 4)
+            quant_tok = load_at(AddrBuffer(addr_disp), fx.Int32(int(DispatchSlot.QUANT_ROWS)), fx.Int64, 1)
+            quant_worker = ticket - fx.Int32(dispatch_blocks + 1)
+            if (quant_worker >= fx.Int32(0)) & (quant_worker < fx.Int32(quant_workers)):
+                emit_quant_rows(num_waves=NUM_WAVES, addr_bf16=addr_in_tok, addr_out=quant_tok, addr_scale=addr_in_sc,
+                    groups_per_row=model_dim // 32, max_rows=fz_mtpr, rows=i32_cur_tok, worker=quant_worker,
+                    workers=quant_workers, fp4=a_fp4)
+                if tid == fx.Int32(0):
+                    comm_ops.store_i32_global_system_monotonic(
+                        quant_flags + fx.Int64(quant_worker) * fx.Int64(4), gate_epoch)
+
         if const_expr(SH):
             sh_x, sh_xs, sh_gu, sh_gus, sh_dn, sh_dns, sh_sync, sh_act, sh_act_scale = (
                 fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[:9])
@@ -4676,22 +4701,6 @@ def compile_mega_moe_large_m(
                 # The first consumers, which only wait for the launch gate here.
                 if (ticket > fx.Int32(dispatch_blocks)) & (ticket <= fx.Int32(dispatch_blocks + SH_FRONT)):
                     _sh_claims(SH_FRONT_UNITS, False, (gate_addr, gate_epoch) if SH_FRONT_GATE else None)
-
-        if const_expr(DECODE_QUANT):
-            # addr_in_tok holds the BF16 rows; the workgroups between the producers and the row senders, idle until
-            # the plan, quantize them into the runtime's buffers. A flag a workgroup, holding this launch's epoch.
-            quant_workers = launch_grid_x - _DECODE_SENDERS - 1 - dispatch_blocks
-            assert 0 < quant_workers <= _QUANT_FLAGS
-            quant_flags = addr_mtile_ctr + fx.Int64(QUANT_FLAGS * 4)
-            quant_tok = load_at(AddrBuffer(addr_disp), fx.Int32(int(DispatchSlot.QUANT_ROWS)), fx.Int64, 1)
-            quant_worker = ticket - fx.Int32(dispatch_blocks + 1)
-            if (quant_worker >= fx.Int32(0)) & (quant_worker < fx.Int32(quant_workers)):
-                emit_quant_rows(num_waves=NUM_WAVES, addr_bf16=addr_in_tok, addr_fp8=quant_tok, addr_scale=addr_in_sc,
-                    groups_per_row=fz_nbytes // 32, max_rows=fz_mtpr, rows=i32_cur_tok, worker=quant_worker,
-                    workers=quant_workers)
-                if tid == fx.Int32(0):
-                    comm_ops.store_i32_global_system_monotonic(
-                        quant_flags + fx.Int64(quant_worker) * fx.Int64(4), gate_epoch)
 
         def _wait_quant():
             if tid < fx.Int32(quant_workers):
@@ -7318,13 +7327,15 @@ class LargeMRuntime:
         cur_tok = int(x.shape[0])
         if cur_tok > self.mtpr:
             raise ValueError(f"run_tokens={cur_tok} > max_tok_per_rank={self.mtpr}")
-        x_dtypes = (torch.float4_e2m1fn_x2, torch.uint8) if self._a_dtype == "fp4" else (torch.float8_e4m3fn,)
-        if config.gemm1_knobs.decode and comb_out is None:
-            x_dtypes = (torch.bfloat16,)
+        if _decode_quantizes(config.gemm1_knobs.decode, self._a_dtype, shared_add=comb_out is not None):
+            x_dtypes, x_cols = (torch.bfloat16,), self.model_dim
+        else:
+            x_dtypes = (torch.float4_e2m1fn_x2, torch.uint8) if self._a_dtype == "fp4" else (torch.float8_e4m3fn,)
+            x_cols = self._a_row_bytes
         if x.dtype not in x_dtypes or not x.is_contiguous():
             raise ValueError(f"x must be contiguous {' or '.join(str(t) for t in x_dtypes)}")
-        if tuple(x.shape) != (cur_tok, self._a_row_bytes):
-            raise ValueError(f"x must have shape ({cur_tok}, {self._a_row_bytes})")
+        if tuple(x.shape) != (cur_tok, x_cols):
+            raise ValueError(f"x must have shape ({cur_tok}, {x_cols})")
         if wts.dtype != torch.float32 or not wts.is_contiguous():
             raise ValueError("wts must be contiguous float32")
         if tuple(wts.shape) != (cur_tok, self.topk):
@@ -7632,13 +7643,15 @@ class LargeMRuntime:
             )
         for config in self._bucket_configs:
             decode = config.gemm1_knobs.decode
-            self._run_fused(x_bf16 if decode else x_q, wts, scales, topk_ids, stream, config, preload=True)
+            x_in = x_bf16 if decode else x_q
+            self._run_fused(x_in, wts, scales, topk_ids, stream, config, preload=True)
             if shared:
                 # The shared_in calls' kernel (shared_add), and with shared_fused its variants of each K split.
-                self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
+                x_sh = x_bf16 if _decode_quantizes(decode, self._a_dtype, shared_add=True) else x_q
+                self._run_fused(x_sh, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.gemm1_knobs.shared_fused:
                     for sh_split in shared_ksplits(self.model_dim, LARGE_SHARED_KSPLITS):
-                        self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True,
+                        self._run_fused(x_sh, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
     def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None,
@@ -7652,7 +7665,7 @@ class LargeMRuntime:
         (_shared_fused_split, _shared_kernel_rows), the dense launches ahead of it on the launch stream the
         others, and its combine adds the routed sum (the normalized one under ``post_norm``). With an FP8 route
         the kernel reads ``shared_in``'s MXFP8 rows of x (the same bits as its own quant) instead of quantizing x
-        again. A rank without rows has none to add."""
+        again; an FP4 route quantizes x. A rank without rows has none to add."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
@@ -7661,30 +7674,23 @@ class LargeMRuntime:
             if violation is not None:
                 raise ValueError(f"shared_in: {violation}")
             self.prepare_shared_in()
-        if shared_in is not None and run_tokens:
-            with torch.cuda.stream(torch_stream(stream)):
-                if self._a_dtype == "fp8":
-                    x_q = shared_in.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
-                    scales = shared_in.x_scale.view(torch.uint8).view(run_tokens, self._g1_scale_dim)
-                else:
-                    x_q = self._quant_x[:run_tokens]
-                    scales = self._quant_scale[:run_tokens]
-                    per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
-            return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-                shared=shared_in, post_norm=post_norm)
-        # The quant kernel runs on the launch stream, ahead of the persistent kernel
-        # that reads its output, into the runtime's own buffers (no allocation).
-        x_q = self._quant_x[:run_tokens]
-        scales = self._quant_scale[:run_tokens]
-        if self.launch_config(max_tokens).gemm1_knobs.decode:
-            # The kernel quantizes, into the same buffers.
-            return self._run_joint(x_bf16, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-                post_norm=post_norm)
-        if run_tokens:
-            with torch.cuda.stream(torch_stream(stream)):
-                per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
-        return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-            post_norm=post_norm)
+        # Empty ranks still join the routed launch, without a shared expert or a zero-grid quant launch.
+        shared = shared_in if run_tokens else None
+        if shared is not None and self._a_dtype == "fp8":
+            x = shared.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
+            scales = shared.x_scale.view(torch.uint8).view(run_tokens, self._g1_scale_dim)
+        else:
+            # Both quantizers write to the same runtime buffers. Only the standalone one needs a launch here.
+            scales = self._quant_scale[:run_tokens]
+            if self.launch_config(max_tokens).gemm1_knobs.decode:
+                x = x_bf16
+            else:
+                x = self._quant_x[:run_tokens]
+                if run_tokens:
+                    with torch.cuda.stream(torch_stream(stream)):
+                        per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x, scales))
+        return self._run_joint(x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
+            shared=shared, post_norm=post_norm)
 
     def _shared_fused_split(self, config, tokens: int) -> int:
         """The GEMM1 K split (LARGE_SHARED_KSPLITS, dense_gate_up_ksplit) with which ``config``'s kernel computes the

@@ -471,7 +471,7 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 409 with A4W4."""
+    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 256 with A4W4."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
@@ -479,33 +479,44 @@ def test_small_route_max_tokens():
 
     assert SMALL_M_ROUTE_MAX_TOKENS == {
         (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+        (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
         (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
     }
     assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
-    def plan(mtpr, epr=48, quant="a8w4"):
-        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr, quant=quant))
+    def plan(mtpr, epr, quant, topk=6):
+        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr, quant=quant, topk=topk))
 
-    for epr in (48, 49, 50, 52):
-        for quant, last_small in (("a8w4", 383), ("a4w4", 408)):
+    for epr in (48, 49, 50, 52, 56):
+        for quant, last_small, capacity in (("a8w4", 383, 512), ("a4w4", 255, 256)):
             flash = plan(1024, epr, quant)
-            assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
-            assert flash.route_for(last_small) == (ROUTE_SMALL_M, 512)
-            for rows in (last_small + 1, 512, 630, 648, 720):
+            assert flash.route_for(last_small) == (ROUTE_SMALL_M, capacity)
+            if quant == "a8w4":
+                assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
+            for rows in (last_small + 1, 408, 512, 630, 648, 720):
                 assert flash.route_for(rows) == (ROUTE_LARGE_M, 1024)
-    # Other capacities, other layouts and an instance without the large-input kernel keep 512.
-    assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
-    assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
+            assert plan(4096, epr, quant).route_for(512) == (ROUTE_SMALL_M, 512)
+            assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
+        # Same dimensions but no tuned decode kernel: keep the previous cutoff.
+        for topk in (4, 8):
+            other = plan(1024, epr, "a4w4", topk)
+            assert other.route_for(408) == (ROUTE_SMALL_M, 512)
+            assert other.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
 
 
+# Gemm1Knobs of the decode schedule at their defaults.
+_NO_DECODE = {"decode": False, "decode_shared": (), "skew_den": 0}
+
+
 @pytest.mark.parametrize("epr", (48, 50))
-def test_v41_ep8_decode_schedule(epr):
-    """The decode schedule is A8W4's at capacity 1024 alone; the sort and GEMM2 block layouts stay the others'."""
+@pytest.mark.parametrize("quant", FUSED_QUANTS)
+def test_v41_ep8_decode_schedule(epr, quant):
+    """Only capacity 1024 uses the decode schedule. Sort and GEMM2 block sizes stay unchanged."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
 
     shape = {**V41_FLASH_EP8_SHAPE, "experts_per_rank": epr}
-    for quant, capacity in (("a8w4", 1024), ("a4w4", 1024), ("a8w4", 2048)):
+    for capacity in (1024, 2048):
         config = select_fused_config(720, capacity, quant=quant, **shape)
         spec = dict(
             large_m_kernel_specs(
@@ -519,7 +530,10 @@ def test_v41_ep8_decode_schedule(epr):
                 num_valid_max=8 * capacity * 6 + epr * 128,
             )[0]
         )
-        assert ("decode" in spec) == (quant == "a8w4" and capacity == 1024)
+        decode = capacity == 1024
+        assert ("decode" in spec) == decode
+        assert bool(config.gemm1_knobs.decode_shared) == decode
+        assert config.gemm1_knobs.skew_den == (16 if decode else 0)
         assert (spec["SBM"], spec["BM"]) == (128, 64)
 
 
@@ -615,13 +629,6 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         epi_lean=config.gemm1_knobs.epi_lean,
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
-                        decode=free,
-                        skew_den=16 if free else a4w4.gemm1_knobs.skew_den,
-                        decode_shared=(
-                            (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0)
-                            if free
-                            else ()
-                        ),
                         shared_fused=(
                             128,
                             128,
@@ -656,6 +663,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     small,
                     gemm1_knobs=replace(
                         small.gemm1_knobs,
+                        **_NO_DECODE,
                         free_launch=False,
                         early_counts=False,
                         fast_gate=False,
@@ -717,6 +725,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     config,
                     gemm1_knobs=replace(
                         config.gemm1_knobs,
+                        **_NO_DECODE,
                         fast_gate=False,
                         free_launch=False,
                         early_counts=False,
@@ -2289,7 +2298,7 @@ _DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "2954446fc96c0733332020bca2985bec111f014732c750aaa39fa1407cdb6a5c",
-    "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
+    "v41_flash_ep8": "532e139450a9f0325035776aa515f5a2786b0f6cd5367a57578561ba5ae92d26",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
@@ -2397,10 +2406,8 @@ def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
             )
 
 
-def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
-    """Setting the two hand-over knobs of the A4W4 MTPR-1024 configs back to the previous literals (early_p 3,
-    early_p_base 16) reproduces the previous v41_flash_ep8 A4W4 digest: nothing else in the table changed.
-    """
+def test_v41ep8_a4w4_large_1024_only_decode_and_hand_over_changed():
+    """Undoing the decode schedule and GEMM2 hand-over must reproduce the original A4W4 table."""
     shape = _ROUTED_LAYOUTS["v41_flash_ep8"]
     table = {}
     for mtpr in (256, 512):
@@ -2412,8 +2419,10 @@ def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
             if mtpr == 1024:
+                assert config.gemm1_knobs.decode
                 config = replace(
                     config,
+                    gemm1_knobs=replace(config.gemm1_knobs, **_NO_DECODE),
                     gemm2_knobs=replace(config.gemm2_knobs, early_p=3, early_p_base=16),
                 )
             table[(mtpr, bucket)] = _knob_table(config)

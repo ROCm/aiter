@@ -555,7 +555,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 
     runners = expert_of_flat, do_scheduled_tile, do_short_tile, do_fold_tile
     if const_expr(tile16):
-        assert fold_rows == 16 and short_rows == 32 and a_dtype == "fp8"
+        assert fold_rows == 16 and short_rows == 32
         return (*runners, short_runner(16, epi_t))
     return runners
 
