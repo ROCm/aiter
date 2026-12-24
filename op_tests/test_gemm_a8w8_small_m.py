@@ -112,5 +112,17 @@ def test_fp16_output_uses_the_tuned_kernel(monkeypatch):
         aiter.gemm_a8w8_blockscale(*args, torch.float16)
 
 
+@needs_kernel
+def test_deterministic_calls_stay_on_ck(monkeypatch):
+    def ck(*args, **kwargs):
+        raise LookupError
+
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", ck)
+    args = fp8((2, 8192)), fp8((4096, 8192)), scale(2, 64), scale(32, 64)
+    assert aiter.gemm_a8w8_blockscale(*args).dtype == BF16
+    with pytest.raises(LookupError):
+        aiter.gemm_a8w8_blockscale(*args, deterministic=True)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
