@@ -91,7 +91,7 @@ def allocate_output(
 
 
 # TODO Refactor config logic and use JSON files
-def get_kernel_config_triton(m, n, k, routing_data):
+def get_kernel_config_triton(m, n, k, routing_data, alloc_n=None, alloc_k=None):
     block_m = routing_data.block_m
     group_m = 4
     num_xcds = get_num_xcds()
@@ -102,8 +102,11 @@ def get_kernel_config_triton(m, n, k, routing_data):
     # Entries carry no BLOCK_SIZE_M: block_m is the dispatch key, not a
     # tunable, because routing fixes it for the layer.
     arch = get_arch()
-    key = f"bm{block_m}_n{n}_k{k}"
-    tuned = get_moe_dispatch("A16W4", arch, "triton").get(key)
+    # Unpadded widths fall back to the row of the allocated shape.
+    table = get_moe_dispatch("A16W4", arch, "triton")
+    tuned = table.get(f"bm{block_m}_n{n}_k{k}") or table.get(
+        f"bm{block_m}_n{alloc_n or n}_k{alloc_k or k}"
+    )
     if tuned is not None:
         config = {
             "block_m": block_m,
@@ -167,6 +170,20 @@ def get_kernel_config_triton(m, n, k, routing_data):
         "kpack": 2 if arch == "gfx942" and block_m <= 32 else 1,
     }
     return ret
+
+
+def _gfx942_dequant(config, k, w):
+    """Whether the Triton kernel converts MXFP4 in registers (GFX942_DEQUANT)."""
+    return (
+        get_arch() == "gfx942"
+        and config["block_m"] == 16
+        and config["kpack"] == 2
+        and config["num_stages"] == 1
+        and config["block_n"] // config["num_warps"] >= config["matrix_instr_nonkdim"]
+        and k % 32 == 0
+        and w.stride(0) % 4 == 0
+        and w.stride(2) % 4 == 0
+    )
 
 
 def get_kernel_config_gluon_gfx950_pipelined(m, n, k, routing_data):
@@ -462,7 +479,9 @@ def moe_gemm_a16w4(
                     config = get_kernel_config_gluon_gfx950(M, N, K, routing_data)
 
     else:
-        config = get_kernel_config_triton(M, N, K, routing_data)
+        config = get_kernel_config_triton(
+            M, N, K, routing_data, w.shape[-1], 2 * w.shape[-2]
+        )
 
     if backend == "gluon":
         w_scales_kernel = w_scales.transpose(1, 2)
@@ -746,6 +765,7 @@ def moe_gemm_a16w4(
             num_warps=config["num_warps"],
             num_stages=config["num_stages"],
             UPCAST_INDICES=should_upcast_indices(x, w, y),
+            GFX942_DEQUANT=_gfx942_dequant(config, K, w),
             waves_per_eu=config["waves_per_eu"],
             matrix_instr_nonkdim=config["matrix_instr_nonkdim"],
             kpack=config["kpack"],
