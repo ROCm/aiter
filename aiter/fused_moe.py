@@ -1092,8 +1092,8 @@ def _can_use_fp8_blockscale_m1_direct(
     D, I_, K = _FP8_BS_M1_MODEL_DIM, _FP8_BS_M1_INTER_DIM, _FP8_BS_M1_TOPK
     E = w1.shape[0]
     return (
-        get_gfx_runtime() == "gfx942"
-        and quant_type == QuantType.per_1x128
+        quant_type == QuantType.per_1x128
+        and get_gfx_runtime() == "gfx942"
         and activation == ActivationType.Silu
         and dtype == dtypes.bf16
         and hidden_states.dtype == dtypes.bf16
@@ -1114,6 +1114,7 @@ def _can_use_fp8_blockscale_m1_direct(
             t.is_contiguous()
             for t in (hidden_states, topk_ids, topk_weight, w1, w2, w1_scale, w2_scale)
         )
+        and all(t.data_ptr() % 16 == 0 for t in (hidden_states, w1, w2))
         and _fp8_blockscale_m1_shuffle_ok(w1)
         and _fp8_blockscale_m1_shuffle_ok(w2)
         and a1_scale is None

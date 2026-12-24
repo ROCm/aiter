@@ -80,6 +80,7 @@ def fmoe_fp8_bs_m1(
     dev = x.device.index
     part = part_ws.data_ptr()
     part_n = r1["topk"] * 16 * r1["split_k"] * 32
+    experts = w1.shape[0] << 8  # above the flags: an id outside [0, E) adds nothing
     a1 = _Stage1Args(
         x.data_ptr(),
         topk_ids.data_ptr(),
@@ -92,7 +93,7 @@ def fmoe_fp8_bs_m1(
         part + 4 * part_n if dbg_flags & 8 else None,
         r1["topk"],
         r1["split_k"],
-        dbg_flags & (2 | 8),
+        dbg_flags & (2 | 8) | experts,
     )
     a2 = _Stage2Args(
         act_ws.data_ptr(),
@@ -104,7 +105,7 @@ def fmoe_fp8_bs_m1(
         None,
         part if dbg_flags & 16 else None,
         r2["topk"],
-        dbg_flags & (4 | 16),
+        dbg_flags & (4 | 16) | experts,
     )
     with device_guard(dev):
         s = current_raw_stream(dev)
