@@ -654,9 +654,10 @@ def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
 
 # attn_sink is [H]; a [1, H] view of it must give the same result. The view is
 # the first row of a buffer whose other rows are NaN, so a read at its row
-# stride turns heads 1 to H-1 NaN. H=32 at T = CUs is a call that bh32bn64
-# serves with an [H] sink.
+# stride gives heads 1 to H-1 NaN sinks. H=32 at T = CUs is a call that
+# bh32bn64 serves with an [H] sink.
 def test_pa_prefill_sparse_gfx950_sink_row_view():
+    _gfx950_only()
     _check_gfx950_single_source(get_num_sms(), 32, True, 512**-0.5, sink_row=True)
 
 

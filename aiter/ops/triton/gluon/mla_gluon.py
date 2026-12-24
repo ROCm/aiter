@@ -1005,9 +1005,10 @@ def _mla_gluon_single_pass_groups(
     when another regime serves it. This is the only place that selects it;
     _mla_gluon_launch calls it for prefill calls (has_pe=False) only.
 
-    bh32bn64 serves a prefill call with a 3-D bf16 q_nope and o, a bf16
-    [N, 512] kv_c with N > 0, unit inner strides, no lse, no kv_split_info,
-    kv_scale 1 and sm_scale >= 0, with no sink or a 1-D one:
+    bh32bn64 serves a prefill call with at least one query row, a 3-D bf16
+    q_nope (no MTP), a bf16 o, a bf16 [N, 512] kv_c with N > 0, unit inner
+    strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1 and
+    sm_scale >= 0, with no sink or a 1-D one:
     - nhead 32, when the query rows are at least the CUs, so that one program
       per row fills the GPU (on one MI350X, bh16bn64 was faster at 129 and
       192 rows);
@@ -1104,14 +1105,13 @@ def mla_gluon(
     and attn_sink, q_pe / k_pe are unused placeholders.
 
     bh32bn64 (prefill, has_pe=False): one program computes a query row for 32
-        heads over all its keys, with no KV split. It serves bf16 calls without
-        return_lse, with kv_c [N, 512] (N > 0), unit inner strides, kv_scale
-        1.0 and sm_scale >= 0: nhead 32 when the query rows are at least the
-        CUs, and nhead 64 where bh64 cannot run (query rows not a multiple of
-        64, or min_kv_seq_len not above its bound). It takes a 1-D attn_sink
-        and reads it with its stride; a sink of another shape leaves the call
-        to the other regimes. A query row with no keys gets zeros. Slots must
-        be valid: a negative slot reads row 0 of kv_c, not memory before it.
+        heads over all its keys, with no KV split. It serves the calls that
+        _mla_gluon_single_pass_groups selects (its docstring lists the
+        conditions): nhead 32 when the query rows are at least the CUs, and
+        nhead 64 where bh64 cannot run. It reads a 1-D attn_sink with its
+        stride; a sink of another shape leaves the call to the other regimes.
+        A query row with no keys gets zeros. Slots must be valid: a negative
+        slot reads row 0 of kv_c, not memory before it.
 
     kv_split_info (bh16 decode, has_pe=True): the split rebalance partition that
         mla_gluon_split_metadata returns for this seq_info. A long sequence then

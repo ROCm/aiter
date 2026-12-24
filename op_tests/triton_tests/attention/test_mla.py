@@ -1497,8 +1497,9 @@ def test_mla_gluon_prefill_attn_sink(num_queries, with_sink):
 
 
 # The bh32bn64 regime: 32 heads with at least as many queries as CUs, and 64
-# heads where bh64 cannot run (a query count that is not a multiple of 64, or a
-# min_kv_seq_len below its bound). Queries of 0 to 640 keys.
+# heads where bh64 cannot run (a query count that is not a multiple of 64 or
+# not a multiple of the XCD count, or a min_kv_seq_len not above its bound).
+# Queries of 0 to 640 keys.
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("nhead, num_queries", [(32, 300), (64, 300), (64, 256)])
 def test_mla_gluon_prefill_single_pass(nhead, num_queries, with_sink):

@@ -173,7 +173,8 @@ The wrapper dispatches by `(nhead, kv_c.dtype)` to one of three compile-time reg
 - **`bh16bn128`** (`nhead &le; 16`, `batch_size == 1`, fp8 KV): BLOCK_H=16, BLOCK_N=128, 2-D grid `(1, NUM_KV_SPLITS)` with token-bound `NUM_KV_SPLITS = max(1, min(256, min_kv_seq_len))` — 256 for the normal long-context path, reduced only for small kv (`min_kv_seq_len < 256`) so every split stays non-empty. Optional `kv_scale` dequant. Stage-2 reduce runs whenever `NUM_KV_SPLITS > 1` (skipped via the fast path only at `min_kv_seq_len == 1`). Supports the general case `num_iter &isin; {1, 2, ...}` (no `gl.assume(num_iter >= 3)`). `NHEAD < BLOCK_H` masks OOB heads on Q load and O store (wasted MFMA lanes are free; this regime is memory-bound).
 - **`bh16bn64`** (`nhead &le; 16`, bf16 KV): BLOCK_H=16, BLOCK_N=64, 2-D grid `(batch_size, NUM_KV_SPLITS)` with block-bound `NUM_KV_SPLITS = max(1, min(256 // batch_size, cdiv(min_kv_seq_len, BLOCK_N)))` — fills ~256 WGs but never splits a sequence into more than its 64-token block count, so small kv is supported and it collapses to 1 (one WG per batch over the whole sequence) when `min_kv_seq_len <= 64`. Use when KV is kept in bf16 (no fp8 quant). Same `NHEAD < BLOCK_H` masking. Full decode (stage-1, plus stage-2 reduce into `o` when `NUM_KV_SPLITS > 1`).
 - **`bh32bn64`** (prefill only, `has_pe=False`): bf16 Q and KV, BLOCK_H=32, BLOCK_N=64. One program computes one query row for 32 heads over all its keys: no KV split and no reduce. Each 64-key tile is copied from the pool straight into LDS and feeds the QK and PV MFMAs. `_mla_gluon_single_pass_groups` selects it for the calls below; other calls take the regimes above, unchanged. A call needs all of:
-  - no `return_lse`, `kv_c` `[N, 512]` (N > 0), unit inner strides, `kv_scale=1.0` and `sm_scale >= 0`;
+  - a 3-D bf16 `q_nope` (no MTP), a bf16 `o`, a bf16 `kv_c` `[N, 512]` (N > 0), unit inner strides of `q_nope` and `kv_c`, at least one query row;
+  - no `return_lse` and no `kv_split_info`, `kv_scale=1.0` and `sm_scale >= 0`;
   - no `attn_sink`, or a 1-D one, which it reads with its stride;
   - `nhead == 32` and at least as many query rows as CUs, so that one program per row fills the GPU (on one MI350X, `bh16bn64` was faster at 129 and 192 rows); or `nhead == 64` (two programs per row) where `bh64` cannot run.
 
@@ -191,7 +192,7 @@ Modified from [FlashMLA](https://github.com/deepseek-ai/FlashMLA/blob/main/bench
 | Q dtype | bf16 | bf16 or fp8 (decode) | bf16 | bf16 |
 | KV dtype | bf16 | fp8 | bf16 | bf16, `[N, 512]` |
 | Output | bf16 | bf16 | bf16 | bf16 |
-| batch_size | 64, 128, or 256 | 1 | &ge; 1 | &ge; CUs (nhead 32); any that `bh64` cannot run (nhead 64) |
+| batch_size | 64, 128, or 256 | 1 | &ge; 1 | &ge; CUs (nhead 32); &ge; 1 that `bh64` cannot run (nhead 64); see the `bh32bn64` bullet above |
 | nhead | 64 or 128 | &le; 16 (tested: 4, 8, 16) | &le; 16 (tested: 4, 8, 16) | 32 or 64 |
 | Page size | 1 | 1 | 1 | 1 |
 | BLOCK_H | 64 | 16 | 16 | 32 |
