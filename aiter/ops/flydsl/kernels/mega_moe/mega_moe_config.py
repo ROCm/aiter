@@ -202,6 +202,11 @@ SMALL_M_ROUTE_MAX_TOKENS: dict = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
     (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+    **{
+        (K3_EP8_LAYOUT, capacity, quant): 384
+        for capacity in (1024, 2048, 4096, 8192, 16384, 32768)
+        for quant in ("a4w4", "a8w4")
+    },
 }
 # At 256 rows large_m beats small_m@256. Above 256 the small runtime
 # changes to small_m@512. On gfx950 decode replay large_m wins again

@@ -479,8 +479,10 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: first large-input call at 384 rows with A8W4, 256 with A4W4."""
+    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 256 with A4W4. EP8
+    Kimi-K3: from 385 rows at every capacity that has it."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        K3_EP8_LAYOUT,
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
     )
@@ -489,6 +491,11 @@ def test_small_route_max_tokens():
         (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
         (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
         (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+        **{
+            (K3_EP8_LAYOUT, mtpr, quant): 384
+            for mtpr in LARGE_M_MTPRS
+            for quant in ("a4w4", "a8w4")
+        },
     }
     assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
@@ -511,6 +518,15 @@ def test_small_route_max_tokens():
             assert other.route_for(408) == (ROUTE_SMALL_M, 512)
             assert other.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
+    for quant in ("a4w4", "a8w4"):
+        for mtpr in LARGE_M_MTPRS:
+            k3 = _plan(mtpr, dict(KIMI_K3, quant=quant))
+            assert k3.route_for(384) == (ROUTE_SMALL_M, 512)
+            assert k3.route_for(385) == (ROUTE_LARGE_M, mtpr)
+        assert _plan(512, dict(KIMI_K3, quant=quant)).route_for(512) == (
+            ROUTE_SMALL_M,
+            512,
+        )
 
 
 @pytest.mark.parametrize("epr,last", [(48, 304), (49, 384)])

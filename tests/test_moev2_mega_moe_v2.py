@@ -893,7 +893,7 @@ K3_TEMPLATE = {
 
 @pytest.mark.parametrize("mtpr", [8192, 16384, 32768])
 def test_template_k3_routes_are_fused(device, mtpr):
-    """On EP8 Kimi-K3 each bucket's plan names the small-input route up to 512 tokens,
+    """On EP8 Kimi-K3 each bucket's plan names the small-input route up to 384 tokens,
     above it the large-input route at the instance capacity."""
     template = path.MegaMoEV2Template(
         _meta_weights(112, model=3584, inter=3072),
@@ -904,7 +904,7 @@ def test_template_k3_routes_are_fused(device, mtpr):
     assert plan.large_m
     plans = {b: template.resolve(b, False) for b in eng.buckets(mtpr)}
     for b, route in _plan_routes(plans, plan, mtpr).items():
-        if b <= 512:
+        if b <= 384:
             assert route == f"small_m:{256 if b <= 256 else 512}", b
         else:
             assert route == f"large_m:{mtpr}", b
