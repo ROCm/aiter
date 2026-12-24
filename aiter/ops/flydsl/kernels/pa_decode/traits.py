@@ -1532,6 +1532,8 @@ class Gfx1250Traits:
     wide_bf16_page128: bool = False
     # Grids beyond four CTAs per CU keep 64-token FP8 page16 steps.
     narrow_fp8_page16: bool = False
+    # Grids within four CTAs per CU stage two FP8 page64 pages per step.
+    wide_fp8_page64: bool = False
     # Sequences sharing one cluster of cluster_merge * cluster_seqs CTAs.
     cluster_seqs: int = 1
     # Grids within one CTA per CU, where copy latency rather than bandwidth
@@ -1642,6 +1644,31 @@ class Gfx1250Traits:
         )
 
     @property
+    def page64_pair(self):
+        # One D128 per-tensor FP8 query tile over page64 caches stages two
+        # pages per 128-token softmax step: wave w copies the 32 tokens of
+        # page w // 2 it scores, and the step computes as one page128 step.
+        # Grids within four CTAs per CU double-buffer the pairs.
+        return (
+            self.packed_lds
+            and self.trans_v
+            and self.block_size == 64
+            and self.head_dim == 128
+            and self.m_tiles == 1
+            and self.sliding_window == 0
+            and not self.per_token_kv
+        )
+
+    @property
+    def page64_split(self):
+        # Page pairs beyond four CTAs per CU keep one pair buffer, the LDS of
+        # double-buffered one-page steps, so as many CTAs stay resident. A
+        # wave scores only its own K slice: the next step's K overwrites it
+        # after QK, and the next V overwrites V once every wave holds its V
+        # operands, so both copies still overlap compute.
+        return self.page64_pair and not self.wide_fp8_page64
+
+    @property
     def bf16_page128_pair(self):
         # One D128 BF16 query tile over page128 caches on a one-CTA-per-CU
         # grid stages two pages per softmax step.
@@ -1715,6 +1742,7 @@ class Gfx1250Traits:
             128
             if self.bf16_page128_packed
             or self.page16_wide
+            or self.page64_pair
             or (
                 self.bf16_page16_packed
                 and self.wide_bf16_page16
@@ -1899,7 +1927,8 @@ class Gfx1250Traits:
             # staging just like the 128-token asynchronous page path.
             # Unwindowed per-tensor page64 steps stage the next page into the
             # other buffer before QK/softmax/PV instead of after them;
-            # per-token steps keep one buffer (their scale loads stay exposed).
+            # per-token steps keep one buffer (their scale loads stay exposed)
+            # and page pairs on larger grids split one buffer between K and V.
             return (
                 2
                 if self.async_page
@@ -1909,6 +1938,7 @@ class Gfx1250Traits:
                     self.block_size == 64
                     and self.sliding_window == 0
                     and not self.per_token_kv
+                    and not self.page64_split
                 )
                 else 1
             )

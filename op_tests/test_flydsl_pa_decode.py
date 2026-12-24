@@ -1612,6 +1612,30 @@ _FP8_CASES = _COMMON_CASES + [
         },
     ),
     ("mtp8-g8-page128", {"query_length": 8, "block_size": 128, "max_partitions": 7}),
+    # gfx1250 D128 page64 single tiles stage two pages per 128-token step,
+    # 32 tokens a wave: lengths end inside
+    # either page and inside each wave's slice, and partitions start steps
+    # mid-sequence.
+    (
+        "page64-pair-tails",
+        {
+            "block_size": 64,
+            "lengths": (1, 31, 63, 64, 65, 97, 127, 129, 255, 257, 1000, 4097),
+            "max_partitions": 3,
+        },
+    ),
+    # A 4096-CTA grid stages page pairs through one buffer split between K
+    # and V.
+    (
+        "page64-wide-grid",
+        {
+            "kv_heads": 8,
+            "block_size": 64,
+            "lengths": (1, 63, 64, 65, 127, 129, 1000, 4097) * 2,
+            "max_partitions": 32,
+            "budget": 4096,
+        },
+    ),
 ]
 _BF16_CASES = _COMMON_CASES + [
     *_NONCAUSAL_CASES,

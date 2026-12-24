@@ -2865,8 +2865,14 @@ class Gfx1250Pipeline:
         for token_i, state in range(begin, end, t.TOKENS, init=initial):
             token_base = fx.Int32(token_i)
             buffer = ((token_base - begin) // t.TOKENS) % t.buffers
-            self._wait_stage(token_base, begin, end)
-            gpu.barrier()
+            if const_expr(t.page64_split):
+                # Each wave scores only its own K slice: wait for it alone.
+                # The next step's page lookup overlaps QK.
+                tdm_ops.tensor_wait(1)
+                piece = self.mem.page64_pair_slice(token_base + t.TOKENS, False)
+            else:
+                self._wait_stage(token_base, begin, end)
+                gpu.barrier()
             kv_off = t.q_bytes + buffer * t.kv_stride
             if const_expr(t.buffers == 2):  # noqa: SIM102
                 # The prologue staged the second step.
@@ -3070,6 +3076,16 @@ class Gfx1250Pipeline:
                     vscales = fx.Vector.from_elements(values, dtype=fx.Float32)
                 local_max = scores.reduce(ReductionOp.MAX)
                 local_max = fx.maxnumf(local_max, local_max.shuffle_xor(16, t.WAVE))
+                if const_expr(t.page64_split):
+                    # This step's V lands before the maximum barrier publishes
+                    # it. The K slice reads retired into the QK WMMAs, so the
+                    # next step's K copy overlaps softmax and PV.
+                    tdm_ops.tensor_wait(0)
+                    if token_base + t.TOKENS < end:
+                        fx.rocdl.s_wait_dscnt(0)
+                        self.mem.stage_page64_next_k(
+                            piece[0], piece[1], piece[2], token_base + t.TOKENS
+                        )
                 if ctx.half == 0:
                     self.mem.store(
                         t.stats_offset + (ctx.lane16 * t.NWARP + ctx.warp) * 4,
@@ -3205,7 +3221,16 @@ class Gfx1250Pipeline:
                         ]
                         for vh in range_constexpr(vh_count)
                     ]
+                if const_expr(t.page64_split):
+                    # Every wave's V operand reads retire before this barrier;
+                    # the next step's V copy then overlaps PV and the next QK.
+                    fx.rocdl.s_wait_dscnt(0)
                 gpu.barrier()
+                if const_expr(t.page64_split):  # noqa: SIM102
+                    if token_base + t.TOKENS < end:
+                        self.mem.stage_page64_next_v(
+                            piece[0], piece[1], piece[2], token_base + t.TOKENS
+                        )
                 sums = self.mem.load(
                     t.stats_offset + 256 + ctx.lane16 * t.NWARP * 4, fx.Float32, t.NWARP
                 )
@@ -3278,9 +3303,11 @@ class Gfx1250Pipeline:
                 # barrier, which every wave reaches after these reads. The next
                 # iteration's barrier likewise retires them before a double
                 # buffer is reused; single-buffer staging still needs one here.
-                if const_expr(t.buffers == 1 and m + 1 == t.m_tiles):
+                if const_expr(
+                    t.buffers == 1 and m + 1 == t.m_tiles and not t.page64_split
+                ):
                     gpu.barrier()
-            if const_expr(t.buffers == 1):  # noqa: SIM102
+            if const_expr(t.buffers == 1 and not t.page64_split):  # noqa: SIM102
                 if token_base + t.TOKENS < end:
                     self.mem.stage_kv(token_base + t.TOKENS, fx.Int32(0))
             if const_expr(t.packed_lds):

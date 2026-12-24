@@ -1073,6 +1073,12 @@ def gfx1250_tile_traits(
         grid_ctas > 4 * num_compute_units
         and compute_dtype == "fp8"
         and block_size == 16,
+        # Double-buffered page64 pairs take twice the LDS of one-page steps, as
+        # wide page16 stages do: grids beyond four CTAs per CU stage pairs
+        # through one buffer split between K and V.
+        wide_fp8_page64=grid_ctas <= 4 * num_compute_units
+        and compute_dtype == "fp8"
+        and block_size == 64,
         cluster_seqs=cluster_seqs if cluster_merge else 1,
         # The NVFP4 wave tile has one staging policy; MXFP4 tiles stage no
         # page16 copies: one kernel serves every grid.
