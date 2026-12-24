@@ -196,10 +196,13 @@ GFX950_CUS = 256
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer rows a rank
+# (layout, instance capacity, quant) whose large-input kernel is faster than the small-input one from fewer rows a rank
 # than the layout's small_m_max_mtpr: the small-input route's last max_tokens there (measured on gfx950). Elsewhere
 # the small-input route takes every call its runtimes can.
-SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+SMALL_M_ROUTE_MAX_TOKENS: dict = {
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+    (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
 # 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens), and a capacity it reaches builds no
@@ -537,9 +540,24 @@ class Gemm1Knobs:
     # complete while the later rows are in flight; the other consumers go to the plan wait. (): every consumer
     # sends its rows in token order. Rank-local.
     presend_order: tuple = ()
+    # Large-input kernel of EP8 V4.1-Flash A8W4 at capacity 1024: its decode schedule.
+    # - The workgroups that wait for the plan quantize the BF16 rows (the bits of per_1x32_mx_quant; a shared_in call
+    #   brings its rows quantized, and they take the shared expert's GEMM1 units: decode_shared), and the last 64
+    #   send them from the epoch gate, eight a destination in (lowest expert, token) order; a wave an expert publishes
+    #   the route headers in the same order. The m-tiles GEMM1 claims first are complete after their own rows.
+    # - A tile's first W1 goes out before the wait for its rows. The hot 128-row bodies of both GEMMs issue half of the
+    #   next activation copy after the first row group's MFMAs, and stage finished row groups under the last K-step's.
+    # - A 128-row GEMM2 unit starts after GEMM1's first n-tile; each K-step waits for the n-tile that wrote its columns.
+    # - Isolated tiles of at most 16 rows run 16-row bodies; GEMM2's last grid of units has one common claim head.
+    decode: bool = False
+    # shared_fused with decode (shared_fused itself serves the launches without it).
+    decode_shared: tuple = ()
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
+    # With skew_gate: the plan's own threshold for the skewed GEMM1 schedule, in tokens a rank; the senders keep
+    # big_tokens (0: big_tokens for both).
+    plan_tokens: int = 0
     # With skew_gate, in the kernels that compute the shared expert: a launch of order_tokens_sh to order_tokens_max
     # tokens also takes the ordered senders (and what follows their choice: shared_fused_skew); the plan's schedule
     # keeps big_tokens alone (0: off).
@@ -557,7 +575,7 @@ class Gemm1Knobs:
     # Bit 1: SiLU as v_exp_f32 + v_rcp_f32 (no IEEE divide, no exp2 range fix).
     # Bit 2: the accumulator staging pass ahead of it takes its lane offsets from the tile as well (64 LDS address
     # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
-    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
+    # Bit 3: bit 2 in the kernels without the in-kernel shared expert, and with decode in every kernel.
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
     epi_lean: int = 0
     xcd_n: bool = False
@@ -1066,11 +1084,11 @@ def small_m_cu_supported(num_cu: int) -> bool:
     return num_cu == GFX950_CUS
 
 
-def small_m_route_max_tokens(mtpr: int, layout: tuple) -> int:
+def small_m_route_max_tokens(mtpr: int, layout: tuple, quant: str) -> int:
     """Largest max_tokens an instance gives the small-input route (the layout's small_m_max_mtpr unless
     SMALL_M_ROUTE_MAX_TOKENS lists it); more rows launch the large-input kernel."""
     return SMALL_M_ROUTE_MAX_TOKENS.get(
-        (fused_base_layout(*layout), mtpr), small_m_max_mtpr(*layout)
+        (fused_base_layout(*layout), mtpr, quant), small_m_max_mtpr(*layout)
     )
 
 
@@ -1175,7 +1193,7 @@ def instance_bundle_plan(
             model_dim=model_dim,
             inter_dim=inter_dim,
         ),
-        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout),
+        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant),
     )
 
 
@@ -1581,7 +1599,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     DeepSeek-R1 / V3 (top-8) with 32; EP8 Kimi-K3 (112 experts per rank, hidden 3584, top-16) builds on it too
     (_tune_kimi_k3_ep8_large).
 
-    K2.6, R1 / V3 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
+    K2.6 A8W4, R1 / V3 and V4-Pro run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
     plus 32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
     ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
     GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
@@ -1699,7 +1717,7 @@ _EP8_SMALL_HOT = {
     "gemm1_knobs": {"en_order": 7, "n_major": 2},
     "gemm2_knobs": {"comb_fp8_flat": True, "wide_fp8": True},
 }
-# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro A8W4 (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
+# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
 # tune (whose BF16 head rows change the outputs of zipf and hot-expert routes from 64 tokens: fewer FP8 rounding
 # steps): bucket -> group -> field -> value. en_order 7 from 16 tokens (an expert's m-tiles read
 # each weight tile together); GEMM2 work stealing (g2_steal) at 1, 4, 32 and 512 tokens, so an XCD with more GEMM2
@@ -2161,6 +2179,15 @@ def _tune_v41_flash_ep8_a8w4_large(
             epi_lean=27,
             claim_under=2,
             presend_order=(senders, 1, 8) if senders else (),
+            decode=mtpr == 1024,
+            # The 95 workgroups that wait for the plan compute the shared GEMM1; the GEMM2 units follow the routed
+            # GEMM2, one a workgroup between the routed GEMMs where the routing looks even.
+            decode_shared=(
+                (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0) if mtpr == 1024 else ()
+            ),
+            # Experts placed by load (EPLB) leave no rank an expert of 1/8 of its m-tiles, but full m-tiles all the same:
+            # from 1/16 a rank takes the skewed schedule, whose GEMM2 runs them as 128-row units.
+            skew_den=16 if mtpr == 1024 else config.gemm1_knobs.skew_den,
             # The workgroups that stay in GEMM1 take a unit between their routed GEMM1 and GEMM2 only on a rank
             # whose plan kept the base schedule.
             shared_fused=(
@@ -2269,7 +2296,7 @@ def _tune_a4w4_small(
         return _tune_v41_flash_ep4_a4w4_small(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_small(config, bucket)
-    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
+    if layout == K26_EP8_LAYOUT:
         return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
@@ -2279,7 +2306,7 @@ def _tune_a4w4_small(
 
 
 def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 small-input kernel of EP8 DeepSeek-V4-Pro, measured on gfx950 (8 ranks, MTPR 512, routes suite)."""
+    """A4W4 small-input kernel of EP8 Kimi-K2.6 (formerly EP8 DeepSeek-V4-Pro's too)."""
     # The EP8 V4.1-Flash tune (same rank / expert geometry) with its launch protocol.
     config = _tune_v41_flash_ep8_small(config, bucket)
     if bucket == 1:
@@ -2302,7 +2329,7 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
-    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
+    if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
         # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
@@ -2317,7 +2344,7 @@ def _tune_a4w4_large(
 
 
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A8W4 large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
+    """EP8 DeepSeek-V4-Pro large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
     return replace(
         config,
         gemm1_knobs=replace(
@@ -2343,8 +2370,8 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
-    takes _tune_ep8_h7168_large."""
+    """The large-input tune EP8 Kimi-K2.6 A4W4, EP4 / EP2 DeepSeek-V4-Pro, MiniMax-M3.1 and Muse Spark build on. EP8
+    V4-Pro takes _tune_ep8_h7168_large."""
     # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
     # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
@@ -2384,21 +2411,35 @@ def _tune_v4_pro_narrow_large(
 
 
 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; above these capacities the routes of these layouts
-# give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark,
-# and the top-7 ones of EP8 V4-Pro with its shared expert fused (on V4-Pro's top-6 tune, which fits).
+# give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark.
 _SKIP_PAD_MAX_MTPR = {
     K26_EP8_LAYOUT: 16384,
     MUSE_SPARK_EP8_LAYOUT: 16384,
-    V4_PRO_SHARED_FUSED_LAYOUT: 16384,
 }
 
 
-def _fit_skip_pad(config: MegaMoEConfig, layouts, mtpr: int) -> MegaMoEConfig:
-    """``config`` without skip_pad above the _SKIP_PAD_MAX_MTPR capacity of any of ``layouts`` (its tune's layout
-    and its fused layout)."""
-    if all(mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr) for layout in layouts):
+def _fit_skip_pad(
+    config: MegaMoEConfig, layout: tuple[int, int, int, int], mtpr: int
+) -> MegaMoEConfig:
+    """``config`` without skip_pad above the _SKIP_PAD_MAX_MTPR capacity of ``layout`` (its tune's layout)."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
         return config
     return replace(config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False))
+
+
+def _with_v4_pro_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A4W4 large-input knobs on top of its A8W4 tune (outputs unchanged bit for bit). The FP4
+    GEMM1 is shorter than the FP8 one: the plan takes the skewed schedule from fewer tokens, the senders order their
+    rows from more, and the early GEMM2 CTAs leave GEMM1 sooner."""
+    return replace(
+        config,
+        gemm1_knobs=replace(config.gemm1_knobs, plan_tokens=1024, big_tokens=6144),
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            epi_vec=True,
+            early_p=3 if bucket >= 2048 else config.gemm2_knobs.early_p,
+        ),
+    )
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2910,16 +2951,17 @@ def _layout_fused_config(
                     config, gemm2_knobs=replace(config.gemm2_knobs, early_p=8)
                 )
             return config
-        if quant == "a4w4":
+        # EP8 DeepSeek-V4-Pro A4W4 builds on the A8W4 tune below, whose schedule spreads hot experts.
+        if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
             return _fit_skip_pad(
-                _tune_a4w4_large(config, layout, bucket, mtpr),
-                (layout, fused_layout),
-                mtpr,
+                _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
             )
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
+                if quant == "a4w4":
+                    config = _with_v4_pro_a4w4_large(config, bucket)
             return config
         if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
             return _tune_v4_pro_narrow_large(config, layout, bucket)
@@ -2950,7 +2992,7 @@ def _layout_fused_config(
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
         elif quant == "a8w4":
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
-    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+    elif layout == V4_PRO_EP8_LAYOUT:
         config = _with_bucket_knobs(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
@@ -3030,7 +3072,7 @@ def large_m_cu_fit(
     config: MegaMoEConfig, *, num_cu: int, world_size: int, inter_dim: int, mtpr: int
 ) -> MegaMoEConfig:
     """Large-input ``config`` of capacity ``mtpr``, whose counts of workgroups are of a GFX950_CUS grid, on a gfx950
-    partition of ``num_cu`` CUs: every such count scaled to the partition's grid, every order and protocol knob kept.
+    partition of ``num_cu`` CUs: every such count scaled to the partition's grid, every order and protocol knob kept but the whole-GPU decode schedule.
     The producers stay a multiple of world_size, and past 32 where the config's are (the planned payload, early
     counts and exact chunks need more); the ordered and presend senders, the shared expert's claimers and its skewed
     launch's counts scale, the claimers that stop before the senders on GFX950_CUS CUs still do, and an SH_MID 4
@@ -3097,6 +3139,7 @@ def large_m_cu_fit(
         gemm1=replace(g1, num_dispatch_cu=producers),
         gemm1_knobs=replace(
             k1,
+            decode=False,
             ordered_senders=ordered_senders,
             presend_order=presend_order,
             shared_fused=shared,

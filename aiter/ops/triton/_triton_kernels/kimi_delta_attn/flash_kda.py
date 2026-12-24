@@ -974,6 +974,12 @@ def _published_gluon_schedule(name: str) -> triton.Config | None:
     return None if cfg is _UNPUBLISHED else cfg
 
 
+def _packed_gluon_schedule(kernel: str) -> triton.Config | None:
+    if _IS_GFX1250_FAMILY and kernel == "k2_c_gluon":
+        return _published_gluon_schedule(f"{kernel}_packed")
+    return None
+
+
 @functools.cache
 def _k2_gluon_schedule(
     W: int, num_segs: int, H: int, kernel: str = "k2_ab_fused_gluon", wide: bool = False
@@ -991,7 +997,7 @@ def _k2_gluon_schedule(
             and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
         )
 
-    packed = _published_gluon_schedule(f"{kernel}_packed")
+    packed = _packed_gluon_schedule(kernel)
     if packed is not None and fills(packed):
         return packed
     cfg = chunk_delta_attn_tuned_config(
@@ -1079,7 +1085,7 @@ def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True)
     if override:
         val = int(override)
         return n_chunks_max if val <= 0 else val
-    wide = _published_gluon_schedule("k2_c_gluon_packed") if nchs is not None else None
+    wide = _packed_gluon_schedule("k2_c_gluon") if nchs is not None else None
     blocks = n_seqs * H * max(1, V // (wide.kwargs["BW"] if wide else 32))
     cus = get_num_sms()
     # There has to be idle capacity to absorb the extra passes, unless the longest
@@ -1997,11 +2003,11 @@ def flash_kda_fwd(
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
-        # The Gluon scan takes bf16 b and fp8 A.
+        # The gfx950 Gluon pass A stores A_seg - I, and its scan adds the I back
+        # in fp32: on heads that barely decay A_seg stays near I.
         b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
-        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
-        A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
+        A_seg = scratch("A_seg", (num_segs, H, K, K), torch.bfloat16)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
             seg_ids = _scanned_segs(seg_lens, dev, scope)
             sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
@@ -2146,7 +2152,9 @@ def flash_kda_fwd(
                     tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
                 n_fl = rmax * (num_segs + N) * H * (V // bv) * sched.num_warps
                 sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32, scope)
-                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.bfloat16)
+                # fp32: pass C rebuilds a call's final state from it, so bf16 would
+                # round the state once per call of a chunked prefill.
+                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.float32)
                 arch_args["scf"] = {
                     "tab": tab,
                     "RMAX": rmax,
