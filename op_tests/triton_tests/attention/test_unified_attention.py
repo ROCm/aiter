@@ -1253,6 +1253,7 @@ def test_triton_unified_attn(
             softcap=soft_cap,
             use_qq_bias=False,
             use_alibi_slopes=False,
+            sliding_window=0,
             head_size=head_size,
             head_size_v=head_size,
             shuffled_kv_cache=shuffled_kv_cache,
@@ -4632,3 +4633,269 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+def _random_tree(num_nodes, gen):
+    parent = [-1]
+    for i in range(1, num_nodes):
+        p = int(torch.randint(0, i, (1,), generator=gen))
+        parent.append(p)
+    mask = torch.zeros(num_nodes, num_nodes, dtype=torch.bool)
+    for q in range(num_nodes):
+        k = q
+        while k != -1:
+            mask[q, k] = True
+            k = parent[k]
+    return mask
+
+
+def _tree_case(
+    ctxs, D, num_heads, block_size, kv_dtype, use_sinks, seed=0, head_size=64
+):
+    gen = torch.Generator().manual_seed(seed)
+    torch.manual_seed(seed)
+    bs = len(ctxs)
+    hq, hkv = num_heads
+    seq_lens = [c + D for c in ctxs]
+    max_blocks = max((s + block_size - 1) // block_size for s in seq_lens)
+    num_blocks = max_blocks * bs
+    q = torch.randn(bs * D, hq, head_size, device="cuda").to(torch.bfloat16)
+    k_orig = torch.randn(num_blocks, block_size, hkv, head_size, device="cuda")
+    v_orig = torch.randn_like(k_orig)
+    k_cache = k_orig.to(kv_dtype)
+    v_cache = v_orig.to(kv_dtype)
+    k_descale = v_descale = None
+    if kv_dtype != torch.bfloat16:
+        k_descale = torch.tensor([0.7], device="cuda")
+        v_descale = torch.tensor([0.9], device="cuda")
+    perm = torch.randperm(num_blocks, generator=gen).to(torch.int32).cuda()
+    block_table = perm.view(bs, max_blocks).contiguous()
+    mask = torch.stack([_random_tree(D, gen) for _ in range(bs)]).cuda()
+    sinks = torch.randn(hq, device="cuda") if use_sinks else None
+    return {
+        "q": q,
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "block_table": block_table,
+        "mask": mask,
+        "sinks": sinks,
+        "ctxs": ctxs,
+        "D": D,
+        "seq_lens": torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+        "cu_seqlens_q": torch.arange(
+            0, (bs + 1) * D, D, dtype=torch.int32, device="cuda"
+        ),
+        "scale": head_size**-0.5,
+    }
+
+
+def _tree_reference(c):
+    q = c["q"].float()
+    k_cache = c["k_cache"].float()
+    v_cache = c["v_cache"].float()
+    if c["k_descale"] is not None:
+        k_cache = k_cache * c["k_descale"]
+        v_cache = v_cache * c["v_descale"]
+    D = c["D"]
+    hq = q.shape[1]
+    hkv = k_cache.shape[2]
+    block_size = k_cache.shape[1]
+    outs = []
+    for b, ctx in enumerate(c["ctxs"]):
+        n = ctx + D
+        nblk = (n + block_size - 1) // block_size
+        idx = c["block_table"][b, :nblk].long()
+        k = k_cache[idx].reshape(-1, hkv, k_cache.shape[-1])[:n]
+        v = v_cache[idx].reshape(-1, hkv, v_cache.shape[-1])[:n]
+        k = k.repeat_interleave(hq // hkv, dim=1)
+        v = v.repeat_interleave(hq // hkv, dim=1)
+        qb = q[b * D : (b + 1) * D] * c["scale"]
+        attn = torch.einsum("qhd,khd->hqk", qb, k)
+        allowed = torch.ones(D, n, dtype=torch.bool, device="cuda")
+        allowed[:, ctx:] = c["mask"][b]
+        attn = attn.masked_fill(~allowed[None], float("-inf"))
+        if c["sinks"] is not None:
+            s = c["sinks"][:, None, None].expand(-1, D, 1)
+            attn = torch.cat((attn, s), dim=-1)
+        p = torch.softmax(attn, dim=-1)
+        if c["sinks"] is not None:
+            p = p[..., :-1]
+        outs.append(torch.einsum("hqk,khd->qhd", p, v))
+    return torch.cat(outs, dim=0)
+
+
+def _tree_bias(c):
+    return torch.where(c["mask"], 0.0, float("-inf")).float()
+
+
+def _run_tree(c, bias="tree", backend="triton"):
+    out = torch.empty_like(c["q"])
+    unified_attention(
+        q=c["q"],
+        k=c["k_cache"],
+        v=c["v_cache"],
+        out=out,
+        cu_seqlens_q=c["cu_seqlens_q"],
+        max_seqlen_q=c["D"],
+        seqused_k=c["seq_lens"],
+        max_seqlen_k=int(c["seq_lens"].max()),
+        softmax_scale=c["scale"],
+        causal=True,
+        window_size=(-1, -1),
+        block_table=c["block_table"],
+        softcap=0,
+        q_descale=None,
+        k_descale=c["k_descale"],
+        v_descale=c["v_descale"],
+        qq_bias=_tree_bias(c) if isinstance(bias, str) else bias,
+        sinks=c["sinks"],
+        backend=backend,
+    )
+    return out
+
+
+def _tree_tolerance(kv_dtype):
+    return (1.5e-1, 1.5e-1) if kv_dtype != torch.bfloat16 else (2e-2, 2e-2)
+
+
+def _check_tree(c, kv_dtype, **kwargs):
+    atol, rtol = _tree_tolerance(kv_dtype)
+    out = _run_tree(c, **kwargs)
+    torch.testing.assert_close(out.float(), _tree_reference(c), atol=atol, rtol=rtol)
+
+
+_NOT_GFX12 = pytest.mark.skipif(
+    IS_DEVICE_ARCH_GFX12, reason="tree bias is a triton-path feature"
+)
+_TREE_CASES = pytest.mark.parametrize(
+    "D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype",
+    [
+        (7, (8, 1), 1, False, torch.bfloat16, torch.float32),
+        (16, (64, 8), 16, True, e4m3_dtype, torch.bfloat16),
+    ],
+)
+
+
+@_NOT_GFX12
+@_TREE_CASES
+@torch.inference_mode()
+def test_tree_bias_short_context(
+    D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype
+):
+    # max_seqlen_k <= 512 takes the 2D kernel; empty and one-token contexts, odd
+    # draft lengths, page size 1 and sinks reach its row and tile edges
+    c = _tree_case(
+        [0, 1, 61, 300], D, num_heads, block_size, kv_dtype, use_sinks, seed=D
+    )
+    _check_tree(c, kv_dtype, bias=_tree_bias(c).to(bias_dtype))
+
+
+@_NOT_GFX12
+@_TREE_CASES
+@torch.inference_mode()
+def test_tree_bias_long_context(
+    D, num_heads, block_size, use_sinks, kv_dtype, bias_dtype
+):
+    # a long context over few programs takes the split-KV 3D kernel with its
+    # reduce; the 4100-token context spans several segments and the unmasked
+    # context loop, the 1-token one a split with no keys
+    c = _tree_case(
+        [1, 600, 4100], D, num_heads, block_size, kv_dtype, use_sinks, seed=D
+    )
+    _check_tree(c, kv_dtype, bias=_tree_bias(c).to(bias_dtype))
+
+
+@_NOT_GFX12
+@pytest.mark.parametrize(
+    "head_size, kv_dtype, num_seqs",
+    [
+        (128, torch.bfloat16, 4),
+        (256, torch.bfloat16, 4),
+        (128, torch.bfloat16, 256),
+        (256, e4m3_dtype, 256),
+    ],
+)
+@torch.inference_mode()
+def test_tree_bias_wide_head_batch_sizes(head_size, kv_dtype, num_seqs):
+    # wide heads with a long context: few sequences stay on the split 3D kernel,
+    # many fill the 2D grid and run the tree-verify 2D tiles with BLOCK_M 64
+    ctxs = [600 + 7 * i for i in range(num_seqs)]
+    c = _tree_case(ctxs, 3, (24, 4), 16, kv_dtype, False, seed=3, head_size=head_size)
+    _check_tree(c, kv_dtype)
+
+
+@_NOT_GFX12
+@torch.inference_mode()
+def test_tree_bias_single_query():
+    # decode (one query per sequence) with a [seq, 1, 1] bias: the q=1 route
+    c = _tree_case(
+        [300, 700, 2000], 1, (24, 4), 16, torch.bfloat16, False, seed=1, head_size=256
+    )
+    _check_tree(c, torch.bfloat16)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="gfx950 gluon kernel")
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@torch.inference_mode()
+def test_tree_bias_gluon(head_size):
+    # one head size per gluon kv_split entry of the tree-verify route
+    c = _tree_case(
+        [0, 1, 63, 64, 127, 4100],
+        16,
+        (64, 8),
+        16,
+        torch.bfloat16,
+        head_size == 64,
+        seed=16,
+        head_size=head_size,
+    )
+    _check_tree(c, torch.bfloat16, backend="gluon")
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="gfx950 gluon kernel")
+@torch.inference_mode()
+def test_tree_bias_gluon_one_kv_head_page_1():
+    # one KV head with 8 query heads per KV head, page size 1, odd draft length
+    c = _tree_case(
+        [3, 700, 4097], 7, (8, 1), 1, torch.bfloat16, False, seed=7, head_size=128
+    )
+    _check_tree(c, torch.bfloat16, backend="gluon")
+
+
+def _run_tree_bias_guard():
+    from op_tests.test_batch_prefill import make_guarded_int32_tensor
+
+    c = _tree_case([40, 300, 70], 7, (8, 1), 16, torch.bfloat16, False)
+    bits = _tree_bias(c).view(torch.int32)
+    guarded = make_guarded_int32_tensor(
+        bits.reshape(-1), device=torch.cuda.current_device()
+    )
+    bias = guarded.view(torch.float32).view(c["mask"].shape)
+    out = _run_tree(c, bias=bias)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out.float(), _tree_reference(c), atol=2e-2, rtol=2e-2)
+
+
+def _run_tree_bias_guard_child():
+    aiter_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    child = (
+        "import sys, torch\n"
+        f"sys.path.insert(0, {aiter_root!r})\n"
+        "from op_tests.triton_tests.attention.test_unified_attention import "
+        "_run_tree_bias_guard as run\n"
+        "with torch.inference_mode():\n"
+        "    run()\n"
+    )
+    return run_in_subprocess(child, timeout=600)
+
+
+@_NOT_GFX12
+def test_padded_query_rows_do_not_read_past_the_bias():
+    result = _run_tree_bias_guard_child()
+    assert_no_gpu_memory_fault(
+        result, "unified attention read past the end of the qq_bias"
+    )
