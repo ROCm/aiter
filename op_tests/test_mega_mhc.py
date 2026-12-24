@@ -56,14 +56,17 @@ DECODE_TOKEN_COUNTS = (
     128,
     192,
     256,
+    384,
     512,
+    640,
     768,
     1024,
     1152,
     1280,
     2048,
 )
-PREFILL_TOKEN_COUNTS = (4096, 4097, 4160, 4224, 6000, 8192, 8200, 8320, 9000, 16384)
+# 16128 also covers the measured complete BF16 PS production replacement.
+PREFILL_TOKEN_COUNTS = (4096, 4097, 4160, 4224, 6000, 8192, 8200, 8320, 9000, 16128, 16384)
 TOKEN_COUNTS = DECODE_TOKEN_COUNTS + PREFILL_TOKEN_COUNTS
 HIDDEN_SIZES = (5120, 7168)
 # H=5120 post + pre calls of 9..128 tokens take the small_m launch on gfx950.

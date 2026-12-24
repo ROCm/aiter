@@ -187,6 +187,27 @@ _ASM_SPLITS = 16
 _ASM_CUS = 256
 
 
+# Complete BF16/post R12 scopes: all 119 measured modes are within 3%.
+# This round uses the requested 15% -> 3% -> 0% coverage policy.
+_FLYDSL_BF16_POST_PS_TOKENS = frozenset({
+    640, 768, 896, 1024, 1408, 1536, 1792, 1920,
+    2048, 2176, 2304, 2560, 2688, 2816, 2944, 3072,
+    3200, 3456, 3584, 3712, 3840, 3968, 4096, 4224,
+    4352, 4480, 4608, 4736, 4864, 4992, 5120, 5248,
+    5376, 5504, 5632, 5760, 5888, 6016, 6144, 6272,
+    6400, 6528, 6656, 6784, 6912, 7040, 7296, 7424,
+    7552, 7680, 7808, 7936, 8064, 8192, 8320, 8448,
+    8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472,
+    9600, 9728, 9856, 9984, 10112, 10240, 10368, 10496,
+    10624, 10752, 11008, 11136, 11264, 11392, 11520, 11648,
+    11776, 11904, 12032, 12160, 12288, 12416, 12544, 12800,
+    12928, 13056, 13184, 13312, 13440, 13568, 13696, 13824,
+    13952, 14080, 14208, 14336, 14464, 14592, 14720, 14848,
+    14976, 15104, 15232, 15360, 15488, 15616, 15744, 15872,
+    16000, 16128, 16256, 16384,
+})
+
+
 @cache
 def _device_cus(index):
     return torch.cuda.get_device_properties(index).multi_processor_count
@@ -1036,7 +1057,22 @@ def mega_mhc(
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
-            if use_full_main:
+            if (
+                use_full_main and has_post and not mxfp8
+                and scale_row_major is False and _ASM_CS == 2
+                and type(residual).__name__ != "FakeTensor"
+                and (
+                    (tile == 32 and t in (384, 512))
+                    or (tile == 64 and t in _FLYDSL_BF16_POST_PS_TOKENS)
+                )
+            ):
+                if tile == 32:
+                    from .flydsl.mhc_pre_ns32_bf16_post import main_asm_packed_launch
+                else:
+                    from .flydsl.mhc_pre_ps_bf16_post import main_asm_packed_launch
+
+                launch_asm = main_asm_packed_launch
+            elif use_full_main:
                 from .flydsl.mhc_full_main import main_asm_packed_launch
 
                 launch_asm = main_asm_packed_launch
