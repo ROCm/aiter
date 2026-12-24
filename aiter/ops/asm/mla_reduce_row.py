@@ -12,6 +12,7 @@ import torch
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     current_raw_stream,
+    device_guard,
     get_function,
     get_gfx_from_device,
     launch_co,
@@ -131,12 +132,13 @@ def try_mla_reduce_row(
     args.p_final_lse = 0 if final_lse is None else final_lse.data_ptr()
     args.num_partial_rows = num_partial_rows
     co_path = os.path.join(AITER_ASM_DIR, arch, _SUBDIR, cfg["co_name"])
-    launch_co(
-        get_function(co_path, cfg["knl_name"], dev),
-        (grid, 1, 1),
-        (_THREADS, 1, 1),
-        args,
-        stream=current_raw_stream(dev),
-        shared_mem=_SHARED_MEM,
-    )
+    with device_guard(dev):
+        launch_co(
+            get_function(co_path, cfg["knl_name"], dev),
+            (grid, 1, 1),
+            (_THREADS, 1, 1),
+            args,
+            stream=current_raw_stream(dev),
+            shared_mem=_SHARED_MEM,
+        )
     return True

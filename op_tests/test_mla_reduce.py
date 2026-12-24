@@ -36,6 +36,7 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -715,7 +716,7 @@ def main():
         if (
             out_dtype == dtypes.bf16
             and 512 in head_dims
-            and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942")
+            and get_gfx_runtime() == "gfx942"
         ):
             for case in ROW_CASES:
                 all_ok &= run_row_case(*case)
