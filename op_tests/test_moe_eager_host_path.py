@@ -34,7 +34,7 @@ import torch
 import aiter
 import aiter.fused_moe as fm
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import (
     calling_eager_bodies_directly,
     is_direct_call_event,
@@ -489,6 +489,63 @@ def test_nvfp4_fallback_sort_asks_the_workspace_size_once():
     assert len(calls) == 1, calls
 
 
+def test_one_token_fp8_block_scale_path():
+    """gfx942: one token of the DeepSeek-V3/R1 TP8 shape runs the two prebuilt
+    kernels, bit-stable, close to the default path and not biased toward zero;
+    ids outside [0, E) and repeated experts add nothing. Two tokens do not."""
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return
+    experts, dim, inter, topk = 12, 7168, 256, 9
+    gen = torch.Generator(device=DEV).manual_seed(3)
+
+    def weight(rows, cols):
+        q = torch.randn(experts, rows, cols, device=DEV, generator=gen) * 16
+        q = shuffle_weight(q.to(dtypes.fp8), layout=(16, 16)).contiguous()
+        q.is_shuffled = True
+        shape = (experts, rows // 128, cols // 128)
+        return q, torch.rand(shape, device=DEV, generator=gen) * 1e-3 + 1e-3
+
+    (w1, s1), (w2, s2) = weight(2 * inter, dim), weight(dim, inter)
+    x = torch.randn(2, dim, device=DEV, generator=gen).to(dtypes.bf16)
+    ids = torch.arange(topk, dtype=dtypes.i32, device=DEV).view(1, topk)
+    w = torch.rand(1, topk, device=DEV, generator=gen) + 0.1
+    name = "_fused_moe_fp8_blockscale_m1_direct"
+
+    def run(taken, ids, w, enabled=True):
+        with (
+            mock.patch.object(fm, "_FP8_BS_M1_DIRECT_ENABLED", enabled),
+            mock.patch.object(fm, name, side_effect=getattr(fm, name)) as direct,
+        ):
+            out = fm.fused_moe(
+                x[: ids.shape[0]],
+                w1,
+                w2,
+                w,
+                ids,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x128,
+                w1_scale=s1,
+                w2_scale=s2,
+            )
+        assert direct.call_count == taken, (direct.call_count, taken)
+        return out
+
+    out, ref = run(1, ids, w), run(0, ids, w, enabled=False)
+    assert torch.equal(run(1, ids, w), out)
+    err = _row_err(out, ref)
+    assert err < 0.05, f"row relative error {err:.4f}"
+    diff, sign = out.double() - ref.double(), ref.double().sign()
+    bias = ((diff * sign).sum() / ref.double().abs().sum()).item()
+    assert abs(bias) < 2e-3, f"rounding bias {bias:.2e}"
+    run(0, ids.repeat(2, 1), w.repeat(2, 1))
+
+    w[0, 5] = w[0, 4]
+    odd, kept = ids.clone(), w.clone()
+    odd[0, 1], odd[0, 3], odd[0, 5] = -1, experts + 5, odd[0, 4]
+    kept[0, [1, 3, 5]] = 0
+    assert torch.equal(run(1, odd, w), run(1, ids, kept)), "a dead route added"
+
+
 def test_workspace_size_is_the_ops():
     dev = torch.cuda.current_device()
     for policy, tokens, (experts, topk) in itertools.product(
@@ -556,6 +613,7 @@ def main():
         test_fused_moe_body_gets_the_schema_types,
         test_torch_compile_keeps_the_custom_op,
         test_cuda_graph_capture_and_replay,
+        test_one_token_fp8_block_scale_path,
         test_workspace_size_is_the_ops,
         test_moe_sort_asks_the_workspace_size_once,
         test_gfx942_block_scale_sort_asks_the_workspace_size_once,

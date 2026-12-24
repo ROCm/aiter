@@ -77,7 +77,7 @@ def fmoe_fp8_bs_m1(
 ):
     (co1, r1), (co2, r2) = _rows(x.shape[1], w2.shape[2], topk_ids.numel())
     dev = x.device.index
-    experts = w1.shape[0] << 8  # an id outside [0, E) adds nothing
+    experts = w1.shape[0] << 8
     a1 = _Stage1Args(
         x.data_ptr(),
         topk_ids.data_ptr(),
