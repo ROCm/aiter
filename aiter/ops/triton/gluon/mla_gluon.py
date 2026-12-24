@@ -965,10 +965,10 @@ def _mla_gluon_regime(nhead, kv_dtype):
     )
 
 
-def _bh64_num_kv_splits(nhead, qlen, batch_size, num_xcds):
+def _bh64_num_kv_splits(nhead, qlen, batch_size, num_xcds, num_sms):
     """NUM_KV_SPLITS of a bh64 launch: the splits fill about one wave of workgroups."""
     base_grid = num_xcds * triton.cdiv(nhead, 64) * qlen * (batch_size // num_xcds)
-    return max(1, triton.next_power_of_2(triton.cdiv(get_num_sms(), base_grid)))
+    return max(1, triton.next_power_of_2(triton.cdiv(num_sms, base_grid)))
 
 
 def _bh64_min_kv_seq_len(num_kv_splits):
@@ -995,6 +995,10 @@ def _mla_gluon_single_pass_groups(
     sm_scale,
     kv_scale,
     min_kv_seq_len,
+    num_sms,
+    batch_size,
+    nhead,
+    is_mtp,
 ):
     """The programs per query row of the bh32bn64 regime for this call, or 0
     when another regime serves it. This is the only place that selects it.
@@ -1006,13 +1010,33 @@ def _mla_gluon_single_pass_groups(
       per row fills the GPU (below that, bh16bn64 is faster on MI350X);
     - nhead 64 (two programs per row), when the bh64 checks in
       _mla_gluon_launch fail, where bh64 asserts.
+
+    _mla_gluon_launch passes what it has read already: num_sms
+    (get_num_sms()), q_nope's batch_size and nhead, and is_mtp (q_nope is
+    4-D). A call with few query rows is bound by its host time, so the
+    selection reads no more than it needs.
     """
-    if has_pe or return_lse or kv_split_info is not None or q_nope.dim() != 3:
+    if has_pe or return_lse or kv_split_info is not None or is_mtp:
         return 0
-    batch_size, nhead, _ = q_nope.shape
+    # Rows and heads first: most calls of the other regimes return here, before
+    # the tensor checks.
+    if batch_size == 0:
+        return 0
+    if nhead == _BH32_HEADS:
+        if batch_size < num_sms:
+            return 0
+        groups = 1
+    elif nhead == 2 * _BH32_HEADS:
+        groups = 2
+        num_xcds = get_num_xcds()
+        if batch_size % 64 == 0 and batch_size % num_xcds == 0:
+            num_kv_splits = _bh64_num_kv_splits(nhead, 1, batch_size, num_xcds, num_sms)
+            if min_kv_seq_len > _bh64_min_kv_seq_len(num_kv_splits):
+                return 0
+    else:
+        return 0
     if not (
-        batch_size > 0
-        and q_nope.dtype == kv_c.dtype == o.dtype == torch.bfloat16
+        q_nope.dtype == kv_c.dtype == o.dtype == torch.bfloat16
         and kv_c.dim() == 2
         # the gather reads row 0 for a negative slot
         and kv_c.shape[0] > 0
@@ -1025,15 +1049,7 @@ def _mla_gluon_single_pass_groups(
         and sm_scale >= 0
     ):
         return 0
-    if nhead == _BH32_HEADS:
-        return 1 if batch_size >= get_num_sms() else 0
-    if nhead == 2 * _BH32_HEADS:
-        num_xcds = get_num_xcds()
-        if batch_size % 64 or batch_size % num_xcds:
-            return 2
-        num_kv_splits = _bh64_num_kv_splits(nhead, 1, batch_size, num_xcds)
-        return 0 if min_kv_seq_len > _bh64_min_kv_seq_len(num_kv_splits) else 2
-    return 0
+    return groups
 
 
 def mla_gluon(
@@ -1326,6 +1342,8 @@ def _mla_gluon_launch(
     ), f"mla_gluon requires head_dim_ckv=512, got {head_dim_ckv}"
     assert head_dim_kpe == 64, f"mla_gluon requires head_dim_kpe=64, got {head_dim_kpe}"
 
+    # one CU count for the regime selection and the split rules of the call
+    num_sms = get_num_sms()
     single_pass_groups = _mla_gluon_single_pass_groups(
         q_nope,
         kv_c,
@@ -1336,6 +1354,10 @@ def _mla_gluon_launch(
         sm_scale,
         kv_scale,
         min_kv_seq_len,
+        num_sms,
+        batch_size,
+        nhead,
+        IS_MTP,
     )
     # attn sink: decode never sets one; prefill may pass a per-head [H] bias.
     has_attn_sink = attn_sink is not None
@@ -1370,7 +1392,7 @@ def _mla_gluon_launch(
         assert kv_split_info is None, "kv_split_info is for the bh16 regimes"
         BLOCK_H, BLOCK_N = 64, 64
         NUM_XCDS = get_num_xcds()
-        NUM_KV_SPLITS = _bh64_num_kv_splits(nhead, qlen, batch_size, NUM_XCDS)
+        NUM_KV_SPLITS = _bh64_num_kv_splits(nhead, qlen, batch_size, NUM_XCDS, num_sms)
 
         assert (
             batch_size % 64 == 0
@@ -1400,7 +1422,7 @@ def _mla_gluon_launch(
         # partition from the runtime KV length. Head blocks and MTP qlen already
         # consume part of the wave, so the budget divides by them too.
         NUM_M_BLOCKS = triton.cdiv(nhead, BLOCK_H)
-        NUM_KV_SPLITS = max(1, get_num_sms() // (batch_size * qlen * NUM_M_BLOCKS))
+        NUM_KV_SPLITS = max(1, num_sms // (batch_size * qlen * NUM_M_BLOCKS))
         # Split rebalance: NUM_KV_SPLITS becomes the work items of the whole batch.
         if kv_split_info is not None:
             assert has_pe, "kv_split_info is for decode (has_pe=True)"
