@@ -46,6 +46,7 @@ from .base import FIXED_SWIGLU, Cap, DefaultKernels, Params, RowRejection, with_
 from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
+    _fp8_gate_up_unsupported,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
@@ -427,6 +428,20 @@ def flydsl_mxfp4(p) -> bool:
     )
 
 
+def fp8_gate_up_unsupported(p) -> bool:
+    """fp8 activations on gfx950 with a gate/up layout FlyDSL's fp8 stage 1 does not
+    read (`_fp8_gate_up_unsupported`): legacy raises for them where its heuristic
+    would reach CK, so CK-Tile lists and runs nothing for them."""
+    return _fp8_gate_up_unsupported(
+        p.arch,
+        p.quant_type,
+        p.act_in.dtype,
+        p.w1.dtype,
+        p.gate_mode,
+        p.layout.gate_up_interleave,
+    )
+
+
 def cktile_split_k(p, ksplit=None) -> bool:
     """The legacy CK-Tile split-K branch: preshuffled MXFP4 weights, not fp4 Swiglu, with
     a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`.
@@ -656,6 +671,8 @@ class CktileGemm1(Stage1):
         )
 
     def declines_row(self, p, row):
+        if fp8_gate_up_unsupported(p):
+            return "fp8 activations with separated gate/up (legacy raises)"
         kn2 = str(row.get("kernelName2", "") or "").strip()
         if kn2.startswith("flydsl_"):
             # The tuned FlyDSL branch runs CK stage 1 under the alias name.
@@ -828,7 +845,7 @@ class CktileGemm2(Stage2):
             if stage1 is None:
                 return ()
             return (Params(kernel=kernel_names.CKTILE_ALIAS, block_m=stage1.block_m),)
-        if not _tuned_a8w4(p):
+        if not _tuned_a8w4(p) or fp8_gate_up_unsupported(p):
             return ()
         names = (
             (f"cktile_a8w4_bm{block_m}", block_m) for block_m in CKTILE_A8W4_BLOCK_MS
