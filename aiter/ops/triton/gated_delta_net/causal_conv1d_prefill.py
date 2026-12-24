@@ -169,11 +169,7 @@ def _build_chunk_schedule(
     return tot, batch_ptr, tco
 
 
-# Routed on this public entry, the one KDA's vLLM prefill imports. The op name
-# drops the backend: a provider serves the split conv, not this Triton tiling,
-# so block_m, block_n and num_warps are hints it may ignore.
-@_route(op="causal_conv1d_split_qkv")
-def causal_conv1d_split_qkv_triton_tile_fn(
+def _causal_conv1d_split_qkv_native(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -184,34 +180,22 @@ def causal_conv1d_split_qkv_triton_tile_fn(
     cache_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     activation: str | None = "silu",
-    pad_slot_id: int = PAD_SLOT_ID,
+    pad_slot_id: int | None = PAD_SLOT_ID,
     block_m: int = 64,
     block_n: int = 32,
     num_warps: int = 4,
-    metadata=None,
+    metadata: CausalConvPrefillMetadata | None = None,
     preserve_input_dtype: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """2D-tiled prefill causal conv1d with fused split q/k/v output.
+    """2D-tiled prefill causal conv1d with fused split q/k/v output -- the native body.
 
-    Drop-in alternative to the 1D ``causal_conv1d_split_qkv_triton_fn``.
+    Shapes and meanings are those of
+    :func:`causal_conv1d_split_qkv_triton_tile_fn`. ``metadata`` memoizes
+    AITER's own chunk schedule and is read only here: see
+    :func:`_causal_conv1d_split_qkv_routed`.
 
-    x: [dim, cu_seqlen] bf16, channels packed ``[Q | K | V]``.
-    weight: [dim, width] (width in {2,3,4}); conv_states: [lines, dim, width-1].
-    Returns contiguous (q, k, v) of shapes [cu_seqlen, k_dim] / [cu_seqlen, v_dim].
-
-    preserve_input_dtype: return q/k/v in x's dtype to match vLLM
-
-    Channel-contiguous x with conv width 4 runs the sliding-window kernel (tuned config; block_m, block_n,
-    num_warps and metadata unused). AITER_CONV1D_SPLIT_QKV_WINDOW=0 turns it off.
-
-    Contract for a provider: returns three new tensors (q, k, v) in x's dtype
-    when ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
-    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
-    holding its last ``width - 1`` inputs, read first when
-    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
-    ``pad_slot_id`` marks a padded sequence: its state line is neither read
-    nor written and its q/k/v rows are left unwritten. ``metadata`` only memoizes AITER's own chunk schedule; a provider
-    reads ``query_start_loc`` instead.
+    Returns three newly allocated (q, k, v) tensors and writes ``conv_states``
+    in place.
     """
     window_config = _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id)
     if window_config is not None:
@@ -361,6 +345,199 @@ def causal_conv1d_split_qkv_triton_tile_fn(
         query.to(out_dtype),
         key.to(out_dtype),
         value.to(out_dtype),
+    )
+
+
+def _causal_conv1d_split_qkv_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The three (q, k, v) tensors the routed contract returns, shaped but not filled.
+
+    No schema a custom op can declare expresses ``metadata`` (it is not one
+    of ``infer_schema``'s Tensor/int/float/bool/str/device/dtype -- or
+    Optional/List/Union of those -- parameter types), and the routed contract
+    does not need it anyway: a provider recomputes the chunk schedule from
+    ``query_start_loc`` instead, as the docstring on the public entry already
+    says. See :func:`_causal_conv1d_split_qkv_routed`.
+    """
+    cu_seqlen = x.shape[1]
+    out_dtype = x.dtype if preserve_input_dtype else conv_states.dtype
+    return (
+        torch.empty(cu_seqlen, k_dim, device=x.device, dtype=out_dtype),
+        torch.empty(cu_seqlen, k_dim, device=x.device, dtype=out_dtype),
+        torch.empty(cu_seqlen, v_dim, device=x.device, dtype=out_dtype),
+    )
+
+
+# Routed on this public entry, the one KDA's vLLM prefill imports. The op name
+# drops the backend: a provider serves the split conv, not this Triton tiling,
+# so block_m, block_n and num_warps are hints it may ignore.
+#
+# Version 2: v1 had no annotation on ``metadata``, so `infer_schema` had
+# nothing to build a schema from. ``metadata`` is dropped from this contract
+# rather than annotated, because no annotation would have helped: it holds a
+# ``CausalConvPrefillMetadata`` (or any object with a ``nums_dict`` attribute),
+# and neither is one of the types `infer_schema` can express (see
+# `aiter/plugin/__init__.py`). It is also AITER-native-only: the docstring on
+# the public entry already says a provider reads ``query_start_loc`` instead
+# of ``metadata``. ``causal_conv1d_split_qkv_triton_tile_fn`` below keeps
+# ``metadata`` for back-compat and bypasses routing whenever it is given, the
+# same way an output buffer bypasses routing elsewhere in this tree.
+@_route(
+    op="causal_conv1d_split_qkv",
+    version=2,
+    supersedes={
+        1: "adds annotations, drops the unexpressible metadata hint from the "
+        "registered contract (a v1 provider never read it either -- the "
+        "docstring already says it recomputes from query_start_loc), and "
+        "declares conv_states as the written argument"
+    },
+    fake=_causal_conv1d_split_qkv_fake,
+    mutates_args=["conv_states"],
+)
+def _causal_conv1d_split_qkv_routed(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2D-tiled prefill causal conv1d with fused split q/k/v output -- the routed contract.
+
+    Shapes and meanings are those of
+    :func:`causal_conv1d_split_qkv_triton_tile_fn`, minus its ``metadata``
+    argument.
+
+    Returns three newly allocated (q, k, v) tensors, in x's dtype when
+    ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
+    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
+    holding its last ``width - 1`` inputs, read first when
+    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
+    ``pad_slot_id`` marks a padded sequence: its state line is neither read
+    nor written and its q/k/v rows are left unwritten.
+    """
+    return _causal_conv1d_split_qkv_native(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        k_dim,
+        v_dim,
+        cache_indices,
+        has_initial_state,
+        activation,
+        pad_slot_id,
+        block_m,
+        block_n,
+        num_warps,
+        None,
+        preserve_input_dtype,
+    )
+
+
+def causal_conv1d_split_qkv_triton_tile_fn(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    k_dim: int,
+    v_dim: int,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = PAD_SLOT_ID,
+    block_m: int = 64,
+    block_n: int = 32,
+    num_warps: int = 4,
+    metadata: CausalConvPrefillMetadata | None = None,
+    preserve_input_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2D-tiled prefill causal conv1d with fused split q/k/v output.
+
+    Drop-in alternative to the 1D ``causal_conv1d_split_qkv_triton_fn``.
+
+    x: [dim, cu_seqlen] bf16, channels packed ``[Q | K | V]``.
+    weight: [dim, width] (width in {2,3,4}); conv_states: [lines, dim, width-1].
+    Returns contiguous (q, k, v) of shapes [cu_seqlen, k_dim] / [cu_seqlen, v_dim].
+
+    preserve_input_dtype: return q/k/v in x's dtype to match vLLM
+
+    Channel-contiguous x with conv width 4 runs the sliding-window kernel (tuned config; block_m, block_n,
+    num_warps and metadata unused). AITER_CONV1D_SPLIT_QKV_WINDOW=0 turns it off.
+
+    Contract for a provider: returns three new tensors (q, k, v) in x's dtype
+    when ``preserve_input_dtype`` else in ``conv_states``' dtype, and writes
+    ``conv_states`` in place -- each sequence's line ``cache_indices[i]`` ends
+    holding its last ``width - 1`` inputs, read first when
+    ``has_initial_state[i]``. A ``cache_indices`` entry equal to
+    ``pad_slot_id`` marks a padded sequence: its state line is neither read
+    nor written and its q/k/v rows are left unwritten. ``metadata`` only
+    memoizes AITER's own chunk schedule; a provider reads ``query_start_loc``
+    instead -- passing it bypasses routing and runs the native body directly,
+    the same way naming an output buffer bypasses routing on other routed ops
+    in this tree.
+    """
+    if metadata is None:
+        return _causal_conv1d_split_qkv_routed(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            k_dim,
+            v_dim,
+            cache_indices,
+            has_initial_state,
+            activation,
+            pad_slot_id,
+            block_m,
+            block_n,
+            num_warps,
+            preserve_input_dtype,
+        )
+    return _causal_conv1d_split_qkv_native(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        k_dim,
+        v_dim,
+        cache_indices,
+        has_initial_state,
+        activation,
+        pad_slot_id,
+        block_m,
+        block_n,
+        num_warps,
+        metadata,
+        preserve_input_dtype,
     )
 
 

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
 from aiter.plugin import route
 
 __all__ = ["sp_qkv_fused"]
@@ -419,36 +421,191 @@ def _native(
             )
 
 
-@route(op="sp_qkv_fused", version=1)
-def sp_qkv_fused(
-    q,
-    x,
-    x_scale,
-    w,
-    w_scale,
-    q_norm_w,
-    k_norm_w,
-    cos_cache,
-    sin_cache,
-    positions,
-    slot_mapping,
-    k_cache,
-    v_cache,
-    k_scale,
-    v_scale,
+def _sp_qkv_fused_fake(
+    q: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
     *,
-    mode,
-    k=None,
-    v=None,
-    index_q=None,
-    index_q_norm_w=None,
-    index_k_norm_w=None,
-    index_cache=None,
-    eps=1e-6,
-    group=None,
-    stream=None,
+    op_mode: str,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    index_q: torch.Tensor | None = None,
+    index_q_norm_w: torch.Tensor | None = None,
+    index_k_norm_w: torch.Tensor | None = None,
+    index_cache: torch.Tensor | None = None,
+    eps: float = 1e-6,
 ) -> None:
-    """One MiniMax-M3 SP4 QKV step (contract v1), with a slow native reference.
+    """Shape-only step: every write below is in place, so there is nothing to
+    allocate or return. See :func:`_sp_qkv_fused_routed`.
+    """
+    return
+
+
+# Version 2: v1 had no type annotations anywhere in the signature, so
+# `infer_schema` had nothing to build a schema from. Two things besides
+# annotations changed on the way to a registrable contract:
+#
+# `group` and `stream` are dropped from this contract rather than annotated,
+# because neither can be: `group` is whatever object `torch.distributed` (or
+# a test double) hands back, and `stream` likewise has no type `infer_schema`
+# can express -- see `aiter/plugin/__init__.py`'s `infer_schema` usage, which
+# only accepts Tensor/int/float/bool/str/device/dtype (and their
+# Optional/List/Union forms). Both are native-reference-only knobs: `group`
+# resolves which rank's shard the slow PyTorch fallback computes, and
+# `stream` is accepted but unused by `_native` today. A provider has its own
+# exchange and its own stream; it is not a choice of AITER's, so a contract
+# carrying either would have every provider decline the call. `sp_qkv_fused`
+# below keeps both for back-compat and bypasses routing whenever either is
+# given a non-default value, the same way an output buffer bypasses routing
+# elsewhere in this tree.
+#
+# `mode` is renamed to `op_mode` in this contract ONLY (the public name below
+# still takes `mode=`). This is not a provider-visible rename done for its
+# own sake: a mutating custom op named `mode` collides with a PyTorch
+# internal. `torch.compile` wraps any op with a mutable argument in
+# `auto_functionalized_v2`, whose fake handler is called as
+# `handler(mode, *args, **kwargs)` -- positional `mode` plus a **kwargs that
+# also contains a key literally named `mode` raises "got multiple values for
+# argument 'mode'" (reproduced directly against
+# `torch._higher_order_ops.auto_functionalize.auto_functionalized_v2_fake`,
+# independent of anything in this file). Renaming the registered parameter is
+# the only side of this collision AITER controls.
+@route(
+    op="sp_qkv_fused",
+    version=2,
+    supersedes={
+        1: "adds type annotations and declares mutation for provider "
+        "registration; two changes affect a v1 provider's select()/run(): "
+        "(1) group/stream are dropped from the registered contract, which no "
+        "schema can express and which a v1 provider never saw populated "
+        "either (the reference native path only legacy-tested them); "
+        "(2) the keyword-only mode parameter is renamed to op_mode in this "
+        "registered contract only (the public sp_qkv_fused function still "
+        "takes mode=) -- a v1 provider must read kwargs['op_mode'], not "
+        "kwargs['mode']"
+    },
+    fake=_sp_qkv_fused_fake,
+    mutates_args=[
+        "q",
+        "k",
+        "v",
+        "index_q",
+        "k_cache",
+        "v_cache",
+        "k_scale",
+        "v_scale",
+        "index_cache",
+    ],
+)
+def _sp_qkv_fused_routed(
+    q: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    *,
+    op_mode: str,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    index_q: torch.Tensor | None = None,
+    index_q_norm_w: torch.Tensor | None = None,
+    index_k_norm_w: torch.Tensor | None = None,
+    index_cache: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> None:
+    """One MiniMax-M3 SP4 QKV step (contract v2), below ``group``/``stream``.
+
+    Shapes and meanings are those of :func:`sp_qkv_fused`, minus its
+    ``group`` and ``stream`` arguments -- see the comment above this
+    function for why neither can be part of a registered contract. ``mode``
+    is renamed ``op_mode`` here only, for the same reason -- see the same
+    comment.
+
+    Returns ``None``. ``q``, ``k_cache``, ``v_cache``, ``k_scale`` and
+    ``v_scale`` are always written in place; ``k``, ``v``, ``index_q`` and
+    ``index_cache`` are written in place when the active ``op_mode`` supplies
+    them. Nothing is returned or allocated.
+    """
+    _native(
+        q,
+        x,
+        x_scale,
+        w,
+        w_scale,
+        q_norm_w,
+        k_norm_w,
+        cos_cache,
+        sin_cache,
+        positions,
+        slot_mapping,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        mode=op_mode,
+        k=k,
+        v=v,
+        index_q=index_q,
+        index_q_norm_w=index_q_norm_w,
+        index_k_norm_w=index_k_norm_w,
+        index_cache=index_cache,
+        eps=eps,
+        group=None,
+        stream=None,
+    )
+
+
+def sp_qkv_fused(
+    q: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    *,
+    mode: str,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    index_q: torch.Tensor | None = None,
+    index_q_norm_w: torch.Tensor | None = None,
+    index_k_norm_w: torch.Tensor | None = None,
+    index_cache: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    group: Any | None = None,
+    stream: Any | None = None,
+) -> None:
+    """One MiniMax-M3 SP4 QKV step (neutral name), with a slow native reference.
 
     The routed wrapper asks enabled providers first.  If none serves the call,
     this body computes the same semantics with plain PyTorch: dequantise x/w,
@@ -456,10 +613,44 @@ def sp_qkv_fused(
     and write q/outputs plus the golden-shuffle KV/index caches at
     ``slot_mapping``.  It is a correctness reference only, not a tuned kernel.
 
+    ``group`` and ``stream`` are native-reference-only knobs that no custom-op
+    schema can express (see the comment on :func:`_sp_qkv_fused_routed`).
+    Passing either a non-``None`` value bypasses routing and runs the native
+    reference directly, the same as naming an output buffer bypasses routing
+    on other routed ops in this tree; the common case (both ``None``) is
+    routed.
+
     Returns ``None``; outputs and caches are written in place.  Invalid
     mode/mode-tensor sets and tensor-contract violations raise ``ValueError``;
     a valid-but-unsupported native case raises ``NotImplementedError``.
     """
+    if group is None and stream is None:
+        _sp_qkv_fused_routed(
+            q,
+            x,
+            x_scale,
+            w,
+            w_scale,
+            q_norm_w,
+            k_norm_w,
+            cos_cache,
+            sin_cache,
+            positions,
+            slot_mapping,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            op_mode=mode,
+            k=k,
+            v=v,
+            index_q=index_q,
+            index_q_norm_w=index_q_norm_w,
+            index_k_norm_w=index_k_norm_w,
+            index_cache=index_cache,
+            eps=eps,
+        )
+        return
 
     _native(
         q,

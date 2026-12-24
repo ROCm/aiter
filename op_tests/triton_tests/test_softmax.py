@@ -36,3 +36,12 @@ def test_softmax(M, N, dtype):
         atol, rtol = 1e-5, 1e-5
 
     torch.testing.assert_close(y_triton, y_torch, atol=atol, rtol=rtol)
+
+
+def test_softmax_non_contiguous():
+    # A transposed input has a column stride other than 1.
+    torch.manual_seed(0)
+    x = torch.randn(100, 4, dtype=torch.float32, device="cuda").t()
+    y_triton = softmax(x)
+    y_torch = torch.softmax(x, dim=1)
+    torch.testing.assert_close(y_triton, y_torch, atol=1e-5, rtol=1e-5)
