@@ -191,6 +191,7 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
+            .github/actions/pull-docker-image
             .github/scripts
 
       - name: Download Aiter wheel artifact
