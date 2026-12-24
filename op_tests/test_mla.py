@@ -319,7 +319,7 @@ def check_gfx942_bf16_hip_decode():
             ("g_kv_indptr", torch.bfloat16, {"g_kv_indptr": kv_indptr}),
         ):
             outs = []
-            for hip in ("0", "1"):
+            for hip in ("off", "1"):
                 os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
                 calls[0] = 0
                 out = torch.zeros((4, nhead, kv_lora_rank), dtype=dtype)
