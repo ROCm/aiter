@@ -12,6 +12,7 @@ import torch
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     current_raw_stream,
+    device_guard,
     get_function,
     get_gfx_from_device,
     launch_co,
@@ -154,13 +155,13 @@ def try_mla_reduce_ps16(
     args.lds_scale_cap = cap
     args.num_workgroups = grid
     co_path = os.path.join(AITER_ASM_DIR, arch, _SUBDIR, cfg["co_name"])
-    func = get_function(co_path, cfg["knl_name"], dev)
-    launch_co(
-        func,
-        (grid, 1, 1),
-        (_THREADS, 1, 1),
-        args,
-        stream=current_raw_stream(dev),
-        shared_mem=lds,
-    )
+    with device_guard(dev):
+        launch_co(
+            get_function(co_path, cfg["knl_name"], dev),
+            (grid, 1, 1),
+            (_THREADS, 1, 1),
+            args,
+            stream=current_raw_stream(dev),
+            shared_mem=lds,
+        )
     return True
