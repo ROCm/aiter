@@ -11,6 +11,7 @@ from aiter.ops.asm.asm_utils import (
     current_raw_stream,
     device_guard,
     get_function,
+    get_gfx_from_device,
     launch_co,
 )
 from aiter.utility import dtypes
@@ -179,8 +180,8 @@ def _check_inputs(m: int, n: int, k: int, device: torch.device):
 
 
 def _full_gfx942(device: torch.device) -> bool:
-    props = torch.cuda.get_device_properties(device)
-    return props.gcnArchName.startswith("gfx942") and props.multi_processor_count == 304
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    return get_gfx_from_device(device) == "gfx942" and cus == 304
 
 
 def gemm_a16w16_large_m_load(weight: torch.Tensor) -> tuple[int, ...]:

@@ -49,7 +49,7 @@ def test_large_m():
         assert m in rows, f"{(n, k)}: only {rows} match F.linear"
         x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
         check(x, w, "normal")
-        aiter.logger.info(f"large m M={m} N={n} K={k}: exact")
+        aiter.logger.info("large m M=%s N=%s K=%s: exact", m, n, k)
 
     check(x * torch.exp2(torch.randint_like(x, -10, 11)), w, "wide")
     x[0, 3], x[-1, 5] = float("nan"), float("inf")
