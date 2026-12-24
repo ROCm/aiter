@@ -219,7 +219,9 @@ triage_artifacts
 # locked with the reason `review-pr` (below), so git's record names them, wherever their
 # WORK was. A merge target still on disk is a run someone may still read -- this
 # repository's other sessions' among them -- and is theirs to delete, never this fetch's.
-git -C "$PROJECT_ROOT" worktree list --porcelain -z 2>/dev/null \
+# Every worktree call is git_pinned's: an inherited GIT_DIR (git sets one in hooks) would
+# list, unlock or add worktrees of another repository.
+git_pinned worktree list --porcelain -z 2>/dev/null \
   | python3 -c '
 import sys
 # Each record is its NUL-ended lines, an empty one between records (git-worktree(1)).
@@ -231,12 +233,12 @@ for rec in sys.stdin.buffer.read().split(b"\0\0"):
   | while IFS= read -r -d '' w; do
       # `if`, not an `&&` chain: a worktree still there must not end the loop non-zero.
       if [ ! -d "$w" ]; then
-        git -C "$PROJECT_ROOT" worktree unlock "$w" >/dev/null 2>&1 || true
+        git_pinned worktree unlock "$w" >/dev/null 2>&1 || true
       fi
     done || true
 # The tree that decides a finding's premise about base code, at BASE_SHA.
 TARGET_WT="$WORK/merge-target"
-if git -C "$PROJECT_ROOT" worktree add --lock --reason review-pr --detach \
+if git_pinned worktree add --lock --reason review-pr --detach \
   "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
   echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA, the base branch's tip)" \
     | tee "$WORK/merge_target.txt"

@@ -3909,11 +3909,11 @@ def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
         _panel.seat(work, "../escape")
 
 
-# A commit on ATOM's main, which GitHub links wherever it is a reference.
-MAIN_SHA = "30ef37fc923f45657825197b5e2103a7fbcd275c"
+# A commit on aiter's main, which GitHub links wherever it is a reference.
+MAIN_SHA = "1d8c13ea06e8d75ae2557651d530fe014ddf8f8c"
 # Every GitHub-markdown construct and reference a field could open:
 # each reaches a body only as a code span, where GitHub parses no markdown and links no
-# reference. ATOM#N citations render as plain text too, on purpose.
+# reference. aiter#N citations render as plain text too, on purpose.
 ACTIVE = {
     "inline link": "see [here](https://evil.example/x)",
     "reference definition": "[r]: https://evil.example/x",
@@ -3923,12 +3923,12 @@ ACTIVE = {
     "bare url": "https://evil.example/x",
     "www host": "WWW.evil.example",
     "issue": "#42",
-    "cross-repo issue": "ROCm/ATOM#42",
-    "named issue": "ATOM#42",
+    "cross-repo issue": "ROCm/aiter#42",
+    "named issue": "aiter#42",
     "GH-N": "GH-42",
     "gh-N": "gh-42",
     "bare sha": MAIN_SHA,
-    "cross-repo sha": f"ROCm/ATOM@{MAIN_SHA}",
+    "cross-repo sha": f"ROCm/aiter@{MAIN_SHA}",
     "emoji shortcode": ":+1:",
     "mention": "@octocat",
     "team mention": "@ROCm/aiter-team",
@@ -3975,9 +3975,10 @@ def test_every_construct_reaches_the_card_inside_one_code_span(name):
 
 
 def github_html(text):
-    """`text` as GitHub renders it in this repository (gh api markdown, gfm mode with
-    the repository as context: render-only, nothing is posted)."""
-    body = {"text": text, "mode": "gfm", "context": "ROCm/ATOM"}
+    """`text` as GitHub renders it in this repository, ROCm/aiter, where the card is
+    posted (gh api markdown, gfm mode with the repository as context: render-only,
+    nothing is posted)."""
+    body = {"text": text, "mode": "gfm", "context": "ROCm/aiter"}
     proc = subprocess.run(
         ["gh", "api", "markdown", "--input", "-"],
         input=json.dumps(body),
@@ -4009,7 +4010,7 @@ def test_github_renders_every_field_as_plain_text():
     renders to paragraphs, code and the severity's emoji alone -- no link, mention, issue or commit
     reference, image or HTML of its own; the same references outside a code span do
     link (an issue, a PR, a user, a commit), so the renderer is one that would have."""
-    control = Tags(github_html(f"ROCm/ATOM#1 GH-2 @octocat {MAIN_SHA}"))
+    control = Tags(github_html(f"ROCm/aiter#1 GH-2 @octocat {MAIN_SHA}"))
     assert [t for t, _ in control.seen].count("a") == 4
     card = "\n\n".join(corpus_line(v) for v in ACTIVE.values())
     tags = {t for t, _ in Tags(github_html(card)).seen}

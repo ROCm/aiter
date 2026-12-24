@@ -80,7 +80,7 @@ has_commit() {  # reads PROJECT_ROOT REPO_URL REPO SKILLS_ROOT; <sha>
   held "$1" || rc=$?
   [ "$rc" = 0 ] && return 0
   [ "$rc" = 1 ] || return 2
-  git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null \
+  git_pinned fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null \
     && held "$1" && return 0
   said=$(gh api "repos/$REPO/commits/$1" --jq .sha 2>&1) && return 2
   grep -qE 'HTTP (404|422)' <<<"$said" && return 1

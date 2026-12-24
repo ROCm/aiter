@@ -1011,7 +1011,8 @@ passed the real value.
         "body": """\
 aiter's downstream jobs (ATOM, SGLang, vLLM) are skipped by default and run only when a
 `ci:*` label asks for them. READ the current label → job → model mapping in
-`.github/workflows/atom-test.yaml`, `sglang_downstream.yaml` and `vllm_benchmark.yaml` at the
+`.github/workflows/atom-test.yaml`, `sglang_downstream.yaml`, `vllm_benchmark.yaml` and
+`vllm-disagg-ci-smoke-workflow.yaml` (`ci:vllm-di` only; `ci:all` does not run it) at the
 head before naming a label: the roster rotates.
 Which label: (1) is the changed kernel reachable from a default dispatch path? A purely
 additive, arch-gated kernel no default path reaches is exempt. (2) If reachable, map its

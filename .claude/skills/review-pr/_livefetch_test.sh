@@ -35,14 +35,17 @@ g "$O" branch -q -D pr pushed; g "$O" config uploadpack.allowAnySHA1InWant true
 P="$T/repo"; git clone -q --no-local "$O" "$P"; mkdir -p "$P/.claude/skills"
 ln -s "$S" "$P/.claude/skills/review-pr"
 mkdir -p "$T/bin" "$T/tmp"
-# fetch.sh fetches from https://github.com/x/y: here, the origin repository.
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/x/y"
+# fetch.sh fetches from https://github.com/x/y: here, the origin repository. Set in the
+# clone's own config, not the environment: has_commit fetches through git_pinned, which
+# drops every inherited GIT_* variable.
+g "$P" config "url.$O.insteadOf" "https://github.com/x/y"
 
 # gh: the PR's metadata, an empty page of reviews and of inline comments, the base
-# branch's tip, six CI runs (11 failed, its log; 12 failed, its log not served; 13
+# branch's tip, eight CI runs (11 failed, its log; 12 failed, its log not served; 13
 # green; 14 timed out, its log; 15 failed, its log expired, gh 2.87's text for GitHub's
-# 410; 16 cancelled; 17 awaiting approval; 18 failed to start); no linked issue, and any
-# other call -- a diff, a second run list among them -- is refused and recorded.
+# 410; 16 cancelled; 17 awaiting approval; 18 failed to start), the linked issue (none
+# unless ISSUE=1), the reviewer's login (`api user`), and the commits API. Any other
+# call -- a diff, a second run list among them -- is refused and recorded.
 cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
 case "\$1 \$2" in
@@ -266,6 +269,22 @@ A="$T/alt"; git init -q "$A"
 ALT=$(g "$A" commit-tree -m alt "$(g "$A" mktree < /dev/null)")
 check "one only the caller's environment holds, GitHub has: no answer" \
   "$(has "$ALT" HELD=1 GIT_ALTERNATE_OBJECT_DIRECTORIES="$A/.git/objects")" "2"
+# An inherited GIT_DIR naming another repository (git sets one in hooks) changes neither
+# where has_commit fetches nor where fetch.sh adds its merge target: both are the clone's.
+GD=$(g "$O" commit-tree -p "$FORK" -m gitdir "$(g "$O" rev-parse "$FORK^{tree}")")
+check "with another repository's GIT_DIR, a commit is still fetched" \
+  "$(has "$GD" GIT_DIR="$A/.git")" "0"
+check "into the clone, not into GIT_DIR's repository" \
+  "$(g "$P" cat-file -t "$GD" 2>/dev/null):$(g "$A" cat-file -t "$GD" 2>/dev/null || echo none)" "commit:none"
+WG="$T/work-gitdir"; mkdir -p "$WG"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WG" GIT_DIR="$A/.git" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-gitdir" 2>&1 || rc=$?
+check "with another repository's GIT_DIR, the fetch finishes" "$rc" "0"
+check "its merge target is the clone's, at the base branch's tip" \
+  "$(git -C "$WG/merge-target" rev-parse HEAD 2>/dev/null):$(git -C "$P" worktree list --porcelain | grep -c "^worktree $WG/merge-target\$")" "$BASE:1"
+check "and none is recorded in GIT_DIR's repository" \
+  "$(git -C "$A" worktree list --porcelain | grep -c '^locked review-pr$')" "0"
+git -C "$P" worktree remove --force --force "$WG/merge-target" > /dev/null 2>&1
 EMPTY=$(g "$P" commit-tree -m empty "$(g "$P" mktree < /dev/null)")
 chmod u+w "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 : > "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"

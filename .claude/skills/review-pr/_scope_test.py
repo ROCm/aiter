@@ -50,6 +50,21 @@ def test_no_round_is_counted_when_gh_cannot_name_the_login(tmp_path, monkeypatch
         GH_LOGIN.cache_clear()
 
 
+def test_no_round_is_counted_when_gh_names_no_login(tmp_path, monkeypatch):
+    """gh answers `api user` with nothing and exits 0: ScopeError, never an empty login
+    (no review is the reviewer's, so every round would read as round 1)."""
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nexit 0\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+    GH_LOGIN.cache_clear()
+    try:
+        with pytest.raises(_scope.ScopeError, match="gh named no login for the reviewer"):
+            GH_LOGIN()
+    finally:
+        GH_LOGIN.cache_clear()
+
+
 # What GitHub's pulls/N/files says for the head the fixture builds.
 def run(root, *args):
     return subprocess.run(
