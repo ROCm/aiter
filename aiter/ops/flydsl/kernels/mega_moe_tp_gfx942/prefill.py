@@ -4,6 +4,7 @@
 # fmt: off
 
 import functools
+import operator
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -60,6 +61,10 @@ def _own(address):
     and where one of them is spilled, all 16 come back for every use."""
     lo, hi = [fx.Uint32(_uniform(_pin(fx.Int32(v)))) for v in (address, address >> fx.Int64(32))]
     return fx.Int64(hi) * fx.Int64(1 << 32) + fx.Int64(lo)
+
+
+def _own_all(*pointers):
+    return [_own(_address(p)) for p in pointers]
 
 
 def _bf16_rne_bits(value):
@@ -138,9 +143,56 @@ def _decode_half(nib, lut, h):
     return (left & sign) | _perm(hi, lo, r & mag) if h == 0 else (r & sign) | _perm(hi, lo, right & mag)
 
 
-def compile_gateup_lm(spec):
+def _tickets(tk, at, q_len, q_item, xcds, cus, tid):
+    """A launch's items taken one by one: a counter per XCD at tk (q_len(x) items, the t-th is q_item(x, t)), then
+    what the other XCDs have left. at: two LDS words, (the counter's XCD, the item or -1). The last workgroup to finish
+    clears the counters."""
+    rsrc = _rsrc(tk, TICK_WORDS * 4)
+
+    def add(x):
+        return fx.Int32(atomic_add_global_at(tk + fx.Int64(x * (TICK_Q * 4)), 1))
+
+    def steal(home):
+        def step(v):
+            q, it, i = fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2])
+            x = (home + i) & (xcds - 1)
+            n = q_len(x)
+            seen = fx.Int32(_load(rsrc, x * (TICK_Q * 4), 0, 1, aux=SYS)[0])
+            t = fx.Int32(_if_vals(seen < n, lambda: [_raw(add(x))], lambda: [_raw(n)], [T.i32])[0])
+            ok = t < n
+            return [_raw(ok.select(x, q)), _raw(ok.select(q_item(x, t), it)), _raw(i + 1)]
+
+        init = [_raw(home), _raw(fx.Int32(-1)), _raw(fx.Int32(1))]
+        out = _while(init, lambda v: (fx.Int32(v[1]) < 0) & (fx.Int32(v[2]) < xcds), step)
+        return fx.Int32(out[0]), fx.Int32(out[1])
+
+    def resolve(q, t):
+        got = _if_vals(t < q_len(q), lambda: [_raw(q), _raw(q_item(q, t))], lambda: [_raw(v) for v in steal(q)],
+                       [T.i32, T.i32])
+        _lds_put(at, got[0])
+        _lds_put(at + 4, got[1])
+
+    def read():
+        return _uniform(_lds_word(at)), _uniform(_lds_word(at + 4))
+
+    def finish():
+        def last():
+            for x in range(xcds + 1):
+                fx.atomic_xchg(_to_ptr_global(tk + fx.Int64(x * (TICK_Q * 4))), fx.Int32(0))
+
+        def fn():
+            n = fx.Int32(atomic_add_global_at(tk + fx.Int64(xcds * (TICK_Q * 4)), 1))
+            _when(n == cus - 1, last)
+
+        _when(tid == 0, fn)
+
+    return add, resolve, read, finish
+
+
+def _gateup_lm(spec):
     """The VALU work of a stage (W decode, epilogue) comes in units of 1-7 instructions, so 1-3 of them follow each
     MFMA. In the K loop of a one-block tile the second pack's stages write and read no x and issue no MFMA.
+    -> (body, bytes of LDS).
     An expert's last block with at most 16 rows (few) is not a block of a tile: its one 16-row slice runs beside the
     expert's last tile, its MFMAs after the second pack's on the weights that tile holds anyway. A tile of its own
     would read and decode all of the weights once more for these rows."""
@@ -309,46 +361,7 @@ def compile_gateup_lm(spec):
 
             _when(wave == 0, wave0)
 
-        tk = p_tk
-        tk_rsrc = _rsrc(tk, TICK_WORDS * 4)
-        tk_at = wtot_at
-
-        def tk_add(x):
-            return fx.Int32(atomic_add_global_at(tk + fx.Int64(x * (TICK_Q * 4)), 1))
-
-        def steal(home):
-            def step(v):
-                q, it, i = fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2])
-                x = (home + i) & (XCDS - 1)
-                n = q_len(x)
-                seen = fx.Int32(_load(tk_rsrc, x * (TICK_Q * 4), 0, 1, aux=SYS)[0])
-                t = fx.Int32(_if_vals(seen < n, lambda: [_raw(tk_add(x))], lambda: [_raw(n)], [T.i32])[0])
-                ok = t < n
-                return [_raw(ok.select(x, q)), _raw(ok.select(q_item(x, t), it)), _raw(i + 1)]
-
-            init = [_raw(home), _raw(fx.Int32(-1)), _raw(fx.Int32(1))]
-            out = _while(init, lambda v: (fx.Int32(v[1]) < 0) & (fx.Int32(v[2]) < XCDS), step)
-            return fx.Int32(out[0]), fx.Int32(out[1])
-
-        def resolve(q, t):
-            got = _if_vals(t < q_len(q), lambda: [_raw(q), _raw(q_item(q, t))],
-                           lambda: [_raw(v) for v in steal(q)], [T.i32, T.i32])
-            _lds_put(tk_at, got[0])
-            _lds_put(tk_at + 4, got[1])
-
-        def ticket_read():
-            return _uniform(_lds_word(tk_at)), _uniform(_lds_word(tk_at + 4))
-
-        def finish():
-            def last():
-                for x in range(XCDS + 1):
-                    fx.atomic_xchg(_to_ptr_global(tk + fx.Int64(x * (TICK_Q * 4))), fx.Int32(0))
-
-            def fn():
-                n = fx.Int32(atomic_add_global_at(tk + fx.Int64(XCDS * (TICK_Q * 4)), 1))
-                _when(n == CUS - 1, last)
-
-            _when(tid == 0, fn)
+        tk_add, resolve, ticket_read, finish = _tickets(p_tk, wtot_at, q_len, q_item, XCDS, CUS, tid)
 
         def sid_loads(b0, nb):
             t = _pin(tid)
@@ -878,11 +891,11 @@ def compile_gateup_lm(spec):
         _when(it0 >= 0, lambda: run(q0, it0))
         finish()
 
-    def entry(ptrs, M, xr):
-        tid, lane, wave = _tid_lane_wave()
-        lds = _lds_base(FEW_AT + 2 * 2048)
-        L = fx.Int32(gpu.block_id("x"))
-        body(tid, lane, wave, L, lds, ptrs, M, xr)
+    return body, FEW_AT + 2 * 2048
+
+
+def compile_gateup_lm(spec):
+    body, lds_bytes = _gateup_lm(spec)
 
     @flyc.kernel(known_block_size=[512, 1, 1], name=GATEUP_NAME)
     def a8w4_gateup_lm_xr(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_land: fx.Pointer, p_cnt: fx.Pointer,
@@ -890,12 +903,12 @@ def compile_gateup_lm(spec):
                           p_w_scale: fx.Pointer, p_x_scale: fx.Pointer, p_tick: fx.Pointer, p_xrow: fx.Pointer,
                           p_xneed: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, M: fx.Int32,
                           rank: fx.Int32, limit: fx.Int32):
-        ptrs = (p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
-                p_tick)
-        ptrs, xr = [[_own(_address(p)) for p in ps] for ps in (ptrs, (p_xrow, p_xneed, p_flags, p_epoch, p_err))]
-        entry(ptrs, M, (*xr, rank, limit))
+        ptrs = _own_all(p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
+                        p_tick)
+        xr = _own_all(p_xrow, p_xneed, p_flags, p_epoch, p_err)
+        body(*_tid_lane_wave(), fx.Int32(gpu.block_id("x")), _lds_base(lds_bytes), ptrs, M, (*xr, rank, limit))
 
-    return launcher(a8w4_gateup_lm_xr, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=False)
+    return launcher(a8w4_gateup_lm_xr, lambda a: (spec.CUS, 1, 1), (512, 1, 1), packed_fp32=False)
 
 
 def _rta2(lo, hi):
@@ -909,8 +922,10 @@ def down_name(P, CB, CB0, NCB):
     return f"a8w4_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
 
 
-def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
-    """PACKS 2 (P 4, 128 columns): a stage takes two 64-row packs, so it has the MFMAs of a 256-column item's stage
+def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
+    """-> (body, bytes of LDS). MERGED: after Gate/Up in one kernel. The workgroups get here one after another, so
+    they take their items one by one, and a tile also waits for this rank's own Gate/Up (counts of its finished items).
+    PACKS 2 (P 4, 128 columns): a stage takes two 64-row packs, so it has the MFMAs of a 256-column item's stage
     (two stages a K block). SHORT (P 4, 256 columns; tiles from compile_lm_tiles SPLIT): the tiles of at most two
     64-row blocks come last in the tile list and run in a second item loop with two stages a K block (the P 2
     schedule: weights loaded at pack 0, decoded at pack 1); both loops keep the item-to-item carry (next item's first
@@ -939,7 +954,9 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
     O_PITCH = N * 2
     STG_LDS = 8 * 16 * RB if EPI_NEXT else 0
     A_RING = PACKS * A_LDS
-    LDS_BYTES = B_LDS + A_RING + STG_LDS
+    TK_AT = B_LDS + A_RING  # MERGED: two words, with EPI_NEXT in the staging area, used only in an item's first stages
+    LDS_BYTES = B_LDS + A_RING + STG_LDS + 16 * (MERGED and not EPI_NEXT)
+    assert not (MERGED and SHORT)
     CPX = CUS // XCDS
     XCD_CH = CPX
     AW = 4 * PACKS
@@ -956,15 +973,15 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
     NA = PF + 1
     assert PF in (1, 2) and S % 2 == 0 and S - PF - 3 > 2, S
 
-    def body(tid, lane, wave, L, lds, ptrs, hs):
+    def body(tid, lane, wave, L, lds, ptrs, hs, own=None):
         p_x, p_w, p_d, p_out, p_se, p_ws, p_tiles, p_nt, p_fl, p_ep, p_err = ptrs
         rank, rows_cap, limit = hs
-        n_tiles = _uniform(fx.Int32(_load(_rsrc(_address(p_nt), 4), 0, 0, 1)[0]))
+        n_tiles = _uniform(fx.Int32(_load(_rsrc(p_nt, 4), 0, 0, 1)[0]))
         grp, wv = wave >> 2, wave & 3
         g4, r16 = lane >> 4, lane & 15
-        x_at = _address(p_x)
-        se_rsrc = _rsrc(_address(p_se), fx.Int32(0x7FFFFFF0))
-        tl_rsrc = _rsrc(_address(p_tiles), n_tiles * 4)
+        x_at = p_x
+        se_rsrc = _rsrc(p_se, fx.Int32(0x7FFFFFF0))
+        tl_rsrc = _rsrc(p_tiles, n_tiles * 4)
         zero = Vec.filled(4, 0.0, fx.Float32)
         odd = wave & 1
         b_w = [[lds + (NQ * odd + q) * PB + (16 * (wave >> 1) + r16) * 128 + ((r16 ^ (2 * g4 + j)) & 7) * 16
@@ -982,8 +999,8 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
         o_voff = srow * O_PITCH + (lane & (LPR - 1)) * 16
         w_voff, d_voff = lane * 16, lane * 4
         a_col = (tid & 7) * 16
-        want = _uniform(fx.Int32(_load(_rsrc(_address(p_ep), 4), 0, 0, 1, aux=SYS)[0]))
-        fl_rsrc = _rsrc(_address(p_fl), (WORLD * CH_MAX + 2 * WORLD) * 4)
+        want = _uniform(fx.Int32(_load(_rsrc(p_ep, 4), 0, 0, 1, aux=SYS)[0]))
+        fl_rsrc = _rsrc(p_fl, (WORLD * CH_MAX + 2 * WORLD) * 4)
         slot = ((rows_cap + CH_ROWS - 1) // CH_ROWS) * CHUNK_BYTES
 
         def x_rsrc(q):
@@ -1001,12 +1018,22 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
             n_extra = n_tiles - (n_tiles // CUS) * CUS
             n_items = n_items + n_extra
         full = n_items // (XCDS * XCD_CH)
-        rest = n_items - full * (XCDS * XCD_CH) - xcd * XCD_CH
-        n_x = full * XCD_CH + (rest < 0).select(fx.Int32(0), (rest > XCD_CH).select(fx.Int32(XCD_CH), rest))
+
+        def q_len(x):
+            rest = n_items - full * (XCDS * XCD_CH) - x * XCD_CH
+            return full * XCD_CH + (rest < 0).select(fx.Int32(0), (rest > XCD_CH).select(fx.Int32(XCD_CH), rest))
+
+        def q_item(x, i):
+            return ((i // XCD_CH) * XCDS + x) * XCD_CH + i % XCD_CH
+
+        if MERGED:
+            tk, p_cnt, blocks = own
+            tk_add, resolve, ticket_read, finish = _tickets(tk, lds + TK_AT, q_len, q_item, XCDS, CUS, tid)
+        n_x = q_len(xcd)
         n_k = (n_x - j0 + (CPX - 1)) // CPX
         n_k = (n_x > j0).select(n_k, fx.Int32(0))
         if SHORT:
-            n_long = _uniform(fx.Int32(_load(_rsrc(_address(p_nt), 8), 0, 4, 1)[0]))
+            n_long = _uniform(fx.Int32(_load(_rsrc(p_nt, 8), 0, 4, 1)[0]))
             first_item = xcd * XCD_CH + j0
             k_long = (n_long * NT - first_item + (CUS - 1)) // CUS
             k_long = (n_long * NT > first_item).select(k_long, fx.Int32(0))
@@ -1015,8 +1042,7 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                 k_long = (n_extra > n_tiles - n_long).select(n_k, k_long)
 
         def item_of(k):
-            i = j0 + k * CPX
-            return ((i // XCD_CH) * XCDS + xcd) * XCD_CH + i % XCD_CH
+            return q_item(xcd, j0 + k * CPX)
 
         def tile_word(item):
             tile = item // NT
@@ -1035,11 +1061,11 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
             return dict(
                 nt=nt,
                 nb=nb,
-                w=_rsrc(_address(p_w) + fx.Int64(e) * W_BYTES + fx.Int64(nt) * WT_BYTES, WT_BYTES),
-                d=_rsrc(_address(p_d) + fx.Int64(e) * D_BYTES + fx.Int64(nt) * DT_BYTES, DT_BYTES),
-                ws=_rsrc(_address(p_ws) + fx.Int64(e) * (N * 4) + fx.Int64(nt) * (CB * 4), CB * 4),
+                w=_rsrc(p_w + fx.Int64(e) * W_BYTES + fx.Int64(nt) * WT_BYTES, WT_BYTES),
+                d=_rsrc(p_d + fx.Int64(e) * D_BYTES + fx.Int64(nt) * DT_BYTES, DT_BYTES),
+                ws=_rsrc(p_ws + fx.Int64(e) * (N * 4) + fx.Int64(nt) * (CB * 4), CB * 4),
                 out=_rsrc(
-                    _address(p_out) + fx.Int64(b0) * (64 * O_PITCH) + fx.Int64(nt) * (CB * 2),
+                    p_out + fx.Int64(b0) * (64 * O_PITCH) + fx.Int64(nt) * (CB * 2),
                     (nb > 0).select(nb * (64 * O_PITCH) - (O_PITCH - CB * 2), fx.Int32(0)),
                 ),
             )
@@ -1070,32 +1096,36 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                 return g_scales(kb, ps, b0, nb)
             return [g_scales(kb, PACKS * ps + i, b0, nb) for i in range(PACKS)]
 
-        def flag_at(b0, nb):
+        def awaited(b0, nb):
+            """What the blocks' one or two chunks wait for, [(buffer, lanes in use, their offsets, value -> not there
+            yet)]: the other ranks' flags and, MERGED, this rank's counts of finished Gate/Up items."""
             c0, c1 = b0 // CHB, (b0 + nb - 1) // CHB
-            k = lane % (WORLD - 1)
-            c = c0 + lane // (WORLD - 1)
-            live = (lane < 2 * (WORLD - 1)) & (c <= c1)
-            return live, (((rank + 1 + k) & (WORLD - 1)) * CH_MAX + c) * 4
+            k, c = lane % (WORLD - 1), c0 + lane // (WORLD - 1)
+            out = [(fl_rsrc, (lane < 2 * (WORLD - 1)) & (c <= c1), (((rank + 1 + k) & (WORLD - 1)) * CH_MAX + c) * 4,
+                    lambda v: ((v - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1))]
+            if MERGED:
+                c = c0 + lane
+                left = blocks - c * CHB
+                items = (left < CHB).select(left, fx.Int32(CHB)) * spec.NG
+                out.append((_rsrc(p_cnt, CH_MAX * 4), (lane < 2) & (c <= c1), c * 4, lambda v: v != items))
+            return out
 
         def flag_vals(b0, nb):
-            live, at = flag_at(b0, nb)
-            return _load_if(fl_rsrc, live, at, 1, aux=SYS)[0]
+            return [_load_if(rsrc, live, at, 1, aux=SYS)[0] for rsrc, live, at, _ in awaited(b0, nb)]
 
         def flags_wait(b0, nb, seen):
-            live, at = flag_at(b0, nb)
+            tests = [(live, missing) for _, live, _, missing in awaited(b0, nb)]
 
-            def behind(v):
-                return ((fx.Int32(v) - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)
+            def behind(vals):
+                return _ballot_any(functools.reduce(operator.or_, [live & missing(fx.Int32(v))
+                                                                   for (live, missing), v in zip(tests, vals)]))
 
             def slow():
-                def poll():
-                    return _ballot_any(live & behind(_load_if(fl_rsrc, live, at, 1, aux=SYS)[0]))
+                failed = fx.Int32(_load(_rsrc(p_err, 4), 0, 0, 1, aux=SYS)[0]) != 0
+                late = _spin(lambda: behind(flag_vals(b0, nb)), failed.select(fx.Int32(0), limit))
+                _when(late & (lane == 0), lambda: atomic_or_global_at(p_err, ERR_ENTRY))
 
-                failed = fx.Int32(_load(_rsrc(_address(p_err), 4), 0, 0, 1, aux=SYS)[0]) != 0
-                late = _spin(poll, failed.select(fx.Int32(0), limit))
-                _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
-
-            _when(_ballot_any(live & behind(seen)), slow)
+            _when(behind(seen), slow)
 
         def load_b(cx, kb, q):
             rg = NQ * wave + q
@@ -1229,6 +1259,8 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                     _store(out, [x[0], x[1], x[2], x[3]], o_voff, soffset=(row0 + RPR * h) * O_PITCH + wv * RB)
 
         def item_ps(k, vals, ps):
+            if MERGED:
+                vals, home = vals[:-2], _uniform(fx.Int32(vals[-2]))
             S_, (B_LD_, B_WR_) = NBLK * ps, ((B_LD, B_WR) if ps == PS else ([0] * NQ, [1] * NQ))
             nt, b0, nb, e = [_uniform(fx.Int32(v)) for v in vals[:4]]
             a_q = [[fx.Uint32(v) for v in vals[4 + AW * i : 4 + AW * (i + 1)]] for i in range(NA)]
@@ -1246,8 +1278,8 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
             rocdl.s_waitcnt(lgkmcnt=0)
             _stage_end()
             _when(grp == 1, _stage_end)
-            k_n = (k + 1 < n_k).select(k + 1, k)
-            item_n = item_of(k_n)
+            item_n = None if MERGED else item_of((k + 1 < n_k).select(k + 1, k))
+            look = S_ - 8 if MERGED else 0  # the stage that looks up the next item: MERGED: late, a ticket is a promise
             nxt, b_ld, held, cs = {}, {}, None, None
 
             def g_load(s):
@@ -1270,12 +1302,19 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                     if B_WR_[q] == p:
                         write_b(0 if last else kb + 1, q, b_ld.pop(q))
                 aops = read_a(s) if PACKS == 1 else [read_a(s, i) for i in range(PACKS)]
-                if s == 0:
+                if MERGED and s == look - 4:
+                    ticket = _if_vals(tid == 0, lambda: [_raw(tk_add(home))], lambda: [_raw(fx.Int32(0))], [T.i32])[0]
+                elif MERGED and s == look - 1:
+                    _when(tid == 0, lambda t=ticket: resolve(home, fx.Int32(t)))
+                elif MERGED and s == look:
+                    nxt["q"], it = ticket_read()
+                    nxt["valid"], item_n = [(it >= 0).select(v, fx.Int32(0)) for v in (fx.Int32(1), it)]
+                if s == look:
                     nxt["word"] = tile_word(item_n)
-                elif s == 1:
+                elif s == look + 1:
                     nxt["nt"], nxt["b0"], nxt["nb"] = split(item_n, nxt["word"])
                     nxt["e"] = _load(se_rsrc, fx.Int32(0), nxt["b0"] * 4, 1)[0]
-                elif s == 2:
+                elif s == look + 2:
                     nxt["e"] = _uniform(fx.Int32(nxt["e"]))
                     nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
                     nxt["fl"] = flag_vals(nxt["b0"], nxt["nb"])
@@ -1319,6 +1358,8 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                 out += [_raw(v) for sc in sc_q for pk in sc for g in pk for v in g]
             if EPI_NEXT:
                 out += pack_old(acc, cs, (nt, b0, nb))
+            if MERGED:
+                out += [_raw(nxt["q"]), _raw(nxt["valid"])]
             return out
 
         def item(k, vals):
@@ -1345,8 +1386,7 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
             out = context(nt_o, b0_o, nb_o, fx.Int32(0))["out"]
             return acc, f32s([cw[4 * n : 4 * n + 4] for n in range(NS)]), out
 
-        def run():
-            item0 = item_of(fx.Int32(0))
+        def run(item0, q0=None):
             nt0, b00, nb0 = split(item0, tile_word(item0))
             e0 = _uniform(fx.Int32(_load(se_rsrc, fx.Int32(0), b00 * 4, 1)[0]))
             cx0 = context(nt0, b00, nb0, e0)
@@ -1364,7 +1404,10 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                          for v in g]
             if EPI_NEXT:
                 init += pack_old({}, None, (fx.Int32(0), fx.Int32(0), fx.Int32(0)))
-            if SHORT:
+            if MERGED:
+                vals = _while(init + [_raw(q0), _raw(fx.Int32(1))], lambda v: fx.Int32(v[-1]) != 0,
+                              lambda v: item(None, v))[:-2]
+            elif SHORT:
                 vals = _carry(0, k_long, init, item)
                 vals = _carry(k_long, n_k, vals, item_short)
             else:
@@ -1373,25 +1416,70 @@ def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
                 acc_l, cs_l, out_l = unpack_old(vals[4 + AW * NA + 2 * GA * PACKS :])
                 epilogue(acc_l, cs_l, out_l)
 
-        _when(n_k > 0, run)
+        if MERGED:
+            _when(tid == 0, lambda: resolve(xcd, tk_add(xcd)))
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            q0, it0 = ticket_read()
+            _when(it0 >= 0, lambda: run(it0, q0))
+            finish()
+        else:
+            _when(n_k > 0, lambda: run(item_of(fx.Int32(0))))
+
+    return body, LDS_BYTES
+
+
+def compile_down_lm(spec, *, P, CB, CB0, NCB, **kw):
+    body, lds_bytes = _down_lm(spec, P=P, CB=CB, CB0=CB0, NCB=NCB, **kw)
 
     @flyc.kernel(known_block_size=[512, 1, 1], name=down_name(P, CB, CB0, NCB))
     def a8w4_down_lm_h(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_out: fx.Pointer, p_sorted_ids: fx.Pointer,
                        p_sorted_experts: fx.Pointer, p_w_scale: fx.Pointer, p_tiles: fx.Pointer, p_ntiles: fx.Pointer,
                        p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, p_rscale: fx.Pointer, M: fx.Int32,
                        rank: fx.Int32, rows: fx.Int32, limit: fx.Int32):
+        P_ = [_address(p) for p in (p_x, p_w, p_d, p_out, p_sorted_experts, p_w_scale, p_tiles, p_ntiles, p_flags,
+                                    p_epoch, p_err)]
+        body(*_tid_lane_wave(), fx.Int32(gpu.block_id("x")), _lds_base(lds_bytes), P_, (rank, rows, limit))
+
+    return launcher(a8w4_down_lm_h, lambda a: (spec.CUS, 1, 1), (512, 1, 1),
+                    derived={"p_rscale": lambda a: a["p_w_scale"]}, packed_fp32=False)
+
+
+def merged_name(P, CB, CB0, NCB):
+    return f"a8w4_gateup_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
+
+
+def compile_merged_lm(spec, *, P, CB, CB0, NCB, WHOLE=""):
+    """Gate/Up and the first column group's Down in one kernel: a workgroup that finds no Gate/Up item left goes on with
+    Down's instead of idling until the last one is done. p_tick: the counters of both."""
+    gateup, gu_lds = _gateup_lm(spec)
+    down, dn_lds = _down_lm(spec, P=P, CB=CB, CB0=CB0, NCB=NCB, WHOLE=WHOLE, MERGED=True)
+
+    @flyc.kernel(known_block_size=[512, 1, 1], name=merged_name(P, CB, CB0, NCB))
+    def a8w4_gateup_down_lm(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_land: fx.Pointer, p_cnt: fx.Pointer,
+                            p_sorted_ids: fx.Pointer, p_sorted_experts: fx.Pointer, p_num_valid: fx.Pointer,
+                            p_w_scale: fx.Pointer, p_x_scale: fx.Pointer, p_tick: fx.Pointer, p_xrow: fx.Pointer,
+                            p_xneed: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer,
+                            M: fx.Int32, rank: fx.Int32, limit: fx.Int32, p_gland: fx.Pointer, p_w2: fx.Pointer,
+                            p_d2: fx.Pointer, p_out: fx.Pointer, p_w2_scale: fx.Pointer, p_tiles: fx.Pointer,
+                            p_ntiles: fx.Pointer, rows: fx.Int32):
         tid, lane, wave = _tid_lane_wave()
-        lds = _lds_base(LDS_BYTES)
-        L = fx.Int32(gpu.block_id("x"))
-        P_ = (p_x, p_w, p_d, p_out, p_sorted_experts, p_w_scale, p_tiles, p_ntiles, p_flags, p_epoch, p_err)
-        body(tid, lane, wave, L, lds, P_, (rank, rows, limit))
+        L, lds = fx.Int32(gpu.block_id("x")), _lds_base(max(gu_lds, dn_lds))
+        ptrs = _own_all(p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
+                        p_tick)
+        xr = _own_all(p_xrow, p_xneed, p_flags, p_epoch, p_err)
+        blocks = (_uniform(fx.Int32(_load(_rsrc(ptrs[7], 4), 0, 0, 1)[0])) + 63) // 64
+        gateup(tid, lane, wave, L, lds, ptrs, M, (*xr, rank, limit))
+        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+        gpu.barrier()
+        tid = _pin(tid)  # what both parts compute from it would else be kept through both of their loops
+        lane, wave = tid & 63, _uniform(tid >> 6)
+        x, w, d, out, ws, tiles, nt = _own_all(p_gland, p_w2, p_d2, p_out, p_w2_scale, p_tiles, p_ntiles)
+        P_ = (x, w, d, out, ptrs[6], ws, tiles, nt, *xr[2:])
+        own = ptrs[10] + fx.Int64(TICK_WORDS * 4), ptrs[4], blocks
+        down(tid, lane, wave, L, lds, P_, (rank, rows, limit), own)
 
-    def grid(a):
-        return (CUS, 1, 1)
-
-    return launcher(
-        a8w4_down_lm_h, grid, (512, 1, 1), derived={"p_rscale": lambda a: a["p_w_scale"]}, packed_fp32=False
-    )
+    return launcher(a8w4_gateup_down_lm, lambda a: (spec.CUS, 1, 1), (512, 1, 1), packed_fp32=False)
 
 
 LM_TILES_NAME = "a8w4_lm_tiles"

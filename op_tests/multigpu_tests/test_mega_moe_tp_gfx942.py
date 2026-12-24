@@ -61,9 +61,12 @@ PARTS = {"DAR": "a8w4_decode_ar>shared_mixed", "DRS": "a8w4_decode_rs>shared_mix
     "WP": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_sdma>a8w4_quant_ag_pq_head>shared_local_fork>"
     "shared_local_gemm_gateup>shared_local_mid>a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_sdma>"
     "a8w4_gateup_lm128_rs_g128>a8w4_lm_tiles>shared_local_after>shared_local_gemm_down"} | {
-    k + "4" * (lm == 256): f"a8w4_down_lm{lm}_rs_bn256_{c}>a8w4_route_sum_h_wt_rs_c0>a8w4_sum_push>a8w4_down_lm{lm}"
+    k + "4" * (lm == 256): f"a8w4_{d}down_lm{lm}_rs_bn256_{c}>a8w4_route_sum_h_wt_rs_c0>a8w4_sum_push>a8w4_down_lm{lm}"
     f"_rs_bn{cb}_{c1}>a8w4_route_sum_h_wt_rs_c{c0}>a8w4_sum_push_g1>shared_join>a8w4_hsplit_y>hsplit_y"
-    for k, cb, c, c1, c0 in (("WPD", 128, "c03", "c61", 768), ("WFD", 256, "c04", "c41", 1024)) for lm in (128, 256)}
+    for k, d, cb, c, c1, c0 in (("WPD", "", 128, "c03", "c61", 768), ("WFD", "", 256, "c04", "c41", 1024),
+                                ("WPM", "gateup_", 128, "c03", "c61", 768), ("WFM", "gateup_", 256, "c04", "c41", 1024))
+    for lm in (128, 256)}
+PARTS["WM"] = PARTS["WP"].replace("a8w4_gateup_lm128_rs_g128>", "")  # Gate/Up and the first Down in one kernel
 PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh_ag_q>a8w4_down_stream_h_rs_bm64_sh_"
           f"g128_{c}>a8w4_route_sum_h_s_c0>a8w4_sum_push>a8w4_down_stream_h_rs_bm64_sh_g128_{c1}>a8w4_route_sum_h_s_"
           f"c{c0}>a8w4_sum_push_g1>a8w4_hsplit_y_s"
@@ -71,13 +74,13 @@ PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh
 ROWS = """
 ds_layer_tp4   1:bg:DAR 7:bglz:DAR 13:g:DAR 37:bglz:HAR16 101:bg:HAR32 201::HAR32 611::HAR32 1500:bg:HAR64
 ds_layer_tp4   2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 701:bgz:WS64 2049:bG701zn:WP.WFD 4097:bz:WP.WFD4
+ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 701:bgz:WS64 2049:bG701zn:WM.WFM 4097:bz:WM.WFM4
 mtp_layer_tp4  1:b:DAR 7:blz:DAR 29:bglz:HAR16 61::HAR32 201::HAR32 333::HAR32 1195::HAR64 4096::HAR64
 mtp_layer_tp4  4097:g:HAR64.HAR64
-mtp_dp4        3:bgdz:DRS 23::WS16 37::WS16 53::WS32 129::WS32 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
+mtp_dp4        3:bgdz:DRS 23::WS16 37::WS16 53::WS32 129::WS32 517:bgz:WS64 1201:bgz:WM.WFM 1537::WM.WFM4
 pro_layer_tp8  2:bgl:DAR 5:gz:DAR 11:g:DAR 77:bglz:HAR16 133:gl:HAR16 201:b:HAR32 611::HAR32 1500:b:HAR64
 pro_layer_tp8  2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.WPD 2049:b:WP.WPD4
+pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WM.WPM 2049:b:WM.WPM4
 """
 ROWS_MI308X = """
 ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32

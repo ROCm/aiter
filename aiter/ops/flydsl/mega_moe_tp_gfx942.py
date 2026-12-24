@@ -146,8 +146,8 @@ MODELS_MI308X = (
         (R(9), Stream(16, (4, 2, 4), head=1)),
         (R(27), Stream(32, (4, 2, 4), head=1)),
         (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1, split=1)),
-        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
-        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
+        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64, merged=False)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64, merged=False)),
     ))),
     ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), ar=Table((
         (1, Decode(pre=True, jb=2)),
@@ -161,8 +161,8 @@ MODELS_MI308X = (
         (R(6), Stream(16, (4, 2, 4))),
         (R(25), Stream(32, (4, 2, 4), rxcd=4, head=1)),
         (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
-        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
-        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
+        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64, merged=False)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64, merged=False)),
     ))),
     ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), ar=Table((
         (1, Decode(pre=True)),
@@ -176,8 +176,8 @@ MODELS_MI308X = (
         (32, Stream(16, (4, 2, 4))),
         (R(25), Stream(32, (4, 2, 4), rxcd=4)),
         (576, Stream(64, (4, 2, 8), rxcd=4, head=1, split=1)),
-        (R(125), Prefill(2, ((256, 3), (128, 1)))),
-        (None, Prefill(4, ((256, 3), (128, 1)))),
+        (R(125), Prefill(2, ((256, 3), (128, 1)), merged=False)),
+        (None, Prefill(4, ((256, 3), (128, 1)), merged=False)),
     ))),
 )
 
@@ -990,10 +990,11 @@ class Executor:
                   ws.grows, limit)
         land = ws.gland.view(-1)[rank * ws.grows * sp.ROWB :]
         if getattr(L, "_gu_tick", None) is None:
-            L._gu_tick = torch.zeros((prefill.TICK_WORDS,), dtype=torch.int32, device=dev)
+            L._gu_tick = torch.zeros((2 * prefill.TICK_WORDS,), dtype=torch.int32, device=dev)
         gu = (xq, w.w1, w.w1_delta, land, ws.gcnt, sort[0], sort[2], sort[3], w.w1_scale, xs, L._gu_tick, ws.xrow,
               ws.xneed, ws.gflags, ws.gepoch, L._err, M, rank, limit)
-        L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp), *gu)
+        if c.next == "gateup_lm":
+            L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp), *gu)
         tiles = torch.empty((blocks,), dtype=torch.int32, device=dev)
         st = c.take("lm_tiles")
         P = dict(st.kw)["P"]
@@ -1007,16 +1008,20 @@ class Executor:
         w2, sync = L._w2, (ws.gflags, ws.gepoch, L._err)
         ws.add_push(cfg.max_local_tokens * hn * 2)
         stride, groups, landed = ws.gpush.shape[1], c.plan.row.groups, []
-        beside, last = groups[-2][0] != groups[-1][0], len(groups) - 1
-        while c.next == "down_lm":
-            st = c.take("down_lm")
+        beside, last = groups[-2][0] != groups[-1][0] and not c.plan.row.merged, len(groups) - 1
+        while c.next in ("merged_lm", "down_lm"):
+            st = c.take(c.next)
             kw = dict(st.kw)
             gi, col0, ncols = len(landed), kw["CB0"] * kw["CB"], kw["NCB"] * kw["CB"]
             if short and kw["CB"] == 256:
                 kw["SHORT"] = True
-            lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw)
-            args = (ws.gland, w2[0], w2[1], cout, sort[0], sort[2], w2[2], tiles, n_tiles, *sync, M, rank, ws.grows)
-            L._launch(st.label, lm, *args, limit)
+            if st.role == "merged_lm":
+                lm = self._kernel(prefill.compile_merged_lm, sp, P=P, **kw)
+                L._launch(st.label, lm, *gu, ws.gland, w2[0], w2[1], cout, w2[2], tiles, n_tiles, ws.grows)
+            else:
+                lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw)
+                args = (ws.gland, w2[0], w2[1], cout, sort[0], sort[2], w2[2], tiles, n_tiles, *sync, M, rank, ws.grows)
+                L._launch(st.label, lm, *args, limit)
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
             rs = self._kernel(xfer.compile_route_sum, N=ncols, TOPK=sp.TOPK, COLS=cols, WGS=4 * sp.CUS,
                               WORLD=world, PITCH=hn, COL0=col0)

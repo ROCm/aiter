@@ -40,9 +40,13 @@ class Stream:
 
 @dataclasses.dataclass(frozen=True)
 class Prefill:
+    """P: Down's rows a tile / 64 (Gate/Up's: 2). groups: Down's columns, a launch each: (block width, blocks). wgs: the
+    entry's workgroups. merged: Gate/Up and the first group's Down in one kernel (prefill.compile_merged_lm)."""
+
     P: int
     groups: tuple
     wgs: int = 16
+    merged: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -176,15 +180,17 @@ def _prefill_steps(row):
              Step("x_send", xfer.XSEND_NAME), Step("quant_ag", entry.ag_name(True, True), (("WGS", row.wgs),)),
              Step("local_fork", "shared_local_fork"), Step("local_gateup", "shared_local_gemm_gateup"),
              Step("local_mid", "shared_local_mid"), Step("prep_count", "a8w4_stream_sort_det_count"),
-             Step("prep", "a8w4_stream_sort_det"), Step("send", xfer.SEND_NAME), Step("gateup_lm", prefill.GATEUP_NAME),
-             Step("lm_tiles", prefill.LM_TILES_NAME, (("P", row.P),)), Step("local_after", "shared_local_after"),
-             Step("local_down", "shared_local_gemm_down")]
+             Step("prep", "a8w4_stream_sort_det"), Step("send", xfer.SEND_NAME)]
+    steps += [Step("gateup_lm", prefill.GATEUP_NAME)] * (not row.merged)
+    steps += [Step("lm_tiles", prefill.LM_TILES_NAME, (("P", row.P),)), Step("local_after", "shared_local_after"),
+              Step("local_down", "shared_local_gemm_down")]
     col0, groups = 0, row.groups
     same = groups[-2][0] == groups[-1][0]
     for gi, (cb, ncb) in enumerate(groups):
         whole = same * ("extra" * (gi == len(groups) - 2) + "trim" * (gi == len(groups) - 1))
         kw = (("CB", cb), ("CB0", col0 // cb), ("NCB", ncb), ("WHOLE", whole))
-        steps += [Step("down_lm", prefill.down_name(row.P, cb, col0 // cb, ncb), kw),
+        role, name = ("merged_lm", prefill.merged_name) if row.merged and gi == 0 else ("down_lm", prefill.down_name)
+        steps += [Step(role, name(row.P, cb, col0 // cb, ncb), kw),
                   Step("route_sum", f"{xfer.ROUTE_SUM_NAME}_wt_rs_c{col0}"),
                   Step("push", xfer.PUSH_NAME + f"_g{gi}" * (gi > 0))]
         col0 += cb * ncb
