@@ -302,6 +302,7 @@ def _fused_decode_sort_quant_1x128_ok(
     hidden_pad,
     ksplit,
     num_local_tokens,
+    has_a1_scale,
 ) -> bool:
     if not _FDSQ_1X128_ENABLED or quant_type != QuantType.per_1x128:
         return False
@@ -343,6 +344,7 @@ def _fused_decode_sort_quant_1x128_ok(
         and hidden_pad == 0
         and ksplit <= 1
         and num_local_tokens is None
+        and not has_a1_scale
         and (
             expert_mask is not None
             or _all_experts_mask(global_experts, hidden_states.device) is not None
@@ -386,6 +388,7 @@ def _is_fused_decode_sort_quant_enabled(
     ksplit: int,
     num_local_tokens: torch.Tensor | None = None,
     stage1_is_ck: bool = False,
+    has_a1_scale: bool = False,
 ) -> bool:
     """Gate the direct-scale HIP route-sort/quant kernel to supported decode.
 
@@ -416,6 +419,7 @@ def _is_fused_decode_sort_quant_enabled(
         hidden_pad=hidden_pad,
         ksplit=ksplit,
         num_local_tokens=num_local_tokens,
+        has_a1_scale=has_a1_scale,
     ):
         return True
     try:
@@ -2140,6 +2144,7 @@ def _fused_moe_impl(
         ksplit=metadata.ksplit,
         num_local_tokens=num_local_tokens,
         stage1_is_ck=stage1_func is ck_moe_stage1,
+        has_a1_scale=a1_scale is not None,
     )
     fused_sort_quant = fused_sort_quant and not herd_topk
     # Quant type inline, then route and arch, positionally: a call of another format
