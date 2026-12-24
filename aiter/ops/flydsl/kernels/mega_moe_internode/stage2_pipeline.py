@@ -9,7 +9,8 @@ from flydsl.expr import const_expr, gpu, ktrace
 from flydsl.expr.typing import T
 
 from ..mxfp4_gemm_common import global_typed_ptr
-from .stage2 import compile_mega_moe_stage2, compile_stage2_node_combine
+from .stage2 import compile_mega_moe_stage2
+from .stage2_combine import compile_stage2_node_combine
 
 
 def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):

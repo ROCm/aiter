@@ -5,6 +5,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import llvm
+from flydsl.experimental.register_allocation.rocdl import VGPR32
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Float4E2M1FN, Float8E4M3FN, Float32, Int32, T
 from flydsl.expr.typing import Vector as Vec
@@ -69,6 +70,7 @@ def gemm2_compute_pipe(
     a_aux=0,
     b_dtype="fp4",
     b_hring=0,
+    pin_first_a=False,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -339,7 +341,12 @@ def gemm2_compute_pipe(
             for h in range_constexpr(A_NH)
         ]
         if const_expr(A_NH == 1):
-            a_frags[i][k].store(parts[0])
+            frag = parts[0]
+            if const_expr(pin_first_a and i == 0 and k == 0):
+                # One short-lived 128-bit fragment per K step. Leave the
+                # lookahead fragments and B ring to the register allocator.
+                frag = VGPR32[32:36](frag)
+            a_frags[i][k].store(frag)
         else:
             a_frags[i][k].store(
                 Vec.from_elements(

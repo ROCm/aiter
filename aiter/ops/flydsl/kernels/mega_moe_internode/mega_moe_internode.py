@@ -80,8 +80,8 @@ from .stage2 import (
     K1_CTAS_PER_CU,
     SDMA_PLAN_WORDS_MAX,
     peer_table_launcher,
-    stage2_scratch_layout,
 )
+from .stage2_combine import stage2_scratch_layout
 
 __all__ = ["MegaMoEInternode", "build_window_layout"]
 
@@ -999,7 +999,7 @@ class MegaMoEInternode:
         if token_ready:
             # Token service shares the arrival plane with inv and SDMA counters.
             # Keep the ordinary reduction when this optional state cannot fit.
-            from .stage2 import tr_layout
+            from .stage2_common import tr_layout
             try:
                 tr_base = tr_layout(self.mtpr, self.topk)["base"]
             except ValueError:
