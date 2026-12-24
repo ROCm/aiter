@@ -22,8 +22,8 @@ BF16 `q`, `k`, `v`, caches and output. 16 query heads, 2 KV heads, head dim 128,
 A KV head has 64 (query row, query head) rows in 4 row tiles of 16. A workgroup owns
 `row_tiles` of them, so different workgroups write different output rows. With KV
 splits, several workgroups share the window; the last one to finish merges the partial
-sums, in the same launch. The `large` kernel does not split the window and steps by
-whole pages. `_CONFIGS` in `aiter/ops/paged_block_attention.py` holds the selection.
+sums, in the same launch. The `large` kernel does not split the window. It steps by whole
+pages, and does not read the rows of the first and the last page outside the window. `_CONFIGS` in `aiter/ops/paged_block_attention.py` holds the selection.
 
 ## Launch and ABI
 
