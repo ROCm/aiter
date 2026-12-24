@@ -332,15 +332,21 @@ def create_gdn_fused_kernel(
             n_rec = (n_raw > fx.Int32(0)).select(n_raw, fx.Int32(0))
             flush = (n_rec + fx.Int32(2 * TS)) > fx.Int32(record_cap)
             rec_base = flush.select(fx.Int32(0), n_rec)
-            live_rec, c_sums, c_all = [], [], fx.Float32(0.0)
+            live_rec, g_rec = [], []
             for j in range_constexpr(MAX_REC):
                 live_rec.append(fx.Int32(j) < n_rec)
                 g_j = _sload_f32(g_addr, fx.Int32(j))
-                c_all = c_all + live_rec[j].select(g_j, fx.Float32(0.0))
-                c_sums.append(c_all)
+                g_rec.append(live_rec[j].select(g_j, fx.Float32(0.0)))
+            # C - C_j summed from the last record back: C minus a prefix sum would
+            # lose the small decays that follow a large one
+            c_after, c_all = [None] * MAX_REC, fx.Float32(0.0)
+            for i in range_constexpr(MAX_REC):
+                j = MAX_REC - 1 - i
+                c_after[j] = c_all
+                c_all = c_all + g_rec[j]
             ckpt_decay = fx.math.exp2(c_all * fx.Float32(LOG2E))
             for j in range_constexpr(MAX_REC):
-                w_j = fx.math.exp2((c_all - c_sums[j]) * fx.Float32(LOG2E))
+                w_j = fx.math.exp2(c_after[j] * fx.Float32(LOG2E))
                 r = fx.Int32(j * D) + ch_local
                 x_j = is_qv.select(fx.Float32(rec_u[r]) * w_j, fx.Float32(rec_k[r]))
                 # a dead row may hold NaN, which a weight of 0 would let through

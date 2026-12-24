@@ -1236,6 +1236,8 @@ def test_flydsl_gdn_fused_replay(
         draw()
         if step == steps // 2:
             fill_records()
+            # next to this decay an fp32 prefix sum loses the later ones
+            g[:, ::2, 0] = -(2.0**25)
             lengths.fill_(capacity - T)  # full: every request flushes
         poison_dead_rows()
         before = [t.clone() for t in (ckpt, k, u, g, lengths)]
