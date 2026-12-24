@@ -7,7 +7,8 @@
                 "num_warps": 2,
                 "num_stages": 2,
                 "column_programs": 128,
-                "COALESCE_K": true
+                "COALESCE_K": true,
+                "decode_only": true
             },
             "M_LEQ_32": {
                 "BMT": 4,
@@ -15,7 +16,8 @@
                 "num_warps": 2,
                 "num_stages": 2,
                 "column_programs": 32,
-                "COALESCE_K": true
+                "COALESCE_K": true,
+                "decode_only": true
             },
             "M_LEQ_64": {
                 "BMT": 4,
@@ -23,27 +25,26 @@
                 "num_warps": 2,
                 "num_stages": 2,
                 "column_programs": 16,
-                "COALESCE_K": true
+                "COALESCE_K": true,
+                "decode_only": true
             },
-            "any": {
+            "M_LEQ_256": {
                 "BMT": 4,
                 "BN": 32,
                 "num_warps": 2,
                 "num_stages": 2,
                 "column_programs": 8,
-                "COALESCE_K": true
-            }
-        }
-    },
-    "prefill_logits": {
-        "bf16": {
+                "COALESCE_K": true,
+                "decode_only": true
+            },
             "M_LEQ_512": {
                 "BMT": 4,
                 "BN": 32,
                 "num_warps": 2,
                 "num_stages": 2,
                 "column_programs": 2,
-                "COALESCE_K": true
+                "COALESCE_K": true,
+                "decode_only": false
             },
             "any": {
                 "BMT": 8,
@@ -51,7 +52,8 @@
                 "num_warps": 2,
                 "num_stages": 1,
                 "column_programs": 2,
-                "COALESCE_K": true
+                "COALESCE_K": true,
+                "decode_only": false
             }
         }
     },

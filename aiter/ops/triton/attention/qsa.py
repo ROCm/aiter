@@ -368,13 +368,15 @@ def qsa_paged_mqa_logits(
     )
     tile = None
     if contiguous and can_stack_shape:
-        fmt = QSA_CACHE_FORMATS[key_fmt]
-        if q.shape[0] > 256:
-            tile = _tuned_tile("prefill_logits", fmt)
-        elif stacked_decode:
-            tile = _tuned_tile("stacked_decode", fmt)
-        if tile is not None and "BMT" not in tile:
-            tile = select_leq_config(tile, q.shape[0], prefix="M_LEQ_")
+        table = _tuned_tile("stacked_decode", QSA_CACHE_FORMATS[key_fmt])
+        if table is not None and "BMT" in table:
+            # A table without buckets has one tile, for decode-sized calls only.
+            if q.shape[0] <= 256 and stacked_decode:
+                tile = table
+        elif table is not None:
+            tile = select_leq_config(table, q.shape[0], prefix="M_LEQ_")
+            if tile["decode_only"] and not stacked_decode:
+                tile = None
     # No stacked tile for this arch, or too few heads to fill M: other kernels.
     stacked = tile is not None and tile["BMT"] * heads >= 16
     if stacked or (q.shape[0] > 256 and contiguous and head_dim >= 16):
