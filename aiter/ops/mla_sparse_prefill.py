@@ -1325,7 +1325,7 @@ def _mla_sparse_prefill_routed(
     """
     # Preserve main split selection before choosing the complete S1 primary.
     if (
-        os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        os.getenv("AITER_FLYDSL_SPARSE_MLA", "1") == "1"
         and q.is_cuda and q.ndim == 3 and (query_shape := q.shape)[0] >= 256
         and query_shape[1:] == (64, 512)
         and (query_dtype := q.dtype) == torch.bfloat16
