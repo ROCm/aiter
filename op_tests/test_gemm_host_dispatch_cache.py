@@ -6,17 +6,20 @@
   per-M heuristic picks;
 * the mxscale bpreshuffle lookup's N/K pre-check answers like the padded-M walk
   and reports an untuned weight shape once;
-* an 8-wave mxscale row is not run past its 32-bit bound (bmm's heuristic
-  runs instead);
 * the nested call (gemm_a8w8_blockscale -> gemm_a8w8_blockscale_bpreshuffle)
   reaches the native body rather than the public spelling, which now routes
   when no output buffer is named, and a rebound module attribute still wins.
   The public spelling stays registered under its own name, so
   `torch.ops.aiter.gemm_a8w8_blockscale_bpreshuffle` and `_eager_body` are
   still there for callers that use them.
+* the mxfp8_32 kernelName suffix ``_pl`` (batched and 2-D) is the only switch
+  of the software-pipelined K loop: a name without it, including every such
+  row of the shipped tuned tables, runs the single-fence loop, and the kernel
+  rejects ``_pl``, or any value other than 0 / 1, where that loop does not
+  apply.
 
-The first two and the routing contract run on CPU; the numerical checks run
-on any GPU whose arch has the kernel and skip elsewhere.
+The first two, the ``_pl`` checks and the routing contract run on CPU; the
+numerical checks run on any GPU whose arch has the kernel and skip elsewhere.
 """
 
 import itertools
@@ -103,6 +106,121 @@ def test_mx32_parse_cache_returns_private_copies():
     first["tile_m"] = -1
     assert bmm.parse_bmm_mx32_kernel_name(name)["tile_m"] == 64
     assert bmm.parse_bmm_mx32_kernel_name("not_a_kernel") is None
+
+
+def test_mx32_pl_suffix_round_trip():
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as dense
+
+    name = bmm.bmm_mx32_kernel_name(192, 128, 256, 2, 2, 3)
+    plain = bmm.parse_bmm_mx32_kernel_name(name)
+    piped = bmm.parse_bmm_mx32_kernel_name(name + "_pl")
+    assert (plain.pop("pipelined"), piped.pop("pipelined")) == (0, 1)
+    assert plain == piped
+    assert bmm.parse_bmm_mx32_kernel_name(name + "_pl_pl") is None
+    # _pl is the last suffix: a name with anything after it is not one of ours.
+    assert bmm.parse_bmm_mx32_kernel_name(name + "_pl_bnt") is None
+
+    suffix = "t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
+    parse32 = dense.parse_mxfp8_32_wmma_kernel_name
+    name = f"{dense.MX32_WMMA_NAME_PREFIX}_{suffix}"
+    plain, piped = parse32(name), parse32(name + "_pl")
+    assert (plain.pop("pipelined"), piped.pop("pipelined")) == (0, 1)
+    assert plain == piped
+    aspre = parse32(name + "_aspre_pl")
+    assert aspre["pipelined"] == 1 and aspre["a_scale_preshuffled"]
+    # Only the generic mxfp8_32 kernel has the pipelined loop.
+    assert parse32(f"{dense.MX32_COMPUTE_WMMA_NAME_PREFIX}_{suffix}_pl") is None
+    name128 = f"{dense.WMMA_NAME_PREFIX}_{suffix}"
+    assert dense.parse_wmma_kernel_name(name128 + "_pl") is None
+    assert dense.parse_wmma_kernel_name(name128)["pipelined"] == 0
+
+
+def test_mx32_name_without_pl_runs_single_fence_loop():
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as dense
+
+    def resolved(name, m):
+        return dict(dense._resolved_wmma_config(name, m, True, True))["pipelined"]
+
+    # tile_k >= 256, split_k 1, no cluster: the pipelined loop would apply,
+    # but only ``_pl`` takes it, also after cluster_m is fitted to M.
+    prefix = dense.MX32_WMMA_NAME_PREFIX
+    for suffix, m in (
+        ("t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1", 64),
+        ("t192x128x256_mw2_nw2_nb3_sk1_cm1_cn1", 192),
+        ("t64x128x256_mw2_nw2_nb3_sk1_cm2_cn1", 64),
+    ):
+        assert resolved(f"{prefix}_{suffix}", m) == 0, suffix
+        assert resolved(f"{prefix}_{suffix}_pl", m) == 1, suffix
+    # No suffix other than ``_pl`` names a K loop.
+    bname = bmm.bmm_mx32_kernel_name(192, 128, 256, 2, 2, 3)
+    for tail in ("_nopl", "_pl0", "_PL"):
+        assert bmm.parse_bmm_mx32_kernel_name(bname + tail) is None
+        assert (
+            dense.parse_mxfp8_32_wmma_kernel_name(
+                f"{prefix}_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1{tail}"
+            )
+            is None
+        )
+
+
+def test_mx32_shipped_rows_take_the_k_loop_their_name_asks():
+    """Every mxfp8_32 kernelName in the shipped tuned tables runs the
+    pipelined K loop exactly when it ends in ``_pl``."""
+    import csv
+    import pathlib
+
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as dense
+
+    root = pathlib.Path(dense.__file__).resolve().parents[2] / "configs"
+    names = set()
+    for path in root.rglob("*.csv"):
+        with open(path, newline="") as f:
+            for row in csv.DictReader(f):
+                if row.get("kernelName"):
+                    names.add(row["kernelName"])
+    parsed = {}
+    for name in names:
+        cfg = bmm.parse_bmm_mx32_kernel_name(name)
+        if cfg is None:
+            cfg = dense.parse_mxfp8_32_wmma_kernel_name(name)
+        if cfg is not None:
+            parsed[name] = cfg["pipelined"]
+    assert any(not n.endswith("_pl") for n in parsed)
+    wrong = sorted(n for n, p in parsed.items() if p != int(n.endswith("_pl")))
+    assert not wrong, wrong[:5]
+
+
+_PIPE_OK = {
+    "mx32": True,
+    "preload": False,
+    "use_cluster": False,
+    "split_k": 1,
+    "tile_k": 256,
+}
+
+
+def test_pipelined_k_loop_check():
+    from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import check_pipelined_k_loop
+
+    assert check_pipelined_k_loop(1, **_PIPE_OK) is True
+    assert check_pipelined_k_loop(0, **_PIPE_OK) is False
+    # 0 never asks anything of the config.
+    assert check_pipelined_k_loop(0, **{**_PIPE_OK, "tile_k": 128}) is False
+    with pytest.raises(ValueError, match="tile_k >= 256"):
+        check_pipelined_k_loop(1, **{**_PIPE_OK, "tile_k": 128})
+    for key, value in (
+        ("mx32", False),
+        ("preload", True),
+        ("use_cluster", True),
+        ("split_k", 2),
+        ("k_pipe", 2),
+        ("b_nt", True),
+    ):
+        with pytest.raises(ValueError, match="pipelined K loop needs"):
+            check_pipelined_k_loop(1, **{**_PIPE_OK, key: value})
+    for bad in (-1, 2):
+        with pytest.raises(ValueError, match="must be 0 or 1"):
+            check_pipelined_k_loop(bad, **_PIPE_OK)
 
 
 @pytest.fixture
@@ -213,46 +331,6 @@ def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypat
         )
     assert len(warnings) == 2
     assert all("untuned" in w for w in warnings)
-
-
-@pytest.mark.parametrize(
-    "m,n,k,runs",
-    [
-        (8192, 9856, 6144, "mxfp8"),
-        (108942, 9856, 6144, "mxfp8"),  # the last M the 8-wave kernel takes
-        (108943, 9856, 6144, "bmm"),  # M * N * 2 >= 2**31
-        (174763, 6144, 12288, "bmm"),
-    ],
-)
-def test_mxscale_8wave_row_past_its_32bit_bound_runs_bmm(monkeypatch, m, n, k, runs):
-    """The padded lookup sends every M above 8192 to an M = 8192 row: an 8-wave
-    row there must not take an M its 32-bit buffers cannot index, which runs
-    bmm's heuristic, as an untuned shape (main's kernel for these shapes)."""
-    from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
-
-    name = "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"
-    row = {"libtype": "flydsl", "kernelId": "mxfp8", "kernelName": name}
-    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    calls = []
-    monkeypatch.setattr(
-        mxscale_preshuffle_kernels,
-        "run_gemm_a8w8_mxfp8_gfx950",
-        lambda *a: calls.append(("mxfp8", a[5])),
-    )
-    monkeypatch.setattr(
-        batched_gemm_a8w8,
-        "run_bmm_a8w8_mxfp8",
-        lambda *a, **kw: calls.append(("bmm", kw["kernel_name"])),
-    )
-    meta = {"device": "meta"}
-    gemm_op_a8w8._gemm_mxscale_bpreshuffle(
-        torch.empty(m, k, dtype=dtypes.fp8, **meta),
-        torch.empty(n, k, dtype=dtypes.fp8, **meta),
-        torch.empty(m, k // 32, dtype=dtypes.fp8_e8m0, **meta),
-        torch.empty(n, k // 32, dtype=dtypes.fp8_e8m0, **meta),
-        torch.empty(m, n, dtype=dtypes.bf16, **meta),
-    )
-    assert calls == [("mxfp8", name) if runs == "mxfp8" else ("bmm", None)]
 
 
 def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):

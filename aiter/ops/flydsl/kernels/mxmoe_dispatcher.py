@@ -10,9 +10,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (

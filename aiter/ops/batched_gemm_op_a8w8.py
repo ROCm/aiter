@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 
 from ..jit.core import (
     AITER_CONFIGS,
@@ -19,7 +20,10 @@ from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
-from .gemm_op_common import mxscale_bmm_groups_of_block, mxscale_w_scale_block
+from .gemm_op_common import (
+    mxscale_bmm_groups_of_block,
+    mxscale_w_scale_block,
+)
 from .opus.policy import (
     resolve_a8w8_mxscale_bmm_plan as _resolve_a8w8_mxscale_bmm_plan,
 )
@@ -356,6 +360,9 @@ def _opus_bpreshuffle_kid(
 
 
 # Same family, preshuffled weight.
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle", tokens=("x", "x_scale"), **GEMM_REPLAY
+)
 def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     x: Tensor,
     wo_a: Tensor,
@@ -382,7 +389,6 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     from .opus._arch import _device_arch_and_cu
 
     gfx, cu_num = _device_arch_and_cu(x.device)
-
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -459,6 +465,11 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     )
 
 
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant",
+    tokens=("x", "x_scale"),
+    **GEMM_REPLAY,
+)
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     x: Tensor,
     wo_a: Tensor,
@@ -477,9 +488,12 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
     picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
     (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
-    scales into one buffer, allocated here; an opus row or none leaves the
-    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
-    (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
+    scales into one buffer, allocated here. On gfx1250 the tuned row picks
+    the tile too when it is a batched mxfp8_32 kernel or a compute kernel the
+    MXFP8 epilogue can serve. An opus row, any other gfx1250 row or no row
+    leaves the choice to the runner. A gfx950 row the fused epilogue would run
+    slower (``_fused_quant_falls_back``) runs as bf16 plus the same quant
+    instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus
     row, a split-K row run unsplit, the runner's own tile), the GEMM may
@@ -544,13 +558,12 @@ def _fused_quant_tuned_kernel(
     g: int, m: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
 ) -> str | None:
     """The kernelName of the preshuffle table's flydsl row for this shape, the
-    row the bf16 entry runs, so both entries share the tuned tile, on gfx950.
-    None (the runner's own choice) when there is no row or the row is not a
-    flydsl one, and on every other arch: a gfx1250 32x32 table row may name a
-    compute kernel, which has no fused epilogue, so that runner keeps its own
-    pick there."""
-    if gfx != "gfx950":
-        return None
+    row the bf16 entry runs, so both entries share the tuned tile. None (the
+    runner's own choice) when there is no row or the row is not a flydsl one.
+    gfx950 passes any flydsl name through (a name its runner does not accept
+    raises there, as it does for the bf16 entry). gfx1250 takes the name when
+    its runner's fused quant can run it (``fused_quant_kernel_ok``); any other
+    row returns None so the runner picks a fused-compatible kernel."""
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -563,7 +576,12 @@ def _fused_quant_tuned_kernel(
     )
     if cfg is None or cfg["libtype"] != "flydsl":
         return None
-    return cfg["kernelName"]
+    name = cfg["kernelName"]
+    if gfx == "gfx950":
+        return name
+    from .flydsl.batched_gemm_a8w8_gfx1250 import fused_quant_kernel_ok
+
+    return name if fused_quant_kernel_ok(name) else None
 
 
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
@@ -575,6 +593,53 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
     from .flydsl.batched_gemm_a8w8 import bmm_a8w8_mxfp8_fused_quant_supported
 
     return bmm_a8w8_mxfp8_fused_quant_supported(_w_scale_block_of(w_scale, n, k))
+
+
+def _gate_up_silu_mxfp8_32_fake(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    swiglu_limit: float,
+) -> tuple[Tensor, Tensor]:
+    m, inter = XQ.shape[0], WQ.shape[0] // 2
+    return (
+        torch.empty((m, inter), dtype=torch.float8_e4m3fn, device=XQ.device),
+        torch.empty((m, inter // 32), dtype=dtypes.fp8_e8m0, device=XQ.device),
+    )
+
+
+# Functional: allocates and returns its outputs and writes no argument
+# (mutates_args=[]). An E8M0 tensor in mutates_args leaves an
+# auto_functionalized_v2 that Inductor does not remove.
+@torch_compile_guard(mutates_args=[], gen_fake=_gate_up_silu_mxfp8_32_fake)
+def gate_up_silu_mxfp8_32(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    swiglu_limit: float,
+) -> tuple[Tensor, Tensor]:
+    """gfx1250 gate_up GEMM with the SwiGLU activation and its MXFP8 quant
+    fused, as a registered op that torch.compile can trace.
+
+    Inputs as ``aiter.ops.flydsl.batched_gemm_a8w8_gfx1250.run_gate_up_silu_mxfp8_32_gfx1250``;
+    returns ``(act [M, I] e4m3, act_scale [M, I//32] e8m0)``. The tile is
+    picked inside the op from the runtime row count, so a compiled graph
+    replayed for another M still runs that M's tile. Check
+    ``gate_up_silu_supported(2*I, K)`` once (e.g. when the model is built)
+    before routing through it. The op runs every M; past
+    ``GATE_UP_SILU_MAX_ROWS`` it uses the largest bucket's tile, which is not
+    measured there, so a caller that keeps an unfused path for those rows
+    makes that split inside its own op, where the row count is real.
+    """
+    from .flydsl.batched_gemm_a8w8_gfx1250 import run_gate_up_silu_mxfp8_32_gfx1250
+
+    act, act_scale = _gate_up_silu_mxfp8_32_fake(XQ, WQ, x_scale, w_scale, 0.0)
+    run_gate_up_silu_mxfp8_32_gfx1250(
+        XQ, WQ, x_scale, w_scale, act, act_scale, swiglu_limit
+    )
+    return act, act_scale
 
 
 @torch_compile_guard(mutates_args=[], gen_fake=_batched_gemm_a8w8_mxscale_fake)

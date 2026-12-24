@@ -5,7 +5,8 @@
 Covers moe_nvfp4 and the fused_moe path (w1/w2_global_scale) on the MiniMax-M3.1
 shapes (TP4 / TP8, E 128, topk 4), the main path and the fallback (T 2048, E 640),
 bf16 and f16 activations, the stage-2 top-k sum by atomics and by the reduce
-kernel (_reduce), expert contributions that cancel beyond the f16 range, a dispatch
+kernel (_reduce), expert contributions that cancel beyond the f16 range, repeated
+runs with one- and two-m-tile stage-1 blocks side by side, a dispatch
 CSV (AITER_CONFIG_MOE_NVFP4) naming a kernel outside the prebuilt module
 (per-kernel JIT), CSV rows whose kernels cannot run their shape, the fused_moe
 errors, weights / inputs / raw GEMM entry arguments that are not one layer, and a
@@ -178,6 +179,32 @@ def test_out(shape, T, dtype):
     for bad in (buf[:, :-1], strided, buf.float()):
         with pytest.raises(ValueError, match="out must be"):
             moe_nvfp4(W, x, tid, tw, out=bad)
+
+
+def _mixed_routing(rows, topk=TOPK, E=E):
+    """Expert e gets rows[e % len(rows)] slots: stage-1 blocks with one and with two
+    16-row m-tiles. Slot s goes to token s % T, so each token has distinct experts."""
+    counts = [rows[e % len(rows)] for e in range(E)]
+    T = sum(counts) // topk
+    ids = torch.repeat_interleave(torch.arange(E), torch.tensor(counts))
+    return T, ids.view(topk, T).t().contiguous().to(torch.int32).cuda()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_mixed_m_tiles(dtype):
+    """Experts with 16 and 32 rows (T 768), 10 repeated runs: one- and two-m-tile
+    stage-1 blocks share CUs. Clang 24 built the scale multiply of the stage-1
+    epilogue as a v_pk_mul_f32 whose lo half read 0 in lanes 48-63 of one-tile
+    blocks, intermittently (gate * sigmoid(gate) instead of SwiGLU-OAI)."""
+    raw = _weights(SHAPES["tp4"])
+    W = NvFp4MoeWeights(*raw)
+    T, tid = _mixed_routing((16, 32))
+    g = torch.Generator(device="cuda").manual_seed(7)
+    x = torch.randn(T, H, generator=g, device="cuda").to(dtype)
+    tw = torch.rand(T, TOPK, generator=g, device="cuda")
+    ref = _reference(x, raw, tid, tw)
+    for run in range(10):
+        _check(moe_nvfp4(W, x, tid, tw), ref, f"mixed m-tiles run {run} {dtype}")
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

@@ -74,10 +74,10 @@ def target_num_xcds(gfx: str, cu_num: int) -> int:
 def build_num_xcds(gfx: str) -> int:
     """Resolve and cache the target's XCD count for code generation."""
     # Deferred: chip_info imports this module at load time.
-    try:
+    if __package__:
+        from .chip_info import get_build_targets
+    else:
         from chip_info import get_build_targets
-    except ImportError:
-        from aiter.jit.utils.chip_info import get_build_targets
     for target_gfx, target_cu in get_build_targets():
         if target_gfx == gfx:
             return target_num_xcds(gfx, target_cu)

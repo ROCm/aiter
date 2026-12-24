@@ -14,13 +14,13 @@ Usage: python3 .claude/skills/review-pr/watchdog_test.py
 """
 
 import contextlib
-import http.client
 import os
 import io
 import sys
 import time
 import types
 import urllib.parse
+from http.client import HTTPException
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -369,7 +369,7 @@ def transport_checks(mod):
         except RuntimeError as e:
             out.append(("a truncated body is retried, not fatal",
                         "truncate" in str(e) and stalls["truncate"] == mod.RETRY_ATTEMPTS))
-        except http.client.HTTPException:
+        except HTTPException:
             out.append(("a truncated body is retried, not fatal", False))
         try:
             status = api.comment(REPO, 42, "truncate")

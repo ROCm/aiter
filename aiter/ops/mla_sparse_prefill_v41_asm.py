@@ -20,6 +20,9 @@ from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..utility import dtypes
 
+_V41_ASM_ROPE_DIM = 64
+_V41_ASM_ROPE_DTYPE = torch.bfloat16
+
 
 @compile_ops("module_mla_sparse_prefill_v41_asm", ffi_type="ctypes")
 def asm_mla_sparse_prefill_v41_fwd(
@@ -158,8 +161,8 @@ def _run_qo(
     fp8, e8m0 = (torch.float8_e4m3fn,), (torch.uint8, dtypes.fp8_e8m0)
     specs = (
         ("q_nope", q_nope, (n, 64, 512), (torch.bfloat16,)),
-        ("cos", cos, (None, 32), (torch.bfloat16,)),
-        ("sin", sin, (None, 32), (torch.bfloat16,)),
+        ("cos", cos, (None, _V41_ASM_ROPE_DIM // 2), (_V41_ASM_ROPE_DTYPE,)),
+        ("sin", sin, (None, _V41_ASM_ROPE_DIM // 2), (_V41_ASM_ROPE_DTYPE,)),
         ("positions", positions, (n,), (torch.int64,)),
         ("unified_kv", unified_kv, (None, 256), (torch.uint8, dtypes.fp4x2)),
         ("unified_kv_scale", unified_kv_scale, (None, 32), (torch.uint8, *fp8)),

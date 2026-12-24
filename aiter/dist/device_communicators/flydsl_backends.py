@@ -24,7 +24,12 @@ logger = logging.getLogger(__name__)
 # checked at import time.
 try:
     from aiter.ops.flydsl import allreduce_policy as fly_policy
-    from aiter.ops.flydsl.comm_collectives_host_shared import eligible_payload_bytes
+    from aiter.ops.flydsl.comm_collectives_host_shared import (
+        _cuda_index,
+        eligible_payload_bytes,
+        probe_peer_topology,
+    )
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import check_groups
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduceRMSNorm
     from aiter.ops.flydsl.quick_allreduce import (
         FlyQuickAllReduce,
@@ -34,7 +39,10 @@ try:
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
     fly_policy = None
+    _cuda_index = None
+    check_groups = None
     eligible_payload_bytes = None
+    probe_peer_topology = None
     OneShotAllReduceRMSNorm = None
     FlyQuickAllReduce = None
     FlyQuickAllReduceRMSNorm = None
@@ -187,7 +195,9 @@ def preload_fly_engines(engines, *args) -> None:
 
 
 class FlyDSLQuickAllReduce:
-    """Quantized FlyDSL plain all-reduce: the mesh and ring schedules.
+    """Quantized FlyDSL plain all-reduce: the mesh, ring, and hierarchical
+    schedules. The hierarchical one runs only where the policy gives it a
+    window and the KFD topology splits the ranks into two uniform groups.
 
     The policy (``resolve_family_policy``, quantized) picks the schedule per
     payload and leaves the one-shot window to the exact one-shot, which the
@@ -268,6 +278,42 @@ class FlyDSLQuickAllReduce:
         self.rank = dist.get_rank(group=group)
         self.world_size = world_size
         self.link = link
+        # Every rank voted to build with the same policy, so every rank gets
+        # here and the topology probe, a collective, cannot deadlock.
+        groups = None
+        if policy.hier is not None and not policy.hier.is_empty:
+            ok = True
+            try:
+                topo = probe_peer_topology(
+                    group,
+                    rank=self.rank,
+                    world_size=world_size,
+                    device_index=_cuda_index(device, owner="FlyDSLQuickAllReduce"),
+                )
+            except Exception:
+                logger.warning(
+                    "%s: cannot probe the topology; running without the "
+                    "hierarchical schedule.",
+                    self._tag,
+                    exc_info=True,
+                )
+                ok = False
+            if all_ranks_agree(ok, group) and topo.is_hierarchical:
+                # The topology is identical on every rank, so every rank falls
+                # back together. A groups override that the kernel cannot
+                # build on (unequal sizes, not two groups) must not reach the
+                # engine build, where its error would disable mesh and ring.
+                try:
+                    groups = check_groups(topo.groups, world_size)
+                except ValueError:
+                    logger.warning(
+                        "%s: cannot build the hierarchical schedule on groups "
+                        "%s; running the flat schedules.",
+                        self._tag,
+                        topo.groups,
+                        exc_info=True,
+                    )
+            policy = policy.with_topology(hierarchical=groups is not None)
         algorithms = [
             alg
             for alg in policy.algorithms(quantized=True)
@@ -281,7 +327,10 @@ class FlyDSLQuickAllReduce:
         ok = True
         try:
             for alg in algorithms:
-                # The policy window is the floor here, not the engine's own.
+                # The policy window is the floor here, not the engine's own,
+                # and the engine builds only what the window routes to it.
+                hier = alg == fly_policy.AllReduceAlgorithm.TwoShotHierarchical
+                window = policy.window(alg, quantized=True).inclusive_range()
                 self.engines[alg] = FlyQuickAllReduce(
                     group=group,
                     device=device,
@@ -292,11 +341,11 @@ class FlyDSLQuickAllReduce:
                     ag_codec=ag_codec,
                     min_bytes=0,
                     link=link,
+                    payload_range=window,
+                    **({"groups": groups} if hier else {}),
                 )
-            preload_fly_engines(
-                (eng, policy.window(alg, quantized=True).inclusive_range())
-                for alg, eng in self.engines.items()
-            )
+            # Every engine built is one its window selects.
+            preload_fly_engines((eng, None) for eng in self.engines.values())
         except Exception:
             logger.warning(
                 "%s disabled: engine construction or warmup failed.",
@@ -747,6 +796,25 @@ class FlyDSLAllReduceRMSNorm:
 PULL_ENV = "AITER_FLY_AR_PULL"
 
 
+PULL_MXFP8_ENV = "AITER_FLY_AR_PULL_MXFP8"
+
+
+def pull_mxfp8_enabled() -> bool:
+    """Whether the pull engine also builds its MXFP8-output kernels (opt-in,
+    ``AITER_FLY_AR_PULL_MXFP8=1``: twice the cold JIT builds at startup). Off,
+    group-32 MXFP8 calls take the AR + RMSNorm and then the quant."""
+    import os
+
+    return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
+
+
+def agree_pull_mxfp8(engine, group) -> None:
+    """The MXFP8 output only where every rank built its kernels (collective)."""
+    pull = engine._registered_engine
+    if pull is not None:
+        pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
+
+
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
     """A number that is equal on two ranks exactly when they would build the
     same pull engine: same payload window, same rungs at every width."""
@@ -863,7 +931,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(hidden)
+                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",
@@ -875,6 +943,7 @@ class FlyDSLPullAllReduceRMSNorm:
             if engine is not None:
                 engine.close()
             return
+        agree_pull_mxfp8(engine, group)
         self._engine = engine
         self.disabled = False
         logger.info(
@@ -899,11 +968,17 @@ class FlyDSLPullAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._engine.capture()
 
-    def should_fly_pull_rms(self, inp, residual, weight) -> bool:
-        """Whether this call is served now. Never raises."""
+    def should_fly_pull_rms(self, inp, residual, weight, mxfp8=False) -> bool:
+        """Whether this call (``mxfp8``: ``fly_pull_rms_mxfp8``) is served now.
+        Never raises."""
         if self.disabled:
             return False
-        return self._engine.accepts(inp, residual, weight, gemma_norm=True)
+        return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
+
+    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps):
+        """``(codes, scales, residual_out)``: the MXFP8 output. Only call when the
+        predicate said yes."""
+        return self._engine.allreduce_rmsnorm_mxfp8(inp, residual, weight, eps)
 
     def fly_pull_rms(self, inp, residual, weight, eps):
         """``(out, residual_out)``. Only call when the predicate said yes."""
