@@ -48,6 +48,11 @@ _PROFILE = False
 # recurrence route; None: the tuned config or the state-count rule
 # (``_default_rec``).
 _FWD_REC = None
+# _SEG_A: the varlen training forward on the affine route with H 12 and at
+# most three sequences (where the FlyDSL backward segments its dhu) also
+# returns its slots' transposed maps as ``fwd_state``'s third element, so the
+# backward builds only half of its maps. False: ``fwd_state`` is ``(h, v_new)``.
+_SEG_A = True
 
 
 class _Timer:
@@ -884,6 +889,12 @@ def chunk_kda_fwd_flydsl(
     it skips its own recurrence. Varlen calls may then take the affine route
     too (``affine_varlen_slots``). Its H12 replay with out_bv=128 produces
     o while saving h / v_new; other training routes run a separate output pass.
+    On the varlen affine route with H 12 and at most three sequences
+    (``_SEG_A``) ``fwd_state`` is ``(h, v_new, seg_a)``: ``seg_a`` bf16
+    ``[NS * H, K, K]`` holds the transposed map ``A^T`` of each of the route's
+    ``NS`` slots (``compile_affine_seg_tables``' split, rows ``[slot][h]``),
+    which the FlyDSL backward reuses for its segmented dhu. Callers that only
+    pass ``fwd_state`` on keep working; ``fwd_state[:2]`` is ``(h, v_new)``.
 
     ``config`` (``{"k5_bv": ..., "diag_mfma": ...}``, see ``TUNABLES``)
     overrides the tuned-CSV lookup, which falls back to ``default_config``.
@@ -1013,6 +1024,7 @@ def chunk_kda_fwd_flydsl(
         rsolve_mode=rsolve_mode,
     )
     timer.mark("intra")
+    seg_a = None
     if rec in ("reg", "fused"):
         state_out = [] if keep_state else None
         o, fs = _fwd_recurrence(
@@ -1086,6 +1098,7 @@ def chunk_kda_fwd_flydsl(
         # Replay can produce o from the very fragments we save for backward.
         fuse = keep_state and H == 12 and config.get("out_bv", 128) == 128
         o = torch.empty(v.shape, device=v.device, dtype=v.dtype) if fuse else None
+        seg_a = [] if keep_state and _SEG_A and H == 12 and chunks.N <= 3 else None
         h, v_new, fs = _affine_varlen_state(
             kg,
             w,
@@ -1100,12 +1113,13 @@ def chunk_kda_fwd_flydsl(
             chunks,
             seg,
             o=o,
+            seg_a=seg_a,
         )
         if fuse:
             timer.mark("affine+output")
             timer.report(f"B={B} T={T} H={H} N={chunks.N}")
             inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
-            return o, fs, inter, (h, v_new)
+            return o, fs, inter, (h, v_new, *(seg_a or ()))
     elif rec == "affine":
         h, v_new, fs = kda_fwd_h_affine(
             kg,
@@ -1162,7 +1176,9 @@ def chunk_kda_fwd_flydsl(
     if return_intermediates:
         inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
         if return_state:
-            return o, fs, inter, (h, v_new) if keep_state else None
+            if not keep_state:
+                return o, fs, inter, None
+            return o, fs, inter, (h, v_new, *(seg_a or ()))
         return o, fs, inter
     return o, fs
 
@@ -1248,6 +1264,7 @@ def _affine_varlen_state(
     slots,
     bv=64,
     o=None,
+    seg_a=None,
 ):
     """``(h, v_new, final_state)`` of a varlen call on the affine route, the
     same outputs as ``kda_fwd_h_flydsl``. ``compile_affine_seg_tables`` cuts
@@ -1257,7 +1274,9 @@ def _affine_varlen_state(
     ``compile_affine_scan(varlen=True)`` their entry states, and the
     ``compile_recurrence`` replays the segments as varlen sequences,
     writing h / v_new at the packing's chunk and token positions. With an
-    output buffer the replay also writes o, skipping the output kernel."""
+    output buffer the replay also writes o, skipping the output kernel.
+    ``seg_a`` (a list): the producer also writes each slot's ``A^T`` (bf16
+    ``[NS * H, K, K]``), appended to it."""
     from .kernels.kda_fwd_affine import (
         compile_affine_scan,
         compile_affine_seg_tables,
@@ -1291,6 +1310,10 @@ def _affine_varlen_state(
     )
     a = torch.empty(NS * H, K, K, device=dev, dtype=torch.bfloat16)
     b = torch.empty(NS * H, V, K, device=dev, dtype=torch.float32)
+    at = None
+    if seg_a is not None:
+        at = torch.empty(NS * H, K, K, device=dev, dtype=torch.bfloat16)
+        seg_a.append(at)
     _run_compiled(
         compile_seg_rec(
             H,
@@ -1301,13 +1324,14 @@ def _affine_varlen_state(
             store_last=bool(output_final_state),
             pin_prefetch=_SEGAB_PF and H == 12,
             drain_first=_SEGAB_DRAIN,
+            store_at=at is not None,
         ),
         kg,
         w,
         u,
         gc,
         dummy,
-        dummy,
+        at if at is not None else dummy,
         dummy,
         a,
         b,

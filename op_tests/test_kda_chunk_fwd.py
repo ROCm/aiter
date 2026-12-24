@@ -552,6 +552,113 @@ def test_kda_chunk_fwd_affine_varlen_rule():
     return {"gfx": get_gfx_runtime()}
 
 
+def _slot_maps_ref(kg, w, gc, lens, P):
+    """fp32 transposed slot maps ``A^T`` (``[(P + N) * H, K, K]``, rows
+    ``[slot][h]``) of ``compile_affine_seg_tables``' split for target ``P``,
+    identity for empty slots."""
+    _, _, H, K = kg.shape
+    nts = [(n + CHUNK - 1) // CHUNK for n in lens]
+    total = max(sum(nts), 1)
+    eye = torch.eye(K, device=kg.device).expand(H, K, K)
+    maps, bos = [], 0
+    for ln, nt in zip(lens, nts):
+        cnt = min(max(-(-P * nt // total), 1), max(nt, 1))
+        seg = -(-nt // cnt) if nt else 1
+        for j in range(cnt):
+            a = eye
+            for c in range(j * seg, min((j + 1) * seg, nt)):
+                r0, r1 = bos + c * CHUNK, bos + min((c + 1) * CHUNK, ln)
+                kc = kg[0, r0:r1].float().transpose(0, 1)
+                wc = w[0, r0:r1].float().transpose(0, 1)
+                ac = torch.diag_embed(torch.exp2(gc[0, r1 - 1].float()))
+                a = (ac - kc.transpose(1, 2) @ wc) @ a
+            maps.append(a.transpose(1, 2))
+        bos += ln
+    maps += [eye] * (P + len(lens) - len(maps))
+    return torch.stack(maps).reshape(-1, K, K)
+
+
+def _affine_train_call(x, kw, cu, slots, seg_a):
+    """A varlen training forward forced onto the affine route (``slots``
+    pins the target, None: the cost model's) with ``_SEG_A = seg_a``."""
+    cfg = {"k5_bv": 64, "diag_mfma": True, "out_bv": 128, "rec": "affine"}
+    pick, keep = fwd_mod.affine_varlen_slots, fwd_mod._SEG_A
+    if slots is not None:
+        fwd_mod.affine_varlen_slots = lambda *a, **k: slots
+    fwd_mod._SEG_A = seg_a
+    try:
+        return chunk_kda_fwd_flydsl(
+            **x,
+            **kw,
+            scale=128**-0.5,
+            cu_seqlens=cu,
+            config=cfg,
+            device_tables=True,
+            return_intermediates=True,
+            return_state=True,
+        )
+    finally:
+        fwd_mod.affine_varlen_slots, fwd_mod._SEG_A = pick, keep
+
+
+def test_kda_chunk_fwd_affine_seg_a():
+    """The varlen training forward on the affine route (H 12, at most three
+    sequences) returns ``fwd_state = (h, v_new, seg_a)``: ``seg_a`` holds
+    every slot's transposed map (checked against an fp32 rebuild from the
+    intermediates); h / v_new / o are bit-identical with ``_SEG_A = False``,
+    which returns ``(h, v_new)``; four sequences and H 24 return no maps."""
+    if not (HAS_FLYDSL and torch.cuda.is_available()):
+        return {"skipped": True}
+    ret = {"gfx": get_gfx_runtime()}
+    for h, lens, slots in (
+        (12, (5000, 3000), 6),
+        (12, (9000,), 9),
+        (12, (4000, 0, 2500, 1500), None),
+        (24, (5000, 3000), 6),
+        (12, (3000, 1500, 2500, 700), None),
+    ):
+        x, kw = make_inputs(1, sum(lens), h, 128, dtypes.bf16, "kimi")
+        # A slow gate: the slot maps stay far from 0 over a slot's chunks.
+        kw["dt_bias"] = kw["dt_bias"] - 8
+        cu = torch.tensor([0, *itertools.accumulate(lens)], dtype=torch.int32)
+        o, _, inter, state = _affine_train_call(x, kw, cu, slots, True)
+        o2, _, _, state2 = _affine_train_call(x, kw, cu, slots, False)
+        n = len(lens)
+        tag = f"[h={h} lens={lens} slots={slots}]"
+        # h rows past the real chunks (the bounded grid's padding) are not
+        # written: compare the real ones.
+        real = sum((ln + CHUNK - 1) // CHUNK for ln in lens)
+        assert len(state2) == 2 and torch.equal(o, o2), tag
+        assert torch.equal(state[0][:, :real], state2[0][:, :real]), tag
+        assert torch.equal(state[1], state2[1]), tag
+        if h != 12 or n > 3:
+            assert len(state) == 2, tag
+            continue
+        assert len(state) == 3, tag
+        seg_a = state[2]
+        ns = seg_a.shape[0] // h
+        assert seg_a.dtype == torch.bfloat16 and seg_a.shape[1:] == (128, 128), tag
+        _, _, _, gc, w, _, _, kg, _, _ = inter
+        ref = _slot_maps_ref(kg, w, gc, lens, ns - n)
+        # The sequences' last slots carry the identity (training keeps no
+        # final state): compare the others.
+        keep = torch.ones(ns, dtype=torch.bool)
+        j = 0
+        nts = [(ln + CHUNK - 1) // CHUNK for ln in lens]
+        for nt in nts:
+            cnt = min(max(-(-(ns - n) * nt // max(sum(nts), 1)), 1), max(nt, 1))
+            keep[j + cnt - 1] = False
+            j += cnt
+        keep = keep.repeat_interleave(h)
+        got, want = seg_a[keep].float(), ref[keep]
+        eye = torch.eye(128, device=want.device)
+        assert (want - eye).norm() > 0.1 * want.norm(), f"trivial maps {tag}"
+        err = ((got - want).norm() / want.norm()).item()
+        assert err < 2e-2, f"seg_a vs fp32 rebuild rel L2 {err:.2e} {tag}"
+        ret[f"seg_a err {tag}"] = err
+    return ret
+
+
 @benchmark()
 def test_kda_chunk_fwd_affine_state(h, d, lens, slots, device_tables):
     """The varlen training forward (``return_state``) on the affine route:
@@ -741,6 +848,10 @@ def main():
         aiter.logger.info(
             "kda chunk fwd affine varlen rule: %s",
             test_kda_chunk_fwd_affine_varlen_rule(),
+        )
+        aiter.logger.info(
+            "kda chunk fwd affine training slot maps: %s",
+            test_kda_chunk_fwd_affine_seg_a(),
         )
         df = [
             test_kda_chunk_fwd_affine_state(h, d, lens, slots, dt)

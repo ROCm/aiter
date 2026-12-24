@@ -104,6 +104,7 @@ def compile_seg_rec(
     store_last: bool = True,
     pin_prefetch: bool = False,
     drain_first: bool = False,
+    store_at: bool = False,
 ):
     """Segment recurrence (see the module docstring); dense ``[B, T, H, *]``.
 
@@ -130,6 +131,11 @@ def compile_seg_rec(
     so the loop header has no loads pending on entry and the compiler does
     not drain vmcnt there (the loop then waits on its tile with partial
     counts). Instruction order only.
+
+    ``store_at`` (varlen ``"ab"``) also writes every slot's ``A^T`` (bf16
+    ``[NS * H, K, K]`` row-major, the same rounded values) to ``hs``, which
+    ``"ab"`` does not use otherwise: the reverse recurrence's map of the slot,
+    which the FlyDSL backward's segmented dhu reads instead of building it.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
@@ -137,6 +143,7 @@ def compile_seg_rec(
     assert mode in ("rec", "ab"), mode
     assert bv in (16, 32, 64), bv
     assert mode == "ab" or not varlen
+    assert not store_at or (mode == "ab" and varlen)
     AB = mode == "ab"
     # The packed H12 producer typically launches ~2 workgroups per CU.
     # One LDS stage leaves space for both. The next tile waits in registers,
@@ -537,6 +544,10 @@ def compile_seg_rec(
             b3 = _bview(b_out, fx.Int64(i_sn) * (V * K), (V, K // 4, 4), (K, 4, 1))
             a_v = _bview(a_out, fx.Int64(i_sn) * (K * K), (_EXTENT, 1), (1, 1))
             cpb = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), BF)
+            if const_expr(store_at):
+                # A^T row col holds this lane's 4 consecutive rows: one b64.
+                at_v = _bview(hs, fx.Int64(i_sn) * (K * K), (_EXTENT, 4), (4, 1))
+                cp4 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF)
             for mt in range_constexpr(NS):
                 _store_vec(
                     cpf4,
@@ -554,6 +565,16 @@ def compile_seg_rec(
                         1,
                         BF,
                         fx.slice(a_v, (row * K + col, None)),
+                    )
+                if const_expr(store_at):
+                    _store_vec(
+                        cp4,
+                        fx.Vector.from_elements(
+                            [av[p].to(BF) for p in range(4)], dtype=BF
+                        ),
+                        4,
+                        BF,
+                        fx.slice(at_v, ((col * K + mt * 16 + l4 * 4) // 4, None)),
                     )
 
     @flyc.jit
