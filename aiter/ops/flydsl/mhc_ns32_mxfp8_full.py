@@ -4,8 +4,8 @@
 
 The lower call retains the tested 29-slot interface and logical workspace view.
 Inputs must satisfy the normal mega_mhc validation contract; the recorded
-specializations are N384 and N512. This experimental entry is not selected by
-mega_mhc's production dispatch. Metadata188 is not a kernelParams buffer size.
+specializations are N384 and N512, selected by production MXFP8-post dispatch.
+Metadata188 is not a kernelParams buffer size.
 """
 
 from __future__ import annotations

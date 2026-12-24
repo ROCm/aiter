@@ -1,4 +1,4 @@
-# Complete mHC MXFP8-post candidates from the R36 sweep
+# Complete mHC MXFP8-post production defaults from the R36 sweep
 
 These sources preserve task1.2 only: `has_post=true`, `quantize=true`, hidden
 width5120,20 Sinkhorn iterations, and the model's BF16 preshuffled inputs.
@@ -15,7 +15,11 @@ call the native code object.
 | ASM_NS32 | `aiter/ops/flydsl/kernels/mhc_ns32_mxfp8_full.py` | `aiter/ops/flydsl/mhc_ns32_mxfp8_full.py:main_asm_packed_launch` | N384 eager, N512 eager/cudagraph |
 | HIP_split3 | Existing `aiter/ops/flydsl/kernels/mhc_hip_split3.py` | Existing `aiter/ops/flydsl/mhc_hip_split3.py` | N1152/N1280 eager |
 
-PS/NS32 are saved experimental implementations, not new production defaults.
+Normal `mega_mhc(...)` calls select the measured PS/NS32 implementations for
+the recorded MXFP8-post scopes on gfx1250 CU256/XCC8. This needs no tuning
+environment flag. The existing N1152/N1280 eager HIP split3 defaults remain
+the same. Unknown shapes, BF16 output, nopost, identity-pre and unsupported
+device/layout configurations follow the existing dispatch.
 The lower-call functions and their marshalling helpers have the same AST as
 the tested adapters. Only module resolution is changed to package-relative
 imports with a cached `get_gfx_runtime()` gate. They expect the normal main
@@ -48,8 +52,10 @@ records the actual captured GPU call. JIT/cold calls are recorded separately.
 | HIP_split3 |2|2|2|2|2|
 | Total |124|124|124|90|74|
 
-These are paired5 screening results. PS/NS32 still require independent formal
-acceptance and production-default validation. The existing HIP two-mode
+These are paired5 screening results. Production selection follows the model
+scope's current <=3% coverage target; independent PS/NS32 17/31-round formal
+performance acceptance remains pending. There is no universal reduction
+>0.1% admission gate; that column remains descriptive. The existing HIP two-mode
 default was already verified with17/31 rounds and committed in
 `7810daa5a3e6ab56a18939a8611acef16b859379`; it is not changed here.
 The34 positive-increase modes remain optimization work, even though all124
@@ -78,3 +84,12 @@ The full CSV and raw artifacts remain outside Git under the shared directory:
 The `ALL124_COMPARISON_GPU1_R36.csv` SHA256 is
 `89d39bfe02b1c8f9d624771fd3d6bf40f452dc459e7804ce021de61eb2191a8e`.
 Source-saving validation must not be reported as a new GPU benchmark result.
+
+## Default-path verification
+
+The integration keeps the kernel modules byte-identical to the R36 sweep
+and preserves both lower-call bodies, output allocation, native scratch,
+29-slot order, aliases and MXFP8 rounding rules. Verification exercises
+normal public calls with tuning environment flags unset, including the
+captured eager/cudagraph modes, and the original independent mHC oracle.
+A default-path correctness run is separate from the R36 paired5 timings.

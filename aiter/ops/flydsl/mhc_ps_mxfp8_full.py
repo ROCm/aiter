@@ -3,8 +3,8 @@
 """Saved full-contract MXFP8-post PS candidate from the R36 paired5 sweep.
 
 The lower call retains the tested argument marshalling and pointer lifetimes.
-Inputs must satisfy the normal mega_mhc validation contract. This experimental
-entry is not selected by mega_mhc's production dispatch.
+Inputs satisfy the normal mega_mhc validation contract. Production dispatch
+selects this implementation for the recorded complete MXFP8-post PS scopes.
 """
 
 from __future__ import annotations
