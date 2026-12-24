@@ -262,6 +262,7 @@ def build_gemm_a8w4_tdm_task(
     b_placed=0,
     loc_sched=0,
     loc_group=1,
+    tp_tile=None,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -322,6 +323,9 @@ def build_gemm_a8w4_tdm_task(
       of scales, so any tile of whole units or of one unit's rows reads it.
       ``loc_group`` columns come to a domain run.
     - ``loc_sched``: only tags the kernel name (the launcher's schedule).
+    - ``tp_tile``: optional persistent TP decode tile. Routed tiles use the
+      B-first schedule, shared tiles use MXFP8 weights. The standalone
+      launcher's signature, operand layouts and schedule do not change.
     """
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
     # v_wmma_scale_f32_32x16x128_f4 is illegal there: LLVM only prints
@@ -357,11 +361,59 @@ def build_gemm_a8w4_tdm_task(
         if INTERLEAVED_LDS_LOAD is None
         else INTERLEAVED_LDS_LOAD
     )
+    tp_routed = tp_tile is not None and not tp_tile.shared
+    tp_chunk = tp_routed and tp_tile.chunked
+    tp_mirror = tp_routed and tp_tile.mirror
+    w_is_fp8 = tp_tile is not None and tp_tile.shared
+    if tp_tile is not None:
+        from .mega_moe_tp_1250 import schedule as tp_schedule
+        from .mega_moe_tp_1250.weights import make_reader as tp_reader
+
+        if not (
+            explicit_tile
+            and persistent_workers
+            and lds_base is not None
+            and tile_meta is not None
+            and a_ready is not None
+            and item_hooks is None
+            and cluster_m == cluster_n == 1
+            and not (
+                a_preshuffled
+                or out_preshuffled
+                or b_placed
+                or next_stage_prefetch
+                or tdm_as_in_prologue
+                or enable_ep_scatter
+                or defer_c_wait
+                or reuse_resident_b
+                or defer_output_store_wait
+                or planar_lds_on
+            )
+        ):
+            raise ValueError(
+                "TP decode needs explicit local tiles and a shared LDS arena"
+            )
+        tp_schedule.validate_tile(
+            tp_tile,
+            K,
+            tile_m,
+            tile_n,
+            tile_k,
+            m_warp,
+            n_warp,
+            num_buffers,
+            num_waves_per_tensor_tdm,
+            k_waves,
+            a_is_fp4,
+            row_major_ascale,
+            stage1_act,
+            stage1_quant_out,
+        )
     WMMA_M = 16
     WMMA_N = 32 if a_is_fp4 else 16
     WMMA_K = 128
     WAVE = 32
-    PACK_TK = tile_k // 2
+    PACK_TK = tile_k if w_is_fp8 else tile_k // 2
     KWS = tile_k // WMMA_K
     # K may end on half a k128 (K % 128 == 64, e.g. 576 = 4 x 128 + 64): the
     # weights stay unpadded and only the scales are laid out per whole k128.
@@ -393,7 +445,7 @@ def build_gemm_a8w4_tdm_task(
     if k_waves > 1:
         if K_TILES % k_waves or K % tile_k:
             raise ValueError(f"k_waves={k_waves} must divide K tiles of K={K}/{tile_k}")
-        if persistent_workers or cluster_m > 1 or cluster_n > 1:
+        if (persistent_workers and not w_is_fp8) or cluster_m > 1 or cluster_n > 1:
             raise ValueError("k_waves needs a plain (non-persistent, unclustered) grid")
         if enable_ep_scatter or tdm_as_in_prologue:
             raise ValueError("k_waves does not support EP scatter or the As prologue")
@@ -543,7 +595,7 @@ def build_gemm_a8w4_tdm_task(
         raise ValueError("A/B/SA/SB ownership must cover every workgroup wave")
 
     A_PACK = 2 if a_is_fp4 else 1
-    A_ROW_B = tile_k // A_PACK
+    A_ROW_B = (tp_schedule.CHUNK_K if tp_chunk else tile_k) // A_PACK
     A_KSTEP = WMMA_K // A_PACK
     ACT_ELEM = fx.Float4E2M1FN if a_is_fp4 else fx.Float8E4M3FN
     ACT_NDW = 8 if a_is_fp4 else 16
@@ -559,7 +611,7 @@ def build_gemm_a8w4_tdm_task(
     def b_ksl_off(ksl):
         if const_expr(b_placed):
             return ksl * B_KBLOCK
-        return ksl * 1024
+        return ksl * (2048 if w_is_fp8 else 1024)
 
     STAGE_A = ceildiv(tile_m * A_LDS_ROW, 16) * 16
     STAGE_B = ceildiv((tile_n // 16) * B_LDS_ROW, 16) * 16
@@ -589,14 +641,15 @@ def build_gemm_a8w4_tdm_task(
     # producer writes each row's scales contiguously, and moves the 16-row
     # interleave into the per-lane ds_read below (lane == M row, stride
     # SA_KDW dwords -> a 2-way bank conflict on one b32 read per operand).
-    SA_KDW = AS_KSTEPS  # scale dwords per row per k-tile (tile_k // 128)
+    SA_KDW = tp_schedule.CHUNK_K // 128 if tp_chunk else AS_KSTEPS
+    sa_row = SA_KDW + int(tp_chunk)  # one pad dword per K1024 input row
     # The A-scale prologue keeps the full K range resident (AS_FULL_B below)
     # and never reads a rotating A-scale stage, so it gets no per-stage slot.
     STAGE_SA = (
         0
         if tdm_as_in_prologue
         else (
-            ceildiv(tile_m * SA_KDW * 4, 16) * 16
+            ceildiv(tile_m * sa_row * 4, 16) * 16
             if row_major_ascale
             else ceildiv(AS_SUPERS * AS_INNER * 4, 16) * 16
         )
@@ -645,6 +698,16 @@ def build_gemm_a8w4_tdm_task(
     SA_LDS_STAGE = STAGE_SA if planar_lds_on else PITCH
     SB_LDS_STAGE = STAGE_SB if planar_lds_on else PITCH
     INPUT_LDS_B = PLANAR_END if planar_lds_on else num_buffers * PITCH
+    if tp_chunk:
+        # Two K1024 activation panels, separate from the wave-local K256
+        # weight ring. The offset within the input panel is applied at read.
+        assert STAGE_A + STAGE_SA <= tp_schedule.CHUNK_BYTES
+        SA_LDS_OFF = STAGE_A
+        A_LDS_STAGE = SA_LDS_STAGE = tp_schedule.CHUNK_BYTES
+        B_LDS_OFF = 2 * tp_schedule.CHUNK_BYTES
+        SB_LDS_OFF = B_LDS_OFF + STAGE_B
+        B_LDS_STAGE = SB_LDS_STAGE = STAGE_B + STAGE_SB
+        INPUT_LDS_B = B_LDS_OFF + num_buffers * B_LDS_STAGE
 
     # The bf16 passthrough epilogue stages C with a padded row pitch to break the
     # ds_store bank conflict; reserve it so the padded tile fits.  On gfx1250's
@@ -707,6 +770,7 @@ def build_gemm_a8w4_tdm_task(
     C_OFF = _resident_c_off if reuse_resident_b else ARENA_B - C_STORE_B
     assert C_OFF >= FLUSH_BYTES
     GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
+    total_arena = GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B
     # Stages the mainloop issues before its first fence (mirrors run_mainloop).
     _mid_compute = not (tile_m <= 32 or num_buffers <= 2)
     _pro_stages = (
@@ -870,7 +934,7 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(INST_PREFETCH and not persistent_workers):
             prefetch_kernel_code(block // WAVE)
         A_KROW = K // A_PACK
-        Kp16 = (K // 2) * 16
+        Kp16 = (K if w_is_fp8 else K // 2) * 16
         # Scale dwords per 32-row B super-row: one per k128, padded K included.
         K4 = K128 * 32
 
@@ -1085,20 +1149,18 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(enable_ep_scatter)
                 else fx.SharedAllocator(static=True)
             )
-            base_ptr = _smem.allocate(
-                GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B
-            )._ptr
-            if const_expr(k_waves > 1):
-                # Rebuild the pointer so the group offset keeps its 16-B alignment;
-                # plain pointer arithmetic drops it, which the bf16 epilogue rejects.
-                base_ptr = fx.inttoptr(
-                    fx.PointerType.get(
-                        elem_ty=fx.Int8.ir_type,
-                        address_space=fx.AddressSpace.Shared,
-                        alignment=16,
-                    ),
-                    fx.Int32(fx.ptrtoint(base_ptr)) + k_group * GROUP_ARENA_B,
-                )
+            base_ptr = _smem.allocate(total_arena)._ptr
+        if const_expr(k_waves > 1):
+            # An enclosing TP task also supplies the start of the full arena.
+            # Preserve the 16-byte alignment of each group's partials.
+            base_ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    elem_ty=fx.Int8.ir_type,
+                    address_space=fx.AddressSpace.Shared,
+                    alignment=16,
+                ),
+                fx.Int32(fx.ptrtoint(base_ptr)) + k_group * GROUP_ARENA_B,
+            )
 
         def ptr_to_idx(p):
             return fx.Index(fx.ptrtoint(p))
@@ -1181,6 +1243,9 @@ def build_gemm_a8w4_tdm_task(
         a_off0 = blk_m64 * A_GROW
         b_off0 = b_outer_row * Kp16
         sb_off0 = (blk_n64 // 32) * SB_OUTER_STRIDE + sb_batch_off
+        if const_expr(tp_mirror):
+            # explicit_tile: schedule_rows is the caller's N tile index.
+            read_tp_b = tp_reader(tp_tile, gB_base, expert, schedule_rows, wave)
         if const_expr(b_placed):
             # The table entries of the tile's columns (iod_locality): first
             # local index on each domain, split flag, B and scale granule bits.
@@ -1283,6 +1348,17 @@ def build_gemm_a8w4_tdm_task(
             so it is kept only to assert the two agree.
             """
             nw = len(wv)
+            k_boxes = K_TILES
+            if const_expr(tp_chunk):
+                if const_expr(keep_resident):
+                    # One wave owns exactly the N64 it consumes, for both B
+                    # and SB. Only activation-panel changes need a CTA join.
+                    outer = outer // nw
+                    g_off = g_off + fx.Int64(wave * outer) * g_stride
+                    lds_off = lds_off + wave * (outer * lds_row)
+                    nw = 1
+                else:
+                    k_boxes = tp_schedule.CHUNKS
             if const_expr(k_waves > 1 and k_adv):
                 # This group's first k-tile, in the view's element units.
                 g_off = g_off + fx.Int64(k_group * K_TILES) * fx.Int64(
@@ -1330,7 +1406,7 @@ def build_gemm_a8w4_tdm_task(
                 return
             gt = tensor_view(
                 g_base + g_off,
-                (outer if oob is None else oob, inner * K_TILES if k_adv else inner),
+                (outer if oob is None else oob, inner * k_boxes if k_adv else inner),
                 (g_stride, 1),
             )
             tile = (outer, inner)
@@ -1416,7 +1492,7 @@ def build_gemm_a8w4_tdm_task(
             wv=waves[1],
             wg_mask=b_mcast_mask,
             cache_modifier=tdm_b_th,
-            loc="B" if b_placed else None,
+            loc="TP" if tp_mirror else "B" if b_placed else None,
             keep_resident=True,
         )
         if const_expr(row_major_ascale and tdm_as_in_prologue):
@@ -1445,13 +1521,13 @@ def build_gemm_a8w4_tdm_task(
                 gSA_base,
                 blk_m64 * SA_GROW,
                 SA_GROW,
-                None,
+                mn_oob if tp_chunk else None,
                 SA_KDW,
                 tile_m,
                 on_i32=True,
                 lds_off=SA_LDS_OFF // 4,
                 lds_stage=SA_LDS_STAGE // 4,
-                lds_row=SA_KDW,
+                lds_row=sa_row,
                 k_adv=SA_KDW * 4,
                 wv=waves[2],
             )
@@ -1593,7 +1669,11 @@ def build_gemm_a8w4_tdm_task(
 
             def emit(j):
                 base = base_i32 if j.on_i32 else base_i8
-                if const_expr(j.loc is not None):
+                if const_expr(j.loc == "TP"):
+                    read_tp_b(base + j.lds_off + s * j.lds_stage, kt)
+                    if const_expr(tdm_snop):
+                        rocdl.s_nop(0)
+                elif const_expr(j.loc is not None):
                     emit_placed(j, base)
                 else:
                     dst = lds_view(
@@ -1601,8 +1681,9 @@ def build_gemm_a8w4_tdm_task(
                         ((j.outer, j.inner), 1),
                         ((j.lds_row, 1), j.outer * j.lds_row),
                     )
+                    owner = 0 if tp_chunk and j.keep_resident else wave - j.waves[0]
                     ts, tg = fx.rocdl.cdna5.tdm_partition(
-                        j.atom, wave - j.waves[0], fx.make_layout(j.nw, 1), dst, j.blk
+                        j.atom, owner, fx.make_layout(j.nw, 1), dst, j.blk
                     )
                     if (
                         fx.Boolean(reuse_resident_b and j.keep_resident) & reuse_b_tile
@@ -1665,7 +1746,7 @@ def build_gemm_a8w4_tdm_task(
         sa_lane = lane16 if wmma_m_rep == 1 else lane
         SA_ROWS_PER_LOAD = 16 if wmma_m_rep == 1 else 32
         lds_sa_lane_off = (
-            (wave_m * warp_tile_m + sa_lane) * SA_KDW * 4
+            (wave_m * warp_tile_m + sa_lane) * sa_row * 4
             if row_major_ascale
             else wave_m * (AS_INNER * 4) + sa_lane * 4
         )
@@ -1693,12 +1774,15 @@ def build_gemm_a8w4_tdm_task(
             )
 
         def calc_lds_base(slot, offset, stride, lane_offset):
-            return lds_address_base(
+            address = (
                 stC_idx
                 + offset
                 + fx.Index(slot) * stride
                 + fx.index_cast(T.index, lane_offset)
             )
+            # Four inlined TP tasks share a register budget. Let LLVM fold
+            # their short M16 address live ranges instead of pinning all slots.
+            return fx.Int32(address) if tp_routed else lds_address_base(address)
 
         def calc_payload_bases(slot):
             return (
@@ -1755,6 +1839,17 @@ def build_gemm_a8w4_tdm_task(
 
         def load_b_half(base, half, ksl):
             off = half * B_ROW_STRIDE + b_ksl_off(ksl)
+            if const_expr(tp_mirror and tile_k == 256):
+                # Two K128 rows of four N16 cells, within the wave's 8 KiB.
+                off = ksl * 4096 + half * 1024
+            if const_expr(w_is_fp8):
+                parts = [
+                    Vec(lds_load_b128(base, fx.Int32(off + j * 512)))
+                    for j in range_constexpr(4)
+                ]
+                lo = parts[0].shuffle(parts[1], list(range(8)))
+                hi = parts[2].shuffle(parts[3], list(range(8)))
+                return lo.shuffle(hi, list(range(16)))
             return Vec(lds_load_b128(base, fx.Int32(off))).shuffle(
                 Vec(lds_load_b128(base, fx.Int32(off + 512))), list(range(8))
             )
@@ -1798,7 +1893,7 @@ def build_gemm_a8w4_tdm_task(
                                 WMMA_M,
                                 WMMA_N,
                                 WMMA_K,
-                                fx.Float4E2M1FN,
+                                fx.Float8E4M3FN if w_is_fp8 else fx.Float4E2M1FN,
                                 ACT_ELEM,
                                 fx.Float32,
                                 opsel_a=sb_sel,
@@ -1985,7 +2080,7 @@ def build_gemm_a8w4_tdm_task(
 
         DS_A = 2 if a_is_fp4 else 4
         # FP4 WMMA spans N32: load_b joins two halves, each with two b128 reads.
-        DS_B = 4 if a_is_fp4 else 2
+        DS_B = 4 if a_is_fp4 or w_is_fp8 else 2
         sb_pairs = output_n_rep // 2
         sa_pairs = (wmma_m_rep + 1) // 2
         # Packed scale b32 reads merge pairwise into native ds_load_2addr.
@@ -2014,7 +2109,7 @@ def build_gemm_a8w4_tdm_task(
                 for _ in range_constexpr(wmma_m_rep)
             ]
             b = [
-                fx.make_rmem_tensor(WMMA_VECTOR_DWORDS, fx.Int32)
+                fx.make_rmem_tensor(16 if w_is_fp8 else WMMA_VECTOR_DWORDS, fx.Int32)
                 for _ in range_constexpr(wmma_n_rep)
             ]
             sa = fx.make_rmem_tensor(SA_WIDTH, fx.Int32)
@@ -2217,6 +2312,17 @@ def build_gemm_a8w4_tdm_task(
             """
 
             lds_addr = calc_lds_addr(buf)
+            if const_expr(tp_chunk):
+                bank = (kt // 4) % 2
+                phase = kt % 4
+                a_base, _ = calc_payload_bases(bank)
+                sa_base, _ = calc_scale_bases(bank)
+                lds_addr = LdsAddr(
+                    a_base + phase * 128,
+                    lds_addr.b,
+                    sa_base + phase * 8,
+                    lds_addr.sb,
+                )
             next_stage_lds_addr = (
                 calc_lds_addr(next_stage_buf)
                 if const_expr(next_stage_buf is not None)
@@ -2442,14 +2548,63 @@ def build_gemm_a8w4_tdm_task(
                 else:
                     pipeline_fence(outstanding=outstanding)
 
+            def tp_prologue():
+                # FC1: all waves own both operands. Only B0/SB0 may precede
+                # A0/SA0, or the first tensor wait might retire B1 instead of A0.
+                # FC2: owners are disjoint, so the entire B ring can start early.
+                early = 1 if num_waves_per_tensor_tdm == num_waves else num_buffers
+                weights = [jobs[1], jobs[3]]
+                if owns(waves[1]):
+                    for i in range_constexpr(early):
+                        issue(i, i, weights)
+                if tid == 0:
+                    a_ready[0]()
+                workgroup_barrier()
+                fx.memory_fence(
+                    ordering=fx.AtomicOrdering.Acquire,
+                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                )
+                if owns(waves[0]):
+                    for i in range_constexpr(early):
+                        issue(i, i, [jobs[0], jobs[2]])
+                for i in range_constexpr(early, num_buffers):
+                    issue(i, i, weights if tp_chunk else None)
+
+            def tp_chunks():
+                tp_prologue()
+                init_accumulators()
+                for chunk in range(tp_schedule.CHUNKS - 1):
+                    pipeline_fence(tp_schedule.chunk_wait(0))
+                    issue((chunk + 1) % 2, chunk + 1, [jobs[0], jobs[2]])
+                    for phase in range_constexpr(4):
+                        if const_expr(phase):
+                            tdm_ops.tensor_wait(tp_schedule.chunk_wait(phase))
+                        kt = chunk * 4 + phase
+                        compute_ktile(phase, kt, None)
+                        # No other wave reads our B/SB region. Retire our own
+                        # DS reads before refilling the same slot four steps ahead.
+                        rocdl.s_wait_dscnt(0)
+                        rocdl.sched_barrier(0)
+                        issue(phase, kt + 4, [jobs[1], jobs[3]])
+                for phase in range_constexpr(4):
+                    tdm_ops.tensor_wait(tp_schedule.chunk_wait(phase, last=True))
+                    if const_expr(phase == 0):
+                        workgroup_barrier()
+                    compute_ktile(phase, K_TILES - 4 + phase, None)
+
             def run_mainloop(interleaved_lds_load):
                 # Post-compute wins for decode and for shallow pipelines: at
                 # num_buffers<=2 mid-compute prefetches one tile and under-overlaps.
-                if const_expr(tile_m <= 32 or num_buffers <= 2):
+                if const_expr(tp_chunk):
+                    tp_chunks()
+                elif const_expr(tile_m <= 32 or num_buffers <= 2):
                     # Post-compute issue: better for decode (small tile_m).
-                    mainloop_a_ready_gate()
-                    for i in range_constexpr(num_buffers):
-                        issue(i, i)
+                    if const_expr(tp_routed):
+                        tp_prologue()
+                    else:
+                        mainloop_a_ready_gate()
+                        for i in range_constexpr(num_buffers):
+                            issue(i, i)
                     init_accumulators()
                     n_steady = K_TILES - num_buffers
                     if const_expr(next_stage_on):
@@ -2464,7 +2619,9 @@ def build_gemm_a8w4_tdm_task(
                         )
 
                     def steady_post(my_jobs):
-                        for kt in range(n_steady):
+                        # Unrolling the four N1024 TP refills spills live B
+                        # fragments. Preserve the ordinary grouped heuristic.
+                        for kt in range(n_steady, unroll=1 if tp_routed else -1):
                             s = kt % num_buffers
                             buf = s
                             if const_expr(not next_stage_on):
@@ -3348,7 +3505,7 @@ def build_gemm_a8w4_tdm_task(
 
     layout = {
         "kernel_attrs": kernel_attrs,
-        "arena": ARENA_B,
+        "arena": total_arena if lds_base is not None else ARENA_B,
         "pitch": PITCH,
         "prologue_stages": _pro_stages,
         "c_ep_off": C_OFF,
