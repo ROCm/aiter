@@ -1248,6 +1248,7 @@ _LATE_KNOBS = (
     "source_plan",
     "exact_chunks",
     "wave_tasks",
+    "tail_cached_w",
     "n_major",
     "local_counts",
     "g1_pair",
@@ -2352,10 +2353,10 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
-    "kimi_k3_ep8": "507ccc7451e041f77ba0b3cf52a021f9bc6967ca687711c474a28b4bb51ae142",
+    "kimi_k3_ep8": "b7292f9def905c8cbbed6eb8e63534079c0b11d4936683343581c36e7479892f",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "3ec1789a4c008d4380c1a3d9891fa3968fa24eebbe124aef2ca4ba96c83b2dde",
+    "kimi_k3_ep8": "86ca68c1f8308319628c1617c6220251aa0871344fd5cb42674af031f35f8761",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},

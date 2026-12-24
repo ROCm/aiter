@@ -642,6 +642,9 @@ class Gemm1Knobs:
     # n-tile, a full tile of an expert with more than one m-tile loads W1 cached, so the XCD's other tiles of that
     # expert reread the stripe from L2 (a hot expert's W1 otherwise comes from DRAM once per m-tile).
     multi_tile_cached_w: bool = False
+    # With multi_tile_cached_w and claim_batch: an expert's last m-tile of at most mid_tail_rows rows keeps cached W1
+    # too when it follows an m-tile of the expert (False: it streams).
+    tail_cached_w: bool = False
     # Small-input fused kernel: the GEMM bodies stream their weights at any routed-row count; only a hot expert
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
     # rows, where the experts span enough m-tiles to reuse their weights).
@@ -2383,10 +2386,16 @@ def _tune_a4w4_large(
     if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
-        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier.
+        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier. Up to 1024 tokens a
+        # short tail runs in its expert's last full m-tile (its FP4 rows fit the LDS, FP8 rows would spill).
         return replace(
             config,
-            gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True, epi_lean=19 | 32),
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
+                khalf_pipe=True,
+                epi_lean=19 | 32,
+                fold_tail=32 if bucket <= 1024 else config.gemm1_knobs.fold_tail,
+            ),
             gemm2_knobs=replace(config.gemm2_knobs, early_p=6),
         )
     if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
@@ -2848,15 +2857,21 @@ def _tune_kimi_k3_ep8_large(
     Every bucket launches without the handshake (free_launch, early_counts): the count words of the two launch kinds
     are not told apart, so no bucket of the instance may mix them. Up to 2048 tokens the dispatch is the long part:
     more producers, only the payload rounds the counts need, every row by the presend, and two waves a reduce.
+    Up to 1024 tokens most experts have one m-tile, which streams W1; an expert with more keeps it cached.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
     # The accumulator staging's lane offsets per tile (epi_lean bit 2) gain on full tiles only.
     epi_lean = config.gemm1_knobs.epi_lean | 32 | (0 if trim else 4)
     few = bucket <= 2048
+    stream = bucket <= 1024
     return replace(
         config,
-        gemm1=replace(config.gemm1, num_dispatch_cu=128) if few else config.gemm1,
+        gemm1=replace(
+            config.gemm1,
+            num_dispatch_cu=128 if few else config.gemm1.num_dispatch_cu,
+            b_nt=3 if stream else config.gemm1.b_nt,
+        ),
         gemm1_knobs=replace(
             config.gemm1_knobs,
             xcd_n2=True,
@@ -2869,6 +2884,8 @@ def _tune_kimi_k3_ep8_large(
             early_counts=True,
             exact_chunks=few,
             presend_all_tokens=2048 if few else 0,
+            multi_tile_cached_w=stream,
+            tail_cached_w=stream,
         ),
         gemm2_knobs=replace(
             config.gemm2_knobs,

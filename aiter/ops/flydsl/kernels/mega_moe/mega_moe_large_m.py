@@ -3800,6 +3800,9 @@ def large_m_kernel_specs(
         if k1.order_tokens_sh:
             assert k1.order_tokens_max > 0
             g2_spec += (("gate_order_tokens", (int(k1.order_tokens_sh), int(k1.order_tokens_max))),)
+    if k1.tail_cached_w:
+        assert k1.multi_tile_cached_w and k1.claim_batch and k1.mid_tail_rows and gemm1.b_nt
+        g2_spec += (("g1_tail_cw", 1),)
     if k1.multi_tile_cached_w:
         assert k1.fold_tail and k1.short_tail_rows and k1.xcd_n
         g2_spec += (("g1_multi_cw", 1),)
@@ -4029,7 +4032,7 @@ def compile_mega_moe_large_m(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_m_group_base", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "g2_u128_trim", "decode", "decode_short")
+            "g1_khalf", "g1_xcd_n2", "g1_tail_cw", "g1_claim_pre", "g2_u128_pre", "g2_u128_trim", "decode", "decode_short")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -4081,6 +4084,8 @@ def compile_mega_moe_large_m(
         G1_W_EARLY = 1
     G1_AS_WIDE = bool(_g2.get("g1_as_wide", 0))
     G1_FRESH = bool(_g2.get("g1_fresh", 0))
+    # g1_tail_cw: a short or mid tail tile after an m-tile of its expert runs a cached-W1 body (tile kinds 11, 12).
+    G1_TAIL_CW = bool(_g2.get("g1_tail_cw", 0))
     # g1_trim: a full tile with 5, 6 or 7 of its 8 16-row groups holding rows runs a body whose K-steps skip the
     # others (tile kinds 7, 8, 9); a tile of at most 64 rows is a mid or short one.
     G1_TRIM = (5, 6, 7) if _g2.get("g1_trim", 0) else ()
@@ -5470,9 +5475,8 @@ def compile_mega_moe_large_m(
                 w1_gate_up_separated=w1_gate_up_separated,
             )
             _do_scheduled_tile_c = g1_runners_c[1]
-        _do_mid_tile = None
-        if const_expr(G1_MID_ROWS > 0):
-            _do_mid_tile = build_fused_gemm1(
+        def _tail_runner(rows, w_cm):
+            return build_fused_gemm1(
                 x_tensor=x, w_rsrc=w_rsrc,
                 sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
                 trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
@@ -5481,17 +5485,25 @@ def compile_mega_moe_large_m(
                 tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
                 m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
                 total_threads=TOTAL_THREADS, k_iters=K_ITERS, a_lds_i32=a_lds_i32,
-                n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
+                n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=w_cm,
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
-                fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
+                fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=rows, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
             )[2]
+
+        _do_mid_tile = None
+        if const_expr(G1_MID_ROWS > 0):
+            _do_mid_tile = _tail_runner(G1_MID_ROWS, b_cache_modifier)
+        _do_tail_tile_c = {}
+        if const_expr(G1_TAIL_CW):
+            for tc_rows, tc_mode in ((G1_SHORT_ROWS, 11), (G1_MID_ROWS, 12)):
+                _do_tail_tile_c[tc_mode] = _tail_runner(tc_rows, 0)
 
         if const_expr(SH_PLAN > 0):
             sh_plan = fx.Int32(SH_PLAN)
@@ -5758,13 +5770,18 @@ def compile_mega_moe_large_m(
                     if const_expr(G1_MID_ROWS > 0):  # noqa: SIM102
                         if (~same_next) & ((f_msrc & fx.Int32(0xFFFFFF)) >= n_rows):
                             g1_mode = fx.Int32(5)
+                            if const_expr(G1_TAIL_CW):
+                                g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(12), g1_mode)
                     if const_expr(G1_TRIM):  # noqa: SIM102
                         if (g1_mode == fx.Int32(1)) & (f_groups < fx.Int32(sort_block_m // 16)):
                             g1_mode = f_groups + fx.Int32(2)
                 else:
+                    f_short = fx.Int32(2)
+                    if const_expr(G1_TAIL_CW):
+                        f_short = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(11), f_short)
                     if const_expr(G1_FOLD < G1_SHORT_ROWS):
                         f_has_prev = f_has_prev & ((f_fsrc & fx.Int32(0xFFFFFF)) >= n_rows)
-                    g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(4), fx.Int32(2))
+                    g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(4), f_short)
                     if const_expr(DECODE):
                         # A tail already folded by the preceding unit must stay mode 4.
                         tiny = (g1_mode == fx.Int32(2)) & ((f_fsrc & fx.Int32(0xFFFFFF)) >= n_rows)
@@ -5994,6 +6011,10 @@ def compile_mega_moe_large_m(
                                 _do_trim_tile[g1_tg](work)
                     if g1_mode == fx.Int32(2):
                         _do_short_tile(work)
+                    if const_expr(G1_TAIL_CW):
+                        for tc_mode in (11, 12):
+                            if g1_mode == fx.Int32(tc_mode):
+                                _do_tail_tile_c[tc_mode](work)
                     if const_expr(DECODE):  # noqa: SIM102
                         if g1_mode == fx.Int32(10):
                             _do_tile16(work)
