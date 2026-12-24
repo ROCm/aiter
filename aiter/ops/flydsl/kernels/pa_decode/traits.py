@@ -1534,6 +1534,8 @@ class Gfx1250Traits:
     narrow_fp8_page16: bool = False
     # Grids within four CTAs per CU stage two FP8 page64 pages per step.
     wide_fp8_page64: bool = False
+    # Grids within two CTAs per CU stage four FP8 page64 pages per step.
+    quad_fp8_page64: bool = False
     # Sequences sharing one cluster of cluster_merge * cluster_seqs CTAs.
     cluster_seqs: int = 1
     # Grids within one CTA per CU, where copy latency rather than bandwidth
@@ -1669,6 +1671,15 @@ class Gfx1250Traits:
         return self.page64_pair and not self.wide_fp8_page64
 
     @property
+    def page64_quad(self):
+        # Page pairs on grids within two CTAs per CU stage four pages per
+        # 256-token step, wave w the 64 tokens of page w: the step computes
+        # as one page128-pair step, each half (two pages) quantizing its own
+        # P, and a CTA pays half the stage waits, barriers and softmax
+        # exchanges of 128-token steps.
+        return self.quad_fp8_page64 and self.page64_pair and not self.page64_split
+
+    @property
     def bf16_page128_pair(self):
         # One D128 BF16 query tile over page128 caches on a one-CTA-per-CU
         # grid stages two pages per softmax step.
@@ -1727,7 +1738,7 @@ class Gfx1250Traits:
         # Windowed rows retain 64-token normalization for FP8 accuracy.
         if self.page16_wide:
             return 64 * self.page16_pages
-        if self.page128_pair or self.bf16_page128_pair:
+        if self.page128_pair or self.bf16_page128_pair or self.page64_quad:
             return 256
         if (
             self.bf16_page16_packed

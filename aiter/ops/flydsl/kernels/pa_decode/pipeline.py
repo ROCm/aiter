@@ -2884,8 +2884,9 @@ class Gfx1250Pipeline:
             vfactor = fx.Float32(1.0 if t.bf16 else 1.0 / t.FP8_MAX)
             # Two-page FP8 steps keep each half (waves 0-1, waves 2-3) a
             # one-page step: its own maximum and V scales quantize its P, and
-            # the halves combine in FP32 with bounded weights.
-            split = t.page128_pair or t.page16_wide
+            # the halves combine in FP32 with bounded weights. Page64 quads
+            # split as page128 pairs do, one half per two pages.
+            split = t.page128_pair or t.page16_wide or t.page64_quad
             half_vnorm = vnorm
             if const_expr(split and t.per_token_kv):
                 scale_base = kv_off + t.k_bytes + t.v_bytes + t.TOKENS * 4

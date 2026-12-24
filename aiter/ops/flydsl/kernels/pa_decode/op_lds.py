@@ -1809,11 +1809,13 @@ class Gfx1250Memory:
     def page64_pair_slice(self, token_base, full_tile):
         """Cache offset, page token and valid tokens of the wave's slice.
 
-        Wave w copies tokens [32 w, 32 w + 32) from page w // 2.
+        Wave w copies tokens [s w, s w + s) of the step, s = TOKENS / 4: from
+        page w // 2 for pairs (s = 32), all of page w for quads (s = 64).
         """
         ctx, t = self.ctx, self.t
+        span = t.TOKENS // t.NWARP
         table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
-        absolute = token_base + ctx.warp * 32
+        absolute = token_base + ctx.warp * span
         # Slices past the context read token 0's owned page.
         safe = (
             absolute
@@ -1826,19 +1828,24 @@ class Gfx1250Memory:
         off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * 64
         pt = fx.Uint32(safe) % 64
         valid = fx.max(
-            fx.Int32(0), fx.min(fx.Int32(32), ctx.planned_context - absolute)
+            fx.Int32(0), fx.min(fx.Int32(span), ctx.planned_context - absolute)
         )
         return off, pt, valid
 
     @flyc.jit
     def stage_page64_pair_k(self, off, pt, valid, kv_off, full_tile):
-        """K as the wave's own [D / 16][32][16 B] slice."""
+        """K as the wave's own [D / 16][s][16 B] slice."""
         ctx, t = self.ctx, self.t
+        span = t.TOKENS // t.NWARP
         self.tdm_copy(
             ctx.key_cache_ptr,
             off + pt * 16,
-            kv_off + ctx.warp * t.head_dim * 32,
-            (t.head_dim // 16, 512) if full_tile else (t.head_dim // 16, 32, 16),
+            kv_off + ctx.warp * t.head_dim * span,
+            (
+                (t.head_dim // 16, span * 16)
+                if full_tile
+                else (t.head_dim // 16, span, 16)
+            ),
             (64 * 16, 1) if full_tile else (64 * 16, 16, 1),
             (None, None) if full_tile else (None, valid, None),
             16,
@@ -1847,14 +1854,15 @@ class Gfx1250Memory:
 
     @flyc.jit
     def stage_page64_pair_v(self, off, pt, valid, kv_off, full_tile):
-        """V as token groups 2 w and 2 w + 1 of the page128 layout."""
+        """V as the wave's s / 16 token groups of the page128 layout."""
         ctx, t = self.ctx, self.t
+        span = t.TOKENS // t.NWARP
         if const_expr(full_tile):
             self.tdm_copy(
                 ctx.value_cache_ptr,
                 off + (pt // 16) * t.head_dim * 16,
-                kv_off + t.k_bytes + ctx.warp * t.head_dim * 32,
-                (t.head_dim * 32,),
+                kv_off + t.k_bytes + ctx.warp * t.head_dim * span,
+                (t.head_dim * span,),
                 (1,),
                 (None,),
                 16,
@@ -1862,14 +1870,14 @@ class Gfx1250Memory:
             )
         else:
             # Exact token extents zero-fill invalid V bytes, including NaNs.
-            for chunk in range_constexpr(2):
+            for chunk in range_constexpr(span // 16):
                 count = fx.max(fx.Int32(0), fx.min(fx.Int32(16), valid - chunk * 16))
                 self.tdm_copy(
                     ctx.value_cache_ptr,
                     off + (pt // 16 + chunk) * t.head_dim * 16,
                     kv_off
                     + t.k_bytes
-                    + ctx.warp * t.head_dim * 32
+                    + ctx.warp * t.head_dim * span
                     + chunk * t.head_dim * 16,
                     (t.head_dim, 16),
                     (16, 1),
@@ -1880,11 +1888,11 @@ class Gfx1250Memory:
 
     @flyc.jit
     def stage_page64_pair(self, token_base, kv_off, full_tile):
-        """Stage a 128-token slice of two page64 pages, 32 tokens per wave.
+        """Stage a step of two (or four) page64 pages, s = TOKENS / 4 a wave.
 
-        Wave w copies tokens [32 w, 32 w + 32) from page w // 2: K as its own
-        [D / 16][32][16 B] slice, V as token groups 2 w and 2 w + 1 of the
-        page128 [token group][D][16 B] layout.
+        Wave w copies tokens [s w, s w + s) of the step: K as its own
+        [D / 16][s][16 B] slice, V as its s / 16 token groups of the page128
+        [token group][D][16 B] layout. Quads (s = 64) copy all of page w.
         """
         off, pt, valid = self.page64_pair_slice(token_base, full_tile)
         self.stage_page64_pair_k(off, pt, valid, kv_off, full_tile)
@@ -2000,13 +2008,15 @@ class Gfx1250Memory:
                 ctx.half,
             )
         if const_expr(t.page64_pair):
-            # Token tile n of wave w lies in the wave's own 32-token K slice.
+            # Token tile n of wave w lies in the wave's own K slice of
+            # TOKENS / 4 tokens.
+            span = t.TOKENS // t.NWARP
             return self.packed_operand(
                 kv_off
-                + ctx.warp * t.head_dim * 32
-                + dim_tile * 128 * 32
+                + ctx.warp * t.head_dim * span
+                + dim_tile * 128 * span
                 + token_tile * 16 * 16,
-                32,
+                span,
                 128,
                 ctx.lane16,
                 ctx.half,

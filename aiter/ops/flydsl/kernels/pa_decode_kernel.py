@@ -1046,6 +1046,11 @@ def gfx1250_tile_traits(
         and max_context_length is not None
         and num_seqs * -(-max_context_length // KV_COMPUTE_BLOCK) >= 3 * grid_sequences
     )
+    # Four-page FP8 page64 steps take the LDS of two CTAs per CU. Beyond one
+    # CTA per CU they pay off only when each CTA runs at least half a
+    # sequence: rows spread over more slots leave one-tile tasks that lose
+    # the overlap of the next pair.
+    quad_pages = wide_pages and (one_cta_grid or grid_sequences <= 2 * num_seqs)
     return Gfx1250Traits(
         head_dim,
         query_group_size,
@@ -1079,6 +1084,7 @@ def gfx1250_tile_traits(
         wide_fp8_page64=grid_ctas <= 4 * num_compute_units
         and compute_dtype == "fp8"
         and block_size == 64,
+        quad_fp8_page64=quad_pages and compute_dtype == "fp8" and block_size == 64,
         cluster_seqs=cluster_seqs if cluster_merge else 1,
         # The NVFP4 wave tile has one staging policy; MXFP4 tiles stage no
         # page16 copies: one kernel serves every grid.
