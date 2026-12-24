@@ -159,7 +159,8 @@ class SharedExperts:
         or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
         (default 4 and 25) without clamping.
         """
-        _, _, _, tm, tn, tk, buffers, _ = self.spec(1, 4)
+        _, _, hidden, tm, tn, tk, buffers, _ = self.spec(1, 4)
+        buffers = min(buffers, hidden // tk)
         kernel_name = (
             f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
             f"mw2_nw2_nb{buffers}_sk1_cm1_cn1"
