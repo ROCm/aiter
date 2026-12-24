@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import os
 
+import flydsl.expr as fx
 import torch
 
 from .kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)
 _SUPPORTED_CLUSTER_N = (1, 2, 3, 4)
@@ -97,6 +98,17 @@ def _select_num_waves_per_tensor_tdm(csv_num_waves: int) -> int:
     return num_waves
 
 
+def resolve_persistent_workers(stage: int, persistent_workers: int) -> int:
+    """Worker count after the AITER_FLYDSL_PERSISTENT_WORKERS{stage} /
+    AITER_FLYDSL_PERSISTENT_WORKERS env overrides, which are taken over CSV."""
+    return int(
+        os.environ.get(
+            f"AITER_FLYDSL_PERSISTENT_WORKERS{stage}",
+            os.environ.get("AITER_FLYDSL_PERSISTENT_WORKERS", persistent_workers),
+        )
+    )
+
+
 _BIAS_MODE = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
 
 
@@ -138,6 +150,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     stage2_scatter: Stage2ScatterContext | None = None,
     ep_destination_stride=0,
     ep_row_map=None,
+    post_gemm2_rmsnorm=False,
     situ_beta=1.0,
     situ_linear_beta=1.0,
     row_major_ascale=0,
@@ -145,6 +158,18 @@ def flydsl_grouped_gemm_a8w4_masked(
     a_scale_row_stride_bytes=0,
     persistent_workers=0,
     rolled_drain=0,
+    gemm_stage=None,
+    m_align=0,
+    k_waves=1,
+    persistent_contiguous_chunks=0,
+    reuse_resident_b=0,
+    defer_output_store_wait=0,
+    ds_first_n=-1,  # -1: kernel's per-shape IGLP default
+    mma_prio=0,
+    # moe-specific performance
+    m_expert_tile_map=None,
+    expert_tile_m=0,
+    packed_expert_map=0,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -173,17 +198,37 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
-    from .kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep,
+    )
 
     if stream is None:
-        stream = torch.cuda.current_stream()
+        stream = current_stream_arg()
+    if isinstance(stream, torch.cuda.Stream):
+        # Not the launcher's last argument, where the AOT cache would convert
+        # a torch stream itself.
+        stream = fx.Stream(stream)
     if stage1_act == 3:
         if float(situ_beta) <= 0.0:
             raise ValueError(f"situ_beta must be > 0, got {situ_beta!r}")
         if float(situ_linear_beta) <= 0.0:
             raise ValueError(f"situ_linear_beta must be > 0, got {situ_linear_beta!r}")
     k_tiles = (K + tile_k - 1) // tile_k
-    num_buffers = min(num_buffers, max(1, k_tiles))
+    k_waves = int(k_waves)
+    if k_waves < 1:
+        raise ValueError(f"k_waves (CSV split_k1/split_k2) must be >= 1, got {k_waves}")
+    if k_waves > 1:
+        # Each wave group runs the full pipeline on its own K slice, so the
+        # slices must be whole and equal; an EP scatter epilogue cannot be split.
+        if K % tile_k or k_tiles % k_waves:
+            raise ValueError(
+                f"k_waves={k_waves} must evenly split the K tiles "
+                f"(K={K}, tile_k={tile_k}, {k_tiles} tiles)"
+            )
+        if stage2_scatter is not None:
+            raise ValueError(f"k_waves={k_waves} does not support the EP scatter")
+    num_buffers = min(num_buffers, max(1, k_tiles // k_waves))
     if bias is None:
         has_bias = 0
     elif bias.dtype in _BIAS_MODE:
@@ -191,34 +236,107 @@ def flydsl_grouped_gemm_a8w4_masked(
     else:
         raise TypeError(f"bias must be bf16, fp32 or fp16, got {bias.dtype}")
     bias_ptr = ptr_arg(bias) if bias is not None else ptr_arg(a)
-    # These tensor arguments only supply base addresses, so normalize their
-    # ranks without specializing the compiled callable on buffer shapes.
-    quant_scale_tensor = (
-        out if quant_scale is None else quant_scale.view(torch.uint8)
-    ).view(-1)
+    # These arguments only supply base addresses. Pass pointers below so large
+    # buffers do not cross the C ABI with signed 32-bit tensor dimensions.
+    quant_scale_tensor = out if quant_scale is None else quant_scale
+    out_dtype = fx.Float16 if out_is_f16 else fx.BFloat16
+    if stage1_quant_out:
+        out_dtype = fx.Uint8
     n_tiles = (N + tile_n - 1) // tile_n
     cluster_n = _select_cluster_n(n_tiles, cluster_n)
-    cluster_m = _select_cluster_m(cluster_m, cluster_n, stage1_act)
-    stage = 1 if stage1_act else 2
-    persistent_workers = int(
-        os.environ.get(
-            f"AITER_FLYDSL_PERSISTENT_WORKERS{stage}",
-            os.environ.get("AITER_FLYDSL_PERSISTENT_WORKERS", persistent_workers),
-        )
-    )
+    stage = (1 if stage1_act else 2) if gemm_stage is None else gemm_stage
+    if stage not in (1, 2):
+        raise ValueError("gemm_stage must be 1 or 2")
+    # A weight placed by moe_shuffle_weight_scale at load time (iod_locality,
+    # gfx1250 only) holds only the placed layout, so it is always read placed;
+    # iod_locality.mode picks the schedule, which a cluster width its domain
+    # runs do not hold whole leaves to the stock grid.
+    from .iod_locality import lookup, schedule_fits
+    from .iod_locality import mode as iod_mode
+
+    loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    iod_loc = 0
+    if loc_phase is not None and schedule_fits(tile_n, cluster_n, loc_group):
+        iod_loc = iod_mode()
+    cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
+    if m_align:
+        # A tile skipped for starting in an expert's padding never reaches the
+        # M-cluster barrier its peers wait in; cluster_m only buys B multicast.
+        cluster_m = 1
+    persistent_workers = resolve_persistent_workers(stage, persistent_workers)
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
+    defer_output_store_wait = int(defer_output_store_wait)
+    mma_prio = int(mma_prio)
+    if any(
+        value not in (0, 1)
+        for value in (
+            defer_output_store_wait,
+            mma_prio,
+        )
+    ):
+        raise ValueError("persistent and pipeline policies must be 0 or 1")
     if persistent_workers:
         if cluster_m != 1:
             raise ValueError("persistent workers require cluster_m=1")
-        if stage2_scatter is not None and stage2_scatter.combine_quant_bits:
+        quant_wire = stage2_scatter is not None and stage2_scatter.combine_quant_bits
+        if quant_wire and iod_loc not in (1, 2):
             raise ValueError(
-                "persistent EP scatter requires an unquantized combine wire"
+                "a tuned persistent EP scatter grid is for an unquantized "
+                "combine wire; the IOD schedule sets its own"
             )
         persistent_workers = (
             (persistent_workers + cluster_n - 1) // cluster_n * cluster_n
         )
+    # k_waves owns the grid: no clusters, no persistent workers, no As prologue.
+    # Reject a config that asks for them rather than dropping them.
+    if k_waves > 1 and (
+        cluster_n > 1 or cluster_m > 1 or persistent_workers or tdm_as_in_prologue
+    ):
+        raise ValueError(
+            f"k_waves={k_waves} needs a plain grid, got cluster_n={cluster_n} "
+            f"cluster_m={cluster_m} persistent_workers={persistent_workers} "
+            f"tdm_as_in_prologue={tdm_as_in_prologue}"
+        )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
+    loc_sched = 0
+    # The schedule is persistent; the EP scatter serves it on every combine
+    # wire (a quantized one retires each tile's gather-stores before the next).
+    if iod_loc in (1, 2):
+        loc_sched = iod_loc
+        # The domain schedule walks its own task list, so a row's contiguous
+        # chunks (and the resident B they carry) give way to it.
+        persistent_contiguous_chunks = reuse_resident_b = 0
+        # Workgroups in all, four per CU by default: fewer leave the tail
+        # of the per-domain task list on too few CUs (measured on 256 CUs,
+        # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
+        pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
+        if not pw:
+            from aiter.jit.utils.chip_info import get_cu_num
+
+            pw = 4 * int(get_cu_num())
+        # The grid's x extent, whole groups of 8 clusters.
+        step = 8 * cluster_n
+        persistent_workers = max(step, pw // cluster_m // step * step)
+        if cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW"):
+            # An M x N cluster waits for cluster_m * cluster_n free CUs: give
+            # each at most one task, enough clusters for the busier domain's
+            # worst case, so the dispatcher balances them (persistent 4x4 ran
+            # GEMM1 ~30 us behind the stock grid, DSR1 EP4 tpr 8192).
+            from .iod_locality import domain_tile, schedule_run
+
+            m_tiles = -(-int(contiguous_m) // tile_m)
+            n_mu = -(-m_tiles // cluster_m)
+            _, _, busiest = domain_tile(
+                0,
+                0,
+                n_mu,
+                n_tiles,
+                schedule_run(tile_n, cluster_n, loc_group),
+                cluster_n,
+                lambda c, a, b: a if c else b,
+            )
+            persistent_workers = step * max(1, -(-busiest // 4))
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
         raise ValueError("rolled_drain must be 0 or 1")
@@ -228,6 +346,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"(N={N}, tile_n={tile_n}) to be an exact multiple"
         )
     enable_ep_scatter = stage2_scatter is not None
+    if post_gemm2_rmsnorm and not enable_ep_scatter:
+        raise ValueError("post_gemm2_rmsnorm requires the MegaMoE stage2 scatter")
     if enable_ep_scatter and stage2_scatter.combine_quant_bits:
         # N is the payload plane's length and so the scale plane's base, which
         # has to land on a cache line; fp4 packs two elements to the byte and
@@ -240,27 +360,29 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"{stage2_scatter.combine_quant_bits} needs N % {n_align} == 0 to "
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
-    ep_row_map_tensor = (ep_row_map if ep_row_map is not None else out).view(-1)
+    ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
+    # Constexpr launch arguments: the AOT cache compares them by value, where
+    # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
-        K,
-        tile_m,
-        tile_n,
-        tile_k,
-        m_warp,
-        n_warp,
-        out_is_f16,
-        num_buffers,
-        a_is_fp4,
+        int(K),
+        int(tile_m),
+        int(tile_n),
+        int(tile_k),
+        int(m_warp),
+        int(n_warp),
+        int(out_is_f16),
+        int(num_buffers),
+        int(a_is_fp4),
     )
-    route_spec = (n_experts, stage1_act, has_bias)
-    quant_spec = (stage1_quant_out, quant_wmma_rep)
+    route_spec = (int(n_experts), int(stage1_act), int(has_bias))
+    quant_spec = (int(stage1_quant_out), int(quant_wmma_rep))
     tdm_spec = (
-        cluster_n,
-        cluster_m,
-        _select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch),
-        waves_per_tensor_tdm,
-        _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue),
-        _select_tdm_b_th(tdm_b_th),
+        int(cluster_n),
+        int(cluster_m),
+        int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+        int(waves_per_tensor_tdm),
+        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        int(_select_tdm_b_th(tdm_b_th)),
     )
     ep_spec = (
         int(enable_ep_scatter),
@@ -276,17 +398,35 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(a_row_stride_bytes),
         int(a_scale_row_stride_bytes),
         int(lds_soa_load_interleave),
-        persistent_workers,
-        rolled_drain,
+        int(persistent_workers),
+        int(rolled_drain),
         int(a_preshuffled),
+        int(m_align),
+        int(k_waves),
+        int(bool(post_gemm2_rmsnorm)),
+        b_placed,
+        loc_sched,
+    )
+    expert_tile_map_ptr = ptr_arg(
+        m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
+    )
+    moe_spec = (
+        int(expert_tile_m or tile_m),
+        int(m_expert_tile_map is not None),
+        int(packed_expert_map),
+        int(persistent_contiguous_chunks),
+        int(reuse_resident_b),
+        defer_output_store_wait,
+        int(ds_first_n),
+        _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
     _run_compiled(
-        launch_gemm_a8w4_tdm,
-        out.view(-1),
+        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+        ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
-        a_scales.view(torch.int32).view(-1),
-        w_scales.view(torch.int32).view(-1),
+        ptr_arg(a_scales, fx.Int32),
+        ptr_arg(w_scales, fx.Int32),
         contiguous_m,
         stream,
         N,
@@ -296,13 +436,17 @@ def flydsl_grouped_gemm_a8w4_masked(
         bias_ptr,
         float(swiglu_limit),
         *quant_spec,
-        quant_scale_tensor,
+        ptr_arg(quant_scale_tensor),
         *tdm_spec,
         *ep_spec,
-        ep_row_map_tensor,
+        ptr_arg(ep_row_map_tensor, fx.Int32),
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
+        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
+        loc_group or 1,
+        expert_tile_map_ptr,
+        *moe_spec,
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -310,6 +454,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             tdm_spec,
             ep_spec,
             layout_spec,
+            loc_group,
+            moe_spec,
         ),
     )
     return out

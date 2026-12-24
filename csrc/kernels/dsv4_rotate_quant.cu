@@ -88,16 +88,29 @@ __device__ float swap_thread_data(float data)
     return data;
 }
 
+enum class Fp4ScaleLayout : int32_t { Natural, Flydsl, Opus };
+
 __device__ __forceinline__ void store_scale_e8m0(opus::e8m0_t* __restrict__ scale,
                                                   const uint8_t scale_e8m0,
                                                   const int32_t row_idx,
                                                   const int32_t head_num,
                                                   const int32_t groups_per_row,
                                                   const int32_t group_idx,
-                                                  const bool shuffle_scale)
+                                                  const Fp4ScaleLayout fp4_scale_layout)
 {
     auto* scale_u8 = reinterpret_cast<uint8_t*>(scale);
-    if(!shuffle_scale)
+    if(fp4_scale_layout == Fp4ScaleLayout::Opus)
+    {
+        // [token, group%2, head%32, group/2, head/32]: [T,2,32,H/16].
+        const int32_t head = row_idx % head_num;
+        const int32_t tiles = head_num / 32;
+        const int64_t offset = static_cast<int64_t>(row_idx / head_num) * head_num * 4 +
+            (group_idx % 2) * head_num * 2 + (head % 32) * 2 * tiles +
+            (group_idx / 2) * tiles + head / 32;
+        scale_u8[offset] = scale_e8m0;
+        return;
+    }
+    if(fp4_scale_layout == Fp4ScaleLayout::Natural)
     {
         scale_u8[static_cast<int64_t>(row_idx) * groups_per_row + group_idx] = scale_e8m0;
         return;
@@ -286,11 +299,17 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
     int64_t row_offset     = blockIdx.x * m_block * stride;
     int64_t out_row_offset = blockIdx.x * m_block * out_stride;
     int load_offset        = threadIdx.x * vec_size;
-    int store_offset       = std::is_same_v<DTYPE_O, opus::fp4_t> ? load_offset / 2 : load_offset;
+    // A block holds m_block rows: each lane addresses its own row by the row
+    // stride, so a strided [..., head_num, dim] view reads and writes its rows.
+    const int32_t row_in_block = load_offset / dim;
+    const int32_t col_offset   = load_offset - row_in_block * dim;
+    const int in_offset        = row_in_block * stride + col_offset;
+    const int store_offset     = row_in_block * out_stride +
+                             (std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset);
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     DTYPE_O_STORE* out_ptr = reinterpret_cast<DTYPE_O_STORE*>(out + out_row_offset);
-    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, dim * sizeof(DTYPE_O) * m_oob);
+    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, out_stride * sizeof(DTYPE_O_STORE) * m_oob);
 
     floatxvec_t af;
 #pragma unroll
@@ -366,19 +385,17 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
         };
         uint8_t scale_e8m0 = ceil_pow2(absMax * inverted_DTYPE_MAX);
         float scale_f32 = __builtin_bit_cast(float, static_cast<uint32_t>(scale_e8m0) << 23);
-        const int32_t row_in_block = load_offset / dim;
         const int32_t row_idx      = blockIdx.x * m_block + row_in_block;
         if(row_idx < m && threadIdx.x % num_thread_per_group == 0)
         {
             const int32_t groups_per_row = dim >> log2_group_size;
-            const int32_t col_offset   = load_offset - row_in_block * dim;
             store_scale_e8m0(scale,
                              scale_e8m0,
                              row_idx,
                              head_num,
                              groups_per_row,
                              col_offset >> log2_group_size,
-                             shuffle_scale);
+                             shuffle_scale ? Fp4ScaleLayout::Flydsl : Fp4ScaleLayout::Natural);
         }
 
         store_vector<DTYPE_O_STORE, float, vec_size, RT, false, WARP_SIZE, 1, DTYPE_O>(
@@ -386,12 +403,12 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
     }
     else
     {
-        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, load_offset);
+        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, store_offset);
     }
 }
 
 #define ROTATE_ACTIVATION_FP4QUANT_KERNEL_IMPL(dim, fp4quant, vec_size, name)                      \
-    const int32_t m_block = vec_size * WARP_SIZE / dim; \
+    int32_t m_block = vec_size * WARP_SIZE / dim; \
     dim3 const grid((m + m_block - 1) / m_block);                              \
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), name, \
                                             [&] {                                                \
@@ -404,6 +421,59 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
                                                         reinterpret_cast<DTYPE_I*>(input.data_ptr()), \
                                                         m, head_num, stride, out_stride, shuffle_scale, group_size); \
                                             });
+
+// The kernels walk a [..., head_num, dim] tensor as numel / size(-1) rows that
+// are one row stride apart. Returns that stride, refusing views that are not
+// laid out that way instead of reading the wrong rows. A dim of size 1 carries
+// no layout (PyTorch gives it any stride), so the row stride comes from the
+// innermost dim before the last with size > 1, and the outer dims with size > 1
+// must continue it. With a single row there is no row stride; size(-1) is
+// returned.
+static int64_t row_stride_of(const aiter_tensor_t& t, const char* name)
+{
+    AITER_CHECK(t.dim() >= 2, name, " must have at least 2 dims [..., head_num, dim]");
+    AITER_CHECK(t.stride(-1) == 1, name, " last dim must be contiguous");
+    int64_t row_stride = -1;
+    int64_t expected   = 0;
+    for(int d = t.dim() - 2; d >= 0; --d)
+    {
+        if(t.size(d) == 1)
+            continue;
+        if(row_stride < 0)
+        {
+            row_stride = t.stride(d);
+            expected   = row_stride * t.size(d);
+            continue;
+        }
+        AITER_CHECK(t.stride(d) == expected,
+                    name, " leading dims must continue the row stride (stride(", d, ") ",
+                    t.stride(d), " != ", expected, "): pass .contiguous() or a [..., head_num, dim] slice");
+        expected *= t.size(d);
+    }
+    if(row_stride < 0)
+        return t.size(-1);
+    AITER_CHECK(row_stride >= t.size(-1),
+                name, " rows must not overlap: row stride ", row_stride, " < last dim ", t.size(-1));
+    return row_stride;
+}
+
+// The kernels read cos/sin row p at p * (rope_dim / 2). Refuse tables laid out
+// otherwise (a chunk of a [max_pos, rope_dim] cache, a wider table) instead of
+// reading the wrong positions.
+static void check_rope_table(const aiter_tensor_t& t, const char* name, int32_t rope_dim)
+{
+    const int32_t rope_half = rope_dim / 2;
+    AITER_CHECK(t.size(-1) >= rope_half, name, " last dim must be at least rope_dim / 2");
+    if(t.dim() < 2)
+    {
+        AITER_CHECK(t.stride(-1) == 1, name, " last dim must be contiguous");
+        return; // a single row
+    }
+    const int64_t row_stride = row_stride_of(t, name);
+    AITER_CHECK(static_cast<int64_t>(t.numel()) == t.size(-1) || row_stride == rope_half,
+                name, " rows must be exactly rope_dim / 2 = ", rope_half,
+                " elements apart, got ", row_stride, ": pass a contiguous [max_pos, rope_dim / 2] table");
+}
 
 void rotate_activation_fp4quant(aiter_tensor_t& out,
                                 aiter_tensor_t& scale,
@@ -421,15 +491,15 @@ void rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(out.size(-1) * 2 == dim, "out last dim must be input dim / 2");
     AITER_CHECK(out.numel() * 2 == input.numel(), "out must contain packed fp4 pairs");
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     const int32_t head_num = input.size(-2);
 
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     using DTYPE_O = opus::fp4_t;
     AITER_CHECK(scale.element_size() == 1, "scale element size must be 1");
@@ -481,8 +551,11 @@ void rotate_activation(aiter_tensor_t& out,
                         const aiter_tensor_t& input)
 {
     const int32_t dim = input.size(-1);
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    AITER_CHECK(out.dtype() == input.dtype(), "input and out dtype must be the same");
+    AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
+    AITER_CHECK(out.size(-1) == dim, "out last dim must equal input dim");
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     const int32_t head_num = input.size(-2);
     const bool shuffle_scale = false;
@@ -491,7 +564,7 @@ void rotate_activation(aiter_tensor_t& out,
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     opus::e8m0_t* scale_ptr = nullptr;
     if(dim == 128)
@@ -529,7 +602,7 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
                                                                         const int32_t rope_dim,
                                                                         const int32_t stride,
                                                                         const int32_t out_stride,
-                                                                        const bool shuffle_scale,
+                                                                        const Fp4ScaleLayout fp4_scale_layout,
                                                                         const int32_t group_size,
                                                                         const bool round_rope)
 {
@@ -552,16 +625,19 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
     const int64_t row_offset     = static_cast<int64_t>(row_base) * stride;
     const int64_t out_row_offset = static_cast<int64_t>(row_base) * out_stride;
     const int load_offset        = threadIdx.x * vec_size;
-    const int store_offset       = std::is_same_v<DTYPE_O, opus::fp4_t> ? load_offset / 2 : load_offset;
     const int row_in_block       = load_offset / dim;
     const int col_offset         = load_offset - row_in_block * dim;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset          = row_in_block * stride + col_offset;
+    const int store_offset       = row_in_block * out_stride +
+                             (std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset);
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     DTYPE_O_STORE* out_ptr = reinterpret_cast<DTYPE_O_STORE*>(out + out_row_offset);
-    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, dim * sizeof(DTYPE_O) * m_oob);
+    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, out_stride * sizeof(DTYPE_O_STORE) * m_oob);
 
     floatxvec_t af;
     if(col_offset >= rope_start)
@@ -683,7 +759,7 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
                              head_num,
                              groups_per_row,
                              col_offset >> log2_group_size,
-                             shuffle_scale);
+                             fp4_scale_layout);
         }
 
         store_vector<DTYPE_O_STORE, float, vec_size, RT, false, WARP_SIZE, 1, DTYPE_O>(
@@ -691,14 +767,14 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
     }
     else
     {
-        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, load_offset);
+        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, store_offset);
     }
 }
 
 #define ROPE_ROTATE_ACTIVATION_FP4QUANT_KERNEL_IMPL_(dim, do_rotate_act, fp4quant, vec_size, name) \
     AITER_CHECK(vec_size * block_size % dim == 0, "vec_size * block_size must be divisible by dim"); \
     AITER_CHECK(rope_dim % vec_size == 0, "rope_dim must be divisible by vec_size");              \
-    const int32_t m_block = vec_size * WARP_SIZE / dim;                                            \
+    int32_t m_block = vec_size * WARP_SIZE / dim;                                            \
     dim3 const grid((m + m_block - 1) / m_block);                                                   \
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), name,                                   \
                                             [&] {                                                  \
@@ -712,7 +788,7 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
                                                         reinterpret_cast<DTYPE_I const*>(cos.data_ptr()), \
                                                         reinterpret_cast<DTYPE_I const*>(sin.data_ptr()), \
                                                         reinterpret_cast<int64_t const*>(positions.data_ptr()), \
-                                                        m, head_num, rope_dim, stride, out_stride, shuffle_scale, group_size, round_rope); \
+                                                        m, head_num, rope_dim, stride, out_stride, fp4_scale_layout, group_size, round_rope); \
                                             });
 
 #define ROPE_ROTATE_ACTIVATION_FP4QUANT_KERNEL_IMPL(dim, fp4quant, vec_size, name) \
@@ -730,10 +806,15 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
                                      const aiter_tensor_t& positions,
                                      const int32_t rope_dim,
                                      const int32_t group_size,
-                                     const bool shuffle_scale,
+                                     const std::string& scale_layout,
                                      const bool do_rotate_act,
                                      const bool round_rope)
 {
+    AITER_CHECK(scale_layout == "none" || scale_layout == "flydsl" || scale_layout == "opus",
+                "scale_layout must be none|flydsl|opus");
+    const auto fp4_scale_layout = scale_layout == "opus" ? Fp4ScaleLayout::Opus :
+                              scale_layout == "flydsl" ? Fp4ScaleLayout::Flydsl :
+                              Fp4ScaleLayout::Natural;
     AITER_CHECK(group_size > 0 && (group_size & (group_size - 1)) == 0,
                 "group_size must be a power of 2");
     AITER_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
@@ -755,13 +836,11 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(dim % group_size == 0, "dim must be divisible by group_size");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -770,11 +849,20 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     AITER_CHECK(scale.element_size() == 1, "scale element size must be 1");
     const int32_t groups_per_row = dim / group_size;
-    if(shuffle_scale)
+    if(fp4_scale_layout == Fp4ScaleLayout::Opus)
+    {
+        AITER_CHECK((head_num == 32 || head_num == 64) && dim == 128 && group_size == 32,
+                    "OPUS scales require H=32 or 64, D=128, group_size=32");
+        AITER_CHECK(scale.is_contiguous() && scale.dim() == 4 &&
+                    scale.size(0) == m / head_num && scale.size(1) == 2 &&
+                    scale.size(2) == 32 && scale.size(3) == head_num / 16,
+                    "OPUS scale must be contiguous [T,2,32,H/16]");
+    }
+    else if(fp4_scale_layout == Fp4ScaleLayout::Flydsl)
     {
         AITER_CHECK(head_num % 16 == 0, "head_num must be divisible by 16 for shuffled scale");
         AITER_CHECK(groups_per_row % 4 == 0,
@@ -832,6 +920,7 @@ void rope_rotate_activation(aiter_tensor_t& out,
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
     AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
     AITER_CHECK(out.dtype() == input.dtype(), "input and out dtype must be the same");
+    AITER_CHECK(out.size(-1) == input.size(-1), "out last dim must equal input dim");
     AITER_CHECK(cos.dtype() == input.dtype() && sin.dtype() == input.dtype(),
                 "cos/sin dtype must match input dtype");
     AITER_CHECK(positions.dtype() == AITER_DTYPE_i64, "positions must be int64");
@@ -844,13 +933,11 @@ void rope_rotate_activation(aiter_tensor_t& out,
                 "rope_dim must be positive, even, and no larger than dim");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -859,14 +946,14 @@ void rope_rotate_activation(aiter_tensor_t& out,
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     constexpr int32_t vec_size = 16;
     AITER_CHECK(vec_size * block_size % dim == 0, "vec_size * block_size must be divisible by dim");
     AITER_CHECK(rope_dim % vec_size == 0, "rope_dim must be divisible by vec_size");
 
     const int32_t group_size = 0;
-    const bool shuffle_scale = false;
+    const auto fp4_scale_layout = Fp4ScaleLayout::Natural;
     opus::e8m0_t* scale_ptr = nullptr;
     if(dim == 128)
     {
@@ -932,12 +1019,15 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
     const int load_offset      = threadIdx.x * vec_size;
     const int row_in_block     = load_offset / dim;
     const int col_offset       = load_offset - row_in_block * dim;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset        = row_in_block * stride + col_offset;
+    const int store_offset     = row_in_block * out_stride + col_offset;
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
-    auto g_o = opus::make_gmem<opus::fp8_t>(out + out_offset, dim * sizeof(opus::fp8_t) * m_oob);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
+    auto g_o = opus::make_gmem<opus::fp8_t>(out + out_offset, out_stride * sizeof(opus::fp8_t) * m_oob);
 
     floatxvec_t af;
     if(col_offset >= rope_start)
@@ -1036,13 +1126,13 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
     }
 
     opus::vector_t<opus::fp8_t, vec_size> a_out = scaled_cast<opus::fp8_t>(af, 1.0f / scale);
-    store_vector_nbytes<opus::fp8_t, opus::fp8_t, vec_size, 8>(g_o, a_out, load_offset);
+    store_vector_nbytes<opus::fp8_t, opus::fp8_t, vec_size, 8>(g_o, a_out, store_offset);
 }
 
 #define ROPE_ROTATE_ACTIVATION_FP8QUANT_KERNEL_IMPL_(dim, do_rotate_act, vec_size, name)             \
     AITER_CHECK(vec_size * block_size % dim == 0, "vec_size * block_size must be divisible by dim"); \
     AITER_CHECK(rope_dim % vec_size == 0, "rope_dim must be divisible by vec_size");                 \
-    const int32_t m_block = vec_size * WARP_SIZE / dim;                                              \
+    int32_t m_block = vec_size * WARP_SIZE / dim;                                              \
     dim3 const grid((m + m_block - 1) / m_block);                                                    \
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), name,                                     \
                                             [&] {                                                    \
@@ -1080,6 +1170,7 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
     AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
     AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, "fp8 quant: out must be fp8");
+    AITER_CHECK(out.size(-1) == input.size(-1), "out last dim must equal input dim");
     AITER_CHECK(out_scale.dtype() == AITER_DTYPE_fp32, "out_scale must be fp32");
     AITER_CHECK(cos.dtype() == input.dtype() && sin.dtype() == input.dtype(),
                 "cos/sin dtype must match input dtype");
@@ -1094,13 +1185,11 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(dim % group_size == 0, "dim must be divisible by group_size");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -1109,11 +1198,12 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(out_scale.numel() == static_cast<size_t>(m) * num_groups,
                 "out_scale numel must equal m * (dim / group_size)");
     AITER_CHECK(out_scale.stride(-1) == 1, "out_scale last dim must be contiguous");
+    AITER_CHECK(out_scale.is_contiguous(), "out_scale must be contiguous [m, dim / group_size]");
 
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     if(dim == 128)
     {
@@ -1177,6 +1267,8 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
     const int row_in_block     = load_offset / dim;
     const int col_offset       = load_offset - row_in_block * dim;
     const int store_offset     = std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset        = row_in_block * stride + col_offset;
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
@@ -1198,7 +1290,7 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
     const int64_t block_idx    = cache_slot / kv_block_size;
     const int32_t pos_in_block = static_cast<int32_t>(cache_slot % kv_block_size);
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     auto g_w = opus::make_gmem<DTYPE_I>(norm_weight, dim * sizeof(DTYPE_I));
     auto w = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_w, col_offset);
     auto* kvcache_u8 = reinterpret_cast<uint8_t*>(kvcache);
@@ -1344,7 +1436,7 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
                                  1,
                                  groups_per_row,
                                  scale_group_idx,
-                                 false);
+                                 Fp4ScaleLayout::Natural);
             }
         }
 
@@ -1373,7 +1465,7 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
 #define NORM_ROPE_ROTATE_ACTIVATION_FP4QUANT_KVCACHE_KERNEL_IMPL_(dim, do_rotate_act, fp4quant, vec_size, name) \
     AITER_CHECK(vec_size * block_size % dim == 0, "vec_size * block_size must be divisible by dim"); \
     AITER_CHECK(rope_dim % vec_size == 0, "rope_dim must be divisible by vec_size");              \
-    const int32_t m_block = vec_size * WARP_SIZE / dim;                                            \
+    int32_t m_block = vec_size * WARP_SIZE / dim;                                            \
     dim3 const grid((m + m_block - 1) / m_block);                                                   \
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), name,                                   \
                                             [&] {                                                  \
@@ -1465,12 +1557,10 @@ void rmsnorm_rope_rotate_activation_fp4quant_kvcache(aiter_tensor_t& kvcache,
         AITER_CHECK(kvcache.size(-1) * 2 == dim, "kvcache last dim must be input dim / 2");
         AITER_CHECK(kvcache.stride(-1) == 1, "kvcache last dim must be contiguous");
     }
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    const int32_t stride     = input.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     const int32_t num_tokens = m / head_num;
@@ -1490,7 +1580,7 @@ void rmsnorm_rope_rotate_activation_fp4quant_kvcache(aiter_tensor_t& kvcache,
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
-    const int32_t block_size = WARP_SIZE;
+    int32_t block_size = WARP_SIZE; // not const: a const init would take the host fallback of 64
     AITER_CHECK(dim % block_size == 0, "dim must be divisible by block_size");
     AITER_CHECK(scale.element_size() == 1, "scale element size must be 1");
     const int32_t groups_per_row = dim / group_size;

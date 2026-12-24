@@ -14,6 +14,10 @@ import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr
 
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
+from aiter.jit.utils.chip_info import get_num_xcds
+
 from .conv3d_gfx950_utils import (
     CONV_COMPILE_HINTS,
     DEFAULT_TILE,
@@ -176,7 +180,9 @@ def _shape_agnostic_key(grid, im2col_plan, scatter_plan, unit):
     )
 
 
-def _assert_shape_agnostic(param, cfg, kernel_grid, im2col_plan, scatter_plan, unit):
+def _assert_shape_agnostic(
+    param, cfg, kernel_grid, im2col_plan, scatter_plan, unit, num_xcds
+):
     """Check dyn_hw plans match a probe one output step larger. Unexpressible probes skip."""
     st, sh, sw = param.st, param.sh, param.sw
     probe = make_conv3d_implicit_param(
@@ -212,7 +218,9 @@ def _assert_shape_agnostic(param, cfg, kernel_grid, im2col_plan, scatter_plan, u
     try:
         probe_geom = make_conv_geometry(probe)
         probe_im2col = make_im2col_plan(probe, probe_geom, cfg)
-        probe_grid = make_launch_grid(probe, probe_geom, cfg, probe_im2col.out_block)
+        probe_grid = make_launch_grid(
+            probe, probe_geom, cfg, probe_im2col.out_block, num_xcds=num_xcds
+        )
         if probe_grid.m_chunks != 1:
             # The probe needs M chunking, which this path rules out anyway.
             return
@@ -240,9 +248,34 @@ def _assert_shape_agnostic(param, cfg, kernel_grid, im2col_plan, scatter_plan, u
     )
 
 
-# Tuning walks ~100 configs per shape in one process; 256 would evict.
-@functools.lru_cache(maxsize=1024)
+_CONV3D_AOT_CACHE = FlyDSLAotCache("conv3d_implicit_gfx950")
+
+
+def _aot_key(param, dyn_closure=None):
+    """``param``'s fields as plain values: the AOT cache cannot key an fx.struct.
+
+    A variable-resolution kernel reads D/H/W at launch, so they are left out
+    and ``dyn_closure`` (``_dyn_hw_closure_key``: every constant the kernel
+    still closes over) takes their place; resolutions then share an entry.
+    """
+    dyn = dyn_closure is not None
+    return (
+        tuple(
+            (name, None if dyn and name in ("d", "h", "w") else getattr(param, name))
+            for name in Conv3dImplicitParam.__annotations__
+        ),
+        dyn_closure,
+    )
+
+
 def compile_conv3d_implicit(param: Conv3dImplicitParam):
+    return _compile_conv3d_implicit(param, get_num_xcds())
+
+
+# Tuning walks ~100 configs per shape in one process; 256 would evict. The die
+# count is part of the key: an AOT replay builds several targets in one process.
+@functools.lru_cache(maxsize=1024)
+def _compile_conv3d_implicit(param: Conv3dImplicitParam, num_xcds: int):
     c, k, groups = param.c, param.k, param.groups
 
     cfg = make_tile_config(param.tile)
@@ -267,7 +300,7 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
 
     # How the work is spread: the grid, its limits, and what a block decodes
     # to find its own (M, N, K) tile.
-    grid = make_launch_grid(param, geom, cfg, im2col_plan.out_block)
+    grid = make_launch_grid(param, geom, cfg, im2col_plan.out_block, num_xcds=num_xcds)
 
     # How C is written back: the 5D scatter, the tail masking and the split-K
     # staging, against the same grid the gather reads A on.
@@ -287,7 +320,7 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
         dyn_unit = unit_divisors(param, geom)
         kernel_grid = grid._replace(grid_x=0, grid_z=0, grid_m=0)
         _assert_shape_agnostic(
-            param, cfg, kernel_grid, im2col_plan, scatter_plan, dyn_unit
+            param, cfg, kernel_grid, im2col_plan, scatter_plan, dyn_unit, num_xcds
         )
     else:
         extra_args = ()
@@ -700,19 +733,41 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
                 stream=stream,
             )
 
+    # FlyDSL >= 0.5.5 (new LLVM) spills the dense (groups == 1) implicit-GEMM main
+    # loop; reverse local assignment removes the spills. Grouped / depthwise
+    # convs are tiny gathers and get slower with it, so they keep the defaults.
+    _hints = CONV_COMPILE_HINTS
+    if groups == 1:
+        _hints = {
+            **CONV_COMPILE_HINTS,
+            "llvm_options": {
+                **CONV_COMPILE_HINTS.get("llvm_options", {}),
+                "greedy-reverse-local-assignment": True,
+            },
+        }
+
     def _launch(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+        with CompilationContext.compile_hints(_hints):
             return launch(y, x, weight, bias, *extra_args, stream=_as_stream(stream))
 
     def _compile(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+        with CompilationContext.compile_hints(_hints):
             return flyc.compile(
                 launch, y, x, weight, bias, *extra_args, _as_stream(stream)
             )
 
     _launch.compile = _compile
-    # The compiled function is called directly on the steady-state path (see
-    # ``conv_kernels._dispatch``), which bypasses this closure, so the extents
-    # have to be reachable from the object rather than captured here alone.
+    # ``conv_kernels._dispatch`` launches the @flyc.jit launcher itself, which
+    # bypasses this closure, so the extents have to be reachable from the
+    # object rather than captured here alone.
     _launch.extra_args = extra_args
+    _launch.launcher = launch
+    _launch.compile_hints = _hints
+    dyn_closure = (
+        _dyn_hw_closure_key(kernel_grid, im2col_plan, scatter_plan, dyn_unit)
+        if param.dyn_hw
+        else None
+    )
+    # The grid follows num_xcds, which the cache fingerprint does not cover.
+    bind_aot(launch, _CONV3D_AOT_CACHE, (_aot_key(param, dyn_closure), num_xcds))
     return _launch

@@ -66,8 +66,7 @@ AITER_TRITON_ONLY = os.getenv("AITER_TRITON_ONLY", "0") == "1"
 
 def _has_rocm_toolchain() -> bool:
     """Whether a ROCm install the JIT can build against was found."""
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "jit", "utils"))
-    from cpp_extension import IS_HIP_EXTENSION
+    from .jit.utils.cpp_extension import IS_HIP_EXTENSION
 
     return IS_HIP_EXTENSION
 
@@ -98,6 +97,8 @@ if os.path.isdir(_flydsl_cache) and "FLYDSL_RUNTIME_CACHE_DIR" not in os.environ
 
 if AITER_TRITON_ONLY:
     logger.info("Triton ops only: CK and HIP ops (and their JIT build) are skipped.")
+    # aiter.ops.triton modules read aiter.dtypes at import time.
+    from .utility import dtypes as dtypes
 elif AITER_AOT_IMPORT:
     from .jit import core as core
 else:
@@ -121,6 +122,8 @@ else:
     from .ops.norm import *
     from .ops.quant import *
     from .ops.gemm_op_a8w8 import *
+    from .ops.gemm_op_a8w8_fused_quant import *
+    from .ops.dsv41_indexer_query import *
     from .ops.gemm_op_a16w16 import *
     from .ops.gemm_op_a16w8 import *
     from .ops.gemm_op_a4w4 import *
@@ -135,18 +138,27 @@ else:
     from .ops.aiter_operator import *
     from .ops.activation import *
     from .ops.attention import *
+    from .ops.sparse_mla import (  # noqa: F401
+        sparse_mla_fp8_fwd,
+        allocate_sparse_mla_fp8_workspace,
+    )
     from .ops.custom import *
     from .ops.custom_all_reduce import *
     from .ops.quick_all_reduce import *
     from .ops.moe_op import *
     from .ops.moe_sorting import *
     from .ops.moe_sorting_opus import *
+    from .ops.fused_moe_router import *
     from .ops.moe_mxfp4_aux import *
+    from .ops.moe_nvfp4 import NvFp4MoeWeights, moe_nvfp4, uses_fallback  # noqa: F401
     from .ops.mla_sparse_prefill import *
+    from .ops.mla_nvfp4 import *
     from .ops.pa_sparse_prefill_opus import *
+    from .ops.fused_norm_rope_attn_rope_cast import *
     from .ops.msa_attention import *
     from .ops.pos_encoding import *
     from .ops.cache import *
+    from .ops.kpool_compress import *
     from .ops.rmsnorm import *
     from .ops.communication import *
     from .ops.rope import *
@@ -166,6 +178,7 @@ else:
     from .ops.gradlib import *
     from .ops.trans_ragged_layout import *
     from .ops.sample import *
+    from .ops.markov_argmax_chain import *
     from .ops.fused_qk_norm_mrope_cache_quant import *
     from .ops.fused_qknorm_idxrqknorm import (  # noqa: F401
         FUSED_QKNORM_IDXRQKNORM_SUPPORTS_FP8_INDEX_Q,
@@ -173,6 +186,7 @@ else:
         fused_qknorm_idxrqknorm,
     )
     from .ops.fused_qk_norm_rope_cache_quant import *
+    from .ops.fused_indexed_gated_residual import *
     from .ops.fused_qk_rmsnorm_group_quant import *
     from .ops.inverse_rope_group_quant import *
     from .ops.groupnorm import *
@@ -212,3 +226,17 @@ try:
 except (ImportError, AttributeError):
     # Iris or triton not available, skip import
     IRIS_COMM_AVAILABLE = False
+
+
+def __getattr__(name: str):
+    """Lazy public exports that must not run at ``import aiter`` time.
+
+    ``sp_qkv_fused`` is the neutral SP4 QKV contract.  Resolving it here keeps
+    ``import aiter`` from eagerly importing the ops package path; the op itself
+    imports only the routing interface.
+    """
+    if name == "sp_qkv_fused":
+        from aiter.ops.gemm_fusion.sp_qkv.op import sp_qkv_fused
+
+        return sp_qkv_fused
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

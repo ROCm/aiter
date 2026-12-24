@@ -16,6 +16,7 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.types import get_fp8_dtypes
 
 
 @triton.jit
@@ -701,7 +702,7 @@ def _attn_fwd(
     else:
         q_pe = None
     q = tl.load(q_ptrs, mask=q_mask, other=0.0, cache_modifier=q_cache_mod)
-    if IS_FP8:
+    if IS_FP8 and descale_q_ptr is not None:
         descale_q = tl.load(descale_q_ptr + off_z * stride_descale_q_z + off_q_head)
         descale_k = tl.load(descale_k_ptr + off_z * stride_descale_k_z + off_k_head)
         descale_v = tl.load(descale_v_ptr + off_z * stride_descale_v_z + off_k_head)
@@ -959,6 +960,12 @@ def _get_config(
         return fwd_cfg["pe"]
     elif enable_dropout or dtype == torch.float32:
         return fwd_cfg["dropout_or_fp32"]
+    elif (
+        head_dim_v == 256 and dtype in get_fp8_dtypes() and "fp8_large_head" in fwd_cfg
+    ):
+        # matrix_instr_nonkdim=16 + num_warps=8 carry the gain; "default" spills VGPRs.
+        # Above d256 the head dim pads to 512, where num_stages=2 exceeds LDS.
+        return fwd_cfg["fp8_large_head"]
     elif head_dim_v is not None and 16 < head_dim_v <= 64 and "small_head" in fwd_cfg:
         # Mid-small V head dims (16 < d <= 64) hit a num_stages=1 software-pipelining
         # pathology on this backend (e.g. ~3x slower at d64). Using num_stages=3

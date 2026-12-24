@@ -12,7 +12,9 @@
 3. Start tuning:
 Run the following cmd to start tuning, please wait a few minutes as it will build gemm_a8w8_blockscale_tune via jit:
 `python3 csrc/ck_gemm_a8w8_blockscale/gemm_a8w8_blockscale_tune.py -i aiter/configs/a8w8_blockscale_untuned_gemm.csv -o aiter/configs/a8w8_blockscale_tuned_gemm.csv --libtype both`
-libtype can be `ck`, `cktile` or `both`. We recommend to tune together by setting `--libtype both` to get both ck legacy and tile implementations, then choose the best one, this will take more time but help to get better performance. You can find the results of the tuning in `aiter/configs/a8w8_blockscale_tuned_gemm.csv`, like this:
+`--libtype` accepts `ck`, `cktile`, `asm`, `opus`, `flydsl`, `all` (default), or `both`.
+`both` compares CK/CKTile only; `all` compares every supported backend, including FlyDSL.
+You can find the results in [a8w8_blockscale_tuned_gemm.csv](../../aiter/configs/a8w8_blockscale_tuned_gemm.csv), like this:
     |**gfx**  |**cu_num**|**M**|**N**|**K**|**kernelId**|**splitK**|**us**|**kernelName**|**tflops**|**bw**|**errRatio**|
     |---------|----------|-----|-----|-----|------------|----------|------|--------------|----------|------|------------|
     |gfx942   |80        |128  |1536 |7168 |23          |0         |32.99 |xxxxxxxx      |125.4     |89.5  |0.01        |
@@ -25,6 +27,36 @@ Test the performance, modify the test instance in `op_tests/test_gemm_a8w8_block
 If you have built gemm_a8w8 kernels before tuning new GEMM shapes, please add `AITER_REBUILD=1` before your test cmd, such as `AITER_REBUILD=1 python3 op_tests/test_gemm_a8w8_blockscale.py`. It will rebuild kernels from `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE`, the default one will be results merged from `aiter/configs/a8w8_blockscale_tuned_gemm.csv` and tuned fmoe csv under `aiter/configs/model_configs/xx_a8w8_blockscale_tuned_gemm_xx.csv`, the merged result is store in `/tmp/aiter_configs/a8w8_blockscale_tuned_gemm.csv`.
 
 ## More Options
+
+### FlyDSL blockscale (gfx950, gfx942)
+
+Use `--libtype flydsl` for FlyDSL only, or `--libtype all` to compare it with
+the other backends. Inputs are FP8 (E4M3FN on gfx950, E4M3FNUZ on gfx942) with
+FP32 scales; output is BF16. Each candidate runs only on its own arch
+(`kernel_fits_shape` in
+[flydsl_gemm_a8w8_blockscale_common.py](../../aiter/ops/flydsl/gemm_tune/flydsl_gemm_a8w8_blockscale_common.py)
+has the exact limits):
+
+| kernelId | kernelName | gfx | B | Shapes | Output |
+|---|---|---|---|---|---|
+| 0 | `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps0` | gfx950 | plain | K % 256 == 0, N % 8 == 0 | BF16, FP16 |
+| 1 | `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps1` | gfx950 | preshuffled | K % 256 == 0, N % 16 == 0 | BF16, FP16 |
+| 2 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps0` | gfx942 | plain | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 3 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps1` | gfx942 | preshuffled | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+
+IDs 2/3 are the gfx942 2x4-LDS pf1 kernel: a 256x256 tile on eight waves
+with A and B staged through 64 KiB of LDS. Like IDs 0/1, it rounds BF16 and
+FP16 output to nearest even, and its `B16` names serve FP16 calls too.
+
+- Plain B: row-major `x_scale[M, K/128]`; the adapter transposes it to
+  `[K/128, M]` inside the timed call.
+- `--preshuffle`: `x_scale` is stored as `[K/128, M]`
+  (`x_scale.T.contiguous().view_as(x_scale)`), prepared before timing.
+  Pass `-o aiter/configs/a8w8_blockscale_bpreshuffle_tuned_gemm.csv`, and keep
+  `--preshuffle` when replaying with `--run_config`.
+
+Public API defaults are unchanged; FlyDSL runs only where a tuned CSV row
+selects it.
 
 ### Output Configuration
 

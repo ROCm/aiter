@@ -20,14 +20,24 @@ import argparse
 import csv
 import glob
 import io
+import itertools
 import os
 import sys
 import time
 from contextlib import nullcontext
 
-from aiter.aot.flydsl.common import collect_aot_jobs, compile_only_env, override_env
+from aiter.aot.flydsl.common import (
+    aot_target_archs,
+    collect_aot_jobs,
+    compile_only_env,
+    override_env,
+    resolve_target_arch,
+)
 from aiter.jit.core import AITER_CONFIGS, AITER_ROOT_DIR
+from aiter.jit.utils.build_targets import target_num_xcds
+from aiter.ops.flydsl.kernels.mxfp4_gemm2 import DEFAULT_NUM_CU
 
+AOT_ARCH = "gfx950"
 _MODEL_CONFIG_DIR = f"{AITER_ROOT_DIR}/aiter/configs/model_configs"
 DEFAULT_CSVS = sorted(
     set(
@@ -66,6 +76,7 @@ def _job_key(job: dict) -> tuple:
             job.get("g2_spart"),
             job.get("g2_bf16_lds"),
             bool(job.get("use_valid_token_count", False) and job["epilog"] == "atomic"),
+            bool(job.get("g2_scatter_lds_pairs", False)),
         )
     if job["stage"] == 1:
         return (
@@ -92,6 +103,9 @@ def _job_key(job: dict) -> tuple:
             job["native_scale_layout"],
             job["num_waves"],
             job["k_wave"],
+            target_num_xcds(AOT_ARCH, job["cu_num"]),
+            job.get("unsorted", False),
+            job["bf16_act_quant"],
         )
     return (
         2,
@@ -103,6 +117,8 @@ def _job_key(job: dict) -> tuple:
         job["D_INTER"],
         job["D_INTER_REAL"],
         job["xcd_swizzle"],
+        target_num_xcds(AOT_ARCH, job["cu_num"]),
+        job["cu_num"] or DEFAULT_NUM_CU,
     )
 
 
@@ -114,13 +130,11 @@ def parse_csv(
     ``swiglu_limit`` defaults to AITER_MXFP4_TUNE_SWIGLU_LIMIT, else the
     activation default.
     """
-    from aiter.fused_moe import (
-        _flydsl_stage2_fp8_enabled,
-        _mxfp4_intermediate_enabled,
-    )
     from aiter.ops.flydsl.moe_common import (
         DEFAULT_SITUV2_BETA,
         DEFAULT_SITUV2_LINEAR_BETA,
+        _flydsl_stage2_fp8_enabled,
+        _mxfp4_intermediate_enabled,
         resolve_swiglu_limit,
     )
     from aiter.ops.flydsl.mxfp4_gemm2_kernels import _epilog_of
@@ -170,6 +184,17 @@ def parse_csv(
                 v2_d_inter = inter_dim
             else:
                 v2_d_inter = d_inter
+            bias_supported = (
+                row.get("q_type", "").strip().split(".")[-1] == "per_1x32"
+                and row.get("dtype", "") in ("torch.bfloat16", "torch.float16")
+                and "float4_e2m1fn_x2" in row.get("q_dtype_w", "")
+            )
+            # Tuner precompiles measure without bias and skip both stages' bias
+            # variants; shipped CSV rows build every runtime bias choice.
+            include_bias_variants = row.get("_include_bias_variants", "1") != "0"
+            enable_bias_options = (
+                [False, True] if bias_supported and include_bias_variants else [False]
+            )
 
             if _is_mxfp4_kname(kn1):
                 p1 = _parse_mxfp4_g1_kname(kn1)
@@ -187,11 +212,21 @@ def parse_csv(
                 for situ_beta, situ_linear_beta in situ_params:
                     # gate_mode selects the layout at runtime; CSV kernel names
                     # represent both layouts, with separate compiled cache keys.
-                    for interleave in (False, True):
+                    # Like ordinary MOE1, one CSV name covers both runtime
+                    # bias choices. Shared-expert calls have no bias variant.
+                    g1_bias_options = (
+                        [False]
+                        if int(row.get("shared_expert_id", "-1") or "-1") >= 0
+                        else enable_bias_options
+                    )
+                    for interleave, enable_bias in itertools.product(
+                        (False, True), g1_bias_options
+                    ):
                         _add(
                             {
                                 "stage": 1,
                                 "kernel_name": kn1,
+                                "cu_num": int(row.get("cu_num", "0") or "0"),
                                 "BM": p1["BM"],
                                 "BN": p1["BN"],
                                 "BK": p1["BK"],
@@ -221,13 +256,15 @@ def parse_csv(
                                         7.0 if p1["act"] == "swiglu" else float("inf")
                                     )
                                 ),
-                                "enable_bias": p1["enable_bias"],
+                                "enable_bias": enable_bias,
                                 "interleave": interleave,
                                 "native_scale_layout": native_scale_layout_for(
-                                    p1["BM"], p1["out_dtype"]
+                                    p1["BM"], p1["out_dtype"], kn2
                                 ),
                                 "num_waves": p1.get("num_waves", 4),
                                 "k_wave": p1.get("k_wave", 1),
+                                "bf16_act_quant": p1["bf16_act_quant"],
+                                "unsorted": p1["unsorted"],
                             }
                         )
 
@@ -235,31 +272,35 @@ def parse_csv(
                 bm = v2_g2["tile_m"]
                 out_dtype = (
                     "fp8"
-                    if v2_g2["epilog"] == "reduce" and stage2_fp8_route_out
+                    if v2_g2["epilog"] == "reduce"
+                    and (stage2_fp8_route_out or v2_g2["out_dtype"] == "fp8")
                     else "bf16"
-                )
-                bias_supported = (
-                    row.get("q_type", "").strip().split(".")[-1] == "per_1x32"
-                    and row.get("dtype", "") in ("torch.bfloat16", "torch.float16")
-                    and "float4_e2m1fn_x2" in row.get("q_dtype_w", "")
-                )
-                include_bias_variants = row.get("_include_bias_variants", "1") != "0"
-                enable_bias_options = (
-                    [False, True]
-                    if bias_supported and include_bias_variants
-                    else [False]
                 )
                 count_options = (
                     (False, True) if v2_g2["epilog"] == "atomic" else (False,)
                 )
                 for enable_bias in enable_bias_options:
                     effective_out_dtype = out_dtype
+                    # AITER_MXFP4_INTERMEDIATE matches _flydsl_v2_stage2_wrapper:
+                    # scatter quantizes BM128/BN128/BN256 without bias, and reduce
+                    # writes MXFP4 route rows when the hidden size is 32-aligned.
+                    # Stage2 FP8 keeps the reduce kernel; an unaligned hidden size
+                    # and doweight_stage1 stay on BF16, which is what runtime launches.
+                    route_weight_after_gemm = str(
+                        row.get("doweight_stage1", "0")
+                    ).strip() in ("", "0")
                     if (
                         v2_g2["epilog"] == "scatter"
                         and bm == 128
                         and v2_g2["tile_n"] in (128, 256)
                         and not enable_bias
                         and mxfp4_intermediate
+                    ) or (
+                        v2_g2["epilog"] == "reduce"
+                        and out_dtype != "fp8"
+                        and mxfp4_intermediate
+                        and route_weight_after_gemm
+                        and model_dim % 32 == 0
                     ):
                         effective_out_dtype = "fp4"
                     for use_valid_token_count in count_options:
@@ -288,6 +329,10 @@ def parse_csv(
                                 "use_valid_token_count": use_valid_token_count,
                                 "g2_spart": v2_g2["spart"],
                                 "g2_bf16_lds": v2_g2["bf16_lds"],
+                                # Runtime uses the stock epilogue for bias or fp4 out.
+                                "g2_scatter_lds_pairs": v2_g2["scatter_lds_pairs"]
+                                and effective_out_dtype == "bf16"
+                                and not enable_bias,
                             }
                         )
             elif _is_mxfp4_kname(kn2):
@@ -318,6 +363,7 @@ def parse_csv(
                             "D_INTER_REAL": d_inter_real,
                             "topk": topk,  # unused by the kernel; for the entry signature
                             "xcd_swizzle": p2["xcd_swizzle"],
+                            "cu_num": int(row.get("cu_num", "0") or "0"),
                         }
                     )
 
@@ -364,6 +410,7 @@ def _compile_stage1(job):
         inter_sorted_quant=d,
         inter_sorted_shuffled_scale=d,
         hidden_states=d,
+        hidden_row_stride_bytes=job["D_HIDDEN"] * 2,
         n_tokens=job["n_tokens"],
         BM=job["BM"],
         BN=job["BN"],
@@ -387,6 +434,14 @@ def _compile_stage1(job):
         native_scale_layout=job["native_scale_layout"],
         num_waves=job["num_waves"],
         k_wave=job["k_wave"],
+        bf16_act_quant=job["bf16_act_quant"],
+        num_xcds=target_num_xcds(AOT_ARCH, job["cu_num"]),
+        # A tensor here selects the unsorted-routes GEMM1, which alone reads
+        # the three after it.
+        topk_weights=d if job.get("unsorted") else None,
+        sorted_token_ids=d,
+        sorted_weights=d,
+        moe_buf=d,
         stream=0,
     )
 
@@ -421,6 +476,8 @@ def _compile_stage2(job):
         cshuffle=epilog == "nonatomic_cshuffle",
         D_INTER_REAL=job["D_INTER_REAL"],
         xcd_swizzle=job["xcd_swizzle"],
+        num_xcds=target_num_xcds(AOT_ARCH, job["cu_num"]),
+        num_cu=job["cu_num"] or DEFAULT_NUM_CU,
         stream=0,
     )
 
@@ -436,6 +493,7 @@ def _compile_v2_stage2(job):
     if job["persist"]:
         max_sorted = max(max_sorted, job["cu_num"] * job["BM"])
     is_fp8_route_out = job["epilog"] == "reduce" and job["out_dtype"] == "fp8"
+    is_fp4_route_out = job["epilog"] == "reduce" and job["out_dtype"] == "fp4"
     out = torch.empty((job["BM"], job["N_OUT"]), dtype=torch.bfloat16, device="cpu")
     target_scale = None
     if job["epilog"] == "scatter":
@@ -458,6 +516,17 @@ def _compile_v2_stage2(job):
                 (
                     job["BM"] * job["topk"],
                     fp8out_row_bytes(job["N_OUT"]),
+                ),
+                dtype=torch.uint8,
+                device="cpu",
+            )
+        elif is_fp4_route_out:
+            from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp4out_row_bytes
+
+            target = torch.empty(
+                (
+                    job["BM"] * job["topk"],
+                    fp4out_row_bytes(job["N_OUT"]),
                 ),
                 dtype=torch.uint8,
                 device="cpu",
@@ -501,6 +570,7 @@ def _compile_v2_stage2(job):
         out_scale=target_scale,
         g2_spart=job.get("g2_spart"),
         g2_bf16_lds=job.get("g2_bf16_lds"),
+        g2_scatter_lds_pairs=job.get("g2_scatter_lds_pairs", False),
         bias=bias if job.get("enable_bias", False) else None,
         use_valid_token_count=bool(
             job.get("use_valid_token_count", False) and job["epilog"] == "atomic"
@@ -520,7 +590,8 @@ def _compile_v2_stage2(job):
             topk_ids=None,
             stream=0,
             is_fp8=is_fp8_route_out,
-            topk_weights=d if is_fp8_route_out else None,
+            topk_weights=d if (is_fp8_route_out or is_fp4_route_out) else None,
+            is_fp4=is_fp4_route_out,
         )
 
 
@@ -538,7 +609,7 @@ def compile_one_config(**job):
         # mxfp4 a4w4 kernels are gfx950-only. In the GPU-free AOT build,
         # get_rocm_arch() detects gfx942 and the gfx950 intrinsics fail to
         # select (LLVM aborts), so pin FLYDSL_GPU_ARCH=gfx950.
-        with compile_only_env(), override_env("FLYDSL_GPU_ARCH", "gfx950"):
+        with compile_only_env(), override_env("FLYDSL_GPU_ARCH", AOT_ARCH):
             if stage == 1:
                 _compile_stage1(job)
             elif job.get("v2_stage2"):
@@ -586,6 +657,16 @@ def main():
         "Use the same limit and stage2 environment as tuning and production.",
     )
     args = parser.parse_args()
+
+    # mxfp4/layout-v2 FlyDSL MoE is gfx950-only (FLYDSL_GPU_ARCH is pinned to
+    # gfx950). Skip when GPU_ARCHS omits that family, e.g. a gfx1250-strict wheel.
+    targets = aot_target_archs()
+    if targets and resolve_target_arch(AOT_ARCH, targets) is None:
+        print(
+            "[aiter] FlyDSL mxfp4 MoE AOT: skipped, GPU_ARCHS omits gfx950",
+            flush=True,
+        )
+        return
 
     csv_paths = [os.path.abspath(p) for p in args.csv]
     for csv_path in csv_paths:

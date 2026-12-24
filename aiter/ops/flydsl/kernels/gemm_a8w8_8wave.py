@@ -287,20 +287,31 @@ class Mfma16x16x128:
         return self._do_mma(a[i], b[j], c[self.idx(i, j)])
 
 
-def _xcd_swizzle_any(num_pid_m, num_pid_n, wgm):
-    """XCD-aware tile remap that works for any workgroup count. This function is used to swizzle the tile indices to improve the L2 reuse."""
-    NUM_XCDS = 8
+def _xcd_contiguous_index(wgid, num_wg, num_xcds):
+    """Map round-robin physical XCD dispatch to contiguous logical ranges."""
+    xcd = wgid % num_xcds
+    intra_xcd = wgid // num_xcds
+    base = num_wg // num_xcds
+    extra = num_wg % num_xcds
+    prefix_extra = min(xcd, extra) if isinstance(wgid, int) else fx.min(xcd, extra)
+    return xcd * base + prefix_extra + intra_xcd
 
-    wgid = fx.block_idx.x
+
+def _xcd_swizzle_any(num_pid_m, num_pid_n, wgm, wgid=None, num_xcds=8):
+    """XCD-aware tile remap that works for any workgroup count.
+
+    ``wgid`` defaults to the workgroup index; a persistent kernel passes its
+    tile index, which must lie on XCD ``wgid % num_xcds``.
+    """
+    assert num_xcds > 0
+
+    if wgid is None:
+        wgid = fx.block_idx.x
     num_wg = num_pid_m * num_pid_n
 
-    # Hardware dispatches workgroup i to XCD (i % NUM_XCDS). Invert that so
+    # Hardware dispatches workgroup i to XCD (i % num_xcds). Invert that so
     # logically adjacent tiles share an XCD, and thus its L2.
-    xcd = wgid % NUM_XCDS
-    intra_xcd = wgid // NUM_XCDS
-    base = num_wg // NUM_XCDS
-    extra = num_wg % NUM_XCDS
-    wgid_remap = xcd * base + fx.min(xcd, extra) + intra_xcd
+    wgid_remap = _xcd_contiguous_index(wgid, num_wg, num_xcds)
 
     # Group-of-WGM row swizzle for L2 reuse within one XCD.
     num_wgid_in_group = wgm * num_pid_n
@@ -319,6 +330,7 @@ def compile_fp8_gemm_8w(
     b_preshuffled: bool = False,
     waves_per_eu: int = 2,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
 ):
     BLOCK_K = 128
 
@@ -350,6 +362,8 @@ def compile_fp8_gemm_8w(
         f"flydsl_{_layout_tag}_8w_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_F8_F8_B16_"
         f"{waves_per_eu}x{xcd_swizzle}_k{K}"
     )
+    if xcd_swizzle > 0 and num_xcds != 8:
+        _kname += f"_nxcd{num_xcds}"
 
     @fx.struct
     class SharedStorage:
@@ -392,7 +406,7 @@ def compile_fp8_gemm_8w(
         wave_n = wave_id % 4
         if const_expr(xcd_swizzle > 0):
             block_m, block_n = _xcd_swizzle_any(
-                ceildiv(c_m, BLOCK_M), n_blocks, wgm=xcd_swizzle
+                ceildiv(c_m, BLOCK_M), n_blocks, wgm=xcd_swizzle, num_xcds=num_xcds
             )
         else:
             block_m, block_n = split_row_major_2d(fx.block_idx.x, n_blocks)

@@ -69,6 +69,7 @@ def _generate_a8w4_gui_data(
     block_m: int,
     seed: int = 0,
     dtype=torch.bfloat16,
+    distinct_experts: bool = False,
 ):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
@@ -84,6 +85,10 @@ def _generate_a8w4_gui_data(
         w2[:, :, -inter_pad:] = 0
 
     score = torch.randn(token, E, dtype=dtype, device="cuda")
+    if distinct_experts:
+        # Token i -> experts topk*i .. topk*i+topk-1, one routed row per expert.
+        slots = torch.arange(token * topk, device="cuda")
+        score[slots // topk, slots] += 100
     topk_weights, topk_ids = fused_topk(inp, score, topk, True)
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids, topk_weights, E, model_dim, dtype, block_m
@@ -238,26 +243,103 @@ def test_flydsl_stage2_a8w4_gui(inter_dim, seed):
     _check_close(data["ref_stage2"], out, f"stage2_a8w4_gui_i{inter_dim}")
 
 
-@pytest.mark.parametrize("block_m", [16, 32, 64, 128])
-@pytest.mark.parametrize(
-    ("inter_dim", "tile_k"),
-    [
-        pytest.param(384, 128, id="bk128"),
-        pytest.param(512, 256, id="bk256"),
-    ],
-)
-@_SKIP_GFX950_FLYDSL
-def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+def test_flydsl_stage2_fp8_route_out_kernel_names(monkeypatch):
+    import functools
 
+    from aiter.fused_moe import (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_fp8_route_out,
+        _stage2_uses_fp8_route_output,
+    )
+    from aiter.ops.flydsl.moe_kernels import (
+        get_flydsl_kernel_params,
+        get_flydsl_stage2_v2_kernels,
+    )
+    from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    v1 = "flydsl_moe2_afp8_wfp4_bf16_t32x128x256_reduce"
+    p = get_flydsl_kernel_params(f"{v1}_fp8_sbm64")
+    assert (p["out_dtype"], p["route_out_dtype"], p["sort_block_m"]) == (
+        "bf16",
+        "fp8",
+        64,
+    )
+    s1 = get_flydsl_kernel_params("flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_fp8")
+    assert s1["out_dtype"] == "fp8" and "route_out_dtype" not in s1
+
+    def stage2(name):
+        return functools.partial(_flydsl_stage2_wrapper, kernelName=name)
+
+    assert _stage2_uses_fp8_route_output(stage2(f"{v1}_fp8"))
+    assert not _stage2_uses_fp8_route_output(stage2(f"{v1}_fp8"), return_per_slot=True)
+    assert not _stage2_uses_fp8_route_output(stage2(v1))
+    assert _stage2_uses_fp8_route_output(stage2(v1), stage2_fp8=True)
+
+    v2 = get_flydsl_stage2_v2_kernels(
+        "fp8", "fp4", "fp8", 64, model_dim=5120, inter_dim=640
+    )
+    assert v2 and {kp["epilog"] for kp in v2.values()} == {"reduce"}
+    fp8_name = next(iter(v2))
+    bf16_name = fp8_name.replace("_wfp4_fp8_", "_wfp4_bf16_")
+    atomic_name = bf16_name.replace("_reduce", "_atomic")
+    assert _flydsl_v2_stage2_fp8_route_out(parse_flydsl_v2_gemm2_kernel(fp8_name))
+    assert not _flydsl_v2_stage2_fp8_route_out(parse_flydsl_v2_gemm2_kernel(bf16_name))
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    assert _flydsl_v2_stage2_fp8_route_out(parse_flydsl_v2_gemm2_kernel(bf16_name))
+    assert not _flydsl_v2_stage2_fp8_route_out(
+        parse_flydsl_v2_gemm2_kernel(atomic_name)
+    )
+
+
+@pytest.mark.parametrize("tile_n", [128, 256])
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_stage2_fp8_route_out_name(tile_n, monkeypatch):
+    from aiter.fused_moe import _flydsl_stage2_wrapper
+
+    token, model_dim, inter_dim, E, topk, block_m = 64, 512, 256, 8, 2, 32
+    data = _generate_a8w4_gui_data(token, model_dim, inter_dim, E, topk, block_m)
+    base = f"flydsl_moe2_afp8_wfp4_bf16_t{block_m}x{tile_n}x256_reduce"
+
+    def run(name):
+        return _flydsl_stage2_wrapper(
+            data["a2_q"],
+            None,
+            data["w2_shuf"],
+            data["sorted_ids"],
+            data["sorted_expert_ids"],
+            data["num_valid_ids"],
+            None,
+            topk,
+            kernelName=name,
+            w2_scale=data["w2_scale_shuf"],
+            a2_scale=data["a2_scale_sort"],
+            sorted_weights=data["sorted_weights"],
+            block_m=block_m,
+            inter_dim_pad=data["inter_pad"],
+        )
+
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    out_bf16 = run(base)
+    out_named = run(f"{base}_fp8")
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    out_env = run(base)
+    torch.cuda.synchronize()
+    assert torch.equal(out_named, out_env)
+    assert not torch.equal(out_named, out_bf16)
+    _check_close(data["ref_stage2"], out_named, f"stage2_fp8_route_out_name_n{tile_n}")
+
+
+def _generate_v2_stage2_data(block_m, model_dim, inter_dim, topk_weights=None):
     torch.manual_seed(123)
     torch.cuda.manual_seed(123)
-    token, model_dim, E, topk = block_m, 128, 1, 1
+    token, E, topk = block_m, 1, 1
     a2 = torch.randn((token, topk, inter_dim), dtype=torch.bfloat16, device="cuda") / 4
     w1 = torch.zeros((E, inter_dim * 2, model_dim), dtype=torch.bfloat16, device="cuda")
     w2 = torch.randn((E, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda") / 4
     topk_ids = torch.zeros((token, topk), dtype=torch.int32, device="cuda")
-    topk_weights = torch.ones((token, topk), dtype=torch.float32, device="cuda")
+    if topk_weights is None:
+        topk_weights = torch.ones((token, topk), dtype=torch.float32, device="cuda")
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids, topk_weights, E, model_dim, torch.bfloat16, block_m
     )
@@ -288,33 +370,108 @@ def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
     )
 
     a2_sorted = a2_q.reshape(token * topk, inter_dim)
-    a2_scale_sorted = mxfp4_moe_sort_fwd(
-        a2_scale,
-        sorted_ids=sorted_ids,
-        num_valid_ids=num_valid_ids,
-        token_num=token,
-        cols=inter_dim,
-    )
-    w2_shuffled = shuffle_weight_a16w4(w2_q, 16, False)
-    w2_scale_shuffled = shuffle_scale_a16w4(w2_scale, E, False)
-    out = torch.zeros((token, model_dim), dtype=torch.bfloat16, device="cuda")
+    return {
+        "ref": ref,
+        "token": token,
+        "E": E,
+        "topk": topk,
+        "topk_weights": topk_weights,
+        "a2_sorted": a2_sorted,
+        "a2_scale_sorted": mxfp4_moe_sort_fwd(
+            a2_scale,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=token,
+            cols=inter_dim,
+        ),
+        "w2_shuffled": shuffle_weight_a16w4(w2_q, 16, False),
+        "w2_scale_shuffled": shuffle_scale_a16w4(w2_scale, E, False),
+        "sorted_ids": sorted_ids,
+        "sorted_weights": sorted_weights,
+        "sorted_expert_ids": sorted_expert_ids,
+        "num_valid_ids": num_valid_ids,
+    }
+
+
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_v2_stage2_fp8_route_out_name(monkeypatch):
+    from aiter.fused_moe import _flydsl_v2_stage2_wrapper
+
+    block_m, model_dim, inter_dim = 32, 256, 512
+    topk_weights = torch.rand((block_m, 1), dtype=torch.float32, device="cuda") + 0.5
+    d = _generate_v2_stage2_data(block_m, model_dim, inter_dim, topk_weights)
+
+    def run(out_dtype, sorted_weights=d["sorted_weights"]):
+        out = torch.empty((d["token"], model_dim), dtype=torch.bfloat16, device="cuda")
+        return _flydsl_v2_stage2_wrapper(
+            d["a2_sorted"],
+            None,
+            d["w2_shuffled"],
+            d["sorted_ids"],
+            d["sorted_expert_ids"],
+            d["num_valid_ids"],
+            out,
+            d["topk"],
+            kernelName=(
+                f"flydsl_moe2_layout_afp8_wfp4_{out_dtype}_"
+                f"t{block_m}x128x256_reduce_sbm{block_m}"
+            ),
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            num_experts=d["E"],
+            w2_scale=d["w2_scale_shuffled"],
+            a2_scale=d["a2_scale_sorted"],
+            sorted_weights=sorted_weights,
+            block_m=block_m,
+            topk_weights=d["topk_weights"],
+        )
+
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    # doweight_stage1 rows reach stage 2 without sorted_weights.
+    with pytest.raises(ValueError, match="requires sorted_weights and topk_weights"):
+        run("fp8", sorted_weights=None)
+    out_bf16 = run("bf16")
+    out_named = run("fp8")
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    out_env = run("bf16")
+    torch.cuda.synchronize()
+    assert torch.equal(out_named, out_env)
+    assert not torch.equal(out_named, out_bf16)
+    _check_close(d["ref"].float(), out_named.float(), "v2_stage2_fp8_route_out_name")
+
+
+@pytest.mark.parametrize("block_m", [16, 32, 64, 128])
+@pytest.mark.parametrize(
+    ("inter_dim", "tile_k"),
+    [
+        pytest.param(384, 128, id="bk128"),
+        pytest.param(512, 256, id="bk256"),
+    ],
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
+    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+
+    model_dim = 128
+    d = _generate_v2_stage2_data(block_m, model_dim, inter_dim)
+    out = torch.zeros((d["token"], model_dim), dtype=torch.bfloat16, device="cuda")
 
     mxfp4_moe_gemm2(
-        inter_sorted_quant=a2_sorted,
-        inter_sorted_shuffled_scale=a2_scale_sorted,
-        w2_u8=w2_shuffled,
-        w2_scale_u8=w2_scale_shuffled,
-        sorted_expert_ids=sorted_expert_ids,
-        cumsum_tensor=num_valid_ids,
-        sorted_token_ids=sorted_ids,
-        sorted_weights=sorted_weights,
+        inter_sorted_quant=d["a2_sorted"],
+        inter_sorted_shuffled_scale=d["a2_scale_sorted"],
+        w2_u8=d["w2_shuffled"],
+        w2_scale_u8=d["w2_scale_shuffled"],
+        sorted_expert_ids=d["sorted_expert_ids"],
+        cumsum_tensor=d["num_valid_ids"],
+        sorted_token_ids=d["sorted_ids"],
+        sorted_weights=d["sorted_weights"],
         out=out,
-        M_logical=token,
-        max_sorted=a2_sorted.shape[0],
-        NE=E,
+        M_logical=d["token"],
+        max_sorted=d["a2_sorted"].shape[0],
+        NE=d["E"],
         D_HIDDEN=model_dim,
         D_INTER=inter_dim,
-        topk=topk,
+        topk=d["topk"],
         BM=block_m,
         BN=128,
         BK=tile_k,
@@ -326,10 +483,206 @@ def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
     )
     torch.cuda.synchronize()
     _check_close(
-        ref.float(),
+        d["ref"].float(),
         out.float(),
         f"v2_stage2_a8w4_bm{block_m}_bk{tile_k}",
     )
+
+
+def _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed):
+    """MXFP4 stage-2 inputs in the sorted BM=128 layout of the v2 scatter GEMM2."""
+    from aiter.ops.shuffle import shuffle_scale
+
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    scores = torch.randn((token, E), dtype=torch.float32, device="cuda")
+    topk_ids = scores.topk(topk, dim=1).indices.to(torch.int32)
+    topk_weights = torch.softmax(
+        torch.randn((token, topk), dtype=torch.float32, device="cuda"), dim=1
+    )
+    sti, sw, sei, nvi, _, _, rev = moe_sorting(
+        topk_ids,
+        topk_weights,
+        E,
+        model_dim,
+        torch.bfloat16,
+        block_size=128,
+        accumulate=False,
+        output_aux="opus",
+    )
+    a2 = torch.randn((token * topk, inter_dim), dtype=torch.bfloat16, device="cuda")
+    a2_q, a2_s = per_1x32_f4_quant(a2, quant_dtype=dtypes.fp4x2)
+    a2_q = a2_q.view(torch.uint8).view(token * topk, inter_dim // 2)
+    max_sorted = sti.shape[0]
+    pos = torch.arange(max_sorted, device="cuda")
+    tok = (sti & 0xFFFFFF).long()
+    row = (tok * topk + (sti >> 24).long()).clamp(max=token * topk - 1)
+    valid = (pos < nvi[0]) & (tok < token)
+    inter_q = torch.zeros(
+        (max_sorted, inter_dim // 2), dtype=torch.uint8, device="cuda"
+    )
+    inter_q[valid] = a2_q[row[valid]]
+    inter_s = mxfp4_moe_sort_fwd(
+        a2_s.view(token * topk, inter_dim // 32),
+        sorted_ids=sti,
+        num_valid_ids=nvi,
+        token_num=token,
+        cols=inter_dim,
+    )
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda")
+    w2_q, w2_scale = per_1x32_f4_quant(w2, quant_dtype=dtypes.fp4x2)
+    w2_q = w2_q.view(E, model_dim, inter_dim // 2)
+    w2_sh = shuffle_weight(w2_q, (16, 16), is_guinterleave=False, gate_up=False)
+    w2_ssh = shuffle_scale(w2_scale, E, is_guinterleave=False, gate_up=False)
+    # fp32 reference on the dequantized operands
+    a_f = (
+        fp4_utils.mxfp4_to_f32(a2_q).view(token * topk, inter_dim // 32, 32)
+        * fp4_utils.e8m0_to_f32(a2_s.view(torch.uint8)).view(
+            token * topk, inter_dim // 32, 1
+        )
+    ).view(token, topk, inter_dim)
+    w_f = (
+        fp4_utils.mxfp4_to_f32(w2_q.view(torch.uint8)).view(
+            E, model_dim, inter_dim // 32, 32
+        )
+        * fp4_utils.e8m0_to_f32(w2_scale.view(torch.uint8)).view(
+            E, model_dim, inter_dim // 32, 1
+        )
+    ).view(E, model_dim, inter_dim)
+    ref = torch.zeros((token, model_dim), dtype=torch.float32, device="cuda")
+    for e in range(E):
+        t, k = (topk_ids == e).nonzero(as_tuple=True)
+        if t.numel():
+            ref.index_add_(0, t, (a_f[t, k] @ w_f[e].T) * topk_weights[t, k][:, None])
+    return {
+        "sti": sti,
+        "sw": sw,
+        "sei": sei,
+        "nvi": nvi,
+        "rev": rev,
+        "inter_q": inter_q,
+        "inter_s": inter_s,
+        "w2_sh": w2_sh,
+        "w2_ssh": w2_ssh,
+        "topk_weights": topk_weights,
+        "ref": ref,
+    }
+
+
+@pytest.mark.parametrize("token", [1, 37, 300])
+@pytest.mark.parametrize(("model_dim", "inter_dim"), [(512, 256), (6144, 768)])
+@pytest.mark.parametrize(
+    ("tile_n", "tile_k"), [(256, 256), (128, 256), (256, 128), (128, 128)]
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_v2_stage2_scatter_ldspa(token, model_dim, inter_dim, tile_n, tile_k):
+    """The _ldspa scatter epilogue writes the same bf16 intermediate as the stock one.
+
+    The stage-2 output of the production wrapper is also the same, and it agrees
+    with an fp32 reference."""
+    from aiter.fused_moe import _mxfp4_a4w4_stage2_fw
+    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+
+    E, topk = 16, 4
+    d = _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed=7)
+    max_sorted = d["sti"].shape[0]
+    flats = {}
+    for ldspa in (False, True):
+        flat = torch.full(
+            (max_sorted, model_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        mxfp4_moe_gemm2(
+            inter_sorted_quant=d["inter_q"],
+            inter_sorted_shuffled_scale=d["inter_s"].view(torch.uint8),
+            w2_u8=d["w2_sh"].view(torch.uint8),
+            w2_scale_u8=d["w2_ssh"].view(torch.uint8),
+            sorted_expert_ids=d["sei"],
+            cumsum_tensor=d["nvi"],
+            sorted_token_ids=d["sti"],
+            sorted_weights=d["sw"],
+            out=flat,
+            M_logical=token,
+            max_sorted=max_sorted,
+            NE=E,
+            D_HIDDEN=model_dim,
+            D_INTER=inter_dim,
+            topk=topk,
+            BM=128,
+            BN=tile_n,
+            BK=tile_k,
+            a_dtype="fp4",
+            b_dtype="fp4",
+            epilog="scatter",
+            SBM=128,
+            g2_scatter_lds_pairs=ldspa,
+        )
+        flats[ldspa] = flat
+    torch.cuda.synchronize()
+    nv = int(d["nvi"][0])
+    # Compare bits. Sort-padding rows can hold NaN because the scale sort does not
+    # write their A scales.
+    assert torch.equal(
+        flats[False][:nv].view(torch.int16), flats[True][:nv].view(torch.int16)
+    ), "ldspa intermediate differs"
+    if model_dim != 6144:
+        return  # mxfp4_moe_scatter_reduce has instances for model shapes only
+
+    outs = {}
+    w1_carrier = torch.empty((E, 2 * inter_dim, 1), dtype=torch.uint8, device="cuda")
+    base = f"flydsl_moe2_layout_afp4_wfp4_bf16_t128x{tile_n}x{tile_k}_scatter_sbm128"
+    for name in (base, base + "_ldspa"):
+        out = torch.empty((token, model_dim), dtype=torch.bfloat16, device="cuda")
+        _mxfp4_a4w4_stage2_fw(
+            d["inter_q"],
+            w1_carrier,
+            d["w2_sh"],
+            d["sti"],
+            d["sei"],
+            d["nvi"],
+            out,
+            topk,
+            w2_scale=d["w2_ssh"],
+            a2_scale=d["inter_s"],
+            block_m=128,
+            sorted_weights=d["sw"],
+            topk_weights=d["topk_weights"],
+            kernelName2=name,
+            reverse_sorted=d["rev"],
+        )
+        outs[name] = out
+    torch.cuda.synchronize()
+    assert torch.equal(outs[base], outs[base + "_ldspa"])
+    _check_close(d["ref"], outs[base + "_ldspa"].float(), f"scatter_ldspa_t{token}")
+
+
+def test_ldspa_kernel_names_match_the_generator():
+    """_ldspa names parse only where get_flydsl_stage2_v2_kernels makes them."""
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_stage2_v2_kernels
+    from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+
+    made = []
+    for a_dtype, b_dtype in (("fp4", "fp4"), ("fp8", "fp4"), ("fp8", "fp8")):
+        for out_dtype in ("bf16", "fp4"):
+            for block_m in (16, 32, 64, 128):
+                made += get_flydsl_stage2_v2_kernels(
+                    a_dtype, b_dtype, out_dtype, block_m, 6144, 768
+                )
+    ldspa = [name for name in made if name.endswith("_ldspa")]
+    assert ldspa
+    for name in ldspa:
+        parsed = parse_flydsl_v2_gemm2_kernel(name)
+        assert parsed["scatter_lds_pairs"] and parsed["a_dtype"] == "fp4", name
+        assert (
+            parse_flydsl_v2_gemm2_kernel(name[: -len("_ldspa")])["scatter_lds_pairs"]
+            is False
+        )
+    for name in (
+        "flydsl_moe2_layout_afp8_wfp4_bf16_t128x256x256_scatter_sbm128_ldspa",
+        "flydsl_moe2_layout_afp4_wfp4_fp4_t128x256x256_scatter_sbm128_ldspa",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_atomic_sbm128_ldspa",
+    ):
+        with pytest.raises(ValueError, match="_ldspa needs"):
+            parse_flydsl_v2_gemm2_kernel(name)
 
 
 @_SKIP_GFX950_FLYDSL
