@@ -1733,7 +1733,7 @@ void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
            (reinterpret_cast<uintptr_t>(in) % 8 == 0) &&
            (reinterpret_cast<uintptr_t>(q) % 4 == 0))
         {
-            dim3 g4(static_cast<unsigned>((d + 255) / 256), static_cast<unsigned>(num_tokens));
+            dim3 g4(static_cast<unsigned>((d - 1) / 256 + 1), static_cast<unsigned>(num_tokens));
             dim3 b4(64);
             silu_and_mul_mxfp8_bf16r_vec4_kernel<<<g4, b4, 0, stream>>>(
                 reinterpret_cast<uint32_t*>(q),

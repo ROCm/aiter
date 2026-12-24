@@ -185,7 +185,7 @@ def _ref_silu_bf16r(c: torch.Tensor, limit: float, floor_1e30: bool):
     u = c[:, d:]
     if limit > 0.0:
         g = g.float().clamp(max=limit).to(torch.bfloat16)
-        u = u.float().clamp(min=-limit, max=limit).to(torch.bfloat16)
+        u = u.float().clamp(min=-limit, max=limit)
     gf = g.float()
     s = (gf / (1.0 + torch.exp(-gf))).to(torch.bfloat16)
     mid = (s.float() * u.float()).to(torch.bfloat16)
@@ -251,10 +251,21 @@ def test_silu_and_mul_mxfp8_optin_regressions():
     assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
     assert torch.equal(s.view(torch.uint8), rs)
 
-    # limit > 0 fallback.
+    # limit > 0 fallback (including fractional limit: up stays FP32 after clipping).
     c_lim = gen(16, 256, 77, 10.0)
     rq, rs = _ref_silu_bf16r(c_lim, 10.0, True)
     q, s = _run_mxfp8(c_lim, 10.0, True, True)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), rs)
+    c_frac = torch.cat(
+        [
+            torch.full((1, 32), 0.9375, dtype=torch.bfloat16, device="cuda"),
+            torch.full((1, 32), 16.0, dtype=torch.bfloat16, device="cuda"),
+        ],
+        dim=-1,
+    )
+    rq, rs = _ref_silu_bf16r(c_frac, 10.45, True)
+    q, s = _run_mxfp8(c_frac, 10.45, True, True)
     assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
     assert torch.equal(s.view(torch.uint8), rs)
 
@@ -270,6 +281,34 @@ def test_silu_and_mul_mxfp8_optin_regressions():
     c_empty = torch.empty((0, 64), dtype=torch.bfloat16, device="cuda")
     q, s = _run_mxfp8(c_empty, 0.0, True, True)
     assert q.shape == (0, 32) and s.shape == (0, 1)
+
+    # Special values (+Inf, -Inf, NaN), max-E8M0 (exp=254), and +/-448 boundary.
+    fmax = 3.3895313892515355e38  # max finite BF16 (0x7f7f)
+    g_sp = torch.zeros((3, 32), dtype=torch.bfloat16, device="cuda")
+    u_sp = torch.ones((3, 32), dtype=torch.bfloat16, device="cuda")
+    g_sp[0, :6] = torch.tensor(
+        [float("inf"), float("inf"), float("-inf"), float("nan"), fmax, fmax],
+        dtype=torch.bfloat16,
+    )
+    u_sp[0, 1], u_sp[0, 5] = -1.0, -1.0
+    g_sp[1, :] = float("nan")
+    g_sp[2, :2], u_sp[2, 1] = 448.0, -1.0
+    c_sp = torch.cat([g_sp, u_sp], dim=-1)
+    q_t, s_t = _run_mxfp8(c_sp, 0.0, True, True)
+    q_f, s_f = _run_mxfp8(c_sp, 0.0, True, False)
+    assert q_t.view(torch.uint8)[0, :6].tolist() == [0x7E, 0xFE, 0xFE, 0xFE, 0x40, 0xC0]
+    assert q_f.view(torch.uint8)[0, :6].tolist() == [0x7F, 0xFF, 0xFF, 0xFF, 0x40, 0xC0]
+    assert q_t.view(torch.uint8)[1, 0].item() == 0xFE
+    assert q_f.view(torch.uint8)[1, 0].item() == 0xFF
+    assert q_t.view(torch.uint8)[2, :2].tolist() == [0x7E, 0xFE]
+    assert q_f.view(torch.uint8)[2, :2].tolist() == [0x7E, 0xFE]
+    assert s_t.view(torch.uint8)[:, 0].tolist() == [254, 19, 127]
+    assert s_f.view(torch.uint8)[:, 0].tolist() == [254, 85, 127]
+    c_sp_u = torch.empty((1, 66), dtype=torch.bfloat16, device="cuda")[:, 1:65]
+    c_sp_u.copy_(c_sp[:1])
+    q_tu, s_tu = _run_mxfp8(c_sp_u, 0.0, True, True)
+    assert torch.equal(q_tu.view(torch.uint8), q_t.view(torch.uint8)[:1])
+    assert torch.equal(s_tu.view(torch.uint8), s_t.view(torch.uint8)[:1])
 
 
 if __name__ == "__main__":
