@@ -31,6 +31,10 @@ def unified_attention_flydsl(
     sinks=None,
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
+    output_gate=None,
+    output_gate_norm_eps=None,
+    segments: int | None = None,
+    partials=None,
 ) -> torch.Tensor | None:
     try:
         from aiter.ops.flydsl.unified_attention_kernels import (
@@ -92,4 +96,8 @@ def unified_attention_flydsl(
         sinks=sinks,
         shuffled_kv_cache=shuffled_kv_cache,
         skip_reduce=skip_reduce,
+        output_gate=output_gate,
+        output_gate_norm_eps=output_gate_norm_eps,
+        segments=segments,
+        partials=partials,
     )

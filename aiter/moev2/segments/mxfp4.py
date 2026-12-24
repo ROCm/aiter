@@ -56,10 +56,14 @@ from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
+    _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _opus_a8w4_stage1_layout_mismatch,
+    _stage1_inter_dim_pad,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -249,8 +253,33 @@ TUNED_ROW_ACTIVATIONS = (
 
 def mxfp4_row_rejection(p, row) -> RowRejection | None:
     """The legacy `get_2stage_cfgs` checks, in its order, that discard a tuned row with
-    an Opus, FlyDSL or MXMOE kernel. (Its stage 2 checks are with `cktile.gemm2` and
-    `opus.gemm2`, its post-reduction check with the resolver.)"""
+    an Opus, FlyDSL or MXMOE kernel (`_legacy_row_rejection`), then one it lacks: a
+    FlyDSL row for fp4 activations on weights not preshuffled (5.158), but for an
+    inline-sort one, which legacy discards when it runs the call. (With other
+    activations the default heuristics are no better on such weights: 5.160.)"""
+    rejection = _legacy_row_rejection(p, row)
+    if rejection is not None:
+        return rejection
+    kn1, kn2 = _row_names(row)
+    if (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and (kn1.startswith("flydsl_") or kn2.startswith("flydsl_"))
+        and not _is_inline_sort_cfg(kn1, kn2)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: its "
+            "kernels read preshuffled weights, and w1/w2 are not tagged "
+            "is_shuffled=True (weights preshuffled but untagged, e.g. after a tensor "
+            "copy, are read as row-major: re-tag them); using default heuristics"
+        )
+    return None
+
+
+def _legacy_row_rejection(p, row) -> RowRejection | None:
+    """The legacy checks of `mxfp4_row_rejection`. (Its stage 2 checks are with
+    `cktile.gemm2` and `opus.gemm2`, its post-reduction check with the resolver.)"""
     kn1, kn2 = _row_names(row)
     activation = p.activation.activation
     inline = _is_inline_sort_cfg(kn1, kn2)
@@ -309,6 +338,24 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
             f"{block_size_M} differs from the row's block_m={row_block_m}; "
             "using default heuristics"
+        )
+    # The row key has no gate_mode: a row tuned for one gate/up layout would read the
+    # other's w1 rows. fp8 activations only, as in legacy.
+    layout_family, layout_mismatch = None, None
+    if p.quant_type == QuantType.per_1x32 and p.act_in.dtype == dtypes.fp8:
+        layout = (p.gate_mode, p.layout.gate_up_interleave)
+        if kn1.startswith("flydsl_moe1_"):
+            layout_family = "FlyDSL"
+            layout_mismatch = _flydsl_stage1_layout_mismatch(kn1, *layout)
+        elif kn1.startswith("opus_moe1_"):
+            layout_family = "Opus"
+            layout_mismatch = _opus_a8w4_stage1_layout_mismatch(*layout)
+    # No kernel name: this table spells fused-quant rows with an "_fp8" suffix the
+    # legacy table lacks, and both paths log alike.
+    if layout_mismatch:
+        return RowRejection(
+            f"[fused_moe] discarding {layout_family} tuned config for "
+            f"{p.log_keys()}: {layout_mismatch}; using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")
@@ -635,7 +682,16 @@ def _flydsl_stage2_args(run):
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]
-        and (facts.stage2_fp8 or facts.mxfp4_intermediate)
+        and (
+            _flydsl_v2_stage2_fp8_route_out(
+                parse_flydsl_v2_gemm2_kernel(
+                    stage2_keywords.get("kernelName")
+                    or stage2_keywords.get("kernelName2", "")
+                ),
+                facts.stage2_fp8,
+            )
+            or facts.mxfp4_intermediate
+        )
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         args["topk_weights"] = c["topk_weight"]
@@ -1015,11 +1071,22 @@ class _FlydslStage1(Stage1):
         return {"tuned": True}
 
     def build(self, p, params):
+        # As in legacy: a tuned row gets the pad its stage 2 skips, the untuned
+        # fallbacks the full pad.
+        if params.get("tuned", False):
+            inter_dim_pad = _stage1_inter_dim_pad(
+                params.kernel2,
+                p.shape.inter_dim,
+                p.layout.intermediate_pad,
+                "bias2" in p.features,
+            )
+        else:
+            inter_dim_pad = p.layout.intermediate_pad
         return functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
-            inter_dim_pad=p.layout.intermediate_pad,
+            inter_dim_pad=inter_dim_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
 

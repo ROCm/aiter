@@ -9,12 +9,19 @@ AITER_USE_FLYDSL_MOE_SORTING=1), and it also runs the local topk ids, the auxili
 outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the plain
 sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels and segment
 `sort.flat` the pass-through of the 1-stage FLAT kernels; `hooks.set_sort_impl` replaces
-it there. `_fused_decode_sort_quant` is the decode sort fused with the MXFP4 activation
-quant (segment `sort.quant_a1`). Its legacy gate `_is_fused_decode_sort_quant_enabled`
-stays in aiter/fused_moe.py, where tests patch its globals; v2 checks a copy here, in
-two parts: what the call's tensors decide (`fused_decode_inputs`, which
+it there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
+(`_fused_decode_sort_quant`, segment `sort.quant_a1`) and fp8 per-1x128
+(`_fused_decode_sort_quant_fp8`, segment `sort.quant_a1_fp8`); they share their buffer
+allocation (`_fused_decode_sort_buffers`). Their legacy gates
+(`_is_fused_decode_sort_quant_enabled`, `_is_fused_decode_sort_quant_fp8_enabled`) stay
+in aiter/fused_moe.py, where tests patch its globals; both pipelines check the same
+parts here: what the call's tensors decide (`fused_decode_inputs` /
+`fused_decode_fp8_inputs`, one predicate `_decode_inputs`, which
 `hooks.disable_fused_decode_sort_quant` turns off) and what the problem and its plan
-decide (`fused_decode_config`).
+decide (`fused_decode_config` / `fused_decode_fp8_config`). The fp8 gate starts with
+an inline `per_1x128` test, then `fused_decode_fp8_route` (route and arch, scalars
+only), so a call of another format pays one comparison and a per_1x128 call of
+another shape or arch builds no kwargs and reads no tensor.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 `moe_sorting` and the helpers aiter.fused_moe imports from here are shared with the
@@ -87,35 +94,75 @@ def _aux_uses_opus(output_aux, block_size, routed_rows=None, num_experts=None):
 # sync with AITER_MXFP4_SORT_QUANT_ROUTES in moe_sorting_opus_kernels.cu.
 _FUSED_DECODE_SORT_QUANT_ROUTES = {(512, 10), (513, 11)}
 _FUSED_DECODE_SORT_QUANT_MAX_M = 128
+_FUSED_DECODE_SORT_QUANT_MODEL_DIMS = frozenset({4096})
+# The fp8 per-1x128 variant (`_fused_decode_sort_quant_fp8`): (num_experts, topk,
+# model_dim, block_m) rows; must stay in sync with AITER_FP8_1X128_SORT_QUANT_ROUTES
+# in moe_sorting_opus_kernels.cu.
+_FUSED_DECODE_SORT_QUANT_FP8_ROUTES = frozenset({(512, 10, 2560, 16)})
+_FUSED_DECODE_SORT_QUANT_FP8_MAX_M = 320
+_FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS = frozenset(
+    route[2] for route in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+)
+# The routes without block_m, for the moev2 call facts (read before a plan sets it).
+_FUSED_DECODE_SORT_QUANT_FP8_SHAPES = frozenset(
+    route[:3] for route in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+)
+# The quant types of a call legacy runs as `per_1x128` (`policy.quant_remap`), as the
+# enum or its value: what `CallFacts.decode_inputs_fp8` is computed for.
+FUSED_DECODE_FP8_QUANT_TYPES = (
+    QuantType.per_1x128,
+    QuantType.per_128x128,
+    int(QuantType.per_1x128),
+    int(QuantType.per_128x128),
+)
 
 
-def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
-    """The legacy gate of the direct-scale HIP route-sort/quant kernel, the part that
-    reads the call's tensors (`CallFacts.decode_inputs`): bf16 activations of 1 to
-    `_FUSED_DECODE_SORT_QUANT_MAX_M` rows of 4096 values on a gfx950 runtime, int32
-    topk ids and fp32 weights, contiguous, one row per token, and the kernel not turned
-    off (`hooks.disable_fused_decode_sort_quant`). The activations are contiguous by the
+def _on_gfx950() -> bool:
+    """Whether the runtime device is gfx950, the only arch the fused decode sort+quant
+    kernels (MXFP4 and fp8 per-1x128) are built for; False where it cannot be read."""
+    try:
+        return get_gfx_runtime() == "gfx950"
+    except (KeyError, OSError, RuntimeError):
+        return False
+
+
+def _decode_inputs(hidden_states, topk_ids, topk_weights, *, max_m, model_dims) -> bool:
+    """The part of a fused decode sort+quant gate that reads the call's tensors: bf16
+    activations of 1 to `max_m` rows of a width in `model_dims` on a gfx950 runtime,
+    int32 topk ids and fp32 weights, contiguous, one row per token, and the kernels not
+    turned off (`hooks.disable_fused_decode_sort_quant`). The shape and dtype clauses
+    come before the contiguity reads and the arch. The activations are contiguous by the
     time legacy checks it: it copies them first wherever the gate can pass."""
     tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
     if (
         not (
-            1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
-            and hidden_states.shape[1] == 4096
+            1 <= tokens <= max_m
+            and hidden_states.shape[1] in model_dims
             and hidden_states.dtype == dtypes.bf16
             and topk_ids.dtype == dtypes.i32
+            and topk_weights.dtype == dtypes.fp32
             and topk_ids.ndim == 2
             and topk_ids.shape[0] == tokens
             and topk_ids.is_contiguous()
-            and topk_weights.dtype == dtypes.fp32
             and topk_weights.is_contiguous()
         )
         or hooks.fused_decode_sort_quant_disabled()
     ):
         return False
-    try:
-        return get_gfx_runtime() == "gfx950"
-    except (KeyError, OSError, RuntimeError):
-        return False
+    return _on_gfx950()
+
+
+def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+    """The legacy gate of the direct-scale HIP route-sort/quant kernel, the part that
+    reads the call's tensors (`CallFacts.decode_inputs`): `_decode_inputs` with 1 to
+    `_FUSED_DECODE_SORT_QUANT_MAX_M` rows of 4096 values."""
+    return _decode_inputs(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        max_m=_FUSED_DECODE_SORT_QUANT_MAX_M,
+        model_dims=_FUSED_DECODE_SORT_QUANT_MODEL_DIMS,
+    )
 
 
 def fused_decode_config(
@@ -156,6 +203,189 @@ def fused_decode_config(
     )
 
 
+def fused_decode_fp8_route(
+    global_experts, topk, model_dim, block_m=None, arch=None
+) -> bool:
+    """The first part of the gate of the fp8 per-1x128 decode sort+quant kernel, scalars
+    only, tested before any kwargs are built or tensor is read: an instantiated
+    (num_experts, topk, model_dim, block_m) route on gfx950. Callers test the quant
+    type first, inline (`per_1x128` after `quant_remap`), so a call of another format
+    pays one comparison and no call. `block_m=None` (the moev2 call facts, read before
+    a plan sets it) matches the route's other three values; `arch=None` reads the
+    runtime arch, the resolver passes the problem's."""
+    return (
+        (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
+        if block_m is None
+        else (global_experts, topk, model_dim, block_m)
+        in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+    ) and (_on_gfx950() if arch is None else arch == "gfx950")
+
+
+def fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+    """The tensor part of the gate of the fp8 per-1x128 decode sort+quant kernel
+    (`CallFacts.decode_inputs_fp8`): `_decode_inputs` with 1 to
+    `_FUSED_DECODE_SORT_QUANT_FP8_MAX_M` rows of a model dim the kernel is built for,
+    and the activations 16-byte aligned where they are contiguous (the kernel loads
+    them with 16-byte loads and refuses a misaligned pointer; neither pipeline copies
+    contiguous activations, while strided ones are copied, which aligns them)."""
+    return _decode_inputs(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        max_m=_FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
+        model_dims=_FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
+    ) and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
+
+
+def fused_decode_fp8_config(
+    *,
+    q_dtype_a: torch.dtype,
+    q_dtype_w: torch.dtype,
+    has_a1_scale: bool,
+    is_ep: bool,
+    run_1stage: bool,
+    stage1_is_ck: bool,
+    hidden_pad: int,
+    ksplit: int,
+) -> bool:
+    """The plan part of that gate, read once `fused_decode_fp8_route` holds: an fp8
+    CK 2-stage plan whose stage 1 reads the activations quantized by
+    `get_hip_quant(per_1x128)` (dynamic, plain row-major scales)."""
+    return (
+        q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp8
+        # the kernel derives dynamic scales; a caller's a1_scale stays with the
+        # generic quant
+        and not has_a1_scale
+        and not is_ep
+        and not run_1stage
+        # the asm stage 1 reads transposed scales, the others are not fp8 1x128
+        and stage1_is_ck
+        and hidden_pad == 0
+        # ksplit > 1 hands stage 1 the BF16 activations
+        and ksplit <= 1
+    )
+
+
+def _fused_decode_sort_buffers(
+    tokens: int,
+    route_count: int,
+    *,
+    model_dim: int,
+    global_experts: int,
+    block_m: int,
+    moebuf_dtype: torch.dtype,
+    accumulate: bool,
+    device: torch.device,
+    output: torch.Tensor | None = None,
+):
+    """The sorted-routing buffers and `moe_buf` of the fused decode sorts (MXFP4 and
+    fp8 per-1x128): `sorted_ids` holds the routes plus up to `block_m - 1` pad entries
+    for each expert that can be hit, rounded up to `block_m`; `moe_buf` is `output`
+    where given, else a new [tokens, model_dim] buffer when stage 2 accumulates, else
+    empty."""
+    active_experts = min(global_experts, route_count)
+    max_sorted = (
+        (route_count + active_experts * (block_m - 1) + block_m - 1)
+        // block_m
+        * block_m
+    )
+    sorted_ids = torch.empty(max_sorted, dtype=dtypes.i32, device=device)
+    sorted_weights = torch.empty(max_sorted, dtype=dtypes.fp32, device=device)
+    sorted_expert_ids = torch.empty(
+        max_sorted // block_m, dtype=dtypes.i32, device=device
+    )
+    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
+    if not accumulate:
+        moe_buf = torch.empty((0, 0), dtype=moebuf_dtype, device=device)
+    elif output is not None:
+        moe_buf = output
+    else:
+        moe_buf = torch.empty((tokens, model_dim), dtype=moebuf_dtype, device=device)
+    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf
+
+
+def _inplace_output_usable(output, hidden_states, model_dim, dtype) -> bool:
+    """Whether a caller `output` can be the fp8 fused decode sort's `moe_buf`: what
+    fused_moe would have allocated, and 16-byte aligned (the kernel zeroes it with
+    16-byte stores). That it does not overlap `hidden_states` is fused_moe's entry
+    check (`_validate_output_buffer_no_overlap`); the kernel checks it again."""
+    return (
+        output is not None
+        and tuple(output.shape) == (hidden_states.shape[0], model_dim)
+        and output.dtype == dtype
+        and output.device == hidden_states.device
+        and output.is_contiguous()
+        and output.data_ptr() % 16 == 0
+    )
+
+
+def _fused_decode_sort_quant_fp8(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    model_dim: int,
+    global_experts: int,
+    block_m: int,
+    moebuf_dtype: torch.dtype,
+    accumulate: bool,
+    num_local_tokens: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
+):
+    """Standard sorted metadata plus the fp8 per-1x128 stage-1 input, in one launch.
+
+    A caller `output` the kernel can zero (`_inplace_output_usable`) is the
+    accumulating stage 2's `moe_buf`, so the result needs no copy into it."""
+    device = hidden_states.device
+    tokens = hidden_states.shape[0]
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+        _fused_decode_sort_buffers(
+            tokens,
+            topk_ids.numel(),
+            model_dim=model_dim,
+            global_experts=global_experts,
+            block_m=block_m,
+            moebuf_dtype=moebuf_dtype,
+            accumulate=accumulate,
+            device=device,
+            output=(
+                output
+                if _inplace_output_usable(
+                    output, hidden_states, model_dim, moebuf_dtype
+                )
+                else None
+            ),
+        )
+    )
+    a1 = torch.empty((tokens, model_dim), dtype=dtypes.fp8, device=device)
+    a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
+    aiter.fp8_1x128_moe_sort_quant_fwd(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        a1,
+        a1_scale,
+        global_experts,
+        block_m,
+        num_local_tokens,
+    )
+    return (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        a1,
+        a1_scale,
+    )
+
+
 def _fused_decode_sort_quant(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -172,22 +402,17 @@ def _fused_decode_sort_quant(
     """Return standard sorted metadata plus the pre-quantized stage-1 input."""
     device = hidden_states.device
     tokens = hidden_states.shape[0]
-    route_count = topk_ids.numel()
-    active_experts = min(global_experts, route_count)
-    max_sorted = (
-        (route_count + active_experts * (block_m - 1) + block_m - 1)
-        // block_m
-        * block_m
-    )
-    max_blocks = (max_sorted + block_m - 1) // block_m
-    sorted_ids = torch.empty(max_sorted, dtype=dtypes.i32, device=device)
-    sorted_weights = torch.empty(max_sorted, dtype=dtypes.fp32, device=device)
-    sorted_expert_ids = torch.empty(max_blocks, dtype=dtypes.i32, device=device)
-    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
-    moe_buf = (
-        torch.empty((tokens, model_dim), dtype=moebuf_dtype, device=device)
-        if accumulate
-        else torch.empty((0, 0), dtype=moebuf_dtype, device=device)
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+        _fused_decode_sort_buffers(
+            tokens,
+            topk_ids.numel(),
+            model_dim=model_dim,
+            global_experts=global_experts,
+            block_m=block_m,
+            moebuf_dtype=moebuf_dtype,
+            accumulate=accumulate,
+            device=device,
+        )
     )
     activation_quant = torch.empty(
         (tokens, model_dim // 2), dtype=dtypes.fp4x2, device=device
@@ -406,38 +631,6 @@ def _mxfp4_aux_instance_supported(experts, topk, hidden, block_m, zero_init):
     )
 
 
-@functools.cache
-def _flydsl_env():
-    try:
-        from flydsl.utils import env
-    except ImportError:
-        return None
-    return env
-
-
-@functools.lru_cache(maxsize=4096)
-def _kept_opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
-    return aiter.moe_sorting_opus_get_workspace_size(
-        tokens, num_experts, topk, dispatch_policy, device
-    )
-
-
-def _opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
-    """The Opus sort's workspace size, asked once per shape and device. An AOT
-    dry run answers this query itself (0: it launches no sort), so under
-    FlyDSL's COMPILE_ONLY the size is neither kept nor read from what a real
-    call kept: a kept dry-run answer would leave a real sort without its
-    workspace."""
-    env = _flydsl_env()
-    if env is not None and env.compile.compile_only:
-        return aiter.moe_sorting_opus_get_workspace_size(
-            tokens, num_experts, topk, dispatch_policy, device
-        )
-    return _kept_opus_workspace_bytes(
-        tokens, num_experts, topk, dispatch_policy, device
-    )
-
-
 def _moe_sorting_impl(
     topk_ids,
     topk_weights,
@@ -529,7 +722,7 @@ def _moe_sorting_impl(
         aux_reverse_sorted = torch.empty(M * topk, dtype=dtypes.i32, device=device)
 
     if use_opus:
-        ws_size = _opus_workspace_bytes(
+        ws_size = aiter.moe_sorting_opus_workspace_bytes(
             M, num_experts, topk, dispatch_policy, topk_ids.get_device()
         )
         workspace = (
@@ -1192,6 +1385,7 @@ class SortQuantA1(Sort):
             c.dtype,
             not call_params(run)[0],
             c["num_local_tokens"],
+            **({"output": c["output"]} if self.takes_output else {}),
         )
         _sorted(
             run,
@@ -1206,5 +1400,51 @@ class SortQuantA1(Sort):
         )
         run.values["tokens"] = (a1, a1_scale)
 
+    # whether `run` takes the caller's output as its moe_buf, as legacy passes it
+    takes_output = False
+
 
 SORT_QUANT_A1 = SortQuantA1()
+
+
+class SortQuantA1Fp8(SortQuantA1):
+    """The decode sort fused with the fp8 per-1x128 quantization of the activations
+    (`_fused_decode_sort_quant_fp8`), for a CK stage 1. Like `sort.quant_a1`, no path
+    lists it: `resolver.for_call` puts it in place of `sort` and `quant.a1` where
+    `fused_decode_fp8_route`, `fused_decode_fp8_inputs` and `fused_decode_fp8_config`
+    pass."""
+
+    name = "sort.quant_a1_fp8"
+    takes_output = True
+
+    def produces(self, p, params):
+        return Buf("tokens", scale_spec(QuantType.per_1x128, dtypes.fp8))
+
+    def run(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        model_dim,
+        global_experts,
+        block_m,
+        moebuf_dtype,
+        accumulate,
+        num_local_tokens,
+        output=None,
+    ):
+        return _fused_decode_sort_quant_fp8(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            model_dim=model_dim,
+            global_experts=global_experts,
+            block_m=block_m,
+            moebuf_dtype=moebuf_dtype,
+            accumulate=accumulate,
+            num_local_tokens=num_local_tokens,
+            output=output,
+        )
+
+
+SORT_QUANT_A1_FP8 = SortQuantA1Fp8()
