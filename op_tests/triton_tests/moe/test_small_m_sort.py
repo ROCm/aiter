@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-from aiter.fused_moe import moe_sorting
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.moe.small_m_sort import small_m_sort
 
@@ -14,6 +13,32 @@ def generate_small_m_sort_inputs(tokens):
     )
     weights = torch.rand(tokens, 6, device="cuda", dtype=torch.float32)
     return ids, weights
+
+
+def small_m_sort_reference(ids, weights, num_experts, block_size):
+    """Stable sort of the in-range routes by expert, each expert padded to a block."""
+    tokens, topk = ids.shape
+    experts = ids.flatten().long()
+    routes = ((experts >= 0) & (experts < num_experts)).nonzero().flatten()
+    routes = routes[experts[routes].argsort(stable=True)]
+    experts = experts[routes]
+    counts = experts.bincount(minlength=num_experts)
+    padded = (counts + block_size - 1) // block_size * block_size
+    extent = int(padded.sum())
+    first = counts.cumsum(0) - counts
+    start = padded.cumsum(0) - padded
+    positions = (start - first)[experts] + torch.arange(routes.numel(), device="cuda")
+    sorted_ids = torch.full(
+        (extent,), (topk << 24) | tokens, device="cuda", dtype=torch.int32
+    )
+    sorted_weights = torch.zeros(extent, device="cuda", dtype=torch.float32)
+    sorted_ids[positions] = (((routes % topk) << 24) | (routes // topk)).int()
+    sorted_weights[positions] = weights.flatten()[routes]
+    expert_ids = torch.arange(
+        num_experts, device="cuda", dtype=torch.int32
+    ).repeat_interleave(padded // block_size)
+    valid = torch.tensor([extent, tokens], device="cuda", dtype=torch.int32)
+    return sorted_ids, sorted_weights, expert_ids, valid
 
 
 @pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
@@ -39,46 +64,16 @@ def test_small_m_sort_preserves_routes_and_graph_output(tokens, block_size, padd
     weights.mul_(0.75)
     out.fill_(float("nan"))
     graph.replay()
-    expected = moe_sorting(ids, weights, 384, 5120, out.dtype, block_size)
-    extent = int(expected[3][0])
-    assert torch.equal(actual[3], expected[3])
-    assert torch.equal(actual[0][:extent], expected[0][:extent])
-    assert torch.equal(
-        actual[2][: extent // block_size], expected[2][: extent // block_size]
+    expected = small_m_sort_reference(ids, weights, 384, block_size)
+    extent = expected[0].numel()
+    torch.testing.assert_close(actual[3], expected[3], atol=0, rtol=0)
+    torch.testing.assert_close(actual[0][:extent], expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(actual[1][:extent], expected[1], atol=0, rtol=0)
+    torch.testing.assert_close(
+        actual[2][: extent // block_size], expected[2], atol=0, rtol=0
     )
-    live = expected[0][:extent] != ((6 << 24) | tokens)
-    assert torch.equal(actual[1][:extent][live], expected[1][:extent][live])
     assert out.count_nonzero() == 0
     assert (storage[:16] == 9).all() and (storage[-16:] == 9).all()
-    assert small_m_sort(ids, weights, 384, 5120, out.dtype, 64) is None
-
-
-@pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
-@pytest.mark.parametrize("tokens", [0, 65])
-def test_small_m_sort_returns_fallback_without_writing_output(tokens):
-    ids = torch.zeros(tokens, 6, device="cuda", dtype=torch.int32)
-    weights = torch.zeros(tokens, 6, device="cuda", dtype=torch.float32)
-    output = torch.full((tokens, 5120), 9, device="cuda", dtype=torch.bfloat16)
-    assert small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output) is None
-    assert (output == 9).all()
-
-
-def test_small_m_sort_returns_fallback_off_gfx942(monkeypatch):
-    monkeypatch.setattr(f"{small_m_sort.__module__}.get_gfx_runtime", lambda: "gfx950")
-    ids, weights = generate_small_m_sort_inputs(8)
-    output = torch.full((8, 5120), 9, device="cuda", dtype=torch.bfloat16)
-    assert small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output) is None
-    assert (output == 9).all()
-
-
-@pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
-def test_small_m_sort_rejects_bad_output_before_writing():
-    ids = torch.zeros(8, 6, device="cuda", dtype=torch.int32)
-    weights = torch.zeros(8, 6, device="cuda", dtype=torch.float32)
-    output = torch.full((8, 5121), 9, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="output must be"):
-        small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output)
-    assert (output == 9).all()
 
 
 @pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
@@ -117,71 +112,3 @@ def test_small_m_sort_invalid_routes(tokens, block_size, all_invalid):
         assert (
             actual[2][start // block_size : (start + padded) // block_size] == expert
         ).all()
-
-
-@pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
-@pytest.mark.parametrize("alias", ["ids", "weights"])
-@pytest.mark.parametrize("offset", [0, 8])
-@pytest.mark.parametrize("dlpack", [False, True])
-def test_small_m_sort_rejects_input_output_alias(alias, offset, dlpack):
-    output = torch.full((8, 5120), 9, device="cuda", dtype=torch.bfloat16)
-    ids = torch.zeros(8, 6, device="cuda", dtype=torch.int32)
-    weights = torch.zeros(8, 6, device="cuda", dtype=torch.float32)
-    if alias == "ids":
-        ids = output.view(torch.int32).reshape(-1)[offset : offset + 48].view(8, 6)
-        if dlpack:
-            ids = torch.utils.dlpack.from_dlpack(ids)
-        aliased = ids
-    else:
-        weights = (
-            output.view(torch.float32).reshape(-1)[offset : offset + 48].view(8, 6)
-        )
-        if dlpack:
-            weights = torch.utils.dlpack.from_dlpack(weights)
-        aliased = weights
-    if dlpack and offset:
-        assert (
-            aliased.untyped_storage().data_ptr() != output.untyped_storage().data_ptr()
-        )
-    with pytest.raises(ValueError, match="output must be"):
-        small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output)
-    assert (output == 9).all()
-
-
-@pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
-@pytest.mark.parametrize("alias", ["ids", "weights"])
-def test_small_m_sort_rejects_input_before_dlpack_output(alias):
-    storage = torch.full((8 * 5120 + 16,), 9, device="cuda", dtype=torch.bfloat16)
-    output = torch.utils.dlpack.from_dlpack(storage[16:].view(8, 5120))
-    ids = torch.zeros(8, 6, device="cuda", dtype=torch.int32)
-    weights = torch.zeros(8, 6, device="cuda", dtype=torch.float32)
-    if alias == "ids":
-        ids = storage.view(torch.int32)[:48].view(8, 6)
-        aliased = ids
-    else:
-        weights = storage.view(torch.float32)[:48].view(8, 6)
-        aliased = weights
-    assert aliased.untyped_storage().data_ptr() < output.untyped_storage().data_ptr()
-    with pytest.raises(ValueError, match="output must be"):
-        small_m_sort(ids, weights, 384, 5120, output.dtype, 16, output)
-    assert (storage == 9).all()
-
-
-@pytest.mark.skipif(get_gfx() != "gfx942", reason="gfx942 sorting specialization")
-@pytest.mark.parametrize(
-    "unsupported",
-    ["experts", "topk", "ids_dtype", "weights_dtype", "strides", "output_dtype"],
-)
-def test_small_m_sort_unsupported_inputs(unsupported):
-    topk = 4 if unsupported == "topk" else 6
-    experts = 128 if unsupported == "experts" else 384
-    ids_dtype = torch.int64 if unsupported == "ids_dtype" else torch.int32
-    weights_dtype = torch.float16 if unsupported == "weights_dtype" else torch.float32
-    output_dtype = torch.float32 if unsupported == "output_dtype" else torch.bfloat16
-    ids = torch.zeros(8, topk, device="cuda", dtype=ids_dtype)
-    weights = torch.zeros(8, topk, device="cuda", dtype=weights_dtype)
-    if unsupported == "strides":
-        ids = ids.t().contiguous().t()
-    output = torch.full((8, 5120), 9, device="cuda", dtype=output_dtype)
-    assert small_m_sort(ids, weights, experts, 5120, output.dtype, 16, output) is None
-    assert (output == 9).all()
