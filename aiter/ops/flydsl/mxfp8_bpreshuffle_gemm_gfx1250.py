@@ -195,7 +195,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     rotate_n: bool = False,
     n_major: bool = False,
     l2_prefetch: bool = False,
-    pipelined: int = 0,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -242,9 +241,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``l2_prefetch`` (kernelName ``_l2pf``; compute, non-persistent, split_k 1,
     mxfp8_32 with 32x32 ``w_scale``, no A preshuffle, ``tile_m < 256``, no
     ``_nm``): enable opt-in GL2 prefetching when runtime gating permits.
-
-    ``pipelined`` (kernelName ``_pl``; generic mxfp8_32 only): 1 selects the
-    software-pipelined K loop; 0 keeps the single-fence loop.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
@@ -260,7 +256,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     rotate_n = bool(rotate_n)
     n_major = bool(n_major)
     l2_prefetch = bool(l2_prefetch)
-    pipelined = int(pipelined)
     if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
@@ -704,7 +699,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             a_preshuffle,
             a_scale_preshuffled,
             w_scale_32x32,
-            pipelined,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -719,10 +713,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
             _ptr_arg(Out),  # arg_scale_out
-            False,  # fuse_quant_out
-            0,  # k_pipe
-            False,  # b_nt
-            pipelined,
             specialization_key=specialization,
         )
     if partials is not None and not fused:
@@ -762,11 +752,9 @@ _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
 _COMPUTE_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}{_COMPUTE_L2PF_RE}"
 )
-# A trailing ``_pl`` selects the software-pipelined K loop of the generic
-# mxfp8_32 kernel (see check_pipelined_k_loop); compute-bound names do not
-# take it. ``_l2pf`` is compute-bound only (before ``_aspre`` on mxfp8_32).
+# ``_l2pf`` is compute-bound only (before ``_aspre`` on mxfp8_32).
 _MX32_KERNEL_NAME_RE = re.compile(
-    rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}(?P<pipelined>_pl)?"
+    rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}"
 )
 _MX32_COMPUTE_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(MX32_COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
@@ -788,7 +776,6 @@ def _parse_name(match):
     persistent_n_tiles = groups.pop("persistent_n_tiles", None)
     m_run_cap = groups.pop("m_run_cap", None)
     xcd_swizzle = groups.pop("xcd_swizzle", None)
-    pipelined = groups.pop("pipelined", None) is not None
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["a_preshuffle"] = a_preshuffle
     cfg["a_scale_preshuffled"] = a_scale_preshuffled
@@ -800,7 +787,6 @@ def _parse_name(match):
     cfg["rotate_n"] = rotate_n
     cfg["n_major"] = n_major
     cfg["l2_prefetch"] = l2_prefetch
-    cfg["pipelined"] = int(pipelined)
     return cfg
 
 
@@ -1015,5 +1001,4 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         w_scale_32x32=w_scale_32x32,
         batch=batch,
         y_scale_out=y_scale_out,
-        pipelined=cfg["pipelined"],
     )
