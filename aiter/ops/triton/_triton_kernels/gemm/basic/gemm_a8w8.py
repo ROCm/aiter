@@ -62,6 +62,8 @@ def _gemm_a8w8_kernel(
     stride_ck,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
@@ -86,8 +88,8 @@ def _gemm_a8w8_kernel(
     - A: Matrix A with shape (M, K).
     - B: Matrix B with shape (K, N).
     - C: Matrix C with shape (M, N) if NUM_KSPLIT==1, (NUM_KSPLIT, M, N) otherwise.
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -97,6 +99,8 @@ def _gemm_a8w8_kernel(
     tl.assume(stride_bn > 0)
     tl.assume(stride_cm > 0)
     tl.assume(stride_cn > 0)
+    tl.assume(stride_as >= 0)
+    tl.assume(stride_bs >= 0)
 
     # -----------------------------------------------------------
     # Map program ids `pid` to the block of C it should compute.
@@ -137,8 +141,8 @@ def _gemm_a8w8_kernel(
         )
 
         # Create pointers for the scale tensors and load them
-        a_scale = tl.load(a_scale_ptr + offs_am)
-        b_scale = tl.load(b_scale_ptr + offs_bn)
+        a_scale = tl.load(a_scale_ptr + offs_am * stride_as)
+        b_scale = tl.load(b_scale_ptr + offs_bn * stride_bs)
 
         acc_dtype = tl.float32 if c_ptr.type.element_ty != tl.int8 else tl.int32
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
@@ -236,6 +240,8 @@ def _gemm_a8w8_preshuffle_kernel(
     stride_ck,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
@@ -261,8 +267,8 @@ def _gemm_a8w8_preshuffle_kernel(
     - A: Matrix A with shape (M, K).
     - B: Preshuffled matrix B with storage shape (N // 16, K * 16).
     - C: Matrix C with shape (M, N) if NUM_KSPLIT==1, (NUM_KSPLIT, M, N) otherwise.
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -272,6 +278,8 @@ def _gemm_a8w8_preshuffle_kernel(
     tl.assume(stride_bk > 0)
     tl.assume(stride_cm > 0)
     tl.assume(stride_cn > 0)
+    tl.assume(stride_as >= 0)
+    tl.assume(stride_bs >= 0)
 
     # -----------------------------------------------------------
     # Map program ids `pid` to the block of C it should compute.
@@ -317,8 +325,8 @@ def _gemm_a8w8_preshuffle_kernel(
         )
 
         # Create pointers for the scale tensors and load them
-        a_scale = tl.load(a_scale_ptr + offs_am)
-        b_scale = tl.load(b_scale_ptr + offs_bn)
+        a_scale = tl.load(a_scale_ptr + offs_am * stride_as)
+        b_scale = tl.load(b_scale_ptr + offs_bn * stride_bs)
 
         acc_dtype = tl.float32 if c_ptr.type.element_ty != tl.int8 else tl.int32
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
