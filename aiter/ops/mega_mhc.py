@@ -920,6 +920,56 @@ def mega_mhc(
             and os.environ.get("ROC_GLOBAL_CU_MASK") is None
             and _device_cus(device.index) == 256
         )
+        # Select only the 97 accepted eager MXFP8/nopost HIP-large signatures.
+        # Preserve the current native_three and full_main eligibility.
+        use_flydsl_hip_large97 = False
+        if (
+            use_full_main
+            and (
+                (
+                    not has_post and out_dtype == "mxfp8" and t >= 3200 and h == 5120
+                    and os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") == "1"
+                    and arch == "gfx1250" and workspace is None
+                    and w_preshuffle_bf16 is True and not res_preshuffle
+                    and scale_row_major is True and pre_mix is not None
+                    and norm_weight is not None and sinkhorn_repeat == 20
+                    and rms_eps == norm_eps == 1e-20
+                    and hc_pre_eps == hc_sinkhorn_eps == 1e-6
+                    and hc_post_mult_value == 2.0
+                    and type(residual).__name__ != "FakeTensor"
+                    and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+                    and all(os.environ.get(name) is None
+                            for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"))
+                )
+                and type(sinkhorn_repeat) is int
+                and all(
+                    type(tensor).__name__ != "FakeTensor"
+                    and "fake_tensor" not in type(tensor).__module__
+                    for tensor in (residual, fn, hc_scale, hc_base, pre_mix, norm_weight)
+                )
+            )
+        ):
+            from .flydsl.mhc_pre_hip_large import (
+                ACTIVE97_ROWS, cached_device_scope,
+                supports_mhc_pre_hip_large_metadata,
+            )
+
+            if t in ACTIVE97_ROWS:
+                capturing = torch.cuda.is_current_stream_capturing()
+                large_arch, large_cus = cached_device_scope(device.index)
+                use_flydsl_hip_large97 = supports_mhc_pre_hip_large_metadata(
+                    rows=t, hc=4, hidden=h, arch=large_arch,
+                    compute_units=large_cus, actual_capture_active=capturing,
+                    current_device_is_target=(torch.cuda.current_device() == device.index),
+                    workspace_is_none=True, w_preshuffle_bf16=True,
+                    explicit_pre_mix=True, explicit_norm_weight=True,
+                    has_post=has_post, identity_pre=False, mxfp8=True,
+                    res_preshuffle=res_preshuffle, scale_row_major=scale_row_major,
+                    sinkhorn_repeat=sinkhorn_repeat, rms_eps=rms_eps,
+                    hc_pre_eps=hc_pre_eps, hc_sinkhorn_eps=hc_sinkhorn_eps,
+                    hc_post_mult=hc_post_mult_value, norm_eps=norm_eps,
+                )
+
         if (
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
             and not use_native_three
@@ -1072,6 +1122,7 @@ def mega_mhc(
             )
             if scratch.asm_partials is not None
             and not (flydsl_split3_post or flydsl_split3_bf16_post)
+            and not use_flydsl_hip_large97
             and not flydsl_split3_nopost
             else None
         )
@@ -1110,6 +1161,24 @@ def mega_mhc(
                 from .flydsl.mhc_full_main import main_asm_packed_launch
 
                 launch_asm = main_asm_packed_launch
+                if (
+                    out_dtype == "mxfp8" and not has_post and workspace is None
+                    and os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") == "1"
+                    and rms_eps == norm_eps == 1e-20
+                    and hc_pre_eps == hc_sinkhorn_eps == 1e-6
+                    and hc_post_mult_value == 2.0
+                    and type(residual).__name__ != "FakeTensor"
+                    and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+                    and _flydsl_split3_device_supported(device.index)
+                ):
+                    from .flydsl.mhc_pre_asm import (
+                        supports_mhc_pre_asm,
+                        main_asm_packed_launch as launch_nopost_asm,
+                    )
+                    if supports_mhc_pre_asm(
+                        rows=t, tile_tokens=tile, partial_words=scratch.asm_partials.numel(),
+                    ):
+                        launch_asm = launch_nopost_asm
             else:
                 launch_asm = _mega_mhc_gfx1250_asm_launch
             launch_asm(
@@ -1171,7 +1240,11 @@ def mega_mhc(
             and arch == "gfx950"
         ):
             variant = "small_m"
-        if flydsl_split3_nopost:
+        if use_flydsl_hip_large97:
+            if variant != "gfx1250_large" or split_k != 1:
+                raise RuntimeError("Mega-MHC complete FlyDSL leaf requires the native HIP-large dispatch")
+            from .flydsl.mhc_pre_hip_large import main_hip_packed_launch_prevalidated as launch
+        elif flydsl_split3_nopost:
             if variant != "gfx1250_split3" or split_k != 3:
                 raise RuntimeError("Mega-MHC complete FlyDSL leaf requires the native split3 dispatch")
             from .flydsl.mhc_pre_hip_split3 import main_hip_packed_launch as launch
