@@ -19,9 +19,7 @@ on:
 
 permissions:
   actions: read
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: aiter-test-failure-report
@@ -50,7 +48,7 @@ jobs:
 
       - name: Upload structured failure report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter-test-failure-report-${{ github.run_id }}
           path: |
@@ -67,6 +65,11 @@ jobs:
     if: ${{ needs.report.result == 'success' }}
     runs-on: [self-hosted, box308-pr-revert]
     timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
       AITER_BOT_TOKEN: ${{ secrets.AITER_BOT_TOKEN }}
@@ -78,7 +81,7 @@ jobs:
           persist-credentials: false
 
       - name: Download structured failure report
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: aiter-test-failure-report-${{ github.run_id }}
           path: ${{ runner.temp }}/aiter-test-failure-report

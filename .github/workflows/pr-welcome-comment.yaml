@@ -29,7 +29,7 @@ jobs:
             - 🔒 GPU-heavy PR CI is gated by the \`run-ci\` label.
             - ⏸️ Before \`run-ci\` is approved for the current revision, heavy workflows such as \`Aiter Test\`, \`Triton Test\`, \`Flash Attention Integration\`, and \`OPUS Test\` stop at the CI gate and do not consume GPU runners.
             - ▶️ A non-author with repo write, maintain, or admin permission can approve heavy CI by applying \`run-ci\`; PR authors cannot self-approve.
-            - 🔁 \`run-ci\` is valid only for the current commit. Pushing a new commit removes \`run-ci\`, so the new revision needs fresh approval.
+            - 🔁 \`run-ci\` stays on the PR across GitHub update-branch merges; ordinary pushes remove \`run-ci\` so the new revision needs fresh approval.
             - 🏷️ In the gated heavy workflows above, \`ci:*\` labels select which test suites to include after the \`run-ci\` gate passes; they do not authorize CI by themselves.
             - ✅ Pushes to \`main\`, scheduled runs, and manually dispatched workflows keep their normal behavior.
 
