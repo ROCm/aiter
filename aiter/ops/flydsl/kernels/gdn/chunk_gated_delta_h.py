@@ -13,8 +13,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 
-from ..gdr_common import _gview, _load_vec, _store_vec
 from ..kernels_common import LOG2E as _LOG2E
+from .gdr_common import _gview, _load_vec, _store_vec
 
 
 def _make_fast_exp(g_is_log2_scaled: bool):
