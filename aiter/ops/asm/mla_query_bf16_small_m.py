@@ -118,8 +118,11 @@ def mla_query_bf16_small_m(
 ) -> torch.Tensor:
     """A scratch serves one stream. No kernel for a weight `pack` returns None for."""
     m = x.shape[0]
+    ptrs = (packed_a, packed_b, x, q_norm, kv_norm, cos_sin, positions, slots, cache)
+    devices = {t.device for t in (*ptrs, scratch)}
     if not (
         mla_query_bf16_small_m_supports(m, x.shape[-1], _HEADS)
+        and len(devices) == 1
         and _plain(x, (m, _HIDDEN), torch.bfloat16)
         and _plain(q_norm, (_Q_RANK,), torch.bfloat16)
         and _plain(kv_norm, (_DIM,), torch.bfloat16)
@@ -137,13 +140,13 @@ def mla_query_bf16_small_m(
         and scratch.numel() == _SCRATCH
     ):
         raise ValueError(
-            f"{_NAME}: unsupported x {tuple(x.shape)} {x.dtype} or "
-            f"cache {tuple(cache.shape)} {cache.stride()} {cache.dtype}"
+            f"{_NAME}: unsupported x {tuple(x.shape)} {x.dtype}, "
+            f"cache {tuple(cache.shape)} {cache.stride()} {cache.dtype} or "
+            f"devices {devices}"
         )
     q = torch.empty(m, _HEADS, _DIM, dtype=x.dtype, device=x.device)
-    ptrs = (packed_a, packed_b, x, q_norm, kv_norm, cos_sin, positions, slots, cache, q)
     args = _Args(
-        *(t.data_ptr() for t in ptrs),
+        *(t.data_ptr() for t in (*ptrs, q)),
         None,
         scratch.data_ptr(),
         m,
