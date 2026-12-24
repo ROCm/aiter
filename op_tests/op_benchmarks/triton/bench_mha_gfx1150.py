@@ -30,6 +30,9 @@ Do not treat a number from another GPU as a gfx1150 result.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
+import io
 import os
 import sys
 from pathlib import Path
@@ -67,6 +70,49 @@ def _device_summary() -> str:
     cus = getattr(props, "multi_processor_count", "?")
     mem_gb = getattr(props, "total_memory", 0) / (1024**3)
     return f"{props.name} arch={arch} CUs={cus} mem={mem_gb:.1f} GiB"
+
+
+class _Tee(io.TextIOBase):
+    """Write-through stream that also copies everything into a buffer."""
+
+    def __init__(self, stream, buffer: io.StringIO):
+        self._stream = stream
+        self._buffer = buffer
+
+    def write(self, text: str) -> int:
+        self._buffer.write(text)
+        return self._stream.write(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
+# bench_mha.py names its CSV after itself (plot_name = "bench_mha").
+_BENCH_CSV = "bench_mha.csv"
+# bench_mha.py catches per-config errors and prints "  [SKIP] ..." (and
+# "[SKIP] ... exceeds ... VRAM" when a config is filtered out), and catches
+# whole-run errors with "[WARN] benchmark failed: ...". In all of these cases
+# it returns normally, so the sweep has to look for these markers itself.
+_FAILURE_MARKERS = ("[SKIP]", "[WARN] benchmark failed")
+
+
+def _silent_failure_reason(shape_dir: Path, output: str) -> str | None:
+    """Explain why a bench_mha.py run that did not raise still counts as failed.
+
+    Returns None when the run looks good: no failure marker in its output and a
+    bench_mha.csv in shape_dir with at least one data row.
+    """
+    for marker in _FAILURE_MARKERS:
+        if marker in output:
+            return f"bench_mha.py printed {marker!r}"
+    csv_path = shape_dir / _BENCH_CSV
+    if not csv_path.is_file():
+        return f"no {csv_path.name} written in {shape_dir}"
+    with csv_path.open(newline="") as f:
+        rows = [row for row in csv.reader(f) if any(cell.strip() for cell in row)]
+    if len(rows) < 2:  # header only (or empty file)
+        return f"{csv_path.name} in {shape_dir} has no data rows"
+    return None
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -176,11 +222,26 @@ def main(argv: list[str] | None = None) -> int:
                     str(shape_dir),
                 ]
                 print("run:", " ".join(bench_args), flush=True)
+                # Remove a CSV left by an earlier sweep into the same -o dir so
+                # a stale result cannot hide a failure in this run.
+                (shape_dir / _BENCH_CSV).unlink(missing_ok=True)
+                # Tee stdout/stderr so bench_mha.py output still shows live and
+                # can be scanned for the failure markers it prints.
+                captured = io.StringIO()
                 try:
-                    bench_mha_main(bench_args)
+                    with (
+                        contextlib.redirect_stdout(_Tee(sys.stdout, captured)),
+                        contextlib.redirect_stderr(_Tee(sys.stderr, captured)),
+                    ):
+                        bench_mha_main(bench_args)
                 except Exception as exc:  # noqa: BLE001 -- keep the sweep going
                     failures += 1
                     print(f"FAILED {impl} {fn} {shape_dir.name}: {exc}", flush=True)
+                    continue
+                reason = _silent_failure_reason(shape_dir, captured.getvalue())
+                if reason is not None:
+                    failures += 1
+                    print(f"FAILED {impl} {fn} {shape_dir.name}: {reason}", flush=True)
 
     print(f"sweep done, failures={failures}, csv root={out_dir}", flush=True)
     return 1 if failures else 0
