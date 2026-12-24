@@ -104,6 +104,7 @@ gen_co/
 ├── co_kernels_gfx950_a16w16.json
 ├── build_co.py            # the producer
 ├── co_kernels_gfx950_a4w4.json
+├── co_kernels_gfx950_a4w4_bpreshuffle.json
 ├── gfx950/
 │   ├── a8w8_blockscale_bpreshuffle/
 │   │   ├── <launcher_name>.co
@@ -115,7 +116,8 @@ gen_co/
 │   │   ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
 │   │   ├── build_info.json
 │   │   └── asm/           # debug listings, .gitignored
-│   └── a4w4/              # same contents as a8w8_blockscale_bpreshuffle/
+│   ├── a4w4/              # same contents as a8w8_blockscale_bpreshuffle/
+│   └── a4w4_bpreshuffle/  # same contents, plus <launcher_name>_fp16.co (fp16 output)
 └── gfx1250/
     ├── <launcher_name>.co  # bare amdhsa ELF, one kernel each   (tracked)
     ├── build_info.json     # compiler + flags + per-kernel metrics (tracked)

@@ -1411,6 +1411,7 @@ def is_reduce_gluon_available(params: _UAParams, NUM_SEGMENTS, backend: str):
             and NUM_SEGMENTS <= _GLUON_REDUCE_MAX_SEGMENTS
             and head_size_padded % 32 == 0
             and params.num_query_heads % gluon_num_warps == 0
+            and triton.next_power_of_2(params.num_query_heads) == params.num_query_heads
             and params.head_size_v == params.head_size
         )
 
