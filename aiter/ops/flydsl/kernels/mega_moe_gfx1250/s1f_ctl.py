@@ -1008,13 +1008,13 @@ class _Stage1Fusion:
         if shared_experts is not None:
             shared_key = (shared_experts.w1.shape, shared_experts.x.shape[0] <= 64)
             precompiled = self.precompiled_shared.setdefault(shared_key, set())
-        if not keys <= precompiled and (
-            not torch.cuda.is_current_stream_capturing()
-        ):
+        if not keys <= precompiled and (not torch.cuda.is_current_stream_capturing()):
             groups = (0, GROUP) if loc or self._w1_placed_guess() else (0,)
             missing = keys - precompiled
             self._precompile(
-                {(*key, g) for key in missing for g in groups}, launch_args, shared_experts
+                {(*key, g) for key in missing for g in groups},
+                launch_args,
+                shared_experts,
             )
             self.d.res.arena._communicator.barrier()
             precompiled.update(keys)
