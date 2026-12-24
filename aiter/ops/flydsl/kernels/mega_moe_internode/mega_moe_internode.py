@@ -69,7 +69,12 @@ from .shared_experts import (
     shared_workspace_layout,
 )
 from .single_kernel import compile_single_kernel
-from .stage1 import WORKER_BLOCKS, compile_stage1
+from .stage1 import (
+    DISPATCH_ID_PENDING,
+    WORKER_BLOCKS,
+    compile_stage1,
+    supports_dispatch_id_checks,
+)
 from .stage1_plan import build_dispatch_plan
 from .stage2 import (
     BM,
@@ -77,6 +82,7 @@ from .stage2 import (
     K1_CTAS_PER_CU,
     peer_table_launcher,
 )
+from .stage2_common import RETURN_BF16_PENDING, RETURN_FP8_PENDING, RETURN_SCALE_PENDING
 from .stage2_layout import (
     SDMA_PLAN_WORDS_MAX,
     sdma_counter_span,
@@ -250,10 +256,17 @@ class MegaMoEInternode:
       max_tok_per_rank <= 4096).
       Independently, intra-node SDMA quantizes
       per-route GEMM2 rows before node reduction, for both source planes by default;
-    * ``comm_alg``: dispatch rail algorithm, ``"default"`` (send full per-rank
-      capacity) or ``"internode_only"`` (compact tokens routed off-node to the front
-      and send only those ``n_x`` rows over the rail; falls back to ``"default"``
-      with atomic rail flags).
+    * ``comm_alg``: ``"internode_only"`` packs tokens routed off-node and
+      returns only the corresponding partials on eligible two-node xGMI
+      paths. A bounded receiver still gets overflow status for an empty
+      return. Unsupported paths retain full returns. Use the same algorithm
+      on all ranks.
+    * Physical EP16 with one dispatch chunk, two RX planes, four dispatch
+      QPs and capacity <= 1024 checks remote expert IDs and every returned
+      BF16 or FP8 word before use, including E8M0 scales for FP8. A pair of
+      BF16 signaling NaNs matching the reserved word is quieted on send.
+      Pending words are retried up to 65,536 times before trapping.
+      Dispatch activations, scales and route weights are outside this check.
     * ``max_tok_per_rank``: a power-of-two transport capacity in [1, 16384],
       shared by all ranks. Actual input row counts may differ across ranks
       and need not be powers of two;
@@ -462,13 +475,17 @@ class MegaMoEInternode:
                 if buffers is not None and buffers.gda_peer_stride != 1 else {}
             )
             self._uncached_window = self._runtime.check_uncached_window()
+            self.check_rail_arrival = supports_dispatch_id_checks(
+                self.layout.stage1, buffer_regions=self._buffer_regions,
+                gda_peer_stride=self._transport_compile.get("gda_peer_stride", 1),
+            )
             qp_local_geom = (
                 64 <= self.mtpr < 1024
                 and (self.world_size, self.gpus_per_node) == (16, 8)
                 and self.comm_quant in _COMM_QUANT
                 and not remote_first and not self._plan.sdma
                 and not self._transport_compile
-                and not self._uncached_window
+                and (self.check_rail_arrival or not self._uncached_window)
                 and self.buffer_plan is None
                 and self.layout.stage1.dispatch_chunks == 1
                 and int(self._s1_tile["fanout_ctas_per_dest"]) > 4
@@ -481,7 +498,7 @@ class MegaMoEInternode:
                 and self._s1_tile["gemm1_tile_m"] in (32, 64, 96)
             )
             self._shared_512 = (
-                qp_local_geom and not self._plan.w2_nt and self._s1_tile["gemm1_tile_m"] == 96
+                qp_local_geom and not self._uncached_window and not self._plan.w2_nt and self._s1_tile["gemm1_tile_m"] == 96
                 and self._plan.pad_skip and self._plan.bm == 96 and self.quant == "a8w4"
                 and self._device_cus == 256 and self.max_recv_routes_per_rank is None
                 and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()
@@ -492,6 +509,9 @@ class MegaMoEInternode:
             self._init_stage1(dispatch_plan, qp_local_geom)
             self._init_internode_only()
             self._init_stage2()
+            if self.check_rail_arrival:
+                self._init_dispatch_ids()
+                self._init_return_payload()
             offer = None if self._internode_only else self._offer_dispatch_rows()
             # Constructor-time clears and compiles must be complete everywhere
             # before the first generation can receive remote writes.
@@ -511,6 +531,12 @@ class MegaMoEInternode:
                 half = self.layout.stage1.parity_depth
                 self._k2_compile["internode_only_meta"] = (
                     ready.offset, ready.nbytes // half, staging.offset + staging.nbytes // half)
+                if (self._uncached_window
+                        and self._plan.remote_order and self.mtpr == 512 and self.topk > 8
+                        and self._s1_tile["gemm1_tile_m"] == 96 and self._plan.bm == 32):
+                    self._k1_compile["remote_order_by_load"] = True
+                if self._split_remote_tickets():
+                    self._k1_compile["split_remote_tickets"] = True
             self._init_launchers()
         except Exception:
             try:
@@ -801,19 +827,7 @@ class MegaMoEInternode:
         return open_runtime()
 
     def _init_stage1(self, dispatch_plan, qp_local_geom: bool) -> None:
-        want_internode_only = self.comm_alg == "internode_only"
-        want_rm_compact = (
-            want_internode_only
-            and self.layout.stage2.source_nodes == 2
-            and not self._plan.sdma
-            and self.max_recv_routes_per_rank is None
-            and not _rail_comm.ATOMIC_FLAGS
-            and not _rail_comm._relaxed_ordering_enabled()
-            and not self._uncached_window
-            and self.layout.stage1.dispatch_chunks == 1
-            and self.mtpr < (1 << 15)
-            and self.experts < (1 << 15)
-        )
+        want_internode_only, want_rm_compact = self._select_rail_compaction()
         # One kernel for Stage1 + fused Stage2 when both run 8-wave CTAs;
         # Stage1 then publishes per-group GMM1 completion for GEMM2.
         self._stage1 = compile_stage1(
@@ -837,6 +851,7 @@ class MegaMoEInternode:
             merge_small_source_tails=self._merge_small_source_tails,
             fan2_qp_local=qp_local_geom,
             internode_only=want_internode_only,
+            check_dispatch_ids=self.check_rail_arrival,
             rm_compact=want_rm_compact,
             remote_order=self._plan.remote_order,
             dispatch_plan=dispatch_plan,
@@ -872,6 +887,48 @@ class MegaMoEInternode:
             return None
         return (self.experts, self.epr, self.gpus_per_node)
 
+    def _select_rail_compaction(self) -> tuple[bool, bool]:
+        """Return the dispatch request and eligibility for compact returns.
+
+        Each nonempty return chunk publishes its own ready word. A bounded
+        receiver also gets word zero for an empty return. With atomic
+        notifications the sender retains the last published value
+        per plane and chunk, even when that chunk skips generations.
+        """
+        dispatch = self.comm_alg == "internode_only"
+        s1 = self.layout.stage1
+        atomic = _rail_comm.ATOMIC_FLAGS
+        full_capacity = s1.route_capacity == s1.source_capacity * s1.max_routes_per_token_per_rank
+        compact = (
+            dispatch
+            and self.layout.stage2.source_nodes == 2
+            and not self._plan.sdma
+            and atomic == _rail_comm._relaxed_ordering_enabled()
+            and (self.check_rail_arrival or (full_capacity and not atomic and not self._uncached_window))
+            and s1.dispatch_chunks == 1
+            and self.mtpr < (1 << 15)
+            and self.experts < (1 << 15)
+        )
+        return dispatch, compact
+
+    def _split_remote_tickets(self) -> bool:
+        """Select per-rank GEMM2 granularity for the measured compact geometry.
+
+        Only called after Stage1 confirms compact return metadata. The
+        runtime decision uses the padded count already published by Stage1.
+        """
+        return (
+            self.check_rail_arrival
+            and self.comm_alg == "internode_only"
+            and self._uncached_window
+            and self._plan.remote_order
+            and self.quant == "a8w4"
+            and self._plan.psk_bm32
+            and (self.model_dim, self.inter_dim, self.topk, self.mtpr) == (5120, 2304, 6, 512)
+            and self._s1_tile["gemm1_tile_m"] == self._plan.bm == 96
+            and self.epr in (24, 25)
+        )
+
     def _init_internode_only(self) -> None:
         """Stage1 compiled with internode_only (see stage1 / quant.build_rail_record_quant_internode_only):
         the input quant writes node-split records and counts the cross-node rows
@@ -892,6 +949,41 @@ class MegaMoEInternode:
         plane = s1.region("dispatch_staging").nbytes // s1.parity_depth
         self._rm_ctr = self._runtime.region_address(1, "dispatch_staging") + plane
         self._rm_node = self.rank // self.gpus_per_node
+
+    def _init_dispatch_ids(self) -> None:
+        """Mark both RX planes pending before the constructor barrier.
+
+        Only ID words are reserved. Stage1 resets them before returning credit
+        to the sender, including when a later forward sends fewer rows.
+        """
+        s1 = self.layout.stage1
+        record, _, _, ids, _ = self._record_quant.layout
+        plane = s1.region("remote_dispatch_rx").nbytes // s1.parity_depth
+        if plane < self.mtpr * record:
+            raise ValueError("remote_dispatch_rx is too small for dispatch records")
+        _window_view(
+            self._runtime.region_address(1, "remote_dispatch_rx") + ids,
+            (s1.parity_depth, self.mtpr, self.topk), "<i4", (plane, record, 4),
+        ).fill_(DISPATCH_ID_PENDING)
+
+    def _init_return_payload(self) -> None:
+        """Mark both parity planes pending using the actual rail record stride."""
+        s2 = self.layout.stage2
+        bf16 = self.comm_quant == "none"
+        payload = self.model_dim * (2 if bf16 else 1)
+        scales = 0 if bf16 else self.model_dim // 32
+        record = payload + scales
+        plane = s2.region("remote_partial_rx").nbytes // s2.parity_depth
+        if plane < self.mtpr * record:
+            raise ValueError("remote_partial_rx is too small for return records")
+        base = self._runtime.region_address(2, "remote_partial_rx")
+        _window_view(
+            base, (s2.parity_depth, self.mtpr, payload // 4), "<i4", (plane, record, 4),
+        ).fill_(RETURN_BF16_PENDING if bf16 else RETURN_FP8_PENDING)
+        if scales:
+            _window_view(
+                base + payload, (s2.parity_depth, self.mtpr, scales), "|u1", (plane, record, 1),
+            ).fill_(RETURN_SCALE_PENDING)
 
     def _init_stage2(self) -> None:
         """Constant launch arguments and private buffers of both stage2 kernels.
@@ -1094,7 +1186,7 @@ class MegaMoEInternode:
                 sdma_arrival_plane=s2_plane("plane_slot_arrived"), sdma_max_chunks=sd_chunks)
 
         if (
-            self._fan2_qp_local
+            self._fan2_qp_local and not self._uncached_window
             and self._activation_dtype == "fp8"
             and int(self._s1_tile["gemm1_tile_m"]) == TILE_M
             and self._plan.bm == 32
@@ -1122,6 +1214,7 @@ class MegaMoEInternode:
             "hidden": self.model_dim, "max_tokens": self.mtpr, "topk": self.topk, "rank": self.rank,
             "source_nodes": s2.source_nodes,
             "gpus_per_node": self.gpus_per_node, "num_qp": NUM_QP, "return_chunk_tokens": self._plan.chunk_tokens,
+            "check_return_payload": self.check_rail_arrival,
             "rail_quant": _COMM_QUANT[self.comm_quant],
             "inbox_off": s2_off("plane_slot_inbox"), "inbox_bytes": s2_plane("plane_slot_inbox"),
             "slot_mask_off": s2_off("node_dest_slot_mask"),
@@ -1142,7 +1235,7 @@ class MegaMoEInternode:
             **({"local_bf16": True} if self.comm_quant in _RAIL_ONLY_COMM_QUANT else {}),
             **({"uncached_window": True} if self._uncached_window else {}),
         }
-        if (self._fan2_qp_local and self.mtpr < 1024 and self._plan.chunk_tokens >= 8
+        if (self._fan2_qp_local and not self._uncached_window and self.mtpr < 1024 and self._plan.chunk_tokens >= 8
                 and self._device_cus == 256 and self.max_recv_routes_per_rank is None
                 and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()):
             end = self.mtpr * self._record_quant.layout[0]

@@ -37,10 +37,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    atomic_add_workgroup as _atomic_add_wg,
+    _device_trap,
+    hw_xcc_id,
 )
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    hw_xcc_id,
+    atomic_add_workgroup as _atomic_add_wg,
 )
 
 from ..mxfp4_gemm_common import k_tiles_total_for
@@ -107,6 +108,27 @@ def _stage1_lds(layout, remote_order):
     )
 
 
+# Neither an expert ID nor a masked slot (-1). In internode_only the
+# upper half stores a token index below 1024 in the checked specialization.
+DISPATCH_ID_PENDING = 0x7FFFFFFE
+
+
+def supports_dispatch_id_checks(
+    layout: Stage1ArenaLayout, *, buffer_regions=(), gda_peer_stride: int = 1
+) -> bool:
+    """The physical two-node transport with one dispatch chunk and two RX planes."""
+    return (
+        layout.world_size == 16
+        and layout.gpus_per_node == 8
+        and layout.max_tokens <= 1024
+        and layout.dispatch_chunks == 1
+        and layout.parity_depth == 2
+        and layout.num_qp == 4
+        and not buffer_regions
+        and gda_peer_stride == 1
+    )
+
+
 def _plane_bytes(layout: Stage1ArenaLayout, name: str) -> int:
     region = layout.region(name)
     if not region.shape or region.shape[0] != layout.parity_depth:
@@ -170,6 +192,7 @@ def _compile_stage1(
     merge_small_source_tails: bool = False,
     fan2_qp_local: bool = False,
     internode_only: bool = False,
+    check_dispatch_ids: bool = False,
     rm_compact: bool = False,
     remote_order: bool = False,
 ):
@@ -183,8 +206,8 @@ def _compile_stage1(
     bits (below generation, or below generation << 16 | step with DCT), so the
     receivers learn n_x from the word they wait on and parse / fan out rows
     [0, n_x) only. The local fanout reads every row and takes the token index
-    from the record. Off (falls back to the plain protocol) with atomic rail
-    flags; ``.internode_only`` of the returned namespace tells the caller.
+    from the record. Atomic flags require check_dispatch_ids for this mode.
+    The returned namespace reports the effective mode in ``.internode_only``.
 
     ``gemm1_b_pf`` / ``gemm1_b_spread`` / ``gemm1_b_cm``: GMM1's weight stream
     (``_gemm1_body``'s b_pf / b_spread / b_cm); the defaults keep the original
@@ -310,9 +333,8 @@ def _compile_stage1(
     )
     # Atomic rail flags (communication.ATOMIC_FLAGS): remote_chunk_ready and
     # remote_chunk_credit are raised by WINDOW_ADD.  Both are parity-plane words
-    # with one poster that ends every generation at the same final value, so
-    # each add is the step from the previous value (plane_flag_delta for the
-    # plain words; the DCT progress steps in _rail_post).
+    # with one poster. Plain words advance by plane_flag_delta. The DCT
+    # progress and variable row counts use the deltas in _rail_post.
     ATOMIC = _rail.atomic
     if HIDDEN < 1024 or HIDDEN % 512:
         raise ValueError("Stage-1 hidden must be >= 1024 and divisible by 512")
@@ -420,14 +442,36 @@ def _compile_stage1(
         and fanout_ctas_per_dest > RAIL_QPS
     )
     # internode_only (see the docstring): ready words carry n_x in the low RM_SHIFT bits.
-    RM = bool(internode_only) and not ATOMIC
+    if check_dispatch_ids and not supports_dispatch_id_checks(
+        layout, buffer_regions=buffer_regions, gda_peer_stride=gda_peer_stride
+    ):
+        raise ValueError(
+            "check_dispatch_ids needs physical EP16 and one dispatch chunk"
+        )
+    ID_WIDTH = 1 << (TOPK - 1).bit_length()
+    ID_ROWS = THREADS // ID_WIDTH
+    RM = bool(internode_only) and (not ATOMIC or check_dispatch_ids)
+    # Atomic ready words include the previous cross-node row count. Store
+    # one final value per parity/QP after the quant prefix table [0, mtpr].
+    RM_SHADOW = (16 + (MAX_TOKENS + 1) * 4 + 63) // 64 * 64
+    if (
+        RM
+        and ATOMIC
+        and (RM_SHADOW + 2 * RAIL_QPS * 8 > _plane_bytes(layout, "dispatch_staging"))
+    ):
+        raise ValueError("dispatch_staging cannot hold the atomic ready history")
     if remote_order and (split_local or NODES != 2 or buffer_regions):
         raise ValueError(
             "remote_order needs the unsplit two-node path without buffer regions"
         )
     if remote_order and (BM != 32 or not pad_skip):
         raise ValueError("remote_order needs 32-row tiles and pad_skip")
-    RM_COMPACT = RM and bool(rm_compact) and NODES == 2 and not BOUNDED_RECV
+    RM_COMPACT = (
+        RM
+        and bool(rm_compact)
+        and NODES == 2
+        and (not BOUNDED_RECV or check_dispatch_ids)
+    )
     RM_SHIFT = 15
     if RM and MAX_TOKENS >= 1 << RM_SHIFT:
         raise ValueError("internode_only: max_tokens must be below 2**15")
@@ -509,13 +553,15 @@ def _compile_stage1(
     # and static group 0.
     # In-kernel handoffs of uncached-window data: L1-only acquires, drain-only releases.
     L1S = uncached_window
+    PREFETCH_IDS = check_dispatch_ids and not L1S
     # SEAL_PAR: thread 0 polls all of a sealer's peer words (comm_eos x8,
     # node_mask_ready xNODES) with back-to-back relaxed loads and loops on their
     # minimum, instead of one spin per word (each a dependent system-load round
     # trip even when the word is already there). The acquire that follows each
-    # group (_cta_acquire / fence_system_acquire) is unchanged. Needs the relaxed
-    # spins (no L1S); with L1S the serial spins are kept.
-    SEAL_PAR = not L1S
+    # group (_cta_acquire / fence_system_acquire) is unchanged. A single
+    # thread observes every release before the acquire, including on the
+    # checked L1S transport. Keep the legacy serial poll for unchecked L1S.
+    SEAL_PAR = check_dispatch_ids or not L1S
     # Entry: roles come from the workgroup id, and each CTA counts its own
     # launches in entry_count[block_id] (load + store, no shared atomic). Every
     # launch runs every block id exactly once, so all slots hold the same count
@@ -590,6 +636,9 @@ def _compile_stage1(
         + ("_v" + "x".join(map(str, DCT_UB)) if DCT and DCT_U0 else "")
         + ("_mst" if merge_small_source_tails else "")
         + ("_f2qp" if fan2_qp_local else "")
+        + ("_idguard" if check_dispatch_ids else "")
+        + ("_idpf" if PREFETCH_IDS else "")
+        + ("_sp" if SEAL_PAR and L1S else "")
         + ("_rm2c" if RM_COMPACT else "_rm2" if RM else "")
         + ("_ros" if remote_order else "")
         + ("_recv_status" if BOUNDED_RECV else "")
@@ -797,6 +846,20 @@ def _compile_stage1(
         def _rm_rows(ready_value):
             return fx.Int32(fx.Int64(ready_value) & fx.Int64((1 << RM_SHIFT) - 1))
 
+        def _dispatch_rows(remote_node, qp, default):
+            addr = peer_local_addr("remote_chunk_ready", remote_node)
+            if const_expr(RM):
+                return _rm_rows(
+                    comm.load_i64_global_system_relaxed(
+                        addr + fx.Int64(qp) * fx.Int64(8)
+                    )
+                )
+            if const_expr(dispatch_rows):
+                return fx.Int32(comm.load_i64_global_system_relaxed(addr)) & fx.Int32(
+                    1023
+                )
+            return default
+
         def _mst_live():
             if const_expr(RM):
                 return comm.load_i32_global_system_relaxed(_rm_ctr()) > fx.Int32(
@@ -837,7 +900,7 @@ def _compile_stage1(
             if not L1S
             else comm.spin_until_ge_i64_sleep_rx
         )
-        _release_fence = comm.publish_uncached if L1S else comm.fence_system_release
+        _release_fence = comm.drain_bypass_stores if L1S else comm.fence_system_release
 
         def _min_poll(addrs):
             # All loads issue before the first wait (relaxed, no dependency).
@@ -903,6 +966,36 @@ def _compile_stage1(
                 )
             return address
 
+        def _load_id(rx, dword):
+            return buffer_ops.buffer_load(
+                rx,
+                dword,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=comm.RD_SYS if check_dispatch_ids else 0,
+            )
+
+        def _checked_id(value, dword, live=None):
+            # A ready word can be visible before the tail of the PUT. Keep
+            # the observed ID, including -1, or poll this very word at system
+            # scope. Inactive lanes can point into a row that was never sent.
+            seen = fx.Int32(value)
+            pending = fx.Int32(DISPATCH_ID_PENDING)
+            missing = seen == pending
+            if const_expr(live is not None):
+                missing = live & missing
+            if missing:
+                rx = peer_local_addr("remote_dispatch_rx", RECV_ORDER[0])
+                addr = rx + fx.Int64(dword) * fx.Int64(4)
+                polls = fx.Int32(0)
+                while (seen == pending) & (polls < fx.Int32(65536)):
+                    seen = fx.Int32(comm.load_i32_global_system_relaxed(addr))
+                    polls = polls + fx.Int32(1)
+                if seen == pending:
+                    # A missing write must not silently become a dropped route.
+                    _device_trap()
+            return seen
+
         def _rail_post(post_qp):
             """Post QP post_qp's token records from one wave using rail_soa.
 
@@ -911,22 +1004,28 @@ def _compile_stage1(
             First wait for this QP's generation g-2 credit on the same parity.
             """
 
-            def _put_chunk(remote_node, src_base, rm_total, dc0, dcn, step, aggregate):
-                # Split posts supply an exclusive upper bound. Regular posts
-                # supply a zero-based chunk index. Encode it after the PUT
-                # so the progress value need not stay live across the post.
+            def _put_records(
+                remote_node, src_base, first, nbytes, aggregate, signal=None
+            ):
+                offset = fx.Int64(first * fx.Int32(REC_BYTES))
                 _rail.put(
                     dev_comm,
                     post_qp,
                     fx.Int32(remote_node),
                     window_handle("remote_dispatch_rx"),
-                    peer_window_off("remote_dispatch_rx", remote_node)
-                    + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
+                    peer_window_off("remote_dispatch_rx", remote_node) + offset,
                     window_handle("dispatch_staging"),
-                    src_base + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                    fx.Int64(dcn * fx.Int32(REC_BYTES)),
+                    src_base + offset,
+                    fx.Int64(nbytes),
                     aggregate=aggregate,
+                    signal=signal,
                 )
+
+            def _put_chunk(remote_node, src_base, rm_total, dc0, dcn, step, aggregate):
+                _put_records(
+                    remote_node, src_base, dc0, dcn * fx.Int32(REC_BYTES), aggregate
+                )
+                # Encode progress after the PUT to keep its live range short.
                 _rail.put_value(
                     dev_comm,
                     post_qp,
@@ -995,21 +1094,30 @@ def _compile_stage1(
                     # Atomic flags add (new value - previous value) to each ready
                     # word. Every word of this parity plane ends a generation at its
                     # final value, so generation g starts from what g - 2 left:
-                    # g - 2, or ((g - 2) << 16) | DCT_FINAL with DCT (0 before g 2).
+                    # g - 2 for plain flags. For DCT flags the previous
+                    # generation ended at DCT_FINAL. RM also encodes its row count.
                     a_gen = fx.Int64(generation)
-                    a_final = (
-                        (a_gen << fx.Int64(16)) | fx.Int64(DCT_FINAL) if DCT else a_gen
-                    )
-                    a_prev = (a_gen < fx.Int64(2)).select(
-                        fx.Int64(0),
-                        (
-                            ((a_gen - fx.Int64(2)) << fx.Int64(16))
-                            | fx.Int64(DCT_FINAL)
-                            if DCT
-                            else a_gen - fx.Int64(2)
-                        ),
-                    )
-
+                    if const_expr(RM):
+                        # The delta also has to replace the previous row count.
+                        a_final = _final_ready(rm_total)
+                        history = (
+                            _rm_ctr()
+                            + fx.Int64(RM_SHADOW)
+                            + parity * fx.Int64(RAIL_QPS * 8)
+                            + fx.Int64(post_qp) * fx.Int64(8)
+                        )
+                        a_prev = a_final - comm.shadow_flag_delta(
+                            history, a_final, lane
+                        )
+                    else:
+                        a_final = _rm_ready()
+                        # A DCT plane starts at zero on its first use (g=1 and
+                        # g=2). Keep the unguarded specialization unchanged.
+                        first_reuse = 3 if check_dispatch_ids and DCT else 2
+                        a_prev = (a_gen < fx.Int64(first_reuse)).select(
+                            fx.Int64(0),
+                            a_final - fx.Int64(2 << (16 if DCT else 0)),
+                        )
                 if const_expr(DCT and DCT_U0 and not ATOMIC):
                     # dispatch_split posts: DCT_UB chunk boundaries (see DCT_UB).
                     nch = (nr + fx.Int32(DCT - 1)) // fx.Int32(DCT)
@@ -1043,25 +1151,20 @@ def _compile_stage1(
                         dcn = (dcn < fx.Int32(DCT)).select(dcn, fx.Int32(DCT))
                         if const_expr(ATOMIC):
                             # The chunk's PUT carries its progress add: chunk 0
-                            # lifts the word from a_prev, later chunks by one.
-                            _rail.put(
-                                dev_comm,
-                                post_qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_dispatch_rx"),
-                                peer_window_off("remote_dispatch_rx", remote_node)
-                                + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                window_handle("dispatch_staging"),
-                                src_base + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                fx.Int64(dcn * fx.Int32(REC_BYTES)),
-                                aggregate=True,
+                            # lifts the word from a_prev, later chunks by one
+                            # step above the row-count bits, if present.
+                            _put_records(
+                                remote_node,
+                                src_base,
+                                dc0,
+                                dcn * fx.Int32(REC_BYTES),
+                                True,
                                 signal=(
                                     window_handle("remote_chunk_ready"),
                                     ready_off + fx.Int64(post_qp) * fx.Int64(8),
                                     (dc == fx.Int32(0)).select(
-                                        ((a_gen << fx.Int64(16)) | fx.Int64(1))
-                                        - a_prev,
-                                        fx.Int64(1),
+                                        _dct_val(1, rm_total) - a_prev,
+                                        fx.Int64(1 << RM_SHIFT if RM else 1),
                                     ),
                                 ),
                             )
@@ -1079,24 +1182,19 @@ def _compile_stage1(
                             ready_off + fx.Int64(post_qp) * fx.Int64(8),
                             a_final
                             - (nch > fx.Int32(0)).select(
-                                (a_gen << fx.Int64(16)) | fx.Int64(nch), a_prev
+                                _dct_val(nch, rm_total), a_prev
                             ),
                             aggregate=True,
                         )
                 elif const_expr(ATOMIC):
                     # The data PUT (zero bytes when this QP has no rows) carries
                     # ready word post_qp's add and rings its own doorbell.
-                    _rail.put(
-                        dev_comm,
-                        post_qp,
-                        fx.Int32(remote_node),
-                        window_handle("remote_dispatch_rx"),
-                        peer_window_off("remote_dispatch_rx", remote_node)
-                        + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                        window_handle("dispatch_staging"),
-                        src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                        fx.Int64(nr * fx.Int32(REC_BYTES)),
-                        aggregate=False,
+                    _put_records(
+                        remote_node,
+                        src_base,
+                        r0,
+                        nr * fx.Int32(REC_BYTES),
+                        False,
                         signal=(
                             window_handle("remote_chunk_ready"),
                             ready_off + fx.Int64(post_qp) * fx.Int64(8),
@@ -1115,20 +1213,9 @@ def _compile_stage1(
                             send_bytes = send_bytes + (
                                 post_qp == fx.Int32(RAIL_QPS - 1)
                             ).select(fx.Int32(8), fx.Int32(0))
-                        _rail.put(
-                            dev_comm,
-                            post_qp,
-                            fx.Int32(remote_node),
-                            window_handle("remote_dispatch_rx"),
-                            peer_window_off("remote_dispatch_rx", remote_node)
-                            + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                            window_handle("dispatch_staging"),
-                            src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                            fx.Int64(send_bytes),
-                            aggregate=False,
-                        )
+                        _put_records(remote_node, src_base, r0, send_bytes, False)
                 # Consumers wait only for chunk 0's num_qp ready words. Each QP publishes at
-                # least one ready word after its ordered data writes, so all data has arrived.
+                # least one ready word. Checked consumers also verify the ID words they read.
                 # Ready words w = post_qp + k*RAIL_QPS: a runtime offset keeps one
                 # put_value body per k (testing post_qp == w % RAIL_QPS for every w
                 # inlined num_qp bodies, ~3k instructions at TPR128, of which
@@ -1413,22 +1500,8 @@ def _compile_stage1(
                 rx_all = buffer_ops.create_buffer_resource_from_addr(
                     peer_local_addr("remote_dispatch_rx", remote_node)
                 )
-                parse_rows = ntokens
-                if const_expr(RM):
-                    parse_rows = _rm_rows(
-                        comm.load_i64_global_system_relaxed(
-                            peer_local_addr("remote_chunk_ready", remote_node)
-                            + fx.Int64(qp) * fx.Int64(8)
-                        )
-                    )
-                # agent: the 256-thread CCO CTA parses all remote tokens with a strided loop.
-                # Capacities above THREADS must process more than the first 256 records.
-                if const_expr(dispatch_rows):
-                    parse_rows = fx.Int32(
-                        comm.load_i64_global_system_relaxed(
-                            peer_local_addr("remote_chunk_ready", remote_node)
-                        )
-                    ) & fx.Int32(1023)
+                parse_rows = _dispatch_rows(remote_node, qp, ntokens)
+                if const_expr(dispatch_rows):  # noqa: SIM102
                     if (tx >= parse_rows) & (tx < fx.Int32(MAX_TOKENS)):
                         buffer_ops.buffer_store(
                             fx.Int32(0),
@@ -1446,13 +1519,22 @@ def _compile_stage1(
                         REC_I // 4
                     )
                     mask_token = token
+
+                    # Issue the independent loads before the first retry branch.
+                    # Otherwise each slot pays a separate vmcnt(0) on gfx950.
+                    ids = []
+                    if const_expr(PREFETCH_IDS):
+                        for slot in range_constexpr(TOPK):
+                            ids.append(_load_id(rx_all, record_dword + fx.Int32(slot)))
                     for slot in range_constexpr(TOPK):
-                        expert = buffer_ops.buffer_load(
-                            rx_all,
-                            record_dword + fx.Int32(slot),
-                            vec_width=1,
-                            dtype=T.i32,
+                        dword = record_dword + fx.Int32(slot)
+                        expert = (
+                            ids[slot]
+                            if const_expr(PREFETCH_IDS)
+                            else _load_id(rx_all, dword)
                         )
+                        if const_expr(check_dispatch_ids):
+                            expert = _checked_id(expert, dword)
                         if const_expr(RM and not RM_COMPACT and slot == 0):
                             mask_token = fx.Int32(expert).shrui(fx.Int32(16))
                         if const_expr(RM):
@@ -1867,9 +1949,14 @@ def _compile_stage1(
             # ID dword base: REC_I within the record.
             # Weights follow by weight_delta dwords; record IDs are padded to 16B.
             id0 = rec_dw + fx.Int32(REC_I // 4)
-            expert = buffer_ops.buffer_load(
-                rs, id0 + slot, vec_width=1, dtype=T.i32, **rd_kw
-            )
+            # The CU may have a valid ID cached from a previous use of
+            # this plane. Bypass that line even on the first checked load.
+            if const_expr(check_dispatch_ids and remote):
+                expert = _checked_id(_load_id(rs, id0 + slot), id0 + slot, live)
+            else:
+                expert = buffer_ops.buffer_load(
+                    rs, id0 + slot, vec_width=1, dtype=T.i32, **rd_kw
+                )
             tsrc = tok
             if const_expr(RM):
                 if const_expr(not (RM_COMPACT and remote)):
@@ -2952,6 +3039,32 @@ def _compile_stage1(
                         comm.fence_system_acquire()
                     _cta_acquire()
                     ktrace.range_pop()
+                    if const_expr(check_dispatch_ids):
+                        # T0 finished parsing and every destination has consumed
+                        # this plane. Publish all pending words before any wave
+                        # issues a credit permitting the next parity reuse.
+                        rx = peer_local_addr("remote_dispatch_rx", remote_node)
+                        rows = _dispatch_rows(
+                            remote_node, fx.Int32(0), fx.Int32(MAX_TOKENS)
+                        )
+                        slot = tx % fx.Int32(ID_WIDTH)
+                        for row in range(
+                            tx // fx.Int32(ID_WIDTH), rows, fx.Int32(ID_ROWS)
+                        ):
+                            if slot < fx.Int32(TOPK):
+                                off_id = (
+                                    row * fx.Int32(REC_BYTES)
+                                    + fx.Int32(REC_I)
+                                    + slot * fx.Int32(4)
+                                )
+                                comm.store_i32_global_system_relaxed(
+                                    rx + fx.Int64(off_id), fx.Int32(DISPATCH_ID_PENDING)
+                                )
+                        # ID resets are system-scoped stores (sc0 | sc1), even
+                        # on a cached window. Drain every wave before allowing
+                        # any QP to credit the sender for this parity slot.
+                        comm.drain_bypass_stores()
+                        gpu.barrier()
                     credit_byte = peer_window_off(
                         "remote_chunk_credit", remote_node
                     ) + fx.Int64(consume_index) * fx.Int64(8)
@@ -2959,26 +3072,14 @@ def _compile_stage1(
                         ktrace.range_push(
                             "S1 credit post", fx.Int32(remote_node * layout.num_qp) + qp
                         )
-                        if const_expr(ATOMIC):
-                            _rail.add_flag(
-                                dev_comm,
-                                qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_chunk_credit"),
-                                credit_byte,
-                                comm.plane_flag_delta(generation),
-                                aggregate=True,
-                            )
-                        else:
-                            _rail.put_value(
-                                dev_comm,
-                                qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_chunk_credit"),
-                                credit_byte,
-                                generation,
-                                aggregate=True,
-                            )
+                        _rail.post_credit(
+                            dev_comm,
+                            qp,
+                            fx.Int32(remote_node),
+                            window_handle("remote_chunk_credit"),
+                            credit_byte,
+                            generation,
+                        )
                         # Ring per chunk so the peer sees each credit as soon as it is
                         # earned; nothing here needs our own completion, so reap only
                         # the last request (one QP completes in order).

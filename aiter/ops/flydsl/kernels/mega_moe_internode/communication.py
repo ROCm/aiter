@@ -152,11 +152,11 @@ def _l1s_probe(base: fx.Int64, result: fx.Int64):
     if writer:
         for i in range(tx, fx.Int32(_PROBE_DWORDS), fx.Int32(_PROBE_THREADS)):
             buffer_ops.buffer_store(fx.Int32(1), data, i)
-        publish_uncached()
+        drain_bypass_stores()
         gpu.barrier()
         if tx == fx.Int32(0):
             store_i32_global_system_relaxed(flag + fx.Int64(8), hw_xcc_id())
-            publish_uncached()
+            drain_bypass_stores()
             store_i64_global_system_relaxed(flag, fx.Int64(1))
     else:
         if tx == fx.Int32(0):
@@ -205,9 +205,12 @@ def window_bypasses_l2(window_ptr: int, device) -> bool:
     return stale == 0 and timeouts == 0 and same_xcd < _PROBE_PAIRS
 
 
-def publish_uncached():
-    """Publish this wave's earlier stores to the uncached window: wait for their completion.
-    The memory clobber keeps the compiler from moving memory ops across it."""
+def drain_bypass_stores():
+    """Wait for stores that bypass L2 via the window or system scope.
+
+    The memory clobber keeps the compiler from moving memory ops across
+    the wait. Ordinary cached stores still require a release fence.
+    """
     _llvm_d.InlineAsmOp(
         None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True
     )
@@ -854,6 +857,13 @@ class RailGda:
             **kw,
             **sig,
         )
+
+    def post_credit(self, dev_comm, ctx, peer, win, off, generation):
+        """Return a parity slot. Credits advance every generation, even for zero rows."""
+        if self.atomic:
+            self.add_flag(dev_comm, ctx, peer, win, off, plane_flag_delta(generation))
+        else:
+            self.put_value(dev_comm, ctx, peer, win, off, generation)
 
     def add_flag(self, dev_comm, ctx, peer, win, off, delta, *, aggregate=True):
         """Atomic flag with no data to follow: a zero-byte put carrying the

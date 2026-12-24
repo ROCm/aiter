@@ -399,7 +399,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     g2_tail: bool = False, pad_skip: bool = False, w2_nt: bool = False,
     reverse_local_w2: bool = False, quarter: bool = False,
     g2_pair: bool = False, group64: bool = False, hot_w2: bool = False, col_pool: bool = False,
-    pool_tail_split: int = 0, psk_bm32: bool = False, remote_order: tuple = ()):
+    pool_tail_split: int = 0, psk_bm32: bool = False, remote_order: tuple = (),
+    remote_order_by_load: bool = False, split_remote_tickets: bool = False):
 # fmt: on
     """Build the persistent GEMM2 + node push body (stage2 kernel1).
 
@@ -571,10 +572,34 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # part 1 (remote plane reduce + rail) overlaps the local units, as in
     # remote_first.
     RO = bool(remote_order)
+    # On a balanced rank, expose the three 32-row subtiles separately
+    # so the remote subtile can complete early. Keep whole groups on a
+    # busy rank to amortize W2 reads. Both modes share the same scratch.
+    RO_SPLIT = 0
+    if split_remote_tickets and not RO:
+        raise ValueError("rank-dependent ticket size requires remote order")
     if RO:
         RO_NODE, RO_OFF, RO_PLANE, RO_MAXU = (int(v) for v in remote_order)
         RO_ROUNDS = -(-RO_MAXU // THREADS_K1)
         RO_GROUP = select_remote_group(topk)
+        # A busy rank benefits from keeping each expert's W2 tiles together.
+        # Compare its ticket count to a uniformly distributed batch, including
+        # Stage1 padding. All CTAs use the same published count, as for claim().
+        RO_LOAD_LIMIT = 0
+        if remote_order_by_load:
+            if not RO_GROUP or GS != 1 or LE <= 0:
+                raise ValueError("load-aware remote order needs grouped 32-row tickets")
+            RO_LOAD_LIMIT = LE * G1_G * _ceil_div(max_tok * topk, LE * G1_G * BM)
+        if split_remote_tickets:
+            if (RO_GROUP or not psk_bm32 or not pad_skip or G1_G != GS or GS != 3
+                    or LE <= 0):
+                raise ValueError("split tickets require aligned groups and the 32-row tail body")
+            # Static group 0 is allocated even for inactive experts. The
+            # threshold is 1.5 times the number of padded groups for
+            # uniformly distributed work (72 at 24 experts, 75 at 25).
+            RO_SPLIT = 3 * LE * _ceil_div(max_tok * topk, LE * GBM) // 2
+            if GS * RO_SPLIT > RO_MAXU:
+                raise ValueError("split ticket plan exceeds remote order scratch")
         ro_perm_off = (lds_bytes + 15) // 16 * 16
         ro_wcnt_off = ro_perm_off + 4 * RO_ROUNDS * THREADS_K1
         lds_bytes = ro_wcnt_off + 4 * (RO_ROUNDS * WAVES + 1)
@@ -810,7 +835,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             kernel_key += f"_rosx{RO_MAXU}"
         else:
             kernel_key += f"_ros{RO_NODE}m{RO_MAXU}" + ("g" if RO_GROUP else "")
+            if RO_LOAD_LIMIT:
+                kernel_key += f"_rol{RO_LOAD_LIMIT}"
+            if RO_SPLIT:
+                kernel_key += f"_adaptm{RO_SPLIT}"
     kernel_tags = [f"g2t{GBM}x{BN}x{BK}", "g2s" if G2_STEAL else "", "sd" if sdma else ""]
+    if RO_SPLIT:
+        kernel_tags.append("adaptm")
 
     # The body is a device function: the fused stage2 kernel and the single
     # kernel inline it with their own block index.
@@ -1323,16 +1354,27 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             def _ro_lds(off, i):
                 return lds_typed_ptr(fx.Int32(off) + i * fx.Int32(4), T.i32, align=4)
 
+            if const_expr(RO_SPLIT):
+                # All workgroups see the same sealed count on this rank.
+                # A 32-row ticket uses the existing PAD_SKIP tail routine.
+                fine = total_m_blocks <= fx.Int32(RO_SPLIT)
+                step = fine.select(fx.Int32(1), fx.Int32(GS))
+                total_m_blocks = fine.select(total_m_blocks * fx.Int32(GS), total_m_blocks)
             ro_bits = []
             ro_below = []
             for _k in range_constexpr(RO_ROUNDS):
                 ro_u = fx.Int32(_k * THREADS_K1) + tx_i32
                 ro_in = ro_u < total_m_blocks
-                ro_ent = fx.Int32(a_map_buf[ro_in.select(ro_u, fx.Int32(0)) * fx.Int32(GS)])
+                if const_expr(RO_SPLIT):
+                    ro_ent = fx.Int32(a_map_buf[ro_in.select(ro_u, fx.Int32(0)) * step])
+                else:
+                    ro_ent = fx.Int32(a_map_buf[ro_in.select(ro_u, fx.Int32(0)) * fx.Int32(GS)])
                 ro_ph = ro_ent & fx.Int32(PSK_MASK)
                 ro_nv = ro_ent.shrui(fx.Int32(PSK_SHIFT))
                 ro_rem = fx.Int32(0)
-                for _j in range_constexpr(GS):
+                # For a whole aligned group remote rows start in its
+                # first tile. For one 32-row ticket, test that tile alone.
+                for _j in range_constexpr(1 if RO_SPLIT else GS):
                     # GEMM1 sorts a group's remote-source rows first: its j-th
                     # 32-row tile has some iff the group counts more than 32 j
                     # (RO_GROUP: a group's tiles all go with its remote rows).
@@ -1341,6 +1383,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         ro_tags + fx.Int64(ro_ph + fx.Int32(_j) - ro_t) * fx.Int64(4))).shrui(fx.Int32(16))
                     ro_hit = ro_in & (fx.Int32(_j) < ro_nv) & (
                         (fx.Int32(0) if RO_GROUP else ro_t * fx.Int32(32)) < ro_w)
+                    if const_expr(RO_LOAD_LIMIT):
+                        # Only defer purely local tiles. When at most 32 rows
+                        # are remote, Stage1 puts all of them in tile zero.
+                        ro_hit = ro_hit & (
+                            (total_m_blocks > fx.Int32(RO_LOAD_LIMIT))
+                            | (ro_w > fx.Int32(32))
+                            | (ro_t == fx.Int32(0))
+                        )
                     ro_rem = ro_hit.select(fx.Int32(1), ro_rem)
                 ro_bal = fx.Int64(rocdl.ballot(T.i64, (ro_rem != fx.Int32(0)).ir_value()))
                 ro_lo = fx.Int32(rocdl.mbcnt_lo(
@@ -1376,7 +1426,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 # its claim-ahead parks the next ticket in LDS slot ``slot``.
                 m_block = fx.Int32(rocdl.readfirstlane(
                     T.i32, fx.ptr_load(_ro_lds(ro_perm_off, t)).ir_value()))
-                m_row0 = m_block * fx.Int32(GBM)
+                if const_expr(RO_SPLIT):
+                    m_row0 = m_block * step * fx.Int32(BM)
+                else:
+                    m_row0 = m_block * fx.Int32(GBM)
                 a_ent = fx.Int32(rocdl.readfirstlane(
                     T.i32, fx.Int32(a_map_buf[m_row0 // fx.Int32(BM)]).ir_value()))
                 a_row = (a_ent & fx.Int32((1 << PSK_SHIFT) - 1)) * fx.Int32(BM)
@@ -1389,8 +1442,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         )
                 else:
                     if const_expr(PAD_SKIP_BM32):
-                        if a_nv == fx.Int32(1):
-                            run_unit((m_block * fx.Int32(GS)) * num_n_blocks + dyn_n0, m_block,
+                        small = a_nv == fx.Int32(1)
+                        first_tile = m_block * fx.Int32(GS)
+                        if const_expr(RO_SPLIT):
+                            small = small | fine
+                            first_tile = m_block * step
+                        if small:
+                            run_unit(first_tile * num_n_blocks + dyn_n0, m_block,
                                      a_row, slot=slot, bm=BM)
                         else:
                             run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row, slot=slot)

@@ -32,9 +32,13 @@ from flydsl.expr.typing import BFloat16, Float32, T
 
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
+    _device_trap,
+)
+from aiter.ops.flydsl.kernels.communication_ops_utils import (
     invalidate_l1 as _invalidate_l1,
 )
 
+from ..tensor_shim import buf_copy_store, ptr_buf_tensor
 from . import communication as comm
 from .buffer_addressing import (
     region_local_address,
@@ -45,6 +49,11 @@ from .buffer_addressing import (
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .stage2_common import (
+    _RETURN_SCALE_WORD,
+    RETURN_BF16_PENDING,
+    RETURN_FP8_PENDING,
+    RETURN_SCALE_PENDING,
+    _bf16_return_word,
     _ceil_div_rt,
     _fp8_encode8,
     _fp8_encode8_quad,
@@ -156,6 +165,7 @@ def compile_stage2_node_combine(
     p1dyn: int = 0,
     empty_packet_off: int = 0,
     return_rows_meta: tuple = (),
+    check_return_payload: bool = False,
     internode_only_meta: tuple = (),
 ):
     """Build kernel2's body for a 512-thread (8-wave) CTA.
@@ -270,6 +280,8 @@ def compile_stage2_node_combine(
         )
     RAIL_FP8 = rail_quant == "fp8_blockwise_1x32"
     LOCAL_BF16 = bool(local_bf16)
+    if check_return_payload and NODES != 2:
+        raise ValueError("return payload checks require a two-node rail")
     if LOCAL_BF16 and not RAIL_FP8:
         raise ValueError("local_bf16 needs the fp8 rail")
     if RAIL_FP8:
@@ -299,6 +311,8 @@ def compile_stage2_node_combine(
             f"inbox 行宽 {INBOX_ROW_BYTES} 不是 8 的倍数,向量化 load 会错位"
         )
     VEC = 8  # Eight BF16 values per lane = 16B.
+    PAYLOAD_WORDS = VEC // 4 if RAIL_FP8 else VEC // 2
+    PENDING_WORD = RETURN_FP8_PENDING if RAIL_FP8 else RETURN_BF16_PENDING
     RED_BATCH = min(int(topk), 8)  # Outstanding top-k loads per reduction batch.
     RED_BATCHES = _ceil_div(int(topk), RED_BATCH)
     # Reduce units interleaved per wave step (see the reduce loop): at most 24
@@ -370,12 +384,12 @@ def compile_stage2_node_combine(
     # source when it is posted (communication._virtual_put), i.e. before the reduce.
     PREPOST = gda_peer_stride == 1
     RM_COMPACT = bool(internode_only_meta)
-    if RM_COMPACT and (
-        return_rows_meta or token_ready or ATOMIC or RECV_STATUS or sdma or NODES != 2
-    ):
+    if RM_COMPACT and (return_rows_meta or token_ready or sdma or NODES != 2):
         raise ValueError(
-            "internode_only_meta requires 2-node xgmi non-atomic Stage2 without return_rows_meta/token_ready"
+            "internode_only_meta requires 2-node xgmi without return_rows_meta/token_ready"
         )
+    if RM_COMPACT and (ATOMIC or RECV_STATUS) and not check_return_payload:
+        raise ValueError("atomic or bounded compact returns require arrival checks")
     EARLY7 = (
         empty_packet_off > 0
         and PREPOST
@@ -428,12 +442,16 @@ def compile_stage2_node_combine(
     S_CRDS = scratch["final"] + 2  # credits-posted stamp (see _post_credits)
     if scratch["chunk"] <= S_CRDS:
         raise ValueError("credit stamp word does not fit the scratch padding")
+    check_tag = "rcheck_word" if L1S else "rcheck_word_wt"
+    if not RAIL_FP8:
+        check_tag = "rcheck_bf16"
     kernel_key = (
         f"megamoe_k2_h{HIDDEN}_t{MAX_TOKENS}_k{TOPK}"
         + ("_l1s" if L1S else "")
         + f"_qp{NUM_QP}_c{CHUNK}_w{WAVES}"
         # Include rail CQ CCQE polling mode in the kernel name, which is the FlyDSL cache key.
         + ("_ccqe" if _rail_ccqe() else "")
+        + (f"_{check_tag}" if check_return_payload else "")
         + ("_qr8" if RAIL_FP8 else "")
         + (f"_p1d{P1DYN}" if P1DYN else "")
         + f"_de{epoch_off}_"
@@ -473,6 +491,7 @@ def compile_stage2_node_combine(
     )
     kernel_tags = [
         f"cb{NUM_QP}x{CHUNK}",  # combine: rail QPs x tokens per chunk
+        check_tag if check_return_payload else "",
         "qr8" if RAIL_FP8 else "",
         "lb16" if LOCAL_BF16 else "",
         f"p1d{P1DYN}" if P1DYN else "",
@@ -567,26 +586,14 @@ def compile_stage2_node_combine(
             if wave == fx.Int32(_peer_index % WAVES):
                 _peer_node = REMOTE_NODES[_peer_index]
                 _destination_index = node - int(node > _peer_node)
-                if const_expr(ATOMIC):
-                    _rail.add_flag(
-                        dev_comm,
-                        fx.Int32(0),
-                        fx.Int32(_peer_node),
-                        _cr_win,
-                        _cr_off + fx.Int64(_destination_index * 8),
-                        comm.plane_flag_delta(generation - fx.Int64(1)),
-                        aggregate=True,
-                    )
-                else:
-                    _rail.put_value(
-                        dev_comm,
-                        fx.Int32(0),
-                        fx.Int32(_peer_node),
-                        _cr_win,
-                        _cr_off + fx.Int64(_destination_index * 8),
-                        generation - fx.Int64(1),
-                        aggregate=True,
-                    )
+                _rail.post_credit(
+                    dev_comm,
+                    fx.Int32(0),
+                    fx.Int32(_peer_node),
+                    _cr_win,
+                    _cr_off + fx.Int64(_destination_index * 8),
+                    generation - fx.Int64(1),
+                )
                 if const_expr(ring):
                     _rail.flush_async(dev_comm, fx.Int32(0), fx.Int32(_peer_node))
 
@@ -987,6 +994,93 @@ def compile_stage2_node_combine(
             )
         else:
             local_read = accum_rsrc
+        if const_expr(check_return_payload):
+            rx_rows = local_tokens
+            if const_expr(RM_COMPACT):
+                rx_rows = own_nx
+            elif const_expr(bool(return_rows_meta)):
+                rx_rows = own_rows
+            rx_extent = rx_rows * fx.Int32(RECORD_BYTES)
+            if const_expr(RAIL_FP8):
+                scale_words = ptr_buf_tensor(
+                    rx_ptr, fx.Int32, num_records_bytes=rx_extent
+                )
+            payload_vecs = ptr_buf_tensor(
+                rx_ptr, fx.Int32, unit_elems=PAYLOAD_WORDS, num_records_bytes=rx_extent
+            )
+
+        def _checked_pair(lo, hi, pos, ok, pending):
+            # Invalid CMB_U units alias a live unit. They must neither poll
+            # nor rearm it. A compact local-only token maps out of bounds.
+            if ok & ((lo == pending) | (hi == pending)):
+                addr = rx_ptr + fx.Int64(pos)
+                polls = fx.Int32(0)
+                while ((lo == pending) | (hi == pending)) & (polls < fx.Int32(65536)):
+                    lo = fx.Int32(comm.load_i32_global_system_relaxed(addr))
+                    hi = fx.Int32(
+                        comm.load_i32_global_system_relaxed(addr + fx.Int64(4))
+                    )
+                    polls = polls + fx.Int32(1)
+                if (lo == pending) | (hi == pending):
+                    _device_trap()
+            return lo, hi
+
+        def _checked_payload(packed, pos, ok):
+            # Poll every dword before rearming the lane with a single store.
+            # Each lane owns eight FP8 or BF16 values (two or four dwords).
+            pending = fx.Int32(PENDING_WORD)
+            words = fx.Vector(packed)
+            checked = []
+            for i in range_constexpr(0, PAYLOAD_WORDS, 2):
+                lo, hi = _checked_pair(
+                    fx.Int32(words[i]),
+                    fx.Int32(words[i + 1]),
+                    pos + fx.Int32(i * 4),
+                    ok,
+                    pending,
+                )
+                checked.append(lo)
+                checked.append(hi)
+            if ok:
+                buf_copy_store(
+                    payload_vecs,
+                    pos // fx.Int32(PAYLOAD_WORDS * 4),
+                    fx.Vector.from_elements([pending] * PAYLOAD_WORDS, fx.Int32),
+                    fx.Int32,
+                    unit_elems=PAYLOAD_WORDS,
+                    cache_modifier=comm.RD_SYS,
+                )
+            return fx.Vector.from_elements(checked, fx.Int32).ir_value()
+
+        def _checked_scale(value, pos, ok):
+            # All four lanes of the quad load the same byte. Retry only
+            # pending bytes, with system-scoped, naturally aligned polls.
+            scale = fx.Uint8(value).to(fx.Uint32).bitcast(fx.Int32)
+            pending = fx.Int32(RETURN_SCALE_PENDING)
+            word = pos // fx.Int32(4)
+            if ok & (scale == pending):
+                addr = rx_ptr + fx.Int64(word) * fx.Int64(4)
+                shift = (pos & fx.Int32(3)) * fx.Int32(8)
+                polls = fx.Int32(0)
+                while (scale == pending) & (polls < fx.Int32(65536)):
+                    data = fx.Int32(comm.load_i32_global_system_relaxed(addr))
+                    scale = data.shrui(shift) & fx.Int32(255)
+                    polls = polls + fx.Int32(1)
+                if scale == pending:
+                    _device_trap()
+            # One wave owns 512 columns = 16 scale bytes. All its lanes have
+            # finished the loads before four leaders rearm their dwords.
+            # The bounded descriptor ignores non-remote and padded rows.
+            if ok & ((lane & fx.Int32(15)) == fx.Int32(0)):
+                buf_copy_store(
+                    scale_words,
+                    word,
+                    fx.Int32(_RETURN_SCALE_WORD),
+                    fx.Int32,
+                    cache_modifier=comm.RD_SYS,
+                )
+            return scale
+
         return_generation = generation
         if const_expr(RECV_STATUS):
             return_generation = generation * fx.Int64(2)
@@ -1051,6 +1145,60 @@ def compile_stage2_node_combine(
                     inbox_ptr + fx.Int64(plane * INBOX_PLANE_BYTES),
                     num_records_bytes=fx.Int32(INBOX_PLANE_BYTES),
                 )
+
+            def _ready_off(ck):
+                return (
+                    _group_ready_off
+                    + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                    + fx.Int64(ck) * fx.Int64(8)
+                )
+
+            def _return_status():
+                if const_expr(RECV_STATUS):
+                    return return_generation + fx.Int64(_node_recv_overflow())
+                return return_generation
+
+            def _post_ready(qp, ck, status):
+                # Atomic data PUTs carry their own signal. Only an empty
+                # compact return needs a standalone ADD with the same history.
+                off = _ready_off(ck)
+                if const_expr(ATOMIC):
+                    _rail.add_flag(
+                        dev_comm,
+                        qp,
+                        fx.Int32(plane),
+                        group_ready_win,
+                        off,
+                        _ready_add(peer_index, ck, status),
+                    )
+                else:
+                    _rail.put_value(
+                        dev_comm, qp, fx.Int32(plane), group_ready_win, off, status
+                    )
+
+            def _post_partial(qp, ck, first, rows):
+                signal = None
+                if const_expr(ATOMIC):
+                    signal = (
+                        group_ready_win,
+                        _ready_off(ck),
+                        _ready_add(peer_index, ck, _return_status()),
+                    )
+                offset = fx.Int64(first) * fx.Int64(RECORD_BYTES)
+                _rail.put(
+                    dev_comm,
+                    qp,
+                    fx.Int32(plane),
+                    rx_win,
+                    _rx_off + fx.Int64(destination_peer_index * RX_PEER_BYTES) + offset,
+                    accumulator_win,
+                    _accumulator_off
+                    + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
+                    + offset,
+                    fx.Int64(rows) * fx.Int64(RECORD_BYTES),
+                    signal=signal,
+                )
+
             if const_expr(PREPOST and plane != local_plane):  # noqa: SIM102
                 # The QP owner posts chunk bx's PUT + ready value (see PREPOST). With
                 # WRING chunk ck rides QP ck, so owner bx has at most chunk bx.
@@ -1064,35 +1212,10 @@ def compile_stage2_node_combine(
                     _ptok = _min_rt(fx.Int32(CHUNK), _p_rows - _pfirst)
                     if const_expr(bool(return_rows_meta)):
                         _ptok = _min_rt(fx.Int32(CHUNK), peer_rows - _pfirst)
-                    _povf = fx.Int32(0)
-                    if const_expr(RECV_STATUS):
-                        _povf = _node_recv_overflow()
                     if const_expr(ATOMIC):
-                        _rail.put(
-                            dev_comm,
-                            bx,
-                            fx.Int32(plane),
-                            rx_win,
-                            _rx_off
-                            + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                            + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                            accumulator_win,
-                            _accumulator_off
-                            + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
-                            + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                            fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
-                            aggregate=True,
-                            signal=(
-                                group_ready_win,
-                                _group_ready_off
-                                + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                                + fx.Int64(bx) * fx.Int64(8),
-                                _ready_add(
-                                    peer_index, bx, return_generation + fx.Int64(_povf)
-                                ),
-                            ),
-                        )
+                        _post_partial(bx, bx, _pfirst, _ptok)
                     else:
+                        pre_status = _return_status()
                         if (
                             const_expr(not EARLY7 or part != 0)
                             or sent_early == fx.Int32(0)
@@ -1101,32 +1224,8 @@ def compile_stage2_node_combine(
                                 _ptok = (sent_suffix != fx.Int32(0)).select(
                                     fx.Int32(8), _ptok
                                 )
-                            _rail.put(
-                                dev_comm,
-                                bx,
-                                fx.Int32(plane),
-                                rx_win,
-                                _rx_off
-                                + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                                + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                                accumulator_win,
-                                _accumulator_off
-                                + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
-                                + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                                fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
-                                aggregate=True,
-                            )
-                        _rail.put_value(
-                            dev_comm,
-                            bx,
-                            fx.Int32(plane),
-                            group_ready_win,
-                            _group_ready_off
-                            + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                            + fx.Int64(bx) * fx.Int64(8),
-                            return_generation + fx.Int64(_povf),
-                            aggregate=True,
-                        )
+                            _post_partial(bx, bx, _pfirst, _ptok)
+                        _post_ready(bx, bx, pre_status)
                     # Publish the posted QP state to the ringing CTA (another XCD).
                     comm.fence_system_release()
                     if lane == fx.Int32(0):
@@ -1231,56 +1330,7 @@ def compile_stage2_node_combine(
                         comm.fence_system_acquire()  # the owner's QP state, as the owner's reap does
                         _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
                     if _prei == fx.Int32(0):
-                        if const_expr(ATOMIC):
-                            # The chunk's ready add rides its PUT (WRING or not): no
-                            # WRING ready WQE and no QP-owner ready loop.
-                            _wovf = fx.Int32(0)
-                            if const_expr(RECV_STATUS):
-                                _wovf = _node_recv_overflow()
-                            _rail.put(
-                                dev_comm,
-                                _qp,
-                                fx.Int32(plane),
-                                rx_win,
-                                _rx_off
-                                + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                                + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                accumulator_win,
-                                _accumulator_off
-                                + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
-                                + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
-                                aggregate=True,
-                                signal=(
-                                    group_ready_win,
-                                    _group_ready_off
-                                    + fx.Int64(
-                                        destination_peer_index * GROUP_PEER_BYTES
-                                    )
-                                    + fx.Int64(ck) * fx.Int64(8),
-                                    _ready_add(
-                                        peer_index,
-                                        ck,
-                                        return_generation + fx.Int64(_wovf),
-                                    ),
-                                ),
-                            )
-                        else:
-                            _rail.put(
-                                dev_comm,
-                                _qp,
-                                fx.Int32(plane),
-                                rx_win,
-                                _rx_off
-                                + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                                + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                accumulator_win,
-                                _accumulator_off
-                                + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
-                                + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
-                                aggregate=True,
-                            )
+                        _post_partial(_qp, ck, ck_first, ck_tok)
                     ktrace.mark("S2 put", fx.Int32(plane * 64) + ck)
                     # This chunk's ready value right behind its data on
                     # the same QP, and the doorbell now rather than when
@@ -1290,20 +1340,7 @@ def compile_stage2_node_combine(
                     # on ctx 0, which CTA0 stamps as posted.
                     if _p_wring & (_prei == fx.Int32(0)):
                         if const_expr(not ATOMIC):
-                            _ovf = fx.Int32(0)
-                            if const_expr(RECV_STATUS):
-                                _ovf = _node_recv_overflow()
-                            _rail.put_value(
-                                dev_comm,
-                                _qp,
-                                fx.Int32(plane),
-                                group_ready_win,
-                                _group_ready_off
-                                + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                                + fx.Int64(ck) * fx.Int64(8),
-                                return_generation + fx.Int64(_ovf),
-                                aggregate=True,
-                            )
+                            _post_ready(_qp, ck, _return_status())
                         if (_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
                             ktrace.range_push(
                                 "wait:s2 crdef stamp", fx.Int32(plane * 64) + ck
@@ -1570,6 +1607,16 @@ def compile_stage2_node_combine(
                                 .to(BFloat16)
                                 .bitcast(fx.Int32)
                             )
+                            if const_expr(
+                                check_return_payload and plane != local_plane
+                            ):
+                                out = fx.Vector.from_elements(
+                                    [
+                                        _bf16_return_word(out[i])
+                                        for i in range_constexpr(PAYLOAD_WORDS)
+                                    ],
+                                    fx.Int32,
+                                )
                             _elem = token_index * fx.Int32(HIDDEN) + col
                             if const_expr(LOCAL_BF16):
                                 _elem = (
@@ -1727,27 +1774,27 @@ def compile_stage2_node_combine(
                     ktrace.range_pop()
                     ktrace.range_push("S2 combine ring", fx.Int32(plane * 64) + bx)
                     comm.fence_system_acquire()
-                    node_overflow = fx.Int32(0)
-                    if const_expr(RECV_STATUS and not ATOMIC):
-                        node_overflow = _node_recv_overflow()
-                    # WRING: the chunk workers posted the ready values and rang; this
-                    # flush only returns a request covering the QP for Phase 2.
-                    # Atomic flags: every chunk's PUT carried its ready add.
-                    _ow0 = _p_wring.select(_p_chunks, bx)
-                    if const_expr(ATOMIC):
-                        _ow0 = _p_chunks
-                    for chunk in range(_ow0, _p_chunks, fx.Int32(NUM_QP)):
-                        _rail.put_value(
-                            dev_comm,
-                            bx,
-                            fx.Int32(plane),
-                            group_ready_win,
-                            _group_ready_off
-                            + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                            + fx.Int64(chunk) * fx.Int64(8),
-                            return_generation + fx.Int64(node_overflow),
-                            aggregate=True,
-                        )
+                    if const_expr(not ATOMIC):
+                        status = _return_status()
+                    if const_expr(RM_COMPACT and RECV_STATUS):  # noqa: SIM102
+                        # Word zero carries the overflow vote even without a data
+                        # chunk. QP 0 already owns the deferred credits and will
+                        # ring below. Reuse the same parity credit and ADD history.
+                        if (bx == fx.Int32(0)) & (_p_chunks == fx.Int32(0)):
+                            if lane == fx.Int32(0):
+                                comm.spin_until_ge_i64_system_relaxed(
+                                    credit_ptr, generation - fx.Int64(2)
+                                )
+                            if const_expr(ATOMIC):
+                                _post_ready(bx, bx, _return_status())
+                            else:
+                                _post_ready(bx, bx, status)
+                    # WRING workers posted their own ready values. Atomic PUTs
+                    # always carry a signal, including when WRING is disabled.
+                    if const_expr(not ATOMIC):
+                        _ow0 = _p_wring.select(_p_chunks, bx)
+                        for chunk in range(_ow0, _p_chunks, fx.Int32(NUM_QP)):
+                            _post_ready(bx, chunk, status)
                     _rail_req = fx.Int64(
                         _rail.flush_async(dev_comm, bx, fx.Int32(plane))
                     )
@@ -1926,13 +1973,21 @@ def compile_stage2_node_combine(
                     if (wbx == fx.Int32(0)) & (tx == fx.Int32(0)):
                         overflow = _node_recv_overflow()
                         for _peer_index in range_constexpr(NODES - 1):
-                            word = fx.Int64(
-                                comm.load_i64_global_system_relaxed(
-                                    group_ready_ptr
-                                    + fx.Int64(_peer_index * GROUP_PEER_BYTES)
-                                    + fx.Int64(ck) * fx.Int64(8)
-                                )
+                            status_addr = (
+                                group_ready_ptr
+                                + fx.Int64(_peer_index * GROUP_PEER_BYTES)
+                                + fx.Int64(ck) * fx.Int64(8)
                             )
+                            # Compact chunk zero can be local-only, so its
+                            # payload wait may have skipped the status word.
+                            if const_expr(RM_COMPACT):
+                                word = comm.spin_until_ge_i64_system_relaxed(
+                                    status_addr, return_generation
+                                )
+                            else:
+                                word = fx.Int64(
+                                    comm.load_i64_global_system_relaxed(status_addr)
+                                )
                             overflow = overflow | fx.Int32(word & fx.Int64(1))
                         # The error bit is constant across this forward's chunks.
                         # CTA0 observes the local vote and every peer's first
@@ -2073,17 +2128,28 @@ def compile_stage2_node_combine(
                                     ),
                                 )
                             )
-                        else:
-                            parts.append(
-                                buffer_ops.buffer_load(
-                                    rx_rsrc,
-                                    fx.Int32(_peer_index * RX_PEER_BYTES // 4)
-                                    + (rx_row * fx.Int32(HIDDEN) + col) // fx.Int32(2),
-                                    vec_width=4,
-                                    dtype=T.i32,
-                                    cache_modifier=_CM_SYS,
+                            if const_expr(check_return_payload):
+                                # Only the remote part carries addresses. Keep all
+                                # CMB_U loads in flight until the consuming loop.
+                                scale_pos = (
+                                    _rrow + fx.Int32(HIDDEN) + col // fx.Int32(32)
                                 )
+                                parts[-1] = (*parts[-1], scale_pos, _rrow + col)
+                        else:
+                            word = fx.Int32(_peer_index * RX_PEER_BYTES // 4) + (
+                                rx_row * fx.Int32(HIDDEN) + col
+                            ) // fx.Int32(2)
+                            data = buffer_ops.buffer_load(
+                                rx_rsrc,
+                                word,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=_CM_SYS,
                             )
+                            if const_expr(check_return_payload):
+                                parts.append((data, word * fx.Int32(4)))
+                            else:
+                                parts.append(data)
                     if const_expr(shared is not None):
                         # Shared-expert rows (BF16, j ascending), loaded with the partials.
                         return out_index, (parts, sh_loads(token, col))
@@ -2096,7 +2162,15 @@ def compile_stage2_node_combine(
                     totals = None
                     for p in parts:
                         if const_expr(isinstance(p, tuple)):
-                            vals = _fp8_decode8(p[0], p[1])
+                            if const_expr(not RAIL_FP8):
+                                data = _checked_payload(p[0], p[1], ok)
+                                vals = fx.Vector(data).bitcast(BFloat16).to(Float32)
+                            elif const_expr(check_return_payload and len(p) == 4):
+                                scale = _checked_scale(p[1], p[2], ok)
+                                data = _checked_payload(p[0], p[3], ok)
+                                vals = _fp8_decode8(data, scale.to(fx.Int8))
+                            else:
+                                vals = _fp8_decode8(p[0], p[1])
                         else:
                             vals = fx.Vector(p).bitcast(BFloat16).to(Float32)
                         if const_expr(totals is None):
@@ -2158,8 +2232,10 @@ def compile_stage2_node_combine(
                         _lds.append(_cmb_load(okj.select(uj, u0)))
                     for _j in range_constexpr(CMB_U):
                         _cmb_store(_oks[_j], *_lds[_j])
-                # Count once per CTA/chunk (relaxed, see the bookkeeping words). The
-                # s_waitcnt + barrier already completed this CTA's stores.
+                # RX sentinel stores bypass L2 coherently (sc0 | sc1).
+                # Drain them in every wave before counting the CTA. The NIC
+                # only overwrites these slots after the next launch posts
+                # credit, so rearming needs no writeback of unrelated L2 lines.
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 gpu.barrier()
                 if tx == fx.Int32(0):

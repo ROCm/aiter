@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Stage2 integer helpers and FP8 rail encoding."""
+"""Stage2 integer helpers and rail encoding."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -10,6 +10,26 @@ from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
 from ..mxfp4_gemm_common import (
     _inline_dpp_quad_amax,
 )
+
+# Quantizing a finite fp32 maximum divided by 448 produces a biased
+# exponent <= 247. The encoder maps Inf and NaN to 255. 254 is unused.
+RETURN_SCALE_PENDING = 0xFE
+# E4M3FN NaN, 1, 1.5, 2. A finite block has no NaN. A block with
+# Inf/NaN has scale 255 (+Inf), so its finite inputs round to zero
+# and its non-finite inputs cannot produce these ordinary values.
+# Reserve a whole dword so both kinds of block can wait on every word.
+RETURN_FP8_PENDING = 0x7F383C40
+_RETURN_SCALE_WORD = RETURN_SCALE_PENDING * 0x01010101 - (1 << 32)
+
+
+# Two signaling BF16 NaNs. Quiet just this pair before sending so no
+# payload can alias the RX marker, even if a conversion preserves sNaNs.
+RETURN_BF16_PENDING = 0x7F817F81
+
+
+def _bf16_return_word(word):
+    bits = fx.Int32(word)
+    return (bits == fx.Int32(RETURN_BF16_PENDING)).select(fx.Int32(0x7FC17FC1), bits)
 
 
 def _ceil_div_rt(a, b):
