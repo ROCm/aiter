@@ -45,7 +45,7 @@ _FLYDSL_TOPK_DECODE_GATES = {
             (131072, 200_000, 48),
             (200_000, None, 128),
         ),
-        False: ((131_072, None, 32),),
+        False: ((131_072, None, 64),),
     },
 }
 _FLYDSL_TOPK_DECODE_KS = (512, 1024, 2048, 4096)
