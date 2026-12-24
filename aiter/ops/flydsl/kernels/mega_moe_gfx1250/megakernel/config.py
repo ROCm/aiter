@@ -66,6 +66,14 @@ SLOTS_RECV_PLACED = {
 }
 COMPACT_MAX_TOKENS = 8192
 
+# Experimental EP16 policies. Set identically on all ranks before sizing the
+# arena, placing weights or constructing a pipeline; never read device counts
+# on the host during forward/capture. The profile is peak / mean rank rows
+# from a representative batch, not the local rank's load.
+EP16_BALANCED_MAX = 1.25
+EP16_BALANCED_TOKENS = 384
+EP16_SPLIT_AFTER = 2048
+
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
 # collective: a layer can fail to place one of its weights on just one rank.
 # The compact X1 exchange, not a host-side lookup, decides whether that
@@ -672,6 +680,14 @@ def slots_tokens(config) -> int:
             config.geometry.inter_dim,
             config.world_size,
         )
+        profile = os.environ.get("AITER_EP16_RANK_LOAD")
+        if (
+            profile
+            and config.world_size == 16
+            and _dsv_stream(config)
+            and 1 <= float(profile) <= EP16_BALANCED_MAX
+        ):
+            recv = config.world_size * EP16_BALANCED_TOKENS
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
         (config.hidden_dim, config.geometry.inter_dim, config.experts_per_rank),
@@ -706,7 +722,7 @@ def slots_variants(config) -> list:
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
     if placed and config.world_size == 16 and _dsv_stream(config):
-        # 24 rows/expert = 96 tokens/rank. Keep the 192-token placed cap:
+        # 24 rows/expert = 96 tokens/rank. Default to the 192-token cap:
         # at 256, Zipf(1) already favours compact over fixed slots.
         steps = ((24, 32), (None, 64))
     out, lo = [], -1
@@ -832,7 +848,7 @@ def compact_variants(config) -> list:
     elif dsv_stream:
         from ..s1f_ctl import iod_placement_reason
 
-        # EP16 has no helper protocol. The staged grouped GEMM cannot read
+        # The staged grouped GEMM cannot read
         # placed weights, so cover the full instance with ordinary STREAM.
         # Plain weights keep the staged fallback beyond the measured 8192.
         top = (
@@ -877,6 +893,21 @@ def compact_variants(config) -> list:
                 ):
                     # Leave more consumers on the initial GEMM1 wave.
                     tile["producers"] = 64
+    elif dsv_stream and out and os.environ.get("AITER_EP16_EPLB") == "1":
+        # Separate control generations for the two protocols. Only a long
+        # M128 STREAM step can amortize the copy of a complete expert.
+        lo, hi, tile, ctas = out[-1]
+        cut = EP16_SPLIT_AFTER * config.world_size
+        if (
+            hi > cut
+            and tile["tile_m"] == 128
+            and stream_reason(config, tile, ctas) is None
+        ):
+            if lo < cut:
+                out[-1] = (lo, cut, tile, ctas)
+                out.append((cut, hi, dict(tile), ctas))
+            layout = "plain" if iod_placement_reason() is None else "iod"
+            out[-1][2]["ep4"] = layout
     return _split_g2_early(config, out)
 
 
@@ -1217,7 +1248,7 @@ def compact_regions(config) -> dict:
             ) + 256 * stream_tile_cap(
                 compact_caps(config, hi, t["tile_m"]), t["tile_m"]
             )
-            if t.get("ep4") and t["tile_m"] == 128 and config.world_size in (4, 8):
+            if t.get("ep4") and t["tile_m"] == 128:
                 nb += ep4_shard(t["ep4"])["size"]
         regions[compact_ctl_region(i)] = nb
     return regions
