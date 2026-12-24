@@ -485,6 +485,27 @@ def _require_tensor(x, name, shape, dtype, device):
         raise ValueError(f"{name} must be contiguous {dtype} on {device}")
 
 
+# Bound cached (dev_idx, stream, T, H, asm_flag) workspace plans across
+# dynamic prefill batch buckets on multi-stream and multi-GPU workers.
+_WS_CACHE_MAX = 512
+
+
+def _resolve_device_index(device) -> int:
+    if isinstance(device, str):
+        device = torch.device(device)
+    if isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise ValueError(f"unsupported device index: {device}")
+        index = device
+    elif device is None:
+        index = None
+    elif isinstance(device, torch.device) and device.type == "cuda":
+        index = device.index
+    else:
+        raise ValueError(f"mega_mhc requires a CUDA device, got {device!r}")
+    return torch.cuda.current_device() if index is None else index
+
+
 class _Scratch:
     """Weight-independent scratch shared by serial calls on one device/stream.
 
@@ -497,9 +518,26 @@ class _Scratch:
         self.lock = threading.Lock()
         self.buffers = {}
         self.retired = []
+        self.ws_cache = {}
+        self._generations = {}
+
+    def get_cached(self, cache_key):
+        with self.lock:
+            return self.ws_cache.get(cache_key)
+
+    def put_cached(self, cache_key, ws, expected_gen):
+        buf_key = cache_key[:2]
+        with self.lock:
+            if self._generations.get(buf_key, 0) != expected_gen:
+                return
+            if cache_key not in self.ws_cache and len(self.ws_cache) >= _WS_CACHE_MAX:
+                self.ws_cache.clear()
+            self.ws_cache[cache_key] = ws
 
     def get(self, device, n_partials, n_counters):
-        key = (device, torch.cuda.current_stream(device).cuda_stream)
+        dev_idx = _resolve_device_index(device)
+        cuda_device = torch.device("cuda", dev_idx)
+        key = (dev_idx, torch.cuda.current_stream(device).cuda_stream)
         with self.lock:
             part, cnt = self.buffers.get(key, (None, None))
             grow_part = part is None or part.numel() < n_partials
@@ -512,15 +550,23 @@ class _Scratch:
                 capacity = max(n_partials, 32 if part is None else 2 * part.numel())
                 if part is not None:
                     self.retired.append(part)
-                part = torch.empty(capacity, device=device, dtype=torch.float32)
+                part = torch.empty(capacity, device=cuda_device, dtype=torch.float32)
             if grow_cnt:
                 capacity = max(n_counters, 32 if cnt is None else 2 * cnt.shape[1])
                 if cnt is not None:
                     self.retired.append(cnt)
                 # Generic and generation-tagged protocols need separate counters.
-                cnt = torch.zeros((2, capacity), device=device, dtype=torch.int32)
+                cnt = torch.zeros((2, capacity), device=cuda_device, dtype=torch.int32)
+            if grow_part or grow_cnt:
+                gen = self._generations.get(key, 0) + 1
+                self._generations[key] = gen
+                if self.ws_cache:
+                    for ck in [k for k in self.ws_cache if k[:2] == key]:
+                        del self.ws_cache[ck]
+            else:
+                gen = self._generations.get(key, 0)
             self.buffers[key] = (part, cnt)
-            return part[:n_partials], cnt[0, :n_counters], cnt[1, :n_counters]
+            return part[:n_partials], cnt[0, :n_counters], cnt[1, :n_counters], gen
 
 
 _SCRATCH = _Scratch()
@@ -558,23 +604,34 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
         or hidden % 32
     ):
         raise ValueError("unsupported T or H")
+    masked = (
+        os.environ.get("HSA_CU_MASK") is not None
+        or os.environ.get("ROC_GLOBAL_CU_MASK") is not None
+    )
+    can_cache = reuse_scratch and split_k is None and not masked
+    dev_idx = _resolve_device_index(device)
+    cache_key = None
+    if can_cache:
+        s_ptr = torch.cuda.current_stream(device).cuda_stream
+        asm_flag = os.environ.get("AITER_MEGA_MHC_ASM", "1") != "0"
+        cache_key = (dev_idx, s_ptr, tokens, hidden, asm_flag)
+        cached_ws = _SCRATCH.get_cached(cache_key)
+        if cached_ws is not None:
+            return cached_ws
+    cuda_device = torch.device("cuda", dev_idx)
     with torch.cuda.device(device):
         arch = get_gfx_runtime()
         if arch not in ("gfx950", "gfx942", "gfx1250"):
             raise RuntimeError(
                 f"mega_mhc requires gfx950, gfx942 or gfx1250, got {arch}"
             )
-        cu = torch.cuda.get_device_properties(device).multi_processor_count
+        cu = _device_cus(dev_idx)
         asm_words = (
             _asm_partial_words(tokens)
             if split_k is None
             and _asm_enabled(arch, hidden)
             and _asm_scratch_tokens(tokens)
             else 0
-        )
-        masked = any(
-            os.environ.get(name) is not None
-            for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
         )
         variant, split_k = _select_variant(arch, cu, masked, tokens, hidden, split_k)
         # gfx950 stream kernels: row segments per post mode (_segment_rows),
@@ -600,17 +657,17 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
         # The HIP and asm kernels share one partial buffer: a call runs one of
         # them, and segments run one after another.
         if reuse_scratch:
-            storage, generic_counters, distributed_counters = _SCRATCH.get(
+            storage, generic_counters, distributed_counters, scratch_gen = _SCRATCH.get(
                 device, max(hip_words, asm_words), n_counters
             )
         else:
             storage = torch.empty(
-                max(hip_words, asm_words), device=device, dtype=torch.float32
+                max(hip_words, asm_words), device=cuda_device, dtype=torch.float32
             )
             # Initialize both protocols in one operation for a private workspace.
             counter_storage = torch.zeros(
                 (2 if tagged else 1, n_counters),
-                device=device,
+                device=cuda_device,
                 dtype=torch.int32,
             )
             distributed_counters = counter_storage[0]
@@ -623,7 +680,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             for n, v, k in shapes
         }
         by_rows = {n: views[(n, v, k)] for n, v, k in shapes[1:]}
-        return replace(
+        ws = replace(
             views[shapes[0]],
             asm_partials=storage[:asm_words] if asm_words else None,
             segments=tuple(
@@ -632,6 +689,9 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             )
             or None,
         )
+        if cache_key is not None:
+            _SCRATCH.put_cached(cache_key, ws, scratch_gen)
+        return ws
 
 
 def _select_variant(arch, cu, masked, tokens, hidden, split_k):
