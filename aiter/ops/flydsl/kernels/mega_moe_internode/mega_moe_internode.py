@@ -23,8 +23,6 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
-from typing import Any
 
 import flydsl.compiler as flyc
 import torch
@@ -41,40 +39,28 @@ from ..mega_moe.quant import per_1x32_mx_quant
 from ..mega_moe_gfx1250.arena import _CCO_VMM_GRANULARITY, _cco_alloc_bytes
 from . import communication as _rail_comm
 from .cco_buffers import CcoBufferPlan, CcoBufferSet
-from .communication import PROBE_BYTES, uncached_window_requested, window_bypasses_l2
+from .cco_runtime import CcoRuntime, _window_view
 from .layout import (
     MAX_FUSED_MODEL_DIM,
     MAX_FUSED_TOKENS_PER_RANK,
-    STAGE1_RAIL_REGIONS,
-    STAGE2_RAIL_REGIONS,
     Stage1ArenaLayout,
     Stage2ArenaLayout,
     TwoKernelArenaLayout,
-    _align_up,
     validate_fused_weight_addressing,
 )
 from .mega_moe_internode_config import (
     NUM_QP,
     STAGE2_SDMA_PUT_BYTES,
     STAGE2_SDMA_SEND_ROWS_PER_ROUTE,
-    lookup_tune,
+    Stage2Plan,
+    build_stage2_plan,
     merge_small_source_tails_dct,
     select_dispatch_split,
-    select_gemm2_bk,
-    select_gemm2_bm,
-    select_gemm2_bn,
-    select_gemm2_grid,
     select_gemm2_sched,
-    select_gemm2_tail,
-    select_gemm2_w2_nt,
-    select_p1dyn,
-    select_pad_skip,
-    select_psk_bm32,
-    select_remote_order,
     select_sdma_chunk_tiles,
     select_shared_gate,
     select_stage1_tile,
-    select_stage2_sdma,
+    select_stage1_with_tune,
     select_stage2_waves,
 )
 from .quant import get_rail_record_quant
@@ -138,24 +124,6 @@ _K2_PARITY_PLANES = (
 )
 
 
-class _CudaArrayView:
-    """Minimal ``__cuda_array_interface__`` to wrap a window VA in a tensor."""
-
-    def __init__(self, ptr: int, shape, typestr: str, strides=None):
-        self.__cuda_array_interface__ = {
-            "data": (int(ptr), False),
-            "shape": tuple(shape),
-            "typestr": typestr,
-            "version": 3,
-            "strides": None if strides is None else tuple(strides),
-        }
-
-
-def _window_view(ptr: int, shape, typestr: str, strides=None) -> torch.Tensor:
-    """Zero-copy view of window memory; ``strides`` are in bytes."""
-    return torch.as_tensor(_CudaArrayView(ptr, shape, typestr, strides), device="cuda")
-
-
 def build_window_layout(
     *,
     model_dim: int,
@@ -212,42 +180,6 @@ def build_window_layout(
         embed_stage2_bytes=int(stage2.total_bytes),
     )
     return TwoKernelArenaLayout.compose(stage1, stage2)
-
-
-@dataclass(frozen=True)
-class _CcoRuntime:
-    # None when the caller supplied the Communicator: then this operator owns
-    # only its window/memory/dev_comm and must not destroy the communicator.
-    context: Any
-    communicator: Any
-    memory: Any
-    window: Any
-    dev_comm: Any
-    buffers: Any = None
-    local_context: Any = None
-
-
-def _close_cco_resources(
-    *, memory=None, window=None, dev_comm=None, context=None, device=None
-) -> None:
-    """Attempt every release in dependency order and propagate the first error."""
-    if context is not None:
-        # MORI owns and tracks these resources; its context closes all of them.
-        callbacks = [lambda: context.__exit__(None, None, None)]
-    else:
-        callbacks = [r.close for r in (dev_comm, window, memory) if r is not None]
-    if device is not None:
-        callbacks.insert(0, lambda: torch.cuda.synchronize(device))
-    error = None
-    for callback in callbacks:
-        try:
-            callback()
-        except Exception as exc:
-            logger.exception("MegaMoEInternode resource cleanup failed")
-            if error is None:
-                error = exc
-    if error is not None:
-        raise error
 
 
 class MegaMoEInternode:
@@ -469,7 +401,13 @@ class MegaMoEInternode:
         self._sh_layout: dict | None = None
         self._set_shared_weights(shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
 
-        self._s1_tile, self.layout, self.buffer_plan = self._window_plan(
+        self._s1_tile, self._s2_tuned = select_stage1_with_tune(
+            token=self.mtpr * self.topk, model_dim=self.model_dim, inter_dim=self.inter_dim,
+            expert=self.epr, topk=self.topk, quant=self.quant,
+            world_size=self.world_size, gpus_per_node=self.gpus_per_node,
+        )
+        _, self.layout, self.buffer_plan = self._window_plan(
+            s1_tile=self._s1_tile,
             world_size=self.world_size, gpus_per_node=self.gpus_per_node,
             model_dim=self.model_dim, inter_dim=self.inter_dim, experts=self.experts,
             topk=self.topk, quant=self.quant, max_tok_per_rank=self.mtpr,
@@ -477,29 +415,15 @@ class MegaMoEInternode:
             max_recv_routes_per_rank=self.max_recv_routes_per_rank,
         )
         self.buffer_layout = "separate" if self.buffer_plan is not None else "legacy"
-        # Tune-table lookups are keyed by GEMM rows = mtpr * topk, as in the
-        # fused_moe tune tables.
-        rows = self.mtpr * self.topk
-        s2_tuned = self._lookup_tune(rows)
-        self._gemm2_bn, _ = select_gemm2_bn(s2_tuned or None)
-        gemm2_cu, _ = select_gemm2_grid(s2_tuned or None)
-        self._gemm2_cu = gemm2_cu or WORKER_BLOCKS
         remote_first = bool(self._s1_tile["split_local"])
-        # SDMA needs the remote-first fused kernel.
-        self._stage2_sdma = bool(
-            select_stage2_sdma(self.mtpr, s2_tuned or None)[0] and remote_first)
-        # GEMM2 M tile (fused remote-first stage2 only; 32 elsewhere).
-        self._s2_tuned = s2_tuned or None
-        self._gemm2_bm, _ = select_gemm2_bm(
-            self._s2_tuned, gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]),
-            remote_first=remote_first, sdma=self._stage2_sdma)
+        self._plan = self._stage2_plan(allow_sdma=True)
         self._merge_small_source_tails = (
             512 < self.mtpr <= 1024
             and (self.world_size, self.gpus_per_node) == (16, 8)
             and self.topk <= 8
             and self.quant == "a8w4"
-            and remote_first and not self._stage2_sdma
-            and self._s1_tile["gemm1_tile_m"] == 96 and self._gemm2_bm == 96
+            and remote_first and not self._plan.sdma
+            and self._s1_tile["gemm1_tile_m"] == 96 and self._plan.bm == 96
             and self._s1_tile["fanout_ctas_per_dest"] > 4
             and self.layout.stage1.dispatch_chunks == 1
             # Structural requirement Stage1 asserts (split_chunked64 picking
@@ -509,59 +433,26 @@ class MegaMoEInternode:
             and merge_small_source_tails_dct(self.mtpr) == 128
             and (getattr(device_props, "gcnArchName", "") or "").split(":", 1)[0] == "gfx950"
         )
-        self._gemm2_bk, _ = select_gemm2_bk(self._s2_tuned)
-        # Layout-derived compile-time decisions (mega_moe_internode_config):
-        # one PAD_SKIP / psk_bm32 decision for both kernels (Stage1 writes the
-        # tags Stage2 reads), G2_TAIL (with psk_bm32 only on a gemm2_steal row:
-        # the steal loop resolves BM32 half units), W2 non-temporal, and the
-        # dynamic part-1 reduce.
-        g2_steal = bool(select_gemm2_sched(self._s2_tuned)["gemm2_steal"])
-        self._pad_skip = select_pad_skip(gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]))
-        self._psk_bm32 = self._pad_skip and select_psk_bm32(
-            gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]), split_local=remote_first)
-        self._g2_tail = select_gemm2_tail(
-            gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
-            sdma=self._stage2_sdma, psk_bm32=self._psk_bm32, gemm2_steal=g2_steal)
-        self._w2_nt = select_gemm2_w2_nt(
-            mtpr=self.mtpr, topk=self.topk, local_experts=self.epr,
-            remote_first=remote_first, gemm2_bm=self._gemm2_bm)
-        # Remote order on the unsplit two-node path (select_remote_order): GEMM2
-        # runs the units holding remote-source rows first and part 1 (remote
-        # plane reduce + rail) overlaps the local units.
-        self._remote_order = select_remote_order(
-            split_local=remote_first, world_size=self.world_size,
-            gpus_per_node=self.gpus_per_node, buffered=self.buffer_plan is not None,
-            gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]), pad_skip=self._pad_skip,
-            g2_tail=self._g2_tail, gemm2_steal=g2_steal, w2_nt=self._w2_nt)
         self._dispatch_split = select_dispatch_split(
             mtpr=self.mtpr, split_local=remote_first,
             world_size=self.world_size, gpus_per_node=self.gpus_per_node)
-        self._p1dyn = select_p1dyn(split_local=remote_first or self._remote_order,
-                                   sdma=self._stage2_sdma)
-        # Without a table row: one chunk per rail queue.
-        # Capped at 512 (the TPR 4096 value): k2 unrolls one ready store per chunk
-        # token, so mtpr > 4096 adds chunks instead of widening them.
-        self._chunk_tokens = int(s2_tuned.get(
-            "return_chunk_tokens", max(4, min(512, self.mtpr // NUM_QP))))
-
         self._buffer_regions = (
             tuple((r.stage, r.name, i) for i, r in enumerate(self.buffer_plan.regions))
             if self.buffer_plan is not None else ()
         )
-        self._s2_waves = select_stage2_waves(self.model_dim // self._gemm2_bn)
         # Stage1 and Stage2 run in one kernel: Stage2 can post while Stage1
         # still retires its rail credits. Caller-ordered flushes require
         # independent QP contexts.
         self._stage2_context_base = NUM_QP
         self._gda_context_count = NUM_QP + self._stage2_context_base
-        self._runtime: _CcoRuntime | None = None
+        self._runtime: CcoRuntime | None = None
         self._closed = False
         try:
-            self._runtime = (
-                self._initialize_separate_cco_runtime(communicator)
-                if self.buffer_plan is not None else self._initialize_cco_runtime(communicator)
-            )
-            buffers = self._runtime.buffers
+            self._runtime = self._initialize_cco_runtime(communicator)
+            if self._plan.sdma and not self._runtime.sdma:
+                # A single window stays usable without the requested queue.
+                self._fallback_to_xgmi()
+            buffers: CcoBufferSet | None = self._runtime.buffers
             self._transport_compile = (
                 {"lsa_peer_base": buffers.lsa_peer_base,
                  "gda_peer_stride": buffers.gda_peer_stride,
@@ -569,12 +460,12 @@ class MegaMoEInternode:
                  "gda_physical_width": buffers.gda_physical_width}
                 if buffers is not None and buffers.gda_peer_stride != 1 else {}
             )
-            self._uncached_window = self._check_uncached_window()
+            self._uncached_window = self._runtime.check_uncached_window()
             qp_local_geom = (
                 64 <= self.mtpr < 1024
                 and (self.world_size, self.gpus_per_node) == (16, 8)
                 and self.comm_quant in _COMM_QUANT
-                and not remote_first and not self._stage2_sdma
+                and not remote_first and not self._plan.sdma
                 and not self._transport_compile
                 and not self._uncached_window
                 and self.buffer_plan is None
@@ -588,7 +479,7 @@ class MegaMoEInternode:
             want_rm_compact = (
                 want_internode_only
                 and self.layout.stage2.source_nodes == 2
-                and not self._stage2_sdma
+                and not self._plan.sdma
                 and self.max_recv_routes_per_rank is None
                 and not _rail_comm.ATOMIC_FLAGS
                 and not _rail_comm._relaxed_ordering_enabled()
@@ -604,8 +495,8 @@ class MegaMoEInternode:
                 and self._s1_tile["gemm1_tile_m"] in (32, 64, 96)
             )
             self._shared_512 = (
-                fan2_qp_local and not self._w2_nt and self._s1_tile["gemm1_tile_m"] == 96
-                and self._pad_skip and self._gemm2_bm == 96 and self.quant == "a8w4"
+                fan2_qp_local and not self._plan.w2_nt and self._s1_tile["gemm1_tile_m"] == 96
+                and self._plan.pad_skip and self._plan.bm == 96 and self.quant == "a8w4"
                 and self._device_cus == 256 and self.max_recv_routes_per_rank is None
                 and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()
             )
@@ -629,8 +520,8 @@ class MegaMoEInternode:
                 swiglu_limit=(self.swiglu_limit or None),
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
-                pad_skip=self._pad_skip,
-                psk_bm32=self._psk_bm32,
+                pad_skip=self._plan.pad_skip,
+                psk_bm32=self._plan.psk_bm32,
                 buffer_regions=self._buffer_regions,
                 **self._transport_compile,
                 **({"uncached_window": True} if self._uncached_window else {}),
@@ -638,7 +529,7 @@ class MegaMoEInternode:
                 **({"fan2_qp_local": True} if fan2_qp_local else {}),
                 **({"internode_only": True} if want_internode_only else {}),
                 **({"rm_compact": True} if want_rm_compact else {}),
-                **({"remote_order": True} if self._remote_order else {}),
+                **({"remote_order": True} if self._plan.remote_order else {}),
                 **({"dispatch_split": self._dispatch_split} if self._dispatch_split else {}),
             )
             # Stage1 can drop fan2_qp_local itself (DCT active, or the exact
@@ -711,14 +602,14 @@ class MegaMoEInternode:
 
     @staticmethod
     def _window_plan(*, world_size, gpus_per_node, model_dim, inter_dim, experts, topk, quant,
-                     max_tok_per_rank, comm_quant, max_recv_routes_per_rank):
-        """The Stage1 tile, window layout and buffer plan (None for one window)
-        this shape allocates."""
-        s1_tile = select_stage1_tile(
-            token=max_tok_per_rank * topk, model_dim=model_dim, inter_dim=inter_dim,
-            expert=experts // world_size, topk=topk, quant=quant,
-            world_size=world_size, gpus_per_node=gpus_per_node,
-        )
+                     max_tok_per_rank, comm_quant, max_recv_routes_per_rank, s1_tile=None):
+        """Sizing only needs Stage1. Construction already selected both stages."""
+        if s1_tile is None:
+            s1_tile = select_stage1_tile(
+                token=max_tok_per_rank * topk, model_dim=model_dim, inter_dim=inter_dim,
+                expert=experts // world_size, topk=topk, quant=quant,
+                world_size=world_size, gpus_per_node=gpus_per_node,
+            )
         layout = build_window_layout(
             model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk,
             max_tok_per_rank=max_tok_per_rank,
@@ -926,207 +817,36 @@ class MegaMoEInternode:
         if bad:
             raise ValueError(f"invalid {self.quant.upper()} weight sizes in bytes: {', '.join(bad)}")
 
-    def _lookup_tune(self, rows: int) -> dict:
-        try:
-            from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    def _stage2_plan(self, *, allow_sdma: bool) -> Stage2Plan:
+        return build_stage2_plan(
+            self._s2_tuned, stage1=self._s1_tile, mtpr=self.mtpr, topk=self.topk,
+            local_experts=self.epr, world_size=self.world_size, gpus_per_node=self.gpus_per_node,
+            buffered=self.buffer_plan is not None, allow_sdma=allow_sdma,
+        )
 
-            tuned = lookup_tune(
-                gfx=get_gfx_runtime(), cu_num=get_cu_num(), token=rows,
-                model_dim=self.model_dim, inter_dim=self.inter_dim,
-                expert=self.epr, topk=self.topk, quant=self.quant,
-                world_size=self.world_size, gpus_per_node=self.gpus_per_node,
-            )
-        except Exception:
-            # A missing or unreadable table falls back to the built-in rules.
-            logger.debug("Stage2 tune lookup failed; using built-in rules", exc_info=True)
-            tuned = None
-        return tuned or {}
-
-    def _rdma_prefix_end(self) -> int:
-        """End offset (window coordinates) of the regions the rail touches."""
-        end = 0
-        for r in self.layout.stage1.regions:
-            if r.name in STAGE1_RAIL_REGIONS:
-                end = max(end, r.offset + r.nbytes)
-        for r in self.layout.stage2.regions:
-            if r.name in STAGE2_RAIL_REGIONS:
-                end = max(end, self.layout.stage2_offset + r.offset + r.nbytes)
-        return end
-
-    def _initialize_cco_runtime(self, communicator) -> _CcoRuntime:
-        from mori.cco import Communicator, UniqueId
-
-        if communicator is not None:
-            return self._build_cco_runtime(communicator, context=None)
-        uid_payload = [bytes(Communicator.get_unique_id()) if self.rank == 0 else None]
-        dist.broadcast_object_list(uid_payload, src=0)
-        uid = UniqueId.from_bytes(uid_payload[0])
-        # Same VMM capacity on every rank, with headroom for CCO mappings.
-        per_rank_vmm = max(128 << 20, _align_up(self.layout.total_bytes, 64 << 20))
-        context = Communicator.init(self.world_size, self.rank, uid, per_rank_vmm=per_rank_vmm)
-        return self._build_cco_runtime(context.__enter__(), context=context)
-
-    def _initialize_separate_cco_runtime(self, communicator) -> _CcoRuntime:
-        """Rail regions in bounded windows on `communicator` (or an owned one);
-        node-local payload on an owned LSA-only communicator."""
-        try:
-            return self._build_separate_cco_runtime(communicator)
-        except RuntimeError as exc:
-            if not self._stage2_sdma or "SDMA queue" not in str(exc):
-                raise
-        # Same fallback as the single-window path: without a queue, keep the xGMI push.
+    def _fallback_to_xgmi(self) -> None:
         logger.warning("MegaMoEInternode: MORI gave no SDMA queue (MORI_ENABLE_SDMA "
                        "unset?); stage2 keeps the xGMI push")
-        self._stage2_sdma = False
-        self._gemm2_bm, _ = select_gemm2_bm(
-            self._s2_tuned, gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]),
-            remote_first=True, sdma=False)
-        self._refresh_post_sdma_fallback_selectors()
-        return self._build_separate_cco_runtime(communicator)
+        self._plan = self._stage2_plan(allow_sdma=False)
 
-    def _build_separate_cco_runtime(self, communicator) -> _CcoRuntime:
-        from mori.cco import Communicator, UniqueId
+    def _initialize_cco_runtime(self, communicator) -> CcoRuntime:
+        def open_runtime():
+            return CcoRuntime(
+                communicator, rank=self.rank, world_size=self.world_size,
+                gpus_per_node=self.gpus_per_node, device=self.device, layout=self.layout,
+                buffer_plan=self.buffer_plan, gda_context_count=self._gda_context_count,
+                sdma=self._plan.sdma,
+            )
 
-        if communicator is not None and (
-                int(communicator.nranks) != self.world_size or int(communicator.rank) != self.rank):
-            raise ValueError(
-                f"communicator is rank {communicator.rank} of {communicator.nranks}, "
-                f"expected {self.rank} of {self.world_size}")
-        contexts = []
-        buffers = None
         try:
-            comms = []
-            for rail, supplied in ((False, None), (True, communicator)):
-                context = None
-                if supplied is None:
-                    payload = [bytes(Communicator.get_unique_id()) if self.rank == 0 else None]
-                    dist.broadcast_object_list(payload, src=0)
-                    context = Communicator.init(
-                        self.world_size, self.rank, UniqueId.from_bytes(payload[0]),
-                        per_rank_vmm=self.buffer_plan.per_rank_vmm(rail=rail))
-                    supplied = context.__enter__()
-                    contexts.append(context)
-                comms.append((supplied, context))
-            local_comm, local_context = comms[0]
-            rail_comm, rail_context = comms[1]
-            buffers = CcoBufferSet(
-                self.buffer_plan, local_comm, rail_comm,
-                gda_context_count=self._gda_context_count,
-                sdma_queue_count=int(self._stage2_sdma))
-            # Same team check as the single-window path (CcoBufferSet already
-            # requires contiguous rank groups).
-            lsa = buffers.local_dev_comm
-            if int(lsa.lsa_size) != self.gpus_per_node or int(lsa.lsa_rank) != self.rank % self.gpus_per_node:
-                raise ValueError(
-                    f"CCO LSA team is rank {lsa.lsa_rank} of {lsa.lsa_size}, expected "
-                    f"{self.rank % self.gpus_per_node} of {self.gpus_per_node} (consecutive ranks per node)")
-            for spec in self.buffer_plan.windows:
-                _window_view(buffers.windows[spec.name].local_ptr, (spec.allocation_bytes,), "|i1").zero_()
-            torch.cuda.synchronize(self.device)
-            rail_comm.barrier()
-            return _CcoRuntime(rail_context, rail_comm, None, None, buffers.rail_dev_comm,
-                               buffers=buffers, local_context=local_context)
-        except Exception:
-            callbacks = ([buffers.close] if buffers is not None else [])
-            callbacks.extend(lambda c=c: c.__exit__(None, None, None) for c in reversed(contexts))
-            for callback in callbacks:
-                try:
-                    callback()
-                except Exception:
-                    logger.exception("separated CCO setup cleanup failed")
-            raise
-
-    def _check_uncached_window(self) -> bool:
-        """Whether the kernels may use the uncached-window (L1S) handoffs.
-
-        MORI asks for uncached windows unless CCO_UNCACHED_WINDOW=0, but the
-        runtime may map them cached; the L1S handoffs would then hang, so the
-        window is probed and a cached one gets the cached-window protocol.
-        Ranks write into each other's windows, so all must use the same
-        protocol: L1S only if every rank's probe passed.
-        """
-        if not uncached_window_requested():
-            return False
-        if self._runtime.buffers is None:
-            ptr = self._runtime.window.local_ptr
-        else:
-            name = next(w.name for w in self.buffer_plan.windows
-                        if w.cco and w.allocation_bytes >= PROBE_BYTES)
-            ptr = self._runtime.buffers.windows[name].local_ptr
-        votes = [None] * self.world_size
-        dist.all_gather_object(votes, window_bypasses_l2(ptr, self.device))
-        bypass = all(votes)
-        _window_view(ptr, (PROBE_BYTES,), "|i1").zero_()
-        if not bypass:
-            logger.warning("MegaMoEInternode: the CCO windows were requested uncached but "
-                           "%d of %d ranks map theirs cached; using the cached-window handoffs",
-                           votes.count(False), self.world_size)
-        return bypass
-
-    def _region_address(self, stage, name):
-        if self._runtime.buffers is not None:
-            return self._runtime.buffers.address(stage, name)
-        layout = self.layout.stage1 if stage == 1 else self.layout.stage2
-        offset = layout.region(name).offset + (self.layout.stage2_offset if stage == 2 else 0)
-        return int(self._runtime.window.local_ptr) + offset
-
-    def _build_cco_runtime(self, communicator, *, context) -> _CcoRuntime:
-        from mori.cco import GDA_CONNECTION_RAIL, CCODevCommRequirements
-
-        memory = window = dev_comm = None
-        try:
-            # A caller communicator laid out differently would address the wrong peers.
-            if int(communicator.nranks) != self.world_size or int(communicator.rank) != self.rank:
-                raise ValueError(
-                    f"communicator is rank {communicator.rank} of {communicator.nranks}, "
-                    f"expected {self.rank} of {self.world_size}")
-            memory = communicator.alloc_mem(self.layout.total_bytes)
-            # Only the RDMA prefix is registered with the NIC; node-local LSA
-            # goes through alloc_mem's P2P mapping of the whole allocation.
-            # Registering the whole window hits ENOMEM at large capacities.
-            reg_bytes = min(memory.size, _align_up(self._rdma_prefix_end(), 64 << 20))
-            window = communicator.register_window(memory.ptr, reg_bytes)
-            requirements = CCODevCommRequirements()
-            requirements.gda_connection_type = GDA_CONNECTION_RAIL
-            if self.layout.stage1.num_qp != self.layout.stage2.num_qp:
-                raise AssertionError("Stage1/Stage2 must use the same CCO QP count")
-            requirements.gda_context_count = max(self.layout.stage1.num_qp, self._gda_context_count)
-            requirements.gda_signal_count = 0
-            requirements.gda_counter_count = 0
-            requirements.lsa_barrier_count = 0
-            requirements.rail_gda_barrier_count = 0
-            requirements.barrier_count = 0
-            if self._stage2_sdma:
-                requirements.sdma_queue_count = 1
-            dev_comm = communicator.create_dev_comm(requirements)
-            # The kernels address node-local peers as rank % 8 within an
-            # 8-GPU LSA team of consecutive ranks.
-            if (int(dev_comm.lsa_size) != self.gpus_per_node
-                    or int(dev_comm.lsa_rank) != self.rank % self.gpus_per_node):
-                raise ValueError(
-                    f"CCO LSA team is rank {dev_comm.lsa_rank} of {dev_comm.lsa_size}, expected "
-                    f"{self.rank % self.gpus_per_node} of {self.gpus_per_node} (consecutive ranks per node)")
-            if self._stage2_sdma and int(getattr(dev_comm, "sdma_num_queue", 0) or 0) <= 0:
-                # Puts on a comm without queues move nothing; keep the xGMI push.
-                logger.warning("MegaMoEInternode: MORI gave no SDMA queue (MORI_ENABLE_SDMA "
-                               "unset?); stage2 keeps the xGMI push")
-                self._stage2_sdma = False
-                # The default M tile follows the path (xGMI stalls at SDMA's 128).
-                self._gemm2_bm, _ = select_gemm2_bm(
-                    self._s2_tuned, gemm1_tile_m=int(self._s1_tile["gemm1_tile_m"]),
-                    remote_first=True, sdma=False)
-                self._refresh_post_sdma_fallback_selectors()
-            _window_view(window.local_ptr, (self.layout.total_bytes,), "|i1").zero_()
-            torch.cuda.synchronize(self.device)
-            communicator.barrier()
-            return _CcoRuntime(context, communicator, memory, window, dev_comm)
-        except Exception:
-            try:
-                _close_cco_resources(
-                    memory=memory, window=window, dev_comm=dev_comm, context=context)
-            except Exception:
-                logger.exception("MegaMoEInternode CCO cleanup failed after initialization error")
-            raise
+            return open_runtime()
+        except RuntimeError as exc:
+            # Separate windows bind the queue in the device table. Rebuild
+            # only after the failed runtime has released both contexts.
+            if self.buffer_plan is None or not self._plan.sdma or "SDMA queue" not in str(exc):
+                raise
+        self._fallback_to_xgmi()
+        return open_runtime()
 
     def _init_input_records(self) -> None:
         """Views of the rail records the input quant writes into the window.
@@ -1142,7 +862,7 @@ class MegaMoEInternode:
             hidden, topk, self._activation_dtype, pad_tokens=mtpr
         )
         rec, off_q, off_s, off_i, off_w = self._record_quant.layout
-        base = self._region_address(1, "dispatch_staging")
+        base = self._runtime.region_address(1, "dispatch_staging")
         self._rec_q = _window_view(base + off_q, (mtpr, self.layout.stage1.wire.payload_bytes), "|u1", (rec, 1))
         self._rec_scale = _window_view(base + off_s, (mtpr, hidden // 32), "|u1", (rec, 1))
         self._rec_ids = _window_view(base + off_i, (mtpr, topk), "<i4", (rec, 4))
@@ -1173,7 +893,7 @@ class MegaMoEInternode:
         self._quant_grid = (mtpr + INTERNODE_ONLY_TOKENS_PER_CTA - 1) // INTERNODE_ONLY_TOKENS_PER_CTA
         s1 = self.layout.stage1
         plane = s1.region("dispatch_staging").nbytes // s1.parity_depth
-        self._rm_ctr = self._region_address(1, "dispatch_staging") + plane
+        self._rm_ctr = self._runtime.region_address(1, "dispatch_staging") + plane
         self._rm_node = self.rank // self.gpus_per_node
 
     def _init_stage2(self) -> None:
@@ -1183,24 +903,19 @@ class MegaMoEInternode:
         from stage1's epoch_gate and add the parity plane themselves, so a
         replayed graph sees the current generation.
         """
-        layout, s1, s2 = self.layout, self.layout.stage1, self.layout.stage2
+        s1, s2 = self.layout.stage1, self.layout.stage2
         dev = self.device
-        self._epoch_off = int(s1.offset("epoch_gate"))
+        tiles = (s1.max_route_rows + TILE_M - 1) // TILE_M
+        self._k1_compile, self._k2_compile = self._stage2_compile_args(tiles)
+        k1, k2 = self._k1_compile, self._k2_compile
 
         def s1_addr(name):
-            return self._region_address(1, name)
-
-        def s2_off(name):
-            return layout.stage2_offset + s2.region(name).offset
-
-        def s2_plane(name):
-            return s2.region(name).nbytes // s2.parity_depth
+            return self._runtime.region_address(1, name)
 
         # Kernel1 reads stage1's metadata in sorted (expert-major) tile order
         # and finds each tile's A rows through tile_src_of_dst.  trb is the
         # identity sort-block map (one 32-row tile per sort block); one extra
         # entry because total_m_blocks rounds the row count up.
-        tiles = (s1.max_route_rows + TILE_M - 1) // TILE_M
         self._k1_trb = torch.arange(tiles + 1, dtype=torch.int32, device=dev) * TILE_M
         # Kernel1's m-block tickets and done counts (see K1_CLAIM_WORDS).
         self._k1_arrival_count = torch.zeros(K1_CLAIM_WORDS, dtype=torch.int32, device=dev)
@@ -1213,7 +928,7 @@ class MegaMoEInternode:
 
         stream = fx.Stream(torch.cuda.current_stream())
         inbox_window = self._runtime.window
-        inbox_offset = s2_off("plane_slot_inbox")
+        inbox_offset = k2["inbox_off"]
         if self._runtime.buffers is not None:
             region = self.buffer_plan.region(2, "plane_slot_inbox")
             inbox_window = self._runtime.buffers.windows[region.window]
@@ -1221,16 +936,8 @@ class MegaMoEInternode:
         for parity in (0, 1):
             fill(fx.Int64(inbox_window.handle),
                  fx.Int64(self._k1_peer_table.data_ptr() + parity * self.world_size * 8),
-                 fx.Int64(inbox_offset + parity * s2_plane("plane_slot_inbox")),
+                 fx.Int64(inbox_offset + parity * k2["inbox_bytes"]),
                  stream)
-        # The arrival word of a row sits at a fixed distance from its inbox
-        # row on every peer, so kernel1 reuses the peer base it already has.
-        arrival_delta = s2.region("plane_slot_arrived").offset - s2.region("plane_slot_inbox").offset
-        if self.buffer_plan is not None:
-            arrival_delta = (self.buffer_plan.region(2, "plane_slot_arrived").offset
-                             - self.buffer_plan.region(2, "plane_slot_inbox").offset)
-        arrival_delta_step = s2_plane("plane_slot_arrived") - s2_plane("plane_slot_inbox")
-        a_tile_map = s1.region("tile_src_of_dst")
         self._k1_ptrs = {
             "arg_aq": s1_addr("h1_output_q"), "arg_ascale": s1_addr("h1_output_scale"),
             "arg_bq": self._w2.data_ptr(), "arg_bscale": self._w2_scale.data_ptr(),
@@ -1245,129 +952,41 @@ class MegaMoEInternode:
             "local_rank": self.rank % self.gpus_per_node,
             "arg_expert_count": s1_addr("expert_count"),
         }
-        self._k1_compile = {
-            "model_dim": self.model_dim, "inter_dim": self.inter_dim, "experts": self.epr,
-            "topk": self.topk, "npes": self.world_size, "max_tok": self.mtpr,
-            "a_dtype": self._activation_dtype,
-            "recv_cap": self.world_size * self.mtpr,
-            "comb_inp_nbytes": s2.source_nodes * self.mtpr * self.topk * self.model_dim * 2,
-            "BN": self._gemm2_bn, "cu_num": self._gemm2_cu, "gpus_per_node": self.gpus_per_node,
-            "arrival_delta": arrival_delta, "arrival_delta_step": arrival_delta_step,
-            "epoch_planes": tuple(s1.region(n).nbytes // 2 for n in _K1_EPOCH_PLANES),
-            "a_tile_map_plane": a_tile_map.nbytes // 2,
-            "resident_ctas": self._device_cus * K1_CTAS_PER_CU,
-            # Fused stage2 overlaps the rail with GEMM2 by doing the
-            # remote-source m-blocks first (needs Stage1's local/remote split).
-            "remote_first": bool(self._s1_tile["split_local"]),
-            "local_experts": self.epr, "gemm1_tile_m": int(self._s1_tile["gemm1_tile_m"]),
-            "expert_count_plane": s1.region("expert_count").nbytes // 2,
-            "gemm2_bm": self._gemm2_bm,
-            "gemm2_bk": self._gemm2_bk,
-            **select_gemm2_sched(self._s2_tuned),
-            "pad_skip": self._pad_skip,
-            "psk_bm32": self._psk_bm32,
-            "g2_tail": self._g2_tail,
-            "w2_nt": self._w2_nt,
-            "buffer_regions": self._buffer_regions,
-            "group_sync_tail": self._stage1.group_sync_tail,
-        }
-        if self._remote_order:
-            if self._stage2_sdma or getattr(self._stage1, "row_done", None) is None:
-                raise ValueError("remote order needs the xGMI stage2 and Stage1's sorted rows")
+        if "remote_order" in k1:
             # GEMM1 sorted each tile group's rows (same plane sizes as the arrival order).
             self._k1_ptrs["arg_stids"] = s1_addr("tile_row_source_sorted")
             self._k1_ptrs["arg_sweights"] = s1_addr("tile_row_weight_sorted")
-            ro_off, ro_plane = self._stage1.row_done
-            self._k1_compile["remote_order"] = (
-                0, int(ro_off), int(ro_plane),
-                -(-int(s1.max_route_rows) // int(self._gemm2_bm)))
 
-        if self._stage2_sdma:
-            # SDMA stage2 (see compile_mega_moe_stage2): the send buffer, the
-            # plan's per-(ticket, dest) row prefixes (+1 end entry), its words
-            # and the per-chunk done counts (128 B apart).
-            sd_tiles = (s1.max_route_rows + TILE_M - 1) // TILE_M
-            sd_rows = int(STAGE2_SDMA_SEND_ROWS_PER_ROUTE * self.mtpr * self.topk)
-            sd_ct = select_sdma_chunk_tiles(self.mtpr * self.topk, self._gemm2_bm // TILE_M)
-            sd_chunks = sd_tiles // sd_ct + 2
-            # The compact landing map has one source plane per physical node.
-            sd_cdone_offset = (256 + s2.source_nodes * self.mtpr * self.topk * 4 + 255) // 256 * 256
-            if sd_cdone_offset + sd_chunks * 128 > s2_plane("plane_slot_arrived"):
-                raise ValueError("SDMA chunk counters do not fit the arrival region")
+        if self._plan.sdma:
+            sd_rows, sd_chunks = k1["sdma_send_rows"], k1["sdma_max_chunks"]
             self._sd_send = torch.empty(sd_rows * self.model_dim * 2, dtype=torch.uint8, device=dev)
-            self._sd_tile_base = torch.zeros((sd_tiles + 1) * 8, dtype=torch.int32, device=dev)
+            self._sd_tile_base = torch.zeros((tiles + 1) * 8, dtype=torch.int32, device=dev)
             self._sd_plan = torch.zeros(SDMA_PLAN_WORDS_MAX, dtype=torch.int32, device=dev)
             self._sd_cdone = torch.zeros(sd_chunks * 32, dtype=torch.int32, device=dev)
             self._k1_ptrs.update(
                 arg_sd_send=self._sd_send.data_ptr(), arg_sd_tb=self._sd_tile_base.data_ptr(),
                 arg_sd_plan=self._sd_plan.data_ptr(), arg_sd_cdone=self._sd_cdone.data_ptr())
-            self._k1_compile.update(
-                sdma=True, sdma_chunk_tiles=sd_ct, sdma_send_rows=sd_rows,
-                sdma_put_bytes=STAGE2_SDMA_PUT_BYTES,
-                sdma_arrival_woff=s2_off("plane_slot_arrived"),
-                sdma_arrival_plane=s2_plane("plane_slot_arrived"), sdma_max_chunks=sd_chunks)
-
-        scratch = stage2_scratch_layout(s2.source_nodes, self.mtpr, self._chunk_tokens, NUM_QP)
+        scratch = stage2_scratch_layout(s2.source_nodes, self.mtpr, self._plan.chunk_tokens, NUM_QP)
         self._k2_scratch = torch.zeros(scratch["words"], dtype=torch.int32, device=dev)
-        self._k2_compile = {
-            "hidden": self.model_dim, "max_tokens": self.mtpr, "topk": self.topk, "rank": self.rank,
-            "source_nodes": s2.source_nodes,
-            "gpus_per_node": self.gpus_per_node, "num_qp": NUM_QP, "return_chunk_tokens": self._chunk_tokens,
-            "rail_quant": _COMM_QUANT[self.comm_quant],
-            "inbox_off": s2_off("plane_slot_inbox"), "inbox_bytes": s2_plane("plane_slot_inbox"),
-            "slot_mask_off": s2_off("node_dest_slot_mask"),
-            "accumulator_off": s2_off("node_accumulator"),
-            "accumulator_bytes": s2_plane("node_accumulator"),
-            "rx_off": s2_off("remote_partial_rx"), "rx_bytes": s2_plane("remote_partial_rx"),
-            "partial_ready_off": s2_off("node_partial_ready"),
-            "group_ready_off": s2_off("return_group_ready"),
-            "consumed_off": s2_off("return_consumed"), "arrival_off": s2_off("plane_slot_arrived"),
-            "s2_window_off": layout.stage2_offset, "epoch_off": self._epoch_off,
-            "parity_planes": tuple(s2_plane(n) for n in _K2_PARITY_PLANES),
-            **({"sdma": True} if self._stage2_sdma else {}),
-            "p1dyn": self._p1dyn,
-            "buffer_regions": self._buffer_regions,
-            "gda_context_base": self._stage2_context_base,
-            **self._transport_compile,
-            **({"shared_add": True} if self._shared_add else {}),
-            **({"local_bf16": True} if self.comm_quant in _RAIL_ONLY_COMM_QUANT else {}),
-            **({"uncached_window": True} if self._uncached_window else {}),
-        }
-        if (
-            self._fan2_qp_local
-            and self._activation_dtype == "fp8"
-            and int(self._s1_tile["gemm1_tile_m"]) == TILE_M
-            and self._gemm2_bm == 32
-            and not self._pad_skip
-            and not self._g2_tail
-            and self._device_cus == 256
-            and self.max_recv_routes_per_rank is None
-            and not _rail_comm.ATOMIC_FLAGS
-            and not _rail_comm._relaxed_ordering_enabled()
-            and self.mtpr * self.topk <= 24 * max(1, self.epr)
-        ):
-            self._k1_compile["quarter"] = True
-        if (self._fan2_qp_local and self.mtpr < 1024 and self._chunk_tokens >= 8
-                and self._device_cus == 256 and self.max_recv_routes_per_rank is None
-                and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()):
-            end = self.mtpr * self._record_quant.layout[0]
-            recv = s1.region("remote_dispatch_rx")
-            stride = recv.nbytes // s1.parity_depth
-            if end + 8 <= min(stride, s1.region("dispatch_staging").nbytes // s1.parity_depth):
-                self._k2_compile["return_rows_meta"] = (recv.offset + end, stride)
         self._forward_status = None
-        if s1.route_capacity < s1.source_capacity * s1.max_routes_per_token_per_rank:
-            self._forward_status = _window_view(
-                s1_addr("forward_status"), (1,), "<i4"
-            )
-            self._k2_compile.update(
-                recv_overflow_off=s1.offset("recv_overflow"),
-                recv_overflow_plane=s1.region("recv_overflow").nbytes // s1.parity_depth,
-                forward_status_off=s1.offset("forward_status"),
-            )
-        s2_waves = self._s2_waves
-        self._k1_compile["waves"] = s2_waves
-        self._k2_compile["threads"] = 64 * s2_waves
+        if "forward_status_off" in k2:
+            self._forward_status = _window_view(s1_addr("forward_status"), (1,), "<i4")
+        if k1.get("token_ready"):
+            # Column units finished per m-block; the last one counts its rows.
+            self._tr_mcnt = torch.zeros(tiles + 1, dtype=torch.int32, device=dev)
+            self._k1_ptrs["arg_tr_mcnt"] = self._tr_mcnt.data_ptr()
+            self._tr_sdprog = torch.empty(
+                (self.gpus_per_node, k1["sdma_max_chunks"]),
+                dtype=torch.int64, device=dev)
+            self._k1_ptrs["arg_tr_sdprog"] = self._tr_sdprog.data_ptr()
+
+    def _stage2_compile_args(self, tiles: int) -> tuple[dict, dict]:
+        """Resolve both kernels together before allocating plan-dependent scratch."""
+        waves = select_stage2_waves(self.model_dim // self._plan.bn)
+        k1 = self._gemm2_compile_args(tiles)
+        k2 = self._combine_compile_args()
+        k1["waves"] = waves
+        k2["threads"] = 64 * waves
         # Token-ready rail for the rail-bound low-topk SDMA path: the remote
         # plane goes over the rail in token-completion order (tokens whose rows
         # are all in are reduced between GEMM2 units and sent CHUNK at a time),
@@ -1375,8 +994,8 @@ class MegaMoEInternode:
         # local critical path (with gemm2_steal the steal loop runs the unit
         # hook on every local unit it runs).
         token_ready = (self.world_size == 2 * self.gpus_per_node
-                       and self._k1_compile["remote_first"]
-                       and self._stage2_sdma and self.topk <= 8 and self.mtpr >= 2048)
+                       and k1["remote_first"]
+                       and self._plan.sdma and self.topk <= 8 and self.mtpr >= 2048)
         if token_ready:
             # Token service shares the arrival plane with inv and SDMA counters.
             # Keep the ordinary reduction when this optional state cannot fit.
@@ -1387,52 +1006,159 @@ class MegaMoEInternode:
                 token_ready = False
             else:
                 cdone_base = (256 + 2 * self.mtpr * self.topk * 4 + 255) // 256 * 256
-                cdone_end = cdone_base + self._k1_compile["sdma_max_chunks"] * 128
+                cdone_end = cdone_base + k1["sdma_max_chunks"] * 128
                 token_ready = (cdone_end <= tr_base
-                               and self._k2_compile["inbox_bytes"] < (1 << 31)
-                               and self._chunk_tokens >= s2_waves
+                               and k2["inbox_bytes"] < (1 << 31)
+                               and self._plan.chunk_tokens >= waves
                                and _COMM_QUANT[self.comm_quant] != "none")
         if token_ready:
-            tiles = (s1.max_route_rows + TILE_M - 1) // TILE_M
-            # Column units finished per m-block; the last one counts its rows.
-            self._tr_mcnt = torch.zeros(tiles + 1, dtype=torch.int32, device=dev)
-            self._k1_ptrs["arg_tr_mcnt"] = self._tr_mcnt.data_ptr()
-            self._tr_sdprog = torch.empty(
-                (self.gpus_per_node, self._k1_compile["sdma_max_chunks"]),
-                dtype=torch.int64, device=dev)
-            self._k1_ptrs["arg_tr_sdprog"] = self._tr_sdprog.data_ptr()
-            self._k1_compile["sdma_put_bytes"] = 2 << 20
-            self._k1_compile["token_ready"] = True
-            self._k2_compile.update(token_ready=True, rail_idx_off=s2_off("rail_idx"),
-                                    rail_idx_plane=s2_plane("rail_idx"))
+            idx = self.layout.stage2.region("rail_idx")
+            k1.update(sdma_put_bytes=2 << 20, token_ready=True)
+            k2.update(token_ready=True, rail_idx_off=self.layout.stage2_offset + idx.offset,
+                      rail_idx_plane=idx.nbytes // self.layout.stage2.parity_depth)
 
         if (
             self._merge_small_source_tails
             and self._device_cus == 256
-            and self._gemm2_bn == 128 and self._g2_tail and not self._w2_nt
-            and not self._k1_compile["gemm2_steal"] and not token_ready
+            and self._plan.bn == 128 and self._plan.g2_tail and not self._plan.w2_nt
+            and not k1["gemm2_steal"] and not token_ready
             and self.comm_quant in _COMM_QUANT
             and self.buffer_plan is None and not self._transport_compile
             and not self._uncached_window
             and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()
         ):
-            self._k1_compile["reverse_local_w2"] = True
+            k1["reverse_local_w2"] = True
+        return k1, k2
 
-    def _refresh_post_sdma_fallback_selectors(self):
-        """Re-derive the SDMA-dependent GEMM2 selectors after MORI gave no SDMA
-        queue and the constructor already flipped _stage2_sdma/_gemm2_bm back to
-        the xGMI-push defaults -- they were computed once, before CCO init, and
-        going stale here only picks a less-tuned kernel (not a correctness bug,
-        every gate consuming them needs unsplit/merge mode, which SDMA-implies-
-        remote_first rules out), but there is no reason to leave them stale."""
-        g2_steal = bool(select_gemm2_sched(self._s2_tuned)["gemm2_steal"])
-        self._g2_tail = select_gemm2_tail(
-            gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
-            sdma=self._stage2_sdma, psk_bm32=self._psk_bm32, gemm2_steal=g2_steal)
-        self._w2_nt = select_gemm2_w2_nt(
-            mtpr=self.mtpr, topk=self.topk, local_experts=self.epr,
-            remote_first=True, gemm2_bm=self._gemm2_bm)
-        self._p1dyn = select_p1dyn(split_local=True, sdma=self._stage2_sdma)
+    def _gemm2_compile_args(self, tiles: int) -> dict:
+        s1, s2 = self.layout.stage1, self.layout.stage2
+
+        def s2_plane(name):
+            return s2.region(name).nbytes // s2.parity_depth
+
+        # The arrival word of a row sits at a fixed distance from its inbox
+        # row on every peer, so kernel1 reuses the peer base it already has.
+        arrival_delta = s2.region("plane_slot_arrived").offset - s2.region("plane_slot_inbox").offset
+        if self.buffer_plan is not None:
+            arrival_delta = (self.buffer_plan.region(2, "plane_slot_arrived").offset
+                             - self.buffer_plan.region(2, "plane_slot_inbox").offset)
+        arrival_delta_step = s2_plane("plane_slot_arrived") - s2_plane("plane_slot_inbox")
+        a_tile_map = s1.region("tile_src_of_dst")
+        k1 = {
+            "model_dim": self.model_dim, "inter_dim": self.inter_dim, "experts": self.epr,
+            "topk": self.topk, "npes": self.world_size, "max_tok": self.mtpr,
+            "a_dtype": self._activation_dtype,
+            "recv_cap": self.world_size * self.mtpr,
+            "comb_inp_nbytes": s2.source_nodes * self.mtpr * self.topk * self.model_dim * 2,
+            "BN": self._plan.bn, "cu_num": self._plan.cu or WORKER_BLOCKS, "gpus_per_node": self.gpus_per_node,
+            "arrival_delta": arrival_delta, "arrival_delta_step": arrival_delta_step,
+            "epoch_planes": tuple(s1.region(n).nbytes // 2 for n in _K1_EPOCH_PLANES),
+            "a_tile_map_plane": a_tile_map.nbytes // 2,
+            "resident_ctas": self._device_cus * K1_CTAS_PER_CU,
+            # Fused stage2 overlaps the rail with GEMM2 by doing the
+            # remote-source m-blocks first (needs Stage1's local/remote split).
+            "remote_first": bool(self._s1_tile["split_local"]),
+            "local_experts": self.epr, "gemm1_tile_m": int(self._s1_tile["gemm1_tile_m"]),
+            "expert_count_plane": s1.region("expert_count").nbytes // 2,
+            "gemm2_bm": self._plan.bm,
+            "gemm2_bk": self._plan.bk,
+            **select_gemm2_sched(self._s2_tuned),
+            "pad_skip": self._plan.pad_skip,
+            "psk_bm32": self._plan.psk_bm32,
+            "g2_tail": self._plan.g2_tail,
+            "w2_nt": self._plan.w2_nt,
+            "buffer_regions": self._buffer_regions,
+            "group_sync_tail": self._stage1.group_sync_tail,
+        }
+        if self._plan.remote_order:
+            if self._plan.sdma or getattr(self._stage1, "row_done", None) is None:
+                raise ValueError("remote order needs the xGMI stage2 and Stage1's sorted rows")
+            ro_off, ro_plane = self._stage1.row_done
+            k1["remote_order"] = (
+                0, int(ro_off), int(ro_plane),
+                -(-int(s1.max_route_rows) // int(self._plan.bm)))
+
+        if self._plan.sdma:
+            # SDMA stage2 (see compile_mega_moe_stage2): the send buffer, the
+            # plan's per-(ticket, dest) row prefixes (+1 end entry), its words
+            # and the per-chunk done counts (128 B apart).
+            sd_rows = int(STAGE2_SDMA_SEND_ROWS_PER_ROUTE * self.mtpr * self.topk)
+            sd_ct = select_sdma_chunk_tiles(self.mtpr * self.topk, self._plan.bm // TILE_M)
+            sd_chunks = tiles // sd_ct + 2
+            # The compact landing map has one source plane per physical node.
+            sd_cdone_offset = (256 + s2.source_nodes * self.mtpr * self.topk * 4 + 255) // 256 * 256
+            if sd_cdone_offset + sd_chunks * 128 > s2_plane("plane_slot_arrived"):
+                raise ValueError("SDMA chunk counters do not fit the arrival region")
+            k1.update(
+                sdma=True, sdma_chunk_tiles=sd_ct, sdma_send_rows=sd_rows,
+                sdma_put_bytes=STAGE2_SDMA_PUT_BYTES,
+                sdma_arrival_woff=self.layout.stage2_offset + s2.region("plane_slot_arrived").offset,
+                sdma_arrival_plane=s2_plane("plane_slot_arrived"), sdma_max_chunks=sd_chunks)
+
+        if (
+            self._fan2_qp_local
+            and self._activation_dtype == "fp8"
+            and int(self._s1_tile["gemm1_tile_m"]) == TILE_M
+            and self._plan.bm == 32
+            and not self._plan.pad_skip
+            and not self._plan.g2_tail
+            and self._device_cus == 256
+            and self.max_recv_routes_per_rank is None
+            and not _rail_comm.ATOMIC_FLAGS
+            and not _rail_comm._relaxed_ordering_enabled()
+            and self.mtpr * self.topk <= 24 * max(1, self.epr)
+        ):
+            k1["quarter"] = True
+        return k1
+
+    def _combine_compile_args(self) -> dict:
+        layout, s1, s2 = self.layout, self.layout.stage1, self.layout.stage2
+
+        def s2_off(name):
+            return layout.stage2_offset + s2.region(name).offset
+
+        def s2_plane(name):
+            return s2.region(name).nbytes // s2.parity_depth
+
+        k2 = {
+            "hidden": self.model_dim, "max_tokens": self.mtpr, "topk": self.topk, "rank": self.rank,
+            "source_nodes": s2.source_nodes,
+            "gpus_per_node": self.gpus_per_node, "num_qp": NUM_QP, "return_chunk_tokens": self._plan.chunk_tokens,
+            "rail_quant": _COMM_QUANT[self.comm_quant],
+            "inbox_off": s2_off("plane_slot_inbox"), "inbox_bytes": s2_plane("plane_slot_inbox"),
+            "slot_mask_off": s2_off("node_dest_slot_mask"),
+            "accumulator_off": s2_off("node_accumulator"),
+            "accumulator_bytes": s2_plane("node_accumulator"),
+            "rx_off": s2_off("remote_partial_rx"), "rx_bytes": s2_plane("remote_partial_rx"),
+            "partial_ready_off": s2_off("node_partial_ready"),
+            "group_ready_off": s2_off("return_group_ready"),
+            "consumed_off": s2_off("return_consumed"), "arrival_off": s2_off("plane_slot_arrived"),
+            "s2_window_off": layout.stage2_offset, "epoch_off": int(s1.offset("epoch_gate")),
+            "parity_planes": tuple(s2_plane(n) for n in _K2_PARITY_PLANES),
+            **({"sdma": True} if self._plan.sdma else {}),
+            "p1dyn": self._plan.p1dyn,
+            "buffer_regions": self._buffer_regions,
+            "gda_context_base": self._stage2_context_base,
+            **self._transport_compile,
+            **({"shared_add": True} if self._shared_add else {}),
+            **({"local_bf16": True} if self.comm_quant in _RAIL_ONLY_COMM_QUANT else {}),
+            **({"uncached_window": True} if self._uncached_window else {}),
+        }
+        if (self._fan2_qp_local and self.mtpr < 1024 and self._plan.chunk_tokens >= 8
+                and self._device_cus == 256 and self.max_recv_routes_per_rank is None
+                and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()):
+            end = self.mtpr * self._record_quant.layout[0]
+            recv = s1.region("remote_dispatch_rx")
+            stride = recv.nbytes // s1.parity_depth
+            if end + 8 <= min(stride, s1.region("dispatch_staging").nbytes // s1.parity_depth):
+                k2["return_rows_meta"] = (recv.offset + end, stride)
+        if s1.route_capacity < s1.source_capacity * s1.max_routes_per_token_per_rank:
+            k2.update(
+                recv_overflow_off=s1.offset("recv_overflow"),
+                recv_overflow_plane=s1.region("recv_overflow").nbytes // s1.parity_depth,
+                forward_status_off=s1.offset("forward_status"),
+            )
+        return k2
 
     def _offer_dispatch_rows(self):
         """Advertise in the peer's cleared window before the existing constructor barrier."""
@@ -1460,7 +1186,7 @@ class MegaMoEInternode:
         if (
             bool((self._s2_tuned or {}).get("gemm2_pair"))
             and k1_compile.get("quarter", False)
-            and self._gemm2_bn == 128
+            and self._plan.bn == 128
             and self._activation_dtype == "fp8"
             and not k1_compile.get("gemm2_steal")
             and self.epr <= 64
@@ -1729,7 +1455,7 @@ class MegaMoEInternode:
             warm_keys = 131 if self.mtpr >= 192 else 65
             name += f"_warm{warm_keys}"
         if name not in self._launchers:
-            bn = self._gemm2_bn if self.model_dim % (2 * self._gemm2_bn) == 0 else 128
+            bn = self._plan.bn if self.model_dim % (2 * self._plan.bn) == 0 else 128
             tuned_bn = int((self._s2_tuned or {}).get("shared_g2_bn") or 0)
             if tuned_bn and self.shared_quant == "a8w8":
                 # Tune-table field shared_g2_bn (a8w8 shared GEMM2 only).
@@ -1743,12 +1469,12 @@ class MegaMoEInternode:
             k2_compile = self._k2_compile
             if (self.comm_quant in ("fp8", "rail_fp8") and not self._internode_only
                     and self.buffer_plan is None
-                    and self.mtpr == NUM_QP * self._chunk_tokens and 16 <= self._chunk_tokens <= 64):
+                    and self.mtpr == NUM_QP * self._plan.chunk_tokens and 16 <= self._plan.chunk_tokens <= 64):
                 staging = self.layout.stage1.region("dispatch_staging")
                 s2_rec_bytes = self.model_dim + self.model_dim // 32
                 if (staging.shape == (2, self.mtpr, self.layout.stage1.wire.record_bytes)
                         and self._record_quant.layout[0] <= staging.shape[2]
-                        and staging.nbytes // 2 >= self._chunk_tokens * s2_rec_bytes):
+                        and staging.nbytes // 2 >= self._plan.chunk_tokens * s2_rec_bytes):
                     k2_compile = dict(k2_compile, empty_packet_off=staging.offset + staging.nbytes // 2)
             self._launchers[name] = compile_single_kernel(
                 self._stage1, k1_compile, k2_compile, int(self._stage1.grid),
@@ -1958,25 +1684,7 @@ class MegaMoEInternode:
         runtime, self._runtime = self._runtime, None
         try:
             if runtime is not None:
-                if runtime.buffers is not None:
-                    callbacks = [runtime.buffers.close]
-                    callbacks.extend(lambda c=c: c.__exit__(None, None, None)
-                                     for c in (runtime.context, runtime.local_context) if c is not None)
-                    error = None
-                    for callback in callbacks:
-                        try:
-                            callback()
-                        except Exception as exc:
-                            logger.exception("separated CCO resource cleanup failed")
-                            if error is None:
-                                error = exc
-                    if error is not None:
-                        raise error
-                else:
-                    _close_cco_resources(
-                        memory=runtime.memory, window=runtime.window, dev_comm=runtime.dev_comm,
-                        context=runtime.context,
-                        device=self.device)
+                runtime.close()
         finally:
             self._graph_weights.clear()
             # Drop private CUDA allocations and borrowed window views too.

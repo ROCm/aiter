@@ -101,6 +101,7 @@ import csv
 import logging
 import os
 import threading
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
@@ -376,7 +377,12 @@ def default_fanout_ctas_per_dest(split_local: int) -> int:
     return _FANOUT_CTAS_PER_DEST[int(bool(split_local))]
 
 
-def select_stage1_tile(
+def select_stage1_tile(**kwargs) -> dict:
+    """Select the Stage1 tile alone for window sizing and diagnostics."""
+    return select_stage1_with_tune(**kwargs)[0]
+
+
+def select_stage1_with_tune(
     *,
     token: int,
     model_dim: int,
@@ -386,8 +392,10 @@ def select_stage1_tile(
     quant: str = "a4w4",
     world_size: int = 16,
     gpus_per_node: int = 8,
-) -> dict:
-    """Return ``{"gemm1_tile_m", "split_local", "fanout_ctas_per_dest", "gemm1_b_pf",
+) -> tuple[dict, dict | None]:
+    """Return the Stage1 tile and the same tuning row for Stage2 (None on miss).
+
+    Tile fields: ``{"gemm1_tile_m", "split_local", "fanout_ctas_per_dest", "gemm1_b_pf",
     "gemm1_b_spread", "gemm1_b_cm", "fanout_payload_rows", "gemm1_xcd_n", "source"}`` for this
     shape; ``source`` is ``table`` or ``default`` (the built-in rule).  The kernel
     name (``_tg{G}``, ``_fos{N}``, ``_slg``, ``_g1pf{N}`` ...) remains the ground truth for what ran.
@@ -446,7 +454,7 @@ def select_stage1_tile(
         source = "default"
         _validate_stage1(out, "stage1 tile rule")
     out["source"] = source
-    return out
+    return out, tuned
 
 
 # Fused stage2 CTA width.  8 waves (one CTA per CU, each CTA runs an n_block
@@ -946,3 +954,88 @@ def select_sdma_chunk_tiles(rows: int, tile_group_gs: int = 1) -> int:
             f"sdma chunk {ct} tiles is not a multiple of the GEMM2 tile ({tile_group_gs})"
         )
     return ct
+
+
+@dataclass(frozen=True)
+class Stage2Plan:
+    """Compile-time choices shared by the dispatch and combine kernels."""
+
+    sdma: bool
+    bm: int
+    bn: int
+    bk: int
+    cu: int
+    pad_skip: bool
+    psk_bm32: bool
+    g2_tail: bool
+    w2_nt: bool
+    remote_order: bool
+    p1dyn: int
+    chunk_tokens: int
+
+
+def build_stage2_plan(
+    tuned: dict | None,
+    *,
+    stage1: dict,
+    mtpr: int,
+    topk: int,
+    local_experts: int,
+    world_size: int,
+    gpus_per_node: int,
+    buffered: bool,
+    allow_sdma: bool,
+) -> Stage2Plan:
+    """Derive a complete plan from one row, including after an SDMA queue miss."""
+    remote_first = bool(stage1["split_local"])
+    tile_m = int(stage1["gemm1_tile_m"])
+    sdma = allow_sdma and remote_first and select_stage2_sdma(mtpr, tuned)[0]
+    bm, _ = select_gemm2_bm(
+        tuned, gemm1_tile_m=tile_m, remote_first=remote_first, sdma=sdma
+    )
+    bn, _ = select_gemm2_bn(tuned)
+    bk, _ = select_gemm2_bk(tuned)
+    cu, _ = select_gemm2_grid(tuned)
+    steal = bool(select_gemm2_sched(tuned)["gemm2_steal"])
+    # Stage1 writes the padding tags that Stage2 consumes.
+    pad_skip = select_pad_skip(gemm1_tile_m=tile_m)
+    psk_bm32 = pad_skip and select_psk_bm32(
+        gemm1_tile_m=tile_m, split_local=remote_first
+    )
+    tail = select_gemm2_tail(
+        gemm2_bm=bm, gemm2_bn=bn, sdma=sdma, psk_bm32=psk_bm32, gemm2_steal=steal
+    )
+    w2_nt = select_gemm2_w2_nt(
+        mtpr=mtpr,
+        topk=topk,
+        local_experts=local_experts,
+        remote_first=remote_first,
+        gemm2_bm=bm,
+    )
+    remote_order = select_remote_order(
+        split_local=remote_first,
+        world_size=world_size,
+        gpus_per_node=gpus_per_node,
+        buffered=buffered,
+        gemm1_tile_m=tile_m,
+        pad_skip=pad_skip,
+        g2_tail=tail,
+        gemm2_steal=steal,
+        w2_nt=w2_nt,
+    )
+    # K2 unrolls a ready store per chunk token. Cap the default at 512.
+    chunk = (tuned or {}).get("return_chunk_tokens", max(4, min(512, mtpr // NUM_QP)))
+    return Stage2Plan(
+        sdma=sdma,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cu=cu,
+        pad_skip=pad_skip,
+        psk_bm32=psk_bm32,
+        g2_tail=tail,
+        w2_nt=w2_nt,
+        remote_order=remote_order,
+        p1dyn=select_p1dyn(split_local=remote_first or remote_order, sdma=sdma),
+        chunk_tokens=int(chunk),
+    )

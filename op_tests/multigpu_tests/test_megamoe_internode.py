@@ -1415,97 +1415,33 @@ def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
 # --------------------------------------------------------------------------
 
 
-def stage2_tile(net, tpr, s1, *, quant="a4w4", gpus_per_node=8):
-    """GEMM2 (kernel1) tile and the layout-derived decisions, resolved exactly
-    as the operator does."""
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-    from aiter.ops.flydsl.kernels.mega_moe_internode import (
-        mega_moe_internode_config as _mcfg,
-    )
+def stage2_tile(op):
+    """Report the plan actually compiled, including any SDMA queue fallback."""
     from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode_config import (
-        lookup_tune,
         select_gemm2_a_look,
-        select_gemm2_bm,
-        select_gemm2_bn,
-        select_gemm2_grid,
-        select_gemm2_tail,
-        select_gemm2_w2_nt,
-        select_p1dyn,
-        select_pad_skip,
         select_stage2_sdma,
     )
 
-    select_psk_bm32 = getattr(_mcfg, "select_psk_bm32", None)
-
-    tuned = lookup_tune(
-        gfx=get_gfx_runtime(),
-        cu_num=get_cu_num(),
-        token=tpr * net["topk"],
-        model_dim=net["model_dim"],
-        inter_dim=net["inter_dim"],
-        expert=net["experts"] // EP_SIZE,
-        topk=net["topk"],
-        quant=quant,
-        world_size=EP_SIZE,
-        gpus_per_node=gpus_per_node,
-    )
-    bn, bn_source = select_gemm2_bn(tuned)
-    cu, cu_source = select_gemm2_grid(tuned)
-    source = (
-        bn_source
-        if bn_source == cu_source
-        else f"gemm2_bn={bn_source},gemm2_cu={cu_source}"
-    )
-    remote_first = bool(s1["split_local"])
-    sdma, comm_source = select_stage2_sdma(tpr, tuned)
-    sdma = sdma and remote_first and gpus_per_node == 8
-    bm, _ = select_gemm2_bm(
-        tuned, gemm1_tile_m=s1["gemm1_tile_m"], remote_first=remote_first, sdma=sdma
-    )
-    steal = bool(int((tuned or {}).get("gemm2_steal", 0)))
-    if select_psk_bm32 is not None:
-        pad_skip = select_pad_skip(gemm1_tile_m=s1["gemm1_tile_m"])
-        psk_bm32 = pad_skip and select_psk_bm32(
-            gemm1_tile_m=s1["gemm1_tile_m"], split_local=remote_first
-        )
-        g2_tail = select_gemm2_tail(
-            gemm2_bm=bm, gemm2_bn=bn, sdma=sdma, psk_bm32=psk_bm32, gemm2_steal=steal
-        )
-        a_look = select_gemm2_a_look(bm)
-    else:
-        pad_skip = select_pad_skip(
-            gemm1_tile_m=s1["gemm1_tile_m"],
-            split_local=remote_first,
-            gemm2_bm=bm,
-            gemm2_steal=steal,
-        )
-        psk_bm32 = False
-        g2_tail = select_gemm2_tail(
-            gemm2_bm=bm, gemm2_bn=bn, sdma=sdma, pad_skip=pad_skip, gemm2_steal=steal
-        )
-        a_look = select_gemm2_a_look(bm) if bm != 128 else 0
-    # 0 means kernel1 launches the operator's worker_blocks (256) CTAs.
+    plan = op._plan
+    requested, source = select_stage2_sdma(op.mtpr, op._s2_tuned)
+    remote_first = bool(op._s1_tile["split_local"])
+    if remote_first and requested and not plan.sdma:
+        source = "sdma_fallback"
     return {
-        "gemm2_bm": bm,
-        "gemm2_bn": bn,
-        "gemm2_cu": cu,
-        "grid": cu or 256,
-        "intra_comm": ("sdma" if sdma else "xgmi") if remote_first else "-",
-        "comm_source": comm_source,
-        "source": source,
-        # Derived from the layout and shape (no table column, no env).
-        "pad_skip": pad_skip,
-        "psk_bm32": psk_bm32,
-        "g2_tail": g2_tail,
-        "w2_nt": select_gemm2_w2_nt(
-            mtpr=tpr,
-            topk=net["topk"],
-            local_experts=net["experts"] // EP_SIZE,
-            remote_first=remote_first,
-            gemm2_bm=bm,
-        ),
-        "a_look": a_look,
-        "p1dyn": select_p1dyn(split_local=remote_first, sdma=sdma),
+        "gemm2_bm": plan.bm,
+        "gemm2_bn": plan.bn,
+        "gemm2_bk": plan.bk,
+        "gemm2_cu": plan.cu,
+        "grid": op._k1_compile["cu_num"],
+        "intra_comm": ("sdma" if plan.sdma else "xgmi") if remote_first else "-",
+        "comm_source": source,
+        "source": op._s1_tile["source"],
+        "pad_skip": plan.pad_skip,
+        "psk_bm32": plan.psk_bm32,
+        "g2_tail": plan.g2_tail,
+        "w2_nt": plan.w2_nt,
+        "a_look": select_gemm2_a_look(plan.bm),
+        "p1dyn": plan.p1dyn,
     }
 
 
@@ -2824,13 +2760,7 @@ class Runner:
             "mori_config": reference.mori_config if reference is not None else None,
             "stage1_kernel_key": op.stage1_kernel_key,
             "stage1_tile": dict(op._s1_tile),
-            "stage2_tile": stage2_tile(
-                self.net,
-                shape.tokens,
-                op._s1_tile,
-                quant=args.fused_quant,
-                gpus_per_node=shape.gpus_per_node,
-            ),
+            "stage2_tile": stage2_tile(op),
             "input_rows": self.gather(tokens),
             "checks": [],
         }
@@ -3042,6 +2972,17 @@ class Runner:
                 res["stage1_tile"],
                 res["stage2_tile"],
             )
+            # Total-only timing skips the profiler. Check each generated fused
+            # launcher against the effective plan even without a trace.
+            plan = op._plan
+            tile = f"g2t{plan.bm}x{plan.bn}x{plan.bk}"
+            for key, launcher in op._launchers.items():
+                if key.startswith("single"):
+                    tags = launcher.kernel_name.split("_")
+                    if tile not in tags or ("sd" in tags) != plan.sdma:
+                        res["config_problems"].append(
+                            f"{key} expected {tile}, sdma={plan.sdma}, got {launcher.kernel_name}"
+                        )
 
     def run_fused(self, shape, shared, reference, fixture):
         args = self.args
