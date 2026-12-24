@@ -1012,25 +1012,30 @@ def _non_contiguous_views(t):
 
 
 def test_moe_sorting_non_contiguous_inputs():
-    """A strided topk_ids or topk_weights sorts as its contiguous copy does."""
+    """Strided topk_ids, topk_weights and expert_mask sort as their contiguous copies do."""
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("moe_sorting unsupported on %s; skipping", get_gfx())
         return
 
     token, E, topk, model_dim, dtype = 64, 128, 8, 128, dtypes.bf16
-    topk_ids, topk_weights, _, _ = _build_moe_sorting_inputs(
-        token, model_dim, E, topk, dtype, False, padding_extra=0
+    topk_ids, topk_weights, mask, _ = _build_moe_sorting_inputs(
+        token, model_dim, E, topk, dtype, True, padding_extra=0
     )
-    cases = {
-        f"topk_ids {name}": (view, topk_weights)
-        for name, view in _non_contiguous_views(topk_ids).items()
-    } | {
-        f"topk_weights {name}": (topk_ids, view)
-        for name, view in _non_contiguous_views(topk_weights).items()
-    }
+    weight_views = _non_contiguous_views(topk_weights)
+    cases = {}
+    for name, ids in _non_contiguous_views(topk_ids).items():
+        weights = weight_views[name]
+        cases[f"topk_ids {name}"] = (ids, topk_weights, None)
+        cases[f"topk_weights {name}"] = (topk_ids, weights, None)
+        cases[f"both {name}"] = (ids, weights, None)
+    # One rank's column of an [experts, ranks] table.
+    mask_view = torch.stack([mask, 1 - mask], 1)[:, 0]
+    cases["expert_mask"] = (topk_ids, topk_weights, mask_view)
 
-    def sort(sorter, ids, weights):
-        ids, weights, experts, valid, _ = sorter(ids, weights, E, model_dim, dtype)
+    def sort(sorter, ids, weights, mask):
+        ids, weights, experts, valid, _ = sorter(
+            ids, weights, E, model_dim, dtype, expert_mask=mask
+        )
         rows = valid[0].item()
         ids = ids[:rows]
         # Padding rows (slot == topk) hold no weight.
@@ -1047,10 +1052,11 @@ def test_moe_sorting_non_contiguous_inputs():
             ("auto", moe_sorting_ck),
         ):
             set_moe_sorting_backend(backend)
-            ref = sort(sorter, topk_ids, topk_weights)
-            for case, (ids, weights) in cases.items():
-                assert not (ids.is_contiguous() and weights.is_contiguous()), case
-                out = sort(sorter, ids, weights)
+            refs = [sort(sorter, topk_ids, topk_weights, m) for m in (None, mask)]
+            for case, args in cases.items():
+                assert not all(t is None or t.is_contiguous() for t in args), case
+                out = sort(sorter, *args)
+                ref = refs[args[2] is not None]
                 if not all(map(torch.equal, out, ref)):
                     failures.append(f"{sorter.__name__}[{backend}] {case}")
     finally:

@@ -919,9 +919,11 @@ def moe_sorting(
     one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
     run (callers must give every (token, slot) pair its own output row), and every id must be in ``[0, E)``.
     """
-    # The sorters read packed [M, topk] rows and ignore strides.
+    # The sorters read packed tensors and ignore strides.
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
+    if expert_mask is not None:
+        expert_mask = expert_mask.contiguous()
     asm_mode = AsmMoeMode(flat)
     if (
         unordered

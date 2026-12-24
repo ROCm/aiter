@@ -27,9 +27,11 @@ def moe_sorting_ck(
     block_size=BLOCK_SIZE_M,
     expert_mask=None,
 ):
-    # The sorter reads packed [M, topk] rows and ignores strides.
+    # The sorter reads packed tensors and ignores strides.
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
+    if expert_mask is not None:
+        expert_mask = expert_mask.contiguous()
     device = topk_ids.device
     M, topk = topk_ids.shape
     topk = topk_ids.shape[1]
