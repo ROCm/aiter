@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx942 decode: moe_sorting(expert_mask) + moe_buf zero + get_quant(per_1x128) in one launch.
-
-`fused_moe` asks `fused_decode_sort_quant_1x128_ok` and then calls
-`fused_decode_sort_quant_1x128`. Routing follows moe_sorting: an id outside
-[0, global_experts) routes nowhere, and a token that names one expert twice keeps one
-route.
-"""
+# gfx942 decode sort + fp8 per_1x128 quant; AITER_FUSED_SORT_QUANT_1X128=0 is a temporary rollback, to go after a release.
 
 import ctypes
 import functools
@@ -25,8 +19,6 @@ from aiter.ops.asm.asm_utils import (
     load_asm_cfg_csv,
 )
 
-# Temporary rollback switch, to be removed once the kernel has shipped in a release:
-# AITER_FUSED_SORT_QUANT_1X128=0 sends its calls back to moe_sorting + get_quant.
 _ENABLED = os.environ.get("AITER_FUSED_SORT_QUANT_1X128", "1") == "1"
 
 _P = ctypes.c_void_p
@@ -89,7 +81,6 @@ def inputs_ok(
     block_m,
     expert_mask=None,
 ):
-    """The tensors against the kernel's table row."""
     r = _row()[1]
     if hidden_states.dim() != 2 or topk_ids.dim() != 2:
         return False
@@ -109,7 +100,6 @@ def inputs_ok(
             t.is_cuda and t.device == dev and t.is_contiguous()
             for t in (hidden_states, topk_ids, topk_weights)
         )
-        # the kernel loads the activations 8 bytes at a time
         and hidden_states.data_ptr() % 8 == 0
         and (
             all_experts_mask(global_experts, dev) is not None
@@ -142,10 +132,6 @@ def fused_decode_sort_quant_1x128_ok(
     hidden_pad,
     ksplit,
 ):
-    """Whether the kernel replaces the sort and the quant of a per_1x128 fused_moe call.
-    The rest of the plan is what stage 1 needs: CK 2-stage, which reads row-major scales,
-    and no split-K, which reads the bf16 activations. A caller's a1_scale stays with the
-    generic quant."""
     if not _ENABLED or num_local_tokens is not None or has_a1_scale:
         return False
     try:

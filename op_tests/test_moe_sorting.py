@@ -905,13 +905,10 @@ def test_moe_sorting_opus_repeated_experts():
 
 
 def test_moe_sorting_fused_quant_1x128():
-    """The gfx942 decode kernel that sorts and quantizes in one launch gives the routes
-    of moe_sorting and the activations of get_hip_quant, with ids outside [0, E) and a
-    token that names one expert twice, and its gate leaves the other calls to them."""
+    """One launch against moe_sorting + get_hip_quant, with out-of-range and repeated ids."""
     if get_gfx_runtime() != "gfx942":
         return
     gen = torch.Generator(device="cuda").manual_seed(0)
-    # tokens, experts, topk, tile height, masked
     for m, E, topk, unit, masked in (
         (1, 288, 8, 32, False),
         (16, 288, 8, 16, True),
