@@ -10,6 +10,7 @@ from aiter.ops.triton.utils.common_utils import strip_annotate
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 float8_info = torch.finfo(e4m3_dtype)
+_FP32_MAX = tl.constexpr(3.4028234663852886e38)
 
 
 @triton.jit
@@ -807,9 +808,10 @@ class AttentionProgram:
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # A sliding window can mask all keys of a row in a tile. Subtract 0 to avoid
-        # NaN, but keep the max at -inf so that the masked tile changes no state.
-        m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
+        # A sliding window can mask all keys of a row in a tile. Shift by a finite
+        # value to avoid NaN, but keep the max at -inf so that the masked tile
+        # changes no state.
+        m_safe = tl.maximum(m_j, -_FP32_MAX)
 
         # P : (BLOCK_M, TILE_SIZE)
         P = tl.math.exp2(S - m_safe[:, None])
