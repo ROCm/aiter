@@ -1122,8 +1122,9 @@ def _layer_us(row):
 
 
 def _has_moe_gemms(rows, hdim, idim):
-    """Whether a kernel table caught both expert GEMMs; one that lost either
-    cannot feed the stage times or the effective overlap ratios."""
+    """Whether the K dimensions independently identify both expert GEMMs."""
+    if hdim == idim:
+        return False
     names = [r["kernel"] for r in rows if _is_moe_kernel(r)]
     return any(f"_K{hdim}_" in n for n in names) and any(
         f"_K{idim}_" in n for n in names
@@ -1632,15 +1633,6 @@ def main():
                 per_layer_denom=args.prof_replays * pipe_layers,
                 layers=pipe_layers,
             )
-            # A few lost records leave avg_us intact (see _layer_us), but a
-            # table that lost a whole expert GEMM is useless for the stage
-            # times and effective overlap ratios.
-            if (
-                dist_ctx.rank == 0
-                and tbl is not None
-                and _has_moe_gemms(tbl["rows"], hdim, idim)
-            ):
-                kernel_rows[mode] = tbl["rows"]
             # Save a chrome/perfetto timeline per rank so the actual kernel
             # timeline (and any gaps) can be inspected directly. Opt-in
             # (--save_trace): the export can stall multi-rank graph-profile runs,
@@ -1661,17 +1653,25 @@ def main():
             # kernel mix, so merging them into a single table would compare rows
             # that never ran in the same pipeline.
             if dist_ctx.rank == 0 and tbl is not None:
+                # Even the total ratio needs a table with both GEMMs present.
+                if _has_moe_gemms(tbl["rows"], hdim, idim):
+                    kernel_rows[mode] = tbl["rows"]
+                else:
+                    reason = (
+                        f"hidden == inter ({hdim}), so K cannot distinguish GEMM1 and GEMM2"
+                        if hdim == idim
+                        else "the kernel table is missing an expert GEMM"
+                    )
+                    print(
+                        f"# note: {label} {reason}. Skipping stage1_us, stage2_us "
+                        "and all effective overlap ratios.",
+                        flush=True,
+                    )
                 if not tbl["summary"][0]["events_complete"]:
                     print(
                         f"# note: {label} profiler lost kernel records -- avg_us "
                         "holds, total_self_device_us and device_us_per_layer "
-                        "undercount"
-                        + (
-                            ""
-                            if mode in kernel_rows
-                            else "; it lost an expert GEMM, so stage1_us / "
-                            "stage2_us and the effective overlap ratios skip it"
-                        ),
+                        "undercount",
                         flush=True,
                     )
                 _emit_table(f"mega_moe kernel profile [{label}]", tbl["rows"])
