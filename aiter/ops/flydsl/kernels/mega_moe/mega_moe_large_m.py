@@ -3017,7 +3017,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     stages and (as the closer) publishes the first 16 rows of the next m-block, its expert's tail of at most 16 rows,
     whose own units are skipped.
     The body's ``claim_ahead`` is called before the unit's drain.
-    ``u128 = (a_look, w_groups)`` (with g2_fold == BM == 64, SBM 128): the unit is the whole m-tile of an even
+    ``u128 = (a_look, w_groups, trim)`` (with g2_fold == BM == 64, SBM 128): the unit is the whole m-tile of an even
     m-block, both of its m-blocks (``fold`` always set): gemm2_compute_u128 runs the 128 rows, the epilogue takes the
     second m-block as the folded rows, and the first m-block's closing unit publishes both.
 
@@ -3344,12 +3344,34 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
         # fmt: off
         if const_expr(U128):
             n_block_idx = unit_bx - m_block_idx * fx.Int32(num_n_blocks_c)
+
+            def _real_groups():
+                # The row groups up to the last real row, in 32-row steps (a padding row's id is past every token).
+                n_real = fx.Int32(2)
+                for g in range_constexpr(2, SBM // 16, 2):
+                    real = (fx.Int32(meta.packed[fx.Int32(g * 16)]) & fx.Int32(0xFFFFFF)) < fx.Int32(_recv_cap)
+                    n_real = fx.Int32(real.select(fx.Int32(g + 2), n_real))
+                return fx.Int32(fx.rocdl.readfirstlane(T.i32, n_real))
+
+            def _scatter_groups(accs, count):
+                # The epilogue of each of the two m-blocks that has a real row.
+                for half in range_constexpr(1 if count * 16 <= BM else 2):
+                    p2p_scatter_epilog(lds_base_i32, accs[half * BM // 16:(half + 1) * BM // 16], n_block_idx, wave, lane,
+                        N_OUT=N_OUT, BM=BM, BN=BN, npes=npes, topk=topk,
+                        log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+                        comb_inp_nbytes=_comb_inp_nbytes, meta=meta.rows_from(half * BM), g2_bf16_lds=g2_bf16_lds,
+                        p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
+                        row_nbytes=p2p_row_nbytes, scale_stage=(AddrBuffer(addr_scale_stage, scale_stage_nbytes),
+                            ((m_block_idx + fx.Int32(half)) * fx.Int32(num_n_blocks_c) + n_block_idx) * fx.Int32(BM)),
+                        epi_lean=epi_lean, route_i8=route_i8)
+
             accm_vecs = gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale,
                 m_block_idx // fx.Int32(2), n_block_idx, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
                 N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
                 a_look=int(u128[0]), w_groups=int(u128[1]),
                 pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]), k_ready=k_ready,
-                on_half=_stage_early if const_expr(decode) else None)
+                on_half=_stage_early if const_expr(decode) else None,
+                trim=(u128[2], _real_groups, _scatter_groups) if u128[2] else None)
         else:
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -3359,32 +3381,33 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                 a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold, short16=short16)
         if const_expr(ahead is not None):
             ahead[2]()
-        fold_accs = accm_vecs[BM // 16:]
-        accm_vecs = accm_vecs[:BM // 16]
-        scale_stage = None
-        if const_expr(scale_stage_nbytes > 0):
-            scale_stage = (
-                AddrBuffer(addr_scale_stage, scale_stage_nbytes),
-                (m_block_idx * fx.Int32(num_n_blocks_c) + n_block_idx) * fx.Int32(BM),
-            )
-        p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
-            BM=ROWS, BN=BN, npes=npes, topk=topk,
-            log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
-            comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
-            p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
-            row_nbytes=p2p_row_nbytes, scale_stage=scale_stage, epi_lean=epi_lean, route_i8=route_i8,
-            merge=None if mg is None else (addr_scale_stage, mg, rank), staged=early_groups)
-        if const_expr(FOLD):  # noqa: SIM102
-            if fold:
-                # The tail's rows: their route rows follow in LDS, their scales go to the next m-block's groups.
-                p2p_scatter_epilog(lds_base_i32, fold_accs, n_block_idx, wave, lane, N_OUT=N_OUT,
-                    BM=FOLD, BN=BN, npes=npes, topk=topk,
-                    log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
-                    comb_inp_nbytes=_comb_inp_nbytes, meta=meta.rows_from(BM), g2_bf16_lds=g2_bf16_lds,
-                    p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
-                    row_nbytes=p2p_row_nbytes, scale_stage=(scale_stage[0], ((m_block_idx + fx.Int32(1)) * fx.Int32(num_n_blocks_c)
-                        + n_block_idx) * fx.Int32(BM)), epi_lean=epi_lean, route_i8=route_i8,
-                    merge=None if mg is None else (addr_scale_stage, mg, rank))
+        if const_expr(accm_vecs is not None):  # None: g2_u128_trim ran its epilogue
+            fold_accs = accm_vecs[BM // 16:]
+            accm_vecs = accm_vecs[:BM // 16]
+            scale_stage = None
+            if const_expr(scale_stage_nbytes > 0):
+                scale_stage = (
+                    AddrBuffer(addr_scale_stage, scale_stage_nbytes),
+                    (m_block_idx * fx.Int32(num_n_blocks_c) + n_block_idx) * fx.Int32(BM),
+                )
+            p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
+                BM=ROWS, BN=BN, npes=npes, topk=topk,
+                log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+                comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
+                p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
+                row_nbytes=p2p_row_nbytes, scale_stage=scale_stage, epi_lean=epi_lean, route_i8=route_i8,
+                merge=None if mg is None else (addr_scale_stage, mg, rank), staged=early_groups)
+            if const_expr(FOLD):  # noqa: SIM102
+                if fold:
+                    # The tail's rows: their route rows follow in LDS, their scales go to the next m-block's groups.
+                    p2p_scatter_epilog(lds_base_i32, fold_accs, n_block_idx, wave, lane, N_OUT=N_OUT,
+                        BM=FOLD, BN=BN, npes=npes, topk=topk,
+                        log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+                        comb_inp_nbytes=_comb_inp_nbytes, meta=meta.rows_from(BM), g2_bf16_lds=g2_bf16_lds,
+                        p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
+                        row_nbytes=p2p_row_nbytes, scale_stage=(scale_stage[0], ((m_block_idx + fx.Int32(1)) * fx.Int32(num_n_blocks_c)
+                            + n_block_idx) * fx.Int32(BM)), epi_lean=epi_lean, route_i8=route_i8,
+                        merge=None if mg is None else (addr_scale_stage, mg, rank))
         # fmt: on
         if const_expr(ahead is not None):
             nd = fx.Int32(fx.rocdl.readfirstlane(T.i32, ahead[1]()))
@@ -3562,6 +3585,9 @@ def large_m_kernel_specs(
         assert g2_bm == 64 and int(gemm1.sort_block_m) == 128 and nw == 8 and not gemm2.use_nt
         assert int(k2.unit128) in (1, 2) and (int(k2.unit128) == 1 or k2.fold_tail)
         assert not k2.unit128_gate or (int(k2.unit128) == 2 and k1.skew_gate and not k2.fast_next)
+        if k2.unit128_trim:
+            assert int(k2.unit128) == 1 and not k2.ret_merge and all(0 < g < 8 and g % 2 == 0 for g in k2.unit128_trim)
+            g2_spec += (("g2_u128_trim", tuple(k2.unit128_trim)),)
         if k2.unit128_pre:
             assert int(k2.unit128) == 1 and not (k2.unit128_gate or k2.fast_next or k2.ret_merge)
             g2_spec += (("g2_u128_pre", 1),)
@@ -3998,7 +4024,7 @@ def compile_mega_moe_large_m(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_m_group_base", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "decode", "decode_short")
+            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "g2_u128_trim", "decode", "decode_short")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -4165,7 +4191,8 @@ def compile_mega_moe_large_m(
     _emit_gemm2_unit_u = None
     _u128_kw = {}
     if G2_U128:
-        _u128_kw = {**_emit_kw, "g2_fold": G2_BM, "u128": (int(G2_U128[1]), int(G2_U128[2])), "decode": DECODE}
+        _u128_kw = {**_emit_kw, "g2_fold": G2_BM, "u128": (int(G2_U128[1]), int(G2_U128[2]), tuple(_g2.get("g2_u128_trim", ()))),
+            "decode": DECODE}
     if G2_U128 and not G2_U128_MIX:
         _emit_kw = _u128_kw
     _emit_gemm2_unit, _g2c = make_gemm2_unit_emitter(**_emit_kw)

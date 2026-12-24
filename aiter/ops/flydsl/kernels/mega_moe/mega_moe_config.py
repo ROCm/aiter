@@ -832,6 +832,9 @@ class Gemm2Knobs:
     # peer bases into registers carried to the next unit), which then skips its GEMM1 wait. Outputs unchanged bit
     # for bit.
     unit128_pre: bool = False
+    # With unit128 1: a unit computes and scatters only the 16-row groups up to its m-tile's last real row, rounded up
+    # to one of these counts (ascending, even) or to all 8.
+    unit128_trim: tuple = ()
     # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
     # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
     # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
@@ -2838,9 +2841,10 @@ def _tune_kimi_k3_ep8_large(
     """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
     (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
     expert_waves) with the two-column xcd_n schedule (xcd_n2: K3's GEMM1 has 12 n-tiles), the leaner epilogues
-    (_epi_tight) and the claims taken ahead (claim_under, unit128_pre). Up to 4096 tokens an expert has few m-tiles:
-    its last one runs only the row groups it holds, and from 1024 to 2048 every plan takes the skewed schedule. All
-    but the one-reciprocal SiTUv2 (epi_lean bit 5) leave the outputs bit for bit as they are.
+    (_epi_tight), the claims taken ahead (claim_under, unit128_pre) and GEMM2 units without their padding row groups
+    (unit128_trim). Up to 4096 tokens an expert has few m-tiles: its last GEMM1 one runs only the row groups it holds,
+    and from 1024 to 2048 every plan takes the skewed schedule. All but the one-reciprocal SiTUv2 (epi_lean bit 5)
+    leave the outputs bit for bit as they are.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
@@ -2857,7 +2861,12 @@ def _tune_kimi_k3_ep8_large(
             trim_groups=trim,
             plan_tokens=1024 if bucket <= 2048 else 0,
         ),
-        gemm2_knobs=replace(config.gemm2_knobs, unit128_pre=True, early_p=9),
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            unit128_pre=True,
+            unit128_trim=(2, 4, 6),
+            early_p=9,
+        ),
     )
 
 

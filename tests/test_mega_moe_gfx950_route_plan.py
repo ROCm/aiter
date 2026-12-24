@@ -1289,6 +1289,7 @@ _LATE_KNOBS = (
     "m31_prepacked",
     "plan_tokens",
     "m_group_base",
+    "unit128_trim",
 )
 
 
@@ -2349,10 +2350,10 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
-    "kimi_k3_ep8": "064a4c2c94554e12dbcfad159f6aa317524c671241745446f08cedf7e8adec7e",
+    "kimi_k3_ep8": "b4421451076b176e679097003634196a56bbfb613dc447f094a0d860df396ff7",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "dd9e6fc46ada51f7bf3d8fa501f9f7f69ad0f9466372ffb66df5b74a4883d165",
+    "kimi_k3_ep8": "ed00f549315a817cea25262e8516330db45b996b5539cba9696f6685206e4e26",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
