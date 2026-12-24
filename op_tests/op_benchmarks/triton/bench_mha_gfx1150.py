@@ -103,7 +103,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Run only the four PR #4242 anchor shapes",
     )
     parser.add_argument(
-        "-metric",
+        "--metric",
         default="throughput",
         choices=("throughput", "time", "bandwidth"),
         help="bench_mha metric",
@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                     dtype_flag,
                     "-impl",
                     impl,
-                    "-metric",
+                    "--metric",
                     args.metric,
                     "--window-size-left",
                     "-1",
