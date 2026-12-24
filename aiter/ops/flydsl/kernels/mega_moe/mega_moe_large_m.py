@@ -4083,7 +4083,7 @@ def compile_mega_moe_large_m(
     # g1_epi_lean: the GEMM1 epilogue's quantize/store pass without serial waits (SiluQuantEpilogue lean).
     G1_EPI_LEAN = int(_g2.get("g1_epi_lean", 0))
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert only, and with decode in those too.
-    G1_EPI_LEAN = (G1_EPI_LEAN & 23) | (4 if G1_EPI_LEAN & 8 and (DECODE or not SH) else 0)
+    G1_EPI_LEAN = (G1_EPI_LEAN & ~8) | (4 if G1_EPI_LEAN & 8 and (DECODE or not SH) else 0)
     # disp_batch: with g1_dedup, a payload chunk resolves its routes one per thread, then copies the sent rows.
     DISP_BATCH = bool(_g2.get("disp_batch", 0))
     # disp_presend: with disp_batch, the consumer CTAs send the first payload round's token rows before the plan.

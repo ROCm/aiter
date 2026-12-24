@@ -587,6 +587,7 @@ class Gemm1Knobs:
     # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert, and with decode in every kernel.
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
+    # Bit 5: SiTUv2 with two exponentials and one reciprocal a value; its last bits round differently.
     epi_lean: int = 0
     xcd_n: bool = False
     # With xcd_n (12 GEMM1 n-tiles): each XCD claims its n-tile for 16-m-tile groups and one of n-tiles 8..11 for
@@ -2379,11 +2380,10 @@ def _tune_a4w4_large(
     if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
-        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier. Outputs unchanged
-        # bit for bit.
+        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier.
         return replace(
             config,
-            gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True, epi_lean=19),
+            gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True, epi_lean=19 | 32),
             gemm2_knobs=replace(config.gemm2_knobs, early_p=6),
         )
     if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
@@ -2839,13 +2839,13 @@ def _tune_kimi_k3_ep8_large(
     (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
     expert_waves) with the two-column xcd_n schedule (xcd_n2: K3's GEMM1 has 12 n-tiles), the leaner epilogues
     (_epi_tight) and the claims taken ahead (claim_under, unit128_pre). Up to 4096 tokens an expert has few m-tiles:
-    its last one runs only the row groups it holds, and from 1024 to 2048 every plan takes the skewed schedule. The
-    outputs are those of the tune without them, bit for bit.
+    its last one runs only the row groups it holds, and from 1024 to 2048 every plan takes the skewed schedule. All
+    but the one-reciprocal SiTUv2 (epi_lean bit 5) leave the outputs bit for bit as they are.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
     # The accumulator staging's lane offsets per tile (epi_lean bit 2) gain on full tiles only.
-    epi_lean = config.gemm1_knobs.epi_lean | (0 if trim else 4)
+    epi_lean = config.gemm1_knobs.epi_lean | 32 | (0 if trim else 4)
     return replace(
         config,
         gemm1_knobs=replace(
