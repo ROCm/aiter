@@ -34,6 +34,13 @@ LOCAL_ALLOCATION_ALIGNMENT = 256 << 20
 PRIVATE_REGIONS = frozenset(("h1_output_q", "h1_output_scale"))
 
 
+def required_cco_vmm_bytes(window_sizes) -> int:
+    """Round each window separately and reserve one granule for DevComm."""
+    # On gfx95x the VMM granularity and MR padding above 2 GiB are both 2 MiB.
+    granularity = 2 << 20
+    return sum(_align_up(n, granularity) for n in window_sizes) + granularity
+
+
 @dataclass(frozen=True)
 class BufferRegion:
     stage: int

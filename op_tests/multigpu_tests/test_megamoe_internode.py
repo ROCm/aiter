@@ -1463,7 +1463,7 @@ def tile_fragments(tile):
 
 
 def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
-    """Kernel-config guard on the full kernel keys (naming.KERNEL_KEYS of the
+    """Kernel-config guard on the full kernel keys (single_kernel.KERNEL_KEYS of the
     profiler's names; stage2_names None without the profiler)."""
     problems = []
     has, lacks = tile_fragments(tile)
@@ -2691,10 +2691,6 @@ class Runner:
         )
 
     def build_fused_op(self, shape, shared, tokens):
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
-            _CCO_VMM_GRANULARITY,
-            _cco_alloc_bytes,
-        )
         from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
 
         args = self.args
@@ -2715,13 +2711,10 @@ class Runner:
             need = MegaMoEInternode.required_vmm_bytes(
                 **self._vmm_args(shape), max_tok_per_rank=shape.tokens
             )
-            took = (
-                sum(
-                    _cco_alloc_bytes(n, _CCO_VMM_GRANULARITY)
-                    for n in self.comm.requested
-                )
-                + self.comm.dev_comms * _CCO_VMM_GRANULARITY
-            )
+            # Count actual CCO allocations independently of the operator estimate.
+            granule = 2 << 20  # gfx95x VMM and large MR alignment
+            windows = sum(-(-n // granule) for n in self.comm.requested)
+            took = (windows + self.comm.dev_comms) * granule
             if took > need:
                 raise AssertionError(
                     f"TPR {shape.tokens}: operator took {took} B of per_rank_vmm, "
@@ -2959,7 +2952,7 @@ class Runner:
             {getattr(l, "kernel_name", "") for l in op._launchers.values()} - {""}
         )
         if self.rank == 0 and self.guard:
-            from aiter.ops.flydsl.kernels.mega_moe_internode.naming import (
+            from aiter.ops.flydsl.kernels.mega_moe_internode.single_kernel import (
                 KERNEL_KEYS,
             )
 

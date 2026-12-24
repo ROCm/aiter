@@ -39,7 +39,17 @@ from .mega_moe_internode_config import (
     select_gemm2_pipe_stages,
     select_remote_group,
 )
-from .stage2_common import _ceil_div, _fp8_encode8_quad, _max_rt, _min_rt, tr_layout
+from .stage2_common import _fp8_encode8_quad, _max_rt, _min_rt
+from .stage2_layout import (
+    SD_CDONE_BYTES,
+    SD_CTR_B,
+    SD_INV_B,
+    SD_SIG_B,
+    SDMA_PLAN_WORDS_MAX,
+    _ceil_div,
+    sdma_counter_span,
+    tr_layout,
+)
 
 # Keep constexpr and runtime guards separate (local SIM102/SIM114 exemptions).
 # Raw loads/atomics preserve system scope, ordering and element-offset units;
@@ -373,8 +383,6 @@ SK_POLL = 32
 # Unit of the host's ``resident_ctas`` (= CUs * K1_CTAS_PER_CU); kernel1 runs
 # one 8-wave CTA per CU, i.e. resident_ctas // K1_CTAS_PER_CU CTAs.
 K1_CTAS_PER_CU = 5
-# i32 words the host allocates for the SDMA stage2 plan buffer.
-SDMA_PLAN_WORDS_MAX = 1024
 
 
 def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, topk: int, npes: int,
@@ -581,13 +589,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise ValueError("token_ready needs the remote-first kernel")
     if TRK and not sdma:
         raise ValueError("token_ready needs the SDMA stage2")
-    TRL = tr_layout(max_tok, topk) if TRK else None
+    TRL = tr_layout(max_tok, topk, atomic=comm.ATOMIC_FLAGS) if TRK else None
     # gemm2_steal: see the steal loop after the claim loops.
     G2_STEAL = bool(gemm2_steal)
     if G2_STEAL and NB_CLAIM < 2:
         raise ValueError("gemm2_steal needs two or more n_block pairs")
     SD_RB = model_dim + model_dim // 32  # one FP8 output row + its E8M0 scales
-    SD_CTR_B, SD_SIG_B, SD_INV_B = 128, 136, 256  # bytes into a peer's arrival region
     # Plan CTAs: each lays out a contiguous share of the tickets, the last to
     # finish adds the per-CTA offsets (one CTA alone is too slow at large TPR).
     SD_PLAN_CTAS = 32
@@ -599,14 +606,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     SD_PLAN_WORDS = SD_W_COFF + 8 * SD_PLAN_CTAS
     if SD_PLAN_WORDS > SDMA_PLAN_WORDS_MAX:
         raise ValueError("sdma plan words exceed the host buffer")
-    SD_CDONE_STRIDE = 32  # i32 words (128 B) between chunk-done counters
     # Chunk-done counters live in the window (the copy engine polls them): in
     # this parity's arrival region, after inv.  All puts are posted right after
     # the plan as engine-side waits + puts, one doorbell per peer.
     SD_PUT_B = int(sdma_put_bytes)
     SD_AWOFF, SD_APLANE, SD_MAXCH = int(sdma_arrival_woff), int(sdma_arrival_plane), int(sdma_max_chunks)
     SD_NODES = int(npes) // int(gpus_per_node)
-    SD_CDONE_B = (256 + SD_NODES * max_tok * topk * 4 + 255) // 256 * 256
+    SD_CDONE_B, sd_cdone_end = sdma_counter_span(SD_NODES, max_tok, topk, SD_MAXCH)
     if sdma:
         if SD_CT <= 0 or SD_ROWS <= 0:
             raise ValueError("sdma needs sdma_chunk_tiles > 0 and sdma_send_rows > 0")
@@ -616,11 +622,11 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             raise ValueError("sdma FP8 rows need hidden % 256 == 0 and 8-byte rows")
         if SD_AWOFF <= 0 or SD_MAXCH <= 0 or SD_PUT_B <= 0:
             raise ValueError("sdma needs the arrival window offset, max chunks and put bytes")
-        if TRK and TRL["base"] < SD_CDONE_B + SD_MAXCH * SD_CDONE_STRIDE * 4:
+        if TRK and TRL["base"] < sd_cdone_end:
             raise ValueError("SDMA chunk counters overlap token-ready words")
         if TRK and 2 * max_tok * topk >= (1 << 28):
             raise ValueError("token-ready SDMA row indices exceed 28 bits")
-        if SD_CDONE_B + SD_MAXCH * SD_CDONE_STRIDE * 4 > SD_APLANE:
+        if sd_cdone_end > SD_APLANE:
             raise ValueError("sdma chunk counters do not fit the arrival region")
         if SD_CT % GS:
             raise ValueError("sdma chunks must hold whole GEMM2 tile groups")
@@ -1655,10 +1661,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 def _sd_cdone_woff(c):
                     # Window offset of chunk c's counter (this parity).
                     return (sd_arrival_off + fx.Int64(SD_CDONE_B)
-                            + fx.Int64(c) * fx.Int64(SD_CDONE_STRIDE * 4))
+                            + fx.Int64(c) * fx.Int64(SD_CDONE_BYTES))
 
                 def _sd_cdone(c):
-                    return sd_arrival_ptr + fx.Int64(SD_CDONE_B) + fx.Int64(c) * fx.Int64(SD_CDONE_STRIDE * 4)
+                    return sd_arrival_ptr + fx.Int64(SD_CDONE_B) + fx.Int64(c) * fx.Int64(SD_CDONE_BYTES)
 
                 def _sd_nch():
                     return _sd_nrc() + _sd_nchunks(_sd_lloc())

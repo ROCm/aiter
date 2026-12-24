@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2025-2026 FlyDSL Project Contributors
 """Single fused MegaMoEInternode kernel: Stage1 and the fused Stage2 in one launch.
 
 Every CTA of the persistent grid (one 8-wave CTA per CU) runs the Stage1 body
@@ -17,6 +19,7 @@ GMM1 (all CTAs are resident, and a CTA only leaves GMM1 once every job has
 been claimed, so every awaited group is in progress).
 """
 
+import hashlib
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
@@ -28,10 +31,26 @@ from flydsl.expr.typing import Vector as Vec
 from .. import communication_ops_utils as comm
 from . import communication as comm2
 from .buffer_addressing import region_local_address
-from .naming import make_kernel_name
 from .shared_experts import build_shared_experts
 from .stage2 import SK_POLL  # ready-word poll back-off (s_sleep units)
 from .stage2_pipeline import compile_stage2_pipeline
+
+KERNEL_PREFIX = "megamoe_internode_"
+KERNEL_KEYS: dict = {}
+
+
+def make_kernel_name(kind: str, tags, key: str) -> str:
+    """Keep profiler tags readable and include the full compile key's digest
+    in the FlyDSL cache name. The config guard looks up full keys by name.
+    """
+    tag = "_".join(dict.fromkeys(str(t) for t in tags if t))
+    digest = hashlib.sha1(key.encode()).hexdigest()[:12]
+    name = f"{KERNEL_PREFIX}{kind}_{tag + '_' if tag else ''}L{digest}"
+    old = KERNEL_KEYS.setdefault(name, key)
+    if old != key:  # 48-bit digest collision: never reuse another config's binary
+        raise RuntimeError(f"kernel name collision {name}: {old} vs {key}")
+    return name
+
 
 # The GMM1-skipping CTAs reach Stage2 early and plan the SDMA layout while
 # GMM1 runs; the compute CTAs then find it done (plan_ctx below).

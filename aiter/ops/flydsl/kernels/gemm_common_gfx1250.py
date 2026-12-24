@@ -1,7 +1,6 @@
 """Shared utilities for gfx1250 GEMM kernels (fp16 / mxfp4 / mxfp8)."""
 
 import os
-from collections import namedtuple
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -10,7 +9,14 @@ from flydsl.expr import as_ir_value, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import T
 
-from .act import sigmoid_f32
+from .act import (
+    SituV2Consts,
+    batched_situv2,
+    fclamp_f32,
+    fmin_f32,
+    fused_situv2_elem,
+    situv2_consts,
+)
 from .kernels_common import LOG2E
 
 
@@ -290,18 +296,6 @@ def pipeline_fence_wait(use_cluster=False):
         cluster.cluster_wait()
 
 
-def fmin_f32(a, b):
-    """Scalar f32 min (maps to v_min_num_f32)."""
-    return fx.minnumf(fx.Float32(a), fx.Float32(b))
-
-
-def fclamp_f32(x, lo, hi):
-    """Scalar f32 clamp via v_med3_num_f32."""
-    return fx.Float32(
-        rocdl.fmed3(T.f32, as_ir_value(x), as_ir_value(lo), as_ir_value(hi))
-    )
-
-
 def _fma_f32(a, b, c):
     """Evaluate ``a * b + c`` as one fused f32 operation."""
     return fx.Float32(fx.fma(fx.Float32(a), fx.Float32(b), fx.Float32(c)))
@@ -323,115 +317,6 @@ def fused_silu_swiglu_elem(g, u, *, swiglu, limit_f32, neg_limit_f32):
         return _fma_f32(half_gate, th, half_gate) * (u + _one)
     th = fx.Float32(rocdl.tanh(T.f32, as_ir_value(half_gate)))
     return _fma_f32(half_gate, th, half_gate) * u
-
-
-def _tanh_f32(x, tanh_mul):
-    """tanh(x) via the sigmoid identity tanh(z) = 2*sigmoid(2z) - 1.
-
-    ``tanh_mul`` is the caller-hoisted ``-2*log2(e)/beta`` multiplier, so this
-    evaluates ``2*rcp(1 + exp2(x * tanh_mul)) - 1`` for ``tanh(x/beta)`` in one
-    exp2 + one rcp. Saturating rather than branchy: a large positive argument
-    drives exp2 to +inf and rcp(+inf) to 0 (-> -1), a large negative one drives
-    exp2 to 0 (-> +1), so no |x| fixup or sign select is needed.
-    """
-    _one = fx.Float32(1.0)
-    _two = fx.Float32(2.0)
-    exp_val = fx.Float32(rocdl.exp2(T.f32, as_ir_value(x * tanh_mul)))
-    rcp_val = fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
-    return _two * rcp_val - _one
-
-
-# Loop-invariant f32 multipliers for the SiTUv2 epilogue, hoisted out of the
-# per-element math by situv2_consts().
-SituV2Consts = namedtuple("SituV2Consts", "beta gate_tanh_mul linear_beta up_tanh_mul")
-
-
-def situv2_consts(beta, linear_beta):
-    """Fold the SiTUv2 betas into the per-element multipliers, once per kernel.
-
-    The two reciprocals are taken here with v_rcp_f32 rather than passed in from
-    the host: both are uniform across the tile, so this is two extra VALU ops per
-    kernel, hoisted out of the inner loop, in exchange for two fewer kernel args
-    and no way for a caller to hand in a beta and a reciprocal that disagree.
-    v_rcp_f32's ~1 ulp sits far below the MXFP4 quantisation this feeds.
-
-    Hoisting keeps the inner loop at 3 exp2 + 3 rcp per element.
-    """
-    neg_two_log2e = fx.Float32(-2.0 * LOG2E)
-    return SituV2Consts(
-        beta=beta,
-        gate_tanh_mul=neg_two_log2e * fx.Float32(rocdl.rcp(T.f32, as_ir_value(beta))),
-        linear_beta=linear_beta,
-        up_tanh_mul=neg_two_log2e
-        * fx.Float32(rocdl.rcp(T.f32, as_ir_value(linear_beta))),
-    )
-
-
-def fused_situv2_elem(g, u, *, consts):
-    """One (gate, up) pair -> SiTUv2 (Kimi-K3 hidden_act="situ").
-
-        beta * tanh(g/beta) * sigmoid(g) * linear_beta * tanh(u/linear_beta)
-
-    ``consts`` comes from situv2_consts(). No clamp: SiTUv2 is bounded by
-    construction, so the swiglu limit does not apply.
-    """
-    sig = sigmoid_f32(g)
-    gate_act = consts.beta * _tanh_f32(g, consts.gate_tanh_mul) * sig
-    up_act = consts.linear_beta * _tanh_f32(u, consts.up_tanh_mul)
-    return gate_act * up_act
-
-
-def batched_situv2(pairs, *, consts, range_constexpr):
-    """Batched SiTUv2 with pipelined exp2/rcp for better TRANS utilisation.
-
-    Same staging idea as batched_silu_swiglu, over the three transcendental
-    pairs SiTUv2 needs per element: sigmoid(gate), tanh(gate/beta) and
-    tanh(up/linear_beta). Grouping all exp2s, then all rcps, keeps the TRANS
-    unit busy instead of stalling on each dependent pair in turn.
-
-    Args:
-        pairs: list of (gate, up) f32 value pairs.
-        consts: SituV2Consts from situv2_consts().
-        range_constexpr: the FlyDSL ``range_constexpr`` helper.
-
-    Returns:
-        list of activated f32 values, same length as *pairs*.
-    """
-    _one = fx.Float32(1.0)
-    _two = fx.Float32(2.0)
-    nlog2e = fx.Float32(-LOG2E)
-    N = len(pairs)
-    # Stage 1: all exp2 arguments, then all exp2.
-    args = []
-    for i in range_constexpr(N):
-        g, u = pairs[i]
-        args.append(g * nlog2e)  # sigmoid(gate)
-        args.append(g * consts.gate_tanh_mul)  # tanh(gate/beta)
-        args.append(u * consts.up_tanh_mul)  # tanh(up/linear_beta)
-    rocdl.sched_barrier(0)
-    exp_vals = []
-    for i in range_constexpr(3 * N):
-        exp_vals.append(fx.Float32(rocdl.exp2(T.f32, as_ir_value(args[i]))))
-    # Stage 2a: 1 + exp
-    rocdl.sched_barrier(0)
-    sum_vals = []
-    for i in range_constexpr(3 * N):
-        sum_vals.append(_one + exp_vals[i])
-    # Stage 2b: rcp
-    rocdl.sched_barrier(0)
-    rcp_vals = []
-    for i in range_constexpr(3 * N):
-        rcp_vals.append(fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
-    # Stage 3: sigmoid / tanh assembly and the final product.
-    rocdl.sched_barrier(0)
-    results = []
-    for i in range_constexpr(N):
-        sig = rcp_vals[3 * i]
-        gate_tanh = _two * rcp_vals[3 * i + 1] - _one
-        up_tanh = _two * rcp_vals[3 * i + 2] - _one
-        gate_act = consts.beta * gate_tanh * sig
-        results.append(gate_act * (consts.linear_beta * up_tanh))
-    return results
 
 
 def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_constexpr):

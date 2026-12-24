@@ -45,51 +45,24 @@ from .buffer_addressing import (
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .stage2_common import (
-    _ceil_div,
     _ceil_div_rt,
     _fp8_encode8,
     _fp8_encode8_quad,
     _max_rt,
     _min_rt,
+)
+from .stage2_layout import (
+    SD_CTR_B,
+    SD_INV_B,
+    _ceil_div,
+    sdma_inverse_end,
+    stage2_scratch_layout,
     tr_layout,
 )
 
 THREADS = (
     512  # kernel2 CTA width: 8 waves, the shape of the fused stage2 and single kernel
 )
-
-
-def stage2_scratch_layout(source_nodes, max_tokens, chunk_tokens, num_qp=8):
-    """Allocate disjoint i32 scratch spans from topology and chunk geometry."""
-    nodes, tokens, chunk_size, qps = map(
-        int, (source_nodes, max_tokens, chunk_tokens, num_qp)
-    )
-    if nodes < 2 or min(tokens, chunk_size, qps) <= 0:
-        raise ValueError(
-            "Stage2 scratch needs at least two nodes and positive geometry"
-        )
-    chunks = _ceil_div(tokens, chunk_size)
-    peer_qps = (nodes - 1) * qps
-    # One WQE counter and one i64 RAIL request per (peer, QP), followed
-    # by independent scalar state. Requests must never alias SDMA's epoch.
-    req = _ceil_div(peer_qps, 16) * 16
-    sdma_epoch = req + 2 * peer_qps
-    final = sdma_epoch + 1
-    chunk = _ceil_div(final + 1, 64) * 64
-    p3 = chunk + nodes * chunks
-    # Atomic rail flags: the last absolute value added into each
-    # return_group_ready word, i64 per (parity, peer, chunk).
-    shadow = _ceil_div(p3 + chunks, 64) * 64
-    return {
-        "wqe": 0,
-        "req": req,
-        "sdma_epoch": sdma_epoch,
-        "final": final,
-        "chunk": chunk,
-        "p3": p3,
-        "shadow": shadow,
-        "words": _ceil_div(shadow + 4 * (nodes - 1) * chunks, 64) * 64,
-    }
 
 
 def _fp8_decode8(packed2, scale_e8m0):
@@ -525,7 +498,7 @@ def compile_stage2_node_combine(
         int(rail_idx_off) < int(s2_window_off) or int(rail_idx_plane) < 8 * MAX_TOKENS
     ):
         raise ValueError("token_ready needs the rail_idx region")
-    TRL2 = tr_layout(MAX_TOKENS, TOPK) if TRC else None
+    TRL2 = tr_layout(MAX_TOKENS, TOPK, atomic=comm.ATOMIC_FLAGS) if TRC else None
     RIDX_OFF, RIDX_PLANE = int(rail_idx_off), int(rail_idx_plane)
 
     # Token-ready addresses: the region table under separate buffers, else
@@ -567,10 +540,12 @@ def compile_stage2_node_combine(
     sdma = bool(sdma)
     if TRC and not sdma:
         raise ValueError("token_ready needs the SDMA stage2")
-    SD_CTR_B, SD_INV_B = 128, 256
     SD_RB8 = HIDDEN + HIDDEN // 32  # FP8 row + E8M0 scales (see p2p_scatter_epilog)
     LOCAL_RANK = int(rank) % int(gpus_per_node)
-    if sdma and 256 + NODES * MAX_TOKENS * TOPK * 4 > NODES * MAX_TOKENS * TOPK * 8:
+    if (
+        sdma
+        and sdma_inverse_end(NODES, MAX_TOKENS, TOPK) > NODES * MAX_TOKENS * TOPK * 8
+    ):
         raise ValueError("inv does not fit the arrival region")
 
     @flyc.jit
@@ -763,18 +738,6 @@ def compile_stage2_node_combine(
             )
 
         @flyc.jit
-        def _wait_ready_relaxed(addr, expected):
-            """Poll arrival flags with relaxed loads; the caller acquires once after its barrier.
-
-            CCO wait_ready acquires and invalidates L2 on every poll. Batched waits check
-            many flags per chunk, repeated by several CTAs, usually finding them ready.
-            Avoid those invalidations.
-            """
-            word = fx.Int64(comm.load_i64_global_system_relaxed(addr))
-            while word < expected:
-                word = fx.Int64(comm.load_i64_global_system_relaxed(addr))
-
-        @flyc.jit
         def _node_recv_overflow():
             # Stage1 reservations are final once all local GEMM2 arrival
             # releases have been acquired. Only the rail poster waves and
@@ -890,6 +853,49 @@ def compile_stage2_node_combine(
                     ).ir_value(),
                 )
             )
+
+        def _try_empty_packet(chunk_id, first_row):
+            # QP 7 can send the whole empty chunk. QP 6 can send its suffix
+            # independently of the first eight rows, which the owner posts later.
+            row = lane & fx.Int32(CHUNK - 1)
+            token = fx.Int32(chunk_id * CHUNK) + row
+            remote_mask = (
+                mask_ptr
+                + fx.Int64(REMOTE_NODES[0] * MAX_TOKENS * 4)
+                + fx.Int64(token) * fx.Int64(4)
+            )
+            mask_word = fx.Int32(comm.load_i32_global_system_relaxed(remote_mask))
+            if const_expr(first_row):
+                active = (row >= fx.Int32(first_row)) & (mask_word != fx.Int32(0))
+            else:
+                active = mask_word != fx.Int32(0)
+            nonempty = fx.Int64(rocdl.ballot(T.i64, active.ir_value()))
+            credit = fx.Int64(
+                rocdl.readfirstlane(
+                    T.i64,
+                    fx.Int64(
+                        comm.load_i64_global_system_relaxed(credit_ptr)
+                    ).ir_value(),
+                )
+            )
+            sent = fx.Int32(0)
+            if (nonempty == fx.Int64(0)) & (credit >= generation - fx.Int64(2)):
+                comm.fence_system_acquire()
+                _rail.put(
+                    dev_comm,
+                    bx,
+                    fx.Int32(REMOTE_NODES[0]),
+                    rx_win,
+                    _rx_off + fx.Int64((chunk_id * CHUNK + first_row) * RECORD_BYTES),
+                    arena_win,
+                    fx.Int64(empty_packet_off + first_row * RECORD_BYTES),
+                    fx.Int64((CHUNK - first_row) * RECORD_BYTES),
+                    aggregate=True,
+                )
+                _rail.flush_async(dev_comm, bx, fx.Int32(REMOTE_NODES[0]))
+                sent = fx.Int32(1)
+            return sent
+
         if const_expr(EARLY7 and part == 0) and (
             const_expr(not return_rows_meta) or full_chunks
         ):
@@ -898,81 +904,13 @@ def compile_stage2_node_combine(
                 & (wave == fx.Int32(0))
                 & (local_tokens == fx.Int32(MAX_TOKENS))
             ):
-                last_token = fx.Int32(7 * CHUNK) + (lane & fx.Int32(CHUNK - 1))
-                remote_mask = (
-                    mask_ptr
-                    + fx.Int64(REMOTE_NODES[0] * MAX_TOKENS * 4)
-                    + fx.Int64(last_token) * fx.Int64(4)
-                )
-                mask_word = fx.Int32(comm.load_i32_global_system_relaxed(remote_mask))
-                nonempty = fx.Int64(
-                    rocdl.ballot(T.i64, (mask_word != fx.Int32(0)).ir_value())
-                )
-                credit = fx.Int64(
-                    rocdl.readfirstlane(
-                        T.i64,
-                        fx.Int64(
-                            comm.load_i64_global_system_relaxed(credit_ptr)
-                        ).ir_value(),
-                    )
-                )
-                if (nonempty == fx.Int64(0)) & (credit >= generation - fx.Int64(2)):
-                    comm.fence_system_acquire()
-                    _rail.put(
-                        dev_comm,
-                        bx,
-                        fx.Int32(REMOTE_NODES[0]),
-                        rx_win,
-                        _rx_off + fx.Int64(7 * CHUNK * RECORD_BYTES),
-                        arena_win,
-                        fx.Int64(empty_packet_off),
-                        fx.Int64(CHUNK * RECORD_BYTES),
-                        aggregate=True,
-                    )
-                    _rail.flush_async(dev_comm, bx, fx.Int32(REMOTE_NODES[0]))
-                    sent_early = fx.Int32(1)
+                sent_early = _try_empty_packet(7, 0)
             if (
                 (bx == fx.Int32(6))
                 & (wave == fx.Int32(0))
                 & (local_tokens == fx.Int32(MAX_TOKENS))
             ):
-                row = lane & fx.Int32(CHUNK - 1)
-                suffix_token = fx.Int32(6 * CHUNK) + row
-                remote_mask = (
-                    mask_ptr
-                    + fx.Int64(REMOTE_NODES[0] * MAX_TOKENS * 4)
-                    + fx.Int64(suffix_token) * fx.Int64(4)
-                )
-                mask_word = fx.Int32(comm.load_i32_global_system_relaxed(remote_mask))
-                nonempty = fx.Int64(
-                    rocdl.ballot(
-                        T.i64,
-                        ((row >= fx.Int32(8)) & (mask_word != fx.Int32(0))).ir_value(),
-                    )
-                )
-                credit = fx.Int64(
-                    rocdl.readfirstlane(
-                        T.i64,
-                        fx.Int64(
-                            comm.load_i64_global_system_relaxed(credit_ptr)
-                        ).ir_value(),
-                    )
-                )
-                if (nonempty == fx.Int64(0)) & (credit >= generation - fx.Int64(2)):
-                    comm.fence_system_acquire()
-                    _rail.put(
-                        dev_comm,
-                        bx,
-                        fx.Int32(REMOTE_NODES[0]),
-                        rx_win,
-                        _rx_off + fx.Int64((6 * CHUNK + 8) * RECORD_BYTES),
-                        arena_win,
-                        fx.Int64(empty_packet_off + 8 * RECORD_BYTES),
-                        fx.Int64((CHUNK - 8) * RECORD_BYTES),
-                        aggregate=True,
-                    )
-                    _rail.flush_async(dev_comm, bx, fx.Int32(REMOTE_NODES[0]))
-                    sent_suffix = fx.Int32(1)
+                sent_suffix = _try_empty_packet(6, 8)
         sh_departed = fx.Int32(0)
         if const_expr(sh_gate is not None):  # noqa: SIM102
             # Fused shared experts, arrival-gate site: the post-site CTAs run
@@ -985,7 +923,7 @@ def compile_stage2_node_combine(
         ktrace.range_push("wait:s2 arrival", fx.Int32(part))
         if tx == fx.Int32(0):
             for _p in range_constexpr(int(gpus_per_node)):
-                _wait_ready_relaxed(
+                comm.spin_until_ge_i64_system_relaxed(
                     arrival_ptr + fx.Int64((_flag0 + _p) * 8), generation
                 )
             if const_expr(sdma):
@@ -1007,7 +945,7 @@ def compile_stage2_node_combine(
                 _want = fx.Int64(_epoch) * fx.Int64(2) + fx.Int64(part)
                 for _p in range_constexpr(int(gpus_per_node)):
                     if const_expr(_p != LOCAL_RANK):
-                        _wait_ready_relaxed(
+                        comm.spin_until_ge_i64_system_relaxed(
                             fx.Int64(_sd.signal_slot(fx.Int32(_p), fx.Int32(0))), _want
                         )
         gpu.barrier()
@@ -1268,7 +1206,7 @@ def compile_stage2_node_combine(
                         "wait:s2 return credit", fx.Int32(plane * 64) + ck
                     )
                     if lane == fx.Int32(0):
-                        _wait_ready_relaxed(
+                        comm.spin_until_ge_i64_system_relaxed(
                             credit_ptr + fx.Int64(peer_index * 8),
                             generation - fx.Int64(2),
                         )
@@ -1908,7 +1846,7 @@ def compile_stage2_node_combine(
                 # A batch holds tokens of any local chunk: wait for all of them.
                 ktrace.range_push("wait:s2 p3 local ready")
                 for _c in range(tx, total_chunks, fx.Int32(THREADS)):
-                    _wait_ready_relaxed(
+                    comm.spin_until_ge_i64_system_relaxed(
                         ready_ptr
                         + fx.Int64(
                             fx.Int32(local_plane * MAX_TOKENS) + _c * fx.Int32(CHUNK)
@@ -1931,7 +1869,7 @@ def compile_stage2_node_combine(
                     # Phase 1 publishes readiness for the whole chunk together, so wait only on
                     # its first token instead of performing 32 separate waits.
                     if const_expr(not TRC):
-                        _wait_ready_relaxed(
+                        comm.spin_until_ge_i64_system_relaxed(
                             ready_ptr
                             + fx.Int64(fx.Int32(local_plane * MAX_TOKENS) + ck_first)
                             * fx.Int64(8),
@@ -1955,19 +1893,19 @@ def compile_stage2_node_combine(
                             if _c_hi > _c_lo:
                                 _rck0 = _c_lo // fx.Int32(CHUNK)
                                 _rck1 = (_c_hi - fx.Int32(1)) // fx.Int32(CHUNK)
-                                _wait_ready_relaxed(
+                                comm.spin_until_ge_i64_system_relaxed(
                                     group_ready_ptr + fx.Int64(_rck0) * fx.Int64(8),
                                     return_generation,
                                 )
                                 if _rck1 != _rck0:
-                                    _wait_ready_relaxed(
+                                    comm.spin_until_ge_i64_system_relaxed(
                                         group_ready_ptr + fx.Int64(_rck1) * fx.Int64(8),
                                         return_generation,
                                     )
                                 ktrace.mark("S2 p3 peer", _rck0)
                     else:
                         for _peer_index in range_constexpr(NODES - 1):
-                            _wait_ready_relaxed(
+                            comm.spin_until_ge_i64_system_relaxed(
                                 group_ready_ptr
                                 + fx.Int64(_peer_index * GROUP_PEER_BYTES)
                                 + fx.Int64(ck) * fx.Int64(8),
@@ -2558,9 +2496,7 @@ def compile_stage2_node_combine(
             _cp = _s2_local(
                 arena_ptr, "return_consumed", consumed_off, parity_planes[6], par
             )
-            _cv = fx.Int64(comm.load_i64_global_system_relaxed(_cp))
-            while _cv < gen - fx.Int64(2):
-                _cv = fx.Int64(comm.load_i64_global_system_relaxed(_cp))
+            comm.spin_until_ge_i64_system_relaxed(_cp, gen - fx.Int64(2))
         comm.fence_system_release()
         qp = b % fx.Int32(NUM_QP)
         pos0 = b * fx.Int32(CHUNK)

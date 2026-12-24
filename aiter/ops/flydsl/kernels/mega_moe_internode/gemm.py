@@ -18,15 +18,14 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+from .. import buffer_ops
+from ..act import (
     batched_situv2,
     fclamp_f32,
     fmin_f32,
     situv2_consts,
+    swiglu_mul_batch,
 )
-
-from .. import buffer_ops
-from ..act import swiglu_mul_batch
 from ..kernels_common import LOG2E
 
 # Re-exported for gemm2_pipe.
@@ -91,7 +90,7 @@ def _gate_up_batch(
         return _silu_mul_batch(gs, us)
     if act == "silu":
         # SiLU with DSV4 clamping: gate <= L and -L <= up <= L, then exp2 + rcp.
-        # batched_silu_swiglu uses v_tanh, available only on gfx1250; gfx950 compilation fails.
+        # Use exp2 + rcp because gfx950 lacks v_tanh_f32.
         limit = float(swiglu_limit)
         if math.isinf(limit):
             return _silu_mul_batch(gs, us)

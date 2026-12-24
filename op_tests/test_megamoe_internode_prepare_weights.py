@@ -244,7 +244,7 @@ def test_row_halves_and_experts_stay_separate():
 
 
 _MI = sys.modules[MegaMoEInternode.__module__]
-_GRANULE = _MI._CCO_VMM_GRANULARITY
+_GRANULE = 2 << 20  # CCO VMM allocation granularity on gfx95x
 _V41_FLASH = {
     "world_size": 16,
     "model_dim": 5120,
@@ -369,3 +369,54 @@ def test_required_vmm_rejects_what_the_constructor_rejects(pinned_tile):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_compile_only_preserves_cached_launcher(monkeypatch):
+    op = object.__new__(MegaMoEInternode)
+    op._launchers = {"single": object()}
+    op._compiled = {}
+    calls = []
+    flags = types.SimpleNamespace(compile_only=False)
+    monkeypatch.setattr(_MI, "env", types.SimpleNamespace(compile=flags))
+
+    def compile_and_keep(launcher, *args):
+        assert launcher is op._launchers["single"]
+        calls.append(("compile", args))
+        return lambda *args: calls.append(("launch", args))
+
+    monkeypatch.setattr(_MI, "_compile_and_keep", compile_and_keep)
+    op._launch("single", (1, 2))
+    cached = op._compiled["single"]
+    flags.compile_only = True
+    op._launch("single", (3, 4))
+    assert op._compiled["single"] is cached
+    flags.compile_only = False
+    op._launch("single", (5, 6))
+    assert calls == [("compile", (1, 2)), ("compile", (3, 4)), ("launch", (5, 6))]
+
+
+def test_record_launcher_specializations(monkeypatch):
+    op = object.__new__(MegaMoEInternode)
+    op._launchers = {}
+    op.model_dim, op.topk, op._activation_dtype = 5120, 6, "fp8"
+    op.mtpr, op.epr = 256, 24
+    op._internode_only = False
+    calls = []
+
+    def build(*args, **kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(_MI, "get_rail_record_quant", build)
+    for padded in (False, True):
+        for prequant, n in ((False, 1), (True, 0), (True, 1)):
+            key = op._record_launcher(padded, n, prequant=prequant)
+            assert key == op._record_launcher(padded, n, prequant=prequant)
+            assert calls[-1] == {
+                "pad_tokens": 256 if padded else 0,
+                "replica": n,
+                "epr": 24 if n else 0,
+                "internode_only": None,
+                "prequant": prequant,
+            }
+    assert len(calls) == len(op._launchers) == 6

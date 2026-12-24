@@ -24,10 +24,8 @@ from __future__ import annotations
 import logging
 import math
 
-import flydsl.compiler as flyc
 import torch
 import torch.distributed as dist
-from flydsl._mlir import ir
 from flydsl.utils import env
 from typing_extensions import Self
 
@@ -36,9 +34,9 @@ from aiter.utility.fp4_utils import e8m0_shuffle
 
 from ..mega_moe.quant import BLOCK as _QUANT_BLOCK
 from ..mega_moe.quant import per_1x32_mx_quant
-from ..mega_moe_gfx1250.arena import _CCO_VMM_GRANULARITY, _cco_alloc_bytes
+from ..tensor_shim import _compile_and_keep
 from . import communication as _rail_comm
-from .cco_buffers import CcoBufferPlan, CcoBufferSet
+from .cco_buffers import CcoBufferPlan, CcoBufferSet, required_cco_vmm_bytes
 from .cco_runtime import CcoRuntime, _window_view
 from .layout import (
     MAX_FUSED_MODEL_DIM,
@@ -54,9 +52,7 @@ from .mega_moe_internode_config import (
     STAGE2_SDMA_SEND_ROWS_PER_ROUTE,
     Stage2Plan,
     build_stage2_plan,
-    merge_small_source_tails_dct,
     select_dispatch_split,
-    select_gemm2_sched,
     select_sdma_chunk_tiles,
     select_shared_gate,
     select_stage1_tile,
@@ -74,14 +70,19 @@ from .shared_experts import (
 )
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
+from .stage1_plan import build_dispatch_plan
 from .stage2 import (
     BM,
     K1_CLAIM_WORDS,
     K1_CTAS_PER_CU,
-    SDMA_PLAN_WORDS_MAX,
     peer_table_launcher,
 )
-from .stage2_combine import stage2_scratch_layout
+from .stage2_layout import (
+    SDMA_PLAN_WORDS_MAX,
+    sdma_counter_span,
+    stage2_scratch_layout,
+    tr_layout,
+)
 
 __all__ = ["MegaMoEInternode", "build_window_layout"]
 
@@ -417,6 +418,13 @@ class MegaMoEInternode:
         self.buffer_layout = "separate" if self.buffer_plan is not None else "legacy"
         remote_first = bool(self._s1_tile["split_local"])
         self._plan = self._stage2_plan(allow_sdma=True)
+        dispatch_plan = build_dispatch_plan(
+            self.layout.stage1, split_local=remote_first,
+            fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
+            dispatch_split=select_dispatch_split(
+                mtpr=self.mtpr, split_local=remote_first,
+                world_size=self.world_size, gpus_per_node=self.gpus_per_node),
+        )
         self._merge_small_source_tails = (
             512 < self.mtpr <= 1024
             and (self.world_size, self.gpus_per_node) == (16, 8)
@@ -426,16 +434,9 @@ class MegaMoEInternode:
             and self._s1_tile["gemm1_tile_m"] == 96 and self._plan.bm == 96
             and self._s1_tile["fanout_ctas_per_dest"] > 4
             and self.layout.stage1.dispatch_chunks == 1
-            # Structural requirement Stage1 asserts (split_chunked64 picking
-            # DCT 128): mtpr must be a power of two (_validate_args), so only
-            # mtpr == 1024 in this (512, 1024] window actually satisfies it;
-            # other rows here would raise at construction.
-            and merge_small_source_tails_dct(self.mtpr) == 128
+            and dispatch_plan.chunk_tokens == 128
             and (getattr(device_props, "gcnArchName", "") or "").split(":", 1)[0] == "gfx950"
         )
-        self._dispatch_split = select_dispatch_split(
-            mtpr=self.mtpr, split_local=remote_first,
-            world_size=self.world_size, gpus_per_node=self.gpus_per_node)
         self._buffer_regions = (
             tuple((r.stage, r.name, i) for i, r in enumerate(self.buffer_plan.regions))
             if self.buffer_plan is not None else ()
@@ -473,21 +474,6 @@ class MegaMoEInternode:
                 and int(self._s1_tile["fanout_ctas_per_dest"]) > 4
                 and (getattr(device_props, "gcnArchName", "") or "").split(":", 1)[0] == "gfx950"
             )
-            fan2_qp_local = qp_local_geom
-            self._fan2_qp_local = fan2_qp_local
-            want_internode_only = self.comm_alg == "internode_only"
-            want_rm_compact = (
-                want_internode_only
-                and self.layout.stage2.source_nodes == 2
-                and not self._plan.sdma
-                and self.max_recv_routes_per_rank is None
-                and not _rail_comm.ATOMIC_FLAGS
-                and not _rail_comm._relaxed_ordering_enabled()
-                and not self._uncached_window
-                and self.layout.stage1.dispatch_chunks == 1
-                and self.mtpr < (1 << 15)
-                and self.experts < (1 << 15)
-            )
             self._can_warm_w1 = (
                 qp_local_geom and self.mtpr <= 256 and self.quant == "a8w4"
                 and self._device_cus == 256 and self.max_recv_routes_per_rank is None
@@ -495,7 +481,7 @@ class MegaMoEInternode:
                 and self._s1_tile["gemm1_tile_m"] in (32, 64, 96)
             )
             self._shared_512 = (
-                fan2_qp_local and not self._plan.w2_nt and self._s1_tile["gemm1_tile_m"] == 96
+                qp_local_geom and not self._plan.w2_nt and self._s1_tile["gemm1_tile_m"] == 96
                 and self._plan.pad_skip and self._plan.bm == 96 and self.quant == "a8w4"
                 and self._device_cus == 256 and self.max_recv_routes_per_rank is None
                 and not _rail_comm.ATOMIC_FLAGS and not _rail_comm._relaxed_ordering_enabled()
@@ -503,41 +489,7 @@ class MegaMoEInternode:
             self._output = torch.empty(
                 (self.mtpr, self.model_dim), dtype=torch.bfloat16, device=self.device)
             self._init_input_records()
-            # One kernel for Stage1 + fused Stage2 when both run 8-wave CTAs;
-            # Stage1 then publishes per-group GMM1 completion for GEMM2.
-            self._stage1 = compile_stage1(
-                self.layout.stage1, self.layout.stage2,
-                rank=self.rank,
-                stage2_window_offset=self.layout.stage2_offset,
-                fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
-                gemm1_b_pf=int(self._s1_tile["gemm1_b_pf"]),
-                gemm1_b_spread=bool(self._s1_tile["gemm1_b_spread"]),
-                gemm1_b_cm=int(self._s1_tile["gemm1_b_cm"]),
-                fanout_payload_rows=int(self._s1_tile["fanout_payload_rows"]),
-                split_local=bool(self._s1_tile["split_local"]),
-                gemm1_xcd_n=bool(self._s1_tile["gemm1_xcd_n"]),
-                activation=self.activation,
-                swiglu_limit=(self.swiglu_limit or None),
-                situ_beta=self.situ_beta,
-                situ_linear_beta=self.situ_linear_beta,
-                pad_skip=self._plan.pad_skip,
-                psk_bm32=self._plan.psk_bm32,
-                buffer_regions=self._buffer_regions,
-                **self._transport_compile,
-                **({"uncached_window": True} if self._uncached_window else {}),
-                **({"merge_small_source_tails": True} if self._merge_small_source_tails else {}),
-                **({"fan2_qp_local": True} if fan2_qp_local else {}),
-                **({"internode_only": True} if want_internode_only else {}),
-                **({"rm_compact": True} if want_rm_compact else {}),
-                **({"remote_order": True} if self._plan.remote_order else {}),
-                **({"dispatch_split": self._dispatch_split} if self._dispatch_split else {}),
-            )
-            # Stage1 can drop fan2_qp_local itself (DCT active, or the exact
-            # fanout_ctas_per_dest > RAIL_QPS it re-checks); narrow the host's
-            # pre-compile estimate to what was actually compiled before anything
-            # below decides return_rows_meta/dispatch_rows from it.
-            self._fan2_qp_local = self._fan2_qp_local and bool(self._stage1.fan2_qp_local)
-            self.stage1_kernel_key = self._stage1.kernel_key
+            self._init_stage1(dispatch_plan, qp_local_geom)
             self._init_internode_only()
             self._init_stage2()
             offer = None if self._internode_only else self._offer_dispatch_rows()
@@ -598,7 +550,7 @@ class MegaMoEInternode:
             [layout.total_bytes] if plan is None
             else [w.allocation_bytes for w in plan.windows if w.cco and w.rdma_register]
         )
-        return sum(_cco_alloc_bytes(n, _CCO_VMM_GRANULARITY) for n in sizes) + _CCO_VMM_GRANULARITY
+        return required_cco_vmm_bytes(sizes)
 
     @staticmethod
     def _window_plan(*, world_size, gpus_per_node, model_dim, inter_dim, experts, topk, quant,
@@ -848,6 +800,51 @@ class MegaMoEInternode:
         self._fallback_to_xgmi()
         return open_runtime()
 
+    def _init_stage1(self, dispatch_plan, qp_local_geom: bool) -> None:
+        want_internode_only = self.comm_alg == "internode_only"
+        want_rm_compact = (
+            want_internode_only
+            and self.layout.stage2.source_nodes == 2
+            and not self._plan.sdma
+            and self.max_recv_routes_per_rank is None
+            and not _rail_comm.ATOMIC_FLAGS
+            and not _rail_comm._relaxed_ordering_enabled()
+            and not self._uncached_window
+            and self.layout.stage1.dispatch_chunks == 1
+            and self.mtpr < (1 << 15)
+            and self.experts < (1 << 15)
+        )
+        # One kernel for Stage1 + fused Stage2 when both run 8-wave CTAs;
+        # Stage1 then publishes per-group GMM1 completion for GEMM2.
+        self._stage1 = compile_stage1(
+            self.layout.stage1, self.layout.stage2,
+            rank=self.rank,
+            stage2_window_offset=self.layout.stage2_offset,
+            gemm1_b_pf=int(self._s1_tile["gemm1_b_pf"]),
+            gemm1_b_spread=bool(self._s1_tile["gemm1_b_spread"]),
+            gemm1_b_cm=int(self._s1_tile["gemm1_b_cm"]),
+            fanout_payload_rows=int(self._s1_tile["fanout_payload_rows"]),
+            gemm1_xcd_n=bool(self._s1_tile["gemm1_xcd_n"]),
+            activation=self.activation,
+            swiglu_limit=(self.swiglu_limit or None),
+            situ_beta=self.situ_beta,
+            situ_linear_beta=self.situ_linear_beta,
+            pad_skip=self._plan.pad_skip,
+            psk_bm32=self._plan.psk_bm32,
+            buffer_regions=self._buffer_regions,
+            **self._transport_compile,
+            uncached_window=self._uncached_window,
+            merge_small_source_tails=self._merge_small_source_tails,
+            fan2_qp_local=qp_local_geom,
+            internode_only=want_internode_only,
+            rm_compact=want_rm_compact,
+            remote_order=self._plan.remote_order,
+            dispatch_plan=dispatch_plan,
+        )
+        # Stage1 may disable local QPs for chunked dispatch.
+        self._fan2_qp_local = bool(self._stage1.fan2_qp_local)
+        self.stage1_kernel_key = self._stage1.kernel_key
+
     def _init_input_records(self) -> None:
         """Views of the rail records the input quant writes into the window.
 
@@ -958,14 +955,15 @@ class MegaMoEInternode:
             self._k1_ptrs["arg_sweights"] = s1_addr("tile_row_weight_sorted")
 
         if self._plan.sdma:
-            sd_rows, sd_chunks = k1["sdma_send_rows"], k1["sdma_max_chunks"]
+            sd_rows = k1["sdma_send_rows"]
             self._sd_send = torch.empty(sd_rows * self.model_dim * 2, dtype=torch.uint8, device=dev)
             self._sd_tile_base = torch.zeros((tiles + 1) * 8, dtype=torch.int32, device=dev)
             self._sd_plan = torch.zeros(SDMA_PLAN_WORDS_MAX, dtype=torch.int32, device=dev)
-            self._sd_cdone = torch.zeros(sd_chunks * 32, dtype=torch.int32, device=dev)
+            # Chunk counters live in plane_slot_arrived. Keep the unused
+            # arg_sd_cdone ABI slot at its default zero in _run.
             self._k1_ptrs.update(
                 arg_sd_send=self._sd_send.data_ptr(), arg_sd_tb=self._sd_tile_base.data_ptr(),
-                arg_sd_plan=self._sd_plan.data_ptr(), arg_sd_cdone=self._sd_cdone.data_ptr())
+                arg_sd_plan=self._sd_plan.data_ptr())
         scratch = stage2_scratch_layout(s2.source_nodes, self.mtpr, self._plan.chunk_tokens, NUM_QP)
         self._k2_scratch = torch.zeros(scratch["words"], dtype=torch.int32, device=dev)
         self._forward_status = None
@@ -999,14 +997,12 @@ class MegaMoEInternode:
         if token_ready:
             # Token service shares the arrival plane with inv and SDMA counters.
             # Keep the ordinary reduction when this optional state cannot fit.
-            from .stage2_common import tr_layout
             try:
-                tr_base = tr_layout(self.mtpr, self.topk)["base"]
+                tr_base = tr_layout(self.mtpr, self.topk, atomic=_rail_comm.ATOMIC_FLAGS)["base"]
             except ValueError:
                 token_ready = False
             else:
-                cdone_base = (256 + 2 * self.mtpr * self.topk * 4 + 255) // 256 * 256
-                cdone_end = cdone_base + k1["sdma_max_chunks"] * 128
+                _, cdone_end = sdma_counter_span(2, self.mtpr, self.topk, k1["sdma_max_chunks"])
                 token_ready = (cdone_end <= tr_base
                                and k2["inbox_bytes"] < (1 << 31)
                                and self._plan.chunk_tokens >= waves
@@ -1062,7 +1058,9 @@ class MegaMoEInternode:
             "expert_count_plane": s1.region("expert_count").nbytes // 2,
             "gemm2_bm": self._plan.bm,
             "gemm2_bk": self._plan.bk,
-            **select_gemm2_sched(self._s2_tuned),
+            "gemm2_bstages": self._plan.gemm2_bstages,
+            "gemm2_astages": self._plan.gemm2_astages,
+            "gemm2_steal": self._plan.gemm2_steal,
             "pad_skip": self._plan.pad_skip,
             "psk_bm32": self._plan.psk_bm32,
             "g2_tail": self._plan.g2_tail,
@@ -1086,8 +1084,8 @@ class MegaMoEInternode:
             sd_ct = select_sdma_chunk_tiles(self.mtpr * self.topk, self._plan.bm // TILE_M)
             sd_chunks = tiles // sd_ct + 2
             # The compact landing map has one source plane per physical node.
-            sd_cdone_offset = (256 + s2.source_nodes * self.mtpr * self.topk * 4 + 255) // 256 * 256
-            if sd_cdone_offset + sd_chunks * 128 > s2_plane("plane_slot_arrived"):
+            _, cdone_end = sdma_counter_span(s2.source_nodes, self.mtpr, self.topk, sd_chunks)
+            if cdone_end > s2_plane("plane_slot_arrived"):
                 raise ValueError("SDMA chunk counters do not fit the arrival region")
             k1.update(
                 sdma=True, sdma_chunk_tiles=sd_ct, sdma_send_rows=sd_rows,
@@ -1184,7 +1182,7 @@ class MegaMoEInternode:
         }
         k1_compile = self._k1_compile
         if (
-            bool((self._s2_tuned or {}).get("gemm2_pair"))
+            self._plan.gemm2_pair
             and k1_compile.get("quarter", False)
             and self._plan.bn == 128
             and self._activation_dtype == "fp8"
@@ -1198,6 +1196,7 @@ class MegaMoEInternode:
             dispatch_rows=self._dispatch_rows, g1_ahead=self._g1_ahead())
 
     def _launch(self, name, args) -> None:
+        """Compile on first use. Preloading preserves the instance's execution cache."""
         compiled = self._compiled.get(name)
         if compiled is None or env.compile.compile_only:
             self._compile_launcher(name, args)
@@ -1205,22 +1204,9 @@ class MegaMoEInternode:
             compiled(*args)
 
     def _compile_launcher(self, name, args) -> None:
-        """Compile and execute once, or only compile during preload.
-
-        Keep an execution cache intact across compile-only contexts. FlyDSL
-        can leak an MLIR context on compilation failure; unwind it so a retry
-        behaves the same as the shared tensor_shim compile path.
-        """
         compile_only = env.compile.compile_only
-        try:
-            compiled = flyc.compile(self._launchers[name], *args)
-        except Exception:
-            try:
-                while ir.Context.current is not None:
-                    ir.Context.current.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001, S110
-                pass
-            raise
+        # The first compile also launches unless compile_only is active.
+        compiled = _compile_and_keep(self._launchers[name], *args)
         if not compile_only and compiled is not None:
             self._compiled[name] = compiled
 
@@ -1291,11 +1277,12 @@ class MegaMoEInternode:
         )
         if self._internode_only:
             args = (*args, self._rm_ctr, self._rm_node)
-        name = "record_quant" if tokens == self.mtpr else "record_quant_padded"
         if replica:
-            name = self._replica_quant_launcher(name, n)
+            name = self._record_launcher(tokens != self.mtpr, n, prequant=False)
             shared_wts = self._sh_wts_buf
             args = (*args, shared_wts.data_ptr())
+        else:
+            name = "record_quant" if tokens == self.mtpr else "record_quant_padded"
         self._launch(name, (*args, launch_stream))
         out = self._run(wts, topk_ids, launch_stream, slice_output, output,
                         shared=self._shared_run_args(n, shared_wts, tokens, shared_activation))
@@ -1361,32 +1348,25 @@ class MegaMoEInternode:
                      and self.mtpr >= 256 and not self._shared_512),
             bm=shared_bm(self.mtpr, int(self._s1_tile["gemm1_tile_m"]),
                          # tune field shared_bm: a8w8 shared only (0 = routed GEMM1 tile)
-                         int((self._s2_tuned or {}).get("shared_bm") or 0)
-                         if self.shared_quant == "a8w8" else 0))
+                         self._plan.shared_bm if self.shared_quant == "a8w8" else 0))
         self._sh_ws = torch.zeros(self._sh_layout["bytes"], dtype=torch.uint8, device=self.device)
         self._sh_ones = torch.ones(self.mtpr * self.shared_n_max, dtype=torch.float32,
                                    device=self.device)
         self._sh_wts_buf = torch.zeros(self.mtpr * self.shared_n_max, dtype=torch.float32,
                                        device=self.device)
 
-    def _pack_launcher(self, padded: bool, n: int) -> str:
-        """forward_prequant's record kernel: the input quant's records from
-        already-quantized bytes (n > 0: LOCAL_REPLICA input)."""
-        key = "record_pack" + ("_padded" if padded else "") + (f"_rep{n}" if n else "")
+    def _record_launcher(self, padded: bool, n: int, *, prequant: bool) -> str:
+        """Lazily specialize packing or quantization for padding and LOCAL_REPLICA."""
+        key = "record_pack" if prequant else "record_quant"
+        if padded:
+            key += "_padded"
+        if n:
+            key += f"_rep{n}"
         if key not in self._launchers:
             self._launchers[key] = get_rail_record_quant(
                 self.model_dim, self.topk, self._activation_dtype,
                 pad_tokens=self.mtpr if padded else 0, replica=n, epr=self.epr if n else 0,
-                internode_only=self._internode_only_key(), prequant=True)
-        return key
-
-    def _replica_quant_launcher(self, name, n) -> str:
-        key = f"{name}_rep{n}"
-        if key not in self._launchers:
-            self._launchers[key] = get_rail_record_quant(
-                self.model_dim, self.topk, self._activation_dtype,
-                pad_tokens=0 if name == "record_quant" else self.mtpr, replica=n, epr=self.epr,
-                internode_only=self._internode_only_key())
+                internode_only=self._internode_only_key(), prequant=prequant)
         return key
 
     def _shared_run_args(self, n, shared_wts, tokens, shared_activation=None):
@@ -1398,7 +1378,7 @@ class MegaMoEInternode:
     def _shared_mode(self) -> str:
         """Where the shared units run: tune-table field ``shared_mode``, else
         the host rule (see SHARED_MODES in shared_experts.py)."""
-        tuned = (self._s2_tuned or {}).get("shared_mode")
+        tuned = self._plan.shared_mode
         if isinstance(tuned, str) and tuned:
             mode = tuned
         elif self.shared_quant == "a8w8":
@@ -1455,50 +1435,57 @@ class MegaMoEInternode:
             warm_keys = 131 if self.mtpr >= 192 else 65
             name += f"_warm{warm_keys}"
         if name not in self._launchers:
-            bn = self._plan.bn if self.model_dim % (2 * self._plan.bn) == 0 else 128
-            tuned_bn = int((self._s2_tuned or {}).get("shared_g2_bn") or 0)
-            if tuned_bn and self.shared_quant == "a8w8":
-                # Tune-table field shared_g2_bn (a8w8 shared GEMM2 only).
-                bn = tuned_bn
-            # The routed GEMM2's n-block at the shared m-tile can overflow LDS
-            # (K3 a8w4 TPR512: BM 96 x bn 256 = 192 KiB of epilogue slabs).
-            bn = shared_g2_bn_fit(self._sh_layout["bm"], bn)
-            k1_compile = self._k1_compile
-            if shared_512:
-                k1_compile = dict(k1_compile, group64=True)
-            k2_compile = self._k2_compile
-            if (self.comm_quant in ("fp8", "rail_fp8") and not self._internode_only
-                    and self.buffer_plan is None
-                    and self.mtpr == NUM_QP * self._plan.chunk_tokens and 16 <= self._plan.chunk_tokens <= 64):
-                staging = self.layout.stage1.region("dispatch_staging")
-                s2_rec_bytes = self.model_dim + self.model_dim // 32
-                if (staging.shape == (2, self.mtpr, self.layout.stage1.wire.record_bytes)
-                        and self._record_quant.layout[0] <= staging.shape[2]
-                        and staging.nbytes // 2 >= self._plan.chunk_tokens * s2_rec_bytes):
-                    k2_compile = dict(k2_compile, empty_packet_off=staging.offset + staging.nbytes // 2)
-            self._launchers[name] = compile_single_kernel(
-                self._stage1, k1_compile, k2_compile, int(self._stage1.grid),
-                warm_keys=warm_keys, dispatch_rows=self._dispatch_rows,
-                g1_ahead=self._g1_ahead(),
-                shared={"n": n, "mode": mode, "layout": self._sh_layout,
-                        "remat": shared_512,
-                        "pre_units": 3 * (2 * self.inter_dim // 256) if shared_512 else 0,
-                        "g1_ahead": (self._shared_activation_dtype == "fp8"
-                                     and self._sh_layout["bm"] in (96, 128)),
-                        "hidden": self.model_dim, "inter": self.inter_dim,
-                        "a_dtype": self._shared_activation_dtype,
-                        "ext_act": self._shared_ext_act,
-                        "gate": gate,
-                        "rec_bytes": self._record_quant.layout[0], "g2_bn": bn,
-                        "act": self.activation, "swiglu_limit": self.swiglu_limit or None,
-                        "situ_beta": self.situ_beta, "situ_linear_beta": self.situ_linear_beta,
-                        "w_dtype": SHARED_QUANTS[self.shared_quant],
-                        # ext_act: the shared path reads the caller's token-ordered
-                        # activation, so its rows are tokens even under internode_only.
-                        **({"internode_only_ids_off": self._record_quant.layout[3]
-                            - self._record_quant.layout[1]}
-                           if self._internode_only and not self._shared_ext_act else {})})
+            self._launchers[name] = self._build_shared_launcher(n, mode, shared_512, gate, warm_keys)
         return name
+
+    def _shared_combine_args(self) -> dict:
+        """Reuse the second staging plane for empty rail packets when it fits."""
+        if (self.comm_quant in ("fp8", "rail_fp8") and not self._internode_only
+                and self.buffer_plan is None
+                and self.mtpr == NUM_QP * self._plan.chunk_tokens and 16 <= self._plan.chunk_tokens <= 64):
+            staging = self.layout.stage1.region("dispatch_staging")
+            s2_rec_bytes = self.model_dim + self.model_dim // 32
+            if (staging.shape == (2, self.mtpr, self.layout.stage1.wire.record_bytes)
+                    and self._record_quant.layout[0] <= staging.shape[2]
+                    and staging.nbytes // 2 >= self._plan.chunk_tokens * s2_rec_bytes):
+                return dict(self._k2_compile, empty_packet_off=staging.offset + staging.nbytes // 2)
+        return self._k2_compile
+
+    def _build_shared_launcher(self, n, mode, shared_512, gate, warm_keys):
+        """Build a shared specialization only on a launcher cache miss."""
+        bn = self._plan.bn if self.model_dim % (2 * self._plan.bn) == 0 else 128
+        tuned_bn = self._plan.shared_g2_bn
+        if tuned_bn and self.shared_quant == "a8w8":
+            # Tune-table field shared_g2_bn (a8w8 shared GEMM2 only).
+            bn = tuned_bn
+        # The routed GEMM2's n-block at the shared m-tile can overflow LDS
+        # (K3 a8w4 TPR512: BM 96 x bn 256 = 192 KiB of epilogue slabs).
+        bn = shared_g2_bn_fit(self._sh_layout["bm"], bn)
+        k1_compile = self._k1_compile
+        if shared_512:
+            k1_compile = dict(k1_compile, group64=True)
+        return compile_single_kernel(
+            self._stage1, k1_compile, self._shared_combine_args(), int(self._stage1.grid),
+            warm_keys=warm_keys, dispatch_rows=self._dispatch_rows,
+            g1_ahead=self._g1_ahead(),
+            shared={"n": n, "mode": mode, "layout": self._sh_layout,
+                    "remat": shared_512,
+                    "pre_units": 3 * (2 * self.inter_dim // 256) if shared_512 else 0,
+                    "g1_ahead": (self._shared_activation_dtype == "fp8"
+                                 and self._sh_layout["bm"] in (96, 128)),
+                    "hidden": self.model_dim, "inter": self.inter_dim,
+                    "a_dtype": self._shared_activation_dtype,
+                    "ext_act": self._shared_ext_act,
+                    "gate": gate,
+                    "rec_bytes": self._record_quant.layout[0], "g2_bn": bn,
+                    "act": self.activation, "swiglu_limit": self.swiglu_limit or None,
+                    "situ_beta": self.situ_beta, "situ_linear_beta": self.situ_linear_beta,
+                    "w_dtype": SHARED_QUANTS[self.shared_quant],
+                    # ext_act: the shared path reads the caller's token-ordered
+                    # activation, so its rows are tokens even under internode_only.
+                    **({"internode_only_ids_off": self._record_quant.layout[3]
+                        - self._record_quant.layout[1]}
+                       if self._internode_only and not self._shared_ext_act else {})})
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
                 mask_invalid_slots=None, shared_add=None, fused_shared_experts: int = 0,
@@ -1532,7 +1519,7 @@ class MegaMoEInternode:
         )
         if self._internode_only:
             args = (*args, self._rm_ctr, self._rm_node)
-        name = self._pack_launcher(tokens != self.mtpr, n if replica else 0)
+        name = self._record_launcher(tokens != self.mtpr, n if replica else 0, prequant=True)
         if replica:
             shared_wts = self._sh_wts_buf
             args = (*args, shared_wts.data_ptr())
@@ -1694,7 +1681,7 @@ class MegaMoEInternode:
                 "_forward_status",
                 "_rec_q", "_rec_scale", "_rec_ids", "_rec_weights",
                 "_k1_trb", "_k1_arrival_count", "_k1_peer_table", "_k2_scratch",
-                "_sd_send", "_sd_tile_base", "_sd_plan", "_sd_cdone",
+                "_sd_send", "_sd_tile_base", "_sd_plan",
                 "_tr_mcnt", "_tr_sdprog",
                 "_sh_weights", "_sh_ws", "_sh_ones", "_sh_wts_buf",
             ):

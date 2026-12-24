@@ -44,11 +44,9 @@ Stage1 parameters:
   into fresh registers (default 0: after the slot's last MFMA); ``gemm1_b_cm`` is
   the B load cache modifier (0 cached, 1 SC0, 2 NT (default), 3 SC0|NT). Order and
   cache policy only: GMM1 outputs are bitwise the same for every setting.
-* ``fanout_payload_rows`` (optional, empty or 0 = all): records a wave of the
-  token-batch copy loads before the group-base resolution; it loads the next
-  one after each record's stores (4 VGPRs per 64 payload dwords a record:
-  a wide model_dim at gemm1_tile_m 128 otherwise loads 16 records at once and
-  spills). Bitwise.
+* ``fanout_payload_rows``: records a wave loads before its first store.
+  Empty or 0 selects three. The limit is the number of records assigned
+  to the wave, capped at two for chunked fanout.
 * ``gemm1_xcd_n`` (optional, 0/1, default 0): claim GMM1 jobs per XCD, each XCD
   owning a fixed stripe of the n-blocks of every ready group (W1 L2 reuse across
   an expert's groups). Only the job order changes; outputs are bitwise the same.
@@ -748,26 +746,6 @@ def select_psk_bm32(*, gemm1_tile_m: int, split_local: bool) -> bool:
     return int(gemm1_tile_m) in (64, 96) and not split_local
 
 
-def merge_small_source_tails_dct(mtpr: int) -> int:
-    """DCT (chunked-dispatch chunk size) Stage1 picks for ``mtpr`` once
-    ``split_chunked64`` forces its group size (``_GB_NB``) to 64 (host-gate
-    context only: world_size/gpus_per_node 16/8, so ``RAIL_QPS`` is 4,
-    ``dispatch_chunks`` 1). Mirrors the DCT_SEG / DCT halving loop in
-    stage1.py so the host can check the structural requirement of
-    ``merge_small_source_tails`` (``DCT == 128``) before compiling Stage1 --
-    without duplicating or drifting from it, keep this in lockstep with any
-    change to that loop. Returns 0 if ``split_chunked64`` would not trigger
-    for this ``mtpr`` (DCT_SEG outside [128, 256])."""
-    rail_qps, dct_min, dct_max = 4, 64, 256
-    dct_seg = (int(mtpr) + rail_qps - 1) // rail_qps
-    if not (128 <= dct_seg <= 256):
-        return 0
-    c = dct_max
-    while c >= dct_min and (c > dct_seg // 2 or c % dct_min):
-        c //= 2
-    return c if c >= dct_min else 0
-
-
 # Shared GEMM2 units are also claimed in Stage2's arrival wait up to this
 # inter_dim: a unit (m-tile x inter x 2 g2_bn) has to finish within the gate's
 # idle time. DSv4.1 (inter 2304) gains at TPR 512/1024 with
@@ -972,6 +950,13 @@ class Stage2Plan:
     remote_order: bool
     p1dyn: int
     chunk_tokens: int
+    gemm2_bstages: int
+    gemm2_astages: int
+    gemm2_steal: int
+    gemm2_pair: bool
+    shared_mode: str
+    shared_bm: int
+    shared_g2_bn: int
 
 
 def build_stage2_plan(
@@ -996,7 +981,9 @@ def build_stage2_plan(
     bn, _ = select_gemm2_bn(tuned)
     bk, _ = select_gemm2_bk(tuned)
     cu, _ = select_gemm2_grid(tuned)
-    steal = bool(select_gemm2_sched(tuned)["gemm2_steal"])
+    row = tuned or {}
+    sched = select_gemm2_sched(tuned)
+    steal = bool(sched["gemm2_steal"])
     # Stage1 writes the padding tags that Stage2 consumes.
     pad_skip = select_pad_skip(gemm1_tile_m=tile_m)
     psk_bm32 = pad_skip and select_psk_bm32(
@@ -1024,7 +1011,7 @@ def build_stage2_plan(
         w2_nt=w2_nt,
     )
     # K2 unrolls a ready store per chunk token. Cap the default at 512.
-    chunk = (tuned or {}).get("return_chunk_tokens", max(4, min(512, mtpr // NUM_QP)))
+    chunk = row.get("return_chunk_tokens", max(4, min(512, mtpr // NUM_QP)))
     return Stage2Plan(
         sdma=sdma,
         bm=bm,
@@ -1038,4 +1025,9 @@ def build_stage2_plan(
         remote_order=remote_order,
         p1dyn=select_p1dyn(split_local=remote_first or remote_order, sdma=sdma),
         chunk_tokens=int(chunk),
+        **sched,
+        gemm2_pair=bool(row.get("gemm2_pair")),
+        shared_mode=row.get("shared_mode", ""),
+        shared_bm=int(row.get("shared_bm") or 0),
+        shared_g2_bn=int(row.get("shared_g2_bn") or 0),
     )

@@ -58,6 +58,7 @@ __all__ = [
     "load_i64_global_system_relaxed",
     "spin_until_ge_i64_sleep_relaxed",
     "spin_until_ge_i64_sleep_rx",
+    "spin_until_ge_i64_system_l1",
     "spin_until_ge_i64_system_relaxed",
     "spin_until_ge_i64_system_rx",
     "store_i32_global_system_relaxed",
@@ -421,66 +422,49 @@ def atomic_add_agent_acq_rel(addr_i64, value):
 
 
 @flyc.jit
-def spin_until_ge_i64_system_rx(addr_i64, expected):
-    """Poll as in spin_until_ge_i64_system, using relaxed system loads without buffer_inv.
-    Perform one acquire after observing the target value, before reading
-    any protected data. This preserves ordering and invalidates L2 once per wait
-    instead of once per polling iteration. The acquire is a system fence after
-    the relaxed poll that saw the target, not a reload of the word with an
-    acquire load (one dependent system-scope round trip less per wait; the
-    fence emits the same s_waitcnt + buffer_inv sc0 sc1).
+def spin_until_ge_i64_system_relaxed(addr_i64, expected):
+    """Poll a system word. The caller owns any acquire before consuming data.
+
+    Stage1 can acquire once on wave 0 after thread 0 polls multiple flags.
+    Stage2 batches arrival waits before its barrier and cache invalidation.
     """
     cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
     while cur < fx.Int64(expected):
         cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    # The relaxed load that observed the release + this fence = the acquire.
-    fence_system_acquire()
     return cur
 
 
 @flyc.jit
-def spin_until_ge_i64_system_relaxed(addr_i64, expected):
-    """spin_until_ge_i64_system_rx without any acquire: for a spinning thread that
-    itself issues the acquire fence next (comm.fence_system_acquire, or the wave-0
-    fence of stage1's _cta_acquire when the spinner is thread 0)."""
-    cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    while cur < fx.Int64(expected):
-        cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
+def spin_until_ge_i64_system_rx(addr_i64, expected):
+    """Acquire once after the relaxed load that observed the release."""
+    cur = spin_until_ge_i64_system_relaxed(addr_i64, expected)
+    fence_system_acquire()
     return cur
 
 
 @flyc.jit
 def spin_until_ge_i64_system_l1(addr_i64, expected):
-    """spin_until_ge_i64_system_rx for uncached-window data: relaxed polls, then invalidate_l1
-    (the guarded data never sits in L2). invalidate_l1 does not drop lines this CU already
-    holds, so data the CTA may have read before the wait is loaded with load_i32_published.
-    """
-    cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    while cur < fx.Int64(expected):
-        cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
+    """Uncached windows bypass L2. Use load_i32_published for previously read data."""
+    cur = spin_until_ge_i64_system_relaxed(addr_i64, expected)
     invalidate_l1()
     return cur
 
 
 @flyc.jit
-def spin_until_ge_i64_sleep_rx(addr_i64, expected, sleep):
-    """Poll as in spin_until_ge_i64_sleep, with one acquire fence on exit (see _system_rx)."""
+def spin_until_ge_i64_sleep_relaxed(addr_i64, expected, sleep):
+    """Sleep only on retries. The caller handles the acquire."""
     cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
     while cur < fx.Int64(expected):
         _mlir_rocdl.s_sleep(sleep)
         cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    fence_system_acquire()
     return cur
 
 
 @flyc.jit
-def spin_until_ge_i64_sleep_relaxed(addr_i64, expected, sleep):
-    """spin_until_ge_i64_sleep_rx without the acquire load on exit: for callers
-    whose acquire happens elsewhere (single kernel: the per-XCD hand-off invalidate)."""
-    cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    while cur < fx.Int64(expected):
-        _mlir_rocdl.s_sleep(sleep)
-        cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
+def spin_until_ge_i64_sleep_rx(addr_i64, expected, sleep):
+    """Sleep on retries and acquire once on exit."""
+    cur = spin_until_ge_i64_sleep_relaxed(addr_i64, expected, sleep)
+    fence_system_acquire()
     return cur
 
 

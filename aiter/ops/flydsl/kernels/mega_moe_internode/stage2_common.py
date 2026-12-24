@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Stage2 token-ready layout, integer helpers and FP8 rail encoding."""
+"""Stage2 integer helpers and FP8 rail encoding."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -10,57 +10,6 @@ from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
 from ..mxfp4_gemm_common import (
     _inline_dpp_quad_amax,
 )
-from . import communication as comm
-
-
-def tr_layout(max_tok: int, topk: int) -> dict:
-    """Token-ready rail words, byte offsets into a rank's plane_slot_arrived
-    plane (per parity), packed at its end; inv and the SDMA chunk counters sit
-    at its start.
-
-    cnt[tok]  i32: the rail rank adds -E (rows of tok its node peers compute),
-              every peer +1 per finished row; it reaches 0 exactly once.
-    q[pos]    i64: non-SDMA ready queue, gen32 << 32 | tok.
-              SDMA uses q[tok] as the full compute-ready generation.
-              Fixed owners keep their consumed bitmap/cursor in CTA LDS.
-    tail/head i32: enqueue / claim counters (separate lines).
-    posted[8], rung[8] i32: per QP batches posted / covered by a doorbell.
-    req[8]    i64: per QP last flush request.  bdone[b] i32: tokens reduced.
-    prog[8]   i64: SDMA landed-row prefix per source rank (gen32 << 32 | end).
-    """
-    plane = 2 * int(max_tok) * int(topk) * 8
-    out, off = {}, 0
-    words = (
-        ("cnt", max_tok * 4),
-        ("q", max_tok * 8),
-        ("tail", 4),
-        ("head", 4),
-        ("scan", 4),
-        ("state", max_tok * 4),
-        ("posted", 32),
-        ("rung", 32),
-        ("req", 64),
-        ("bdone", (max_tok // 4 + 1) * 4),
-        ("issued", (max_tok // 4 + 1) * 4),
-        ("prog", 64),
-    )
-    if comm.ATOMIC_FLAGS:
-        # Atomic rail flags: the last value added into each batch ready word.
-        words += (("rshadow", (max_tok // 4 + 1) * 8),)
-    for name, nbytes in words:
-        off = (off + 127) // 128 * 128
-        out[name] = off
-        off += nbytes
-    base = (plane - off) // 256 * 256
-    if base < 256 + 2 * int(max_tok) * int(topk) * 4:
-        raise ValueError("token-ready words do not fit the arrival plane")
-    out = {k: base + v for k, v in out.items()}
-    out["base"] = base
-    return out
-
-
-def _ceil_div(a, b):
-    return (a + b - 1) // b
 
 
 def _ceil_div_rt(a, b):

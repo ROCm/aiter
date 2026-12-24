@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: MIT
-# ruff: noqa: B023  # closures are traced inside the unrolled iteration that defines them
 """One-launch EP16 dispatch + A4W4 GMM1 + SiLU Stage-1.
 
 This is the first production-shape specialization.  It deliberately keeps the
@@ -38,11 +37,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    _device_trap,
-    hw_xcc_id,
+    atomic_add_workgroup as _atomic_add_wg,
 )
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    atomic_add_workgroup as _atomic_add_wg,
+    hw_xcc_id,
 )
 
 from ..mxfp4_gemm_common import k_tiles_total_for
@@ -70,12 +68,43 @@ from .mega_moe_internode_config import (
     GEMM1_B_CM_DEFAULT,
     GEMM1_B_PF_DEFAULT,
 )
+from .stage1_plan import (
+    CCO_TICKET,
+    THREADS,
+    WAVES,
+    WORKER_BLOCKS,
+    DispatchPlan,
+    build_dispatch_plan,
+    route_batch,
+    stage1_tickets,
+)
+from .stage1_tiles import (
+    PSK_SHIFT,
+    WT_META,
+    allocated_tiles,
+    build_expert_permutation,
+    claim_tile_group,
+    pad_expert_tails,
+)
 
 BK = 256
-CCO_TICKET = 0
-# Persistent grid.  The role split (comm / producer / compute tickets) is
-# designed for 256 CTAs, one per CU.
-WORKER_BLOCKS = 256
+
+
+def _stage1_lds(layout, remote_order):
+    """Return mailbox and sort offsets in dwords, and the full size in bytes."""
+    # GEMM1 uses the whole group, even though the arena indexes BM32 tiles.
+    rows = int(layout.gemm1_tile_m)
+    kh = BK if layout.activation_dtype == "fp8" else BK // 2
+    tiles = k_tiles_total_for(int(layout.hidden), BK)
+    _, _, _, gemm_bytes = _bm_constants(rows, int(layout.block_n), kh, tiles)
+    assert gemm_bytes % 16 == 0
+    # One aligned ready-queue broadcast after GEMM1, then optional sorted rows.
+    sort_bytes = gemm_bytes + 16
+    return (
+        gemm_bytes // 4,
+        sort_bytes // 4,
+        sort_bytes + (rows * 4 if remote_order else 0),
+    )
 
 
 def _plane_bytes(layout: Stage1ArenaLayout, name: str) -> int:
@@ -92,6 +121,15 @@ _COMPILED: dict = {}
 
 def compile_stage1(layout: Stage1ArenaLayout, stage2_layout, **kwargs):
     """Compile (or reuse) one EP16 Stage-1 persistent-kernel shape specialization."""
+    # Direct callers can still supply the original dispatch options. The
+    # operator has already resolved them for its small-tail merge decision.
+    if "dispatch_plan" not in kwargs:
+        kwargs["dispatch_plan"] = build_dispatch_plan(
+            layout,
+            split_local=bool(kwargs.pop("split_local", False)),
+            fanout_ctas_per_dest=kwargs.pop("fanout_ctas_per_dest", 2),
+            dispatch_split=kwargs.pop("dispatch_split", ()),
+        )
     key = (
         repr(layout),
         repr(stage2_layout),
@@ -111,8 +149,7 @@ def _compile_stage1(
     *,
     rank: int,
     stage2_window_offset: int = 0,
-    fanout_ctas_per_dest: int = 2,
-    split_local: bool = False,
+    dispatch_plan: DispatchPlan,
     activation: str = "silu",
     swiglu_limit: float | None = None,
     situ_beta: float = 1.0,
@@ -135,7 +172,6 @@ def _compile_stage1(
     internode_only: bool = False,
     rm_compact: bool = False,
     remote_order: bool = False,
-    dispatch_split: tuple = (),
 ):
     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
 
@@ -153,10 +189,8 @@ def _compile_stage1(
     ``gemm1_b_pf`` / ``gemm1_b_spread`` / ``gemm1_b_cm``: GMM1's weight stream
     (``_gemm1_body``'s b_pf / b_spread / b_cm); the defaults keep the original
     stream and kernel name.
-    ``fanout_payload_rows`` > 0: a wave of the token-batch copy loads that many of its
-    records before the group-base resolution instead of all of them, and loads
-    the next one after each record's stores (bounds the payload registers;
-    0 keeps the original copy and kernel name).
+    ``fanout_payload_rows`` bounds records in flight per wave. A zero
+    override selects the default depth (see stage1_plan.route_batch).
     Split rows: the largest power of two up to ``fanout_ctas_per_dest - 1`` of the
     fanout shards per destination copy remote-source rows; the other shards join
     local GMM1 after fan1.
@@ -207,18 +241,14 @@ def _compile_stage1(
     # tile_expert, and map_ready, and starts tile_alloc at LE*G. Only overflow
     # groups are claimed remotely. Even a zero-row expert owns one fully padded
     # group with invalid sources. Seal tails in parallel over expert*SPL threads
-    # using _seal_pad_par and _seal_perm(par=True).
+    # using pad_expert_tails and build_expert_permutation.
     # Both paths write h1 by physical group and seal the inverse tile_src_of_dst
     # map for Stage2's indirect A reads. Rail posting CTAs (_POST_LO.._POST_HI)
     # post first and do not receive fanout tokens.
-    split_local = bool(split_local)
+    split_local = bool(dispatch_plan.remote_shards)
+    fanout_ctas_per_dest = dispatch_plan.fanout_ctas_per_dest
     worker_blocks = WORKER_BLOCKS
     early_local_gmm = split_local
-    # 16 of the 17/18 shards of the split rows tuned before fan2 sharding, 8 of 9.
-    fan2_shards = (
-        1 << (int(fanout_ctas_per_dest) - 1).bit_length() - 1 if split_local else 0
-    )
-    extra_consumers = split_local
     static_g0 = not split_local
     # Unsplit groups publish row counts only after their batch stores retire.
     # Reservation completion fixes the final row counts before consumers pad tails.
@@ -236,8 +266,6 @@ def _compile_stage1(
     # reservations complete. Whichever atomic fills GROUP_ROWS enqueues the group;
     # see _rq_pad_tails.
     # buffer_store cache_modifier, pre-gfx12 encoding: 1=sc0(GLC), 16=sc1(SCC), 2=nt(SLC).
-    _WT_META = 17
-    _WT_PAY = 19
 
     if not isinstance(layout, Stage1ArenaLayout):
         raise TypeError("layout must be Stage1ArenaLayout")
@@ -253,10 +281,6 @@ def _compile_stage1(
     # Claim G = gemm1_tile_m // BM adjacent BM32 tiles per expert; Stage2 retains the BM32 ABI.
     G = int(layout.gemm1_tile_m) // BM
     GBM = int(layout.gemm1_tile_m)
-    # CTA width: 8 waves (two per SIMD, <= 256 registers each; GMM1 gives each
-    # wave a 32-column slice over all rows, see _gemm1_body).
-    WAVES = 8
-    THREADS = 64 * WAVES
     GROUP_ROWS = BM * G
     BN = int(layout.block_n)
     if (
@@ -331,24 +355,10 @@ def _compile_stage1(
         layout.source_capacity * layout.max_routes_per_token_per_rank
     )
     COMPACT_INPUT = layout.input_capacity < layout.source_capacity
-    COMM_CTAS = GPUS_PER_NODE
-    PRODUCER_FIRST = COMM_CTAS
-    PRODUCER_CTAS = min(128, MAX_TOKENS)
-    ESSENTIAL_CTAS = PRODUCER_FIRST + PRODUCER_CTAS
-    WARM_FIRST = max(ESSENTIAL_CTAS, GPUS_PER_NODE * fanout_ctas_per_dest)
-    # Producers may rejoin GEMM; communication CTAs must retain their rail
-    # credit/reclaim role until the protocol completes, otherwise progress stalls.
-    COMPUTE_FIRST = min(8, ESSENTIAL_CTAS)
     INVALID_SOURCE = WORLD * MAX_TOKENS
     if not 1 <= MAX_TOKENS <= MAX_FUSED_TOKENS_PER_RANK:
         raise ValueError(
             f"Stage-1 max_tokens must be in [1, {MAX_FUSED_TOKENS_PER_RANK}]"
-        )
-    if fanout_ctas_per_dest < 1 or GPUS_PER_NODE * fanout_ctas_per_dest > worker_blocks:
-        # Fanout may borrow waiting compute CTAs; the whole grid must stay resident.
-        raise ValueError(
-            "fanout_ctas_per_dest must satisfy 1 <= GPUS_PER_NODE*shards <= "
-            f"{worker_blocks}"
         )
     if not 0 <= int(rank) < WORLD:
         raise ValueError(f"rank must be in [0, {WORLD})")
@@ -367,16 +377,22 @@ def _compile_stage1(
     from .quant import rail_record_layout as _rail_record_layout
 
     REC_BYTES, REC_Q, REC_S, REC_I, REC_W = _rail_record_layout(HIDDEN, TOPK, A_DTYPE)
-    # Each poster borrows the first fanout shard of a nonzero destination.
-    # A fourth poster on a four-GPU node would steal dest0's first token
-    # shard as well as T0's reserved shard, leaving those tokens unprocessed.
-    RAIL_QPS = min(4, GPUS_PER_NODE - 1)
-    # Assign fanout CTAs by (dest, shard). T0 handles CCO, credits, and sealing,
-    # so it cannot also handle a dest0 shard; at least two shards are required.
-    if fanout_ctas_per_dest < 2:
-        raise ValueError(
-            "fanout_ctas_per_dest must be >= 2 (T0 does not take a fanout shard)"
-        )
+    tickets = stage1_tickets(layout, dispatch_plan, local_rank=local_rank)
+    COMPUTE_FIRST, WARM_FIRST = tickets.compute_first, tickets.warm_first
+    _XC, _NC_BASE = tickets.extra_consumers, tickets.noncompute
+    N_NONCOMPUTE = len(_NC_BASE)
+    SEALER_SPARE, SEPARATE_SEALER = tickets.spare, tickets.separate_sealer
+    _SEG1_SHARD = tickets.local_seal_shard
+    RAIL_QPS = dispatch_plan.rail_qps
+    _POST_LO, _POST_HI = 1, RAIL_QPS + 1
+    F2S = dispatch_plan.remote_shards
+    F2_DYN = NODES > 2
+    _GB_NB = dispatch_plan.batch_tokens
+    DCT_SEG, DCT = dispatch_plan.segment_tokens, dispatch_plan.chunk_tokens
+    DCT_UB = dispatch_plan.post_bounds
+    DCT_U0 = len(DCT_UB)
+    DCT_FINAL = 0xFFFF
+
     if stage2_window_offset < 0 or stage2_window_offset % 4096:
         raise ValueError(
             "stage2_window_offset must be non-negative and 4096-byte aligned"
@@ -384,111 +400,12 @@ def _compile_stage1(
 
     wire = layout.wire
     record_bytes = wire.record_bytes
-    F2S = int(fan2_shards)
-    # With more than one remote node, fan2 takes the nodes in arrival order (see
-    # the fan2 loop). With one remote node there is nothing to order.
-    F2_DYN = NODES > 2
-    if F2S and fanout_ctas_per_dest - 1 < F2S:
-        raise ValueError("fan2_shards must be <= fanout_ctas_per_dest - 1")
-    _FIN_TICKET = local_rank
-    _XC = (
-        [t for t in range(1, COMPUTE_FIRST) if t != _FIN_TICKET]
-        if extra_consumers
-        else []
-    )
-    # Ticket q+1 posts QP q; T0 does not post.
-    _POST_LO, _POST_HI = 1, RAIL_QPS + 1
-    # Phase 1 runs on fan ticket 8*_SEG1_SHARD + local_rank. dest0 shard IDs shift
-    # down by one, and posting CTAs have no tokens, so shift those ranks one more
-    # slot to place them outside the fan2 pool.
-    _SEG1_SHARD = 1
-    if F2S:
-        _s1 = F2S + (1 if local_rank == 0 or _POST_LO <= local_rank < _POST_HI else 0)
-        if _s1 < fanout_ctas_per_dest:
-            _SEG1_SHARD = _s1
     if record_bytes < REC_BYTES:
         raise ValueError("rail record does not fit one dispatch_staging record slot")
-    if int(layout.num_qp) < RAIL_QPS:
-        raise ValueError("rail_qps must be <= num_qp")
-    payload_dwords = wire.payload_bytes // 4
-    scale_bytes = wire.scale_bytes
-    scale_dwords = scale_bytes // 4
+    batch = route_batch(layout, _GB_NB, fanout_payload_rows)
+    # Record IDs are padded to 16B before the weights.
+    weight_delta = (REC_W - REC_I) // 4
     dispatch_chunks = layout.dispatch_chunks
-    # Token-batch copy width: _GB_NB=THREADS/TOPK tokens, at most one group
-    # (see _route_gbatch).
-    _GB_NB = min(THREADS // TOPK, GROUP_ROWS) // WAVES * WAVES
-    # Fanout batch cap: a batch holds at most ceil(MAX_TOKENS / token stride)
-    # tokens of one CTA; size _GB_NB to that (rounded to WAVES). Every record
-    # slot loads a payload row (token 0 when empty), so G3 at mtpr 64 loaded
-    # 96 rows for ~5 tokens. Smallest token stride of a fanout CTA:
-    # fanout_ctas_per_dest, one less for dest 0 and for rail-posting dests
-    # (fan_tstride), or F2S.
-    _gb_stride = max(1, fanout_ctas_per_dest - 2)
-    if F2S:
-        _gb_stride = min(_gb_stride, F2S)
-    _gb_need = -(-MAX_TOKENS // _gb_stride)
-    _GB_NB = min(_GB_NB, -(-_gb_need // WAVES) * WAVES)
-    # Chunked dispatch (two nodes): each rail QP posts its DCT_SEG-token segment in
-    # DCT-token chunks, and the remote_chunk_ready words of the one dispatch chunk
-    # carry (generation << 16) | k: k chunks of the QP's segment landed, and
-    # DCT_FINAL once all did (see _rail_post); fan2 copies each chunk as it lands.
-    # DCT is the largest power of two up to DCT_MAX that splits the QP segment at
-    # least in two and is a whole number of fan2 batches. A segment that cannot be
-    # split (MAX_TOKENS < 2 * RAIL_QPS * _GB_NB: up to 512 tokens at tile_group 4)
-    # is a single fan2 batch per shard round, and the QPs post in parallel on one
-    # NIC, so the segments land together: no copy can start early, and the
-    # chunked copy would only add its system-coherent loads and per-batch polls
-    # (+2% at 512 tokens). Fan2 batches below DCT_MIN tokens (topk > 4,
-    # or tile groups below 128 rows) pay those per-batch costs on fewer rows each.
-    # Both keep one transfer per QP (plain generations). DCT_MAX: chunks of 256
-    # tokens keep the WQEs per doorbell low at 16384 tokens.
-    DCT_MIN, DCT_MAX = 128, 256
-    DCT_SEG = (MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS
-    split_chunked64 = (
-        128 <= DCT_SEG <= 256
-        and NODES == 2
-        and GPUS_PER_NODE == 8
-        and split_local
-        and TOPK <= 8
-        and fanout_ctas_per_dest > RAIL_QPS
-        and dispatch_chunks == 1
-        # Below forces _GB_NB to 64: the token-batch payload staging needs a
-        # whole group's rows (GROUP_ROWS = BM * G) to hold it (gemm1_tile_m 32 / G 1 has GROUP_ROWS 32 and
-        # trips the "token batch fits group-sized payload staging" assert).
-        and GROUP_ROWS >= 64
-    )
-    if split_chunked64:
-        _GB_NB = DCT_MIN = 64
-    # Chunked dispatch on unsplit two-node rows (host select_dispatch_split):
-    # dispatch_split = (dct, nb, b1, b2, ...) -- fan2 batches of nb tokens, dct-token
-    # chunks, and each QP posts its segment as [0, b1) [b1, b2) ... [bk, end) chunks,
-    # every post's data followed by its cumulative ready word, so fan2 starts on the
-    # small first posts while the NIC still sends the rest. Every post but the last
-    # rings its own doorbell: an IMMEDIATE post behind a pending CALLER_ORDERED WQE
-    # on the QP hangs.
-    DCT_UB = ()
-    if (
-        dispatch_split
-        and not split_local
-        and NODES == 2
-        and GPUS_PER_NODE == 8
-        and dispatch_chunks == 1
-        and int(dispatch_split[1]) <= _GB_NB
-    ):
-        DCT_MAX = int(dispatch_split[0])
-        _GB_NB = DCT_MIN = int(dispatch_split[1])
-        DCT_UB = tuple(int(x) for x in dispatch_split[2:])
-    DCT_U0 = len(DCT_UB)
-    DCT_FINAL = 0xFFFF
-    DCT = 0
-    if NODES == 2 and dispatch_chunks == 1 and _GB_NB >= DCT_MIN:
-        _c = DCT_MAX
-        while _c >= _GB_NB and (_c > DCT_SEG // 2 or _c % _GB_NB):
-            _c //= 2
-        if _c >= _GB_NB:
-            DCT = _c
-            # Whole chunks per QP; the last live QP may be partial.
-            DCT_SEG = -(-DCT_SEG // DCT) * DCT
     if merge_small_source_tails and not (
         split_local and GBM == 96 and DCT == 128 and _GB_NB == 64
     ):
@@ -501,12 +418,7 @@ def _compile_stage1(
         and dispatch_chunks == 1
         and gda_peer_stride == 1
         and fanout_ctas_per_dest > RAIL_QPS
-        and layout.num_qp >= RAIL_QPS
     )
-    # _rail_post defers every WQE of a QP to one doorbell: two per chunk plus the
-    # final ready words. Keep them within half of mori's default 128-entry send
-    # queue (slots are indexed modulo its depth with no free-slot check).
-    DCT_WQES = 2 * (DCT_SEG // DCT) + -(-int(layout.num_qp) // RAIL_QPS) if DCT else 0
     # internode_only (see the docstring): ready words carry n_x in the low RM_SHIFT bits.
     RM = bool(internode_only) and not ATOMIC
     if remote_order and (split_local or NODES != 2 or buffer_regions):
@@ -521,18 +433,9 @@ def _compile_stage1(
         raise ValueError("internode_only: max_tokens must be below 2**15")
     if RM and EXPERTS >= 1 << 15:
         raise ValueError("internode_only: experts must be below 2**15")
-    if DCT_WQES > 64:
-        raise ValueError(
-            f"chunked dispatch posts {DCT_WQES} WQEs per QP before one doorbell "
-            "(limit 64)"
-        )
     max_route_tiles = layout.max_route_tiles
     max_tiles_per_expert = layout.max_tiles_per_expert
     GR_N = max_route_tiles // G + 1  # h1_grp_sync words per half (see layout)
-    # Tickets that skip GMM1 (single kernel): they reach Stage2 first and can
-    # plan the SDMA layout while the others run GMM1 (see single_kernel.py).
-    _NC_BASE = [t for t in range(COMPUTE_FIRST) if t not in _XC]
-    N_NONCOMPUTE = len(_NC_BASE)
     # GMM1 N width is arena.block_n (256).
     # Count jobs using GNB.
     GNB = (2 * INTER) // BN
@@ -542,36 +445,12 @@ def _compile_stage1(
     # gemm1_xcd_n: XCD x's claim head is gmm1_job_head word XN_HEAD + x.
     XN_HEAD = 24
 
-    kh_tile = BK if A_DTYPE == "fp8" else BK // 2
-    k_tiles_total = k_tiles_total_for(HIDDEN, BK)
-    # Size LDS for GMM1's actual M tile, not the arena tile. With G>1, _gemm1_body
-    # processes BM*G rows and needs BM*G*BN*4 accumulator bytes. Sizing for BM
-    # silently writes out of bounds.
-    _, _, _, lds_bytes = _bm_constants(GBM, BN, kh_tile, k_tiles_total)
-    assert lds_bytes % 16 == 0
-    NC_MBOX_DW = lds_bytes // 4  # Ready-queue job broadcast after all GEMM1 LDS.
-    lds_alloc_bytes = lds_bytes + 16
-    # remote_order: the job's GBM input rows in sorted order (_sort_group_rows).
-    SORT_DW = lds_alloc_bytes // 4
-    if remote_order:
-        lds_alloc_bytes += GBM * 4
+    NC_MBOX_DW, SORT_DW, lds_alloc_bytes = _stage1_lds(layout, remote_order)
     # h1_output_q at mtpr > 4096 passes the i32 byte range: GMM1 then puts each
     # m-block's row offset into the 64-bit base (sizes <= 4096 keep the old ISA).
     H1_ROW_BASE = layout.region("h1_output_q").nbytes // layout.parity_depth >= 1 << 31
     INPUT_ROW_BASE = (
         layout.region("grouped_input_q").nbytes // layout.parity_depth >= 1 << 31
-    )
-
-    # A resident non-fanout CTA seals while T0 returns rail credits. The
-    # existing sealer EOS acquire is unchanged; no credit or CQ owner moves.
-    SEALER_SPARE = max(
-        GPUS_PER_NODE * fanout_ctas_per_dest, ESSENTIAL_CTAS, COMPUTE_FIRST + 1
-    )
-    SEPARATE_SEALER = (
-        G == 3
-        and not split_local
-        and local_rank == CCO_TICKET
-        and worker_blocks - 1 > SEALER_SPARE
     )
 
     # Compile-time region helpers.  CCO offsets are relative to the physical
@@ -644,8 +523,6 @@ def _compile_stage1(
     # host) at one CTA per CU, so all role CTAs become resident; Stage2 already
     # uses block ids.
     assert worker_blocks == ENTRY_SLOTS
-    if ATOMIC and layout.num_qp < RAIL_QPS:
-        raise ValueError("atomic rail flags: QP post_qp's ready word is word post_qp")
     # PSK_TAG (pad_skip, G > 1, both paths): the sealer tags every
     # tile_src_of_dst entry j of an expert segment with min(max(real_tiles - j,
     # 0), G) in bits 28-30, so a unit's first entry carries its number of real
@@ -655,9 +532,8 @@ def _compile_stage1(
     # kernels (select_pad_skip).
     PSK_TAG = bool(pad_skip) and G > 1
     PAD_SKIP = PSK_TAG and not split_local
-    PSK_SHIFT = 28
     # PSK_BM32 (psk_bm32, unsplit): a group with one real tile runs the BM32
-    # body on that tile (GEMM1 and GEMM2) and _seal_pad_par pads only tiles a
+    # body on that tile (GEMM1 and GEMM2) and pad_expert_tails pads only tiles a
     # reader loads (one real tile: that tile; zero rows: none). The BM32 body
     # rebuilds its epilogue lane (gemm lane_remat): its hoisted lane offsets
     # were spilled next to the BM96 body and each reload's vmcnt(0) waited for
@@ -901,6 +777,15 @@ def _compile_stage1(
                 return _dct_thr(step) | fx.Int64(rows_val)
             return _dct_thr(step)
 
+        def _final_ready(rows):
+            if const_expr(DCT):
+                return _dct_val(DCT_FINAL, rows)
+            if const_expr(RM):
+                return (generation << fx.Int64(RM_SHIFT)) | fx.Int64(rows)
+            if const_expr(dispatch_rows):
+                return (generation << fx.Int64(10)) | fx.Int64(return_rows)
+            return generation
+
         def _rm_ready():
             # Ready-word threshold of this generation (final step when DCT; any n_x passes).
             if const_expr(DCT):
@@ -1025,6 +910,34 @@ def _compile_stage1(
             waiting. Save the request in remote_chunk_request[post_qp] for later reaping.
             First wait for this QP's generation g-2 credit on the same parity.
             """
+
+            def _put_chunk(remote_node, src_base, rm_total, dc0, dcn, step, aggregate):
+                # Split posts supply an exclusive upper bound. Regular posts
+                # supply a zero-based chunk index. Encode it after the PUT
+                # so the progress value need not stay live across the post.
+                _rail.put(
+                    dev_comm,
+                    post_qp,
+                    fx.Int32(remote_node),
+                    window_handle("remote_dispatch_rx"),
+                    peer_window_off("remote_dispatch_rx", remote_node)
+                    + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
+                    window_handle("dispatch_staging"),
+                    src_base + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
+                    fx.Int64(dcn * fx.Int32(REC_BYTES)),
+                    aggregate=aggregate,
+                )
+                _rail.put_value(
+                    dev_comm,
+                    post_qp,
+                    fx.Int32(remote_node),
+                    window_handle("remote_chunk_ready"),
+                    peer_window_off("remote_chunk_ready", remote_node)
+                    + fx.Int64(post_qp) * fx.Int64(8),
+                    _dct_val(step if DCT_U0 else step + fx.Int32(1), rm_total),
+                    aggregate=aggregate,
+                )
+
             for remote_index in range_constexpr(NODES - 1):
                 remote_node = SEND_ORDER[remote_index]
                 src_base = fx.Int64(off("dispatch_staging"))
@@ -1096,6 +1009,7 @@ def _compile_stage1(
                             else a_gen - fx.Int64(2)
                         ),
                     )
+
                 if const_expr(DCT and DCT_U0 and not ATOMIC):
                     # dispatch_split posts: DCT_UB chunk boundaries (see DCT_UB).
                     nch = (nr + fx.Int32(DCT - 1)) // fx.Int32(DCT)
@@ -1110,27 +1024,14 @@ def _compile_stage1(
                             dcn = nr - u_a * fx.Int32(DCT)
                             pcn = (u_b - u_a) * fx.Int32(DCT)
                             dcn = (dcn < pcn).select(dcn, pcn)
-                            _rail.put(
-                                dev_comm,
-                                post_qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_dispatch_rx"),
-                                peer_window_off("remote_dispatch_rx", remote_node)
-                                + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                window_handle("dispatch_staging"),
-                                src_base + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                fx.Int64(dcn * fx.Int32(REC_BYTES)),
-                                aggregate=(pc == len(_ub) - 1),
-                            )
-                            _rail.put_value(
-                                dev_comm,
-                                post_qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_chunk_ready"),
-                                peer_window_off("remote_chunk_ready", remote_node)
-                                + fx.Int64(post_qp) * fx.Int64(8),
-                                _dct_val(u_b, rm_total),
-                                aggregate=(pc == len(_ub) - 1),
+                            _put_chunk(
+                                remote_node,
+                                src_base,
+                                rm_total,
+                                dc0,
+                                dcn,
+                                u_b,
+                                pc == len(_ub) - 1,
                             )
                 elif const_expr(DCT):
                     # Chunk by chunk, each with its progress value right behind
@@ -1165,27 +1066,8 @@ def _compile_stage1(
                                 ),
                             )
                         else:
-                            _rail.put(
-                                dev_comm,
-                                post_qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_dispatch_rx"),
-                                peer_window_off("remote_dispatch_rx", remote_node)
-                                + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                window_handle("dispatch_staging"),
-                                src_base + fx.Int64(dc0 * fx.Int32(REC_BYTES)),
-                                fx.Int64(dcn * fx.Int32(REC_BYTES)),
-                                aggregate=True,
-                            )
-                            _rail.put_value(
-                                dev_comm,
-                                post_qp,
-                                fx.Int32(remote_node),
-                                window_handle("remote_chunk_ready"),
-                                peer_window_off("remote_chunk_ready", remote_node)
-                                + fx.Int64(post_qp) * fx.Int64(8),
-                                _dct_val(dc + fx.Int32(1), rm_total),
-                                aggregate=True,
+                            _put_chunk(
+                                remote_node, src_base, rm_total, dc0, dcn, dc, True
                             )
                     if const_expr(ATOMIC):
                         # Word post_qp's final add (zero bytes, behind the chunks).
@@ -1275,21 +1157,7 @@ def _compile_stage1(
                                 window_handle("remote_chunk_ready"),
                                 peer_window_off("remote_chunk_ready", remote_node)
                                 + fx.Int64(w) * fx.Int64(8),
-                                (
-                                    _dct_val(DCT_FINAL, rm_total)
-                                    if DCT
-                                    else (
-                                        (generation << fx.Int64(RM_SHIFT))
-                                        | fx.Int64(rm_total)
-                                        if RM
-                                        else (
-                                            (generation << fx.Int64(10))
-                                            | fx.Int64(return_rows)
-                                            if dispatch_rows
-                                            else generation
-                                        )
-                                    )
-                                ),
+                                _final_ready(rm_total),
                                 aggregate=True,
                             )
                 request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
@@ -1848,112 +1716,6 @@ def _compile_stage1(
                             _rq_push(None, pd_pg)
                 ktrace.range_pop()
 
-        def _alloc_tiles_for(count):
-            """Return an expert's allocated tile count, rounded up to a multiple of G."""
-            n = (count + fx.Int32(BM - 1)) // fx.Int32(BM)
-            if const_expr(G > 1):
-                n = ((n + fx.Int32(G - 1)) // fx.Int32(G)) * fx.Int32(G)
-            if const_expr(static_g0):
-                n = (n < fx.Int32(G)).select(fx.Int32(G), n)
-            return n
-
-        def _claim_tile_group(dest, map_index, local_expert, map_ready):
-            """Claim G adjacent physical tiles, publish G map slots, and return the base.
-
-            tile_alloc always increments by G, so bases are G-aligned. GMM1 can therefore
-            treat [base,base+G) as one BM*G-row m_block. Later logical tiles in the group
-            wait for map_ready in the else branch, as non-first rows did previously.
-            """
-            base = fx.Int32(
-                comm.atomic_add_system(_peer_addr(dest, "tile_alloc"), fx.Int32(G))
-            )
-            if base >= fx.Int32(max_route_tiles - G + 1):
-                comm.atomic_add_system(error_addr, fx.Int32(1))
-                # llvm.intr_trap's noreturn CFG changes normal-path VGPR/scratch
-                # allocation on gfx950. The shared s_trap 2 helper preserves
-                # those resources while aborting before any map or payload store.
-                _device_trap()
-            map_res = buffer_ops.create_buffer_resource_from_addr(
-                _peer_addr(dest, "expert_tile_map")
-            )
-            expert_res = buffer_ops.create_buffer_resource_from_addr(
-                _peer_addr(dest, "tile_expert")
-            )
-            for j in range_constexpr(G):
-                phys = base + fx.Int32(j)
-                buffer_ops.buffer_store(
-                    phys, map_res, map_index + fx.Int32(j), cache_modifier=_WT_META
-                )
-                buffer_ops.buffer_store(
-                    local_expert, expert_res, phys, cache_modifier=_WT_META
-                )
-            if const_expr(G > 1):
-                # local_expert is relative to the local/remote segment; GMM1 uses it for weights.
-                buffer_ops.buffer_store(
-                    local_expert,
-                    buffer_ops.create_buffer_resource_from_addr(
-                        _peer_addr(dest, "tile_expert_group")
-                    ),
-                    base // fx.Int32(G),
-                    cache_modifier=_WT_META,
-                )
-            # These stores are write-through; completion makes them peer-visible without an L2 writeback.
-            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-            for j in range_constexpr(G):
-                # claim_relaxed: one fence already publishes map/tile_expert; G release stores
-                # would each trigger a full L2 writeback.
-                comm.store_i64_global_system_relaxed(
-                    map_ready + fx.Int64(j * 8), generation
-                )
-            return base
-
-        # route_gbatch follows MegaMoEv2 emit_dispatch_group. Each CTA batches
-        # _GB_NB=THREADS/TOPK tokens, one (token, slot) per thread. LDS atomics assign
-        # batch-local positions; one system atomic per (dest, expert) reserves a
-        # contiguous row segment. Its owner claims any group head in that segment.
-        # Per-record routing spent most of its time at s_barrier waiting for a
-        # serial chain: 16 mask loads, the A1 atomic, and A2 map_ready.
-        # There are four barriers per batch; no final barrier is needed. Next-batch
-        # P0/P1 writes only CNT/HIT, whose P2/P3 readers precede this batch's P3 barrier.
-        # P4 reads ROW, which next-batch P3 overwrites only after three barriers.
-        # Limit batch tokens by THREADS//TOPK and GROUP_ROWS, so an expert crosses at
-        # most one group head. Round to a multiple of WAVES for even P3 record assignment.
-        # When TOPK does not divide THREADS, the last THREADS-_GB_LANES threads skip P1.
-        _GB_LANES = _GB_NB * TOPK
-        # Dword distance from IDs to weights within a record (after record alignment).
-        _GB_WDW_REC = (REC_W - REC_I) // 4
-        # Arrival tickets have already been read into registers. Reuse one
-        # dword of the reserved 16-dword prefix for the batch acceptance vote.
-        _GB_ACCEPT = 4
-        _GB_CNT = 16
-        _GB_BASE = _GB_CNT + LOCAL_EXPERTS
-        _GB_HIT = _GB_BASE + LOCAL_EXPERTS
-        _GB_PH = _GB_HIT + _GB_NB
-        # meta_opt caches (group ID, physical base) for groups this CTA claimed in P2.
-        # Parsing can then avoid remote map lookups.
-        _GB_OWN = _GB_PH + 2 * LOCAL_EXPERTS
-        _GB_OWNB = _GB_OWN + LOCAL_EXPERTS
-        _GB_UNITS = payload_dwords // 4
-        _GB_IT = (_GB_UNITS + 63) // 64
-        # Records a wave copies per batch, and how many it loads before its first
-        # store (4 * _GB_IT payload VGPRs each): fanout_payload_rows, else 3.
-        _GB_RW = _GB_NB // WAVES
-        _GB_AHEAD = min(fanout_payload_rows or 3, _GB_RW)
-        # The chunked fan2 copy (two nodes) runs one batch per landed
-        # chunk with the batch-loop state live; unbounded, its payload loads
-        # push that state to scratch. It loads at most 2 records ahead.
-        _DCT_AHEAD = min(_GB_AHEAD, 2)
-        assert _GB_NB >= WAVES and _GB_NB % WAVES == 0 and _GB_LANES <= THREADS
-        assert (
-            LOCAL_EXPERTS + _GB_NB <= THREADS
-        ), "P0 clears HIT with threads [LE, LE+_GB_NB)"
-        assert _GB_NB <= GROUP_ROWS, "token batch fits group-sized payload staging"
-        assert payload_dwords % 4 == 0
-        assert (
-            layout.region("grouped_input_scale").nbytes // layout.parity_depth
-            == int(layout.input_capacity) * scale_bytes
-        ), "input scales must fit the grouped_input_scale region"
-
         def _gb_ptr(idx):
             return fx.add_offset(fx.recast_iter(fx.Int32, lds_raw), idx * fx.Int32(4))
 
@@ -1976,6 +1738,82 @@ def _compile_stage1(
             """
             return comm.load_i32_published(_peer_addr(dest, "expert_tile_map"), index)
 
+        def _copy_route_payload(
+            rs, tok0, tstride, end_row, dummy_row, src_base, dest, rd_kw, ahead
+        ):
+            """Issue payload stores before map waits. The caller publishes arrivals."""
+            payload_dwords = wire.payload_bytes // 4
+            scale_bytes = wire.scale_bytes
+            scale_dwords = scale_bytes // 4
+            _WT_PAY = 19  # sc0 | sc1 | nt
+
+            def _load_rec(rr):
+                prec = wave + fx.Int32(rr * WAVES)
+                ptok = tok0 + prec * tstride
+                ptok_c = (ptok < end_row).select(ptok, dummy_row)
+                q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
+                vals = []
+                for it in range_constexpr(batch.loads_per_row):
+                    d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
+                    dc = (d < fx.Int32(payload_dwords)).select(d, fx.Int32(0))
+                    vals.append(
+                        buffer_ops.buffer_load(
+                            rs, q0 + dc, vec_width=4, dtype=T.i32, **rd_kw
+                        )
+                    )
+                sv = buffer_ops.buffer_load(
+                    rs,
+                    ptok_c * fx.Int32(REC_BYTES // 4)
+                    + fx.Int32(REC_S // 4)
+                    + (lane < fx.Int32(scale_dwords)).select(lane, fx.Int32(0)),
+                    vec_width=1,
+                    dtype=T.i32,
+                    **rd_kw,
+                )
+                return (prec, ptok, vals, sv)
+
+            def _store_rec(rec):
+                prec, ptok, vals, sv = rec
+                if _gb_ld(fx.Int32(batch.hits) + prec) != fx.Int32(0):
+                    input_row = src_base + ptok
+                    if const_expr(COMPACT_INPUT):
+                        input_row = _gb_ld(fx.Int32(batch.hits) + prec) - fx.Int32(1)
+                    dst_payload = buffer_ops.create_buffer_resource_from_addr(
+                        _peer_addr(dest, "grouped_input_q")
+                        + fx.Int64(input_row) * fx.Int64(wire.payload_bytes),
+                        num_records_bytes=wire.payload_bytes,
+                    )
+                    for it in range_constexpr(batch.loads_per_row):
+                        d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
+                        if d < fx.Int32(payload_dwords):
+                            buffer_ops.buffer_store(
+                                vals[it], dst_payload, d, cache_modifier=_WT_PAY
+                            )
+                    if lane < fx.Int32(scale_dwords):
+                        buffer_ops.buffer_store(
+                            sv,
+                            buffer_ops.create_buffer_resource_from_addr(
+                                _peer_addr(dest, "grouped_input_scale")
+                                + fx.Int64(input_row) * fx.Int64(scale_bytes)
+                            ),
+                            lane,
+                            cache_modifier=_WT_PAY,
+                        )
+
+            # Overlap stores with remote map waits. Each record needs about
+            # 4 * loads_per_row + 1 VGPRs. Loading all rows before the first
+            # store spilled the payload on tall tiles. Keep the bounded FIFO.
+            _inflight = []
+            for rr in range_constexpr(batch.rows_per_wave):
+                _inflight.append(_load_rec(rr))
+                if const_expr(len(_inflight) >= ahead):
+                    _store_rec(_inflight.pop(0))
+            for rec in _inflight:
+                _store_rec(rec)
+
+        # One thread per (token, slot). P2 reserves each expert's rows with
+        # one system atomic. Four barriers suffice: the next batch only
+        # clears counts and hits after this batch's P3 readers finish.
         def _route_gbatch(
             rs,
             tok0,
@@ -1987,7 +1825,7 @@ def _compile_stage1(
             resv_last=None,
             resv_n=None,
             rd_cm=None,
-            ahead=_GB_AHEAD,
+            ahead=batch.ahead,
             segment_end=None,
             row_end=None,
         ):
@@ -2005,11 +1843,11 @@ def _compile_stage1(
             _EO = LOCAL_EXPERTS if (split_local and remote) else 0
             # P0: clear batch counts and token hit flags.
             if tx < fx.Int32(LOCAL_EXPERTS):
-                _gb_st(fx.Int32(_GB_CNT) + tx, fx.Int32(0))
+                _gb_st(fx.Int32(batch.counts) + tx, fx.Int32(0))
             if (tx >= fx.Int32(LOCAL_EXPERTS)) & (
                 tx < fx.Int32(LOCAL_EXPERTS + _GB_NB)
             ):
-                _gb_st(fx.Int32(_GB_HIT - LOCAL_EXPERTS) + tx, fx.Int32(0))
+                _gb_st(fx.Int32(batch.hits - LOCAL_EXPERTS) + tx, fx.Int32(0))
             gpu.barrier()
             # P1: one (token, slot) per thread; assign a batch-local position for hits on dest.
             r = tx // fx.Int32(TOPK)
@@ -2022,12 +1860,12 @@ def _compile_stage1(
             )
             dummy_row = fx.Int32(0) if segment_end is None else tok0
             live = tok < end_row
-            if const_expr(_GB_LANES < THREADS):
+            if const_expr(batch.lanes < THREADS):
                 # Extra threads with r == _GB_NB point into the next batch and must be invalidated.
-                live = live & (tx < fx.Int32(_GB_LANES))
+                live = live & (tx < fx.Int32(batch.lanes))
             rec_dw = live.select(tok, dummy_row) * fx.Int32(REC_BYTES // 4)
             # ID dword base: REC_I within the record.
-            # Weights follow by _GB_WDW_REC dwords; record IDs are padded to 16B.
+            # Weights follow by weight_delta dwords; record IDs are padded to 16B.
             id0 = rec_dw + fx.Int32(REC_I // 4)
             expert = buffer_ops.buffer_load(
                 rs, id0 + slot, vec_width=1, dtype=T.i32, **rd_kw
@@ -2044,11 +1882,11 @@ def _compile_stage1(
             if hit:
                 intra = fx.Int32(
                     _atomic_add_wg(
-                        fx.Int64(fx.ptrtoint(_gb_ptr(fx.Int32(_GB_CNT) + le))),
+                        fx.Int64(fx.ptrtoint(_gb_ptr(fx.Int32(batch.counts) + le))),
                         fx.Int32(1),
                     )
                 )
-                _gb_st(fx.Int32(_GB_HIT) + r, fx.Int32(1))
+                _gb_st(fx.Int32(batch.hits) + r, fx.Int32(1))
             if const_expr(emit_masks):  # noqa: SIM102
                 # Retain the original producer loop's Stage2 local-plane mask, once per token
                 # with identical semantics. dest0 shards collectively cover all tokens.
@@ -2085,7 +1923,7 @@ def _compile_stage1(
                 if tx == fx.Int32(0):
                     batch_routes = fx.Int32(0)
                     for ex in range_constexpr(LOCAL_EXPERTS):
-                        batch_routes += _gb_ld(fx.Int32(_GB_CNT + ex))
+                        batch_routes += _gb_ld(fx.Int32(batch.counts + ex))
                     prev_routes = fx.Int32(
                         comm.atomic_add_system(
                             _peer_addr(dest, "recv_route_count"), batch_routes
@@ -2095,7 +1933,7 @@ def _compile_stage1(
                         layout.route_capacity
                     )
                     _gb_st(
-                        fx.Int32(_GB_ACCEPT),
+                        fx.Int32(batch.accept),
                         accepted.select(fx.Int32(1), fx.Int32(0)),
                     )
                     if prev_routes + batch_routes > fx.Int32(layout.route_capacity):
@@ -2107,21 +1945,21 @@ def _compile_stage1(
                             _peer_addr(dest, "recv_overflow"), fx.Int32(1)
                         )
                 gpu.barrier()
-                accepted = _gb_ld(fx.Int32(_GB_ACCEPT)) != fx.Int32(0)
+                accepted = _gb_ld(fx.Int32(batch.accept)) != fx.Int32(0)
                 hit = hit & accepted
                 # Each count is consumed by the same thread in P2. Each HIT
                 # word is consumed by the same thread for compact allocation;
                 # P2's existing barrier publishes both clears before P3.
                 if tx < fx.Int32(LOCAL_EXPERTS):
-                    count = _gb_ld(fx.Int32(_GB_CNT) + tx)
+                    count = _gb_ld(fx.Int32(batch.counts) + tx)
                     _gb_st(
-                        fx.Int32(_GB_CNT) + tx,
+                        fx.Int32(batch.counts) + tx,
                         accepted.select(count, fx.Int32(0)),
                     )
                 if tx < fx.Int32(_GB_NB):
-                    token_hit = _gb_ld(fx.Int32(_GB_HIT) + tx)
+                    token_hit = _gb_ld(fx.Int32(batch.hits) + tx)
                     _gb_st(
-                        fx.Int32(_GB_HIT) + tx,
+                        fx.Int32(batch.hits) + tx,
                         accepted.select(token_hit, fx.Int32(0)),
                     )
             if const_expr(COMPACT_INPUT):
@@ -2131,7 +1969,7 @@ def _compile_stage1(
                 # Keep the LDS load inside its thread bound; a DSL conjunction
                 # may evaluate both operands before applying the predicate.
                 if tx < fx.Int32(_GB_NB):  # noqa: SIM102
-                    if _gb_ld(fx.Int32(_GB_HIT) + tx) != fx.Int32(0):
+                    if _gb_ld(fx.Int32(batch.hits) + tx) != fx.Int32(0):
                         input_slot = fx.Int32(
                             comm.atomic_add_system(
                                 _peer_addr(dest, "grouped_input_alloc"), fx.Int32(1)
@@ -2140,12 +1978,12 @@ def _compile_stage1(
                         if input_slot >= fx.Int32(layout.input_capacity):
                             comm.atomic_add_system(error_addr, fx.Int32(1))
                             _llvm_d.intr_trap()
-                        _gb_st(fx.Int32(_GB_HIT) + tx, input_slot + fx.Int32(1))
+                        _gb_st(fx.Int32(batch.hits) + tx, input_slot + fx.Int32(1))
                 gpu.barrier()
             # P2: reserve one segment per expert with a system atomic. This thread claims
             # any group heads in its segment without waiting.
             if tx < fx.Int32(LOCAL_EXPERTS):
-                n = _gb_ld(fx.Int32(_GB_CNT) + tx)
+                n = _gb_ld(fx.Int32(batch.counts) + tx)
                 if n > fx.Int32(0):
                     seg = fx.Int32(
                         comm.atomic_add_system(
@@ -2154,8 +1992,8 @@ def _compile_stage1(
                             n,
                         )
                     )
-                    _gb_st(fx.Int32(_GB_BASE) + tx, seg)
-                    _gb_st(fx.Int32(_GB_OWN) + tx, fx.Int32(-1))
+                    _gb_st(fx.Int32(batch.bases) + tx, seg)
+                    _gb_st(fx.Int32(batch.owned_group) + tx, fx.Int32(-1))
                     head = (
                         (seg + fx.Int32(GROUP_ROWS - 1)) // fx.Int32(GROUP_ROWS)
                     ) * fx.Int32(GROUP_ROWS)
@@ -2165,15 +2003,23 @@ def _compile_stage1(
                         m0 = (tx + fx.Int32(_EO)) * fx.Int32(
                             max_tiles_per_expert
                         ) + head // fx.Int32(BM)
-                        own_base = _claim_tile_group(
+                        own_base = claim_tile_group(
                             dest,
                             m0,
                             tx,
                             _peer_addr(dest, "expert_tile_map_ready")
                             + fx.Int64(m0) * 8,
+                            _peer_addr,
+                            generation,
+                            error_addr,
+                            G,
+                            max_route_tiles,
                         )
-                        _gb_st(fx.Int32(_GB_OWN) + tx, head // fx.Int32(GROUP_ROWS))
-                        _gb_st(fx.Int32(_GB_OWNB) + tx, own_base)
+                        _gb_st(
+                            fx.Int32(batch.owned_group) + tx,
+                            head // fx.Int32(GROUP_ROWS),
+                        )
+                        _gb_st(fx.Int32(batch.owned_base) + tx, own_base)
                         head += fx.Int32(GROUP_ROWS)
             gpu.barrier()
             if const_expr(tile_ready and resv_last is not None):  # noqa: SIM102
@@ -2182,74 +2028,9 @@ def _compile_stage1(
                     _tr_resv_signal(dest, resv_n)
             # P3: hit threads wait for map_ready and write metadata; each wave copies its records.
 
-            def _load_rec(rr):
-                prec = wave + fx.Int32(rr * WAVES)
-                ptok = tok0 + prec * tstride
-                ptok_c = (ptok < end_row).select(ptok, dummy_row)
-                q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
-                vals = []
-                for it in range_constexpr(_GB_IT):
-                    d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
-                    dc = (d < fx.Int32(payload_dwords)).select(d, fx.Int32(0))
-                    vals.append(
-                        buffer_ops.buffer_load(
-                            rs, q0 + dc, vec_width=4, dtype=T.i32, **rd_kw
-                        )
-                    )
-                sv = buffer_ops.buffer_load(
-                    rs,
-                    ptok_c * fx.Int32(REC_BYTES // 4)
-                    + fx.Int32(REC_S // 4)
-                    + (lane < fx.Int32(scale_dwords)).select(lane, fx.Int32(0)),
-                    vec_width=1,
-                    dtype=T.i32,
-                    **rd_kw,
-                )
-                return (prec, ptok, vals, sv)
-
-            def _store_rec(rec):
-                prec, ptok, vals, sv = rec
-                if _gb_ld(fx.Int32(_GB_HIT) + prec) != fx.Int32(0):
-                    input_row = src_base + ptok
-                    if const_expr(COMPACT_INPUT):
-                        input_row = _gb_ld(fx.Int32(_GB_HIT) + prec) - fx.Int32(1)
-                    dst_payload = buffer_ops.create_buffer_resource_from_addr(
-                        _peer_addr(dest, "grouped_input_q")
-                        + fx.Int64(input_row) * fx.Int64(wire.payload_bytes),
-                        num_records_bytes=wire.payload_bytes,
-                    )
-                    for it in range_constexpr(_GB_IT):
-                        d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
-                        if d < fx.Int32(payload_dwords):
-                            buffer_ops.buffer_store(
-                                vals[it], dst_payload, d, cache_modifier=_WT_PAY
-                            )
-                    if lane < fx.Int32(scale_dwords):
-                        buffer_ops.buffer_store(
-                            sv,
-                            buffer_ops.create_buffer_resource_from_addr(
-                                _peer_addr(dest, "grouped_input_scale")
-                                + fx.Int64(input_row) * fx.Int64(scale_bytes)
-                            ),
-                            lane,
-                            cache_modifier=_WT_PAY,
-                        )
-
-            # The payload rows land at grouped_input_q[input_row], which P1
-            # fixed: send them before the group-base resolution below so they
-            # overlap its remote map spins (MegaMoEV2 sends its dedup row
-            # before the counter atomics). Arrivals still follow vmcnt(0) +
-            # barrier. Copy as a pipeline with `ahead` records loaded before
-            # the first store: a record is ~(_GB_IT*4+1) VGPRs, and holding all
-            # _GB_RW of them (16 at tile_group 4: ~460 VGPRs) spilled every
-            # payload dword.
-            _inflight = []
-            for rr in range_constexpr(_GB_RW):
-                _inflight.append(_load_rec(rr))
-                if const_expr(len(_inflight) >= ahead):
-                    _store_rec(_inflight.pop(0))
-            for rec in _inflight:
-                _store_rec(rec)
+            _copy_route_payload(
+                rs, tok0, tstride, end_row, dummy_row, src_base, dest, rd_kw, ahead
+            )
             # Resolve physical bases for at most two groups covered by [seg,seg+n).
             # P2 already claimed group heads, so this phase only waits, avoiding per-row
             # remote map reads. Two threads per expert resolve the first/last groups;
@@ -2259,9 +2040,9 @@ def _compile_stage1(
             if tx < fx.Int32(2 * LOCAL_EXPERTS):
                 mo_e = tx % fx.Int32(LOCAL_EXPERTS)
                 mo_j = tx // fx.Int32(LOCAL_EXPERTS)
-                n = _gb_ld(fx.Int32(_GB_CNT) + mo_e)
+                n = _gb_ld(fx.Int32(batch.counts) + mo_e)
                 if n > fx.Int32(0):
-                    seg = _gb_ld(fx.Int32(_GB_BASE) + mo_e)
+                    seg = _gb_ld(fx.Int32(batch.bases) + mo_e)
                     g_first = seg // fx.Int32(GROUP_ROWS)
                     g_last = (seg + n - fx.Int32(1)) // fx.Int32(GROUP_ROWS)
                     gidx = (mo_j == fx.Int32(0)).select(g_first, g_last)
@@ -2271,8 +2052,8 @@ def _compile_stage1(
                         sg_hit = gidx == fx.Int32(-1)
                         if const_expr(static_g0):
                             sg_hit = gidx == fx.Int32(0)
-                        if _gb_ld(fx.Int32(_GB_OWN) + mo_e) == gidx:
-                            ph = _gb_ld(fx.Int32(_GB_OWNB) + mo_e)
+                        if _gb_ld(fx.Int32(batch.owned_group) + mo_e) == gidx:
+                            ph = _gb_ld(fx.Int32(batch.owned_base) + mo_e)
                         elif sg_hit:
                             ph = (mo_e + fx.Int32(_EO)) * fx.Int32(G)
                         else:
@@ -2288,22 +2069,24 @@ def _compile_stage1(
                             ktrace.range_pop()
                             ph = _peer_map_load(dest, m)
                         _gb_st(
-                            mo_j * fx.Int32(LOCAL_EXPERTS) + fx.Int32(_GB_PH) + mo_e,
+                            mo_j * fx.Int32(LOCAL_EXPERTS)
+                            + fx.Int32(batch.physical)
+                            + mo_e,
                             ph,
                         )
             gpu.barrier()
             grow = fx.Int32(-1)
             if hit:
-                row_slot = _gb_ld(fx.Int32(_GB_BASE) + le) + intra
+                row_slot = _gb_ld(fx.Int32(batch.bases) + le) + intra
                 g_row = row_slot // fx.Int32(GROUP_ROWS)
-                g_0 = _gb_ld(fx.Int32(_GB_BASE) + le) // fx.Int32(GROUP_ROWS)
+                g_0 = _gb_ld(fx.Int32(batch.bases) + le) // fx.Int32(GROUP_ROWS)
                 pbase = (g_row == g_0).select(
-                    _gb_ld(fx.Int32(_GB_PH) + le),
-                    _gb_ld(fx.Int32(_GB_PH + LOCAL_EXPERTS) + le),
+                    _gb_ld(fx.Int32(batch.physical) + le),
+                    _gb_ld(fx.Int32(batch.physical + LOCAL_EXPERTS) + le),
                 )
                 g_end = (
-                    _gb_ld(fx.Int32(_GB_BASE) + le)
-                    + _gb_ld(fx.Int32(_GB_CNT) + le)
+                    _gb_ld(fx.Int32(batch.bases) + le)
+                    + _gb_ld(fx.Int32(batch.counts) + le)
                     - fx.Int32(1)
                 ) // fx.Int32(GROUP_ROWS)
                 # Middle groups (strictly between first and last) exist only when one
@@ -2323,7 +2106,7 @@ def _compile_stage1(
                 ) + row_slot % fx.Int32(BM)
                 weight = buffer_ops.buffer_load(
                     rs,
-                    id0 + fx.Int32(_GB_WDW_REC) + slot,
+                    id0 + fx.Int32(weight_delta) + slot,
                     vec_width=1,
                     dtype=T.f32,
                     **rd_kw,
@@ -2331,14 +2114,14 @@ def _compile_stage1(
                 src = src_base + tsrc
                 input_row = src_base + tok
                 if const_expr(COMPACT_INPUT):
-                    input_row = _gb_ld(fx.Int32(_GB_HIT) + r) - fx.Int32(1)
+                    input_row = _gb_ld(fx.Int32(batch.hits) + r) - fx.Int32(1)
                 buffer_ops.buffer_store(
                     input_row,
                     buffer_ops.create_buffer_resource_from_addr(
                         _peer_addr(dest, "tile_row_input")
                     ),
                     grow,
-                    cache_modifier=_WT_META,
+                    cache_modifier=WT_META,
                 )
                 buffer_ops.buffer_store(
                     src | (slot << fx.Int32(24)),
@@ -2346,7 +2129,7 @@ def _compile_stage1(
                         _peer_addr(dest, "tile_row_source")
                     ),
                     grow,
-                    cache_modifier=_WT_META,
+                    cache_modifier=WT_META,
                 )
                 buffer_ops.buffer_store(
                     weight,
@@ -2354,19 +2137,19 @@ def _compile_stage1(
                         _peer_addr(dest, "tile_row_weight")
                     ),
                     grow,
-                    cache_modifier=_WT_META,
+                    cache_modifier=WT_META,
                 )
             gpu.barrier()
             # Report group arrivals after all waves' remote metadata/payload stores complete.
-            # [seg,seg+n) spans at most two groups for unique top-k IDs (_GB_PH holds
+            # [seg,seg+n) spans at most two groups for unique top-k IDs (batch.physical holds
             # first/last); repeated IDs add middle groups, read from the map below.
             # The atomic that reaches GROUP_ROWS is responsible for enqueueing the group.
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
             if tx < fx.Int32(LOCAL_EXPERTS):
-                tr_n = _gb_ld(fx.Int32(_GB_CNT) + tx)
+                tr_n = _gb_ld(fx.Int32(batch.counts) + tx)
                 if tr_n > fx.Int32(0):
-                    tr_seg = _gb_ld(fx.Int32(_GB_BASE) + tx)
+                    tr_seg = _gb_ld(fx.Int32(batch.bases) + tx)
                     tr_g0 = tr_seg // fx.Int32(GROUP_ROWS)
                     tr_g1 = (tr_seg + tr_n - fx.Int32(1)) // fx.Int32(GROUP_ROWS)
                     tr_group = tr_g0
@@ -2377,8 +2160,8 @@ def _compile_stage1(
                             tr_amount, tr_remaining
                         )
                         tr_ph = (tr_group == tr_g0).select(
-                            _gb_ld(fx.Int32(_GB_PH) + tx),
-                            _gb_ld(fx.Int32(_GB_PH + LOCAL_EXPERTS) + tx),
+                            _gb_ld(fx.Int32(batch.physical) + tx),
+                            _gb_ld(fx.Int32(batch.physical + LOCAL_EXPERTS) + tx),
                         )
                         if (tr_group > tr_g0) & (tr_group < tr_g1):
                             # Middle group: claimed in P2 by this same thread (see P3).
@@ -2402,79 +2185,6 @@ def _compile_stage1(
                         tr_remaining -= tr_amount
                         tr_amount = fx.Int32(GROUP_ROWS)
                         tr_group += fx.Int32(1)
-
-        # early_local_gmm seals padding and group maps over expert*SPL threads instead
-        # of serially per expert. Serial padding and map publication were both on
-        # local GMM1's critical path.
-        SPL = max(1, min(8, THREADS // max(1, LOCAL_EXPERTS)))
-
-        def _seal_pad_par(EO):
-            """Parallel _seal_pad for the non-split path (lite_sync, static_g0).
-            Thread (e,l) handles rows l,l+SPL,... of each padded tile for expert e.
-            The sealer has acquired all comm_eos values, so maps are published and
-            per-tile map_ready polling is unnecessary.
-            """
-            expert_count = buffer_ops.create_buffer_resource_from_addr(
-                local_addr("expert_count")
-            )
-            if tx < fx.Int32(LOCAL_EXPERTS * SPL):
-                pe = tx // fx.Int32(SPL)
-                pl = tx - pe * fx.Int32(SPL)
-                count = buffer_ops.buffer_load(
-                    expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
-                )
-                alloc_tiles = _alloc_tiles_for(count)
-                first_pad_tile = count // fx.Int32(BM)
-                pad_end = alloc_tiles
-                if const_expr(PSK_BM32):
-                    # PAD_SKIP readers: a group with one real tile
-                    # runs BM32 on it (GEMM1 tag G-1, GEMM2 nv 1) and skips the
-                    # rest; a zero-row expert's static group is skipped whole.
-                    pd_real = (count + fx.Int32(BM - 1)) // fx.Int32(BM)
-                    pd_one = (pd_real - fx.Int32(1)) % fx.Int32(G) == fx.Int32(0)
-                    pad_end = (count == fx.Int32(0)).select(
-                        fx.Int32(0), pd_one.select(pd_real, alloc_tiles)
-                    )
-                elif const_expr(PAD_SKIP):
-                    # A zero-row expert's static group is skipped whole.
-                    pad_end = (count == fx.Int32(0)).select(fx.Int32(0), alloc_tiles)
-                tile_map_res = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("expert_tile_map")
-                )
-                sources = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_source")
-                )
-                inputs = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_input")
-                )
-                weights = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_weight")
-                )
-                map_row0 = (pe + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert)
-                for pad_tile in range(first_pad_tile, pad_end, fx.Int32(1)):
-                    map_index = map_row0 + pad_tile
-                    physical = buffer_ops.buffer_load(
-                        tile_map_res, map_index, vec_width=1, dtype=T.i32
-                    )
-                    head_physical = buffer_ops.buffer_load(
-                        tile_map_res, map_row0, vec_width=1, dtype=T.i32
-                    )
-                    fallback_input = buffer_ops.buffer_load(
-                        inputs, head_physical * fx.Int32(BM), vec_width=1, dtype=T.i32
-                    )
-                    # static_g0: a zero-row expert has no first row. Point padding at source row 0;
-                    # its source is invalid, so the computed result is never consumed.
-                    fallback_input = (count > fx.Int32(0)).select(
-                        fallback_input, fx.Int32(0)
-                    )
-                    row_start = (pad_tile == first_pad_tile).select(
-                        count % fx.Int32(BM), fx.Int32(0)
-                    )
-                    for row in range(row_start + pl, fx.Int32(BM), fx.Int32(SPL)):
-                        dst = physical * fx.Int32(BM) + row
-                        buffer_ops.buffer_store(fallback_input, inputs, dst)
-                        buffer_ops.buffer_store(fx.Int32(INVALID_SOURCE), sources, dst)
-                        buffer_ops.buffer_store(fx.Float32(0.0), weights, dst)
 
         def _fold_small_source_tails():
             """After both fan-outs seal, copy row descriptors, not input records.
@@ -2527,230 +2237,23 @@ def _compile_stage1(
                                 )
                                 value = comm.load_i32_published(rows_addr, src + lane)
                                 buffer_ops.buffer_store(
-                                    value, rows, dst + lane, cache_modifier=_WT_META
+                                    value, rows, dst + lane, cache_modifier=WT_META
                                 )
                         if lane == fx.Int32(0):
                             buffer_ops.buffer_store(
-                                fx.Int32(0), counts, expert, cache_modifier=_WT_META
+                                fx.Int32(0), counts, expert, cache_modifier=WT_META
                             )
                             buffer_ops.buffer_store(
                                 local + remote,
                                 counts,
                                 remote_expert,
-                                cache_modifier=_WT_META,
+                                cache_modifier=WT_META,
                             )
                         folded = folded + fx.Int32(1)
             if lane == fx.Int32(0):
                 _gb_st(wave, folded)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             _cta_acquire()
-
-        def _seal_pad(EO):
-            """Pad tail/empty tiles for expert_count[EO:EO+LE], EO=0 local/all or EO=LE remote."""
-            expert_count = buffer_ops.create_buffer_resource_from_addr(
-                local_addr("expert_count")
-            )
-            if tx < fx.Int32(LOCAL_EXPERTS):
-                count = buffer_ops.buffer_load(
-                    expert_count, tx + fx.Int32(EO), vec_width=1, dtype=T.i32
-                )
-                # With G>1, allocated tiles round up to a multiple of G. Pad both the last
-                # real tile's tail rows and any extra empty tiles in the group.
-                alloc_tiles = _alloc_tiles_for(count)
-                first_pad_tile = count // fx.Int32(BM)
-                tile_map_res = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("expert_tile_map")
-                )
-                sources = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_source")
-                )
-                inputs = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_input")
-                )
-                weights = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("tile_row_weight")
-                )
-                for pad_tile in range(first_pad_tile, alloc_tiles, fx.Int32(1)):
-                    map_index = (tx + fx.Int32(EO)) * fx.Int32(
-                        max_tiles_per_expert
-                    ) + pad_tile
-                    ktrace.range_push("wait:s1 seal map ready", map_index)
-                    _spin(
-                        local_addr("expert_tile_map_ready")
-                        + fx.Int64(map_index) * fx.Int64(8),
-                        generation,
-                    )
-                    ktrace.range_pop()
-                    physical = buffer_ops.buffer_load(
-                        tile_map_res, map_index, vec_width=1, dtype=T.i32
-                    )
-                    # Use row 0 of this expert's first tile as fallback. Extra empty tiles never
-                    # received their own row 0. Here count>0; otherwise alloc_tiles is zero and
-                    # the loop is empty. Logical tile 0 therefore exists and is populated.
-                    head_physical = buffer_ops.buffer_load(
-                        tile_map_res,
-                        (tx + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert),
-                        vec_width=1,
-                        dtype=T.i32,
-                    )
-                    fallback_input = buffer_ops.buffer_load(
-                        inputs,
-                        head_physical * fx.Int32(BM),
-                        vec_width=1,
-                        dtype=T.i32,
-                    )
-                    row_start = (pad_tile == first_pad_tile).select(
-                        count % fx.Int32(BM), fx.Int32(0)
-                    )
-                    for row in range(row_start, fx.Int32(BM), fx.Int32(1)):
-                        dst = physical * fx.Int32(BM) + row
-                        buffer_ops.buffer_store(fallback_input, inputs, dst)
-                        buffer_ops.buffer_store(fx.Int32(INVALID_SOURCE), sources, dst)
-                        buffer_ops.buffer_store(fx.Float32(0.0), weights, dst)
-
-        def _seal_perm(segs, check_tiles, par=False):
-            """Build the expert-major permutation.
-            segs concatenates map segments per expert: 0 is local/all, LE is remote.
-            With split_local, segs=(0,LE) keeps each expert contiguous, with local
-            groups before remote groups.
-            With par, thread (e,l) handles tiles/groups l,l+SPL,... for expert e and
-            recomputes prefix sums, shortening serial load/store chains by a factor of SPL.
-            """
-            PS = SPL if par else 1
-            pe = tx // fx.Int32(PS)
-            pl = tx - pe * fx.Int32(PS)
-            counts_res = buffer_ops.create_buffer_resource_from_addr(
-                local_addr("expert_count")
-            )
-            sorted_e_res = buffer_ops.create_buffer_resource_from_addr(
-                local_addr("tile_expert_sorted")
-            )
-            inv_res = buffer_ops.create_buffer_resource_from_addr(
-                local_addr("tile_src_of_dst")
-            )
-            if tx < fx.Int32(LOCAL_EXPERTS * PS):
-                my_base = fx.Int32(0)
-                all_tiles = fx.Int32(0)
-                # range_constexpr, not a runtime loop: the accumulator is
-                # loop-carried and this package only ever carries values
-                # across unrolled loops.  One cache line of counts per segment.
-                for si in range_constexpr(len(segs)):
-                    so = segs[si]
-                    for e in range_constexpr(LOCAL_EXPERTS):
-                        c = buffer_ops.buffer_load(
-                            counts_res, fx.Int32(so + e), vec_width=1, dtype=T.i32
-                        )
-                        n = _alloc_tiles_for(c)
-                        my_base = my_base + (fx.Int32(e) < pe).select(n, fx.Int32(0))
-                        all_tiles = all_tiles + n
-                if (tx == fx.Int32(0)) & (all_tiles != check_tiles):
-                    comm.atomic_add_system(error_addr, fx.Int32(1))
-                tile_map = buffer_ops.create_buffer_resource_from_addr(
-                    local_addr("expert_tile_map")
-                )
-                # The two group maps have regions only when G>1. Even resource construction
-                # raises KeyError during tracing at G=1; all uses stay inside const_expr(G > 1).
-                group_e_res = (
-                    buffer_ops.create_buffer_resource_from_addr(
-                        local_addr("tile_expert_group")
-                    )
-                    if G > 1
-                    else None
-                )
-                run_base = my_base
-                for si in range_constexpr(len(segs)):
-                    so = segs[si]
-                    map0 = (pe + fx.Int32(so)) * fx.Int32(max_tiles_per_expert)
-                    my_count = buffer_ops.buffer_load(
-                        counts_res, pe + fx.Int32(so), vec_width=1, dtype=T.i32
-                    )
-                    my_tiles = _alloc_tiles_for(my_count)
-                    if const_expr(PSK_TAG):
-                        my_real = (my_count + fx.Int32(BM - 1)) // fx.Int32(BM)
-
-                    def _write_tile(j):
-                        src = buffer_ops.buffer_load(
-                            tile_map, map0 + j, vec_width=1, dtype=T.i32
-                        )
-                        dst = run_base + j
-                        buffer_ops.buffer_store(pe, sorted_e_res, dst)
-                        if const_expr(quarter):
-                            short = my_count - j * fx.Int32(BM) <= fx.Int32(16)
-                            src = src | short.select(
-                                fx.Int32(1 << PSK_SHIFT), fx.Int32(0)
-                            )
-                        if const_expr(PSK_TAG):
-                            # Real 32-row tiles from j on, capped at G (see PSK_TAG).
-                            rem = my_real - j
-                            rem = (rem < fx.Int32(0)).select(fx.Int32(0), rem)
-                            rem = (rem > fx.Int32(G)).select(fx.Int32(G), rem)
-                            if const_expr(hot_w2):
-                                # Bit 30 on a group head (single kernel, stage2
-                                # hot_w2): the expert's rows, from this launch's
-                                # counts, span further m-blocks reading the same
-                                # W2 slice. Bits 28-29 keep the real-tile count;
-                                # stage2 decodes the two fields separately.
-                                reuse = (
-                                    (my_count > fx.Int32((G + 1) * BM))
-                                    & (rem >= fx.Int32(2))
-                                    & (j % fx.Int32(G) == fx.Int32(0))
-                                )
-                                rem = rem | reuse.select(fx.Int32(4), fx.Int32(0))
-                            src = src | (rem << fx.Int32(PSK_SHIFT))
-                        buffer_ops.buffer_store(src, inv_res, dst)
-
-                    if const_expr(split_local and G == 3 and not par and not L1S):
-                        for first in range(fx.Int32(0), my_tiles, fx.Int32(G)):
-                            head = local_addr("expert_tile_map_ready") + fx.Int64(
-                                map0 + first
-                            ) * fx.Int64(8)
-                            samples = [
-                                fx.Int64(
-                                    comm.load_i64_global_system_relaxed(
-                                        head + fx.Int64(slot * 8)
-                                    )
-                                )
-                                for slot in range_constexpr(G)
-                            ]
-                            for slot in range_constexpr(G):
-                                seen = samples[slot]
-                                while seen < generation:
-                                    seen = fx.Int64(
-                                        comm.load_i64_global_system_relaxed(
-                                            head + fx.Int64(slot * 8)
-                                        )
-                                    )
-                            comm.fence_system_acquire()
-                            for slot in range_constexpr(G):
-                                _write_tile(first + fx.Int32(slot))
-                    else:
-                        for j in range(pl, my_tiles, fx.Int32(PS)):
-                            map_index = map0 + j
-                            if const_expr(not lite_sync):
-                                ktrace.range_push("wait:s1 perm map ready", map_index)
-                                _spin(
-                                    local_addr("expert_tile_map_ready")
-                                    + fx.Int64(map_index) * fx.Int64(8),
-                                    generation,
-                                )
-                                ktrace.range_pop()
-                            _write_tile(j)
-                    if const_expr(G > 1):
-                        # GMM1 uses groups as m_blocks, so provide group-level expert IDs and destinations.
-                        # run_base is a G-aligned prefix sum, and source bases come from whole-group
-                        # claims, aligning both sides to G. Use a separate group loop without modulo
-                        # on the induction variable or conditional stores in its body.
-                        for jg in range(pl, my_tiles // fx.Int32(G), fx.Int32(PS)):
-                            j0 = jg * fx.Int32(G)
-                            head_src = buffer_ops.buffer_load(
-                                tile_map,
-                                map0 + j0,
-                                vec_width=1,
-                                dtype=T.i32,
-                            )
-                            head_group = head_src // fx.Int32(G)
-                            buffer_ops.buffer_store(pe, group_e_res, head_group)
-                    run_base = run_base + my_tiles
 
         def _seal_seg1():
             """Seal split_local phase 1 after eight local_eos values confirm all local fan1.
@@ -2781,10 +2284,13 @@ def _compile_stage1(
                     local_addr("expert_count")
                 )
                 for e in range_constexpr(LOCAL_EXPERTS):
-                    _lt = _lt + _alloc_tiles_for(
+                    _lt = _lt + allocated_tiles(
                         buffer_ops.buffer_load(
                             _cr, fx.Int32(e), vec_width=1, dtype=T.i32
-                        )
+                        ),
+                        BM,
+                        G,
+                        static_g0,
                     )
                 buffer_ops.buffer_store(
                     _lt,
@@ -3051,7 +2557,7 @@ def _compile_stage1(
                         resv_last=(f2_k + f2_stride >= f2_nb if tile_ready else None),
                         resv_n=fan_stride,
                         rd_cm=comm.RD_SYS,  # chunked dispatch: system-coherent record reads
-                        ahead=_DCT_AHEAD,
+                        ahead=batch.chunk_ahead,
                     )
                 if const_expr(tile_ready):  # noqa: SIM102
                     if (fan_wshard >= f2_nb) & (tx == fx.Int32(0)):
@@ -3519,12 +3025,17 @@ def _compile_stage1(
             ktrace.range_push("S1 seal", ticket)
             if const_expr(merge_small_source_tails):
                 _fold_small_source_tails()
-            if const_expr(split_local):
-                # Remote groups; also fill local tails deferred by lazy_pad.
-                _seal_pad(LOCAL_EXPERTS)
-                _seal_pad(0)
-            else:
-                _seal_pad_par(0)
+            pad_expert_tails(
+                layout,
+                tx,
+                local_addr,
+                generation,
+                _spin,
+                split_local,
+                PAD_SKIP,
+                PSK_BM32,
+                INVALID_SOURCE,
+            )
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
             finish_scratch = fx.recast_iter(fx.Int32, lds_raw)
@@ -3549,14 +3060,25 @@ def _compile_stage1(
             # recomputes its own tile base from the LOCAL_EXPERTS counts
             # rather than running a scan: the counts are one cache line
             # deep and this costs no LDS and no extra barrier.
+            build_expert_permutation(
+                layout,
+                tx,
+                local_addr,
+                generation,
+                _spin,
+                error_addr,
+                tiles,
+                split_local,
+                L1S,
+                PSK_TAG,
+                quarter,
+                hot_w2,
+            )
             if const_expr(split_local):
-                _seal_perm((0, LOCAL_EXPERTS), tiles)
                 if const_expr(merge_small_source_tails):
                     _release_fence()
                     _rq_seal_tails(0, deferred=True)
                 _rq_seal_tails(LOCAL_EXPERTS)
-            else:
-                _seal_perm((0,), tiles, par=True)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
             if tx == fx.Int32(0):
@@ -3719,7 +3241,7 @@ def _compile_stage1(
                                         local_addr(name)
                                     ),
                                     sg_row0 + pos,
-                                    cache_modifier=_WT_META,
+                                    cache_modifier=WT_META,
                                 )
             gpu.barrier()
             return lambda idx: fx.Int32(fx.ptr_load(_sort_lds(idx - sg_row0)))
@@ -3892,9 +3414,11 @@ def _compile_stage1(
                                     (tile * fx.Int32(16) + part) * fx.Int32(_wk_slb)
                                 ),
                             )
-                            for batch in range_constexpr(_wk_nb):
-                                if byte_lane < fx.Int32(_wk_slb - batch * THREADS * 16):
-                                    stripe = base + fx.Int64(batch * THREADS * 16)
+                            for stripe_id in range_constexpr(_wk_nb):
+                                if byte_lane < fx.Int32(
+                                    _wk_slb - stripe_id * THREADS * 16
+                                ):
+                                    stripe = base + fx.Int64(stripe_id * THREADS * 16)
                                     _llvm_d.inline_asm(
                                         T.vec(4, T.i32),
                                         [byte_lane.ir_value(), stripe.ir_value()],
@@ -4117,13 +3641,7 @@ def _compile_stage1(
     stage1.kernel_key = kernel_key
     stage1.kernel_tags = kernel_tags
     stage1.body = s1_body
-    stage1.assigned_qp_geometry = split_chunked64 and (
-        RAIL_QPS,
-        DCT_SEG,
-        DCT,
-        _GB_NB,
-        F2S,
-    ) == (4, 256, 128, 64, 8)
+    stage1.assigned_qp_geometry = dispatch_plan.assigned_qp_geometry
     stage1.lds_bytes = int(lds_alloc_bytes)
     stage1.threads = THREADS
     stage1.grid = int(worker_blocks)
