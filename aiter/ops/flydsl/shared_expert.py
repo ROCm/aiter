@@ -10,9 +10,7 @@ from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
-from .mxfp8_bpreshuffle_gemm_gfx1250 import (
-    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
-)
+from .mxfp8_bpreshuffle_gemm_gfx1250 import run_shared_gate_up_gfx1250
 
 # (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
 # Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
@@ -161,21 +159,15 @@ class SharedExperts:
         """
         _, _, hidden, tm, tn, tk, buffers, _ = self.spec(1, 4)
         buffers = min(buffers, hidden // tk)
-        kernel_name = (
-            f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
-            f"mw2_nw2_nb{buffers}_sk1_cm1_cn1"
-        )
         for expert in range(self.output.shape[0]):
-            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            run_shared_gate_up_gfx1250(
                 self.x,
                 self.w1[expert],
                 self.x_scale.view(dtypes.fp8_e8m0),
                 self.w1_scale[expert].view(dtypes.fp8_e8m0),
                 self.a2[expert],
-                kernel_name,
-                w_scale_32x32=True,
+                (tm, tn, tk, buffers),
                 y_scale_out=self.a2_scale[expert],
-                gate_up=True,
                 swiglu_limit=swiglu_limit,
                 activation=activation,
                 situ_beta=situ_beta,

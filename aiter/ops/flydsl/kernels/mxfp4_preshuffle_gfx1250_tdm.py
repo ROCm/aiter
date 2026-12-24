@@ -3591,35 +3591,34 @@ def launch_gemm_a8w4_tdm(
             )
         _kname += "_combine_sync"
 
-    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
-    def kernel(
-        arg_c: fx.Pointer,
-        arg_a: fx.Pointer,
-        arg_b: fx.Pointer,
-        arg_scale_a: fx.Pointer,
-        arg_scale_b: fx.Pointer,
-        arg_m_tile_map: fx.Pointer,
-        arg_bias: fx.Pointer,
-        arg_quant_scale: fx.Pointer,
-        arg_ep_row_map: fx.Pointer,
-        arg_loc_phase: fx.Pointer,
-        i32_m: fx.Int32,
-        i32_n: Constexpr[int],
-        f32_swiglu_limit: fx.Float32,
-        f32_situ_beta: fx.Float32,
-        f32_situ_linear_beta: fx.Float32,
-        arg_m_expert_tile_map: fx.Pointer,
-        arg_shared_out: fx.Pointer,
-        arg_shared_a: fx.Pointer,
-        arg_shared_b: fx.Pointer,
-        arg_shared_sa: fx.Pointer,
-        arg_shared_sb: fx.Pointer,
-        # Keep the dense task's runtime dimension ABI, including singleton M.
-        shared_m: fx.Int32,
-        shared_n: fx.Int32,
-        shared_k: fx.Int32,
-        arg_sync_state: fx.Pointer,
-        arg_sync_phase: fx.Pointer,
+    # Only the two entry points define the device ABI. Both inline this body.
+    def kernel_body(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_scale_a,
+        arg_scale_b,
+        arg_m_tile_map,
+        arg_bias,
+        arg_quant_scale,
+        arg_ep_row_map,
+        arg_loc_phase,
+        i32_m,
+        i32_n,
+        f32_swiglu_limit,
+        f32_situ_beta,
+        f32_situ_linear_beta,
+        arg_m_expert_tile_map,
+        arg_shared_out=None,
+        arg_shared_a=None,
+        arg_shared_b=None,
+        arg_shared_sa=None,
+        arg_shared_sb=None,
+        shared_m=None,
+        shared_n=None,
+        shared_k=None,
+        arg_sync_state=None,
+        arg_sync_phase=None,
     ):
         if const_expr(shared_down):
             arena = fx.SharedAllocator(static=False)
@@ -3794,6 +3793,102 @@ def launch_gemm_a8w4_tdm(
         else:
             run_task(fx.block_idx.x, i32_m, 0)
 
+    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
+    def kernel_routed(
+        arg_c: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_scale_a: fx.Pointer,
+        arg_scale_b: fx.Pointer,
+        arg_m_tile_map: fx.Pointer,
+        arg_bias: fx.Pointer,
+        arg_quant_scale: fx.Pointer,
+        arg_ep_row_map: fx.Pointer,
+        arg_loc_phase: fx.Pointer,
+        i32_m: fx.Int32,
+        i32_n: Constexpr[int],
+        f32_swiglu_limit: fx.Float32,
+        f32_situ_beta: fx.Float32,
+        f32_situ_linear_beta: fx.Float32,
+        arg_m_expert_tile_map: fx.Pointer,
+    ):
+        kernel_body(
+            arg_c,
+            arg_a,
+            arg_b,
+            arg_scale_a,
+            arg_scale_b,
+            arg_m_tile_map,
+            arg_bias,
+            arg_quant_scale,
+            arg_ep_row_map,
+            arg_loc_phase,
+            i32_m,
+            i32_n,
+            f32_swiglu_limit,
+            f32_situ_beta,
+            f32_situ_linear_beta,
+            arg_m_expert_tile_map,
+        )
+
+    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
+    def kernel_shared(
+        arg_c: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_scale_a: fx.Pointer,
+        arg_scale_b: fx.Pointer,
+        arg_m_tile_map: fx.Pointer,
+        arg_bias: fx.Pointer,
+        arg_quant_scale: fx.Pointer,
+        arg_ep_row_map: fx.Pointer,
+        arg_loc_phase: fx.Pointer,
+        i32_m: fx.Int32,
+        i32_n: Constexpr[int],
+        f32_swiglu_limit: fx.Float32,
+        f32_situ_beta: fx.Float32,
+        f32_situ_linear_beta: fx.Float32,
+        arg_m_expert_tile_map: fx.Pointer,
+        arg_shared_out: fx.Pointer,
+        arg_shared_a: fx.Pointer,
+        arg_shared_b: fx.Pointer,
+        arg_shared_sa: fx.Pointer,
+        arg_shared_sb: fx.Pointer,
+        shared_m: fx.Int32,
+        shared_n: fx.Int32,
+        shared_k: fx.Int32,
+        arg_sync_state: fx.Pointer,
+        arg_sync_phase: fx.Pointer,
+    ):
+        kernel_body(
+            arg_c,
+            arg_a,
+            arg_b,
+            arg_scale_a,
+            arg_scale_b,
+            arg_m_tile_map,
+            arg_bias,
+            arg_quant_scale,
+            arg_ep_row_map,
+            arg_loc_phase,
+            i32_m,
+            i32_n,
+            f32_swiglu_limit,
+            f32_situ_beta,
+            f32_situ_linear_beta,
+            arg_m_expert_tile_map,
+            arg_shared_out,
+            arg_shared_a,
+            arg_shared_b,
+            arg_shared_sa,
+            arg_shared_sb,
+            shared_m,
+            shared_n,
+            shared_k,
+            arg_sync_state,
+            arg_sync_phase,
+        )
+
     m_tiles = ceildiv(i32_m, tile_m)
     n_tiles = ceildiv(N, tile_n)
     if arg_ep_row_map is None:
@@ -3837,10 +3932,9 @@ def launch_gemm_a8w4_tdm(
             shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
             shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
             grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
-    launch_kernel = kernel if persistent_workers or shared_down else gemm_task
-    launch_args = (
-        kargs
-        + (
+    if const_expr(bool(shared_down) or bool(gemm2_combine_sync)):
+        launch_kernel = kernel_shared
+        launch_args = kargs + (
             expert_map_ptr,
             arg_shared_out if shared_down else arg_c,
             arg_shared_a if shared_down else arg_c,
@@ -3853,9 +3947,12 @@ def launch_gemm_a8w4_tdm(
             arg_sync_state if gemm2_combine_sync else arg_c,
             arg_sync_phase if gemm2_combine_sync else arg_c,
         )
-        if persistent_workers or shared_down
-        else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
-    )
+    elif const_expr(persistent_workers):
+        launch_kernel = kernel_routed
+        launch_args = kargs + (expert_map_ptr,)
+    else:
+        launch_kernel = gemm_task
+        launch_args = kargs + (0, 0, 0, expert_map_ptr if direct_expert_map else 0)
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the
         # cluster never forms and the TDM loads silently fall back to per-load.

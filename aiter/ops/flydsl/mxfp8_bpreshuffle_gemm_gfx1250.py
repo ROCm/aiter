@@ -198,11 +198,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
-    gate_up: bool = False,
-    swiglu_limit: float = 0.0,
-    activation: ActivationType = ActivationType.Silu,
-    situ_beta: float = DEFAULT_SITUV2_BETA,
-    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
     m_run_cap: int = 32,
     c_vmem_store: bool = False,
     xcd_swizzle: int = 0,
@@ -228,15 +223,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``[M, batch, K]`` XQ / x_scale, ``[batch, N, K]`` WQ / w_scale and
     ``[M, batch, N]`` Out.
 
-    ``y_scale_out`` (mxfp8_32, split_k 1, no persistent tiles): the
+    ``y_scale_out`` (compute mxfp8_32, split_k 1, no persistent tiles): the
     epilogue quantizes C to group-32 MXFP8 instead of writing bf16. Out is then
     the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
-    e8m0 scale. ``gate_up=True`` additionally fuses the gate/up activation for
-    interleaved gate/up rows, producing ``[M, N//2]`` FP8 output. This needs
-    the generic non-batched kernel with tile_n divisible by 64. A positive
-    ``swiglu_limit`` upper-clamps gate and clamps up to [-limit, limit]
-    for SiLU/SwiGLU; zero selects no clamp for SiLU or limit 7 for SwiGLU.
-    SiTUv2 uses runtime betas and no clamp. The limit is runtime.
+    e8m0 scale.
 
     ``m_run_cap`` (compute kernels, kernelName ``_mr<n>``): the most M tiles
     one launch-grid row spans; 32 by default.
@@ -258,19 +248,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
-    if gate_up:
-        swiglu_limit = float(swiglu_limit)
-        if not swiglu_limit >= 0:
-            raise ValueError("swiglu_limit must be nonnegative")
-        act = get_flydsl_activation_name(ActivationType(activation))
-        if act == "situv2" and not (situ_beta > 0 and situ_linear_beta > 0):
-            raise ValueError("SiTUv2 betas must be positive")
-        limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
-    if gate_up and (not fuse_quant or compute_bound or batch != 1 or tile_n % 64):
-        raise ValueError(
-            "gate_up needs y_scale_out, a generic non-batched kernel, "
-            "and tile_n divisible by 64"
-        )
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
     a_preshuffle = bool(a_preshuffle)
@@ -357,7 +334,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "with split_k=1 and row-major A and A scale"
         )
     if fuse_quant and not (
-        (compute_bound or gate_up)
+        compute_bound
         and mx32
         and int(split_k) == 1
         and int(persistent_n_tiles) == 1
@@ -365,7 +342,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         and not a_scale_preshuffled
     ):
         raise RuntimeError(
-            "[FlyDSL gfx1250 mxfp8] y_scale_out needs a compute or gate_up mxfp8_32 kernel "
+            "[FlyDSL gfx1250 mxfp8] y_scale_out needs a compute mxfp8_32 kernel "
             "with split_k=1, no persistent tiles and row-major A and A scale"
         )
 
@@ -380,15 +357,15 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    out_n = N // 2 if gate_up else N
-    if Out.shape != (M, out_n) or Out.device != XQ.device:
+    device = XQ.device
+    if Out.shape != (M, N) or Out.device != device:
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {out_n}) on {XQ.device}, "
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {device}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.
-    ldc = out_n if M == batch == 1 and not fuse_quant else Out.stride(0)
-    if Out.stride(1) != 1 or not out_n <= ldc < 1 << 31:
+    ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
+    if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
         raise ValueError(
             f"[FlyDSL gfx1250 mxfp8] Out needs non-overlapping contiguous rows "
             f"and an int32 row stride, got strides={Out.stride()}"
@@ -440,22 +417,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     out_dtype = "bf16" if fuse_quant else _OUT_DTYPE_NAME.get(Out.dtype)
-    if gate_up and (
-        not XQ.is_cuda
-        or XQ.dtype != torch.float8_e4m3fn
-        or WQ.dtype != torch.float8_e4m3fn
-        or XQ.stride(1) != 1
-        or not WQ.is_contiguous()
-        or Out.shape != (M, N // 2)
-        or Out.dtype != torch.float8_e4m3fn
-        or not Out.is_contiguous()
-        or y_scale_out.shape != (M, N // 64)
-        or any(t.device != XQ.device for t in (WQ, x_scale, w_scale, Out, y_scale_out))
-    ):
-        raise ValueError(
-            "gate_up needs FP8 A with unit column stride, contiguous FP8 B "
-            "and Out[M,N//2], and scales[M,N//64] on the input GPU"
-        )
     if fuse_quant and (
         Out.element_size() != 1
         or ldc % 32
@@ -597,7 +558,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
 
     lda = XQ.stride(0)
     _lazy_import()
-    torch_stream = torch.cuda.current_stream(device=XQ.device)
+    torch_stream = torch.cuda.current_stream(device=device)
     stream = _fx.Stream(torch_stream)
     fused = bool(fused_splitk) and _fused_splitk_ok(
         tile_m, cluster_m, cluster_n, split_k, compute_bound
@@ -692,19 +653,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=(XQ.device,) + specialization + tail,
-        )
-    elif gate_up:
-        _run_compiled(
-            _shared_gate_up_launcher.lazy(),
-            *launch_args,
-            w_scale_32x32,
-            _ptr_arg(y_scale_out),
-            act,
-            limit,
-            float(situ_beta),
-            float(situ_linear_beta),
-            specialization_key=constexpr_args + (w_scale_32x32, act, XQ.device),
+            specialization_key=(device,) + specialization + tail,
         )
     else:
         specialization = constexpr_args + (
@@ -736,7 +685,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             0,
             False,
-            specialization_key=specialization + (XQ.device,),
+            specialization_key=specialization + (device,),
         )
     if partials is not None and not fused:
         dense = ldc == N
@@ -959,11 +908,6 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
-    gate_up: bool = False,
-    swiglu_limit: float = 0.0,
-    activation: ActivationType = ActivationType.Silu,
-    situ_beta: float = DEFAULT_SITUV2_BETA,
-    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
@@ -971,8 +915,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
     ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
-    ``y_scale_out``, ``gate_up`` and ``swiglu_limit``: see
-    ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
+    ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
     if cfg["a_preshuffle"]:
@@ -1009,9 +952,82 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         w_scale_32x32=w_scale_32x32,
         batch=batch,
         y_scale_out=y_scale_out,
-        gate_up=gate_up,
-        swiglu_limit=swiglu_limit,
-        activation=activation,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
     )
+
+
+def run_shared_gate_up_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile: tuple[int, int, int, int],
+    *,
+    y_scale_out: Tensor,
+    swiglu_limit: float = 0.0,
+    activation: ActivationType = ActivationType.Silu,
+    situ_beta: float = DEFAULT_SITUV2_BETA,
+    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
+) -> Tensor:
+    """Run one prepared SharedExperts gate/up with row-major 32x32 weight scales."""
+    swiglu_limit = float(swiglu_limit)
+    if not swiglu_limit >= 0:
+        raise ValueError("swiglu_limit must be nonnegative")
+    act = get_flydsl_activation_name(ActivationType(activation))
+    if act == "situv2" and not (situ_beta > 0 and situ_linear_beta > 0):
+        raise ValueError("SiTUv2 betas must be positive")
+    limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
+    device = XQ.device
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    tm, tn, tk, nb = tile
+    if (
+        min(m, n, k, tm, tn, tk) <= 0
+        or tn % 64
+        or n % tn
+        or k % tk
+        or k % 32
+        or nb not in _SUPPORTED_NUM_BUFFERS
+        or k // tk < nb
+        or WQ.shape != (n, k)
+        or Out.shape != (m, n // 2)
+        or y_scale_out.shape != (m, n // 64)
+        or y_scale_out.element_size() != 1
+        or y_scale_out.data_ptr() % 8
+        or not XQ.is_cuda
+        or any(t.dtype != torch.float8_e4m3fn for t in (XQ, WQ, Out))
+        or any(
+            t.device != device or not t.is_contiguous()
+            for t in (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
+        )
+    ):
+        raise ValueError("invalid shared gate/up tile or prepared buffers")
+    k_blocks = k // MX32_BLOCK_K
+    _require_e8m0_scale(x_scale, (m, k_blocks), "x_scale")
+    _require_e8m0_scale(w_scale, (n // 32, k_blocks), "w_scale")
+    _lazy_import()
+    # Four waves, no cluster, MXFP8 inputs and 32x32 weight scales.
+    spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, True)
+    _run_compiled(
+        _shared_gate_up_launcher.lazy(),
+        _ptr_arg(Out),
+        _ptr_arg(XQ),
+        _ptr_arg(WQ),
+        _ptr_arg(x_scale),
+        _ptr_arg(w_scale),
+        m,
+        _fx.Stream(torch.cuda.current_stream(device=device)),
+        n,
+        k,
+        k_blocks,
+        XQ.stride(0),
+        Out.stride(0),
+        *spec,
+        _ptr_arg(y_scale_out),
+        act,
+        limit,
+        float(situ_beta),
+        float(situ_linear_beta),
+        specialization_key=spec + (act, device),
+    )
+    return Out
