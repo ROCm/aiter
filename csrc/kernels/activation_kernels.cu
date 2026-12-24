@@ -62,9 +62,10 @@ struct ActAndMulStore
 // E8M0 exponent per 32 columns to scale [..., d / 32], the kernel's one EXTRA
 // argument (a plain pointer, not a struct, so the kernel arguments stay
 // preloaded). Bit for bit the default BF16 store followed by a group-32 MXFP8
-// quant of that BF16 tensor. A lane quad owns one group, so VEC_SIZE_I is 8,
-// blockDim.x a multiple of 4 and d of 32. gfx950 only (store_mxfp8_group32).
-template <typename DTYPE_O, int32_t VEC_SIZE_I>
+// quant of that BF16 tensor (with FLOOR_1E30=true: 1e-30 amax floor, min E8M0
+// exponent 0, and [-448, 448] clamp). A lane quad owns one group, so VEC_SIZE_I
+// is 8, blockDim.x a multiple of 4 and d of 32. gfx950 only (store_mxfp8_group32).
+template <typename DTYPE_O, int32_t VEC_SIZE_I, bool FLOOR_1E30 = false>
 struct ActAndMulMxfp8Store
 {
     static_assert(std::is_same_v<DTYPE_O, opus::bf16_t>, "MXFP8 output quantizes BF16 results");
@@ -85,7 +86,7 @@ struct ActAndMulMxfp8Store
     {
         // Every lane of a quad is in the same iteration: d and the block's
         // columns are multiples of 32.
-        store_mxfp8_group32(codes, scales, r, static_cast<int>(idx), d);
+        store_mxfp8_group32<1, FLOOR_1E30>(codes, scales, r, static_cast<int>(idx), d);
     }
 };
 
@@ -1178,6 +1179,50 @@ __device__ __forceinline__ float silu_kernel(const T& x)
 }
 
 template <typename T>
+__device__ __forceinline__ float silu_bf16_round_kernel(const T& x)
+{
+#if defined(__gfx950__)
+    const float x_    = opus::cast<float>(x);
+    const uint32_t ux = __float_as_uint(x_);
+    const uint32_t ax = ux & 0x7fffffffu;
+    // Branchless split-log2e range reduction + v_exp_f32 + v_ldexp_f32 (matches FP32
+    // x / (1 + expf(-x)) rounded to BF16 without -ffast-math folding).
+    const float z         = __builtin_amdgcn_fmed3f(-18.0f, -x_, 88.5f);
+    constexpr float kL2Hi = 0x1.715476p0f;
+    constexpr float kL2Lo = 0x1.4ae0cp-26f;
+    const float ph        = __fmul_rn(z, kL2Hi);
+    const float err       = __fmaf_rn(z, kL2Lo, __fmaf_rn(z, kL2Hi, -ph));
+    const float kf        = __builtin_rintf(ph);
+    const float frac      = __fadd_rn(__fsub_rn(ph, kf), err);
+    float e2;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(e2) : "v"(frac));
+    const float e   = __builtin_amdgcn_ldexpf(e2, static_cast<int>(kf));
+    const float d   = __fadd_rn(1.0f, e);
+    // Keep 1/ds normal under -fgpu-flush-denormals-to-zero for d in [2^126, 2^128).
+    const bool big  = (__float_as_uint(d) & 0x7fffffffu) >= 0x7e800000u;
+    const float ds  = big ? __fmul_rn(d, 0.25f) : d;
+    const float xs  = big ? __fmul_rn(x_, 0.25f) : x_;
+    float inv_d     = __builtin_amdgcn_rcpf(ds);
+    inv_d           = __fmaf_rn(__fmaf_rn(-ds, inv_d, 1.0f), inv_d, inv_d);
+    const float q   = __fmul_rn(xs, inv_d);
+
+    // Branchless special-value select (zero/subnorm -> signed 0, x <= -89.0 -> -0,
+    // +Inf/NaN -> ux, -Inf -> qNaN). Opaque asm prevents -ffinite-math-only folding.
+    const bool is_sub   = ax < 0x00800000u;
+    const bool is_neg_o = ux >= 0xc2b20000u;
+    const bool is_inf_n = ax >= 0x7f800000u;
+    uint32_t out_bits   = __float_as_uint(q);
+    out_bits            = is_sub ? (ux & 0x80000000u) : out_bits;
+    out_bits            = is_neg_o ? 0x80000000u : out_bits;
+    out_bits            = is_inf_n ? ((ux == 0xff800000u) ? 0x7fc00000u : ux) : out_bits;
+    asm volatile("" : "+v"(out_bits));
+    return opus::cast<float>(opus::cast<opus::bf16_t>(__uint_as_float(out_bits)));
+#else
+    return silu_kernel(x);
+#endif
+}
+
+template <typename T>
 __device__ __forceinline__ float gelu_kernel(const T& x)
 {
     // Equivalent to PyTorch GELU with 'none' approximation.
@@ -1548,21 +1593,98 @@ void silu_and_mul(const aiter_tensor_t& out,   // [..., d]
 // with the ActAndMulMxfp8Store epilogue. The product is rounded to BF16 as
 // silu_and_mul does and the quant reads those BF16 bits, so q and scale are bit
 // for bit silu_and_mul followed by a group-32 MXFP8 quant of its BF16 output
-// (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE).
+// (default: amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE).
+// Opt-in double_bf16_round rounds SiLU (matching FP32 x / (1 + expf(-x))) to BF16
+// before multiplying by up; opt-in floor_1e30 floors amax to 1e-30 (min E8M0
+// exponent 0) and clamps scaled values to [-448, 448].
+
+// Opt-in Wave64 vec4 kernel for silu_and_mul_mxfp8(double_bf16_round=true, floor_1e30=true).
+// Uses 4 elems/lane (8 lanes = 1 group of 32) so d=256 fills all 64 lanes of a wave and
+// halves the serial dependency chain per lane vs vec_size=8. Reuses silu_bf16_round_kernel.
+__global__ void __launch_bounds__(64) silu_and_mul_mxfp8_bf16r_vec4_kernel(
+    uint32_t* __restrict__ out,
+    const uint2* __restrict__ input,
+    uint8_t* __restrict__ scale,
+    int d_vec,
+    int num_groups)
+{
+#if defined(__gfx950__)
+    const int row     = blockIdx.y;
+    const int tid     = threadIdx.x;
+    const int col_vec = static_cast<int>(blockIdx.x) * 64 + tid;
+    if(col_vec >= d_vec)
+        return;
+
+    const int64_t row_off = static_cast<int64_t>(row) * (2 * d_vec);
+    const uint2 gv        = input[row_off + col_vec];
+    const uint2 uv        = input[row_off + d_vec + col_vec];
+    const unsigned gw[2]  = {gv.x, gv.y};
+    const unsigned uw[2]  = {uv.x, uv.y};
+
+    float yf[4];
+    float amax = 1e-30f;
+#pragma unroll
+    for(int q = 0; q < 2; ++q)
+    {
+        const opus::bf16_t g0 = __builtin_bit_cast(opus::bf16_t, static_cast<uint16_t>(gw[q]));
+        const opus::bf16_t g1 = __builtin_bit_cast(opus::bf16_t, static_cast<uint16_t>(gw[q] >> 16));
+        const float u0        = __uint_as_float(uw[q] << 16);
+        const float u1        = __uint_as_float(uw[q] & 0xffff0000u);
+        const float s0        = silu_bf16_round_kernel(g0);
+        const float s1        = silu_bf16_round_kernel(g1);
+        const opus::bf16_t b0 = opus::cast<opus::bf16_t>(__fmul_rn(s0, u0));
+        const opus::bf16_t b1 = opus::cast<opus::bf16_t>(__fmul_rn(s1, u1));
+        const float p0        = __uint_as_float(static_cast<uint32_t>(__builtin_bit_cast(uint16_t, b0)) << 16);
+        const float p1        = __uint_as_float(static_cast<uint32_t>(__builtin_bit_cast(uint16_t, b1)) << 16);
+        yf[2 * q]             = p0;
+        yf[2 * q + 1]         = p1;
+        amax                  = fmaxf(amax, fabsf(p0));
+        amax                  = fmaxf(amax, fabsf(p1));
+    }
+
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 64));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 64));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 64));
+
+    const unsigned bits   = __float_as_uint(amax * (1.0f / 448.0f));
+    const int exponent    = min(max(static_cast<int>((bits + 0x7fffff) >> 23), 0), 254);
+    const bool is_max_exp = (exponent == 254);
+    const float inv_scale =
+        is_max_exp ? __uint_as_float(0x00800000u)
+                   : __uint_as_float(static_cast<uint32_t>(254 - exponent) << 23);
+    auto clamp_scaled = [&](float f) -> float {
+        const float scaled = __fmul_rn(is_max_exp ? __fmul_rn(f, 0.5f) : f, inv_scale);
+        return __builtin_amdgcn_fmed3f(-448.0f, scaled, 448.0f);
+    };
+    const unsigned p_lo =
+        __builtin_amdgcn_cvt_pk_fp8_f32(clamp_scaled(yf[0]), clamp_scaled(yf[1]), 0, false) & 0xffffu;
+    const unsigned p_hi =
+        __builtin_amdgcn_cvt_pk_fp8_f32(clamp_scaled(yf[2]), clamp_scaled(yf[3]), 0, false) & 0xffffu;
+    out[static_cast<int64_t>(row) * d_vec + col_vec] = p_lo | (p_hi << 16);
+    if((tid & 7) == 0)
+        scale[static_cast<int64_t>(row) * num_groups + (col_vec >> 3)] = static_cast<uint8_t>(exponent);
+#endif
+}
+
 void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
                         const aiter_tensor_t& input, // [..., 2 * d] bf16
                         const aiter_tensor_t& scale, // [..., d / 32] e8m0 or u8
-                        float limit)
+                        float limit,
+                        bool double_bf16_round,
+                        bool floor_1e30)
 {
     aiter_detail::AiterThrowGuard throw_guard;
-    // Cached: get_gpu_arch() re-queries the driver on every call.
-    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
-    AITER_CHECK(is_gfx950, "silu_and_mul_mxfp8 requires gfx950");
     AITER_CHECK(limit >= 0.0f, "silu_and_mul_mxfp8: limit must be >= 0");
     AITER_CHECK(input.is_gpu() && out.is_gpu() && scale.is_gpu(),
                 "silu_and_mul_mxfp8: all tensors must be on a GPU");
     AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
                 "silu_and_mul_mxfp8: tensors must be on the same device");
+    HipDeviceGuard device_guard(input.device_id);
+    // Cached per device: get_gpu_arch() re-queries the driver on every call.
+    static SynchronizedCache<int, bool> is_gfx950_cache;
+    const bool is_gfx950 =
+        is_gfx950_cache.get_or_create(input.device_id, []() { return get_gpu_arch() == "gfx950"; });
+    AITER_CHECK(is_gfx950, "silu_and_mul_mxfp8 requires gfx950");
     AITER_CHECK(input.dtype() == AITER_DTYPE_bf16, "silu_and_mul_mxfp8: input must be BF16");
     AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, "silu_and_mul_mxfp8: out must be FP8");
     AITER_CHECK(scale.dtype() == AITER_DTYPE_fp8_e8m0 || scale.dtype() == AITER_DTYPE_u8,
@@ -1589,32 +1711,48 @@ void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
     num_wave                   = num_wave > max_wave_num ? max_wave_num : num_wave;
     dim3 grid(num_tokens);
     dim3 block(num_wave * warp_size);
-    HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     using bf16               = opus::bf16_t;
-    using epilogue           = ActAndMulMxfp8Store<bf16, vec_size>;
-    using scale_t            = uint8_t* __restrict__;
-    auto* q                  = reinterpret_cast<uint8_t*>(out.data_ptr());
-    auto* e                  = reinterpret_cast<uint8_t*>(scale.data_ptr());
-    auto* in                 = reinterpret_cast<const bf16*>(input.data_ptr());
-    if(limit > 0.0f)
-        act_and_mul_kernel<bf16,
-                           bf16,
-                           silu_kernel<bf16>,
-                           vec_size,
-                           true,
-                           GROUP_NT,
-                           epilogue,
-                           scale_t><<<grid, block, 0, stream>>>(q, in, d, limit, e);
+    using scale_t = uint8_t* __restrict__;
+    auto* q       = reinterpret_cast<uint8_t*>(out.data_ptr());
+    auto* e       = reinterpret_cast<uint8_t*>(scale.data_ptr());
+    auto* in      = reinterpret_cast<const bf16*>(input.data_ptr());
+#define LAUNCH_SILU_MXFP8(ACT_FN, FLOOR_1E30)                                                  \
+    do {                                                                                       \
+        using epilogue = ActAndMulMxfp8Store<bf16, vec_size, FLOOR_1E30>;                      \
+        if(limit > 0.0f)                                                                       \
+            act_and_mul_kernel<bf16, bf16, ACT_FN, vec_size, true, GROUP_NT, epilogue, scale_t> \
+                <<<grid, block, 0, stream>>>(q, in, d, limit, e);                              \
+        else                                                                                   \
+            act_and_mul_kernel<bf16, bf16, ACT_FN, vec_size, false, GROUP_NT, epilogue, scale_t> \
+                <<<grid, block, 0, stream>>>(q, in, d, 0.0f, e);                               \
+    } while(0)
+    if(double_bf16_round)
+    {
+        if(floor_1e30 && limit == 0.0f && num_tokens <= 65535 &&
+           (reinterpret_cast<uintptr_t>(in) % 8 == 0) &&
+           (reinterpret_cast<uintptr_t>(q) % 4 == 0))
+        {
+            dim3 g4(static_cast<unsigned>((d + 255) / 256), static_cast<unsigned>(num_tokens));
+            dim3 b4(64);
+            silu_and_mul_mxfp8_bf16r_vec4_kernel<<<g4, b4, 0, stream>>>(
+                reinterpret_cast<uint32_t*>(q),
+                reinterpret_cast<const uint2*>(in),
+                e,
+                d / 4,
+                d / 32);
+        }
+        else if(floor_1e30)
+            LAUNCH_SILU_MXFP8(silu_bf16_round_kernel<bf16>, true);
+        else
+            LAUNCH_SILU_MXFP8(silu_bf16_round_kernel<bf16>, false);
+    }
     else
-        act_and_mul_kernel<bf16,
-                           bf16,
-                           silu_kernel<bf16>,
-                           vec_size,
-                           false,
-                           GROUP_NT,
-                           epilogue,
-                           scale_t><<<grid, block, 0, stream>>>(q, in, d, 0.0f, e);
+    {
+        if(floor_1e30) LAUNCH_SILU_MXFP8(silu_kernel<bf16>, true);
+        else           LAUNCH_SILU_MXFP8(silu_kernel<bf16>, false);
+    }
+#undef LAUNCH_SILU_MXFP8
 }
 
 void swiglu_and_mul(const aiter_tensor_t& out,   // [..., d]

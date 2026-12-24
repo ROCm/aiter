@@ -167,6 +167,111 @@ def test_silu_and_mul_mxfp8_rejects_bad_args():
             aiter.silu_and_mul_mxfp8(*args, 0.0)
 
 
+def _ref_mxfp8_floor1e30(mid: torch.Tensor):
+    rows, d = mid.shape
+    v = mid.float().view(rows, d // 32, 32)
+    amax = v.abs().amax(-1).clamp_min(1e-30)
+    inv448 = torch.tensor(1.0 / 448.0, dtype=torch.float32, device=mid.device)
+    bits = (amax * inv448).view(torch.int32)
+    e = ((bits + 0x7FFFFF) >> 23).clamp(0, 254)
+    scale = (e << 23).view(torch.float32)
+    q = (v / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(dtypes.fp8).view(rows, d)
+    return q, e.to(torch.uint8)
+
+
+def _ref_silu_bf16r(c: torch.Tensor, limit: float, floor_1e30: bool):
+    d = c.shape[-1] // 2
+    g = c[:, :d]
+    u = c[:, d:]
+    if limit > 0.0:
+        g = g.float().clamp(max=limit).to(torch.bfloat16)
+        u = u.float().clamp(min=-limit, max=limit).to(torch.bfloat16)
+    gf = g.float()
+    s = (gf / (1.0 + torch.exp(-gf))).to(torch.bfloat16)
+    mid = (s.float() * u.float()).to(torch.bfloat16)
+    return _ref_mxfp8_floor1e30(mid) if floor_1e30 else ref_mxfp8(mid)
+
+
+def _run_mxfp8(
+    c: torch.Tensor,
+    limit: float = 0.0,
+    double_bf16_round: bool = False,
+    floor_1e30: bool = False,
+):
+    d = c.shape[-1] // 2
+    lead = c.shape[:-1]
+    out = torch.empty((*lead, d), dtype=dtypes.fp8, device=c.device)
+    scale = torch.empty((*lead, d // 32), dtype=dtypes.fp8_e8m0, device=c.device)
+    aiter.silu_and_mul_mxfp8(out, c, scale, limit, double_bf16_round, floor_1e30)
+    return out, scale
+
+
+def test_silu_and_mul_mxfp8_optin_flags():
+    for d in (32, 256, 1536):
+        for rows in (1, 4, 16):
+            c = gen(rows, d, 3000 + rows + d, 0.0)
+            for dbl, flr in ((False, True), (True, False), (True, True)):
+                if dbl:
+                    rq, rs = _ref_silu_bf16r(c, 0.0, flr)
+                else:
+                    mid = torch.empty((rows, d), dtype=c.dtype, device=c.device)
+                    aiter.silu_and_mul(mid, c, 0.0)
+                    rq, rs = _ref_mxfp8_floor1e30(mid)
+                q, s = _run_mxfp8(c, 0.0, dbl, flr)
+                assert torch.equal(
+                    q.view(torch.uint8), rq.view(torch.uint8)
+                ), f"q mismatch d={d} rows={rows} dbl={dbl} flr={flr}"
+                assert torch.equal(
+                    s.view(torch.uint8), rs
+                ), f"s mismatch d={d} rows={rows} dbl={dbl} flr={flr}"
+    z = torch.zeros(1, 64, dtype=torch.bfloat16, device="cuda")
+    _, s_flr = _run_mxfp8(z, 0.0, True, True)
+    _, s_def = _run_mxfp8(z, 0.0, True, False)
+    assert int(s_flr.view(torch.uint8).item()) == 19
+    assert int(s_def.view(torch.uint8).item()) == 85
+
+
+def test_silu_and_mul_mxfp8_optin_regressions():
+    # gate = -88.5 must stay finite (expf(88.5) is finite) rather than flush to -0,
+    # while gate = -89.0 must flush to -0 even for large up (expf(89.0) overflows).
+    for gate, expect_neg_zero in ((-88.5, False), (-89.0, True)):
+        g = torch.full((1, 32), gate, dtype=torch.bfloat16, device="cuda")
+        u = torch.full((1, 32), 2.0**120, dtype=torch.bfloat16, device="cuda")
+        c_edge = torch.cat([g, u], dim=-1)
+        rq, rs = _ref_silu_bf16r(c_edge, 0.0, True)
+        q, s = _run_mxfp8(c_edge, 0.0, True, True)
+        assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+        assert torch.equal(s.view(torch.uint8), rs)
+        assert (int(q.view(torch.uint8)[0, 0].item()) == 0x80) == expect_neg_zero
+
+    # M > 65535 must avoid grid.y overflow by routing through the grid.x vec8 path.
+    c_big = gen(65537, 32, 99, 0.0)
+    rq, rs = _ref_silu_bf16r(c_big, 0.0, True)
+    q, s = _run_mxfp8(c_big, 0.0, True, True)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), rs)
+
+    # limit > 0 fallback.
+    c_lim = gen(16, 256, 77, 10.0)
+    rq, rs = _ref_silu_bf16r(c_lim, 10.0, True)
+    q, s = _run_mxfp8(c_lim, 10.0, True, True)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), rs)
+
+    # Non-8B input offset fallback.
+    c_off = torch.randn(1, 66, dtype=torch.bfloat16, device="cuda")[:, 1:65]
+    assert c_off.data_ptr() % 8 != 0 and c_off.is_contiguous()
+    rq, rs = _ref_silu_bf16r(c_off, 0.0, True)
+    q, s = _run_mxfp8(c_off, 0.0, True, True)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), rs)
+
+    # Empty batch (M = 0).
+    c_empty = torch.empty((0, 64), dtype=torch.bfloat16, device="cuda")
+    q, s = _run_mxfp8(c_empty, 0.0, True, True)
+    assert q.shape == (0, 32) and s.shape == (0, 1)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("-d", type=int, nargs="*", default=DIMS)
@@ -178,6 +283,8 @@ if __name__ == "__main__":
     test_silu_and_mul_mxfp8_leading_dims_and_out()
     test_silu_and_mul_mxfp8_rejects_bad_width()
     test_silu_and_mul_mxfp8_rejects_bad_args()
+    test_silu_and_mul_mxfp8_optin_flags()
+    test_silu_and_mul_mxfp8_optin_regressions()
     bad = total = 0
     for limit in LIMITS:
         for d in args.d:

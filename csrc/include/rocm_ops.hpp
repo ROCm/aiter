@@ -139,7 +139,9 @@ namespace py = pybind11;
           py::arg("out"),                                \
           py::arg("input"),                              \
           py::arg("scale"),                              \
-          py::arg("limit") = 0.0f);                      \
+          py::arg("limit") = 0.0f,                       \
+          py::arg("double_bf16_round") = false,          \
+          py::arg("floor_1e30") = false);                \
     m.def("silu_and_mul_quant",                          \
           &aiter::silu_and_mul_quant,                    \
           "Fused silu_and_mul with per-group "           \
