@@ -346,6 +346,26 @@ def test_fp8_long_split_workspace_validation():
     assert buffers[1].tolist() == [1.0, 0.0, 1.0]
 
 
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_workspace_at_float_offset(kv_dtype):
+    # part_o starts 4 bytes past a 16-byte boundary.
+    rows, num_q_heads, splits = 4, 3, 2
+    inputs = make_inputs(rows, num_q_heads, 1, topk=512, kv_dtype=kv_dtype, mixed=True)
+    partials = rows * num_q_heads * splits
+    part_o = torch.full((partials * HEAD_DIM + 1,), 42.0, dtype=dtypes.fp32)[1:]
+    workspace = (
+        torch.empty(partials, dtype=dtypes.fp32),
+        torch.empty(partials, dtype=dtypes.fp32),
+        part_o,
+    )
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(
+        *inputs, scale, num_splits=splits, workspace=workspace
+    )
+    assert check(inputs, out, scale, msg=f"part_o at a float offset {kv_dtype}") == 0
+    assert torch.any(part_o != 42.0)
+
+
 def test_fp8_split_merge_keeps_fp32_partials():
     """Two 128-token fp8 splits whose outputs nearly cancel. With K zero every
     weight is equal; dim 0 of V is 127 x 448 and one 416 in the first split and

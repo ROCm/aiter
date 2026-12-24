@@ -618,7 +618,7 @@ def build_sparse_decode_attn_fp8(
         out = _gptr(out_ptr, fx.BFloat16, 2)
         part_m = _gptr(part_m_ptr, fx.Float32, 4)
         part_l = _gptr(part_l_ptr, fx.Float32, 4)
-        part_o = _gptr(part_o_ptr, fx.Float32, 16)
+        part_o = _gptr(part_o_ptr, fx.Float32, 4)
         if (warp == 0) & (g == 0) & (s < G):
             hm = _per_wave(m_off, s)
             hl = _per_wave(l_off, s)

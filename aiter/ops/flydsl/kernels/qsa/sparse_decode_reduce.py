@@ -54,8 +54,8 @@ def build_sparse_decode_reduce(*, group_size: int, num_splits: int, m_scale: flo
         h = q_head % G
         part_m = _gptr(part_m_ptr, fx.Float32, 4)
         part_l = _gptr(part_l_ptr, fx.Float32, 4)
-        part_o = _gptr(part_o_ptr, fx.Float32, 16)
-        out = _gptr(out_ptr, fx.BFloat16, 8)
+        part_o = _gptr(part_o_ptr, fx.Float32, 4)
+        out = _gptr(out_ptr, fx.BFloat16, 2)
         first = (row * num_kv_heads + kvh) * (NS * G) + h
         neg_inf = fx.Float32(float("-inf"))
         zero_f = fx.Float32(0.0)

@@ -345,10 +345,10 @@ def build_sparse_decode_attn(
         gpu.barrier()
 
         # 64-lane groups drain 4 dims each; group dgrp takes heads h % 4 == dgrp.
-        out = _gptr(out_ptr, fx.BFloat16, 8)
+        out = _gptr(out_ptr, fx.BFloat16, 2)
         part_m = _gptr(part_m_ptr, fx.Float32, 4)
         part_l = _gptr(part_l_ptr, fx.Float32, 4)
-        part_o = _gptr(part_o_ptr, fx.Float32, 16)
+        part_o = _gptr(part_o_ptr, fx.Float32, 4)
         d4 = (tid % (HEAD_DIM // 4)) * 4
         dgrp = tid // (HEAD_DIM // 4)
 
