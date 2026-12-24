@@ -1996,6 +1996,81 @@ def check_fp8_gqa16_multi_tile_batch(
     )
 
 
+def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
+    """Calls the HIP stage 1 does not cover: same bits, or the same exception, as with
+    AITER_MLA_DECODE_GFX942_HIP=0."""
+    nhead, batch_size, kv_len = 16, 2, 8192
+    kv = kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1])
+    kv_indptr = (torch.arange(batch_size + 1) * kv_len).int()
+    kv_indices = torch.randint(0, kv.shape[0] // 2, (batch_size * kv_len,)).int()
+    qo_indptr = torch.arange(batch_size + 1).int()
+    kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    q = (torch.randn((batch_size, nhead, 576)) * 0.5).to(torch.bfloat16)
+    meta = _make_mla_metadata(
+        qo_indptr,
+        kv_indptr,
+        kv_last_page_lens,
+        nhead,
+        1,
+        dtypes.bf16,
+        dtypes.fp8,
+        1,
+        1,
+        1,
+        16,
+        metadata_mode="fast",
+    )
+
+    def run(
+        hip, dtype=torch.bfloat16, rows=batch_size, kv=kv, scale=kv_scale, **kwargs
+    ):
+        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+        calls[0] = 0
+        out = torch.zeros((rows, nhead, 512), dtype=dtype)
+        try:
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv,
+                out,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=1.0 / math.sqrt(192),
+                kv_scale=scale,
+                num_kv_splits=16,
+                **meta,
+                **kwargs,
+            )
+        except (RuntimeError, ValueError, AssertionError) as e:
+            return type(e)
+        torch.cuda.synchronize()
+        return out
+
+    covered = run("1")
+    assert calls[0] == 1, "covered call"
+    fp16 = run("0", dtype=torch.float16)
+    assert (fp16.float() - covered.float()).abs().max() < 1e-2, "fp16 output, asm"
+    for name, kwargs in (
+        ("fp16 output", {"dtype": torch.float16}),
+        ("two KV heads", {"nhead_kv": 2}),
+        ("KV of two rows per page", {"kv": kv.view(-1, 2, 1, 576)}),
+        ("extra output row", {"rows": batch_size + 1}),
+        ("fp64 kv_scale", {"scale": kv_scale.double()}),
+        ("g_kv_indptr", {"g_kv_indptr": kv_indptr}),
+    ):
+        want, got = run("0", **kwargs), run("1", **kwargs)
+        if isinstance(want, torch.Tensor):
+            same = isinstance(got, torch.Tensor) and torch.equal(
+                want.view(torch.int16), got.view(torch.int16)
+            )
+        else:
+            same = got is want
+        print(f"{name}: asm {want if isinstance(want, type) else 'runs'}")
+        assert calls[0] == 0 and same, f"{name}: HIP stage 1 differs from asm"
+
+
 def check_gfx942_bf16_fp8_hip_stage1():
     """gfx942 bf16-Q / fp8-KV 16-head decode: the HIP stage 1 must give the same bits
     as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
@@ -2085,6 +2160,8 @@ def check_gfx942_bf16_fp8_hip_stage1():
                 f"batch {batch_size}, qlen {decode_qlen}, split {max_split}, {mode}: "
                 f"{num_diff} output values differ from the asm kernel"
             )
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd = counted
+        _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls)
     finally:
         aiter.mla_decode_a16w8_qh16_gfx942_fwd = hip_fwd
         if old is None:
