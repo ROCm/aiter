@@ -586,19 +586,31 @@ def _flash_kda_segment_kernel(
 
         cc = ws_idx * 2 * C * C + o_c[:, None] * C + o_c[None, :]
         b_inv = tl.load(ws_inv_mqk + cc)
-        # A large incoming state takes u and U past fp16 range (inf, then NaN).
-        b_u, b_e = scale_to_fp16_range(b_u, 0)
         b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
-        b_U *= tl.exp2(b_e)[None, :]
 
         if COMPUTE_OUTPUT:
             b_mqk = tl.load(ws_inv_mqk + cc + C * C)
             b_qd1 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k1[None, :])
             b_qd2 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k2[None, :])
-            b_o = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
-            b_Us, b_e = scale_to_fp16_range(b_U, 0)
-            b_o = tl.dot(b_mqk, b_Us.to(b_mqk.dtype), b_o * tl.exp2(-b_e)[None, :])
-            b_o *= tl.exp2(b_e)[None, :]
+            b_o0 = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
+            b_o = b_o0 + tl.dot(b_mqk, b_U.to(b_mqk.dtype))
+            b_chk = b_o
+        else:
+            b_chk = b_U
+        # A large incoming state takes u or U past fp16 range: inf, then NaN.
+        # Redo the chunk with both scaled into range only then: x * 0 is NaN
+        # for x inf or NaN and 0 otherwise. Scaling every chunk costs this
+        # serial loop 20-30%, as each column max is a cross-warp reduction.
+        if tl.sum(tl.sum(b_chk * 0.0, axis=1), axis=0) != 0.0:
+            b_us, b_e = scale_to_fp16_range(b_u, 0)
+            b_U = tl.dot(b_inv, b_us.to(ws_inv_mqk.dtype.element_ty))
+            b_U *= tl.exp2(b_e)[None, :]
+            if COMPUTE_OUTPUT:
+                b_Us, b_e = scale_to_fp16_range(b_U, 0)
+                b_o = tl.dot(b_mqk, b_Us.to(b_mqk.dtype), b_o0 * tl.exp2(-b_e)[None, :])
+                b_o *= tl.exp2(b_e)[None, :]
+
+        if COMPUTE_OUTPUT:
             tl.store(
                 out + vo_off,
                 b_o.to(out.dtype.element_ty),
