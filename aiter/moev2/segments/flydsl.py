@@ -502,6 +502,7 @@ def _stage2_scratch(slot, shape, dtype, device):
     buf = _STAGE2_SCRATCH.get(key)
     if buf is None or buf.numel() < nbytes:
         _STAGE2_SCRATCH.pop(key, None)
+        del buf  # Drop the local reference before allocating the larger buffer.
         buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
         _STAGE2_SCRATCH[key] = buf
     return buf[:nbytes].view(dtype).view(shape)
