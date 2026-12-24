@@ -982,7 +982,7 @@ def _can_use_bf16_g1u1_small_m_direct(
 
 
 # gfx942 one-token fp8 per-1x128 MoE (DeepSeek-V3/R1 TP8 shard) in two prebuilt kernels;
-# AITER_FP8_BS_M1_DIRECT=0 keeps the 2-stage CK path.
+# AITER_FP8_BS_M1_DIRECT=0 keeps the 2-stage CK path; a temporary rollback, to go after a release.
 _FP8_BS_M1_DIRECT_ENABLED = os.environ.get("AITER_FP8_BS_M1_DIRECT", "1") == "1"
 _FP8_BS_M1_MODEL_DIM = 7168
 _FP8_BS_M1_INTER_DIM = 256
@@ -1094,6 +1094,7 @@ def _can_use_fp8_blockscale_m1_direct(
     return (
         quant_type == QuantType.per_1x128
         and get_gfx_runtime() == "gfx942"
+        and get_cu_num() == 304
         and activation == ActivationType.Silu
         and dtype == dtypes.bf16
         and hidden_states.dtype == dtypes.bf16
@@ -1781,37 +1782,41 @@ def _fused_moe_impl(
             output=output,
         )
 
-    if _can_use_fp8_blockscale_m1_direct(
-        hidden_states=hidden_states,
-        w1=w1,
-        w2=w2,
-        topk_weight=topk_weight,
-        topk_ids=topk_ids,
-        activation=activation,
-        quant_type=quant_type,
-        dtype=dtype,
-        doweight_stage1=doweight_stage1,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        a1_scale=a1_scale,
-        a2_scale=a2_scale,
-        num_local_tokens=num_local_tokens,
-        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
-        expert_mask=expert_mask,
-        hidden_pad=hidden_pad,
-        intermediate_pad=intermediate_pad,
-        bias1=bias1,
-        bias2=bias2,
-        splitk=splitk,
-        swiglu_limit=swiglu_limit,
-        beta=beta,
-        linear_beta=linear_beta,
-        gate_mode=gate_mode,
-        stage2_scatter=stage2_scatter,
-        deterministic=deterministic,
-        herd_topk=herd_topk,
-        w1_global_scale=w1_global_scale,
-        w2_global_scale=w2_global_scale,
+    if (
+        quant_type == QuantType.per_1x128
+        and M == 1
+        and _can_use_fp8_blockscale_m1_direct(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weight=topk_weight,
+            topk_ids=topk_ids,
+            activation=activation,
+            quant_type=quant_type,
+            dtype=dtype,
+            doweight_stage1=doweight_stage1,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            num_local_tokens=num_local_tokens,
+            moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+            expert_mask=expert_mask,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            bias1=bias1,
+            bias2=bias2,
+            splitk=splitk,
+            swiglu_limit=swiglu_limit,
+            beta=beta,
+            linear_beta=linear_beta,
+            gate_mode=gate_mode,
+            stage2_scatter=stage2_scatter,
+            deterministic=deterministic,
+            herd_topk=herd_topk,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
+        )
     ):
         return _fused_moe_fp8_blockscale_m1_direct(
             hidden_states,
