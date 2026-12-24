@@ -2,7 +2,12 @@ import importlib.util
 from pathlib import Path
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "aiter_heavy_ci_status.py"
+MODULE_PATH = (
+    Path(__file__).resolve().parents[1]
+    / ".github"
+    / "scripts"
+    / "aiter_heavy_ci_status.py"
+)
 spec = importlib.util.spec_from_file_location("aiter_heavy_ci_status", MODULE_PATH)
 aiter_heavy_ci_status = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
