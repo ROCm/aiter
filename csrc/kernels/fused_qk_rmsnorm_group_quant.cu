@@ -210,9 +210,16 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
     {
         for(int i = 0; i < thread_data_size / 2; ++i)
         {
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
+    defined(__gfx942__) || defined(__gfx950__)
             asm volatile("v_pk_mul_f32 %0, %1, %2"
                          : "=v"(thread_data_f2[i])
                          : "v"(thread_data_f2[i]), "v"(rcp));
+#else
+            // Only CDNA2+ has `v_pk_mul_f32`; portable fallback elsewhere (RDNA).
+            thread_data_f2[i][0] *= rcp[0];
+            thread_data_f2[i][1] *= rcp[1];
+#endif
         }
         for(int i = 0; i < thread_data_size / 2; ++i)
         {
@@ -224,9 +231,15 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                 thread_data_w2[0] += 1.0f;
                 thread_data_w2[1] += 1.0f;
             }
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
+    defined(__gfx942__) || defined(__gfx950__)
             asm volatile("v_pk_mul_f32 %0, %1, %2"
                          : "=v"(thread_data_f2[i])
                          : "v"(thread_data_f2[i]), "v"(thread_data_w2));
+#else
+            thread_data_f2[i][0] *= thread_data_w2[0];
+            thread_data_f2[i][1] *= thread_data_w2[1];
+#endif
         }
     }
 
@@ -418,9 +431,15 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
             vec2_f* fp2 = reinterpret_cast<vec2_f*>(&tdf2);
             for(int i = 0; i < thread_data_size / 2; ++i)
             {
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
+    defined(__gfx942__) || defined(__gfx950__)
                 asm volatile("v_pk_mul_f32 %0, %1, %2"
                              : "=v"(fp2[i])
                              : "v"(fp2[i]), "v"(rv2));
+#else
+                fp2[i][0] *= rv2[0];
+                fp2[i][1] *= rv2[1];
+#endif
             }
             for(int i = 0; i < thread_data_size / 2; ++i)
             {
@@ -432,9 +451,15 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                     wv[0] += 1.0f;
                     wv[1] += 1.0f;
                 }
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
+    defined(__gfx942__) || defined(__gfx950__)
                 asm volatile("v_pk_mul_f32 %0, %1, %2"
                              : "=v"(fp2[i])
                              : "v"(fp2[i]), "v"(wv));
+#else
+                fp2[i][0] *= wv[0];
+                fp2[i][1] *= wv[1];
+#endif
             }
 
             auto o2p = out2 + idx * static_cast<int64_t>(out2_stride);

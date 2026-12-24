@@ -441,21 +441,25 @@ __global__ void gated_rmsnorm_fp8_per_token_quant_kernel(
         }
     }
 
-    // Token-wide amax: reduce across the FULL warp (all heads in the warp)...
+    // Token-wide amax: reduce across the FULL hardware wave (all heads in it)...
+    // WARP_SIZE above is the logical head-to-lane mapping; a shuffle cannot leave
+    // the hardware wave, which is 32 lanes on wave32 targets (gfx11/gfx12).
+    constexpr int HW_WAVE = opus::get_warp_size();
+    static_assert(WARP_SIZE % HW_WAVE == 0, "logical warp must be whole hardware waves");
     #pragma unroll
-    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+    for (int mask = HW_WAVE / 2; mask > 0; mask >>= 1) {
         local_max = fmaxf(local_max, __shfl_xor(local_max, mask));
     }
-    // ...then across warps via shared memory.
-    __shared__ float s_warp_max[MAX_WARPS];
-    if (lane_id == 0) {
-        s_warp_max[warp_id] = local_max;
+    // ...then across waves via shared memory.
+    __shared__ float s_warp_max[MAX_WARPS * (WARP_SIZE / HW_WAVE)];
+    if (tid % HW_WAVE == 0) {
+        s_warp_max[tid / HW_WAVE] = local_max;
     }
     __syncthreads();
 
     float block_max = -INFINITY;
     if (tid == 0) {
-        for (int w = 0; w < num_warps; w++) {
+        for (int w = 0; w < num_warps * (WARP_SIZE / HW_WAVE); w++) {
             block_max = fmaxf(block_max, s_warp_max[w]);
         }
         s_warp_max[0] = block_max;

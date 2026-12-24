@@ -154,6 +154,14 @@ __global__ void fused_qk_rmsnorm_kernel(
         auto out_buffer = opus::make_gmem<DTYPE_I>(out_ptr, oob_i * sizeof(DTYPE_I));
         store_vector<DTYPE_I, float, thread_data_size, RT, interleave, interleave_size, num_load_inst,
                      DTYPE_I>(out_buffer, thread_data_float, row_offset);
+
+#if !defined(__GFX9__)
+        // block_reduce reuses its smem slots: a wave must not write the next row's
+        // partial before every wave has read this row's (see hip_reduce.h). gfx9 is
+        // left as it was; the race shows with wave32's twice as many waves.
+        if(has_next)
+            __syncthreads();
+#endif
     }
 }
 

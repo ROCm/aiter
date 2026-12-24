@@ -361,8 +361,9 @@ __device__ float abs(float x)
 template <typename scalar_t,
           typename cache_t,
           typename dequant_scale_t,
-          bool asmLayout = false,
-          int wg_size_    = -1>
+          bool asmLayout     = false,
+          int wg_size_       = -1,
+          int max_head_size_ = 512>
 __global__ void reshape_and_cache_with_per_token_quant_kernel(
     const scalar_t* __restrict__ key,   // [num_tokens, num_heads, head_size]
     const scalar_t* __restrict__ value, // [num_tokens, num_heads, head_size]
@@ -406,10 +407,14 @@ __global__ void reshape_and_cache_with_per_token_quant_kernel(
     };
     auto f_max_f32 = [](float v_0_, float v_1_) { return __builtin_fmaxf(v_0_, v_1_); };
 
-    constexpr int local_dim_elems = 8;
+    // one wave covers the whole head, up to max_head_size_ (64*8 or 32*16 = 512 hdim). On wave32
+    // the host launches the smallest max_head_size_ that holds head_size, so a 128-wide head does
+    // not carry 16 floats per lane of which 4 are used.
+    static_assert(max_head_size_ % WARP_SIZE == 0, "max_head_size_ must be a multiple of the wave");
+    constexpr int local_dim_elems = max_head_size_ / WARP_SIZE;
 
-    float k_local_dim[local_dim_elems]{0}; // up to 64*8 = 512 hdim
-    float v_local_dim[local_dim_elems]{0}; // up to 64*8 = 512 hdim
+    float k_local_dim[local_dim_elems]{0};
+    float v_local_dim[local_dim_elems]{0};
 #pragma unroll
     for(int i_d = 0; i_d < local_dim_elems; i_d++)
     {
@@ -661,7 +666,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
                     int x_offset           = (id + threadIdx.x) % x;
                     int64_t cache_idx =
                         tgt_value_idx + x_idx * block_size * x + block_offset_local * x + x_offset;
-                    float tmp            = static_cast<float>(key_cache[cache_idx]);
+                    float tmp            = opus::cast<float>(key_cache[cache_idx]);
                     tmp                  = tmp * k_block_scale_global / k_block_scale;
                     key_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -698,7 +703,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
                         int head_offset        = (id + threadIdx.x) % head_size;
                         cache_idx = tgt_value_idx + head_offset * block_size + block_offset_local;
                     }
-                    float tmp              = static_cast<float>(value_cache[cache_idx]);
+                    float tmp              = opus::cast<float>(value_cache[cache_idx]);
                     tmp                    = tmp * v_block_scale_global / v_block_scale;
                     value_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -915,7 +920,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
                     int64_t cache_idx      = tgt_key_idx +
                                         cur_block_id * num_heads * head_size * block_size +
                                         x_idx * block_size * x + block_offset_local * x + x_offset;
-                    float tmp            = static_cast<float>(key_cache[cache_idx]);
+                    float tmp            = opus::cast<float>(key_cache[cache_idx]);
                     tmp                  = tmp * k_block_scale_global / k_block_scale;
                     key_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -956,7 +961,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
                                     cur_block_id * num_heads * head_size * block_size +
                                     head_offset * block_size + block_offset_local;
                     }
-                    float tmp              = static_cast<float>(value_cache[cache_idx]);
+                    float tmp              = opus::cast<float>(value_cache[cache_idx]);
                     tmp                    = tmp * v_block_scale_global / v_block_scale;
                     value_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -4430,10 +4435,11 @@ void reshape_and_cache_flash(
 // KV_T is the stored data type of kv-cache.
 // CACHE_T is the data type of key and value tensors.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT(KV_T, CACHE_T, dequant_scale_t)                 \
+#define CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT_HD(KV_T, CACHE_T, dequant_scale_t, MAX_HD)      \
     if(asm_layout)                                                                                 \
     {                                                                                              \
-        aiter::reshape_and_cache_with_per_token_quant_kernel<KV_T, CACHE_T, dequant_scale_t, true> \
+        aiter::reshape_and_cache_with_per_token_quant_kernel<KV_T, CACHE_T, dequant_scale_t, true, \
+                                                             -1, MAX_HD>                           \
             <<<grid, block, 0, stream>>>(                                                          \
                 reinterpret_cast<KV_T*>(key.data_ptr()),                                           \
                 reinterpret_cast<KV_T*>(value.data_ptr()),                                         \
@@ -4453,7 +4459,8 @@ void reshape_and_cache_flash(
     }                                                                                              \
     else                                                                                           \
     {                                                                                              \
-        aiter::reshape_and_cache_with_per_token_quant_kernel<KV_T, CACHE_T, dequant_scale_t>       \
+        aiter::reshape_and_cache_with_per_token_quant_kernel<KV_T, CACHE_T, dequant_scale_t,       \
+                                                             false, -1, MAX_HD>                    \
             <<<grid, block, 0, stream>>>(                                                          \
                 reinterpret_cast<KV_T*>(key.data_ptr()),                                           \
                 reinterpret_cast<KV_T*>(value.data_ptr()),                                         \
@@ -4470,6 +4477,22 @@ void reshape_and_cache_flash(
                 x,                                                                                 \
                 num_tokens,                                                                        \
                 max_kv_tokens);                                                                    \
+    }
+
+// gfx9 (wave64) keeps the one 512-wide instance. On wave32 the smallest of 128 / 256 / 512 that
+// holds head_size is launched (max_hd, chosen in reshape_and_cache_with_pertoken_quant).
+#define CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT(KV_T, CACHE_T, dequant_scale_t)                 \
+    if(max_hd == 128)                                                                              \
+    {                                                                                              \
+        CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT_HD(KV_T, CACHE_T, dequant_scale_t, 128)         \
+    }                                                                                              \
+    else if(max_hd == 256)                                                                         \
+    {                                                                                              \
+        CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT_HD(KV_T, CACHE_T, dequant_scale_t, 256)         \
+    }                                                                                              \
+    else                                                                                           \
+    {                                                                                              \
+        CALL_RESHAPE_AND_CACHE_WITH_PERTOKEN_QUANT_HD(KV_T, CACHE_T, dequant_scale_t, 512)         \
     }
 
 #define CALL_RESHAPE_AND_CACHE_WITH_BLOCK_QUANT(KV_T, CACHE_T, dequant_scale_t)                \
@@ -4875,6 +4898,10 @@ void reshape_and_cache_with_pertoken_quant(
     int x             = key_cache.size(4);
     int max_kv_tokens = k_dequant_scales.size(1);
     AITER_CHECK(head_size <= 512, __func__, " Unsupported head_size: ", head_size);
+    const int max_hd = get_warp_size_func() == 64 ? 512
+                       : head_size <= 128         ? 128
+                       : head_size <= 256         ? 256
+                                                  : 512;
 
     int key_stride   = key.stride(0);
     int value_stride = value.stride(0);

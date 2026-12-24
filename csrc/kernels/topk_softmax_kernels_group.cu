@@ -2142,6 +2142,10 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
                              ? topk_v * routed_scaling_factor * __builtin_amdgcn_rcpf(sum)
                              : 0.0f;
             }
+            else
+            {
+                topk_v *= routed_scaling_factor;
+            }
             topk_weights[token_idx * stride_tk + threadIdx.x] = topk_v;
             topk_ids[token_idx * stride_tk + threadIdx.x]     = topk_i;
         }
@@ -2176,6 +2180,10 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
                 topk_v = sum > 0.0f
                              ? topk_v * routed_scaling_factor * __builtin_amdgcn_rcpf(sum)
                              : 0.0f;
+            }
+            else
+            {
+                topk_v *= routed_scaling_factor;
             }
             topk_weights[token_idx * stride_tk + threadIdx.x] = topk_v;
             topk_ids[token_idx * stride_tk + threadIdx.x]     = topk_i;
