@@ -9,6 +9,7 @@ import math
 import os
 import sys
 import weakref
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -2761,6 +2762,7 @@ def run_batch_prefill_kv_blockscale(
 _FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
 _FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2), (32, 8))
 _FLYDSL_BATCH_PREFILL_QUANTS = ("none", "pertensor")
+_FLYDSL_SPLIT_KV_CASES = ((512, 2), (4097, 4))
 
 
 @contextlib.contextmanager
@@ -2917,6 +2919,56 @@ def test_batch_prefill_flydsl(
         ret[f"{name} TB/s"] = total_bytes / us / 1e6
         ret[f"{name} err"] = err
     return ret
+
+
+@pytest.mark.parametrize("kv_len,expected_splits", _FLYDSL_SPLIT_KV_CASES)
+@pytest.mark.parametrize("causal", [False, True])
+def test_batch_prefill_flydsl_split_kv(kv_len, expected_splits, causal):
+    """Check gfx942 split-KV output and LSE, including a partial final KV tile."""
+    if skip_test_if(
+        get_gfx_runtime() != "gfx942" or not mha_ops._FLYDSL_AVAILABLE,
+        "Batch prefill split-KV requires FlyDSL on gfx942",
+    ):
+        return
+    from aiter.ops.flydsl.kernels import fmha_batch_prefill_fwd as fwd
+
+    torch.manual_seed(19378)
+    qo_len, hq, hk, d = 8, 8, 2, 128
+    q = torch.randn(qo_len, hq, d, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(kv_len, hk, d, dtype=q.dtype, device=q.device)
+    v = torch.randn_like(k)
+    pages = torch.randperm(kv_len, dtype=torch.int32, device=q.device)
+    # Give the last key enough weight to detect dropping the one-token tail at 4097.
+    k[pages[-1], 0] = q[-1, 0]
+    with patch.object(
+        fwd, "build_batch_prefill", wraps=fwd.build_batch_prefill
+    ) as build:
+        out, lse = aiter.mha_batch_prefill_func(
+            q,
+            k,
+            v,
+            torch.tensor([0, qo_len], dtype=torch.int32, device=q.device),
+            torch.tensor([0, kv_len], dtype=torch.int32, device=q.device),
+            pages,
+            qo_len,
+            kv_len,
+            causal=causal,
+            return_lse=True,
+        )
+    build.assert_called_once()
+    assert build.call_args.kwargs["num_splits"] == expected_splits
+
+    ref, lse_ref = ref_masked_attention(
+        q.float(),
+        k[pages].repeat_interleave(hq // hk, dim=1),
+        v[pages].repeat_interleave(hq // hk, dim=1),
+        causal=causal,
+        return_lse=True,
+    )
+    rtol, atol = get_tolerances(q.dtype)
+    assert out.dtype == q.dtype
+    torch.testing.assert_close(out.float(), ref, rtol=rtol, atol=atol)
+    assert_lse_matches_reference(lse, lse_ref)
 
 
 def test_batch_prefill_flydsl_gate():
@@ -4335,6 +4387,11 @@ if __name__ == "__main__":
     arch = get_gfx_runtime()
     if arch in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE:
         test_batch_prefill_flydsl_gate()
+        if arch == "gfx942":
+            for (kv_len, splits), causal in itertools.product(
+                _FLYDSL_SPLIT_KV_CASES, [False, True]
+            ):
+                test_batch_prefill_flydsl_split_kv(kv_len, splits, causal)
         flydsl_rows = [
             test_batch_prefill_flydsl(
                 3,
