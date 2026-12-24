@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-# gfx942 fp8 per_1x128 MoE expert chain for Qwen3.5 MoE decode; AITER_MOE_FP8_EXPERT_CHAIN=0 keeps the CK stages.
+# gfx942 fp8 per_1x128 MoE expert chain for Qwen3.5 MoE decode; AITER_MOE_FP8_EXPERT_CHAIN=0 is a temporary rollback, to go after a release.
 
 import ctypes
 import functools
@@ -21,8 +21,7 @@ from aiter.ops.asm.asm_utils import (
 _DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_expert_chain")
 _CSV = os.path.join(_DIR, "moe_expert_chain.csv")
 _STR_COLS = DEFAULT_ASM_CSV_STR_COLS | {"knl_epi", "co_epi", "knl_st2", "co_st2"}
-_bad_s1 = 0
-_bad_s2 = 0
+ENABLED = os.environ.get("AITER_MOE_FP8_EXPERT_CHAIN", "1") != "0"
 
 
 class _S1Args(ctypes.Structure):
@@ -37,7 +36,7 @@ class _S1Args(ctypes.Structure):
 class _S1EpiArgs(ctypes.Structure):
     _pack_ = 4
     _fields_ = [(n, ctypes.c_void_p) for n in ("ws", "q", "s")] + [
-        (n, ctypes.c_int) for n in ("rows", "bad")
+        (n, ctypes.c_int) for n in ("rows", "reserved")
     ]
 
 
@@ -46,11 +45,7 @@ class _S2Args(ctypes.Structure):
     _fields_ = [
         (n, ctypes.c_void_p)
         for n in ("q", "s", "topk_ids", "topk_weights", "w2", "w2_scale", "out")
-    ] + [("bad", ctypes.c_int)]
-
-
-def enabled() -> bool:
-    return os.environ.get("AITER_MOE_FP8_EXPERT_CHAIN", "1") != "0"
+    ] + [("reserved", ctypes.c_int)]
 
 
 @functools.cache
@@ -64,27 +59,31 @@ def _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
     dev = topk_ids.device
     ts = (a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale)
     return (
-        all(isinstance(t, torch.Tensor) for t in ts)
+        M == cfg["m"]
+        and topk == cfg["topk"]
+        and all(isinstance(t, torch.Tensor) for t in ts)
         and all(t.is_cuda and t.device == dev and t.is_contiguous() for t in ts)
         and (a1.dtype, a1_scale.dtype, topk_ids.dtype)
         == (dtypes.fp8, dtypes.fp32, dtypes.i32)
         and (w1.dtype, w1_scale.dtype, w2.dtype, w2_scale.dtype)
         == (dtypes.fp8, dtypes.fp32, dtypes.fp8, dtypes.fp32)
-        and M == cfg["m"]
-        and topk == cfg["topk"]
         and a1.shape == (M, H)
         and a1_scale.shape == (M, H // 128)
         and w1.shape == (E, 2 * inter, H)
         and w1_scale.numel() == E * (2 * inter // 128) * (H // 128)
         and w2.shape == (E, H, inter)
         and w2_scale.numel() == E * (H // 128)
+        and all(t.data_ptr() % 16 == 0 for t in (a1, w1, w2))
         and min(int(splitk), 8) in (2, 4, 8)
     )
 
 
 def find_cfg(a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+    m = topk_ids.shape[0]
     for cfg in _cfgs():
-        if _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+        if cfg["m"] == m and _row_ok(
+            cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk
+        ):
             return cfg
     return None
 
@@ -113,7 +112,7 @@ def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
         1,
     )
     co = os.path.join(_DIR, cfg["co_name"])
-    epi = _S1EpiArgs(ws.data_ptr(), q.data_ptr(), s.data_ptr(), rows, _bad_s1)
+    epi = _S1EpiArgs(ws.data_ptr(), q.data_ptr(), s.data_ptr(), rows, 0)
     with device_guard(dev.index):
         launch_co(
             get_function(co, cfg["knl_name"]),
@@ -151,9 +150,10 @@ def stage2(cfg, a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out):
         and topk_weights.shape == topk_ids.shape
         and out.shape == (M, cfg["hidden"])
         and w2.shape == (cfg["E"], cfg["hidden"], cfg["inter"])
+        and all(t.data_ptr() % 16 == 0 for t in (a2, w2))
     ):
         raise ValueError("moe_expert_chain.stage2: inputs do not match the kernel row")
-    args = _S2Args(*[t.data_ptr() for t in ts], _bad_s2)
+    args = _S2Args(*[t.data_ptr() for t in ts], 0)
     co = os.path.join(_DIR, cfg["co_st2"])
     waves = (topk + cfg["spw"] - 1) // cfg["spw"]
     with device_guard(topk_ids.device.index):

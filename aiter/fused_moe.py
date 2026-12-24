@@ -2060,14 +2060,15 @@ def _fused_moe_impl(
     fused_compact_scale = False
     fp8_sort_quant_cfg = None
     if (
-        not fused_sort_quant
+        quant_type == QuantType.per_1x128
+        and _fp8_sort_quant.ENABLED
+        and not fused_sort_quant
         and not fused_sort_quant_fp8
         and not herd_topk
         and not metadata.output_aux
         and metadata.prequant
-        and _fp8_sort_quant.enabled()
         and get_gfx_runtime() == "gfx942"
-        and quant_type == QuantType.per_1x128
+        and get_cu_num() == 304
         and q_dtype_a == dtypes.fp8
         and dtype == dtypes.bf16
         and all(x is None for x in (a1_scale, expert_mask, num_local_tokens))
@@ -2084,7 +2085,7 @@ def _fused_moe_impl(
         )
     ):
         fp8_sort_quant_cfg = _fp8_sort_quant.find_cfg(
-            global_E, topk_ids, topk_weight, hidden_states, block_size_M
+            global_E, topk_ids, topk_weight, hidden_states, block_size_M, output
         )
     if herd_topk:
         (
@@ -6828,9 +6829,10 @@ def fused_moe_2stages(
         extra_stage2_args["reverse_sorted"] = reverse_sorted
     fp8_chain_cfg = None
     if (
-        _fp8_expert_chain.enabled()
+        quant_type == QuantType.per_1x128
+        and _fp8_expert_chain.ENABLED
         and get_gfx_runtime() == "gfx942"
-        and quant_type == QuantType.per_1x128
+        and get_cu_num() == 304
         and q_dtype_a == dtypes.fp8
         and dtype == dtypes.bf16
         and activation == ActivationType.Silu
