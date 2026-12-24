@@ -1897,9 +1897,19 @@ class Gfx1250Traits:
         if self.packed_lds:
             # Multi-tile 64-token chunks overlap gathered pages or windowed
             # staging just like the 128-token asynchronous page path.
+            # Unwindowed per-tensor page64 steps stage the next page into the
+            # other buffer before QK/softmax/PV instead of after them;
+            # per-token steps keep one buffer (their scale loads stay exposed).
             return (
                 2
-                if self.async_page or self.block_size == 16 or self.fp8_multi_tile
+                if self.async_page
+                or self.block_size == 16
+                or self.fp8_multi_tile
+                or (
+                    self.block_size == 64
+                    and self.sliding_window == 0
+                    and not self.per_token_kv
+                )
                 else 1
             )
         return (
