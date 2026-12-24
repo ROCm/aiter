@@ -298,8 +298,6 @@ def _gemm2_body_a16w4(
     ``arg_bq`` is the W2 of that expert. Each row adds into its token at weight 1.0.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
-    # gfx942 mxfp4: byte-table B decode, with A staged in the K order it produces.
-    _byte_tables = _is_gfx942 and w_dtype == "fp4"
     elem_bytes = 2
     KH_TILE_BYTES = TILE_K * elem_bytes
     LDS_STRIDE = TILE_K
@@ -344,7 +342,6 @@ def _gemm2_body_a16w4(
         w_dtype=w_dtype,
         b_cache_mod=b_cache_mod,
         rocm_arch=rocm_arch,
-        byte_tables=_byte_tables,
     )
 
     # ---- A path (shared with gemm1, see utils.make_a_loader) -------------------
@@ -372,7 +369,7 @@ def _gemm2_body_a16w4(
         row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
-        even_odd_k=_byte_tables,
+        even_odd_k=_is_gfx942 and w_dtype == "fp4",
     )
 
     # ---- N-column addressing (W2 cols of model_dim; wave owns _n_per_wave) ------

@@ -198,6 +198,7 @@ def _gemm1_body_a16w4(
         row_base_dwords=_a_row_base_dwords,
         dma_cache_mod=2,
         dma_via_vgpr=_is_gfx942,
+        even_odd_k=_is_gfx942 and w_dtype == "fp4",
         k_grp_base_bytes=k_grp_base_bytes,
         A_SLOT_BYTES=A_SLOT_BYTES,
     )
