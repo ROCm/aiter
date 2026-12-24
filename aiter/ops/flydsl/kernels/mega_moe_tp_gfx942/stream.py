@@ -105,6 +105,22 @@ def _block_head(blk, block_m, M, lane, p_sorted_ids, p_sorted_experts, p_num_val
     return live, _Block(position, token, slot, expert)
 
 
+def _with_few(live, block, blk, blocks, BM, M, E, lane, p_sorted_ids, p_sorted_experts, rows):
+    """An expert's last block with at most 16 rows has no work of its own (live 0): the block before it takes them as
+    one more 16-row slice (live BM / 16 + 1), on the weights it reads anyway. -> (live, took the next block, block)."""
+    experts, ids = _rsrc(_address(p_sorted_experts), rows // BM * 4), _rsrc(_address(p_sorted_ids), rows * 4)
+    position = (blk + 1) * BM + (lane & 15)
+    got, row16 = [_load(ids, at * 4, 0, 1)[0] for at in (position, (blk + 1) * BM + 16)]
+    before, after = [_load(experts, at * 4, 0, 1)[0] for at in (blk - 1, blk + 1)]  # no load waits for another
+    before, after, row16 = [_uniform(fx.Int32(v)) for v in (before, after, row16)]
+    routed = block.expert != E
+    few = routed & (blk + 1 < blocks) & (after == block.expert) & ((row16 & 0xFFFFFF) >= M)
+    alone = routed & (blk > 0) & (before == block.expert) & (live == 1)
+    live = alone.select(fx.Int32(0), few.select(fx.Int32(BM // 16 + 1), live))
+    token, slot = fx.Int32(got & fx.Uint32(0xFFFFFF)), fx.Int32((got >> 24) & fx.Uint32(0xFF))
+    return live, few, _Block(block.position + [position], block.token + [token], block.slot + [slot], block.expert)
+
+
 QSYNC_WORDS = 160
 GROUP_WAVES = 8
 PAIR_WAVES = 4
@@ -660,8 +676,12 @@ def down_groups(spec, DOWN_H):
     return spec.HN // (16 * R * W)
 
 
+def down_rows(BM, MODE="ag_rs"):
+    return BM + 16 * (BM == 64 and MODE == "ag_rs")  # _with_few
+
+
 def lds_bytes(spec, BM, MODE="ag_rs"):
-    return _LUT_LDS + BM * (spec.AROWB if MODE == "ar" else spec.SROWB) + 16
+    return _LUT_LDS + down_rows(BM, MODE) * (spec.AROWB if MODE == "ar" else spec.SROWB) + 16
 
 
 @functools.cache
@@ -678,7 +698,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
     PAIRS = R // 2
     UNITS = NF + (T > 0)
     KP = spec.AROWB if AR else spec.SROWB
-    LDS = lds_bytes(spec, BM, MODE)
+    ROWS, LDS = down_rows(BM, MODE), lds_bytes(spec, BM, MODE)
     assert LDS <= LDS_BYTES, LDS
     G = N // (16 * R * W)
     assert NG == 0 or (not AR and 0 <= G0 and 0 < NG and G0 + NG <= G), (G0, NG, G)
@@ -760,6 +780,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
 
     def body(S, lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land, p_w, p_d,
              p_out, p_sorted_weights, p_w_scale, slot):
+        lag = LAG if 16 * S <= BM else min(LAG, 2)  # 16 rows more: LAG 4 would take more than 256 VGPRs
         expert = block.expert
         wb, db = weight_bytes(N, WORLD * K), delta_bytes_w16(N, WORLD * K)
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * wb, wb)
@@ -784,7 +805,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
                     pend[i] = [_load(w_rsrc, t_voff[q % 2], base[b], 2, W_AUX) for b in range(2)]
 
         def take(i):
-            issue(i + LAG)
+            issue(i + lag)
             return pend.pop(i)
 
         def load_d(q, u):
@@ -818,7 +839,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
         nxt = act_loads(0)
         cf = None
         dl = [load_d(0, u) for u in range(PAIRS)]
-        for i in range(LAG):
+        for i in range(lag):
             issue(i)
         acc = [[[None] * S for _ in range(2)] for _ in range(PAIRS)]
         i = 0
@@ -980,7 +1001,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
         lut_lds = _lds_base(LDS)
         _lut_table(lut_lds, lane)
         act_lds = lut_lds + _LUT_LDS
-        dummy = act_lds + BM * KP
+        dummy = act_lds + ROWS * KP
         live, block = _block_head(blk, BM, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows)
         if const_expr(AR):
             err = _rsrc(_address(p_err), 4)
@@ -990,13 +1011,20 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
             first = valid = fx.Int32(0)
         else:
             blocks = (_uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0])) + (BM - 1)) // BM
+            last = blk
             cs = _rsrc(_address(p_cs), (rows // BM + 1) * 4)
             first = _uniform(fx.Int32(_load(cs, blk * 4, 0, 1)[0]))
-            valid = _uniform(fx.Int32(_load(cs, blk * 4 + 4, 0, 1)[0])) - first
+            end = _uniform(fx.Int32(_load(cs, blk * 4 + 4, 0, 1)[0]))
+            if const_expr(ROWS > BM):
+                end2 = _uniform(fx.Int32(_load(cs, blk * 4 + 8, 0, 1)[0]))
+                live, few, block = _with_few(live, block, blk, blocks, BM, M, E, lane, p_sorted_ids, p_sorted_experts,
+                                             rows)
+                last, end = few.select(blk + 1, blk), few.select(end2, end)
+            valid = end - first
             flags = _rsrc(_address(p_flags), WORLD * CH_MAX * 4)
             want = fx.Int32(_uniform(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0]))
-            nxt_blk = blk + 1
-            chunk = (nxt_blk < blocks).select(nxt_blk, blk) // CHB_S
+            nxt_blk = last + 1
+            chunk = (nxt_blk < blocks).select(nxt_blk, last) // CHB_S
             peer = (lane < WORLD) & (lane != rank)
 
             def pending():
@@ -1008,6 +1036,9 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
         args = (lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land)
         tail = (p_out, p_sorted_weights)
         routed = block.expert != E
+        for subs in range_constexpr(BM // 16 + 1, ROWS // 16 + 1):  # first: its registers are free after it
+            if live == subs:
+                run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)
         for subs in range_constexpr(1, BM // 16 + 1):
             if (live == subs) & routed:
                 run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)

@@ -74,13 +74,13 @@ PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh
 ROWS = """
 ds_layer_tp4   1:bg:DAR 7:bglz:DAR 13:g:DAR 37:bglz:HAR16 101:bg:HAR32 201::HAR32 611::HAR32 1500:bg:HAR64
 ds_layer_tp4   2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 701:bgz:WS64 2049:bG701zn:WM.WFM 4097:bz:WM.WFM4
+ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 501::WS64 701:bgz:WS64F 2049:bG701zn:WM.WFM 4097:bz:WM.WFM4
 mtp_layer_tp4  1:b:DAR 7:blz:DAR 29:bglz:HAR16 61::HAR32 201::HAR32 333::HAR32 1195::HAR64 4096::HAR64
 mtp_layer_tp4  4097:g:HAR64.HAR64
-mtp_dp4        3:bgdz:DRS 23::WS16 37::WS16 53::WS32 129::WS32 517:bgz:WS64 1201:bgz:WM.WFM 1537::WM.WFM4
+mtp_dp4        3:bgdz:DRS 23::WS16 37::WS16 53::WS32 129::WS32 517:bgz:WS64 701::WS64F 1201:bgz:WM.WFM 1537::WM.WFM4
 pro_layer_tp8  2:bgl:DAR 5:gz:DAR 11:g:DAR 77:bglz:HAR16 133:gl:HAR16 201:b:HAR32 611::HAR32 1500:b:HAR64
 pro_layer_tp8  2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WM.WPM 2049:b:WM.WPM4
+pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 641:bgz:WM.WPM 2049:b:WM.WPM4
 """
 ROWS_MI308X = """
 ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32
@@ -107,8 +107,9 @@ ROWS, ROWS_MI308X = _rows(ROWS), _rows(ROWS_MI308X)
 GRAPH_PATH = {("ds_layer_tp4", 13): PARTS["HAR16"], ("pro_layer_tp8", 11): PARTS["HAR16"]}
 BOUNDS = {"ds_layer_tp4": ((1, 16, 64, 136, 256, 832, 2816), (1, 9, 64, 136, 256, 832, 2816)),
           "pro_layer_tp8": ((2, 12, 128, 136, 256, 832, 2816), (2, 9, 128, 136, 256, 832, 2816)),
-          "ds_dp4": ((4, 16, 64, 400, 1024, 4096),) * 2, "mtp_layer_tp4": ((1, 12, 42, 85, 256, 554, 4096),) * 2,
-          "mtp_dp4": ((4, 32, 42, 64, 213, 960, 1536),) * 2, "pro_dp8": ((2, 16, 32, 200, 576, 1152),) * 2}
+          "ds_dp4": ((4, 16, 64, 400, 640, 1056, 4096),) * 2,
+          "mtp_layer_tp4": ((1, 12, 42, 85, 256, 554, 4096),) * 2,
+          "mtp_dp4": ((4, 32, 42, 64, 213, 576, 960, 1536),) * 2, "pro_dp8": ((2, 16, 32, 200, 640, 1152),) * 2}
 PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2), ("ds_dp4", 1): (10, 10), ("ds_dp4", 401): (8, 9)}
 PEER |= {("ds_dp4", 2049): (8, 8), ("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8), ("ds_layer_tp4+l", 17): (12, 12)}
 PEER |= {("mtp_dp4", 1): (8, 10), ("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 13): (12, 12)}
