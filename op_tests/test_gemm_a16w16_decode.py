@@ -34,7 +34,7 @@ def test_decode_rows():
         assert rows, f"{(n, k)}: no row count matches F.linear"
         for m in rows:
             check(torch.randn(m, k, dtype=dtypes.bf16, device="cuda"), w, "normal")
-        aiter.logger.info(f"decode rows N={n} K={k}: M {rows} exact")
+        aiter.logger.info("decode rows N=%s K=%s: M %s exact", n, k, rows)
 
     x = torch.randn(rows[0], k, dtype=dtypes.bf16, device="cuda")
     check(x * torch.exp2(torch.randint_like(x, -10, 11)), w, "wide")
