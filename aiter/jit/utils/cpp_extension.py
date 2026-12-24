@@ -1849,7 +1849,7 @@ def _write_ninja_file_to_build_library(
             os.path.join(TORCH_INCLUDE_ROOT, "THC"),
         ]
         system_includes += include_paths(with_cuda)
-        system_includes = list(set(system_includes))
+        system_includes = list(dict.fromkeys(system_includes))
     elif with_cuda and IS_HIP_EXTENSION:
         system_includes = _rocm_include_paths()
 

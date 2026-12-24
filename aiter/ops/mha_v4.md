@@ -186,6 +186,12 @@ They start their heaviest query tiles first, and `kv_splits` slices each work-gr
 inside the one launch on rows declaring `kv_range`, never folded into the batch as the dense
 per-tensor recipes' key ranges are: MX operands are packed per tile. The partials are BF16.
 
+Without `causal`, `kv_splits` slices a dense call of the head-dimension-256 MX operands the same
+way: on the causal row, under a block holding every key, which masks nothing. That needs `Sq <= Sk`
+and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not hold. A key length
+that is not whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call
+runs the exact one.
+
 ## Packed Layouts
 
 MX producers return contiguous raw buffers when the ASM layout is not representable as an ordinary
