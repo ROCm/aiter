@@ -100,6 +100,8 @@ GPUS_PER_NODE = 8
 # one at a time.
 TILE_M = 32
 
+_DEFAULT_COMM_QUANT = "none"
+_DEFAULT_SHARED_QUANT = "a8w8"
 _COMM_QUANT = {
     "none": "none",
     "fp8": "fp8_blockwise_1x32",
@@ -141,7 +143,7 @@ def build_window_layout(
     max_recv_routes_per_rank: int | None = None,
     gemm1_tile_m: int | None = None,
     tile_group: int | None = None,
-    comm_quant: str = "fp8",
+    comm_quant: str = _DEFAULT_COMM_QUANT,
     quant: str = "a4w4",
     world_size: int = WORLD_SIZE,
     gpus_per_node: int = GPUS_PER_NODE,
@@ -246,16 +248,12 @@ class MegaMoEInternode:
       clamp; needs ``swiglu_limit`` > 0);
     * ``situ_beta`` / ``situ_linear_beta``: positive SiTUv2 gate/up saturation
       coefficients, both defaulting to 1;
-    * ``comm_quant``: ``"fp8"`` (default) quantizes both local and remote
-      node partials to FP8 with 1x32 E8M0 scales; only the remote partial
-      crosses the rail. Both are decoded before the final addition, so
-      source-node-only routes also incur this rounding. ``"none"`` keeps
-      both node partials in BF16. ``"rail_fp8"`` quantizes only the remote
-      partial (the rail hop) to FP8 and keeps the local one in BF16, so
-      source-node-only routes are not rounded (same rail bytes as "fp8";
-      max_tok_per_rank <= 4096).
-      Independently, intra-node SDMA quantizes
-      per-route GEMM2 rows before node reduction, for both source planes by default;
+    * ``comm_quant`` defaults to ``"none"``, keeping local and remote node
+      partials in BF16. ``"fp8"`` quantizes both partials to FP8 with 1x32
+      E8M0 scales before the final addition, including local-only routes.
+      ``"rail_fp8"`` quantizes only the remote partial and keeps the local
+      one in BF16 (max_tok_per_rank <= 4096). Intra-node SDMA independently
+      quantizes per-route GEMM2 rows before node reduction.
     * ``comm_alg``: ``"internode_only"`` packs tokens routed off-node and
       returns only the corresponding partials on eligible two-node xGMI
       paths. A bounded receiver still gets overflow status for an empty
@@ -290,17 +288,17 @@ class MegaMoEInternode:
     or uint8 scales) in the preshuffled layouts; only their device, element
     size, contiguity and total bytes are checked.
 
-    Fused shared experts: ``shared_w1, shared_w1_scale, shared_w2,
-    shared_w2_scale`` (optional, leading dim ``N_max``, laid out by
-    :meth:`prepare_shared_weights`; ``shared_quant`` 'a8w4' = MXFP4 weights,
-    activations the same format as the routed path (MXFP8 or MXFP4); 'a8w8' =
-    MXFP8 weights, which always need MXFP8 activations -- reused from the
-    routed buffer when ``quant='a8w4'``, or supplied by the caller via
-    ``forward(..., shared_activation=(x_fp8, x_scale))`` when ``quant='a4w4'``
-    (the same ``per_1x32_mx_quant(x, quant_mode="fp8")`` format
-    :meth:`quantize` returns, in the caller's token order; required on every
-    call in that combination)
-    let ``forward(..., fused_shared_experts=N)`` with ``1 <= N <= N_max`` add
+    For fused shared experts, pass ``shared_w1, shared_w1_scale, shared_w2,
+    shared_w2_scale`` with leading dimension ``N_max`` in the layout returned
+    by :meth:`prepare_shared_weights`. Both APIs default to ``shared_quant='a8w8'``
+    for MXFP8 weights and activations. With ``quant='a8w4'``, the shared path
+    reuses the routed activation. With ``quant='a4w4'``, supply
+    ``shared_activation=(x_fp8, x_scale)`` in token order on every fused call
+    using the format returned by ``per_1x32_mx_quant(x, quant_mode="fp8")``.
+    For MXFP4 weights, set ``shared_quant='a8w4'`` in both APIs to reuse
+    the routed activation format (MXFP8 or MXFP4).
+
+    ``forward(..., fused_shared_experts=N)`` with ``1 <= N <= N_max`` adds
     ``sum_j w[t, j] * expert_j(x[t])`` for the first N shared experts. They are
     not routed: every rank computes them on its own rows while the dispatch
     runs, and the combine adds them before the one BF16 rounding. N=0 runs the
@@ -326,13 +324,13 @@ class MegaMoEInternode:
         topk: int, quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor,
         w2_scale: torch.Tensor, max_tok_per_rank: int, mega_scheme: str = "fixedslot",
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
-        comm_quant: str = "fp8", comm_alg: str = "default", communicator=None,
+        comm_quant: str = _DEFAULT_COMM_QUANT, comm_alg: str = "default", communicator=None,
         max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         gpus_per_node: int = GPUS_PER_NODE, shared_add: bool = False,
         shared_w1: torch.Tensor | None = None, shared_w1_scale: torch.Tensor | None = None,
         shared_w2: torch.Tensor | None = None, shared_w2_scale: torch.Tensor | None = None,
-        shared_quant: str = "a8w4"):
+        shared_quant: str = _DEFAULT_SHARED_QUANT):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -548,7 +546,7 @@ class MegaMoEInternode:
 
     @classmethod
     def required_vmm_bytes(cls, *, world_size: int, model_dim: int, inter_dim: int, experts: int,
-                           topk: int, quant: str, max_tok_per_rank: int, comm_quant: str = "fp8",
+                           topk: int, quant: str, max_tok_per_rank: int, comm_quant: str = _DEFAULT_COMM_QUANT,
                            max_recv_routes_per_rank: int | None = None,
                            gpus_per_node: int = GPUS_PER_NODE) -> int:
         """The per-rank cco VMM (``per_rank_vmm``) this operator takes from a
@@ -692,14 +690,14 @@ class MegaMoEInternode:
         )
 
     @staticmethod
-    def prepare_shared_weights(w1, w1_scale, w2, w2_scale, *, shared_quant="a8w4"):
+    def prepare_shared_weights(w1, w1_scale, w2, w2_scale, *, shared_quant=_DEFAULT_SHARED_QUANT):
         """Lay raw shared-expert weights out for ``shared_w1 .. shared_w2_scale``.
 
-        ``shared_quant='a8w4'``: packed MXFP4 as :meth:`prepare_weights`.
-        ``'a8w8'``: FP8 E4M3 ``w1`` [N, 2 * inter_dim, model_dim] and ``w2``
-        [N, model_dim, inter_dim] with E8M0 scales per 1x32 along K (same
-        scale shapes as MXFP4); both weights are laid out by
-        ``shuffle_weight(16, 16)``, the scales as the routed ones."""
+        The default ``shared_quant='a8w8'`` expects FP8 E4M3 ``w1`` of shape
+        [N, 2 * inter_dim, model_dim] and ``w2`` of shape [N, model_dim, inter_dim]
+        with E8M0 scales per 1x32 along K. Both weights use a (16, 16) shuffle.
+        For packed MXFP4, pass ``shared_quant='a8w4'`` here and in the constructor.
+        """
         if shared_quant == "a8w4":
             return MegaMoEInternode.prepare_weights(w1, w1_scale, w2, w2_scale)
         if shared_quant != "a8w8":
