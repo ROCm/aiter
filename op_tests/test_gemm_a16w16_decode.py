@@ -49,5 +49,59 @@ def test_decode_rows():
         assert not decode.gemm_a16w16_decode_load(w)
 
 
+def test_decode_packed():
+    if get_gfx() != "gfx942":
+        return
+    linear = F.linear
+
+    def other_order(x, w):
+        return linear(x.flip(1), w.flip(1))
+
+    def packed_check(x, name):
+        assert decode.gemm_a16w16_decode_packed_supports(x, w, packed), x.shape
+        out = decode.gemm_a16w16_decode_packed(x, w, packed)
+        same = torch.equal(out.view(torch.int16), F.linear(x, w).view(torch.int16))
+        assert same, f"packed {(*x.shape, *w.shape)} {name}: bits differ from F.linear"
+
+    for (n, k), (*_, most) in decode._PACKED.items():
+        w = torch.randn(n, k, device="cuda").to(dtypes.fp8).to(dtypes.bf16)
+        w[3] = 0.0
+        packed = decode.gemm_a16w16_decode_pack(w)
+        rows = decode._packed_rows[w.device.index, n, k]
+        assert packed is not None and rows == tuple(range(1, most + 1)), (n, k, rows)
+        x = torch.randn(most, k, dtype=dtypes.bf16, device="cuda")
+        packed_check(x, "normal")
+        aiter.logger.info("decode packed N=%s K=%s: M %s exact", n, k, rows)
+
+    packed_check(x * torch.exp2(torch.randint_like(x, -10, 11)), "wide")
+    x[0, 3], x[-1, 5] = float("nan"), float("inf")
+    packed_check(x, "nan/inf")
+    more = torch.cat([x, x])
+    assert not decode.gemm_a16w16_decode_packed_supports(more, w, packed)
+    for other in (packed[:-1], packed.char(), packed.repeat(2)[::2]):
+        assert not decode.gemm_a16w16_decode_packed_supports(x, w, other)
+    assert not decode.gemm_a16w16_decode_packed_supports(x[0, 0], w, packed)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        late = decode.gemm_a16w16_decode_pack(w)
+        out = decode.gemm_a16w16_decode_packed(x, w, late)
+    assert torch.equal(late, packed)
+    new = torch.randn_like(w).to(dtypes.fp8).to(dtypes.bf16)
+    for weight in (w, new):
+        late.copy_(decode.gemm_a16w16_decode_pack(weight))
+        graph.replay()
+        same = torch.equal(out.view(torch.int16), F.linear(x, weight).view(torch.int16))
+        assert same, "the graph does not read the packed copy in place"
+    with (
+        mock.patch.object(decode, "_packed_rows", {}),
+        mock.patch.object(decode.F, "linear", other_order),
+    ):
+        assert decode.gemm_a16w16_decode_pack(w) is None
+    w[1, 7] = 1.0 + 2.0**-7
+    assert decode.gemm_a16w16_decode_pack(w) is None, "a value that does not fit"
+
+
 if __name__ == "__main__":
     test_decode_rows()
+    test_decode_packed()

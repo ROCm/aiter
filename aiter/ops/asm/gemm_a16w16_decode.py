@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import ctypes
 import os
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
+    _get_hip,
     current_raw_stream,
     device_guard,
     get_function,
     get_gfx_from_device,
+    hip_check,
     launch_co,
 )
 from aiter.utility import dtypes
@@ -19,6 +23,7 @@ from aiter.utility import dtypes
 _CO = os.path.join(
     AITER_ASM_DIR, "gfx942", "gemm_a16w16_decode", "gemm_a16w16_decode.co"
 )
+_CO_PACKED = os.path.join(os.path.dirname(_CO), "gemm_a16w16_decode_packed.co")
 _GROUPS = 256
 _KERNELS = {
     (6144, 3072): {
@@ -37,11 +42,51 @@ _KERNELS = {
         48: (128, 128),
     },
 }
+
+
+class _Kernel(NamedTuple):
+    groups: int
+    items: int
+    packed_bytes: int
+    max_rows: int
+
+
+_PACKED = {
+    (1280, 6144): _Kernel(80, 192, 8110080, 4),
+    (2304, 6144): _Kernel(144, 512, 14745600, 8),
+    (4608, 6144): _Kernel(288, 64, 29196288, 16),
+    (6144, 1024): _Kernel(384, 64, 6488064, 16),
+    (6144, 2048): _Kernel(192, 128, 12976128, 16),
+    (6144, 4096): _Kernel(192, 192, 26836992, 16),
+    (6144, 8192): _Kernel(192, 192, 53673984, 16),
+    (9216, 6144): _Kernel(576, 64, 58392576, 16),
+}
 _loaded = {}
+_packed_rows = {}
 
 
 class _Args(ctypes.Structure):
     _fields_ = [("x", ctypes.c_void_p), ("w", ctypes.c_void_p), ("y", ctypes.c_void_p)]
+
+
+class _PackArgs(ctypes.Structure):
+    _fields_ = [
+        ("w", ctypes.c_void_p),
+        ("packed", ctypes.c_void_p),
+        ("inexact", ctypes.c_void_p),
+    ]
+
+
+class _PackedArgs(ctypes.Structure):
+    _fields_ = [
+        ("packed", ctypes.c_void_p),
+        ("x", ctypes.c_void_p),
+        ("y", ctypes.c_void_p),
+        ("m", ctypes.c_uint32),
+        ("ldx", ctypes.c_uint32),
+        ("ldy", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+    ]
 
 
 def _launch(x: torch.Tensor, weight: torch.Tensor, index: int) -> torch.Tensor:
@@ -116,3 +161,121 @@ def gemm_a16w16_decode(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         )
     index = _loaded[x.device.index, *weight.shape][x.shape[0]]
     return _launch(x, weight, index)
+
+
+_STREAM_CAPTURE_MODE_RELAXED = 2
+
+
+@contextlib.contextmanager
+def _outside_capture(device: torch.device):
+    set_mode = _get_hip().hipThreadExchangeStreamCaptureMode
+    mode = ctypes.c_int(_STREAM_CAPTURE_MODE_RELAXED)
+    hip_check(set_mode(ctypes.byref(mode)), "hipThreadExchangeStreamCaptureMode")
+    try:
+        with torch.cuda.stream(torch.cuda.Stream(device)):
+            yield
+    finally:
+        set_mode(ctypes.byref(mode))
+
+
+def _pack(weight: torch.Tensor) -> torch.Tensor | None:
+    (n, k), dev = weight.shape, weight.device.index
+    packed = torch.zeros(
+        _PACKED[n, k].packed_bytes, dtype=torch.uint8, device=weight.device
+    )
+    inexact = torch.zeros(1, dtype=torch.int32, device=weight.device)
+    with device_guard(dev):
+        launch_co(
+            get_function(_CO_PACKED, f"gemm_a16w16_decode_pack_{n}x{k}", dev),
+            (-(-n * k // 32768), 1, 1),
+            (256, 1, 1),
+            _PackArgs(weight.data_ptr(), packed.data_ptr(), inexact.data_ptr()),
+            stream=current_raw_stream(dev),
+        )
+    return packed if inexact.item() == 0 else None
+
+
+def _launch_packed(
+    x: torch.Tensor, packed: torch.Tensor, n: int, fill: float | None = None
+) -> torch.Tensor:
+    (m, k), dev = x.shape, x.device.index
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    if fill is not None:
+        y.fill_(fill)
+    groups, items = _PACKED[n, k][:2]
+    with device_guard(dev):
+        launch_co(
+            get_function(_CO_PACKED, f"gemm_a16w16_decode_packed_{n}x{k}", dev),
+            (groups, 1, 1),
+            (items, 1, 1),
+            _PackedArgs(packed.data_ptr(), x.data_ptr(), y.data_ptr(), m, k, n, m),
+            stream=current_raw_stream(dev),
+        )
+    return y
+
+
+def gemm_a16w16_decode_pack_load(weight: torch.Tensor) -> tuple[int, ...]:
+    shape = tuple(weight.shape)
+    if (
+        shape not in _PACKED
+        or not weight.is_cuda
+        or weight.dtype != dtypes.bf16
+        or not weight.is_contiguous()
+        or not _full_gfx942(weight.device)
+    ):
+        return ()
+    key = (weight.device.index, *shape)
+    if key not in _packed_rows:
+        if torch.cuda.is_current_stream_capturing():
+            return ()
+        x, w = _check_inputs(_PACKED[shape].max_rows, *shape, weight.device)
+        w = w.to(dtypes.fp8).to(dtypes.bf16)
+        packed = _pack(w)
+        _packed_rows[key] = tuple(
+            m
+            for m in range(1, _PACKED[shape].max_rows + 1)
+            if packed is not None
+            and torch.equal(
+                _launch_packed(x[:m], packed, shape[0], float("nan")).view(torch.int16),
+                F.linear(x[:m], w).view(torch.int16),
+            )
+        )
+    return _packed_rows[key]
+
+
+def gemm_a16w16_decode_pack(weight: torch.Tensor) -> torch.Tensor | None:
+    if not gemm_a16w16_decode_pack_load(weight):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        with _outside_capture(weight.device):
+            return _pack(weight)
+    return _pack(weight)
+
+
+def gemm_a16w16_decode_packed_supports(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor
+) -> bool:
+    return (
+        x.dim() == weight.dim() == 2
+        and x.is_cuda
+        and x.device == weight.device == packed.device
+        and x.shape[1] == weight.shape[1]
+        and x.dtype == weight.dtype == dtypes.bf16
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and x.shape[0] in _packed_rows.get((x.device.index, *weight.shape), ())
+        and packed.dtype == torch.uint8
+        and packed.numel() == _PACKED[tuple(weight.shape)].packed_bytes
+        and packed.is_contiguous()
+    )
+
+
+def gemm_a16w16_decode_packed(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor
+) -> torch.Tensor:
+    if not gemm_a16w16_decode_packed_supports(x, weight, packed):
+        raise RuntimeError(
+            f"gemm_a16w16_decode_packed: unsupported x {tuple(x.shape)} {x.dtype}, "
+            f"weight {tuple(weight.shape)} {weight.dtype}"
+        )
+    return _launch_packed(x, packed, weight.shape[0])
