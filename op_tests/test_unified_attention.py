@@ -167,9 +167,10 @@ def pack_kv_cache(key_cache, value_cache):
     """vLLM's ROCM_AITER_UNIFIED_ATTN layout: one [pages, kv_heads, PAGE, 2 * D]
     buffer with K and V in the two halves of the last dim, passed as strided
     [pages, PAGE, kv_heads, D] views."""
+    head_size = key_cache.shape[-1]
     kv = torch.cat((key_cache.view(torch.uint8), value_cache.view(torch.uint8)), -1)
     kv = kv.transpose(1, 2).contiguous().view(key_cache.dtype)
-    return kv[..., :D].transpose(1, 2), kv[..., D:].transpose(1, 2)
+    return kv[..., :head_size].transpose(1, 2), kv[..., head_size:].transpose(1, 2)
 
 
 def pad_pages(cache):
@@ -196,25 +197,50 @@ def q8(x):
 
 
 def make_case(
-    query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV, page=PAGE
+    query_lens,
+    kv_lens,
+    dtype,
+    causal=True,
+    seed=3,
+    group=H // HKV,
+    page=PAGE,
+    head_size=D,
+    hkv=HKV,
 ):
-    heads = HKV * group
+    heads = hkv * group
     g = torch.Generator(device="cuda").manual_seed(seed)
     pages = [max(0, (n + page - 1) // page) for n in kv_lens]
     n_pages = max(1, sum(pages))
     q, qs = q8(
         torch.randn(
-            sum(query_lens), heads, D, device="cuda", dtype=dtypes.bf16, generator=g
+            sum(query_lens),
+            heads,
+            head_size,
+            device="cuda",
+            dtype=dtypes.bf16,
+            generator=g,
         )
     )
     k, ks = q8(
         torch.randn(
-            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages,
+            page,
+            hkv,
+            head_size,
+            device="cuda",
+            dtype=dtypes.bf16,
+            generator=g,
         )
     )
     v, vs = q8(
         torch.randn(
-            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages,
+            page,
+            hkv,
+            head_size,
+            device="cuda",
+            dtype=dtypes.bf16,
+            generator=g,
         )
     )
     perm = torch.randperm(
@@ -239,7 +265,7 @@ def make_case(
         "max_seqlen_q": max(query_lens),
         "seqused_k": torch.tensor(kv_lens, device="cuda", dtype=torch.int32),
         "max_seqlen_k": max(kv_lens),
-        "softmax_scale": D**-0.5,
+        "softmax_scale": head_size**-0.5,
         "causal": causal,
         "window_size": (-1, -1),
         "block_table": bt,
@@ -271,17 +297,58 @@ def reference(case, query_lens, kv_lens):
     )
 
 
+# Floor of the per-row bound, as a fraction of the batch-wide absmax. fp8 error in
+# a near-zero row is dominated by the absolute scale of the other rows (shared
+# descales, e4m3 rounding of P and V), so a bound relative to the row alone would
+# reject correct output; a bound relative to the whole batch alone lets an entirely
+# corrupted low-magnitude row pass. 1/16 keeps a zeroed 0.01 row in a batch of
+# max 1 failing (bound 0.0048).
+ROW_ATOL_FLOOR = 1 / 16
+
+
+def row_atol(want, dtype=dtypes.bf16, floor=ROW_ATOL_FLOOR):
+    """Per-row absolute tolerance, shape [rows, 1, ...] to broadcast over ``want``:
+    FP8_REL_ERR * max(row absmax, floor * batch absmax). A row is one query token."""
+    w = want.float().abs()
+    if w.dim() < 2 or w.numel() == 0:
+        return FP8_REL_ERR[dtype] * w.max().item() if w.numel() else 0.0
+    row = w.reshape(w.shape[0], -1).amax(dim=1)
+    bound = FP8_REL_ERR[dtype] * torch.maximum(row, floor * w.max())
+    return bound.reshape((-1,) + (1,) * (w.dim() - 1))
+
+
 def compare(want, got, atol, name):
     want, got = want.float(), got.float()
+    if torch.is_tensor(atol):
+        # NaN (unwritten or corrupt) fails the <= test.
+        bad = ~((want - got).abs() <= atol)
+        if bad.any():
+            diff = (want - got).abs()
+            finite = diff[~diff.isnan()]
+            worst = finite.max().item() if finite.numel() else float("nan")
+            rows = bad.reshape(bad.shape[0], -1).any(dim=1).nonzero().flatten()
+            raise AssertionError(
+                f"{name}: {bad.float().mean().item():.3%} elements exceed the per-row "
+                f"atol; max abs err {worst}, {int(got.isnan().sum())} NaN of "
+                f"{got.numel()}, first bad rows {rows[:8].tolist()}"
+            )
+        return 0.0
     err = checkAllclose(want, got, rtol=0, atol=atol, tol_err_ratio=0, msg=name)
-    assert err == 0, f"{name}: {err:.3%} elements exceed atol={atol}"
+    if err:
+        diff = (want - got).abs()
+        finite = diff[~diff.isnan()]
+        worst = finite.max().item() if finite.numel() else float("nan")
+        raise AssertionError(
+            f"{name}: {err:.3%} elements exceed atol={atol}; max abs err {worst}, "
+            f"{int(got.isnan().sum())} NaN of {got.numel()}"
+        )
     return err
 
 
 def measure(candidates, case, want, query_lens, kv_lens, atol=None):
-    # Output-dtype bound on the global max rather than an element-relative rtol.
+    # Per-row output-dtype bound rather than an element-relative rtol.
     if atol is None:
-        atol = FP8_REL_ERR[case["out"].dtype] * want.abs().max().item()
+        atol = row_atol(want, case["out"].dtype)
     heads = case["q"].shape[1]
     # Bottom-right-aligned causal: query i sees kv_len - q_len + i + 1 keys.
     pairs = sum(
@@ -292,11 +359,14 @@ def measure(candidates, case, want, query_lens, kv_lens, atol=None):
         )
         for q, k in zip(query_lens, kv_lens)
     )
-    flops = 4 * heads * D * pairs
-    nbytes = sum(query_lens) * heads * D * (1 + case["out"].element_size())
-    nbytes += 2 * sum(kv_lens) * HKV * D
+    head_size, hkv = case["q"].shape[-1], case["k"].shape[2]
+    flops = 4 * heads * head_size * pairs
+    nbytes = sum(query_lens) * heads * head_size * (1 + case["out"].element_size())
+    nbytes += 2 * sum(kv_lens) * hkv * head_size
     ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
+        # An unwritten row must read as NaN, not as a previous candidate's output.
+        case["out"].fill_(float("nan"))
         got = fn()
         err = compare(want, got, atol, name)
         _, us = run_perftest(fn, num_rotate_args=1)
@@ -363,7 +433,7 @@ def test_prefill(dtype, causal, kind, layout):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+            row_atol(want, case["out"].dtype),
             "small-Sq graph",
         )
     return ret
@@ -455,10 +525,68 @@ def test_decode(dtype, depth, layout):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+            row_atol(want, case["out"].dtype),
             "decode graph",
         )
     return ret
+
+
+def check_split_workspace_per_stream():
+    """Split-KV launches on two streams of one device run concurrently, so each stream
+    needs its own partials and arrival counters (cache keyed by device and stream)."""
+    from aiter.ops.flydsl.kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as ext
+
+    # max_seqlen_q > 1 keeps the call off the decode kernels; the length-1 rows are
+    # what split.
+    query_lens = [1] * 7 + [2]
+    kv_lens = [8192] * 8
+    cases, wants = [], []
+    # Only D64 reaches fp8_extend with full attention, and only a long full-attention
+    # context is long enough to split.
+    for seed in (11, 12):
+        # fp8_extend serves only bf16 output, so this runs once, not per sweep dtype.
+        case = make_case(query_lens, kv_lens, dtypes.bf16, seed=seed, head_size=64)
+        wants.append(reference(case, query_lens, kv_lens))
+        apply_layout(case, "linear")
+        cases.append(case)
+    _run_split_streams(ext, cases, wants)
+    # "0" restores the decline of a batch that may hold length-1 rows.
+    with mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "0"}):
+        try:
+            ua.unified_attention(**cases[0], backend="flydsl")
+        except RuntimeError as error:
+            assert "does not support" in str(error), error
+        else:
+            raise AssertionError("decode rows off did not decline")
+
+
+def _run_split_streams(ext, cases, wants):
+    ext._split_bufs.clear()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    torch.cuda.synchronize()
+    # Warm-up compiles on one stream without concurrency; the race run follows.
+    for case in cases:
+        ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    ext._split_bufs.clear()
+    for _ in range(20):
+        for case in cases:
+            case["out"].fill_(float("nan"))
+        for st, case in zip(streams, cases):
+            st.wait_stream(torch.cuda.current_stream())
+        # No synchronisation between the two launches.
+        for st, case in zip(streams, cases):
+            with torch.cuda.stream(st):
+                for _ in range(8):
+                    ua.unified_attention(**case, backend="flydsl")
+        torch.cuda.synchronize()
+        for i, (case, want) in enumerate(zip(cases, wants)):
+            atol = row_atol(want, case["out"].dtype)
+            compare(want, case["out"], atol, f"concurrent split-KV stream {i}")
+    assert len(ext._split_bufs) == 2, (
+        f"split workspace cache holds {len(ext._split_bufs)} entries, expected one "
+        "per stream"
+    )
 
 
 def _kernels():
@@ -548,9 +676,7 @@ def check_decode_routing(dtype):
             assert called(spies) == {
                 want_backend
             }, f"{label}: ran {called(spies)}, expected {want_backend}"
-            compare(
-                want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label
-            )
+            compare(want, case["out"], row_atol(want, dtype), label)
 
     # With the pa_decode route live, decode it declines must still reach fmha: linear
     # cache and AITER_UNIFIED_ATTN_PA_DECODE=0 on a shuffled cache.
@@ -567,7 +693,7 @@ def check_decode_routing(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             f"decode fallthrough with flag set {layout} env={env}",
         )
 
@@ -599,7 +725,7 @@ def check_decode_routing(dtype):
                 compare(
                     want,
                     case["out"],
-                    FP8_REL_ERR[dtype] * want.abs().max().item(),
+                    row_atol(want, dtype),
                     label,
                 )
             else:
@@ -610,6 +736,371 @@ def check_decode_routing(dtype):
                 else:
                     raise AssertionError(f"{label} did not decline")
                 assert not called(spies), label
+
+
+# Muse (per rank): TEP4 runs 32 q / 4 KV heads, TP8 16 / 2, both GQA 8 at head 64,
+# fp8 e4m3 per-tensor KV and bf16 out. Window (2047, 0) is a sliding layer, None a
+# full-attention layer.
+MUSE_SCALE = 64**-0.5 * 5.4730064863875
+MUSE_HEADS = ((32, 4), (16, 2))
+MUSE_WINDOW = (2047, 0)
+DECLINE = "does not support"
+# Decode rows (length 1) beside prefill/extend rows; the 8192-token rows are deep
+# enough to split over KV.
+FP8_EXTEND_KINDS = {
+    "prefill": ([1100, 700], [1100, 700]),
+    "extend": ([256, 128], [3000, 2500]),
+    "mixed": (
+        [1] * 8 + [64, 200],
+        [8192, 3000, 5000, 2500, 8192, 4100, 6000, 2200, 1000, 4000],
+    ),
+    "decode": ([1] * 8, [2600, 1000, 4000, 65, 3000, 1, 2200, 500]),
+}
+
+
+def muse_case(
+    query_lens,
+    kv_lens,
+    heads=MUSE_HEADS[0],
+    page=16,
+    head_size=64,
+    window=None,
+    layout="packed",
+    dtype=dtypes.bf16,
+    seed=3,
+    softmax_scale=MUSE_SCALE,
+):
+    """A Muse-shaped call (K|V-packed 16-token pages as vLLM builds them, or dense
+    linear pages) and its reference output."""
+    hq, hkv = heads
+    case = make_case(
+        query_lens,
+        kv_lens,
+        dtype,
+        group=hq // hkv,
+        page=page,
+        head_size=head_size,
+        hkv=hkv,
+        seed=seed,
+    )
+    case["softmax_scale"] = softmax_scale
+    case["window_size"] = window or (-1, -1)
+    want = reference(case, query_lens, kv_lens)
+    apply_layout(case, layout)
+    return case, want
+
+
+def check_close(want, got, label):
+    atol = row_atol(want, dtypes.bf16)
+    compare(want, got, atol, label)
+
+
+def declines(call, label):
+    """True when a forced flydsl call declines; a call that runs is a failure."""
+    try:
+        call()
+    except RuntimeError as error:
+        assert DECLINE in str(error), f"{label}: {error}"
+    else:
+        raise AssertionError(f"{label}: forced flydsl call did not decline")
+
+
+def run_fp8_extend(heads, head_size, window, kind, page, layout, backend):
+    query_lens, kv_lens = FP8_EXTEND_KINDS[kind]
+    case, want = muse_case(
+        query_lens, kv_lens, heads, page, head_size, window, layout=layout
+    )
+    call = partial(ua.unified_attention, **case, backend=backend)
+    return measure({backend or "auto": call}, case, want, query_lens, kv_lens)
+
+
+@benchmark()
+def test_fp8_extend(heads, head_size, window, kind, page, layout, backend):
+    return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
+
+
+@benchmark()
+def test_fp8_extend_exp_free(heads, head_size, window, kind, page, layout, backend):
+    """Exp-free softmax variant against the same reference and tolerance. The env var
+    is read per call (gate and launch), so set it around the call; it also routes the
+    call off the AOT-enrolled path onto the JIT one."""
+    key = "AITER_FLYDSL_FP8_EXTEND_EXP_FREE"
+    saved = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
+    finally:
+        if saved is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = saved
+
+
+def fp8_extend_exp_free_sweep():
+    """D64 and D128, one prefill and one extend/mixed shape each, full and windowed."""
+    h = MUSE_HEADS[0]
+    return [
+        (h, 64, None, "prefill", 16, "packed", "flydsl"),
+        (h, 64, MUSE_WINDOW, "mixed", 16, "packed", "flydsl"),
+        (h, 64, None, "extend", 16, "packed", "flydsl"),
+        (h, 128, MUSE_WINDOW, "extend", 16, "packed", "flydsl"),
+        (h, 128, MUSE_WINDOW, "mixed", 64, "linear", "flydsl"),
+    ]
+
+
+def fp8_extend_sweep():
+    """(heads, head_size, window, kind, page, layout, backend) rows: both Muse head
+    configs, full and windowed, on vLLM's 16-token K|V-packed pages; 64-token dense
+    pages and a windowed D128 as controls. Pure decode is not an fp8_extend call:
+    it runs the auto route (Triton). One auto row covers a mixed batch."""
+    rows = []
+    for heads, window, kind in itertools.product(
+        MUSE_HEADS, (None, MUSE_WINDOW), FP8_EXTEND_KINDS
+    ):
+        backend = None if kind == "decode" else "flydsl"
+        rows.append((heads, 64, window, kind, 16, "packed", backend))
+    for window, kind in itertools.product((None, MUSE_WINDOW), ("extend", "mixed")):
+        rows.append((MUSE_HEADS[0], 64, window, kind, 64, "linear", "flydsl"))
+    for kind, (page, layout) in itertools.product(
+        ("extend", "mixed"), ((16, "packed"), (64, "linear"))
+    ):
+        rows.append((MUSE_HEADS[0], 128, MUSE_WINDOW, kind, page, layout, "flydsl"))
+    rows.append((MUSE_HEADS[0], 64, MUSE_WINDOW, "mixed", 16, "packed", None))
+    return rows
+
+
+def check_fp8_extend_declines():
+    """Calls the fp8_extend gate must refuse raise "does not support" under a forced
+    flydsl call. Each case differs from an accepted control in one attribute."""
+    query_lens, kv_lens = FP8_EXTEND_KINDS["mixed"]
+    control, _ = muse_case(query_lens, kv_lens, window=MUSE_WINDOW)
+    ua.unified_attention(**control, backend="flydsl")
+
+    def forced(case):
+        return partial(ua.unified_attention, **case, backend="flydsl")
+
+    bf16_kv = dict(
+        control, k=control["k"].to(dtypes.bf16), v=control["v"].to(dtypes.bf16)
+    )
+    declines(forced(bf16_kv), "non-fp8 KV")
+    fp16_out = dict(control, out=torch.empty_like(control["out"], dtype=dtypes.fp16))
+    declines(forced(fp16_out), "fp16 out")
+    odd_page, _ = muse_case(query_lens, kv_lens, page=24, layout="linear")
+    declines(forced(odd_page), "24-token pages")
+    decode_only, _ = muse_case(*FP8_EXTEND_KINDS["decode"])
+    declines(forced(decode_only), "pure decode")
+    with mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "0"}):
+        declines(
+            forced(control), "decode rows with AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0"
+        )
+
+
+def check_fp8_extend_empty_query():
+    """An empty D64 shard (no query tokens, one sequence, zero length bounds, a [1, 0]
+    block table) passes the gate; the launcher must return before its page-id
+    prologue reads entry 0 of the empty table."""
+    control, _ = muse_case(*FP8_EXTEND_KINDS["mixed"], window=MUSE_WINDOW)
+    q = control["q"][:0]
+    empty = dict(
+        control,
+        q=q,
+        out=control["out"][:0],
+        cu_seqlens_q=torch.zeros(2, device="cuda", dtype=torch.int32),
+        max_seqlen_q=0,
+        seqused_k=torch.zeros(1, device="cuda", dtype=torch.int32),
+        max_seqlen_k=0,
+        block_table=torch.zeros(1, 0, device="cuda", dtype=torch.int32),
+    )
+    ua.unified_attention(**empty, backend="flydsl")
+    torch.cuda.synchronize()
+
+
+def check_fp8_extend_loose_k_bound():
+    """A max_seqlen_k below the longest row (a loose caller bound, or a graph replayed
+    on longer contexts) must neither strand the split merge nor leave the arrival
+    counters non-zero for the next call on the stream."""
+    from aiter.ops.flydsl.kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as ext
+
+    # The 65536-token row is a length-1 row, so it splits over KV from the bound.
+    query_lens = [1] * 7 + [64]
+    kv_lens = [65536, 3000, 4096, 5000, 2500, 8000, 6000, 1000]
+    case, want = muse_case(query_lens, kv_lens)
+    # Compile first, then drop the workspace so the first call under test starts at
+    # zero counters.
+    ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    ext._split_bufs.clear()
+    # A bound of 4096 keys is one split (no split path); 8192 is the shortest bound
+    # that splits (two splits of 32 tiles), and rows of 65536 need 16.
+    failures = []
+    for label, bound in (
+        ("max_seqlen_k=4096", 4096),
+        ("max_seqlen_k=8192", 8192),
+        ("normal call after", 65536),
+    ):
+        case["out"].fill_(float("nan"))
+        ua.unified_attention(**dict(case, max_seqlen_k=bound), backend="flydsl")
+        torch.cuda.synchronize()
+        # The kernel re-arms every counter it uses, so all are zero between calls.
+        stale = int(next(iter(ext._split_bufs.values()))[0].count_nonzero())
+        if stale:
+            failures.append(f"loose-bound {label}: {stale} counters left non-zero")
+        try:
+            check_close(want, case["out"], f"loose-bound {label}")
+        except AssertionError as error:
+            failures.append(str(error))
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_causal_split_keyless():
+    """Causal split-KV D128 at scale 128**-0.5: a short extend whose causal KV ends
+    one key past a 64-key boundary leaves its early rows with no key in the later
+    split. Such a partial must merge as an empty split, not as NaN. The Muse scale
+    (~0.68) hides the defect, so this case uses the plain head-size scale."""
+    query_lens = [16] * 8
+    failures = []
+    for kv_short in (65, 70):
+        kv_lens = [16447, 1000, 2000, 3000, kv_short, 513, 4000, 5000]
+        for page, layout in ((16, "packed"), (64, "linear")):
+            case, want = muse_case(
+                query_lens,
+                kv_lens,
+                page=page,
+                head_size=128,
+                layout=layout,
+                softmax_scale=128**-0.5,
+            )
+            case["out"].fill_(float("nan"))
+            ua.unified_attention(**case, backend="flydsl")
+            try:
+                check_close(want, case["out"], f"keyless split kv={kv_short} {layout}")
+            except AssertionError as error:
+                failures.append(str(error))
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_odd_subpages():
+    """Pages of an odd number (> 1) of 16-row blocks: forced flydsl declines, and the
+    auto route matches the reference."""
+    query_lens, kv_lens = [128, 64], [2500, 1000]
+    failures = []
+    for layout in ("packed", "linear"):
+        case, want = muse_case(query_lens, kv_lens, page=48, layout=layout)
+        auto = dict(case, out=torch.full_like(case["out"], float("nan")))
+        ua.unified_attention(**auto, backend=None)
+        try:
+            check_close(want, auto["out"], f"48-token pages {layout} auto")
+        except AssertionError as error:
+            failures.append(str(error))
+        try:
+            ua.unified_attention(**case, backend="flydsl")
+        except RuntimeError as error:
+            assert DECLINE in str(error), error
+        else:
+            diff = (want - case["out"].float()).abs()
+            failures.append(
+                f"48-token pages {layout}: forced flydsl served them, max abs err "
+                f"{diff.nan_to_num(nan=float('inf')).max().item()}"
+            )
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_auto_route():
+    """A Muse mixed batch on the auto route runs fp8_extend; with decode rows
+    switched off it goes to Triton."""
+    kernels = _kernels()
+    query_lens, kv_lens = [1] * 4 + [64, 200], [8192, 3000, 5000, 2500, 1000, 4000]
+    # Exactly the call the router cannot rule out decode rows for.
+    assert sum(query_lens) <= (len(query_lens) - 1) * max(query_lens) + 1
+    failures = []
+    for env, want_ran in (("1", "fp8_extend"), ("0", "triton")):
+        case, want = muse_case(query_lens, kv_lens, window=MUSE_WINDOW)
+        with (
+            mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": env}),
+            mock.patch.object(
+                kernels, "flydsl_fp8_extend", wraps=kernels.flydsl_fp8_extend
+            ) as extend,
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=None)
+        spies["fp8_extend"] = extend
+        label = f"auto route, DECODE_ROWS={env}"
+        if called(spies) != {want_ran}:
+            failures.append(f"{label}: ran {called(spies)}, expected {want_ran}")
+            continue
+        check_close(want, case["out"], label)
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_d128_window_auto_route():
+    """D128 with a sliding window is an fp8_extend call, so auto routing does not
+    veto it with the packed-BN64 workgroup estimate (which models the fmha launch):
+    the mixed batch below launches 108 packed workgroups, under the 2-per-CU floor.
+    D128 full attention keeps that policy and stays on Triton."""
+    kernels = _kernels()
+    query_lens, kv_lens = FP8_EXTEND_KINDS["mixed"]
+    failures = []
+    for window, want_ran in ((MUSE_WINDOW, "fp8_extend"), (None, "triton")):
+        # Full attention at D128: the same shape has decode rows, which the D128
+        # gate declines, so use a prefill-only one that is under-filled instead.
+        lens = (query_lens, kv_lens) if window else ([200, 64], [3000, 2500])
+        case, want = muse_case(*lens, head_size=128, window=window)
+        label = f"D128 auto route, window={window}"
+        with (
+            mock.patch.object(
+                kernels, "flydsl_fp8_extend", wraps=kernels.flydsl_fp8_extend
+            ) as extend,
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=None)
+        spies["fp8_extend"] = extend
+        if called(spies) != {want_ran}:
+            failures.append(f"{label}: ran {called(spies)}, expected {want_ran}")
+            continue
+        check_close(want, case["out"], label)
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_graph_capture():
+    """The split workspace allocated while a graph is captured must be valid for an
+    eager call before any replay, and for the replay."""
+    from aiter.ops.flydsl.kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as ext
+
+    query_lens, kv_lens = [1] * 7 + [2], [8192] * 8
+    case, want = muse_case(query_lens, kv_lens)
+    ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    # A fresh stream with no cached workspace: the capture allocates it.
+    ext._split_bufs.clear()
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        ua.unified_attention(**case, backend="flydsl")
+    # The capture only records the counters' zero fill; nothing has run yet.
+    counters = next(iter(ext._split_bufs.values()))[0]
+    assert counters.numel() > 1 and ext._split_bufs, "capture built no split workspace"
+    stale = int(counters.count_nonzero())
+    failures = []
+    if stale:
+        failures.append(f"{stale} arrival counters non-zero before any replay")
+    with torch.cuda.stream(stream):
+        case["out"].fill_(float("nan"))
+        ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    for label, run in (
+        ("eager call after capture", None),
+        ("replay", lambda: graph.replay()),
+    ):
+        if run is not None:
+            case["out"].fill_(float("nan"))
+            with torch.cuda.stream(stream):
+                run()
+            torch.cuda.synchronize()
+        try:
+            check_close(want, case["out"], f"graph capture: {label}")
+        except AssertionError as error:
+            failures.append(str(error))
+    assert not failures, "; ".join(failures)
 
 
 def check_triton_only_arg_routing(dtype):
@@ -785,7 +1276,7 @@ def check_batch_limits(dtype):
     compare(
         want,
         case["out"],
-        FP8_REL_ERR[dtype] * want.abs().max().item(),
+        row_atol(want, dtype),
         "causal B=512 falls back to Triton",
     )
     # Non-causal has no fallback, so B=2048 raises rather than declines.
@@ -805,7 +1296,7 @@ def check_batch_limits(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             f"batch limit B={num_seqs} causal={causal}",
         )
 
@@ -858,7 +1349,7 @@ def check_subpage_gate(dtype):
     case = make_case(query_lens, kv_lens, dtype, group=8, page=16)
     want = reference(case, query_lens, kv_lens)
     apply_layout(case, "packed")
-    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    atol = row_atol(want, dtype)
     seqs = len(query_lens)
     wide = dict(
         case,
@@ -879,7 +1370,12 @@ def check_subpage_gate(dtype):
         v_descale=one["v_descale"].reshape(1, 1).expand(1, HKV),
     )
     assert run(one, "flydsl") == {"fmha"}
-    compare(one_want, one["out"], atol, "broadcast descales, one sequence")
+    compare(
+        one_want,
+        one["out"],
+        row_atol(one_want, dtype),
+        "broadcast descales, one sequence",
+    )
 
     def declines(case, label):
         try:
@@ -913,7 +1409,7 @@ def check_auto_occupancy_guard(dtype):
     it fills and forced FlyDSL run the fmha kernel."""
     query_lens, kv_lens = [64, 64], [2048, 2048]
     case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
-    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    atol = row_atol(want, dtype)
     # The launched grid, idle compact slots included.
     wgs = _kernels().packed_bn64_workgroups(sum(query_lens), H, HKV, len(query_lens))
     assert wgs == HKV * (sum(query_lens) // (128 // (H // HKV)) + len(query_lens))
@@ -968,7 +1464,7 @@ def check_auto_precheck(dtype):
             continue
         assert not entry.called, f"{label}: reached the FlyDSL entry point"
         assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
-        compare(want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label)
+        compare(want, case["out"], row_atol(want, dtype), label)
 
 
 def check_bucket_crossings(dtype):
@@ -985,7 +1481,7 @@ def check_bucket_crossings(dtype):
             kv_lens = [(70, 200, 5, 129)[i % 4] for i in range(num_seqs)]
             case = make_case(query_lens, kv_lens, dtype, causal=causal)
             want = reference(case, query_lens, kv_lens)
-            atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+            atol = row_atol(want, dtype)
             for layout in LAYOUTS:
                 got = dict(case, out=torch.full_like(case["out"], float("nan")))
                 apply_layout(got, layout)
@@ -998,21 +1494,41 @@ def check_bucket_crossings(dtype):
                 )
 
 
-def check_uniform_capture_ragged_replay(dtype):
+def check_uniform_capture_ragged_replay(dtype, kv_lens=(300, 777, 100, 2048)):
     """A graph captured on a uniform batch compiles the interleaved (rank-major)
     q-block order. The kernel re-checks uniformity on the device, so replaying the
-    graph with a ragged cu_seqlens_q of the same total must stay correct."""
-    kv_lens = [300, 777, 100, 2048]
+    graph with a ragged cu_seqlens_q of the same total must stay correct. A context
+    of 128 tiles or more is deep enough for the router to split over KV outside a
+    capture; the capture must keep the single-pass body, whose split workspace and
+    combine grid would be bound to the captured max_seqlen_q."""
     capture_lens, replay_lens = [32] * 4, [64, 16, 32, 16]
     for layout in LAYOUTS:
         case = make_case(capture_lens, kv_lens, dtype, causal=True)
         linear = dict(case)  # the reference reads the linear pools
         apply_layout(case, layout)
         call = partial(ua.unified_attention, **case, backend="flydsl")
-        call()  # warm the kernel outside capture
+        with mock.patch.object(
+            _kernels(), "_get_kernel", wraps=_kernels()._get_kernel
+        ) as launchers:
+            call()  # warm the kernel outside capture
+        eager_splits = max(
+            c.kwargs.get("num_kv_splits", 1) for c in launchers.call_args_list
+        )
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with (
+            mock.patch.object(
+                _kernels(), "_get_kernel", wraps=_kernels()._get_kernel
+            ) as launchers,
+            torch.cuda.graph(graph),
+        ):
             call()
+        captured_splits = max(
+            c.kwargs.get("num_kv_splits", 1) for c in launchers.call_args_list
+        )
+        # Only bf16 output splits; the deep context makes the eager call do so, so
+        # that the capture guard is what keeps the graph single-pass.
+        assert (eager_splits > 1) == (dtype == dtypes.bf16 and max(kv_lens) >= 8192)
+        assert captured_splits == 1, f"capture launched {captured_splits} KV splits"
         for lens in (capture_lens, replay_lens):
             case["cu_seqlens_q"].copy_(
                 torch.tensor(
@@ -1025,7 +1541,7 @@ def check_uniform_capture_ragged_replay(dtype):
             compare(
                 want,
                 case["out"],
-                FP8_REL_ERR[dtype] * want.abs().max().item(),
+                row_atol(want, dtype),
                 f"uniform capture, replay lens={lens} {layout}",
             )
 
@@ -1065,7 +1581,7 @@ def check_decode_layer_graphs(dtype):
             compare(
                 want,
                 case["out"],
-                FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+                row_atol(want, case["out"].dtype),
                 f"{label} layer {i}",
             )
 
@@ -1127,7 +1643,7 @@ def check_decode_workspace_growth(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             label,
         )
 
@@ -1352,6 +1868,12 @@ def main():
                 if not (c and k == "empty_row")
             ],
         ),
+        ("fp8_extend", test_fp8_extend, fp8_extend_sweep()),
+        (
+            "fp8_extend exp-free",
+            test_fp8_extend_exp_free,
+            fp8_extend_exp_free_sweep(),
+        ),
         (
             "decode",
             test_decode,
@@ -1390,6 +1912,27 @@ def main():
         check_auto_precheck(dtype)
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
+        check_uniform_capture_ragged_replay(dtype, kv_lens=(300, 777, 100, 8192))
+    # None of these depends on the sweep dtype (fp8_extend serves bf16 out only).
+    # Run them all before failing, so one defect does not hide the others.
+    failures = []
+    for check in (
+        check_split_workspace_per_stream,
+        check_fp8_extend_declines,
+        check_fp8_extend_empty_query,
+        check_fp8_extend_loose_k_bound,
+        check_fp8_extend_odd_subpages,
+        check_fp8_extend_causal_split_keyless,
+        check_fp8_extend_auto_route,
+        check_fp8_extend_d128_window_auto_route,
+        check_fp8_extend_graph_capture,
+    ):
+        try:
+            check()
+        except AssertionError as error:
+            failures.append(f"{check.__name__}: {error}")
+            aiter.logger.error("FAIL %s: %s", check.__name__, error)
+    assert not failures, "\n".join(failures)
     aiter.logger.info(
         "PASS: all unified-attention test groups; all candidate timings non-zero"
     )
