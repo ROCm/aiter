@@ -46,6 +46,17 @@ def _cfgs():
     return tuple(load_asm_cfg_csv(_CSV)) if os.path.isfile(_CSV) else ()
 
 
+@functools.cache
+def _shapes():
+    return frozenset(
+        (c["E"], m) for c in _cfgs() for m in range(c["m_lo"], c["m_hi"] + 1)
+    )
+
+
+def has_row(num_experts, num_tokens):
+    return ENABLED and (num_experts, num_tokens) in _shapes()
+
+
 def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None):
     M, topk = topk_ids.shape
     dev = topk_ids.device
