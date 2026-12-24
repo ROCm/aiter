@@ -7,9 +7,11 @@ push, then kernel2's node reduce / rail return / combine on the first
 
 Hand-off instead of the old kernel boundary: a CTA leaving Stage1 waits for
 Stage1's tables-final gate (h1_queue_eos == this generation: expert counts,
-tile maps, row metadata are published), drops stale L1 lines (L2 once per XCD), and
-starts claiming GEMM2 units.  GMM1 runs with ``group_ready``: h1 is stored
-write-through and the last of a tile group's GMM1 jobs writes the generation
+tile maps, row metadata are published), invalidates L2 once per XCD, runs
+invalidate_l1 (it does not drop lines this CU already holds; the tables Stage2
+reads are first read after this point), and starts claiming GEMM2 units.
+GMM1 runs with ``group_ready``: h1 is stored write-through and the last of a
+tile group's GMM1 jobs writes the generation
 into that group's ready word, which each GEMM2 unit polls before loading its
 A tile.  So GEMM2 starts on finished groups while other CTAs are still in
 GMM1 (all CTAs are resident, and a CTA only leaves GMM1 once every job has

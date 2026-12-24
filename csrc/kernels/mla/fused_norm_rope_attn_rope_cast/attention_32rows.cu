@@ -651,12 +651,22 @@ __device__ __forceinline__ int h64_order_768(const FusedNormRopeAttnRopeCastArgs
     return ((upper ? 64 : 0) + __ffsll(chosen) - 1) * width + token % width;
 }
 
+// Transpose eight six-query requests at a time. Preserve the order of
+// the final incomplete group and any queries outside the given range.
+__device__ __forceinline__ int interleave_query_48(int index, int count)
+{
+    const int first = index / 48 * 48;
+    return first + 48 <= count ? first + (index % 8) * 6 + index % 48 / 8 : index;
+}
+
 template <class Value, int Count, int Align>
 __device__ __forceinline__ Value* persistent_job_lds()
 {
     __shared__ __attribute__((aligned(Align))) Value data[Count];
     return data;
 }
+using fused_mla_32rows::VPrefetch;
+
 template <bool RotateQ,
           int KvLayout,
           bool H64Schedule     = false,
@@ -671,7 +681,8 @@ template <bool RotateQ,
           int TailSplits       = 4,
           bool Scheduled       = false,
           bool RangePlan       = false,
-          bool MultiTail       = false>
+          bool MultiTail       = false,
+          VPrefetch PrefetchV  = VPrefetch::Off>
 __device__ __forceinline__ void
 fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {})
 {
@@ -705,15 +716,18 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     int t           = Scheduled ? item.x : tail ? bulk + task / parts : int(blockIdx.x);
     if constexpr(SeparateH64Rows && !Scheduled)
     {
-        // Transpose complete groups of eight six-query requests. The final partial
-        // group keeps its original order. All CSR and output accesses use t.
-        constexpr int request_width      = 6;
-        constexpr int requests_per_group = 8;
-        constexpr int group_size         = request_width * requests_per_group;
-        const int first                  = t / group_size * group_size;
-        if(first + group_size <= (SplitTail ? bulk : a.tokens))
-            t = first + (t % requests_per_group) * request_width +
-                (t % group_size) / requests_per_group;
+        // Preserve interleaving for live tails. When the last round is all
+        // padding, do not transpose full queries into that round. The decision
+        // is uniform across every group that could cross the boundary.
+        int limit = SplitTail ? bulk : a.tokens;
+        if constexpr(!SplitTail && !OrderGroups)
+        {
+            constexpr int workers = h64_staged_workers;
+            if(a.tokens > workers && a.prefix_indptr[workers] == a.prefix_indptr[a.tokens] &&
+               a.extend_indptr[workers] == a.extend_indptr[a.tokens])
+                limit = workers;
+        }
+        t = interleave_query_48(t, limit);
     }
     if constexpr(OrderGroups)
         t = h64_order_768(a, t);
@@ -760,6 +774,22 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     int q_scales[4];
     opus::vector_t<float, 8> o[16];
     opus::static_for<16>([&](auto chunk) { opus::clear(o[int(chunk)]); });
+    constexpr int Ahead = PrefetchV == VPrefetch::BeforeLastQK ? 12 : 0;
+    auto q_offset = [&](int step, int part) {
+        return step * 128 + (group / 2) * 32 + (group % 2) * 16 + part * 64;
+    };
+    auto read_q = [&](int i) {
+        const int d = q_offset(i / 4, (i / 2) % 2) + (i % 2) * 8;
+        return *reinterpret_cast<const B8*>(a.q + (int64_t(t) * a.heads + hload) * 512 + d);
+    };
+    B8 loaded[Ahead > 0 ? Ahead : 1];
+    if constexpr(Ahead > 0)
+    {
+        opus::static_for<Ahead>([&](auto i) {
+            loaded[int(i)] = read_q(int(i));
+        });
+        __builtin_amdgcn_sched_barrier(0);
+    }
     // Each lane reads the two 16-byte pieces consumed by scaled MFMA.
     // Only two scalar group maxima and one scale code cross lanes per step.
     opus::static_for<4>([&](auto step) {
@@ -767,11 +797,15 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
             int codes[2];
             opus::static_for<2>([&](auto part) {
                 const int d =
-                    int(step) * 128 + (group / 2) * 32 + (group % 2) * 16 + int(part) * 64;
+                    q_offset(int(step), int(part));
                 opus::vector_t<float, 16> values;
                 opus::static_for<2>([&](auto sub) {
-                    B8 x = *reinterpret_cast<const B8*>(a.q + (int64_t(t) * a.heads + hload) * 512 +
-                                                        d + int(sub) * 8);
+                    constexpr int index = int(step) * 4 + int(part) * 2 + int(sub);
+                    B8 x;
+                    if constexpr(index < Ahead)
+                        x = loaded[index];
+                    else
+                        x = read_q(index);
                     if constexpr(QNorm)
                         fused_q_norm::apply(x, q_inv);
                     if constexpr(RotateQ && int(step) == 3 && int(part) == 1)
@@ -787,7 +821,18 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
                         [&](auto j) { values[int(sub) * 8 + int(j)] = f32(x[int(j)]); });
                 });
                 float amax = 1e-30f;
-                opus::static_for<16>([&](auto j) { amax = fmaxf(amax, fabsf(values[int(j)])); });
+                if constexpr(PrefetchV == VPrefetch::BeforeLastQK)
+                {
+                    float partial[4];
+                    opus::static_for<4>([&](auto k) { partial[int(k)] = amax; });
+                    opus::static_for<16>([&](auto j) {
+                        constexpr int k = int(j) % 4;
+                        partial[k] = fmaxf(partial[k], fabsf(values[int(j)]));
+                    });
+                    opus::static_for<4>([&](auto k) { amax = fmaxf(amax, partial[int(k)]); });
+                }
+                else
+                    opus::static_for<16>([&](auto j) { amax = fmaxf(amax, fabsf(values[int(j)])); });
                 const uint32_t other =
                     __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, __float_as_uint(amax));
                 amax                = fmaxf(amax, __uint_as_float(other));
@@ -855,18 +900,19 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
                                   HeadTile / 64,
                                   PVReuse,
                                   SeparateH64Rows,
-                                  SeparateH64Rows>(src,
-                                                   end - begin + extend_end - extend_begin,
-                                                   tiles,
-                                                   reinterpret_cast<char*>(kv_tile),
-                                                   q,
-                                                   q_scales,
-                                                   raw_k,
-                                                   o,
-                                                   actual_max,
-                                                   m,
-                                                   l,
-                                                   a.softmax_scale * log2e);
+                                  SeparateH64Rows,
+                                  PrefetchV>(src,
+                                             end - begin + extend_end - extend_begin,
+                                             tiles,
+                                             reinterpret_cast<char*>(kv_tile),
+                                             q,
+                                             q_scales,
+                                             raw_k,
+                                             o,
+                                             actual_max,
+                                             m,
+                                             l,
+                                             a.softmax_scale * log2e);
         }
     }
     else
@@ -1095,73 +1141,105 @@ template <bool RotateQ,
           bool OrderGroups     = false,
           bool SplitTail       = false,
           int TailBulk         = 256,
-          int TailSplits       = 4>
+          int TailSplits       = 4,
+          VPrefetch PrefetchV  = VPrefetch::Off>
 __global__ __launch_bounds__(
     HeadTile * 4,
     SplitTail
         ? 2
         : 1) void fused_norm_rope_attn_rope_cast_fp8_qk_decode_64(FusedNormRopeAttnRopeCastArgs a)
 {
-    fp8_qk_decode_64_step<RotateQ,
-                          KvLayout,
-                          H64Schedule,
-                          QNorm,
-                          TwoSources,
-                          HeadTile,
-                          SeparateH64Rows,
-                          WidePositions,
-                          OrderGroups,
-                          SplitTail,
-                          TailBulk,
-                          TailSplits>(a, make_int4(0, 0, 0, 0));
-}
-
-__device__ __forceinline__ int interleave_query_48(int index, int count)
-{
-    const int first = index / 48 * 48;
-    return first + 48 <= count ? first + (index % 8) * 6 + index % 48 / 8 : index;
+    const auto run = [](FusedNormRopeAttnRopeCastArgs args) {
+        fp8_qk_decode_64_step<RotateQ,
+                              KvLayout,
+                              H64Schedule,
+                              QNorm,
+                              TwoSources,
+                              HeadTile,
+                              SeparateH64Rows,
+                              WidePositions,
+                              OrderGroups,
+                              SplitTail,
+                              TailBulk,
+                              TailSplits,
+                              false, // Scheduled
+                              false, // RangePlan
+                              false, // MultiTail
+                              PrefetchV>(args, make_int4(0, 0, 0, 0));
+    };
+    if constexpr(HeadTile == 128 && QNorm && TwoSources)
+    {
+        const int t = blockIdx.x;
+        if(a.prefix_indptr[t] == a.prefix_indptr[t + 1] &&
+           a.extend_indptr[t] == a.extend_indptr[t + 1])
+        {
+            // Constant zero capacities let the compiler elide Q/KV work and
+            // retain the normal inverse-RoPE, quantization and statistics.
+            a.prefix_capacity = a.extend_capacity = 0;
+            run(a);
+            return;
+        }
+    }
+    run(a);
 }
 
 namespace persistent_tail {
-template <bool HasHeader = false>
-__global__ void build_direct(const int* p, const int* e, int* work, int t)
+__device__ __forceinline__ int4 read_range(const int* p, const int* e, int q, int t)
 {
-    __shared__ int offset[4 * 16];
+    const int pb = max(0, min(t * 512, p[q])), eb = max(0, min(t * 128, e[q]));
+    return make_int4(pb, max(pb, min(t * 512, p[q + 1])), eb, max(eb, min(t * 128, e[q + 1])));
+}
+
+__device__ __forceinline__ int tile_count(int4 r)
+{
+    return (r.y - r.x + 31) / 32 + (r.w - r.z + 31) / 32;
+}
+
+// Stable length buckets. Staged workers with a second job need short first
+// jobs. Ordered workers pair opposite ends of the existing long-first list.
+template <bool Staged>
+__device__ __forceinline__ void order_queries(const int* p,
+                                              const int* e,
+                                              int t,
+                                              int* items,
+                                              int4* spans,
+                                              int* balance)
+{
+    constexpr int passes = Staged ? 2 : 4;
+    constexpr int bins   = Staged ? 8 : 4;
+    constexpr int waves  = passes * 4;
+    static_assert(bins * waves == 64 && h64_staged_workers == 2 * 256);
+    __shared__ int offset[bins * waves];
     const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
-    if(!tid)
-    {
-        work[5 * t] = 0;
-        if constexpr(HasHeader)
-            work[-4] = 0;
-    }
-    int query[4], bin[4], local_rank[4];
-    int4 ranges[4];
+    const int count = Staged ? h64_staged_workers : t;
+    int query[passes], bin[passes], local_rank[passes];
+    int4 ranges[passes];
 #pragma unroll
-    for(int pass = 0; pass < 4; pass++)
+    for(int pass = 0; pass < passes; pass++)
     {
         const int w = pass * 256 + tid;
-        const int q = interleave_query_48(w, t);
+        const int q = interleave_query_48(w, count);
         query[pass] = q;
         int4 r      = {0, 0, 0, 0};
         int b       = -1;
-        if(w < t)
+        if(w < count)
         {
-            r.x         = max(0, min(t * 512, p[q]));
-            r.y         = max(r.x, min(t * 512, p[q + 1]));
-            r.z         = max(0, min(t * 128, e[q]));
-            r.w         = max(r.z, min(t * 128, e[q + 1]));
-            const int n = (r.y - r.x + 31) / 32 + (r.w - r.z + 31) / 32;
-            b           = n >= 18 ? 0 : n >= 6 ? 1 : n ? 2 : 3;
+            r           = read_range(p, e, q, t);
+            const int n = tile_count(r);
+            // Three 32-row tiles per bucket cover the common 0..20 tile range.
+            b = Staged ? min(bins - 1, n / 3) : n >= 18 ? 0 : n >= 6 ? 1 : n ? 2 : 3;
+            if constexpr(Staged)
+                spans[q] = r;
         }
         ranges[pass] = r;
         bin[pass]    = b;
         int rank     = 0;
 #pragma unroll
-        for(int k = 0; k < 4; k++)
+        for(int k = 0; k < bins; k++)
         {
             const auto mask = __ballot(b == k);
             if(!lane)
-                offset[k * 16 + pass * 4 + wave] = __popcll(mask);
+                offset[k * waves + pass * 4 + wave] = __popcll(mask);
             if(b == k)
                 rank = __popcll(mask & ((1ull << lane) - 1));
         }
@@ -1179,22 +1257,33 @@ __global__ void build_direct(const int* p, const int* e, int* work, int t)
                 sum += left;
         }
         offset[lane] = sum - v;
-        if(lane == 16 || lane == 32 || lane == 48)
-            if(sum - v != 0 && sum - v != t)
-                atomicOr(work + 5 * t, 1);
+        if constexpr(!Staged)
+            if(lane % waves == 0 && sum - v != 0 && sum - v != t)
+                atomicOr(balance, 1);
     }
     __syncthreads();
 #pragma unroll
-    for(int k = 0; k < 4; k++)
+    for(int k = 0; k < passes; k++)
     {
         const int b = bin[k];
         if(b >= 0)
         {
-            const int dest                      = offset[b * 16 + k * 4 + wave] + local_rank[k];
-            reinterpret_cast<int4*>(work)[dest] = ranges[k];
-            work[t * 4 + dest]                  = query[k];
+            const int dest = offset[b * waves + k * 4 + wave] + local_rank[k];
+            if constexpr(!Staged)
+                spans[dest] = ranges[k];
+            items[dest] = query[k];
         }
     }
+}
+
+__global__ void build_direct(const int* p, const int* e, int* work, int t)
+{
+    if(!threadIdx.x)
+    {
+        work[5 * t] = 0;
+        work[-4]    = 0;
+    }
+    order_queries<false>(p, e, t, work + 4 * t, reinterpret_cast<int4*>(work), work + 5 * t);
 }
 } // namespace persistent_tail
 
@@ -1205,23 +1294,33 @@ __global__ void prepare(const int* p, const int* e, int* plan, int t, int base)
     int i = threadIdx.x;
     if(i >= t - base)
         return;
-    int q       = base + i;
-    auto length = [&](const int* ip, int cap) {
-        int b = max(0, min(cap, ip[q]));
-        return max(b, min(cap, ip[q + 1])) - b;
-    };
-    int tiles = (length(p, t * 512) + 31) / 32 + (length(e, t * 128) + 31) / 32;
-    plan[i]   = tiles >= 6 ? tiles : 0;
+    const auto r    = persistent_tail::read_range(p, e, base + i, t);
+    const int tiles = persistent_tail::tile_count(r);
+    plan[i]         = tiles >= 6 ? tiles : 0;
 }
 template <bool Wide, int Base, int Parts>
 __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs a, const int* plan)
 {
 #if defined(__gfx950__)
     int w = blockIdx.x, token = w, part = -1, lo = 0, hi = 0;
-    if(w < Base)
+    int tiles = 0;
+    if constexpr(Base == 256)
     {
-        token = interleave_query_48(w, Base);
-        // Keep partial-output addressing out of the first Base workgroups.
+        if(w >= Base)
+        {
+            const int tail = (w - Base) / Parts;
+            tiles          = plan[tail];
+            token          = Base + tail;
+            if(!tiles && (w - Base) % Parts)
+                return;
+        }
+    }
+    if(w < Base || (Base == 256 && !tiles))
+    {
+        if(w < Base)
+            token = interleave_query_48(w, Base);
+        // Reuse the whole-query epilogue for unsplit T257-264 tails.
+        constexpr auto prefetch = Base == 256 ? VPrefetch::BeforeLastQK : VPrefetch::Off;
         fp8_qk_decode_64_step<true,
                               fused_kv_layout::strided_fp8_rows,
                               true,
@@ -1234,15 +1333,19 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
                               false,
                               Base,
                               Parts,
-                              true>(a, make_int4(token, -1, 0, 0));
+                              true,
+                              false, // RangePlan
+                              false, // MultiTail
+                              prefetch>(a, make_int4(token, -1, 0, 0));
         return;
     }
     else
     {
-        int tail  = (w - Base) / Parts;
-        part      = (w - Base) % Parts;
-        token     = Base + tail;
-        int tiles = plan[tail];
+        int tail = (w - Base) / Parts;
+        part     = (w - Base) % Parts;
+        token    = Base + tail;
+        if constexpr(Base != 256)
+            tiles = plan[tail];
         if(!tiles)
         {
             if(part)
@@ -1284,59 +1387,44 @@ hipError_t launch(const FusedNormRopeAttnRopeCastArgs& a, const int* p, hipStrea
 }
 } // namespace fixed_two
 namespace worklist {
-__device__ __forceinline__ void
-make_items(const int* p, const int* e, int* plan, int t, int base, int parts)
+__global__ void prepare(const int* p, const int* e, int* plan, int t, int base, int parts)
 {
     const int thread = threadIdx.x, tail = t - base;
-    int* count = plan + tail;
-    int* items = count + 1;
-    for(int i = thread; i < base; i += blockDim.x)
-        items[i] = interleave_query_48(i, base);
-    __shared__ int starts[h64_worklist_tail_capacity];
+    int* count  = plan + tail;
+    int* items  = count + 1;
+    auto* spans = reinterpret_cast<int4*>(plan + worklist_range_offset(t, tail, parts));
+    persistent_tail::order_queries<true>(p, e, t, items, spans, nullptr);
+
+    // One record per tail query, plus (parts - 1) extra records per split.
+    // Count preceding splits in the two waves instead of scanning on lane 0.
+    static_assert(h64_worklist_tail_capacity == 2 * 64);
+    __shared__ int splits[2];
+    bool split = false;
     if(thread < tail)
     {
-        const int q = base + thread;
-        auto len    = [&](const int* ip, int cap) {
-            int b = max(0, min(cap, ip[q]));
-            return max(b, min(cap, ip[q + 1])) - b;
-        };
-        int tiles        = (len(p, t * 512) + 31) / 32 + (len(e, t * 128) + 31) / 32;
-        const bool split = tiles >= 6;
-        plan[thread]     = split ? tiles : 0;
-        starts[thread]   = split ? parts : 1;
+        const int q     = base + thread;
+        const int4 r    = persistent_tail::read_range(p, e, q, t);
+        const int tiles = persistent_tail::tile_count(r);
+        spans[q]        = r;
+        split           = tiles >= 6;
+        plan[thread]    = split ? tiles : 0;
     }
+    const int lane  = thread % 64;
+    const auto mask = __ballot(split);
+    if(!lane && thread < h64_worklist_tail_capacity)
+        splits[thread / 64] = __popcll(mask);
     __syncthreads();
     if(thread == 0)
-    {
-        int n = base;
-        for(int i = 0; i < tail; ++i)
-        {
-            int size  = starts[i];
-            starts[i] = n;
-            n += size;
-        }
-        *count = n;
-    }
-    __syncthreads();
+        *count = t + (splits[0] + splits[1]) * (parts - 1);
     if(thread < tail)
     {
-        int q = base + thread, start = starts[thread];
-        if(!plan[thread])
+        const int before = __popcll(mask & ((1ull << lane) - 1)) + (thread >= 64 ? splits[0] : 0);
+        const int q = base + thread, start = q + before * (parts - 1);
+        if(!split)
             items[start] = q;
         else
             for(int i = 0; i < parts; ++i)
                 items[start + i] = ~(q * 8 + i);
-    }
-}
-__global__ void prepare(const int* p, const int* e, int* plan, int t, int base, int parts)
-{
-    make_items(p, e, plan, t, base, parts);
-    int4* ranges = reinterpret_cast<int4*>(plan + worklist_range_offset(t, t - base, parts));
-    for(int q = threadIdx.x; q < t; q += blockDim.x)
-    {
-        int pb = max(0, min(t * 512, p[q])), eb = max(0, min(t * 128, e[q]));
-        ranges[q] =
-            make_int4(pb, max(pb, min(t * 512, p[q + 1])), eb, max(eb, min(t * 128, e[q + 1])));
     }
 }
 } // namespace worklist
@@ -1350,7 +1438,7 @@ hipError_t prepare_fixed_plan(const int* p, const int* e, int* plan, int t, hipS
     }
     if(route.path == H64Path::ordered)
     {
-        persistent_tail::build_direct<true><<<1, 256, 0, s>>>(p, e, plan + 4, t);
+        persistent_tail::build_direct<<<1, 256, 0, s>>>(p, e, plan + 4, t);
         return hipGetLastError();
     }
 
@@ -1405,6 +1493,9 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                                                                  const int* plan)
 {
 #if defined(__gfx950__)
+    // Both two- and four-way plans overlap V reads in the first job
+    // and each split. Keep unsplit short second jobs on the original path.
+    constexpr auto prefetch = VPrefetch::Always;
     const int worker = blockIdx.x, n = a.tokens - h64_staged_workers;
     const int* records = plan + n + 1;
     const int4* ranges = reinterpret_cast<const int4*>(plan + worklist_range_offset(a.tokens, n, Parts));
@@ -1422,7 +1513,9 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                           h64_staged_workers,
                           1,
                           true,
-                          true>(a, make_int4(first, -1, 0, 0), ranges[first]);
+                          true,
+                          false, // MultiTail
+                          prefetch>(a, make_int4(first, -1, 0, 0), ranges[first]);
     const int second = h64_staged_workers + worker;
     if(second >= plan[n])
         return;
@@ -1462,7 +1555,8 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                               Parts,
                               true,
                               true,
-                              true>(
+                              true,
+                              prefetch>(
             a,
             make_int4(token, part, tiles * part / Parts, tiles * (part + 1) / Parts),
             ranges[token]);
@@ -1660,18 +1754,18 @@ hipError_t launch_attention_for_kv_layout(const FusedNormRopeAttnRopeCastArgs* a
         {
             if constexpr(KvLayout == fused_kv_layout::strided_fp8_rows)
             {
-                const int64_t capacity = int64_t(args->prefix_capacity) + args->extend_capacity;
-                if(args->heads == 128 && !args->q_norm && apply_q_rope &&
-                   policy::prefer_h128_shared_kv(args->tokens, capacity))
+                if(policy::prefer_h128_shared_kv(*args, apply_q_rope))
                 {
-                    const dim3 head_grid(args->tokens);
-                    fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<
-                        true,
-                        fused_kv_layout::strided_fp8_rows,
-                        false,
-                        false,
-                        HasPrefixAndExtend,
-                        128><<<head_grid, 512, 0, stream>>>(*args);
+                    auto launch = [&](auto q_norm) {
+                        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<
+                            true, KvLayout, false, decltype(q_norm)::value, HasPrefixAndExtend, 128>
+                            <<<args->tokens, 512, 0, stream>>>(*args);
+                    };
+                    // The Q-norm route requires both CSR sources.
+                    if(HasPrefixAndExtend && args->q_norm)
+                        launch(opus::number<1>{});
+                    else
+                        launch(opus::number<0>{});
                     return hipGetLastError();
                 }
             }
@@ -1819,28 +1913,28 @@ template <bool WidePositions>
 static void launch_h64_separate(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
 {
     constexpr int layout = fused_kv_layout::strided_fp8_rows;
+    auto launch = [&]<bool Ordered, VPrefetch Prefetch = VPrefetch::Off>() {
+        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
+                                                        layout,
+                                                        true,
+                                                        false,
+                                                        true,
+                                                        64,
+                                                        true,
+                                                        WidePositions,
+                                                        Ordered,
+                                                        false, // SplitTail
+                                                        256,
+                                                        4,
+                                                        Prefetch>
+            <<<args.tokens, 256, 0, stream>>>(args);
+    };
     if(args.tokens == 768)
-        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
-                                                        layout,
-                                                        true,
-                                                        false,
-                                                        true,
-                                                        64,
-                                                        true,
-                                                        WidePositions,
-                                                        true>
-            <<<args.tokens, 256, 0, stream>>>(args);
+        launch.template operator()<true>();
+    else if(args.tokens >= 265 && args.tokens <= 512)
+        launch.template operator()<false, VPrefetch::Always>();
     else
-        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
-                                                        layout,
-                                                        true,
-                                                        false,
-                                                        true,
-                                                        64,
-                                                        true,
-                                                        WidePositions,
-                                                        false>
-            <<<args.tokens, 256, 0, stream>>>(args);
+        launch.template operator()<false>();
 }
 
 template <int Bulk, int Splits, bool WidePositions>
