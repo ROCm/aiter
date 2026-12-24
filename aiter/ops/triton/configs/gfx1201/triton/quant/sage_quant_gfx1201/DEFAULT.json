@@ -1,0 +1,46 @@
+{
+    "colstats": {
+        "ROWS": 256,
+        "num_warps": 8
+    },
+    "ksum": {
+        "num_warps": 4
+    },
+    "quant": {
+        "KB": 4,
+        "num_warps": 8
+    },
+    "flydsl": {
+        "waves_per_eu": 2,
+        "min_heads": 8,
+        "max_seq": 4096,
+        "wrapper": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 32,
+            "min_seq": {
+                "64": 16,
+                "128": 256
+            }
+        },
+        "prequantized": [
+            {
+                "BLOCK_M": 64,
+                "BLOCK_N": 64,
+                "min_seq": {
+                    "64": 512,
+                    "96": 1024
+                },
+                "alignment": 64
+            },
+            {
+                "BLOCK_M": 256,
+                "BLOCK_N": 128,
+                "min_seq": {
+                    "64": 256,
+                    "96": 256
+                },
+                "alignment": 1
+            }
+        ]
+    }
+}
