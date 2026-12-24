@@ -133,22 +133,41 @@ def _gemm_a16wfp4_kernel(
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
-            b_scales = tl.load(b_scale_ptrs)
+        # Unroll a full tile followed by a partial tile so the first mask folds away.
+        unroll: tl.constexpr = (
+            2
+            if NUM_KSPLIT == 1
+            and not EVEN_K
+            and tl.cdiv(SPLITK_BLOCK_SIZE, BLOCK_SIZE_K) == 2
+            else 1
+        )
+        for k in tl.range(
+            pid_k * num_k_iter, (pid_k + 1) * num_k_iter, loop_unroll_factor=unroll
+        ):
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
             if EVEN_K:
+                b_scales = tl.load(b_scale_ptrs)
                 a_bf16 = tl.load(a_ptrs)
                 b = tl.load(b_ptrs, cache_modifier=cache_modifier)
             else:
+                logical_k = SPLITK_BLOCK_SIZE if NUM_KSPLIT == 1 else 2 * K
+                remaining_k = logical_k - k * BLOCK_SIZE_K
+                # One E8M0 scale covers 32 unpacked values. 127 encodes 1.0.
+                offs_scale = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                b_scales = tl.load(
+                    b_scale_ptrs,
+                    mask=offs_scale[None, :] * SCALE_GROUP_SIZE < remaining_k,
+                    other=127,
+                )
                 a_bf16 = tl.load(
                     a_ptrs,
-                    mask=offs_k_bf16[None, :] < 2 * K - k * BLOCK_SIZE_K,
+                    mask=offs_k_bf16[None, :] < remaining_k,
                     other=0,
                 )
                 b = tl.load(
                     b_ptrs,
-                    mask=offs_k[:, None] < K - k * (BLOCK_SIZE_K // 2),
+                    mask=offs_k[:, None] < remaining_k // 2,
                     other=0,
                     cache_modifier=cache_modifier,
                 )
