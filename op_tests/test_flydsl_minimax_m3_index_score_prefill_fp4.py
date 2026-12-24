@@ -952,6 +952,90 @@ def check_prefill_nvfp4_causal_window_near_int32_bound():
         )
 
 
+def _check_score_past_4gib(qls, seqs, heads, st_h, st_n, k_round, what):
+    """Exact-sum data scored into an as_strided `out` whose live scores lie past 4 GiB
+    (`st_h` / `st_n` of None: the packed stride), bit for bit against the oracle."""
+    c = nv_case(qls, seqs, heads, exact_sum=True)
+    rows, mb = c["q8"].shape[0], c["mb"]
+    sn = st_n or mb
+    sh = st_h or rows * sn
+    last = (heads - 1) * sh + (rows - 1) * sn
+    assert last > 1 << 30, f"{what}: the layout does not pass 4 GiB"
+    pool = torch.full((last + mb,), SENTINEL, device="cuda")
+    out = pool.as_strided((heads, rows, mb), (sh, sn, 1))
+    ref = nv_oracle(c, c[k_round])
+    live = torch.isfinite(ref)
+    got = run_nv(c, k_round=k_round, out=out)
+    check_scores(got, ref, live, f"{what}, strides {out.stride()}")
+    del pool, out, got
+    torch.cuda.empty_cache()
+
+
+def check_prefill_nvfp4_score_past_4gib():
+    """The score tensor may pass 4 GiB (a 64K-row step over a 600K context does): the
+    store descriptor is rebased per CTA at its head and first row in 64 bits. A 32-bit
+    store offset wraps such scores onto earlier ones; the wrapper used to refuse them.
+    - head stride 2**30 floats: head 1 starts 4 GiB in (the head part of the base);
+    - row stride 2**19 floats over 2200 rows: late requests' rows pass 4 GiB (the row
+      part), on the selector's tile, the 512-row DMA tile at 4 pages per wave (staged
+      64 B stores) and the 256-row exact tile at 4 pages per wave;
+    - head stride 2**30 on 3 heads: head 2 starts 2**31 floats in, an ELEMENT offset
+      past int32, so a base summed in int32 and only widened for the byte scale fails.
+    Each layout holds about 4-9 GiB, freed before the next."""
+    import aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill as mod
+
+    head_split = ([300, 200], [1000, 700], 2, 1 << 30, None)
+    row_split = ([1500, 700], [2000, 900], 1, None, 1 << 19)
+    _check_score_past_4gib(*head_split, "e4m3", "head stride 2**30")
+    _check_score_past_4gib(*row_split, "e4m3", "row stride 2**19")
+    with _with_xwide(4):
+        qls, seqs, heads = row_split[:3]
+        mb = -(-max(seqs) // P)
+        g = mod.geometry(max(qls), len(qls), heads, mb, "cuda", xwide=True)
+        assert g["dma"] and g["pages_per_wave"] == 4, f"not the DMA ppw-4 tile: {g}"
+        _check_score_past_4gib(*row_split, "e4m3", "row stride 2**19, DMA tile, ppw 4")
+    orig = mod.exact_geometry
+    mod.exact_geometry = lambda *a, **k: {
+        **orig(*a, **k),
+        "tile_q": 256,
+        "pages_per_wave": 4,
+    }
+    try:
+        _check_score_past_4gib(*row_split, "exact", "row stride 2**19, exact tile")
+    finally:
+        mod.exact_geometry = orig
+    _check_score_past_4gib(
+        [300, 200], [1000, 700], 3, 1 << 30, None, "e4m3", "head 2 at 2**31 floats"
+    )
+
+
+def check_prefill_nvfp4_score_tile_span_bound():
+    """What still has to fit 32 bits is one CTA's span: its rows (at most the tile, at
+    most total_q) by every block.
+    - 2 rows 2**30 - 1 floats apart: a tile spans past 4 GiB, refused with a ValueError
+      (every stride still fits int32, which the wrapper also requires);
+    - 1 row at the same stride: the tile holds one row, so the span is a row of blocks
+      and the launch runs (the bound must use min(tile_q, total_q), not tile_q)."""
+    c = nv_case([2], [300])
+    mb, sn = c["mb"], (1 << 30) - 1
+    pool = torch.empty(sn + mb, device="cuda")  # never written: the wrapper refuses
+    out = pool.as_strided((1, 2, mb), (2 * sn, sn, 1))
+    try:
+        run_nv(c, out=out)
+    except ValueError as e:
+        assert "one query tile spans" in str(e), f"wrong message: {e}"
+    else:
+        raise AssertionError("a tile spanning past 4 GiB was not refused")
+    del pool, out
+    torch.cuda.empty_cache()
+    c = nv_case([1], [300], exact_sum=True)
+    pool = torch.full((c["mb"],), SENTINEL, device="cuda")
+    out = pool.as_strided((1, 1, c["mb"]), (sn, sn, 1))
+    ref = nv_oracle(c, c["e4m3"])
+    got = run_nv(c, out=out)
+    check_scores(got, ref, torch.isfinite(ref), "1 row, row stride 2**30 - 1")
+
+
 def check_prefill_nvfp4_exact_geometry_is_not_mutated_by_the_output():
     """`exact_geometry` is cached: a launch must not write its output's store mode
     (`contig_k`) into the shared dict, so a padded `out` between two aligned ones
@@ -1280,6 +1364,8 @@ def build_cases():
         check_prefill_nvfp4_modes_do_not_share_a_compiled_kernel,
         check_prefill_nvfp4_block_table_row_stride_beyond_2gib,
         check_prefill_nvfp4_causal_window_near_int32_bound,
+        check_prefill_nvfp4_score_past_4gib,
+        check_prefill_nvfp4_score_tile_span_bound,
         check_prefill_nvfp4_exact_geometry_is_not_mutated_by_the_output,
         check_prefill_nvfp4_rejections,
     ):

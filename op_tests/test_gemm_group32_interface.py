@@ -1306,6 +1306,16 @@ def test_bmm_xcd_swizzle_names():
     assert _bmm_legal(1536, 4096, 32, splits=2, xcd_order=True)
 
 
+@pytest.mark.parametrize("n", [96, 576])
+def test_bmm_candidates_n_not_multiple_of_128(n):
+    """mxfp8_32 accepts an N that 128 does not divide, with a tile that divides it."""
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import bmm_candidates
+
+    assert bmm_candidates(1, 16, n, 512) == []
+    assert all(n % c["tile_n"] == 0 for c in bmm_candidates(1, 16, n, 512, n_block=32))
+    assert bmm_candidates(1, 16, n, 512, n_block=32)
+
+
 def test_bmm_candidates_split_swizzled_seeds():
     """A swizzled seed's split-K neighbours drop the XCD order and swizzle
     rather than failing the config check (or timing the same kernel twice)."""
