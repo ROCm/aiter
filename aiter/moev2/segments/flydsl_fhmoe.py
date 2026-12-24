@@ -30,7 +30,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from ..dispatch import kernel_names
 from ..dispatch.ops import Op
 from ..problem import scale_spec
-from .base import Cap, Params
+from .base import RUNTIME_CLAMPS, Cap, Params, with_clamps
 from .defaults import tunable
 from .mxfp4 import (
     FlydslGemm1,
@@ -320,6 +320,10 @@ def _flydsl_fhmoe_stage2_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    if parsed.get("route_out_dtype") == "fp8":
+        raise ValueError(
+            f"FHMoE stage 2 does not support FP8 route output: {kernelName}"
+        )
     return flydsl_fhmoe_stage2(
         inter_states=inter_states,
         w2=w2,
@@ -650,7 +654,7 @@ class _FhmoeStage1:
 
     @property
     def capabilities(self):
-        return fhmoe_caps()
+        return with_clamps(fhmoe_caps(), RUNTIME_CLAMPS)
 
     def build(self, p, params):
         stage1 = super().build(p, params)
