@@ -1013,8 +1013,9 @@ def _non_contiguous_views(t):
 
 def test_moe_sorting_non_contiguous_inputs():
     """Strided topk_ids, topk_weights and expert_mask sort as their contiguous copies do."""
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("moe_sorting unsupported on %s; skipping", get_gfx())
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX:
+        aiter.logger.warning("moe_sorting unsupported on %s; skipping", gfx)
         return
 
     token, E, topk, model_dim, dtype = 64, 128, 8, 128, dtypes.bf16
