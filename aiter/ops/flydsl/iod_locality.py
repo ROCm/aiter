@@ -275,7 +275,7 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
         1,
     ).view(np.int32)
     if (
-        E in (48, 96)
+        (E in (48, 96) or (E == 24 and os.environ.get("AITER_EP16_EPLB") == "1"))
         and (tile_n, tile_k, group) == (512, 128, 2)
         and (nt, kt) in ((9, 40), (10, 18))
         and os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")

@@ -1332,6 +1332,69 @@ def test_dsv_ep16_ranges_and_placement(monkeypatch, placed, capacity):
             assert mk.compact_ctl_region(i) in mk.compact_regions(cfg)
 
 
+@pytest.mark.parametrize(
+    "profile,limit",
+    [("", 192), ("1", 384), ("1.25", 384), ("1.251", 192), ("3.6", 192)],
+)
+def test_ep16_profile_limits(monkeypatch, profile, limit):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setenv("AITER_EP16_RANK_LOAD", profile)
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    for cap in (192, 256, 384, 512):
+        cfg = _dsv_ep4_config(cap, world_size=16)
+        slots = mk.slots_variants(cfg)
+        assert slots[-1][1] == min(limit, cap) * 16 == mk.slots_cap(cfg)
+        assert slots[-1][2]["tile_m"] == 64
+        assert mk._reads_placed(slots[-1][2], cfg)
+        assert mk.slots_regions(cfg)["slots_rows"] == 24 * mk.slots_cap(
+            cfg
+        ) * mk.wire_row(cfg)
+        compact = mk.compact_variants(cfg)
+        if cap > limit:
+            assert compact[0][:2] == (limit * 16, cap * 16)
+        else:
+            assert not compact
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: None)
+    assert mk.slots_tokens(cfg) == 128
+
+
+@pytest.mark.parametrize("placed", [True, False])
+@pytest.mark.parametrize("capacity", [2048, 2049, 8192, 32768])
+def test_ep16_helper_bound_and_scratch(monkeypatch, placed, capacity):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", str(int(placed)))
+    monkeypatch.setenv("AITER_EP16_EPLB", "1")
+    monkeypatch.setattr(
+        s1f_ctl, "iod_placement_reason", lambda: "placed" if placed else None
+    )
+    cfg = _dsv_ep4_config(capacity, world_size=16)
+    variants = mk.compact_variants(cfg)
+    regions = mk.compact_regions(cfg)
+    assert len(variants) <= mk.COMPACT_MAX_KERNELS
+    assert variants[-1][1] == 16 * (capacity if placed else min(capacity, 8192))
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(variants))
+    for idx, (lo, hi, tile, ctas) in enumerate(variants):
+        if hi <= 2048 * 16:
+            assert "ep4" not in tile
+            continue
+        assert lo == 2048 * 16 and tile["tile_m"] == 128
+        assert tile["ep4"] == ("iod" if placed else "plain")
+        assert mk.stream_reason(cfg, tile, ctas) is None
+        caps = mk.compact_caps(cfg, hi, 128)
+        flags = mk.stream_flag_rel(npes=16, experts_per_rank=24)
+        end = flags + 256 * mk.stream_tile_cap(caps, 128)
+        assert (
+            regions[mk.compact_ctl_region(idx)]
+            == end + mk.ep4_shard(tile["ep4"])["size"]
+        )
+
+
 def test_dsv_ep16_guard_and_ep8_helper(monkeypatch):
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
 

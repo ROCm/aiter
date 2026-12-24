@@ -168,7 +168,7 @@ def make_megakernel(
     ``seg_cols`` (STREAM): columns of the segment table, 4 or 3 (the row
     count and segment packed into one word, config.stream_seg_cols).
 
-    ``ep4``: DSV4.1 Flash's EP4 schedule ("iod" or "plain"). The receive
+    ``ep4``: DSV4.1 Flash's helper schedule ("iod" or "plain"). The receive
     bound and geometry select the schedule, not a rank's local placement.
     ``ep4_predecoded`` is local: both weights have the appended IOD tables.
     ``ctl_capacity`` bounds its optional helper scratch after the STREAM flags.
@@ -456,13 +456,16 @@ def make_megakernel(
     EP4 = bool(ep4 and not SE)
     IS_EP4 = EP4 and npes == 4
     IS_EP8 = EP4 and npes == 8
+    IS_EP16 = EP4 and npes == 16
     if ep4 and (
         ep4 not in ("iod", "plain")
         or (npes, H, I, E, EPR, K, EPR_PAD)
         not in (
             (4, 5120, 2304, 384, 96, 6, 128),
             (8, 5120, 2304, 384, 48, 6, 64),
+            (16, 5120, 2304, 384, 24, 6, 32),
         )
+        or (npes == 16 and (not STREAM or TM != 128))
         or stage1_act != 1
         or int(max_tok_per_rank) > EP4_MAX_TOKENS
         or int(comb_slot_stride) < H * 2
@@ -484,7 +487,7 @@ def make_megakernel(
         )
         or (not COMPACT and IS_EP8 and (TM not in (16, 32, 64) or int(cap) >= 4096))
     ):
-        raise ValueError("unexpected DSV4.1 EP4/EP8 geometry")
+        raise ValueError("unexpected DSV4.1 EP4/EP8/EP16 geometry")
     GROUP_RESERVE = IS_EP4 and not COMPACT and TM == 32 and G > 256
     if GROUP_RESERVE and (
         2 + (DEST_STRIDE + 3) // 4 > min(256, G)
@@ -498,16 +501,24 @@ def make_megakernel(
         and b_placed2
         and loc_group1 == loc_group2 == 2
     )
-    HALF = EP4 and STREAM
+    # EP16 retains the ordinary full-height GEMMs, single-chunk LDS decoder
+    # and all-peer close. Its helper is the 25th packed endpoint.
+    HALF = EP4 and STREAM and not IS_EP16
     EP8_OPT = int(os.environ.get("AITER_EP8_OPT", "2")) if IS_EP8 else 0
-    SPLIT = (IS_EP4 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
-    SPLIT_EPLB = IS_EP4 or (IS_EP8 and EP8_OPT >= 2)
+    SPLIT = (IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
+    SPLIT_EPLB = IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 2)
+    # The source vetoes and moved counts are LDS-only, not plan replicas.
+    # At EP16 they need 24+1+16 words per array, beyond the 32 native
+    # entries. plan_split also needs two scratch words per destination.
+    table_words = max(EPR_PAD, EPR + 1 + npes) if SPLIT else EPR_PAD
+    scan_bytes = max(64, 8 * npes) if SPLIT else 64
+    split_extra = 8 * (table_words - EPR_PAD) + scan_bytes - 64
     # No rank may hand a plain plane to a placed reader or vice versa.
     # In particular a failed placement on just one rank must not change
     # the scratch layout or cause different ranks to take different cuts.
     COPY_OK = PHASE if ep4 == "iod" else not (b_placed1 or b_placed2)
     HANDOFF = (
-        EP4
+        HALF
         and STREAM
         and TM == 128
         and not PLANAR_LDS
@@ -531,7 +542,7 @@ def make_megakernel(
         if SPLIT and G == 512 and st_kw["P"] < G - WAVE
         else 0
     )
-    if EP4 and STREAM:
+    if HALF:
         st_kw.update(
             RBK=8 if max_tok_per_rank >= EP4_PREFILL_TOKENS else 4, GM1=16, GM2=16
         )
@@ -539,15 +550,8 @@ def make_megakernel(
     if SPLIT:
         from .config import ep4_shard
 
-        # Spare plan entry 96 holds the helper's m-tiles, entry 97 the
-        # copy command. They fit the four existing 32-lane plan chunks.
-        # EP4 (EPR=96) uses plan entries 96/97 of a 128-entry slot; EP8 (EPR=48)
-        # uses entries EPR..EPR+1+npes-1 of a 64-entry slot.
-        if (
-            PLAN_SLOT < (128 if npes == 4 else EPR + 1 + npes)
-            or CAP >= 1 << 24
-            or G <= st_kw["P"]
-        ):
+        # Only the helper count and copy command travel with the plan.
+        if min(PLAN_SLOT, EPR_PAD) < EPR + 2 or CAP >= 1 << 24 or G <= st_kw["P"]:
             raise ValueError("EP4 helper plan does not fit")
         shard = ep4_shard(ep4)
         extra = st_kw["FLAG_OFF"] + st_kw["TILE_CAP"] * protocol.FLAG_STRIDE
@@ -639,7 +643,7 @@ def make_megakernel(
         SPLIT_EPLB=SPLIT_EPLB,
         SPLIT_SPEC=shard,
         PLAN_EPR=EPR + int(SPLIT),
-        PEER_CLOSE=(2 if SPLIT else 1) if EP4 else 0,
+        PEER_CLOSE=(2 if SPLIT else 1) if EP4 and not IS_EP16 else 0,
         RED_GROUP=2 if COMPACT else 10,
         CAP=CAP,
         CF_OFF=CF_OFF,
@@ -878,7 +882,11 @@ def make_megakernel(
         # replica counts in its dispatch scratch.
         PLAN_B = (1 if STREAM else 3) * EPR_PAD * 4
         CTRL_B = BC_B + PLAN_B
-        if COMPACT and compact_scratch_bytes(npes=npes, experts_per_rank=EPR) > ARENA:
+        if (
+            COMPACT
+            and compact_scratch_bytes(npes=npes, experts_per_rank=EPR) + split_extra
+            > ARENA
+        ):
             raise ValueError("compact's dispatch LDS does not fit the GEMM arena")
         # STREAM: a producer's ring, mailboxes and segment table share the
         # GEMM arena, which grows to hold them.
@@ -992,10 +1000,10 @@ def make_megakernel(
             l_m = ar
             l_sb = ar + fx.Int32(npes * SEGS_PAD * 4)
             l_rc = l_sb + fx.Int32(SEGS_PAD * 4)
-            l_st = l_rc + fx.Int32(EPR_PAD * 4)
-            l_scan = l_st + fx.Int32(EPR_PAD * 4)
+            l_st = l_rc + fx.Int32(table_words * 4)
+            l_scan = l_st + fx.Int32(table_words * 4)
             if const_expr(STREAM):
-                lds_cnt = l_scan + fx.Int32(64)
+                lds_cnt = l_scan + fx.Int32(scan_bytes)
 
             win = cco.CachedWindow(arena)
             win_base = win.base

@@ -105,8 +105,8 @@ def plan_split(kc):
     Move only a suffix of whole source segments. The route list, weights
     and return slots stay in their original order. A rank declining IOD
     placement vetoes the move on all ranks for this launch.
-    Supports both EP4 (npes=4, EPR=96) and EP8 (npes=8, EPR=48, node-local
-    helper preferred to avoid cross-node weight copy when possible).
+    EP8 and EP16 prefer a helper in the owner's four-rank node to avoid
+    cross-node weight copies whenever the local cut saves enough tiles.
     """
     lane, wave, tid, rank = kc.lane, kc.wave, kc.tid, kc.rank
     npes, EPR, EPR_CH, SEGS_PAD = kc.npes, kc.EPR, kc.EPR_CH, kc.SEGS_PAD
@@ -180,7 +180,7 @@ def plan_split(kc):
             pk = fx.Int32((wk < pk).select(wk, pk))
         return pk, ct
 
-    if const_expr(npes == 8):
+    if const_expr(npes == 8 or npes == 16):
         # Prefer a helper in the same 4-GPU node (XGMI copy) over cross-node.
         node_base = owner & fx.Int32(-4)
         lo_loc = _uniform(ld(tmp + node_base * fx.Int32(4)))
