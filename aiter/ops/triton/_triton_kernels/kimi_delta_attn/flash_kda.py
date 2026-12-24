@@ -601,14 +601,19 @@ def _flash_kda_segment_kernel(
         # Redo the chunk with both scaled into range only then: x * 0 is NaN
         # for x inf or NaN and 0 otherwise. Scaling every chunk costs this
         # serial loop 20-30%, as each column max is a cross-warp reduction.
-        if tl.sum(tl.sum(b_chk * 0.0, axis=1), axis=0) != 0.0:
-            b_us, b_e = scale_to_fp16_range(b_u, 0)
-            b_U = tl.dot(b_inv, b_us.to(ws_inv_mqk.dtype.element_ty))
-            b_U *= tl.exp2(b_e)[None, :]
-            if COMPUTE_OUTPUT:
-                b_Us, b_e = scale_to_fp16_range(b_U, 0)
-                b_o = tl.dot(b_mqk, b_Us.to(b_mqk.dtype), b_o0 * tl.exp2(-b_e)[None, :])
-                b_o *= tl.exp2(b_e)[None, :]
+        # Without v (the A_seg chain, h starting at I) |u| <= 1: keys are unit
+        # norm, beta <= 1 and the decay <= 1, so that launch skips the check.
+        if HAS_V:  # noqa: SIM102 -- constexpr, kept apart from the runtime test
+            if tl.sum(tl.sum(b_chk * 0.0, axis=1), axis=0) != 0.0:
+                b_us, b_e = scale_to_fp16_range(b_u, 0)
+                b_U = tl.dot(b_inv, b_us.to(ws_inv_mqk.dtype.element_ty))
+                b_U *= tl.exp2(b_e)[None, :]
+                if COMPUTE_OUTPUT:
+                    b_Us, b_e = scale_to_fp16_range(b_U, 0)
+                    b_o = tl.dot(
+                        b_mqk, b_Us.to(b_mqk.dtype), b_o0 * tl.exp2(-b_e)[None, :]
+                    )
+                    b_o *= tl.exp2(b_e)[None, :]
 
         if COMPUTE_OUTPUT:
             tl.store(

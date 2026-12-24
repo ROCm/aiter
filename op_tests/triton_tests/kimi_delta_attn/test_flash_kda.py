@@ -536,6 +536,11 @@ def test_segmented_varlen_uneven():
     assert rel_err(ht_seg, ht_ref) < 2e-2
 
 
+def _skip_without_gluon_k2(gluon):
+    if gluon and not _flash_kda._GLUON_ARCH_OK:
+        pytest.skip("this arch has no Gluon K2; the triton case runs its route")
+
+
 @pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
 @pytest.mark.parametrize("chunks_per_seg", [0, 4])
 def test_large_incoming_state(chunks_per_seg, gluon):
@@ -543,13 +548,34 @@ def test_large_incoming_state(chunks_per_seg, gluon):
     Weak writes and weak decay keep it alive across the call: the fp16 operands
     of the recurrence must not overflow, nor the segment scan amplify it.
     Runs each K2 route: the Gluon one of this arch, and the Triton one."""
+    _skip_without_gluon_k2(gluon)
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, 512, 4)
     args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
-    h0 = torch.randn(1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e5
+    h0 = torch.randn(1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
     kw = {"initial_state": h0, "output_final_state": True}
     o_gold, ht_gold = fp32_gold(*args, **kw)
     with _route(k1=gluon, k2=gluon):
         o, ht = run_flash(*args, **kw, chunks_per_seg=chunks_per_seg)
+    assert o.isfinite().all()
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_only_big_u_leaves_fp16_range(gluon):
+    """U = inv u can leave fp16 range while u stays in it, so the guard must
+    cover the output product's U too (the Triton route checks the output, not
+    U). One key for every token, beta ~ 1, no decay and v = +a, -a on the first
+    two tokens give u = +a, -a but U = +a, -2a: at a = 4e4 only U overflows."""
+    _skip_without_gluon_k2(gluon)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, 64, 4)
+    k = k[:, :1].expand_as(k).contiguous()
+    v = torch.zeros_like(v)
+    v[:, 0], v[:, 1] = 4e4, -4e4
+    args = (q, k, v, g, beta + 10.0, A_log, dt_bias - 12.0, scale)
+    o_gold, ht_gold = fp32_gold(*args, output_final_state=True)
+    with _route(k1=gluon, k2=gluon):
+        o, ht = run_flash(*args, output_final_state=True)
     assert o.isfinite().all()
     assert rel_err(o, o_gold) < 2e-2
     assert rel_err(ht, ht_gold) < 2e-2

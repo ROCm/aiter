@@ -242,12 +242,18 @@ def _solve(h_op, kdT, vT, beta, invT, MMA: gl.constexpr, HAS_V: gl.constexpr):
         u = (vT - tmp) * beta[None, :]
     else:
         u = -tmp * beta[None, :]
-    # A large incoming state takes u past fp16 range (inf, then NaN output).
-    u, e = scale_to_fp16_range(u, 1)
+    if HAS_V:
+        # A large incoming state takes u past fp16 range (inf, then NaN output).
+        # Without v (the A_seg chain, h starting at I) |u| <= 1: keys are unit
+        # norm, beta <= 1 and the decay <= 1, so no token step grows a column.
+        u, e = scale_to_fp16_range(u, 1)
     u_op = gl.convert_layout(
         u.to(invT.dtype), gl.DotOperandLayout(0, MMA, 8), assert_trivial=True
     )
-    return gl.amd.gfx1250.wmma(u_op, invT, zero) * gl.exp2(e)[:, None]
+    U = gl.amd.gfx1250.wmma(u_op, invT, zero)
+    if HAS_V:
+        U = U * gl.exp2(e)[:, None]
+    return U
 
 
 @gluon.jit

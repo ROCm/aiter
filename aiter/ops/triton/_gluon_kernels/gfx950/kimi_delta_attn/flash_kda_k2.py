@@ -106,11 +106,17 @@ def _solve_u(h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr):
     h_op = gl.convert_layout(_prow(h.to(gl.bfloat16)), gl.DotOperandLayout(1, MMA, 8))
     tmp = gl.amd.cdna4.mfma(kd_a, h_op, z)
     u = v - tmp if HAS_V else -tmp
-    # beta is folded into inv, so u is not scaled by it: with a large state it
-    # leaves fp16 range (inf, then NaN output) unless scaled down first.
-    u, e = scale_to_fp16_range(u, 0)
+    if HAS_V:
+        # beta is folded into inv, so u is not scaled by it: with a large state
+        # it leaves fp16 range (inf, then NaN output) unless scaled down first.
+        # Without v (the A_seg chain, h starting at I) |u| <= 1: keys are unit
+        # norm, beta <= 1 and the decay <= 1, so no token step grows a column.
+        u, e = scale_to_fp16_range(u, 0)
     u_op = gl.convert_layout(_prow(u.to(inv_a.dtype)), gl.DotOperandLayout(1, MMA, 8))
-    return gl.amd.cdna4.mfma(inv_a, u_op, z) * gl.exp2(e)[None, :], h_op
+    big_u = gl.amd.cdna4.mfma(inv_a, u_op, z)
+    if HAS_V:
+        big_u = big_u * gl.exp2(e)[None, :]
+    return big_u, h_op
 
 
 @gluon.jit
