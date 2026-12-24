@@ -524,32 +524,29 @@ def _fp4_bf16_tables(packed_i32, byte_pos):
     ``(hi_lo, hi_hi, lo_lo, lo_hi)``: the high bf16 byte for magnitude codes 0..3 and
     4..7, then the low byte.
 
-    bf16 ``2^(s - 127)`` is ``s << 7``, so with ``x = s + d``, d = -1, 0, 0, 1, 1, 2, 2
-    for 0.5, 1, 1.5, 2, 3, 4, 6, the high byte is ``x >> 1`` and the low byte is
-    ``(x & 1) << 7``, plus 0x40 for the codes with a mantissa bit. Code 0 is 0x0000.
+    bf16 ``2^(s - 127)`` is ``s << 7``, so each magnitude is ``s << 7`` plus a constant.
+    The bf16 values of 0.5, 1.5, 3 and 4 already hold every byte the tables need: 1.5
+    has the high byte of 1, 3 that of 2 and 4 that of 6, 0.5 has the low byte of 2, 4
+    that of 1 and 1.5 that of 6. So the four tables are byte picks out of those two
+    dwords, with 0x00 (selector 12) for magnitude 0.
 
-    Exact for 2 <= s <= 252. ``x`` saturates instead of wrapping into the next byte, so
-    results below 2^-126 are 0 or subnormal, and those of 2^128 and up (or of the NaN
-    code 255) are inf or NaN.
+    Exact for 2 <= s <= 252. The two sums saturate: smaller results are 0 or subnormal,
+    and a block with s = 255 (NaN) decodes to values of 2^127 and up, inf or NaN.
     """
-    # s in all four bytes, then two u16 adds: LLVM turns each min / max pair into one
-    # saturating v_pk_{sub,add}_u16.
-    s4 = _perm(packed_i32, packed_i32, byte_pos * fx.Int32(0x01010101))
-    s4 = fx.Vector.from_elements([_raw(s4)], fx.Int32).bitcast(fx.Uint16)
-
-    def _u16x2(lo, hi):
-        return fx.Vector.from_elements([fx.Uint16(lo), fx.Uint16(hi)], fx.Uint16)
-
-    d_lo = _u16x2(0x0100, 0)
-    d_hi = _u16x2(0x0101, 0x0202)
-    x_lo = (fx.max(s4, d_lo) - d_lo).bitcast(fx.Int32)[0]
-    x_hi = (fx.min(s4, _u16x2(0xFEFE, 0xFDFD)) + d_hi).bitcast(fx.Int32)[0]
-    one, seven = fx.Int32(1), fx.Int32(7)
+    u16, i32 = fx.Uint16, fx.Int32
+    # [s, 0, s, 0] -> (s << 7) + 0x40 in both halves.
+    b = _perm(packed_i32, packed_i32, byte_pos * i32(0x00010001) + i32(0x0C000C00))
+    b = (b << i32(7)) | i32(0x00400040)
+    b = fx.Vector.from_elements([_raw(b)], i32).bitcast(u16)
+    d_lo = fx.Vector.from_elements([u16(0xC0), u16(0)], u16)
+    v_lo = (fx.max(b, d_lo) - d_lo).bitcast(i32)[0]  # 0.5, 1.5: v_pk_sub_u16 clamp
+    d_hi = fx.Vector.from_elements([u16(0x80), u16(0xC0)], u16)
+    v_hi = fx.Vector(llvm.intr_sadd_sat(_raw(b), _raw(d_hi))).bitcast(i32)[0]  # 3, 4
     return (
-        x_lo.shrui(one) & fx.Int32(0x7F7F7F00),
-        x_hi.shrui(one) & fx.Int32(0x7F7F7F7F),
-        ((x_lo << seven) & fx.Int32(0x80808000)) | fx.Int32(0x40000000),
-        ((x_hi << seven) & fx.Int32(0x80808080)) | fx.Int32(0x40004000),
+        _perm(v_hi, v_lo, 0x0303010C),
+        _perm(v_hi, v_lo, 0x07070505),
+        _perm(v_hi, v_lo, 0x0206000C),
+        _perm(v_hi, v_lo, 0x02060400),
     )
 
 
