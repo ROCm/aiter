@@ -155,6 +155,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
         self.use_torch_symm_mem = False
+        self._prefer_lamport_plain_ar = (
+            os.environ.get("AITER_PREFER_LAMPORT_PLAIN_AR", "0") == "1"
+        )
 
         # A reused communicator borrows the source's ca/qr comms; only the
         # owner may dispose them in destroy(), or a borrowed handle is freed
@@ -388,6 +391,69 @@ class CudaCommunicator(DeviceCommunicatorBase):
         probe = input_ if input_.data_ptr() % 16 == 0 else torch.empty_like(input_)
         return not qr_comm.should_quick_allreduce(probe)
 
+    def all_reduce_moe_sum_add(
+        self,
+        moe_slots,
+        other=None,
+        use_new: bool = True,
+        ca_fp8_quant: bool = False,
+        prefill_support: bool = False,
+    ) -> torch.Tensor:
+        """Fused MoE top-k sum ([tokens, topk, hidden]) + optional shared add + TP all_reduce."""
+        ca_comm = self.ca_comm
+        if ca_comm is not None and ca_comm.should_lamport_ar_moe_sum_add(
+            moe_slots, other
+        ):
+            return ca_comm.lamport_ar_moe_sum_add(moe_slots, other)
+        from aiter.ops.moe_op import moe_sum
+
+        tokens, _, hidden = moe_slots.shape
+        routed = torch.empty(
+            (tokens, hidden), dtype=moe_slots.dtype, device=moe_slots.device
+        )
+        moe_sum(moe_slots, routed)
+        if other is not None:
+            return self.all_reduce_add(
+                routed, other, use_new, ca_fp8_quant, prefill_support
+            )
+        return self.all_reduce(routed, use_new, ca_fp8_quant, prefill_support)
+
+    def all_reduce_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+        use_new: bool = True,
+        ca_fp8_quant: bool = False,
+        prefill_support: bool = False,
+    ) -> torch.Tensor:
+        """Fused weighted MoE gather-reduce + optional shared add + TP all_reduce."""
+        ca_comm = self.ca_comm
+        if grouped_out.dim() in (2, 3):
+            grouped_flat = (
+                grouped_out
+                if grouped_out.dim() == 2
+                else grouped_out.contiguous().view(-1, grouped_out.shape[-1])
+            )
+            if ca_comm is not None and ca_comm.should_lamport_ar_gather_reduce_add(
+                grouped_flat, topids_to_rows, gather_w, other
+            ):
+                return ca_comm.lamport_ar_gather_reduce_add(
+                    grouped_flat, topids_to_rows, gather_w, other
+                )
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+            flydsl_moe_gather_reduce,
+        )
+
+        g_in = grouped_out.unsqueeze(0) if grouped_out.dim() == 2 else grouped_out
+        routed = flydsl_moe_gather_reduce(g_in, topids_to_rows, gather_w)
+        if other is not None:
+            return self.all_reduce_add(
+                routed, other, use_new, ca_fp8_quant, prefill_support
+            )
+        return self.all_reduce(routed, use_new, ca_fp8_quant, prefill_support)
+
     def all_reduce(
         self,
         input_,
@@ -395,6 +461,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ca_fp8_quant: bool = False,
         prefill_support: bool = False,
     ) -> torch.Tensor:
+        ca_comm = self.ca_comm
+        if (
+            self._prefer_lamport_plain_ar
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm.should_custom_plain_ar(input_, prefill_support)
+        ):
+            route = ca_comm.select_lamport_ar(input_)
+            if route is not None:
+                return ca_comm.lamport_all_reduce(input_, *route)
+
         if (
             self.gluon_ar_plain is not None
             and input_.dtype == torch.bfloat16

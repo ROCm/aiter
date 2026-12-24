@@ -110,6 +110,20 @@ void allreduce_add_lamport(fptr_t _fa,
                            const aiter_tensor_t& inp,
                            const aiter_tensor_t& other,
                            const aiter_tensor_t& out);
+// Lamport one-shot fused MoE top-k sum ([tokens, topk, hidden]) + optional other + AR.
+void allreduce_moe_sum_add_lamport(fptr_t _fa,
+                                   const aiter_tensor_t& moe_slots,
+                                   const aiter_tensor_t& other,
+                                   const aiter_tensor_t& out,
+                                   bool has_other);
+// Lamport one-shot fused weighted MoE gather-reduce + optional other + AR.
+void allreduce_gather_reduce_add_lamport(fptr_t _fa,
+                                         const aiter_tensor_t& grouped_out,
+                                         const aiter_tensor_t& topids_to_rows,
+                                         const aiter_tensor_t& gather_w,
+                                         const aiter_tensor_t& other,
+                                         const aiter_tensor_t& out,
+                                         bool has_other);
 // Lamport all-reduce of inp on the init_lamport_ar_rms inbox: one-shot
 // (fp16/bf16), or with two_shot a reduce-scatter and an all-gather
 // (fp16/bf16/fp32), one lane a pack (fused) or in wave groups a step (split).

@@ -29,6 +29,7 @@ mxfp8_32 (``run_bmm_a8w8_mxfp8_32_gfx1250``): same XQ / WQ / Out, a row-major
 from __future__ import annotations
 
 import functools
+import os
 import re
 
 import torch
@@ -170,8 +171,19 @@ def parse_bmm_mx32_kernel_name(name: str) -> dict[str, int] | None:
 
     Every launch parses its kernel name, so the regex result is cached per name;
     each caller gets its own copy of the dict."""
-    cfg, _ = _parse_bmm_mx32_kernel_name_cached(name)
-    return None if cfg is None else dict(cfg)
+    pipelined = 0
+    cand = name
+    if isinstance(name, str) and name.endswith("_pl"):
+        pipelined = 1
+        cand = name[:-3]
+    cfg, _ = _parse_bmm_mx32_kernel_name_cached(cand)
+    if cfg is None:
+        return None
+    if pipelined and (cfg["k_pipe"] or cfg["b_nt"]):
+        return None
+    out = dict(cfg)
+    out["pipelined"] = pipelined
+    return out
 
 
 def bmm_kernel_name(
@@ -576,6 +588,139 @@ def fused_quant_kernel_ok(name: str) -> bool:
     return err is None
 
 
+_placed_launcher = None
+
+
+def _run_placed_projection(
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    Out,
+    y_scale_out,
+    stock,
+    output,
+    *,
+    gate=False,
+    act_limit=10.0,
+):
+    """Try the decode-only JIT without changing the stock launcher or its ABI."""
+    global _placed_launcher
+    from . import dep4
+
+    m, b, k = XQ.shape
+    n = WQ.shape[1]
+    fused = y_scale_out is not None
+    c16 = False
+    dist = 0
+    name = None
+    if (tuple(WQ.shape) == dep4._GATE) != gate:
+        return False
+    if not gate and os.getenv("AITER_C16_PHASE2") == "1":
+        from . import c16_phase2
+
+        # An active C16 scope owns all decode projections: an unplaced C16 row
+        # falls back to stock, never building a duplicate layout in DEP4.
+        if c16_phase2.active():
+            entry = c16_phase2.attention_config(WQ, m)
+            if entry is None:
+                return False
+            name, dist = entry
+            c16 = True
+    if not c16 and dep4.active():
+        name = dep4.projection_name(WQ, m, fused, stock, parse_bmm_mx32_kernel_name)
+    if not name:
+        return False
+
+    cfg = parse_bmm_mx32_kernel_name(name)
+    if not cfg or n % (2 * cfg["tile_n"]) or k % cfg["tile_k"]:
+        return False
+    partial = bool(n % (8 * cfg["tile_n"]))
+    if gate and (
+        not partial
+        or act_limit <= 0.0
+        or (cfg["tile_n"], cfg["tile_k"], cfg["n_warp"]) != (128, 256, 2)
+    ):
+        return False
+    if partial and (c16 or tuple(WQ.shape) not in (dep4._QKV, dep4._GATE)):
+        return False
+    # Every tensor is passed as a byte pointer. The layer, M, strides, mask
+    # and slot are runtime values, never part of the compiled specialization.
+    if not c16:
+        dist = dep4.prefetch_for(m, tuple(WQ.shape))
+    spec = (
+        (XQ.device.index, c16, b, name, output, fused, dist)
+        if dist
+        else (XQ.device.index, c16, b, name, output, fused)
+    )
+    if gate:
+        spec += ("partial", True, float(act_limit))
+    elif partial:
+        spec += ("partial", False)
+    preparing = c16_phase2.preparing() if c16 else dep4.preparing()
+    handles = getattr(_placed_launcher, "_cf_by_specialization", {}) or {}
+    if not preparing and handles.get(spec) is None:
+        if c16:
+            c16_phase2.projection_miss(XQ.device.index, name)
+        else:
+            dep4.note_fallback("uncompiled_spec", WQ.shape, m)
+        return False
+    if c16:
+        placed = c16_phase2.attention_args(WQ, m, name, cfg)
+        if placed is None:
+            return False
+        weight, mask, slot = placed
+    else:
+        placed = dep4.resolve(WQ, m, fused, stock, parse_bmm_mx32_kernel_name)
+        if placed is None:
+            return False
+        _, weight, mask, slot = placed
+    if _placed_launcher is None:
+        from .kernels.gemm_a8w8_iod4_gfx1250 import launch_gemm_a8w8_iod4
+
+        _placed_launcher = launch_gemm_a8w8_iod4
+    if gate:
+        extra_pf = (dist, partial, True, float(act_limit))
+    elif partial:
+        extra_pf = (dist, partial, False)
+    else:
+        extra_pf = (dist,) if dist else ()
+    _run_compiled(
+        _placed_launcher,
+        _ptr_arg(Out),
+        _ptr_arg(XQ),
+        _ptr_arg(weight),
+        _ptr_arg(x_scale),
+        _ptr_arg(w_scale),
+        m,
+        _fx.Stream(torch.cuda.current_stream(device=XQ.device)),
+        n,
+        k,
+        b * (k // MX32_BLOCK_K),
+        b * k,
+        n // 2 if gate else b * n,
+        cfg["tile_m"],
+        cfg["tile_n"],
+        cfg["tile_k"],
+        cfg["m_warp"],
+        cfg["n_warp"],
+        int(output == "f16"),
+        cfg["num_buffers"],
+        b,
+        _ptr_arg(y_scale_out if fused else Out),
+        fused,
+        cfg["pipelined"],
+        c16,
+        mask,
+        _ptr_arg(slot),
+        *extra_pf,
+        specialization_key=spec,
+    )
+    if not c16:
+        dep4.note_hit(WQ.shape, m, dist)
+    return True
+
+
 def run_bmm_a8w8_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -633,6 +778,15 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_compute_kernel_name(b, m, n, k)
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
+    if w_scale_32x32 and WQ.is_cuda:
+        c16_env = os.getenv("AITER_C16_PHASE2") == "1"
+        dep4_env = os.getenv("AITER_DEP4_PHASE2") == "1"
+        if (18 <= m <= 96 and c16_env) or (6 <= m <= 768 and dep4_env):
+            with torch.cuda.device(WQ.device):
+                if _run_placed_projection(
+                    XQ, WQ, x_scale, w_scale, Out, y_scale_out, name, out_dtype
+                ):
+                    return Out
     if is_compute_wmma_kernel_name(name):
         if fused and not fused_quant_kernel_ok(name):
             raise ValueError(

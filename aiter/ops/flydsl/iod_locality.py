@@ -394,7 +394,10 @@ def mode() -> int:
 
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if os.environ.get("AITER_IOD_PLACE", "1") == "0":
+    if (
+        os.environ.get("AITER_IOD_PLACE", "1") == "0"
+        or os.environ.get("AITER_MOE_LOC", "1") == "0"
+    ):
         return 0
     return 1 if get_gfx_runtime() == "gfx1250" else 0
 

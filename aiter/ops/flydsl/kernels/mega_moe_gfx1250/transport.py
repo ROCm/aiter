@@ -97,6 +97,27 @@ class _EpDispatcher:
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         return self._combine.prepare(batch, quant_bits)
 
+    @property
+    def supports_shared_ready_publish(self) -> bool:
+        return bool(getattr(self._combine, "supports_shared_ready_publish", False))
+
+    @property
+    def waits_shared_ready_after_sync(self) -> bool:
+        return bool(getattr(self._combine, "waits_shared_ready_after_sync", False))
+
+    def ensure_combine_compiled(
+        self, quant_bits: int, add_shared: bool, wait_shared_flag: bool
+    ) -> None:
+        fn = getattr(self._combine, "ensure_compiled", None)
+        if fn is not None:
+            fn(quant_bits, add_shared, wait_shared_flag)
+
+    def publish_shared_ready(self, stream=None) -> bool:
+        if not self.supports_shared_ready_publish:
+            return False
+        self._combine.publish_shared_ready(stream)
+        return True
+
     def combine(
         self,
         routing: Routing,
@@ -104,25 +125,66 @@ class _EpDispatcher:
         expert_out=None,
         shared_add=None,
         post_norm=None,
+        shared_ready_published: bool = False,
+        shared_ready=None,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
         combine adds them inside its reduce; any other stage adds them after.
         ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine."""
+        if shared_ready_published:
+            if shared_add is None:
+                raise ValueError("shared_ready_published requires shared_add")
+            if not self.supports_shared_ready_publish:
+                raise ValueError(
+                    f"combine stage {type(self._combine).__name__} does not "
+                    "support shared_ready_published"
+                )
+        defer_wait = (
+            shared_ready is not None
+            and not shared_ready_published
+            and self.waits_shared_ready_after_sync
+        )
         if post_norm is not None:
+            if shared_ready is not None and not shared_ready_published and not defer_wait:
+                torch.cuda.current_stream().wait_event(shared_ready)
+            kw = {"shared_ready": shared_ready} if defer_wait else {}
             return self._combine.finish(
                 routing,
                 quant_bits,
                 expert_out,
                 shared_add=shared_add,
                 post_norm=post_norm,
+                **kw,
             )
         if shared_add is None:
+            if shared_ready is not None and not shared_ready_published:
+                torch.cuda.current_stream().wait_event(shared_ready)
             return self._combine.finish(routing, quant_bits, expert_out)
         if getattr(self._combine, "adds_shared", False):
+            if shared_ready_published:
+                return self._combine.finish(
+                    routing,
+                    quant_bits,
+                    expert_out,
+                    shared_add=shared_add,
+                    shared_ready_published=True,
+                )
+            if defer_wait:
+                return self._combine.finish(
+                    routing,
+                    quant_bits,
+                    expert_out,
+                    shared_add=shared_add,
+                    shared_ready=shared_ready,
+                )
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
             return self._combine.finish(
                 routing, quant_bits, expert_out, shared_add=shared_add
             )
         out = self._combine.finish(routing, quant_bits, expert_out)
+        if shared_ready is not None and not shared_ready_published:
+            torch.cuda.current_stream().wait_event(shared_ready)
         return out + shared_add[: out.shape[0]]
 
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:

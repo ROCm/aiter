@@ -82,6 +82,8 @@ ENV_NOT_CODE = frozenset(
         # iod_locality.mode(): whether MoE weights are placed at load time; a
         # GEMM reading a placed weight is keyed by its b_placed argument.
         "AITER_IOD_PLACE",
+        "AITER_MOE_LOC",
+        "AITER_GROUPED_GEMM_MXFP4_EXT",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -414,6 +416,37 @@ AOT_CACHES = {
             "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
             "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
             "AITER_FLYDSL_PLANAR_LDS",
+        ),
+    },
+    "grouped_gemm_a8w4_tdm_ext_gfx1250": {
+        "sources": (
+            "iod_locality.py",
+            "kernels/act.py",
+            "kernels/communication_ops_utils.py",
+            "kernels/dep4.py",
+            "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/device.py",
+            "kernels/iod/probe.py",
+            "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+            "kernels/mega_moe_gfx1250/types.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+        "env": (
+            *_GFX1250_GEMM_ENV,
+            "AITER_FLYDSL_EP_DEFER_C_WAIT",
+            "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
+            "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
+            "AITER_FLYDSL_PLANAR_LDS",
+        ),
+    },
+    "moe_route_psum_c16": {
+        "sources": (
+            "kernels/communication_ops_utils.py",
+            "kernels/dep4.py",
+            "kernels/iod/device.py",
+            "kernels/iod/probe.py",
+            "kernels/moe_route_maps.py",
         ),
     },
     "moe_gather_reduce": {},

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx1250 H64 BF16-Q RoPE/quant + mixed MLA + FP8-O inverse-RoPE/quant.
+"""gfx1250 H16 single-split attention and H64 fused Q/O.
 
-This replaces the old FP8-Q/BF16-O ASM contract. OPUS keeps its separate
-attention-only interface in mla_sparse_prefill.py. The shipped CO consumes a
+H64 BF16-Q RoPE/quant + mixed MLA + FP8-O inverse-RoPE/quant.
+
+H64 replaces the old FP8-Q/BF16-O ASM contract. OPUS keeps its separate
+attention-only interface in mla_sparse_prefill.py. The H64 CO consumes a
 144-byte kernarg with a 120-byte preload window; argument order below follows it.
 """
 
@@ -474,3 +476,183 @@ def _asm_sparse_prefill_v41(
         partial_lse,
     )
     return out, out_scale
+
+
+@compile_ops("module_mla_sparse_prefill_v41_asm", ffi_type="ctypes")
+def asm_mla_sparse_prefill_v41_h16_fwd(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_scale: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor,
+    out: torch.Tensor,
+    softmax_scale: float,
+) -> None:
+    """H16 S1 ctypes entry, with no split or workspace arguments."""
+
+
+def _check_v41_h16_splits(num_kv_splits):
+    if num_kv_splits is not None and (
+        type(num_kv_splits) is not int or num_kv_splits != 1
+    ):
+        raise ValueError(
+            "mla_sparse_prefill_v41 H16 asm supports S1 only: "
+            f"num_kv_splits must be None or integer 1, got {num_kv_splits!r}"
+        )
+
+
+def _check_h16_inputs(
+    q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
+    kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+):
+    if not isinstance(q, torch.Tensor) or q.dim() != 3:
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: q must have shape [N,16,512]")
+    if q.device.type != "cuda" or torch.version.hip is None:
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: q must be a HIP device tensor")
+    n = q.size(0)
+    # s_seq advances by 256 in u32; this API bound also prevents loop wraparound.
+    if not 0 <= n <= 2**31 - 1:
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: N must be in [0,2147483647]")
+    device = q.device
+    fp8 = (torch.float8_e4m3fn,)
+    e8m0 = (torch.uint8, dtypes.fp8_e8m0)
+    specs = (
+        ("q", q, (n, 16, 512), fp8),
+        ("q_scale", q_scale, (n, 16, 16), e8m0),
+        ("unified_kv", unified_kv, (None, 256), (torch.uint8, dtypes.fp4x2)),
+        ("unified_kv_scale", unified_kv_scale, (None, 32), (torch.uint8, *fp8)),
+        ("kv", kv, (None, 512), fp8),
+        ("kv_scale", kv_scale, (None, 16), e8m0),
+        ("kv_indices_prefix", kv_indices_prefix, (None,), (torch.int32,)),
+        ("kv_indptr_prefix", kv_indptr_prefix, (n + 1,), (torch.int32,)),
+        ("kv_indices_extend", kv_indices_extend, (None,), (torch.int32,)),
+        ("kv_indptr_extend", kv_indptr_extend, (n + 1,), (torch.int32,)),
+    )
+    for name, value, shape, allowed_dtypes in specs:
+        _check_tensor(name, value, shape, allowed_dtypes, device)
+        alignment = 16 if name in ("q", "unified_kv", "kv") else 4
+        if value.numel() and value.data_ptr() % alignment:
+            raise ValueError(
+                f"mla_sparse_prefill_v41 H16 asm: {name} must be {alignment}-byte aligned"
+            )
+    if unified_kv.size(0) != unified_kv_scale.size(0):
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: CSA data/scale row counts differ")
+    if kv.size(0) != kv_scale.size(0):
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: SWA data/scale row counts differ")
+    for name, indices in (
+        ("kv_indices_prefix", kv_indices_prefix),
+        ("kv_indices_extend", kv_indices_extend),
+    ):
+        # Scalar-buffer LTD offsets are u32 bytes, including speculative lookahead.
+        if indices.numel() > 2**29 - 1:
+            raise ValueError(
+                f"mla_sparse_prefill_v41 H16 asm: {name} exceeds the conservative "
+                "2**29-1 entry limit for 32-bit CSR byte offsets"
+            )
+    if attn_sink is not None:
+        _check_tensor("attn_sink", attn_sink, (16,), (torch.float32,), device)
+        if attn_sink.data_ptr() % 4:
+            raise ValueError("mla_sparse_prefill_v41 H16 asm: attn_sink must be 4-byte aligned")
+    return [(name, value) for name, value, _, _ in specs] + [("attn_sink", attn_sink)]
+
+
+def _asm_sparse_prefill_v41_h16(
+    q,
+    q_scale,
+    unified_kv,
+    unified_kv_scale,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_scale,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    out,
+    num_kv_splits=None,
+):
+    """Run persistent H16 attention with a CSA prefix and an SWA extension."""
+    _check_v41_h16_splits(num_kv_splits)
+    reads = _check_h16_inputs(
+        q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
+        kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+    )
+    n, device = q.size(0), q.device
+    if out is None:
+        out = torch.empty((n, 16, 512), dtype=torch.bfloat16, device=device)
+    else:
+        _check_tensor("out", out, (n, 16, 512), (torch.bfloat16,), device)
+    if out.numel() and out.data_ptr() % 16:
+        raise ValueError("mla_sparse_prefill_v41 H16 asm: out must be 16-byte aligned")
+    _check_disjoint(reads, [("out", out)])
+    if isinstance(softmax_scale, (bool, torch.Tensor)):
+        raise TypeError("softmax_scale must be a host number")
+    scale = float(softmax_scale)
+    try:
+        supported_scale = struct.pack("<f", scale) == struct.pack(
+            "<f", 1 / math.sqrt(512)
+        )
+    except (OverflowError, struct.error):
+        supported_scale = False
+    if not supported_scale:
+        raise ValueError(
+            "mla_sparse_prefill_v41 H16 asm only supports softmax_scale=1/sqrt(512) "
+            "with the same FP32 representation"
+        )
+    if n == 0:
+        return out
+    with torch.cuda.device(device):
+        gfx = get_gfx_runtime()
+        if gfx != "gfx1250":
+            raise RuntimeError(f"mla_sparse_prefill_v41 H16 asm requires gfx1250, got {gfx}")
+        require_gfx1250_asm("mla_sparse_prefill_v41 H16")
+        if attn_sink is None:
+            attn_sink = torch.full((16,), -math.inf, dtype=torch.float32, device=device)
+        entry = asm_mla_sparse_prefill_v41_h16_fwd
+        native = getattr(entry, "_eager_body", entry)
+        native(
+            q,
+            q_scale,
+            unified_kv,
+            unified_kv_scale,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv,
+            kv_scale,
+            kv_indices_extend,
+            kv_indptr_extend,
+            attn_sink,
+            out,
+            scale,
+        )
+    return out
+
+
+@compile_ops("module_mla_sparse_prefill_v41_asm", ffi_type="ctypes")
+def asm_mla_sparse_prefill_v41_h16_fused_inv_rope_fwd(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_scale: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    positions: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    softmax_scale: float,
+) -> None:
+    """H16 S1 with token-major MXFP8 output and a bounded inverse RoPE."""

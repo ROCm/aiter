@@ -923,6 +923,63 @@ class GroupCoordinator:
             return self.device_communicator.all_reduce(input_ + other)
         return fused(input_, other, ca_use_new, ca_fp8_quant, prefill_support)
 
+    def all_reduce_moe_sum_add(
+        self,
+        moe_slots: torch.Tensor,
+        other: torch.Tensor | None = None,
+        ca_use_new: bool = True,
+        ca_fp8_quant: bool = False,
+        prefill_support: bool = False,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            from aiter.ops.moe_op import moe_sum
+
+            tokens, _, hidden = moe_slots.shape
+            routed = torch.empty(
+                (tokens, hidden), dtype=moe_slots.dtype, device=moe_slots.device
+            )
+            moe_sum(moe_slots, routed)
+            return routed if other is None else routed + other
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_reduce_moe_sum_add(
+            moe_slots, other, ca_use_new, ca_fp8_quant, prefill_support
+        )
+
+    def all_reduce_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+        ca_use_new: bool = True,
+        ca_fp8_quant: bool = False,
+        prefill_support: bool = False,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+                flydsl_moe_gather_reduce,
+            )
+
+            g3d = (
+                grouped_out.unsqueeze(0)
+                if grouped_out.dim() == 2
+                else grouped_out
+            )
+            routed = flydsl_moe_gather_reduce(g3d, topids_to_rows, gather_w)
+            return routed if other is None else routed + other
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_reduce_gather_reduce_add(
+            grouped_out,
+            topids_to_rows,
+            gather_w,
+            other,
+            ca_use_new,
+            ca_fp8_quant,
+            prefill_support,
+        )
+
     def dcp_lse_merge(
         self,
         o: torch.Tensor,

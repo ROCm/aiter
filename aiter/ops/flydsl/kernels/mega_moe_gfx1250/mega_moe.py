@@ -100,6 +100,31 @@ class MegaMoEGfx1250:
     hidden_pad = _alias("compute", "hidden_pad")
     intermediate_pad = _alias("compute", "intermediate_pad")
     swiglu_limit = _alias("compute", "swiglu_limit")
+    accepts_shared_producer = True
+
+    @staticmethod
+    def _resolve_shared_stream(
+        ep,
+        shared_add,
+        shared_stream,
+        shared_ready,
+        shared_ready_published: bool,
+    ) -> bool:
+        use_shared_stream = (
+            not shared_ready_published
+            and shared_stream is not None
+            and shared_add is not None
+            and ep.supports_shared_ready_publish
+            and os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
+        )
+        if (
+            shared_stream is not None
+            and not use_shared_stream
+            and not shared_ready_published
+            and shared_ready is None
+        ):
+            torch.cuda.current_stream().wait_stream(shared_stream)
+        return use_shared_stream
 
     def __init__(
         self,
@@ -305,6 +330,13 @@ class MegaMoEGfx1250:
     def compute(self) -> ExpertComputeConfig:
         return self.recipe.compute
 
+    @property
+    def supports_shared_ready_publish(self) -> bool:
+        return self._ep.supports_shared_ready_publish
+
+    def publish_shared_ready(self, stream=None) -> bool:
+        return self._ep.publish_shared_ready(stream)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -327,6 +359,8 @@ class MegaMoEGfx1250:
         recv_counter_is_zero: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_ready_published: bool = False,
+        shared_stream: torch.cuda.Stream | None = None,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
     ) -> torch.Tensor:
@@ -384,6 +418,34 @@ class MegaMoEGfx1250:
         )
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
         ep = self._ep
+        token_count = int(hidden_states.shape[0])
+        deferred_shared_producer = callable(shared_add)
+        if (
+            not deferred_shared_producer
+            and shared_add is not None
+            and hasattr(ep._combine, "validate_shared_add")
+        ):
+            ep._combine.validate_shared_add(
+                shared_add, token_count, self._config.hidden_dim
+            )
+        if shared_ready_published:
+            if shared_add is None:
+                raise ValueError("shared_ready_published requires shared_add")
+            if deferred_shared_producer:
+                raise ValueError(
+                    "shared_ready_published cannot be combined with a deferred shared_add producer"
+                )
+            if not ep.supports_shared_ready_publish:
+                raise ValueError(
+                    "shared_ready_published requires fused_scatter combine without post_norm"
+                )
+        use_shared_stream = (
+            False
+            if deferred_shared_producer
+            else self._resolve_shared_stream(
+                ep, shared_add, shared_stream, shared_ready, shared_ready_published
+            )
+        )
         step_kw = {}
         s1f = False
         hook = None
@@ -433,20 +495,68 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
-        if shared_ready is not None:
+        if deferred_shared_producer:
+            shared_add, prod_ready = shared_add()
+            if isinstance(prod_ready, torch.cuda.Stream):
+                if ep.supports_shared_ready_publish:
+                    shared_stream = prod_ready
+                    shared_ready = None
+                else:
+                    torch.cuda.current_stream().wait_stream(prod_ready)
+                    shared_stream = None
+                    shared_ready = None
+            else:
+                shared_ready = prod_ready
+            if shared_add is not None and hasattr(ep._combine, "validate_shared_add"):
+                ep._combine.validate_shared_add(
+                    shared_add, token_count, self._config.hidden_dim
+                )
+            use_shared_stream = self._resolve_shared_stream(
+                ep, shared_add, shared_stream, shared_ready, shared_ready_published
+            )
+        ep.ensure_combine_compiled(
+            quant_bits,
+            shared_add is not None,
+            use_shared_stream or shared_ready_published,
+        )
+        if use_shared_stream:
+            ep.publish_shared_ready(shared_stream)
+            shared_ready_published = True
+        phase2_on = os.environ.get("AITER_DEP4_PHASE2", "0") == "1"
+        in_decode_scope = True
+        if phase2_on:
+            from aiter.ops.flydsl import dep4
+
+            in_decode_scope = dep4.active()
+        defer_tok_cap = 768 if (phase2_on and in_decode_scope) else 384
+        defer_shared_wait = (
+            shared_ready is not None
+            and not shared_ready_published
+            and shared_add is not None
+            and int(batch.routing.token_count) <= defer_tok_cap
+            and in_decode_scope
+            and getattr(ep, "waits_shared_ready_after_sync", False)
+        )
+        if shared_ready is not None and not shared_ready_published and not defer_shared_wait:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (
             None
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
-        return ep.combine(
+        combine_kw = {"shared_ready": shared_ready} if defer_shared_wait else {}
+        out = ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
             shared_add=shared_add,
             post_norm=post_norm,
+            shared_ready_published=shared_ready_published,
+            **combine_kw,
         )
+        if use_shared_stream and torch.cuda.is_current_stream_capturing():
+            torch.cuda.current_stream().wait_stream(shared_stream)
+        return out
 
     __call__ = forward
 

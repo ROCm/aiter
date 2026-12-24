@@ -96,6 +96,14 @@ _S1F_RUN_ROWS = 8
 _S1F_STORECNT_MAX = 63
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
+# (GEMM1 tile, CSV B hint, A-scale prologue) for placed-W13 decode rows
+# (1..128 on tile_m=16 and 288/336/384 on tile_m=32). Other steps retain the
+# default queue and GEMM order.
+_DEP4_S1F_ROWS = {
+    **dict.fromkeys(range(1, 33), (16, 0, 0)),
+    **dict.fromkeys(range(33, 129), (16, 1, 0)),
+    **dict.fromkeys((288, 336, 384), (32, 1, 0)),
+}
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
 # route schedule in config.py) come from DSV4.1-Flash DEP4 on MI455X, MLPerf
 # Endpoints agentic c512: +2.1% gen tok/s/GPU over S1F off.
@@ -638,13 +646,13 @@ class _Stage1Fusion:
         tdm_b_th,
         tdm_as_in_prologue=0,
         iod_loc=0,
+        warm_decode=None,
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
         producers, block_runs = self._variant(tokens)
-        # The domain queues hand each IOD domain half the n-tiles; with an odd
-        # count a placed W1 is still read placed, in the global order.
-        inter = self.d.config.geometry.inter_dim
+        config = self.d.config
+        inter = config.geometry.inter_dim
         loc_q = iod_loc if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
         xcc_queues = _s1f_xcc_queues(tile_m)
         loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if loc_q else 0
@@ -653,6 +661,46 @@ class _Stage1Fusion:
         loc_queues = (
             int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
         )
+        phase2 = os.environ.get("AITER_DEP4_PHASE2", "0") == "1"
+        in_decode = False
+        if phase2:
+            if warm_decode is not None:
+                in_decode = bool(warm_decode)
+            else:
+                from aiter.ops.flydsl import dep4
+
+                in_decode = dep4.active()
+        triple = (tile_m, tdm_b_th, tdm_as_in_prologue)
+        s1f_match = (
+            _DEP4_S1F_ROWS.get(tokens) == triple
+            if (config.topk, config.experts_per_rank) == (6, 96)
+            else (
+                (config.topk, config.experts_per_rank) == (3, 32)
+                and (
+                    (0 < int(tokens) <= 128 and triple == (16, 1, 0))
+                    or (128 < int(tokens) <= 512 and triple == (32, 1, 0))
+                )
+            )
+        )
+        if (
+            phase2
+            and in_decode
+            and s1f_match
+            and loc_q
+            and stage1_act == 1
+            and quant_wmma_rep == tile_m // 16
+            and self.cu == 256
+            and config.world_size == 4
+            and config.hidden_dim == 5120
+            and inter == 2304
+            and getattr(config, "dispatch_wire", None) == "fp4"
+            and _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE") == "auto"
+            and loc_queues
+            and "AITER_TDM_B_TH" not in os.environ
+            and not os.environ.get("AITER_MEGA_S1F_WARPS", "").strip()
+        ):
+            xcc_queues, group_m, block_runs, loc_static = 0, 16, 2, 0
+            tdm_b_th, tdm_as_in_prologue = 1, 0
         key = (
             tile_m,
             producers,
@@ -731,8 +779,14 @@ class _Stage1Fusion:
         and the first collective: the producer variant and, for a placed W1,
         the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
         reps = {}
+        phase2 = os.environ.get("AITER_DEP4_PHASE2", "0") == "1"
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            row_tag = (
+                (_DEP4_S1F_ROWS.get(n), 0 < n <= 128, 128 < n <= 512)
+                if phase2
+                else None
+            )
+            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS, row_tag)
             reps.setdefault(key, n)
         return sorted(reps.values())
 
@@ -797,26 +851,33 @@ class _Stage1Fusion:
         from ..tensor_shim import _compile_only
 
         tokens = self._variant_tokens()
+        decode_modes = (
+            (False, True)
+            if os.environ.get("AITER_DEP4_PHASE2", "0") == "1"
+            else (False,)
+        )
         for tile, act, q, b, ap, loc in sorted(keys):
             args = launch_args(tile, loc)
             spec = self._spec(args)
             for tok in tokens:
-                launch = self._launcher(
-                    tile_m=tile,
-                    tokens=tok,
-                    group_m=_S1F_GROUP_M,
-                    stage1_act=act,
-                    quant_wmma_rep=q,
-                    tdm_b_th=b,
-                    tdm_as_in_prologue=ap,
-                    iod_loc=loc,
-                )
-                # _launcher owns each JitFunction for this dispatch and device.
-                cache = vars(launch).setdefault("_cf_by_specialization", {})
-                if spec not in cache:
-                    compiled = _compile_only(launch, *args)
-                    if compiled is not None:
-                        cache[spec] = compiled
+                for warm_dec in decode_modes:
+                    launch = self._launcher(
+                        tile_m=tile,
+                        tokens=tok,
+                        group_m=_S1F_GROUP_M,
+                        stage1_act=act,
+                        quant_wmma_rep=q,
+                        tdm_b_th=b,
+                        tdm_as_in_prologue=ap,
+                        iod_loc=loc,
+                        warm_decode=warm_dec,
+                    )
+                    # _launcher owns each JitFunction for this dispatch and device.
+                    cache = vars(launch).setdefault("_cf_by_specialization", {})
+                    if spec not in cache:
+                        compiled = _compile_only(launch, *args)
+                        if compiled is not None:
+                            cache[spec] = compiled
 
     @staticmethod
     def _spec(args):
@@ -996,3 +1057,5 @@ class _Stage1Fusion:
             iod_loc=loc,
         )
         self._run(launch, launch_args(align_m, loc))
+        # The compact plan owns this slot through the subsequent GEMM2.
+        return bufs["tile_src"]

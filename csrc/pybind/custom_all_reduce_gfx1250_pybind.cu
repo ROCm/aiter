@@ -58,6 +58,13 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("gemma_norm") = false, py::arg("bf16_out_ptr") = 0);
     m.def("allreduce_add_lamport", &aiter::allreduce_add_lamport,
           py::arg("_fa"), py::arg("inp"), py::arg("other"), py::arg("out"));
+    m.def("allreduce_moe_sum_add_lamport", &aiter::allreduce_moe_sum_add_lamport,
+          py::arg("_fa"), py::arg("moe_slots"), py::arg("other"), py::arg("out"),
+          py::arg("has_other") = true);
+    m.def("allreduce_gather_reduce_add_lamport", &aiter::allreduce_gather_reduce_add_lamport,
+          py::arg("_fa"), py::arg("grouped_out"), py::arg("topids_to_rows"),
+          py::arg("gather_w"), py::arg("other"), py::arg("out"),
+          py::arg("has_other") = true);
     m.def("allreduce_lamport", &aiter::allreduce_lamport,
           py::arg("_fa"), py::arg("inp"), py::arg("out"), py::arg("two_shot"),
           py::arg("split") = false);

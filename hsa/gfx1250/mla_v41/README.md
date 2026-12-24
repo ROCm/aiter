@@ -91,3 +91,61 @@ Each row summarizes six profiler means across three processes and both orders:
 The 164-configuration study found no stable regression above 1% at the updated
 placements. Individual/order-dependent variation remains; this is not a bound
 on every sample or every possible entry address.
+
+## H16 NVFP4 sparse attention (gfx1250 B0+)
+
+The H16 kernels use separate ABIs from H64. The current H64 launcher uses
+raw BF16 Q and a 144-byte Q/O kernarg, not the historical H64 interface above.
+The FP8-prefix path remains OPUS. Use a fresh `AITER_JIT_DIR` when upgrading:
+an existing H64-only `module_mla_sparse_prefill_v41_asm` library does not
+export the two H16 entry points. Automatic A8W4 selection can change the
+attention dtype in a calibration profile; use a matching profile or disable
+A8W4 with `ATOM_DSV41_A8W4_ATTN=off`.
+
+`mla_sparse_prefill_v41` accepts contiguous E4M3 Q `[N,16,512]` and SWA
+`[Ps,512]`, each with E8M0 scales per 32 values. CSA uses separate packed
+NVFP4 `[Pc,256]` and E4M3 `[Pc,32]` planes. Supply FP32 sink `[16]` or
+`None` for negative infinity. Use `num_kv_splits=None` or integer `1` only.
+The result is BF16 `[N,16,512]`. No split workspace is allocated.
+
+Both kernels launch 256 workgroups of 128 threads and advance by 256 queries
+per iteration. Zero queries skip launch. The host accepts $0 \le N < 2^{31}$
+and fewer than $2^{29}$ entries per index array. Each source uses independent
+int32 CSR: monotone `[N+1]` offsets starting at zero, bounded by its index
+array, and valid source-local row IDs. The caller must enforce these value
+constraints and order writes before dispatch or replay. The host checks
+metadata only. Pass CSA first, even though the kernel processes SWA first.
+
+### Standalone S1 (128 bytes)
+
+`mla_v41_qh16_ps_grid256x_mono_v1` uses the following arguments:
+
+| Offset (bytes) | Field | Host value |
+| --- | --- | --- |
+| 0 / 8 | q_nope / q_scale | Q data / E8M0 scales |
+| 16 / 24 | unified_kv_nope / unified_kv_scale | CSA FP4 data / E4M3 scales |
+| 32 / 40 | kv_nope / kv_scale | SWA FP8 data / E8M0 scales |
+| 48 / 56 | attn_sink / out | FP32 sink / BF16 output |
+| 64 / 72 | kv_indptr_prefix / kv_indices_prefix | CSA CSR |
+| 80 / 88 | kv_indptr_extend / kv_indices_extend | SWA CSR |
+| 96 / 100 | softmax_scale f32 / passes u32 | `1/sqrt(512)` / `1` |
+| 104 / 112 | partial_r / partial_lse | null / null |
+| 120 / 124 | query_count u32 / persistent_groups u32 | `N` / `256` |
+
+### Bounded inverse RoPE (160 bytes)
+
+Set `AITER_C16_FUSED_H16_INV_ROPE=1` before constructing the ATOM layer.
+`mla_v41_qh16_ps_grid256x_fused_inv_rope_bounded_v2` writes token-major
+E4M3 `[N,2,4096]` at offset 56 instead of BF16. Offset 104 holds the last
+valid table row (uint64), not a workspace pointer. Offsets 128, 136, 144
+and 152 point to E8M0 scales `[N,2,128]`, int64 positions `[N]`, and BF16
+cosine and sine tables `[L,32]`. Positions are clamped to $[0,L-1]$.
+A metadata decline uses standalone attention and inverse quantization;
+a launch error propagates without retry.
+
+The matching `.s` and `.co` files use the symbol names above. Verify the
+packaged bytes and host contracts without ROCm from the repository root:
+
+```sh
+python3 -m unittest op_tests.test_mla_sparse_prefill_v41_h16_offline
+```

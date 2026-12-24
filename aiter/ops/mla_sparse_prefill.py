@@ -14,7 +14,8 @@ layout is a new dtype case, not a new entry.
   RoPE (NoPE fp8): asm on gfx1250 with H == 128 (opus if it declines), else opus.
 * :func:`mla_sparse_prefill_v41` -- v4.1: rows with separate ``[*, 16]`` E8M0 scales
   (q, kv fp8), the prefix source fp8 or NVFP4 with ``[*, 32]`` e4m3 scales: opus on gfx950,
-  and with an fp8 prefix on gfx1250. H64 NVFP4 ASM on gfx1250 now uses
+  and with an fp8 prefix on gfx1250. NVFP4 on gfx1250 uses H16 S1 ASM here.
+  H64 NVFP4 ASM on gfx1250 now uses
   :func:`mla_sparse_prefill_v41_fused`, with raw BF16 Q and quantized output.
 
 ``backend`` forces one backend. A configuration no backend serves raises RuntimeError;
@@ -38,10 +39,13 @@ from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
+from . import mla_sparse_prefill_v41_asm as _v41_asm
 from .mla_sparse_prefill_v41_asm import (
     _V41_ASM_ROPE_DIM,
     _V41_ASM_ROPE_DTYPE,
     _asm_sparse_prefill_v41,
+    _asm_sparse_prefill_v41_h16,
+    _check_v41_h16_splits,
 )
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd,
@@ -538,16 +542,34 @@ def _v41_runtime_arch(device: torch.device | str) -> str | None:
     return gfx if gfx == get_gfx_runtime() else None
 
 
-def _v41_asm_eligible(gfx, shape, dtypes_, layout, scale):
+def _v41_asm_eligible(gfx, shape, dtypes_, layout, scale, num_kv_splits=None):
     n, h, d = shape
     (
         q_dtype,
-        _q_scale_dtype,
+        q_scale_dtype,
         prefix_dtype,
         prefix_scale_dtype,
         kv_dtype,
         kv_scale_dtype,
     ) = dtypes_
+    if h == 16:
+        return (
+            gfx == "gfx1250"
+            and d == 512
+            and 0 <= n <= 2**31 - 1
+            and layout == "contiguous"
+            and q_dtype == kv_dtype == dtypes.fp8
+            and q_scale_dtype in _E8M0
+            and kv_scale_dtype in _E8M0
+            and prefix_dtype in (torch.uint8, dtypes.fp4x2)
+            and prefix_scale_dtype in (torch.uint8, dtypes.fp8)
+            and (
+                num_kv_splits is None
+                or (type(num_kv_splits) is int and num_kv_splits == 1)
+            )
+            and struct.pack("<f", scale) == struct.pack("<f", 1 / math.sqrt(512))
+            and is_gfx1250_asm_supported()
+        )
     return (
         is_gfx1250_family(gfx)
         and h == 64
@@ -606,6 +628,7 @@ def get_mla_sparse_prefill_v41_backend(
     rope_dim: int = _V41_ASM_ROPE_DIM,
     cos_dtype: torch.dtype = _V41_ASM_ROPE_DTYPE,
     sin_dtype: torch.dtype = _V41_ASM_ROPE_DTYPE,
+    num_kv_splits: int | None = None,
 ) -> str | None:
     """Query the native v4.1 backend before preparing Q.
 
@@ -673,9 +696,14 @@ def get_mla_sparse_prefill_v41_backend(
         return None
     gfx = _v41_runtime_arch(device)
     if (
-        rope_dim == _V41_ASM_ROPE_DIM
-        and cos_dtype == sin_dtype == _V41_ASM_ROPE_DTYPE
-        and _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale)
+        (
+            q_shape[1] == 16
+            or (
+                rope_dim == _V41_ASM_ROPE_DIM
+                and cos_dtype == sin_dtype == _V41_ASM_ROPE_DTYPE
+            )
+        )
+        and _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale, num_kv_splits)
     ):
         return "asm"
     if _v41_opus_eligible(gfx, q_shape, dtype_spec, layout):
@@ -1444,6 +1472,14 @@ def mla_sparse_prefill_v41(
     def native_fallback(*native_args, **native_kwargs):
         selected = backend
         if selected is None:
+            if (
+                num_kv_splits is not None
+                and q.dim() == 3
+                and q.size(1) == 16
+                and unified_kv.dtype in (torch.uint8, dtypes.fp4x2)
+                and _v41_runtime_arch(q.device) == "gfx1250"
+            ):
+                _check_v41_h16_splits(num_kv_splits)
             selected = get_mla_sparse_prefill_v41_backend(
                 q.device,
                 tuple(q.shape),
@@ -1457,6 +1493,7 @@ def mla_sparse_prefill_v41(
                 layout=_v41_tensor_layout(
                     q, q_scale, unified_kv, unified_kv_scale, kv, kv_scale
                 ),
+                num_kv_splits=num_kv_splits,
             )
             if selected is None:
                 raise RuntimeError(
@@ -1464,6 +1501,8 @@ def mla_sparse_prefill_v41(
                     "requested device, shape, quantized dtypes, layout and scale"
                 )
         if selected == "asm":
+            if q.dim() == 3 and q.size(1) == 16:
+                return _asm_sparse_prefill_v41_h16(*native_args, **native_kwargs)
             raise RuntimeError(
                 "mla_sparse_prefill_v41: ASM now consumes raw BF16 q_nope, "
                 "cos/sin and int64 positions and returns (FP8 out, E8M0 bytes); "
@@ -1559,6 +1598,113 @@ def mla_sparse_prefill_v41(
     )
 
 
+def try_mla_v41_h16_inv_rope(
+    q,
+    q_scale,
+    unified_kv,
+    unified_kv_scale,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_scale,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    *,
+    positions,
+    cos_cache,
+    sin_cache,
+    x_fp8,
+    x_scale,
+    num_kv_splits=None,
+):
+    """Fill caller-owned [T,2,4096] values and [T,2,128] scales, or decline.
+
+    Only metadata is inspected during HIP graph capture. Decline before
+    launch if providers are enabled. Buffered fallback calls remain native.
+    Launch errors propagate without retry.
+    """
+    if not isinstance(q, torch.Tensor) or not isinstance(cos_cache, torch.Tensor):
+        return False
+    if q.dim() != 3 or q.shape[1:] != (16, 512) or q.device.type != "cuda":
+        return False
+    cfg = _plugin._config()
+    if cfg.enabled and not cfg.kill_switch:
+        return False
+    n = q.size(0)
+    if cos_cache.dim() != 2 or not 0 < cos_cache.size(0) <= 2**31 - 1:
+        return False
+    inputs = (
+        q, q_scale, unified_kv, unified_kv_scale, kv_indices_prefix, kv_indptr_prefix,
+        kv, kv_scale, kv_indices_extend, kv_indptr_extend, attn_sink,
+    )
+    table_shape = (cos_cache.size(0), 32)
+    extra = (
+        ("positions", positions, (n,), torch.int64, 8),
+        ("cos_cache", cos_cache, table_shape, torch.bfloat16, 16),
+        ("sin_cache", sin_cache, table_shape, torch.bfloat16, 16),
+        ("x_fp8", x_fp8, (n, 2, 4096), torch.float8_e4m3fn, 16),
+        ("x_scale", x_scale, (n, 2, 128), dtypes.fp8_e8m0, 4),
+    )
+    try:
+        reads = _v41_asm._check_h16_inputs(*inputs)
+        for name, tensor, shape, dtype, alignment in extra:
+            _v41_asm._check_tensor(name, tensor, shape, (dtype,), q.device)
+            if tensor.numel() and tensor.data_ptr() % alignment:
+                return False
+        _v41_asm._check_disjoint(
+            reads + [("positions", positions), ("cos_cache", cos_cache), ("sin_cache", sin_cache)],
+            [("x_fp8", x_fp8), ("x_scale", x_scale)],
+        )
+        # All six planes have passed dense layout and alignment checks.
+        backend = get_mla_sparse_prefill_v41_backend(
+            q.device,
+            tuple(q.shape),
+            unified_kv_dtype=unified_kv.dtype,
+            softmax_scale=softmax_scale,
+            q_dtype=q.dtype,
+            q_scale_dtype=q_scale.dtype,
+            unified_kv_scale_dtype=unified_kv_scale.dtype,
+            kv_dtype=kv.dtype,
+            kv_scale_dtype=kv_scale.dtype,
+            num_kv_splits=num_kv_splits,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if backend != "asm":
+        return False
+    if n:
+        with torch.cuda.device(q.device):
+            require_gfx1250_asm("mla_sparse_prefill_v41 H16 inverse RoPE")
+            if attn_sink is None:
+                attn_sink = torch.full(
+                    (16,), -math.inf, device=q.device, dtype=torch.float32
+                )
+            entry = _v41_asm.asm_mla_sparse_prefill_v41_h16_fused_inv_rope_fwd
+            native = getattr(entry, "_eager_body", entry)
+            native(
+                q,
+                q_scale,
+                unified_kv,
+                unified_kv_scale,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_scale,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink,
+                x_fp8,
+                x_scale,
+                positions,
+                cos_cache,
+                sin_cache,
+                float(softmax_scale),
+            )
+    return True
+
+
 __all__ = [
     # Deprecated spelling of mla_sparse_prefill_v41_fused, kept for compatibility.
     "_asm_sparse_prefill_v41",
@@ -1569,4 +1715,5 @@ __all__ = [
     "mla_sparse_prefill_v4",
     "mla_sparse_prefill_v41",
     "mla_sparse_prefill_v41_fused",
+    "try_mla_v41_h16_inv_rope",
 ]
