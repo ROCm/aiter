@@ -298,6 +298,7 @@ def _quant_layernorm_kernel(
     y_row_stride,
     aux_row_stride,
     y_scale_row_stride,
+    x_scale_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -381,7 +382,7 @@ def _quant_layernorm_kernel(
         y_block = y_block * w_block + b_block
 
         if IS_SMOOTH:
-            x_scale_ptrs = x_scale_ptr + col_offsets
+            x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
             x_scale = tl.load(x_scale_ptrs)
             y_block *= x_scale
 
@@ -402,7 +403,7 @@ def _quant_layernorm_kernel(
     y_block = y_block * w_block + b_block
 
     if IS_SMOOTH:
-        x_scale_ptrs = x_scale_ptr + col_offsets
+        x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
         x_scale = tl.load(x_scale_ptrs, mask=mask, other=0.0)
         y_block *= x_scale
 
@@ -467,6 +468,7 @@ def _quant_fused_add_layernorm_kernel(
     y_row_stride,
     aux_row_stride,
     y_scale_row_stride,
+    x_scale_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -564,7 +566,7 @@ def _quant_fused_add_layernorm_kernel(
         y_block = y_block * w_block + b_block
 
         if IS_SMOOTH:
-            x_scale_ptrs = x_scale_ptr + col_offsets
+            x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
             x_scale = tl.load(x_scale_ptrs)
             y_block *= x_scale
 
@@ -587,7 +589,7 @@ def _quant_fused_add_layernorm_kernel(
     y_block = y_block * w_block + b_block
 
     if IS_SMOOTH:
-        x_scale_ptrs = x_scale_ptr + col_offsets
+        x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
         x_scale = tl.load(x_scale_ptrs, mask=mask, other=0.0)
         y_block *= x_scale
 

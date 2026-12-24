@@ -20,7 +20,7 @@ from aiter.ops.triton._triton_kernels.normalization.rmsnorm import (
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.common_utils import (
     get_row_scale_stride,
-    prepare_smoothquant_xscale,
+    get_smoothquant_xscale_stride,
 )
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
@@ -473,7 +473,7 @@ def rmsnorm2d_fwd_with_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
-    xscale = prepare_smoothquant_xscale(xscale, input.shape[1])
+    xscale_stride = get_smoothquant_xscale_stride(xscale, input.shape[1])
     yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
@@ -507,6 +507,7 @@ def rmsnorm2d_fwd_with_smoothquant(
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
         yscale_row_stride,
+        xscale_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -556,6 +557,7 @@ def rmsnorm2d_fwd_with_dynamicquant(
     num_prgms = num_programs_fwd(input)
 
     xscale = None
+    xscale_stride = 0
     IS_SMOOTH = False
     DTYPE_MAX = get_dtype_max(out.dtype)
     CLAMP_MAX = scale_ub is not None
@@ -581,6 +583,7 @@ def rmsnorm2d_fwd_with_dynamicquant(
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
         yscale_row_stride,
+        xscale_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -630,7 +633,7 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         tuple(xscale.shape),
         tuple(yscale.shape),
     )
-    xscale = prepare_smoothquant_xscale(xscale, input.shape[1])
+    xscale_stride = get_smoothquant_xscale_stride(xscale, input.shape[1])
     yscale_row_stride = get_row_scale_stride(yscale, input.shape[0])
     n_rows, n_cols = input.shape
 
@@ -660,6 +663,7 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
         yscale_row_stride,
+        xscale_stride,
         n_rows,
         n_cols,
         epsilon,
@@ -707,6 +711,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
     num_prgms = num_programs_fwd(input)
 
     xscale = None
+    xscale_stride = 0
     IS_SMOOTH = False
     DTYPE_MAX = get_dtype_max(out.dtype)
 
@@ -729,6 +734,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
         yscale_row_stride,
+        xscale_stride,
         n_rows,
         n_cols,
         epsilon,

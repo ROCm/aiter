@@ -36,25 +36,33 @@ def switch_to_contiguous_if_needed(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
-def prepare_smoothquant_xscale(
+def get_smoothquant_xscale_stride(
     xscale: torch.Tensor, n_cols: int, name: str = "xscale"
-) -> torch.Tensor:
-    """Return `xscale` as a contiguous vector of `n_cols` elements.
+) -> int:
+    """Check a SmoothQuant per-channel scale and return its element stride.
 
-    The SmoothQuant kernels load the per-channel scale with unit stride. A
-    scalar (one element) is expanded to `n_cols` elements and a strided view is
-    copied. Any other element count raises `ValueError` instead of letting the
-    kernel read past the tensor.
+    The SmoothQuant kernels load the scale at `cols * stride`, so `xscale` is
+    used in place. A one-element scale returns stride 0, so every column reads
+    the same value. A scale with `n_cols` elements, such as `(N,)`, `(1, N)` or
+    a strided view like `buf[:, 0]`, returns the stride between its elements.
+    Any other element count, or a shape with more than one dimension larger
+    than 1, raises `ValueError` instead of letting the kernel read past the tensor.
     """
     numel = xscale.numel()
-    if numel == 1 and n_cols != 1:
-        return xscale.reshape(1).expand(n_cols).contiguous()
+    if numel == 1:
+        return 0
     if numel != n_cols:
         raise ValueError(
             f"{name} must have 1 or {n_cols} elements, got shape "
             f"{tuple(xscale.shape)} ({numel} elements)."
         )
-    return xscale.reshape(-1).contiguous()
+    strides = [st for sz, st in zip(xscale.shape, xscale.stride()) if sz != 1]
+    if len(strides) != 1:
+        raise ValueError(
+            f"{name} must be a vector with {n_cols} elements along one dimension, "
+            f"got shape {tuple(xscale.shape)}."
+        )
+    return strides[0]
 
 
 def get_row_scale_stride(

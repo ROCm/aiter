@@ -204,6 +204,7 @@ def _quant_rms_norm_kernel(
     output_row_stride,
     aux_row_stride,
     y_scale_row_stride,
+    x_scale_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -290,8 +291,7 @@ def _quant_rms_norm_kernel(
                     )
 
                 if IS_SMOOTH:
-                    x_scale_ptrs = x_scale_ptr + cols
-                    x_scale_ptrs = tl.multiple_of(x_scale_ptrs, (16,))
+                    x_scale_ptrs = x_scale_ptr + cols * x_scale_stride
                     x_scale = tl.load(x_scale_ptrs)
                     rms_norm *= x_scale
 
@@ -320,7 +320,7 @@ def _quant_rms_norm_kernel(
                 )
 
             if IS_SMOOTH:
-                x_scale_ptrs = x_scale_ptr + cols
+                x_scale_ptrs = x_scale_ptr + cols * x_scale_stride
                 x_scale = tl.load(
                     x_scale_ptrs, mask=mask, other=0.0, cache_modifier=".cg"
                 )
@@ -397,8 +397,7 @@ def _quant_rms_norm_kernel(
                 )
 
             if IS_SMOOTH:
-                x_scale_ptrs = x_scale_ptr + col_offsets
-                x_scale_ptrs = tl.multiple_of(x_scale_ptrs, (16,))
+                x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
                 x_scale = tl.load(
                     x_scale_ptrs, mask=mask, other=0.0, cache_modifier=".cg"
                 )
@@ -610,6 +609,7 @@ def _quant_fused_add_rmsnorm_kernel(
     output_row_stride,
     aux_row_stride,
     y_scale_row_stride,
+    x_scale_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -706,8 +706,7 @@ def _quant_fused_add_rmsnorm_kernel(
                 rms_norm = x * norm_factor * g
 
                 if IS_SMOOTH:
-                    x_scale_ptrs = x_scale_ptr + cols
-                    x_scale_ptrs = tl.multiple_of(x_scale_ptrs, (16,))
+                    x_scale_ptrs = x_scale_ptr + cols * x_scale_stride
                     x_scale = tl.load(x_scale_ptrs)
                     rms_norm *= x_scale
 
@@ -729,7 +728,7 @@ def _quant_fused_add_rmsnorm_kernel(
             rms_norm = x * norm_factor * g
 
             if IS_SMOOTH:
-                x_scale_ptrs = x_scale_ptr + cols
+                x_scale_ptrs = x_scale_ptr + cols * x_scale_stride
                 x_scale = tl.load(
                     x_scale_ptrs, mask=mask, other=0.0, cache_modifier=".cg"
                 )
@@ -802,8 +801,7 @@ def _quant_fused_add_rmsnorm_kernel(
             rms_norm = row * norm_factor * g
 
             if IS_SMOOTH:
-                x_scale_ptrs = x_scale_ptr + col_offsets
-                x_scale_ptrs = tl.multiple_of(x_scale_ptrs, (16,))
+                x_scale_ptrs = x_scale_ptr + col_offsets * x_scale_stride
                 x_scale = tl.load(
                     x_scale_ptrs, mask=mask, other=0.0, cache_modifier=".cg"
                 )
