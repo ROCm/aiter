@@ -536,11 +536,23 @@ class _CsvWriter:
         print(msg, flush=True)
 
 
+def _rdna_memory_bytes() -> int:
+    """Device memory for the RDNA skip check. Fall back to 16 GiB if unknown."""
+    try:
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        total = int(getattr(props, "total_memory", 0) or 0)
+        if total > 0:
+            return total
+    except Exception:  # noqa: BLE001 -- import-only or no GPU
+        pass
+    return 16 * 1024**3
+
+
 def _filter_by_memory(configs: list[BenchConfig]) -> list[BenchConfig]:
-    """Skip large configs to avoid OOM on RDNA (16GB VRAM)."""
+    """Skip large configs that would OOM on this RDNA device."""
     if not get_arch().is_rdna:
         return configs
-    vram = 16 * 1024**3
+    vram = _rdna_memory_bytes()
     limit = vram * 0.8
     kept = []
     for c in configs:
