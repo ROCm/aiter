@@ -972,6 +972,46 @@ def test_paged_attention(
     }
 
 
+def test_paged_attn_decode(
+    seq_lens: list[int], num_kv_heads: int, queries_per_kv: int
+) -> None:
+    from aiter.ops.asm.paged_attn_decode import paged_attn_decode
+
+    gen = torch.Generator("cuda").manual_seed(0)
+    num_seqs, num_heads = len(seq_lens), num_kv_heads * queries_per_kv
+    blocks = -(-max(seq_lens) // 16)
+    table = torch.randperm(num_seqs * blocks, generator=gen, device="cuda")
+    table = table.int().view(num_seqs, blocks)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=gen, device="cuda")
+
+    # A slice of a wider row, as a fused QKV projection leaves it.
+    qkv = rand(num_seqs, num_heads + 2 * num_kv_heads, 128).to(dtypes.bf16)
+    q = qkv[:, :num_heads]
+    k = rand(num_seqs * blocks, num_kv_heads, 8, 16, 16).to(dtypes.fp8)
+    v = rand(num_seqs * blocks, num_kv_heads, 128, 16).to(dtypes.fp8)
+    k_scale, v_scale = torch.tensor([[0.75], [1.25]], device="cuda")
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    scale = 128**-0.5
+    out = paged_attn_decode(
+        q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale
+    )
+
+    ref = torch.empty(num_seqs, num_kv_heads, queries_per_kv, 128, device="cuda")
+    keys, values = k.float() * k_scale, v.float() * v_scale
+    for i, n in enumerate(seq_lens):
+        idx = table[i, : -(-n // 16)].long()
+        key = keys[idx].permute(1, 0, 3, 2, 4).reshape(num_kv_heads, -1, 128)[:, :n]
+        value = values[idx].permute(1, 0, 3, 2).reshape(num_kv_heads, -1, 128)[:, :n]
+        logits = q[i].float().view(num_kv_heads, -1, 128) @ key.mT * scale
+        ref[i] = logits.softmax(-1) @ value
+    ref = ref.view(num_seqs, num_heads, 128)
+    err = ((out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)).max().item()
+    assert err < 5e-3, f"{seq_lens=} {num_kv_heads=} {queries_per_kv=} {err=}"
+    print(f"paged_attn_decode {num_kv_heads=} {queries_per_kv=} {err=:.2e}")
+
+
 df = []
 
 parser = argparse.ArgumentParser(
@@ -1014,6 +1054,11 @@ for num_heads in args.num_heads:
                 ctx_len, 128, num_heads, 128, False, 16, dtype, "auto", 0, "cuda:0"
             )
             df.append(ret)
+gpu = torch.cuda.get_device_properties(0)
+if gpu.gcnArchName.startswith("gfx942") and gpu.multi_processor_count == 304:
+    for num_kv_heads, queries_per_kv in [(1, 8), (4, 8), (1, 16), (4, 16)]:
+        test_paged_attn_decode(args.ctx_len, num_kv_heads, queries_per_kv)
+
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("pa summary (markdown):\n%s", df_md)
