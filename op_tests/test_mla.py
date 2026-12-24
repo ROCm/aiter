@@ -215,7 +215,7 @@ def check_fp8_gqa16_multi_tile_output() -> None:
 
 
 def check_gfx942_bf16_hip_decode():
-    if get_gfx() != "gfx942":
+    if get_gfx_runtime() != "gfx942":
         return
     nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
     torch.manual_seed(0)
@@ -254,7 +254,7 @@ def check_gfx942_bf16_hip_decode():
             cases, (1, 2), (None, 1, 16)
         ):
             assert sel.supported(len(kv_lens), sum(kv_lens)) == listed, kv_lens[:4]
-            if min(kv_lens) < decode_qlen:
+            if decode_qlen > 1 and min(kv_lens) < decode_qlen:
                 continue  # every query needs a KV row to see
             batch_size = len(kv_lens)
             kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
@@ -308,6 +308,45 @@ def check_gfx942_bf16_hip_decode():
                     f"batch {batch_size}, splits {num_kv_splits}: "
                     f"{num_diff} partial values differ from the asm kernel"
                 )
+        # Calls the shipped kernels do not cover keep the default path: the same
+        # output, or the same type of exception where that path raises.
+        kv_indptr = torch.arange(5).int() * 2048
+        kv_indices = torch.randint(0, num_kv, (4 * 2048,)).int()
+        q = (torch.randn((4, nhead, qk_head_dim)) * 0.5).to(torch.bfloat16)
+        for name, dtype, extra in (
+            ("bf16 output", torch.bfloat16, {}),
+            ("fp16 output", torch.float16, {}),
+            ("g_kv_indptr", torch.bfloat16, {"g_kv_indptr": kv_indptr}),
+        ):
+            outs = []
+            for hip in ("0", "1"):
+                os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+                calls[0] = 0
+                out = torch.zeros((4, nhead, kv_lora_rank), dtype=dtype)
+                try:
+                    aiter.mla.mla_decode_fwd(
+                        q,
+                        kv_buffer.view(-1, 1, 1, qk_head_dim),
+                        out,
+                        torch.arange(5).int(),
+                        kv_indptr,
+                        kv_indices,
+                        torch.ones(4, dtype=torch.int),
+                        1,
+                        sm_scale=0.1352337788608801,
+                        **extra,
+                    )
+                    outs.append(out)
+                except (AssertionError, RuntimeError) as e:
+                    outs.append(type(e))
+                assert calls[0] == int(hip == "1" and name == "bf16 output"), name
+            if torch.is_tensor(outs[0]) and torch.is_tensor(outs[1]):
+                assert outs[0].any() and torch.equal(outs[0], outs[1]), name
+            else:
+                assert outs[0] is outs[1], (name, outs)
+            print(
+                f"{name}: default path", "runs" if torch.is_tensor(outs[0]) else outs[0]
+            )
         # One recorded call replayed with new queries: the kernels may not depend on
         # what an earlier replay left in the scratch buffer.
         kv_lens = [1] * 15 + [131057]

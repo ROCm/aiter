@@ -743,12 +743,14 @@ def _use_mla_decode_a16w16_qh16_gfx942(
     cp_world_size,
     kv_shuffled_flag,
     return_lse,
+    g_kv_indptr,
 ):
     return (
         os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and q.dtype == dtypes.bf16
         and kv_buffer.dtype == dtypes.bf16
+        and o.dtype == dtypes.bf16
         and nhead == 16
         and nhead_kv == 1
         and max_seqlen_q == 1
@@ -759,9 +761,8 @@ def _use_mla_decode_a16w16_qh16_gfx942(
         and cp_world_size <= 1
         and not kv_shuffled_flag
         and not return_lse
-        and q.dim() == 3
-        and q.shape[0] == qo_indptr.shape[0] - 1
-        and q.shape[-1] == 576
+        and g_kv_indptr is None
+        and q.shape == (qo_indptr.shape[0] - 1, 16, 576)
         and kv_buffer.shape[-1] == 576
         and o.shape[0] == q.shape[0]
         and o.shape[-1] == 512
@@ -1567,6 +1568,7 @@ def _mla_decode_fwd_native(
             cp_world_size,
             kv_shuffled_flag,
             return_lse,
+            g_kv_indptr,
         ):
             num_kv_splits = _get_num_kv_splits(
                 num_kv_splits, bs, total_kv, nhead, max_seqlen_q, q.dtype
