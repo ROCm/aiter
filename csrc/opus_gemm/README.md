@@ -89,7 +89,7 @@ void opus_gemm_a8w8_mxscale_bmm_launch(
 | `a16w16` | direct + two-stage | direct + two-stage | two-stage + pre-built BF16 direct; fused source retained but unregistered |
 | `a8w8` | empty | kid 2, FP32 Y | empty |
 | `a8w8_blockscale` | empty | kid 1, FP32 Y | empty |
-| `a8w8_blockscale_bpreshuffle` | kid 11000, BF16 Y | empty | empty |
+| `a8w8_blockscale_bpreshuffle` | kid 11000, BF16 Y | MXFP8 kids (pre-built CO and JIT), BF16 Y | empty |
 | `a8w8_mxscale_bmm` | empty | registered BMM ids, including compact ids 8470--8484; BF16/FP32 Y | empty |
 
 Empty tables are explicit capability states. `kernels_list` is the source of
@@ -181,7 +181,12 @@ launchers own tile and storage details:
 - gfx950 blockscale kid 1: the same tensors plus contiguous FP32 1x128x128
   scales and exact scale shapes;
 - gfx942 bpreshuffle kid 11000: batch one, BF16 output, exact 128-wide N/K
-  tiles, registered scale layouts and truly pre-shuffled WQ content.
+  tiles, registered scale layouts and truly pre-shuffled WQ content;
+- gfx950 bpreshuffle MXFP8 kids: batch one, BF16 output (past 2 GiB
+  included), any M >= 1, N on the kid's `B_N` and K on `split_k * B_K`, K and
+  M within the kid's `max_k` / `max_m`, A and B each within `INT32_MAX` bytes,
+  and a split-K workspace within `UINT32_MAX` bytes
+  (`a8w8_mxscale_bpreshuffle_supports_shape`).
 
 MXFP8 BMM is gfx950-only. `opus_bmm.cu` first applies the shared FP8/E8M0
 shape, stride, device and output checks, then performs an exact lookup in
