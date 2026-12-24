@@ -2,7 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import functools
 import itertools
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -13,9 +15,10 @@ import aiter.fused_moe as fm
 # moe_sorting lives in aiter.moev2 (under development, not graduated; owners @qli88,
 # see aiter/moev2/README.md); its backend flags are patched there.
 import aiter.moev2.segments.sort as sorting
-from aiter import dtypes
+from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.fused_moe import fused_topk, moe_sorting
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.ops.asm import moe_expert_chain, moe_sort_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -900,6 +903,80 @@ def test_moe_sorting_opus_repeated_experts():
         ), f"kept weights at {where}"
 
 
+def test_moe_sorting_fp8_block_scale_kernels():
+    """The gfx942 one-launch kernels against the ops they replace, with out-of-range and repeated ids."""
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return
+    gen = torch.Generator(device="cuda").manual_seed(0)
+
+    def routes(m, E, topk):
+        ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
+        ids = ids.to(dtypes.i32).contiguous()
+        ids[0, 0], ids[0, 1] = -1, E + 5
+        ids[m - 1, 3] = ids[m - 1, 2]
+        return ids, torch.rand((m, topk), generator=gen)
+
+    for cfg in moe_sort_quant._cfgs():
+        E, topk, dim = cfg["E"], cfg["topk"], cfg["hidden"]
+        for m, unit, ts in ((cfg["m_lo"], 32, True), (cfg["m_hi"], 16, False)):
+            where = f"E={E}, topk={topk}, dim={dim}, M={m}, unit={unit}"
+            x = torch.randn((m, dim), generator=gen).to(dtypes.bf16)
+            ids, w = routes(m, E, topk)
+            find = functools.partial(moe_sort_quant.find_cfg, E)
+            assert find(ids, w, x, unit) is cfg, where
+            ref = moe_sorting(ids, w, E, dim, dtypes.bf16, unit)
+            out = moe_sort_quant.moe_sort_quant_fp8(cfg, ids, w, x, unit, ts)
+            n = int(ref[3][0])
+            assert torch.equal(out[3], ref[3]), f"num_valid_ids at {where}"
+            assert torch.equal(out[2][: n // unit], ref[2][: n // unit]), where
+            token, slot = out[0][:n] & 0xFFFFFF, out[0][:n] >> 24
+            assert torch.equal(token, ref[0][:n] & 0xFFFFFF), f"tokens at {where}"
+            live = token < m
+            token, slot = token[live], slot[live]
+            expert = out[2][: n // unit].repeat_interleave(unit)[live]
+            assert torch.equal(ids[token, slot], expert), where
+            assert torch.equal(out[1][:n][live], w[token, slot]), where
+            assert not out[1][:n][~live].any() and not out[4].any(), where
+            a1, scale = get_hip_quant(QuantType.per_1x128)(
+                x, quant_dtype=dtypes.fp8, transpose_scale=ts
+            )
+            assert torch.equal(out[5].view(torch.uint8), a1.view(torch.uint8)), where
+            assert torch.equal(out[6].view(dtypes.i32), scale.view(dtypes.i32)), where
+            assert find(ids.long(), w, x, unit) is None
+            assert find(*(t.repeat(9, 1) for t in (ids, w, x)), unit) is None
+            odd = torch.zeros(x.numel() + 1, dtype=x.dtype)[1:].view(x.shape)
+            assert find(ids, w, odd, unit) is None
+
+    cfg = next(c for c in moe_expert_chain._cfgs() if c["m"] == 2)
+    E, topk, dim, inter = cfg["E"], cfg["topk"], cfg["hidden"], cfg["inter"]
+    w1, w2 = (
+        torch.randint(-60, 61, shape, dtype=torch.int8, generator=gen).view(dtypes.fp8)
+        for shape in ((E, 2 * inter, dim), (E, dim, inter))
+    )
+    ids, w = routes(2, E, topk)
+    ids[0, 3:], ids[1, :2], ids[1, 4:] = -1, E, -1
+    w[1, 3] = w[1, 2]
+    call = functools.partial(
+        fm.fused_moe,
+        torch.randn((2, dim), generator=gen).to(dtypes.bf16),
+        w1,
+        w2,
+        w,
+        ids,
+        w1_scale=torch.rand((E, 2 * inter // 128, dim // 128), generator=gen) / 64,
+        w2_scale=torch.rand((E, dim // 128, inter // 128), generator=gen) / 64,
+        quant_type=QuantType.per_128x128,
+        activation=ActivationType.Silu,
+    )
+    with mock.patch.object(moe_expert_chain, "ENABLED", False):
+        ref = call()
+    stage2 = moe_expert_chain.stage2
+    with mock.patch.object(moe_expert_chain, "stage2", side_effect=stage2) as ran:
+        out = call()
+    assert ran.call_count == 1 and ref.any()
+    assert torch.equal(out, ref), "fused_moe with one live route per token"
+
+
 def test_moe_sorting_opus_topk_limit():
     """What the sort cannot serve raises instead of leaving the outputs unwritten.
 
@@ -1602,6 +1679,7 @@ def main():
     test_moe_sorting_opus_workspace_switches_arch_policy()
     test_moe_sorting_opus_contract()
     test_moe_sorting_opus_repeated_experts()
+    test_moe_sorting_fp8_block_scale_kernels()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()
     for dtype in args.dtype:

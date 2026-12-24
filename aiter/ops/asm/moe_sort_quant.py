@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-# gfx942 MoE sort + fp8 per_1x128 activation quant in one launch; AITER_MOE_FP8_SORT_QUANT=0 keeps the separate ops.
+# gfx942 MoE sort + fp8 per_1x128 quant in one launch; AITER_MOE_FP8_SORT_QUANT=0 is a temporary rollback, to go after a release.
 
 import ctypes
 import functools
@@ -18,7 +18,7 @@ from aiter.ops.asm.asm_utils import (
 )
 
 _CSV = os.path.join(AITER_ASM_DIR, "gfx942", "moe_sort_quant", "moe_sort_quant.csv")
-_bad = 0
+ENABLED = os.environ.get("AITER_MOE_FP8_SORT_QUANT", "1") != "0"
 
 _PTRS = (
     "topk_ids",
@@ -37,12 +37,8 @@ _PTRS = (
 class MoeSortQuantArgs(ctypes.Structure):
     _fields_ = [(n, ctypes.c_void_p) for n in _PTRS] + [
         (n, ctypes.c_int)
-        for n in ("M", "block_size", "transpose_scale", "S", "mode", "bad")
+        for n in ("M", "block_size", "transpose_scale", "S", "mode", "reserved")
     ]
-
-
-def enabled() -> bool:
-    return os.environ.get("AITER_MOE_FP8_SORT_QUANT", "1") != "0"
 
 
 @functools.cache
@@ -55,17 +51,18 @@ def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None)
     dev = topk_ids.device
     shape = (M, cfg["hidden"])
     return (
-        (topk_ids.dtype, topk_weights.dtype, hidden_states.dtype)
+        cfg["m_lo"] <= M <= cfg["m_hi"]
+        and topk == cfg["topk"]
+        and (topk_ids.dtype, topk_weights.dtype, hidden_states.dtype)
         == (dtypes.i32, dtypes.fp32, dtypes.bf16)
         and all(
             t.is_cuda and t.device == dev and t.is_contiguous()
             for t in (topk_ids, topk_weights, hidden_states)
         )
         and topk_weights.shape == topk_ids.shape
-        and topk == cfg["topk"]
         and hidden_states.shape == shape
-        and cfg["m_lo"] <= M <= cfg["m_hi"]
         and block_size in (16, 32)
+        and hidden_states.data_ptr() % 4 == 0
         and (
             output is None
             or (
@@ -73,15 +70,18 @@ def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None)
                 and output.device == dev
                 and output.shape == shape
                 and output.is_contiguous()
+                and output.data_ptr() % 4 == 0
             )
         )
     )
 
 
-def find_cfg(num_experts, topk_ids, topk_weights, hidden_states, block_size):
+def find_cfg(
+    num_experts, topk_ids, topk_weights, hidden_states, block_size, output=None
+):
     for cfg in _cfgs():
         if cfg["E"] == num_experts and _row_ok(
-            cfg, topk_ids, topk_weights, hidden_states, block_size
+            cfg, topk_ids, topk_weights, hidden_states, block_size, output
         ):
             return cfg
     return None
@@ -136,7 +136,7 @@ def moe_sort_quant_fp8(
         int(bool(transpose_scale)),
         cfg["S"],
         0,
-        _bad,
+        0,
     )
     with device_guard(dev.index):
         func = get_function(
