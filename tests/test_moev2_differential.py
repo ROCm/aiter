@@ -255,6 +255,130 @@ def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
     assert gpu_differential.run_case("a4w4", case) is None
 
 
+@pytest.mark.parametrize(
+    "shape,variant",
+    [
+        ((1, 7168, 2048, 32, 8), "layout"),
+        ((1, 3072, 768, 256, 8), "atomic"),
+        ((1, 3072, 1536, 256, 8), "atomic"),
+        ((64, 7168, 256, 256, 8), "forced"),
+        ((1, 7168, 2048, 32, 8), "fp8-intermediate"),
+        ((2, 4096, 1536, 16, 7), "mxmoe"),
+    ],
+)
+def test_a4w4_skips_dropped_slots(monkeypatch, shape, variant):
+    """A dropped route contributes zero even if its output slot still holds a prior result."""
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter import dtypes
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.ops.flydsl import moe_kernels
+
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime() != "gfx950"
+        or get_cu_num() != 256
+    ):
+        pytest.skip("requires the gfx950 256-CU A4W4 rows")
+    # The runtime can override an atomic row, change the intermediate dtype
+    # or enter the layout kernel through the MXMOE wrapper.
+    if variant == "forced":
+        monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")
+    act = "Situv2" if variant == "mxmoe" else "Silu"
+    case = (*shape, act, False, "bf16", False, "fp4", {"q_a": "fp4"})
+    call = gpu_differential._make_call("a4w4", case)
+    if variant == "fp8-intermediate":
+        call["quant_dtype_a2"] = dtypes.fp8
+    assert gpu_differential._v2_outcome("a4w4", call) == "ran"
+    reduce = moe_kernels._run_moe_reduction
+    reductions = []
+
+    def track(*args, **kwargs):
+        reductions.append(args[0].shape)
+        return reduce(*args, **kwargs)
+
+    monkeypatch.setattr(moe_kernels, "_run_moe_reduction", track)
+    weights = call["topk_weight"].clone()
+    reduces = variant in ("forced", "mxmoe")
+    # Retain one nonzero contribution for a bitwise comparison when the
+    # selected epilogue uses unordered atomic additions.
+    if reduces:
+        weights[:, -1] = 0
+    else:
+        weights[:, 1:] = 0
+    ids = call["topk_ids"].clone()
+    ids[:, -1] = -1
+    for mode in ("off", "a4w4"):
+        with moev2_mode(mode):
+            expected = fm.fused_moe(**{**call, "topk_weight": weights}).clone()
+            # Fill all slots before the sort omits the last one.
+            full = fm.fused_moe(**call)
+            assert not torch.equal(expected, full)
+            reductions.clear()
+            actual = fm.fused_moe(**{**call, "topk_ids": ids, "topk_weight": weights})
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert len(reductions) == int(reduces)
+            # Opus sorting coalesces repeated experts, including the
+            # all-zero routing rows used to pad a bucket.
+            fm.fused_moe(**call)
+            padding = fm.fused_moe(
+                **{
+                    **call,
+                    "topk_ids": torch.zeros_like(ids),
+                    "topk_weight": torch.zeros_like(weights),
+                }
+            )
+            assert torch.count_nonzero(padding) == 0
+            if variant == "layout":
+                # The sort also drops positive IDs outside [0, experts).
+                fm.fused_moe(**call)
+                upper = ids.clone()
+                upper[:, -1] = shape[3]
+                actual = fm.fused_moe(
+                    **{**call, "topk_ids": upper, "topk_weight": weights}
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    if reduces:
+        # Exercise the legacy pre-sorted API with its optional IDs omitted.
+        two_stages = fm.fused_moe_2stages
+
+        def without_ids(*args, **kwargs):
+            kwargs.pop("topk_ids")
+            return two_stages(*args, **kwargs)
+
+        with moev2_mode("off"):
+            expected = fm.fused_moe(**{**call, "topk_weight": weights}).clone()
+            fm.fused_moe(**call)
+            monkeypatch.setattr(fm, "fused_moe_2stages", without_ids)
+            actual = fm.fused_moe(**{**call, "topk_ids": ids, "topk_weight": weights})
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_ep_reduction_bounds_expert_ids():
+    import torch
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
+        pytest.skip("requires gfx950")
+    # A fifth entry in the backing allocation catches a mask lookup past
+    # the logical end without making the test access unallocated memory.
+    mask = torch.ones(5, dtype=torch.int32, device="cuda")[:4]
+    ids = torch.tensor([[1, 4], [3, -1]], dtype=torch.int32, device="cuda")
+    slots = torch.full((2, 2, 256), 2.0, dtype=torch.bfloat16, device="cuda")
+    slots[:, 1].fill_(float("nan"))
+    out = torch.empty_like(slots[:, 0], memory_format=torch.contiguous_format)
+    _run_moe_reduction(slots, out, 2, 2, 256, expert_mask=mask, topk_ids=ids)
+    torch.testing.assert_close(out, slots[:, 0], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="one topk_id per route"):
+        _run_moe_reduction(slots, out, 2, 2, 256, expert_mask=mask, topk_ids=ids[:1])
+
+
 _ZERO_TOKEN_CASES = {
     "two-stage": ("a16w16", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False)),
     "mxfp4": ("a4w4", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")),
