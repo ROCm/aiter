@@ -13,7 +13,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -2075,7 +2075,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
     """gfx942 bf16-Q / fp8-KV 16-head decode: the HIP stage 1 must give the same bits
     as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
     and batches of 13 to num_workers / 16 requests must stay on the asm kernel."""
-    if get_gfx() != "gfx942":
+    if get_gfx_runtime() != "gfx942":
         return
     nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
     torch.manual_seed(0)

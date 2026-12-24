@@ -745,7 +745,7 @@ def _use_mla_decode_a16w8_qh16_gfx942(
     return (
         not 192 < items <= work_indptr.numel() - 1
         and os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and q.dtype == dtypes.bf16
         and kv_buffer.dtype == dtypes.fp8
         and o.dtype == dtypes.bf16
