@@ -473,7 +473,7 @@ def fused_moe(
     =================  ==========================  ==============================
     ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or
                        (MXFP8)                     ``dtypes.fp8``
-    ``block_size_M``   unset (any value refused)   unset (any value is refused)
+    ``block_size_M``   unset (values are refused)  unset (values are refused)
     Token count        no cap enforced             capped by the shape, see below
     =================  ==========================  ==============================
 
