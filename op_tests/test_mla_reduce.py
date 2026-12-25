@@ -504,6 +504,7 @@ PS16_CASES = [
     ("B1 32K", [293], 64, 1024, True),
     ("B1 few splits", [8], 16, 1024, True),
     ("B2 4K", [128, 257], 16, 1024, True),
+    ("B2 few splits", [4, 20], 16, 1024, True),
     ("B1 wave edges", [64, 65, 257], 4, 1024, False),
     ("B16 8K", [19] * 16, 1, 1024, False),
     ("B64 8K", [5] * 64, 1, 1024, False),
@@ -519,12 +520,14 @@ def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
     """AITER_MLA_REDUCE_PS16=1 vs =0 through aiter.mla_reduce_v1, bit for bit,
     over several random seeds; dropping each tile's last split must change the
     output (the comparison can see a difference)."""
-    from aiter.ops.asm.mla_reduce_ps16 import try_mla_reduce_ps16
+    from aiter.ops.asm import mla_reduce_ps16 as ps16
 
     pad = num_tiles - len(splits)
     saved = os.environ.get("AITER_MLA_REDUCE_PS16")
     nd_o = nd_l = nd_bad = 0
-    taken = None
+    used = {"0": set(), "1": set()}
+    launched, launch_co = [], ps16.launch_co
+    ps16.launch_co = lambda *a, **k: (launched.append(1), launch_co(*a, **k))
     for seed in range(seeds):
         torch.manual_seed(seed)
         p = build_reduce_problem(splits, 16, 512, dtypes.bf16)
@@ -558,18 +561,16 @@ def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
             out = torch.full_like(p["final_output"], 7.0)
             lse = torch.full_like(p["final_lse"], 7.0)
             os.environ["AITER_MLA_REDUCE_PS16"] = flag
+            ps16.MIN_TILES = ps16._min_tiles()
+            launched.clear()
             aiter.mla_reduce_v1(*args(indptr, pmap, out, lse))
             torch.cuda.synchronize()
+            used[flag].add(len(launched))
             return out.view(torch.int16), lse.view(torch.int32)
 
         ref_o, ref_l = run("0", p["reduce_indptr"], p["reduce_partial_map"])
         new_o, new_l = run("1", p["reduce_indptr"], p["reduce_partial_map"])
         bad_o, _ = run("1", as_i32(bad_ip), as_i32(bad_pm))
-        if taken is None:
-            o, l = torch.empty_like(p["final_output"]), torch.empty_like(p["final_lse"])
-            taken = try_mla_reduce_ps16(
-                *args(p["reduce_indptr"], p["reduce_partial_map"], o, l)
-            )
         nd_o += int((ref_o != new_o).sum())
         nd_l += int((ref_l != new_l).sum())
         nd_bad += int((ref_o != bad_o).sum())
@@ -577,7 +578,11 @@ def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
         os.environ.pop("AITER_MLA_REDUCE_PS16")
     else:
         os.environ["AITER_MLA_REDUCE_PS16"] = saved
-    ok = nd_o == 0 and nd_l == 0 and nd_bad > 0 and taken == expect_used
+    ps16.MIN_TILES = ps16._min_tiles()
+    ps16.launch_co = launch_co
+    taken = used["1"] == {1}
+    ok = nd_o == 0 and nd_l == 0 and nd_bad > 0
+    ok = ok and used == {"0": {0}, "1": {int(expect_used)}}
     print(
         f"[ps16 {name}] prebuilt kernel {'used' if taken else 'not used'}, {seeds} seeds: output diff {nd_o}, "
         f"lse diff {nd_l}, dropped-split diff {nd_bad}: {'pass' if ok else 'FAIL'}"

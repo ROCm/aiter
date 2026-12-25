@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from aiter import dtypes
+from aiter.ops.asm import mla_reduce_ps16 as _ps16
 from aiter.ops.enum import Enum, MlaVersion, QuantType
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon
 from aiter.utility.aiter_types import aiter_dtypes as _aiter_dtype_ids
@@ -4936,18 +4937,21 @@ def mla_reduce_v1(
     ``hsa/gfx942/mla_reduce_ps16/mla_reduce_ps16.csv`` run a prebuilt kernel
     with bit-identical output; ``AITER_MLA_REDUCE_PS16=0`` turns it off.
     """
-    from aiter.ops.asm.mla_reduce_ps16 import try_mla_reduce_ps16
-
-    if try_mla_reduce_ps16(
-        partial_output,
-        partial_lse,
-        reduce_indptr,
-        reduce_final_map,
-        reduce_partial_map,
-        max_seqlen_q,
-        num_kv_splits,
-        final_output,
-        final_lse,
+    if (
+        reduce_indptr.numel() > _ps16.MIN_TILES
+        and final_output.size(0) <= 2
+        and final_output.dtype == dtypes.bf16
+        and _ps16.try_mla_reduce_ps16(
+            partial_output,
+            partial_lse,
+            reduce_indptr,
+            reduce_final_map,
+            reduce_partial_map,
+            max_seqlen_q,
+            num_kv_splits,
+            final_output,
+            final_lse,
+        )
     ):
         return
     _mla_reduce_v1_binding(

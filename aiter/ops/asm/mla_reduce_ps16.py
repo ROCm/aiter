@@ -6,6 +6,7 @@ import ctypes
 import functools
 import os
 import re
+import sys
 
 import torch
 
@@ -19,7 +20,7 @@ from aiter.ops.asm.asm_utils import (
     load_asm_cfg_csv,
 )
 
-_SUBDIR = "mla_reduce_ps16"
+_DIR = os.path.join(AITER_ASM_DIR, "gfx942", "mla_reduce_ps16")
 _CSV = "mla_reduce_ps16.csv"
 _HEADS, _DV, _WAVE, _THREADS = 16, 512, 64, 128
 
@@ -50,23 +51,18 @@ class MlaReducePs16Args(ctypes.Structure):
 assert ctypes.sizeof(MlaReducePs16Args) == 96, ctypes.sizeof(MlaReducePs16Args)
 
 
-_WIDE_MAX_TILES = 2048
+_MAX_CU, _WIDE_MAX_TILES = 304, 2048
 
 
-def _enabled():
-    return os.environ.get("AITER_MLA_REDUCE_PS16", "1") != "0"
-
-
-@functools.cache
 def _wide_forced():
     m = re.match(r"\s*[+-]?\d+", os.environ.get("AITER_MLA_REDUCE_WIDE", ""))
     return m is not None and int(m.group()) == 1
 
 
 @functools.cache
-def _table(arch):
+def _table():
     rows = {}
-    for cfg in load_asm_cfg_csv(os.path.join(AITER_ASM_DIR, arch, _SUBDIR, _CSV)):
+    for cfg in load_asm_cfg_csv(os.path.join(_DIR, _CSV)):
         for r in range(cfg["rows_lo"], cfg["rows_hi"] + 1):
             rows[r] = cfg
     return rows
@@ -75,6 +71,20 @@ def _table(arch):
 @functools.cache
 def _num_cu(dev):
     return torch.cuda.get_device_properties(dev).multi_processor_count
+
+
+@functools.cache
+def _is_gfx942(dev):
+    return dev >= 0 and get_gfx_from_device(dev) == "gfx942"
+
+
+def _min_tiles():
+    if os.environ.get("AITER_MLA_REDUCE_PS16", "1") == "0":
+        return sys.maxsize
+    return max(_MAX_CU, _WIDE_MAX_TILES if _wide_forced() else 0) + 1
+
+
+MIN_TILES = _min_tiles()
 
 
 def try_mla_reduce_ps16(
@@ -88,7 +98,9 @@ def try_mla_reduce_ps16(
     final_output,
     final_lse=None,
 ):
-    if not _enabled() or not final_output.is_cuda or max_seqlen_q != 1:
+    dev = final_output.get_device()
+    num_tiles = reduce_indptr.numel() - 1
+    if num_tiles < MIN_TILES or max_seqlen_q != 1 or not _is_gfx942(dev):
         return False
     if final_output.dim() != 3 or final_output.dtype != torch.bfloat16:
         return False
@@ -115,15 +127,8 @@ def try_mla_reduce_ps16(
         reduce_final_map.dtype != torch.int32 or not reduce_final_map.is_contiguous()
     ):
         return False
-    dev = final_output.device.index
-    arch = get_gfx_from_device(dev)
-    if arch != "gfx942":
-        return False
-    cfg = _table(arch).get(rows)
+    cfg = _table().get(rows)
     if cfg is None:
-        return False
-    num_tiles = reduce_indptr.numel() - 1
-    if num_tiles <= _num_cu(dev) or (_wide_forced() and num_tiles <= _WIDE_MAX_TILES):
         return False
 
     max_splits = max(_num_cu(dev), int(num_kv_splits))
@@ -154,7 +159,7 @@ def try_mla_reduce_ps16(
     args.use_reduce_final_map = reduce_final_map is not None
     args.lds_scale_cap = cap
     args.num_workgroups = grid
-    co_path = os.path.join(AITER_ASM_DIR, arch, _SUBDIR, cfg["co_name"])
+    co_path = os.path.join(_DIR, cfg["co_name"])
     with device_guard(dev):
         launch_co(
             get_function(co_path, cfg["knl_name"], dev),
