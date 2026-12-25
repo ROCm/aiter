@@ -598,5 +598,37 @@
     "PRE_LOAD_V": true,
     "num_warps": 8,
     "num_stages": 2
+  },
+  "bshd_bf16_B1_SQ32760_SK32760_H10_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 3
+  },
+  "bshd_bf16_B1_SQ32760_SK32760_H5_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ75600_SK75600_H10_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_bf16_B1_SQ75600_SK75600_H5_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
   }
 }
