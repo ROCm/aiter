@@ -234,10 +234,11 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
                 load_a(next_slot, 0, kt + 1, next_newer)
 
     # Prologue: AHEAD counts A tiles. GEMM2 always primes both W steps.
-    # BM32 opening schedule per wave, omitting A and scale loads.
-    # W = weight buffer_load_dwordx4, M = MFMA, | = s_barrier
-    # GEMM1   WWWW      | W MM W MM W MM W MM
-    # GEMM2   WWWW WWWW | W MM W MM W MM W MM
+    # Example BM32 half schedule per wave, omitting A loads and prologue scales.
+    # W = weight buffer_load_dwordx4, S = weight scale buffer_load_dword, M = MFMA, | = s_barrier
+    #         Prologue    Even step             Odd step
+    # GEMM1   WWWW      | W MM W MM W MM W MM   S W M WW M W M S MMMMM
+    # GEMM2   WWWW WWWW | W MM W MM W MM W MM   S W M WW M W M S MMMMM
     issue_ascales()
     for t in range_constexpr(AHEAD):
         issue(t, t)
