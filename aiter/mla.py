@@ -729,11 +729,8 @@ def _use_mla_decode_a16w8_qh16_gfx942(
     q,
     kv_buffer,
     o,
-    nhead,
     nhead_kv,
-    max_seqlen_q,
     page_size,
-    q_scale,
     kv_scale,
     cp_world_size,
     work_indptr,
@@ -747,11 +744,8 @@ def _use_mla_decode_a16w8_qh16_gfx942(
         and env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
         and get_gfx_runtime() == "gfx942"
         and q.dtype == dtypes.bf16
-        and kv_buffer.dtype == dtypes.fp8
         and o.dtype == dtypes.bf16
-        and nhead == 16
         and nhead_kv == 1
-        and max_seqlen_q == 1
         and page_size == 1
         and isinstance(kv_scale, torch.Tensor)
         and kv_scale.dtype == torch.float32
@@ -1962,18 +1956,21 @@ def _mla_decode_fwd_native(
                 o,
             )
         elif (
-            work_indptr is not None
+            kv_buffer.dtype == dtypes.fp8
+            and nhead == 16
+            and max_seqlen_q == 1
+            and work_indptr is not None
+            and work_info_set is not None
+            and kv_indices.dtype == torch.int32
+            and num_kv_splits_indptr is None
             and final_lse is None
             and g_kv_indptr is None
             and _use_mla_decode_a16w8_qh16_gfx942(
                 q,
                 kv_buffer,
                 o,
-                nhead,
                 nhead_kv,
-                max_seqlen_q,
                 page_size,
-                q_scale,
                 kv_scale,
                 cp_world_size,
                 work_indptr,

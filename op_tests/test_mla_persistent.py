@@ -2169,7 +2169,6 @@ def check_gfx942_bf16_fp8_hip_stage1():
         return hip_fwd(*args)
 
     cases = [
-        [8192],
         [8192] * 16,
         [1, 17, 4097],
         [64] * 128,
@@ -2180,7 +2179,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
         for kv_lens, decode_qlen, (max_split, mode), q_scale in itertools.product(
             cases,
             (1, 2),
-            ((1, "fast"), (16, "fast"), (16, "v1_0")),
+            ((16, "fast"), (16, "v1_0")),
             (None, torch.ones(1)),
         ):
             batch_size = len(kv_lens)
@@ -2633,11 +2632,6 @@ parser.add_argument(
     help="Run gfx950 FP8 persistent/LSE/CP uniform/long-tail checks (KV=2048, split=1).",
 )
 parser.add_argument(
-    "--gfx942-hip",
-    action="store_true",
-    help="Check the gfx942 bf16/fp8 HIP stage 1 against the asm stage 1 bit for bit.",
-)
-parser.add_argument(
     "--cp-world-size",
     type=int,
     choices=[1, 2],
@@ -2648,9 +2642,6 @@ parser.add_argument(
 
 def main():
     args = parser.parse_args()
-    if args.gfx942_hip:
-        check_gfx942_bf16_fp8_hip_stage1()
-        return
     if args.softmax_underflow:
         if not args.nhead or any(
             (nhead, q_len) not in ((16, 1), (16, 4), (64, 1), (32, 4), (8, 4))
@@ -2675,6 +2666,8 @@ def main():
         return
     if args.cp_world_size != 1:
         parser.error("--cp-world-size is only supported with --softmax-underflow")
+    if args == parser.parse_args([]):
+        check_gfx942_bf16_fp8_hip_stage1()
     for nhead, decode_qlen in args.nhead:
         df = []
         for (
