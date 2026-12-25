@@ -565,3 +565,28 @@ def test_fused_reshape_causal_conv1d_update_single_token_conv_state_layout(layou
     valid = cidx != PAD_SLOT_ID
     torch.testing.assert_close(out[valid], out_ref[valid], rtol=1e-2, atol=6e-2)
     torch.testing.assert_close(conv_state, state_ref, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("arch", "expected_block_n", "expected_warps"),
+    [
+        ("gfx1201", 512, 2),
+        ("gfx942", 256, 4),
+        ("gfx950", 256, 4),
+        ("gfx1100", 256, 4),
+        ("gfx1250", 256, 4),
+    ],
+)
+def test_causal_conv1d_update_single_token_config_per_arch(
+    monkeypatch, arch, expected_block_n, expected_warps
+):
+    from aiter.ops.triton.utils import conv_config_utils as ccu
+
+    monkeypatch.setattr(ccu.arch_info, "get_arch", lambda: arch)
+    ccu._get_conv_config_cached.cache_clear()
+    try:
+        cfg = ccu.get_conv_config("CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN")
+        assert cfg["BLOCK_N"] == expected_block_n
+        assert cfg["num_warps"] == expected_warps
+    finally:
+        ccu._get_conv_config_cached.cache_clear()

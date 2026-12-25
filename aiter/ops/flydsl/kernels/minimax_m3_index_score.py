@@ -2494,6 +2494,7 @@ def score_flydsl_nvfp4(
     cp_world: int = 1,
     cp_rank: int = 0,
     split4: bool = False,
+    split4_min_reqs: int | None = None,
 ):
     """`score_flydsl` for an NVFP4 index cache (decode).
 
@@ -2518,8 +2519,20 @@ def score_flydsl_nvfp4(
     same calls in the same order, and the index cache must hold the same pages on
     every rank. The split has a fixed cost, so it is for long contexts, which the
     host cannot see (a captured graph replays any lengths): the caller opts in.
-    `AITER_MINIMAX_M3_INDEX_SPLIT4=0` turns it off for every caller.
+    `split4_min_reqs` lowers (or raises) the 32-request bound for a caller whose
+    decode contexts are known to be long: at 16 requests the split wins from about
+    90K-token contexts and loses below (see `minimax_m3_index_split4`). It must be
+    the same on every rank. `AITER_MINIMAX_M3_INDEX_SPLIT4=0` turns it off for
+    every caller.
     """
+    if split4_min_reqs is not None and (
+        isinstance(split4_min_reqs, bool)
+        or not isinstance(split4_min_reqs, int)
+        or split4_min_reqs < 1
+    ):
+        raise ValueError(
+            f"split4_min_reqs must be a positive int or None, got {split4_min_reqs!r}"
+        )
     if k_round not in NVFP4_ROUNDINGS:
         raise ValueError(f"k_round must be one of {NVFP4_ROUNDINGS}, got {k_round!r}")
     if split4 and k_round == "e4m3" and cp_world == 1:
@@ -2555,6 +2568,7 @@ def score_flydsl_nvfp4(
             sm_scale,
             max_block,
             out,
+            min_reqs=split4_min_reqs,
         )
         if scores is not None:
             return scores
