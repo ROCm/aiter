@@ -20,9 +20,12 @@ def _load_config() -> dict:
     return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) or {}
 
 
-def _get_dispatch_config(kv_dtype: str) -> dict | None:
-    """v1/v2 dispatch rule for a KV-cache dtype, or None if this arch has none."""
-    return _load_config().get("dispatch", {}).get(kv_dtype)
+def _get_dispatch_config(kv_dtype: str, is_gqa: bool) -> dict | None:
+    """Select the MHA or GQA rule for this KV dtype, then the shared rule."""
+    config = _load_config()
+    table = "gqa_dispatch" if is_gqa else "mha_dispatch"
+    shared = config.get("dispatch", {}).get(kv_dtype)
+    return config.get(table, {}).get(kv_dtype, shared)
 
 
 def _get_launch_config(kernel: str, kv_blk_sz: int) -> dict | None:
