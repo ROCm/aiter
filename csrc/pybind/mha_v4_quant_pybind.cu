@@ -93,7 +93,9 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("partial_amax"),
           py::arg("input"),
           py::arg("has_amax"),
-          py::arg("dtype_max"));
+          py::arg("dtype_max"),
+          py::arg("fold"),
+          py::arg("fold_slope"));
     m.def("_quantize_v_fp8_hip",
           &aiter::torch_itfs::quantize_v_fp8,
           py::arg("out"),

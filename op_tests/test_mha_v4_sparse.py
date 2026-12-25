@@ -38,6 +38,7 @@ from aiter.ops.mha_v4 import (
     mha_v4,
     mha_v4_block_tile,
     mha_v4_block_tiles,
+    mha_v4_fp8_q_fold,
     mha_v4_kv_tile,
     mha_v4_kv_tile_for_q_tile,
     mha_v4_operands,
@@ -1697,6 +1698,9 @@ class _SolAttnRecipe(NamedTuple):
     v_packed_format: str | None = None
     v_pack: AttentionPack = AttentionPack.DEFAULT
     oracle_floor: float = 0.999
+    # Per-tensor FP8 Q: on gfx950 mha_v4_sol raises Q's scale until the kernel's folded QK factor
+    # is a power of two, which needs K's descale (mha_v4_fp8_q_fold).
+    q_folds_k: bool = False
     # How far the corrected oracle has to beat the uncorrected one. Any margin at all proves the
     # correction reaches the output; a row whose exact pass is lossy enough to leave the correction
     # a large share of the total can demand more.
@@ -1767,9 +1771,18 @@ class _SolAttnRecipe(NamedTuple):
         # work from what the packer was given, because the codes it produced cannot be read back.
         keep_qk = self.packed_format is not None
         keep_v = self.v_packed is not None
+        k_quantized = self.quantize_k(k)
+        q_quantized = (
+            self.quantize_q(
+                q,
+                fold_with=mha_v4_fp8_q_fold(k_quantized[1], _SOL_ATTN_SOFTMAX_SCALE),
+            )
+            if self.q_folds_k
+            else self.quantize_q(q)
+        )
         return (
-            _Operand(*self.quantize_q(q), q if keep_qk else None),
-            _Operand(*self.quantize_k(k), k if keep_qk else None),
+            _Operand(*q_quantized, q if keep_qk else None),
+            _Operand(*k_quantized, k if keep_qk else None),
             _Operand(*self.quantize_v(v), v if keep_v else None),
         )
 
@@ -1892,6 +1905,7 @@ def _fp8_recipe():
         qk_scale_mode=AttentionScaleMode.F32_PER_TENSOR,
         quantize_q=quantize_fp8_rotated,
         quantize_k=quantize_fp8_rotated,
+        q_folds_k=True,
     )
 
 
@@ -2024,6 +2038,7 @@ _SOL_ATTN_RECIPES = [
         qk_scale_mode=AttentionScaleMode.F32_PER_TENSOR,
         quantize_q=quantize_fp8_rotated,
         quantize_k=quantize_fp8_rotated,
+        q_folds_k=True,
         quantize_v=quantize_v_mxfp6_fp6_p,
         v_format=AttentionFormat.MXFP6,
         v_scale_mode=AttentionScaleMode.E8M0_PER_1X32,

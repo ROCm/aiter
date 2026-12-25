@@ -83,6 +83,7 @@ __all__ = (
     "mha_v4_block_tile",
     "mha_v4_block_tiles",
     "mha_v4_block_tiles_in_any_precision",
+    "mha_v4_fp8_q_fold",
     "mha_v4_kv_splits",
     "mha_v4_kv_tile",
     "mha_v4_kv_tile_for_q_tile",
@@ -1710,6 +1711,16 @@ def _key_lengths_capable(q_format: AttentionFormat, v_format: AttentionFormat) -
         arch_info.get_arch() in ("gfx942", "gfx950")
         and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
     )
+
+
+def mha_v4_fp8_q_fold(k_descale: Tensor, softmax_scale: float):
+    """quantize_fp8_rotated's `fold_with` for Q in the per-tensor FP8 recipe, None if unneeded.
+
+    gfx950's FP8 kernels requantize Q by the folded QK factor's mantissa; gfx942's scale S in FP32.
+    """
+    if arch_info.get_arch() != "gfx950":
+        return None
+    return k_descale, mha_v4_q_multiplier(softmax_scale)
 
 
 def _check_key_lengths_capable(
@@ -3564,8 +3575,12 @@ def mha_v4(
         k_quantized, k_descale = quantize_int8(k)
         v_quantized, v_descale = quantize_fp8(v)
     elif recipe.kind == _RawRecipeKind.FP8:
-        q_quantized, q_descale = quantize_fp8_rotated(q)
+        if softmax_scale is None:
+            softmax_scale = q.shape[-1] ** -0.5
         k_quantized, k_descale = quantize_fp8_rotated(k, k_mean)
+        q_quantized, q_descale = quantize_fp8_rotated(
+            q, fold_with=mha_v4_fp8_q_fold(k_descale, softmax_scale)
+        )
         if _is_fp8_format(v_format):
             v_quantized, v_descale = quantize_fp8(v)
         elif recipe.v_pack == AttentionPack.V_FOR_FP6_P:
@@ -3892,8 +3907,14 @@ def mha_v4_sol(
             (k.float() - k_mean.unsqueeze(1)).to(k.dtype)
         )
     else:
-        q_quantized, q_descale = quantize_fp8_rotated(q)
         k_quantized, k_descale = quantize_fp8_rotated(k, k_mean)
+        q_quantized, q_descale = quantize_fp8_rotated(
+            q,
+            fold_with=mha_v4_fp8_q_fold(
+                k_descale,
+                q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
+            ),
+        )
     v_quantized, v_descale = quantize_fp8(v) if _is_fp8_format(v_format) else (v, v)
 
     # Routed from the quantized K/V, not the BF16 inputs: the proxy scores have to be the ones the
@@ -3992,8 +4013,10 @@ def _mha_v4_sol_mx(
         )
         q_routing, k_source, k_packed_format = q, k, "mxfp6"
     else:
-        q_quantized, q_descale = quantize_fp8_rotated(q)
         k_quantized, k_descale = quantize_fp8_rotated(k, k_mean)
+        q_quantized, q_descale = quantize_fp8_rotated(
+            q, fold_with=mha_v4_fp8_q_fold(k_descale, softmax_scale)
+        )
         q_routing, k_source, k_packed_format = q_quantized, None, None
     v_pack = AttentionPack.V_FOR_FP6_P
     if v_format == AttentionFormat.MXFP4:
