@@ -275,11 +275,11 @@ def _gfx950_gemm_prebuild(modules, gfxs, prebuild, configs):
     if prebuild != 1 or set(gfxs) != {"gfx950"}:
         return modules
 
-    # Plain preshuffle uses FlyDSL on gfx950. The fused GEMV is gfx942-only.
+    # Keep plain preshuffle CK Tile prebuilt for eager and padding tests
+    # running in different CI shards. The fused GEMV is gfx942-only.
     # CK BMM and CK DeepGEMM remain callable through their JIT bindings.
     jit_only = {
         "module_gemm_a8w8_bpreshuffle",
-        "module_gemm_a8w8_bpreshuffle_cktile",
         "module_gemm_a8w8_bpreshuffle_fused_quant",
         "module_batched_gemm_a8w8",
         "module_batched_gemm_bf16",
@@ -302,22 +302,7 @@ def _gfx950_gemm_prebuild(modules, gfxs, prebuild, configs):
         if name == "module_gemm_a8w8_blockscale_bpreshuffle_cktile":
             continue
         if name in bf16_only:
-            command = args["blob_gen_cmd"] + " --bf16-only"
-            if name == "module_gemm_a8w8_blockscale_cktile":
-                table = configs.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
-                command += f' --bpreshuffle-tune-file "{table}"'
-            # Never put a partial registry under the name of the full module.
-            args = dict(
-                args,
-                md_name=name + "_bf16",
-                blob_gen_cmd=command,
-                flags_extra_cc=[*args["flags_extra_cc"], "-DAITER_CK_GEMM_BF16_ONLY"],
-                srcs=[
-                    src
-                    for src in args["srcs"]
-                    if not src.endswith("gemm_a8w8_blockscale_lookup_fp16.cu")
-                ],
-            )
+            args = {**args, **ck_gemm_variant(name, args, "bf16", configs)}
         selected.append(args)
     return selected
 
@@ -370,6 +355,7 @@ if PREBUILD_KERNELS != 0:
             "skip precompilation in this environment"
         )
     else:
+        from jit.utils.gemm_recipes import ck_gemm_variant
         from jit.utils.mha_recipes import (
             get_mha_varlen_prebuild_variants_by_names,
         )

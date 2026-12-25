@@ -351,11 +351,13 @@ def test_runtime_dispatch_key():
     csv_with_gfx = wrong_gfx_csv = old_csv = None
     try:
         # 3.1 New CSV schema (gfx column present) — correct target is found
-        csv_with_gfx = _make_temp_csv(f"""
+        csv_with_gfx = _make_temp_csv(
+            f"""
             gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio
             {gfx},{cu_num},128,1280,8192,42,0,10.0,correct_kernel,100.0,500.0,0.0
             {wrong_gfx},{wrong_cu_num},128,1280,8192,99,0,10.0,wrong_kernel,100.0,500.0,0.0
-        """)
+        """
+        )
         _mod._CKGEMM_CONFIG_CACHE = {}
         cfg = get_CKGEMM_config(128, 1280, 8192, tuned_file=csv_with_gfx)
         _check(
@@ -371,10 +373,12 @@ def test_runtime_dispatch_key():
             )
 
         # 3.2 Shape tuned only for a different gfx returns None on this target
-        wrong_gfx_csv = _make_temp_csv(f"""
+        wrong_gfx_csv = _make_temp_csv(
+            f"""
             gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio
             {wrong_gfx},{wrong_cu_num},128,1280,8192,99,0,10.0,wrong_kernel,100.0,500.0,0.0
-        """)
+        """
+        )
         _mod._CKGEMM_CONFIG_CACHE = {}
         cfg = get_CKGEMM_config(128, 1280, 8192, tuned_file=wrong_gfx_csv)
         _check(
@@ -384,10 +388,12 @@ def test_runtime_dispatch_key():
         )
 
         # 3.3 Old CSV (no gfx column) falls back to cu_num-only key with a warning
-        old_csv = _make_temp_csv(f"""
+        old_csv = _make_temp_csv(
+            f"""
             cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio
             {cu_num},128,1280,8192,7,0,10.0,old_kernel,100.0,500.0,0.0
-        """)
+        """
+        )
         import io
         import logging
 
@@ -570,10 +576,12 @@ def test_blockscale_kernel_name_forwarding():
         m, n, k = 32, 128, 256
 
         # 6.1 ck row → kernelName forwarded to gemm_a8w8_blockscale_ck
-        csv_ck = _make_temp_csv(f"""
+        csv_ck = _make_temp_csv(
+            f"""
             gfx,cu_num,M,N,K,kernelId,libtype,splitK,us,kernelName,tflops,bw,errRatio
             {gfx},{cu_num},{m},{n},{k},0,ck,2,10.0,my_tuned_ck_kernel,100.0,500.0,0.0
-        """)
+        """
+        )
         csv_paths.append(csv_ck)
         a8w8_mod._CKGEMM_CONFIG_CACHE = {}
         a8w8_mod._CKGEMM_HAS_GFX = {}
@@ -646,10 +654,12 @@ def test_blockscale_kernel_name_forwarding():
             )
 
         # 6.3 cktile row → routed to gemm_a8w8_blockscale_cktile with kernelName
-        csv_cktile = _make_temp_csv(f"""
+        csv_cktile = _make_temp_csv(
+            f"""
             gfx,cu_num,M,N,K,kernelId,libtype,splitK,us,kernelName,tflops,bw,errRatio
             {gfx},{cu_num},{m},{n},{k},0,cktile,1,10.0,my_tuned_tile_kernel,100.0,500.0,0.0
-        """)
+        """
+        )
         csv_paths.append(csv_cktile)
         a8w8_mod._CKGEMM_CONFIG_CACHE = {}
         a8w8_mod._CKGEMM_HAS_GFX = {}
@@ -1139,9 +1149,9 @@ def test_cktile_tuning_lds_filter():
         sys.path[:] = saved_path
 
 
-def test_gfx950_bf16_codegen():
-    """Exercise the wheel flag on each generator with just the default kernels."""
-    _section("gfx950 BF16-only CK prebuild")
+def test_gfx950_single_output_codegen():
+    """Exercise wheel and JIT output types on each generator with just the default kernels."""
+    _section("gfx950 single-output CK modules")
     for script in (
         "ck_gemm_a8w8/gen_instances.py",
         "ck_gemm_a4w4_blockscale/gen_instances.py",
@@ -1149,27 +1159,31 @@ def test_gfx950_bf16_codegen():
         "ck_gemm_a8w8_blockscale/gen_instances_cktile.py",
         "ck_gemm_a8w8_blockscale_bpreshuffle/gen_instances.py",
     ):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(_REPO_ROOT) / "csrc" / script),
-                    "--working_path",
-                    tmp,
-                    "--tune_file",
-                    str(root / "absent.csv"),
-                    "--bf16-only",
-                ],
-                env=dict(os.environ, GPU_ARCHS="gfx950", CU_NUM="0"),
-                check=True,
-            )
-            files = list((root / "instances").glob("*.cpp"))
-            _check(
-                f"{script} emits only BF16 outputs",
-                bool(files)
-                and all(p.name.endswith(("_eB16.cpp", "_eBF16.cpp")) for p in files),
-            )
+        for dtype, suffixes in (
+            ("bf16", ("_eB16.cpp", "_eBF16.cpp")),
+            ("fp16", ("_eF16.cpp", "_eFP16.cpp")),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(_REPO_ROOT) / "csrc" / script),
+                        "--working_path",
+                        tmp,
+                        "--tune_file",
+                        str(root / "absent.csv"),
+                        "--output-dtype",
+                        dtype,
+                    ],
+                    env=dict(os.environ, GPU_ARCHS="gfx950", CU_NUM="0"),
+                    check=True,
+                )
+                files = list((root / "instances").glob("*.cpp"))
+                _check(
+                    f"{script} emits only {dtype} outputs",
+                    bool(files) and all(p.name.endswith(suffixes) for p in files),
+                )
 
 
 def test_target_num_xcds():
@@ -1216,7 +1230,7 @@ if __name__ == "__main__":
     test_blockscale_kernel_name_forwarding()
     test_build_tune_dict_strict_unknown_kernel()
     test_target_num_xcds()
-    test_gfx950_bf16_codegen()
+    test_gfx950_single_output_codegen()
     test_cktile_tuning_lds_filter()
 
     print(f"\n{'='*60}")

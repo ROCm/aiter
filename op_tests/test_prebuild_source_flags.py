@@ -7,6 +7,7 @@ import csv
 import functools
 import json
 import os
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
@@ -111,7 +112,12 @@ class TestPrebuildSourceFlags(unittest.TestCase):
 
 class TestGfx950GemmPrebuild(unittest.TestCase):
     def setUp(self):
-        self.plan = load_function(REPO_ROOT / "setup.py", "_gfx950_gemm_prebuild", {})
+        self.recipes = runpy.run_path(
+            str(REPO_ROOT / "aiter/jit/utils/gemm_recipes.py")
+        )
+        self.plan = load_function(
+            REPO_ROOT / "setup.py", "_gfx950_gemm_prebuild", self.recipes
+        )
         self.config = SimpleNamespace(
             AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE="preshuffle.csv"
         )
@@ -142,11 +148,10 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
         before = {m["md_name"]: m for m in self.modules}
         result = self.plan(self.modules, ["gfx950"], 1, self.config)
         after = {m["md_name"]: m for m in result}
-        self.assertEqual(len(after), len(before) - 7)
+        self.assertEqual(len(after), len(before) - 6)
         self.assertEqual(len(result), len(after))
         for name in (
             "module_gemm_a8w8_bpreshuffle",
-            "module_gemm_a8w8_bpreshuffle_cktile",
             "module_gemm_a8w8_bpreshuffle_fused_quant",
             "module_batched_gemm_a8w8",
             "module_batched_gemm_bf16",
@@ -155,6 +160,8 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
         ):
             self.assertIn(name, before)
             self.assertNotIn(name, after)
+        tile = "module_gemm_a8w8_bpreshuffle_cktile"
+        self.assertEqual(after[tile], before[tile])
         self.assertEqual(after["module_deepgemm_opus"], before["module_deepgemm_opus"])
         self.assertEqual(
             after["module_batched_gemm_bf16_tune"],
@@ -165,8 +172,8 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
         for name in variants:
             self.assertTrue(name.endswith("_bf16"))
             original = before[name.removesuffix("_bf16")]
-            self.assertNotIn("--bf16-only", original["blob_gen_cmd"])
-            self.assertIn("--bf16-only", after[name]["blob_gen_cmd"])
+            self.assertNotIn("--output-dtype bf16", original["blob_gen_cmd"])
+            self.assertIn("--output-dtype bf16", after[name]["blob_gen_cmd"])
             self.assertIn("-DAITER_CK_GEMM_BF16_ONLY", after[name]["flags_extra_cc"])
             self.assertFalse(any("lookup_fp16" in src for src in after[name]["srcs"]))
         self.assertIn(
@@ -174,8 +181,14 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             after["module_gemm_a8w8_blockscale_cktile_bf16"]["blob_gen_cmd"],
         )
 
-    def test_runtime_uses_full_module_for_fp16_and_missing_prebuild(self):
-        core = SimpleNamespace(AITER_REBUILD=0, get_module=mock.Mock())
+    def test_runtime_pairs_fp16_jit_with_bf16_prebuild(self):
+        recipes = {m["md_name"]: m for m in self.modules}
+        core = SimpleNamespace(
+            AITER_REBUILD=0,
+            get_module=mock.Mock(),
+            AITER_CONFIGS=self.config,
+            get_args_of_build=mock.Mock(side_effect=recipes.__getitem__),
+        )
         torch = SimpleNamespace(bfloat16=object(), float16=object())
         with mock.patch.dict(
             "sys.modules",
@@ -184,22 +197,43 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             factory = load_function(
                 REPO_ROOT / "aiter/ops/gemm_op_common.py",
                 "_ck_gemm_prebuilt",
-                {"__package__": "aiter.ops", "functools": functools},
+                {**self.recipes, "__package__": "aiter.ops", "functools": functools},
             )
-            select = factory("gemm")
             out = SimpleNamespace(dtype=torch.float16)
-            self.assertEqual(select(None, None, None, None, out), {})
-            core.get_module.assert_not_called()
-            out.dtype = torch.bfloat16
-            self.assertEqual(
-                select(None, None, None, None, Out=out), {"md_name": "gemm_bf16"}
-            )
-            core.get_module.assert_called_once_with("gemm_bf16")
-            out.dtype = torch.float16
-            self.assertEqual(select(None, None, None, None, out), {})
+            for module in self.plan(self.modules, ["gfx950"], 1, self.config):
+                if module["md_name"] in recipes:
+                    continue
+                name = module["md_name"].removesuffix("_bf16")
+                select = factory(name)
+                # FP16 may be requested before the first BF16 call.
+                fp16 = select(None, None, None, None, out)
+                self.assertEqual(fp16["md_name"], name + "_fp16")
+                self.assertIn("--output-dtype fp16", fp16["blob_gen_cmd"])
+                self.assertIn("-DAITER_CK_GEMM_FP16_ONLY", fp16["flags_extra_cc"])
+                self.assertFalse(any("lookup_bf16" in src for src in fp16["srcs"]))
+                self.assertEqual(
+                    set(fp16["srcs"]) | set(module["srcs"]), set(recipes[name]["srcs"])
+                )
+                if name.endswith("_cktile"):
+                    self.assertIn(
+                        '--bpreshuffle-tune-file "preshuffle.csv"', fp16["blob_gen_cmd"]
+                    )
+                out.dtype = torch.bfloat16
+                self.assertEqual(
+                    select(None, None, None, None, Out=out), {"md_name": name + "_bf16"}
+                )
+                out.dtype = torch.float16
+                self.assertEqual(select(None, None, None, None, out), fp16)
+                core.get_module.assert_called_once_with(name + "_bf16")
+                core.get_args_of_build.assert_called_once_with(name)
+                core.get_module.reset_mock()
+                core.get_args_of_build.reset_mock()
+
             core.get_module.side_effect = ModuleNotFoundError
-            out.dtype = torch.bfloat16
-            self.assertEqual(factory("missing")(None, None, None, None, out), {})
+            select = factory("missing")
+            for out.dtype in (torch.float16, torch.bfloat16):
+                self.assertEqual(select(None, None, None, None, out), {})
+            core.get_args_of_build.assert_not_called()
             core.AITER_REBUILD = 1
             self.assertIsNone(factory("rebuild"))
 

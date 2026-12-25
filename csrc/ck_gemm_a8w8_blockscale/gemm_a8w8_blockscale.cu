@@ -96,19 +96,20 @@ torch::Tensor gemm_a8w8_blockscale(torch::Tensor& XQ,
 
     int KBatch = 1 << splitK;
 
+#ifndef AITER_CK_GEMM_FP16_ONLY
     if(x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::BFloat16)
     {
         blockscale_dispatch<FP32, BF16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, KBatch);
-    }
-#ifndef AITER_CK_GEMM_BF16_ONLY
-    else if(x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
-    {
-        blockscale_dispatch<FP32, FP16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, KBatch);
+        return Y;
     }
 #endif
-    else
+#ifndef AITER_CK_GEMM_BF16_ONLY
+    if(x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
     {
-        TORCH_CHECK(false, "Unsupported scales/output dtype!");
+        blockscale_dispatch<FP32, FP16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, KBatch);
+        return Y;
     }
+#endif
+    TORCH_CHECK(false, "Unsupported scales/output dtype!");
     return Y;
 }

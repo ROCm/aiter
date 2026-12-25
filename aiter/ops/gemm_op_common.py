@@ -6,10 +6,11 @@ import functools
 from aiter import logger
 
 from ..jit.core import compile_ops
+from ..jit.utils.gemm_recipes import ck_gemm_variant
 
 
 def _ck_gemm_prebuilt(module):
-    """Use a BF16-only prebuild when present, otherwise keep the full recipe."""
+    """Pair a BF16-only prebuild with FP16-only JIT when present."""
     import torch
 
     from ..jit import core
@@ -27,9 +28,19 @@ def _ck_gemm_prebuilt(module):
             return False
         return True
 
+    @functools.cache
+    def fp16_recipe():
+        return ck_gemm_variant(
+            module, core.get_args_of_build(module), "fp16", core.AITER_CONFIGS
+        )
+
     def select(XQ, WQ, x_scale, w_scale, Out, *args, **kwargs):
-        if Out.dtype == torch.bfloat16 and available():
+        if not available():
+            return {}
+        if Out.dtype == torch.bfloat16:
             return {"md_name": bf16_module}
+        if Out.dtype == torch.float16:
+            return fp16_recipe()
         return {}
 
     return select
