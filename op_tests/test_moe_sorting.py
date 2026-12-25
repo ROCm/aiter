@@ -18,7 +18,7 @@ import aiter.moev2.segments.sort as sorting
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.fused_moe import fused_topk, moe_sorting
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
-from aiter.ops.asm import moe_expert_chain, moe_sort_quant
+from aiter.ops.asm import moe_sort_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -903,29 +903,55 @@ def test_moe_sorting_opus_repeated_experts():
         ), f"kept weights at {where}"
 
 
-def test_moe_sorting_fp8_block_scale_kernels():
-    """The gfx942 one-launch kernels against the ops they replace, with out-of-range and repeated ids."""
-    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+def _fp8_block_scale_routes(gen, m, E, topk):
+    ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
+    ids = ids.to(dtypes.i32).contiguous()
+    ids[0, 0], ids[0, 1] = -1, E + 5
+    ids[m - 1, 3] = ids[m - 1, 2]
+    return ids, torch.rand((m, topk), generator=gen)
+
+
+def _has_fp8_block_scale_kernels(name):
+    if get_gfx_runtime() == "gfx942" and get_cu_num() == 304:
+        # test_moe_sorting leaves its last backend selected; the kernels need the default.
+        set_moe_sorting_backend("opus")
+        return True
+    print(f"SKIPPED {name}: needs gfx942 with 304 compute units")
+    return False
+
+
+def test_moe_sorting_fp8_kernels_need_gfx942_304():
+    for mod in (moe_sort_quant,):
+        cfg = mod._cfgs()[0]
+        row = cfg["E"], cfg.get("m_lo", cfg.get("m"))
+        for gfx, cus in (("gfx942", 304), ("gfx942", 80), ("gfx950", 304)):
+            with (
+                mock.patch.object(mod, "get_gfx_runtime", return_value=gfx),
+                mock.patch.object(mod, "get_cu_num", return_value=cus),
+            ):
+                mod._shapes.cache_clear()
+                try:
+                    found = mod.has_row(*row)
+                finally:
+                    mod._shapes.cache_clear()
+            assert found == ((gfx, cus) == ("gfx942", 304)), (gfx, cus)
+
+
+def test_moe_sorting_fp8_sort_quant():
+    if not _has_fp8_block_scale_kernels("test_moe_sorting_fp8_sort_quant"):
         return
     gen = torch.Generator(device="cuda").manual_seed(0)
-
-    def routes(m, E, topk):
-        ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
-        ids = ids.to(dtypes.i32).contiguous()
-        ids[0, 0], ids[0, 1] = -1, E + 5
-        ids[m - 1, 3] = ids[m - 1, 2]
-        return ids, torch.rand((m, topk), generator=gen)
-
-    for cfg in moe_sort_quant._cfgs():
+    for cfg, unit in itertools.product(moe_sort_quant._cfgs(), (16, 32)):
         E, topk, dim = cfg["E"], cfg["topk"], cfg["hidden"]
-        for m, unit, ts in ((cfg["m_lo"], 32, True), (cfg["m_hi"], 16, False)):
+        find = functools.partial(moe_sort_quant.find_cfg, E)
+        for m in range(cfg["m_lo"], cfg["m_hi"] + 1):
             where = f"E={E}, topk={topk}, dim={dim}, M={m}, unit={unit}"
             x = torch.randn((m, dim), generator=gen).to(dtypes.bf16)
-            ids, w = routes(m, E, topk)
-            find = functools.partial(moe_sort_quant.find_cfg, E)
-            assert find(ids, w, x, unit) is cfg, where
+            ids, w = _fp8_block_scale_routes(gen, m, E, topk)
+            dst = torch.ones_like(x) if m % 2 else None
+            assert find(ids, w, x, unit, dst) is cfg, where
             ref = moe_sorting(ids, w, E, dim, dtypes.bf16, unit)
-            out = moe_sort_quant.moe_sort_quant_fp8(cfg, ids, w, x, unit, ts)
+            out = moe_sort_quant.moe_sort_quant_fp8(cfg, ids, w, x, unit, dst)
             n = int(ref[3][0])
             assert torch.equal(out[3], ref[3]), f"num_valid_ids at {where}"
             assert torch.equal(out[2][: n // unit], ref[2][: n // unit]), where
@@ -937,44 +963,90 @@ def test_moe_sorting_fp8_block_scale_kernels():
             assert torch.equal(ids[token, slot], expert), where
             assert torch.equal(out[1][:n][live], w[token, slot]), where
             assert not out[1][:n][~live].any() and not out[4].any(), where
+            assert dst is None or out[4] is dst, where
             a1, scale = get_hip_quant(QuantType.per_1x128)(
-                x, quant_dtype=dtypes.fp8, transpose_scale=ts
+                x, quant_dtype=dtypes.fp8, transpose_scale=False
             )
             assert torch.equal(out[5].view(torch.uint8), a1.view(torch.uint8)), where
             assert torch.equal(out[6].view(dtypes.i32), scale.view(dtypes.i32)), where
-            assert find(ids.long(), w, x, unit) is None
-            assert find(*(t.repeat(9, 1) for t in (ids, w, x)), unit) is None
-            odd = torch.zeros(x.numel() + 1, dtype=x.dtype)[1:].view(x.shape)
-            assert find(ids, w, odd, unit) is None
+        assert find(ids.long(), w, x, unit) is None
+        assert find(*(t.repeat(9, 1) for t in (ids, w, x)), unit) is None
+        odd = torch.zeros(x.numel() + 1, dtype=x.dtype)[1:].view(x.shape)
+        assert find(ids, w, odd, unit) is None and find(ids, w, x, unit, odd) is None
 
-    cfg = next(c for c in moe_expert_chain._cfgs() if c["m"] == 2)
-    E, topk, dim, inter = cfg["E"], cfg["topk"], cfg["hidden"], cfg["inter"]
+
+def _check_fp8_sort_quant_in_fused_moe(cfg):
+    gen, inter = torch.Generator(device="cuda").manual_seed(0), 128
+    E, topk, dim = (cfg[c] for c in ("E", "topk", "hidden"))
     w1, w2 = (
         torch.randint(-60, 61, shape, dtype=torch.int8, generator=gen).view(dtypes.fp8)
         for shape in ((E, 2 * inter, dim), (E, dim, inter))
     )
-    ids, w = routes(2, E, topk)
-    ids[0, 3:], ids[1, :2], ids[1, 4:] = -1, E, -1
-    w[1, 3] = w[1, 2]
-    call = functools.partial(
-        fm.fused_moe,
-        torch.randn((2, dim), generator=gen).to(dtypes.bf16),
-        w1,
-        w2,
-        w,
-        ids,
-        w1_scale=torch.rand((E, 2 * inter // 128, dim // 128), generator=gen) / 64,
-        w2_scale=torch.rand((E, dim // 128, inter // 128), generator=gen) / 64,
-        quant_type=QuantType.per_128x128,
-        activation=ActivationType.Silu,
-    )
-    with mock.patch.object(moe_expert_chain, "ENABLED", False):
-        ref = call()
-    stage2 = moe_expert_chain.stage2
-    with mock.patch.object(moe_expert_chain, "stage2", side_effect=stage2) as ran:
-        out = call()
-    assert ran.call_count == 1 and ref.any()
-    assert torch.equal(out, ref), "fused_moe with one live route per token"
+    w1.is_shuffled = w2.is_shuffled = True
+    s1 = torch.rand((E, 2 * inter // 128, dim // 128), generator=gen) / 64
+    s2 = torch.rand((E, dim // 128, inter // 128), generator=gen) / 64
+
+    def run(x, ids, w, on=True, **kwargs):
+        with (
+            mock.patch.object(moe_sort_quant, "ENABLED", on),
+            mock.patch.object(
+                moe_sort_quant,
+                "moe_sort_quant_fp8",
+                autospec=True,
+                side_effect=moe_sort_quant.moe_sort_quant_fp8,
+            ) as kernel,
+        ):
+            try:
+                out = fm.fused_moe(
+                    x,
+                    w1,
+                    w2,
+                    w,
+                    ids,
+                    w1_scale=s1,
+                    w2_scale=s2,
+                    quant_type=QuantType.per_128x128,
+                    activation=ActivationType.Silu,
+                    **kwargs,
+                )
+            except ValueError:
+                out = None
+        return out, kernel.call_count
+
+    for m in range(1, cfg["m_hi"] + 2):
+        x = torch.randn((m, dim), generator=gen).to(dtypes.bf16)
+        ids, w = _fp8_block_scale_routes(gen, m, E, topk)
+        assert run(x, ids, w)[1] == int(m <= cfg["m_hi"]), f"M={m}"
+        # CK stage 2 adds a token's routes in any order, so compare one route at a time.
+        for slot in range(topk):
+            one = torch.full_like(ids, -1)
+            one[:, slot] = ids[:, slot]
+            (new, _), (old, ran) = run(x, one, w), run(x, one, w, on=False)
+            assert ran == 0 and torch.equal(new, old), f"M={m}, slot={slot}"
+
+    m = cfg["m_hi"]
+    x, (ids, w) = x[:m].contiguous(), _fp8_block_scale_routes(gen, m, E, topk)
+    a1_scale = torch.ones((m, dim // 128))
+    a2_scale = torch.ones((m, topk, 1))
+    for kwargs, want in (
+        ({"moe_sorting_dispatch_policy": 2}, 1),
+        ({"block_size_M": 32}, 1),
+        ({"moe_sorting_dispatch_policy": 1}, 0),
+        ({"output": torch.zeros_like(x)}, 1),
+        ({"expert_mask": torch.ones(E, dtype=dtypes.i32)}, 0),
+        ({"num_local_tokens": torch.tensor([m], dtype=dtypes.i32)}, 0),
+        ({"a1_scale": a1_scale}, 0),
+        ({"a2_scale": a2_scale}, 0),
+    ):
+        out, ran = run(x, ids, w, **kwargs)
+        assert ran == want, f"{ran}, expected {want}, with {list(kwargs)}"
+        assert (out is None) == ("a1_scale" in kwargs or "a2_scale" in kwargs)
+
+
+def test_moe_sorting_fp8_sort_quant_in_fused_moe():
+    if _has_fp8_block_scale_kernels("test_moe_sorting_fp8_sort_quant_in_fused_moe"):
+        for cfg in moe_sort_quant._cfgs():
+            _check_fp8_sort_quant_in_fused_moe(cfg)
 
 
 def test_moe_sorting_opus_topk_limit():
@@ -1679,7 +1751,9 @@ def main():
     test_moe_sorting_opus_workspace_switches_arch_policy()
     test_moe_sorting_opus_contract()
     test_moe_sorting_opus_repeated_experts()
-    test_moe_sorting_fp8_block_scale_kernels()
+    test_moe_sorting_fp8_kernels_need_gfx942_304()
+    test_moe_sorting_fp8_sort_quant()
+    test_moe_sorting_fp8_sort_quant_in_fused_moe()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()
     for dtype in args.dtype:
