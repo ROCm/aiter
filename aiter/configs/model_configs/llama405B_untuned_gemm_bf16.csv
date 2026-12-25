@@ -1,5 +1,8 @@
 M,N,K,bias,dtype,outdtype,scaleAB
 1,2304,16384,False,torch.bfloat16,torch.bfloat16,False
+2,2304,16384,False,torch.bfloat16,torch.bfloat16,False
+4,2304,16384,False,torch.bfloat16,torch.bfloat16,False
+8,2304,16384,False,torch.bfloat16,torch.bfloat16,False
 16,2304,16384,False,torch.bfloat16,torch.bfloat16,False
 32,2304,16384,False,torch.bfloat16,torch.bfloat16,False
 64,2304,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -14,6 +17,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,2304,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,4608,16384,False,torch.bfloat16,torch.bfloat16,False
+2,4608,16384,False,torch.bfloat16,torch.bfloat16,False
+4,4608,16384,False,torch.bfloat16,torch.bfloat16,False
+8,4608,16384,False,torch.bfloat16,torch.bfloat16,False
 16,4608,16384,False,torch.bfloat16,torch.bfloat16,False
 32,4608,16384,False,torch.bfloat16,torch.bfloat16,False
 64,4608,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -28,6 +34,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,4608,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,9216,16384,False,torch.bfloat16,torch.bfloat16,False
+2,9216,16384,False,torch.bfloat16,torch.bfloat16,False
+4,9216,16384,False,torch.bfloat16,torch.bfloat16,False
+8,9216,16384,False,torch.bfloat16,torch.bfloat16,False
 16,9216,16384,False,torch.bfloat16,torch.bfloat16,False
 32,9216,16384,False,torch.bfloat16,torch.bfloat16,False
 64,9216,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -42,6 +51,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,9216,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,2048,False,torch.bfloat16,torch.bfloat16,False
+2,16384,2048,False,torch.bfloat16,torch.bfloat16,False
+4,16384,2048,False,torch.bfloat16,torch.bfloat16,False
+8,16384,2048,False,torch.bfloat16,torch.bfloat16,False
 16,16384,2048,False,torch.bfloat16,torch.bfloat16,False
 32,16384,2048,False,torch.bfloat16,torch.bfloat16,False
 64,16384,2048,False,torch.bfloat16,torch.bfloat16,False
@@ -56,6 +68,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,16384,2048,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,4096,False,torch.bfloat16,torch.bfloat16,False
+2,16384,4096,False,torch.bfloat16,torch.bfloat16,False
+4,16384,4096,False,torch.bfloat16,torch.bfloat16,False
+8,16384,4096,False,torch.bfloat16,torch.bfloat16,False
 16,16384,4096,False,torch.bfloat16,torch.bfloat16,False
 32,16384,4096,False,torch.bfloat16,torch.bfloat16,False
 64,16384,4096,False,torch.bfloat16,torch.bfloat16,False
@@ -70,6 +85,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,16384,4096,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,8192,False,torch.bfloat16,torch.bfloat16,False
+2,16384,8192,False,torch.bfloat16,torch.bfloat16,False
+4,16384,8192,False,torch.bfloat16,torch.bfloat16,False
+8,16384,8192,False,torch.bfloat16,torch.bfloat16,False
 16,16384,8192,False,torch.bfloat16,torch.bfloat16,False
 32,16384,8192,False,torch.bfloat16,torch.bfloat16,False
 64,16384,8192,False,torch.bfloat16,torch.bfloat16,False
@@ -84,6 +102,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,16384,8192,False,torch.bfloat16,torch.bfloat16,False
 
 1,13312,16384,False,torch.bfloat16,torch.bfloat16,False
+2,13312,16384,False,torch.bfloat16,torch.bfloat16,False
+4,13312,16384,False,torch.bfloat16,torch.bfloat16,False
+8,13312,16384,False,torch.bfloat16,torch.bfloat16,False
 16,13312,16384,False,torch.bfloat16,torch.bfloat16,False
 32,13312,16384,False,torch.bfloat16,torch.bfloat16,False
 64,13312,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -98,6 +119,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,13312,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,26624,16384,False,torch.bfloat16,torch.bfloat16,False
+2,26624,16384,False,torch.bfloat16,torch.bfloat16,False
+4,26624,16384,False,torch.bfloat16,torch.bfloat16,False
+8,26624,16384,False,torch.bfloat16,torch.bfloat16,False
 16,26624,16384,False,torch.bfloat16,torch.bfloat16,False
 32,26624,16384,False,torch.bfloat16,torch.bfloat16,False
 64,26624,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -112,6 +136,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,26624,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,53248,16384,False,torch.bfloat16,torch.bfloat16,False
+2,53248,16384,False,torch.bfloat16,torch.bfloat16,False
+4,53248,16384,False,torch.bfloat16,torch.bfloat16,False
+8,53248,16384,False,torch.bfloat16,torch.bfloat16,False
 16,53248,16384,False,torch.bfloat16,torch.bfloat16,False
 32,53248,16384,False,torch.bfloat16,torch.bfloat16,False
 64,53248,16384,False,torch.bfloat16,torch.bfloat16,False
@@ -126,6 +153,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,53248,16384,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,6656,False,torch.bfloat16,torch.bfloat16,False
+2,16384,6656,False,torch.bfloat16,torch.bfloat16,False
+4,16384,6656,False,torch.bfloat16,torch.bfloat16,False
+8,16384,6656,False,torch.bfloat16,torch.bfloat16,False
 16,16384,6656,False,torch.bfloat16,torch.bfloat16,False
 32,16384,6656,False,torch.bfloat16,torch.bfloat16,False
 64,16384,6656,False,torch.bfloat16,torch.bfloat16,False
@@ -140,6 +170,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,16384,6656,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,13312,False,torch.bfloat16,torch.bfloat16,False
+2,16384,13312,False,torch.bfloat16,torch.bfloat16,False
+4,16384,13312,False,torch.bfloat16,torch.bfloat16,False
+8,16384,13312,False,torch.bfloat16,torch.bfloat16,False
 16,16384,13312,False,torch.bfloat16,torch.bfloat16,False
 32,16384,13312,False,torch.bfloat16,torch.bfloat16,False
 64,16384,13312,False,torch.bfloat16,torch.bfloat16,False
@@ -154,6 +187,9 @@ M,N,K,bias,dtype,outdtype,scaleAB
 32768,16384,13312,False,torch.bfloat16,torch.bfloat16,False
 
 1,16384,26624,False,torch.bfloat16,torch.bfloat16,False
+2,16384,26624,False,torch.bfloat16,torch.bfloat16,False
+4,16384,26624,False,torch.bfloat16,torch.bfloat16,False
+8,16384,26624,False,torch.bfloat16,torch.bfloat16,False
 16,16384,26624,False,torch.bfloat16,torch.bfloat16,False
 32,16384,26624,False,torch.bfloat16,torch.bfloat16,False
 64,16384,26624,False,torch.bfloat16,torch.bfloat16,False
