@@ -125,20 +125,23 @@ def test_cat_x_ring_rejects_non_2d_weight():
 
 
 @_SKIP
-@pytest.mark.parametrize("m_max", (8, 17))
-def test_warmup_cat_x_ring_compiles_the_final_partial_tier(m_max):
-    """``warmup_cat_x_ring`` must compile every tier up to and including a non-multiple-of-16 ``m_max`` (m_max=8:
-    the loop over range(16, m_max+1, 16) is empty; m_max=17: the loop stops at mt=1 and never reaches mt=2),
-    so a later call at that exact M does not trigger a fresh (capture-unsafe) compile.
+@pytest.mark.parametrize("m_max,m", ((8, 8), (17, 17), (32, 20)))
+def test_warmup_cat_x_ring_compiles_the_final_partial_tier(m_max, m):
+    """``warmup_cat_x_ring`` covers an initial partial tier, a final partial
+    tier, and every M inside a warmed 16-row tier without capture-unsafe JIT.
     """
     from aiter.ops.flydsl.kernels.gemm_a16w16_cat_x_ring_gfx950 import compile_cat_ring
 
-    xs, w = _inputs(m_max)
+    xs, w = _inputs(m)
     ws = shuffle_weight_ring(w)
     compile_cat_ring.cache_clear()
     warmup_cat_x_ring(m_max, N, SEG_K, ws)
     misses_after_warmup = compile_cat_ring.cache_info().misses
-    gemm_a16w16_cat_x_ring(xs, ws)
+    out = torch.empty((m, N), dtype=dtypes.bf16, device="cuda")
+    workspace = torch.empty(10, m, N, dtype=dtypes.fp32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemm_a16w16_cat_x_ring(xs, ws, out=out, workspace=workspace)
     assert compile_cat_ring.cache_info().misses == misses_after_warmup
 
 

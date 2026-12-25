@@ -997,5 +997,61 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
         self.assertEqual({k: tuner._csv_text(k) for k in cases}, cases)
 
 
+class TestRunConfigDeviceRows(unittest.TestCase):
+    """--run_config <tuned csv> selects the rows for the live device (gfx950,
+    128 or 256 CUs here) after normalizing them, as test_run_config relies on."""
+
+    @classmethod
+    def setUpClass(cls):
+        _StubTuner.get()  # imports aiter, whose import-time warnings are not these
+
+    def _run(self, csv_text, cu_num):
+        tuner = _StubTuner.get()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
+            f.write(csv_text)
+        self.addCleanup(os.unlink, f.name)
+        args = argparse.Namespace(run_config=f.name, tune_file="out.csv", verbose=False)
+
+        def pre_process(_args):
+            tuner.untunedf = pd.DataFrame(columns=tuner.keys)
+
+        with (
+            mock.patch.object(tuner, "pre_process", side_effect=pre_process),
+            mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
+            mock.patch.object(tuner, "get_cu_num", return_value=cu_num),
+            mock.patch.object(tuner, "run_config", return_value=[]) as run,
+        ):
+            tuner.run(args)
+        return tuner.untunedf, run.call_count
+
+    def test_no_rows_for_device_warns(self):
+        with self.assertLogs("aiter", level="WARNING") as logs:
+            rows, runs = self._run("gfx,cu_num,M,N,K,us\ngfx950,256,1,1,1,1.0\n", 128)
+        self.assertEqual((len(rows), runs), (0, 0))
+        self.assertEqual(
+            [r.getMessage() for r in logs.records if "run_config" in r.getMessage()],
+            [
+                (
+                    "run_config: no tuned rows for gfx950/cu128, nothing was "
+                    "benchmarked; rows per target: {('gfx950', 256): 1}"
+                )
+            ],
+        )
+
+    def test_normalized_rows_are_benchmarked(self):
+        # A legacy row without gfx (filled in from cu_num 256) and a cu_num
+        # written as a float are this device's rows: they run, with no warning.
+        for csv_text in (
+            "gfx,cu_num,M,N,K,us\n,256,1,1,1,1.0\ngfx942,304,1,1,1,1.0\n",
+            "gfx,cu_num,M,N,K,us\ngfx950,256.0,1,1,1,1.0\n",
+        ):
+            with (
+                self.subTest(csv_text=csv_text),
+                self.assertNoLogs("aiter", level="WARNING"),
+            ):
+                rows, runs = self._run(csv_text, 256)
+                self.assertEqual((len(rows), runs), (1, 1))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
