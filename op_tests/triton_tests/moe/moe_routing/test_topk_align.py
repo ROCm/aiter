@@ -4,14 +4,15 @@
 import pytest
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.moe.moe_routing import topk_align
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is None
-    or get_gfx() not in ("gfx1151", "gfx1201"),
-    reason="Large-M BF16 G1U1 route alignment requires gfx1151 or gfx1201",
+    or "any" not in get_moe_dispatch("MOE-TOPK-ALIGN", get_arch(), "triton"),
+    reason="No Triton top-k alignment config for this device",
 )
 
 
