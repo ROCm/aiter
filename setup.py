@@ -349,6 +349,8 @@ if PREBUILD_KERNELS != 0:
         if PREBUILD_KERNELS == 1 and ENABLE_CK:
             extra_args_build = []
 
+            from jit.utils.chip_info import get_gfx_list
+
             req_md_names = [
                 "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
@@ -359,6 +361,8 @@ if PREBUILD_KERNELS != 0:
                 "mha_varlen_fwd_fp16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_fp8bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_pertensor",
             ]
+            if "gfx942" in get_gfx_list():
+                req_md_names += [name + "_fixed_d128" for name in req_md_names]
             variants = get_mha_varlen_prebuild_variants_by_names(req_md_names, ck_dir)
             base_args = core.get_args_of_build("module_mha_varlen_fwd")
             for v in variants:
