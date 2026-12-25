@@ -21,7 +21,10 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     remap_xcd,
 )
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+)
 
 FWD_PREFILL_AUTOTUNE_KEYS = [
     "IS_CAUSAL",
@@ -1394,6 +1397,33 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
+def _fa3_self_attention_tile(q, k, v):
+    """Look up measured BSHD self-attention shapes. Both 16-bit dtypes use the same tiles."""
+    if q.dtype not in (torch.float16, torch.bfloat16) or not (
+        q.dtype == k.dtype == v.dtype
+    ):
+        return None
+    if not (q.shape == k.shape == v.shape and q.stride() == k.stride() == v.stride()):
+        return None
+    b, s, h, d = q.shape
+    if q.is_contiguous():
+        layout = "bshd"
+    elif q.stride() == (s * 3 * h * d, 3 * h * d, d, 1):
+        layout = "packed"
+    else:
+        return None
+
+    default = fwd_prefill_autotune_configs[0]
+    tile = get_tuned_kernel_config(
+        "attention",
+        "MHA_V3",
+        f"{layout}_B{b}_S{s}_H{h}_D{d}",
+        fallback=default,
+        warn_on_miss=False,
+    )
+    return None if tile is default else tile
+
+
 def attention_forward_prefill_triton_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1432,6 +1462,7 @@ def attention_forward_prefill_triton_impl(
     rotary_sin: torch.Tensor | None = None,
     rotary_interleaved: bool = False,
     seqlens_rotary: torch.Tensor | None = None,
+    use_fa3_config: bool = False,
 ):
     # get params, strides and shape
     IS_VARLEN = layout == "thd"
@@ -1806,7 +1837,25 @@ def attention_forward_prefill_triton_impl(
     def grid(META):
         return (nheads_q, triton.cdiv(max_seqlens_q, META["BLOCK_M"]), batch)
 
-    attn_fwd[grid](
+    tile = None
+    if (
+        use_fa3_config
+        and arch.name == "gfx1201"
+        and AUTOTUNE == "off"
+        and FWD_CONF_OVERRIDE is None
+        and layout == "bshd"
+        and not causal
+        and not use_sliding_window
+        and seqused_q is None
+        and seqused_k is None
+        and rotary_cos is None
+        and rotary_sin is None
+    ):
+        tile = _fa3_self_attention_tile(q, k, v)
+
+    # A pinned tile supplies the launch arguments for this call only.
+    kernel = attn_fwd if tile is None else attn_fwd.fn
+    kernel[grid](
         q,
         k,
         v,
@@ -1890,4 +1939,5 @@ def attention_forward_prefill_triton_impl(
         NUM_XCD=num_xcd,
         HEAD_STRIDE_ALIGNED_8=head_stride_aligned_8,
         enable_fp_fusion=True,
+        **({} if tile is None else tile.all_kwargs()),
     )

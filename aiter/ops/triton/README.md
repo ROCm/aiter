@@ -111,6 +111,12 @@ configured Triton default. The selected implementation and dropout RNG state
 are retained for backward. This does not change the separate `aiter.ops.mha`
 dispatch. The Dao-AI varlen LSE layout remains `(heads, total_q)`.
 
+On gfx1201, `attention.mha_v3.flash_attn_func` checks
+`attention/mha_v3/DEFAULT.json` for dense, non-causal FP16 and BF16
+self-attention. The key includes the layout, batch, sequence length, head
+count and head dimension. A missing key keeps the existing launch.
+Explicit configs and runtime autotuning take precedence.
+
 KV-cache attention uses the existing public Triton wrapper. It does not support
 backward, nonzero softcap or split counts above one. Its kernel package is
 internal at `_triton_kernels/attention/dao_ai/`. The former
