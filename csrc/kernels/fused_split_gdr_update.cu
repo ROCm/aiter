@@ -171,7 +171,7 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 #pragma unroll
             for(int i = 0; i < BK4_QTR; i++)
             {
-                if(kg_start + i < K4)
+                if(kg_start + i < K4 && v_col < V_dim)
                 {
                     h_vec[i] = h0_base[(kg_start + i) * V_dim + v_col];
                 }
@@ -256,7 +256,9 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
             }
         }
 
-        const __hip_bfloat16 v_raw = x_t[static_cast<int64_t>(v_dim_off + v_col) * stride_x_dim];
+        const __hip_bfloat16 v_raw =
+            v_col < V_dim ? x_t[static_cast<int64_t>(v_dim_off + v_col) * stride_x_dim]
+                          : __hip_bfloat16{};
         const __hip_bfloat16 a_raw = p_a[static_cast<int64_t>(t) * HV];
         const __hip_bfloat16 b_raw = p_b[static_cast<int64_t>(t) * HV];
 
@@ -371,7 +373,7 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
             }
             const float o_local = out_partial * q_inv_norm * scale;
 
-            if(k_split == 0)
+            if(k_split == 0 && v_col < V_dim)
             {
                 p_o[static_cast<int64_t>(t) * stride_o_seq +
                     static_cast<int64_t>(v_col) * stride_o_dim] =
@@ -393,7 +395,7 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 #pragma unroll
             for(int i = 0; i < BK4_QTR; i++)
             {
-                if(kg_start + i < K4)
+                if(kg_start + i < K4 && v_col < V_dim)
                 {
                     h0_base[(kg_start + i) * V_dim + v_col] = h_vec[i];
                 }
