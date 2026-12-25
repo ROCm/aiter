@@ -615,6 +615,7 @@ def sage_quant(
         QUANTIZE_V=quantize_v,
         INT8_MAX=torch.iinfo(q_int8.dtype).max,
         D=head_dim,
+        D_V=head_dim_v,
         BLK_Q=BLKQ,
         BLK_K=BLKK,
         num_stages=3,

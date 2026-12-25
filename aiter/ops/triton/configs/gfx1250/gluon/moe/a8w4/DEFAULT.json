@@ -168,16 +168,16 @@
         "persistent_iters": 1
     },
     "bm16_n4096_k4096_tiny": {
+        "block_k": 1024,
         "block_n": 64,
-        "block_k": 512,
-        "num_buffers": 3,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
     "bm16_n4096_k4096_small": {
+        "block_k": 1024,
         "block_n": 64,
-        "block_k": 512,
-        "num_buffers": 3,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -196,16 +196,16 @@
         "persistent_iters": 1
     },
     "bm16_n4096_k4096_large": {
-        "block_n": 256,
         "block_k": 512,
+        "block_n": 128,
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1
     },
     "bm16_n4096_k4096_xlarge": {
+        "block_k": 256,
         "block_n": 256,
-        "block_k": 512,
-        "num_buffers": 1,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -497,9 +497,9 @@
         "persistent_iters": 1
     },
     "bm64_n4096_k4096_xlarge": {
-        "block_n": 256,
-        "block_k": 512,
-        "num_buffers": 2,
+        "block_k": 128,
+        "block_n": 512,
+        "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -665,23 +665,23 @@
         "persistent_iters": 1
     },
     "bm16_n7168_k2048_large": {
-        "block_n": 256,
-        "block_k": 1024,
-        "num_buffers": 2,
+        "block_k": 512,
+        "block_n": 128,
+        "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1
     },
     "bm64_n7168_k2048_xlarge": {
-        "block_n": 512,
-        "block_k": 512,
-        "num_buffers": 1,
+        "block_k": 128,
+        "block_n": 256,
+        "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1
     },
     "bm128_n7168_k2048_xlarge": {
+        "block_k": 128,
         "block_n": 512,
-        "block_k": 256,
-        "num_buffers": 1,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -728,9 +728,9 @@
         "persistent_iters": 1
     },
     "bm32_n4096_k4096_xlarge": {
-        "block_n": 256,
-        "block_k": 512,
-        "num_buffers": 1,
+        "block_k": 256,
+        "block_n": 512,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -805,8 +805,8 @@
         "persistent_iters": 1
     },
     "bm32_n7168_k2048_xlarge": {
-        "block_n": 512,
-        "block_k": 512,
+        "block_k": 256,
+        "block_n": 128,
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1
@@ -875,9 +875,9 @@
         "persistent_iters": 1
     },
     "bm128_n4096_k4096_xlarge": {
-        "block_n": 256,
-        "block_k": 256,
-        "num_buffers": 3,
+        "block_k": 128,
+        "block_n": 512,
+        "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1
     },
@@ -905,6 +905,97 @@
     "bm32_n3584_k768_xlarge": {
         "block_n": 512,
         "block_k": 256,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k1024_small": {
+        "block_k": 256,
+        "block_n": 128,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k1024_medium": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k1024_medium2": {
+        "block_n": 128,
+        "block_k": 1024,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k1024_large": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k1024_xlarge": {
+        "block_k": 128,
+        "block_n": 128,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm32_n7168_k1024_xlarge": {
+        "block_k": 256,
+        "block_n": 256,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm64_n7168_k1024_xlarge": {
+        "block_k": 128,
+        "block_n": 128,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm128_n7168_k1024_xlarge": {
+        "block_k": 128,
+        "block_n": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k2048_tiny": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k2048_small": {
+        "block_k": 256,
+        "block_n": 64,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k2048_medium": {
+        "block_k": 512,
+        "block_n": 128,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k2048_medium2": {
+        "block_k": 512,
+        "block_n": 128,
+        "num_buffers": 1,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n7168_k2048_xlarge": {
+        "block_k": 256,
+        "block_n": 128,
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1
