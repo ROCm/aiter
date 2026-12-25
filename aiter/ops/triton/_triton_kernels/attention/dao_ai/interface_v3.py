@@ -352,13 +352,6 @@ def fwd(
                 rotary_cos=rotary_cos,
                 rotary_sin=rotary_sin,
                 rotary_interleaved=rotary_interleaved,
-                fa3_dense=(
-                    layout == "bshd"
-                    and seqused_q is None
-                    and seqused_k is None
-                    and rotary_cos is None
-                    and rotary_sin is None
-                ),
                 seqlens_rotary=seqlens_rotary,
             )
 
