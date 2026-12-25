@@ -646,7 +646,8 @@ def _unlock_in_child() -> None:
     _active_lock, _watch_lock = threading.Lock(), threading.Lock()
 
 
-os.register_at_fork(after_in_child=_unlock_in_child)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_unlock_in_child)
 
 
 def _activate() -> bool:
@@ -658,7 +659,7 @@ def _activate() -> bool:
     with _active_lock:
         if _ACTIVE is None:
             # No FlyDSL (optional on some installs): no kernel to warm up.
-            _ACTIVE = _enabled() and importlib.util.find_spec("flydsl") is not None
+            _ACTIVE = importlib.util.find_spec("flydsl") is not None and _enabled()
             if _ACTIVE:
                 problem = watch_flydsl()
                 if problem and strict():
@@ -836,6 +837,22 @@ def replayed_instance(name: str, **declared):
         return cls
 
     return wrap
+
+
+def note_instance_state(instance, **state) -> None:
+    """Record ``state`` (name=value pairs) of an instance entry's instance:
+    a replay of its signature passes them to the entry's ``load``, so the
+    replay builds what the instance launches in that state. A new state is a
+    new signature, warmed up at the next launch inside the instance that
+    misses; an unchanged one, or an instance not being warmed up (none
+    captured, or a replay's own), changes nothing."""
+    pending = getattr(instance, "_flydsl_call", None)
+    if type(pending) is not _Pending:
+        return
+    signature = pending.signature
+    merged = tuple(sorted({**dict(signature.state), **state}.items()))
+    if merged != signature.state:
+        pending.signature = dataclasses.replace(signature, state=merged)
 
 
 def target_of(name: str):

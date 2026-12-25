@@ -3,7 +3,9 @@
 
 import argparse
 import itertools
+import os
 import random
+import sys
 
 import numpy as np
 import pandas as pd
@@ -15,6 +17,10 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, get_num_xcds
 from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.test_common import benchmark, checkAllclose, run_perftest
+
+# --softmax-underflow imports op_tests.test_mla_persistent; running this file as
+# a script puts only op_tests/ on sys.path, so add the repository root.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
@@ -1608,7 +1614,7 @@ parser.add_argument(
 parser.add_argument(
     "--softmax-underflow",
     action="store_true",
-    help="Run gfx950 FP8 non-persistent uniform/long-tail checks (KV=2048, split=1).",
+    help="Run gfx942/gfx950 FP8 non-persistent uniform/long-tail checks (KV=2048, split=1).",
 )
 
 

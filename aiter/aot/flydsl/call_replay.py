@@ -294,15 +294,13 @@ def mega_moe_context():
         yield
 
 
-def load_mega_moe(instance) -> None:
-    """Request every kernel a MegaMoE instance may launch (``Entry.load``)."""
-    import torch
-
+def load_mega_moe(instance, shared_in: bool = False) -> None:
+    """Request every kernel a MegaMoE instance may launch (``Entry.load``): its
+    routes' kernels, with their shared_in variants when the replayed instance
+    took shared_in (its state, ``MegaMoEV2.prepare_shared_in``)."""
+    if shared_in:
+        instance.prepare_shared_in()
     instance.preload_aot_bundles()
-    # Plus the input quant kernel, which preload_aot_bundles() leaves out.
-    instance.quantize(
-        torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
-    )
 
 
 def _run(signature, m) -> None:
@@ -314,7 +312,7 @@ def _run(signature, m) -> None:
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
-        resolve(entry.load)(target(**kwargs))
+        resolve(entry.load)(target(**kwargs), **dict(signature.state))
         return
     target(**kwargs)
 

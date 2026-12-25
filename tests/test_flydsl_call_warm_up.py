@@ -421,6 +421,64 @@ def test_an_instance_whose_warm_up_did_not_settle_tries_again(
     assert op.forward() is warming[0]
 
 
+def test_an_instance_state_is_a_signature_of_its_own(warming, entry_name):
+    """note_instance_state: a new state replaces the instance's signature,
+    warmed up at its next miss; the same state again, or an instance not
+    warming up, changes nothing. A signature without state keeps its JSON and
+    digest; one with state round-trips."""
+    import dataclasses
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.aot.flydsl.call_signature import CallSignature
+
+    plain = _signature()
+    assert "state" not in plain.to_json()
+    assert plain.digest() == "de59c1fbce1ee10bc10e1e7e"
+    stated = dataclasses.replace(plain, state=(("shared_in", True),))
+    assert CallSignature.from_json(stated.to_json()) == stated
+    assert stated.digest() != plain.digest() and "shared_in=True" in stated.describe()
+
+    @call_warm_up.replayed_instance(entry_name)
+    class Op:
+        def __init__(self, dim: int):
+            self.dim = dim
+
+        def forward(self):
+            return call_warm_up.warm_up_launch()
+
+    op = Op(64)
+    assert op.forward() is warming[0] and warming[0].state == ()
+    call_warm_up.note_instance_state(op, shared_in=True)
+    noted = op._flydsl_call.signature
+    call_warm_up.note_instance_state(op, shared_in=True)
+    assert op._flydsl_call.signature is noted
+    assert op.forward() is warming[1] is noted
+    assert noted.state == (("shared_in", True),)
+    call_warm_up.note_instance_state(object(), shared_in=True)
+
+
+def test_a_mega_moe_replay_prepares_shared_in_only_for_its_state():
+    """load_mega_moe preloads; with the instance's shared_in state it first
+    prepares shared_in."""
+    from aiter.aot.flydsl import call_replay
+
+    class Instance:
+        def __init__(self):
+            self.calls = []
+
+        def prepare_shared_in(self):
+            self.calls.append("prepare_shared_in")
+
+        def preload_aot_bundles(self):
+            self.calls.append("preload_aot_bundles")
+
+    plain, stated = Instance(), Instance()
+    call_replay.load_mega_moe(plain)
+    call_replay.load_mega_moe(stated, shared_in=True)
+    assert plain.calls == ["preload_aot_bundles"]
+    assert stated.calls == ["prepare_shared_in", "preload_aot_bundles"]
+
+
 def _signature():
     from aiter.aot.flydsl.call_signature import CallSignature
 
