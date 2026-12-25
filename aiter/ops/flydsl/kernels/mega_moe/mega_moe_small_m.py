@@ -2922,7 +2922,13 @@ def compile_mega_moe_small_m(
                         fx.ptr_store(weight, lds_typed_ptr(fx.Int32(g2_lay["weight"]) + tid * fx.Int32(4), T.f32,
                             align=4))
             # fmt: off
-            p2p_scatter_epilog(lds_base_i32, acc, g2_n, g2_wave, g2_tail_lane, N_OUT=model_dim,
+            # The ring's lane and wave depend on this tile via unit_zero. Under ktrace,
+            # reuse them so LLVM need not keep scatter offsets live across the K loop.
+            if const_expr(ktrace.tracing_enabled()):
+                scatter_lane, scatter_wave = ctx[0], ctx[3]
+            else:
+                scatter_lane, scatter_wave = g2_tail_lane, g2_wave
+            p2p_scatter_epilog(lds_base_i32, acc, g2_n, scatter_wave, scatter_lane, N_OUT=model_dim,
                 BM=96 if b96 else 16 if t16 else (
                     half_rows // 2 if quarter else half_rows if half else sort_block_m) if body_tile
                 else sort_block_m,
