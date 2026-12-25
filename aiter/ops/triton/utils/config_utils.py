@@ -122,6 +122,10 @@ _CONFIG_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _ARCH_OVERRIDE_RE = re.compile(r"[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*")
 _ARCH_SAFE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+:-]*")
 
+# Architectures that read another architecture's config tree, matching
+# jit/utils/build_targets.py, for each family they ship no DEFAULT.json of their own.
+_CONFIG_ARCH_ALIAS = {"gfx1250-strict": "gfx1250"}
+
 _CU_NUM = None  # the device's CU count, read once per process
 _CU_NUM_READ = False
 
@@ -190,7 +194,9 @@ def resolve_config_dir(
         arch: overrides the running architecture (``arch_info.get_arch()``)
             -- for loaders that retry under another arch when the running one
             ships no tuned configs (e.g. MHC's documented gfx942 fallback).
-            Must match ``[a-z][a-z0-9_]*`` when given.
+            Must match ``[a-z][a-z0-9_]*`` when given. ``_CONFIG_ARCH_ALIAS``
+            (``gfx1250-strict`` -> ``gfx1250``) applies to it and to the
+            running architecture for a family with no DEFAULT.json of its own.
         cu_num: the CU count whose ``<arch>/<cu_num>cu/`` tree is returned
             when it has a ``DEFAULT.json``. Default ``DEVICE_CU_NUM``: this
             device's count (``get_config_cu_num()``). ``None``: the plain
@@ -245,6 +251,10 @@ def resolve_config_dir(
         dev
     ), f"arch_info.get_arch() returned a path-unsafe architecture: {dev!r}"
     family = f"{backend}/{op}/{_dtype_dir(config_name)}"
+    if dev in _CONFIG_ARCH_ALIAS and not os.path.isfile(
+        f"{AITER_TRITON_CONFIGS_PATH}/{dev}/{family}/DEFAULT.json"
+    ):
+        dev = _CONFIG_ARCH_ALIAS[dev]
     plain = f"{AITER_TRITON_CONFIGS_PATH}/{dev}/{family}"
     if cu_num is DEVICE_CU_NUM:
         cu_num = get_config_cu_num()
