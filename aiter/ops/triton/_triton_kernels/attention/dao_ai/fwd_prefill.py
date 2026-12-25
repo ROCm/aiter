@@ -1398,7 +1398,7 @@ def attn_fwd(
 
 
 def _prefill_group_config(q, k, v, arch):
-    """Grouped FA3 tiles for contiguous attention on RDNA 3.5."""
+    """Grouped Dao-AI FA2 and FA3 tiles for contiguous attention on RDNA 3.5."""
     if (
         arch not in ("gfx1150", "gfx1151")
         or AUTOTUNE != "off"
@@ -1500,7 +1500,6 @@ def attention_forward_prefill_triton_impl(
     rotary_sin: torch.Tensor | None = None,
     rotary_interleaved: bool = False,
     seqlens_rotary: torch.Tensor | None = None,
-    fa3_dense: bool = False,
 ):
     # get params, strides and shape
     IS_VARLEN = layout == "thd"
@@ -1876,7 +1875,20 @@ def attention_forward_prefill_triton_impl(
         return (nheads_q, triton.cdiv(max_seqlens_q, META["BLOCK_M"]), batch)
 
     config = None
-    if fa3_dense and not causal and not use_sliding_window:
+    if (
+        arch.name in ("gfx1150", "gfx1151")
+        and layout == "bshd"
+        and not causal
+        and not use_sliding_window
+        and dropout_p == 0.0
+        and not return_scores
+        and alibi_slopes is None
+        and bias is None
+        and seqused_q is None
+        and seqused_k is None
+        and rotary_cos is None
+        and rotary_sin is None
+    ):
         config = _prefill_group_config(q, k, v, arch.name)
 
     # Supply the measured tile for this launch without changing autotuner state.

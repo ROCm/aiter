@@ -117,12 +117,16 @@ internal at `_triton_kernels/attention/dao_ai/`. The former
 `_triton_kernels/flash_attn_triton_amd/` path forwards imports temporarily so
 current FlashAttention releases continue to work during the transition.
 
-For dense, non-causal FA3 prefill, `attention.mha_v3.flash_attn_func` can
-select a tile from `attention/mha_v3/DEFAULT.json` on RDNA 3.5. The table
-groups contiguous inputs by head dimension, dtype and sequence lengths.
-Only groups present in the device's table apply. Missing groups, explicit
-overrides and runtime autotuning keep the existing launch path. The FA2
-and variable-length entry points do not use this table.
+On gfx1151, two Dao-AI calls share the workload groups in
+`attention/mha_v3/DEFAULT.json`. Use `attention.mha.flash_attn_func` with
+`implementation="dao_ai"` for FA2 or `attention.mha_v3.flash_attn_func` for FA3.
+Native Triton MHA does not use this table.
+
+The table covers contiguous, non-causal FP16 and BF16 inputs. The selector
+uses query and KV lengths, head dimension, batch and head count.
+Packed views, GQA, dropout, ALiBi, windowed attention and unmatched inputs
+keep the existing launch. Explicit forward overrides and runtime autotuning
+take precedence.
 
 ### Folder layout
 
