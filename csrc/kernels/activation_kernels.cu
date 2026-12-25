@@ -1015,13 +1015,23 @@ __global__ __launch_bounds__(BlockSize) void situv2_and_mul_quant_kernel(
         {
             return;
         }
-        else if constexpr(VecSize == 8 && StaticD != 0)
+        else if constexpr(VecSize >= 8)
         {
-            using vec_f4 = opus::vector_t<float, 4>;
-            auto* dst    = reinterpret_cast<vec_f4*>(activated + idx);
+            // Block-striped vec_f4 staging keeps stride 16B across lanes (0 LDS
+            // bank conflicts on both 32-bank CDNA3 and 64-bank CDNA4, with 0 extra
+            // LDS bytes and 128-bit ds_write_b128 on dynamic d as well as StaticD).
+            using vec_f4          = opus::vector_t<float, 4>;
+            const int chunk_base  = idx - static_cast<int>(threadIdx.x) * VecSize;
+            const int rem         = dim - chunk_base;
+            const int chunk_threads =
+                (rem >= BlockSize * VecSize) ? BlockSize : (rem / VecSize);
+            auto* dst       = reinterpret_cast<vec_f4*>(activated + chunk_base);
             const auto* src = reinterpret_cast<const vec_f4*>(&act_values);
-            dst[0]          = src[0];
-            dst[1]          = src[1];
+#pragma unroll
+            for(int k = 0; k < VecSize / 4; ++k)
+            {
+                dst[k * chunk_threads + static_cast<int>(threadIdx.x)] = src[k];
+            }
         }
         else
         {
@@ -1113,13 +1123,20 @@ __global__ __launch_bounds__(BlockSize) void situv2_and_mul_quant_kernel(
         {
             values = compute_chunk(idx);
         }
-        else if constexpr(VecSize == 8 && StaticD != 0)
+        else if constexpr(VecSize >= 8)
         {
-            using vec_f4 = opus::vector_t<float, 4>;
-            const auto* src = reinterpret_cast<const vec_f4*>(activated + idx);
+            using vec_f4          = opus::vector_t<float, 4>;
+            const int chunk_base  = idx - static_cast<int>(threadIdx.x) * VecSize;
+            const int rem         = dim - chunk_base;
+            const int chunk_threads =
+                (rem >= BlockSize * VecSize) ? BlockSize : (rem / VecSize);
+            const auto* src = reinterpret_cast<const vec_f4*>(activated + chunk_base);
             auto* dst       = reinterpret_cast<vec_f4*>(&values);
-            dst[0]          = src[0];
-            dst[1]          = src[1];
+#pragma unroll
+            for(int k = 0; k < VecSize / 4; ++k)
+            {
+                dst[k] = src[k * chunk_threads + static_cast<int>(threadIdx.x)];
+            }
         }
         else
         {
