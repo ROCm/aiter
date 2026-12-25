@@ -67,7 +67,7 @@ def gemm_a16w8_blockscale(
             w_scale.shape[0] == N
         ), f"Per-channel w_scale must have shape ({N},), got {tuple(w_scale.shape)}"
         w_scale_t = w_scale.unsqueeze(0)
-        resolved_group_k = K
+        resolved_group_k = triton.next_power_of_2(K)
         group_n = 1
     elif w_scale.ndim == 2:
         w_scale_t = w_scale.T
@@ -76,9 +76,8 @@ def gemm_a16w8_blockscale(
             assert group_k > 0 and scale_k == triton.cdiv(
                 K, group_k
             ), f"group_k={group_k} does not match w_scale.shape[1]={scale_k} for K={K}"
+        if group_k is not None and scale_k > 1:
             resolved_group_k = group_k
-        elif scale_k == 1:
-            resolved_group_k = K
         else:
             resolved_group_k = triton.next_power_of_2(triton.cdiv(K, scale_k))
         group_n = 1 if scale_n == N else triton.next_power_of_2(triton.cdiv(N, scale_n))
@@ -109,6 +108,14 @@ def gemm_a16w8_blockscale(
         config, _ = _get_config(M, N, K)
     else:
         config = dict(config)
+
+    # Shrink BLOCK_SIZE_K until one K tile holds a single scale group. Groups that
+    # are not a multiple of 16 keep a per-element FP32 scale tile in the kernel;
+    # BLOCK_SIZE_K <= 32 keeps that tile within shared memory on every arch.
+    group_k_pow2 = resolved_group_k & -resolved_group_k
+    config["BLOCK_SIZE_K"] = min(
+        config["BLOCK_SIZE_K"], group_k_pow2 if group_k_pow2 >= 16 else 32
+    )
 
     # Normalizing can lower NUM_KSPLIT, so size the outputs afterwards.
     compute_splitk_params(config, K)

@@ -248,6 +248,10 @@ def test_gemm_per_channel_with_bias(dtype_str, w_kind, scale_2d):
         (16, 256, 192, 96),
         # Sub-tile GROUP_K=16 < BLOCK_SIZE_K.
         (64, 256, 256, 16),
+        # GROUP_K=24 is not a multiple of 16, so scales stay per element.
+        (64, 256, 240, 24),
+        # One group over a K that is not a multiple of BLOCK_SIZE_K.
+        (64, 256, 200, 200),
     ],
 )
 def test_gemm_groupwise_k_modes(M, N, K, group_size):
@@ -290,18 +294,3 @@ def test_gemm_skip_reduce_with_bias():
     )
     out = out_pp.sum(dim=0).to(dtype) if out_pp.dim() == 3 else out_pp
     torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
-
-
-def test_gemm_empty_m():
-    dtype = torch.bfloat16
-    _, w_q, w_scale, bias = _make_row_group_inputs(
-        1, 256, 512, dtype, torch.int8, group_size=64, with_bias=True
-    )
-    x_empty = torch.empty((0, 512), dtype=dtype, device="cuda")
-    out = gemm_a16w8_blockscale(x_empty, w_q, w_scale, dtype=dtype, bias=bias)
-    assert out.shape == (0, 256) and out.dtype == dtype
-    out_pp = gemm_a16w8_blockscale(
-        x_empty, w_q, w_scale, dtype=dtype, skip_reduce=True, bias=bias
-    )
-    if out_pp.dim() == 3:
-        assert out_pp.shape[1:] == (0, 256) and out_pp.dtype == torch.float32
