@@ -4,6 +4,7 @@
 import functools
 import hashlib
 import importlib
+import importlib.util
 import json
 import logging
 import multiprocessing
@@ -1524,17 +1525,18 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     )
 
 
-def _needs_arch_rebuild(md_name):
+def _needs_arch_rebuild(md_name, jit_dir=None):
     # a prebuilt .so is a valid host extension on any GPU, so importing one
     # built for the wrong arch succeeds and only faults later at kernel launch.
     # if the .so carries device code for other arches but NOT the running GPU,
     # force a JIT rebuild for the native arch instead.
+    # jit_dir is where the .so will be loaded from, by default the user JIT dir.
     try:
         cur = get_gfx_runtime()
     except Exception:  # noqa: BLE001
         # running arch undetectable (e.g. no GPU) -> keep normal behaviour
         return False
-    so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
+    so_path = os.path.join(jit_dir or get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
     built = _so_offload_archs(so_path)
     if not built or cur in built:
         return False
@@ -1548,10 +1550,39 @@ def _needs_arch_rebuild(md_name):
 @functools.lru_cache(maxsize=1024)
 def get_module(md_name):
     check_numa()
-    if _needs_arch_rebuild(md_name):
-        raise ModuleNotFoundError(md_name)
+    if md_name not in __mds:
+        # Check the file get_module_custom_op() imports. In a read-only install
+        # that is the packaged .so, not its copy in the user JIT dir.
+        load_dir = None if "AITER_JIT_DIR" in os.environ else this_dir
+        if _needs_arch_rebuild(md_name, load_dir):
+            raise ModuleNotFoundError(md_name)
     get_module_custom_op(md_name)
     return __mds[md_name]
+
+
+def _get_built_module(md_name):
+    """Import the artifact build_module() has just installed.
+
+    A read-only install builds into the user JIT dir, which is not on the
+    package path. Load that file by path, and only after a build: the directory
+    outlives package upgrades, so whatever else it holds may be stale.
+    """
+    jit_dir = get_user_jit_dir()
+    if (
+        md_name not in __mds
+        and "AITER_JIT_DIR" not in os.environ
+        and jit_dir != this_dir
+    ):
+        name = f"{__package__}.{md_name}"
+        spec = importlib.util.spec_from_file_location(
+            name, os.path.join(jit_dir, f"{md_name}{JIT_LIB_EXT}")
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+        __mds[md_name] = module
+        logger.info(f"import [{md_name}] under {module.__file__}")
+    return get_module(md_name)
 
 
 rebuilded_list = []
@@ -2769,7 +2800,7 @@ def compile_ops(
                                 os.environ.pop("HIP_CLANG_PATH", None)
 
                         if is_python_module:
-                            module = get_module(md_name)
+                            module = _get_built_module(md_name)
                         if md_name not in __mds:
                             __mds[md_name] = module
 

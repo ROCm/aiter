@@ -4,10 +4,16 @@
 
 import ast
 import functools
+import importlib.util
 import json
+import logging
 import os
 import runpy
+import shutil
+import sys
 import tempfile
+import types
+import typing
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -235,6 +241,173 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             core.get_args_of_build.assert_not_called()
             core.AITER_REBUILD = 1
             self.assertIsNone(factory("rebuild"))
+
+
+class TestReadOnlyInstall(unittest.TestCase):
+    """First-use JIT when the package directory is not writable.
+
+    Runs the real loader from core.py. Modules are Python stubs, so
+    JIT_LIB_EXT is ".py" and the stub text stands in for the offload arch.
+    """
+
+    PACKAGE = "aiter_readonly_stub"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.wheel = root / self.PACKAGE / "jit"
+        self.wheel.mkdir(parents=True)
+        for path in (self.wheel, self.wheel.parent):
+            (path / "__init__.py").touch()
+        self.cache = root / "home/.aiter/jit"
+        self.writable = False
+        for patch in (
+            mock.patch.object(sys, "path", [str(root), *sys.path]),
+            mock.patch.object(sys, "dont_write_bytecode", True),
+            mock.patch.dict(sys.modules),
+            mock.patch.dict(os.environ),
+            mock.patch.object(os, "access", lambda *_: self.writable),
+            mock.patch.object(os.path, "expanduser", lambda _: str(root / "home")),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("AITER_JIT_DIR", None)
+        sys.modules["torch"] = SimpleNamespace()
+        self.start_process()
+
+    def stub(self, directory, name, origin, arch="gfx950"):
+        (directory / f"{name}.py").write_text(
+            f"def op():\n    'Members: stub'\n    return '{origin}', '{arch}'\n",
+            encoding="utf-8",
+        )
+
+    def start_process(self):
+        """Reset per-process loader state and keep both directories."""
+        for name in list(sys.modules):
+            if name.startswith((self.PACKAGE, "module_stub")):
+                del sys.modules[name]
+        importlib.invalidate_caches()
+        self.builds = []
+
+        def build_module(name, *_args, **_kwargs):
+            self.builds.append(name)
+            self.stub(Path(self.core["get_user_jit_dir"]()), name, "built")
+            importlib.invalidate_caches()
+
+        def offload_archs(path):
+            path = Path(path)
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            return {arch for arch in ("gfx942", "gfx950") if arch in text}
+
+        build_args = (
+            "srcs",
+            "flags_extra_cc",
+            "flags_extra_hip",
+            "blob_gen_cmd",
+            "extra_include",
+            "extra_ldflags",
+            "verbose",
+            "is_standalone",
+            "torch_exclude",
+        )
+        self.core = {
+            "__package__": f"{self.PACKAGE}.jit",
+            "__mds": {},
+            "AITER_LOG_MORE": 0,
+            "AITER_REBUILD": 0,
+            "Any": typing.Any,
+            "Callable": typing.Callable,
+            "JIT_LIB_EXT": ".py",
+            "_so_offload_archs": offload_archs,
+            "build_module": build_module,
+            "check_numa": lambda: None,
+            "functools": functools,
+            "get_args_of_build": lambda _name: {
+                **dict.fromkeys(build_args),
+                "is_python_module": True,
+            },
+            "get_gfx_runtime": lambda: "gfx950",
+            "importlib": importlib,
+            "logger": logging.getLogger("test"),
+            "os": os,
+            "rebuilded_list": [],
+            "shutil": shutil,
+            "sys": sys,
+            "this_dir": str(self.wheel),
+            "torch_compile_guard": lambda **_: lambda func: func,
+            "types": types,
+        }
+        for name in (
+            "get_user_jit_dir",
+            "get_module_custom_op",
+            "_needs_arch_rebuild",
+            "get_module",
+            "_get_built_module",
+            "compile_ops",
+        ):
+            load_function(REPO_ROOT / "aiter/jit/core.py", name, self.core)
+
+    def call(self, name="module_stub", variant=None):
+        def op():
+            pass
+
+        gen_func = None if variant is None else lambda: {"md_name": variant}
+        return self.core["compile_ops"](name, gen_func=gen_func)(op)()
+
+    def test_first_use_loads_the_build(self):
+        self.stub(self.wheel, "module_stub_bf16", "wheel")
+        for _ in range(2):
+            self.assertEqual(self.call(variant="module_stub_bf16")[0], "wheel")
+            self.assertEqual(self.call(variant="module_stub_fp16")[0], "built")
+        self.assertEqual(self.builds, ["module_stub_fp16"])
+        self.assertFalse((self.wheel / "module_stub_fp16.py").exists())
+        self.assertTrue((self.cache / "module_stub_fp16.py").is_file())
+
+    def test_stale_cache_is_rebuilt_before_use(self):
+        self.cache.mkdir(parents=True)
+        self.stub(self.cache, "module_stub", "stale")
+        for _ in range(2):
+            self.start_process()
+            self.assertEqual(self.call()[0], "built")
+            self.assertEqual(self.builds, ["module_stub"])
+
+    def test_stale_cache_does_not_shadow_the_package(self):
+        self.cache.mkdir(parents=True)
+        self.stub(self.cache, "module_stub", "stale", "gfx942")
+        self.stub(self.wheel, "module_stub", "wheel")
+        self.assertEqual(self.call()[0], "wheel")
+        self.assertEqual(self.builds, [])
+
+    def test_packaged_module_for_another_arch(self):
+        self.stub(self.wheel, "module_stub", "wheel", "gfx942")
+        for _ in range(2):
+            self.start_process()
+            self.assertEqual(self.call(), ("built", "gfx950"))
+            self.assertEqual(self.builds, ["module_stub"])
+
+    def test_requested_rebuild(self):
+        self.stub(self.wheel, "module_stub", "wheel")
+        self.core["AITER_REBUILD"] = 1
+        for _ in range(2):
+            self.assertEqual(self.call()[0], "built")
+        self.assertEqual(self.builds, ["module_stub"])
+
+    def test_writable_install(self):
+        self.writable = True
+        self.assertEqual(self.call()[0], "built")
+        self.assertTrue((self.wheel / "module_stub.py").is_file())
+        self.assertFalse(self.cache.exists())
+
+    def test_jit_dir_override(self):
+        override = self.cache.parent / "override"
+        os.environ["AITER_JIT_DIR"] = str(override)
+        for builds in (["module_stub"], []):
+            self.start_process()
+            self.assertEqual(self.call()[0], "built")
+            self.assertEqual(self.builds, builds)
+        self.assertTrue((override / "module_stub.py").is_file())
+        self.assertFalse(self.cache.exists())
 
 
 if __name__ == "__main__":
