@@ -232,6 +232,7 @@ PS16_CASES = [
     ("B16 2K return_lse", [2048] * 16, {"return_lse": True}, False),
     ("B16 2K 32 heads", [2048] * 16, {"nhead": 32}, False),
     ("B16 2K two KV rows per page", [2048] * 16, {"rows": 2}, False),
+    ("B16 2K num_kv_splits_indptr given", [2048] * 16, {"splits": 32}, False),
 ]
 
 
@@ -280,10 +281,13 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
     )
     stage1 = aiter.mla_decode_stage1_asm_fwd
     calls = []
+    # The default path has no defined output for metadata plus num_kv_splits_indptr:
+    # only check which kernel is called.
+    route_only = "splits" in kw
 
     def spy(*a, **k):
         calls.append(1)
-        return stage1(*a, **k)
+        return None if route_only else stage1(*a, **k)
 
     def run(flag, kv_):
         os.environ["AITER_MLA_DECODE_PS16"] = flag
@@ -308,6 +312,8 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
             reduce_final_map=work[4],
             reduce_partial_map=work[5],
             return_lse=kw.get("return_lse", False),
+            num_kv_splits=kw.get("splits"),
+            num_kv_splits_indptr=qo * kw["splits"] if "splits" in kw else None,
         )
         torch.cuda.synchronize()
         lse = ret[1] if kw.get("return_lse") else torch.zeros(1)
@@ -331,7 +337,8 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
             os.environ["AITER_MLA_DECODE_PS16"] = saved
     nd_o, nd_l = int((ref_o != new_o).sum()), int((ref_l != new_l).sum())
     nd_bad = int((ref_o[0] != bad_o[0]).sum())
-    ok = nd_o == 0 and nd_l == 0 and nd_bad > 0 and used == expect_used
+    same = route_only or (nd_o == 0 and nd_l == 0 and nd_bad > 0)
+    ok = same and used == expect_used
     print(
         f"[ps16 {name}] prebuilt kernel {'used' if used else 'not used'}: output diff {nd_o}, "
         f"lse diff {nd_l}, changed-KV-row diff {nd_bad}: {'pass' if ok else 'FAIL'}"
@@ -1766,10 +1773,13 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
-    if get_gfx_runtime() == "gfx942" and args == parser.parse_args([]):
-        ps16 = [check_ps16_prebuilt_decode(*c) for c in PS16_CASES]
-        assert all(ps16), "gfx942 prebuilt MLA decode stage 1 failed"
-        aiter.logger.info("gfx942 prebuilt MLA decode stage 1: passed")
+    if args == parser.parse_args([]):
+        if get_gfx_runtime() == "gfx942":
+            ps16 = [check_ps16_prebuilt_decode(*c) for c in PS16_CASES]
+            assert all(ps16), "gfx942 prebuilt MLA decode stage 1 failed"
+            aiter.logger.info("gfx942 prebuilt MLA decode stage 1: passed")
+        else:
+            aiter.logger.info("gfx942 prebuilt MLA decode stage 1: skipped, not gfx942")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":
         check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
