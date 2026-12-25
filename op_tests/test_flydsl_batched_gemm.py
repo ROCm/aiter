@@ -869,8 +869,24 @@ def atom_quantize_fp8(y_bf16: torch.Tensor):
     return q.view(rows, c).contiguous(), code.to(torch.uint8).contiguous()
 
 
+def _check_bytes(expected, actual, msg):
+    expected = expected.view(torch.uint8)
+    actual = actual.view(torch.uint8)
+    assert expected.shape == actual.shape, f"{msg}: {expected.shape} != {actual.shape}"
+    err = checkAllclose(
+        expected.to(dtypes.fp32),
+        actual.to(dtypes.fp32),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0,
+        msg=msg,
+    )
+    assert err == 0, f"{msg} mismatch ratio {err}"
+    return err
+
+
 def _assert_graph_replay(
-    run, x, xs, x2, xs2, out, ys, label, *, nopf_run=None, check_eager=None
+    run, x, xs, x2, xs2, out, ys, label, *, nopf_run=None, eager_ref=None
 ):
     """Capture ``run(out, ys)`` in a HIP Graph; check sentinel overwrite,
     changed-input replay, distinct-sentinel eager parity, and ``_l2pf`` parity."""
@@ -882,9 +898,6 @@ def _assert_graph_replay(
             s.view(torch.uint8).fill_(byte)
         else:
             o.fill_(float("nan"))
-
-    def _eq(a, b, msg=label):
-        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), msg
 
     run(out, ys)
     torch.cuda.synchronize()
@@ -913,23 +926,23 @@ def _assert_graph_replay(
     torch.cuda.synchronize()
     assert not torch.equal(out, first_out), label
 
-    if check_eager is not None:
-        check_eager(out, ys, _eq)
+    if eager_ref is not None:
+        ref_out, ref_ys = eager_ref()
     else:
         ref_out, ref_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
         _fill(ref_out, ref_ys, 0xA5)
         run(ref_out, ref_ys)
         torch.cuda.synchronize()
-        _eq(out, ref_out)
-        if fq:
-            _eq(ys, ref_ys)
+    _check_bytes(ref_out, out, f"{label} graph vs eager")
+    if fq:
+        _check_bytes(ref_ys, ys, f"{label} graph scale vs eager")
     if nopf_run is not None:
         no_out, no_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
         nopf_run(no_out, no_ys)
         torch.cuda.synchronize()
-        _eq(out, no_out, f"{label} vs non-_l2pf")
+        _check_bytes(no_out, out, f"{label} vs non-_l2pf")
         if fq:
-            _eq(ys, no_ys, f"{label} scale vs non-_l2pf")
+            _check_bytes(no_ys, ys, f"{label} scale vs non-_l2pf")
 
 
 def test_single_batch_k2048_fused_quant_and_l2pf_parity():
@@ -977,11 +990,11 @@ def test_single_batch_k2048_fused_quant_and_l2pf_parity():
     )
     check_batches(ref_bf16.unsqueeze(1), ref_fp32, base, tile_m=_kernel_tile_m(base))
     ref_q, ref_s = atom_quantize_fp8(ref_bf16)
-    assert torch.equal(_run(pf).view(torch.uint16), ref_bf16.view(torch.uint16)), pf
+    _check_bytes(ref_bf16, _run(pf), f"{pf} vs non-_l2pf")
     for kn in (base, pf):
         oq, os_ = _run(kn, fused=True)
-        assert torch.equal(oq.view(torch.uint8), ref_q.view(torch.uint8)), kn
-        assert torch.equal(os_.view(torch.uint8), ref_s), kn
+        _check_bytes(ref_q, oq, f"{kn} fp8")
+        _check_bytes(ref_s, os_, f"{kn} scale")
 
     for seed, kn in ((3319, base), (3320, pf)):
         g_q, g_s = _run(kn, fused=True)
@@ -996,10 +1009,7 @@ def test_single_batch_k2048_fused_quant_and_l2pf_parity():
             g_q,
             g_s,
             kn,
-            check_eager=lambda o, s, eq, k_=kn: (
-                eq(o, (p := atom_quantize_fp8(_run(k_)))[0]),
-                eq(s, p[1]),
-            ),
+            eager_ref=lambda k_=kn: atom_quantize_fp8(_run(k_)),
             nopf_run=(lambda o, s: _run(base, o, s, fused=True)) if kn == pf else None,
         )
 
@@ -1231,15 +1241,9 @@ def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="3
         ("fp8", qref, y8.view(m, b * n)),
         ("scale", sref, yscale),
     ):
-        err = checkAllclose(
-            expected.view(torch.uint8).to(dtypes.fp32),
-            actual.view(torch.uint8).to(dtypes.fp32),
-            rtol=0,
-            atol=0,
-            msg=f"fused tuned M={m} {label} bytes",
+        errors[label] = _check_bytes(
+            expected, actual, f"fused tuned M={m} {label} bytes"
         )
-        assert err == 0, f"{label} mismatch ratio {err}"
-        errors[label] = err
     nbytes = (
         m * b * k
         + b * n * k
