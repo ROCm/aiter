@@ -39,6 +39,7 @@ from functools import cache, lru_cache
 import torch
 import torch.nn.functional as F
 
+from ...aot.flydsl.call_warm_up import replayed_entry
 from ...jit.utils import chip_info
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
@@ -1058,8 +1059,13 @@ def flydsl_flash_attn_paged_fwd(
 
 
 _INT32_MAX = (1 << 31) - 1
+_FMHA_REPLAY = {
+    "archs": ("gfx942", "gfx950"),
+    "variants": "aiter.aot.flydsl.fmha:variants",
+}
 
 
+@replayed_entry("fmha_prefill", **_FMHA_REPLAY)
 def flydsl_mha_batch_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1440,7 +1446,7 @@ def flydsl_mha_batch_prefill(
             shape = (total_q, num_heads, num_splits)
             partial = q.new_empty((*shape, head_dim), dtype=torch.float32)
             stats = q.new_empty((*shape, 2), dtype=torch.float32)
-    exe = build_batch_prefill(
+    exe = build_batch_prefill.lazy(
         num_heads,
         num_kv_heads,
         head_dim,
@@ -1528,7 +1534,7 @@ def flydsl_mha_batch_prefill(
         max_seqlen_k,
         batch,
         current_stream_arg(device),
-        specialization_key=device.index,
+        specialization_key=device,
     )
     if dest is not out:
         out.copy_(dest)
@@ -1879,6 +1885,7 @@ def _varlen_kv_splits(batch, heads, max_q, max_k, block_m, block_n, cus):
     return 1 << (limit.bit_length() - 1)
 
 
+@replayed_entry("fmha_varlen", **_FMHA_REPLAY)
 def flydsl_mha_varlen_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2210,7 +2217,7 @@ def flydsl_mha_varlen_fwd(
                 block_n,
                 _varlen_cus(device),
             )
-        exe = build_varlen_fwd(
+        exe = build_varlen_fwd.lazy(
             num_heads,
             num_kv_heads,
             d,
@@ -2310,7 +2317,7 @@ def flydsl_mha_varlen_fwd(
             (max_seqlen_q + block_m - 1) // block_m,
             batch,
             current_stream_arg(device),
-            specialization_key=device.index,
+            specialization_key=device,
         )
     if out is None:
         out = o if dv == d_v else o[..., :dv].contiguous()
@@ -2522,6 +2529,7 @@ def _dense_cast_fp8_qkv(q, k, v):
     return tuple(x.view_as(t) for x, t in zip(workspace.split(sizes), tensors))
 
 
+@replayed_entry("fmha_dense", **_FMHA_REPLAY)
 def flydsl_mha_fwd(
     q,
     k,
@@ -2725,7 +2733,7 @@ def flydsl_mha_fwd(
 
             with torch.cuda.device(q.device):
                 _run_compiled(
-                    build_long_fwd(h, hk, width, value_width, scale, q.device.index),
+                    build_long_fwd.lazy(h, hk, width, value_width, scale, q.device),
                     ptr_arg(q),
                     ptr_arg(k),
                     ptr_arg(v),
@@ -2788,7 +2796,7 @@ def flydsl_mha_fwd(
         # stride arguments unless the actual view needs wider strides.
         flat = max(b, tiles) >= 65536
         wide = any(max(t.stride()) > _INT32_MAX for t in (q, k, v))
-        exe = build_dense_fwd(
+        exe = build_dense_fwd.lazy(
             h,
             hk,
             width,
@@ -2815,7 +2823,7 @@ def flydsl_mha_fwd(
             sk % bn == 0,
             float(dropout_p),
             return_attn_probs,
-            q.device.index,
+            q.device,
             per_head_scales,
             fp32_output,
             signed_scores,
