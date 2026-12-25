@@ -4353,7 +4353,8 @@ def _pt_fp8_flydsl_is_default(
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
         return False
-    if not (
+    # The caller checks tile support in _pt_fp8_require_tiles.
+    return (
         q_type == QuantType.per_Token
         and q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
@@ -4366,12 +4367,8 @@ def _pt_fp8_flydsl_is_default(
             ActivationType.GeluTanh,
         )
         and use_g1u1
-        and is_shuffled
-    ):
-        return False
-    # A shape or a caller ``block_size_M`` the pair has no tile for raises in
-    # `_pt_fp8_require_tiles`; it is not handed to CK.
-    return True
+        and bool(is_shuffled)
+    )
 
 
 def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):

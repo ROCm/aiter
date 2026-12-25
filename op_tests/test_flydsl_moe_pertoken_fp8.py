@@ -110,7 +110,7 @@ def test_per_token_stage1_matches_reference(
     topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
     topk_ids = topk_ids.to(dtypes.i32)
     topk_weights = topk_weights.to(dtypes.fp32)
-    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids, topk_weights, experts, model_dim, dtypes.bf16, tile_m
     )
     out = torch.zeros(token, topk, inter_dim, dtype=dtypes.bf16, device=dev)
