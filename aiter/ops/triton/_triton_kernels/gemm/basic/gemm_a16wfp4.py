@@ -133,33 +133,33 @@ def _gemm_a16wfp4_kernel(
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        # K counts packed pairs. A single split spans the exact unpacked length.
-        logical_k = SPLITK_BLOCK_SIZE if NUM_KSPLIT == 1 else 2 * K
-        # Avoid hoisting work from the partial-tile path into the loop preheader.
         for k in tl.range(
             pid_k * num_k_iter, (pid_k + 1) * num_k_iter, disable_licm=not EVEN_K
         ):
-            remaining_k = logical_k - k * BLOCK_SIZE_K
-            if EVEN_K or remaining_k >= BLOCK_SIZE_K:
+            if EVEN_K:
                 b_scales = tl.load(b_scale_ptrs)
-                a_bf16 = tl.load(a_ptrs)
-                b = tl.load(b_ptrs, cache_modifier=cache_modifier)
             else:
-                # Each E8M0 scale covers 32 unpacked values. 127 encodes 1.0.
                 offs_scale = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
                 b_scales = tl.load(
                     b_scale_ptrs,
-                    mask=offs_scale[None, :] * SCALE_GROUP_SIZE < remaining_k,
+                    mask=offs_scale[None, :] * SCALE_GROUP_SIZE
+                    < 2 * K - k * BLOCK_SIZE_K,
                     other=127,
                 )
+            # Load the next block of A and B, generate a mask by checking the K dimension.
+            # If it is out of bounds, set it to 0.
+            if EVEN_K:
+                a_bf16 = tl.load(a_ptrs)
+                b = tl.load(b_ptrs, cache_modifier=cache_modifier)
+            else:
                 a_bf16 = tl.load(
                     a_ptrs,
-                    mask=offs_k_bf16[None, :] < remaining_k,
+                    mask=offs_k_bf16[None, :] < 2 * K - k * BLOCK_SIZE_K,
                     other=0,
                 )
                 b = tl.load(
                     b_ptrs,
-                    mask=offs_k[:, None] < remaining_k // 2,
+                    mask=offs_k[:, None] < K - k * (BLOCK_SIZE_K // 2),
                     other=0,
                     cache_modifier=cache_modifier,
                 )
