@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Persistent gfx1250 expert computation for replicated TP4 decode inputs."""
+"""Single-grid gfx1250 TP decode, including routing, exchange and normalization."""

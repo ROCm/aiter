@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU checks for the gfx1250 TP4 ticket stream and mirrored weight reads."""
+"""CPU checks for the gfx1250 single-launch TP4 schedule and inbox layout."""
 
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -182,3 +183,107 @@ def test_t8_chunk_fifo():
         if k + tile.depth < steps:
             ring[k % tile.depth] = k + tile.depth
             fifo.append(("B", k + tile.depth))
+
+
+@pytest.mark.parametrize("tokens", schedule.TOKENS)
+def test_router_partials_and_gate_ownership(tokens):
+    plan = schedule.plan(tokens)
+    splits = 8 if tokens <= 128 else 4
+    assert plan.router_splits == splits and tokens % 4 == 0
+    count = schedule.router_ctas(tokens, splits)
+    tiles = (tokens + 15) // 16
+    assert tiles * splits * 16 * 128 <= schedule.ROUTER_PARTIALS
+    assert count + tokens + plan.shared_pool <= schedule.CTAS
+    assert 6144 % (splits * 32 * 8) == 0
+    remaining = set(product(range(tiles), range(splits), range(2)))
+    gated = []
+    for bid in range(count):
+        mt, part, group = schedule.router_tile(bid, splits)
+        remaining.remove((mt, part, group))
+        row = bid % (splits * 2) * 4
+        if row < 16 and mt * 16 + row < tokens:
+            gated.extend(mt * 16 + row + w for w in range(4))
+    assert not remaining and gated == list(range(tokens))
+    assert schedule.PROJECTED + tiles <= schedule.GATED
+
+
+@pytest.mark.parametrize("tokens", schedule.TOKENS)
+def test_complete_stripes_and_tail_rotation(tokens):
+    plan = schedule.plan(tokens)
+    width = plan.stripe
+    assert width in (768, 1024) and plan.stripes * width == 6144
+    assert plan.stripes <= schedule.MAX_STRIPES
+    # A sender never reads half a tile, even for N768 and for shared N128.
+    for tile in (plan.down, plan.shared_down):
+        assert width % tile.n == 0
+        for stripe in range(plan.stripes):
+            parts = [i for i in range(tile.columns) if i * tile.n // width == stripe]
+            assert len(parts) == width // tile.n
+            assert parts[0] * tile.n == stripe * width
+            assert (parts[-1] + 1) * tile.n == (stripe + 1) * width
+
+    senders = tokens * plan.stripes // 4
+    assert senders <= schedule.CTAS
+    expected = set(product(range(tokens), range(plan.stripes)))
+    for cta in range(senders):
+        four = [schedule.sender(cta, wave, tokens) for wave in range(4)]
+        assert len({(row // 4, stripe) for row, stripe in four}) == 1
+        for pair in four:
+            expected.remove(pair)
+    assert not expected
+
+    for stop in (0, 1, 511, 512, 513, 1023, 1536, 1656, 3199):
+        owners = [schedule.row_owner(i, stop, tokens, plan.stripes) for i in range(512)]
+        assert sorted(owners) == list(range(512))
+        assert owners[(stop + senders) % 512] == 0
+
+
+@pytest.mark.parametrize("tp", (1, 4))
+def test_inbox_and_control_banks(tp):
+    # Increase the live size after a short launch: an early peer writing
+    # the next bank cannot overlap a slow reader of an old, larger row.
+    rows, tags = [], []
+    for parity, rank, token in product(range(2), range(tp), range(256)):
+        rows.append(schedule.inbox_row(tp, parity, rank, token))
+        for stripe in range(8):
+            index = schedule.inbox_tag(tp, parity, token, rank, stripe)
+            assert index % 2 == 0
+            assert index == schedule.inbox_tag(tp, parity, token & ~3, rank, stripe)
+            if token % 4 == 0:
+                tags.append(index)
+    first_tag = 2 * tp * 256 * 3072
+    assert sorted(rows) == list(range(0, first_tag, 3072))
+    assert sorted(tags) == list(range(first_tag, schedule.inbox_words(tp), 2))
+    assert schedule.inbox_words(tp) == first_tag + 2 * tp * 64 * 8 * 2
+
+    assert schedule.ERROR >= schedule.EPOCH + 2
+    assert schedule.BANK_WORDS <= schedule.CTAS * schedule.THREADS
+    assert schedule.ROW_READY + 256 <= schedule.DOWN
+    indices = [
+        schedule.down_counter(mt, stripe)
+        for mt, stripe in product(range(schedule.TILES), range(8))
+    ]
+    assert indices == list(range(schedule.DOWN, schedule.DONE))
+
+
+def test_routed_placement_one_copy_per_slot():
+    # Test the new four-lane reservation per token, including the sign bit
+    # of each bitmap word, duplicate experts and completely dropped rows.
+    for tokens in (8, 16, 24, 32):
+        words = schedule.plan(tokens).slot_words
+        routes = [(-1 if i % 13 == 0 else (i // 3) % 5) for i in range(tokens * 4)]
+        hist = [[0] * 5 for _ in range(words)]
+        for i, expert in enumerate(routes):
+            if expert >= 0:
+                hist[i // 32][expert] |= 1 << (i & 31)
+        for token, lane in product(range(tokens), range(4)):
+            idx = 4 * token + lane
+            e = routes[idx]
+            if e >= 0:
+                ordinal = sum(
+                    (
+                        hist[w][e] & schedule.before_lane(w, idx // 32, 1 << (idx & 31))
+                    ).bit_count()
+                    for w in range(words)
+                )
+                assert ordinal == routes[:idx].count(e)

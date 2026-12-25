@@ -1,19 +1,34 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""One persistent grid for placement, routed A4W4 and shared A8W8 GEMMs."""
+"""One persistent grid from the router to the all-reduced layer output."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import Constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from ..gemm_common_gfx1250 import INST_PREFETCH, prefetch_kernel_code
 from ..kernels_common import ceildiv
 from ..mxfp4_preshuffle_gfx1250_tdm import build_gemm_a8w4_tdm_task
 from ..tensor_shim import set_kernarg_preload
+from . import combine, router
 from . import schedule as s
-from .device import AGENT, counter, publish, quant_block, reset, uniform, wait_ready
+from .device import (
+    AGENT,
+    MONO,
+    place,
+    publish,
+    quant_block,
+    read_block,
+    reset,
+    uniform,
+    wait_ready,
+    wide,
+)
+
+POINTERS = 35
 
 
 def make_task(tile, arena):
@@ -95,15 +110,76 @@ def make_task(tile, arena):
     return run
 
 
-def build(plan):
+@flyc.jit
+def _place_routed(
+    saved,
+    ids,
+    token,
+    tid,
+    hist,
+    starts,
+    bank,
+    rows,
+    a1,
+    a1s,
+    slot_words: Constexpr[int],
+):
+    """Quantize once per token and fan the result out to the four selected rows."""
+    dests = starts + s.EXPERTS + 1
+    owner = fx.Int32(-1)
+    if tid < s.TOPK:
+        slot = token * s.TOPK + tid
+        expert = fx.Int32(fx.generic_load(ids + slot))
+        dest = fx.Int32(-1)
+        if (expert >= 0) & (expert < s.EXPERTS):
+            owner = expert
+            dest = fx.Int32(fx.ptr_load(starts + expert))
+            if const_expr(slot_words):
+                bit = fx.Int32(1) << (slot % s.WAVE)
+                for word in range_constexpr(slot_words):
+                    bits = fx.Int32(fx.ptr_load(hist + word * s.EXPERTS + expert))
+                    mask = s.before_lane(word, slot // s.WAVE, bit)
+                    dest = dest + fx.Int32(fx.math.ctpop(bits & mask))
+            else:
+                dest = dest + fx.Int32(
+                    fx.atomic_add(bank + s.FILL + expert, fx.Int32(1), syncscope=AGENT)
+                )
+        fx.ptr_store(dest, dests + tid)
+        fx.generic_store(rows + slot, dest)
+    gpu.barrier()
+
+    # Three waves own two full 32-value blocks per lane. No global copy
+    # of an intermediate token-major quantization is necessary.
+    blocks = s.HIDDEN // 64
+    if tid < blocks:
+        positions = [uniform(fx.ptr_load(dests + k)) for k in range_constexpr(s.TOPK)]
+        for i in range_constexpr(2):
+            data = [Vec(saved[i * 4 + j].load()) for j in range_constexpr(4)]
+            packed, exponent = quant_block(data, False)
+            for k in range_constexpr(s.TOPK):
+                if positions[k] >= 0:
+                    place(a1, a1s, positions[k], tid + i * blocks, packed, exponent)
+    gpu.barrier()
+    if owner >= 0:
+        publish(bank + s.PLACED + owner)
+    if tid == 0:
+        publish(bank + s.ROW_READY + token)
+
+
+def build(plan, tp, full):
     """Four wave32s per CTA, two CTAs per CU. All producers must be resident."""
+    if tp not in (1, 4):
+        raise ValueError("TP4 or a single shard required")
     if (plan.lds_bytes + 1023) // 1024 * 2 > 320:
         raise ValueError("not enough LDS for two TP workers per CU")
     up, down = plan.up, plan.down
     sup, sdown = plan.shared_up, plan.shared_down
-    stripes = 1 if down.n == 768 else 1024 // down.n
+    down_cols = plan.stripe // down.n
+    dense_cols = plan.stripe // sdown.n
+    if plan.stripe % down.n or plan.stripe % sdown.n or plan.stripes > s.MAX_STRIPES:
+        raise ValueError("FC2 columns must partition the sender stripes")
     name = (
-        f"mega_moe_tp4_gfx1250_n{up.n}x{down.n}_s{sup.n}x{sdown.n}"
+        f"mega_moe_tp{tp}_gfx1250_{'layer' if full else 'ar'}_n{up.n}x{down.n}_s{sup.n}x{sdown.n}"
         f"_h{plan.hist_unroll}_w{plan.slot_words}_p{plan.shared_pool}"
         f"_iod{int(up.mirror)}{int(down.mirror)}"
     )
@@ -132,6 +208,20 @@ def build(plan):
         rows: fx.Pointer,
         shared: fx.Pointer,
         ctrl: fx.Pointer,
+        weights: fx.Pointer,
+        gate: fx.Pointer,
+        bias: fx.Pointer,
+        partials: fx.Pointer,
+        residual: fx.Pointer,
+        norm: fx.Pointer,
+        output: fx.Pointer,
+        q: fx.Pointer,
+        scales: fx.Pointer,
+        inbox: fx.Pointer,
+        peer1: fx.Pointer,
+        peer2: fx.Pointer,
+        peer3: fx.Pointer,
+        rank: fx.Int32,
         tokens: fx.Int32,
         stream: fx.Stream,
     ):
@@ -165,6 +255,20 @@ def build(plan):
             rows: fx.Pointer,
             shared: fx.Pointer,
             ctrl: fx.Pointer,
+            weights: fx.Pointer,
+            gate: fx.Pointer,
+            bias: fx.Pointer,
+            partials: fx.Pointer,
+            residual: fx.Pointer,
+            norm: fx.Pointer,
+            output: fx.Pointer,
+            q: fx.Pointer,
+            scales: fx.Pointer,
+            inbox: fx.Pointer,
+            peer1: fx.Pointer,
+            peer2: fx.Pointer,
+            peer3: fx.Pointer,
+            rank: fx.Int32,
             tokens: fx.Int32,
         ):
             if const_expr(INST_PREFETCH):
@@ -173,17 +277,24 @@ def build(plan):
             bid = fx.Int32(fx.block_idx.x)
             lane = tid % s.WAVE
             wave = uniform(tid // s.WAVE)
-            worker = bid * s.WAVES + wave
             arena[0] = (
                 fx.SharedAllocator().allocate(plan.lds_bytes, alignment=1024)._ptr
             )
             hist = fx.recast_iter(fx.Int32, arena[0])
             tile_map = hist + s.MAP // 4
-            slots = hist + s.SLOTS // 4
 
             # All launches on this workspace are stream ordered. Clear only
             # the inactive bank; the final arriving CTA advances the epoch.
-            parity = counter(ctrl + s.EPOCH) & 1
+            serial = wide(ctrl + s.EPOCH)
+            epoch = (
+                fx.Int64(
+                    fx.generic_load(
+                        serial, memory_order=MONO, syncscope=AGENT, volatile=True
+                    )
+                )
+                + 1
+            )
+            parity = fx.Int32(epoch) & 1
             bank = ctrl + s.BANK + parity * s.BANK_WORDS
             other = ctrl + s.BANK + (1 - parity) * s.BANK_WORDS
             idx = bid * s.THREADS + tid
@@ -192,6 +303,124 @@ def build(plan):
             error = ctrl + s.ERROR
             placed = bank + s.PLACED
             arrived = bank + s.ARRIVED
+
+            def signal(mt):
+                return bank + s.READY + mt * 8 if plan.ready else arrived + mt
+
+            def publish_fc1(mt, writers):
+                # The tile body has already drained its TDM and scale stores.
+                if tid == 0:
+                    old = publish(arrived + mt)
+                    if const_expr(plan.ready):  # noqa: SIM102 - trace-time gate
+                        if old == writers - 1:
+                            fx.memory_fence(
+                                ordering=fx.AtomicOrdering.Acquire, syncscope=AGENT
+                            )
+                            fx.generic_store(
+                                signal(mt),
+                                fx.Int32(writers),
+                                memory_order=fx.AtomicOrdering.Release,
+                                syncscope=AGENT,
+                            )
+
+            # The router, FP8 placement and shared worker pool are disjoint
+            # even at T256. Only the routed branch needs the top-4 results.
+            front = s.router_ctas(tokens, plan.router_splits) if full else fx.Int32(0)
+            if const_expr(full):  # noqa: SIM102 - trace-time gate
+                if bid < front:
+                    router.route(
+                        x,
+                        gate,
+                        bias,
+                        partials,
+                        weights,
+                        ids,
+                        bank,
+                        error,
+                        tokens,
+                        bid,
+                        tid,
+                        wave,
+                        lane,
+                        plan.router_splits,
+                    )
+
+            producer = (bid + s.CTAS - front) % s.CTAS
+            wid = (producer + s.CTAS - tokens) % s.CTAS
+            dense_tiles = ceildiv(tokens, s.SHARED_M)
+            dense_up = dense_tiles * sup.columns
+            dense_total = dense_tiles * (sup.columns + sdown.columns)
+            pool = fx.min(dense_total, fx.Int32(plan.shared_pool))
+            if wid < pool:
+                for ticket in range(wid, dense_up, plan.shared_pool):
+                    mt = ticket % dense_tiles
+                    live = fx.min(tokens - mt * s.SHARED_M, fx.Int32(s.SHARED_M))
+                    shared_fc1(
+                        sa2,
+                        sa1,
+                        sw1,
+                        sa1s,
+                        sw1s,
+                        sa2s,
+                        mt,
+                        ticket // dense_tiles,
+                        fx.Int32(0),
+                        live,
+                        placed + s.EXPERTS,
+                        tokens,
+                        error,
+                    )
+                    publish_fc1(s.ROUTED_TILES + mt, sup.columns)
+                first = (
+                    wid + plan.shared_pool - dense_up % plan.shared_pool
+                ) % plan.shared_pool
+                for ticket in range(
+                    first, dense_tiles * sdown.columns, plan.shared_pool
+                ):
+                    mt = ticket % dense_tiles
+                    nt = ticket // dense_tiles
+                    live = fx.min(tokens - mt * s.SHARED_M, fx.Int32(s.SHARED_M))
+                    shared_fc2(
+                        shared,
+                        sa2,
+                        sw2,
+                        sa2s,
+                        sw2s,
+                        sa2s,
+                        mt,
+                        nt,
+                        fx.Int32(0),
+                        live,
+                        signal(s.ROUTED_TILES + mt),
+                        fx.Int32(sup.columns),
+                        error,
+                    )
+                    if tid == 0:
+                        publish(
+                            bank + s.down_counter(s.ROUTED_TILES + mt, nt // dense_cols)
+                        )
+
+            # Producers have wid >= CTAS - tokens, so they skip the entire
+            # shared pool above. Start their live ranges here, outside both
+            # shared GEMMs. Keep each BF16 row for its later FP4 fan-out.
+            saved = [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(8)]
+            if producer < tokens:
+                if tid < s.HIDDEN // 64:
+                    for i in range_constexpr(2):
+                        block = tid + i * (s.HIDDEN // 64)
+                        data = read_block(x, producer, block)
+                        for j in range_constexpr(4):
+                            saved[i * 4 + j].store(Vec(data[j]))
+                        packed, exponent = quant_block(data, True)
+                        place(sa1, sa1s, producer, block, packed, exponent)
+                gpu.barrier()
+                if tid == 0:
+                    publish(placed + s.EXPERTS)
+
+            if const_expr(full):
+                if tid == 0:
+                    wait_ready(bank + s.GATED, tokens // s.WAVES, error, 2)
+                gpu.barrier()
 
             # Each CTA builds the same compact map. The shared expert is
             # implicit and never competes for a routed histogram slot.
@@ -248,150 +477,22 @@ def build(plan):
             gpu.barrier()
             tiles = uniform(fx.ptr_load(starts + s.EXPERTS))
 
-            if const_expr(plan.slot_words):
-                pos = fx.Int32(-1)
-                if valid:
-                    pos = fx.Int32(fx.ptr_load(starts + expert))
-                    for word in range_constexpr(plan.slot_words):
-                        bits = fx.Int32(fx.ptr_load(hist + word * s.EXPERTS + expert))
-                        earlier = s.before_lane(word, wave, bit)
-                        pos = pos + fx.Int32(fx.math.ctpop(bits & earlier))
-                if tid < routes:
-                    fx.ptr_store(pos, slots + tid)
-                    if bid == 0:
-                        fx.ptr_store(pos, rows + tid)
-                gpu.barrier()
-
-            # One wave per route; the fifth wave for a token produces FP8.
-            # Prefetch the input before reserving an ordinal for longer steps.
-            token = worker // (s.TOPK + 1)
-            route = worker % (s.TOPK + 1)
-            slot = token * s.TOPK + route
-            shared_row = route == s.TOPK
-            owner = fx.Int32(-1)
-            if token < tokens:
-                base = x + token * (s.HIDDEN // 2) + lane * 16
-                data = [
-                    [
-                        fx.generic_load(base + j * s.WAVE * 16 + k * 4, count=4)
-                        for k in range_constexpr(4)
-                    ]
-                    for j in range_constexpr(s.HIDDEN // (32 * s.WAVE))
-                ]
-                dest = fx.Int32(-1)
-                if lane == 0:
-                    if shared_row:
-                        owner = fx.Int32(s.EXPERTS)
-                        dest = token
-                    else:
-                        eid = fx.Int32(fx.ptr_load(ids + slot))
-                        if (eid >= 0) & (eid < s.EXPERTS):
-                            owner = eid
-                            if const_expr(plan.slot_words):
-                                dest = fx.Int32(fx.ptr_load(slots + slot))
-                            else:
-                                ordinal = fx.atomic_add(
-                                    bank + s.FILL + eid, fx.Int32(1), syncscope=AGENT
-                                )
-                                dest = fx.Int32(fx.ptr_load(starts + eid)) + fx.Int32(
-                                    ordinal
-                                )
-                        if const_expr(not plan.slot_words):
-                            fx.ptr_store(dest, rows + slot)
-                row = uniform(dest)
-
-                def place(payload, scales, fp8):
-                    width = 8 if fp8 else 4
-                    sc = fx.recast_iter(fx.Int8, scales)
-                    for j in range_constexpr(s.HIDDEN // (32 * s.WAVE)):
-                        words, exponent = quant_block(data[j], fp8)
-                        off = row * (s.HIDDEN // 32) + j * s.WAVE + lane
-                        for part in range_constexpr(width // 4):
-                            v = Vec.from_elements(
-                                words[part * 4 : part * 4 + 4], fx.Int32
-                            )
-                            fx.generic_store(payload + off * width + part * 4, v)
-                        fx.generic_store(sc + off, exponent)
-
-                if shared_row:
-                    place(sa1, sa1s, True)
-                elif row >= 0:
-                    place(a1, a1s, False)
-
-            # All waves must have finished reading the prefix before GEMM
-            # overwrites it. Only the owner lane publishes the complete row.
+            if producer < tokens:
+                _place_routed(
+                    saved,
+                    ids,
+                    producer,
+                    tid,
+                    hist,
+                    starts,
+                    bank,
+                    rows,
+                    a1,
+                    a1s,
+                    plan.slot_words,
+                )
+            # Every wave must have read the tile count before the arena is reused.
             gpu.barrier()
-            if owner >= 0:
-                publish(placed + owner)
-
-            def signal(mt):
-                return bank + s.READY + mt * 8 if plan.ready else arrived + mt
-
-            def publish_fc1(mt, writers):
-                # The tile body has already drained its TDM and scale stores.
-                if tid == 0:
-                    old = publish(arrived + mt)
-                    if const_expr(plan.ready):  # noqa: SIM102 - trace-time gate
-                        if old == writers - 1:
-                            fx.memory_fence(
-                                ordering=fx.AtomicOrdering.Acquire, syncscope=AGENT
-                            )
-                            fx.generic_store(
-                                signal(mt),
-                                fx.Int32(writers),
-                                memory_order=fx.AtomicOrdering.Release,
-                                syncscope=AGENT,
-                            )
-
-            producers = ceildiv(tokens * (s.TOPK + 1), s.WAVES)
-            wid = (bid + s.CTAS - producers) % s.CTAS
-            dense_tiles = ceildiv(tokens, s.SHARED_M)
-            dense_up = dense_tiles * sup.columns
-            dense_total = dense_tiles * (sup.columns + sdown.columns)
-            pool = fx.min(dense_total, fx.Int32(plan.shared_pool))
-            if wid < pool:
-                for ticket in range(wid, dense_up, plan.shared_pool):
-                    mt = ticket % dense_tiles
-                    live = fx.min(tokens - mt * s.SHARED_M, fx.Int32(s.SHARED_M))
-                    shared_fc1(
-                        sa2,
-                        sa1,
-                        sw1,
-                        sa1s,
-                        sw1s,
-                        sa2s,
-                        mt,
-                        ticket // dense_tiles,
-                        fx.Int32(0),
-                        live,
-                        placed + s.EXPERTS,
-                        tokens,
-                        error,
-                    )
-                    publish_fc1(s.ROUTED_TILES + mt, sup.columns)
-                first = (
-                    wid + plan.shared_pool - dense_up % plan.shared_pool
-                ) % plan.shared_pool
-                for ticket in range(
-                    first, dense_tiles * sdown.columns, plan.shared_pool
-                ):
-                    mt = ticket % dense_tiles
-                    live = fx.min(tokens - mt * s.SHARED_M, fx.Int32(s.SHARED_M))
-                    shared_fc2(
-                        shared,
-                        sa2,
-                        sw2,
-                        sa2s,
-                        sw2s,
-                        sa2s,
-                        mt,
-                        ticket // dense_tiles,
-                        fx.Int32(0),
-                        live,
-                        signal(s.ROUTED_TILES + mt),
-                        fx.Int32(sup.columns),
-                        error,
-                    )
 
             # Shared workers rejoin at the end of the first round. No CTA
             # waits on a producer that needs a future ticket to start.
@@ -406,7 +507,7 @@ def build(plan):
             first = (wid < s.CTAS - gap).select(wid, wid + s.CTAS)
             for seq in range(first, total + gap, s.CTAS):
                 idx = (seq < s.CTAS).select(seq, seq - gap)
-                job = s.routed_ticket(idx, tiles, up.columns, stripes)
+                job = s.routed_ticket(idx, tiles, up.columns, down_cols)
                 if job < nup:
                     mt, nt = s.tile_mn(job, tiles, up.columns)
                     info = uniform(fx.ptr_load(tile_map + mt))
@@ -433,9 +534,9 @@ def build(plan):
                     if const_expr(down.n == 768):
                         mt, nt = s.tile_mn(index, tiles, down.columns)
                     else:
-                        stripe = fx.max(tiles * stripes, fx.Int32(1))
-                        mt, sub = s.tile_mn(index % stripe, tiles, stripes)
-                        nt = index // stripe * stripes + sub
+                        stripe = fx.max(tiles * down_cols, fx.Int32(1))
+                        mt, sub = s.tile_mn(index % stripe, tiles, down_cols)
+                        nt = index // stripe * down_cols + sub
                     info = uniform(fx.ptr_load(tile_map + mt))
                     live = fx.min((info >> 19) - mt * s.M, fx.Int32(s.M))
                     fc2(
@@ -453,8 +554,59 @@ def build(plan):
                         fx.Int32(up.columns),
                         error,
                     )
+                    if tid == 0:
+                        publish(bank + s.down_counter(mt, nt // down_cols))
 
-            # No FC2 polling or grid wait: the consumer follows on this stream.
+            # Consume stripes independently while other CTAs are still in FC2.
+            # T is a multiple of four, hence no partial sender CTA can enter.
+            stop = total + gap
+            send_cta = (wid + s.CTAS - stop % s.CTAS) % s.CTAS
+            if send_cta < tokens * plan.stripes // s.WAVES:
+                token, slab = s.sender(send_cta, wave, tokens)
+                combine.send(
+                    token,
+                    slab,
+                    tid,
+                    lane,
+                    bank,
+                    error,
+                    rows,
+                    weights,
+                    routed,
+                    shared,
+                    (inbox, peer1, peer2, peer3),
+                    rank,
+                    parity,
+                    epoch,
+                    tp,
+                    plan.stripe,
+                    down_cols,
+                    dense_cols,
+                )
+            row = s.row_owner(wid, stop, tokens, plan.stripes)
+            if row < tokens:
+                combine.receive(
+                    row,
+                    tid,
+                    wave,
+                    lane,
+                    hist,
+                    inbox,
+                    parity,
+                    epoch,
+                    error,
+                    residual,
+                    norm,
+                    output,
+                    q,
+                    scales,
+                    tp,
+                    plan.stripes,
+                    full,
+                    plan.router_splits == 4,
+                )
+
+            # No CTA can observe the next epoch until every CTA has retired.
             gpu.barrier()
             if tid == 0:
                 group = bid // s.SYNC_GROUP
@@ -462,7 +614,12 @@ def build(plan):
                 if last == s.SYNC_GROUP - 1:
                     top = publish(bank + s.SYNC_TOP)
                     if top == s.CTAS // s.SYNC_GROUP - 1:
-                        publish(ctrl + s.EPOCH)
+                        fx.generic_store(
+                            serial,
+                            epoch,
+                            memory_order=fx.AtomicOrdering.Release,
+                            syncscope=AGENT,
+                        )
 
         kernel(
             x,
@@ -487,59 +644,23 @@ def build(plan):
             rows,
             shared,
             ctrl,
+            weights,
+            gate,
+            bias,
+            partials,
+            residual,
+            norm,
+            output,
+            q,
+            scales,
+            inbox,
+            peer1,
+            peer2,
+            peer3,
+            rank,
             tokens,
         ).launch(grid=(s.CTAS, 1, 1), block=(s.THREADS, 1, 1), stream=stream)
 
     launch.compile_hints["waves_per_eu"] = 2
     set_kernarg_preload(launch, count=32)
     return launch
-
-
-@flyc.jit
-def gather(
-    routed: fx.Pointer,
-    rows: fx.Pointer,
-    weights: fx.Pointer,
-    shared: fx.Pointer,
-    output: fx.Pointer,
-    tokens: fx.Int32,
-    stream: fx.Stream,
-):
-    """Form each rank's BF16 partial if the caller has no fused AR consumer."""
-    block = 256
-    blocks = s.HIDDEN // (block * 8)
-
-    @flyc.kernel(name="mega_moe_tp4_gfx1250_gather", known_block_size=[block, 1, 1])
-    def kernel(
-        routed: fx.Pointer,
-        rows: fx.Pointer,
-        weights: fx.Pointer,
-        shared: fx.Pointer,
-        output: fx.Pointer,
-    ):
-        bid = fx.Int32(fx.block_idx.x)
-        token = bid // blocks
-        col = (bid % blocks * block + fx.Int32(fx.thread_idx.x)) * 4
-        off = token * (s.HIDDEN // 2) + col
-        gate = fx.recast_iter(fx.Float32, weights)
-        acc = [fx.Float32(0) for _ in range_constexpr(8)]
-        for k in range_constexpr(s.TOPK):
-            idx = token * s.TOPK + k
-            row = fx.Int32(fx.ptr_load(rows + idx))
-            scale = fx.Float32(fx.ptr_load(gate + idx))
-            src = routed + fx.max(row, fx.Int32(0)) * (s.HIDDEN // 2) + col
-            v = Vec(fx.generic_load(src, count=4)).bitcast(fx.BFloat16).to(fx.Float32)
-            for i in range_constexpr(8):
-                acc[i] = acc[i] + (row >= 0).select(v[i] * scale, fx.Float32(0))
-        # The routed reduction rounds before scaling. Do not scale the dense row.
-        partial = Vec.from_elements(acc, fx.Float32).to(fx.BFloat16).to(fx.Float32)
-        scaled = Vec.from_elements(
-            [partial[i] * 2.0 for i in range_constexpr(8)], fx.Float32
-        )
-        dense = Vec(fx.generic_load(shared + off, count=4)).bitcast(fx.BFloat16)
-        y = scaled.to(fx.BFloat16).to(fx.Float32) + dense.to(fx.Float32)
-        fx.generic_store(output + off, y.to(fx.BFloat16).bitcast(fx.Int32))
-
-    kernel(routed, rows, weights, shared, output).launch(
-        grid=(tokens * blocks, 1, 1), block=(block, 1, 1), stream=stream
-    )

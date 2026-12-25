@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Wave-local placement quantization and same-device tile publication."""
+"""Inline MX placement and scoped publication for the persistent TP grid."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -16,9 +16,17 @@ from ..quant_utils import (
     emit_cvt_scalef32_pk8_fp8_f32,
     emit_mx_e8m0_scale,
 )
+from . import schedule as s
 
 AGENT = rocdl.SyncScope.Agent
+SYSTEM = rocdl.SyncScope.OneAs
 MONO = fx.AtomicOrdering.Monotonic
+
+
+def wide(ptr):
+    """The epoch and peer tags are naturally aligned pairs of dwords."""
+    ty = fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8)
+    return fx.inttoptr(ty, fx.Int64(fx.ptrtoint(ptr)))
 
 
 def uniform(value):
@@ -50,21 +58,27 @@ def clock():
 
 
 @flyc.jit
-def wait_ready(ptr, target, error):
-    start = clock()
-    count = fx.Int32(0)
+def wait_ready(ptr, target, error, bit=1):
     value = counter(ptr)
-    alive = fx.Boolean(True)
-    while (value < target) & alive:
-        # Back off the shared cache line; only sample the clock every 1024 polls.
-        rocdl.s_sleep(1)
-        value = counter(ptr)
-        count = count + fx.Int32(1)
-        if (count & fx.Int32(1023)) == 0:
-            alive = (clock() - start) < fx.Int64(2_000_000_000)
     if value < target:
-        fx.atomic_or(error, fx.Int32(1), syncscope=AGENT)
+        # Do not serialize already-ready consumers on the device clock.
+        start = clock()
+        count = fx.Int32(0)
+        alive = fx.Boolean(True)
+        while (value < target) & alive:
+            rocdl.s_sleep(1)
+            value = counter(ptr)
+            count = count + fx.Int32(1)
+            if (count & fx.Int32(1023)) == 0:
+                alive = (clock() - start) < fx.Int64(2_000_000_000)
+        if value < target:
+            fx.atomic_or(error, fx.Int32(bit), syncscope=AGENT)
     fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope=AGENT)
+
+
+def read_block(x, token, block):
+    base = x + token * (s.HIDDEN // 2) + block * 16
+    return [fx.generic_load(base + k * 4, count=4) for k in range_constexpr(4)]
 
 
 def quant_block(words, shared):
@@ -86,7 +100,7 @@ def quant_block(words, shared):
         level = reduced
     dtype = MxDtypeInt.FP8_E4M3 if shared else MxDtypeInt.FP4_E2M1
     maximum = fx.minnumf(level[0], fx.Float32(3.4028234663852886e38))
-    exponent = fx.Int32(emit_mx_e8m0_scale(maximum, dtype=dtype))
+    exponent = fx.max(fx.Int32(emit_mx_e8m0_scale(maximum, dtype=dtype)), fx.Int32(1))
     scale = (exponent << 23).bitcast(fx.Float32)
     packed = []
     for i in range_constexpr(4):
@@ -111,3 +125,11 @@ def quant_block(words, shared):
                 )
             )
     return packed, fx.Int8(exponent)
+
+
+def place(payload, scales, row, block, packed, exponent):
+    off = row * (s.HIDDEN // 32) + block
+    for part in range_constexpr(len(packed) // 4):
+        v = Vec.from_elements(packed[part * 4 : part * 4 + 4], fx.Int32)
+        fx.generic_store(payload + off * len(packed) + part * 4, v)
+    fx.generic_store(fx.recast_iter(fx.Int8, scales) + off, exponent)

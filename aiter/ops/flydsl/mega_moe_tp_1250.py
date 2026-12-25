@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Opt-in gfx1250 TP4 decode, with replicated tokens and an implicit shared expert.
+"""Single-launch gfx1250 TP4 decode with an implicit shared expert.
 
 This interface takes pre-shuffled weights, unlike the gfx950 MegaMoeTP API.
-Use one instance per layer and serialize its calls on one stream. Warm each
-token bucket before graph capture. Captured graphs borrow the workspace and
-weights; discard them before replacing the layer.
+Call prepare() collectively outside capture. Use one instance per layer,
+serialize its calls on one stream and consume its borrowed outputs before
+the next call. Discard captured graphs before closing the layer.
 """
 
 from functools import cache
@@ -18,6 +18,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.aot.flydsl.call_warm_up import HOST_CONTEXT, replayed_instance
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
+from flydsl.utils import env
 
 from .kernels.mega_moe_tp_1250 import kernel, weights
 from .kernels.mega_moe_tp_1250 import schedule as s
@@ -61,30 +62,34 @@ def _check_weights(group, device, shared):
 
 
 @cache
-def _launcher(device_index, plan):
+def _launcher(device_index, plan, tp, full):
     # A compiled function belongs to its launch device. The plan fixes every
     # layout and dtype; only the count and pointers vary between invocations.
-    return kernel.build(plan)
+    return kernel.build(plan, tp, full)
 
 
 def _ptr(t):
     return ptr_arg(t, fx.Int32)
 
 
-def _preload(layer):
-    """Compile the finite plan set without allocating replicas or running a collective."""
+def _compile(device, plan, tp, full, t):
     ptr = flyc.from_c_void_p(fx.Int32, 4096)
-    stream = fx.Stream(None)
+    _preload_compiled(
+        _launcher(device.index, plan, tp, full),
+        *([ptr] * kernel.POINTERS),
+        0,
+        t,
+        fx.Stream(None),
+    )
+
+
+def _preload(layer):
+    """AOT replay normalizes the group away. Build both ABIs without IPC."""
     plans = {s.plan(t, layer.mirror): t for t in s.TOKENS}
     for plan, t in plans.items():
-        _preload_compiled(_launcher(layer.device.index, plan), *([ptr] * 22), t, stream)
-    _preload_compiled(
-        kernel.gather,
-        *([ptr] * 5),
-        s.MAX_TOKENS,
-        stream,
-        specialization_key=layer.device.index,
-    )
+        for tp in (1, 4):
+            for full in (True, False):
+                _compile(layer.device, plan, tp, full, t)
 
 
 @replayed_instance(
@@ -102,7 +107,8 @@ class MegaMoeTP1250:
     is_guinterleave=True for w1 and its scale, then view all tensors as uint8.
     Keep the leading expert dimension, including for the single shared expert.
 
-    The group contains four ranks (one rank is allowed for shard validation).
+    The group contains four ranks on one host (one rank for shard validation).
+    The same ranks must call prepare, forward and close in the same order.
     ``mirror=True`` adds 1728 MiB of local weight replicas per rank plus
     alignment and tables. It requires immutable, versioned weights.
     """
@@ -126,9 +132,15 @@ class MegaMoeTP1250:
         self.tp = dist.get_world_size(group) if dist.is_initialized() else 1
         if self.tp not in (1, 4) or (group is not None and not dist.is_initialized()):
             raise ValueError("expected a TP4 group or a single shard")
+        self.mirror = bool(mirror)
+        if env.compile.compile_only:
+            return  # Only _preload needs the replayed instance.
         _check_weights(self.routed, self.device, False)
         _check_weights(self.shared, self.device, True)
-        self.mirror = bool(mirror)
+        self.rank = dist.get_rank(group) if self.tp == 4 else 0
+        self._arena = None
+        self._closed = False
+        self._prepared = set()
         self._copies = {}
         if self.mirror and any(t.is_inference() for t in self.routed[::2]):
             raise ValueError("mirroring requires versioned weights")
@@ -148,15 +160,87 @@ class MegaMoeTP1250:
         self._output = empty(s.ROWS, s.HIDDEN, dtype=torch.bfloat16)
         self._rows = empty(s.MAX_TOKENS, s.TOPK, dtype=torch.int32)
         self._dense = empty(s.MAX_TOKENS, s.HIDDEN, dtype=torch.bfloat16)
+        self._ids = empty(s.MAX_TOKENS, s.TOPK, dtype=torch.int32)
+        self._weights = empty(s.MAX_TOKENS, s.TOPK, dtype=torch.float32)
+        self._partials = empty(s.ROUTER_PARTIALS, dtype=torch.float32)
+        self._y = empty(s.MAX_TOKENS, s.HIDDEN, dtype=torch.bfloat16)
+        self._q = empty(s.MAX_TOKENS, s.HIDDEN, dtype=torch.float8_e4m3fn)
+        # Older torch builds have no E8M0 dtype. Expose the same bytes
+        # directly, without a post-kernel conversion or a different layout.
+        e8m0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
+        self._scales = empty(s.MAX_TOKENS, s.HIDDEN // 32, dtype=e8m0)
         self._ctrl = torch.zeros(s.CONTROL_WORDS, dtype=torch.int32, device=self.device)
         self._warm = set()
+
+        # Peer setup is collective and happens once. Never initialize a
+        # process group, allocate a mailbox or launch a helper in forward.
+        count = s.inbox_words(self.tp)
+        if self.tp == 4:
+            from .kernels.mega_moe_tp.mega_moe_tp import SymmetricArena
+
+            with torch.cuda.device(self.device):
+                self._arena = SymmetricArena(group=group, device=self.device)
+                inbox = self._arena.reserve("tp_decode", (count,), torch.int32)
+                self._arena.commit()
+            bases = self._arena.base_ptrs
+            addresses = [
+                bases[(self.rank + p) % self.tp] + inbox.offset for p in range(4)
+            ]
+        else:
+            self._local = torch.zeros(count, dtype=torch.int32, device=self.device)
+            addresses = [self._local.data_ptr()] * 4
+        self._peers = tuple(flyc.from_c_void_p(fx.Int32, addr) for addr in addresses)
+
+    def _statuses(self, value):
+        """Host-only rendezvous, used in setup and explicit diagnostics."""
+        if self.tp == 1:
+            return [value]
+        results = [None] * self.tp
+        dist.all_gather_object(results, value, group=self.group)
+        return results
+
+    def prepare(self, tokens=s.TOKENS, *, precomputed=False):
+        """Collectively compile and prepare replicas, never inside a forward or graph."""
+        if self._closed:
+            raise RuntimeError("closed TP workspace")
+        with torch.cuda.device(self.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("prepare outside graph capture")
+            # A failed calibration or compilation must not leave peers waiting
+            # in the first persistent launch. Commit readiness only on agreement.
+            ready, steps, failure = set(), (), None
+            try:
+                steps = tuple(tokens)
+                plans = {s.plan(t, self.mirror): t for t in steps}
+                for plan, t in plans.items():
+                    for tile in (plan.up, plan.down):
+                        if tile.mirror and tile.up not in self._copies:
+                            src = self.routed[0 if tile.up else 2]
+                            self._copies[tile.up] = (
+                                src,
+                                src._version,
+                                weights.prepare(src, tile.up),
+                            )
+                    key = plan, not precomputed
+                    if key not in self._prepared:
+                        _compile(self.device, plan, self.tp, not precomputed, t)
+                        ready.add(key)
+            except Exception as exc:
+                if self.tp == 1:
+                    raise
+                failure = f"{type(exc).__name__}: {exc}"
+            state = (steps, self.mirror, precomputed, failure)
+            states = self._statuses(state)
+            if failure or any(item != state for item in states):
+                raise RuntimeError(f"TP preparation failed or ranks disagree: {states}")
+            if self.tp == 4:
+                torch.cuda.synchronize(self.device)
+            self._prepared.update(ready)
 
     def _weight(self, tile):
         src = self.routed[0 if tile.up else 2]
         if not tile.mirror:
             return src
-        if tile.up not in self._copies:
-            self._copies[tile.up] = (src, src._version, weights.prepare(src, tile.up))
         original, version, value = self._copies[tile.up]
         if src is not original or src._version != version:
             raise RuntimeError(
@@ -164,25 +248,48 @@ class MegaMoeTP1250:
             )
         return value
 
-    def forward_ar(self, x, weights, ids, *, finish_ar=None):
-        """Map replicated [T, 6144] BF16 inputs and unscaled [T, 4] FP32 gates.
+    def forward(self, x, gate, bias, residual, norm):
+        """Route and execute the entire layer in one launch per rank.
 
-        ``ids`` is int32. Routes outside [0, 128) are dropped. The default
-        result is BF16(sum(routed) * 2 + shared), all-reduced across the group.
-        A fused consumer can replace gather and all-reduce via
-        ``finish_ar(grouped_rows, row_indices, weights, shared_rows)``. It
-        must handle -1 row indices and consume the views on the current stream
-        before the next invocation. Only the routed contribution is scaled.
+        Replicated BF16 x and residual are [T, 6144]. Gate is BF16 [128, 6144],
+        bias is FP32 [128] and the Gemma norm offset is BF16 [6144].
+        Returns borrowed (E4M3 output, BF16 residual, E8M0 scales).
         """
+        t = x.size(0)
+        _check(gate, self.device, torch.bfloat16, (s.EXPERTS, s.HIDDEN), "gate")
+        _check(bias, self.device, torch.float32, (s.EXPERTS,), "bias")
+        _check(residual, self.device, torch.bfloat16, (t, s.HIDDEN), "residual")
+        _check(norm, self.device, torch.bfloat16, (s.HIDDEN,), "norm")
+        self._launch(x, self._weights, self._ids, gate, bias, residual, norm, True)
+        return self._q[:t], self._y[:t], self._scales[:t]
+
+    __call__ = forward
+
+    def forward_ar(self, x, weights, ids):
+        """One-launch BF16 MoE + AR for callers that already have router outputs.
+
+        Supply unscaled FP32 gates and int32 IDs [T, 4]. Invalid IDs are
+        dropped. Only the routed contribution is scaled by two.
+        """
+        t = x.size(0)
+        _check(weights, self.device, torch.float32, (t, s.TOPK), "weights")
+        _check(ids, self.device, torch.int32, (t, s.TOPK), "ids")
+        # These four pointers are dead in the precomputed specialization.
+        self._launch(x, weights, ids, x, x, x, x, False)
+        return self._y[:t]
+
+    def _launch(self, x, weights, ids, gate, bias, residual, norm, full):
+        if self._closed:
+            raise RuntimeError("closed TP workspace")
         t = x.size(0)
         plan = s.plan(t, self.mirror)
         _check(x, self.device, torch.bfloat16, (t, s.HIDDEN), "x")
-        _check(weights, self.device, torch.float32, (t, s.TOPK), "weights")
-        _check(ids, self.device, torch.int32, (t, s.TOPK), "ids")
-        if finish_ar is not None and not callable(finish_ar):
-            raise TypeError("finish_ar must be a callable")
+        key = plan, full
+        if key not in self._prepared and (self.tp == 4 or plan.up.mirror):
+            raise RuntimeError(
+                f"call prepare([{t}], precomputed={not full}) on all ranks first"
+            )
         with torch.cuda.device(self.device):
-            key = (self.device.index, plan, finish_ar is None)
             if key not in self._warm and torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("warm this TP decode plan before capture")
             operands = (
@@ -198,28 +305,50 @@ class MegaMoeTP1250:
                 self._rows,
                 self._dense,
                 self._ctrl,
+                weights,
+                gate,
+                bias,
+                self._partials,
+                residual,
+                norm,
+                self._y,
+                self._q,
+                self._scales,
             )
-            stream = current_stream_arg(self.device)
             _run_compiled(
-                _launcher(self.device.index, plan), *map(_ptr, operands), t, stream
+                _launcher(self.device.index, plan, self.tp, full),
+                *map(_ptr, operands),
+                *self._peers,
+                self.rank,
+                t,
+                current_stream_arg(self.device),
             )
-            rows, shared = self._rows[:t], self._dense[:t]
-            if finish_ar is not None:
-                result = finish_ar(self._output, rows, weights, shared)
-            else:
-                result = torch.empty_like(x)
-                _run_compiled(
-                    kernel.gather,
-                    *map(_ptr, (self._output, rows, weights, shared, result)),
-                    t,
-                    stream,
-                    specialization_key=self.device.index,
-                )
-                if self.tp == 4:
-                    dist.all_reduce(result, group=self.group)
             self._warm.add(key)
-            return result
+
+    def routes(self, tokens):
+        """Borrow the gates and IDs written by the last full-layer launch."""
+        s.plan(tokens, self.mirror)
+        return self._weights[:tokens], self._ids[:tokens]
 
     def poll_errors(self):
-        """Read the sticky timeout flag after a run, outside graph capture."""
+        """Read this rank's sticky timeout bits, outside graph capture."""
         return int(self._ctrl[s.ERROR].item())
+
+    def check_errors(self):
+        """Collective diagnostic outside timing/capture. Discard the layer on timeout."""
+        with torch.cuda.device(self.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("check_errors cannot run during capture")
+            flags = self._statuses(self.poll_errors())
+        if any(flags):
+            self._closed = True
+            raise RuntimeError(f"TP decode timed out; per-rank error bits: {flags}")
+
+    def close(self):
+        """Collectively retire the workspace after the last graph replay."""
+        if self._arena is not None:
+            with torch.cuda.device(self.device):
+                self._arena.barrier()
+                self._arena.close()
+                self._arena = None
+        self._closed = True

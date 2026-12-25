@@ -24,22 +24,29 @@ NUM_CU = 256
 CTAS = 2 * NUM_CU
 LEAD = 128  # M tiles, not tokens
 STRIP = 8
+ROUTER_GROUPS = EXPERTS // (WAVES * M)
+ROUTER_TILES = MAX_TOKENS // M
+ROUTER_PARTIALS = ROUTER_TILES * M * 4 * EXPERTS  # T<=128: eight splits; T256: four
+MAX_STRIPES = 8
 
-# The histogram occupies the front of the tile arena until placement finishes.
-# Keep the route map and short-step slots live across both GEMMs.
+# Shared work finishes before its CTA builds the histogram. Only the M-tile
+# map survives across GEMMs. The row epilogue borrows the arena after FC2.
 ARENA_BYTES = 158 * 1024
 MAP = ARENA_BYTES
-SLOTS = MAP + 4 * ROUTED_TILES
 
-# Each launch resets the other counter bank. The graph can change T each step.
-EPOCH = 0
-ERROR = 1
+# Offsets in i32s. One device-side epoch per call, even under graph replay.
+EPOCH = 0  # aligned i64, also used to tag peer messages
+ERROR = 2
 BANK = 32
 FILL = 0
 PLACED = FILL + EXPERTS
 ARRIVED = PLACED + EXPERTS + 32
 READY = ARRIVED + TILES
-DONE = READY + 8 * TILES
+PROJECTED = READY + 8 * TILES
+GATED = PROJECTED + 32
+ROW_READY = GATED + 32
+DOWN = ROW_READY + MAX_TOKENS
+DONE = DOWN + MAX_STRIPES * TILES
 SYNC_GROUP = 32
 SYNC_TOP = DONE + CTAS // SYNC_GROUP * 32
 BANK_WORDS = SYNC_TOP + 32
@@ -86,10 +93,20 @@ class Plan:
     ready: bool
     shared_pool: int
     delay: bool
+    router_splits: int
 
     @property
     def lds_bytes(self):
-        return SLOTS + 4 * WAVE * self.slot_words
+        return MAP + 4 * ROUTED_TILES
+
+    @property
+    def stripe(self):
+        # A sender consumes only complete FC2 tiles on both branches.
+        return 768 if self.down.n == 768 else 1024
+
+    @property
+    def stripes(self):
+        return HIDDEN // self.stripe
 
 
 @cache
@@ -141,7 +158,49 @@ def plan(tokens: int, mirror: bool = False) -> Plan:
         ready=tokens >= 32,
         shared_pool=96 if tokens == 256 else 128,
         delay=short or tokens > 64,
+        router_splits=8 if tokens <= 128 else 4,
     )
+
+
+def router_ctas(tokens, splits):
+    return ((tokens + M - 1) // M) * splits * ROUTER_GROUPS
+
+
+def router_tile(bid, splits):
+    tile, part = bid // (splits * ROUTER_GROUPS), bid % (splits * ROUTER_GROUPS)
+    return tile, part // ROUTER_GROUPS, part % ROUTER_GROUPS
+
+
+def down_counter(mt, stripe):
+    return DOWN + mt * MAX_STRIPES + stripe
+
+
+def sender(send_cta, wave, tokens):
+    """The first free CTA sends the first four tokens of stripe 0."""
+    unit = send_cta * WAVES + wave
+    return unit % tokens, unit // tokens
+
+
+def row_owner(wid, stop, tokens, stripes):
+    # Prefer CTAs that had no send in the final round.
+    return (wid + CTAS - (stop + tokens * stripes // WAVES) % CTAS) % CTAS
+
+
+def inbox_row(tp, parity, rank, token):
+    """i32 offset of a BF16 row. Fixed strides also cover mixed-size replays."""
+    return ((parity * tp + rank) * MAX_TOKENS + token) * (HIDDEN // 2)
+
+
+def inbox_tag(tp, parity, token, rank, stripe):
+    """One 64-bit tag per sending CTA (four tokens), adjacent across reader lanes."""
+    payload = 2 * tp * MAX_TOKENS * (HIDDEN // 2)
+    group = (parity * MAX_TOKENS + token) // WAVES
+    slot = (group * tp + rank) * MAX_STRIPES + stripe
+    return payload + slot * 2
+
+
+def inbox_words(tp):
+    return inbox_tag(tp, 1, MAX_TOKENS - 1, tp - 1, MAX_STRIPES - 1) + 2
 
 
 def validate_tile(
