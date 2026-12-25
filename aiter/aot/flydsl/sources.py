@@ -524,6 +524,7 @@ AOT_CACHES = {
             "kernels/mega_moe_gfx942_fp8_ag35.py",
             "kernels/mega_moe_gfx942_fp8_fly35.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     # gfx950 intranode MegaMoE

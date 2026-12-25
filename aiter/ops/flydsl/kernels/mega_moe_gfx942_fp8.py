@@ -29,6 +29,7 @@ from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from .act import sigmoid_f32
 from .communication_ops_utils import hw_xcc_id, memrealtime
 
 NB = 38
@@ -317,8 +318,7 @@ def pack4_fp8(a, b, c, d):
 
 def silu(g):
     """g * sigmoid(g) with the native v_exp_f32 / v_rcp_f32 (HIP __expf-like; the act is fp8 afterwards)."""
-    e = fx.Float32(rocdl.exp2(T.f32, (g * f32(-1.4426950408889634)).ir_value()))
-    return g * fx.Float32(rocdl.rcp(T.f32, (e + f32(1.0)).ir_value()))
+    return g * sigmoid_f32(g)
 
 
 def pick(c, f, d):
