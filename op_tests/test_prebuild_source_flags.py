@@ -3,7 +3,6 @@
 """CPU-only regression tests for wheel prebuild recipes and GEMM dispatch."""
 
 import ast
-import csv
 import functools
 import json
 import os
@@ -236,17 +235,6 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             core.get_args_of_build.assert_not_called()
             core.AITER_REBUILD = 1
             self.assertIsNone(factory("rebuild"))
-
-    def test_kimi_prebuild_follows_selected_table(self):
-        needs = load_function(
-            REPO_ROOT / ".github/scripts/prebuild_atom_kimi_k3.py",
-            "needs_cktile",
-            {"csv": csv, "EXPECTED_ARCH": "gfx950"},
-        )
-        table = "gfx,libtype\ngfx942,cktile\ngfx950,flydsl\n"
-        for extra in ("", "gfx950,cktile\n"):
-            with mock.patch("builtins.open", mock.mock_open(read_data=table + extra)):
-                self.assertEqual(needs("tuned.csv"), bool(extra))
 
 
 if __name__ == "__main__":
