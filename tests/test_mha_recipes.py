@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU-only tests for the CK FMHA generate.py targets in mha_recipes."""
+"""Tests for the FMHA build recipes in mha_recipes and setup.py."""
 
+import ast
+import json
 import sys
 import types
 from pathlib import Path
 
 import pytest
+from conftest import requires_built_aiter
 
 # Import the utilities directly, without importing GPU-dependent aiter ops.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aiter" / "jit" / "utils"))
 import mha_recipes
+
+SETUP_PY = Path(__file__).resolve().parents[1] / "setup.py"
+CONFIG = SETUP_PY.parent / "aiter" / "jit" / "optCompilerConfig.json"
 
 
 def _stub_chip_info(monkeypatch, gfx, build_archs):
@@ -80,3 +86,88 @@ def test_varlen_prebuild_recipes_pass_targets(monkeypatch):
     assert len(blob_gen_cmd) == 2
     for cmd in blob_gen_cmd:
         assert cmd.endswith(" --targets gfx942")
+
+
+def _setup_py():
+    return ast.parse(SETUP_PY.read_text(encoding="utf-8"))
+
+
+def _prebuilt_varlen_md_names():
+    """The mha_varlen_fwd variants that setup.py builds at PREBUILD_KERNELS=1."""
+    for node in ast.walk(_setup_py()):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "req_md_names" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError("setup.py has no req_md_names list")
+
+
+@pytest.mark.parametrize(
+    ("dtype", "causal", "return_lse"),
+    [
+        pytest.param("bf16", True, False, id="bf16-causal"),
+        pytest.param("bf16", True, True, id="bf16-causal-lse"),
+        pytest.param("bf16", False, False, id="bf16"),
+        pytest.param("bf16", False, True, id="bf16-lse"),
+        pytest.param("fp16", True, False, id="fp16-causal"),
+        pytest.param("fp16", False, False, id="fp16"),
+        pytest.param("fp16", False, True, id="fp16-lse"),
+        pytest.param("fp8", False, False, id="fp8-pertensor"),
+    ],
+)
+def test_level1_prebuild_has_varlen_variant(dtype, causal, return_lse):
+    requires_built_aiter()
+    import torch
+
+    from aiter import dtypes
+    from aiter.ops import mha
+
+    x = torch.empty(2, 4, 128, dtype=getattr(dtypes, dtype))
+    cu = torch.tensor([0, 2], dtype=torch.int32)
+    descale = torch.ones(1) if dtype == "fp8" else None
+    # The arguments of the CK mha_varlen_fwd call in _flash_attn_varlen_forward.
+    md_name = mha.cmdGenFunc_mha_varlen_fwd(
+        x,
+        x,
+        x,
+        cu,
+        cu,
+        max_seqlen_q=2,
+        max_seqlen_k=2,
+        min_seqlen_q=0,
+        dropout_p=0.0,
+        softmax_scale=1.0,
+        logits_soft_cap=0.0,
+        zero_tensors=False,
+        is_causal=causal,
+        window_size_left=-1,
+        window_size_right=-1,
+        sink_size=0,
+        return_softmax_lse=return_lse,
+        return_dropout_randval=False,
+        q_descale=descale,
+        k_descale=descale,
+        v_descale=descale,
+    )["md_name"]
+
+    assert md_name in _prebuilt_varlen_md_names()
+
+
+def test_level1_prebuild_keeps_opus_fwd():
+    (get_exclude_ops,) = [
+        node
+        for node in _setup_py().body
+        if isinstance(node, ast.FunctionDef) and node.name == "get_exclude_ops"
+    ]
+    modules = list(json.loads(CONFIG.read_text(encoding="utf-8")))
+    assert "module_fmha_fwd_bf16_opus" in modules
+    namespace = {
+        "ENABLE_CK": 1,
+        "PREBUILD_KERNELS": 1,
+        "_load_modules_from_config": lambda: modules,
+    }
+    # Run only this function of setup.py, not the package build.
+    module = ast.Module([get_exclude_ops], type_ignores=[])
+    exec(compile(module, str(SETUP_PY), "exec"), namespace)  # noqa: S102
+
+    assert "module_fmha_fwd_bf16_opus" not in namespace["get_exclude_ops"]()
