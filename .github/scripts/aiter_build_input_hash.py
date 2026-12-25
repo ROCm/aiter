@@ -53,6 +53,8 @@ from aiter_codegen_digest import read_codegen
 
 SCHEMA = 4
 
+# DO NOT MERGE: CI probe for changed build-input fallback after ROCm/aiter#10274.
+
 # Tracked paths the compiler does not read. Everything else is hashed, but for
 # the files the codegen digest covers (CODEGEN_SUFFIXES). --check-ninja checks
 # the include directories after full builds.
