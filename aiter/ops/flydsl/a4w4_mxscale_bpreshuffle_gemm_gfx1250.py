@@ -17,7 +17,7 @@ import re
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 GENERAL_NAME_PREFIX = "flydsl_a4w4_bpreshuffle_wmma"
 COMPUTE_NAME_PREFIX = "flydsl_a4w4_bpreshuffle_compute_wmma"

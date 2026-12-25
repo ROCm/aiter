@@ -135,11 +135,11 @@ class LocalGEMMs:
         config = select_fused_config(
             TOKENS, MTPR, world_size=WORLD, experts_per_rank=EPR, model_dim=D, inter_dim=I, quant="a8w4",
         )
-        s1, s2 = config.stage1, config.stage2
+        s1, s2 = config.gemm1, config.gemm2
         knobs = small_m._kernel_knobs(config)
         assert not knobs["local_counts"] and s1.sort_block_m == TILE_M
         knobs.update(tok_counters=False, tok_done=False, g2_early=(0, 0))
-        self.launch = small_m.compile_mega_moe_stage1(
+        self.launch = small_m.compile_mega_moe_small_m(
             model_dim=D, inter_dim=I, experts_per_rank=EPR, fuse_npes=WORLD, fuse_topk=TOPK,
             fuse_cap=CAP, fuse_mtpr=MTPR, fuse_scale_dim=D // 32,
             fused=(s2.block_n, s2.block_k, CAP, 256), num_cu=GRID // 2, sort_block_m=TILE_M,
