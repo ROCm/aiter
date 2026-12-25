@@ -164,7 +164,7 @@ def mkrs(addr, nrec=0x7FFFFFFF):
 
 
 def bld(rs, voff, n=4, aux=0, soff=0):
-    ty = T.i32 if n == 1 else ir.VectorType.get([n], T.i32)
+    ty = T.i32 if n == 1 else T.vec(n, T.i32)
     r = rocdl.raw_ptr_buffer_load(
         ty, rs, fx.Int32(voff).ir_value(), fx.Int32(soff).ir_value(), aux
     )
