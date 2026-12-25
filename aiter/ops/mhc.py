@@ -2417,15 +2417,25 @@ def _mhc_seam_asm_launch(
             _mhc_identity_pre(n, hc_mult, device) if pre_2d is None else pre_2d[t0:t1],
         )
         gates_out = (post_mix[t0:t1], comb_mix[t0:t1], next_pre_mix[t0:t1])
-        # part[s, t, 0:24]: the mixes of column slice s, part[s, t, 24]: its sum of
-        # squares; slices of 128 columns (few-token kernel) or 512 (fused kernel)
-        small = n < small_max
-        sl = MHC_SEAM_SMALL_SLICE if small else MHC_SEAM_FUSED_CHUNK
-        part = torch.empty(hidden_size // sl, n, 32, dtype=dtypes.fp32, device=device)
-        seam_out = (residual_out[t0:t1], layer_input[t0:t1], part)
-        if small:
-            mhc_seam_small_asm(*seam_out, *seam_in, fn)
-        else:
-            store_nt = n >= MHC_SEAM_STORE_NT_MIN_T or num_cu < 304
-            mhc_seam_fused_asm(*seam_out, *seam_in, fn, 0, store_nt)
+        part = _mhc_seam_partials(
+            residual_out[t0:t1], layer_input[t0:t1], seam_in, fn, num_cu, small_max
+        )
         mhc_seam_gates_asm(*gates_out, part, *gate_args)
+
+
+def _mhc_seam_partials(residual_out, layer_input, seam_in, fn, num_cu, small_max):
+    n, _, hidden_size = residual_out.shape
+    # part[s, t, 0:24]: the mixes of column slice s, part[s, t, 24]: its sum of
+    # squares; slices of 128 columns (few-token kernel) or 512 (fused kernel)
+    small = n < small_max
+    sl = MHC_SEAM_SMALL_SLICE if small else MHC_SEAM_FUSED_CHUNK
+    part = torch.empty(
+        hidden_size // sl, n, 32, dtype=dtypes.fp32, device=residual_out.device
+    )
+    seam_out = (residual_out, layer_input, part)
+    if small:
+        mhc_seam_small_asm(*seam_out, *seam_in, fn)
+    else:
+        store_nt = n >= MHC_SEAM_STORE_NT_MIN_T or num_cu < 304
+        mhc_seam_fused_asm(*seam_out, *seam_in, fn, 0, store_nt)
+    return part
