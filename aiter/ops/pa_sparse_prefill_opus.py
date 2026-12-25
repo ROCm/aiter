@@ -16,6 +16,7 @@ from .mla_sparse_prefill import (
     _mla_sparse_prefill_v4_routed,
     _opus_sparse_prefill_v4,
     _v4_auto_tries_asm,
+    pa_sparse_prefill_fp8_opus_vllm_paged,
 )
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd as pa_sparse_prefill_fp8_gfx950_opus_fwd,
@@ -196,6 +197,7 @@ __all__ = [
     "pa_sparse_prefill_fp8_gfx950_opus_fwd",
     "pa_sparse_prefill_fp8_gfx1250_opus_fwd",
     "pa_sparse_prefill_fp8_opus",
+    "pa_sparse_prefill_fp8_opus_vllm_paged",
     "pa_sparse_prefill_gfx950_opus_fwd",
     "pa_sparse_prefill_gfx950_opus_split_fwd",
     "pa_sparse_prefill_gfx1250_opus_fwd",
