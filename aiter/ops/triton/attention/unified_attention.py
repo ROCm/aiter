@@ -1288,14 +1288,15 @@ def unified_attention(
 
 
 def _check_fp4pt(params: _UAParams, backend: str):
-    """A8K4V4PT (fp4pt V) runs only on the gfx1250 Gluon 2D / 3D kernels: reject what would route elsewhere."""
+    """A8K4V4PT (fp4pt V) runs only on the gfx1250 Gluon 2D / 3D kernels: reject what neither runs.
+
+    The 2D kernel's own gate (e.g. a power-of-2 num_queries_per_kv) must not reject a call
+    that routes to the 3D kernel, so it is not checked here: a call routed to 2D that fails it
+    raises in _unified_attention_2d_triton.
+    """
     if params.sliding_window > 0:
         raise NotImplementedError("A8K4V4PT (fp4pt V cache) has no sliding window")
-    if not (
-        IS_DEVICE_ARCH_GFX12
-        and is_3d_gluon_available(params, backend)
-        and is_2d_gluon_available(params, backend)
-    ):
+    if not (IS_DEVICE_ARCH_GFX12 and is_3d_gluon_available(params, backend)):
         raise NotImplementedError(
             "A8K4V4PT (fp4pt V cache) runs only on the gfx1250 Gluon kernels "
             "(backend='gluon', shuffled_kv_cache=True, fp8 Q, NVFP4 K)"

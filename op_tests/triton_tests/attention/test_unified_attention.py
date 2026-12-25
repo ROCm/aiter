@@ -3048,7 +3048,8 @@ _K4V4PT_TOL = (0.04, 0.15)
 
 
 @pytest.mark.parametrize("head_size", [128, 256])
-@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1)])
+# 12 / 2: 6 query heads per KV head, which the 2D kernel cannot run but the 3D kernel can
+@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1), (12, 2)])
 @pytest.mark.parametrize(
     "seq_lens, equal_seqlen_q",
     [
@@ -3241,10 +3242,10 @@ def test_triton_unified_attn_k4v4pt_prefill(
 
 
 @torch.inference_mode()
-def test_unified_attn_k4v4pt_guards() -> None:
-    """A8K4V4PT runs only on the gfx1250 Gluon kernels: a sliding window or the Triton backend raises
-    NotImplementedError, and a plain uint8 V of the fp4pt shape is not taken for fp4pt (it is an NVFP4 V, whose
-    page size differs)."""
+def test_unified_attn_k4v4pt_guards(monkeypatch) -> None:
+    """A8K4V4PT runs only on the gfx1250 Gluon kernels: a sliding window, the Triton backend or a 2D call with a
+    non-power-of-2 number of query heads per KV head raises NotImplementedError, and a plain uint8 V of the
+    fp4pt shape is not taken for fp4pt (it is an NVFP4 V, whose page size differs)."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("A8K4V4PT runs on the gfx1250 Gluon kernels")
     torch.manual_seed(0)
@@ -3285,6 +3286,35 @@ def test_unified_attn_k4v4pt_guards() -> None:
         unified_attention(v=inp["value_cache"], **{**kw, "backend": "triton"})
     with pytest.raises(AssertionError):
         unified_attention(v=inp["value_cache"].view(torch.uint8), **kw)
+
+    # 6 query heads per KV head: a prefill routed to the 2D kernel has no Gluon kernel
+    inp = _ua_kv_inputs(
+        seq_lens,
+        (12, 2),
+        head_size,
+        block_size,
+        num_blocks,
+        kv_format="k4v4pt",
+        ref=False,
+    )
+    kw.update(
+        q=inp["q_fp8"],
+        k=inp["k_nvfp4"],
+        out=inp["output"],
+        cu_seqlens_q=inp["cu_query_lens"],
+        seqused_k=inp["kv_lens"],
+        block_table=inp["block_tables"],
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+    )
+    monkeypatch.setattr(
+        sys.modules[unified_attention.__module__],
+        "use_2d_kernel",
+        lambda params, backend="triton": True,
+    )
+    with pytest.raises(NotImplementedError, match="A8K4V4PT"):
+        unified_attention(v=inp["value_cache"], **kw)
 
 
 @triton.jit
