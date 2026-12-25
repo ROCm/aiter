@@ -38,7 +38,7 @@ class _Stage1Args(ctypes.Structure):
     ]
 
 
-class _Stage1UnevenArgs(_Stage1Args):
+class _Stage1ScratchArgs(_Stage1Args):
     _fields_ = [("scratch", _P)]
 
 
@@ -125,8 +125,7 @@ def fwd(
             dtype=torch.uint8,
             device=q.device,
         )
-        # num_splits holds splits, batch and rows.
-        a1 = _Stage1UnevenArgs(
+        a1 = _Stage1ScratchArgs(
             *args[:-1], num_kv_splits | batch << 8 | rows << 16, scratch.data_ptr()
         )
     a2 = _Stage2Args(
