@@ -233,8 +233,15 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
 kernels_list: dict[int, WmmaKernelInstance] = _build_kernels_list()
 
 
-def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
-    """Return True iff ``ki`` can be launched for runtime shape ``(M, N, K)``."""
+def kernel_fits_shape(
+    ki: WmmaKernelInstance, M: int, N: int, K: int, n_block: int = _BLOCK_N
+) -> bool:
+    """Return True iff ``ki`` can be launched for runtime shape ``(M, N, K)``.
+
+    ``n_block`` is the N granularity of the weight scale: 128 for mxfp8_128, 32
+    for mxfp8_32, whose tiles of 32 or 64 columns take an N that 128 does not
+    divide. ``N % ki.tile_n`` still has to hold, so no tile reads past N.
+    """
 
     # Row pairs need both rows, so an odd M has no valid pairing.
     if ki.a_preshuffle and M % 2 != 0:
@@ -282,7 +289,7 @@ def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
 
     if ki.persistent_n_tiles > 1:
         return False
-    if N % _BLOCK_N != 0 or K % _BLOCK_K != 0:
+    if N % n_block != 0 or K % _BLOCK_K != 0:
         return False
     if not _tile_valid(ki.tile_m, ki.tile_n, ki.tile_k, ki.m_warp, ki.n_warp):
         return False

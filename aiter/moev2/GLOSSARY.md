@@ -68,10 +68,15 @@ the moev2 docstrings and comments still exists.
   this machine, which v2 lays over the shipped tables under AITER_SELECT=power: a power
   row replaces the shipped rows of its shape and `_tag`. `power.convert`,
   `tuned_table._overlay`
+- **activation clamp**: the value an activation's inputs are clamped at
+  (`ActSpec.swiglu_limit`, None for none), read from the caller's `swiglu_limit` once at
+  the entry: SiLU clamps at a positive finite value (None, 0, inf: none); Swiglu at 7.0
+  for None and 0, none for inf, else the value; other activations and g1u0 calls have
+  none. Which segments apply it is a capability. `moe_limits.activation_clamp`,
+  `base.Cap.clamps`
 - **clamped SiLU**, **swiglu_limit table**: a SiLU call of a per-tensor, per-token or
-  1x128 quant type with a positive finite `swiglu_limit`; the tuned rows of such calls,
-  one table per limit, which it reads before the main table. `ranking.clamps_silu`,
-  `tuned_table.limit_lookup`
+  1x128 fp8 quant type with a clamp; the tuned rows of such calls, one table per limit,
+  which it reads before the main table. `tuned_table.limit_lookup`
 - **plan mismatch**, **boundary flags**: a plan whose segments disagree once their
   kernels are chosen; the metadata flags its boundaries set.
   `resolver.plan_mismatch`, `resolver.boundary_flags`, `base.Segment.reads_with`
@@ -109,7 +114,8 @@ the moev2 docstrings and comments still exists.
   legacy to v2. `paths.Path`, `paths.ENTRIES`, `paths.route_to_v2`, `paths.DECLINED`
 - **why_not**, **takes**: a local path's refusal reasons and the problems it runs.
   `local.why_not`, `migration/local.py`
-- **whole graph**: a tuned row's implementation of the whole chain as one segment.
+- **whole graph**: an implementation of the whole chain as one segment, named by a
+  tuned row (or ranked: legacy's gfx942 default for a clamped SiLU).
   `whole_graph.WholeGraph`
 - **coverage**: per taken problem, a plan, a gap, a legacy region, a declined row or a
   raise. `coverage.KINDS`
