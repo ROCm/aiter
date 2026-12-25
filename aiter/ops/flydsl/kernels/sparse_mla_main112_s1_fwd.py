@@ -90,9 +90,27 @@ def _main112_storage_contains(tensor):
             and address + extent * size <= _MAIN112_ADDRESS_END)
 
 
+def _main112_dense_storage_contains(tensor, address, elements, element_size):
+    """Keep the same storage envelope check after canonical strides are proven.
+
+    Rank/stride/dtype validation has already established a dense element range.
+    Reuse its size and this invocation's live address instead of reading the
+    tensor's shape, strides, element size and address again for every operand.
+    Empty operands retain the generic check's unconditional success.
+    """
+    if elements == 0:
+        return True
+    storage = tensor.untyped_storage()
+    base = storage.data_ptr()
+    end = address + elements * element_size
+    return (0 < address < _MAIN112_ADDRESS_END and address % element_size == 0
+            and base <= address <= end <= base + storage.nbytes()
+            and end <= _MAIN112_ADDRESS_END)
+
+
 def _validated_main112_s1_metadata(
     query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-    sink, output, scale, num_splits=1, *, _query_metadata=None,
+    sink, output, scale, num_splits=1, *, _query_metadata=None, _launch_addresses=None,
 ):
     """Validate once and return metadata only for this invocation.
 
@@ -180,13 +198,20 @@ def _validated_main112_s1_metadata(
             return None
     except (OverflowError, TypeError, ValueError, struct.error):
         return None
-    tensors = (query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr)
-    if sink is not None:
-        tensors += (sink,)
-    if output is not None:
-        tensors += (output,)
-    if not all(_main112_storage_contains(tensor) for tensor in tensors):
-        return None
+    # No invocation addresses are cached: this list belongs only to this call.
+    # Use the physical GPU argument order so the subsequent launch can reuse it.
+    tensors = (query, prefix, extend, sink, output,
+               prefix_ptr, prefix_ids, extend_ptr, extend_ids)
+    addresses = [0 if tensor is None else tensor.data_ptr() for tensor in tensors]
+    elements = (tokens * 32768, prefix_shape[0] * 512, extend_shape[0] * 512,
+                64, tokens * 32768, tokens + 1, prefix_ids.shape[0],
+                tokens + 1, extend_ids.shape[0])
+    sizes = (2, 2, 2, 4, 2, 4, 4, 4, 4)
+    for tensor, address, count, size in zip(tensors, addresses, elements, sizes):
+        if tensor is not None and not _main112_dense_storage_contains(tensor, address, count, size):
+            return None
+    if _launch_addresses is not None:
+        _launch_addresses.extend(addresses)
     return (query_shape, query_stride, prefix_shape, extend_shape,
             prefix_stride, query_device)
 
@@ -246,7 +271,7 @@ def prewarm_sparse_mla_main112_s1(device):
 
 def _launch_main112_s1_validated(
     query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-    sink, output, scale, *, metadata,
+    sink, output, scale, *, metadata, _launch_addresses=None,
 ):
     """Launch after one structural check and the caller's query-device guard.
 
@@ -255,16 +280,22 @@ def _launch_main112_s1_validated(
     """
     query_shape, query_stride, prefix_shape, extend_shape, prefix_stride, query_device = metadata
     tokens, heads, width = query_shape
-    # Read every address and scalar from the invocation's live tensors.
-    query_address = query.data_ptr()
-    prefix_address = prefix.data_ptr()
-    extend_address = extend.data_ptr()
-    sink_address = 0 if sink is None else sink.data_ptr()
-    output_address = output.data_ptr()
-    prefix_ptr_address = prefix_ptr.data_ptr()
-    prefix_ids_address = prefix_ids.data_ptr()
-    extend_ptr_address = extend_ptr.data_ptr()
-    extend_ids_address = extend_ids.data_ptr()
+    # Addresses were read from this invocation during its envelope validation.
+    # Direct private callers that do not provide them retain live pointer reads.
+    if _launch_addresses is None:
+        query_address = query.data_ptr()
+        prefix_address = prefix.data_ptr()
+        extend_address = extend.data_ptr()
+        sink_address = 0 if sink is None else sink.data_ptr()
+        output_address = output.data_ptr()
+        prefix_ptr_address = prefix_ptr.data_ptr()
+        prefix_ids_address = prefix_ids.data_ptr()
+        extend_ptr_address = extend_ptr.data_ptr()
+        extend_ids_address = extend_ids.data_ptr()
+    else:
+        (query_address, prefix_address, extend_address, sink_address, output_address,
+         prefix_ptr_address, prefix_ids_address, extend_ptr_address,
+         extend_ids_address) = _launch_addresses
     scale_value = float(scale)
     metadata_safe = _main112_metadata_disjoint(
         prefix_ptr_address, extend_ptr_address, output_address, tokens,
@@ -285,19 +316,19 @@ def _launch_main112_s1_validated(
 
 def _run_main112_s1_validated(
     query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-    sink, output, scale, *, metadata,
+    sink, output, scale, *, metadata, _launch_addresses=None,
 ):
     """Guard direct public/Python14 calls after their single structural check."""
     query_device = metadata[-1]
     if torch.cuda.current_device() == query_device.index:
         return _launch_main112_s1_validated(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-            sink, output, scale, metadata=metadata,
+            sink, output, scale, metadata=metadata, _launch_addresses=_launch_addresses,
         )
     with torch.cuda.device(query_device):
         return _launch_main112_s1_validated(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-            sink, output, scale, metadata=metadata,
+            sink, output, scale, metadata=metadata, _launch_addresses=_launch_addresses,
         )
 
 
@@ -308,14 +339,15 @@ def sparse_mla_main112_s1_fwd(
     """The normal ten-argument public S1 fwd used by the package bridge."""
     assert not split_arguments, "This primary has no split inputs, partials or reduce kernel"
     assert output is not None
+    addresses = []
     metadata = _validated_main112_s1_metadata(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale,
+        sink, output, scale, _launch_addresses=addresses,
     )
     assert metadata is not None
     return _run_main112_s1_validated(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale, metadata=metadata,
+        sink, output, scale, metadata=metadata, _launch_addresses=addresses,
     )
 
 
@@ -342,11 +374,12 @@ def sparse_mla_main112_s1_native_fwd(
     The existing C15 entry retains responsibility for its native stream argument.
     """
     metadata = None
+    addresses = []
     if out is not None:
         metadata = _validated_main112_s1_metadata(
             q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
             kv_indices_extend, kv_indptr_extend, attn_sink, out, softmax_scale,
-            num_splits,
+            num_splits, _launch_addresses=addresses,
         )
     if metadata is None:
         from ...opus.mla import opus_mla_v4_prefill_a16w16_gfx1250_fwd
@@ -359,5 +392,5 @@ def sparse_mla_main112_s1_native_fwd(
     return _run_main112_s1_validated(
         q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
         kv_indices_extend, kv_indptr_extend, attn_sink, out, softmax_scale,
-        metadata=metadata,
+        metadata=metadata, _launch_addresses=addresses,
     )

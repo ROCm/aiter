@@ -30,17 +30,19 @@ def try_prefill(
 
     A structural miss returns None for the original native fallthrough.
     """
+    addresses = []
     metadata = _validated_main112_s1_metadata(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale,
+        sink, output, scale, _launch_addresses=addresses,
     )
     if metadata is None:
         return None
     if output is None:
         output = torch.empty_like(query)
+        addresses[4] = output.data_ptr()
     _launch_main112_s1_validated(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale, metadata=metadata,
+        sink, output, scale, metadata=metadata, _launch_addresses=addresses,
     )
     return output
 
@@ -56,16 +58,18 @@ def _try_prefill_query_validated(
     metadata, all pointers, scalar values, alias ranges and stream remain live.
     The public ten-argument bridge and Python14 adapter keep full validation.
     """
+    addresses = []
     metadata = _validated_main112_s1_metadata(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale, _query_metadata=query_metadata,
+        sink, output, scale, _query_metadata=query_metadata, _launch_addresses=addresses,
     )
     if metadata is None:
         return None
     if output is None:
         output = torch.empty_like(query)
+        addresses[4] = output.data_ptr()
     _launch_main112_s1_validated(
         query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-        sink, output, scale, metadata=metadata,
+        sink, output, scale, metadata=metadata, _launch_addresses=addresses,
     )
     return output
