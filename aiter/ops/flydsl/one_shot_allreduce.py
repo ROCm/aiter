@@ -39,6 +39,7 @@ from .comm_collectives_host_shared import (
     check_launch_outside_capture,
     check_payload,
     check_world_size,
+    inbox_bytes_of,
     kernel_symbol,
     payload_probes,
     preload_launcher,
@@ -199,8 +200,8 @@ class OneShotAllReduce:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on this rank, across every rung."""
-        return sum(eng.buf_bytes for eng, _ in self._by_cfg.values())
+        """IPC inbox bytes this object holds on this rank."""
+        return inbox_bytes_of(self._by_cfg.values())
 
     def _pick_cfg(self, live_bytes: int) -> tuple:
         """``(atoms, grid_cap, fanout, block)`` the ladder assigns to
@@ -591,8 +592,8 @@ class OneShotAllReduceRMSNorm:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on this rank, across every engine."""
-        return sum(eng.buf_bytes for eng, _ in self._by_cfg.values())
+        """IPC inbox bytes this object holds on this rank."""
+        return inbox_bytes_of(self._by_cfg.values())
 
     @property
     def hiddens(self) -> tuple[int, ...]:

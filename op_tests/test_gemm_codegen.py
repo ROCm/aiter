@@ -177,12 +177,12 @@ def test_get_build_targets():
         # 1.8 Live GPU fallback — requires torch and a GPU; skipped otherwise
         del os.environ["GPU_ARCHS"]
         try:
-            from aiter.jit.utils.chip_info import get_build_targets
+            from aiter.jit.utils.chip_info import get_build_targets, get_tuned_cu_nums
 
             t = get_build_targets()
             _check(
-                "No GPU_ARCHS + live GPU → single (gfx, cu_num) pair",
-                len(t) == 1 and isinstance(t[0], tuple) and len(t[0]) == 2,
+                "No GPU_ARCHS + live GPU → live pair, then a partition's full chip",
+                t == [(t[0][0], cu) for cu in get_tuned_cu_nums(t[0][1])],
                 str(t),
             )
         except (ImportError, ModuleNotFoundError):
