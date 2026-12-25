@@ -1786,6 +1786,8 @@ def _fused_moe_impl(
 
     if (
         M == 1
+        and inter_dim == _FP8_BS_M1_INTER_DIM
+        and model_dim == _FP8_BS_M1_MODEL_DIM
         and quant_type == QuantType.per_1x128
         and block_size_M is None
         and not _enforce_metadata_block_size
