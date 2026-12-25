@@ -35,8 +35,13 @@ _TILES = (
     _Tile(128, 128, 4, 0.5, 1.4, 1.6),
     _Tile(64, 64, 1, 0.2, 0.9, 2.2),
 )
+_SLOWER_TILES = ((64, 64),)
 _CK_FALLBACK = _Tile(16, 128, 4, 1.1, 0.37, 0.53)
 _CALL_US = 10.0
+_MIN_FALLBACK_US = 30.0
+_M_RANGE = (128, 32768)
+_N_RANGE = (768, 32768)
+_K_RANGES = {512: (512, 18432), 384: (768, 2304)}
 
 
 class _Plan(NamedTuple):
@@ -93,21 +98,30 @@ def _estimate_us(m: int, n: int, k: int, tile: _Tile) -> float:
 
 
 @functools.lru_cache(maxsize=1024)
-def _plan(m: int, n: int, k: int, triton: bool) -> _Plan | None:
-    body = 512 if k % 512 == 0 else 384 if k % 384 == 0 else 0
+def large_m_plan(m: int, n: int, k: int, triton: bool) -> _Plan | None:
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != _CUS:
+        return None
+    body = 512 if k % 512 == 0 else 384
+    ranges = ((m, _M_RANGE), (n, _N_RANGE), (k, _K_RANGES[body]))
+    if k % body or not all(low <= x <= high for x, (low, high) in ranges):
+        return None
     fits = {
         tile: _estimate_us(m, n, k, tile)
         for tile in _TILES
         if m >= tile.m and n >= tile.n and n % math.gcd(tile.n, 128) == 0
     }
-    if m < 128 or not body or not fits or max(m * k, n * k, 2 * m * n) >= 1 << 32:
+    if not fits:
         return None
     tile = min(fits, key=fits.get)
+    if (tile.m, tile.n) in _SLOWER_TILES:
+        return None
     if triton:
         if not _triton_order_matches(m, n, k):
             return None
-    elif fits[tile] > 0.8 * _estimate_us(m, n, k, _CK_FALLBACK):
-        return None
+    else:
+        fallback = _estimate_us(m, n, k, _CK_FALLBACK)
+        if fallback < _MIN_FALLBACK_US or fits[tile] > 0.6 * fallback:
+            return None
     tiles_m = -(-m // tile.m)
     tiles = tiles_m * -(-n // tile.n)
     slots = _groups_per_die(tile)
@@ -130,19 +144,22 @@ def gemm_a8w8_blockscale_large_m(
     triton: bool,
 ) -> torch.Tensor | None:
     """XQ @ WQ^T with the bits of the default kernel, or None if not covered."""
-    flydsl_aot_dry_run = "COMPILE_ONLY" in os.environ
-    if flydsl_aot_dry_run or get_gfx_runtime() != "gfx942" or get_cu_num() != _CUS:
-        return None
     m, k = XQ.shape
     n, w_stride = WQ.shape[0], WQ.stride(0)
+    plan = large_m_plan(m, n, k, triton)
+    flydsl_aot_dry_run = "COMPILE_ONLY" in os.environ
+    if plan is None or flydsl_aot_dry_run:
+        return None
     dev = XQ.device
     if not (
         XQ.dtype == WQ.dtype == dtypes.fp8
         and x_scale.dtype == w_scale.dtype == dtypes.fp32
         and WQ.shape[1] == k
-        and tuple(x_scale.shape) == (m, k // 128)
-        and tuple(w_scale.shape) == (-(-n // 128), k // 128)
-        and all(t.is_contiguous() for t in (XQ, x_scale, w_scale))
+        and x_scale.shape == (m, k // 128)
+        and w_scale.shape == (-(-n // 128), k // 128)
+        and XQ.is_contiguous()
+        and x_scale.is_contiguous()
+        and w_scale.is_contiguous()
         and WQ.stride(1) == 1
         and w_stride >= k
         and n * w_stride < 1 << 32
@@ -150,9 +167,6 @@ def gemm_a8w8_blockscale_large_m(
         and dev == WQ.device == x_scale.device == w_scale.device
         and dev.index == torch.cuda.current_device()
     ):
-        return None
-    plan = _plan(m, n, k, triton)
-    if plan is None:
         return None
     Y = torch.empty(m, n, dtype=dtypes.bf16, device=dev)
     args = GemmA8W8BlockscaleLargeMArgs(

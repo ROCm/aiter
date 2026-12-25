@@ -280,9 +280,9 @@ def launch_co(func, grid, block, kernarg, stream=None, shared_mem=0):
     arg_size = ctypes.c_size_t(ctypes.sizeof(kernarg))
     extra = (ctypes.c_void_p * 5)(
         HIP_LAUNCH_PARAM_BUFFER_POINTER,
-        ctypes.cast(ctypes.byref(kernarg), ctypes.c_void_p),
+        ctypes.addressof(kernarg),
         HIP_LAUNCH_PARAM_BUFFER_SIZE,
-        ctypes.cast(ctypes.byref(arg_size), ctypes.c_void_p),
+        ctypes.addressof(arg_size),
         HIP_LAUNCH_PARAM_END,
     )
     if stream is None:

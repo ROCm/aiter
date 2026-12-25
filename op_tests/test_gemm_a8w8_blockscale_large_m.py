@@ -21,7 +21,7 @@ KINDS = ("randn", "range", "zero", "special")
 MN_CK = ((300, 768), (513, 1088), (1111, 7168))
 MN_TRITON = ((2048, 2368), (2500, 7168), (4097, 1024))
 MN = MN_CK + MN_TRITON
-KS = (384, 512, 768, 1024, 1152, 2048)
+KS = (512, 768, 1024, 1152, 2048)
 PADDED = ("range", "special")
 
 
@@ -70,6 +70,17 @@ def reference(*args):
         g.gemm_a8w8_blockscale_large_m = keep
 
 
+def through_public_entry(args, ran):
+    get = large.get_function
+
+    def spy(co, name, dev):
+        ran.add(name)
+        return get(co, name, dev)
+
+    with mock.patch.object(large, "get_function", spy):
+        return aiter.gemm_a8w8_blockscale(*args, dtypes.bf16)
+
+
 def bits_differ_outside_nan(a, b):
     bits = a.view(torch.int16) != b.view(torch.int16)
     return int((bits & ~(a.isnan() & b.isnan())).sum())
@@ -86,6 +97,7 @@ def main():
         return 0
     torch.set_default_device("cuda")
     fails, tiles, ran = 0, large._TILES, set()
+    used_tiles = [t for t in tiles if (t.m, t.n) not in large._SLOWER_TILES]
     ck = large._CK_FALLBACK
     large._CK_FALLBACK = ck._replace(round_us=1e9)
 
@@ -96,14 +108,13 @@ def main():
         ref = reference(*args)
         if kind in PADDED:
             args = (args[0], pad_rows(args[1]), *args[2:])
-        for tile in tiles:
+        for tile in used_tiles:
             large._TILES = (tile,)
-            large._plan.cache_clear()
-            plan = large._plan(m, n, k, m >= 2048)
+            large.large_m_plan.cache_clear()
+            plan = large.large_m_plan(m, n, k, m >= 2048)
             if plan is None:
                 continue
-            ran.add(plan.symbol)
-            got = aiter.gemm_a8w8_blockscale(*args, dtypes.bf16)
+            got = through_public_entry(args, ran)
             d = bits_differ_outside_nan(got, ref)
             fails += d != 0
             if d:
@@ -111,8 +122,8 @@ def main():
                     f"FAIL M={m} N={n} K={k} {kind} {plan.symbol}: {d} elements differ"
                 )
     large._TILES, large._CK_FALLBACK = tiles, ck
-    large._plan.cache_clear()
-    want = len(tiles) * 4 * 2
+    large.large_m_plan.cache_clear()
+    want = len(used_tiles) * 3 * 2
     fails += len(ran) != want
     print(f"{len(ran)} of {want} kernels ran, {fails} failures")
 
@@ -130,7 +141,14 @@ def main():
         "fewer than 128 rows": make(80, 32768, 512, "randn", 2),
         "K not a multiple of 384 or 512": make(1024, 4096, 640, "randn", 3),
         "N not a multiple of 64": make(1024, 4128, 1024, "randn", 4),
-        "faster with CK": make(384, 384, 7168, "randn", 5),
+        "more than 32768 rows": make(32784, 768, 512, "randn", 5),
+        "N below 768": make(8192, 704, 1024, "randn", 5),
+        "64 x 64 tile": make(1024, 2048, 1024, "randn", 5),
+        "64 x 64 tile, N = 768": make(1617, 768, 512, "randn", 5),
+        "K = 384": make(1024, 4096, 384, "randn", 5),
+        "K = 2688": make(1024, 4096, 2688, "randn", 5),
+        "fast on CK": make(2047, 1664, 512, "randn", 5),
+        "too close to CK": make(257, 15680, 1024, "randn", 5),
         "transposed scale": (xq, w, xs.t().contiguous().t(), ws),
         "strided input": (xq.repeat_interleave(2, 0)[::2], w, xs, ws),
         "weight stored by column": (xq, w.t().contiguous().t(), xs, ws),
