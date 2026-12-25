@@ -1954,6 +1954,375 @@ __global__ void __launch_bounds__(BLOCK, 1)
 }
 
 // ---------------------------------------------------------------------------
+// Lamport one-shot fused MoE top-k slot sum (+ optional shared add) + all-reduce
+// ---------------------------------------------------------------------------
+template <typename T, int ngpus, int BLOCK, int TOPK, bool ADD>
+__global__ void __launch_bounds__(BLOCK, 1)
+    lamport_ar_moe_sum_1shot_gfx1250(const T* __restrict__ moe_slots,
+                                     const T* __restrict__ other,
+                                     T* __restrict__ output,
+                                     uint32_t* __restrict__ round_counter,
+                                     void* p0,
+                                     void* p1,
+                                     void* p2,
+                                     void* p3,
+                                     void* p4,
+                                     void* p5,
+                                     void* p6,
+                                     void* p7,
+                                     int slot,
+                                     int rank,
+                                     int packs,
+                                     int packs_per_tok,
+                                     int topk_rt)
+{
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    static_assert(BLOCK % kLamportWave == 0, "blocks are whole waves");
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    union pack
+    {
+        P data;
+        lamport_u32x4 i;
+    };
+
+    const int tid  = blockIdx.x * BLOCK + threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid / kLamportWave);
+    if(wave * kLamportWave >= packs)
+        return;
+    const uint32_t round = round_counter[wave];
+    const uint32_t rearm = (round + 2) % kLamportBuffers;
+    void* const all[8]   = {p0, p1, p2, p3, p4, p5, p6, p7};
+    char* own            = static_cast<char*>(all[0]);
+#pragma unroll
+    for(int g = 1; g < ngpus; ++g)
+        own = g == rank ? static_cast<char*>(all[g]) : own;
+
+    if(tid < packs)
+    {
+        int tok;
+        int col;
+        if((packs_per_tok & (kLamportWave - 1)) == 0)
+        {
+            const int w_tid0 = wave * kLamportWave;
+            tok              = __builtin_amdgcn_readfirstlane(w_tid0 / packs_per_tok);
+            col = __builtin_amdgcn_readfirstlane(w_tid0 % packs_per_tok) +
+                  (threadIdx.x & (kLamportWave - 1));
+        }
+        else
+        {
+            tok = tid / packs_per_tok;
+            col = tid % packs_per_tok;
+        }
+        constexpr int k_fixed = TOPK > 0 ? TOPK : 1;
+        const int k_cnt       = TOPK > 0 ? k_fixed : topk_rt;
+        const P* slot_base =
+            reinterpret_cast<const P*>(moe_slots) + (int64_t)tok * k_cnt * packs_per_tok + col;
+        float routed_acc[pack_size] = {};
+        if constexpr(TOPK > 0)
+        {
+            P svs[TOPK];
+#pragma unroll
+            for(int k = 0; k < TOPK; ++k)
+                svs[k] = slot_base[(int64_t)k * packs_per_tok];
+#pragma unroll
+            for(int k = 0; k < TOPK; ++k)
+            {
+#pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                    routed_acc[j] += upcast_s(svs[k][j]);
+            }
+        }
+        else
+        {
+            for(int k = 0; k < k_cnt; ++k)
+            {
+                const P sv = slot_base[(int64_t)k * packs_per_tok];
+#pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                    routed_acc[j] += upcast_s(sv[j]);
+            }
+        }
+
+        pack local;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            local.data[j] = downcast_s<T>(routed_acc[j]);
+        if constexpr(ADD)
+        {
+            const P b = reinterpret_cast<const P*>(other)[tid];
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                local.data[j] = downcast_s<T>(upcast_s(local.data[j]) + upcast_s(b[j]));
+        }
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            local.i[j] = lamportCanonicalize(local.i[j]);
+
+        const int64_t sent = (int64_t)(round * ngpus + rank) * slot + tid;
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+            if(g != rank)
+                lamport_store_b128(static_cast<P*>(all[g]) + sent, local.i);
+
+        const P* inbox = reinterpret_cast<const P*>(own) + (int64_t)round * ngpus * slot + tid;
+        pack scratch[ngpus];
+        bool pending;
+        do
+        {
+            asm volatile("" ::: "memory");
+#pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                scratch[g].i = lamport_load_b128(inbox + (int64_t)g * slot);
+            __builtin_amdgcn_sched_barrier(0);
+            uint32_t m = 0;
+#pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                uint32_t gm = 0;
+#pragma unroll
+                for(int j = 0; j < 4; ++j)
+                    gm |= lamportSentinelMask(scratch[g].i[j]);
+                m |= g == rank ? 0u : gm;
+            }
+            pending = m != 0;
+        } while(pending);
+
+        float x[pack_size] = {};
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+        {
+            const P v = g == rank ? local.data : scratch[g].data;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                x[j] += upcast_s(v[j]);
+        }
+        P o;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            o[j] = downcast_s<T>(x[j]);
+        reinterpret_cast<P*>(output)[tid] = o;
+    }
+
+    const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+#pragma unroll
+    for(int g = 0; g < ngpus; ++g)
+        if(g != rank)
+            lamport_store_b128(reinterpret_cast<P*>(own) + (int64_t)(rearm * ngpus + g) * slot +
+                                   tid,
+                               sentinel);
+
+    if(threadIdx.x % kLamportWave == 0)
+    {
+        round_counter[wave]                       = (round + 1) % kLamportBuffers;
+        round_counter[slot / kLamportWave + wave] = (round + 1) % kLamportBuffers;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lamport one-shot fused weighted MoE gather-reduce + shared add + all-reduce
+// ---------------------------------------------------------------------------
+template <typename T, int ngpus, int BLOCK, int TOPK, bool ADD>
+__global__ void __launch_bounds__(BLOCK, 1)
+    lamport_ar_gather_reduce_1shot_gfx1250(const T* __restrict__ grouped_out,
+                                           const T* __restrict__ other,
+                                           T* __restrict__ output,
+                                           uint32_t* __restrict__ round_counter,
+                                           void* p0,
+                                           void* p1,
+                                           void* p2,
+                                           void* p3,
+                                           void* p4,
+                                           void* p5,
+                                           void* p6,
+                                           void* p7,
+                                           const int32_t* __restrict__ topids_to_rows,
+                                           const float* __restrict__ gather_w,
+                                           int slot,
+                                           int rank,
+                                           int packs,
+                                           int packs_per_tok,
+                                           int topk_rt,
+                                           int total_grouped_rows)
+{
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    static_assert(BLOCK % kLamportWave == 0, "blocks are whole waves");
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    union pack
+    {
+        P data;
+        lamport_u32x4 i;
+    };
+
+    const int tid  = blockIdx.x * BLOCK + threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid / kLamportWave);
+    if(wave * kLamportWave >= packs)
+        return;
+    const uint32_t round = round_counter[wave];
+    const uint32_t rearm = (round + 2) % kLamportBuffers;
+    void* const all[8]   = {p0, p1, p2, p3, p4, p5, p6, p7};
+    char* own            = static_cast<char*>(all[0]);
+#pragma unroll
+    for(int g = 1; g < ngpus; ++g)
+        own = g == rank ? static_cast<char*>(all[g]) : own;
+
+    if(tid < packs)
+    {
+        int tok;
+        int col;
+        const bool wave_single_tok = ((packs_per_tok & (kLamportWave - 1)) == 0);
+        if(wave_single_tok)
+        {
+            const int w_tid0 = wave * kLamportWave;
+            tok              = __builtin_amdgcn_readfirstlane(w_tid0 / packs_per_tok);
+            col = __builtin_amdgcn_readfirstlane(w_tid0 % packs_per_tok) +
+                  (threadIdx.x & (kLamportWave - 1));
+        }
+        else
+        {
+            tok = tid / packs_per_tok;
+            col = tid % packs_per_tok;
+        }
+        constexpr int k_fixed = TOPK > 0 ? TOPK : 1;
+        const int k_cnt       = TOPK > 0 ? k_fixed : topk_rt;
+        const int map_base    = tok * k_cnt;
+        const P* g_base       = reinterpret_cast<const P*>(grouped_out);
+        float routed_acc[pack_size] = {};
+
+        if constexpr(TOPK > 0)
+        {
+            int32_t rows_k[TOPK];
+            float ws_k[TOPK];
+            P svs[TOPK];
+#pragma unroll
+            for(int k = 0; k < TOPK; ++k)
+            {
+                int32_t r = topids_to_rows[map_base + k];
+                float wv  = gather_w[map_base + k];
+                if(wave_single_tok)
+                {
+                    r  = __builtin_amdgcn_readfirstlane(r);
+                    wv = __builtin_bit_cast(
+                        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(uint32_t, wv)));
+                }
+                rows_k[k] = r;
+                ws_k[k]   = wv;
+            }
+            // Issue all TOPK 16B payload loads upfront before arithmetic so HBM
+            // random-gather latency overlaps across all TOPK slots.
+#pragma unroll
+            for(int k = 0; k < TOPK; ++k)
+            {
+                if(rows_k[k] >= 0 && rows_k[k] < total_grouped_rows)
+                    svs[k] = g_base[(int64_t)rows_k[k] * packs_per_tok + col];
+            }
+#pragma unroll
+            for(int k = 0; k < TOPK; ++k)
+            {
+#pragma clang fp contract(off)
+                if(rows_k[k] >= 0 && rows_k[k] < total_grouped_rows)
+                {
+                    const float w_f32 = ws_k[k];
+#pragma unroll
+                    for(int j = 0; j < pack_size; ++j)
+                        routed_acc[j] = routed_acc[j] + (w_f32 * upcast_s(svs[k][j]));
+                }
+            }
+        }
+        else
+        {
+            for(int k = 0; k < k_cnt; ++k)
+            {
+#pragma clang fp contract(off)
+                const int32_t row_i32 = topids_to_rows[map_base + k];
+                if(row_i32 >= 0 && row_i32 < total_grouped_rows)
+                {
+                    const float w_f32 = gather_w[map_base + k];
+                    const P sv        = g_base[(int64_t)row_i32 * packs_per_tok + col];
+#pragma unroll
+                    for(int j = 0; j < pack_size; ++j)
+                        routed_acc[j] = routed_acc[j] + (w_f32 * upcast_s(sv[j]));
+                }
+            }
+        }
+
+        pack local;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            local.data[j] = downcast_s<T>(routed_acc[j]);
+        if constexpr(ADD)
+        {
+            const P b = reinterpret_cast<const P*>(other)[tid];
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                local.data[j] = downcast_s<T>(upcast_s(local.data[j]) + upcast_s(b[j]));
+        }
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            local.i[j] = lamportCanonicalize(local.i[j]);
+
+        const int64_t sent = (int64_t)(round * ngpus + rank) * slot + tid;
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+            if(g != rank)
+                lamport_store_b128(static_cast<P*>(all[g]) + sent, local.i);
+
+        const P* inbox = reinterpret_cast<const P*>(own) + (int64_t)round * ngpus * slot + tid;
+        pack scratch[ngpus];
+        bool pending;
+        do
+        {
+            asm volatile("" ::: "memory");
+#pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+                scratch[g].i = lamport_load_b128(inbox + (int64_t)g * slot);
+            __builtin_amdgcn_sched_barrier(0);
+            uint32_t m = 0;
+#pragma unroll
+            for(int g = 0; g < ngpus; ++g)
+            {
+                uint32_t gm = 0;
+#pragma unroll
+                for(int j = 0; j < 4; ++j)
+                    gm |= lamportSentinelMask(scratch[g].i[j]);
+                m |= g == rank ? 0u : gm;
+            }
+            pending = m != 0;
+        } while(pending);
+
+        float x[pack_size] = {};
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+        {
+            const P v = g == rank ? local.data : scratch[g].data;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                x[j] += upcast_s(v[j]);
+        }
+        P o;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            o[j] = downcast_s<T>(x[j]);
+        reinterpret_cast<P*>(output)[tid] = o;
+    }
+
+    const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+#pragma unroll
+    for(int g = 0; g < ngpus; ++g)
+        if(g != rank)
+            lamport_store_b128(reinterpret_cast<P*>(own) + (int64_t)(rearm * ngpus + g) * slot +
+                                   tid,
+                               sentinel);
+
+    if(threadIdx.x % kLamportWave == 0)
+    {
+        round_counter[wave]                       = (round + 1) % kLamportBuffers;
+        round_counter[slot / kLamportWave + wave] = (round + 1) % kLamportBuffers;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Lamport two-shot all-reduce
 // ---------------------------------------------------------------------------
 // A pack's words against the inbox's sentinel, all bits set. 2-byte dtypes keep
@@ -2662,6 +3031,116 @@ struct LamportArRms
         DISPATCH_NGPUS_1250(world_size, LAUNCH_LAMPORT_1SHOT);
 #undef LAUNCH_LAMPORT_1SHOT
 #undef LAUNCH_LAMPORT_1SHOT_B
+    }
+
+    template <typename T, bool ADD>
+    void run_moe_sum_1shot(hipStream_t stream,
+                           const T* moe_slots,
+                           const T* other,
+                           T* output,
+                           int64_t tokens,
+                           int topk,
+                           int hidden)
+    {
+        constexpr int pack_size = 16 / sizeof(T);
+        if(topk <= 0)
+            throw std::runtime_error("lamport moe_sum all-reduce: topk must be >= 1");
+        if(hidden <= 0 || hidden % pack_size != 0)
+            throw std::runtime_error("lamport moe_sum all-reduce: hidden must be a multiple of " +
+                                     std::to_string(pack_size));
+        const int64_t numel = tokens * (int64_t)hidden;
+        const int64_t packs = ar_packs<T>(numel, slot);
+        if(packs == 0)
+            return;
+        const int packs_per_tok = hidden / pack_size;
+        const int blocks        = (int)((packs + 255) / 256);
+#define LAUNCH_LAMPORT_MSUM(NG)                                                                \
+    lamport_ar_moe_sum_1shot_gfx1250<T, NG, 256, 0, ADD><<<blocks, 256, 0, stream>>>(          \
+        moe_slots,                                                                             \
+        other,                                                                                 \
+        output,                                                                                \
+        d_round,                                                                               \
+        peers.ptrs[0],                                                                         \
+        peers.ptrs[1],                                                                         \
+        peers.ptrs[2],                                                                         \
+        peers.ptrs[3],                                                                         \
+        peers.ptrs[4],                                                                         \
+        peers.ptrs[5],                                                                         \
+        peers.ptrs[6],                                                                         \
+        peers.ptrs[7],                                                                         \
+        slot,                                                                                  \
+        rank,                                                                                  \
+        (int)packs,                                                                            \
+        packs_per_tok,                                                                         \
+        topk)
+        DISPATCH_NGPUS_1250(world_size, LAUNCH_LAMPORT_MSUM);
+#undef LAUNCH_LAMPORT_MSUM
+    }
+
+    template <typename T, bool ADD>
+    void run_gather_reduce_1shot(hipStream_t stream,
+                                 const T* grouped_out,
+                                 const int32_t* topids_to_rows,
+                                 const float* gather_w,
+                                 const T* other,
+                                 T* output,
+                                 int64_t tokens,
+                                 int topk,
+                                 int hidden,
+                                 int total_grouped_rows)
+    {
+        constexpr int pack_size = 16 / sizeof(T);
+        if(topk <= 0)
+            throw std::runtime_error("lamport gather_reduce all-reduce: topk must be >= 1");
+        if(hidden <= 0 || hidden % pack_size != 0)
+            throw std::runtime_error(
+                "lamport gather_reduce all-reduce: hidden must be a multiple of " +
+                std::to_string(pack_size));
+        const int64_t numel = tokens * (int64_t)hidden;
+        const int64_t packs = ar_packs<T>(numel, slot);
+        if(packs == 0)
+            return;
+        const int packs_per_tok = hidden / pack_size;
+        const int threads       = packs <= 2048 ? 64 : 256;
+        const int blocks        = (int)((packs + threads - 1) / threads);
+#define LAUNCH_LAMPORT_GRED_BK(NG, B, TK)                                                           \
+    lamport_ar_gather_reduce_1shot_gfx1250<T, NG, B, TK, ADD><<<blocks, B, 0, stream>>>(            \
+        grouped_out,                                                                                \
+        other,                                                                                      \
+        output,                                                                                     \
+        d_round,                                                                                    \
+        peers.ptrs[0],                                                                              \
+        peers.ptrs[1],                                                                              \
+        peers.ptrs[2],                                                                              \
+        peers.ptrs[3],                                                                              \
+        peers.ptrs[4],                                                                              \
+        peers.ptrs[5],                                                                              \
+        peers.ptrs[6],                                                                              \
+        peers.ptrs[7],                                                                              \
+        topids_to_rows,                                                                             \
+        gather_w,                                                                                   \
+        slot,                                                                                       \
+        rank,                                                                                       \
+        (int)packs,                                                                                 \
+        packs_per_tok,                                                                              \
+        topk,                                                                                       \
+        total_grouped_rows)
+#define LAUNCH_LAMPORT_GRED_B(NG, B)                        \
+    switch(topk)                                            \
+    {                                                       \
+    case 6: LAUNCH_LAMPORT_GRED_BK(NG, B, 6); break;        \
+    default: LAUNCH_LAMPORT_GRED_BK(NG, B, 0); break;       \
+    }
+#define LAUNCH_LAMPORT_GRED(NG)                             \
+    switch(threads)                                         \
+    {                                                       \
+    case 64: LAUNCH_LAMPORT_GRED_B(NG, 64); break;          \
+    default: LAUNCH_LAMPORT_GRED_B(NG, 256); break;         \
+    }
+        DISPATCH_NGPUS_1250(world_size, LAUNCH_LAMPORT_GRED);
+#undef LAUNCH_LAMPORT_GRED
+#undef LAUNCH_LAMPORT_GRED_B
+#undef LAUNCH_LAMPORT_GRED_BK
     }
 
     // output = all-reduce of input, numel values, as a reduce-scatter and an
@@ -3553,6 +4032,65 @@ public:
         if(!lamport_)
             throw std::runtime_error("allreduce_add_lamport: call init_lamport_ar_rms first");
         lamport_->run_1shot<T, true>(stream, input, other, output, numel);
+    }
+
+    template <typename T>
+    void allreduce_moe_sum_add_lamport(hipStream_t stream,
+                                       const T* moe_slots,
+                                       const T* other,
+                                       T* output,
+                                       int64_t tokens,
+                                       int topk,
+                                       int hidden)
+    {
+        if(!lamport_)
+            throw std::runtime_error(
+                "allreduce_moe_sum_add_lamport: call init_lamport_ar_rms first");
+        if(other != nullptr)
+            lamport_->run_moe_sum_1shot<T, true>(
+                stream, moe_slots, other, output, tokens, topk, hidden);
+        else
+            lamport_->run_moe_sum_1shot<T, false>(
+                stream, moe_slots, nullptr, output, tokens, topk, hidden);
+    }
+
+    template <typename T>
+    void allreduce_gather_reduce_add_lamport(hipStream_t stream,
+                                             const T* grouped_out,
+                                             const int32_t* topids_to_rows,
+                                             const float* gather_w,
+                                             const T* other,
+                                             T* output,
+                                             int64_t tokens,
+                                             int topk,
+                                             int hidden,
+                                             int total_grouped_rows)
+    {
+        if(!lamport_)
+            throw std::runtime_error(
+                "allreduce_gather_reduce_add_lamport: call init_lamport_ar_rms first");
+        if(other != nullptr)
+            lamport_->run_gather_reduce_1shot<T, true>(stream,
+                                                       grouped_out,
+                                                       topids_to_rows,
+                                                       gather_w,
+                                                       other,
+                                                       output,
+                                                       tokens,
+                                                       topk,
+                                                       hidden,
+                                                       total_grouped_rows);
+        else
+            lamport_->run_gather_reduce_1shot<T, false>(stream,
+                                                        grouped_out,
+                                                        topids_to_rows,
+                                                        gather_w,
+                                                        nullptr,
+                                                        output,
+                                                        tokens,
+                                                        topk,
+                                                        hidden,
+                                                        total_grouped_rows);
     }
 
     // Lamport all-reduce on the same inbox: one-shot (lamport_ar_1shot_gfx1250,

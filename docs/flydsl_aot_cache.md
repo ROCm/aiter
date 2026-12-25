@@ -1038,12 +1038,13 @@ FlyDSL kernels those rows reach launch through these caches:
 
 | Cache | Kernel | How |
 |---|---|---|
-| `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
+| `grouped_gemm_a8w4_tdm_gfx1250`, `grouped_gemm_a8w4_tdm_ext_gfx1250` | `launch_gemm_a8w4_tdm` (`mxfp4_preshuffle_gfx1250_tdm` / `_ext`), the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
+| `moe_route_psum_c16` | `kernels/moe_contiguous_psum_c16.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
 
 The other helper builders stay on the JIT path: no replay reaches them. They

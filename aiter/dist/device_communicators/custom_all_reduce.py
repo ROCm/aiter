@@ -19,6 +19,8 @@ import ctypes
 import functools
 import os
 import pickle
+import time
+import types
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -1638,6 +1640,11 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
+        self._dp_peer_ex_ptrs = None
+        self._dp_peer_ex_inbox_u8 = None
+        self._dp_peer_ex_payload_max = 0
+        self._dp_peer_ex_sync_off = 0
+        self._init_dp_logits_peer_exchange(world_size)
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -2241,22 +2248,22 @@ class CustomAllreduce:
             size,
         )
 
-    def _alloc_lamport_inbox(self, world_size: int, size: int) -> list[int] | None:
-        """This rank's Lamport inbox of size bytes, on the meta buffer's
-        transport, and every rank's, mapped into this process; None, on every
-        rank, where symm_mem cannot map the peers of another node.
-
-        IPC: cached memory, polling it measured 0.3-1.5 us faster than uncached.
-        """
+    def _alloc_named_inbox(
+        self, key: str, world_size: int, size: int
+    ) -> list[int] | None:
+        """Allocate a ``size``-byte symmetric inbox named ``key`` on the active
+        transport and return every rank's mapped device pointer, or None when
+        cross-node ``symm_mem`` cannot map peers."""
         if self._use_symm_mem:
             import torch.distributed._symmetric_memory as symm_mem
 
             buf = symm_mem.empty(size, dtype=torch.uint8, device=self.device)
-            hdl = self._rendezvous(buf, "lamport")
+            hdl = self._rendezvous(buf, key)
             if hdl is None:
                 logger.warning(
-                    "Custom allreduce: the Lamport kernels are off because "
-                    "symm_mem could not map their inbox on other nodes."
+                    "Custom allreduce: '%s' inbox disabled because symm_mem "
+                    "could not map peers on other nodes.",
+                    key,
                 )
                 return None
             self._pool.keep(buf, hdl)
@@ -2268,19 +2275,255 @@ class CustomAllreduce:
             ranks_tag = "_".join(
                 map(str, sorted(dist.get_process_group_ranks(self.group)))
             )
-            self._vmm_lamport = VMMBuffer(size, self.device.index)
-            ptrs, self._vmm_lamport_imports = vmm_exchange(
+            vmm_buf = VMMBuffer(size, self.device.index)
+            ptrs, imports = vmm_exchange(
                 self.rank,
                 world_size,
-                "lamport",
-                self._vmm_lamport,
+                key,
+                vmm_buf,
                 store,
                 ranks_tag,
                 list(range(world_size)),
             )
+            if (
+                not hasattr(self, "_vmm_named_inboxes")
+                or self._vmm_named_inboxes is None
+            ):
+                self._vmm_named_inboxes = {}
+            self._vmm_named_inboxes[key] = (vmm_buf, imports)
+            if key == "lamport":
+                self._vmm_lamport = vmm_buf
+                self._vmm_lamport_imports = imports
             return ptrs
-        self._pool.create("lamport", size, raw_cached=True)
-        return self._pool.open_peer_buffers("lamport")
+        self._pool.create(key, size, raw_cached=True)
+        return self._pool.open_peer_buffers(key)
+
+    def _alloc_lamport_inbox(self, world_size: int, size: int) -> list[int] | None:
+        """This rank's Lamport inbox of size bytes, on the meta buffer's
+        transport, and every rank's, mapped into this process; None, on every
+        rank, where symm_mem cannot map the peers of another node.
+
+        IPC: cached memory, polling it measured 0.3-1.5 us faster than uncached.
+        """
+        return self._alloc_named_inbox("lamport", world_size, size)
+
+    def _init_dp_logits_peer_exchange(self, world_size: int) -> None:
+        """Set up and precompile the pure-FlyDSL DP logits peer-exchange inbox
+        when ``ATOM_DP_LOGITS_PEER_EXCHANGE=1`` and ``ATOM_DP_LM_HEAD_MODE=allgather``.
+        """
+        if self.disabled or not self._is_gfx1250:
+            return
+        peer_ex_env = (
+            os.environ.get("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").strip().lower()
+        )
+        if peer_ex_env not in ("1", "true"):
+            return
+        _COARSE_GRAIN = 2 * 1024 * 1024
+        try:
+            raw_bytes = int(
+                os.environ.get("AITER_DP_LOGITS_EXCHANGE_BYTES", str(208 * 1024 * 1024))
+                or str(208 * 1024 * 1024)
+            )
+            max_iters = max(
+                0, int(os.environ.get("AITER_DP_LOGITS_SYNC_MAX_ITERS", "0") or "0")
+            )
+        except ValueError:
+            raw_bytes = 0
+            max_iters = 0
+        size = (
+            (max(0, raw_bytes) + _COARSE_GRAIN - 1) // _COARSE_GRAIN
+        ) * _COARSE_GRAIN
+        lm_mode = os.environ.get("ATOM_DP_LM_HEAD_MODE", "all2all").lower()
+        aiter_peer_ex_env = (
+            os.environ.get("AITER_DP_LOGITS_PEER_EXCHANGE", "1").strip().lower()
+        )
+        local_ok = (
+            self._is_gfx1250
+            and _FLY_IMPORT_OK
+            and world_size in (2, 4, 8)
+            and (world_size == 2 or self.fully_connected)
+            and size >= 2 * _COARSE_GRAIN
+            and lm_mode == "allgather"
+            and peer_ex_env in ("1", "true")
+            and aiter_peer_ex_env not in ("0", "false")
+            and os.environ.get("COMPILE_ONLY", "0") != "1"
+        )
+        plan = (
+            {"ws": world_size, "size": size, "max_iters": max_iters}
+            if local_ok
+            else "disabled_or_unsupported"
+        )
+        if not all_ranks_agree_on_plan(
+            plan, self.group, owner="DP logits peer exchange"
+        ):
+            return
+        from aiter.ops.flydsl.kernels.dp_logits_peer_exchange_gfx1250 import (
+            SYNC_REGION_BYTES,
+            is_dp_logits_peer_exchange_compiled,
+            launch_dp_logits_peer_exchange,
+            mark_dp_logits_peer_exchange_enabled,
+            preload_dp_logits_peer_exchange,
+            seal_dp_logits_peer_exchange,
+        )
+
+        # Phase 1: non-dispatching compile + rank vote so a single-rank JIT
+        # error declines cleanly without hanging peers in a collective spin.
+        try:
+            preload_dp_logits_peer_exchange(world_size, self.device)
+            preload_ok = True
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "DP logits peer exchange disabled: kernel preload failed.",
+                exc_info=True,
+            )
+            preload_ok = False
+        if not all_ranks_agree(preload_ok, self.group):
+            return
+
+        # Phase 2: collective symmetric inbox allocation (lets transport errors
+        # propagate identically to _init_lamport_ar_rms rather than desyncing
+        # IPC/VMM sequence numbers).
+        ptrs = self._alloc_named_inbox("peer_exchange", world_size, size)
+        if ptrs is None:
+            return
+        sync_reserve = _COARSE_GRAIN
+        payload_max = size - sync_reserve
+        sync_off = payload_max
+        assert sync_reserve >= SYNC_REGION_BYTES
+        sync_holder = types.SimpleNamespace()
+        sync_holder.__cuda_array_interface__ = {
+            "shape": (SYNC_REGION_BYTES,),
+            "typestr": "|u1",
+            "data": (ptrs[self.rank] + sync_off, False),
+            "version": 3,
+        }
+        torch.as_tensor(sync_holder, device=self.device).zero_()
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+
+        # Phase 3: collective 0-row handshake loads _cf in memory and verifies
+        # cross-rank start/end sync before sealing.
+        try:
+            dummy_out = torch.empty(
+                (0, world_size * 8), dtype=torch.bfloat16, device=self.device
+            )
+            ok = launch_dp_logits_peer_exchange(
+                dummy_out,
+                ptrs,
+                sync_off,
+                self.rank,
+                0,
+                0,
+                1,
+                precompile=True,
+            )
+            done_ev = torch.cuda.Event()
+            done_ev.record(torch.cuda.current_stream(self.device))
+            deadline = time.monotonic() + 30.0
+            while not done_ev.query():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "DP logits peer exchange init handshake timed out"
+                    )
+                time.sleep(0.005)
+            ok = bool(ok) and is_dp_logits_peer_exchange_compiled(world_size)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "DP logits peer exchange disabled: handshake launch failed.",
+                exc_info=True,
+            )
+            ok = False
+        if not all_ranks_agree(ok, self.group):
+            return
+        dist.barrier(group=self.group)
+        seal_dp_logits_peer_exchange(True)
+        mark_dp_logits_peer_exchange_enabled(self.rank)
+        self._dp_peer_ex_ptrs = ptrs
+        self._dp_peer_ex_payload_max = payload_max
+        self._dp_peer_ex_sync_off = sync_off
+        inbox_holder = types.SimpleNamespace()
+        inbox_holder.__cuda_array_interface__ = {
+            "shape": (payload_max,),
+            "typestr": "|u1",
+            "data": (ptrs[self.rank], False),
+            "version": 3,
+        }
+        self._dp_peer_ex_inbox_u8 = torch.as_tensor(inbox_holder, device=self.device)
+        if self.rank == 0:
+            logger.info(
+                "Custom allreduce gfx1250 DP logits peer exchange enabled "
+                "(payload %d MiB, world_size=%d).",
+                payload_max >> 20,
+                world_size,
+            )
+
+    def should_dp_logits_peer_exchange(
+        self, max_rows: int, vshard: int, dtype: torch.dtype
+    ) -> bool:
+        """Whether ``dp_logits_peer_exchange`` can serve ``[W * max_rows, vshard]``."""
+        if self.disabled or getattr(self, "_dp_peer_ex_ptrs", None) is None:
+            return False
+        if dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if vshard <= 0 or vshard % 8 != 0 or max_rows < 0:
+            return False
+        nbytes = self.world_size * int(max_rows) * int(vshard) * dtype.itemsize
+        return nbytes <= self._dp_peer_ex_payload_max
+
+    def dp_logits_inbox_view(
+        self, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Zero-copy tensor view over this rank's DP logits peer-exchange inbox."""
+        if getattr(self, "_dp_peer_ex_ptrs", None) is None:
+            raise RuntimeError("DP logits peer exchange inbox is not initialized")
+        nbytes = dtype.itemsize
+        for s in shape:
+            nbytes *= int(s)
+        if nbytes > self._dp_peer_ex_payload_max:
+            raise ValueError(
+                f"DP logits inbox view {nbytes} B exceeds payload cap {self._dp_peer_ex_payload_max} B"
+            )
+        cached_u8 = getattr(self, "_dp_peer_ex_inbox_u8", None)
+        if cached_u8 is not None:
+            return cached_u8.narrow(0, 0, nbytes).view(dtype).view(*shape)
+        holder = types.SimpleNamespace()
+        holder.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (self._dp_peer_ex_ptrs[self.rank], False),
+            "version": 3,
+        }
+        flat = torch.as_tensor(holder, device=self.device)
+        return flat.view(dtype).view(*shape)
+
+    def dp_logits_peer_exchange(
+        self,
+        *,
+        max_rows: int,
+        local_rows: int,
+        vshard: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        """Pull ``[local_rows, W * vshard]`` from all ranks' ``[W * max_rows, vshard]`` inboxes."""
+        from aiter.ops.flydsl.kernels.dp_logits_peer_exchange_gfx1250 import (
+            launch_dp_logits_peer_exchange,
+        )
+
+        out = torch.empty(
+            (int(local_rows), self.world_size * int(vshard)),
+            dtype=dtype,
+            device=self.device,
+        )
+        ok = launch_dp_logits_peer_exchange(
+            out,
+            self._dp_peer_ex_ptrs,
+            self._dp_peer_ex_sync_off,
+            self.rank,
+            int(max_rows),
+            int(local_rows),
+            int(vshard) // 8,
+        )
+        return out if ok else None
 
     # TODO: the gfx9 lamport init, lamport all_reduce (and all_reduce_add, the
     # same kernels and inboxes) only for now; it also sets up lamport AR +
@@ -2865,6 +3108,143 @@ class CustomAllreduce:
         ops.allreduce_add_lamport_gfx1250(
             self._ptr, _lamport_aligned(inp), _lamport_aligned(other), out
         )
+        return out
+
+    def _lamport_1shot_cap_bytes(self) -> int:
+        return min(
+            _LAMPORT_AR_1SHOT_MAX_BYTES.get(
+                self.world_size, self._lamport_ar_max_bytes
+            ),
+            self._lamport_ar_max_bytes,
+        )
+
+    def should_lamport_ar_moe_sum_add(
+        self, moe_slots: torch.Tensor, other: torch.Tensor | None = None
+    ) -> bool:
+        """Whether lamport_ar_moe_sum_add takes [tokens, topk, hidden] moe_slots
+        (+ optional [tokens, hidden] other) on the Lamport 1-shot inbox."""
+        cap = self._lamport_1shot_cap_bytes()
+        if self.disabled or cap <= 0:
+            return False
+        if moe_slots.dim() != 3 or not moe_slots.is_contiguous():
+            return False
+        tokens, topk, hidden = moe_slots.shape
+        if topk < 1 or hidden <= 0:
+            return False
+        out_numel = tokens * hidden
+        nbytes = out_numel * moe_slots.element_size()
+        if (
+            moe_slots.dtype not in (torch.float16, torch.bfloat16)
+            or (hidden * moe_slots.element_size()) % 16 != 0
+            or not (0 < nbytes <= cap)
+        ):
+            return False
+        return not (
+            other is not None
+            and (
+                other.dtype != moe_slots.dtype
+                or other.shape != (tokens, hidden)
+                or not other.is_contiguous()
+            )
+        )
+
+    def lamport_ar_moe_sum_add(
+        self, moe_slots: torch.Tensor, other: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        tokens, _, hidden = moe_slots.shape
+        out = torch.empty(
+            (tokens, hidden), dtype=moe_slots.dtype, device=moe_slots.device
+        )
+        aligned_slots = _lamport_aligned(moe_slots)
+        if other is not None:
+            ops.allreduce_moe_sum_add_lamport_gfx1250(
+                self._ptr, aligned_slots, _lamport_aligned(other), out, True
+            )
+        else:
+            ops.allreduce_moe_sum_add_lamport_gfx1250(
+                self._ptr, aligned_slots, out, out, False
+            )
+        return out
+
+    def should_lamport_ar_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+    ) -> bool:
+        cap = min(self._lamport_1shot_cap_bytes(), 1 << 20)
+        if self.disabled or cap <= 0:
+            return False
+        if (
+            grouped_out.dim() != 2
+            or topids_to_rows.dim() != 2
+            or not grouped_out.is_contiguous()
+            or not topids_to_rows.is_contiguous()
+            or not gather_w.is_contiguous()
+            or topids_to_rows.dtype != torch.int32
+            or gather_w.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        ):
+            return False
+        _, hidden = grouped_out.shape
+        tokens, topk = topids_to_rows.shape
+        if topk < 1 or hidden <= 0 or gather_w.numel() != tokens * topk:
+            return False
+        nbytes = tokens * hidden * grouped_out.element_size()
+        if (
+            tokens > 96
+            or grouped_out.dtype not in (torch.float16, torch.bfloat16)
+            or (hidden * grouped_out.element_size()) % 16 != 0
+            or not (0 < nbytes <= cap)
+        ):
+            return False
+        return not (
+            other is not None
+            and (
+                other.dtype != grouped_out.dtype
+                or other.shape != (tokens, hidden)
+                or not other.is_contiguous()
+            )
+        )
+
+    def lamport_ar_gather_reduce_add(
+        self,
+        grouped_out: torch.Tensor,
+        topids_to_rows: torch.Tensor,
+        gather_w: torch.Tensor,
+        other: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tokens = topids_to_rows.shape[0]
+        hidden = grouped_out.shape[1]
+        out = torch.empty(
+            (tokens, hidden), dtype=grouped_out.dtype, device=grouped_out.device
+        )
+        aligned_grouped = _lamport_aligned(grouped_out)
+        gw_f32 = (
+            gather_w
+            if gather_w.dtype == torch.float32
+            else gather_w.to(torch.float32).contiguous()
+        )
+        if other is not None:
+            ops.allreduce_gather_reduce_add_lamport_gfx1250(
+                self._ptr,
+                aligned_grouped,
+                topids_to_rows,
+                gw_f32,
+                _lamport_aligned(other),
+                out,
+                True,
+            )
+        else:
+            ops.allreduce_gather_reduce_add_lamport_gfx1250(
+                self._ptr,
+                aligned_grouped,
+                topids_to_rows,
+                gw_f32,
+                out,
+                out,
+                False,
+            )
         return out
 
     def should_lamport_ar(self, inp: torch.Tensor, two_shot: bool = False) -> bool:
@@ -3602,8 +3982,6 @@ class CustomAllreduce:
         all-to-all), so write it right before the all-to-all. When the call has
         returned on a rank, no peer reads the buffer any more.
         """
-        import types
-
         nbytes = dtype.itemsize
         for s in shape:
             nbytes *= int(s)
@@ -4649,6 +5027,16 @@ class CustomAllreduce:
             except (AttributeError, RuntimeError):
                 pass
             self._ptr = 0
+        if getattr(self, "_vmm_named_inboxes", None):
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:  # noqa: BLE001, S110
+                pass
+        self._dp_peer_ex_ptrs = None
+        self._dp_peer_ex_inbox_u8 = None
+        self._vmm_named_inboxes = None
+        self._vmm_lamport = None
+        self._vmm_lamport_imports = None
         # Free the meta + input (max_size) buffers deterministically
         # instead of leaving them for GC to reclaim via IPCBuffer.__del__.
         pool = getattr(self, "_pool", None)

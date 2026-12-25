@@ -77,6 +77,42 @@ def tensor_model_parallel_all_reduce_add(
     )
 
 
+def tensor_model_parallel_all_reduce_moe_sum_add(
+    moe_slots: torch.Tensor,
+    other: torch.Tensor | None = None,
+    use_new: bool = True,
+    open_fp8_quant: bool = False,
+    prefill_support: bool = False,
+) -> torch.Tensor:
+    """Fused MoE top-k sum ([tokens, topk, hidden]) + optional shared add + TP all_reduce."""
+    _assert_no_custom_group("tensor_model_parallel_all_reduce_moe_sum_add")
+    return get_tp_group().all_reduce_moe_sum_add(
+        moe_slots, other, use_new, open_fp8_quant, prefill_support
+    )
+
+
+def tensor_model_parallel_all_reduce_gather_reduce_add(
+    grouped_out: torch.Tensor,
+    topids_to_rows: torch.Tensor,
+    gather_w: torch.Tensor,
+    other: torch.Tensor | None = None,
+    use_new: bool = True,
+    open_fp8_quant: bool = False,
+    prefill_support: bool = False,
+) -> torch.Tensor:
+    """Fused weighted MoE gather-reduce + optional shared add + TP all_reduce."""
+    _assert_no_custom_group("tensor_model_parallel_all_reduce_gather_reduce_add")
+    return get_tp_group().all_reduce_gather_reduce_add(
+        grouped_out,
+        topids_to_rows,
+        gather_w,
+        other,
+        use_new,
+        open_fp8_quant,
+        prefill_support,
+    )
+
+
 def tensor_model_parallel_fused_allreduce_rmsnorm(
     input_: torch.Tensor,
     residual_inp_: torch.Tensor,

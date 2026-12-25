@@ -829,6 +829,112 @@ void allreduce_add_lamport(fptr_t _fa,
 #undef RUN_LAMPORT_ADD
 }
 
+void allreduce_moe_sum_add_lamport(fptr_t _fa,
+                                   const aiter_tensor_t& moe_slots,
+                                   const aiter_tensor_t& other,
+                                   const aiter_tensor_t& out,
+                                   bool has_other)
+{
+    HipDeviceGuard device_guard(moe_slots.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    if(moe_slots.dim() != 3 || !moe_slots.is_contiguous())
+        throw std::runtime_error(
+            "allreduce_moe_sum_add_lamport requires contiguous 3D [tokens, topk, hidden] moe_slots");
+    const int64_t tokens = moe_slots.size(0);
+    const int64_t topk   = moe_slots.size(1);
+    const int64_t hidden = moe_slots.size(2);
+    if(out.numel() != tokens * hidden || out.dtype() != moe_slots.dtype() ||
+       !out.is_contiguous() || out.device_id != moe_slots.device_id)
+        throw std::runtime_error(
+            "allreduce_moe_sum_add_lamport requires matching contiguous [tokens, hidden] out");
+    if(has_other && (other.numel() != tokens * hidden || other.dtype() != moe_slots.dtype() ||
+                     !other.is_contiguous() || other.device_id != moe_slots.device_id))
+        throw std::runtime_error(
+            "allreduce_moe_sum_add_lamport requires matching contiguous [tokens, hidden] other");
+
+#define RUN_LAMPORT_MSUM_ADD(T)                                                         \
+    fa->allreduce_moe_sum_add_lamport<T>(                                               \
+        stream,                                                                         \
+        reinterpret_cast<const T*>(moe_slots.data_ptr()),                               \
+        has_other ? reinterpret_cast<const T*>(other.data_ptr()) : nullptr,             \
+        reinterpret_cast<T*>(out.data_ptr()),                                           \
+        tokens,                                                                         \
+        (int)topk,                                                                      \
+        (int)hidden)
+
+    switch(moe_slots.dtype())
+    {
+    case AITER_DTYPE_fp16: RUN_LAMPORT_MSUM_ADD(opus::fp16_t); break;
+    case AITER_DTYPE_bf16: RUN_LAMPORT_MSUM_ADD(opus::bf16_t); break;
+    default:
+        throw std::runtime_error(
+            "allreduce_moe_sum_add_lamport only supports float16 and bfloat16");
+    }
+#undef RUN_LAMPORT_MSUM_ADD
+}
+
+void allreduce_gather_reduce_add_lamport(fptr_t _fa,
+                                         const aiter_tensor_t& grouped_out,
+                                         const aiter_tensor_t& topids_to_rows,
+                                         const aiter_tensor_t& gather_w,
+                                         const aiter_tensor_t& other,
+                                         const aiter_tensor_t& out,
+                                         bool has_other)
+{
+    HipDeviceGuard device_guard(grouped_out.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    if(grouped_out.dim() != 2 || !grouped_out.is_contiguous())
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport requires contiguous 2D [rows, hidden] grouped_out");
+    if(topids_to_rows.dim() != 2 || !topids_to_rows.is_contiguous() ||
+       topids_to_rows.dtype() != AITER_DTYPE_i32 ||
+       topids_to_rows.device_id != grouped_out.device_id)
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport requires contiguous int32 [tokens, topk] topids_to_rows");
+    const int64_t total_grouped_rows = grouped_out.size(0);
+    const int64_t hidden             = grouped_out.size(1);
+    const int64_t tokens             = topids_to_rows.size(0);
+    const int64_t topk               = topids_to_rows.size(1);
+    if(gather_w.numel() != tokens * topk || !gather_w.is_contiguous() ||
+       gather_w.dtype() != AITER_DTYPE_fp32 ||
+       gather_w.device_id != grouped_out.device_id)
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport requires matching contiguous float32 [tokens, topk] gather_w");
+    if(out.numel() != tokens * hidden || out.dtype() != grouped_out.dtype() ||
+       !out.is_contiguous() || out.device_id != grouped_out.device_id)
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport requires matching contiguous [tokens, hidden] out");
+    if(has_other && (other.numel() != tokens * hidden || other.dtype() != grouped_out.dtype() ||
+                     !other.is_contiguous() || other.device_id != grouped_out.device_id))
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport requires matching contiguous [tokens, hidden] other");
+
+#define RUN_LAMPORT_GRED_ADD(T)                                                     \
+    fa->allreduce_gather_reduce_add_lamport<T>(                                     \
+        stream,                                                                     \
+        reinterpret_cast<const T*>(grouped_out.data_ptr()),                         \
+        reinterpret_cast<const int32_t*>(topids_to_rows.data_ptr()),                \
+        reinterpret_cast<const float*>(gather_w.data_ptr()),                        \
+        has_other ? reinterpret_cast<const T*>(other.data_ptr()) : nullptr,         \
+        reinterpret_cast<T*>(out.data_ptr()),                                       \
+        tokens,                                                                     \
+        (int)topk,                                                                  \
+        (int)hidden,                                                                \
+        (int)total_grouped_rows)
+
+    switch(grouped_out.dtype())
+    {
+    case AITER_DTYPE_fp16: RUN_LAMPORT_GRED_ADD(opus::fp16_t); break;
+    case AITER_DTYPE_bf16: RUN_LAMPORT_GRED_ADD(opus::bf16_t); break;
+    default:
+        throw std::runtime_error(
+            "allreduce_gather_reduce_add_lamport only supports float16 and bfloat16");
+    }
+#undef RUN_LAMPORT_GRED_ADD
+}
+
 void allreduce_lamport(
     fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, bool two_shot, bool split)
 {

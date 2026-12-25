@@ -1391,7 +1391,7 @@ def compile_tdm_compact_plan(
                         vec_width=1,
                         dtype=T.i32,
                     )
-                    if const_expr(write_tok_map):
+                    if const_expr(write_tok_map or not stage_send):
                         base = buffer_load(rsrc_base, s, vec_width=1, dtype=T.i32)
                         comm_ops.store_i32_lds(
                             lds_hist + fx.Int64(s) * fx.Int64(4), base + off
@@ -1570,8 +1570,9 @@ def compile_tdm_compact_plan(
                 else:
                     packed = buffer_load(rsrc_map, route, vec_width=1, dtype=T.i32)
                 valid = packed >= 0
-                segment = packed & arith.constant(0xFFFF)
-                intra = packed >> arith.constant(16)
+                safe_packed = arith.select(valid, packed, arith.constant(0))
+                segment = safe_packed & arith.constant(0xFFFF)
+                intra = safe_packed >> arith.constant(16)
                 dest_pe = segment // fx.Int32(epr)
                 send_base = comm_ops.load_i32_lds(
                     lds_hist + fx.Int64(segment) * fx.Int64(4)

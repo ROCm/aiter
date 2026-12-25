@@ -15,6 +15,43 @@ from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)
 _SUPPORTED_CLUSTER_N = (1, 2, 3, 4)
+_EPS_SEALED = False
+_EPS_PREWARMED: set = set()
+_EPS_HITS: dict[int, int] = {}
+_EPS_FALLBACKS: dict[str, int] = {}
+
+
+def seal_eps_direct(sealed: bool = True) -> None:
+    """Forbid late mid-serving JIT compilation on uncaptured ragged steps."""
+    global _EPS_SEALED
+    _EPS_SEALED = bool(sealed)
+
+
+def eps_direct_stats() -> dict:
+    return {
+        "sealed": _EPS_SEALED,
+        "hits_by_tile_m": dict(sorted(_EPS_HITS.items())),
+        "hits_total": sum(_EPS_HITS.values()),
+        "fallbacks_by_reason": dict(sorted(_EPS_FALLBACKS.items())),
+        "fallbacks_total": sum(_EPS_FALLBACKS.values()),
+    }
+
+
+def reset_eps_direct_stats() -> None:
+    _EPS_HITS.clear()
+    _EPS_FALLBACKS.clear()
+
+
+def _in_dep4_decode_scope() -> bool:
+    """Restrict DEP4 decode-only MoE paths out of prefill/draft when Phase-2 is on."""
+    val = os.environ.get("AITER_DEP4_PHASE2")
+    if val is None or not val.strip():
+        return True
+    if val.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    from . import dep4
+
+    return dep4.active()
 
 
 def _select_bool_env(name: str, csv_value: int) -> int:
@@ -35,6 +72,132 @@ def _select_tdm_b_th(csv_tdm_b_th: int) -> int:
     if not 0 <= temporal_hint <= 6:
         raise ValueError("AITER_TDM_B_TH must be between 0 and 6")
     return temporal_hint
+
+
+# Compact recv bounds count source tokens across four ranks, not live routed rows.
+# For recv <= 16 keep the CSV's 256x256; for recv >= 17 W2 placement pins 512x128.
+# (tile_m, recv upper bound, buffers, A-scale prologue, B hint, workers, MMA priority)
+_EPS_PROFILES = (
+    (16, 4, 4, 0, 0, 1024, 0),
+    (16, 8, 3, 0, 0, 1024, 0),
+    (16, 16, 2, 0, 0, 1024, 0),
+    (16, 24, 4, 0, 1, 1024, 0),
+    (16, 512, 2, 0, 1, 1024, 0),
+    (32, 2048, 2, 1, 1, 1024, 0),
+    (64, 2048, 2, 1, 1, 1024, 0),
+)
+
+
+def _eps_spec(base, profile):
+    """Build the exact launch key for both dispatch and non-launch preload."""
+    gemm, route, quant, tdm, ep, layout, group, moe = base
+    tm, upper, buffers, prologue, hint, workers, prio = profile
+    tn, tk = (256, 256) if upper <= 16 else (512, 128)
+    if os.getenv("AITER_TDM_NUM_BUFFERS2") or os.getenv("AITER_TDM_NUM_BUFFERS"):
+        buffers = gemm[7]
+    pw_env = int(os.getenv("AITER_MOE_LOC_PW", "0") or "0")
+    if os.getenv("AITER_EPS_PW_OVERRIDE"):
+        workers = int(os.environ["AITER_EPS_PW_OVERRIDE"])
+    elif (pw_env and pw_env != 1024) or layout[4] != 1024:
+        workers = layout[4]
+    return (
+        (gemm[0], tm, tn, tk, *gemm[4:7], buffers, gemm[8]),
+        route,
+        quant,
+        (
+            *tdm[:4],
+            _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", prologue),
+            _select_tdm_b_th(hint),
+        ),
+        ep,
+        (*layout[:4], workers, *layout[5:]),
+        group,
+        (tm, *moe[1:-1], _select_bool_env("AITER_FLYDSL_MMA_PRIO", prio)),
+    )
+
+
+def _eps_stock_spec(base, profile):
+    """Build the CSV-default stock fallback key when a profile fails preload."""
+    gemm, route, quant, tdm, ep, layout, group, moe = base
+    tm, upper, *_ = profile
+    if upper <= 16:
+        tn, tk = 256, 256
+        csv_buf = 4 if upper <= 4 else 3 if upper <= 8 else 2
+        csv_pro, csv_bth = 0, 0
+    else:
+        tn, tk = 512, 128
+        csv_buf = 2
+        csv_pro, csv_bth = int(tm == 64), int(tm != 16 or upper > 128)
+    if os.getenv("AITER_TDM_NUM_BUFFERS2") or os.getenv("AITER_TDM_NUM_BUFFERS"):
+        csv_buf = gemm[7]
+    return (
+        (gemm[0], tm, tn, tk, *gemm[4:7], csv_buf, gemm[8]),
+        route,
+        quant,
+        (
+            *tdm[:4],
+            _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", csv_pro),
+            _select_tdm_b_th(csv_bth),
+        ),
+        ep,
+        layout,
+        group,
+        (tm, *moe[1:]),
+    )
+
+
+def _preload_arg(v, ptr_classes):
+    """Replace live device pointers and streams with null stand-ins."""
+    if isinstance(v, torch.Tensor):
+        if v.device.type == "cpu":
+            return v
+        from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+        with unset_fake_temporarily():
+            return torch.empty_strided(
+                tuple(v.shape), tuple(v.stride()), dtype=v.dtype, device="cpu"
+            )
+    if ptr_classes and isinstance(v, ptr_classes):
+        return type(v)(v.element_type, None, v.address_space, v.alignment)
+    if hasattr(v, "_is_stream_param"):
+        return type(v)(None)
+    return v
+
+
+def _preload_eps(exe, args, key):
+    """Populate the same callable cache as _run_compiled without a GPU launch."""
+    from .kernels import tensor_shim as shim
+
+    try:
+        from flydsl.compiler.jit_argument import PointerJitArg as real_ptr_cls
+    except ImportError:
+        real_ptr_cls = None
+    ptr_classes = tuple(
+        c for c in (real_ptr_cls, getattr(shim, "PointerJitArg", None)) if c is not None
+    )
+    placeholders = tuple(_preload_arg(v, ptr_classes) for v in args)
+    context = shim.ir.Context.current
+    try:
+        cf = None
+        if callable(getattr(exe, "preload", None)):
+            cf = shim._preload_compiled(exe, *placeholders, specialization_key=key)
+        if not callable(cf):
+            cf = shim.flyc.compile(exe, *placeholders, compile_only=True)
+    except Exception:
+        while (
+            shim.ir.Context.current is not None
+            and shim.ir.Context.current is not context
+        ):
+            shim.ir.Context.current.__exit__(None, None, None)
+        raise
+    if not callable(cf):
+        raise RuntimeError("EPS preload did not return a callable")  # noqa: TRY004
+    artifact = getattr(cf, "_keepalive", None)
+    if artifact is not None and hasattr(artifact, "_get_func_exe"):
+        artifact._get_func_exe()
+    if not hasattr(exe, "_cf_by_specialization"):
+        exe._cf_by_specialization = {}
+    exe._cf_by_specialization[key] = cf
 
 
 def _select_cluster_n(n_tiles: int, csv_cluster_n: int) -> int:
@@ -170,6 +333,9 @@ def flydsl_grouped_gemm_a8w4_masked(
     m_expert_tile_map=None,
     expert_tile_m=0,
     packed_expert_map=0,
+    c16_direct=False,
+    c16_slot=None,
+    eps_tile_src=None,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -374,6 +540,47 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(num_buffers),
         int(a_is_fp4),
     )
+    # C16 uses a private int32 map, not the generic expert/end map or
+    # the persistent IOD scheduler. The bias slot is idle in both C16 stages.
+    c16_placed = c16_slot is not None
+    if c16_placed and not c16_direct:
+        raise ValueError("C16 placement requires the direct route map")
+    if c16_direct:
+        if not (
+            n_experts == 384
+            and tile_m == 16
+            and 0 < contiguous_m <= 8192
+            and cluster_m == cluster_n == k_waves == 1
+            and not (
+                m_align
+                or persistent_workers
+                or b_placed
+                or enable_ep_scatter
+                or has_bias
+                or a_is_fp4
+                or packed_expert_map
+                or reuse_resident_b
+            )
+            and m_expert_tile_map is None
+            and m_tile_map.dtype == torch.int32
+            and m_tile_map.is_contiguous()
+            and m_tile_map.device == w.device
+            and m_tile_map.numel() == (3072 if c16_placed else 896)
+            and (N, K, tile_n, tile_k)
+            in ((1152, 5120, 128, 128), (5120, 576, 256, 128))
+            and m_warp == 1
+            and n_warp == waves_per_tensor_tdm == 2
+        ):
+            raise ValueError("invalid C16 direct GEMM geometry")
+        if c16_placed:
+            if not (
+                c16_slot.shape == (1,)
+                and c16_slot.dtype == torch.int32
+                and c16_slot.device == w.device
+                and c16_slot.is_contiguous()
+            ):
+                raise ValueError("invalid C16 stream phase slot")
+            bias_ptr = ptr_arg(c16_slot, fx.Int32)
     route_spec = (int(n_experts), int(stage1_act), int(has_bias))
     quant_spec = (int(stage1_quant_out), int(quant_wmma_rep))
     tdm_spec = (
@@ -393,6 +600,64 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(stage2_scatter.world_size) if enable_ep_scatter else 0,
         int(stage2_scatter.combine_quant_bits) if enable_ep_scatter else 0,
     )
+    # S1F packs one descriptor per flag tile. Reuse the dormant GEMM2
+    # quantization pointer only for a one-to-one physical tile mapping.
+    eps_mode = 0
+    decode = False
+    if (
+        enable_ep_scatter
+        and b_placed
+        and loc_sched in (1, 2)
+        and not stage2_scatter.combine_quant_bits
+        and not (
+            c16_direct or packed_expert_map or reuse_resident_b or post_gemm2_rmsnorm
+        )
+        and m_expert_tile_map is None
+        and os.getenv("AITER_EPS_DIRECT") == "1"
+        and _in_dep4_decode_scope()
+        and stage == 2
+        and (K, N) == (2304, 5120)
+        and tile_m in (16, 32, 64)
+        and not m_align
+        and (cluster_m, cluster_n, k_waves) == (1, 1, 1)
+        and persistent_workers in (512, 768, 1024, 1536, 2048)
+        and 0 < int(stage2_scatter.world_size) <= 8
+        and 0 < n_experts <= 255
+        and not (stage1_act or stage1_quant_out)
+        and quant_scale is None
+        and stage2_scatter.compact_layout
+        and stage2_scatter.compact_align_m == tile_m
+        and isinstance(eps_tile_src, torch.Tensor)
+        and eps_tile_src.dtype == torch.int32
+        and eps_tile_src.is_contiguous()
+        and eps_tile_src.device == m_tile_map.device
+        and eps_tile_src.numel() * tile_m >= contiguous_m
+    ):
+        from .kernels.mega_moe_gfx1250.s1f_stage1 import s1f_flag_m
+
+        if s1f_flag_m(stage2_scatter.compact_align_m) == tile_m:
+            recv = int(getattr(stage2_scatter, "compact_recv_bound", 0) or 0)
+            decode = (
+                os.getenv("AITER_DEP4_PHASE2") == "1"
+                and n_experts == 96
+                and int(stage2_scatter.world_size) == 4
+                and not (
+                    out_is_f16
+                    or a_preshuffled
+                    or row_major_ascale
+                    or has_bias
+                    or expert_tile_m
+                )
+                and (m_warp, n_warp, b_placed) == (1, 4, 1)
+                and loc_group in (2, 4)
+                and (tile_n, tile_k) == ((256, 256) if recv <= 16 else (512, 128))
+                and 0 < recv <= 2048
+            )
+            if decode or (
+                loc_sched == 1 and persistent_workers == 1024 and n_experts != 32
+            ):
+                eps_mode = 8
+                quant_scale_tensor = eps_tile_src
     layout_spec = (
         int(row_major_ascale),
         int(a_row_stride_bytes),
@@ -420,42 +685,206 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    _run_compiled(
-        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
-        ptr_arg(out, out_dtype),
-        ptr_arg(a),
-        ptr_arg(w),
-        ptr_arg(a_scales, fx.Int32),
-        ptr_arg(w_scales, fx.Int32),
-        contiguous_m,
-        stream,
-        N,
-        *gemm_spec,
-        ptr_arg(m_tile_map),
-        *route_spec,
-        bias_ptr,
-        float(swiglu_limit),
-        *quant_spec,
-        ptr_arg(quant_scale_tensor),
-        *tdm_spec,
-        *ep_spec,
-        ptr_arg(ep_row_map_tensor, fx.Int32),
-        float(situ_beta),
-        float(situ_linear_beta),
-        *layout_spec,
-        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
-        loc_group or 1,
-        expert_tile_map_ptr,
-        *moe_spec,
-        specialization_key=(
-            gemm_spec,
-            route_spec,
-            quant_spec,
-            tdm_spec,
-            ep_spec,
-            layout_spec,
-            loc_group,
-            moe_spec,
-        ),
+
+    def _pack_base_args(spec, q_scale_t):
+        gemm_s, route_s, quant_s, tdm_s, ep_s, layout_s, group, moe_s = spec
+        return (
+            ptr_arg(out, out_dtype),
+            ptr_arg(a),
+            ptr_arg(w),
+            ptr_arg(a_scales, fx.Int32),
+            ptr_arg(w_scales, fx.Int32),
+            contiguous_m,
+            stream,
+            N,
+            *gemm_s,
+            ptr_arg(m_tile_map),
+            *route_s,
+            bias_ptr,
+            float(swiglu_limit),
+            *quant_s,
+            ptr_arg(q_scale_t),
+            *tdm_s,
+            *ep_s,
+            ptr_arg(ep_row_map_tensor, fx.Int32),
+            float(situ_beta),
+            float(situ_linear_beta),
+            *layout_s,
+            ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
+            group or 1,
+            expert_tile_map_ptr,
+            *moe_s,
+        )
+
+    base_spec_key = (
+        gemm_spec,
+        route_spec,
+        quant_spec,
+        tdm_spec,
+        ep_spec,
+        layout_spec,
+        loc_group,
+        moe_spec,
     )
+    mxfp4_ext_ok = os.getenv("AITER_GROUPED_GEMM_MXFP4_EXT", "1") != "0"
+    if c16_direct or eps_mode or (K % 128 and mxfp4_ext_ok):
+        from .kernels.mxfp4_preshuffle_gfx1250_tdm_ext import (
+            launch_gemm_a8w4_tdm as _launch_gemm_a8w4_tdm_ext,
+        )
+        from .kernels.mxfp4_preshuffle_gfx1250_tdm_ext import (
+            launch_gemm_a8w4_tdm_ep as _launch_gemm_a8w4_tdm_ep_ext,
+        )
+
+        exe_ext = (
+            _launch_gemm_a8w4_tdm_ep_ext()
+            if enable_ep_scatter
+            else _launch_gemm_a8w4_tdm_ext
+        )
+        ext_tail = (int(c16_direct), int(c16_placed), eps_mode)
+        spec = base_spec_key
+        # Only the unbound EP launcher uses a process-local device key.
+        suffix = (w.device.index, *ext_tail) if decode else ext_tail
+        if eps_mode == 8:
+            if decode:
+                for profile in _EPS_PROFILES:
+                    if profile[0] == tile_m and recv <= profile[1]:
+                        spec = _eps_spec(base_spec_key, profile)
+                        break
+            handles = getattr(exe_ext, "_cf_by_specialization", None)
+            try:
+                is_capturing = bool(torch.cuda.is_current_stream_capturing())
+            except RuntimeError:
+                is_capturing = False
+            if decode and not is_capturing:
+                from .kernels.tensor_shim import torch_stream
+
+                try:
+                    with torch.cuda.stream(torch_stream(stream)):
+                        is_capturing = bool(torch.cuda.is_current_stream_capturing())
+                except RuntimeError:
+                    is_capturing = False
+            frozen = _EPS_SEALED or is_capturing
+            if decode and not frozen:
+                from . import dep4
+
+                frozen = not dep4.preparing()
+            if decode and not frozen:
+                if handles is None:
+                    handles = {}
+                    exe_ext._cf_by_specialization = handles
+                for profile in _EPS_PROFILES:
+                    cand = _eps_spec(base_spec_key, profile)
+                    key = (*cand, *suffix)
+                    if cand != spec and handles.get(key) is None:
+                        args = _pack_base_args(cand, quant_scale_tensor)
+                        try:
+                            _preload_eps(exe_ext, (*args, *ext_tail), key)
+                        except Exception:  # noqa: BLE001
+                            err_key = (
+                                f"preload_err_tm{int(profile[0])}_u{int(profile[1])}"
+                            )
+                            _EPS_FALLBACKS[err_key] = _EPS_FALLBACKS.get(err_key, 0) + 1
+                            stock_cand = _eps_stock_spec(base_spec_key, profile)
+                            stock_exe = launch_gemm_a8w4_tdm_ep()
+                            if callable(stock_exe) and (
+                                getattr(stock_exe, "_cf_by_specialization", {}).get(
+                                    stock_cand
+                                )
+                                is None
+                            ):
+                                try:
+                                    _preload_eps(
+                                        stock_exe,
+                                        _pack_base_args(stock_cand, out),
+                                        stock_cand,
+                                    )
+                                except Exception:  # noqa: BLE001, S110
+                                    pass
+            missing = (
+                (handles is None or handles.get((*spec, *suffix)) is None)
+                if decode
+                else (handles is not None and handles.get((*spec, *suffix)) is None)
+            )
+            if missing and frozen:
+                state = (
+                    "sealed"
+                    if _EPS_SEALED
+                    else ("capture" if is_capturing else "unprepared")
+                )
+                reason = f"{state}_miss_tm{int(tile_m)}"
+                _EPS_FALLBACKS[reason] = _EPS_FALLBACKS.get(reason, 0) + 1
+                stock = (
+                    launch_gemm_a8w4_tdm_ep()
+                    if enable_ep_scatter
+                    else launch_gemm_a8w4_tdm
+                )
+                if callable(stock):
+                    stock_handles = getattr(stock, "_cf_by_specialization", None)
+                    if (
+                        stock_handles is None
+                        or stock_handles.get(base_spec_key) is None
+                    ):
+                        cold_key = f"{state}_stock_cold_tm{int(tile_m)}"
+                        _EPS_FALLBACKS[cold_key] = _EPS_FALLBACKS.get(cold_key, 0) + 1
+                        if is_capturing:
+                            raise RuntimeError(
+                                f"EPS capture miss with cold stock handle for tile_m={int(tile_m)}"
+                            )
+                _run_compiled(
+                    stock,
+                    *_pack_base_args(base_spec_key, out),
+                    specialization_key=base_spec_key,
+                )
+                return out
+            if not decode and not frozen and handles is not None:
+                pw_group = (
+                    ep_spec,
+                    route_spec,
+                    quant_spec,
+                    tdm_spec,
+                    layout_spec,
+                    loc_group,
+                )
+                if pw_group not in _EPS_PREWARMED:
+                    _EPS_PREWARMED.add(pw_group)
+                    for tm_cand in (16, 32, 64):
+                        if tm_cand == int(tile_m):
+                            continue
+                        cand = (
+                            (gemm_spec[0], tm_cand, *gemm_spec[2:]),
+                            route_spec,
+                            quant_spec,
+                            tdm_spec,
+                            ep_spec,
+                            layout_spec,
+                            loc_group,
+                            (tm_cand, *moe_spec[1:]),
+                        )
+                        key = (*cand, *suffix)
+                        if handles.get(key) is None:
+                            try:
+                                _preload_eps(
+                                    exe_ext,
+                                    (
+                                        *_pack_base_args(cand, quant_scale_tensor),
+                                        *ext_tail,
+                                    ),
+                                    key,
+                                )
+                            except Exception:  # noqa: BLE001, S110
+                                pass
+        _run_compiled(
+            exe_ext,
+            *_pack_base_args(spec, quant_scale_tensor),
+            *ext_tail,
+            specialization_key=(*spec, *suffix),
+        )
+        if eps_mode == 8:
+            _EPS_HITS[int(tile_m)] = _EPS_HITS.get(int(tile_m), 0) + 1
+    else:
+        _run_compiled(
+            launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+            *_pack_base_args(base_spec_key, quant_scale_tensor),
+            specialization_key=base_spec_key,
+        )
     return out

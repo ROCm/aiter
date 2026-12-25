@@ -473,6 +473,30 @@ def allreduce_add_lamport_gfx1250(
 ) -> None: ...
 
 
+@compile_ops(GFX1250_MD_NAME, fc_name="allreduce_moe_sum_add_lamport", develop=True)
+def allreduce_moe_sum_add_lamport_gfx1250(
+    _fa: int,
+    moe_slots: torch.Tensor,
+    other: torch.Tensor,
+    out: torch.Tensor,
+    has_other: bool = True,
+) -> None: ...
+
+
+@compile_ops(
+    GFX1250_MD_NAME, fc_name="allreduce_gather_reduce_add_lamport", develop=True
+)
+def allreduce_gather_reduce_add_lamport_gfx1250(
+    _fa: int,
+    grouped_out: torch.Tensor,
+    topids_to_rows: torch.Tensor,
+    gather_w: torch.Tensor,
+    other: torch.Tensor,
+    out: torch.Tensor,
+    has_other: bool = True,
+) -> None: ...
+
+
 # Lamport all-reduce of inp, on the same inbox as the fused AR + RMSNorm above:
 # one-shot (fp16/bf16), or with two_shot a reduce-scatter and an all-gather
 # (fp16/bf16/fp32), one lane a pack, or with split in wave groups a step.

@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import math
 import operator
+import os
 import re
 from pathlib import Path
 
@@ -2173,6 +2174,17 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     n = WQ.shape[0]
     w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), n, k)
     x_block = k // x_scale.shape[-1]
+    if (
+        m >= 256
+        and x_block == 32
+        and Y.dtype == dtypes.bf16
+        and os.getenv("AITER_PREFILL_IOD") == "1"
+        and is_gfx1250_family(get_gfx())
+    ):
+        from .gemm_iod_prefill import try_run_prefill_iod
+
+        if try_run_prefill_iod(XQ, WQ, x_scale, w_scale, Y, w_scale_block):
+            return Y
     # Rows are tuned with the x_scale block that goes with their w_scale's
     # (1x128 with 128x128, else 1x32); bmm reads every other pairing too, its
     # heuristic picks.

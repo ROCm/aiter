@@ -931,6 +931,10 @@ def _grouped_a8w4_tdm_moe(
     herd_routed_scaling_factor=1.0,
     output=None,
     dispatch_context=_THREAD_CONTEXT,
+    c16_direct=False,
+    c16_map=None,
+    c16_slot=None,
+    defer_gather_reduce=False,
 ):
     import functools
 
@@ -1112,6 +1116,32 @@ def _grouped_a8w4_tdm_moe(
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
         and int(E) <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
     )
+    if c16_direct:
+        if not (
+            not (
+                _compact
+                or _is_ep
+                or enable_ep_scatter
+                or herd_topk
+                or _packed_expert_map
+            )
+            and E == 384
+            and topk == 6
+            and tile_m == tile_m2 == 16
+            and 32 < token_num <= 96
+            and contiguous_m <= 8192
+            and (c16_map is None) == (c16_slot is None)
+        ):
+            raise ValueError("unsupported C16 direct map geometry")
+        # Unlike the general fused route, C16 reads the live count on device.
+        _fused_tp_route = True
+        if num_local_tokens is not None:
+            _ep_nvt = (
+                num_local_tokens.reshape(-1)[:1]
+                .to(device=device, dtype=torch.int32)
+                .contiguous()
+            )
+            _ep_nvr = (_ep_nvt * int(topk)).contiguous()
     # MegaMoE A-preshuffle EP path: the LDS route kernel -1-fills row_to_token
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
     # g2l-LUT launch), and the apre scatter zeroes the route counter after the
@@ -1284,6 +1314,10 @@ def _grouped_a8w4_tdm_moe(
         psum = None
     elif herd_psum is not None:
         psum = herd_psum
+    elif c16_direct:
+        _masked_m, topids_to_rows, psum = _c16_route_psum(
+            topk_ids, max_m, c16_map, _ep_nvt
+        )
     elif _fused_tp_route:
         # masked_m/starts are not read on this path; AITER_TDM_FUSED_ROUTE_EMIT_AUX=1
         # writes them anyway for debugging.
@@ -1483,7 +1517,18 @@ def _grouped_a8w4_tdm_moe(
     _a1_wire_stride = (
         int(stage2_scatter.compact_wire_row_stride) if _compact and _prequantized else 0
     )
-    if _compact and _prequantized:
+    if (
+        c16_map is not None
+        and _prequantized
+        and hidden_states.data_ptr() % 4 == 0
+        and src_a1_scale.data_ptr() % 4 == 0
+    ):
+        from .c16_copy import materialize
+
+        a1_payload, a1_scale = materialize(
+            hidden_states, src_a1_scale, topids_to_rows, contiguous_m
+        )
+    elif _compact and _prequantized:
         a1_payload = hidden_states[:contiguous_m].reshape(1, contiguous_m, _src_width)
         a1_scale = src_a1_scale
         if _row_gather:
@@ -1591,7 +1636,8 @@ def _grouped_a8w4_tdm_moe(
         _stage1_gemm1 = (
             getattr(stage2_scatter, "stage1_gemm1", None) if _compact else None
         )
-        (_stage1_gemm1 or flydsl_grouped_gemm_a8w4_masked)(
+        gemm1 = _stage1_gemm1 or flydsl_grouped_gemm_a8w4_masked
+        stage1_result = gemm1(
             a2_payload.view(torch.uint8),
             a1_payload,
             w1_u8,
@@ -1636,7 +1682,11 @@ def _grouped_a8w4_tdm_moe(
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
             **_situ_kw,
+            c16_direct=c16_direct,
+            c16_slot=c16_slot,
         )
+        if _stage1_gemm1 is not None and isinstance(stage1_result, torch.Tensor):
+            _ep_gemm2_kwargs["eps_tile_src"] = stage1_result
     else:
         # Raw GEMM1 writes both gate/up columns when activation moves to quant.
         y = torch.empty(
@@ -1741,10 +1791,12 @@ def _grouped_a8w4_tdm_moe(
         lds_soa_load_interleave=lds_soa_load_interleave,
         rolled_drain=rolled_drain,
         k_waves=k_waves2,
+        c16_direct=c16_direct,
+        c16_slot=c16_slot,
         **_ep_gemm2_kwargs,
     )
 
-    if kernel_bench_callable is not None:
+    if kernel_bench_callable is not None and not c16_direct:
         kernel_bench_callable.append(
             (
                 "quant_a1",
@@ -1959,11 +2011,6 @@ def _grouped_a8w4_tdm_moe(
             num_valid_tokens=_ep_nvt if _is_ep else None,
         )
 
-    moe_out = (
-        torch.empty((token_num, model_dim), dtype=dtype, device=device)
-        if output is None
-        else output
-    )
     if _is_ep:
         # Route kernel already produced gather weights (dropped routes zeroed);
         # the dead-tail (tokens >= total_recv) is skipped via num_valid_tokens, and
@@ -1978,8 +2025,20 @@ def _grouped_a8w4_tdm_moe(
             if doweight_stage1
             else topk_weight.contiguous()
         )
+    if defer_gather_reduce:
+        # The downstream reduction exclusively owns gather and shared add.
+        return grouped_out.view(-1, model_dim), topids_to_rows, gather_w
+    moe_out = (
+        torch.empty((token_num, model_dim), dtype=dtype, device=device)
+        if output is None
+        else output
+    )
     # A caller's pending `* scale + addend` (shared expert add) rides along.
     epi = None if _is_ep else _take_output_epilogue(token_num, model_dim, moe_out.dtype)
+    if c16_map is not None and epi is None:
+        from .c16_copy import vhalf
+
+        return vhalf(grouped_out, topids_to_rows, gather_w, moe_out)
     if epi is not None and epi.before is not None:
         epi.before()
     flydsl_moe_gather_reduce(
@@ -1992,6 +2051,226 @@ def _grouped_a8w4_tdm_moe(
         addend_scale=1.0 if epi is None else epi.scale,
     )
     return moe_out
+
+
+def _c16_route_psum(topk_ids, max_m, placed_map, scheduled_rows):
+    from .kernels.moe_contiguous_psum_c16 import build_c16_route_psum_module
+
+    device = topk_ids.device
+    token_num, topk = topk_ids.shape
+    numel = token_num * topk
+    experts, tile_m = 384, 16
+    if topk != 6 or not 0 < numel <= 576:
+        raise ValueError("expected at most 96 top-6 rows")
+    topids_to_rows = torch.empty(numel, dtype=torch.int32, device=device)
+    masked_m = torch.empty(experts, dtype=torch.int32, device=device)
+    starts = torch.empty(experts, dtype=torch.int32, device=device)
+    if placed_map is None:
+        psum = torch.empty(896, dtype=torch.int32, device=device)
+    else:
+        if not (
+            placed_map.numel() == 3072
+            and placed_map.is_contiguous()
+            and placed_map.dtype == torch.int32
+            and placed_map.device == device
+        ):
+            raise ValueError("invalid C16 scan table")
+        psum = placed_map
+    counted = scheduled_rows is not None
+    routes_i32 = topk_ids.to(torch.int32).contiguous().reshape(-1)
+    launch = build_c16_route_psum_module.lazy(placed_map is not None, counted)
+    _run_compiled(
+        launch,
+        ptr_arg(routes_i32),
+        ptr_arg(topids_to_rows),
+        ptr_arg(masked_m),
+        ptr_arg(starts),
+        ptr_arg(psum),
+        int(numel),
+        experts,
+        int(max_m),
+        int(tile_m),
+        ptr_arg(scheduled_rows if counted else psum),
+        current_stream_arg(),
+    )
+    return masked_m, topids_to_rows.view(token_num, topk), psum
+
+
+def _tp4_tiles(rows, decode):
+    # The active rows are not the power-of-two CSV lookup key. Never infer
+    # phase from rows. K=576 requires a physical half-k128 final input tile.
+    if not 1 <= rows <= 16384:
+        raise ValueError(f"unsupported TP4 compact input rows: {rows}")
+    direct = decode is True and rows in (48, 72, 96)
+    m = 16 if rows <= 512 else 64
+    nw2 = 2 if m == 16 else 4
+    nt, buffers = (384, 3) if rows >= 4096 else (128, 2)
+    return {
+        "tile_m": m,
+        "tile_m2": m,
+        "tile_n": nt,
+        "tile_n2": 256,
+        "tile_k": 128,
+        "tile_k2": 128,
+        "m_warp": 1,
+        "n_warp": 2,
+        "m_warp2": 1,
+        "n_warp2": nw2,
+        "num_buffers": buffers,
+        "num_buffers2": buffers,
+        "cluster_m": 1,
+        "cluster_n": 1,
+        "cluster_m2": 1,
+        "cluster_n2": 1,
+        "waves_per_tensor_tdm": 2,
+        "waves_per_tensor_tdm2": 2,
+        "k_waves1": 1,
+        "k_waves2": 1,
+        "persistent_workers": 0,
+        "persistent_workers2": 0,
+        "c16_direct": direct,
+    }
+
+
+def tp4_compact_moe(
+    x,
+    w1,
+    w2,
+    topk_weight,
+    topk_ids,
+    *,
+    w1_scale,
+    w2_scale,
+    activation,
+    swiglu_limit,
+    decode=False,
+    num_local_tokens=None,
+    x_scale=None,
+    defer_gather_reduce=False,
+):
+    """Explicit entry for the single-copy GUGU layout, never a global override."""
+    if x.is_cuda and torch.cuda.current_device() != x.device.index:
+        with torch.cuda.device(x.device):
+            return tp4_compact_moe(
+                x,
+                w1,
+                w2,
+                topk_weight,
+                topk_ids,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                decode=decode,
+                num_local_tokens=num_local_tokens,
+                x_scale=x_scale,
+                defer_gather_reduce=defer_gather_reduce,
+            )
+    m = x.shape[0]
+    phase2 = os.getenv("AITER_C16_PHASE2") == "1" and decode is True and 0 < m <= 96
+    placed = phase2 and m > 32
+    if defer_gather_reduce and getattr(_OUTPUT_EPILOGUE_TLS, "value", None) is not None:
+        raise ValueError("deferred gather is incompatible with a pending shared add")
+    if defer_gather_reduce and not phase2:
+        raise ValueError("deferred TP4 gather requires TP4 decode")
+    if num_local_tokens is not None and not (
+        num_local_tokens.device == x.device
+        and num_local_tokens.numel() == 1
+        and num_local_tokens.dtype == torch.int32
+    ):
+        raise ValueError("expected one device int32 scheduled token count")
+    if x_scale is not None and not (
+        placed
+        and x_scale.device == x.device
+        and x_scale.shape == (m, 160)
+        and x_scale.dtype in (torch.float8_e8m0fnu, torch.uint8)
+        and x_scale.is_contiguous()
+        and x.is_contiguous()
+    ):
+        raise ValueError("invalid C16 prequantized input")
+    if (
+        x.shape != (m, 5120)
+        or x.dtype != (torch.float8_e4m3fn if x_scale is not None else torch.bfloat16)
+        or topk_weight.shape != (m, 6)
+        or topk_ids.shape != (m, 6)
+        or topk_weight.device != x.device
+        or topk_ids.device != x.device
+        or activation != ActivationType.Silu
+        or w1.shape != (384, 1152, 2560)
+        or w2.shape != (384, 5120, 288)
+        or w1_scale.shape != (384, 36, 5120)
+        or w2_scale.shape != (384, 160, 640)
+        or any(
+            t.device != x.device or t.element_size() != 1 or not t.is_contiguous()
+            for t in (w1, w2, w1_scale, w2_scale)
+        )
+        or _flydsl_dispatch_context() is not None
+    ):
+        raise ValueError(
+            "invalid compact TP4 activation, route, weight or scale layout"
+        )
+    if not m:
+        return torch.empty_like(x, dtype=torch.bfloat16)
+    if not x.is_contiguous():
+        x = x.contiguous()
+    # Do not let a tuning environment change physical cluster or activation ABI.
+    if any(
+        os.getenv(k) not in (None, "0", "")
+        for k in (
+            "AITER_FLYDSL_DISABLE_GEMM1_ACT",
+            "AITER_FLYDSL_DISABLE_GEMM1_REQUANT",
+            "AITER_TDM_NEXT_STAGE_PREFETCH",
+            "AITER_GROUPED_GEMM_AS_PROLOGUE",
+            "AITER_FLYDSL_PERSISTENT_WORKERS",
+            "AITER_FLYDSL_PERSISTENT_WORKERS1",
+            "AITER_FLYDSL_PERSISTENT_WORKERS2",
+        )
+    ):
+        raise ValueError("compact TP4 cannot override activation or scheduler")
+    if any(
+        os.getenv(k) not in (None, "1", "")
+        for k in ("AITER_FLYDSL_MXFP4_CLUSTER_M", "AITER_FLYDSL_MXFP4_CLUSTER_N")
+    ):
+        raise ValueError("compact TP4 requires unclustered GEMMs")
+    config = _tp4_tiles(m, decode)
+    if placed:
+        from .c16_phase2 import moe_args
+
+        args = moe_args(w1, w2, w1_scale, w2_scale)
+        if args is not None:
+            w1, w2, w1_scale, w2_scale, psum, slot = args
+            config.update(
+                c16_direct=True,
+                c16_map=psum,
+                c16_slot=slot,
+                tile_n2=256,
+                num_buffers=2,
+                num_buffers2=2,
+            )
+    return _grouped_a8w4_tdm_moe(
+        x,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        E=384,
+        model_dim=5120,
+        inter_dim=576,
+        dtype=torch.bfloat16,
+        activation=activation,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        bias1=None,
+        bias2=None,
+        swiglu_limit=swiglu_limit,
+        doweight_stage1=False,
+        num_local_tokens=num_local_tokens,
+        data_format="a8w4",
+        tiles_configured=True,
+        a1_scale=x_scale,
+        defer_gather_reduce=defer_gather_reduce,
+        **config,
+    )
 
 
 def _is_gfx1250_strict(gfx: str) -> bool:
