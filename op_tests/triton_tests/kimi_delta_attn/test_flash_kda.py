@@ -566,8 +566,8 @@ def test_large_incoming_state(chunks_per_seg, gluon):
 @pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
 def test_only_big_u_leaves_fp16_range(gluon):
     """U = inv u can leave fp16 range while u stays in it, so the guard must
-    cover the output product's U too (the Triton route checks the output, not
-    U). The first two tokens share a key, beta ~ 1, no decay and v = +a, -a:
+    cover the output product's U too (the Triton route's end-of-segment check
+    sees it only through the o * 0 it adds to U). The first two tokens share a key, beta ~ 1, no decay and v = +a, -a:
     u = +a, -a but U = +a, -2a, so at a = 4e4 only U overflows. The other
     tokens have their own keys, so the state does not cancel back to 0."""
     _skip_without_gluon_k2(gluon)
