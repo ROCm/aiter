@@ -434,6 +434,29 @@ def pin_tile(w, tile_n=None):
     return (ln // 2, lk * 2) if tile_n == ln // 2 else (ln, lk)
 
 
+def _legacy_mega_place(which, weight, scale, experts_cnt):
+    # Older ATOM loaders call these two names after checking mode(), which
+    # now defaults on for grouped MoE. Never opt those callers into MegaMoE's
+    # incompatible layout implicitly, or register a storage in both tables.
+    from . import mega_iod_locality
+
+    if not mega_iod_locality.mode():
+        return False
+    if is_placed(weight):
+        raise ValueError("cannot re-place a grouped MoE weight for MegaMoE")
+    return getattr(mega_iod_locality, which)(weight, scale, experts_cnt)
+
+
+def place_w13(w13, w13_scale, experts_cnt=None) -> bool:
+    """Compatibility entry point for ATOM before the MegaMoE registry split."""
+    return _legacy_mega_place("place_w13", w13, w13_scale, experts_cnt)
+
+
+def place_w2(w2, w2_scale, experts_cnt=None) -> bool:
+    """Compatibility entry point for ATOM before the MegaMoE registry split."""
+    return _legacy_mega_place("place_w2", w2, w2_scale, experts_cnt)
+
+
 def lookup(w, w_scales, N, K, tile_n, tile_k):
     """(phase table, ``b_placed``, domain group) of ``w`` for a tile_n x tile_k
     GEMM, or (None, 0, 0) when ``w`` was not placed. Raises when ``w`` was
