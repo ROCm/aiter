@@ -2022,7 +2022,13 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
     )
 
     def run(
-        hip, dtype=torch.bfloat16, rows=batch_size, kv=kv, scale=kv_scale, **kwargs
+        hip,
+        dtype=torch.bfloat16,
+        rows=batch_size,
+        kv=kv,
+        scale=kv_scale,
+        indices=kv_indices,
+        **kwargs,
     ):
         os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
         calls[0] = 0
@@ -2034,14 +2040,13 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
                 out,
                 qo_indptr,
                 kv_indptr,
-                kv_indices,
+                indices,
                 kv_last_page_lens,
                 1,
                 sm_scale=1.0 / math.sqrt(192),
                 kv_scale=scale,
                 num_kv_splits=16,
-                **meta,
-                **kwargs,
+                **{**meta, **kwargs},
             )
         except (RuntimeError, ValueError, AssertionError) as e:
             return type(e)
@@ -2082,6 +2087,9 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
         ("fp64 kv_scale", {"scale": kv_scale.double()}),
         ("g_kv_indptr", {"g_kv_indptr": kv_indptr}),
         ("KV of more than 2^32 elements", {"kv": big_kv}),
+        ("int64 kv_indices", {"indices": kv_indices.long()}),
+        ("num_kv_splits_indptr given", {"num_kv_splits_indptr": qo_indptr * 16}),
+        ("no work_info_set", {"work_info_set": None}),
     ):
         want, got = run("0", **kwargs), run("1", **kwargs)
         if isinstance(want, torch.Tensor):
@@ -2155,6 +2163,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
     as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
     and batches of 13 to num_workers / 16 requests must stay on the asm kernel."""
     if get_gfx_runtime() != "gfx942":
+        print("gfx942 bf16 Q / fp8 KV HIP stage 1: skipped, not gfx942")
         return
     nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
     torch.manual_seed(0)
@@ -2169,6 +2178,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
         return hip_fwd(*args)
 
     cases = [
+        [8192],
         [8192] * 16,
         [1, 17, 4097],
         [64] * 128,
