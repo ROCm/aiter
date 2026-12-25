@@ -342,6 +342,21 @@ def _selected(problem, logs, found=None):
                 f"for {keys} with intermediate_pad={pad}"
             )
             logs.append((INFO, line))
+    # Mirror legacy's explicit A4W4 sort tile selection at the same tier.
+    block_m = problem.extras.get("block_size_M")
+    previous, tier = selected.replaced
+    if (
+        block_m is not None
+        and previous is not None
+        and tier == selected.tier
+        and selected.cells is not None
+        and int(block_m) != int(selected.cells["block_m"])
+        and int(block_m) == int(previous["block_m"])
+        and str(selected.cells.get("kernelName1", "")).startswith(
+            "flydsl_moe1_afp4_wfp4_"
+        )
+    ):
+        selected = replace(selected, cells=previous)
     return selected
 
 

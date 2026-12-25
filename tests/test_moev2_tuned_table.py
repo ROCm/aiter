@@ -565,7 +565,8 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         k: v for k, v in want.items() if k not in dropped
     }
     want = text_keys(main_columns, replaced.items())
-    assert len(want) == 18
+    # 18 gfx942 and 96 gfx950 block-scale pairs, plus three A4W4 sort overrides.
+    assert len(want) == 18 + 96 + 3
     assert {k: convert.cells(v) for k, v in shipped.replaced.items()} == {
         k: v for k, v in want.items() if k not in skipped
     }

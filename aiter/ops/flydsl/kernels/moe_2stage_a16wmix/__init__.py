@@ -142,6 +142,19 @@ def _check_shared(device, **tensors):
 # compile with moe_kernels.py's AOT/runtime direct calls.
 
 
+def _bias_ptr(bias, shape, device):
+    if bias is None:
+        return ()
+    if (
+        bias.shape != shape
+        or bias.dtype != torch.float32
+        or bias.device != device
+        or not bias.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous FP32 expert bias {shape} on {device}")
+    return (bias.data_ptr(),)
+
+
 def flydsl_a16w4_gemm1(
     *,
     a_bf16,
@@ -175,6 +188,8 @@ def flydsl_a16w4_gemm1(
     activation_bf16=False,
     prefetch=1,
     stream=None,
+    bias=None,
+    inter_pad=0,
     fused_shared_w1=None,
     shared_inter_bf16=None,
     shared_tile_n=None,
@@ -277,6 +292,7 @@ def flydsl_a16w4_gemm1(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=n_tokens, N=D_INTER, shared_tile_n=sh_tn
         )
+    bias_ptr = _bias_ptr(bias, (NE, 2 * D_INTER), a_bf16.device)
     launch = compile_gemm1_a16w4_port(
         BM=BM,
         D_HIDDEN=D_HIDDEN,
@@ -296,6 +312,8 @@ def flydsl_a16w4_gemm1(
         activation_bf16=activation_bf16,
         rocm_arch=str(get_rocm_arch()),
         prefetch=prefetch,
+        **({"has_bias": True} if bias_ptr else {}),
+        **({"inter_pad": inter_pad} if inter_pad else {}),
         **_shared_kw(
             sh_tn,
             shared_tile_m=shared_tile_m,
@@ -307,7 +325,7 @@ def flydsl_a16w4_gemm1(
     max_m_blocks = int(sorted_expert_ids.numel())
     grid = gemm1_a16w4_grid(
         BM,
-        INTER=D_INTER,
+        INTER=D_INTER - inter_pad,
         TILE_N=TILE_N,
         max_m_blocks=max_m_blocks,
         shared_tiles=shared_tiles,
@@ -349,6 +367,7 @@ def flydsl_a16w4_gemm1(
         float(swiglu_limit),
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
+        *bias_ptr,
         torch.cuda.current_stream() if stream is None else stream,
     )
     return inter_sorted_bf16
@@ -383,6 +402,8 @@ def flydsl_a16w4_gemm2(
     epilog="atomic",
     use_valid_token_count=False,
     stream=None,
+    bias=None,
+    inter_pad=0,
     reuse_lds=None,
     shared_inter_bf16=None,
     fused_shared_w2=None,
@@ -462,6 +483,7 @@ def flydsl_a16w4_gemm2(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=M_logical, N=D_HIDDEN, shared_tile_n=sh_tn
         )
+    bias_ptr = _bias_ptr(bias, (NE, D_HIDDEN), inter_sorted_bf16.device)
     launch = compile_gemm2_a16w4_port(
         BM=BM,
         NE=NE,
@@ -480,6 +502,8 @@ def flydsl_a16w4_gemm2(
         topk=topk,
         reuse_lds=reuse_lds,
         use_valid_token_count=use_valid_token_count,
+        **({"has_bias": True} if bias_ptr else {}),
+        **({"inter_pad": inter_pad} if inter_pad else {}),
         **_shared_kw(
             sh_tn,
             shared_tile_m=shared_tile_m,
@@ -519,6 +543,7 @@ def flydsl_a16w4_gemm2(
         int(grid),
         flat_out.data_ptr(),
         *shared_ptrs,
+        *bias_ptr,
         torch.cuda.current_stream() if stream is None else stream,
     )
     return flat_out

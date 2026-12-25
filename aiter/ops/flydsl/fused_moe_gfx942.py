@@ -12,7 +12,7 @@ from aiter import ActivationType, QuantType
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
-from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
     flydsl_absmax,
@@ -48,7 +48,7 @@ class Config:
     # weights are read once per call when its rows fit one row block), and
     # Gate/Up issues its first weight tile before the routing and scales.
     weight_nt: bool = False
-    # down_split: workgroups that share one 16-row block of the default (or
+    # down_split: workgroups that share one row block of the default (or
     # atomic) Down (0 picks it from the shape); more parts suit fewer row blocks.
     down_split: int = 0
     # batch1_splitk_down ("sk", block-scaled batch-1 / direct configs): the
@@ -95,14 +95,8 @@ class Config:
         # The specialized Down kernels have no non-temporal weight loads.
         if self.weight_nt and not self.default_down:
             raise ValueError("nt requires the default or atomic Down path")
-        if self.down_split and (
-            self.BLOCK_M != 16
-            or not self.default_down
-            or self.down_split & (self.down_split - 1)
-        ):
-            raise ValueError(
-                "down_split is a power of two for the 16-row default or atomic Down"
-            )
+        if self.down_split and (self.down_split < 1 or not self.default_down):
+            raise ValueError("down_split requires the default or atomic Down")
         if self.atomic_after_loads and (
             self.down_path != "atomic" or self.BLOCK_M == 16
         ):
@@ -114,6 +108,15 @@ class Config:
     def default_down(self) -> bool:
         """The default Down kernel, with or without atomic output."""
         return self.down_path in ("default", "atomic")
+
+    def prefer_ck_for_local_tokens(self) -> bool:
+        # On gfx950 a sparse live batch can lose to CK on wide or split
+        # prefill tiles. The live row count is only known on the device.
+        return (
+            self.use_prefill
+            and self.BLOCK_M > 16
+            and (self.BLOCK_M >= 128 or self.BLOCK_N >= 256 or self.down_split > 0)
+        )
 
     def to_string(self):
         # Only direct decoding adds the fifth tile field, so existing strings are unchanged.
@@ -207,8 +210,25 @@ class Config:
         return config
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
-        if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
-            return "direct decoding requires 2 to 8 tokens"
+        gfx950_block = (
+            problem.quant_type == "per_1x128" and get_gfx_runtime() == "gfx950"
+        )
+        if (
+            self.down_split
+            and not gfx950_block
+            and (self.BLOCK_M != 16 or self.down_split & (self.down_split - 1))
+        ):
+            return "down_split is a power of two for the 16-row Down on gfx942"
+        # The tuner's shape-only FP8 probe leaves quant_type empty. On
+        # gfx950 the only supported FP8 path uses block scales.
+        max_direct = (
+            16
+            if gfx950_block
+            or (problem.quant_type == "" and get_gfx_runtime() == "gfx950")
+            else 8
+        )
+        if self.use_batch1_algorithm and not 2 <= problem.batch <= max_direct:
+            return f"direct decoding requires 2 to {max_direct} tokens"
         # Batch 1 runs the batch-1 kernels for any tile; tune it only as 16_16_16.
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
@@ -279,13 +299,17 @@ class Config:
             scale_bytes = 0 if problem.quant_type == "per_tensor" else 256 * 4
             if 64 * problem.inter_dim + scale_bytes + 4 * 16 * 64 * 2 > 64 * 1024:
                 return "specialized M64 Down exceeds the 64 KiB LDS capacity"
+        # On gfx950 the M16 Down can also copy a 2 KiB half-block.
+        odd_blocks = (
+            gfx950_block and self.BLOCK_M == 16 and problem.inter_dim % 256 == 128
+        )
         if self.use_prefill and self.BLOCK_M == 16:
             # The 16-row prefill tile exists for FP8 weights on the default Down.
             if problem.quant_type not in ("", "ptpc", "per_tensor", "per_1x128"):
                 return "M16 prefill requires FP8 weights"
             if (self.BLOCK_N, self.BLOCK_K) != (256, 256):
                 return "M16 prefill requires BLOCK_N=256 and BLOCK_K=256"
-            if problem.inter_dim % 256 != 0:
+            if problem.inter_dim % 256 != 0 and not odd_blocks:
                 return "M16 prefill requires inter_dim divisible by 256"
         elif self.use_prefill and (
             self.BLOCK_M % 32 != 0 or not 32 <= self.BLOCK_M <= 256
@@ -303,6 +327,7 @@ class Config:
             and self.default_down
             and problem.quant_type != "no"
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
+            and not odd_blocks
         ):
             return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
         if (
@@ -506,12 +531,12 @@ def get_tune_space():
 
 
 def _down_n_split(config: Config, problem: _Problem) -> int:
-    """Workgroups that share one 16-row block of the prefill Down, each on its
+    """Workgroups that share one row block of the prefill Down, each on its
     own part of the output columns (every part an even count of 64-wide tiles)."""
-    if config.BLOCK_M != 16 or not config.default_down:
-        return 1
     if config.down_split:
         return config.down_split
+    if config.BLOCK_M != 16 or not config.default_down:
+        return 1
     # Short K: a block's time is its output columns, so spread them widely. A
     # long K unrolls into a workgroup that fills its CU, where 2 parts do best;
     # the block-scale Down loops over a long K with one K block in registers,
@@ -745,15 +770,15 @@ def _run_prefill(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
-    # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
+    # Only sorted_sum needs the reverse map. On gfx950 the auxiliary
+    # sort can serialize sparse M16 batches in a single workgroup.
     (
         sorted_ids,
         sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
         moe_buf,
-        _,
-        loc_ids,
+        *maps,
     ) = moe_sorting(
         topk_ids,
         topk_weight,
@@ -767,7 +792,9 @@ def _run_prefill(
         # sorted_sum writes every output row, so only the atomic Down
         # needs the sort to clear the output.
         accumulate=atomic_output,
-        output_aux=AUX_SORT_OPUS,
+        output_aux=(
+            False if atomic_output and get_gfx_runtime() == "gfx950" else AUX_SORT_OPUS
+        ),
         output=cur_out if atomic_output else None,
     )
     if atomic_output:
@@ -964,6 +991,7 @@ def _run_prefill(
 
     if atomic_output:
         return cur_out
+    _, loc_ids = maps
     sorted_sum(
         problem.topk,
         problem.model_dim,
@@ -1251,11 +1279,11 @@ def run_flydsl_moe_gfx942(
         and w2.dtype == torch.bfloat16
         and quant_type == QuantType.No
     )
-    is_fp8 = not is_bf16 and (
-        w1.dtype == torch.float8_e4m3fnuz
-        and w2.dtype == torch.float8_e4m3fnuz
-        and quant_type
-        in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
+    is_fp8 = w1.dtype == w2.dtype == aiter.dtypes.fp8 and (
+        quant_type == QuantType.per_1x128
+        and get_gfx_runtime() in ("gfx942", "gfx950")
+        or quant_type in (QuantType.per_Token, QuantType.per_Tensor)
+        and get_gfx_runtime() == "gfx942"
     )
     activation_str = _ACTIVATION_STR.get(activation)
     if (
@@ -1402,7 +1430,7 @@ def run_flydsl_moe_gfx942_impl(
             "gfx942 FlyDSL whole-graph backend does not support split-K"
         )
     quant_dtype = (
-        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
+        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else aiter.dtypes.fp8
     )
     if request.q_dtype_a not in (None, quant_dtype):
         raise NotImplementedError(

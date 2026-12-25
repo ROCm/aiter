@@ -2624,6 +2624,173 @@ def test_moe_shared_expert_mxfp8_bitwise_m3(m3_moe_weights, token):
     torch.testing.assert_close(out, ref, rtol=2**-6, atol=rms * 2**-6)
 
 
+_GPTOSS_SKIP = pytest.mark.skipif(
+    get_gfx_runtime() != "gfx950" or get_cu_num() != 256,
+    reason="GPT-OSS A16W4 tuned rows require 256 CU gfx950",
+)
+
+
+def test_reduce_with_local_tokens_clears_unwritten_slots(monkeypatch):
+    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix
+
+    def partial_write(**kw):
+        assert kw["use_valid_token_count"]
+        kw["flat_out"].view(4, -1)[:2].fill_(1)
+
+    def reduce(slots, out, m, topk, dim, *args, **kwargs):
+        out.copy_(slots.view(m, topk, dim).sum(1))
+
+    monkeypatch.setattr(moe_2stage_a16wmix, "flydsl_a16w4_gemm2", partial_write)
+    monkeypatch.setattr(moe_kernels, "_run_moe_reduction", reduce)
+    ids = torch.tensor([0, 1], dtype=torch.int32)
+    out = torch.empty(2, 128, dtype=torch.bfloat16)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: empty(*a, **kw).fill_(7))
+    moe_kernels._flydsl_moe_stage2_impl(
+        torch.zeros(4, 128, dtype=out.dtype),
+        torch.zeros(1, 128, 64, dtype=torch.uint8),
+        ids,
+        ids,
+        ids,
+        out,
+        2,
+        mode="reduce",
+        a_dtype="bf16",
+        use_valid_token_count=True,
+    )
+    assert torch.all(out[0] == 2) and torch.all(out[1] == 0)
+
+
+@_GPTOSS_SKIP
+@pytest.mark.parametrize(
+    "token,inter,interleave,shuffled,expected",
+    [
+        (32, 3072, False, True, "flydsl"),
+        (32, 3072, True, True, "cktile"),
+        (8, 3072, True, True, "flydsl"),
+        (8, 512, False, False, "cktile"),
+    ],
+)
+def test_gptoss_a16w4_layout_dispatch(token, inter, interleave, shuffled, expected):
+    from aiter.fused_moe import get_2stage_cfgs
+
+    meta = get_2stage_cfgs(
+        token,
+        3072,
+        inter,
+        128,
+        4,
+        dtypes.bf16,
+        dtypes.bf16,
+        dtypes.fp4x2,
+        QuantType.per_1x32,
+        True,
+        ActivationType.Swiglu,
+        False,
+        0,
+        0,
+        True,
+        GateMode.INTERLEAVE if interleave else GateMode.SEPARATED,
+        gate_up_interleave=interleave,
+        opus_weights_shuffled=shuffled,
+    )
+    for stage in (meta.stage1, meta.stage2):
+        assert expected in stage.func.__name__
+
+
+@_GPTOSS_SKIP
+@pytest.mark.parametrize("biases", ["both", "none", "stage1", "stage2"])
+@pytest.mark.parametrize("interleave", [False, True])
+@pytest.mark.parametrize(
+    "ep,local", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_gptoss_a16w4_bias_and_routing(interleave, ep, local, biases, monkeypatch):
+    """Check physical W1 layout, GGUU bias, clamp, TP8 padding and inactive slots."""
+    from aiter.ops.flydsl.kernels import moe_2stage_a16wmix as kernels
+
+    m, h, i, e, k = 8, 3072, 512, 128, 4
+    dev = "cuda"
+    stages = []
+
+    def record(fn, n):
+        def run(**kwargs):
+            stages.append(n)
+            return fn(**kwargs)
+
+        return run
+
+    for n in (1, 2):
+        name = f"flydsl_a16w4_gemm{n}"
+        monkeypatch.setattr(kernels, name, record(getattr(kernels, name), n))
+
+    def weight(rows, cols, gui):
+        packed = torch.zeros(e, rows, cols // 2, device=dev, dtype=torch.uint8)
+        scale = torch.full((e * rows, cols // 32), 127, dtype=torch.uint8, device=dev)
+        # Code 2 represents 1.0, code 4 represents 2.0.
+        packed[:, 0, 0] = 2
+        if rows == 2 * i:
+            packed[:, i, 0] = 4
+        return (
+            shuffle_weight_a16w4(packed.view(dtypes.fp4x2), 16, gui),
+            shuffle_scale_a16w4(scale.view(dtypes.fp8_e8m0), e, gui),
+        )
+
+    w1, s1 = weight(2 * i, h, interleave)
+    w2, s2 = weight(h, i, False)
+    b1 = torch.zeros(e, 2 * i, device=dev)
+    b2 = torch.zeros(e, h, device=dev)
+    with_b1 = biases in ("both", "stage1")
+    with_b2 = biases in ("both", "stage2")
+    if with_b1:
+        b1[:, 0] = torch.arange(e, device=dev) / 32
+        b1[:, i] = -1.5
+    if with_b2:
+        b2[:, 0] = torch.arange(e, device=dev) / 16
+    x = torch.zeros(m, h, dtype=torch.bfloat16, device=dev)
+    x[:, 0] = torch.arange(m, device=dev) - 2
+    ids = (torch.arange(m * k, device=dev, dtype=torch.int32).view(m, k) * 7) % e
+    scores = torch.tensor([0.1, 0.2, 0.3, 0.4], device=dev).expand(m, k).contiguous()
+    mask = None
+    if ep:
+        mask = torch.arange(2 * e, device=dev, dtype=torch.int32) % 2
+        ids = ids * 2 + 1
+        ids[::2, :] = 0
+        ids[1::2, 1] = 0
+    valid = m - 2 if local else m
+    actual = fused_moe(
+        x,
+        w1,
+        w2,
+        scores,
+        ids,
+        activation=ActivationType.Swiglu,
+        quant_type=QuantType.per_1x32,
+        w1_scale=s1,
+        w2_scale=s2,
+        bias1=b1 if with_b1 else None,
+        bias2=b2 if with_b2 else None,
+        gate_mode="interleave" if interleave else "separated",
+        expert_mask=mask,
+        num_local_tokens=(
+            torch.tensor([valid], device=dev, dtype=torch.int32) if local else None
+        ),
+        hidden_pad=192,
+        intermediate_pad=152,
+        swiglu_limit=7.0 if interleave else None,
+    )
+    assert stages == [1, 2]
+    idx = ids // 2 if ep else ids
+    gate = x[:, 0:1].float() + b1[idx, 0]
+    up = 2 * x[:, 0:1].float() + b1[idx, i]
+    routed = swiglu(gate, up).bfloat16().float() + b2[idx, 0]
+    if ep:
+        routed.masked_fill_(ids == 0, 0)
+    expected = torch.zeros_like(x)
+    expected[:valid, 0] = (routed * scores).bfloat16().float().sum(1)[:valid]
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
+
+
 def main():
     if get_gfx() not in ("gfx942", "gfx950"):
         aiter.logger.warning("FlyDSL a16w-mix unsupported on %s; skipping", get_gfx())

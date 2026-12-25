@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Regression tests for the gfx942 FlyDSL whole-MoE backend.
+"""Regression tests for the FlyDSL whole-MoE backend on gfx942 and gfx950.
 
-Its tuned rows use cu_num=80 (MI308X), so test_moe_2stage.py skips them on
+The MI308X rows use cu_num=80, so test_moe_2stage.py skips them on
 runners with another CU count. This test runs every shipped config through the
 registered backend on any gfx942 device, checks the compact Down task table
 for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
+On gfx950 it checks the OCP FP8 block-scale rows and their CK fallback.
 """
 
 import argparse
@@ -44,7 +45,7 @@ from aiter.fused_moe_registry import (
     resolve_fused_moe_impl,
 )
 from aiter.jit.core import AITER_CONFIGS, model_config_files
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
@@ -307,8 +308,6 @@ def test_config_strings():
         "64_128_256_True:1x4_64x256:0:nt",
         "64_256_128_True:default:0:0",
         "64_256_128_True:default:0:nt-nt",
-        "64_256_128_True:default:0:s3",
-        "64_256_128_True:default:0:s4",
         "16_16_16_False:default:0:s4",
         "64_256_128_True:default:0:sk",
         "64_256_128_True:atomic:0:sk",
@@ -468,6 +467,12 @@ def test_config_strings():
     assert not fused_moe_gfx942._atomic_after_loads(
         Config.from_string("64_128_128_True:atomic:0")
     )
+    # The wider Down splits are gfx950-only.
+    for split in (3, 4):
+        reason = Config.from_string(
+            f"64_256_128_True:default:0:s{split}"
+        ).unsupported_reason(_Problem(128, 128, 1024, 4096, 4096, 512, 8, "per_1x128"))
+        assert (reason is None) == (get_gfx_runtime() == "gfx950" and split == 4)
     # 7168 has 112 Down tiles: 16 parts of 7 are not even.
     assert Config.from_string("16_256_256_True:atomic:0:nt-s16").unsupported_reason(
         block_scale
@@ -986,9 +991,8 @@ def test_block_scale_tiny_groups():
     """Activation groups with a tiny nonzero absmax keep their own scale. The
     activations are scaled by 2**-34 and the Gate/Up weight scales by 2**34,
     both exact, so the result must not move: every 128-wide group then has an
-    absmax near 2e-10 and a scale below 1e-12, which a floor at 1e-12 in the
-    block-scaled Gate/Up would raise (by up to 2.4x at the quantizer's own
-    floor, absmax 1e-10)."""
+    absmax near 2e-10 and a scale below 1e-12. In particular, the gfx942
+    floor of 4e-13 would raise valid OCP scales on gfx950."""
     shift = 2.0**-34
     for token, config in (
         (1, "16_16_16_False"),
@@ -1007,8 +1011,9 @@ def test_block_scale_tiny_groups():
             hidden_states=request.hidden_states * shift,
             w1_scale=request.w1_scale / shift,
         )
-        scales = tiny.hidden_states.float().abs().view(token, -1, 128).amax(-1) / 240
-        assert float(scales.median()) < 1e-12 and float(scales.min()) > 4e-13, config
+        amax = tiny.hidden_states.float().abs().view(token, -1, 128).amax(-1)
+        scales = amax / torch.finfo(dtypes.fp8).max
+        assert float(scales.median()) < 1e-12 and float(amax.min()) > 1e-10, config
         diff = rms_error(expected, impl(tiny), token_rms(expected))
         assert diff < PATH_DIFF_LIMIT, f"{config}: tiny groups moved the result {diff}"
 
@@ -1485,6 +1490,7 @@ def shipped_rows():
     """Every shipped FlyDSL row as test_moe arguments, grouped by shape."""
     df = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE)
     df = df[df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
+    df = df[df["gfx"] == get_gfx_runtime()]
     if "_tag" in df:
         df = df[df["_tag"].fillna("").astype(str).str.strip() == ""]
     quants = {
@@ -2304,8 +2310,7 @@ def test_no_limit_values_share_a_kernel():
 
 def test_block_scale_shape_limits():
     """The block-scaled batch-1 Down runs one wave per route (at most 16), and
-    the 16-row pipeline needs inter_dim divisible by 256: config_runs says no
-    instead of a launch failure or a plan error at call time."""
+    only gfx950 supports a half-block at the end of the 16-row pipeline."""
     from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, config_runs
 
     per_1x128 = QuantType.per_1x128
@@ -2313,15 +2318,17 @@ def test_block_scale_shape_limits():
     assert config_runs(batch1, 1, 4096, 128, 64, 16, per_1x128)
     assert not config_runs(batch1, 1, 4096, 128, 64, 17, per_1x128)
     assert config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 256, 256, 8, per_1x128)
-    assert not config_runs(
+    half_block = config_runs(
         BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128
     )
+    assert half_block == (get_gfx_runtime() == "gfx950")
 
 
 def main():
-    if get_gfx() != "gfx942":
+    if get_gfx_runtime() not in ("gfx942", "gfx950"):
         aiter.logger.warning(
-            "gfx942 FlyDSL whole-MoE backend unsupported on %s; skipping", get_gfx()
+            "FlyDSL whole-MoE backend unsupported on %s; skipping",
+            get_gfx_runtime(),
         )
         return
     parser = argparse.ArgumentParser(
@@ -2339,6 +2346,36 @@ def main():
     args = parser.parse_args()
 
     test_config_strings()
+    test_block_scale_shape_limits()
+    if get_gfx_runtime() == "gfx950":
+        test_block_scale_tiny_groups()
+        rows = shipped_rows()
+        assert rows and all(row[5] == "per_1x128" for row in rows)
+        resolve = functools.partial(
+            block_scale_dispatch,
+            4096,
+            (4096, 384, 128, 8),
+            ActivationType.Silu,
+            False,
+            cu_num=256,
+        )
+        assert isinstance(resolve(), str)
+        staged = resolve(staged=True)
+        assert staged[0].startswith("moe_ck2stages_gemm1_")
+        assert resolve(is_ep=True) == resolve(has_num_local_tokens=True) == staged
+        for tokens, inter, routing, config in (
+            (16, 384, "ids_i64", "16_16_16_False_True:default:0"),
+            (35, 640, "local_tokens", "16_256_256_True:atomic:0:nt-s10"),
+            (65, 384, "pad_rows", "32_128_128_True:atomic:0:nt-s10"),
+            (65, 1536, "zero_blocks", "64_256_128_True:default:0:s20"),
+        ):
+            check_moe(
+                tokens, 2560, inter, 16, 4, "per_1x128", "silu", routing, config, 1.0
+            )
+        timed = [row for row in rows if not args.batch or row[0] in args.batch]
+        summarize("Whole MoE", [test_moe(*row) for row in timed])
+        return
+
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
     test_block_scale_dispatch()
@@ -2351,7 +2388,6 @@ def main():
     test_doweight_first_use_in_graph_capture()
     test_zero_tokens()
     test_no_limit_values_share_a_kernel()
-    test_block_scale_shape_limits()
     summarize(
         "Compact task table",
         [

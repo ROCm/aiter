@@ -1317,11 +1317,11 @@ def compile_moe_gemm1(
                 )
                 # Floors keep the factors finite for a zero scale (an all-zero
                 # weight block, a pad row), whose products are zero. The floor
-                # is below every scale a quantizer writes (absmax floored at
-                # 1e-10, over 240: 4.17e-13), so a scale of a tiny nonzero
-                # group is used as it is; sum / (floor * floor) stays inside
-                # fp32.
-                scale_floor = fx.Float32(4e-13)
+                # is below the quantizer's minimum scale (1e-10 / 448 on
+                # gfx950, 1e-10 / 240 on gfx942) so tiny groups keep theirs.
+                scale_floor = fx.Float32(
+                    2e-13 if fxh.get_gfx_runtime() == "gfx950" else 4e-13
+                )
 
                 def floored(value):
                     # maxnumf is one v_max_f32; maximumf adds a NaN compare.
@@ -1451,7 +1451,7 @@ def compile_moe_gemm1(
             if const_expr(fuse_quant):
                 # Per-1x128 FP8 quantization of this tile's 16 x 128 BF16 values,
                 # as the HIP per-group quant does it: scale = max(amax, floor) /
-                # 240 and an exact reciprocal. A row's 128 values are held by 16
+                # FP8 max and an exact reciprocal. A row's 128 values are held by 16
                 # threads (4 lanes in each wave), 8 values each.
                 rd_layout = fx.get_layout(rd)
                 rd_vals = [

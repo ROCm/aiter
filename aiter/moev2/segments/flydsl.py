@@ -307,6 +307,8 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    a16w4_gate_mode=None,
+    gptoss_pad=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -352,7 +354,8 @@ def _flydsl_stage1_wrapper(
         # None, matching stage 2: the int4 registry emits no waves_per_eu key.
         waves_per_eu=parsed.get("waves_per_eu", None),
         b_nt=parsed.get("b_nt", 2),
-        gate_mode=parsed.get("gate_mode", "separated"),
+        gate_mode=a16w4_gate_mode or parsed.get("gate_mode", "separated"),
+        gptoss_pad=gptoss_pad,
         inter_dim_pad=inter_dim_pad,
         model_dim_pad=model_dim_pad,
         bias=_normalize_bias_for_kernel(bias1),
@@ -400,6 +403,7 @@ def _flydsl_stage2_wrapper(
     force_reduce=None,
     stage2_fp8=None,
     requires_reduce=None,
+    gptoss_pad=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -451,6 +455,7 @@ def _flydsl_stage2_wrapper(
         cu_num_mul=parsed.get("cu_num_mul", 1),
         b_nt=parsed.get("b_nt", 0),
         persist=parsed.get("persist", None),
+        gptoss_pad=gptoss_pad,
         inter_dim_pad=inter_dim_pad,
         model_dim_pad=model_dim_pad,
         bias=bias2,
