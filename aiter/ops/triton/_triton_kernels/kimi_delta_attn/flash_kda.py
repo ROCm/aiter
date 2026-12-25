@@ -974,6 +974,12 @@ def _published_gluon_schedule(name: str) -> triton.Config | None:
     return None if cfg is _UNPUBLISHED else cfg
 
 
+def _packed_gluon_schedule(kernel: str) -> triton.Config | None:
+    if _IS_GFX1250_FAMILY and kernel == "k2_c_gluon":
+        return _published_gluon_schedule(f"{kernel}_packed")
+    return None
+
+
 @functools.cache
 def _k2_gluon_schedule(
     W: int, num_segs: int, H: int, kernel: str = "k2_ab_fused_gluon", wide: bool = False
@@ -991,7 +997,7 @@ def _k2_gluon_schedule(
             and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
         )
 
-    packed = _published_gluon_schedule(f"{kernel}_packed")
+    packed = _packed_gluon_schedule(kernel)
     if packed is not None and fills(packed):
         return packed
     cfg = chunk_delta_attn_tuned_config(
@@ -1079,7 +1085,7 @@ def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True)
     if override:
         val = int(override)
         return n_chunks_max if val <= 0 else val
-    wide = _published_gluon_schedule("k2_c_gluon_packed") if nchs is not None else None
+    wide = _packed_gluon_schedule("k2_c_gluon") if nchs is not None else None
     blocks = n_seqs * H * max(1, V // (wide.kwargs["BW"] if wide else 32))
     cus = get_num_sms()
     # There has to be idle capacity to absorb the extra passes, unless the longest

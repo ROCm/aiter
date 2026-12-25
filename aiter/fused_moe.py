@@ -123,6 +123,8 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _opus_stage1_inter_dim_pad,
+    _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
     _stage2_scratch,
@@ -906,7 +908,7 @@ def _can_use_bf16_g1u1_small_m_direct(
 # them would serve an NVFP4 call as MXFP4, so v1 is not superseded.
 # Version 3: adds the post_gemm2_rms_* arguments; a v2 provider would skip
 # the post-GEMM2 RMSNorm, so v2 is not superseded either.
-@torch_compile_guard(gen_fake=fused_moe_fake)
+@torch_compile_guard(gen_fake=fused_moe_fake, direct_eager=True)
 # The entry of this op's real execution: under torch.compile it is all of a
 # fused_moe call that runs (the public wrapper is traced away), and a caller
 # of the op itself has no other. Inside the fused_moe entry it notes nothing.
@@ -5149,14 +5151,22 @@ def get_2stage_cfgs(
                 kernelName=kernelName1,
                 activation=activation,
                 block_m=block_m,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=_opus_stage1_inter_dim_pad(
+                    kernelName1,
+                    kernelName2,
+                    inter_dim,
+                    intermediate_pad,
+                    has_stage2_bias,
+                ),
             )
         elif is_flydsl1:
             stage1_func = functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=_stage1_inter_dim_pad(
+                    kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+                ),
                 model_dim_pad=hidden_pad,
             )
         else:
