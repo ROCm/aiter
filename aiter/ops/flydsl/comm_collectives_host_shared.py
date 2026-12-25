@@ -5,6 +5,8 @@
 
 import ctypes
 import logging
+import os
+import threading
 from pathlib import Path
 
 import torch
@@ -23,6 +25,10 @@ from .ipc_heap import IpcHeap
 from .kernels.tensor_shim import _preload_compiled
 
 logger = logging.getLogger("aiter")
+
+# Trips a wait may take, 0.2 us or more each, before the call gives up: minutes, as
+# in the other Lamport kernels (kLamportPollMaxTrips).
+DEFAULT_WAIT_TRIPS = 1 << 30
 
 
 def _cuda_index(device, *, owner: str) -> int:
@@ -66,6 +72,57 @@ def resolve_inbox_flags(
         "finegrained": IpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED,
     }[mode]
     return flags, mode
+
+
+class BoundedWaits:
+    """Host part of an engine whose kernels give up on a peer after a bounded wait:
+    the copy of their error word in host memory, so that a check costs no sync."""
+
+    def __init__(self, *, owner: str, rank: int, device_index: int):
+        self._owner = owner
+        self.rank = rank
+        self._device_index = device_index
+        self._host_error = torch.zeros(1, dtype=torch.int32).pin_memory()
+        self._closed = threading.Event()
+
+    def _new_state(self, size_i32: int, host_error_at: int) -> torch.Tensor:
+        """The kernels' state buffer: zeros, and at *host_error_at* the address of
+        the host's copy of the error word."""
+        state = torch.zeros(size_i32, dtype=torch.int32)
+        at = slice(host_error_at, host_error_at + 2)
+        state[at].view(torch.int64)[0] = self._host_error.data_ptr()
+        return state.to(f"cuda:{self._device_index}")
+
+    def check(self) -> None:
+        """Raise if a wait ran out in a call that has ended. The results since then
+        are not valid, and no later call touches an inbox."""
+        if int(self._host_error[0]):
+            raise RuntimeError(
+                f"{self._owner}: rank {self.rank} gave up waiting for a peer "
+                f"(code {int(self._host_error[0])})"
+            )
+
+    def exit_on_failure(self) -> None:
+        """From now on end the process once a wait has run out, as the trap in the
+        other Lamport kernels does: a replayed graph runs no Python that could
+        raise. The GPU itself stays usable."""
+
+        def watch():
+            while not self._closed.wait(1.0):
+                try:
+                    self.check()
+                except RuntimeError as e:
+                    logger.critical("%s; ending the process", e)
+                    # Not under running kernels, which can hang the GPU. The calls
+                    # left end at once.
+                    torch.cuda.synchronize(self._device_index)
+                    os._exit(1)
+
+        threading.Thread(target=watch, name=self._owner, daemon=True).start()
+
+    def close(self) -> None:
+        """Stop watching. The caller has waited for the last call to end."""
+        self._closed.set()
 
 
 class _StEngine:
@@ -223,6 +280,13 @@ class _StEngine:
             self._buf_ptr = None
 
 
+def overlap(a: torch.Tensor, b: torch.Tensor, live_bytes: int | None = None) -> bool:
+    """Whether contiguous *a* and *b* share memory, in their first *live_bytes*."""
+    a0, b0 = int(a.data_ptr()), int(b.data_ptr())
+    a1, b1 = a0 + (live_bytes or a.nbytes), b0 + (live_bytes or b.nbytes)
+    return max(a0, b0) < min(a1, b1)
+
+
 def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -> None:
     """Raise unless the fused call's destinations are safe to write.
 
@@ -234,25 +298,17 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
       its residual atoms before it stores the sum back to the same bytes.
     """
 
-    def span(t):
-        p = int(t.data_ptr())
-        return p, p + live_bytes
-
-    def overlap(a, b):
-        (a0, a1), (b0, b1) = span(a), span(b)
-        return max(a0, b0) < min(a1, b1)
-
     in_place = residual_out.data_ptr() == residual_in.data_ptr()
     for wname, w in (("out", out), ("residual_out", residual_out)):
         for rname, r in (("inp", inp), ("residual_in", residual_in)):
             if in_place and wname == "residual_out" and rname == "residual_in":
                 continue
-            if overlap(w, r):
+            if overlap(w, r, live_bytes):
                 raise ValueError(
                     f"{wname} overlaps {rname}; only residual_out aliasing "
                     "residual_in exactly is allowed"
                 )
-    if overlap(out, residual_out):
+    if overlap(out, residual_out, live_bytes):
         raise ValueError("out and residual_out overlap")
 
 

@@ -623,7 +623,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             not use_general_path
             and can_use_custom_ar
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
         ):
             _route(
                 "fused_allreduce_rmsnorm",
@@ -846,7 +846,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and total_bytes <= fused_quant_bytes_limit
             and (prefill_support or total_bytes <= no_prefill_quant_bytes_limit)
             and ca_comm.should_fuse_ar_rms(input_, hidden_dim, hidden_dim)
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
         ):
             total_bytes_limit = (
                 self._ar_1stage_max_bytes
@@ -1200,7 +1200,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             ca_comm is not None
             and not ca_comm.disabled
             and ca_comm.has_old_arch_fused_kernels
-            and ca_comm.should_custom_ar(input_, prefill_support)
+            and ca_comm.should_custom_fused_ar(input_, prefill_support)
             and self.world_size != 6
             and (prefill_support or total_bytes <= 64 * 1024 * 1024)
             and (can_1stage or can_2stage)

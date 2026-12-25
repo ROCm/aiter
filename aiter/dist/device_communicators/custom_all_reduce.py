@@ -52,8 +52,20 @@ from .rocm_version import get_rocm_version
 # checked at import time.
 try:
     from aiter.ops.flydsl import allreduce_policy as fly_policy
-    from aiter.ops.flydsl.comm_collectives_host_shared import eligible_payload_bytes
+    from aiter.ops.flydsl.allreduce_attn_res import AllReduceAttnRes
+    from aiter.ops.flydsl.comm_collectives_host_shared import (
+        eligible_payload_bytes,
+        overlap,
+    )
+    from aiter.ops.flydsl.ipc_heap import IpcHeap
+    from aiter.ops.flydsl.kernels.comm.row_exchange import row_inbox_bytes
+    from aiter.ops.flydsl.kernels.comm.two_shot_allreduce import SENTINEL_FILL_BYTE
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
+    from aiter.ops.flydsl.two_shot_allreduce import (
+        TWO_SHOT_RANGE,
+        TwoShotAllReduce,
+        two_shot_inbox_bytes,
+    )
 
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
@@ -323,6 +335,10 @@ _LAMPORT_AR_SPLIT_BYTES = {
     4: (4 * 1024 * 1024, 8 * 1024 * 1024),
     8: (0, 4 * 1024 * 1024),
 }
+# Largest bf16 input the FlyDSL two-shot takes over from those kernels and RCCL,
+# for a world size without a default in TWO_SHOT_RANGE too; it sizes the inbox, 9/4
+# of it a rank at TP4. 0 turns the kernel off.
+_FLY_TWO_SHOT_MAX_SIZE_ENV = "AITER_CUSTOM_AR_TWO_SHOT_MAX_SIZE"
 # Each rank owns 16B packs of whole waves of 32 (kLamportWave).
 _LAMPORT_AR_RMS_GRAIN = 512
 # hidden must be whole waves of 16B packs and a row at most one 1024-thread
@@ -332,6 +348,19 @@ _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
 # Fused AR + AttnRes row cap: MI455X TP4 hidden 7168, faster than custom AR +
 # Gluon AttnRes up to 128 rows, slower from 256 (20.8 vs 16.5 us, nb8)
 _LAMPORT_AR_ATTN_RES_MAX_ROWS = 128
+# Row cap of the FlyDSL kernel for the same, per world size, a multiple of 8. It
+# takes over from that kernel once it is built for the row length. gfx1250 TP4,
+# hidden 7168, nb8, bf16, us a call in a CUDA graph:
+#   rows                      1    16    64    96   128   192   256
+#   FlyDSL                  5.2   5.8   7.2   8.1   9.1  11.0  11.8
+#   that kernel             7.0   7.6   9.1  12.4  14.2     -     -
+#   AR + Gluon AttnRes      8.6   9.3  10.6  13.3  14.0  15.2  16.4
+# TP2 at 1, 128 and 256 rows: 4.8, 6.3, 9.6 against 6.4, 10.8 and 15.9 (AR +
+# Gluon). TP8 is not measured and has no default.
+_FLY_ATTN_RES_MAX_ROWS = {2: 256, 4: 256}
+# Overrides the cap; it sizes the inbox, (3 * world_size + 5) * 16 KiB a row. 0
+# turns the kernel off.
+_FLY_ATTN_RES_MAX_ROWS_ENV = "AITER_CUSTOM_AR_ATTN_RES_MAX_ROWS"
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -1412,6 +1441,8 @@ class CustomAllreduce:
         # their inbox is set up.
         self._lamport_max_bytes = 0
         self._lamport_ar_max_bytes = 0
+        # The Lamport inboxes on the VMM transport and their mappings, kept alive.
+        self._vmm_lamport = []
         self._use_vmm = _use_vmm  # transport dimension (arch + ROCm version)
         self._use_symm_mem = _use_symm_mem  # torch.symm_mem transport (mori backend)
         self._select_ops()
@@ -1623,6 +1654,11 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
+        self._fly_two_shot = None
+        self._init_fly_two_shot()
+        # The FlyDSL AR + AttnRes per row length, None where a rank could not build it.
+        self._fly_attn_res = {}
+        self._fly_attn_res_max_rows = self._fly_attn_res_cap()
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -1674,6 +1710,109 @@ class CustomAllreduce:
             pull.close()
             return
         self._fly_pull = pull
+
+    def _init_fly_two_shot(self):
+        """Build the FlyDSL two-shot, which select_lamport_ar gives the large bf16
+        all-reduces, on an inbox of its own."""
+        plan = self._fly_two_shot_plan()
+        if not self._agree_on_fly_plan(plan, "FlyDSL two-shot"):
+            return
+        lo, hi = plan["payload_range"]
+
+        def build(ptrs):
+            engine = TwoShotAllReduce(
+                rank=self.rank,
+                world_size=self.world_size,
+                inbox_ptrs=ptrs,
+                max_bytes=hi,
+                device=self.device,
+            )
+            engine.preload()
+            return engine
+
+        size = two_shot_inbox_bytes(self.world_size, hi)
+        self._fly_two_shot = self._build_on_fly_inbox("fly_two_shot", size, build)
+        self._fly_two_shot_range = lo, hi
+
+    def _agree_on_fly_plan(self, plan: dict | str, owner: str) -> bool:
+        """Whether every rank builds *owner* by the same *plan*; a str says why this
+        one does not."""
+        if self.disabled:
+            return False
+        agreed = all_ranks_agree_on_plan(plan, self.group, owner=owner)
+        if not agreed and isinstance(plan, str):
+            logger.debug("%s disabled: %s.", owner, plan)
+        return agreed
+
+    def _build_on_fly_inbox(self, key: str, size: int, build):
+        """The engine *build* makes of the inboxes of all ranks, *size* bytes each and
+        filled with the sentinel. None on every rank if one of them fails."""
+        size = (size + _POOL_ALIGN - 1) // _POOL_ALIGN * _POOL_ALIGN
+        ptrs = self._alloc_lamport_inbox(self.world_size, size, key)
+        if ptrs is None:
+            return None
+        engine = None
+        try:
+            with torch.cuda.device(self.device):
+                IpcHeap.fill(ptrs[self.rank], SENTINEL_FILL_BYTE, size)
+            engine = build(ptrs)
+        except Exception:  # noqa: BLE001
+            logger.warning("%s disabled: init failed.", key, exc_info=True)
+        # The vote is also the barrier between the fills and the first push.
+        if not all_ranks_agree(engine is not None, self.group):
+            if engine is not None:
+                logger.warning("%s disabled: a peer rank failed.", key)
+            return None
+        engine.exit_on_failure()
+        logger.info("Custom allreduce gfx1250 %s: inbox %d bytes per rank", key, size)
+        return engine
+
+    def _fly_attn_res_cap(self) -> int:
+        """Rows the FlyDSL AR + AttnRes takes, 0 where it does not run."""
+        plan = self._fly_attn_res_plan()
+        agreed = self._agree_on_fly_plan(plan, "FlyDSL AR + AttnRes")
+        return plan["max_rows"] if agreed else 0
+
+    def _fly_attn_res_plan(self) -> dict | str:
+        """This rank's inputs to that build, or why it declines."""
+        if self._lamport_max_bytes <= 0:
+            return "the gfx1250 Lamport all-reduce + RMSNorm is off"
+        reason = self._no_fly_push()
+        if reason:
+            return reason
+        from aiter.ops.flydsl import installed_flydsl_version
+
+        rows, _ = _read_size_env(
+            _FLY_ATTN_RES_MAX_ROWS_ENV, _FLY_ATTN_RES_MAX_ROWS.get(self.world_size, 0)
+        )
+        if rows <= 0:
+            return "no rows"
+        return {"flydsl": installed_flydsl_version, "max_rows": -(-rows // 8) * 8}
+
+    def _no_fly_push(self) -> str | None:
+        """Why the FlyDSL kernels that push into inboxes cannot run, or None."""
+        if not _FLY_IMPORT_OK:
+            return "flydsl is not importable"
+        if self.world_size != 2 and not self.fully_connected:
+            return "the ranks are not fully connected"
+        return None
+
+    def _fly_two_shot_plan(self) -> dict | str:
+        """This rank's inputs to the FlyDSL two-shot build, or why it declines."""
+        if self._lamport_ar_max_bytes <= 0:
+            return "the gfx1250 Lamport all-reduce is off"
+        reason = self._no_fly_push()
+        if reason:
+            return reason
+        from aiter.ops.flydsl import installed_flydsl_version
+
+        lo, hi = TWO_SHOT_RANGE.get(self.world_size, (_GFX1250_LL_MAX_BYTES, 0))
+        hi, _ = _read_size_env(_FLY_TWO_SHOT_MAX_SIZE_ENV, hi)
+        lo = max(lo, self._car_min_size + 1)
+        hi = min(hi, _read_size_env(_CAR_MAX_SIZE_ENV, hi)[0])
+        if lo > hi:
+            return f"no input in {lo}..{hi} bytes"
+        return {"flydsl": installed_flydsl_version, "payload_range": (lo, hi)}
 
     def should_fly_pull_rmsnorm(
         self,
@@ -2226,10 +2365,12 @@ class CustomAllreduce:
             size,
         )
 
-    def _alloc_lamport_inbox(self, world_size: int, size: int) -> list[int] | None:
+    def _alloc_lamport_inbox(
+        self, world_size: int, size: int, key: str = "lamport"
+    ) -> list[int] | None:
         """This rank's Lamport inbox of size bytes, on the meta buffer's
         transport, and every rank's, mapped into this process; None, on every
-        rank, where symm_mem cannot map the peers of another node.
+        rank, where symm_mem cannot map the peers of another node. key names it.
 
         IPC: cached memory, polling it measured 0.3-1.5 us faster than uncached.
         """
@@ -2237,11 +2378,12 @@ class CustomAllreduce:
             import torch.distributed._symmetric_memory as symm_mem
 
             buf = symm_mem.empty(size, dtype=torch.uint8, device=self.device)
-            hdl = self._rendezvous(buf, "lamport")
+            hdl = self._rendezvous(buf, key)
             if hdl is None:
                 logger.warning(
-                    "Custom allreduce: the Lamport kernels are off because "
-                    "symm_mem could not map their inbox on other nodes."
+                    "Custom allreduce: the Lamport kernels of the inbox %s are off "
+                    "because symm_mem could not map it on other nodes.",
+                    key,
                 )
                 return None
             self._pool.keep(buf, hdl)
@@ -2253,19 +2395,20 @@ class CustomAllreduce:
             ranks_tag = "_".join(
                 map(str, sorted(dist.get_process_group_ranks(self.group)))
             )
-            self._vmm_lamport = VMMBuffer(size, self.device.index)
-            ptrs, self._vmm_lamport_imports = vmm_exchange(
+            buf = VMMBuffer(size, self.device.index)
+            ptrs, imports = vmm_exchange(
                 self.rank,
                 world_size,
-                "lamport",
-                self._vmm_lamport,
+                key,
+                buf,
                 store,
                 ranks_tag,
                 list(range(world_size)),
             )
+            self._vmm_lamport.append((buf, imports))
             return ptrs
-        self._pool.create("lamport", size, raw_cached=True)
-        return self._pool.open_peer_buffers("lamport")
+        self._pool.create(key, size, raw_cached=True)
+        return self._pool.open_peer_buffers(key)
 
     # TODO: the gfx9 lamport init, lamport all_reduce (and all_reduce_add, the
     # same kernels and inboxes) only for now; it also sets up lamport AR +
@@ -2609,7 +2752,32 @@ class CustomAllreduce:
             return False
         return self._fly_window.contains(nbytes)
 
+    def _should_fly_two_shot(self, inp: torch.Tensor) -> bool:
+        """Whether the FlyDSL two-shot serves inp. As in should_lamport_ar, never the
+        address, so every rank decides the same."""
+        if getattr(self, "_fly_two_shot", None) is None:
+            return False
+        lo, hi = self._fly_two_shot_range
+        nbytes = inp.numel() * inp.element_size()
+        return (
+            not self.disabled
+            and self._lamport_ar_max_bytes > 0
+            and inp.dtype == torch.bfloat16
+            and inp.is_contiguous()
+            and nbytes % 16 == 0
+            and lo <= nbytes <= hi
+        )
+
     def should_custom_ar(self, inp: torch.Tensor, prefill_support: bool = False):
+        """Whether custom_all_reduce takes inp: the custom window, and beyond it
+        what the FlyDSL two-shot serves."""
+        return self.should_custom_fused_ar(
+            inp, prefill_support
+        ) or self._should_fly_two_shot(inp)
+
+    def should_custom_fused_ar(self, inp: torch.Tensor, prefill_support: bool = False):
+        """should_custom_ar for the all-reduces fused with another op, which end at
+        the custom window."""
         # The all-reduce kernels raise on any other dtype.
         return (
             inp.dtype in (torch.float32, torch.float16, torch.bfloat16)
@@ -2626,8 +2794,8 @@ class CustomAllreduce:
         measured RCCL crossover go to RCCL (_resolve_plain_ar_max_size), except
         those the Lamport all-reduce takes (select_lamport_ar): that crossover
         is the meta-buffer kernels' (the LL one-shot, then the pull), and the
-        Lamport kernels stay ahead of RCCL up to world_size x the Lamport cap.
-        The fused paths keep should_custom_ar.
+        Lamport kernels stay ahead of RCCL up to world_size x the Lamport cap, the
+        FlyDSL two-shot beyond. The fused paths take should_custom_fused_ar.
         """
         if not self.should_custom_ar(inp, prefill_support):
             return False
@@ -2697,20 +2865,55 @@ class CustomAllreduce:
         )
 
     def should_lamport_ar_attn_res(self, inp: torch.Tensor, num_blocks: int) -> bool:
-        """Whether lamport_fused_ar_attn_res takes this call (shapes only): up to
-        _LAMPORT_AR_ATTN_RES_MAX_ROWS rows, where it beats AR + Gluon AttnRes."""
+        """Whether lamport_fused_ar_attn_res takes this call (shapes only), up to as
+        many rows as it beats AR + Gluon AttnRes."""
         if self.disabled or self._lamport_max_bytes <= 0:
             return False
-        return (
+        if not (
             inp.dtype in (torch.float16, torch.bfloat16)
             and inp.dim() == 2
-            and inp.shape[0] <= _LAMPORT_AR_ATTN_RES_MAX_ROWS
             and inp.is_contiguous()
             and inp.shape[1] % 512 == 0
             and inp.shape[1] <= _LAMPORT_AR_RMS_MAX_HIDDEN
             and 0 <= num_blocks <= 8
-            and 0 < inp.numel() * inp.element_size() <= self._lamport_max_bytes
+            and inp.numel() > 0
+        ):
+            return False
+        return self._fly_attn_res_engine(inp) is not None or (
+            inp.shape[0] <= _LAMPORT_AR_ATTN_RES_MAX_ROWS
+            and inp.numel() * inp.element_size() <= self._lamport_max_bytes
         )
+
+    def _fly_attn_res_engine(self, inp: torch.Tensor):
+        """The FlyDSL AR + AttnRes for inp, of a shape that should_lamport_ar_attn_res
+        accepts, or None. The first call with a row length builds it on every rank, not
+        inside a graph capture. The same on every rank that makes the same calls."""
+        rows, hidden = inp.shape
+        max_rows = getattr(self, "_fly_attn_res_max_rows", 0)
+        if rows > max_rows or inp.dtype != torch.bfloat16:
+            return None
+        if hidden not in self._fly_attn_res:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+
+            def build(ptrs):
+                engine = AllReduceAttnRes(
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    inbox_ptrs=ptrs,
+                    hidden=hidden,
+                    max_rows=max_rows,
+                    device=self.device,
+                )
+                engine.preload()
+                return engine
+
+            self._fly_attn_res[hidden] = self._build_on_fly_inbox(
+                f"fly_attn_res_{hidden}",
+                row_inbox_bytes(self.world_size, max_rows),
+                build,
+            )
+        return self._fly_attn_res[hidden]
 
     def lamport_fused_ar_attn_res(
         self,
@@ -2734,7 +2937,8 @@ class CustomAllreduce:
         prefix is updated in place; without a prefix the all-reduce is the
         prefix and lands in ar_out (allocated when None), with one ar_out gets
         the all-reduce as well. Returns (out or (out, scale), ar_out). Check
-        should_lamport_ar_attn_res first.
+        should_lamport_ar_attn_res first. packs_per_thread is a setting of the
+        HIP kernel: other than 0 it keeps the FlyDSL one out.
         """
         T, H = inp.shape
         if prefix is None and ar_out is None:
@@ -2755,12 +2959,38 @@ class CustomAllreduce:
         onw = (
             None if output_norm_weight is None else _lamport_aligned(output_norm_weight)
         )
+        quant_max = 0.0 if quant_dtype is None else float(torch.finfo(quant_dtype).max)
+        inp = _lamport_aligned(inp)
+        norm_weight = _lamport_aligned(norm_weight)
+        qk_weight = _lamport_aligned(qk_weight)
+        engine = self._fly_attn_res_engine(inp) if packs_per_thread == 0 else None
+        if engine is not None:
+            # Some of its blocks send inp while others already write their rows.
+            if any(t is not None and overlap(inp, t) for t in (prefix, ar_out)):
+                inp = inp.clone()
+            engine(
+                inp,
+                prefix,
+                blocks,
+                norm_weight,
+                qk_weight,
+                onw,
+                num_blocks,
+                block_write_idx,
+                eps,
+                output_norm_eps,
+                out,
+                scale=scale,
+                ar_out=ar_out,
+                quant_max=quant_max,
+            )
+            return (out if scale is None else (out, scale)), ar_out
         ops.fused_allreduce_attn_res_lamport_gfx1250(
             self._ptr,
-            _lamport_aligned(inp),
+            inp,
             blocks,
-            _lamport_aligned(norm_weight),
-            _lamport_aligned(qk_weight),
+            norm_weight,
+            qk_weight,
             out,
             0 if prefix is None else prefix.data_ptr(),
             0 if ar_out is None else ar_out.data_ptr(),
@@ -2770,7 +3000,7 @@ class CustomAllreduce:
             block_write_idx,
             eps,
             output_norm_eps,
-            0.0 if quant_dtype is None else float(torch.finfo(quant_dtype).max),
+            quant_max,
             packs_per_thread,
         )
         return (out if scale is None else (out, scale)), ar_out
@@ -2907,14 +3137,17 @@ class CustomAllreduce:
             and 0 < nbytes <= cap
         )
 
-    def select_lamport_ar(self, inp: torch.Tensor) -> tuple[bool, bool] | None:
+    def select_lamport_ar(self, inp: torch.Tensor) -> tuple[bool, ...] | None:
         """The Lamport kernel custom_all_reduce runs for inp: None for none,
-        else (two_shot, split). fp16/bf16 take the one-shot up to
+        else lamport_all_reduce's (two_shot, split), or (two_shot, split, fly) for
+        the FlyDSL two-shot, in its range. fp16/bf16 take the one-shot up to
         _LAMPORT_AR_1SHOT_MAX_BYTES, fp32 the LL one-shot up to
         _LAMPORT_AR_FP32_LL_MAX_BYTES instead (None). Above that the two-shot,
         split in the world size's _LAMPORT_AR_SPLIT_BYTES range and fused
         elsewhere. Like should_lamport_ar, shapes, dtypes and the cap only, so
         every rank picks the same kernel."""
+        if self._should_fly_two_shot(inp):
+            return True, False, True
         if not self.should_lamport_ar(inp, two_shot=True):
             return None
         nbytes = inp.numel() * inp.element_size()
@@ -2934,14 +3167,23 @@ class CustomAllreduce:
         return True, lo < nbytes <= hi
 
     def lamport_all_reduce(
-        self, inp: torch.Tensor, two_shot: bool = False, split: bool = False
+        self,
+        inp: torch.Tensor,
+        two_shot: bool = False,
+        split: bool = False,
+        fly: bool = False,
     ) -> torch.Tensor:
         """Lamport all-reduce on the AR + RMSNorm inbox: the one-shot, or with
         two_shot a reduce-scatter and an all-gather, one lane a pack (fused) or
-        with split a wave group a step. All sum in fp32 in rank order, with the
-        bits of the custom all-reduce. Needs no registered input, so it runs the
-        same eager, in warmup and in capture. Check should_lamport_ar first."""
+        with split a wave group a step. With fly the FlyDSL two-shot, on an inbox of
+        its own. All sum in fp32 in rank order, with the bits of the custom
+        all-reduce. Needs no registered input, so it runs the same eager, in warmup
+        and in capture. Check should_lamport_ar first, or take select_lamport_ar's
+        choice."""
         out = torch.empty_like(inp)
+        if fly:
+            self._fly_two_shot.allreduce(_lamport_aligned(inp), out)
+            return out
         ops.allreduce_lamport_gfx1250(
             self._ptr, _lamport_aligned(inp), out, two_shot, split
         )
@@ -3142,7 +3384,7 @@ class CustomAllreduce:
         if (
             self.disabled
             or self._ops_all_reduce_residual is None
-            or not self.should_custom_ar(input)
+            or not self.should_custom_fused_ar(input)
             or not input.is_contiguous()
             or not self.should_fuse_ar_residual(input)
         ):
@@ -3164,9 +3406,9 @@ class CustomAllreduce:
         if self.disabled or not self.should_custom_ar(input):
             return None
         # gfx1250 within the custom window, up to world_size x the Lamport cap:
-        # the Lamport one-shot (fp16/bf16) or two-shot, the same eager, in
-        # warmup and in capture (the gfx1250 kernels ignore use_new and
-        # open_fp8_quant, so does this)
+        # the Lamport one-shot (fp16/bf16) or two-shot, and the FlyDSL two-shot
+        # for large bf16, the same eager, in warmup and in capture (the gfx1250
+        # kernels ignore use_new and open_fp8_quant, so does this)
         route = self.select_lamport_ar(input)
         if route is not None:
             return self.lamport_all_reduce(input, *route)
@@ -3207,7 +3449,7 @@ class CustomAllreduce:
         # match; weak contiguity would admit e.g. a transposed addend.
         return (
             self.supports_all_reduce_add
-            and self.should_custom_ar(inp)
+            and self.should_custom_fused_ar(inp)
             and addend.shape == inp.shape
             and addend.dtype == inp.dtype
             and inp.is_contiguous()
@@ -4020,7 +4262,7 @@ class CustomAllreduce:
         skip_residual: bool = False,
     ) -> torch.Tensor | None:
         # when custom allreduce is disabled, this will be None
-        if self.disabled or not self.should_custom_ar(input):
+        if self.disabled or not self.should_custom_fused_ar(input):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
@@ -4141,7 +4383,7 @@ class CustomAllreduce:
         emit_bf16: bool = False,
     ):
         # when custom allreduce is disabled, this will be None
-        if self.disabled or not self.should_custom_ar(input, prefill_support):
+        if self.disabled or not self.should_custom_fused_ar(input, prefill_support):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
@@ -4523,7 +4765,7 @@ class CustomAllreduce:
         if (
             self.disabled
             or not self.has_old_arch_fused_kernels
-            or not self.should_custom_ar(input)
+            or not self.should_custom_fused_ar(input)
         ):
             return None
         if self._IS_CAPTURING:
@@ -4588,7 +4830,7 @@ class CustomAllreduce:
         gemma_norm: bool = False,
         hadamard_rotate: bool = False,
     ):
-        if self.disabled or not self.should_custom_ar(input):
+        if self.disabled or not self.should_custom_fused_ar(input):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
@@ -4663,6 +4905,11 @@ class CustomAllreduce:
         self._fly_rms = None
         _close_quietly(getattr(self, "_fly_pull", None))
         self._fly_pull = None
+        _close_quietly(getattr(self, "_fly_two_shot", None))
+        self._fly_two_shot = None
+        for engine in getattr(self, "_fly_attn_res", {}).values():
+            _close_quietly(engine)
+        self._fly_attn_res = {}
         if getattr(self, "_ptr", 0):
             try:
                 self._ops_dispose(self._ptr)

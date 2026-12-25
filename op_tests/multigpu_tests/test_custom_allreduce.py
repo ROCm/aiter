@@ -768,16 +768,20 @@ def _allreduce_plain_cutoff(rank, tp_size, distributed_init_method):
             assert cut < ca_comm._car_max_size, (cut, ca_comm._car_max_size)
         else:
             assert cut == ca_comm._car_max_size, (cut, ca_comm._car_max_size)
-        # Plain all-reduce takes the custom kernels up to the cutoff and RCCL
-        # above it; the fused paths keep should_custom_ar.
-        sizes = [n for n in (cut - 16, cut, cut + 16) if n > 0]
+        # Plain all-reduce takes the custom kernels up to the cutoff, above it as
+        # long as a Lamport kernel serves the size, then RCCL; the fused paths
+        # keep should_custom_fused_ar.
+        lamport = min(ca_comm._lamport_ar_max_bytes * tp_size, ca_comm._car_max_size)
+        fly = ca_comm._fly_two_shot_range[1] if ca_comm._fly_two_shot else 0
+        top = max(cut, lamport, fly)
+        sizes = [n for n in (cut - 16, cut, cut + 16, top, top + 16) if n > 0]
         plain = [
             ca_comm.should_custom_plain_ar(torch.empty(n // 2, dtype=torch.bfloat16))
             for n in sizes
         ]
-        assert plain == [n <= cut for n in sizes], (sizes, plain)
+        assert plain == [n <= top for n in sizes], (sizes, plain)
         fused = [
-            ca_comm.should_custom_ar(torch.empty(n // 2, dtype=torch.bfloat16))
+            ca_comm.should_custom_fused_ar(torch.empty(n // 2, dtype=torch.bfloat16))
             for n in sizes
         ]
         assert fused == [n <= ca_comm._car_max_size for n in sizes], (sizes, fused)
@@ -786,7 +790,12 @@ def _allreduce_plain_cutoff(rank, tp_size, distributed_init_method):
         dist.all_gather_object(choices, (cut, plain))
         assert all(c == choices[0] for c in choices), choices
         if rank == 0:
-            logger.info("plain all-reduce cutoff: TP%d, %d bytes", tp_size, cut)
+            logger.info(
+                "plain all-reduce cutoff: TP%d, %d bytes, Lamport up to %d",
+                tp_size,
+                cut,
+                top,
+            )
     finally:
         ca_comm.close()
         dist.destroy_process_group()
@@ -794,8 +803,8 @@ def _allreduce_plain_cutoff(rank, tp_size, distributed_init_method):
 
 def test_allreduce_plain_cutoff(tp_size):
     # With AITER_CUSTOM_AR_MAX_SIZE unset, gfx1250 plain all-reduce at TP2, TP4
-    # and TP8 stops at the measured RCCL crossover; elsewhere it keeps the AR
-    # cutoff.
+    # and TP8 stops at the measured RCCL crossover, or where its Lamport kernels
+    # end; elsewhere it keeps the AR cutoff.
     torch.multiprocessing.spawn(
         _allreduce_plain_cutoff,
         args=(tp_size, get_distributed_init_method(get_ip(), get_open_port())),

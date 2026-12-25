@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx1250 all-reduce: the Lamport one-shot and two-shot, the kernel the
+"""gfx1250 all-reduce: the Lamport one-shot and two-shots, the kernel the
 production route runs, and how fast.
 
 Each rank all-reduces its [m, n] tensor. Candidates:
   prod           tensor_model_parallel_all_reduce, the route production takes:
                  the Lamport one-shot (fp16/bf16) or two-shot (fp32 too) up to
-                 tp x the Lamport cap, else up to the plain all-reduce cutoff the
-                 LL one-shot or the barrier kernel, else RCCL
+                 tp x the Lamport cap, the FlyDSL two-shot for large bf16, else
+                 up to the plain all-reduce cutoff the LL one-shot or the barrier
+                 kernel, else RCCL
   lamport_1shot  CustomAllreduce.lamport_all_reduce: every rank pushes its whole
                  input to every peer (lamport_ar_1shot_gfx1250)
   lamport_2shot  CustomAllreduce.lamport_all_reduce(two_shot=True): a pushed
                  reduce-scatter, then a pushed all-gather (lamport_ar_2shot_gfx1250),
                  a lane all three steps of a pack; up to tp x the one-shot cap
   lamport_split  the same with split=True: the steps in wave groups
+  fly_2shot      CustomAllreduce.lamport_all_reduce(fly=True): the FlyDSL two-shot
+                 (two_shot_allreduce), one block a compute unit, bf16; off at TP8
+                 unless AITER_CUSTOM_AR_TWO_SHOT_MAX_SIZE sets a size
   car            CustomAllreduce.custom_all_reduce with the Lamport caps at 0,
                  the custom kernels without Lamport, called directly (so past the
                  plain all-reduce cutoff too): the LL one-shot up to 4 MiB, the
@@ -25,10 +29,12 @@ Without Lamport, prod is car up to the plain all-reduce cutoff and rccl above.
 
 Correctness: bit for bit against the rank-order fp32 sum, rounded once (two
 NaNs count as equal); rccl sums in another order at TP4. A mixed sequence then
-runs both Lamport all-reduces between the Lamport AR + add, AR + RMSNorm and
+runs all Lamport all-reduces between the Lamport AR + add, AR + RMSNorm and
 all-gather on the one shared inbox, with sizes that leave chunks short or
 empty and two-shots above the one-shot cap, and a graph replayed with fresh
-inputs.
+inputs. The FlyDSL two-shot also gets special values (NaN, inf, -0, denormals,
+which the older kernels flush, 0xffff) in every combination of the ranks, and a
+call without one of the ranks, after which every rank must raise.
 
 Routing: "expect" restates the routing rules independently, "route" is the
 kernel an eager prod call launched (profiled), "route ok" that every rank ran
@@ -70,6 +76,13 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.comm_collectives_host_shared import payload_probes
+from aiter.ops.flydsl.ipc_heap import IpcHeap
+from aiter.ops.flydsl.two_shot_allreduce import (
+    TWO_SHOT_LADDER,
+    TwoShotAllReduce,
+    two_shot_inbox_bytes,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import make_inputs as ag_inputs
@@ -95,6 +108,12 @@ LAMPORT_SPLIT_BYTES = {
     8: (0, 4 << 20),
 }
 LL_AR_MAX_BYTES = 4 << 20
+# the FlyDSL two-shot takes bf16 from here
+FLY_MIN_BYTES = {2: 3 << 20, 4: 3 << 20, 8: 4 << 20}
+# its waits in this test, 0.2 us a trip: a protocol bug ends the worker in seconds
+FLY_WAIT_TRIPS = 1 << 26
+SPECIAL = [0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FC0, 0xFFFF, 0x7FFF, 0xFFC0]
+SPECIAL += [0x7F81, 0x7F7F, 0xFF7F, 0x0001, 0x8001, 0x007F, 0x3F80, 0xBF81]
 
 
 def parse_size(s):
@@ -115,12 +134,20 @@ def lamport_off(ca):
         ca._lamport_max_bytes, ca._lamport_ar_max_bytes = caps
 
 
-def expect_route(x, tp, cap, car_max, plain_max):
+def expect_route(x, tp, cap, car_max, plain_max, fly_max):
     """The all-reduce kernel the routing rules give, restated from where they
     live: CudaCommunicator.all_reduce, should_custom_plain_ar,
-    select_lamport_ar (cap: the plain all-reduce's Lamport cap), then the C++
-    allreduce (the LL one-shot up to 4 MiB, else the barrier kernel)."""
+    select_lamport_ar (cap: the plain all-reduce's Lamport cap, fly_max: the
+    FlyDSL two-shot's, 0 if off), then the C++ allreduce (the LL one-shot up to
+    4 MiB, else the barrier kernel)."""
     nbytes = x.numel() * x.element_size()
+    if (
+        x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and nbytes % 16 == 0
+        and FLY_MIN_BYTES[tp] <= nbytes <= fly_max
+    ):
+        return "fly"
     if nbytes % 16 != 0 or nbytes > car_max:
         return "rccl"
     if (
@@ -167,6 +194,8 @@ def launched(fn):
             k = "2shot" if m.group(1) == "1" else "split"
         elif m := re.search(r"lamport_ar_(1shot|2shot)_gfx1250", name):
             k = m.group(1)
+        elif re.search(r"\btwo_shot_allreduce_ws\d", name):
+            k = "fly"
         elif "ar_ll_gfx1250" in name:
             k = "ll"
         elif "ar_gfx1250_naive" in name:
@@ -231,6 +260,11 @@ def time_graph(fn):
     return us
 
 
+def fly_max_bytes(ca):
+    """The largest input of the FlyDSL two-shot, 0 if it is off."""
+    return 0 if ca._fly_two_shot is None else ca._fly_two_shot.max_bytes
+
+
 def run_case(ca, tp, rank, m, n, dtype):
     x, ref = make_inputs(tp, rank, n * 1000 + m, m, n, dtype)
     nbytes = x.numel() * x.element_size()
@@ -244,7 +278,9 @@ def run_case(ca, tp, rank, m, n, dtype):
         cands["lamport_split"] = lambda: ca.lamport_all_reduce(
             x, two_shot=True, split=True
         )
-    if ca.should_custom_ar(x):
+    if dtype == torch.bfloat16 and nbytes <= fly_max_bytes(ca):
+        cands["fly_2shot"] = lambda: ca.lamport_all_reduce(x, True, fly=True)
+    if ca.should_custom_fused_ar(x):
 
         def car():
             with lamport_off(ca):
@@ -258,7 +294,12 @@ def run_case(ca, tp, rank, m, n, dtype):
 
     ret = {"tp": tp, "m": m, "n": n, "dtype": str(dtype)[6:], "KB": nbytes / 1024}
     ret["expect"] = expect_route(
-        x, tp, ca._lamport_ar_max_bytes, ca._car_max_size, ca._plain_ar_max_size
+        x,
+        tp,
+        ca._lamport_ar_max_bytes,
+        ca._car_max_size,
+        ca._plain_ar_max_size,
+        fly_max_bytes(ca),
     )
     ret["route"] = launched(cands["prod"])
     ret["route ok"] = ret["route"] == ret["expect"]
@@ -278,17 +319,18 @@ def run_case(ca, tp, rank, m, n, dtype):
 
 
 def check_mixed_sequence(ca, tp, rank):
-    """Both Lamport all-reduces between the other Lamport ops on the one inbox,
-    eager and in a graph, against the reference bit for bit."""
+    """All Lamport all-reduces between the other Lamport ops on the one inbox,
+    eager and in a graph, against the reference bit for bit. The FlyDSL two-shot
+    has an inbox of its own, and shares the ranks' order of calls."""
     worst, calls = 0, 0
     g = torch.Generator(device="cuda").manual_seed(4321)
     bf16 = torch.bfloat16
 
-    def ar(seed, m, n, two_shot, nan=False, split=False, dtype=bf16):
+    def ar(seed, m, n, two_shot, nan=False, split=False, dtype=bf16, fly=False):
         nonlocal worst, calls
         x, ref = make_inputs(tp, rank, seed, m, n, dtype, nan=nan)
-        assert ca.should_lamport_ar(x, two_shot), (m, n, two_shot, dtype)
-        out = ca.lamport_all_reduce(x, two_shot, split and two_shot)
+        assert fly or ca.should_lamport_ar(x, two_shot), (m, n, two_shot, dtype)
+        out = ca.lamport_all_reduce(x, two_shot, split and two_shot, fly)
         worst = max(worst, bit_mismatch(out, ref))
         calls += 1
 
@@ -323,6 +365,8 @@ def check_mixed_sequence(ca, tp, rank):
             split=i % 3 == 1,
             dtype=torch.float32 if i % 4 == 3 else bf16,
         )
+        if i % 2 == 0 and fly_max_bytes(ca):
+            ar(100 + i, m, n, two_shot=True, nan=i % 4 == 0, fly=True)
         if i % 3 == 0:
             add(*MIXED_ADD[i % len(MIXED_ADD)])
         if i % 4 == 1:
@@ -345,14 +389,25 @@ def check_mixed_sequence(ca, tp, rank):
         ar(320 + i, m, n, two_shot=True, split=i % 2 == 1)
         ag(330 + i, *MIXED_AG[i % len(MIXED_AG)])
         add(*MIXED_ADD[i % len(MIXED_ADD)])
+        if fly_max_bytes(ca):
+            for j, size in enumerate((n, fly_max_bytes(ca) // 2, 8, n)):
+                ar(340 + 10 * i + j, 1, size, two_shot=True, nan=j == 0, fly=True)
+    if fly_max_bytes(ca):
+        # every setting of the FlyDSL two-shot, at both ends of its sizes
+        floors = [setting.min_bytes for setting in TWO_SHOT_LADDER[tp]]
+        for i, nbytes in enumerate(payload_probes(floors, 16, fly_max_bytes(ca))):
+            ar(400 + i, 1, nbytes // 2, two_shot=True, nan=i % 2 == 0, fly=True)
 
     graph_ar = GRAPH_AR + [(1, tp * cap, True), (1, cap, False), (1, cap + 8, True)]
     ins = [make_inputs(tp, rank, 0, m, n, bf16)[0] for m, n, _ in graph_ar]
     graph = torch.cuda.CUDAGraph()
     with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+        # every second two-shot is the FlyDSL one, where it is on
         outs = [
-            ca.lamport_all_reduce(x, two_shot)
-            for x, (_, _, two_shot) in zip(ins, graph_ar)
+            ca.lamport_all_reduce(
+                x, two_shot, fly=two_shot and i % 2 == 0 and fly_max_bytes(ca) > 0
+            )
+            for i, (x, (_, _, two_shot)) in enumerate(zip(ins, graph_ar))
         ]
     for rep in range(6):
         refs = []
@@ -372,6 +427,63 @@ def check_mixed_sequence(ca, tp, rank):
     return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
+def check_special_values(ca, tp, rank):
+    """Every combination of SPECIAL over the ranks (of four at TP8), in both
+    half-words of a 32-bit word and in every segment, through the FlyDSL two-shot:
+    the mismatch against the reference, and whether all ranks got the same bits."""
+    values = torch.tensor(SPECIAL, dtype=torch.int32, device="cuda").to(torch.int16)
+    combo = torch.cartesian_prod(*[values] * min(tp, 4)).repeat(1, 2)[:, :tp]
+    # each value twice, both half-words, and the whole once per segment
+    xs = combo.repeat_interleave(2, dim=0).repeat(tp, 1).T.contiguous()
+    xs = xs.view(torch.bfloat16)
+    acc = xs[0].float()
+    for r in range(1, tp):
+        acc = acc + xs[r].float()
+    out = ca.lamport_all_reduce(xs[rank].contiguous(), True, fly=True)
+    diff = bit_mismatch(out, acc.to(torch.bfloat16))
+    out = out.view(torch.uint8)  # RCCL gathers no int16, and bf16 may be NaN
+    bits = [torch.empty_like(out) for _ in range(tp)]
+    dist.all_gather(bits, out, group=get_tp_group().device_group)
+    return {
+        "tp": tp,
+        "combinations": combo.shape[0],
+        "special bitdiff": diff,
+        "same bits": all(torch.equal(b, out) for b in bits),
+    }
+
+
+def check_missing_peer(ca, tp, rank):
+    """The FlyDSL two-shot with waits of 10 ms, on an inbox of its own: once the last
+    rank misses a call, every rank raises, and no rank hangs."""
+    n = 1 << 20
+    size = two_shot_inbox_bytes(tp, n) + (2 << 20) - 1 & -(2 << 20)
+    ptrs = ca._alloc_lamport_inbox(tp, size, "missing_peer")
+    IpcHeap.fill(ptrs[rank], 0xFF, size)
+    engine = TwoShotAllReduce(
+        rank=rank, world_size=tp, inbox_ptrs=ptrs, max_bytes=n, device=ca.device
+    )
+    engine.preload()
+    x, ref = make_inputs(tp, rank, 7, 1, n // 2, torch.bfloat16)
+    out = torch.empty_like(x)
+    get_tp_group().barrier()
+    engine.allreduce(x, out)
+    torch.cuda.synchronize()
+    assert bit_mismatch(out, ref) == 0
+    get_tp_group().barrier()
+    engine._wait_trips = 50_000
+    for caller in (rank != tp - 1, True):  # then the last rank calls, too late
+        if caller:
+            with contextlib.suppress(RuntimeError):
+                engine.allreduce(x, out)
+        torch.cuda.synchronize()
+        get_tp_group().barrier()
+    try:
+        engine.check()
+    except RuntimeError:
+        return True
+    return False
+
+
 def worker(tp, rank, cases, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
@@ -385,14 +497,21 @@ def worker(tp, rank, cases, init_method):
     assert ca._lamport_ar_max_bytes > 0, "the Lamport all-reduce is off"
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
+    if ca._fly_two_shot is not None:
+        ca._fly_two_shot._wait_trips = FLY_WAIT_TRIPS
+
     mixed = check_mixed_sequence(ca, tp, rank)
+    fly = {}
+    if ca._fly_two_shot is not None:
+        fly = check_special_values(ca, tp, rank)
+        fly["missing peer raises"] = check_missing_peer(ca, tp, rank)
     rows = [run_case(ca, tp, rank, *c) for c in cases]
 
     torch.cuda.synchronize()
     get_tp_group().barrier()
     destroy_model_parallel()
     destroy_distributed_environment()
-    return rows, mixed
+    return rows, mixed, fly
 
 
 def merge_ranks(per_rank):
@@ -400,10 +519,10 @@ def merge_ranks(per_rank):
     merged = []
     for cells in zip(*per_rank):
         row = dict(cells[0])
-        for k in row:
+        for k, v in cells[0].items():
             if k.endswith((" us", "bitdiff")):
                 row[k] = max(c[k] for c in cells)
-            elif k == "route ok":
+            elif isinstance(v, bool):  # route ok, same bits, raises
                 row[k] = all(c[k] for c in cells)
             elif k.endswith(" TB/s"):
                 row[k] = min(c[k] for c in cells)
@@ -420,8 +539,8 @@ def run_tp(tp, cases):
         # a protocol bug hangs instead of failing
         results = [j.get(timeout=3600) for j in jobs]
     rows = merge_ranks([r[0] for r in results])
-    mixed = merge_ranks([[r[1]] for r in results])[0]
-    return rows, mixed
+    mixed, fly = (merge_ranks([[r[i]] for r in results])[0] for i in (1, 2))
+    return rows, mixed, fly
 
 
 def main():
@@ -432,14 +551,14 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="gfx1250 Lamport all-reduce, one-shot and two-shot (PoC)",
+        description="gfx1250 Lamport all-reduce, one-shot and two-shots (PoC)",
     )
     parser.add_argument("-t", "--tp", type=int, nargs="*", default=[2, 4])
     parser.add_argument(
         "-m",
         type=int,
         nargs="*",
-        default=[1, 4, 16, 32, 64, 128, 256, 384, 512, 768, 1024],
+        default=[1, 4, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 2048, 4096, 8192],
     )
     parser.add_argument("-n", type=int, nargs="*", default=[7168])
     parser.add_argument(
@@ -464,20 +583,24 @@ def main():
     else:
         cases = list(itertools.product(args.m, args.n, args.dtype))
     set_start_method("spawn", force=True)
-    rows, mixed = [], []
+    rows, mixed, fly = [], [], []
     for tp in args.tp:
         if tp > ngpus:
             aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
             continue
-        tp_rows, tp_mixed = run_tp(tp, cases)
+        tp_rows, tp_mixed, tp_fly = run_tp(tp, cases)
         rows += tp_rows
         mixed.append(tp_mixed)
+        fly += [tp_fly] if tp_fly else []
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "Lamport all-reduce summary (markdown):\n%s",
         df.to_markdown(index=False, floatfmt=".3g"),
     )
     bad = df[~df["route ok"]]
+    if (df["route"] == "none").all():
+        aiter.logger.warning("the profiler reports no kernels here: routes unchecked")
+        bad = bad[:0]
     if len(bad):
         aiter.logger.warning(
             "%d cases ran another kernel than the routing rules give:\n%s",
@@ -488,6 +611,28 @@ def main():
         "Lamport all-reduce mixed sequence (markdown):\n%s",
         pd.DataFrame(mixed).to_markdown(index=False),
     )
+    if fly:
+        aiter.logger.info(
+            "FlyDSL two-shot, special values and a missing peer (markdown):\n%s",
+            pd.DataFrame(fly).to_markdown(index=False),
+        )
+    # rccl sums in another order
+    wrong = [
+        (r["tp"], r["m"], r["n"], k)
+        for r in rows
+        for k, v in r.items()
+        if k.endswith("bitdiff")
+        and v
+        and not k.startswith("rccl")
+        and not (k.startswith("prod") and r["expect"] == "rccl")
+    ]
+    wrong += [r for r in mixed if r["max bitdiff"]]
+    wrong += [
+        r
+        for r in fly
+        if r["special bitdiff"] or not r["same bits"] or not r["missing peer raises"]
+    ]
+    assert not len(bad) and not wrong, f"{len(bad)} wrong routes, wrong: {wrong}"
 
 
 if __name__ == "__main__":

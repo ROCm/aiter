@@ -131,6 +131,20 @@ class IpcHeap:
         cls._hip_check(err, what="hipIpcCloseMemHandle")
 
     @classmethod
+    def fill(cls, ptr: int, value: int, size: int) -> None:
+        """Set *size* bytes of device memory to *value*, and wait until they are.
+
+        hipMemset may return before the fill has landed. A peer writes into an
+        inbox as soon as it has the IPC handle, and a fill landing after such a
+        write would erase it.
+        """
+        hip = cls._load_hip()
+        err = hip.hipMemset(ctypes.c_void_p(ptr), int(value), ctypes.c_size_t(size))
+        cls._hip_check(err, what="hipMemset")
+        err = hip.hipDeviceSynchronize()
+        cls._hip_check(err, what="hipDeviceSynchronize")
+
+    @classmethod
     def alloc(cls, size: int, flags: int | None = None, fill: int = 0) -> int:
         """Device allocation with every byte set to *fill*, IPC-shareable, in the
         given memory mode.
@@ -157,13 +171,7 @@ class IpcHeap:
             ctypes.c_uint(int(flags)),
         )
         cls._hip_check(err, what=f"hipExtMallocWithFlags(flags={int(flags):#x})")
-        err = hip.hipMemset(buf, int(fill), ctypes.c_size_t(size))
-        cls._hip_check(err, what="hipMemset")
-        # hipMemset may return before the fill has landed. A peer writes into
-        # this buffer as soon as it has the IPC handle, and a fill landing after
-        # such a write would erase it.
-        err = hip.hipDeviceSynchronize()
-        cls._hip_check(err, what="hipDeviceSynchronize")
+        cls.fill(buf.value, fill, size)
         return int(buf.value)
 
     @classmethod

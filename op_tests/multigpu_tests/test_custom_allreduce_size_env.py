@@ -19,6 +19,7 @@ from contextlib import contextmanager
 import torch
 
 from aiter.dist.device_communicators.custom_all_reduce import (
+    _FLY_IMPORT_OK,
     CustomAllreduce,
     _resolve_custom_sizes,
     _resolve_plain_ar_max_size,
@@ -31,6 +32,7 @@ ENV_VARS = (
     "AITER_CUSTOM_AG_MAX_SIZE",
     "AITER_CUSTOM_RS_MAX_SIZE",
     "AITER_CUSTOM_AR_MIN_SIZE",
+    "AITER_CUSTOM_AR_TWO_SHOT_MAX_SIZE",
 )
 
 
@@ -286,6 +288,85 @@ def test_gfx1250_lamport_ar_route():
     assert ca.select_lamport_ar(t(2 * MiB + 512, fp32)) == (True, False)
     # every rank decides from the shape alone: no address, no strides past it
     assert ca.select_lamport_ar(t(16 * MiB, bf16)[::2]) is None
+
+
+def test_gfx1250_fly_two_shot_route():
+    # bf16 in the FlyDSL two-shot's range leaves the older Lamport kernels and RCCL
+    # for it, also above the 64 MiB custom window, which the fused paths keep.
+    fly = (True, False, True)
+    ca = _stub(ws=4, lamport_max_bytes=8 * MiB)
+    assert ca.select_lamport_ar(bf16(64 * MiB)) is None
+    assert not ca.should_custom_ar(bf16(112 * MiB))
+    ca._fly_two_shot, ca._fly_two_shot_range = object(), (3 * MiB, 128 * MiB)
+    assert ca.select_lamport_ar(bf16(3 * MiB - 16)) == (True, False)
+    for n in (3 * MiB, 8 * MiB, 112 * MiB, 128 * MiB):
+        assert ca.select_lamport_ar(bf16(n)) == fly, n
+        assert ca.should_custom_ar(bf16(n)) and ca.should_custom_plain_ar(bf16(n)), n
+        assert ca.should_custom_fused_ar(bf16(n)) == (n <= 64 * MiB), n
+    for x in (
+        bf16(128 * MiB + 16),
+        bf16(112 * MiB + 8),  # not whole 16B packs
+        bf16(224 * MiB)[::2],
+        bf16(112 * MiB).to(torch.float16),
+        torch.empty(28 * MiB, dtype=torch.float32),
+    ):
+        assert ca.select_lamport_ar(x) is None and not ca.should_custom_ar(x)
+    half = torch.empty(8 * MiB, dtype=torch.float16)
+    assert ca.select_lamport_ar(half) == (True, False)
+    # every rank decides from the shape alone, not from the address
+    assert ca.select_lamport_ar(bf16(8 * MiB + 16)[8:]) == fly
+    # AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE=0 turns it off with the others
+    ca._lamport_ar_max_bytes = 0
+    assert ca.select_lamport_ar(bf16(8 * MiB)) is None
+
+
+def test_gfx1250_fly_two_shot_range():
+    if not _FLY_IMPORT_OK:
+        return
+
+    def payload_range(ws=4, min_size=0, lamport_max_bytes=8 * MiB, **env):
+        ca = _stub(ws=ws, min_size=min_size, lamport_max_bytes=lamport_max_bytes)
+        with size_env(**env):
+            plan = ca._fly_two_shot_plan()
+        return None if isinstance(plan, str) else plan["payload_range"]
+
+    assert payload_range(ws=2) == payload_range() == (3 * MiB, 128 * MiB)
+    assert payload_range(AR_TWO_SHOT_MAX=0) is None
+    assert payload_range(AR_TWO_SHOT_MAX=256 * MiB) == (3 * MiB, 256 * MiB)
+    assert payload_range(AR_TWO_SHOT_MAX="abc") == (3 * MiB, 128 * MiB)
+    # not measured at TP8: off until a size is set
+    assert payload_range(ws=8) is None
+    assert payload_range(ws=8, AR_TWO_SHOT_MAX=64 * MiB) == (4 * MiB, 64 * MiB)
+    # inside the custom window where that is set
+    assert payload_range(AR_MAX=16 * MiB) == (3 * MiB, 16 * MiB)
+    assert payload_range(AR_MAX=0) is None
+    assert payload_range(min_size=8 * MiB) == (8 * MiB + 1, 128 * MiB)
+    assert payload_range(lamport_max_bytes=0) is None
+
+
+def test_gfx1250_fly_two_shot_layout():
+    if not _FLY_IMPORT_OK:
+        return
+    from aiter.ops.flydsl.two_shot_allreduce import (
+        TWO_SHOT_LADDER,
+        two_shot_inbox_bytes,
+        two_shot_slot_bytes,
+    )
+
+    KiB = 1 << 10
+    for ws, ladder in TWO_SHOT_LADDER.items():
+        # one setting for every size
+        floors = [setting.min_bytes for setting in ladder]
+        assert floors[0] == 0 and floors == sorted(set(floors)), ws
+        for n in (16, 5 * MiB + 16, 112 * MiB, 128 * MiB, 256 * MiB):
+            slot = two_shot_slot_bytes(ws, n)
+            # a slot holds the longest segment, whole rows of 512 B
+            assert slot >= (n + 512 * ws - 1) // (512 * ws) * 512, (ws, n)
+            assert two_shot_inbox_bytes(ws, n) == 3 * (ws - 1) * slot, (ws, n)
+            # the peers' slots start at 64 KiB steps, all different modulo 512 KiB
+            starts = [peer * slot % (512 * KiB) for peer in range(ws - 1)]
+            assert all(at % (64 * KiB) == 0 for at in starts), (ws, n)
+            assert len(set(starts)) == ws - 1, (ws, n)
 
 
 def _stub(gfx1250=True, ws=4, min_size=0, lamport_max_bytes=0, **env):

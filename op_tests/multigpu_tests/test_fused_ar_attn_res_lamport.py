@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx1250 Lamport one-shot all-reduce fused with AttnRes, vs all-reduce + Gluon AttnRes.
+"""gfx1250 all-reduce fused with AttnRes, vs all-reduce + Gluon AttnRes.
 
 Cases are the Kimi decode boundaries (hidden 7168, bf16): the all-reduce is the
 delta of a prefix (with or without a block write, bf16 or FP8 out), or, after a
 block-write layer's attention, the prefix itself. Candidates:
-  fused       CustomAllreduce.lamport_fused_ar_attn_res
+  fused       CustomAllreduce.lamport_fused_ar_attn_res: the FlyDSL kernel where
+              it is built, else the HIP one
+  hip         the HIP kernel behind the same call
   car+gluon   custom all-reduce, then attn_res_gluon.attn_res
   rccl+gluon  RCCL all-reduce, then attn_res_gluon.attn_res
 Correctness: the all-reduce, prefix and block row bit for bit against
@@ -36,8 +38,8 @@ from aiter.dist.parallel_state import (
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
 
-H = 7168
 EPS = 1e-6
+HIP_MAX_ROWS = 128
 CALLS = 10
 REPLAYS = 20
 FP8 = torch.float8_e4m3fn
@@ -49,7 +51,7 @@ CASES = {
 }
 
 
-def make_inputs(tp, rank, T, seed):
+def make_inputs(tp, rank, T, H, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *s: torch.randn(s, device="cuda", generator=g)
     xs = (r(tp, T, H) * 0.5).bfloat16()
@@ -88,7 +90,7 @@ def unfused(ar, prefix, blocks, w, case):
     return res, d
 
 
-def fused(ca, x, prefix, blocks, w, case, ar_out=None):
+def fused(ca, x, prefix, blocks, w, case, ar_out=None, hip=False):
     has_prefix, nb, widx, qd = case
     return ca.lamport_fused_ar_attn_res(
         x,
@@ -103,6 +105,7 @@ def fused(ca, x, prefix, blocks, w, case, ar_out=None):
         EPS,
         quant_dtype=qd,
         ar_out=ar_out,
+        packs_per_thread=2 if hip else 0,  # a setting only the HIP kernel has
     )
 
 
@@ -130,11 +133,14 @@ def time_graph(fn):
     return us
 
 
-def test_case(ca, tp, rank, T, name, timing):
+def test_case(ca, tp, rank, T, H, name, timing):
     case = CASES[name]
-    x, prefix, blocks, nw, qw, ow, ar = make_inputs(tp, rank, T, T * 31 + len(name))
+    seed = T * 31 + len(name)
+    x, prefix, blocks, nw, qw, ow, ar = make_inputs(tp, rank, T, H, seed)
     w = (nw, qw, ow)
-    assert ca.should_lamport_ar_attn_res(x, case[1])
+    if not ca.should_lamport_ar_attn_res(x, case[1]):
+        assert T > HIP_MAX_ROWS, f"declined {T} rows of {H}"
+        return None
     p_ref, b_ref = prefix.clone(), blocks.clone()
     ref, d_ref = unfused(lambda: ca.custom_all_reduce(x), p_ref, b_ref, w, case)
     # ar_out filled with NaN, then a finite value: same bits, all finite
@@ -146,7 +152,12 @@ def test_case(ca, tp, rank, T, name, timing):
         )
         runs.append((got if case[3] is None else got[0], d_got))
     ref_o, got_o = (ref, got) if case[3] is None else (ref[0], got[0])
-    row = {"case": name, "T": T}
+    row = {
+        "case": name,
+        "T": T,
+        "hidden": H,
+        "flydsl": int(ca._fly_attn_res_engine(x) is not None),
+    }
     row["refill bitdiff"] = bits_off(runs[0][0], got_o) + bits_off(runs[0][1], d_got)
     row["refill bitdiff"] += int((~got_o.float().isfinite()).sum().item())
     row["ar/prefix/block bitdiff"] = (
@@ -164,6 +175,10 @@ def test_case(ca, tp, rank, T, name, timing):
         group = get_tp_group().device_group
         rccl = lambda: (dist.all_reduce(buf, group=group), buf)[1]
         row["fused us"] = time_graph(lambda: fused(ca, x, p_got, b_got, w, case))
+        if T <= HIP_MAX_ROWS:
+            row["hip us"] = time_graph(
+                lambda: fused(ca, x, p_got, b_got, w, case, hip=True)
+            )
         row["car+gluon us"] = time_graph(
             lambda: unfused(lambda: ca.custom_all_reduce(x), p_ref, b_ref, w, case)
         )
@@ -171,7 +186,7 @@ def test_case(ca, tp, rank, T, name, timing):
     return row
 
 
-def worker(tp, rank, ts, names, timing, init_method):
+def worker(tp, rank, ts, hiddens, names, timing, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
     init_distributed_environment(
@@ -181,7 +196,12 @@ def worker(tp, rank, ts, names, timing, init_method):
     ca = get_tp_group().device_communicator.ca_comm
     assert ca is not None and not ca.disabled, "custom allreduce is disabled"
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
-    rows = [test_case(ca, tp, rank, T, n, timing) for n in names for T in ts]
+    rows = [
+        test_case(ca, tp, rank, T, h, n, timing)
+        for h in hiddens
+        for n in names
+        for T in ts
+    ]
     torch.cuda.synchronize()
     get_tp_group().barrier()
     destroy_model_parallel()
@@ -196,8 +216,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-t", "--tp", type=int, default=4)
     parser.add_argument(
-        "-m", type=int, nargs="*", default=[1, 2, 4, 8, 16, 32, 64, 128]
+        "-m",
+        type=int,
+        nargs="*",
+        default=[1, 2, 3, 8, 16, 37, 64, 96, 128, 129, 160, 192, 224, 255, 256],
     )
+    parser.add_argument("--hidden", type=int, nargs="*", default=[7168])
     parser.add_argument("-c", "--case", nargs="*", default=list(CASES))
     parser.add_argument("--no-timing", action="store_true")
     args = parser.parse_args()
@@ -207,16 +231,27 @@ def main():
         jobs = [
             pool.apply_async(
                 worker,
-                (args.tp, r, args.m, args.case, not args.no_timing, init_method),
+                (
+                    args.tp,
+                    r,
+                    args.m,
+                    args.hidden,
+                    args.case,
+                    not args.no_timing,
+                    init_method,
+                ),
             )
             for r in range(args.tp)
         ]
         per_rank = [j.get(timeout=1800) for j in jobs]
     rows = []
     for cells in zip(*per_rank):
+        assert all((c is None) == (cells[0] is None) for c in cells), "route differs"
+        if cells[0] is None:
+            continue
         row = dict(cells[0])
         for k in row:
-            if k not in ("case", "T"):
+            if k not in ("case", "T", "hidden"):
                 row[k] = max(c[k] for c in cells)
         rows.append(row)
     aiter.logger.info(
