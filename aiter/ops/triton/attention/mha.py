@@ -671,7 +671,9 @@ def _flash_attn_forward(
         raise ValueError(
             f"out_dtype must be float32, bfloat16 or float16, got {out_dtype}"
         )
-    o = torch.zeros((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
+    # Dao-AI dense fwd clears the supplied output before launching the kernel.
+    alloc = torch.empty if implementation == "dao_ai" and not is_varlen else torch.zeros
+    o = alloc((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
     if is_varlen:
         # Layout is thd.
         # q and k are [total_tokens, num_head, head_dim_qk].
