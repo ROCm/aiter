@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import os
-from functools import partial
 
 import flydsl.expr as fx
 import torch
@@ -236,7 +235,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         has_bias = _BIAS_MODE[bias.dtype]
     else:
         raise TypeError(f"bias must be bf16, fp32 or fp16, got {bias.dtype}")
-    bias_ptr = ptr_arg(bias) if bias is not None else ptr_arg(a)
     # These arguments only supply base addresses. Pass pointers below so large
     # buffers do not cross the C ABI with signed 32-bit tensor dimensions.
     quant_scale_tensor = out if quant_scale is None else quant_scale
@@ -361,7 +359,6 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"{stage2_scatter.combine_quant_bits} needs N % {n_align} == 0 to "
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
-    ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
@@ -408,9 +405,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         b_placed,
         loc_sched,
     )
-    expert_tile_map_ptr = ptr_arg(
-        m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
-    )
     moe_spec = (
         int(expert_tile_m or tile_m),
         int(m_expert_tile_map is not None),
@@ -421,24 +415,53 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    # Keep the routed fast path as one call. Only EP with local shared experts
-    # needs the extra buffers, synchronization state and specialization keys.
-    run = _run_compiled
+    specialization_key = (
+        gemm_spec,
+        route_spec,
+        quant_spec,
+        tdm_spec,
+        ep_spec,
+        layout_spec,
+        loc_group,
+        moe_spec,
+    )
+    shared_args = ()
+    sync = None
     if enable_ep_scatter and stage2_scatter.shared_gemm2 is not None:
         from .kernels.shared_expert_gfx1250 import launch_shared_gemm2_ep
 
         launcher = launch_shared_gemm2_ep()
-        run = partial(
-            _launch_shared_gemm2, stage2_scatter, persistent_workers and cluster_m == 1
+        shared, sync = stage2_scatter.shared_gemm2
+        if not persistent_workers or cluster_m != 1:
+            sync = None
+        if sync is not None:
+            sync_spec = (int(sync.rank), int(sync.barrier_offset))
+            sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
+        else:
+            sync_spec = ()
+            sync_args = (NULL_PTR, NULL_PTR)
+        shared_args = (
+            shared.down_specs,
+            *map(ptr_arg, shared.buffers(2)),
+            shared.x.shape[0],
+            sync_spec,
+            *sync_args,
         )
+        specialization_key += (shared.down_specs, sync_spec)
     else:
         launcher = (
             launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
         )
-    run(
+    # Optional buffers can alias existing arguments within this launch.
+    a_ptr = ptr_arg(a)
+    tile_map_ptr = ptr_arg(m_tile_map)
+    row_map = out if ep_row_map is None else ep_row_map
+    phase = out if loc_phase is None else loc_phase
+    row_map_ptr = ptr_arg(row_map, fx.Int32)
+    _run_compiled(
         launcher,
         ptr_arg(out, out_dtype),
-        ptr_arg(a),
+        a_ptr,
         ptr_arg(w),
         ptr_arg(a_scales, fx.Int32),
         ptr_arg(w_scales, fx.Int32),
@@ -446,55 +469,25 @@ def flydsl_grouped_gemm_a8w4_masked(
         stream,
         N,
         *gemm_spec,
-        ptr_arg(m_tile_map),
+        tile_map_ptr,
         *route_spec,
-        bias_ptr,
+        a_ptr if bias is None else ptr_arg(bias),
         float(swiglu_limit),
         *quant_spec,
         ptr_arg(quant_scale_tensor),
         *tdm_spec,
         *ep_spec,
-        ptr_arg(ep_row_map_tensor, fx.Int32),
+        row_map_ptr,
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
-        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
+        row_map_ptr if phase is row_map else ptr_arg(phase, fx.Int32),
         loc_group or 1,
-        expert_tile_map_ptr,
+        tile_map_ptr if m_expert_tile_map is None else ptr_arg(m_expert_tile_map),
         *moe_spec,
-        specialization_key=(
-            gemm_spec,
-            route_spec,
-            quant_spec,
-            tdm_spec,
-            ep_spec,
-            layout_spec,
-            loc_group,
-            moe_spec,
-        ),
-    )
-    return out
-
-
-def _launch_shared_gemm2(scatter, allow_sync, launcher, *args, specialization_key):
-    shared, sync = scatter.shared_gemm2
-    shared_spec = shared.down_specs
-    if not allow_sync:
-        sync = None
-    sync_spec = ()
-    sync_args = (NULL_PTR, NULL_PTR)
-    if sync is not None:
-        sync_spec = (int(sync.rank), int(sync.barrier_offset))
-        sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
-    _run_compiled(
-        launcher,
-        *args,
-        shared_spec,
-        *(ptr_arg(tensor) for tensor in shared.buffers(2)[:5]),
-        fx.Int32(shared.x.shape[0]),
-        sync_spec,
-        *sync_args,
-        specialization_key=specialization_key + (shared_spec, sync_spec),
+        *shared_args,
+        specialization_key=specialization_key,
     )
     if sync is not None:
         sync.consumed = True
+    return out

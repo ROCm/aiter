@@ -196,6 +196,7 @@ def test_pitched_and_offset_addresses_survive_cached_dispatch(dispatch, dtype):
             "arg_bias": a,
             "arg_quant_scale": quant_scale,
             "arg_ep_row_map": row_map,
+            "arg_loc_phase": out,
         }
         assert {name: launches[-1][name] for name in expected} == {
             name: tensor.data_ptr() for name, tensor in expected.items()
@@ -280,9 +281,8 @@ def test_grouped_launch_abis_are_isolated():
 def test_shared_gemm2_cached_live_pointers_and_sync(
     dispatch, workers, iod, cluster_m, expect_sync, monkeypatch
 ):
-    from types import SimpleNamespace
-
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2SyncContext
+    from aiter.ops.flydsl.shared_expert import SharedExperts
 
     monkeypatch.setenv("AITER_FLYDSL_PERSISTENT_WORKERS2", str(workers))
     compiled, launches = dispatch
@@ -296,22 +296,20 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
         monkeypatch.setattr(iod_locality, "mode", lambda: 1)
         monkeypatch.setenv("AITER_MOE_LOC_PW", "256")
     sync = Stage2SyncContext(1, 64, ids, ids)
+    shared = object.__new__(SharedExperts)
+    shared.down_specs = ((0, 256, 256, 64, 128, 128, 2, 2),) * 3
+    scatter = Stage2ScatterContext(
+        77, 16, 16384, 8192, 4, ids, shared_gemm2=(shared, sync)
+    )
+    # Keep the same objects and change storage between cached launches.
+    buffers = tuple(torch.empty(0) for _ in range(5))
+    shared.output, shared.a2, shared.w2, shared.a2_scale, shared.w2_scale = buffers
+    shared.x = shared.a2
     for rows in (17, 33):
-        buffers = tuple(torch.empty(rows, 256) for _ in range(5))
-        shared = SimpleNamespace(
-            x=buffers[1],
-            buffers=lambda stage, buffers=buffers: buffers,
-            down_specs=((0, 256, 256, 64, 128, 128, 2, 2),) * 3,
-        )
-        scatter = Stage2ScatterContext(
-            77,
-            16,
-            16384,
-            8192,
-            4,
-            ids,
-            shared_gemm2=(shared, sync),
-        )
+        for buf in buffers:
+            buf.set_(torch.empty(rows, 256))
+        sync.phase = torch.empty(1, dtype=torch.int64)
+        sync.consumed = False
         grouped.flydsl_grouped_gemm_a8w4_masked(
             out,
             data,
@@ -332,7 +330,7 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
             assert launches[-1]["arg_shared_" + name] == buf.data_ptr()
         assert sync.consumed == expect_sync
         assert (launches[-1]["arg_sync_phase"] or 0) == (
-            ids.data_ptr() if expect_sync else 0
+            sync.phase.data_ptr() if expect_sync else 0
         )
     assert len(compiled) == 1
 
@@ -372,11 +370,11 @@ def test_inline_shared_tile_guards(index, value, monkeypatch):
 def test_shared_buffer_bound_and_square_warps(monkeypatch):
     from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
     from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import shared_buffer_limit
-    from aiter.ops.flydsl.shared_expert import SharedExperts
+    from aiter.ops.flydsl.shared_expert import _shared_spec
 
     assert shared_buffer_limit(256, 128, inline=False) == 2
     assert shared_buffer_limit(256, 128, inline=True) == 3
-    assert SharedExperts.shared_spec_for_occupancy((0, 512, 256, 2), 1)[6] == 2
+    assert _shared_spec(512, 256, 2, (128, 256, 256, 3))[6] == 2
 
     def build(**kw):
         assert kw["m_warp"] == kw["n_warp"] == 2

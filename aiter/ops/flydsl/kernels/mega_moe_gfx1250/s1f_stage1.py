@@ -932,33 +932,34 @@ def make_s1f_stage1(
             + (f"_{shared_name}" if shared_up else "")
         )
 
-        # Only the two entry points define the device ABI. Both inline this body.
+        # The shared kernel uses the full body directly. The routed entry
+        # below omits all shared pointers from the device ABI.
         def kernel_body(
-            arg_a2,
-            arg_a1,
-            arg_w1,
-            arg_a1_scale,
-            arg_w1_scale,
-            arg_a2_scale,
-            arg_loc_phase,
-            arg_psum,
-            arena,
-            inp_tok,
-            inp_scale,
-            inp_wts,
-            addr_send,
-            addr_runs,
-            addr_tile_src,
-            addr_ctl,
-            i32_m,
-            inp_cur_tok,
-            f32_swiglu_limit,
-            arg_shared_out=None,
-            arg_shared_a=None,
-            arg_shared_b=None,
-            arg_shared_sa=None,
-            arg_shared_sb=None,
-            arg_shared_sc=None,
+            arg_a2: fx.Pointer,
+            arg_a1: fx.Pointer,
+            arg_w1: fx.Pointer,
+            arg_a1_scale: fx.Pointer,
+            arg_w1_scale: fx.Pointer,
+            arg_a2_scale: fx.Pointer,
+            arg_loc_phase: fx.Pointer,
+            arg_psum: fx.Pointer,
+            arena: fx.Int64,
+            inp_tok: fx.Int64,
+            inp_scale: fx.Int64,
+            inp_wts: fx.Int64,
+            addr_send: fx.Int64,
+            addr_runs: fx.Int64,
+            addr_tile_src: fx.Int64,
+            addr_ctl: fx.Int64,
+            i32_m: fx.Int32,
+            inp_cur_tok: fx.Int32,
+            f32_swiglu_limit: fx.Float32,
+            arg_shared_out: fx.Pointer = None,
+            arg_shared_a: fx.Pointer = None,
+            arg_shared_b: fx.Pointer = None,
+            arg_shared_sa: fx.Pointer = None,
+            arg_shared_sb: fx.Pointer = None,
+            arg_shared_sc: fx.Pointer = None,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -2418,62 +2419,6 @@ def make_s1f_stage1(
                 f32_swiglu_limit,
             )
 
-        @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
-        def kernel_shared(
-            arg_a2: fx.Pointer,
-            arg_a1: fx.Pointer,
-            arg_w1: fx.Pointer,
-            arg_a1_scale: fx.Pointer,
-            arg_w1_scale: fx.Pointer,
-            arg_a2_scale: fx.Pointer,
-            arg_loc_phase: fx.Pointer,
-            arg_psum: fx.Pointer,
-            arena: fx.Int64,
-            inp_tok: fx.Int64,
-            inp_scale: fx.Int64,
-            inp_wts: fx.Int64,
-            addr_send: fx.Int64,
-            addr_runs: fx.Int64,
-            addr_tile_src: fx.Int64,
-            addr_ctl: fx.Int64,
-            i32_m: fx.Int32,
-            inp_cur_tok: fx.Int32,
-            f32_swiglu_limit: fx.Float32,
-            arg_shared_out: fx.Pointer,
-            arg_shared_a: fx.Pointer,
-            arg_shared_b: fx.Pointer,
-            arg_shared_sa: fx.Pointer,
-            arg_shared_sb: fx.Pointer,
-            arg_shared_sc: fx.Pointer,
-        ):
-            kernel_body(
-                arg_a2,
-                arg_a1,
-                arg_w1,
-                arg_a1_scale,
-                arg_w1_scale,
-                arg_a2_scale,
-                arg_loc_phase,
-                arg_psum,
-                arena,
-                inp_tok,
-                inp_scale,
-                inp_wts,
-                addr_send,
-                addr_runs,
-                addr_tile_src,
-                addr_ctl,
-                i32_m,
-                inp_cur_tok,
-                f32_swiglu_limit,
-                arg_shared_out,
-                arg_shared_a,
-                arg_shared_b,
-                arg_shared_sa,
-                arg_shared_sb,
-                arg_shared_sc,
-            )
-
         launch_args = (
             fx.get_iter(arg_a2),
             arg_a1,
@@ -2496,7 +2441,9 @@ def make_s1f_stage1(
             f32_swiglu_limit,
         )
         if const_expr(bool(shared_up)):
-            launch_kernel = kernel_shared
+            launch_kernel = flyc.kernel(
+                kernel_body, name=kname, known_block_size=[block, 1, 1]
+            )
             launch_args += (
                 arg_shared_out,
                 arg_shared_a,
