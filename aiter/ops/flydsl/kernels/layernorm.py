@@ -341,6 +341,7 @@ def _build_rows_module(
     x_bias: bool,
     add: bool,
     quant_dtype_str: str | None,
+    large_batch: bool = False,
 ):
     """The launcher of the kernel for rows of ``N`` elements.
 
@@ -356,6 +357,10 @@ def _build_rows_module(
     quant_dtype_max = _quant_dtype_max(quant_dtype_str) if quant else 0.0
 
     ROWS, THREADS, REPEAT, VEC, TWO_PASS = row_layout(N, quant)
+    # On gfx950, two waves reduce cross-wave work for large batches of
+    # plain 4096-wide rows. Keep four waves for small-batch latency.
+    if arch == "gfx950" and large_batch and N == 4096 and not x_bias:
+        THREADS, REPEAT = 128, 4
     BLOCK_THREADS = ROWS * THREADS
     TILES = N // VEC
     # A row's threads are whole warps, or a power-of-two part of one.
@@ -847,12 +852,16 @@ def _build_rows_module(
 
 
 def build_layernorm_module(
-    N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
+    N: int,
+    dtype_str: str,
+    eps: float = EPS,
+    x_bias: bool = False,
+    large_batch: bool = False,
 ):
     """``launch(Input, Gamma, Beta, Output, [XBias,] in_stride, out_stride, m,
     stream)``; the strides are the row strides of ``Input`` and ``Output`` in
     elements."""
-    return _build_rows_module(N, dtype_str, eps, x_bias, False, None)
+    return _build_rows_module(N, dtype_str, eps, x_bias, False, None, large_batch)
 
 
 def build_fused_add_layernorm_module(
