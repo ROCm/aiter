@@ -120,9 +120,10 @@ current FlashAttention releases continue to work during the transition.
 For dense, non-causal FA3 prefill, `attention.mha_v3.flash_attn_func` can
 select a tile from `attention/mha_v3/DEFAULT.json` on RDNA 3.5. The table
 groups contiguous inputs by head dimension, dtype and sequence lengths.
-Only groups present in the device's table apply. Missing groups, explicit
-overrides and runtime autotuning keep the existing launch path. The FA2
-and variable-length entry points do not use this table.
+On gfx1150, 12 and 16 CU devices share one table. Other CU counts keep
+the original launch. Only groups present in the device's table apply.
+Missing groups, explicit overrides and runtime autotuning keep the
+existing launch path. FA2 and variable-length calls bypass the table.
 
 ### Folder layout
 

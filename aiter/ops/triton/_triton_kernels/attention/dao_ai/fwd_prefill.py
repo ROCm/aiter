@@ -20,6 +20,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     is_fp8,
     remap_xcd,
 )
+from aiter.ops.triton.utils.config_utils import get_config_cu_num
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.tuned_config_utils import (
     autotune_configs,
@@ -1401,6 +1402,7 @@ def _prefill_group_config(q, k, v, arch):
     """Grouped FA3 tiles for contiguous attention on RDNA 3.5."""
     if (
         arch not in ("gfx1150", "gfx1151")
+        or (arch == "gfx1150" and get_config_cu_num() not in (12, 16))
         or AUTOTUNE != "off"
         or FWD_CONF_OVERRIDE is not None
         or q.dtype not in (torch.float16, torch.bfloat16)
