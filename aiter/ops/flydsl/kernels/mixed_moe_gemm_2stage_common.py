@@ -166,6 +166,7 @@ def compile_mixed_moe_gemm1_common(
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
     per_token: bool = False,
+    _pt_n16: bool = False,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -214,7 +215,8 @@ def compile_mixed_moe_gemm1_common(
     is_f4_b = b_dtype == "fp4"
     is_f8_b = b_dtype == "fp8"
     sort_block_m = tile_m
-    num_waves = min(4, tile_n // 32)
+    pt_n16 = per_token and _pt_n16 and gpu_arch == "gfx950" and use_async_copy
+    num_waves = tile_n // 16 if pt_n16 else min(4, tile_n // 32)
     # K-wave groups reduce accumulators in LDS before the epilogue.
     num_n_waves = num_waves
     num_waves_total = num_n_waves * k_wave
@@ -319,7 +321,7 @@ def compile_mixed_moe_gemm1_common(
         xcd_tag += f"_nxcd{num_xcds}"
     v2out_tag = "_v2out" if v2_output_layout else ""
     if per_token:
-        v2out_tag += "_pt"
+        v2out_tag += "_pt_n16" if pt_n16 else "_pt"
     # Keep the historical name for silu; swiglu/situv2 get distinct symbols so
     # they cannot alias. SiTUv2 beta values are runtime kernel arguments and
     # therefore must not be part of the on-disk symbol/cache identity.
@@ -466,7 +468,8 @@ def compile_mixed_moe_gemm1_common(
         pipe_phases.append(phase)
 
     bi = 0
-    for _p in range(1, pipe_n_phases):
+    # Unit block scales leave both N16 phases free to load gate and up.
+    for _p in range(0 if pt_n16 else 1, pipe_n_phases):
         rem_b = len(pipe_b_loads) - bi
         rem_p = pipe_n_phases - _p
         n_b = (rem_b + rem_p - 1) // rem_p if rem_p > 0 else 0
@@ -1057,7 +1060,7 @@ def compile_mixed_moe_gemm1_common(
 
                 def rearrange_b_scale(raw_i32):
                     """Rearrange scale bytes for pack_N=1: extract n_half's k0,k1 bytes."""
-                    if const_expr(pack_N >= scale_mn_pack):
+                    if const_expr(pack_N >= scale_mn_pack or pt_n16):
                         return raw_i32
                     u = fx.Uint32(raw_i32)
                     b_k0 = (u >> bscale_shift) & scale_mask_lo
@@ -1416,7 +1419,7 @@ def compile_mixed_moe_gemm1_common(
                 # A copy (A and B scales, then one load per B cell): a larger count
                 # lets its barrier pass with the copy still in flight.
                 async_loads_after_copy = (
-                    sum(pp_has_scale)
+                    (0 if pt_n16 else sum(pp_has_scale))
                     * k_unroll_packed
                     * (
                         (0 if a_scale_one else m_repeat_packed)
@@ -1773,22 +1776,35 @@ def compile_mixed_moe_gemm1_common(
 
                 k1 = body_k_base_idx + tile_k
                 rocdl.sched_barrier(0)
-                if const_expr(use_async_copy):
-                    prefetch_x_to_lds(k1, body_lds_x_ping)
+                if const_expr(pt_n16):
+                    # Keep the eight weight loads younger than their A copy.
+                    # A workgroup barrier alone does not constrain LLVM scheduling.
+                    gate_w0, up_w0 = load_b_tile(k0)
+                    rocdl.sched_barrier(0)
+                    barrier(vmcnt=async_loads_after_copy, lgkmcnt=0)
+                    rocdl.sched_barrier(0)
+                    if const_expr(klen > tile_k):
+                        prefetch_x_to_lds(k1, body_lds_x_ping)
+                        rocdl.sched_barrier(0)
+                        gate_ahead, up_ahead = load_b_tile(k1)
                 else:
-                    x_regs_prime = load_x_tile(k1)
-                    store_x_tile_to_lds(x_regs_prime, body_lds_x_ping)
+                    if const_expr(use_async_copy):
+                        prefetch_x_to_lds(k1, body_lds_x_ping)
+                    else:
+                        x_regs_prime = load_x_tile(k1)
+                        store_x_tile_to_lds(x_regs_prime, body_lds_x_ping)
 
-                k0_b = body_k_base_idx // b_byte_div
-                gate_w0, up_w0 = load_b_tile(k0_b)
-                if const_expr(use_async_copy):
-                    rocdl.s_waitcnt(0)
-                gpu.barrier()
+                    k0_b = body_k_base_idx // b_byte_div
+                    gate_w0, up_w0 = load_b_tile(k0_b)
+                    if const_expr(use_async_copy):
+                        rocdl.s_waitcnt(0)
+                    gpu.barrier()
                 rocdl.sched_barrier(0)
                 a_tile_pong = prefetch_full_a_from_lds(body_lds_x_pong)
 
                 rocdl.sched_barrier(0)
-                rocdl.s_waitcnt(6)
+                if const_expr(not pt_n16):
+                    rocdl.s_waitcnt(6)
 
                 num_k_tiles_py = int(klen) // int(tile_k)
                 odd_k_tiles = (num_k_tiles_py % 2) == 1
@@ -1802,7 +1818,56 @@ def compile_mixed_moe_gemm1_common(
 
                 rocdl.sched_barrier(0)
 
-                if const_expr(k_main2_py > 0):
+                if const_expr(pt_n16 and num_k_tiles_py > 1):
+                    # Compute tile i while reading A[i+1] from LDS and fetching
+                    # both operands of tile i+2. All block scales are constant.
+                    lds_read, lds_write = body_lds_x_ping, body_lds_x_pong
+                    for next_k in range_constexpr(2 * tile_k, int(klen), tile_k):
+                        (
+                            a_tile_pong,
+                            gate_next,
+                            up_next,
+                            _,
+                            _,
+                            _,
+                            acc_gate,
+                            acc_up,
+                        ) = interleaved_half(
+                            lds_read,
+                            lds_write,
+                            next_k,
+                            next_k,
+                            a_tile_pong,
+                            gate_w_pong,
+                            up_w_pong,
+                            a_scale_pong,
+                            gate_bs_pong,
+                            up_bs_pong,
+                            acc_gate,
+                            acc_up,
+                        )
+                        gate_w_pong, gate_ahead = gate_ahead, gate_next
+                        up_w_pong, up_ahead = up_ahead, up_next
+                        lds_read, lds_write = lds_write, lds_read
+
+                    # The final A tile is already in flight. Read it while the
+                    # penultimate tile computes, then use the common epilogue.
+                    barrier(vmcnt=async_loads_after_copy, lgkmcnt=0)
+                    rocdl.sched_barrier(0)
+                    a_last = prefetch_full_a_from_lds(lds_read)
+                    acc_gate, acc_up, _ = compute_tile(
+                        acc_gate,
+                        acc_up,
+                        gate_w_pong,
+                        up_w_pong,
+                        a_tile_pong,
+                        a_scale_pong,
+                        gate_bs_pong,
+                        up_bs_pong,
+                    )
+                    a_tile_pong = a_last
+                    gate_w_pong, up_w_pong = gate_ahead, up_ahead
+                elif const_expr(k_main2_py > 0):
                     for k_iv_py in range_constexpr(0, k_main2_py, tile_k * 2):
                         next_k_load_1 = k_iv_py + tile_k
                         next_k_load_2 = k_iv_py + tile_k * 2
@@ -1857,7 +1922,7 @@ def compile_mixed_moe_gemm1_common(
                             acc_up,
                         )
 
-                if const_expr(odd_k_tiles):
+                if const_expr(pt_n16 or odd_k_tiles):
                     acc_gate, acc_up, epilogue_pf = compute_tile(
                         acc_gate,
                         acc_up,
@@ -2045,11 +2110,21 @@ def compile_mixed_moe_gemm1_common(
                     # sum * (channel scale of W) * (scale of the row's token).
                     for mi in range_constexpr(m_repeat):
                         row_scales = []
+                        if const_expr(pt_n16):
+                            # The initial DMA barrier also publishes the sorted IDs.
+                            row_base = mi * 16 + lane_div_16 * 4
+                            tids = fx.ptr_load(
+                                lds_tid + fx.Int32(row_base),
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
                         for ii in range_constexpr(4):
                             sorted_row_pt = bx_m + mi * 16 + lane_div_16 * 4 + ii
-                            tid_pt = buffer_ops.buffer_load(
-                                sorted_rsrc, sorted_row_pt, vec_width=1, dtype=T.i32
-                            ) & fx.Int32(0xFFFFFF)
+                            if const_expr(pt_n16):
+                                tid_pt = tids[ii] & mask24
+                            else:
+                                tid_pt = buffer_ops.buffer_load(
+                                    sorted_rsrc, sorted_row_pt, vec_width=1, dtype=T.i32
+                                ) & fx.Int32(0xFFFFFF)
                             # Padding rows carry no token: read token 0 (their
                             # output row is never stored).
                             tok_pt = (fx.Uint32(tid_pt) < fx.Uint32(tokens_i32)).select(

@@ -1035,6 +1035,8 @@ def compile_flydsl_moe_stage1(
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
     per_token: bool = False,
+    *,
+    _pt_n16: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1108,6 +1110,7 @@ def compile_flydsl_moe_stage1(
             # Only the per_Token kernels carry the key (cache entries of the
             # others are unchanged).
             **({"per_token": True} if per_token else {}),
+            **({"_pt_n16": True} if per_token and _pt_n16 else {}),
         )
     else:
         raise ValueError(
@@ -1912,6 +1915,27 @@ def flydsl_silu_and_mul_interleaved(
     )
 
 
+def _pt_stage1_underfilled(device, w1_rows, inter_dim_pad, tile_n, grid_y, persist_m):
+    from aiter.jit.utils import chip_info
+
+    from .kernels.mixed_moe_gemm_2stage_common import _stage1_grid_x
+    from .moe_common import GateMode
+
+    # Use the launcher's bounds, including the skipped columns and persistent blocks.
+    gx = _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, GateMode.SEPARATED)
+    gy = (grid_y + persist_m - 1) // persist_m
+    if not 0 < gx * gy < 256:
+        return False
+
+    if os.getenv("AITER_AOT_REPLAY") == "1":
+        return chip_info.get_gfx_runtime() == "gfx950" and chip_info.get_cu_num() == 256
+    return (
+        device.type == "cuda"
+        and chip_info.get_gfx_runtime_device(device.index) == "gfx950"
+        and chip_info.get_cu_num_device(device.index) == 256
+    )
+
+
 # Public API
 
 
@@ -2261,7 +2285,8 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
-    if per_token and model_dim % tile_k:
+    pt_k_tail = per_token and model_dim % tile_k != 0
+    if pt_k_tail:
         # The kernel walks K in whole tile_k tiles (klen // tile_k), so a K tail
         # would be dropped: zero-pad X and the preshuffled W1 to the next tile
         # (fp8 byte 0x00 is 0.0). Not cached: the cache key is the data pointer,
@@ -2389,6 +2414,22 @@ def _flydsl_moe_stage1_impl(
                 f"{None if w1_scale is None else (w1_scale.dtype, tuple(w1_scale.shape))}"
             )
         compile_kwargs["per_token"] = True
+        if (
+            use_async_copy
+            and out_dtype == "bf16"
+            and act == "silu"
+            and tile_m == 32
+            and tile_n in (32, 64)
+            and tile_k == 256
+            and k_wave == 1
+            and model_dim >= tile_k
+            and not pt_k_tail
+            and not model_dim_pad
+            and _pt_stage1_underfilled(
+                dev, _n_in, inter_dim_pad, tile_n, _grid_y, _persist_m
+            )
+        ):
+            compile_kwargs["_pt_n16"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
