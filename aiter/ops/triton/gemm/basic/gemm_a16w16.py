@@ -38,6 +38,48 @@ _GLUON_SUPPORTED_ARCHS = (
     "gfx1250",
     "gfx1250-strict",
 )
+_CLUSTER_FIELDS = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "NUM_KSPLIT", "M_PEERS")
+
+
+def _launch_a16w16_cluster(x, w, y, geometry, layout, *, bias=None, activation=None):
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+        _KERNEL_MAP,
+        cluster_splitk_layouts,
+    )
+
+    m, k = x.shape
+    n = w.shape[0]
+    bm, bn, _, splits, peers = geometry
+    a_row = layout[0] == "T"
+    b_row = layout[1] == "N"
+    clusters = triton.cdiv(m, peers * bm) * triton.cdiv(n, bn)
+    scratch = torch.empty(
+        (clusters * peers * bm * bn * splits,), dtype=torch.float32, device=x.device
+    )
+    layouts = cluster_splitk_layouts(*geometry, a_row, b_row)
+    _KERNEL_MAP["cluster_splitk"][(clusters,)](
+        x,
+        w,
+        y,
+        scratch,
+        m,
+        n,
+        k,
+        *geometry,
+        *layouts,
+        lda=None if x.is_contiguous() else x.stride(0 if a_row else 1),
+        ldb=None if w.is_contiguous() else w.stride(0 if b_row else 1),
+        strides_c=None if y.is_contiguous() else y.stride(),
+        A_ROW=a_row,
+        B_ROW=b_row,
+        Bias=bias,
+        bias_stride=bias.stride(0) if bias is not None else 1,
+        activation=(
+            _get_activation_from_str(activation) if activation is not None else None
+        ),
+        num_ctas=splits * peers,
+        num_warps=4,
+    )
 
 
 def _is_gluon_available():
@@ -105,7 +147,7 @@ def gemm_a16w16_(
             "silu_exp2", "relu").
         skip_reduce (Optional[bool]): [triton only] Skip reduction of split-K partial
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
-        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
+        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound", "cluster_splitk").
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
@@ -492,6 +534,27 @@ def _gemm_a16w16_native(
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
             kernel_type = kernel_type_from_config
+
+        x_strides, w_strides = x.stride(), w.stride()
+        for name, strides in (("x", x_strides), ("w", w_strides)):
+            if 1 not in strides:
+                raise ValueError(
+                    f"{name} must be contiguous in at least one dimension, got strides {strides}"
+                )
+        layout = ("T" if x_strides[1] == 1 else "N") + (
+            "T" if w_strides[0] == 1 else "N"
+        )
+
+        if y is None:
+            y = torch.empty((M, N), dtype=dtype, device=x.device)
+
+        if kernel_type == "cluster_splitk":
+            geometry = tuple(config[field] for field in _CLUSTER_FIELDS)
+            _launch_a16w16_cluster(
+                x, w, y, geometry, layout, bias=bias, activation=activation
+            )
+            return y
+
         register_store = config.pop("REGISTER_STORE", 0)
 
         BLOCK_M = config["BLOCK_M"]
@@ -527,27 +590,6 @@ def _gemm_a16w16_native(
         NUM_BUFFERS = min(NUM_BUFFERS, depth_cap)
 
         w = w.T
-
-        if x.stride(1) == 1:
-            layout = "T"
-        elif x.stride(0) == 1:
-            layout = "N"
-        else:
-            raise ValueError(
-                f"x must be contiguous in at least one dimension, got strides {x.stride()}"
-            )
-
-        if w.stride(1) == 1:
-            layout += "T"
-        elif w.stride(0) == 1:
-            layout += "N"
-        else:
-            raise ValueError(
-                f"w must be contiguous in at least one dimension, got strides {w.stride()}"
-            )
-
-        if y is None:
-            y = torch.empty((M, N), dtype=dtype, device=x.device)
 
         wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps)
         shared_a, shared_b = create_shared_layouts(
