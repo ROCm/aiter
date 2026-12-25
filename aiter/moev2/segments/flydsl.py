@@ -384,6 +384,11 @@ def _flydsl_stage1_wrapper(
     )
 
 
+def _check_reduction_routes(a_dtype: torch.dtype, w_dtype: torch.dtype) -> bool:
+    # Check the original activations. A4W4 may also use FP8 between stages.
+    return w_dtype == dtypes.fp4x2 and a_dtype in (dtypes.fp4x2, dtypes.fp8)
+
+
 def _flydsl_stage2_wrapper(
     inter_states,
     w1,
@@ -412,6 +417,7 @@ def _flydsl_stage2_wrapper(
     force_reduce=None,
     stage2_fp8=None,
     requires_reduce=None,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -439,7 +445,8 @@ def _flydsl_stage2_wrapper(
             f"sort_block_m={effective_sort_block_m}. Select a kernel with "
             f"_sbm{int(block_m)}."
         )
-    return moe_kernels.flydsl_moe_stage2(
+    return moe_kernels._flydsl_moe_stage2_impl(
+        zeroed_routes=zeroed_routes,
         inter_states=inter_states,
         w2=w2,
         sorted_token_ids=sorted_token_ids,
@@ -611,6 +618,7 @@ def _flydsl_v2_stage2_wrapper(
     stage2_fp8=None,
     mxfp4_intermediate=None,
     clear_unwritten_routes: bool = False,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     """``scatter_intermediate``: None (the default) or a dict. With a dict and the
@@ -762,47 +770,42 @@ def _flydsl_v2_stage2_wrapper(
             _fp8_scale_blk = fp8out_scale_blk(model_dim_runtime)
             _fp8_pitch_align = FP8OUT_PITCH_ALIGN
 
-            target = _stage2_scratch(
-                "target",
-                (
-                    token_num * topk,
-                    fp8out_row_bytes(
-                        model_dim_runtime,
-                        scale_blk=_fp8_scale_blk,
-                        pitch_align=_fp8_pitch_align,
-                    ),
+            shape = (
+                token_num * topk,
+                fp8out_row_bytes(
+                    model_dim_runtime,
+                    scale_blk=_fp8_scale_blk,
+                    pitch_align=_fp8_pitch_align,
                 ),
-                torch.uint8,
-                out.device,
             )
         elif _s2_fp4_inter:
             from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp4out_row_bytes
 
-            target = _stage2_scratch(
-                "target",
-                (token_num * topk, fp4out_row_bytes(model_dim_runtime)),
-                torch.uint8,
-                out.device,
-            )
+            shape = (token_num * topk, fp4out_row_bytes(model_dim_runtime))
         else:
-            target = _stage2_scratch(
-                "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
-            )
-        if expert_mask is not None:
-            # EP sorting also omits remote experts.
-            target.zero_()
-        elif clear_unwritten_routes:
-            from aiter.ops.flydsl.moe_kernels import _clear_incomplete_rows
+            shape = (token_num, topk, model_dim_runtime)
+        dtype = torch.uint8 if _defer_w else out.dtype
+        if zeroed_routes is not None:
+            from aiter.ops.flydsl.moe_kernels import _zeroed_route_view
 
-            _clear_incomplete_rows(
-                target,
-                topk_ids,
-                num_valid_ids,
-                token_num,
-                topk,
-                num_experts,
-                use_valid_token_count,
-            )
+            target = _zeroed_route_view(zeroed_routes, shape, dtype)
+        else:
+            target = _stage2_scratch("target", shape, dtype, out.device)
+            if expert_mask is not None:
+                # EP sorting also omits remote experts.
+                target.zero_()
+            elif clear_unwritten_routes:
+                from aiter.ops.flydsl.moe_kernels import _clear_incomplete_rows
+
+                _clear_incomplete_rows(
+                    target,
+                    topk_ids,
+                    num_valid_ids,
+                    token_num,
+                    topk,
+                    num_experts,
+                    use_valid_token_count,
+                )
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
         inter_sorted_shuffled_scale=_mxfp4_scale_u8(a2_scale),

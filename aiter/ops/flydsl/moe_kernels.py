@@ -1379,6 +1379,13 @@ _S2_LEGACY_FP8_SCALE_BLK = 8
 _S2_LEGACY_FP8_PITCH_ALIGN = 0
 
 
+def _zeroed_route_view(
+    scratch: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype
+) -> torch.Tensor:
+    """View the sort's dense buffer as dense or smaller packed rows, including scales."""
+    return scratch.view(dtype).view(-1)[: torch.Size(shape).numel()].view(shape)
+
+
 def _clear_incomplete_rows(
     target: torch.Tensor,
     topk_ids: torch.Tensor | None,
@@ -1388,7 +1395,7 @@ def _clear_incomplete_rows(
     experts: int,
     use_valid_token_count: bool,
 ) -> None:
-    """Prepare A4W4 reduction scratch without a full write for ordinary routes."""
+    """Prepare A4W4 and A8W4 reduction scratch without a full write for ordinary routes."""
     if not tokens:
         return
     # Only inspect the same packed IDs the sort read. A presorted call
@@ -2584,6 +2591,7 @@ def _flydsl_moe_stage2_impl(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    zeroed_routes: torch.Tensor | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2807,26 +2815,36 @@ def _flydsl_moe_stage2_impl(
             # fp8 route-out stores uint8 rows: N value bytes + N/8 e8m0 scale bytes.
             from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
 
-            target = torch.empty(
+            shape = (
                 (
-                    (
-                        token_num * topk,
-                        fp8out_row_bytes(
-                            model_dim,
-                            scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
-                            pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
-                        ),
-                    )
-                    if _s2_fp8_inter
-                    else (token_num * topk * model_dim,)
-                ),
-                device=out.device,
-                dtype=torch.uint8 if _s2_fp8_inter else out.dtype,
+                    token_num * topk,
+                    fp8out_row_bytes(
+                        model_dim,
+                        scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
+                        pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
+                    ),
+                )
+                if _s2_fp8_inter
+                else (token_num * topk * model_dim,)
             )
-            if a_dtype == b_dtype == "fp4":
-                # EP can omit remote routes. GEMM2 also skips whole N tiles
-                # of padding, but the reduction still reads those columns.
-                if expert_mask is not None or model_dim_pad >= tile_n:
+            dtype = torch.uint8 if _s2_fp8_inter else out.dtype
+            target = (
+                _zeroed_route_view(zeroed_routes, shape, dtype)
+                if zeroed_routes is not None
+                else torch.empty(shape, device=out.device, dtype=dtype)
+            )
+            # A8W4 fused_moe forwards the original IDs. Leave other callers
+            # of this launcher (e.g. FHMoE) on their own scratch contract.
+            if (
+                zeroed_routes is None
+                and b_dtype == "fp4"
+                and (a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None))
+            ):
+                # GEMM2 skips whole N tiles of padding. For A8W4 EP, the
+                # reduction masks remote experts and the IDs are global.
+                if model_dim_pad >= tile_n or (
+                    a_dtype == "fp4" and expert_mask is not None
+                ):
                     target.zero_()
                 else:
                     _clear_incomplete_rows(
@@ -2835,7 +2853,7 @@ def _flydsl_moe_stage2_impl(
                         num_valid_ids,
                         token_num,
                         topk,
-                        E,
+                        E if expert_mask is None else expert_mask.numel(),
                         use_valid_token_count,
                     )
 

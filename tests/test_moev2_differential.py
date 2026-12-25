@@ -297,13 +297,22 @@ def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
     assert torch.equal(out, fused_moe(**call))
 
 
-def test_a4w4_reduction_ignores_unwritten_slots(gfx950_moe):
+@pytest.mark.parametrize(
+    "path, shape, options",
+    [
+        ("a4w4", (2, 7168, 2048, 32, 8), {}),
+        ("a8w4", (8, 7168, 384, 384, 6), {"q_a": "fp8", "interleave": True}),
+    ],
+)
+def test_fp4_reduction_ignores_unwritten_slots(
+    gfx950_moe, path: str, shape: tuple, options: dict
+) -> None:
     import torch
 
     from aiter.fused_moe import fused_moe
 
-    case = (2, 7168, 2048, 32, 8, "Silu", False, "bf16", False, "fp4")
-    call = gfx950_moe._make_call("a4w4", case)
+    case = (*shape, "Silu", False, "bf16", False, "fp4", options)
+    call = gfx950_moe._make_call(path, case)
     # Fill the slots before sorting coalesces the repeated IDs of a padding row.
     assert torch.count_nonzero(fused_moe(**call)) > 0
     call["topk_ids"].zero_()

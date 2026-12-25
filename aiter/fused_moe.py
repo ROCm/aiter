@@ -111,6 +111,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
+    _check_reduction_routes,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
@@ -2251,6 +2252,16 @@ def _fused_moe_impl(
         local_topk_ids = None
     else:
         sort_output = output if asm_mode.requires_host_sort else None
+        scratch = None
+        if (
+            runtime_stage2_reduce
+            and _stage2_override is None
+            and q_dtype_a == dtypes.fp8
+            and w1.dtype == dtypes.fp4x2
+        ):
+            scratch = moev2_sort.a8w4_sort_scratch(
+                metadata.stage2, topk_ids, model_dim, dtype, num_local_tokens
+            )
         if asm_mode is AsmMoeMode.POST_REDUCE:
             # The reducer overwrites the final output, including masked rows.
             # An empty buffer also suppresses the sort's EP zero-fill.
@@ -2266,10 +2277,10 @@ def _fused_moe_impl(
             num_local_tokens,
             moe_sorting_dispatch_policy,
             return_local_topk_ids=need_local_topk_ids,
-            accumulate=not runtime_stage2_reduce
+            accumulate=(not runtime_stage2_reduce or scratch is not None)
             and asm_mode is not AsmMoeMode.POST_REDUCE,
             flat=asm_mode,
-            output=sort_output,
+            output=scratch if scratch is not None else sort_output,
         )
         if need_local_topk_ids:
             (
@@ -2285,7 +2296,12 @@ def _fused_moe_impl(
                 sorting_ret
             )
             local_topk_ids = None
-        if asm_mode is AsmMoeMode.POST_REDUCE:
+        if scratch is not None:
+            _stage2_extra_args = {
+                **(_stage2_extra_args or {}),
+                "zeroed_routes": scratch,
+            }
+        if asm_mode is AsmMoeMode.POST_REDUCE or scratch is not None:
             moe_buf = (
                 output
                 if output is not None
@@ -6744,19 +6760,19 @@ def fused_moe_2stages(
             25.0 if linear_beta is None else float(linear_beta)
         )
     stage2_keywords = getattr(metadata.stage2, "keywords", None) or {}
-    a4w4 = q_dtype_a == w1.dtype == dtypes.fp4x2
+    check_routes = _check_reduction_routes(q_dtype_a, w1.dtype)
     if stage2_func in (
         _flydsl_stage2_wrapper,
         _flydsl_v2_stage2_wrapper,
         _mxfp4_a4w4_stage2_fw,
     ):
-        # EP can omit remote routes. A4W4 also checks for incomplete rows
+        # EP can omit remote routes. A4W4 and A8W4 also check for incomplete rows
         # before GEMM2 writes the per-route reduction scratch.
         if expert_mask is not None:
             extra_stage2_args["expert_mask"] = expert_mask
         if (
             expert_mask is not None
-            or a4w4
+            or check_routes
             or stage2_keywords.get("skip_dropped_routes")
         ):
             extra_stage2_args["topk_ids"] = topk_ids
@@ -6767,7 +6783,7 @@ def fused_moe_2stages(
             "flydsl_moe2_layout_"
         )
     )
-    if uses_flydsl_v2_stage2 and a4w4:
+    if uses_flydsl_v2_stage2 and check_routes:
         # A4W4 can use either FP4 or FP8 intermediate rows.
         extra_stage2_args["clear_unwritten_routes"] = True
     if (

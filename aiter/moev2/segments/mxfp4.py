@@ -56,6 +56,7 @@ from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
     _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
+    _check_reduction_routes,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
@@ -689,7 +690,7 @@ def _flydsl_stage2_args(run):
     if (
         c["expert_mask"] is not None
         or stage2_keywords.get("skip_dropped_routes")
-        or run.q_dtype_a == c["w1"].dtype == dtypes.fp4x2
+        or _check_reduction_routes(run.q_dtype_a, c["w1"].dtype)
     ):
         args["topk_ids"] = run.values["sorted"].topk_ids
     args["use_valid_token_count"] = c["num_local_tokens"] is not None
@@ -699,7 +700,7 @@ def _flydsl_stage2_args(run):
             "flydsl_moe2_layout_"
         )
     )
-    if uses_flydsl_v2_stage2 and run.q_dtype_a == c["w1"].dtype == dtypes.fp4x2:
+    if uses_flydsl_v2_stage2 and _check_reduction_routes(run.q_dtype_a, c["w1"].dtype):
         args["clear_unwritten_routes"] = True
     if (
         uses_flydsl_v2_stage2
