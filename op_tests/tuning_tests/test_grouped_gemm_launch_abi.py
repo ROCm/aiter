@@ -436,3 +436,92 @@ def test_fused_quant_refuses_plain_nonbatched_gemm():
             block_size=32,
             fuse_quant_out=True,
         )
+
+
+@pytest.mark.parametrize(
+    "pw_env,want_workers,want_sync",
+    [("", 256, True), ("1024", 1024, False)],
+)
+def test_iod_shared_combine_sync_residency(
+    dispatch, monkeypatch, pw_env, want_workers, want_sync
+):
+    from types import SimpleNamespace
+
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import iod_locality
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2SyncContext
+
+    if pw_env:
+        monkeypatch.setenv("AITER_MOE_LOC_PW", pw_env)
+    else:
+        monkeypatch.delenv("AITER_MOE_LOC_PW", raising=False)
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(iod_locality, "mode", lambda: 1)
+
+    def meta(shape, dtype=torch.uint8):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    phase = meta((1024,), torch.int32)
+    monkeypatch.setattr(iod_locality, "lookup", lambda *a, **kw: (phase, 1, 4))
+
+    seen = {}
+    orig_compile = tensor_shim._compile_and_run
+
+    def spy_compile(exe, *args):
+        sig = tuple(inspect.signature(exe.func).parameters)
+        seen["persistent_workers"] = args[sig.index("persistent_workers")]
+        seen["gemm2_combine_sync"] = args[sig.index("gemm2_combine_sync")]
+        return orig_compile(exe, *args)
+
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", spy_compile)
+
+    sync = Stage2SyncContext(
+        rank=0,
+        barrier_offset=64,
+        arrivals=meta((32,), torch.int32),
+        phase=meta((1,), torch.int64),
+    )
+    shared = SimpleNamespace(
+        x=meta((128, 5120), torch.float8_e4m3fn),
+        down_specs=((0, 5120, 2304, 128, 256, 256, 3, 1),) * 3,
+        buffers=lambda stage: (
+            meta((128, 5120), torch.bfloat16),
+            meta((1, 128, 2304), torch.float8_e4m3fn),
+            meta((1, 5120, 2304), torch.float8_e4m3fn),
+            meta((1, 128, 72), torch.uint8),
+            meta((1, 160, 72), torch.uint8),
+        ),
+    )
+    scatter = Stage2ScatterContext(
+        arena_handle=132319086288896,
+        combine_input_offset=1611085056,
+        slot_stride_bytes=16384,
+        max_tokens_per_rank=128,
+        world_size=4,
+        source_token_map=meta((4, 128), torch.int32),
+        shared_gemm2=(shared, sync),
+    )
+    grouped.flydsl_grouped_gemm_a8w4_masked(
+        meta((128, 5120), torch.bfloat16),
+        meta((128, 2304 // 2)),
+        meta((4, 5120, 2304 // 2)),
+        meta((128, 2304 // 32)),
+        meta((4, 5120 // 32, 2304)),
+        meta((4,), torch.int32),
+        n_experts=4,
+        contiguous_m=128,
+        N=5120,
+        K=2304,
+        stream=0,
+        tile_m=128,
+        tile_n=256,
+        tile_k=256,
+        m_warp=1,
+        n_warp=4,
+        num_buffers=2,
+        a_is_fp4=True,
+        stage2_scatter=scatter,
+    )
+    assert seen["persistent_workers"] == want_workers
+    assert bool(seen["gemm2_combine_sync"]) is want_sync
+    assert sync.consumed is want_sync
