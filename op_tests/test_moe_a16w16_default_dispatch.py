@@ -638,13 +638,13 @@ def test_a16w16_tuned_layout_guards(monkeypatch, tile):
         True,
         False,
     )
-    row = dict(
-        block_m=64,
-        ksplit=0,
-        run_1stage=False,
-        kernelName1=f"flydsl_moe1_abf16_wbf16_bf16_t{tile}",
-        kernelName2="flydsl_moe2_abf16_wbf16_bf16_t64x128x128_atomic_xcd8",
-    )
+    row = {
+        "block_m": 64,
+        "ksplit": 0,
+        "run_1stage": False,
+        "kernelName1": f"flydsl_moe1_abf16_wbf16_bf16_t{tile}",
+        "kernelName2": "flydsl_moe2_abf16_wbf16_bf16_t64x128x128_atomic_xcd8",
+    }
     monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({key: row}, {}))
     _clear_dispatch_caches()
     md = get_2stage_cfgs(**args)

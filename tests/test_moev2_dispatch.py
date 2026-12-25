@@ -2731,7 +2731,7 @@ def _a4w4_problem(
 def test_a4w4_shipped_sort_override(token, shape, block_m):
     from aiter.moev2.migration import a4w4
 
-    kw = dict(is_shuffled=True, block_size_M=block_m)
+    kw = {"is_shuffled": True, "block_size_M": block_m}
     p = _a4w4_problem(token, shape, **kw)
     expected = block_m or 32
     selected = resolver.select_row(p, [])
