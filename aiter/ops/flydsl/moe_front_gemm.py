@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""The three GEMMs in front of the experts of a latent MoE layer in one launch (gfx1250, BF16)."""
+
+import functools
+import json
+from pathlib import Path
+
+import torch
+
+from .aot_launch import aot_factory
+
+CONFIG = Path(__file__).parent / "configs/moe/moe_front_gemm_gfx1250.json"
+
+
+@aot_factory("moe_front_gemm_gfx1250")
+@functools.cache  # an evicted launcher would break the CUDA graphs that captured it
+def _launcher(device: torch.device, *config):
+    from .kernels.gemm_a16w16_tdm_gfx1250 import build_gemm_tdm_multi_out_gfx1250
+
+    return build_gemm_tdm_multi_out_gfx1250(*config, device_id=device.index)
+
+
+@functools.cache
+def _tiles(d, experts, latent, k):
+    """[[largest M, tile_m, tile_n, cluster_m, cluster_n], ...] of a shape."""
+    return json.loads(CONFIG.read_text()).get(f"{d},{experts},{latent},{k}", [])
+
+
+def moe_front_gemm(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    shared: torch.Tensor,
+    router: torch.Tensor,
+    latent: torch.Tensor,
+    *,
+    beta: float = 4.0,
+    linear_beta: float = 25.0,
+) -> bool:
+    """Activated shared-expert input, router logits and latent expert input of x [M, K], all from one GEMM.
+
+    w [2 d + experts + latent, K] BF16 holds, in this order, d / 16 pairs of 16 gate and 16 up rows of the shared
+    experts, the router rows and the rows of the projection to the latent size. The outputs are
+
+        shared [M, d] BF16 = beta tanh(gate / beta) sigmoid(gate) * linear_beta tanh(up / linear_beta)
+        router [M, experts] FP32
+        latent [M, latent] BF16
+
+    Returns False, with nothing launched, if the config has no tile for the shape and M or a tensor does not fit the
+    kernel.
+    """
+    import flydsl.expr as fx
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import RING_CUS, ring_workgroups
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    outs = (shared, router, latent)
+    if any(t.ndim != 2 for t in (x, *outs)):
+        return False
+    m, k = x.shape
+    d, experts, size = widths = tuple(y.shape[-1] for y in outs)
+    n = 2 * d + experts + size
+    tile = next((r[1:] for r in _tiles(d, experts, size, k) if m <= r[0]), None)
+    if (
+        tile is None
+        or m == 0
+        or w.shape != (n, k)
+        or any(y.shape != (m, width) for y, width in zip(outs, widths))
+        or any(t.dtype is not torch.bfloat16 for t in (x, w, shared, latent))
+        or router.dtype is not torch.float32
+        or any(t.device != x.device for t in (w, *outs))
+        or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (x, w, *outs))
+        or not x.is_cuda
+        or get_gfx_runtime() != "gfx1250"
+        or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
+    ):
+        return False
+    kinds = (
+        ("gated", 2 * d, (beta, linear_beta)),
+        ("f32", experts, ()),
+        ("bf16", size, ()),
+    )
+    with torch.cuda.device(x.device):
+        _run_compiled(
+            _launcher.lazy(x.device, kinds, k, *tile),
+            ptr_arg(x, fx.BFloat16),
+            ptr_arg(w, fx.BFloat16),
+            ptr_arg(shared, fx.BFloat16),
+            ptr_arg(router, fx.Float32),
+            ptr_arg(latent, fx.BFloat16),
+            m,
+            ring_workgroups(m, n, *tile),
+            fx.Stream(torch.cuda.current_stream().cuda_stream),
+        )
+    return True

@@ -124,6 +124,16 @@ def batched_gemm_bf16(
                 "BATCHED_GEMM-A16W16", M, N, K, B=B, backend="gluon"
             )
 
+        # "TDM_TILE": [tile_m, tile_n, waves_m, slots] selects the FlyDSL kernel where it is faster
+        tile = config.pop("TDM_TILE", None)
+        if tile and bias is None:
+            from aiter.ops.flydsl.batched_gemm_bf16_tdm import batched_gemm_bf16_tdm
+
+            if YQ is None:
+                YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
+            if batched_gemm_bf16_tdm(XQ, WQ, YQ, *tile) is not None:
+                return YQ  # None: a call that it does not support
+
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
             kernel_type = kernel_type_from_config

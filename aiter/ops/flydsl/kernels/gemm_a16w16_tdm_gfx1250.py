@@ -4,11 +4,13 @@
 
 import functools
 import itertools
+import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm, scf, vector
+from flydsl._mlir.dialects import math as mmath
 from flydsl._mlir.dialects import rocdl as raw_rocdl
 from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
 from flydsl.expr.rocdl.cluster import (
@@ -20,6 +22,7 @@ from flydsl.expr.typing import T
 
 from .gemm_a16w16_gfx950_utils import BlockSwizzle
 from .gemm_a16w16_kernel_gfx1250 import CPOL_DEV
+from .gemm_common_gfx1250 import prefetch_kernel_code
 
 WAVE_SIZE = 32
 LDS_PAD = 8
@@ -1069,6 +1072,7 @@ RING_SLOTS = 7  # most slots of a tile: tensor loads are bound by requests in fl
 RING_LDS = 320 * 1024
 RING_SETTLE = 10  # WMMAs between LDS work and the barrier signal that makes it visible
 RING_DROP = 0xE0000000 - (1 << 32)  # i32 offset past every output: the store is dropped
+LINE_PITCH = 144  # scratch row of a multi-output kernel: a 128-byte line and the pad
 WG_BARRIER = -1
 CLUSTER_BARRIER = -3
 
@@ -1077,7 +1081,17 @@ class TdmRingPlan:
     """Compile-time layout and schedule. Positions count the WMMAs of a stage (one ring slot)."""
 
     def __init__(
-        self, n, k, tile_m, tile_n, cluster_m, cluster_n, y_bytes, residual, ldy
+        self,
+        n,
+        k,
+        tile_m,
+        tile_n,
+        cluster_m,
+        cluster_n,
+        y_bytes,
+        residual,
+        ldy,
+        multi_out=False,
     ):
         self.n, self.tm, self.tn = n, tile_m, tile_n
         self.yb, self.residual, self.row_bytes = y_bytes, residual, ldy * y_bytes
@@ -1105,6 +1119,10 @@ class TdmRingPlan:
             self.q = min(4, self.mr, (RING_LDS - self.slots * self.slot) // block_bytes)
             if self.q > 1 or self.ks > 4 * self.mr:
                 break
+        if multi_out:
+            # A finished tile goes from the registers through 16 rows of one line per wave: no store plan
+            self.shared, self.q, block_bytes = False, 1, 64 * LINE_PITCH
+            self.slots = min((RING_LDS - block_bytes) // self.slot, RING_SLOTS)
         self.lds = self.slots * self.slot + self.q * block_bytes
         self.nld = nld = self.nf  # load slots per K step, two 16-byte loads each
         ok = (
@@ -1112,7 +1130,7 @@ class TdmRingPlan:
             and self.ks >= self.slots
             and {cluster_m, cluster_n} <= {1, 2, 4}
         )
-        ok &= self.seg <= 32
+        ok &= multi_out or self.seg <= 32
         if not ok or k % RING_K or n * y_bytes % 16 or (residual and y_bytes != 2):
             raise ValueError(
                 f"TDM ring GEMM does not support N={n} K={k} {tile_m=} {tile_n=}"
@@ -1168,7 +1186,9 @@ class TdmRingPlan:
         )
         # The stores of the previous tile, one buffer store per `pace` WMMAs; big tiles need the registers back sooner
         pace = 4 if nw >= 56 else (2 if nw < 8 else 7)
-        self.stores = self._store_plan(pace, latency + 2) if fits else {}
+        self.stores = {}
+        if fits and not multi_out:
+            self.stores = self._store_plan(pace, latency + 2)
         last = max(self.stores, default=0)
         if not fits or last >= (self.ks - 1) * stage:
             raise ValueError(
@@ -1193,7 +1213,7 @@ class TdmRingPlan:
             raise ValueError(
                 f"no TDM ring schedule for N={n} K={k} {tile_m=} {tile_n=}"
             )
-        self._last_plan(2 if nw > 16 else self.mr, pace)
+        self._last_plan(2 if nw > 16 else self.mr, pace, stores=not multi_out)
 
     def first_load(self, sub):
         """WMMA of K step `sub` at which its fragment loads start."""
@@ -1254,12 +1274,17 @@ class TdmRingPlan:
             free[block] = self._visible(t_l - 1)
         return plan
 
-    def _last_plan(self, rows, pace, latency=10, lead=40):
+    def _last_plan(self, rows, pace, latency=10, lead=40, stores=True):
         """Last stage of the last tile: `rows` block rows at a time run through all K steps, so that their
         stores overlap with the WMMAs of the other rows.
 
         order: WMMAs (row, column, K step). loads: WMMA -> fragment (K step, B columns then A rows).
-        last_use: fragment -> WMMA. last_stores: WMMA -> step as in _store_plan."""
+        last_use: fragment -> WMMA. last_stores: WMMA -> step as in _store_plan.
+        last_rows: last WMMA of a group of block rows -> its rows."""
+        self.last_rows, per_row = {}, self.nr * RING_STEPS
+        for first in range(0, self.mr, rows):
+            group = range(first, min(first + rows, self.mr))
+            self.last_rows[group.stop * per_row - 1] = group
         self.order = [
             (a, b, sub)
             for first in range(0, self.mr, rows)
@@ -1281,7 +1306,7 @@ class TdmRingPlan:
             t = max(t, first_use[f] - lead)
             self.loads[t] = f
             t += 1
-        blocks = range(self.mr)
+        blocks = range(self.mr if stores else 0)
         to_scratch = [(a, i) for a in blocks for i in range(self.pieces)]
         to_load = [(a, i) for a in blocks for i in range(self.nst)]
         to_store, loaded = list(to_load), {}
@@ -1431,7 +1456,47 @@ def ring_workgroups(m, n, tile_m, tile_n, cluster_m, cluster_n):
     return min(tiles, RING_CUS // peers) * peers
 
 
-def _tdm_ring_body(x, w, y, m, lds, p):
+def _gated_activation(gate, up, gate_beta, up_beta):
+    """b tanh(g / b) sigmoid(g) * c tanh(u / c) of eight BF16 gate and up values, as BF16.
+
+    The FP32 operations of torch.compile's code, in pairs where they have a packed form. 1 / d is the FMA chain
+    of its division without the scaling steps, which only d >= 2^126 needs (g < -87, a result below 1e-35): d is
+    limited instead. Raw operations: FlyDSL has none on pairs of FP32 values."""
+    f32, v8f = T.f32, _vec(8, T.f32)
+    v2f, v4f = _vec(2, f32), _vec(4, f32)
+
+    constants = 1.0, 2.0**125, -math.log2(math.e), 1 / gate_beta, 1 / up_beta
+    one, limit, minus_log2_e, gate_scale, up_scale, gate_beta, up_beta = (
+        vector.from_elements(v2f, [arith.constant(f32, v)] * 2)
+        for v in (*constants, gate_beta, up_beta)
+    )
+
+    def each(name, v):
+        parts = (vector.extract(v, [], [i]) for i in range(2))
+        name = f"llvm.amdgcn.{name}.f32"  # FlyDSL has no wrapper for these
+        parts = [llvm.call_intrinsic(f32, name, [part], [], []) for part in parts]
+        return vector.from_elements(v2f, parts)
+
+    gate, up = arith.extf(v8f, gate), arith.extf(v8f, up)
+    out = []
+    for i in range(0, 8, 2):
+        g, u = (llvm.shufflevector(v2f, v, v, [i, i + 1]) for v in (gate, up))
+        d = arith.addf(each("exp2", arith.mulf(g, minus_log2_e)), one)
+        d = arith.minnumf(d, limit)
+        r, neg = each("rcp", d), arith.negf(d)
+        r = mmath.fma(mmath.fma(neg, r, one), r, r)
+        q = mmath.fma(mmath.fma(neg, r, one), r, r)
+        q = mmath.fma(mmath.fma(neg, q, one), r, q)
+        g = each("tanh", arith.mulf(g, gate_scale))
+        u = each("tanh", arith.mulf(u, up_scale))
+        g = arith.mulf(arith.mulf(g, gate_beta), q)
+        out.append(arith.mulf(arith.mulf(u, up_beta), g))
+    halves = [llvm.shufflevector(v4f, *out[i : i + 2], [0, 1, 2, 3]) for i in (0, 2)]
+    out = llvm.shufflevector(v8f, *halves, list(range(8)))
+    return arith.truncf(_vec(8, T.bf16), out)
+
+
+def _tdm_ring_body(x, w, y, m, lds, p, outputs=None):
     raw, i32, i64 = fx.as_ir_value, fx.Int32, fx.Int64
     v8b, v16b, v8f = _vec(8, T.bf16), _vec(16, T.bf16), _vec(8, T.f32)
     v4i, v8i = _vec(4, T.i32), _vec(8, T.i32)
@@ -1510,7 +1575,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         nt = nt if p.shared else nt + wn * half_n
         return [base, valid, (mt + wm * half_m) * row_bytes + nt * p.yb, p.n - nt]
 
-    # ---- tensor loads. tdm_ops has no multicast mask and builds the whole descriptor for every load
+    # ---- tensor loads. By hand: tdm_ops would build the whole descriptor for every load, only its address changes
     mask_x = sum(1 << (i * p.cm) for i in range(p.cn)) if p.cn > 1 else 0
     mask_w = (1 << p.cm) - 1 if p.cm > 1 else 0
     word0 = is_b.select(i32(mask_w) << (cy * p.cm), i32(mask_x) << cx)
@@ -1534,6 +1599,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
 
     def tensor_load(g0, g1):
         rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
+        rocdl.s_nop(0)  # gfx1250: no branch or label may directly follow a TDM issue
 
     # ---- the first requests go out before anything else
     first_tile = tile(u0)
@@ -1542,6 +1608,9 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         cluster_wait()
     for s in range(p.slots):
         tensor_load(group0(dst0[s], first_tile[0], s), g1)
+    order()
+    # the hardware loads the first 32 KB of the code before the waves start; after other kernels the rest comes line by line
+    prefetch_kernel_code(4)
     order()
 
     # ---- LDS addresses of this lane: fragments of X and W, output scratch
@@ -1589,6 +1658,78 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         y_old = arith.extf(v8f, llvm.bitcast(v8b, y_old))
         return arith.truncf(v8b, arith.addf(sums, y_old))
 
+    def store_outputs(res, offset, left, rows, first_block=0):
+        """Block rows `rows` of `res`, block row first_block + row of a finished tile, to the outputs of a multi-output kernel.
+
+        outputs: (kind, columns of W, betas, pointer). "gated" columns are pairs of 16 gate and 16 up columns for 16
+        activated BF16 columns, "f32" and "bf16" columns are stored as they are. Every lane has 16-byte pieces of 16
+        rows: the scratch turns them into whole lines. Lines that are written in parts cost 2 to 8 us per launch.
+        """
+        col = p.n - left
+        top = (offset - col * p.yb) // row_bytes + i32(first_block) * 16
+        scratch = lds + p.slots * p.slot + wave * (16 * LINE_PITCH)
+        put = scratch + (lane & 15) * LINE_PITCH
+
+        def store(output, first, blocks):
+            kind, columns, betas, ptr = output
+            step, elem = 2 if kind == "gated" else 1, 4 if kind == "f32" else 2
+            pieces = elem // 2  # of a lane in a block
+            line = columns // step * elem  # bytes of a row
+            size = i64(m) * line
+            dst = rocdl.get_buffer_rsrc(
+                rocdl.make_buffer_ptr(ptr, num_records_bytes=size)
+            )
+            parts, starts = [], blocks[::step]
+            while starts:  # parts of 1, 2 or 4 pieces: they divide the 32 lanes
+                count = 1 << min(4 // pieces, len(starts)).bit_length() - 1
+                parts.append(starts[:count])
+                starts = starts[count:]
+            for a, part in itertools.product(rows, parts):
+                for i, b in enumerate(part):
+                    to = put + i * 32 * pieces + (lane >> 4) * 16 * pieces
+                    values = res[a][b : b + step]
+                    if kind == "f32":
+                        v = llvm.bitcast(v8i, *values)
+                        ds_store(llvm.shufflevector(v4i, v, v, [0, 1, 2, 3]), to)
+                        ds_store(llvm.shufflevector(v4i, v, v, [4, 5, 6, 7]), to + 16)
+                        continue
+                    if p.ob != 2:
+                        values = [arith.truncf(v8b, v) for v in values]
+                    if kind == "gated":
+                        values = [_gated_activation(*values, *betas)]
+                    ds_store(*values, to)
+                count = len(part) * pieces  # buffer stores, each of 16 / count rows
+                seg, line_row = lane % (2 * count), lane // (2 * count)
+                at = ((col - first) // step + part[0] // step * 16) * elem + seg * 16
+                for i in range(count):
+                    row = i * (16 // count) + line_row
+                    v = llvm.bitcast(
+                        v4i, ds_load(scratch + row * LINE_PITCH + seg * 16)
+                    )
+                    to = raw((top + a * 16 + row) * line + at)
+                    raw_rocdl.raw_ptr_buffer_store(
+                        v, dst, to, raw(i32(0)), aux=no_flags
+                    )
+                order()
+
+        def choose(i, first, blocks):
+            """The output that the column blocks belong to; blocks past the last column of W are dropped."""
+            end = first + outputs[i][1]
+            other = (
+                (lambda: choose(i + 1, end, blocks)) if i + 1 < len(outputs) else None
+            )
+            _if(
+                col + blocks[0] * 16 < end,
+                lambda: store(outputs[i], first, blocks),
+                other,
+            )
+
+        # One branch for all columns of a wave if no output ends inside them, else one for every 32 columns
+        ends = itertools.accumulate(columns for _, columns, _, _ in outputs)
+        group = p.nr if all(end % half_n == 0 for end in ends) else 2
+        for b in range(0, p.nr, group):
+            choose(0, 0, range(b, b + group))
+
     def store_step(kind, block, i, blocks, segs, offset, out, y_old):
         """One step of a store plan. `offset` is the tile offset, `y_old` the segments of the old Y."""
         at = block % p.q * 16 * p.pitch
@@ -1626,9 +1767,11 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         return llvm.shufflevector(v16b, *halves, list(range(16)))
 
     def wmma(b, a, acc, final):
-        if final and p.ob == 2:  # rounds to BF16
-            return raw_rocdl.wmma_bf16f32_16x16x32_bf16_(v8b, b, a, acc)
-        return raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, b, a, acc)
+        out = raw_rocdl.wmma_f32_16x16x32_bf16_(v8f, b, a, acc)
+        # BF16 output: round to nearest even here, the BF16 form of the WMMA truncates
+        if final and p.ob == 2:
+            return arith.truncf(v8b, out)
+        return out
 
     zero = raw(fx.full(8, 0.0, fx.Float32))
     last_use = {}  # position in a K step -> fragments that end there
@@ -1735,7 +1878,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         acc, res, segs = st["acc"], st["res"], {}
         frag = {(d, f): join(v) for d, h in enumerate(st["h"]) for f, v in enumerate(h)}
         n, held, late, loads, issued = len(p.order), {}, [], 0, []
-        for t in range(max(n, max(p.last_stores) + 1)):
+        for t in range(max(n, max(p.last_stores, default=0) + 1)):
             if t < n:
                 a, b, sub = p.order[t]
                 old, final = acc[a][b], sub == RING_STEPS - 1
@@ -1764,7 +1907,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
                         for q in halves
                     ]
                 )
-            if t in p.last_stores:
+            if outputs is None and t in p.last_stores:
                 kind, block, i = p.last_stores[t]
                 loads += 2 if kind == "L" and p.residual else kind in "SL"
                 store_step(kind, block, i, res, segs, *st["to_y"], st["y_old"])
@@ -1775,6 +1918,8 @@ def _tdm_ring_body(x, w, y, m, lds, p):
             for v in held.pop(t, ()):
                 _pin(v)
             order()
+            if outputs and t in p.last_rows:
+                store_outputs(res, *st["place"], p.last_rows[t])
         for v in late:
             _pin(v)
 
@@ -1812,7 +1957,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
         st = {"acc": [list(v) for v in empty], "res": [list(v) for v in empty]}
         out = store_offsets(left, old_out)
         st |= {"h": h, "out": res, "px": px, "pw": pw, "segs": {}}
-        st |= {"to_y": (offset, out), "y_old": [None] * olds}
+        st |= {"to_y": (offset, out), "y_old": [None] * olds, "place": (offset, left)}
 
         def hooks(first):
             """Refill and wait of the stages from `first` on; past its end the ring takes the next tile."""
@@ -1838,7 +1983,7 @@ def _tdm_ring_body(x, w, y, m, lds, p):
 
             return refill, wait_next
 
-        old = (old_offset, old_out, y_before)
+        old = None if outputs else (old_offset, old_out, y_before)
         if p.head:
             stages(0, p.head, st, *hooks(0), old)
         if p.turns:
@@ -1870,6 +2015,18 @@ def _tdm_ring_body(x, w, y, m, lds, p):
 
         def go_on():
             stages(first, p.tail, st, *hooks(first), old, p.tail - 1)
+            if outputs:
+                # A loop, in which the block rows move down in the registers: unrolled, the activation of a big tile
+                # does not fit the instruction cache and its first execution costs up to 80 us of fetches
+                count = 2 - p.mr % 2
+
+                def store_rows(i, regs):
+                    rows = _rows(regs, p.nr)
+                    store_outputs(rows, offset, left, range(count), i * count)
+                    return regs[count * p.nr :] + nothing[: count * p.nr]
+
+                _for(p.mr // count, _flat(st["res"]), store_rows)
+                st["res"] = _rows(nothing, p.nr)
             return _flat(_flat(st["h"])) + _flat(st["res"])
 
         def finish():
@@ -2188,6 +2345,7 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
         words = (i32(1), dst, lo, (hi & 0x01FFFFFF) | i32(-(1 << 31)))
         g0 = vector.from_elements(v4i, [raw(v) for v in words])
         rocdl.tensor_load_to_lds(g0, g1, z4, z4, z8, cache_policy=0)
+        rocdl.s_nop(0)  # gfx1250: no branch or label may directly follow a TDM issue
 
     # a multicast goes to the peers with the same K range and the same rows (X) or columns (W)
     bit = lambda cm, cn: 1 << (p.s * (cm + p.cm * cn))
@@ -2273,6 +2431,8 @@ def _tdm_splitk_body(x, w, y, sums, m, lds, p):
     )  # more W in front delays X and the first products
     for u in range(asked):
         issue_w(u)
+    order()
+    prefetch_kernel_code(4)  # as in the ring kernel
     order()
 
     # ---- LDS addresses: one register for as many tiles as fit in the 16-bit instruction offset
@@ -2744,6 +2904,73 @@ def build_gemm_tdm_splitk_gfx1250(
         f"_p{phases}{'_pairs' if pairs else ''}{'_fp32' if fp32_out else ''}"
     )
     launch.compile_hints["waves_per_eu"] = 1  # all 1024 VGPRs
+    launch.compile_hints["llvm_options"] = {
+        "amdgpu-expert-scheduling-mode": True,
+        "amdgpu-kernarg-preload": True,
+        "amdgpu-kernarg-preload-count": 8,
+    }
+    return launch
+
+
+@functools.lru_cache(maxsize=128)
+def build_gemm_tdm_multi_out_gfx1250(
+    outputs: tuple,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    device_id: int = 0,
+):
+    """The ring GEMM for a W that holds the rows of up to three GEMMs of one X, each with an output of its own.
+
+    outputs: (kind, rows of W, betas) in the order of W, the kinds are those of ``store_outputs``. A launch takes three
+    output pointers; the ones without an output are not used."""
+    n = sum(rows for _, rows, _ in outputs)
+    if any(rows % 32 for _, rows, _ in outputs) or tile_n % 64:
+        raise ValueError("a wave takes whole pairs of 16 gate and 16 up rows")
+    fp32 = any(kind == "f32" for kind, _, _ in outputs)
+    tile = (tile_m, tile_n, cluster_m, cluster_n)
+    p = TdmRingPlan(n, k, *tile, 4 if fp32 else 2, False, n, multi_out=True)
+
+    @fx.struct
+    class SharedStorage:
+        data: fx.Array[fx.BFloat16, p.lds // 2, 256]
+
+    @flyc.kernel
+    def kernel(
+        x: fx.Pointer,
+        w: fx.Pointer,
+        y0: fx.Pointer,
+        y1: fx.Pointer,
+        y2: fx.Pointer,
+        m: fx.Int32,
+    ):
+        shared = fx.SharedAllocator(static=True).allocate(SharedStorage).peek()
+        lds = fx.Int32(fx.ptrtoint(shared.data.ptr))
+        to = [(*output, y) for output, y in zip(outputs, (y0, y1, y2))]
+        _tdm_ring_body(x, w, y0, m, lds, p, to)
+
+    @flyc.jit
+    def launch(
+        x: fx.Pointer,
+        w: fx.Pointer,
+        y0: fx.Pointer,
+        y1: fx.Pointer,
+        y2: fx.Pointer,
+        m: fx.Int32,
+        workgroups: fx.Int32,
+        stream: fx.Stream,
+    ):
+        attrs = {"rocdl.cluster_dims": f"{p.cs},1,1"} if p.cs > 1 else {}
+        extra = {"cluster": (p.cs, 1, 1)} if p.cs > 1 else {}
+        kernel(x, w, y0, y1, y2, m, value_attrs=attrs).launch(
+            grid=(workgroups, 1, 1), block=(128, 1, 1), stream=stream, **extra
+        )
+
+    kinds = "_".join(f"{kind}{rows}" for kind, rows, _ in outputs)
+    kernel._func.__name__ = f"hgemm_tdmring_multi_out_{kinds}_k{k}_t{tile_m}x{tile_n}_c{cluster_m}x{cluster_n}"
+    launch.compile_hints["waves_per_eu"] = 1
     launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": True,
         "amdgpu-kernarg-preload": True,

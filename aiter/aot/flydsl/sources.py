@@ -123,6 +123,8 @@ _GFX1250_A16W16_TDM_GEMM = (
     "kernels/gemm_a16w16_gfx950_utils.py",
     "kernels/gemm_a16w16_kernel_gfx1250.py",
     "kernels/communication_ops_utils.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/act.py",
 )
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
@@ -258,9 +260,29 @@ AOT_CACHES = {
             "kernels/communication_ops_utils.py",
         ),
     },
-    "gemm_a16w16_tdm_gfx1250": {"sources": _GFX1250_A16W16_TDM_GEMM},
-    "gemm_a16w16_tdm_ring_gfx1250": {"sources": _GFX1250_A16W16_TDM_GEMM},
-    "gemm_a16w16_tdm_splitk_gfx1250": {"sources": _GFX1250_A16W16_TDM_GEMM},
+    "gemm_a16w16_tdm_gfx1250": {
+        "sources": _GFX1250_A16W16_TDM_GEMM,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "gemm_a16w16_tdm_ring_gfx1250": {
+        "sources": _GFX1250_A16W16_TDM_GEMM,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "gemm_a16w16_tdm_splitk_gfx1250": {
+        "sources": _GFX1250_A16W16_TDM_GEMM,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_front_gemm_gfx1250": {
+        "sources": _GFX1250_A16W16_TDM_GEMM,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "batched_gemm_bf16_tdm_gfx1250": {
+        "sources": (
+            "kernels/batched_gemm_bf16_tdm_gfx1250.py",
+            *_GFX1250_A16W16_TDM_GEMM,
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
     # 2-stage MoE
     "moe_gfx942_gemm": {
         "sources": _GFX942_MOE,

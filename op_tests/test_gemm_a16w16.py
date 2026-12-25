@@ -9,12 +9,12 @@ from functools import lru_cache
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
-from aiter.jit.utils.chip_info import get_cu_num
-from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 
 import aiter
 from aiter import dtypes, hipb_create_extension, hipb_mm
+from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
+from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a16w16 import _SEMA_SHAPE, get_semaphore_workspace
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, perftest
@@ -738,9 +738,8 @@ def test_gemm_tdm():
     table serves. The output lies between two guard rows, and a second launch must
     repeat the first.
     """
-    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
-
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
     rows = []
     if get_gfx() != "gfx1250":
@@ -774,6 +773,19 @@ def test_gemm_tdm():
             assert torch.equal(first, again), f"{case}: not repeatable"
             assert (block[0] == 7).all() and (block[-1] == 7).all(), case
             err = checkAllclose(ref, first.float(), rtol=2e-2, atol=5e-2, msg=case)
+            if dtype == bf16:
+                # BF16 output must be the correctly rounded product: error in units
+                # of the last BF16 place against FP64, over the non-tiny values
+                exact = x.double() @ w.double().T
+                big = exact.abs() > 1e-3 * exact.abs().max()
+                ulp = torch.exp2(torch.floor(torch.log2(exact[big].abs())) - 7)
+                d = (first.double()[big] - exact[big]) * exact[big].sign() / ulp
+                rounding = (
+                    f"mean {d.mean().item():+.3f}, max {d.abs().max().item():.3f}"
+                )
+                assert (
+                    d.abs().max() <= 0.6 and d.mean().abs() <= 0.05
+                ), f"{case}: BF16 rounding off by {rounding} ulp"
             rows.append({"case": case, "err": err})
     assert all(r["err"] == 0 for r in rows), rows
     return rows
