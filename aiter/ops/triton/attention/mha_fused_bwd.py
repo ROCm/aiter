@@ -8,6 +8,7 @@ from aiter.ops.triton._triton_kernels.attention.mha_fused_bwd import (
     _bwd_kernel_dkdvdq_causal,
     _bwd_kernel_dkdvdq_noncausal,
     _bwd_preprocess,
+    _bwd_zero_dkdv,
     _get_config,
 )
 from aiter.ops.triton.utils.device_info import get_num_xcds
@@ -143,6 +144,7 @@ def flash_attn_fused_backward(
         o_strides = (0, o.stride(1), o.stride(0), o.stride(2))
         dq_strides = (0, dq.stride(1), dq.stride(0), dq.stride(2))
         dk_strides = (0, dk.stride(1), dk.stride(0), dk.stride(2))
+        dv_strides = (0, dv.stride(1), dv.stride(0), dv.stride(2))
         do_strides = (0, do.stride(1), do.stride(0), do.stride(2))
     else:
         # Layout for q,k,v is bshd ie [batch, seq_len, num_head, head_dim]
@@ -154,6 +156,7 @@ def flash_attn_fused_backward(
         o_strides = (o.stride(0), o.stride(2), o.stride(1), o.stride(3))
         dq_strides = (dq.stride(0), dq.stride(2), dq.stride(1), dq.stride(3))
         dk_strides = (dk.stride(0), dk.stride(2), dk.stride(1), dk.stride(3))
+        dv_strides = (dv.stride(0), dv.stride(2), dv.stride(1), dv.stride(3))
         do_strides = (do.stride(0), do.stride(2), do.stride(1), do.stride(3))
 
     # BLOCK_D_MODEL, BLOCK_D_MODEL_POW2
@@ -224,6 +227,21 @@ def flash_attn_fused_backward(
     ]
     # NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
     if causal:
+        # Causal fused backward accumulates into dk/dv via atomic_add.
+        zero_grid = (num_k_pids, batch, num_k_heads)
+        _bwd_zero_dkdv[zero_grid](
+            dk,
+            dv,
+            *dk_strides,
+            *dv_strides,
+            cu_seqlens_k,
+            max_seqlen_k,
+            BLOCK_N=config_dkdvdq["BLOCK_N"],
+            BLOCK_D_MODEL=head_sz,
+            BLOCK_D_MODEL_POW2=BLOCK_D_MODEL_POW2,
+            IS_VARLEN=IS_VARLEN,
+            USE_INT64_STRIDES=USE_INT64_STRIDES,
+        )
         grid_dkdvdq = (batch * num_q_heads * num_k_pids,)
 
         _bwd_kernel_dkdvdq_causal[grid_dkdvdq](

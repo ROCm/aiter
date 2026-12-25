@@ -1552,11 +1552,12 @@ def test_mha_varlen_fp8_large_head(CAUSAL: bool, FP8_FMT: str, dtype=torch.bfloa
 
 @pytest.mark.parametrize("varlen", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("FUSED", [True], indirect=True)
 def test_mha_fused_causal_backward_zero_init_dk_dv(
     varlen: bool, dtype: torch.dtype, FUSED: bool
 ):
     """Causal fused backward uses atomic_add into dk/dv; verify dirty allocator memory cannot poison gradients."""
+    if not FUSED:
+        pytest.skip("Only applies to fused causal backward kernel")
     torch.manual_seed(0)
     Hq, Hk, D = 4, 2, 128
     atol = 5e-3 if dtype == torch.float16 else 4e-2
