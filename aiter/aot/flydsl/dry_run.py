@@ -240,8 +240,9 @@ def dry_run(
     num_xcds: int | None = None,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
-    and, when given, ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``;
-    the count is a device property, not derivable from the arch).
+    and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
+    a device property, not derivable from the arch, so it defaults to the known
+    part with that arch and CU count).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
@@ -255,6 +256,8 @@ def dry_run(
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.jit.utils.build_targets import target_num_xcds
+    from aiter.ops import moe_sorting_opus
     from aiter.utility import graph_alloc
 
     _register_stream_stub()
@@ -358,6 +361,7 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        moe_sorting_opus._kept_workspace_bytes,
     )
     env = {
         "COMPILE_ONLY": "1",
@@ -365,8 +369,7 @@ def dry_run(
         "GPU_ARCHS": arch,
         "CU_NUM": str(cu_num),
     }
-    if num_xcds:
-        env["AITER_NUM_XCDS"] = str(num_xcds)
+    env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
         for function in cached:
@@ -378,6 +381,9 @@ def dry_run(
             # printed HIP error, so this is what makes the dry run fail.
             (CompiledArtifact, "_ensure_engine", _forbid),
             (torch.cuda, "current_stream", lambda *_a, **_k: stream),
+            # TDM GEMM allocates split-K scratch under torch.cuda.stream().
+            # A FakeTensor allocation needs no switch to a real device stream.
+            (torch.cuda, "stream", lambda *_a, **_k: nullcontext()),
             (torch.cuda, "Stream", _Stream),
             (torch.cuda, "Event", _Event),
             (torch.cuda, "current_device", lambda: 0),

@@ -626,7 +626,6 @@ def build_prefill_score(g, k_fp4=False, q_fp8=False, nvfp4=None):
         r32 = lane % 32
         h32 = lane // 32
         q_buf = ptr_buf_tensor(arg_q, fx.Int32)
-        s_buf = ptr_buf_tensor(arg_score, fx.Float32)
         bt_buf = ptr_buf_tensor(arg_bt, fx.Int32)
         cu_buf = ptr_buf_tensor(arg_cu, fx.Int32)
         seq_buf = ptr_buf_tensor(arg_seq, fx.Int32)
@@ -645,6 +644,18 @@ def build_prefill_score(g, k_fp4=False, q_fp8=False, nvfp4=None):
         seq_len = fx.add_offset(fx.get_iter(seq_buf), b).load(T.i32)
         prefix_len = fx.add_offset(fx.get_iter(pre_buf), b).load(T.i32)
         q_base = pid_q * fx.Int32(TILE_Q)
+        # The score store is a buffer access with a 32-bit offset. Its descriptor is
+        # rebased at this CTA's (head, first row) in 64 bits, so only the CTA-local
+        # part (row in the tile, block) is 32-bit and the whole [H, total_q,
+        # max_block] score may pass 4 GiB: a 64K-row step over a 600K context does.
+        # `seq_start` is a load, so the base is made wave-uniform explicitly: a
+        # descriptor in VGPRs would wrap every store in a waterfall loop.
+        row0 = fx.Int32(fx.rocdl.readfirstlane(T.i32, seq_start + q_base))
+        s_base = fx.Int64(fx.ptrtoint(arg_score)) + (
+            fx.Int64(head) * fx.Int64(i32_stride_s_h)
+            + fx.Int64(row0) * fx.Int64(i32_stride_s_n)
+        ) * fx.Int64(4)
+        s_buf = ptr_buf_tensor(fx.inttoptr(arg_score.type, s_base), fx.Float32)
         # Causal window for this tile: no page past the last row's own position
         # can contribute, and this chunk owns a slice of what is left.
         # Summed in int64: for a tile of 256+ rows near the 2**31 length bound the
@@ -1818,11 +1829,9 @@ def build_prefill_score(g, k_fp4=False, q_fp8=False, nvfp4=None):
                 else:
                     col = (ft_base + fx.Int32(i)) * fx.Int32(MFMA_N) + u
                 row = q_base + col
-                addr = (
-                    head * i32_stride_s_h
-                    + (seq_start + row) * i32_stride_s_n
-                    + base * i32_stride_s_k
-                )
+                # Relative to `s_buf`'s base, which already holds head and the
+                # tile's first row.
+                addr = col * i32_stride_s_n + base * i32_stride_s_k
                 # One writer per column, and only for rows this request has.
                 lead = (h32 if const_expr(M32) else g) == fx.Int32(0)
                 is_writer = (
@@ -2495,7 +2504,9 @@ def score_prefill_flydsl(
         )
     if out is None:
         out = alloc_score(total_q, heads, max_block, idx_q.device)
-    _validate_tensor(out, "out", (torch.float32,), 3, dev)
+    # Unbounded as a whole: the kernel rebases its store descriptor per CTA (head and
+    # first row in 64 bits), so only one CTA's span has to fit 32 bits; checked below.
+    _validate_tensor(out, "out", (torch.float32,), 3, dev, bounded=False)
     if out.shape != (heads, total_q, max_block):
         raise ValueError(
             f"out: expected [{heads}, {total_q}, {max_block}], got {tuple(out.shape)}"
@@ -2509,6 +2520,12 @@ def score_prefill_flydsl(
         raise ValueError(
             f"out: expected a page-contiguous non-overlapping layout, got "
             f"stride {st} for [{heads}, {total_q}, {max_block}]"
+        )
+    # What one CTA addresses from its rebased descriptor: a tile of rows by every block.
+    cta_span = (min(geom["tile_q"], total_q) - 1) * st[1] + (max_block - 1) * st[2] + 1
+    if cta_span * out.element_size() > 0xFFFFFFFF:
+        raise ValueError(
+            f"out: one query tile spans {cta_span} elements, past 32-bit addressing"
         )
     nreq = cu_seqlens_q.shape[0] - 1
     if nreq < 1 or seq_lens.shape[0] < nreq or prefix_lens.shape[0] < nreq:
