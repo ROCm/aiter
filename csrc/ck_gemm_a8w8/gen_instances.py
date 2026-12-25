@@ -17,7 +17,7 @@ AITER_CORE_DIR = (
     else os.path.abspath(f"{this_dir}/../../aiter/jit/utils")
 )
 sys.path.insert(0, AITER_CORE_DIR)
-from chip_info import build_tune_dict, write_lookup_header
+from chip_info import _detect_native, build_tune_dict, write_lookup_header
 from gemm_a8w8_common import (
     default_kernels_dict,
     kernelInstance,
@@ -25,12 +25,33 @@ from gemm_a8w8_common import (
 )
 
 
+def should_build_fp8(gfx: str | None = None) -> bool:
+    """Return False when every resolved build target is gfx908 (no hardware FP8)."""
+    raw_targets = gfx if gfx is not None else os.environ.get("GPU_ARCHS", "native")
+    targets = [
+        t.strip().split(":")[0].lower() for t in raw_targets.split(";") if t.strip()
+    ]
+    if not targets:
+        return True
+    resolved = []
+    for target in targets:
+        if target == "native":
+            try:
+                resolved.append(_detect_native()[0].split(":")[0].lower())
+            except RuntimeError:
+                return True
+        else:
+            resolved.append(target)
+    return not all(t == "gfx908" for t in resolved)
+
+
 class gemm_a8w8_fwd_codegen:
-    def __init__(self, working_path, istune=False):
+    def __init__(self, working_path, istune=False, build_fp8=None):
         self.working_path = working_path
         self.impl_path = os.path.join(working_path, "impl")
         self.instances_path = os.path.join(working_path, "instances")
         self.istune = istune
+        self.build_fp8 = should_build_fp8() if build_fp8 is None else build_fp8
 
     def gen_instance(self, k: kernelInstance):
         INSTANCE_IMPL = f"""// SPDX-License-Identifier: MIT
@@ -203,18 +224,20 @@ template torch::Tensor
                 ).write_text(INSTANCE_abI8)
 
             # F8 instances
-            for EDtype in ["B16"]:
-                INSTANCE_abF8 = INSTANCE_template.format(
-                    name=k.name, dtypes=f"F8, F32, {EDtype}"
-                )
-                Path(
-                    os.path.join(
-                        self.instances_path, f"{k.name}_abF8_dF32_e{EDtype}.cpp"
+            if self.build_fp8:
+                for EDtype in ["B16"]:
+                    INSTANCE_abF8 = INSTANCE_template.format(
+                        name=k.name, dtypes=f"F8, F32, {EDtype}"
                     )
-                ).write_text(INSTANCE_abF8)
+                    Path(
+                        os.path.join(
+                            self.instances_path, f"{k.name}_abF8_dF32_e{EDtype}.cpp"
+                        )
+                    ).write_text(INSTANCE_abF8)
         else:
+            ab_dtypes = ["I8", "F8"] if self.build_fp8 else ["I8"]
             for EDtype in ["B16", "F16"]:
-                for ABDtype in ["I8", "F8"]:
+                for ABDtype in ab_dtypes:
                     for DDtype in ["F32", EDtype]:
                         intsance = INSTANCE_template.format(
                             name=k.name, dtypes=f"{ABDtype}, {DDtype}, {EDtype}"
@@ -255,7 +278,7 @@ template torch::Tensor
         )
 
     def gen_manifest_head(self, kernels_dict):
-        MAINFEST_head = """#pragma once
+        MAINFEST_head = f"""#pragma once
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 
@@ -264,6 +287,8 @@ template torch::Tensor
 #include <cstdlib>
 
 #include <torch/extension.h>
+
+#define AITER_CK_A8W8_HAS_FP8 {int(self.build_fp8)}
 """
         MAINFEST_template = """
 template <typename ABDataType, typename DDataType, typename EDataType>
