@@ -41,7 +41,14 @@ def build_shared_task(
     use the supplied runtime rows. Returns (task, block, name, layout,
     tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
     """
-    m, n, k, tm, tn, tk, nb, experts = spec
+    if len(spec) not in (8, 9):
+        raise ValueError(
+            "shared task needs (M,N,K,tile_m,tile_n,tile_k,nb,experts[,gate_block])"
+        )
+    m, n, k, tm, tn, tk, nb, experts = spec[:8]
+    gate_block = spec[8] if len(spec) == 9 else 1
+    if gate_block not in (1, 32) or (gate_block == 32 and not gate_up):
+        raise ValueError("Invalid gate/up interleave")
     if tm == tn:
         m_warp = n_warp = 2
     if activation not in ("silu", "swiglu"):
@@ -83,6 +90,7 @@ def build_shared_task(
         gate_up=gate_up,
         activation=activation,
         inline_task=True,
+        gate_block=gate_block,
         lds_base=lds_base,
     )
     lds_bytes = layout["arena"] + (256 if gate_up else 0)
@@ -146,7 +154,8 @@ def build_shared_task(
             0.0,
         )
 
-    return task, block, f"shared_e{experts}_{name}", layout, experts * nt
+    suffix = "_gu32" if gate_block == 32 else ""
+    return task, block, f"shared_e{experts}_{name}{suffix}", layout, experts * nt
 
 
 @functools.cache

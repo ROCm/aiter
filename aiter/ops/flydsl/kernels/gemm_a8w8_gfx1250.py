@@ -61,6 +61,7 @@ def build_gemm_a8w8_task(
     k_tail: Constexpr[bool] = False,
     fuse_quant_out: Constexpr[bool] = False,
     inline_task=False,
+    gate_block=1,
     lds_base=None,
     gate_up: Constexpr[bool] = False,
     activation: Constexpr[str] = "silu",
@@ -1327,11 +1328,21 @@ def build_gemm_a8w8_task(
                         )
 
                         gates = [
-                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
+                            fx.Float32(
+                                fx.ptr_load(
+                                    lds_bf + lrow + (2 * e if gate_block == 1 else e)
+                                )
+                            )
                             for e in range_constexpr(32)
                         ]
                         ups = [
-                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
+                            fx.Float32(
+                                fx.ptr_load(
+                                    lds_bf
+                                    + lrow
+                                    + (2 * e + 1 if gate_block == 1 else e + 32)
+                                )
+                            )
                             for e in range_constexpr(32)
                         ]
                         if const_expr(activation == "situv2"):
