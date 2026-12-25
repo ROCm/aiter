@@ -277,7 +277,9 @@ def test_paged_attn_tensor_desc(dtype, KV_BLK_SZ, SEQ_LEN, monkeypatch):
     )
     compute_type = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}[dtype]
     # The TDM kernel would bypass the Triton ones, so turn dispatch off.
-    monkeypatch.setattr(pa_decode_mod, "_get_dispatch_config", lambda _dtype: None)
+    monkeypatch.setattr(
+        pa_decode_mod, "_get_dispatch_config", lambda _dtype, _is_gqa: None
+    )
     get_launch = pa_decode_mod._get_launch_config
     used = []
 
@@ -393,9 +395,9 @@ def test_paged_attn_multi_partition_dispatch(B, H_Q, H_KV, SEQ_LEN, dtype, monke
 
     num_partitions = -(-SEQ_LEN // pa_decode_mod._SEQ_PARTITION_SIZE)
     rule = pa_decode_mod._get_dispatch_config(
-        {torch.bfloat16: "bf16", torch.float16: "fp16"}[dtype]
+        {torch.bfloat16: "bf16", torch.float16: "fp16"}[dtype], H_Q != H_KV
     )
-    if rule is not None:
+    if rule is not None and "v1_max_partitions" in rule:
         expect_v1 = num_partitions <= rule["v1_max_partitions"]
         busy_min = rule.get("v1_min_programs")
         if busy_min is not None and B * H_KV >= busy_min:
@@ -577,9 +579,10 @@ def _config(arch, **kwargs):
 
 
 _SPLIT_RULES = [
-    pytest.param(rule, id=f"{arch}-{dtype}")
+    pytest.param(rule, id=f"{arch}-{table}-{dtype}")
     for arch in _ARCHS
-    for dtype, rule in _config(arch).get("dispatch", {}).items()
+    for table in ("dispatch", "mha_dispatch", "gqa_dispatch")
+    for dtype, rule in _config(arch).get(table, {}).items()
     if "split_target_programs" in rule
 ]
 
@@ -591,7 +594,10 @@ _SPLIT_RULES = [
 def test_pa_decode_config_is_valid(arch, cu_num):
     config = _config(arch, cu_num=cu_num)
     assert config, f"no PA-DECODE config for {arch}"
-    for rule in config.get("dispatch", {}).values():
+    for rule in itertools.chain.from_iterable(
+        config.get(table, {}).values()
+        for table in ("dispatch", "mha_dispatch", "gqa_dispatch")
+    ):
         assert rule.get("tdm_num_warps") in (None, *_TDM_NUM_WARPS)
         if "split_target_programs" in rule:
             assert {"split_max_partitions", "split_sizes"} <= set(rule)
@@ -671,12 +677,39 @@ def test_split_size_follows_rule(rule):
         assert at_limit == expected, f"programs={n} seq={short_seq} page={page}"
 
 
+@pytest.mark.parametrize("is_gqa", [False, True])
+def test_dispatch_family_fallback(monkeypatch, is_gqa):
+    shared = {"bf16": object(), "fp16": object()}
+    override = {"bf16": object()}
+    table = "gqa_dispatch" if is_gqa else "mha_dispatch"
+    config = {"dispatch": shared, table: override}
+    monkeypatch.setattr(
+        "aiter.ops.triton._triton_kernels.attention.pa_decode._load_config",
+        lambda: config,
+    )
+    lookup = pa_decode_mod._get_dispatch_config
+    assert lookup("bf16", is_gqa) == override["bf16"]
+    assert lookup("fp16", is_gqa) == shared["fp16"]
+    assert lookup("bf16", not is_gqa) == shared["bf16"]
+    del config["dispatch"]
+    assert lookup("bf16", not is_gqa) is None
+
+
 @pytest.mark.parametrize("group_size", [4, 1], ids=["gqa", "mha"])
 @pytest.mark.parametrize("rule", _SPLIT_RULES)
 def test_dispatch_passes_partition_size(rule, group_size, monkeypatch):
-    seq, page, kv_heads = 4 * pa_decode_mod._SEQ_PARTITION_SIZE, _PAGES[-1], 1
+    seq = 4 * pa_decode_mod._SEQ_PARTITION_SIZE
+    q_heads, kv_heads, dim, page = group_size, 1, 1, _PAGES[-1]
+    shapes = rule.get("split_shapes")
+    if shapes:
+        h, g, dim, page = shapes[0]
+        if (h == g) == (group_size == 1):
+            q_heads, kv_heads = h, g
+            seq = pa_decode_mod._SEQ_PARTITION_SIZE + 1
     called = []
-    monkeypatch.setattr(pa_decode_mod, "_get_dispatch_config", lambda dtype: rule)
+    monkeypatch.setattr(
+        pa_decode_mod, "_get_dispatch_config", lambda dtype, is_gqa: rule
+    )
     for name in ("v1", "v2"):
         monkeypatch.setattr(
             pa_decode_mod,
@@ -685,9 +718,9 @@ def test_dispatch_passes_partition_size(rule, group_size, monkeypatch):
         )
     paged_attention_decode(
         output=None,
-        query=torch.empty(1, group_size * kv_heads, 1, dtype=torch.float16),
-        key_cache=torch.empty(1, kv_heads, page, 1, dtype=torch.float16),
-        value_cache=torch.empty(1, kv_heads, page, 1, dtype=torch.float16),
+        query=torch.empty(1, q_heads, dim, dtype=torch.float16),
+        key_cache=torch.empty(1, kv_heads, page, dim, dtype=torch.float16),
+        value_cache=torch.empty(1, kv_heads, page, dim, dtype=torch.float16),
         seq_lens=None,
         block_tables=None,
         attn_scale=1.0,
@@ -696,9 +729,9 @@ def test_dispatch_passes_partition_size(rule, group_size, monkeypatch):
         k_scale=torch.ones(1),
         v_scale=torch.ones(1),
     )
-    # Only the GQA kernels use the selected size.
     expected = pa_decode_mod._SEQ_PARTITION_SIZE
-    if group_size > 1:
+    matches = [q_heads, kv_heads, dim, page] in shapes if shapes else group_size > 1
+    if matches:
         expected = pa_decode_mod._select_seq_partition_size(kv_heads, seq, page, rule)
     ((_, args, kwargs),) = called
     assert kwargs["seq_partition_size"] == expected
@@ -707,11 +740,13 @@ def test_dispatch_passes_partition_size(rule, group_size, monkeypatch):
 
 @pytest.mark.parametrize("B", [1, 4])
 @pytest.mark.parametrize("KV_BLK_SZ", [_PAGES[0], _PAGES[-1]])
-@pytest.mark.parametrize("SEQ_LEN", [512, 4096])
+@pytest.mark.parametrize(
+    "H_Q,H_KV,SEQ_LEN", [(32, 8, 512), (32, 8, 4096), (8, 8, 1025)]
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_paged_attn_gqa_split_output(B, KV_BLK_SZ, SEQ_LEN, dtype):
-    """Check GQA decode output when the sequences have different lengths."""
-    H_Q, H_KV, head_size = 32, 8, 128
+def test_paged_attn_split_output(B, KV_BLK_SZ, H_Q, H_KV, SEQ_LEN, dtype):
+    """Check MHA and GQA decode with different lengths in the same batch."""
+    head_size = 128
     compute_type = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}[dtype]
     num_blocks = B * triton.cdiv(SEQ_LEN, KV_BLK_SZ)
     (
@@ -873,7 +908,9 @@ def _tdm_dispatch_calls(
     compute_type=None,
 ):
     calls = []
-    monkeypatch.setattr(pa_decode_mod, "_get_dispatch_config", lambda dtype: rule)
+    monkeypatch.setattr(
+        pa_decode_mod, "_get_dispatch_config", lambda dtype, is_gqa: rule
+    )
     monkeypatch.setattr(pa_decode_mod, "_pa_decode_gqa_tdm_kernel", object())
     monkeypatch.setattr(
         pa_decode_mod,
@@ -1074,7 +1111,9 @@ def test_paged_attn_page128_busy_v1_output(
     rule = {k: v for k, v in _page128_rule(dtype).items() if not k.startswith("split_")}
     rule["v1_min_programs"] = min_programs
     assert rule["v1_busy_max_partitions"] == 8
-    monkeypatch.setattr(pa_decode_mod, "_get_dispatch_config", lambda _: rule)
+    monkeypatch.setattr(
+        pa_decode_mod, "_get_dispatch_config", lambda _dtype, _is_gqa: rule
+    )
     called, launches = [], []
     for name in ("paged_attn_decode_v1", "paged_attn_decode_v2"):
         fn = getattr(pa_decode_mod, name)
