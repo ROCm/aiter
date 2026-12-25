@@ -31,9 +31,10 @@ __device__ inline void store_v(S& s_kv, const V& v_kv, const U& u_sk, int lane_i
 template <class D>
 __device__ __forceinline__ auto load16(const D* ptr)
 {
-    vector_t<D, 16> out;
-    __builtin_memcpy(&out, __builtin_assume_aligned(ptr, 4), 16);
-    return out;
+    // Load as four dwords: clang 24 lowers byte-vector memcpy/set_slice into per-byte perms.
+    vector_t<uint32_t, 4> w;
+    __builtin_memcpy(&w, __builtin_assume_aligned(ptr, 4), 16);
+    return __builtin_bit_cast(vector_t<D, 16>, w);
 }
 
 template <class T, class L>
@@ -41,14 +42,13 @@ __device__ __forceinline__ auto load_values(const typename T::D_ATTN* ptr, const
 {
     constexpr int n    = layout_load_traits<L, 16>::r_elem.value;
     const auto offsets = layout_to_offsets<16>(layout);
-    vector_t<typename T::D_ATTN, n * 16> out;
+    vector_t<uint32_t, n * 4> out;
     static_for<n>([&](auto i) {
-        set_slice(out,
-                  load16(ptr + offsets[i.value]),
-                  number<i.value * 16>{},
-                  number<(i.value + 1) * 16>{});
+        vector_t<uint32_t, 4> w;
+        __builtin_memcpy(&w, __builtin_assume_aligned(ptr + offsets[i.value], 4), 16);
+        set_slice(out, w, number<i.value * 4>{}, number<(i.value + 1) * 4>{});
     });
-    return out;
+    return __builtin_bit_cast(vector_t<typename T::D_ATTN, n * 16>, out);
 }
 
 template <class T, class V, class S>
@@ -86,6 +86,9 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
     const auto* cs      = static_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     const auto* sn      = static_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
     unsigned scale_word = 0;
+    // Build q through a dword view: clang 24 lowers 16-byte set_slice into a
+    // byte vector as per-byte v_perm/v_bitop3 sequences.
+    vector_t<uint32_t, sizeof(V) / 4> qw;
     static_for<Cooperative ? 1 : 4>([&](auto ek) {
         const int chunk = Cooperative ? warp : ek.value;
         unsigned codes[2];
@@ -123,10 +126,10 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
                 *reinterpret_cast<vector_t<opus::fp8_t, 16>*>(
                     smem + ((warp * 2 + piece.value) * 64 + lane) * 16) = quant;
             else
-                set_slice(q,
-                          __builtin_bit_cast(vector_t<::fp8_t, 16>, quant),
-                          number<ek.value * 32 + piece.value * 16>{},
-                          number<ek.value * 32 + (piece.value + 1) * 16>{});
+                set_slice(qw,
+                          __builtin_bit_cast(vector_t<uint32_t, 4>, quant),
+                          number<(ek.value * 32 + piece.value * 16) / 4>{},
+                          number<(ek.value * 32 + (piece.value + 1) * 16) / 4>{});
             codes[piece.value] = e + 127;
         });
         const unsigned pair = codes[0] | (codes[1] << 8);
@@ -144,18 +147,19 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
         __builtin_amdgcn_s_barrier();
         static_for<4>([&](auto ek) {
             static_for<2>([&](auto piece) {
-                const auto value = *reinterpret_cast<const vector_t<::fp8_t, 16>*>(
+                const auto value = *reinterpret_cast<const vector_t<uint32_t, 4>*>(
                     smem + ((ek.value * 2 + piece.value) * 64 + lane) * 16);
-                set_slice(q,
+                set_slice(qw,
                           value,
-                          number<ek.value * 32 + piece.value * 16>{},
-                          number<ek.value * 32 + (piece.value + 1) * 16>{});
+                          number<(ek.value * 32 + piece.value * 16) / 4>{},
+                          number<(ek.value * 32 + (piece.value + 1) * 16) / 4>{});
             });
         });
         scale_word = reinterpret_cast<const unsigned*>(smem + 8192)[lane];
         s_waitcnt_lgkmcnt(0_I);
         __builtin_amdgcn_s_barrier();
     }
+    q = __builtin_bit_cast(V, qw);
     return static_cast<int>(scale_word);
 }
 
