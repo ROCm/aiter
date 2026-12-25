@@ -35,6 +35,7 @@ from aiter.ops.mha_v4 import (
     _RawRecipeKind,
     _resolve_raw_recipe,
     mha_v4,
+    mha_v4_fp8_q_fold,
     mha_v4_kv_splits,
     mha_v4_kv_tile,
     mha_v4_operands,
@@ -43,6 +44,7 @@ from aiter.ops.mha_v4 import (
     scale_modes_for_formats,
 )
 from aiter.ops.mha_v4_quant import (
+    MHA_V4_FP8_QK_CODE_SLOPE,
     MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
     MHA_V4_KV_TILE_ROWS,
     MHA_V4_LOG2E,
@@ -759,6 +761,34 @@ def test_mha_v4_rotate_kernels_bound_the_k_mean_read(kernel, seq, heads):
 
 
 @skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 FP8 recipe validation",
+)
+def test_mha_v4_fp8_q_scale_fold_is_a_power_of_two():
+    # The FP8 kernels requantize Q by the mantissa of the folded QK factor; a fold leaves none.
+    torch.manual_seed(37)
+    q = torch.randn((1, 512, 5, 128), device="cuda", dtype=torch.bfloat16) * 3
+    k = torch.randn_like(q)
+    _, k_descale = quantize_fp8_rotated(k)
+    _, plain = quantize_fp8_rotated(q)
+    for softmax_scale in (128**-0.5, 0.1):
+        multiplier = mha_v4_q_multiplier(softmax_scale)
+        _, q_descale = quantize_fp8_rotated(q, fold_with=(k_descale, multiplier))
+        factor = (
+            q_descale * k_descale * (multiplier * MHA_V4_FP8_QK_CODE_SLOPE)
+        ).item()
+        assert abs(math.log2(factor) - round(math.log2(factor))) < 1e-6
+        assert plain.item() <= q_descale.item() < 2 * plain.item()
+    # A zero or subnormal factor has no power of two to reach: the scale stays.
+    for fold in (0.0, 1e-38):
+        descale = torch.full_like(k_descale, fold)
+        _, q_descale = quantize_fp8_rotated(q, fold_with=(descale, multiplier))
+        assert q_descale.item() == plain.item()
+    with expect_raises(ValueError, match="one-element FP32"):
+        quantize_fp8_rotated(q, fold_with=(k_descale.new_empty(0), multiplier))
+
+
+@skipif(
     get_gfx() not in ("gfx942", "gfx950"),
     reason="gfx942/gfx950 FP8 recipe validation",
 )
@@ -769,9 +799,12 @@ def test_mha_v4_fp8_raw_recipe_matches_rotated_packed():
     v = torch.randn_like(q)
     fp8_format = native_fp8_format()
 
-    # mha_v4 smooths K before quantizing; packed callers pass the same mean themselves.
-    q_quantized, q_descale = quantize_fp8_rotated(q)
+    # mha_v4 smooths K before quantizing; packed callers pass the same mean themselves. On gfx950
+    # Q's scale folds K's (see mha_v4_fp8_q_fold), so K goes first.
     k_quantized, k_descale = quantize_fp8_rotated(k, _k_mean(k, _RawRecipeKind.FP8))
+    q_quantized, q_descale = quantize_fp8_rotated(
+        q, fold_with=mha_v4_fp8_q_fold(k_descale, 128**-0.5)
+    )
     v_quantized, v_descale = quantize_fp8(v)
     expected = mha_v4_packed(
         q_quantized,

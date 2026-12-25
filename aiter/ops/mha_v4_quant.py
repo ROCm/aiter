@@ -26,6 +26,8 @@ from aiter.ops.triton.quant.sage_attention_quant_wrappers import (
 )
 
 MHA_V4_LOG2E = 1.4426950408889634
+# Slope of the FP8 kernels' BF16-code exponential, which they fold into QK with both descales.
+MHA_V4_FP8_QK_CODE_SLOPE = 0.0019531548023223877  # f32 0x3B000080, about 128 / 65535
 # Elements per partial amax of the per-tensor kernels, and V tokens per partial of the FP8 V ones;
 # both must track the HIP kernels.
 MHA_V4_PER_TENSOR_BLOCK_SIZE = 8192
@@ -217,6 +219,8 @@ def _quantize_per_tensor_hip(
     input: Tensor,
     has_amax: bool,
     dtype_max: float,
+    fold: Tensor,
+    fold_slope: float,
 ) -> None:
     """Quantize `input` into INT8 or FP8 `out` with one scale; `partial_amax` is the workspace."""
 
@@ -237,8 +241,10 @@ def _quantize_per_tensor(
     dtype_max: float,
     clip: float,
     partial: Optional[Tensor] = None,  # noqa: UP045
+    fold_with: Optional[tuple[Tensor, float]] = None,  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
-    """Quantize to a single scale. `partial` supplies precomputed per-block amaxes."""
+    """Quantize to a single scale. `partial` supplies precomputed per-block amaxes; `fold_with`
+    is (k_descale, softmax_scale * log2(e)), see quantize_fp8_rotated."""
     if not input.is_contiguous():
         raise ValueError("MHA v4 per-tensor quantization requires contiguous input")
     _validate_quant_input(input, "MHA v4 per-tensor quantization")
@@ -248,6 +254,18 @@ def _quantize_per_tensor(
     if partial is None:
         blocks = -(-input.numel() // MHA_V4_PER_TENSOR_BLOCK_SIZE)
         partial = input.new_empty((blocks,), dtype=torch.float32)
+    if fold_with is None:
+        fold, multiplier = scale.new_empty((0,)), 0.0
+    else:
+        fold, multiplier = fold_with
+        if (
+            fold.numel() != 1
+            or fold.dtype != torch.float32
+            or fold.device != input.device
+        ):
+            raise ValueError(
+                "fold_with needs a one-element FP32 K descale on the input's device"
+            )
     _quantize_per_tensor_hip(
         output,
         scale,
@@ -255,6 +273,8 @@ def _quantize_per_tensor(
         input,
         has_amax,
         dtype_max / clip,
+        fold,
+        multiplier * MHA_V4_FP8_QK_CODE_SLOPE,
     )
     return output, scale
 
@@ -347,12 +367,16 @@ def _k_smooth_mean_fake(k: Tensor, sample_rows: int, min_common: float) -> Tenso
 
 
 def quantize_fp8_rotated(
-    input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
+    input: Tensor,
+    mean: Optional[Tensor] = None,  # noqa: UP045
+    fold_with: Optional[tuple[Tensor, float]] = None,  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
     """Rotate hd128 rows, optionally removing `mean` first, then per-tensor FP8 quantize.
 
     The rotation kernel emits the amax as it goes, so this costs two passes over the tensor
-    rather than three.
+    rather than three. For Q, `fold_with` = (k_descale, softmax_scale * log2(e)) of the K it
+    meets raises the scale until the kernels' folded QK factor is a power of two, which makes
+    their in-register requantization of Q exact.
     """
     if input.shape[-1] != 128 or not input.is_contiguous():
         raise ValueError("rotated FP8 quantization requires contiguous hd128 input")
@@ -361,7 +385,7 @@ def quantize_fp8_rotated(
     partial = input.new_empty((blocks,), dtype=torch.float32)
     rotate_activation_hd128(rotated, input, mean, partial)
     return _quantize_per_tensor(
-        rotated, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial
+        rotated, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial, fold_with
     )
 
 
