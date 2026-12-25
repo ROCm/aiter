@@ -683,12 +683,14 @@ def _flydsl_stage2_args(run):
             "stage2_fp8": facts.stage2_fp8,
             "mxfp4_intermediate": facts.mxfp4_intermediate,
         }
+    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
     if c["expert_mask"] is not None:
         args["expert_mask"] = c["expert_mask"]
-        args["topk_ids"] = run.values["sorted"].topk_ids
-    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
-    if stage2_keywords.get("skip_dropped_routes"):
-        # The reduction reads topk_ids to leave out dropped routes.
+    if (
+        c["expert_mask"] is not None
+        or stage2_keywords.get("skip_dropped_routes")
+        or run.q_dtype_a == c["w1"].dtype == dtypes.fp4x2
+    ):
         args["topk_ids"] = run.values["sorted"].topk_ids
     args["use_valid_token_count"] = c["num_local_tokens"] is not None
     uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (

@@ -788,10 +788,21 @@ def _flydsl_v2_stage2_wrapper(
             target = _stage2_scratch(
                 "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
             )
-        if expert_mask is not None or clear_unwritten_routes:
-            # Sorting omits remote or invalid routes and can coalesce
-            # repeated experts. GEMM2 only writes the remaining slots.
+        if expert_mask is not None:
+            # EP sorting also omits remote experts.
             target.zero_()
+        elif clear_unwritten_routes:
+            from aiter.ops.flydsl.moe_kernels import _clear_incomplete_rows
+
+            _clear_incomplete_rows(
+                target,
+                topk_ids,
+                num_valid_ids,
+                token_num,
+                topk,
+                num_experts,
+                use_valid_token_count,
+            )
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
         inter_sorted_shuffled_scale=_mxfp4_scale_u8(a2_scale),

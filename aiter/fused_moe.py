@@ -6743,38 +6743,33 @@ def fused_moe_2stages(
         extra_stage1_args["situ_linear_beta"] = (
             25.0 if linear_beta is None else float(linear_beta)
         )
-    # EP: forward expert_mask + topk_ids to the flydsl stage2 wrapper so it can
-    # switch to reduce mode and fuse the validity gather in compile_moe_reduction.
-    if (
-        stage2_func
-        in (
-            _flydsl_stage2_wrapper,
-            _flydsl_v2_stage2_wrapper,
-            _mxfp4_a4w4_stage2_fw,
-        )
-        and expert_mask is not None
-    ):
-        extra_stage2_args["expert_mask"] = expert_mask
-        extra_stage2_args["topk_ids"] = topk_ids
     stage2_keywords = getattr(metadata.stage2, "keywords", None) or {}
-    if stage2_keywords.get("skip_dropped_routes"):
-        # The reduction reads topk_ids to leave out dropped routes.
-        extra_stage2_args["topk_ids"] = topk_ids
+    a4w4 = q_dtype_a == w1.dtype == dtypes.fp4x2
+    if stage2_func in (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_wrapper,
+        _mxfp4_a4w4_stage2_fw,
+    ):
+        # EP can omit remote routes. A4W4 also checks for incomplete rows
+        # before GEMM2 writes the per-route reduction scratch.
+        if expert_mask is not None:
+            extra_stage2_args["expert_mask"] = expert_mask
+        if (
+            expert_mask is not None
+            or a4w4
+            or stage2_keywords.get("skip_dropped_routes")
+        ):
+            extra_stage2_args["topk_ids"] = topk_ids
+        extra_stage2_args["use_valid_token_count"] = num_local_tokens is not None
     uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (
         stage2_func is _mxfp4_a4w4_stage2_fw
         and str(stage2_keywords.get("kernelName2", "")).startswith(
             "flydsl_moe2_layout_"
         )
     )
-    if uses_flydsl_v2_stage2 and q_dtype_a == w1.dtype == dtypes.fp4x2:
+    if uses_flydsl_v2_stage2 and a4w4:
         # A4W4 can use either FP4 or FP8 intermediate rows.
         extra_stage2_args["clear_unwritten_routes"] = True
-    if stage2_func in (
-        _flydsl_stage2_wrapper,
-        _flydsl_v2_stage2_wrapper,
-        _mxfp4_a4w4_stage2_fw,
-    ):
-        extra_stage2_args["use_valid_token_count"] = num_local_tokens is not None
     if (
         uses_flydsl_v2_stage2
         and not doweight_stage1

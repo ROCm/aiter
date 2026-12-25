@@ -40,6 +40,64 @@ BLOCK = 256
 FP8_VEC = 8  # fp8 values per 64b buffer load (also the store granularity)
 
 
+@aot_factory("moe_clear_incomplete_rows")
+@functools.cache
+def compile_clear_incomplete_rows(topk: int, row_words: int, local: bool, device):
+    """Clear only tokens for which sorting could leave a GEMM2 slot unwritten."""
+
+    @flyc.kernel(
+        name=f"moe_clear_incomplete_rows_k{topk}_w{row_words}_l{int(local)}",
+        known_block_size=[64, 1, 1],
+    )
+    def clear(
+        target: fx.Pointer,
+        ids: fx.Pointer,
+        counts: fx.Pointer,
+        experts: fx.Int32,
+        tokens: fx.Int32,
+    ):
+        # Four tokens per wave. The regular case (distinct, in-range
+        # experts) never touches the scratch buffer.
+        tid = fx.Int32(gpu.thread_id("x"))
+        token = fx.Int32(gpu.block_id("x")) * 4 + tid // 16
+        if token < tokens:
+            pt = fx.PointerType.get(
+                T.i32, address_space=fx.AddressSpace.Global, alignment=4
+            )
+            inputs = fx.inttoptr(pt, fx.Int64(ptrtoint(ids)))
+            row = [fx.Int32(inputs[token * topk + i]) for i in range_constexpr(topk)]
+            bad = (row[0] < 0) | (row[0] >= experts)
+            for i in range_constexpr(1, topk):
+                bad = bad | (row[i] < 0) | (row[i] >= experts)
+                for j in range_constexpr(i):
+                    bad = bad | (row[i] == row[j])
+            if const_expr(local):
+                valid = fx.inttoptr(pt, fx.Int64(ptrtoint(counts)))
+                bad = bad | (token >= fx.Int32(valid[1]))
+            if bad:
+                # The sort can coalesce duplicate experts. Clear all slots
+                # of the token before GEMM2 writes the surviving ones.
+                offset = fx.Int64(token) * fx.Int64(row_words * 4)
+                out = fx.inttoptr(pt, fx.Int64(ptrtoint(target)) + offset)
+                for col in range(tid % 16, fx.Int32(row_words), 16):
+                    out[col] = fx.Int32(0)
+
+    @flyc.jit
+    def launch(
+        target: fx.Pointer,
+        ids: fx.Pointer,
+        counts: fx.Pointer,
+        experts: fx.Int32,
+        tokens: fx.Int32,
+        stream: fx.Stream,
+    ):
+        clear(target, ids, counts, experts, tokens).launch(
+            grid=((fx.Int64(tokens) + 3) // 4, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    return launch
+
+
 @flyc.jit
 def _moe_reduction_body(
     X: fx.Pointer,

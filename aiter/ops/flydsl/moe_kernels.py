@@ -1379,6 +1379,49 @@ _S2_LEGACY_FP8_SCALE_BLK = 8
 _S2_LEGACY_FP8_PITCH_ALIGN = 0
 
 
+def _clear_incomplete_rows(
+    target: torch.Tensor,
+    topk_ids: torch.Tensor | None,
+    num_valid_ids: torch.Tensor,
+    tokens: int,
+    topk: int,
+    experts: int,
+    use_valid_token_count: bool,
+) -> None:
+    """Prepare A4W4 reduction scratch without a full write for ordinary routes."""
+    if not tokens:
+        return
+    # Only inspect the same packed IDs the sort read. A presorted call
+    # can lack the original IDs, and repacking a strided view can change them.
+    if (
+        topk_ids is None
+        or not topk_ids.is_contiguous()
+        or topk_ids.numel() != tokens * topk
+        or topk_ids.dtype != torch.int32
+        or topk_ids.device != target.device
+        or target.device.index != torch.cuda.current_device()
+    ):
+        target.zero_()
+        return
+    from .kernels.moe_reduce import compile_clear_incomplete_rows
+
+    row_words = target.nbytes // (tokens * 4)
+    launch = compile_clear_incomplete_rows.lazy(
+        topk, row_words, use_valid_token_count, target.device
+    )
+    _run_compiled(
+        launch,
+        (
+            ptr_arg(target),
+            ptr_arg(topk_ids),
+            ptr_arg(num_valid_ids),
+            experts,
+            tokens,
+            torch.cuda.current_stream(target.device),
+        ),
+    )
+
+
 def _run_moe_reduction(
     target,
     out,
@@ -2781,9 +2824,20 @@ def _flydsl_moe_stage2_impl(
                 dtype=torch.uint8 if _s2_fp8_inter else out.dtype,
             )
             if a_dtype == b_dtype == "fp4":
-                # An invalid or repeated expert can leave a slot unwritten.
-                # The original IDs alone cannot identify the surviving slot.
-                target.zero_()
+                # EP can omit remote routes. GEMM2 also skips whole N tiles
+                # of padding, but the reduction still reads those columns.
+                if expert_mask is not None or model_dim_pad >= tile_n:
+                    target.zero_()
+                else:
+                    _clear_incomplete_rows(
+                        target,
+                        topk_ids,
+                        num_valid_ids,
+                        token_num,
+                        topk,
+                        E,
+                        use_valid_token_count,
+                    )
 
     if use_mx_gemm:
         args = _build_mx_args(
