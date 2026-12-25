@@ -895,7 +895,7 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
             if config.get("policy") == "sk"
             or (config["block_m"], config["block_n"]) == (128, 96)
         ]
-        self.assertEqual(len(derived), 8)
+        self.assertEqual(len(derived), 14)
         copied = {
             (config["block_m"], config["block_n"])
             for config in configs
@@ -903,7 +903,7 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
         }
         self.assertEqual(copied, {(128, 96)})
         self.assertIn({**wide, "block_n": 80}, configs)
-        self.assertFalse(
+        self.assertTrue(
             any(
                 config.get("use_half_tile_interleaved")
                 and config["split_k"] > 1
@@ -989,18 +989,18 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         bf16 = kernel.GEMM_A16W16_DTYPE_BF16
 
         with mock.patch.object(kernel, "get_rocm_arch", return_value="gfx950"):
-            atomic = kernel.make_gemm_a16w16_gfx950_param(
+            fp32 = kernel.make_gemm_a16w16_gfx950_param(
                 bf16, bf16, split_k=4, **_HTI_256
             )
             workspace = kernel.make_gemm_a16w16_gfx950_param(
                 bf16, bf16, split_k=4, use_split_k_workspace=True, **_HTI_256
             )
-        atomic_name = kernel.make_gemm_a16w16_gfx950_kernel_name(atomic)
+        fp32_name = kernel.make_gemm_a16w16_gfx950_kernel_name(fp32)
         workspace_name = kernel.make_gemm_a16w16_gfx950_kernel_name(workspace)
-        self.assertNotEqual(atomic_name, workspace_name)
-        self.assertNotIn("_skws", atomic_name)
+        self.assertNotEqual(fp32_name, workspace_name)
+        self.assertNotIn("_skws", fp32_name)
         self.assertIn("_skws", workspace_name)
-        self.assertTrue(atomic_name.endswith("_phti"))
+        self.assertTrue(fp32_name.endswith("_phti"))
         self.assertTrue(workspace_name.endswith("_phti"))
 
     def test_aot_specialization_key_separates_reduction_and_device(self):
@@ -1102,16 +1102,16 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
 
         self.assertIs(validate(base), base)
 
-        hti_atomic = SimpleNamespace(
+        hti_split_k = SimpleNamespace(
             **{
                 **vars(base),
                 "use_half_tile_interleaved": True,
                 "split_k": 2,
             }
         )
-        self.assertIsNone(validate(hti_atomic))
+        self.assertIs(validate(hti_split_k), hti_split_k)
         hti_workspace = SimpleNamespace(
-            **{**vars(hti_atomic), "use_split_k_workspace": True}
+            **{**vars(hti_split_k), "use_split_k_workspace": True}
         )
         self.assertIs(validate(hti_workspace), hti_workspace)
 
@@ -1260,7 +1260,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
                     split_k_workspace=True,
                     stream=mock.Mock(device=a.device),
                 )
-        # Names tuned before the marker existed keep the atomic reduction.
+        # Names without the marker use the fp32 split-K reduction.
         legacy = flydsl_hgemm_kernel_name(
             dtype=torch.bfloat16,
             out_dtype=torch.bfloat16,
@@ -1330,7 +1330,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             )
 
         # Stagger and B cache-policy variants have no workspace twin.
-        atomic = {
+        fp32_split_k = {
             without_workspace(config)
             for config in configs
             if config["split_k"] > 1
@@ -1341,12 +1341,11 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             without_workspace(config)
             for config in configs
             if config.get("use_split_k_workspace")
-            and not config["use_half_tile_interleaved"]
         }
-        self.assertTrue(atomic)
-        self.assertLessEqual(atomic, workspace)
+        self.assertTrue(fp32_split_k)
+        self.assertLessEqual(fp32_split_k, workspace)
         # Only the fp32 fragment reduction unrolls over the splits.
-        for config in map(dict, workspace - atomic):
+        for config in map(dict, workspace - fp32_split_k):
             mma_tiles = (config["block_m"] // config["m_waves"] // 16) * (
                 config["block_n"] // config["n_waves"] // 16
             )

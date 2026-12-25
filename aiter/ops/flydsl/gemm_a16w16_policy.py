@@ -43,10 +43,6 @@ __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 _WIDE_GRID_BLOCK_M = (192, 224)
 
 
-def _config_key(config):
-    return tuple(sorted(config.items()))
-
-
 def _whole_load_rounds(param):
     """Whether the A and B tiles have no partial last load round."""
     per_iter = param.block_threads * param.async_load_bytes // param.in_data_bytes
@@ -621,13 +617,6 @@ def _hgemm_policy_configs(
         dict(zip(selections, combo))
         for combo in itertools.product(*selections.values())
     ]
-    # Stagger and B cache-policy copies cover only the original grid with
-    # whole load rounds. Copying the added tiles too overflows the tuning budget.
-    memory_bases = {
-        _config_key(config)
-        for config in configs
-        if config["block_m"] not in _WIDE_GRID_BLOCK_M
-    }
 
     def fits_workspace(split_k):
         return split_k * m * n <= SPLIT_K_WORKSPACE_MAX_ELEMS
@@ -757,10 +746,13 @@ def _hgemm_policy_configs(
             # Stagger is a measured option, never a global default. At small
             # M, a single row tile streams B; preserve the original catalog
             # and let tuning race stagger and B cache policy against the original.
+            # The copies cover only the original grid with whole load rounds.
+            # Copying the added tiles too overflows the tuning budget.
             if (
                 m <= 128
                 and m <= config["block_m"]
-                and _config_key(config) in memory_bases
+                and config["block_m"] not in _WIDE_GRID_BLOCK_M
+                and all(config[key] in values for key, values in selections.items())
                 and _whole_load_rounds(param)
             ):
                 memory_configs.extend(
@@ -770,9 +762,8 @@ def _hgemm_policy_configs(
                     if stride or nt
                 )
 
-        # Atomic and workspace reductions trade launch count for traffic.
-        # Validate workspace independently because an unsafe HTI atomic base
-        # can still have a safe workspace reduction.
+        # The fp32 and workspace reductions trade launch count for traffic.
+        # The workspace twin has its own limits, so validate it on its own.
         workspace_config = {**validation_config, "use_split_k_workspace": True}
         if split_k_workspace_supported(
             m, n, config["split_k"], out_dtype_id, has_bias

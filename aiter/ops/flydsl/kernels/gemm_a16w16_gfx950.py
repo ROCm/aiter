@@ -2033,14 +2033,6 @@ def validate_gemm_a16w16_candidate(m, n, k, kwargs):
     ):
         return None
 
-    # Do not generate HTI atomic split-K candidates.
-    if (
-        result.use_half_tile_interleaved
-        and result.split_k > 1
-        and not result.use_split_k_workspace
-    ):
-        return None
-
     # The small-M HTI load layout does not mask a ragged second N half.
     if result.use_half_tile_interleaved and result.block_m < 128 and n % result.block_n:
         return None
