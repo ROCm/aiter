@@ -2,11 +2,17 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """BF16 small-M GEMMs on gfx942: the same bits as the default gemm_a16w16 route."""
 
+import os
 import sys
+import tempfile
+from types import SimpleNamespace
 from unittest import mock
 
+import pandas as pd
+import pytest
 import torch
 
+import aiter.ops.asm.gemm_a16w16_small_m as small_m_asm
 from aiter import tuned_gemm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.asm.gemm_a16w16_small_m import gemm_a16w16_small_m, select_kernel
@@ -33,6 +39,12 @@ SHAPES = (
     (7168, 1536),
 )
 KINDS = ("randn", "range", "cancel", "neg_zero", "subnormal", "nan_inf", "overflow")
+
+
+def unsupported():
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return "built for gfx942 with 304 CUs"
+    return None
 
 
 def bits(t):
@@ -78,7 +90,7 @@ def default_route(x, w):
         return tuned_gemm.gemm_a16w16(x, w)
 
 
-def test_bits():
+def check_bits():
     fails = cells = 0
     for n, k in SHAPES:
         for m in range(1, 17):
@@ -113,7 +125,7 @@ def test_bits():
     return fails
 
 
-def test_routing():
+def check_routing():
     m, n, k = 4, 4096, 384
     x, w = make(m, n, k, "randn", 7)
     wide = torch.zeros(n, k + 8, dtype=dtypes.bf16, device="cuda")
@@ -156,14 +168,87 @@ def test_routing():
     ok = bool((sentinel[:, n:] == 3.0).all())
     fails += not ok
     print(f"{'ok' if ok else 'FAIL'} padded out: nothing written past N")
+    for probe, other in (("get_gfx_runtime", "gfx950"), ("get_cu_num", 256)):
+        with mock.patch.object(small_m_asm, probe, lambda v=other: v):
+            ok = not small_m_asm.gemm_a16w16_small_m_supports(x, w)
+        fails += not ok
+        print(f"{'ok' if ok else 'FAIL'} not supported on {other}")
     return fails
 
 
+def clear_lookup():
+    tuned_gemm.get_GEMM_A16W16_config_.cache_clear()
+    tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+
+
+def check_tuned_row(m, n, k):
+    x, w = make(m, n, k, "randn", 11)
+    row = {
+        "gfx": "gfx942",
+        "cu_num": 304,
+        "M": m,
+        "N": n,
+        "K": k,
+        "bias": False,
+        "dtype": "torch.bfloat16",
+        "outdtype": "torch.bfloat16",
+        "scaleAB": False,
+        "bpreshuffle": False,
+        "libtype": "torch",
+        "solidx": 0,
+    }
+    cases = {
+        "row without us": (row, 0),
+        "row with us": ({**row, "us": 1.0}, 0),
+        "row of another M": ({**row, "M": 64}, 1),
+    }
+    fails = 0
+    for name, (cells, want) in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned.csv")
+            pd.DataFrame([cells]).to_csv(path, index=False)
+            configs = SimpleNamespace(AITER_CONFIG_GEMM_BF16_FILE=path)
+            torch_gemm = mock.Mock(wraps=tuned_gemm.torch_gemm)
+            with (
+                mock.patch.object(tuned_gemm, "AITER_CONFIGS", configs),
+                mock.patch.dict(tuned_gemm.solMap, {"torch": torch_gemm}),
+                mock.patch.object(
+                    tuned_gemm, "gemm_a16w16_small_m", wraps=gemm_a16w16_small_m
+                ) as spy,
+            ):
+                clear_lookup()
+                try:
+                    tuned_gemm.gemm_a16w16(x, w)
+                finally:
+                    clear_lookup()
+        calls = (spy.call_count, torch_gemm.call_count)
+        ok = calls == (want, 1 - want)
+        fails += not ok
+        print(
+            f"{'ok' if ok else 'FAIL'} M={m} N={n} K={k} {name}: small_m, torch calls={calls}"
+        )
+    return fails
+
+
+def check_tuned_rows():
+    # the second shape is Kimi-K3's KDA projection
+    return check_tuned_row(4, 256, 4096) + check_tuned_row(6, 6288, 7168)
+
+
+@pytest.mark.parametrize("check", [check_bits, check_routing, check_tuned_rows])
+def test_small_m(check):
+    reason = unsupported()
+    if reason:
+        pytest.skip(reason)
+    assert check() == 0
+
+
 def main():
-    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
-        print("SKIP: built for gfx942 with 304 CUs")
+    reason = unsupported()
+    if reason:
+        print(f"SKIP: {reason}")
         return 0
-    fails = test_bits() + test_routing()
+    fails = check_bits() + check_routing() + check_tuned_rows()
     print(f"{'PASSED' if fails == 0 else 'FAILED'} fails={fails}")
     return 1 if fails else 0
 

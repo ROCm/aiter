@@ -7,6 +7,7 @@ import os
 import torch
 
 from aiter.jit.core import AITER_ASM_DIR
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.asm.asm_utils import (
     current_raw_stream,
     device_guard,
@@ -73,6 +74,8 @@ class _TileArgs(ctypes.Structure):
 
 
 def gemm_a16w16_small_m_supports(A, B, out=None) -> bool:
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return False
     if A.dim() != 2 or B.dim() != 2 or A.shape[1] != B.shape[1]:
         return False
     m, k = A.shape

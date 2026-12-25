@@ -504,6 +504,7 @@ def get_GEMM_A16W16_config(
         logger.info(
             f"shape is M:{M}, N:{N}, K:{K} {dtype=} {otype=} {bias=}, {scaleAB=}, {bpreshuffle=}, not found tuned config in {AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE}, will use default config! using {default_config['libtype']} solution:{default_config['solidx']}"
         )
+        default_config["lookup_miss"] = True
         return default_config
 
     return config
@@ -739,7 +740,7 @@ def _gemm_a16w16(
         elif (
             gfx == "gfx942"
             and cu_num == 304
-            and "us" not in config
+            and config.get("lookup_miss", False)
             and not bpreshuffle
             and otype == inp_view.dtype
             and all(t is None for t in (bias, scale_a, scale_b, scale_c))
