@@ -253,6 +253,31 @@ def test_rmsnorm_quant_fuse(m, n):
     assertAllclose(fp8_x.to(torch.float32), fp8_x_ref.to(torch.float32))
 
 
+@pytest.mark.parametrize("m, n", [(1, 4096), (256, 4096)])
+def test_rmsnorm_quant_fuse_torch_compile(m, n):
+    # Inductor passes the Python float eps to the kernel as fp64. The kernel must
+    # keep the norm in fp32: on gfx942 Triton cannot convert fp64 to fp8 e4m3fnuz.
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    eps = 1e-5
+    x = torch.randn((m, n), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(n, dtype=torch.bfloat16, device="cuda")
+    x_scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
+
+    def fn(x, w, x_scale):
+        return triton_rmsnorm_fp8_quantization_fuse(
+            x, w, x_scale, eps, rocm_aiter_fp8_dtype
+        )
+
+    fp8_eager, rms_eager = fn(x, w, x_scale)
+    fp8_compiled, rms_compiled = torch.compile(fn, fullgraph=True)(x, w, x_scale)
+
+    torch.testing.assert_close(rms_compiled, rms_eager, atol=0, rtol=0)
+    torch.testing.assert_close(
+        fp8_compiled.to(torch.float32), fp8_eager.to(torch.float32), atol=0, rtol=0
+    )
+
+
 def _assert_transpose_scale_layout(
     y1_s_transposed, y1_s_orig, M, num_bs_cols, is_x_scale_strided
 ):
