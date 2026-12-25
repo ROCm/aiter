@@ -392,9 +392,7 @@ def test_gemm_a16w16_router_layouts(layout):
         pytest.skip("Gluon not supported on this architecture")
 
     M, N, K = 200, 128, 2880
-    x, w, _, _, y = generate_gemm_a16w16_inputs(
-        M, N, K, torch.bfloat16, layout=layout
-    )
+    x, w, _, _, y = generate_gemm_a16w16_inputs(M, N, K, torch.bfloat16, layout=layout)
     y.fill_(float("nan"))
 
     gemm_a16w16(x, w, y=y, backend="gluon")
