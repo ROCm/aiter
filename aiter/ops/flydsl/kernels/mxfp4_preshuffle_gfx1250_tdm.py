@@ -503,6 +503,10 @@ def build_gemm_a8w4_tdm_task(
             raise ValueError("enable_ep_scatter is gemm2-only (stage1_act must be 0)")
         if stage1_quant_out:
             raise ValueError("enable_ep_scatter is incompatible with stage1_quant_out")
+        # IOD A4W4: the load-owner branches and the BF16 scatter tail can
+        # both end a basic block on a TDM instruction. Use the S1F guard.
+        if b_placed and a_is_fp4 and not ep_quant_bits:
+            tdm_snop = 1
     if reuse_resident_b:
         if not persistent_contiguous_chunks or not packed_expert_map:
             raise ValueError("resident B requires contiguous tasks and packed metadata")
@@ -3286,6 +3290,8 @@ def build_gemm_a8w4_tdm_task(
                         global_byte_offset=_gboff,
                     )
                     tensor_store_gather(desc)
+                    if const_expr(tdm_snop):
+                        rocdl.s_nop(0)
 
                 # Let every wave issue its own groups directly. This avoids
                 # cloning every descriptor behind a wave-selection branch.
