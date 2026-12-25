@@ -57,6 +57,11 @@ _ONE_BLOCK_LDS_BUDGET_BYTES = {
     "gfx950": 78 * 1024,
     "gfx1250": 158 * 1024,
 }
+# gfx942 has 64 KiB per CU, so one block is resident with either layout. Stable
+# rows keep the original one: the larger buffer makes some of them slower.
+_UNSTABLE_ONE_BLOCK_LDS_BUDGET_BYTES = {
+    "gfx942": 60 * 1024,
+}
 # A 512-thread block without the row cache on these arches: two of them
 # resident per CU, each with half the budget above. With the cache, a
 # 512-thread block takes the budget above minus the cache instead.
@@ -246,7 +251,7 @@ def build_radix_topk_one_block_body(
     short_rows requires every effective row length <= 4096.
     wave_size must match the target architecture and is part of the cache key.
     arch selects the first radix level from _LONG_RADIX_BY_ARCH; the arches
-    listed in _ONE_BLOCK_LDS_BUDGET_BYTES also grow the candidate buffer into
+    listed in the LDS budget tables also grow the candidate buffer into
     whatever that budget leaves over. The rest keep the original layout.
     row_cache adds the LDS row cache where _row_cache_enabled, for a caller
     that passes run_one_block_body each next row. sampled_bound False builds
@@ -332,6 +337,10 @@ def build_radix_topk_one_block_body(
         if half_block and not row_cache_enabled
         else _ONE_BLOCK_LDS_BUDGET_BYTES.get(arch, 0)
     )
+    if not stable:
+        lds_budget_bytes = _UNSTABLE_ONE_BLOCK_LDS_BUDGET_BYTES.get(
+            arch, lds_budget_bytes
+        )
     if row_cache_enabled and _row_cache_blocks_per_cu(block_threads) > 1:
         lds_budget_bytes -= row_cache_elements * 4
 
