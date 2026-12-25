@@ -53,6 +53,7 @@ ENV_IGNORED = {
     "AITER_LOG_TUNED_CONFIG",
     "AITER_PREBUILD_MAX_JOBS",
     "AITER_RUNNER_NAME",
+    "AITER_SCCACHE_ROOT",
     "GPU_ARCHS",
     "HOME",
     "HOSTNAME",
@@ -61,6 +62,9 @@ ENV_IGNORED = {
     "OLDPWD",
     "PREBUILD_KERNELS",
     "PWD",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_DIR",
+    "SCCACHE_ERROR_LOG",
     "SHLVL",
     "TERM",
     "USER",
@@ -165,6 +169,8 @@ def main():
         ),
         "gcc": first_line("g++", "--version"),
         "ld": first_line("ld", "--version"),
+        "sccache": first_line(os.environ.get("SCCACHE", ""), "--version")
+        or first_line("sccache", "--version"),
         "env": build_env(),
     }
     Path(args.out).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
