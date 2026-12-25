@@ -204,6 +204,12 @@ def main():
         ok = "ok" if used == want_new else "FAIL"
         print(f"{ok} {'new' if want_new else 'tuned'} kernel for: {name}")
     large._plan.cache_clear()
+    args = make(1536, 4096, 1536, "randn", 6)
+    for row in (CK_ROW, FLYDSL_ROW):
+        used = large.gemm_a8w8_blockscale_large_m(*args, False, row) is not None
+        fails += used
+        ok, kind = "FAIL" if used else "ok", row["libtype"]
+        print(f"{ok} tuned {kind} kernel for: 1536 x 4096 x 1536")
 
     print(f"{'PASSED' if fails == 0 else 'FAILED'} fails={fails}")
     return 1 if fails else 0
