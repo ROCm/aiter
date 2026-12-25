@@ -44,7 +44,7 @@ __device__ __forceinline__ void block_select_lds(const uint32_t* __restrict__ s_
                                                  int c,
                                                  int K,
                                                  uint32_t* __restrict__ s_hist,
-                                                 uint32_t* __restrict__ s_scan,
+                                                 uint32_t* s_scan,
                                                  uint32_t* __restrict__ s_mm,
                                                  uint32_t& pivot,
                                                  int& eq_needed,
@@ -146,7 +146,7 @@ __device__ __forceinline__ void block_select_lds_wide(const uint32_t* __restrict
                                                       int K,
                                                       uint32_t* __restrict__ s_hist,
                                                       uint32_t* __restrict__ s_wide,
-                                                      uint32_t* __restrict__ s_scan,
+                                                      uint32_t* s_scan,
                                                       uint32_t* __restrict__ s_mm,
                                                       uint32_t& pivot,
                                                       int& eq_needed,
@@ -246,7 +246,7 @@ template <int KPT>
 __device__ __forceinline__ void block_select_reg(const uint32_t keys[KPT],
                                                  int K,
                                                  uint32_t* __restrict__ s_hist,
-                                                 uint32_t* __restrict__ s_scan,
+                                                 uint32_t* s_scan,
                                                  uint32_t& pivot,
                                                  int& eq_needed,
                                                  int npasses,
@@ -295,7 +295,7 @@ __device__ __forceinline__ void block_select_reg_wide(const uint32_t keys[KPT],
                                                       int K,
                                                       uint32_t* __restrict__ s_hist,
                                                       uint32_t* __restrict__ s_wide,
-                                                      uint32_t* __restrict__ s_scan,
+                                                      uint32_t* s_scan,
                                                       uint32_t& pivot,
                                                       int& eq_needed,
                                                       int nwide,
@@ -688,10 +688,8 @@ __device__ __forceinline__ void band_refine_pass(const float* __restrict__ row,
 // Coarse buckets from the fine ones, then the fine bucket holding rank `rank`
 // (s_scan[0], or 0xFFFFFFFF when the histogram holds fewer keys) and the count
 // above it (s_scan[1]). Ends with a barrier.
-__device__ __forceinline__ void band_find(uint32_t* __restrict__ s_hist,
-                                          uint32_t* __restrict__ s_x,
-                                          uint32_t* __restrict__ s_scan,
-                                          int rank)
+__device__ __forceinline__ void
+band_find(uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_x, uint32_t* s_scan, int rank)
 {
     // Coarse bucket cb is the sum of fine buckets [64 cb, 64 cb + 64), written to
     // replica 0; 16 lanes of 4 fine buckets each.
@@ -718,7 +716,7 @@ __device__ __forceinline__ void band_find(uint32_t* __restrict__ s_hist,
 // Clears the histogram buffers and the search result. Every wave must have read
 // the previous search result before this runs.
 __device__ __forceinline__ void
-band_clear(uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_x, uint32_t* __restrict__ s_scan)
+band_clear(uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_x, uint32_t* s_scan)
 {
     const opus::u32x4_t z = {0u, 0u, 0u, 0u};
     for(int j = threadIdx.x; j < WIDE_FINE / 4; j += blockDim.x)
@@ -759,7 +757,7 @@ __device__ __forceinline__ int radix_fallback_row(const float* __restrict__ row,
                                                   float* __restrict__ out_val,
                                                   uint32_t* __restrict__ s_hist,
                                                   uint32_t* __restrict__ s_x,
-                                                  uint32_t* __restrict__ s_scan,
+                                                  uint32_t* s_scan,
                                                   uint32_t* __restrict__ s_amm,
                                                   unsigned* __restrict__ s_wgt,
                                                   unsigned* __restrict__ s_weq)

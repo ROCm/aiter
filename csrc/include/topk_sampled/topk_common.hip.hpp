@@ -519,7 +519,7 @@ __device__ __forceinline__ uint32_t wave_suffix_sum(uint32_t v)
 // 163840/37912) for a barrier measured at -0.35% at M=4096 N=131072.
 template <bool CLEAR>
 __device__ __forceinline__ void
-block_find_pivot_bucket_wave0(uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_scan, int ek)
+block_find_pivot_bucket_wave0(uint32_t* __restrict__ s_hist, uint32_t* s_scan, int ek)
 {
     constexpr int PER_LANE = 256 / WAVE_SIZE;
     if(threadIdx.x < WAVE_SIZE)
@@ -628,7 +628,7 @@ __device__ __forceinline__ void clear_wide(uint32_t* __restrict__ s_wide, int nb
 // the one-buffer form below keeps them back to back.
 __device__ __forceinline__ void block_find_pivot_wide_wave0(const uint32_t* __restrict__ s_coarse,
                                                             const uint32_t* __restrict__ s_fine,
-                                                            uint32_t* __restrict__ s_scan,
+                                                            uint32_t* s_scan,
                                                             int ek)
 {
     if(threadIdx.x < WAVE_SIZE)
@@ -661,7 +661,7 @@ __device__ __forceinline__ void block_find_pivot_wide_wave0(const uint32_t* __re
 }
 
 __device__ __forceinline__ void
-block_find_pivot_wide_wave0(const uint32_t* __restrict__ s_w, uint32_t* __restrict__ s_scan, int ek)
+block_find_pivot_wide_wave0(const uint32_t* __restrict__ s_w, uint32_t* s_scan, int ek)
 {
     block_find_pivot_wide_wave0(s_w, s_w + WIDE_COARSE_SLOTS, s_scan, ek);
 }
