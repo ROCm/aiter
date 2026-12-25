@@ -1997,8 +1997,7 @@ def check_fp8_gqa16_multi_tile_batch(
 
 
 def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
-    """Calls the HIP stage 1 does not cover: same bits, or the same exception, as with
-    AITER_MLA_DECODE_GFX942_HIP=0."""
+    """Calls the HIP stage 1 does not cover: same bits, or the same exception, as asm."""
     nhead, batch_size, kv_len = 16, 2, 8192
     kv = kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1])
     kv_indptr = (torch.arange(batch_size + 1) * kv_len).int()
@@ -2082,7 +2081,7 @@ def _check_gfx942_hip_stage1_declined(kv_buffer, kv_scale, calls):
     for name, kwargs in (
         ("fp16 output", {"dtype": torch.float16}),
         ("two KV heads", {"nhead_kv": 2}),
-        ("KV of two rows per page", {"kv": kv.view(-1, 2, 1, 576)}),
+        ("KV of shape [-1, 2, 1, 576]", {"kv": kv.view(-1, 2, 1, 576)}),
         ("extra output row", {"rows": batch_size + 1}),
         ("fp64 kv_scale", {"scale": kv_scale.double()}),
         ("g_kv_indptr", {"g_kv_indptr": kv_indptr}),
@@ -2159,9 +2158,7 @@ def _check_gfx942_hip_stage1_folded(kv_buffer, kv_scale, calls):
 
 
 def check_gfx942_bf16_fp8_hip_stage1():
-    """gfx942 bf16-Q / fp8-KV 16-head decode: the HIP stage 1 must give the same bits
-    as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
-    and batches of 13 to num_workers / 16 requests must stay on the asm kernel."""
+    """gfx942 bf16-Q / fp8-KV 16-head decode: same bits as asm; qlen 2 and batches of 13 to num_workers / 16 stay on asm."""
     if get_gfx_runtime() != "gfx942":
         print("gfx942 bf16 Q / fp8 KV HIP stage 1: skipped, not gfx942")
         return
