@@ -159,6 +159,46 @@
     "num_warps": 8,
     "num_stages": 1
   },
+  "bshd_fp16_B1_SQ8160_SK1024_H32_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ4032_SK4048_H32_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ4032_SK4048_H32_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_bf16_B1_SQ4096_SK4112_H32_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_fp16_B1_SQ4096_SK4112_H32_D128": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
   "bshd_fp16_B1_SQ8160_SK8160_H32_D128": {
     "BLOCK_M": 128,
     "BLOCK_N": 32,
