@@ -1095,6 +1095,7 @@ def _can_use_fp8_blockscale_m1_direct(
         quant_type == QuantType.per_1x128
         and get_gfx_runtime() == "gfx942"
         and get_cu_num() == 304
+        and moe_sorting_dispatch_policy in (0, 2)
         and activation == ActivationType.Silu
         and dtype == dtypes.bf16
         and hidden_states.dtype == dtypes.bf16
@@ -1111,8 +1112,9 @@ def _can_use_fp8_blockscale_m1_direct(
         and w2_scale.dtype == dtypes.fp32
         and w1_scale.numel() == E * (2 * I_ // 128) * (D // 128)
         and w2_scale.numel() == E * (D // 128) * (I_ // 128)
+        and hidden_states.is_cuda
         and all(
-            t.is_contiguous()
+            t.is_contiguous() and t.device == hidden_states.device
             for t in (hidden_states, topk_ids, topk_weight, w1, w2, w1_scale, w2_scale)
         )
         and all(t.data_ptr() % 16 == 0 for t in (hidden_states, w1, w2))
@@ -1783,8 +1785,24 @@ def _fused_moe_impl(
         )
 
     if (
-        quant_type == QuantType.per_1x128
-        and M == 1
+        M == 1
+        and quant_type == QuantType.per_1x128
+        and block_size_M is None
+        and not _enforce_metadata_block_size
+        and all(
+            x is None
+            for x in (
+                quant_dtype_a,
+                quant_dtype_a2,
+                _q_dtype_a,
+                _metadata_transform,
+                _metadata_config_file,
+                _stage1_extra_args,
+                _stage2_extra_args,
+                _stage2_override,
+                _config_shape,
+            )
+        )
         and _can_use_fp8_blockscale_m1_direct(
             hidden_states=hidden_states,
             w1=w1,

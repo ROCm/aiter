@@ -511,7 +511,7 @@ def test_one_token_fp8_block_scale_path():
     w = torch.rand(1, topk, device=DEV, generator=gen) + 0.1
     name = "_fused_moe_fp8_blockscale_m1_direct"
 
-    def run(taken, ids, w, enabled=True):
+    def run(taken, ids, w, enabled=True, **kwargs):
         with (
             mock.patch.object(fm, "_FP8_BS_M1_DIRECT_ENABLED", enabled),
             mock.patch.object(fm, name, side_effect=getattr(fm, name)) as direct,
@@ -526,6 +526,7 @@ def test_one_token_fp8_block_scale_path():
                 quant_type=QuantType.per_1x128,
                 w1_scale=s1,
                 w2_scale=s2,
+                **kwargs,
             )
         assert direct.call_count == taken, (direct.call_count, taken)
         return out
@@ -538,6 +539,10 @@ def test_one_token_fp8_block_scale_path():
     bias = ((diff * sign).sum() / ref.double().abs().sum()).item()
     assert abs(bias) < 2e-3, f"rounding bias {bias:.2e}"
     run(0, ids.repeat(2, 1), w.repeat(2, 1))
+    assert torch.equal(run(1, ids, w, moe_sorting_dispatch_policy=2), out)
+    run(0, ids, w, moe_sorting_dispatch_policy=1)
+    run(0, ids, w, quant_dtype_a=dtypes.fp8)
+    run(0, ids, w, block_size_M=32)
 
     w[0, 5] = w[0, 4]
     odd, kept = ids.clone(), w.clone()
