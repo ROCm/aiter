@@ -5,6 +5,7 @@
 
 import functools
 import math
+import os
 import struct
 from numbers import Real
 import torch
@@ -12,7 +13,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.utils import env
 from .sparse_mla_main144_core import build_sparse_mla_main144
-from .sparse_mla_main112_s1_fwd import _main112_current_stream, _main112_storage_contains
+from .sparse_mla_main112_s1_fwd import _main112_storage_contains
+from .tensor_shim import current_raw_stream
 
 POINTER_TYPES = (
     fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.BFloat16,
@@ -98,16 +100,18 @@ def validated_metadata(q, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
         return None
     return shape, q_stride, prefix.shape, extend.shape, prefix_stride, device
 
-@functools.lru_cache(maxsize=16)
-def public_compiled_main144(device, width=512, heads=64):
-    launcher = build_sparse_mla_main144(device, width, heads)
+@functools.lru_cache(maxsize=64)
+def public_compiled_main144(device, width=512, heads=64, tokens=1, num_splits=2,
+                            qo_n=32768, qo_h=512, kv_stride=512):
+    launcher = build_sparse_mla_main144(device, width, heads, tokens, num_splits,
+                                        qo_n, qo_h, kv_stride)
     if getattr(launcher, "_aiter_aot", None):
         raise RuntimeError("main144 requires an unbound JIT launcher")
     pointers = tuple(flyc.from_c_void_p(dtype, None,
         assumed_align=2 if dtype == fx.BFloat16 else 4) for dtype in POINTER_TYPES)
     partials = tuple(flyc.from_c_void_p(fx.Float32, None, assumed_align=4) for _ in range(3))
-    compiled = flyc.compile(launcher, *pointers, 1, heads, width, 1, 1,
-        heads * width, width, width, 1.0, 2, *partials, fx.Stream(0), compile_only=True)
+    compiled = flyc.compile(launcher, *pointers, 1, 1, 1.0,
+        *partials, fx.Stream(0), compile_only=True)
     if compiled is None:
         raise RuntimeError("main144 compile_only did not return a CompiledFunction")
     return compiled
@@ -119,15 +123,17 @@ def launch_validated(q, prefix, prefix_ids, prefix_ptr, extend, extend_ids, exte
     n, h, d = shape
     if n == 0:
         return None
-    compiled = public_compiled_main144(device.index, d, h)
-    if env.compile.compile_only:
+    compiled = public_compiled_main144(device.index, d, h, n, num_splits,
+                                      q_stride[0], q_stride[1], prefix_stride[0])
+    # POSIX byte/str environments stay synchronized; parse present values live.
+    if (b"COMPILE_ONLY" in os.environb if os.supports_bytes_environ
+            else "COMPILE_ONLY" in os.environ) and env.compile.compile_only:
         return None
     return compiled(q.data_ptr(), prefix.data_ptr(), extend.data_ptr(),
         0 if sink is None else sink.data_ptr(), out.data_ptr(),
         prefix_ptr.data_ptr(), prefix_ids.data_ptr(), extend_ptr.data_ptr(), extend_ids.data_ptr(),
-        n, h, d, prefix_shape[0], extend_shape[0], q_stride[0], q_stride[1],
-        prefix_stride[0], float(scale), num_splits, partial_o.data_ptr(),
-        partial_max.data_ptr(), partial_sum.data_ptr(), _main112_current_stream(device))
+        prefix_shape[0], extend_shape[0], float(scale), partial_o.data_ptr(),
+        partial_max.data_ptr(), partial_sum.data_ptr(), current_raw_stream(device))
 
 def sparse_mla_main144_fwd(q, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
                          extend_ptr, sink, out, scale, num_splits,

@@ -19,6 +19,17 @@ from flydsl.expr.typing import T
 from .sparse_mla_main144_asm import ASM_BODY
 from .sparse_mla_main144_packed import PackedMainPrimarySplit, pack_main_primary_split
 
+# Stock055 already emits the native four-instruction initialization prefix.
+# Keep that one prefix and the entire remaining original primary body.
+_INITIALIZATION_PREFIX = (
+    "    s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1",
+    "    s_mov_b64 s[64:65], 0",
+    "    v_nop",
+    "    global_prefetch_b8 v0, s[64:65] scope:SCOPE_SE",
+)
+assert tuple(ASM_BODY.splitlines()[:4]) == _INITIALIZATION_PREFIX
+ASM_BODY_SINGLE_INIT = "\n".join(ASM_BODY.splitlines()[4:]) + "\n"
+
 ELEMENTS = 148480
 PRIMARY_BASE = "sparse_mla_main144_h64_full_primary"
 CONSTRAINTS = ",".join(
@@ -35,7 +46,8 @@ def kernarg_pointer():
     return llvm.PtrToIntOp(T.i64, pointer).result
 
 @cache
-def build_sparse_mla_main144(device, width=512, heads=64):
+def build_sparse_mla_main144(device, width=512, heads=64, tokens=1, num_splits=2,
+                             qo_n=32768, qo_h=512, kv_stride=512):
     assert (width, heads) == (512, 64)
 
     @fx.struct
@@ -53,25 +65,30 @@ def build_sparse_mla_main144(device, width=512, heads=64):
         tile = shared.values.peek().view(fx.make_layout(ELEMENTS, 1))
         pointer = fx.to_llvm_ptr(fx.add_offset(fx.get_iter(tile), 0))
         address = llvm.PtrToIntOp(T.i32, pointer).result
-        marker = fx.Int32(experimental.sched_vgpr(fx.Int32(0), 1023, soft=False))
+        # Keep the real high-bank reservation, but bypass its unused copies.
+        # This output is only a compile-time liveness edge into the scheduling
+        # hint. No mathematical body reads its value or the compiler temporaries.
+        seed = llvm.inline_asm(T.i32, [],
+            "s_branch .LtaskC_main144_math_entry\nv_mov_b32_e32 v4, 0\n",
+            "=&{v4},~{scc},~{memory}", has_side_effects=True)
+        marker = fx.Int32(experimental.sched_vgpr(fx.Int32(seed), 1023, soft=False))
         result_type = ir.Type.parse("!llvm.struct<(i64, i32, i32, i32, i32, i32, i32)>")
         llvm.inline_asm(result_type,
             [raw_kernarg, thread_x, address, grid_x, grid_y, grid_z, marker.ir_value()],
-            "s_set_vgpr_msb 0\n" + ASM_BODY, CONSTRAINTS, has_side_effects=True)
+            ".LtaskC_main144_math_entry:\ns_set_vgpr_msb 0\n" + ASM_BODY_SINGLE_INIT, CONSTRAINTS, has_side_effects=True)
 
     @flyc.jit
     def launch(query: fx.Pointer, prefix: fx.Pointer, extend: fx.Pointer,
                sink: fx.Pointer, output: fx.Pointer, prefix_ptr: fx.Pointer,
                prefix_ids: fx.Pointer, extend_ptr: fx.Pointer, extend_ids: fx.Pointer,
-               tokens: fx.Int32, runtime_heads: fx.Int32, runtime_width: fx.Int32,
-               prefix_rows: fx.Int32, extend_rows: fx.Int32, qo_n: fx.Int32,
-               qo_h: fx.Int32, kv_stride: fx.Int32, scale: fx.Float32,
-               num_splits: fx.Int32, partial_o: fx.Pointer, partial_max: fx.Pointer,
+               prefix_rows: fx.Int32, extend_rows: fx.Int32, scale: fx.Float32,
+               partial_o: fx.Pointer, partial_max: fx.Pointer,
                partial_sum: fx.Pointer, stream: fx.Stream):
         args = pack_main_primary_split(
             (query, prefix, extend, sink, output, prefix_ptr, prefix_ids, extend_ptr, extend_ids),
-            (tokens, runtime_heads, runtime_width, prefix_rows, extend_rows, qo_n,
-             qo_h, kv_stride, scale), (partial_o, partial_max, partial_sum), num_splits)
+            (fx.Int32(tokens), fx.Int32(heads), fx.Int32(width),
+             prefix_rows, extend_rows, fx.Int32(qo_n), fx.Int32(qo_h),
+             fx.Int32(kv_stride), scale), (partial_o, partial_max, partial_sum), fx.Int32(num_splits))
         sparse_mla_main144_h64_full_primary(args).launch(
-            grid=(tokens, runtime_heads // 64, num_splits), block=(128, 1, 1), stream=stream)
+            grid=(tokens, heads // 64, num_splits), block=(128, 1, 1), stream=stream)
     return launch
