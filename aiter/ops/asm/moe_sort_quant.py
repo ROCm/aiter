@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.asm.asm_utils import (
     device_guard,
     get_function,
@@ -50,88 +50,39 @@ def _cfgs():
 
 
 @functools.cache
-def _shapes():
-    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
-        return frozenset()
-    return frozenset(
-        (c["E"], m) for c in _cfgs() for m in range(c["m_lo"], c["m_hi"] + 1)
-    )
+def rows():
+    return {(c["E"], c["topk"], c["hidden"]): c for c in _cfgs()}
 
 
-def has_row(num_experts, num_tokens):
-    return ENABLED and (num_experts, num_tokens) in _shapes()
+@functools.cache
+def limits():
+    return max(c["m_hi"] for c in _cfgs()), frozenset(c["hidden"] for c in _cfgs())
 
 
-def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None):
-    M, topk = topk_ids.shape
-    dev = topk_ids.device
-    shape = (M, cfg["hidden"])
-    return (
-        cfg["m_lo"] <= M <= cfg["m_hi"]
-        and topk == cfg["topk"]
-        and (topk_ids.dtype, topk_weights.dtype, hidden_states.dtype)
-        == (dtypes.i32, dtypes.fp32, dtypes.bf16)
-        and all(
-            t.is_cuda and t.device == dev and t.is_contiguous()
-            for t in (topk_ids, topk_weights, hidden_states)
-        )
-        and topk_weights.shape == topk_ids.shape
-        and hidden_states.shape == shape
-        and block_size in (16, 32)
-        and hidden_states.data_ptr() % 4 == 0
-        and (
-            output is None
-            or (
-                output.dtype == dtypes.bf16
-                and output.device == dev
-                and output.shape == shape
-                and output.is_contiguous()
-                and output.data_ptr() % 4 == 0
-            )
-        )
-    )
-
-
-def find_cfg(
-    num_experts, topk_ids, topk_weights, hidden_states, block_size, output=None
-):
-    for cfg in _cfgs():
-        if cfg["E"] == num_experts and _row_ok(
-            cfg, topk_ids, topk_weights, hidden_states, block_size, output
-        ):
-            return cfg
-    return None
+def enabled():
+    return ENABLED and get_cu_num() == 304
 
 
 def moe_sort_quant_fp8(
-    cfg,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    hidden_states: torch.Tensor,
-    block_size: int,
-    output: torch.Tensor | None = None,
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    sorted_ids,
+    sorted_weights,
+    sorted_expert_ids,
+    num_valid_ids,
+    moe_buf,
+    a1,
+    a1_scale,
+    num_experts,
+    block_size,
+    num_local_tokens=None,
 ):
     M, topk = topk_ids.shape
-    E, model_dim = cfg["E"], cfg["hidden"]
-    dev = topk_ids.device
-    if not _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output):
-        raise ValueError("moe_sort_quant_fp8: inputs do not match the kernel row")
-    max_num_m_blocks = (M * topk + E * block_size - topk + block_size - 1) // block_size
-    sorted_ids = torch.empty(
-        max_num_m_blocks * block_size, dtype=dtypes.i32, device=dev
-    )
-    sorted_weights = torch.empty(
-        max_num_m_blocks * block_size, dtype=dtypes.fp32, device=dev
-    )
-    sorted_expert_ids = torch.empty(max_num_m_blocks, dtype=dtypes.i32, device=dev)
-    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=dev)
-    moe_buf = (
-        output
-        if output is not None
-        else torch.empty((M, model_dim), dtype=dtypes.bf16, device=dev)
-    )
-    a1 = torch.empty((M, model_dim), dtype=dtypes.fp8, device=dev)
-    a1_scale = torch.empty((M, model_dim // 128), dtype=dtypes.fp32, device=dev)
+    cfg = rows().get((num_experts, topk, hidden_states.shape[-1]))
+    shape = (M, hidden_states.shape[-1])
+    if moe_buf.numel() == 0:
+        moe_buf = torch.empty_like(hidden_states)
     tensors = (
         topk_ids,
         topk_weights,
@@ -144,32 +95,28 @@ def moe_sort_quant_fp8(
         a1,
         a1_scale,
     )
+    dev = topk_ids.device
+    if not (
+        cfg is not None
+        and cfg["m_lo"] <= M <= cfg["m_hi"]
+        and block_size in (16, 32)
+        and num_local_tokens is None
+        and (topk_ids.dtype, topk_weights.dtype) == (dtypes.i32, dtypes.fp32)
+        and topk_weights.shape == topk_ids.shape
+        and hidden_states.dtype == dtypes.bf16
+        and moe_buf.dtype in (dtypes.bf16, dtypes.fp16)
+        and all(t.shape == shape for t in (hidden_states, moe_buf, a1))
+        and all(t.is_cuda and t.device == dev and t.is_contiguous() for t in tensors)
+        and hidden_states.data_ptr() % 4 == moe_buf.data_ptr() % 4 == 0
+    ):
+        raise ValueError("moe_sort_quant_fp8: inputs do not match a kernel row")
     args = MoeSortQuantArgs(
-        *[t.data_ptr() for t in tensors],
-        M,
-        block_size,
-        0,
-        cfg["S"],
-        0,
-        0,
+        *[t.data_ptr() for t in tensors], M, block_size, 0, cfg["S"], 0, 0
     )
     with device_guard(dev.index):
-        func = get_function(
-            os.path.join(_DIR, cfg["co_name"]),
-            cfg["knl_name"],
-        )
         launch_co(
-            func,
-            (cfg["S"] + (M * (model_dim // 128) + 3) // 4, 1, 1),
+            get_function(os.path.join(_DIR, cfg["co_name"]), cfg["knl_name"]),
+            (cfg["S"] + (M * (shape[1] // 128) + 3) // 4, 1, 1),
             (256, 1, 1),
             args,
         )
-    return (
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        moe_buf,
-        a1,
-        a1_scale,
-    )
