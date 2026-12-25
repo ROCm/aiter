@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Check gfx1201 FA3 dispatch separately from the numerical op tests."""
+"""Check gfx1201 Dao-AI prefill dispatch separately from the numerical op tests."""
 
 import json
 import os
@@ -13,14 +13,14 @@ import pytest
 
 
 @pytest.mark.parametrize("mode", ["groups", "missing", "override", "autotune"])
-def test_fa3_prefill_dispatch(mode, tmp_path):
+def test_dao_ai_prefill_dispatch(mode, tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("requires ROCm")
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1201":
         pytest.skip("requires gfx1201")
 
-    # FA3 reads the environment at import and caches JSON entries by group.
+    # Dao-AI reads the environment at import and caches JSON entries by group.
     env = os.environ.copy()
     env["FLASH_ATTENTION_TRITON_AMD_AUTOTUNE"] = "1" if mode == "autotune" else "0"
     env.pop("FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON", None)
@@ -41,7 +41,7 @@ def _check_dispatch(mode, tmp_path):
         )
 
     from aiter.ops.triton._triton_kernels.attention.dao_ai import fwd_prefill
-    from aiter.ops.triton.attention.mha_v3 import flash_attn_func
+    from aiter.ops.triton.attention import mha, mha_v3
     from aiter.ops.triton.utils import config_utils
 
     cases = {
@@ -74,18 +74,22 @@ def _check_dispatch(mode, tmp_path):
             torch.randn(batch, length, heads, dim, device="cuda", dtype=dtype)
             for length in (sq, sk, sk)
         )
-        launches.clear()
-        flash_attn_func(q, k, v, causal=False)
-        torch.cuda.synchronize()
         expected = groups[name]
         if mode == "override":
             expected = groups["short_self_fp16"]
         elif mode == "autotune" or (mode == "missing" and name == "large_self"):
             expected = fwd_prefill.fwd_prefill_autotune_configs[0].all_kwargs()
-        assert launches, name
-        actual = {key: launches[-1][key] for key in groups[name]}
-        wanted = {key: expected[key] for key in actual}
-        assert actual == wanted, (name, actual, wanted)
+        wanted = {key: expected[key] for key in groups[name]}
+        for wrapper, options in (
+            (mha.flash_attn_func, {"implementation": "dao_ai"}),
+            (mha_v3.flash_attn_func, {}),
+        ):
+            launches.clear()
+            wrapper(q, k, v, causal=False, **options)
+            torch.cuda.synchronize()
+            assert launches, (wrapper.__module__, name)
+            actual = {key: launches[-1][key] for key in wanted}
+            assert actual == wanted, (wrapper.__module__, name, actual, wanted)
 
 
 if __name__ == "__main__":

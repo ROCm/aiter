@@ -1090,6 +1090,40 @@ def test_mha_backward(
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "batch,sq,sk,heads,dim",
+    [
+        (1, 512, 512, 24, 64),
+        (2, 256, 256, 8, 160),
+        (1, 2048, 2048, 16, 128),
+        (1, 4095, 257, 20, 128),
+        (2, 1024, 77, 8, 40),
+        (2, 1024, 77, 8, 80),
+        (2, 256, 77, 8, 160),
+    ],
+)
+def test_mha_dao_ai_dense_prefill(batch, sq, sk, heads, dim, dtype):
+    """Compare FA2 output and log-sum-exp with an FP32 reference."""
+    torch.manual_seed(20)
+    q, k, v = (
+        torch.randn(batch, length, heads, dim, device="cuda", dtype=dtype)
+        for length in (sq, sk, sk)
+    )
+    out, lse = flash_attn_func(q, k, v, return_lse=True, implementation="dao_ai")
+    rows = [0, sq // 2, sq - 1]
+    scores = q[:, rows].transpose(1, 2).float() @ k.permute(0, 2, 3, 1).float()
+    scores *= dim**-0.5
+    ref = scores.softmax(-1) @ v.transpose(1, 2).float()
+    tol = 1e-2 if dtype == torch.bfloat16 else 5e-3
+    torch.testing.assert_close(
+        out[:, rows].transpose(1, 2).float(), ref, rtol=tol, atol=tol
+    )
+    torch.testing.assert_close(
+        lse[:, :, rows], scores.logsumexp(-1), rtol=1e-4, atol=1e-4
+    )
+
+
 @pytest.mark.parametrize("head_size", [33, 53, 64])
 @pytest.mark.parametrize("varlen", [False, True])
 @pytest.mark.parametrize("seqlen_q,seqlen_k", [(97, 113), (113, 97)])

@@ -183,7 +183,7 @@ In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
 
 ## Configs: Python code
 
-For Dao-AI FA3 prefill, check that a missing workload group in
+For Dao-AI FA2 and FA3 prefill, check that a missing workload group in
 `attention/mha_v3/DEFAULT.json` keeps the existing launch. Explicit
 forward configs and runtime autotuning take precedence over this table.
 

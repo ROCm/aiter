@@ -1397,8 +1397,8 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
-def _fa3_prefill_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
-    """Select a workload group for dense, contiguous FA3 prefill."""
+def _dense_prefill_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    """Select a workload group for dense, contiguous Dao-AI prefill."""
     if (
         q.dtype not in (torch.float16, torch.bfloat16)
         or not (q.dtype == k.dtype == v.dtype)
@@ -1502,7 +1502,6 @@ def attention_forward_prefill_triton_impl(
     rotary_sin: torch.Tensor | None = None,
     rotary_interleaved: bool = False,
     seqlens_rotary: torch.Tensor | None = None,
-    use_fa3_config: bool = False,
 ):
     # get params, strides and shape
     IS_VARLEN = layout == "thd"
@@ -1879,19 +1878,22 @@ def attention_forward_prefill_triton_impl(
 
     tile = None
     if (
-        use_fa3_config
-        and arch.name == "gfx1201"
+        arch.name == "gfx1201"
         and AUTOTUNE == "off"
         and FWD_CONF_OVERRIDE is None
         and layout == "bshd"
         and not causal
         and not use_sliding_window
+        and dropout_p == 0.0
+        and not return_scores
+        and alibi_slopes is None
+        and bias is None
         and seqused_q is None
         and seqused_k is None
         and rotary_cos is None
         and rotary_sin is None
     ):
-        tile = _fa3_prefill_tile(q, k, v)
+        tile = _dense_prefill_tile(q, k, v)
 
     # A pinned tile supplies the launch arguments for this call only.
     kernel = attn_fwd if tile is None else attn_fwd.fn
