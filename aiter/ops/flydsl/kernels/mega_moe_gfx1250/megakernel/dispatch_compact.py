@@ -17,10 +17,10 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
-    _cvt_scalef32_pk8_fp4_bf16 as emit_cvt_scalef32_pk8_fp4_bf16,
+from aiter.ops.flydsl.kernels.quant_utils import (
+    emit_cvt_scalef32_pk8_fp4_bf16,
+    emit_mx_e8m0_scale,
 )
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
 from aiter.utility.mx_types import MX_DEFAULT_ROUND_MODE as _MX_ROUND_UP
 from aiter.utility.mx_types import MxDtypeInt as _MxDtype
 
@@ -54,12 +54,9 @@ from .protocol import (
     SEG_BITS,
     SEG_STRIDE,
     SENT_OFFSET,
-    TR_PROD0,
-    TR_PROD1,
     _load_i32_dev,
     _vote_word,
     device_fn,
-    vdst_fence,
 )
 
 
@@ -234,11 +231,6 @@ def plan_split(kc):
         comm_ops.store_i32_lds(fx.Int64(counts + fx.Int32(EPR * 4)), helper_rows)
     primary = (hot - owner * fx.Int32(EPR)) * fx.Int32(npes) + helper + fx.Int32(1)
     cmd = fx.Int32((active & (owner == fx.Int32(rank))).select(primary, fx.Int32(0)))
-    # Slots 14/17 are unused on compact STREAM. Save the decision in trace
-    # builds only; no input arrays or precomputed schedule live across calls.
-    stamp = kc.stamp
-    stamp(14, fx.Int64(cmd))
-    stamp(17, fx.Int64(helper_rows))
     return hot, helper, move_mask, base + prefix, cmd
 
 
@@ -277,7 +269,7 @@ def produce(kc, n_mine, n_routes):
     off_disp, off_rowmap, open_gates = kc.off_disp, kc.off_rowmap, kc.open_gates
     par, peer_va, rank, rsrc_actl = kc.par, kc.peer_va, kc.rank, kc.rsrc_actl
     rsrc_ctl, rsrc_ids, rsrc_wts = kc.rsrc_ctl, kc.rsrc_ids, kc.rsrc_wts
-    rsrc_x, spin_end, spin_fail, stamp = kc.rsrc_x, kc.spin_end, kc.spin_fail, kc.stamp
+    rsrc_x, spin_end, spin_fail = kc.rsrc_x, kc.spin_end, kc.spin_fail
     tag16, tid, tok, wait_gate, wave = kc.tag16, kc.tid, kc.tok, kc.wait_gate, kc.wave
     STREAM = kc.STREAM
     SEND_PREFIX, SPLIT, PLAN_EPR = kc.SEND_PREFIX, kc.SPLIT, kc.PLAN_EPR
@@ -484,7 +476,6 @@ def produce(kc, n_mine, n_routes):
             # The row leaves LDS before the CTA reuses it.
             TDM.tdm_wait(0)
             _rawbar()
-            stamp(23)
     # ---- CTA 0: X1 from every source -> every destination's
     # layout (the staged compact one: expert-major, each expert
     # padded to tile_m, sources in rank order inside it) -> the
@@ -544,7 +535,6 @@ def produce(kc, n_mine, n_routes):
                     fx.Int32(v4[q]) & fx.Int32(0xFFFF),
                 )
         _rawbar()
-        stamp(20)
         if const_expr(SPLIT):
             hot, helper, move_mask, remote_base, copy_cmd = plan_split(kc)
         for dj in range_constexpr((npes + 3) // 4):
@@ -651,7 +641,6 @@ def produce(kc, n_mine, n_routes):
                         mask=b_ <= fx.Int32(P),
                         cache_modifier=SCOPE_DEV,
                     )
-            stamp(15)
         # The counts need only X1. On the striped path wave 1 builds
         # the LDS plan while wave 0 waits for writers and opens GATE_R.
         # Both join before the replicas and source masks are published.
@@ -673,7 +662,6 @@ def produce(kc, n_mine, n_routes):
         lead_plan_replicas()
         if const_expr(STREAM):
             stream_masks(kc)
-            stamp(16)
         else:
             sbv = []
             for j in range_constexpr(SEGS_PAD // 128):
@@ -702,10 +690,8 @@ def produce(kc, n_mine, n_routes):
                     )
         rocdl.s_wait_storecnt(0)
         _rawbar()
-        stamp(21)
         if wave == fx.Int32(0):
             open_gates(GATE_S, GATE_STRIDE)
-        stamp(22)
     # ---- one wave per token after the producer prefix. The row is
     # quantized into registers once, then sent to each of its
     # routes' rows once the send gate is open.
@@ -756,11 +742,7 @@ def produce(kc, n_mine, n_routes):
             packed_v = []
             for jj in range_constexpr(NG):
                 packed_v.append(
-                    vdst_fence(
-                        fx.Vector.from_elements(
-                            packed[4 * jj : 4 * jj + 4], dtype=fx.Int32
-                        )
-                    )
+                    fx.Vector.from_elements(packed[4 * jj : 4 * jj + 4], dtype=fx.Int32)
                 )
             sc_dw = []
             for jj in range_constexpr(NG):
@@ -1063,7 +1045,7 @@ def stream_produce(kc):
     R, RBK, ROW, SEGCAP, TBL_OFF = kc.R_RUN, kc.RBK, kc.ROW, kc.SEGCAP, kc.TBL_OFF
     CAP, H, K, MAXR, npes, rank = kc.CAP, kc.H, kc.K, kc.MAXR, kc.npes, kc.rank
     ar, gen, lane, par, tid, wave = kc.ar, kc.gen, kc.lane, kc.par, kc.tid, kc.wave
-    stamp, tok, wait_gate = kc.stamp, kc.tok, kc.wait_gate
+    tok, wait_gate = kc.tok, kc.wait_gate
     wait_gate(GATE_R, GATE_STRIDE, 1)
     rsrc_segt = create_buffer_resource_from_addr(
         kc.addr_segt, num_records_bytes=(4 * NPOS2 + 32) * 4
@@ -1098,7 +1080,6 @@ def stream_produce(kc):
     _rawbar()
     if const_expr(PAIRED):
         n_runs = _uniform(_vld(tb + fx.Int32((2 * NPOS2 - 1) * 4)))
-    stamp(TR_PROD0)
     peer_bits = max(1, (int(npes) - 1).bit_length())
 
     def run_entry(q):
@@ -1207,7 +1188,6 @@ def stream_produce(kc):
             wts_cap=MAXR,
         )
     )
-    stamp(TR_PROD1)
 
 
 @device_fn

@@ -390,8 +390,9 @@ class MegaMoEGfx1250:
         ``shared_add`` (bf16 ``[tokens, hidden]``, e.g. the shared expert's
         output) is added to the result by the combine itself, so the caller
         needs no separate add. ``shared_ready``, when given, is waited on by
-        the current stream just before the combine: its producer may run on a
-        side stream beside the dispatch and the expert GEMMs.
+        the current stream just before the staged combine. The persistent
+        kernel needs the whole device, so it waits before dispatch instead
+        and adds the ready rows in its own reduce.
 
         ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
         down alongside GEMM2, then adds each shared output in combine.
@@ -445,15 +446,15 @@ class MegaMoEGfx1250:
             and not quant_bits
             and bias1 is None
             and bias2 is None
-            # The megakernel's reduce adds only the shared experts it ran
-            # itself: a step that hands in a shared output runs the staged
-            # combine.
-            and shared_add is None
-            and shared_ready is None
+            # The external add is one already-reduced BF16 plane. Multiple
+            # external planes retain the staged combine's rounding loop.
+            and (shared_add is None or shared_add.dim() == 2)
             and (
                 shared_experts is None
                 or (
-                    shared_experts.x.shape == hidden_states.shape
+                    shared_add is None
+                    and shared_ready is None
+                    and shared_experts.x.shape == hidden_states.shape
                     and shared_experts.x.device == hidden_states.device
                     and mk.serves_shared(shared_experts, hidden_states.shape[0])
                 )
@@ -461,6 +462,8 @@ class MegaMoEGfx1250:
         ):
             # Every rank passes the same bound, so the ranks agree on the path.
             # A plan an earlier staged layer started for this step is dropped.
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
             ep.drop_pending_plan()
             return mk.forward(
                 hidden_states,
@@ -473,6 +476,7 @@ class MegaMoEGfx1250:
                 recv_token_bound=recv_token_bound,
                 situ=self._situ_floats(),
                 shared_experts=shared_experts,
+                shared_add=shared_add,
                 routed_scale=routed_scale,
             )
         topk_weights, routed_scale = self._staged_routed_scale(
@@ -794,6 +798,7 @@ class MegaMoEGfx1250:
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None,
         shared_experts: SharedExperts | None = None,
+        shared_add: bool = False,
         routed_scale: float = 1.0,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
@@ -812,6 +817,7 @@ class MegaMoEGfx1250:
         For IOD placement, pass the layer's ``weights=(w1, w2, w1_scale, w2_scale)``.
         For fused FP8 shared experts pass the step's ``shared_experts`` as in
         forward, and the step's ``routed_scale`` (compiled into the megakernel).
+        For an external BF16 shared output pass ``shared_add=True`` instead.
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
@@ -820,6 +826,7 @@ class MegaMoEGfx1250:
             token_count,
             weights=weights,
             shared_experts=shared_experts,
+            shared_add=shared_add,
             routed_scale=float(routed_scale),
         )
         # Only a megakernel needs host scalars. Reading the staged path's

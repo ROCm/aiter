@@ -21,7 +21,7 @@ order deadlocks. The reduce adds each
 shared output to the routed sum once the last down tile retired
 (protocol.reduce), with the staged combine's rounding.
 
-Counters, past the route stamps of the local control tensor, ``SH_LINE``
+Counters, past the control words of the local control tensor, ``SH_LINE``
 words a line, each word on its own 128 B line: line 0 counts the down tiles
 (word 0) and holds the launch generation the last one stores (``SH_READY``);
 line SU_LINE0 + e * MTS
@@ -30,8 +30,6 @@ last tile takes its count back to zero. The XCC claim heads live in the
 common control block and are reset by protocol.start, even without sharing."""
 
 from __future__ import annotations
-
-import os
 
 import flydsl.expr as fx
 from flydsl.expr import const_expr, rocdl
@@ -48,9 +46,6 @@ from .protocol import (
     GATE_STRIDE,
     POLL_SLEEP,
     SH_NXCC,
-    TR_SH0,
-    TR_SH1,
-    TR_SH2,
     _load_i32_dev,
     device_fn,
     shared_head_word,
@@ -80,18 +75,12 @@ SH_FALLBACK_TILES = ((128, 128, 128, 3, 2), (64, 128, 128, 3, 1))
 SH_SLOTS_TILE = {
     (6144, 3072): (16, (64, 256), (64, 128, 128, 3, 1)),  # MiniMax-M3.1
 }
-#: Debug: AITER_DMK_SH_TILE="m,n,k,b[,mw]" forces one tile for every shape.
-_ENV_TILE = os.environ.get("AITER_DMK_SH_TILE")
-SH_ENV_TILE = (
-    tuple(int(v) for v in _ENV_TILE.split(",")) if _ENV_TILE is not None else None
-)
 #: The smallest tile_m shared_tile can return: the counter block is sized for it.
-SH_MIN_TILE_M = min(64, SH_ENV_TILE[0]) if SH_ENV_TILE is not None else 64
+SH_MIN_TILE_M = 64
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
-#: its plan is pending. Debug: AITER_DMK_SH_CTAS.
-_ENV_CTAS = os.environ.get("AITER_DMK_SH_CTAS")
-SH_CTAS = int(_ENV_CTAS) if _ENV_CTAS is not None else 128
+#: its plan is pending.
+SH_CTAS = 128
 #: slots' shared CTA set by (hidden, inter, world): the tokens up to which a
 #: step sizes it to its gate/up items and its CTAs take shared items by
 #: place: one whose place in its
@@ -116,8 +105,6 @@ SH_CTAS = int(_ENV_CTAS) if _ENV_CTAS is not None else 128
 SH_SLOTS_SET = {
     (6144, 3072, 4): 192,  # MiniMax-M3.1, EP4
 }
-#: Debug: AITER_DMK_SH_PLACE=0/1 forces the places off / on for every shape.
-_ENV_PLACE = os.environ.get("AITER_DMK_SH_PLACE")
 #: AITER_DMK_NOTRAP site of a down tile's wait on its gate/up tiles.
 SH_SITE = 8
 #: LDS broadcast word of a claim (protocol's bc block).
@@ -142,8 +129,6 @@ def shared_tile(
     Against the old tile, 128 x 256 x 128 x 3 x 2 is 1-3 us a layer faster at
     32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
     """
-    if SH_ENV_TILE is not None:
-        return SH_ENV_TILE
     epr, (lo, hi), tile = SH_SLOTS_TILE.get((hidden, inter), (0, (0, 0), None))
     if lo < slots_tokens <= hi and 0 < experts_per_rank <= epr:
         return tile
@@ -171,12 +156,8 @@ def shared_set(
         items *= -(-int(slots_tokens) // int(tile[0]))
         need = -(-items // NXCC) * NXCC
         if need <= SH_CTAS:
-            place = True
-            if _ENV_CTAS is None:
-                ctas = need
-    if _ENV_PLACE is not None:
-        place = _ENV_PLACE != "0"
-    return ctas, bool(place and ctas > 0)
+            ctas, place = need, True
+    return ctas, place
 
 
 def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_MIN_TILE_M) -> int:
@@ -264,7 +245,7 @@ def bind(kc):
         kc.GATE_P,
     )
     addr_ctl, alive, bc, bid, gen = kc.addr_ctl, kc.alive, kc.bc, kc.bid, kc.gen
-    is_t0, par, rsrc_ctl, stamp, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.stamp, kc.tok
+    is_t0, par, rsrc_ctl, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.tok
     spin_end, spin_fail = kc.spin_end, kc.spin_fail
     up_task, down_task = kc.sh_up, kc.sh_down
     # weight elements one scale byte covers: a 32x32 block, or 32 of a row
@@ -418,19 +399,14 @@ def bind(kc):
     def work(pre):
         """Claim and run shared items until none is left (or, ``pre``, the
         plan is out); returns 1 if it stopped for the plan."""
-        n_items = fx.Int32(0)
         c = claim(pre, first=True)
         while (c >= fx.Int32(0)) & (c < total):
-            n_items = n_items + fx.Int32(1)
             is_up, q, n = decode(c)
             if is_up:
                 up_item(q, n)
             else:
                 down_item(q, n)
             c = claim(pre)
-        stamp(TR_SH0 if pre else TR_SH1)
-        if const_expr(not pre):
-            stamp(TR_SH2, fx.Int64(n_items))
         return fx.Int32((c < fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
 
     def wait_done():

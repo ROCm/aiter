@@ -19,10 +19,11 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
-    _cvt_scalef32_pk8_fp4_bf16 as emit_cvt_scalef32_pk8_fp4_bf16,
+from aiter.ops.flydsl.kernels.iod.device import launch_rotation
+from aiter.ops.flydsl.kernels.quant_utils import (
+    emit_cvt_scalef32_pk8_fp4_bf16,
+    emit_mx_e8m0_scale,
 )
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
 from aiter.utility.mx_types import MX_DEFAULT_ROUND_MODE as _MX_ROUND_UP
 from aiter.utility.mx_types import MxDtypeInt as _MxDtype
 
@@ -33,9 +34,7 @@ from ..s1f_stage1 import (
     SCOPE_DEV,
     SCOPE_SYS,
     _buffer_atomic_add_ret,
-    _now,
     _rawbar,
-    _store_i64_sys,
     _uniform,
 )
 from .protocol import (
@@ -45,13 +44,10 @@ from .protocol import (
     FLAG_STRIDE,
     GATE_STRIDE,
     PREF_DEPTH,
-    RT_N,
     RUN_STRIDE,
     _load_i32_dev,
     _popc_i32,
     device_fn,
-    launch_rotation,
-    vdst_fence,
 )
 
 
@@ -162,8 +158,8 @@ def produce(kc, n_mine):
     CAP, DEST_STRIDE, E, EPR, EPR_PAD = kc.CAP, kc.DEST_STRIDE, kc.E, kc.EPR, kc.EPR_PAD
     G, H, K, NG = kc.G, kc.H, kc.K, kc.NG
     NGL = kc.NGL
-    PAYLOAD, ROW, RT_BASE = kc.PAYLOAD, kc.ROW, kc.RT_BASE
-    SRC_OFF, TRACE, addr_ctl, lane = kc.SRC_OFF, kc.TRACE, kc.addr_ctl, kc.lane
+    PAYLOAD, ROW = kc.PAYLOAD, kc.ROW
+    SRC_OFF, addr_ctl, lane = kc.SRC_OFF, kc.addr_ctl, kc.lane
 
     # A lane quantizes NG 32-column groups; with hidden % 1024 the last slab
     # holds NGL < WAVE groups. Its idle lanes reread a group of the previous
@@ -186,7 +182,7 @@ def produce(kc, n_mine):
 
     off_ctl, off_disp, off_rowmap, par = kc.off_ctl, kc.off_disp, kc.off_rowmap, kc.par
     peer_va, rank, rsrc_ids, rsrc_wts = kc.peer_va, kc.rank, kc.rsrc_ids, kc.rsrc_wts
-    rsrc_x, stamp, tok = kc.rsrc_x, kc.stamp, kc.tok
+    rsrc_x, tok = kc.rsrc_x, kc.tok
     wave_gid = kc.wave_gid
     # One wave per route (t, k): the token's quant is redone per route
     # (cheap next to the remote round trip) so the routes go out in
@@ -240,8 +236,6 @@ def produce(kc, n_mine):
             rsrc_run = create_buffer_resource_from_addr(
                 peer_va(dst, off_ctl), num_records_bytes=SRC_OFF
             )
-            if const_expr(TRACE):
-                t_issue = _now()
             # Branch-free buffer atomic: idle lanes address past the resource
             # and touch no memory; the return is waited on only at its first use.
             off_l = _buffer_atomic_add_ret(
@@ -255,16 +249,6 @@ def produce(kc, n_mine):
                 1,
                 SCOPE_SYS,
             )
-            if const_expr(TRACE):
-                rocdl.s_wait_loadcnt(0)
-                t_back = _now()
-                if (lane == fx.Int32(0)) & (r < fx.Int32(RT_N)):
-                    rt_va = (
-                        addr_ctl + fx.Int64(RT_BASE * 4) + fx.Int64(r * fx.Int32(32))
-                    )
-                    _store_i64_sys(rt_va, t_issue)
-                    _store_i64_sys(rt_va + fx.Int64(8), t_back)
-                    _store_i64_sys(rt_va + fx.Int64(24), fx.Int64(dst))
         # Lane l owns 32-column groups l + 32 * jj: 64 B of bf16 in,
         # 16 B of fp4 and one e8m0 byte out (compact_plan._wire_quant).
         packed = []
@@ -292,9 +276,7 @@ def produce(kc, n_mine):
         packed_v = []
         for jj in range_constexpr(NG):
             packed_v.append(
-                vdst_fence(
-                    fx.Vector.from_elements(packed[4 * jj : 4 * jj + 4], dtype=fx.Int32)
-                )
+                fx.Vector.from_elements(packed[4 * jj : 4 * jj + 4], dtype=fx.Int32)
             )
         # Lane q < 8 packs the e8m0 bytes of groups 4q .. 4q+3 of each
         # 32-group slab into one dword.
@@ -314,8 +296,6 @@ def produce(kc, n_mine):
                 kc.rsrc_ctl, fx.Int32(kc.GATE_S + 256 * GATE_STRIDE) + r
             )
         off = _uniform(readlane(T.i32, arith.unwrap(off_l), 0))
-        if const_expr(TRACE):
-            stamp(8)
         if valid & (off < fx.Int32(CAP)):
             row = le * fx.Int32(CAP) + off
             # Sized resources: a masked buffer store sends its idle
@@ -344,15 +324,6 @@ def produce(kc, n_mine):
                 peer_va(dst, off_rowmap) + fx.Int64(row) * fx.Int64(8),
                 num_records_bytes=8,
             )
-            if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-                if (lane == fx.Int32(0)) & (r < fx.Int32(RT_N)):
-                    _store_i64_sys(
-                        addr_ctl
-                        + fx.Int64(RT_BASE * 4)
-                        + fx.Int64(r * fx.Int32(32))
-                        + fx.Int64(16),
-                        _now(),
-                    )
             meta = fx.Int32(rank * DEST_STRIDE) + r
             buffer_store(
                 fx.Vector.from_elements([meta, w_bits], dtype=fx.Int32),

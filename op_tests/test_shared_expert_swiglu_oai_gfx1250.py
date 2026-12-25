@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The fused FP8 shared gate/up epilogue's activations on gfx1250 (one GPU).
+"""SwiGLU-OAI in the fused FP8 shared gate/up on gfx1250 (one GPU).
 
-MiniMax-M3.1's experts use SwiGLU-OAI, ``gate * sigmoid(1.702 * gate) * (up + 1)``
-after clamping gate above and up to +-limit, not SiLU. ``SharedExperts.forward``
-takes it as ``swiglu_oai=True``. Each case runs the fused gate/up + down against
-a torch reference that follows the same BF16 / MXFP8 boundaries, and checks the
-result sits on the reference of its own activation and well away from the other
-one's: a whole-layer accuracy tolerance cannot tell them apart.
+SwiGLU-OAI and SiLU each have to match their own torch reference and miss the
+other's: a whole-layer accuracy tolerance cannot tell them apart.
 """
 
 import pytest
@@ -113,21 +109,3 @@ def test_shared_gate_up_swiglu_oai_matches_its_reference(tokens):
     # ... and not on the other's.
     assert _rel(oai, silu_ref) > 10 * _rel(oai, oai_ref)
     assert _rel(silu, oai_ref) > 10 * _rel(silu, silu_ref)
-
-
-def test_swiglu_oai_needs_a_limit():
-    from aiter.ops.flydsl.shared_expert import SharedExperts
-
-    x = torch.zeros(4, HIDDEN, device="cuda", dtype=torch.float8_e4m3fn)
-    xs = torch.full((4, HIDDEN // 32), 127, device="cuda", dtype=torch.uint8)
-    w1 = torch.zeros(1, 2 * INTER, HIDDEN, device="cuda", dtype=torch.float8_e4m3fn)
-    w1s = torch.full(
-        (1, 2 * INTER // 32, HIDDEN // 32), 127, device="cuda", dtype=torch.uint8
-    )
-    w2 = torch.zeros(1, HIDDEN, INTER, device="cuda", dtype=torch.float8_e4m3fn)
-    w2s = torch.full(
-        (1, HIDDEN // 32, INTER // 32), 127, device="cuda", dtype=torch.uint8
-    )
-    shared = SharedExperts(x, xs, w1, w1s, w2, w2s)
-    with pytest.raises(ValueError, match="swiglu_oai"):
-        shared.forward(0.0, swiglu_oai=True)

@@ -404,6 +404,22 @@ def mega_mhc_shuffle_fn(fn):
 
 
 @cache
+def _precompile_stream_h5120():
+    """Load the torch-excluded HIP fallback without launching a dummy kernel."""
+    from ..jit import core
+
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("precompile Mega-MHC before graph capture")
+    name = "module_mega_mhc_stream_h5120"
+    try:
+        core.get_module(name)
+    except ModuleNotFoundError:
+        # Same locked, arch-aware build as other torch-excluded extensions.
+        core.build_ctypes_module(name)
+        core.get_module(name)
+
+
+@cache
 def _native_launcher(hidden):
     # Fixed names share the same JSON recipes between JIT and wheel prebuilds.
     suffix = f"h{hidden}" if hidden else "generic"

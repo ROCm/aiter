@@ -7,7 +7,6 @@ CompactMegaSet."""
 
 from __future__ import annotations
 
-import os
 import warnings
 
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
@@ -32,9 +31,6 @@ from .kernel import make_megakernel
 from .protocol import (
     CTL_ERR,
     CTL_FAIL,
-    RT_N,
-    TR_N,
-    TR_SH0,
     ctl_words,
 )
 from .shared import (
@@ -125,23 +121,19 @@ class MegaKernel:
         # Per-call switch for in-process A/B against the staged path. All
         # ranks must flip it together (the paths share no protocol state).
         self.enabled = True
-        self._ctl_words = ctl_words(
+        words = ctl_words(
             experts_per_rank=epr,
             mt_cap=self.mt_cap,
             workers=self.workers,
             npes=config.world_size,
             compact=compact,
         )
-        # Control words, trace stamps, route stamps, shared-expert counters.
+        # Control words, then the shared experts' counters.
         self.ctl = torch.zeros(
-            self._ctl_words
-            + 2 * TR_N * self.workers
-            + 8 * RT_N
-            + shared_ctl_words(max_tok_per_rank=geo.max_tokens_per_rank),
+            words + shared_ctl_words(max_tok_per_rank=geo.max_tokens_per_rank),
             dtype=torch.int32,
             device=device,
         )
-        self._traced = 0
         # One launcher per (activation, placed-B constants): the layers of a
         # model can differ in placement, and a dropped launcher unloads its
         # module, which a graph capture in progress cannot take.
@@ -199,11 +191,8 @@ class MegaKernel:
         constants (``b_placed1``, ``loc_group1``, ``b_placed2``,
         ``loc_group2``): zeros for a weight left unplaced. The EP4 launcher
         also keys on whether both tables have predecoded helper rows."""
-        try:
-            from aiter.ops.flydsl.mega_iod_locality import lookup
-        except ImportError:
-            return (None, None), (0, 1, 0, 1)
         from aiter.ops.flydsl.iod_locality import is_placed
+        from aiter.ops.flydsl.mega_iod_locality import lookup
 
         if is_placed(w1) or is_placed(w2):
             raise ValueError(
@@ -252,14 +241,23 @@ class MegaKernel:
             bool(getattr(se, "w_scale_1x32", False)),
         )
 
-    def _launcher(self, stage1_act, placed, shared, args, routed_scale=1.0):
+    def _launcher(
+        self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
+    ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
         ``routed_scale``: the reduce's compile-time routed scale. A tile that does not
         fit the CU's LDS beside this kernel's arena falls back to the first of
         ``SH_FALLBACK_TILES`` that does, on the plain shared set (the set was
         sized for the tuned tile's items)."""
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale))
+        key = (
+            stage1_act,
+            placed,
+            shared,
+            self._rung,
+            float(routed_scale),
+            external_add,
+        )
         if key not in self._launches:
             from ...tensor_shim import _preload_compiled
 
@@ -272,7 +270,9 @@ class MegaKernel:
                     else (*shared[:3], tile, shared[4], SH_CTAS, False, *shared[7:])
                 )
                 try:
-                    launch = self._build(stage1_act, placed, spec, routed_scale)
+                    launch = self._build(
+                        stage1_act, placed, spec, routed_scale, external_add
+                    )
                     # LDS is checked when FlyDSL traces the launcher, not when
                     # the factory returns it. Never cache or execute a failed tile.
                     _preload_compiled(launch, *args)
@@ -284,7 +284,7 @@ class MegaKernel:
                 break
         return self._launches[key]
 
-    def _build(self, stage1_act, placed, shared, routed_scale=1.0):
+    def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
         config, arena = self.config, self.res.arena
         geo = config.geometry
         return make_megakernel(
@@ -317,6 +317,7 @@ class MegaKernel:
             loc_group2=placed[3],
             ep4_predecoded=len(placed) == 5 and placed[4],
             shared_experts=shared,
+            external_add=external_add,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
             **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
@@ -373,7 +374,13 @@ class MegaKernel:
         return stage1_act, sl
 
     def _line_up(
-        self, stage1_act, args, placed=(0, 1, 0, 1), shared=(), routed_scale=1.0
+        self,
+        stage1_act,
+        args,
+        placed=(0, 1, 0, 1),
+        shared=(),
+        routed_scale=1.0,
+        external_add=False,
     ):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
@@ -392,13 +399,15 @@ class MegaKernel:
         if self._lined_up:
             # A later layer may use another placement or shared tile on
             # this rank alone. Compile it locally, without a second barrier.
-            return self._launcher(stage1_act, placed, shared, args, routed_scale)
+            return self._launcher(
+                stage1_act, placed, shared, args, routed_scale, external_add
+            )
 
         ladder = self._pipeline_ladder()
         while True:
             try:
                 launch = self._launcher(
-                    stage1_act, placed, shared, args, routed_scale
+                    stage1_act, placed, shared, args, routed_scale, external_add
                 )
                 break
             except ValueError as err:
@@ -424,6 +433,7 @@ class MegaKernel:
         *,
         weights=None,
         shared_experts=None,
+        shared_add=False,
         routed_scale=1.0,
     ) -> None:
         """Compile the requested layer variant and line the ranks up for
@@ -447,7 +457,9 @@ class MegaKernel:
             )
         tokens = int(shared_experts.x.shape[0]) if shared_experts is not None else 0
         shared = self._shared_spec(shared_experts, tokens)
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale))
+        if shared and shared_add:
+            raise ValueError("shared_add and shared_experts are mutually exclusive")
+        key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
         if key in self._launches:
             return
         buf = self.ctl.data_ptr()
@@ -484,7 +496,7 @@ class MegaKernel:
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
-            self._line_up(stage1_act, args, placed, shared, routed_scale)
+            self._line_up(stage1_act, args, placed, shared, routed_scale, shared_add)
         except ValueError as err:
             if self._lined_up or shared or "do not fit one CU" not in str(err):
                 raise
@@ -510,6 +522,7 @@ class MegaKernel:
         recv_token_bound=None,
         situ=(DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA),
         shared_experts=None,
+        shared_add=None,
         routed_scale=1.0,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
@@ -535,13 +548,6 @@ class MegaKernel:
             # and the e8m0 plane one 3584 B payload into the wire row).
             return flyc.from_c_void_p(fx.Uint8, int(addr), assumed_align=16)
 
-        tracing = (
-            os.environ.get("AITER_DMK_TRACE", "0") != "0"
-            and self._traced < 6
-            and not torch.cuda.is_current_stream_capturing()
-        )
-        if tracing:
-            self.ctl[self._ctl_words :].zero_()
         disp = arena.local_ptr(self.regions[0])
         if self.layout == "compact":
             # The GEMMs see the rows this step's bound can fill; senders and
@@ -561,6 +567,22 @@ class MegaKernel:
         shared = self._shared_spec(shared_experts, tokens)
         if shared_experts is None:
             sh_ptrs = [self.ctl.data_ptr()] * 9
+            if shared_add is not None:
+                if (
+                    shared_add.dtype != torch.bfloat16
+                    or shared_add.device != hidden_states.device
+                    or shared_add.dim() != 2
+                    or shared_add.shape[0] < tokens
+                    or shared_add.shape[1] != self.config.hidden_dim
+                    or not shared_add.is_contiguous()
+                    or shared_add.data_ptr() % 16
+                ):
+                    raise ValueError(
+                        "shared_add must be contiguous, 16-byte aligned bf16 "
+                        f"[>={tokens}, {self.config.hidden_dim}] on the input device"
+                    )
+                if tokens:
+                    sh_ptrs[-1] = shared_add.data_ptr()
         else:
             se = shared_experts
             sh_ptrs = [
@@ -604,104 +626,11 @@ class MegaKernel:
             *(ptr(p) for p in sh_ptrs),
             fx.Stream(torch.cuda.current_stream()),
         )
-        launch = self._line_up(stage1_act, args, placed, shared, routed_scale)
+        launch = self._line_up(
+            stage1_act, args, placed, shared, routed_scale, shared_add is not None
+        )
         _run_compiled(launch, *args)
-        if tracing:
-            self._traced += 1
-            self._print_trace(tokens)
         return self.res.output(tokens)
-
-    def report(self):
-        """AITER_DMK_TRACE: the last launch's phase stamps (graph replays too)."""
-        if os.environ.get("AITER_DMK_TRACE", "0") != "0":
-            self._print_trace(-1)
-
-    def _print_trace(self, tokens):
-        import torch
-
-        torch.cuda.synchronize()
-        tr = self.ctl[self._ctl_words : self._ctl_words + 2 * TR_N * self.workers]
-        tr = tr.view(torch.int64).view(self.workers, TR_N)
-        dump = os.environ.get("AITER_DMK_TRACE_DUMP", "")
-        if dump:
-            torch.save(
-                tr.cpu(), f"{dump}_r{self.config.rank}_{self.layout}_{self._traced}.pt"
-            )
-        tr = tr.cpu().double()
-        t0 = tr[:, 0].min()
-        rel = (tr - t0) / 100.0  # steady counter: 100 MHz -> us
-        names = [
-            "start",
-            "ticket",
-            "produced",
-            "planned",
-            "gemm1",
-            "gemm2",
-            "flags",
-            "end",
-            "p_ready",
-            "gate_seen",
-            "p_issued",
-            "p_retired",
-            "g2_wait0",
-            "g2_wait1",
-        ]
-        lead = ["src_seen", "plan_lds", "reps_done", "gates_p", "cf_seen", "gates_c"]
-        cols = []
-        for k, n in enumerate(names):
-            c = rel[:, k]
-            # Stamps only some CTAs take may be stale from an earlier launch.
-            c = c[tr[:, k] >= t0] if k >= 8 else c
-            if c.numel() == 0:
-                continue
-            cols.append(f"{n}={c.min():.1f}/{c.median():.1f}/{c.max():.1f}")
-        rt0 = self._ctl_words + 2 * TR_N * self.workers
-        rt = self.ctl[rt0 : rt0 + 8 * RT_N].view(torch.int64)
-        rt = rt.view(RT_N, 4).cpu().double()
-        ok = (rt[:, 0] >= t0) & (rt[:, 1] >= rt[:, 0])
-        if ok.any():
-            r_ = rt[ok]
-            lat = (r_[:, 1] - r_[:, 0]) / 100.0
-            iss = (r_[:, 0] - t0) / 100.0
-            for d in sorted(set(r_[:, 3].long().tolist())):
-                m = r_[:, 3] == d
-                cols.append(
-                    f"atom->r{d}:n={int(m.sum())},issue={iss[m].min():.1f}-{iss[m].max():.1f},"
-                    f"lat={lat[m].min():.1f}/{lat[m].median():.1f}/{lat[m].max():.1f}"
-                )
-        cols.append(
-            "cta0:" + ",".join(f"{n}={rel[0, 14 + k]:.1f}" for k, n in enumerate(lead))
-        )
-        sh = tr[:, TR_SH0] >= t0
-        if sh.any():
-            cols.append(
-                f"shared:pre_end={rel[sh, TR_SH0].median():.1f}/{rel[sh, TR_SH0].max():.1f},"
-                f"post_end={rel[:, TR_SH0 + 1].max():.1f},"
-                f"post_items={int(tr[:, TR_SH0 + 2].clamp(0, 1 << 20).sum())}"
-            )
-        if self.layout == "compact":
-            x1 = rel[:, 23][tr[:, 23] >= t0]
-            cols.append(
-                f"x1:tally={x1.max() if x1.numel() else -1:.1f},"
-                + ",".join(
-                    f"{n}={rel[0, 20 + k]:.1f}"
-                    for k, n in enumerate(("x1_seen", "srep", "gates_s"))
-                )
-            )
-        # The CTAs that finish GEMM2 last: their last unit's wait.
-        late = rel[:, 5].argsort(descending=True)[:3].tolist()
-        cols.append(
-            "late="
-            + ",".join(
-                f"b{b}:g1={rel[b, 4]:.0f},w0={rel[b, 12]:.0f},w1={rel[b, 13]:.0f},g2={rel[b, 5]:.0f}"
-                for b in late
-            )
-        )
-        print(
-            f"[dmk trace r{self.config.rank} T={tokens}] (min/med/max us) "
-            + " ".join(cols),
-            flush=True,
-        )
 
     def errors(self) -> int:
         """Routes dropped for a full expert slot since construction."""
@@ -779,10 +708,6 @@ class CompactMegaSet:
 
     def fails(self) -> list:
         return [sum(site) for site in zip(*(v.fails() for v in self.variants))]
-
-    def report(self):
-        for v in self.variants:
-            v.report()
 
     def __getattr__(self, name):
         if name == "variants":

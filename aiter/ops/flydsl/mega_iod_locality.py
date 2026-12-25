@@ -5,7 +5,7 @@
 
 A 16 KiB granule at ``addr`` is homed on IOD domain
 ``a14 ^ a17 ^ a20 ^ phase[addr >> 21]``; the per-2 MiB-page phase is
-physical, so it is probed once per allocation (``kernels/iod_loc_probe``).
+physical, so it is probed once per allocation (``kernels/iod/probe``).
 Workgroup b runs on domain ``((b + c) % 8) >= 4``, c the rotation of its
 launch, which the kernels read at run time (``launch_rotation``).
 
@@ -116,7 +116,7 @@ def _span(t: torch.Tensor):
 
 def _storage_unfit(t: torch.Tensor):
     """Why ``t``'s bytes cannot be placed in place, or None."""
-    from .kernels.iod_loc_probe import probe_windows
+    from .kernels.iod.probe import probe_windows
 
     nbytes = t.numel() * t.element_size()
     if t.data_ptr() % (4 * GRAN):
@@ -129,7 +129,7 @@ def _storage_unfit(t: torch.Tensor):
 
 
 def _probe(t: torch.Tensor, npass: int = 4):
-    from .kernels.iod_loc_probe import probe_phase
+    from .kernels.iod.probe import probe_phase
 
     torch.cuda.synchronize()
     return probe_phase(t.view(torch.uint8).view(-1), npass, _span(t))
@@ -421,17 +421,6 @@ def placed_tile(w):
         return None
     hit = _PLACED.get(w.data_ptr())
     return None if hit is None else hit[5]
-
-
-def pin_tile(w, tile_n=None):
-    """(tile_n, tile_k) a GEMM reading a placed ``w`` runs: the halved layout
-    tiling when the tuned tile_n already matches it, else the layout tiling.
-    None if ``w`` is not placed."""
-    layout = placed_tile(w)
-    if layout is None:
-        return None
-    ln, lk = layout
-    return (ln // 2, lk * 2) if tile_n == ln // 2 else (ln, lk)
 
 
 def lookup(w, w_scales, N, K, tile_n, tile_k):

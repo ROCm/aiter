@@ -3,8 +3,6 @@
 
 """The recipe's dispatch and combine stages over one shared arena."""
 
-import contextlib
-
 import torch
 
 from .arena import SymmetricArena, _ArenaLayout
@@ -29,6 +27,29 @@ from .stages.base import (
     _DispatchBatch,
     _EpResources,
 )
+
+
+def _warm_dsv_mhc(config, communicator):
+    """Line up DSV4.1 ranks before their first persistent MoE launch.
+
+    The usual 2048-row warmup runs ASM. At 1025..1280 rows even a single
+    DP rank can instead need the HIP fallback, whose cold build can take
+    longer than a peer's entire device-side timeout. Never barrier on a
+    rank-local cache miss or a rank-local token count.
+    """
+    geo = config.geometry
+    if (config.hidden_dim, geo.inter_dim, geo.experts, config.topk) != (
+        5120,
+        2304,
+        384,
+        6,
+    ):
+        return
+    from aiter.ops.mega_mhc import _ASM_PS_HIP_RANGE, _precompile_stream_h5120
+
+    if geo.max_tokens_per_rank >= _ASM_PS_HIP_RANGE[0]:
+        _precompile_stream_h5120()
+        communicator.barrier()
 
 
 def _capabilities_for(recipe: MegaMoERecipe) -> _MoriCapabilities | None:
@@ -94,6 +115,8 @@ class _EpDispatcher:
                 )
             if compact_reason(config) is None:
                 self.compact = CompactMegaSet(config, self.res, self.device)
+            if self.slots is not None or self.compact is not None:
+                _warm_dsv_mhc(config, communicator)
         except BaseException:
             self.close()
             raise
@@ -187,6 +210,7 @@ class _EpDispatcher:
         *,
         weights=None,
         shared_experts=None,
+        shared_add=False,
         routed_scale=1.0,
     ) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
@@ -196,6 +220,7 @@ class _EpDispatcher:
                 recv_token_bound,
                 weights=weights,
                 shared_experts=shared_experts,
+                shared_add=shared_add,
                 routed_scale=routed_scale,
             )
 
@@ -203,11 +228,6 @@ class _EpDispatcher:
         if self._closed:
             return
         self._closed = True
-        for mk in (self.slots, self.compact):
-            if mk is not None:
-                # Diagnostics only (AITER_DMK_TRACE): never fail a close over them.
-                with contextlib.suppress(Exception):
-                    mk.report()
         try:
             # A launch still in flight (a graph replay, say) reads the window:
             # let it finish before anything it reads is freed.
