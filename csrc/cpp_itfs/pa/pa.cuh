@@ -134,6 +134,8 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
         sizeof(scalar_t) / sizeof(cache_t); // 1 for 16bit types, 2 for 8bit types
     constexpr int QKHELOOP = HEAD_SIZE_PER_LOOP / QKHE_PER_FETCH; // 4xQKHE_16B across
                                                                   // warp
+    static_assert(HEAD_SIZE % HEAD_LOOP == 0 && HEAD_SIZE_PER_LOOP % QKHE_PER_FETCH == 0,
+                  "QKHELOOP would drop head dims: unsupported HEAD_SIZE for this KV cache type");
 
     _B16x8 Qlocal[GQA_RATIO_LOOP][HEAD_LOOP][MTP_PER_THREAD][QKHELOOP]
                  [QK_SIZE_RATIO]; // note that 16 contiguous elements of Q should
@@ -309,6 +311,8 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                         CONTIGUOUS_KV_ELEMS_16B_LOAD); // optimized for 16B fetches; assumes
                                                        // minimum block size is 16
     constexpr int VHELOOP = HEAD_SIZE / 16 / NWARPS;
+    static_assert(HEAD_SIZE % (16 * NWARPS) == 0,
+                  "VHELOOP would drop head dims: HEAD_SIZE must be a multiple of 16 * NWARPS");
 
     int vphysical_block_number[VTLOOP];
     int vphysical_block_offset[VTLOOP];
