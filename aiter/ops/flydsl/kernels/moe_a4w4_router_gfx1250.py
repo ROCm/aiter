@@ -14,6 +14,7 @@ from flydsl._mlir.dialects import math as mmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
+from .gemm_common_gfx1250 import prefetch_kernel_code
 from .moe_a4w4_gemm1_gfx1250 import (
     IF,
     V,
@@ -36,7 +37,8 @@ from .moe_a4w4_gemm1_gfx1250 import (
 
 NK = 16
 LOG2E = 1.4426950408889634
-TIMEOUT = 200000
+# watchdog of the grid-wide wait: 1 s of the 100 MHz steady counter
+TIMEOUT = 100_000_000
 RING_DROP = -(
     1 << 29
 )  # 0xE0000000 as i32: an offset past every buffer, the store is dropped
@@ -88,6 +90,7 @@ def body(
     NW,
     J=None,
     decode_tree=False,
+    persist=False,
 ):
     i1, i16, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i16, T.i32, T.i64, T.f32
     v2i16, v4i, v4f, v8bf = V(2, i16), V(4, i32), V(4, f32), V(8, ir.BF16Type.get())
@@ -610,23 +613,8 @@ def body(
         rocdl.sched_barrier(0)
 
     IF(on, LX, ldl)
-    # issue I$ prefetch AFTER kernargs & logits loads (avoids delaying s_load_kmcnt), capped at 8 KB <= .text size
-    llvm.call_intrinsic(
-        None, "llvm.amdgcn.s.setreg", [c32(1 | (24 << 6)), c32(1)], [], []
-    )
-    pc = llvm.inline_asm(i64, [], "s_getpc_b64 $0", "=s", has_side_effects=True)
-
-    def pf_code(_):
-        a_ = arith.addi(arith.andi(pc, c64(~127)), arith.extui(i64, mul(wave, 4096)))
-        llvm.call_intrinsic(
-            None,
-            "llvm.amdgcn.s.prefetch.inst.p1",
-            [llvm.inttoptr(p1, a_), c32(31)],
-            [],
-            [],
-        )
-
-    IF(cmp("slt", mul(wave, 4096), 8192), {}, pf_code)
+    # the whole code into the instruction cache, after the kernarg and logits loads
+    prefetch_kernel_code(NW)
     cb()
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
@@ -785,6 +773,14 @@ def body(
                         ordering=llvm.AtomicOrdering.monotonic,
                         syncscope="agent",
                     )
+                    # the caller's error word outlives the call (the state block does not)
+                    llvm.store(
+                        c32(1),
+                        gp("err"),
+                        alignment=4,
+                        ordering=llvm.AtomicOrdering.monotonic,
+                        syncscope="agent",
+                    )
                     Wt["stop"] = c32(1)
 
                 IF(
@@ -917,7 +913,8 @@ def body(
         # workgroup 0 writes the histogram even after a timeout (gc is 0 then), so a list kernel queued behind it reads defined counts
         hist_owner = arith.andi(cmp("eq", wg, 0), cmp("slt", ex, NE))
         bstore(gc[k], hist_r, sel(hist_owner, mul(ex, 4), RING_DROP))
-        w0 = arith.andi(hist_owner, good)
+        # persist: the block outlives the call, so a watchdog stop writes the zeros of a fresh block (o_row = o_tile = 0 then)
+        w0 = hist_owner if persist else arith.andi(hist_owner, good)
         bstore(o_row, offs_r, sel(w0, mul(ex, 4), RING_DROP))
         bstore(o_tile, opad_r, sel(w0, mul(ex, 4), RING_DROP))
         # pid_map tile t is written by workgroup t % n_wg, by the lane that holds its expert (one store per lane, not a loop over the tiles)
@@ -940,17 +937,18 @@ def body(
 
     def fin(_):
         llvm.store(
-            mul(T_, NK),
+            sel(good, mul(T_, NK), 0) if persist else mul(T_, NK),
             llvm.getelementptr(p1, gp("offs"), [c32(NE)], [-2147483648], i32, 0),
             alignment=4,
         )
         llvm.store(
-            n_tiles,
+            sel(good, n_tiles, 0) if persist else n_tiles,
             llvm.getelementptr(p1, gp("offs_pad"), [c32(NE)], [-2147483648], i32, 0),
             alignment=4,
         )
 
-    IF(arith.andi(arith.andi(cmp("eq", wg, 0), cmp("eq", tid, 0)), good), {}, fin)
+    w00 = arith.andi(cmp("eq", wg, 0), cmp("eq", tid, 0))
+    IF(w00 if persist else arith.andi(w00, good), {}, fin)
     if J is not None:
         # tile t of the job lists (192 rows, the tiles of one expert in a row) belongs to workgroup t % n_wg: the lane that holds its expert writes a
         # 16-byte record (expert, first row, rows, single-tile flag) into the dead counter LDS, emitted in Seg 9 alongside gather/gate
@@ -1038,8 +1036,10 @@ def body(
     bar_ds()
     n_pairs = mul(T_, NK)
     scat_r = make_rsrc("scatter", mul(n_pairs, 4))
-    gath_r = make_rsrc("gather", mul(n_pairs, 4))
-    gate_r = make_rsrc("gate", mul(n_pairs, 4))
+    # job lists: one 8-byte [gather, gate] record per sorted row (the FlyDSL GEMMs); without them two 4-byte words (the older GEMMs)
+    rec = J is not None
+    gath_r = make_rsrc("gather", mul(n_pairs, 8 if rec else 4))
+    gate_r = None if rec else make_rsrc("gate", mul(n_pairs, 4))
     valid = arith.andi(arith.andi(on, cmp("slt", lane, NK)), cmp("eq", stop_, 0))
     ob_e = lget(O_BASE, e)
     olb_e = lget(O_LBASE, e)
@@ -1047,7 +1047,9 @@ def body(
     pos = sel(valid, add(ob_e, rk), 0)
     lpos = sel(valid, add(olb_e, rk), 0)
     q = add(mul(row, NK), lane)
-    sc_off = sel(valid, mul(q, 4), RING_DROP)
+    # persist: a watchdog stop still writes the scatter entries (pos = 0 then)
+    sc_ok = arith.andi(on, cmp("slt", lane, NK)) if persist else valid
+    sc_off = sel(sc_ok, mul(q, 4), RING_DROP)
 
     def loc(_):
         lset(O_POS, lpos, pos)
@@ -1080,8 +1082,13 @@ def body(
         sp = sel(ok, lget(O_POS, at), 0)
         sq = sel(ok, lget(O_Q, at), 0)
         sgv = sel(ok, bc_f(lget(O_G, at)), fcon(0.0))
-        bstore(sq, gath_r, sel(ok, mul(sp, 4), RING_DROP))
-        bstore(sgv, gate_r, sel(ok, mul(sp, 4), RING_DROP))
+        if rec:
+            # one scattered 8-byte store: [gather, gate bits] at the sorted position
+            gg = vec(i32, 2, [sq, bc_i(sgv)])
+            bstore(gg, gath_r, sel(ok, mul(sp, 8), RING_DROP))
+        else:
+            bstore(sq, gath_r, sel(ok, mul(sp, 4), RING_DROP))
+            bstore(sgv, gate_r, sel(ok, mul(sp, 4), RING_DROP))
 
     IF(
         arith.andi(cmp("slt", wave, NW // 2), cmp("slt", shl(w_rot, 5), n_local)),
@@ -1166,14 +1173,26 @@ def body(
         FOR_S(c32(0), n_my, NT // 16, {}, ent)
         z4_ = vec(i32, 4, [0, 0, 0, 0])
         g0_ = add(mul(wg, NT), tid)
+        # count13: the J13 job count goes to the last list entry (GEMM1 dyn_tail), the zero fill stops before it
+        end13 = sub(J["cap13"], 1) if J["count13"] else J["cap13"]
         FOR_S(
-            sel(good, add(J13n, g0_), J["cap13"]),
-            J["cap13"],
+            sel(good, add(J13n, g0_), end13),
+            end13,
             None,
             {},
             lambda i, _: put(J13p, i, z4_),
             step_v=mul(n_wg, NT),
         )
+        if J["count13"]:
+            IF(
+                arith.andi(cmp("eq", wg, 0), cmp("eq", tid, 0)),
+                {},
+                lambda _: put(
+                    J13p,
+                    end13,
+                    vec(i32, 4, [sel(good, J13n, c32(0)), c32(0), c32(0), c32(0)]),
+                ),
+            )
         FOR_S(
             sel(good, add(mul(tall, 7), g0_), J["cap2"]),
             J["cap2"],
@@ -1244,7 +1263,15 @@ def lds_bytes(NE, NW):
     return 12 * NE + 256 + NW * 192 + 8 + 128
 
 
-def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
+def build(
+    NW=32,
+    NE=896,
+    cs=16,
+    jobs=False,
+    decode_tree=False,
+    count13=False,
+    persist=False,
+):
     # a cluster only groups the workgroups for the grid-wide wait: the router has no multicast load
     assert cs in (1, 2, 4, 8, 16), cs
     name = (
@@ -1281,6 +1308,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
             j2: fx.Pointer,
             cap13: fx.Int32,
             cap2: fx.Int32,
+            err: fx.Pointer,
         ):
             shared = fx.SharedAllocator(static=True).allocate(
                 lds_bytes(NE, NW), alignment=256
@@ -1309,6 +1337,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
                     ],
                 )
             )
+            P["err"] = err
             body(
                 P,
                 fx.as_ir_value(T_),
@@ -1325,8 +1354,10 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
                     "j2": j2,
                     "cap13": fx.as_ir_value(cap13),
                     "cap2": fx.as_ir_value(cap2),
+                    "count13": count13,
                 },
                 decode_tree=decode_tree,
+                persist=persist,
             )
 
         @flyc.jit
@@ -1355,6 +1386,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
             j2: fx.Pointer,
             cap13: fx.Int32,
             cap2: fx.Int32,
+            err: fx.Pointer,
             stream: fx.Stream,
         ):
             k_route(
@@ -1382,6 +1414,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
                 j2,
                 cap13,
                 cap2,
+                err,
                 value_attrs={"rocdl.cluster_dims": f"{cs},1,1"},
             ).launch(
                 grid=(n_wg, 1, 1),
@@ -1414,6 +1447,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
         sh: fx.Int32,
         bm_log2: fx.Int32,
         max_tiles: fx.Int32,
+        err: fx.Pointer,
     ):
         shared = fx.SharedAllocator(static=True).allocate(
             lds_bytes(NE, NW), alignment=256
@@ -1442,6 +1476,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
                 ],
             )
         )
+        P["err"] = err
         body(
             P,
             fx.as_ir_value(T_),
@@ -1454,6 +1489,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
             NE,
             NW,
             decode_tree=decode_tree,
+            persist=persist,
         )
 
     @flyc.jit
@@ -1478,6 +1514,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
         sh: fx.Int32,
         bm_log2: fx.Int32,
         max_tiles: fx.Int32,
+        err: fx.Pointer,
         stream: fx.Stream,
     ):
         k_route(
@@ -1501,6 +1538,7 @@ def build(NW=32, NE=896, cs=16, jobs=False, decode_tree=False):
             sh,
             bm_log2,
             max_tiles,
+            err,
             value_attrs={"rocdl.cluster_dims": f"{cs},1,1"},
         ).launch(
             grid=(n_wg, 1, 1), block=(NW * 32, 1, 1), stream=stream, cluster=(cs, 1, 1)

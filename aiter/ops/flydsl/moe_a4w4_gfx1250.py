@@ -1,11 +1,17 @@
 """Routed A4W4 MoE layer on gfx1250 with the FlyDSL router, GEMM1 (W13 + SiTU) and GEMM2 (W2).
 
 Choice by rows M (every output value equal to forward_routed_a4w4 of the a4w4_prefill package):
-  M <= 2048: FlyDSL router (16 workgroups up to 128 rows), then the a4w4_prefill GEMMs of that M;
-  2048 < M <= 8192: FlyDSL router with fused job lists, FlyDSL GEMM1 and GEMM2, a4w4_prefill combine;
+  M <= 768: FlyDSL router (16 workgroups up to 128 rows), then the a4w4_prefill GEMMs of that M;
+  768 < M <= 8192: FlyDSL router with fused job lists, FlyDSL GEMM1 and GEMM2, a4w4_prefill combine
+    (dyn_tail: GEMM1 takes the jobs of its last rounds from a counter, exact SiTU only);
   M > 8192, bf16 router logits or fewer than 256 compute units: forward_routed_a4w4 itself.
 No host syncs: safe to capture in a CUDA graph and replay with new inputs.
-Every call has its own zeroed router state and metadata block: no state is shared between calls or streams.
+A router watchdog timeout (wrong outputs of that call) is recorded per device: moe_a4w4_router_errors() reads it, and a later
+eager call raises.
+The FlyDSL kernels prefetch their whole code into the instruction cache at their start. Above 768 rows the router writes one
+8-byte [gather, gate] record per sorted row for the FlyDSL GEMMs. Up to 256 rows each stream keeps one routing block, zeroed at
+its first use outside a graph capture (the router clears its counters at the end of every call and rewrites every entry the
+later kernels read, zeros after a watchdog stop); above 256 rows every call has its own zeroed block.
 """
 
 import flydsl.compiler as flyc
@@ -44,9 +50,14 @@ from .kernels import moe_a4w4_router_gfx1250 as router
 E, D, N13, TOPK = 896, 3584, 1536, 16
 # GEMM workgroups and job-list consumers: one per compute unit
 N_WG = 256
-FLY_MIN_M, FLY_MAX_M = 2049, 32 * N_WG
+# from here on the FlyDSL GEMMs are faster, measured in a whole layer (norm, front GEMMs, this op, shared down, latent up)
+FLY_MIN_M, FLY_MAX_M = 769, 32 * N_WG
+# GEMM1's dynamic tail from this many rows
+DYN_MIN_M = 2049
 # Values the kernels implement
 SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0
+# GEMM1 rounds whose jobs come from a counter with dyn_tail=True
+DYN_TAIL = 2
 
 _compiled = {}
 _state = {}
@@ -74,8 +85,55 @@ def _device_state(dev):
                 f"moe_a4w4_forward needs gfx1250, got {props.gcnArchName}"
             )
         st = {"fly": props.multi_processor_count >= N_WG}
+        # router watchdog timeouts of any call on this device (the outputs of that call are wrong), read lazily
+        st["err"] = torch.zeros(1, dtype=torch.int32, device=dev)
+        st["err_host"] = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        st["err_stream"] = torch.cuda.Stream(dev)
+        st["err_evt"], st["err_done"] = torch.cuda.Event(), torch.cuda.Event()
+        st["err_calls"], st["err_pending"], st["err_failed"] = 0, False, False
+        # up to 256 rows: the routing block of each stream (kept for the life of the process: graphs may replay into it)
+        st["zo"] = {}
         _state[dev] = st
     return st
+
+
+def moe_a4w4_router_errors(device=None, reset=True):
+    """Number of router watchdog timeouts (0 or 1) since the last reset on this device, with a host sync.
+    A timeout means a call's outputs are wrong; moe_a4w4_forward also raises at a later eager call.
+    """
+    dev = torch.device(
+        "cuda",
+        torch.cuda.current_device() if device is None else torch.device(device).index,
+    )
+    st = _device_state(dev)
+    n = int(st["err"].item())
+    if reset:
+        st["err"].zero_()
+        st["err_failed"] = False
+    return n
+
+
+def _watch_router(st, stream):
+    # eager calls only, no host sync: every 32nd call copies the error word to the host behind the router on a side
+    # stream, and a later call raises once that copy shows a timeout
+    if torch.cuda.is_current_stream_capturing():
+        return
+    if st["err_pending"] and st["err_evt"].query():
+        st["err_pending"] = False
+        st["err_failed"] |= bool(st["err_host"][0])
+    if st["err_failed"]:
+        raise RuntimeError(
+            "moe_a4w4_forward: the router's grid-wide wait timed out in an earlier call, whose outputs are wrong; "
+            "see moe_a4w4_router_errors()"
+        )
+    st["err_calls"] += 1
+    if not st["err_pending"] and st["err_calls"] % 32 == 1:
+        st["err_done"].record(stream)
+        st["err_stream"].wait_event(st["err_done"])
+        with torch.cuda.stream(st["err_stream"]):
+            st["err_host"].copy_(st["err"], non_blocking=True)
+        st["err_evt"].record(st["err_stream"])
+        st["err_pending"] = True
 
 
 def _ptr(t):
@@ -122,6 +180,7 @@ def moe_a4w4_forward(
     situ_linear_beta=25.0,
     pow2_scale=True,
     exact_situ=True,
+    dyn_tail=True,
 ):
     """Routed MoE layer on gfx1250: sigmoid(+bias) top-16 routing with renorm (ties keep the
     lower expert id), MXFP4 activations, SiTU GEMM1, GEMM2 and the weighted sum over top_k.
@@ -129,6 +188,8 @@ def moe_a4w4_forward(
     weights: the dict of moe_a8w4_forward (w13, w13_scale, w2, w2_scale views).
     exact_situ=True: GEMM1's SiTU in the operation order of forward_routed_a4w4 (equal output);
     False: a v_tanh_f32 SiTU, faster above 2048 rows, not bit-identical.
+    dyn_tail=True (with exact_situ=True, above 2048 rows): GEMM1 runs the jobs of its last DYN_TAIL rounds in the order
+    workgroups finish (a global counter) instead of the static list: same output values, faster on skewed routing.
     Supported: top_k=16, routed_scaling_factor=1.0, situ_beta=4.0, situ_linear_beta=25.0,
     pow2_scale=True (MXFP4 scales are powers of two). Returns [M, 3584] bf16."""
     M = hidden_states.shape[0]
@@ -207,9 +268,29 @@ def moe_a4w4_forward(
     # one zeroed block per call: router state, zero bias, debug words and everything later kernels index with
     # (a router watchdog stop leaves no undefined entry; calls on different streams share nothing)
     m0 = sw + ep + 64
-    meta = torch.zeros(
-        m0 + 2 * no + ntp + ep + 2 * n + nj, dtype=torch.int32, device=dev
-    )
+    # the FlyDSL GEMMs read [gather, gate] records (2 n words), the older GEMMs gather and scatter as one 2 n buffer
+    ng = 3 * n if fly else 2 * n
+    size = m0 + 2 * no + ntp + ep + ng + nj
+    pz = tree
+    zk = torch.cuda.current_stream(dev).cuda_stream
+    meta = st["zo"].get(zk) if pz else None
+    if meta is None or meta.numel() < size:
+        if pz and zk not in st["zo"] and not torch.cuda.is_current_stream_capturing():
+            # sized for the largest M of this path (256 rows: bm 16, n 4096)
+            _, _, pmx, _, bmx, _ = _compute_expt_data_internal(
+                E, 256 * TOPK, 16, "meta"
+            )
+            big = (
+                m0
+                + 2 * (-(-(E + 1) // bmx) * bmx)
+                + (-(-pmx.shape[0] // 64) * 64)
+                + ep
+                + 2 * 256 * TOPK
+            )
+            st["zo"][zk] = torch.zeros(max(big, size), dtype=torch.int32, device=dev)
+            meta = st["zo"][zk]
+        else:
+            meta = torch.zeros(size, dtype=torch.int32, device=dev)
     state, dbg = meta[:sw], meta[sw + ep : sw + ep + 32]
     b = meta[sw : sw + E].view(torch.float32) if bias is None else bias.float()
     b = _dense(b)
@@ -218,7 +299,7 @@ def moe_a4w4_forward(
     pid_map, hist = meta[p0 : p0 + nt], meta[p0 + ntp : p0 + ntp + E]
     # GEMM1 of the a4w4_prefill package reads gather and scatter as one 2 n buffer
     g0 = p0 + ntp + ep
-    gath, scat = meta[g0 : g0 + n], meta[g0 + n : g0 + 2 * n]
+    gath, scat = meta[g0 : g0 + ng - n], meta[g0 + ng - n : g0 + ng]
     s = fx.Stream(torch.cuda.current_stream(dev).cuda_stream)
     args = [
         _ptr(lg), _ptr(x), _ptr(b), _ptr(state), _ptr(hq), _ptr(hs), _ptr(ids),
@@ -229,10 +310,11 @@ def moe_a4w4_forward(
     if not fly:
         _run(
             di,
-            ("router", nw, False, tree),
-            lambda: router.build(nw, jobs=False, decode_tree=tree),
-            (*args, s),
+            ("router", nw, False, tree, pz),
+            lambda: router.build(nw, jobs=False, decode_tree=tree, persist=pz),
+            (*args, _ptr(st["err"]), s),
         )
+        _watch_router(st, torch.cuda.current_stream(dev))
         rd = RoutingData(
             block_m=bm, gate_scal=gate, expt_hist=hist, n_expts_tot=E, n_expts_act=TOPK,
             expt_data=ExptData(hist, offs, offs_pad, pid_map), topk_ids=ids,
@@ -269,7 +351,7 @@ def moe_a4w4_forward(
         )
 
     # FlyDSL GEMMs on the router's job lists: n_wg workgroups, a list entry is 4 int32
-    j0 = g0 + 2 * n
+    j0 = g0 + ng
     j13, j2 = meta[j0 : j0 + 4 * c13].view(c13, 4), meta[j0 + 4 * c13 : j0 + nj].view(
         c2, 4
     )
@@ -278,20 +360,24 @@ def moe_a4w4_forward(
         e((n, N13 // 64), torch.uint8),
         e((n, D), torch.int16),
     )
+    d13 = DYN_TAIL if dyn_tail and exact_situ and M >= DYN_MIN_M else 0
+    # the job-list router has 16 or 32 waves per workgroup
+    nw = max(nw, 16)
     _run(
         di,
-        ("router", nw, True, False),
-        lambda: router.build(nw, jobs=True),
-        (*args, _ptr(j13), _ptr(j2), c13, c2, s),
+        ("router", nw, True, False, d13 > 0),
+        lambda: router.build(nw, jobs=True, count13=d13 > 0),
+        (*args, _ptr(j13), _ptr(j2), c13, c2, _ptr(st["err"]), s),
     )
+    _watch_router(st, torch.cuda.current_stream(dev))
     _run(
-        di, ("gemm1", exact_situ), lambda: gemm1.build(exact=exact_situ),
+        di, ("gemm1", exact_situ, d13), lambda: gemm1.build(exact=exact_situ, dyn_tail=d13),
         (_ptr(hq), _ptr(hs), _ptr(weights["w13"]), _ptr(weights["w13_scale"]), _ptr(gath), _ptr(j13),
          _ptr(yq), _ptr(ys), c13, M, N_WG, hq.stride(0), hs.stride(0), _ptr(dbg), s),
     )  # fmt: skip
     _run(
         di, ("gemm2",), lambda: gemm2.build(),
-        (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), _ptr(gate), _ptr(j2),
+        (_ptr(yq), _ptr(ys), _ptr(weights["w2"]), _ptr(weights["w2_scale"]), _ptr(gath), _ptr(j2),
          _ptr(o), c2, N_WG, _ptr(dbg), s),
     )  # fmt: skip
     return rv2.launch_reduce_exact_split(

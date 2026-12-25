@@ -1,20 +1,21 @@
 """moe_a4w4_forward against forward_routed_a4w4 (every output value equal), eagerly and in a CUDA graph
-replayed with new inputs, on weight views built the way vLLM builds them from the FlyDSL-layout weights;
-plus the cosine similarity against the a8w4 chain (FP8 activations) on the same weights.
+replayed with new inputs, on weight views built the way vLLM builds them from the FlyDSL-layout weights,
+with GEMM1's dynamic tail on (default) and off; plus the cosine similarity against the a8w4 chain (FP8
+activations) on the same weights.
 """
 
 import argparse
 
 import torch
 
-from aiter.ops.flydsl.moe_a4w4_gfx1250 import moe_a4w4_forward
+from aiter.ops.flydsl.moe_a4w4_gfx1250 import moe_a4w4_forward, moe_a4w4_router_errors
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.a4w4_prefill.moe_a4w4_fast import (
     forward_routed_a4w4,
 )
 from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
 E, D, N13 = 896, 3584, 1536
-M_LIST = (1, 8, 96, 240, 256, 257, 1707, 2048, 2049, 7147, 7770, 8192)
+M_LIST = (1, 8, 96, 240, 256, 257, 768, 769, 1707, 2048, 2049, 7147, 7770, 8192)
 
 
 def vllm_views(w13, w13_scale, w2, w2_scale):
@@ -58,14 +59,19 @@ def differing(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).sum())
 
 
-def check_eager(M, W, dev, **kw):
+def check_eager(M, W, dev, fwd=None, **kw):
     x, lg, b = make_inputs(M, M, dev, **kw)
     ref = forward_routed_a4w4(x, lg, b, W)
-    out = moe_a4w4_forward(x, lg, W, top_k=16, e_score_correction_bias=b)
+    out = moe_a4w4_forward(x, lg, W, top_k=16, e_score_correction_bias=b, **(fwd or {}))
     torch.cuda.synchronize()
     d = differing(out, ref)
-    print(f"M {M} {kw or ''} eager: {d} of {out.numel()} values differ", flush=True)
-    return d == 0
+    e = moe_a4w4_router_errors(dev)
+    print(
+        f"M {M} {kw or ''} {fwd or ''} eager: {d} of {out.numel()} values differ, "
+        f"{e} router timeouts",
+        flush=True,
+    )
+    return d == 0 and e == 0
 
 
 def check_graph(M, W, dev, replays=3):
@@ -85,8 +91,12 @@ def check_graph(M, W, dev, replays=3):
         ref = forward_routed_a4w4(x, lg, b, W)
         torch.cuda.synchronize()
         d = differing(out, ref)
-        print(f"M {M} graph replay {i}: {d} of {out.numel()} values differ", flush=True)
-        ok &= d == 0
+        e = moe_a4w4_router_errors(dev)
+        print(
+            f"M {M} graph replay {i}: {d} of {out.numel()} values differ, {e} router timeouts",
+            flush=True,
+        )
+        ok &= d == 0 and e == 0
     del g
     return ok
 
@@ -132,6 +142,8 @@ def main():
         ok &= check_eager(M, W, dev, dtype=torch.bfloat16)
     for M in () if a.no_extras else (96, 7147):
         ok &= check_eager(M, W, dev, bias=False)
+    for M in () if a.no_extras else (2049, 7770):
+        ok &= check_eager(M, W, dev, fwd={"dyn_tail": False})
     for M in a.a8w4:
         ok &= check_a8w4(M, W, dev)
     print("ALL OK" if ok else "FAILURES", flush=True)

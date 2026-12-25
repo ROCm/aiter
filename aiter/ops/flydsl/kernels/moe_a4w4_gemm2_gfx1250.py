@@ -12,6 +12,7 @@ from flydsl._mlir.dialects import arith, llvm, vector
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
+from .gemm_common_gfx1250 import prefetch_kernel_code
 from .moe_a4w4_gemm1_gfx1250 import (
     DO_WHILE,
     IF,
@@ -49,7 +50,9 @@ S_B = W_B + 16 * 128
 P = 144
 X_B = TR * P
 XS_B = TR * 24 + 128
-G_B = TR * 4 + 128
+G_B = (
+    TR * 8 + 128
+)  # gates: word 1 of the 8-byte [gather, gate] records of the job's rows
 PC = 16 * 272
 HP = PC // 2
 E_B = HP + 128
@@ -305,7 +308,7 @@ def body(lds):
     def load_info(t, js, S):
         """x scales and gates of job t: whole 128-byte lines, from the line in which the first row starts"""
         p = arith.addi(K("xs"), arith.muli(zx(ext(t, 1)), c64(24)))
-        u = arith.addi(K("g"), arith.muli(zx(ext(t, 1)), c64(4)))
+        u = arith.addi(K("g"), arith.muli(zx(ext(t, 1)), c64(8)))
         tload(
             add(OXS, mul(js, XS_B)),
             arith.andi(p, c64(~127)),
@@ -326,7 +329,7 @@ def body(lds):
             0,
             band(
                 add(
-                    add(mul(ext(t, 2), 4), arith.trunci(i32, arith.andi(u, c64(127)))),
+                    add(mul(ext(t, 2), 8), arith.trunci(i32, arith.andi(u, c64(127)))),
                     127,
                 ),
                 ~127,
@@ -452,6 +455,8 @@ def body(lds):
             w5,
             lambda S: IF(cmp("eq", w, 4), S, lambda S: load_info(cur0, c32(0), S)),
         )
+        # the whole code into the instruction cache, behind the first loads (a kernel before this one evicted it)
+        prefetch_kernel_code(8)
         S["nn"] = job(2)
         S["njob"] = c32(0)
 
@@ -595,14 +600,14 @@ def body(lds):
                     arith.trunci(
                         i32,
                         arith.andi(
-                            arith.addi(K("g"), arith.muli(zx(ext(t, 1)), c64(4))),
+                            arith.addi(K("g"), arith.muli(zx(ext(t, 1)), c64(8))),
                             c64(127),
                         ),
                     ),
                 ),
-                mul(add(row0, l15), 4),
+                add(mul(add(row0, l15), 8), 4),
             )
-            gt = [arith.bitcast(f32, ld4(add(gp, i * 64))) for i in range(RG)]
+            gt = [arith.bitcast(f32, ld4(add(gp, i * 128))) for i in range(RG)]
             step(KS, S)
 
             def last(S):

@@ -3,6 +3,7 @@ One 8-wave workgroup per CU, persistent job list (expert, first row, rows <= 192
 weight scales (wave 6) and gathered x rows + x scales (waves 0-5) through a 3-slot ring, one split barrier per K step of 128.
 exact=True (default): the SiTU epilogue in the operation order of today's W13, every output byte identical to it; exact=False: the v_tanh_f32
 form (the default HIP build), faster, about 3 FP4 values per million one code step away.
+dyn_tail=D > 0: the static list for the first rounds, then the jobs of the last D rounds from a global counter (same output).
 Every device branch and loop is an explicit scf op; Python loops and ifs run at trace time (HIP #pragma unroll / if constexpr).
 """
 
@@ -13,6 +14,8 @@ from flydsl._mlir.dialects import arith, llvm, scf, vector
 from flydsl._mlir.dialects import math as mmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
+
+from .gemm_common_gfx1250 import prefetch_kernel_code
 
 NW, NX, KR, RG, NC = 5, 3, 14, 6, 3
 LKEYS = ("ga", "d", "n", "nt", "g1", "i0", "i1", "i2", "i3")
@@ -25,6 +28,7 @@ OXS = OX + NX * XR_B
 OY = OXS + 2 * TR * S_P
 OYS = OY + TR * X_P
 LDS_B = OYS + TR * 16
+O_DYN = LDS_B
 ARG = {
     "x": 0,
     "xs": 8,
@@ -277,7 +281,7 @@ def twait(n):
     )
 
 
-def body(lds, exact):
+def body(lds, exact, dyn_tail=0):
     i1, i8, i32, i64, f32 = ir.IntegerType.get_signless(1), T.i8, T.i32, T.i64, T.f32
     v4i, v8i, v2f, v8f, v16f = (
         V(4, i32),
@@ -317,8 +321,7 @@ def body(lds, exact):
     z4 = vec(i32, 4, [0] * 4)
     z8 = vec(i32, 8, [0] * 8)
 
-    def job(r):
-        p = add(bid, mul(r, A("n_wg")))
+    def job_at(p, ok):
         S = {"t": z4}
 
         def ld(S):
@@ -329,8 +332,26 @@ def body(lds, exact):
                 invariant=True,
             )
 
-        IF(cmp("slt", p, A("n_jobs")), S, ld)
+        IF(ok, S, ld)
         return S["t"]
+
+    def job(r):
+        p = add(bid, mul(r, A("n_wg")))
+        return job_at(p, cmp("slt", p, A("n_jobs")))
+
+    def unit_pos(idx):
+        q_ = band(idx, 255)
+        hh = lshr(q_, 7)
+        rr = band(q_, 127)
+        u = add(
+            mul(lshr(rr, 2), 8),
+            sel(
+                cmp("eq", hh, 0),
+                sel(cmp("eq", band(rr, 3), 0), 0, add(band(rr, 3), 4)),
+                add(band(rr, 3), 1),
+            ),
+        )
+        return add(sub(idx, q_), u)
 
     li = add(
         add(mul(add(w, mul(lshr(lane, 4), 6)), 16), mul(band(lane, 7), 2)),
@@ -340,7 +361,7 @@ def body(lds, exact):
     def gi_of(t):
         t1, t2 = ext(t, 1), ext(t, 2)
         r = add(t1, sel(cmp("slt", li, t2), li, sub(t2, 1)))
-        gp = llvm.getelementptr(p1, A("gi", p1), [r], [-2147483648], i32, 0)
+        gp = llvm.getelementptr(p1, A("gi", p1), [shl(r, 1)], [-2147483648], i32, 0)
         return llvm.load(i32, gp, alignment=4)
 
     def rows_of(t, p):
@@ -558,6 +579,15 @@ def body(lds, exact):
         """start of step 2 X + h: wait for the others, refill the ring slot that they released, signal"""
         bwait()
         w = opq(w0, True, "=s,0")
+        if dyn_tail > 0 and first and h == 0:
+            IF(
+                arith.andi(cmp("eq", tid, 0), S["dyn_on"]),
+                {},
+                lambda _: (
+                    llvm.store(S["dyn_idx"], lds_ptr(O_DYN), alignment=4),
+                    wait_ds(0),
+                ),
+            )
         prv2 = ext(S["prv"], 2)
         if first and h == 0:
 
@@ -815,10 +845,50 @@ def body(lds, exact):
                 load_x(S, X == 0, 0, w0)
 
         IF(cmp("eq", w, 7), S, pro7, prox)
+        # the whole code into the instruction cache, behind the first loads (a kernel before this one evicted it)
+        prefetch_kernel_code(8)
         S.update(prv=z4, cur=cur0, njob=c32(0), cw=c32(0), cx=c32(OX))
+        if dyn_tail > 0:
+            j13n = llvm.load(
+                i32,
+                llvm.getelementptr(
+                    p4,
+                    A("jobs", p4),
+                    [unit_pos(sub(A("n_jobs"), 1))],
+                    [-2147483648],
+                    v4i,
+                    0,
+                ),
+                alignment=16,
+                invariant=True,
+            )
+            n_rnd = lshr(add(j13n, 255), 8)
+            r_stat = sel(cmp("sgt", n_rnd, dyn_tail), sub(n_rnd, dyn_tail), c32(1))
+            cut_dyn = mul(r_stat, 256)
 
         def job_body(S):
-            nxt = job(add(S["njob"], 1))
+            r_nxt = add(S["njob"], 1)
+            if dyn_tail > 0:
+                S["dyn_on"] = cmp("sge", r_nxt, r_stat)
+                D_ = {"idx": c32(0)}
+
+                def fetch_dyn(D_):
+                    # one lane of the workgroup takes the next job; inline asm keeps the atomic and its wait together in this
+                    # branch, so nothing is in flight at the barriers after it (llvm.atomicrmw leaves the wait to the compiler)
+                    off = llvm.inline_asm(
+                        i32,
+                        [c32(0), c32(1), A("dbg", p1)],
+                        "global_atomic_add_u32 $0, $1, $2, $3 th:TH_ATOMIC_RETURN scope:SCOPE_DEV\n\ts_wait_loadcnt 0x0",
+                        "=&v,v,v,s",
+                        has_side_effects=True,
+                    )
+                    D_["idx"] = add(cut_dyn, off)
+
+                IF(arith.andi(cmp("eq", tid, 0), S["dyn_on"]), D_, fetch_dyn)
+                S["dyn_idx"] = D_["idx"]
+                nxt = z4
+            else:
+                nxt = job(r_nxt)
             IF(
                 cmp("eq", w, 7),
                 {},
@@ -913,6 +983,17 @@ def body(lds, exact):
                 S["cx"] = sel(cmp("eq", ncx, OXS), OX, ncx)
 
             rnd(0, True, S)
+            if dyn_tail > 0:
+                N_ = {"t": z4}
+
+                def ld_dyn(N_):
+                    idx = rocdl.readfirstlane(i32, ld4(O_DYN))
+                    N_["t"] = job_at(unit_pos(idx), cmp("slt", idx, j13n))
+
+                IF(S["dyn_on"], N_, ld_dyn, lambda N_: N_.__setitem__("t", job(r_nxt)))
+                nxt = N_["t"]
+                del S["dyn_on"]
+                del S["dyn_idx"]
 
             def newgp(S):
                 S["gp"] = gi_of(nxt)
@@ -968,7 +1049,9 @@ def body(lds, exact):
     IF(cmp("ne", ext(cur0, 2), 0), {}, main)
 
 
-def build(exact=True):
+# dyn_tail=D > 0: the jobs of the last D rounds come from a counter in dbg word 0; the router (count13) writes the job count at the
+# last list entry; 256 workgroups and a list size that is a multiple of 256
+def build(exact=True, dyn_tail=0):
     @flyc.kernel(name="k_w13_fly" if exact else "k_w13_fly_tanh")
     def k_w13(
         x: fx.Pointer,
@@ -986,11 +1069,17 @@ def build(exact=True):
         sxs: fx.Int32,
         dbg: fx.Pointer,
     ):
-        shared = fx.SharedAllocator(static=True).allocate(LDS_B, alignment=256)
+        shared = fx.SharedAllocator(static=True).allocate(
+            LDS_B + (16 if dyn_tail > 0 else 0), alignment=256
+        )
         lds = fx.as_ir_value(
             fx.Int32(fx.ptrtoint(object.__getattribute__(shared, "_ptr")))
         )
-        body(lds, exact)
+        body(
+            lds,
+            exact,
+            dyn_tail=dyn_tail,
+        )
 
     @flyc.jit
     def launch(
