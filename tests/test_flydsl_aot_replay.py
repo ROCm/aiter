@@ -130,6 +130,22 @@ def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
         assert isinstance(tensor_shim.current_stream_arg(), fx.Stream)
 
 
+def test_the_dry_run_never_asks_hip_whether_cuda_is_available(monkeypatch):
+    """FakeTensorMode asks ``torch.cuda.is_available()`` as it is entered, as it
+    moves a tensor to a device and as it makes its first CUDA tensor; HIP's
+    answer opens the driver."""
+
+    def no_hip():
+        raise RuntimeError("HIP reached: hipGetDeviceCount")
+
+    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", no_hip)
+    with dry_run("gfx950", 256):
+        assert torch.cuda.is_available() is False
+        moved = torch.tensor([1, 2]).to("cuda:0")
+        built = torch.tensor([1, 2], device="cuda:0")
+    assert moved.device.type == built.device.type == "cuda"
+
+
 def test_a_replay_batch_holds_one_cu_count(monkeypatch):
     monkeypatch.setattr(replay, "_JOBS_PER_WORKER", 4)
     jobs = [
