@@ -120,6 +120,7 @@ def make_megakernel(
     ep4_predecoded=False,
     ctl_capacity=0,
     routed_scale=1.0,
+    external_add=False,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -146,6 +147,8 @@ def make_megakernel(
     ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
+    ``external_add``: read one already-ready BF16 plane from ``sh_out``.
+    It participates only in the reduce, never in shared task scheduling.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -348,7 +351,9 @@ def make_megakernel(
         if len(shared_experts or ()) > 3
         else shared.shared_tile(H, SI)
     )
-    sh_kw = {"SE": SE}
+    if external_add and SE:
+        raise ValueError("external_add and shared_experts are mutually exclusive")
+    sh_kw = {"SE": SE, "RED_SHARED": SE + int(external_add)}
     if SE:
         SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
         sh_kw.update(
@@ -894,7 +899,7 @@ def make_megakernel(
         if SPLIT:
             ARENA_LDS = max(ARENA_LDS, shard["lds"])
         sh_up = sh_down = None
-        sh_sfx = ""
+        sh_sfx = "_shadd" if external_add else ""
         if SE:
             sh_up, sh_down, sh_sfx, sh_arena = shared.build_shared_tasks(
                 experts=SE,

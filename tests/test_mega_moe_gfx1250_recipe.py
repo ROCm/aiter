@@ -1449,9 +1449,10 @@ def test_dsv_ep4_receive_bounds_and_helper(monkeypatch, tpr):
         assert not compact and not regions
         return
     assert mk.compact_reason(cfg) is None
-    assert [(v[2]["tile_m"], v[3]) for v in compact] == (
-        [(64, 3)] if tpr <= 512 else [(64, 3), (128, 2)]
-    )
+    assert [(v[2]["tile_m"], v[3]) for v in compact] == [(128, 2)]
+    if tpr >= 1280:
+        # ATOM dummy ranks contribute one row each beside the active rank.
+        assert compact[0][0] < sum((1, 1, 1, 1280)) <= compact[0][1]
     for index, (_, hi, tile, ctas) in enumerate(compact):
         assert tile["ep4"] and mk.stream_reason(cfg, tile, ctas) is None
         m = tile["tile_m"]

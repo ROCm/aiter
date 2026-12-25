@@ -252,14 +252,23 @@ class MegaKernel:
             bool(getattr(se, "w_scale_1x32", False)),
         )
 
-    def _launcher(self, stage1_act, placed, shared, args, routed_scale=1.0):
+    def _launcher(
+        self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
+    ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
         ``routed_scale``: the reduce's compile-time routed scale. A tile that does not
         fit the CU's LDS beside this kernel's arena falls back to the first of
         ``SH_FALLBACK_TILES`` that does, on the plain shared set (the set was
         sized for the tuned tile's items)."""
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale))
+        key = (
+            stage1_act,
+            placed,
+            shared,
+            self._rung,
+            float(routed_scale),
+            external_add,
+        )
         if key not in self._launches:
             from ...tensor_shim import _preload_compiled
 
@@ -272,7 +281,9 @@ class MegaKernel:
                     else (*shared[:3], tile, shared[4], SH_CTAS, False, *shared[7:])
                 )
                 try:
-                    launch = self._build(stage1_act, placed, spec, routed_scale)
+                    launch = self._build(
+                        stage1_act, placed, spec, routed_scale, external_add
+                    )
                     # LDS is checked when FlyDSL traces the launcher, not when
                     # the factory returns it. Never cache or execute a failed tile.
                     _preload_compiled(launch, *args)
@@ -284,7 +295,7 @@ class MegaKernel:
                 break
         return self._launches[key]
 
-    def _build(self, stage1_act, placed, shared, routed_scale=1.0):
+    def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
         config, arena = self.config, self.res.arena
         geo = config.geometry
         return make_megakernel(
@@ -317,6 +328,7 @@ class MegaKernel:
             loc_group2=placed[3],
             ep4_predecoded=len(placed) == 5 and placed[4],
             shared_experts=shared,
+            external_add=external_add,
             routed_scale=float(routed_scale),
             seg_cols=stream_seg_cols(config) if self.stream else 4,
             **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
@@ -373,7 +385,13 @@ class MegaKernel:
         return stage1_act, sl
 
     def _line_up(
-        self, stage1_act, args, placed=(0, 1, 0, 1), shared=(), routed_scale=1.0
+        self,
+        stage1_act,
+        args,
+        placed=(0, 1, 0, 1),
+        shared=(),
+        routed_scale=1.0,
+        external_add=False,
     ):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
@@ -392,13 +410,15 @@ class MegaKernel:
         if self._lined_up:
             # A later layer may use another placement or shared tile on
             # this rank alone. Compile it locally, without a second barrier.
-            return self._launcher(stage1_act, placed, shared, args, routed_scale)
+            return self._launcher(
+                stage1_act, placed, shared, args, routed_scale, external_add
+            )
 
         ladder = self._pipeline_ladder()
         while True:
             try:
                 launch = self._launcher(
-                    stage1_act, placed, shared, args, routed_scale
+                    stage1_act, placed, shared, args, routed_scale, external_add
                 )
                 break
             except ValueError as err:
@@ -424,6 +444,7 @@ class MegaKernel:
         *,
         weights=None,
         shared_experts=None,
+        shared_add=False,
         routed_scale=1.0,
     ) -> None:
         """Compile the requested layer variant and line the ranks up for
@@ -447,7 +468,9 @@ class MegaKernel:
             )
         tokens = int(shared_experts.x.shape[0]) if shared_experts is not None else 0
         shared = self._shared_spec(shared_experts, tokens)
-        key = (stage1_act, placed, shared, self._rung, float(routed_scale))
+        if shared and shared_add:
+            raise ValueError("shared_add and shared_experts are mutually exclusive")
+        key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
         if key in self._launches:
             return
         buf = self.ctl.data_ptr()
@@ -484,7 +507,7 @@ class MegaKernel:
             fx.Stream(torch.cuda.current_stream()),
         )
         try:
-            self._line_up(stage1_act, args, placed, shared, routed_scale)
+            self._line_up(stage1_act, args, placed, shared, routed_scale, shared_add)
         except ValueError as err:
             if self._lined_up or shared or "do not fit one CU" not in str(err):
                 raise
@@ -510,6 +533,7 @@ class MegaKernel:
         recv_token_bound=None,
         situ=(DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA),
         shared_experts=None,
+        shared_add=None,
         routed_scale=1.0,
     ):
         """``shared_experts``: a SharedExperts over this step's hidden_states
@@ -561,6 +585,22 @@ class MegaKernel:
         shared = self._shared_spec(shared_experts, tokens)
         if shared_experts is None:
             sh_ptrs = [self.ctl.data_ptr()] * 9
+            if shared_add is not None:
+                if (
+                    shared_add.dtype != torch.bfloat16
+                    or shared_add.device != hidden_states.device
+                    or shared_add.dim() != 2
+                    or shared_add.shape[0] < tokens
+                    or shared_add.shape[1] != self.config.hidden_dim
+                    or not shared_add.is_contiguous()
+                    or shared_add.data_ptr() % 16
+                ):
+                    raise ValueError(
+                        "shared_add must be contiguous, 16-byte aligned bf16 "
+                        f"[>={tokens}, {self.config.hidden_dim}] on the input device"
+                    )
+                if tokens:
+                    sh_ptrs[-1] = shared_add.data_ptr()
         else:
             se = shared_experts
             sh_ptrs = [
@@ -604,7 +644,9 @@ class MegaKernel:
             *(ptr(p) for p in sh_ptrs),
             fx.Stream(torch.cuda.current_stream()),
         )
-        launch = self._line_up(stage1_act, args, placed, shared, routed_scale)
+        launch = self._line_up(
+            stage1_act, args, placed, shared, routed_scale, shared_add is not None
+        )
         _run_compiled(launch, *args)
         if tracing:
             self._traced += 1

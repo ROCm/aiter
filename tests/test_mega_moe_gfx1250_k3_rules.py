@@ -202,7 +202,7 @@ def _kernel(fits, tile=None):
     k._activation = lambda: (3, float("inf"))
     k.compiled = []
 
-    def build(stage1_act, placed, shared, routed_scale):
+    def build(stage1_act, placed, shared, routed_scale, external_add):
         return dict(k.pipeline_tile())  # the "launcher" carries its tile
 
     k._build = build
@@ -303,7 +303,7 @@ def test_shared_lds_fallback_at_trace_time(monkeypatch, warm_plain_first):
     k = _kernel(None)
     calls, barriers = [], []
     k.res.arena._communicator.barrier = lambda: barriers.append(True)
-    k._build = lambda act, placed, shared, scale: shared
+    k._build = lambda act, placed, shared, scale, external_add: shared
     tuned = (128, 256, 128, 3, 2)
     spec = (1, 3072, 0.0, tuned, False, 24, True, True)
 
@@ -384,7 +384,7 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     k.ctl = k.a2 = k.a2_scale = k.route = torch.empty(16, dtype=torch.uint8)
     k.rows = 128
     k.res.arena.handle = 4096
-    k._build = lambda act, placed, shared, scale: (placed, shared, scale)
+    k._build = lambda act, placed, shared, scale, add: (placed, shared, scale, add)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
     monkeypatch.setattr(
@@ -413,16 +413,22 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     mega.situ_beta = mega.situ_linear_beta = None
     mega.warmup_compact_plan(1536)
     for _ in range(2):
+        mega.warmup_compact_plan(1536, weights=weights)
+        mega.warmup_compact_plan(1536, weights=weights, shared_add=True)
         mega.warmup_compact_plan(1536, weights=weights, shared_experts=se)
         mega.warmup_compact_plan(
             1536, weights=weights, shared_experts=se, routed_scale=2.0
         )
     spec = k._shared_spec(se, 192)
     assert k.compiled == [
-        ((0, 1, 0, 1), (), 1.0),
-        (placed, spec, 1.0),
-        (placed, spec, 2.0),
+        ((0, 1, 0, 1), (), 1.0, False),
+        (placed, (), 1.0, False),
+        (placed, (), 1.0, True),
+        (placed, spec, 1.0, False),
+        (placed, spec, 2.0, False),
     ]
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        mega.warmup_compact_plan(1536, shared_experts=se, shared_add=True)
     assert mega._situ_cached == (4, 25)
 
 

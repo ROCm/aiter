@@ -78,20 +78,11 @@ EP16_SPLIT_AFTER = 2048
 # collective: a layer can fail to place one of its weights on just one rank.
 # The compact X1 exchange, not a host-side lookup, decides whether that
 # layer may move work to another rank. Plain weights retain the stock
-# selection below the staged cutoff. A placed W1/W2 pair can also use the
-# slots and three-CTA compact schedules tuned for skewed decode steps.
+# selection below the staged cutoff. Placed weights use slots followed by
+# the two-CTA STREAM schedule, including uneven DP prefill steps.
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128
 EP4_PREFILL_TOKENS = 8192
-EP4_COMPACT_SMALL = dict(  # noqa: C408 - the builder's keyword names
-    tile_m=64,
-    tile_n=256,
-    tile_k=256,
-    num_buffers=2,
-    tile_n2=256,
-    tile_k2=256,
-    num_buffers2=2,
-)
 
 
 def _dsv_ep4(config) -> bool:
@@ -115,12 +106,12 @@ def _dsv_ep4(config) -> bool:
     return (
         config.recipe.compute.activation == ActivationType.Silu
         and config.combine_quant == "none"
-        and _mega_reason(config, EP4_COMPACT_SMALL) is None
+        and _mega_reason(config, COMPACT_TILES[-1][1]) is None
         and (
             loc == "0"
             or (
                 iod_placement_reason() is not None
-                and _reads_placed(EP4_COMPACT_SMALL, config)
+                and _reads_placed(COMPACT_TILES[-1][1], config)
             )
         )
     )
@@ -586,9 +577,10 @@ def _compact_tiles(config):
     from ..s1f_ctl import iod_placement_reason
 
     if _dsv_ep4(config) and iod_placement_reason() is not None:
-        # The generic small tile cannot read the placed layout. Two K256
-        # stages of both GEMMs fit beside the producer at three CTAs/CU.
-        return ((512, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
+        # The 768-CTA M64 schedule timed out in ATOM with a (1,1,1,1280)
+        # prefill. The generic small tile cannot read placed weights. Use
+        # the M128 reader on every rank; never dispatch on local row counts.
+        return (COMPACT_TILES[-1],)
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
     if config.world_size == 16 and _dsv_stream(config):

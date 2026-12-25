@@ -1982,6 +1982,11 @@ def reduce_rows(kc, comb_base):
             comb_base, num_records_bytes=kc.DEST_STRIDE * stride
         )
     out = create_buffer_resource_from_addr(kc.addr_out)
+    if const_expr(kc.RED_SHARED):
+        # Peer-close has no in-kernel shared tasks, only the external plane.
+        shared = create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
+        )
     block = kc.G * 4
     chunks = kc.RED_CH // R
 
@@ -2010,11 +2015,17 @@ def reduce_rows(kc, comb_base):
         for j in range_constexpr(2):
             if const_expr(kc.RED_SCALE != 1.0):
                 accum[j] = accum[j] * fx.Float32(kc.RED_SCALE)
-            buffer_store(
-                accum[j].to(fx.BFloat16).bitcast(fx.Int32),
-                out,
-                t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4),
-            )
+            offset = t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4)
+            res = accum[j].to(fx.BFloat16)
+            if const_expr(kc.RED_SHARED):
+                raw = buffer_load(
+                    shared, offset, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV
+                )
+                res = (
+                    res.to(fx.Float32)
+                    + fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
+                ).to(fx.BFloat16)
+            buffer_store(res.bitcast(fx.Int32), out, offset)
 
     for job in range(wave_gid, tok * fx.Int32(R), block):
         t = job // fx.Int32(R)
@@ -2055,9 +2066,10 @@ def reduce(kc):
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
     rank, rsrc_ids, stamp, tok = kc.rank, kc.rsrc_ids, kc.stamp, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
-    SE = kc.SE
-    if const_expr(SE):
+    SE, run_shared = kc.RED_SHARED, kc.SE
+    if const_expr(run_shared):
         sh_wait_done = kc.sh_wait_done
+    if const_expr(SE):
         rsrc_sho = create_buffer_resource_from_addr(
             fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
         )
@@ -2086,7 +2098,7 @@ def reduce(kc):
     # down tile), then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
         poll_peer_flags(CF_OFF, 5)
-        if const_expr(SE):
+        if const_expr(run_shared):
             sh_wait_done()
         stamp(18)
         open_gates(GATE_C, GATE_STRIDE)

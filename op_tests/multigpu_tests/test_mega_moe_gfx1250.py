@@ -258,9 +258,9 @@ class _Ctx:
         kw.update(overrides)
         return MegaMoEGfx1250(**kw)
 
-    def layer(self, mega, combine_wire=None, **step):
+    def routed(self, mega, combine_wire=None, **step):
         w1, w2, w1s, w2s = self.weights[QUANT_KEY[mega.recipe.dispatch_wire]]
-        y = mega(
+        return mega(
             self.B._rmsnorm(self.x),
             self.wts,
             self.ids,
@@ -271,7 +271,9 @@ class _Ctx:
             combine_wire=combine_wire,
             **step,
         )
-        return self.x + y
+
+    def layer(self, mega, combine_wire=None, **step):
+        return self.x + self.routed(mega, combine_wire, **step)
 
 
 def _check_pairings(ctx):
@@ -340,6 +342,7 @@ def _check_mixed_shared(ctx):
             weights = ctx.weights[QUANT_KEY["fp4"]]
             for shared in (se, None):
                 mega.warmup_compact_plan(weights=weights, shared_experts=shared)
+            mega.warmup_compact_plan(weights=weights, shared_add=True)
             mk = mega._ep.megakernel_for(None)
             check(mk is not None and mk.serves_shared(se, TOKENS), "staged fallback")
             check.settle()
@@ -356,6 +359,35 @@ def _check_mixed_shared(ctx):
                 )
                 check(not se.output.count_nonzero().item(), "shared work was skipped")
                 check.settle()
+
+            # ATOM records the side stream's event inside the graph. Poison
+            # the shared rows between replays and vary their contents: both
+            # replays must see this step's result, added after BF16 rounding.
+            routed = ctx.routed(mega).clone()
+            shared = torch.empty_like(routed)
+            src = torch.randn_like(shared)
+            side = torch.cuda.Stream()
+            ready = torch.cuda.Event()
+
+            def step():
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    shared.copy_(src)
+                    ready.record()
+                return ctx.routed(mega, shared_add=shared, shared_ready=ready)
+
+            check(torch.equal(step(), routed + src), "external add != BF16 reference")
+            check.settle()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = step()
+            for _ in range(2):
+                src.neg_()
+                shared.fill_(float("nan"))
+                graph.replay()
+                check(torch.equal(captured, routed + src), "stale shared output")
+                check.settle()
+            del graph
         finally:
             torch.cuda.synchronize()
             ctx.comm.barrier()
