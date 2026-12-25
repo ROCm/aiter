@@ -73,6 +73,7 @@ def _run_rank(rank: int, world_size: int, port: int):
         # subsequent requests reuse it without another collective initialization.
         comm = manager.get_or_create_cco_communicator(PER_RANK_VMM)
         assert comm.is_valid
+        assert comm._aiter_ep_cpu_group is manager.cpu_group
         assert manager.get_or_create_cco_communicator(PER_RANK_VMM // 2) is comm
         dist.barrier()
 

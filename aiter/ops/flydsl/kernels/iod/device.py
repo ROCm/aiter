@@ -45,3 +45,25 @@ def unit_offsets(plan, a, ka):
         (origin_half(qs, d) << 14) + ((u & 15) << 10)
     )
     return b_off, s_off
+
+
+def _u64(lo, hi):
+    return (fx.Int64(lo) & 0xFFFFFFFF) | (fx.Int64(hi) << 32)
+
+
+def loc1_offsets(w, a):
+    """Byte offsets (B, scale) of k-block ``a`` of a column in the placed weight
+    and scale, from words 0..9 of the column's phase-table entry ``w``
+    (``iod_locality.unit_offsets`` on the host)."""
+    split = w[2] != 0
+    d1 = split.select(a & 1, (w[0] < 0).select(fx.Int32(1), fx.Int32(0))) == 1
+    j = split.select(a >> 1, a)
+    g0 = d1.select(w[1], w[0])
+    g = g0 + j
+    mb = d1.select(_u64(w[6], w[7]), _u64(w[4], w[5]))
+    ms = fx.Int64(d1.select(w[9], w[8])) & 0xFFFFFFFF
+    b_off = (fx.Int64(g) << 15) + (((mb >> fx.Int64(j)) & 1) << 14)
+    sg = g >> 4
+    s_bit = (ms >> fx.Int64(sg - (g0 >> 4))) & 1
+    s_off = (fx.Int64(sg) << 15) + (s_bit << 14) + fx.Int64((g & 15) << 10)
+    return b_off, s_off

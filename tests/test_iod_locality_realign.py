@@ -348,3 +348,37 @@ def test_placement_on_by_default(iod, gfx1250, monkeypatch, value):
     else:
         monkeypatch.setenv("AITER_IOD_PLACE", value)
     assert iod.mode() == 1
+
+
+def test_live_w13_mask_scoped_by_device_geometry_stage_and_storage(iod_runtime):
+    il = iod_runtime
+    device = torch.device("cpu")
+    w = torch.empty((2, 4), device=device)
+    s = torch.empty((2, 1), device=device)
+    phase = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def mask():
+        return il.live_layout_mask(device, 2, 512, 256)
+
+    assert mask() == 0
+    w2 = w.clone()
+    il.register(w2, s, 512, 256, phase=phase, w13=False)
+    assert mask() == 0
+    il.register(w, s, 512, 256, w13=True)
+    assert mask() == 1
+    assert il.live_layout_mask(device, 1, 512, 256) == 0
+    assert il.live_layout_mask(device, 2, 256, 512) == 0
+    assert il.live_layout_mask(torch.device("meta"), 2, 512, 256) == 0
+    loc = w.clone()
+    il.register(loc, s, 512, 256, phase=phase, w13=True)
+    assert mask() == 3
+    alias = w.view(-1)
+    del w
+    gc.collect()
+    assert mask() == 3
+    del alias
+    gc.collect()
+    assert mask() == 2
+    del loc
+    gc.collect()
+    assert mask() == 0

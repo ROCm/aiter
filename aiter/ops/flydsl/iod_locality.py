@@ -28,7 +28,12 @@ columns, split in half, an odd middle column's k-blocks alternating domains.
 A unit's address follows from (e, c, a) alone (``kernels/iod/compact_math``),
 the same arithmetic in the packer and in the kernels.
 
-The weight and its scales use separate contiguous allocations. The placement
+When the HIP version cannot support the contiguous path or the initial
+weight allocation runs out of memory, SPX + NPS1 can instead use the LOC1
+phase table at load time. The storage registry fixes the reader variant per
+weight. It is possible for W13 and W2 to have different readers.
+
+The compact weight and its scales prefer separate contiguous allocations. The placement
 registry holds the scale until the weight storage is released, so the scale
 must not keep that storage alive. The contiguous flag is best effort. On a
 fragmented heap, a run can be misaligned. When AITER_MOE_IOD_ALIGN_CHECK=1,
@@ -71,7 +76,8 @@ _SYSFS_PCI = "/sys/bus/pci/devices"
 # the placement gains.
 _MIN_HIP_RUNTIME = (7, 17, 26405)
 
-# Placed weight address -> (scale, N, K). The entry keeps the placed scale
+# Placed weight address -> (scale, N, K, LOC1 table or None, E, W13 flag).
+# The entry keeps the placed scale
 # alive while the weight's storage lives, and is dropped when that storage is
 # freed, before its address can be reused.
 _PLACED = {}
@@ -334,12 +340,34 @@ def misaligned(t: torch.Tensor, nbytes=None):
     return None
 
 
+class _WeightOOM(Exception):
+    """Only the first HIP contiguous allocation failed."""
+
+
+def _fallback(w, s, e, interleave, reason):
+    # Static per weight. Never consult this policy during graph replay.
+    from .iod_loc1 import try_place
+
+    result = None
+    try:
+        result = try_place(w, s, e, interleave)
+    except torch.OutOfMemoryError:
+        # Leave the except block before stock shuffling so temporary storage
+        # held by the traceback can be freed.
+        pass
+    target = "LOC1" if result is not None else "stock (LOC1 unavailable)"
+    message = f"{reason}, static fallback to {target}"
+    if message not in _WARNED:
+        _WARNED.add(message)
+        logger.warning("[iod_locality] %s", message)
+    return result
+
+
 def _storage(b_bytes: int, s_bytes: int, device):
     """Keep the packed layout even if only the weight can get local storage."""
     weight = contiguous_empty(b_bytes, device)
     if weight is None:
-        _warn_once("out of memory allocating contiguous IOD weight storage")
-        return None
+        raise _WeightOOM
     scale = contiguous_empty(s_bytes, device)
     if scale is None:
         # The packer and GEMM agree on byte offsets for any base address.
@@ -497,9 +525,31 @@ def place(
             K,
         )
         return None
+    if w.is_cuda:
+        from aiter.jit.utils.hip_runtime import get_hip_runtime_version
+
+        version = get_hip_runtime_version()
+        if (version is None or tuple(version) < _MIN_HIP_RUNTIME) and partition(
+            w.device.index or 0
+        ) == _PARTITION:
+            return _fallback(
+                weight,
+                scale,
+                E,
+                interleave,
+                f"HIP runtime {version} below required {_MIN_HIP_RUNTIME} or unknown",
+            )
     if not _runtime_ok(w.device):
         return None
-    storage = _storage(w.numel(), s.numel(), w.device)
+    try:
+        storage = _storage(w.numel(), s.numel(), w.device)
+    except _WeightOOM:
+        if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
+            return _fallback(
+                weight, scale, E, interleave, "contiguous weight allocation OOM"
+            )
+        _warn_once("out of memory allocating contiguous IOD weight storage")
+        return None
     if storage is None:
         return None
     out_w, out_s = storage
@@ -510,7 +560,7 @@ def place(
     out_w.aiter_shuffle_layout = (16, 16)
     out_w.aiter_shuffle_is_guinterleave = False
     out_s = out_s.view(E, N // 32, K)
-    register(out_w, out_s, N, K)
+    register(out_w, out_s, N, K, w13=interleave)
     from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
     part = partition(w.device.index or 0)
@@ -522,12 +572,28 @@ def place(
     return out_w, out_s
 
 
-def register(weight, scale, N, K) -> None:
+def phase_table(weight):
+    """LOC1 owns this table for exactly the lifetime of weight storage."""
+    return _PLACED[weight.data_ptr()][3]
+
+
+def register(weight, scale, N, K, phase=None, *, w13=True) -> None:
     """Record ``weight`` / ``scale`` as placed for ``lookup``."""
     key = weight.data_ptr()
-    entry = (scale, N, K)
+    entry = (scale, N, K, phase, int(weight.shape[0]), w13)
     _PLACED[key] = entry
     weakref.finalize(weight.untyped_storage(), _drop, key, entry)
+
+
+def live_layout_mask(device, experts, n, k):
+    """Match all live placements readable as W13. Same-shape models can
+    conservatively add a layout. Never keep weights alive for planning.
+    """
+    mask = 0
+    for scale, pn, pk, phase, e, w13 in tuple(_PLACED.values()):
+        if w13 and (pn, pk, e) == (n, k, experts) and scale.device == device:
+            mask |= 1 if phase is None else 2
+    return mask
 
 
 def is_placed(w) -> bool:
@@ -535,7 +601,7 @@ def is_placed(w) -> bool:
 
 
 def lookup(w, w_scales, N, K, tile_n, tile_k):
-    """(1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
+    """(1 for Compact or 2 for LOC1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
     (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
     GEMM cannot read it."""
     if not _PLACED:
@@ -543,7 +609,7 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
     hit = _PLACED.get(w.data_ptr())
     if hit is None:
         return 0, 0
-    scale, pn, pk = hit
+    scale, pn, pk, phase, _, _ = hit
     why = None
     if scale.data_ptr() != w_scales.data_ptr():
         why = "the scale tensor is not the one placed with it"
@@ -560,4 +626,4 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
             f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
             f"GEMM cannot read it: {why}"
         )
-    return 1, GROUP
+    return (2 if phase is not None else 1), GROUP

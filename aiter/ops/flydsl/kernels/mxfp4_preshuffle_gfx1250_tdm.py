@@ -36,7 +36,7 @@ from .gemm_common_gfx1250 import (
     workgroup_barrier,
 )
 from .iod.compact_math import column_plan
-from .iod.device import launch_rotation, loc_sel, unit_offsets
+from .iod.device import launch_rotation, loc1_offsets, loc_sel, unit_offsets
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
@@ -509,11 +509,12 @@ def build_gemm_a8w4_tdm_task(
     # Placed B (iod_locality): 256 x 128 units, one 16 KiB granule of B and
     # 1 KiB of scales each. A tile is LOC_NCOL columns (or one row range of
     # one) by LOC_KB k-blocks of units.
+    LOC_ENTRY = 16
     LOC_NCOL = max(1, tile_n // 256)
     LOC_KB = tile_k // 128
     LOC_ROWS = min(tile_n, 256) // 16
     if b_placed:
-        assert b_placed == 1
+        assert b_placed in (1, 2)
         assert tile_k % 128 == 0 and tile_n % 32 == 0
         assert tile_n in (256, 512) or 256 % tile_n == 0
         assert not HAS_K_TAIL and K % 128 == 0 and K // 128 <= 64
@@ -892,6 +893,7 @@ def build_gemm_a8w4_tdm_task(
         arg_bias: fx.Pointer,
         arg_quant_scale: fx.Pointer,
         arg_ep_row_map: fx.Pointer,
+        arg_loc_phase: fx.Pointer,
         i32_m: fx.Int32,
         i32_n: n_arg_type,
         f32_swiglu_limit: fx.Float32,
@@ -1222,15 +1224,29 @@ def build_gemm_a8w4_tdm_task(
             # domain, pair base and half, from (expert, column) alone.
             loc_e = (expert < n_experts).select(expert, 0)
             loc_r0 = (blk_n & 255) >> 4
-            loc_plans = [
-                column_plan(loc_e, (blk_n >> 8) + cp, i32_n >> 8, K // 128, loc_sel)
-                for cp in range_constexpr(LOC_NCOL)
-            ]
+            if const_expr(b_placed == 2):
+                loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
+                loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
+                loc_ent = [
+                    [loc_tab[loc_ti + cp * LOC_ENTRY + i] for i in range_constexpr(10)]
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
 
-            def loc_unit(cp, a):
-                """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
-                column cp (constexpr) of the tile, k-block a."""
-                return unit_offsets(loc_plans[cp], a, K // 128)
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return loc1_offsets(loc_ent[cp], a)
+
+            else:
+                loc_plans = [
+                    column_plan(loc_e, (blk_n >> 8) + cp, i32_n >> 8, K // 128, loc_sel)
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
+
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return unit_offsets(loc_plans[cp], a, K // 128)
 
         assert num_waves_per_tensor_tdm in (
             1,
@@ -3428,6 +3444,7 @@ def launch_gemm_a8w4_tdm(
     post_gemm2_rmsnorm: Constexpr[int] = 0,
     b_placed: Constexpr[int] = 0,
     loc_sched: Constexpr[int] = 0,
+    arg_loc_phase: fx.Pointer = None,
     loc_group: Constexpr[int] = 1,
     arg_m_expert_tile_map: fx.Pointer = None,
     expert_tile_m: Constexpr[int] = 0,
@@ -3527,7 +3544,7 @@ def launch_gemm_a8w4_tdm(
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
         assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
-    _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan
+    _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan, loc1_offsets
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
@@ -3541,6 +3558,7 @@ def launch_gemm_a8w4_tdm(
         arg_bias: fx.Pointer,
         arg_quant_scale: fx.Pointer,
         arg_ep_row_map: fx.Pointer,
+        arg_loc_phase: fx.Pointer,
         i32_m: fx.Int32,
         i32_n: Constexpr[int],
         f32_swiglu_limit: fx.Float32,
@@ -3564,6 +3582,7 @@ def launch_gemm_a8w4_tdm(
                 arg_bias,
                 arg_quant_scale,
                 arg_ep_row_map,
+                arg_loc_phase,
                 i32_m,
                 i32_n,
                 f32_swiglu_limit,
@@ -3639,6 +3658,8 @@ def launch_gemm_a8w4_tdm(
         arg_ep_row_map = arg_c
     if arg_quant_scale is None:
         arg_quant_scale = arg_c
+    if arg_loc_phase is None:
+        arg_loc_phase = arg_c
     expert_map_ptr = (
         arg_m_expert_tile_map if arg_m_expert_tile_map is not None else arg_c
     )
@@ -3652,6 +3673,7 @@ def launch_gemm_a8w4_tdm(
         arg_bias,
         arg_quant_scale,
         arg_ep_row_map,
+        arg_loc_phase,
         i32_m,
         N,
         f32_swiglu_limit,

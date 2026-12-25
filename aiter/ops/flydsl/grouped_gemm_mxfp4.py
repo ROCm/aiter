@@ -251,7 +251,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     # gfx1250 only) holds only the placed layout, so it is always read placed;
     # iod_locality.mode picks the schedule, which a cluster width its domain
     # runs do not hold whole leaves to the stock grid.
-    from .iod_locality import lookup, schedule_fits
+    from .iod_locality import lookup, phase_table, schedule_fits
     from .iod_locality import mode as iod_mode
 
     b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
@@ -456,6 +456,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
+        ptr_arg(phase_table(w) if b_placed == 2 else out, fx.Int32),
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,

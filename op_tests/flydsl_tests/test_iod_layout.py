@@ -331,3 +331,73 @@ def test_supported_shapes_place_every_unit(nc, ka):
     dom = _unit_domains(E, N, K)
     assert int((dom == 0).sum()) == int((dom == 1).sum())
     assert (_home(b_slot * il.GRAN) == dom ^ 1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("gate_up", [False, True])
+@pytest.mark.parametrize(
+    "route, expected",
+    [
+        ("compact", 1),
+        ("old_hip", 2),
+        ("weight_oom", 2),
+        ("scale_oom", 1),
+        ("loc1_unavailable", 0),
+    ],
+)
+def test_static_iod_fallback(monkeypatch, gate_up, route, expected):
+    """Exercise both stages with the real packer and the real LOC1 fallback."""
+    from aiter.jit.utils import hip_runtime
+    from aiter.ops.flydsl import iod_loc1
+    from aiter.ops.shuffle import moe_shuffle_weight_scale
+
+    monkeypatch.setenv("AITER_IOD_PLACE", "1")
+    dev = torch.cuda.current_device()
+    if not il.mode() or il.partition(dev) != ("SPX", "NPS1"):
+        pytest.skip("requires gfx1250 SPX/NPS1")
+    if not il._runtime_ok(torch.device("cuda", dev)):
+        pytest.skip("Compact needs a supported HIP runtime")
+    if route == "old_hip":
+        monkeypatch.setattr(hip_runtime, "get_hip_runtime_version", lambda: (7, 16, 0))
+    if route == "loc1_unavailable":
+        monkeypatch.setattr(iod_loc1, "try_place", lambda *args: None)
+
+    e = 32
+    n, k = (4608, 5120) if gate_up else (5120, 2304)
+    w = torch.empty((e, n, k // 2), dtype=torch.uint8, device="cuda")
+    s = torch.empty((e * n, k // 32), dtype=torch.uint8, device="cuda")
+    alloc = il.contiguous_empty
+    calls = []
+
+    def allocate(size, device):
+        calls.append(size)
+        if route in ("weight_oom", "loc1_unavailable") or (
+            route == "scale_oom" and len(calls) == 2
+        ):
+            return None
+        return alloc(size, device)
+
+    monkeypatch.setattr(il, "contiguous_empty", allocate)
+    out, scale = moe_shuffle_weight_scale(
+        w, s, e, is_guinterleave=True, gate_up=gate_up
+    )
+    torch.cuda.synchronize()
+    assert (
+        len(calls)
+        == {
+            "old_hip": 0,
+            "weight_oom": 1,
+            "loc1_unavailable": 1,
+            "compact": 2,
+            "scale_oom": 2,
+        }[route]
+    )
+    assert il.is_placed(out) == bool(expected)
+    assert il.lookup(out, scale, n, k, 256, 128) == (
+        expected,
+        il.GROUP if expected else 0,
+    )
+    if expected:
+        assert (il.phase_table(out) is not None) == (expected == 2)
+        with pytest.raises(ValueError, match="scale"):
+            il.lookup(out, scale.clone(), n, k, 256, 128)
