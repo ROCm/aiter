@@ -263,46 +263,71 @@ python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48
 
 ### Dense, varlen and batch prefill
 
-For gfx942 and gfx950, prebuild the FlyDSL forward kernels before serving.
-Use the target device's CU count, for example 80 for MI308X, 304 for MI300X
-or 256 for MI355X. Use the same cache directory for the prebuild and workers.
-The wheel build does not compile these shapes.
+Use the same AOT cache directory for offline compilation and serving. Select
+the target CU count, for example 80 for MI308X, 304 for MI300X or 256 for
+MI355X. The wheel build does not compile these shapes.
 
 ```bash
 export AITER_FLYDSL_AOT_CACHE_DIR=/var/tmp/aiter-fmha
-export AITER_FLYDSL_AOT_FMHA_SHAPES="dense:1:8:2:128:128:512:512 varlen:1:32:8:64:64:128:128 prefill:1:8:2:128:128:8:4097"
-GPU_ARCHS=gfx942 python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only
+export GPU_ARCHS=gfx942
+python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only --suite models
 ```
 
-The format is `op:B:H:Hkv:D:Dv:Q:KV[:page_size]`. Use per-rank head counts
-and per-request sequence lengths. `dense` uses BSHD, `varlen` uses packed
-THD, and `prefill` uses linear paged KV with packed page indices (page size
-1 by default). Repeat `--shape` to override the space-separated environment
-list. With neither, the CLI builds the example GQA shapes in `DEFAULT_SHAPES`.
-The default is causal BF16 without LSE. The CLI also accepts `--dtype fp16`,
-`--non-causal` and `--return-lse`. The replay calls the FlyDSL wrappers
-directly. Include shapes that reach FlyDSL in your model. Public dispatch
-to ASM or another backend is unchanged.
+- `--suite models` replays the 111 varlen and 141 batch-prefill workloads
+  in `fmha_models.py`. This includes packed ViT QKV, mixed lengths, FP8
+  prefill with per-tensor descales and KV pools larger than 4 GiB. The jobs
+  preserve the benchmark flags and include KV lengths up to 1M. The CLI
+  groups jobs by the objects the runtime selectors request.
+- `--suite examples` selects the small GQA examples, including dense forward,
+  single-token queries and split-KV. Plain `--suite all` or a command without
+  any shape or precision options uses both suites. The example defaults
+  are causal BF16 without LSE. `--dtype fp16`, `--dtype fp8` (prefill only),
+  `--non-causal` and `--return-lse` apply to examples or explicit shapes.
+- Use repeated `--shape` options or a space-separated
+  `AITER_FLYDSL_AOT_FMHA_SHAPES` to select per-rank model shapes. Explicit
+  CLI shapes or a suite override the environment. Use
+  `op:B:H:Hkv:D:Dv:Q:KV[:page_size]`. A single length repeats over B.
+  Comma-separated lengths give the individual sequences for a mixed batch.
+  `dense` uses BSHD, `varlen` separate THD tensors, `packed` a shared QKV
+  allocation, `prefill` a flat page list and `vllm` a 2D block table.
+  The default page size is 1. A gfx950 prefill shape handled by ASM
+  requests no FlyDSL object and replay continues with the next shape.
 
-To remove disk loads from the first request, run this **once per worker**
-after selecting its device and before graph capture. It uses temporary
-device buffers for one shape at a time and preloads the launchers without
-running attention. It can also build missing entries.
+To prepare a serving model for varying lengths, add `--expand` at build time
+and use `expand=True` when preloading its worker. For example, run the
+following after setting the cache directory and target as above.
+
+```bash
+export AITER_FLYDSL_AOT_FMHA_SHAPES="varlen:3:8:2:256:256:4096,2048,1024:4096,2048,1024 vllm:1:8:2:128:128:1:512:128"
+python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only --expand
+```
+
+Run once per worker after selecting its device and before graph capture.
+The preload uses fake tensors, so even large KV pools need no real input
+buffers. It can build missing objects. It never runs attention.
 
 ```python
 from aiter.aot.flydsl.fmha import warmup
 
-warmup()  # Uses AITER_FLYDSL_AOT_FMHA_SHAPES or DEFAULT_SHAPES.
-# Or supply the model shapes and options explicitly.
-warmup(["varlen:1:32:8:128:64:8:1024"], dtype="fp16", causal=False, return_lse=True)
+warmup(expand=True)  # Reads AITER_FLYDSL_AOT_FMHA_SHAPES above.
+# For the fixed benchmark suite use warmup(suite="models").
 ```
 
-With `AITER_FLYDSL_AOT_FMHA_SHAPES` set, the first disk miss can also trigger
-a synchronous subprocess replay of this list for causal BF16 without LSE.
-`AITER_FLYDSL_AOT_WARM_UP=0` disables automatic replay. Without a list,
-an ordinary miss only builds the requested entry. Other layouts, options
-or tile selections may require additional entries. Use
-`AITER_FLYDSL_AOT_CACHE=0` to run the original JIT path.
+**On a disk miss**, a configured shape list is replayed first using causal
+BF16 without LSE. If the key is still missing, call warm-up replays the
+captured arguments in a subprocess. Common inference calls also sample
+Q and KV lengths up to 32K, including batch and mixed-length boundaries.
+The same sampling is available offline with `--expand`. The subprocess
+builds each missing object once. This is synchronous and can add seconds
+to a cold request. Prebuild and preload latency-sensitive deployments.
+Cache hits do not start a replay.
+
+The grid is representative. Unusual masks, vectorized KV or a new layout
+can need additional entries. Validate deployment shapes on the target GPU
+with `AITER_FLYDSL_AOT_RUNTIME_BUILD=0 FLYDSL_RUNTIME_RUN_ONLY=1` before
+serving in run-only mode. `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` disables
+call-based replay, `AITER_FLYDSL_AOT_WARM_UP=0` disables all automatic
+replays, and `AITER_FLYDSL_AOT_CACHE=0` selects the JIT path.
 
 ### FP8 flash attention
 

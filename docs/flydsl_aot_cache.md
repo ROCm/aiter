@@ -206,11 +206,11 @@ waits for it, and looks the entry up again; a key the replay does not cover
 is built at its launch, as before. The serving process never enters
 `COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
 
-- **Model-specific attention.** The `fmha` replay runs automatically only
-  when `AITER_FLYDSL_AOT_FMHA_SHAPES` supplies a model's shape list. The
-  warm-up stamp includes this list. An ordinary miss without a list builds
-  only the missing entry. The [FMHA instructions](../aiter/aot/flydsl/README.md#dense-varlen-and-batch-prefill)
-  cover offline replay and `fmha.warmup()` for preloading a serving worker.
+- **Attention.** A configured `AITER_FLYDSL_AOT_FMHA_SHAPES` list runs
+  first and is included in the module warm-up stamp. A remaining miss
+  triggers call replay for dense forward, varlen or batch prefill. The
+  [FMHA instructions](../aiter/aot/flydsl/README.md#dense-varlen-and-batch-prefill)
+  cover the offline model suite, shape expansion and worker preload.
 - **What it builds.** The module's whole job list for this device, not only
   what the launch asked for: the rows of its tuned table for this GPU's arch
   and CU count (the table the runtime reads: the merged table of every model
@@ -270,6 +270,16 @@ defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 `fused_moe_router`, moev2 `fused_moe`, and `fused_moe_op` / `fhmoe_op`
 beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
 GEMM entries beneath their routed custom ops.
+
+- **Coupled attention shapes.** The gfx942 and gfx950 FlyDSL forward
+  wrappers declare `variants` in place of `tokens`. Their signature retains
+  all dimensions, including total Q and both maximum sequence lengths.
+  The replay names the captured call first. For common inference layouts
+  it then samples Q, KV and batch sizes together up to 32K tokens per
+  sequence (or a smaller `AITER_FLYDSL_AOT_WARM_UP_MAX_M`). It uses the
+  original dtype, scale, head counts and page layout. The workers build
+  each missing entry once. Other supported signatures replay just the
+  captured call. A cache hit skips signature capture and replay.
 - **torch.compile.** A wrapper does nothing while dynamo traces it (no frame,
   no read of the module's state, so no guard or graph break), so an entry the
   compiled region calls in Python is not warmed up there. What runs at the
@@ -279,7 +289,7 @@ GEMM entries beneath their routed custom ops.
   they note nothing, the outer call's replay covering what they launch.
 
 - **Signature** (`call_signature.py`): every parameter of the entry by
-  name, defaults applied, except the token count M, plus the device. Tensors
+  name, defaults applied, except a declared token count M, plus the device. Tensors
   are recorded by shape (token dimension blanked), dtype, layout, address
   alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
   outside the supported set (an object, a closure) makes the call
@@ -373,7 +383,7 @@ GEMM entries beneath their routed custom ops.
   and a WARNING says so once. Far more would mean a parameter follows M
   without being declared a token one.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
-  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM, MoE and MegaMoE call warm-up
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (FMHA, GEMM, MoE and MegaMoE call warm-up
   off),
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
   `_JOBS` (workers, default half the CPUs up to 32),

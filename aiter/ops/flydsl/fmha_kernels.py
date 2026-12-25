@@ -39,6 +39,7 @@ from functools import cache, lru_cache
 import torch
 import torch.nn.functional as F
 
+from ...aot.flydsl.call_warm_up import replayed_entry
 from ...jit.utils import chip_info
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
@@ -1058,8 +1059,13 @@ def flydsl_flash_attn_paged_fwd(
 
 
 _INT32_MAX = (1 << 31) - 1
+_FMHA_REPLAY = {
+    "archs": ("gfx942", "gfx950"),
+    "variants": "aiter.aot.flydsl.fmha:variants",
+}
 
 
+@replayed_entry("fmha_prefill", **_FMHA_REPLAY)
 def flydsl_mha_batch_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1879,6 +1885,7 @@ def _varlen_kv_splits(batch, heads, max_q, max_k, block_m, block_n, cus):
     return 1 << (limit.bit_length() - 1)
 
 
+@replayed_entry("fmha_varlen", **_FMHA_REPLAY)
 def flydsl_mha_varlen_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2522,6 +2529,7 @@ def _dense_cast_fp8_qkv(q, k, v):
     return tuple(x.view_as(t) for x, t in zip(workspace.split(sizes), tensors))
 
 
+@replayed_entry("fmha_dense", **_FMHA_REPLAY)
 def flydsl_mha_fwd(
     q,
     k,
