@@ -27,10 +27,10 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
-    _cvt_scalef32_pk8_fp4_bf16 as emit_cvt_scalef32_pk8_fp4_bf16,
+from aiter.ops.flydsl.kernels.quant_utils import (
+    emit_cvt_scalef32_pk8_fp4_bf16,
+    emit_mx_e8m0_scale,
 )
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
 from aiter.utility.mx_types import (
     MX_DEFAULT_ROUND_MODE as _MX_ROUND_UP,
 )

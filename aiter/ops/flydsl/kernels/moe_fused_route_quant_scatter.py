@@ -160,7 +160,8 @@ _NATIVE_SCALED_CVT_ARCHS = ("gfx950",)
 # *does* have the 8-element ``v_cvt_scalef32_pk8_{fp4,fp8}_bf16``: 8 bf16 -> packed
 # fp4 (i32, 8 nibbles) / fp8 (v2i32, 8 e4m3 bytes), dividing by the e8m0 exponent
 # carried in the f32 scale. We emit them via inline asm so they do not depend on
-# the MLIR rocdl op lowering.
+# the MLIR rocdl op lowering. Not for amdgpu-expert-scheduling-mode kernels, where
+# nothing guards an inline asm's VGPRs: see quant_utils.emit_cvt_scalef32_pk8_fp4_bf16.
 _PK8_BF16_ARCHS = (
     "gfx1250",
     "gfx1250-strict",
