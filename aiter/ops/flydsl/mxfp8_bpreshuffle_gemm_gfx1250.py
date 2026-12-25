@@ -747,18 +747,18 @@ NAME_SUFFIX_RE = (
     r"(?P<n_major>_nm)?"
 )
 _COMPUTE_L2PF_RE = r"(?P<l2_prefetch>_l2pf)?"
-MX32_NAME_SUFFIX_RE = NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?"
+_MX32_ASPRE_RE = r"(?P<a_scale_preshuffled>_aspre)?"
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
 _COMPUTE_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}{_COMPUTE_L2PF_RE}"
 )
 # ``_l2pf`` is compute-bound only (before ``_aspre`` on mxfp8_32).
 _MX32_KERNEL_NAME_RE = re.compile(
-    rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}"
+    rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}{_MX32_ASPRE_RE}"
 )
 _MX32_COMPUTE_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(MX32_COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
-    rf"{_COMPUTE_L2PF_RE}(?P<a_scale_preshuffled>_aspre)?"
+    rf"{_COMPUTE_L2PF_RE}{_MX32_ASPRE_RE}"
 )
 
 
@@ -842,11 +842,12 @@ def n_grid_ok(
     N: int,
     tile_n: int,
     cluster_n: int,
-    split_k: int,
-    persistent_n_tiles: int,
-    can_pad: bool,
+    split_k: int = 1,
+    persistent_n_tiles: int = 1,
+    can_pad: bool = False,
 ) -> bool:
-    """Whether ``N`` divides ``tile_n * cluster_n`` or pads ``cluster_n``."""
+    """Whether ``N`` is a multiple of ``tile_n * cluster_n`` or ``grid.y`` can be
+    padded to whole cluster columns (see ``cluster_n_pads``)."""
     return N % (tile_n * cluster_n) == 0 or cluster_n_pads(
         N, tile_n, cluster_n, split_k, persistent_n_tiles, can_pad
     )

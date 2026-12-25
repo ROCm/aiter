@@ -573,6 +573,8 @@ def compute_quad_src_c(
     w_scale_32x32: bool,
     k_tiles_class: int,
 ) -> bool:
+    """Use Source C reuse for paired K-tiles with 32x32 scales on 192x128
+    and on 128x128 for K classes -2, 1 and 2."""
     return (
         w_scale_32x32
         and k_pair == 2

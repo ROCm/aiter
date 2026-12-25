@@ -201,7 +201,7 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
 
 
 class TestMx32ParsingAndGuards(unittest.TestCase):
-    def _spy_spec(self, name, *, m, n, k, expect_calls=1, **kw):
+    def _spy_spec(self, name, *, m, n, k, expect_calls=1, direct=None, **kw):
         from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
 
         mxfp8._lazy_import()
@@ -212,18 +212,23 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             patch.object(mxfp8.torch.cuda, "current_stream", return_value=None),
             patch.object(mxfp8._fx, "Stream", return_value=None),
         ):
-            mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
-                xq,
-                wq,
-                xs,
-                ws,
-                out,
-                name,
-                a_scale_preshuffled=kw.get("aspre", False),
-                w_scale_32x32=kw.get("w32", True),
-                batch=kw.get("batch", 1),
-                y_scale_out=ys,
-            )
+            args = xq, wq, xs, ws, out
+            if direct is not None:
+                # Exercise internal guards that the public name parser preempts.
+                cfg = mxfp8.parse_mxfp8_32_wmma_kernel_name(name)
+                cfg.update(direct)
+                mxfp8._run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
+                    *args, kernel_name=name, scale_block=32, w_scale_32x32=True, **cfg
+                )
+            else:
+                mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                    *args,
+                    name,
+                    a_scale_preshuffled=kw.get("aspre", False),
+                    w_scale_32x32=kw.get("w32", True),
+                    batch=kw.get("batch", 1),
+                    y_scale_out=ys,
+                )
         self.assertEqual(run_spy.call_count, expect_calls)
         return run_spy.call_args_list[0].kwargs["specialization_key"]
 
@@ -290,6 +295,7 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             ("t64x64x128_mw2_nw2_nb0_sk1_cm1_cn1", "non-positive"),
             ("t80x64x512_mw2_nw2_nb3_sk1_cm1_cn4", "invalid tile/warp"),
             ("t64x80x512_mw2_nw2_nb3_sk1_cm1_cn4", "invalid tile/warp"),
+            ("t64x16x512_mw2_nw1_nb4_sk1_cm1_cn1_pd2", "multiple of 32"),
             ("t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1", "split-K"),
             ("t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5", "invalid k_pipe"),
             ("t64x64x544_mw2_nw2_nb2_sk1_cm1_cn1_pd4", "invalid k_pipe"),
@@ -304,25 +310,31 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             for spec, pattern in bad_bmm:
                 name = _BMM_PREFIX + spec
                 with self.subTest(bad_bmm=name):
-                    self.assertFalse(fused_quant_kernel_ok(name))
+                    self.assertFalse(fused_quant_kernel_ok(name, w_scale_32x32=True))
                     with self.assertRaisesRegex(ValueError, pattern):
+                        run_bmm_a8w8_mxfp8_32_gfx1250(
+                            bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
+                        )
+
+            # Batched kernels never pad N, even with a 32x32 weight scale.
+            for tile_n, cn in ((64, 3), (96, 1)):
+                name = _BMM_PREFIX + f"t64x{tile_n}x128_mw2_nw2_nb2_sk1_cm1_cn{cn}"
+                with self.subTest(bmm_n_guard=name):
+                    self.assertFalse(
+                        fused_quant_kernel_ok(name, n=256, w_scale_32x32=True)
+                    )
+                    with self.assertRaisesRegex(RuntimeError, r"tile_n\*cluster_n"):
                         run_bmm_a8w8_mxfp8_32_gfx1250(
                             bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
                         )
 
         self.assertTrue(
             fused_quant_kernel_ok(
-                _BMM_PREFIX + "t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4"
+                _BMM_PREFIX + "t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4",
+                n=256,
+                w_scale_32x32=True,
             )
         )
-        for spec, n in (
-            ("t64x64x512_mw2_nw2_nb4_sk1_cm1_cn3_pd2", 1024),  # (n // tile_n) % cn
-            ("t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1_pd2", 96),  # n % tile_n
-            ("t64x16x512_mw2_nw1_nb4_sk1_cm1_cn1_pd2", 64),  # tile_n % 32
-        ):
-            with self.subTest(bmm_n_guard=spec, n=n):
-                self.assertFalse(fused_quant_kernel_ok(_BMM_PREFIX + spec, n=n))
-
         for spec in (
             "t192x128x128_mw0_nw2_nb3_sk1_cm3_cn4",
             "t192x128x128_mw2_nw0_nb3_sk1_cm3_cn4",
@@ -331,7 +343,9 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             "t192x128x128_mw2_nw2_nb3_sk1_cm0_cn1",
         ):
             with self.subTest(bad_compute=spec):
-                self.assertFalse(fused_quant_kernel_ok(_COMPUTE_PREFIX + spec))
+                self.assertFalse(
+                    fused_quant_kernel_ok(_COMPUTE_PREFIX + spec, w_scale_32x32=True)
+                )
 
     def test_l2pf_static_and_wrapper_guards(self):
         from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
@@ -347,12 +361,12 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         self.assertFalse(
             fused_quant_kernel_ok(_BAD_TILE_L2PF, n=1024, w_scale_32x32=True)
         )
-        # _l2pf is compute-bound only: generic regexes must reject it (and _l2pf_pl).
+        # _l2pf is compute-bound only: generic regexes must reject it.
         suffix = "t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
         self.assertIsNone(
             mxfp8.parse_wmma_kernel_name(f"{mxfp8.WMMA_NAME_PREFIX}_{suffix}_l2pf")
         )
-        for tail in ("_l2pf", "_l2pf_pl", "_l2pf_aspre_pl"):
+        for tail in ("_l2pf", "_l2pf_aspre"):
             self.assertIsNone(
                 mxfp8.parse_mxfp8_32_wmma_kernel_name(
                     f"{mxfp8.MX32_WMMA_NAME_PREFIX}_{suffix}{tail}"
@@ -383,44 +397,21 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             with self.subTest(l2pf_static=label):
                 self.assertFalse(compute_l2_prefetch_cfg_valid(tm, **kw))
 
-        for label, bad_name, w32, apre in (
-            ("w_scale_1x32", _VALID_L2PF, False, False),
-            ("tile_m256", _BAD_TILE_L2PF, True, False),
-            ("persistent", _VALID_L2PF.replace("_l2pf", "_ps2_l2pf"), True, False),
-            ("split_k", _VALID_L2PF.replace("_sk1_", "_sk2_"), True, False),
-            ("n_major", _VALID_L2PF.replace("_l2pf", "_nm_l2pf"), True, False),
-            ("a_preshuffle", _VALID_L2PF, True, True),
+        generic = _VALID_L2PF.replace("_compute", "").removesuffix("_l2pf")
+        for label, name, kw in (
+            ("w_scale_1x32", _VALID_L2PF, {"w32": False}),
+            ("tile_m256", _BAD_TILE_L2PF, {}),
+            ("persistent", _VALID_L2PF.replace("_l2pf", "_ps2_l2pf"), {}),
+            ("split_k", _VALID_L2PF.replace("_sk1_", "_sk2_"), {}),
+            ("n_major", _VALID_L2PF.replace("_l2pf", "_nm_l2pf"), {}),
+            ("a_preshuffle", _VALID_L2PF, {"direct": {"a_preshuffle": True}}),
+            ("generic", generic, {"direct": {"l2_prefetch": True}}),
         ):
-            xq, wq, xs, ws, out, _ = _mx32_meta_args(576, 1024, 4096, w32=w32)
             with (
                 self.subTest(l2pf_wrapper_refusal=label),
                 self.assertRaisesRegex(RuntimeError, r"l2_prefetch \(_l2pf\)"),
             ):
-                if apre:
-                    mxfp8._run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
-                        xq,
-                        wq,
-                        xs,
-                        ws,
-                        out,
-                        192,
-                        128,
-                        128,
-                        kernel_name=bad_name,
-                        num_buffers=3,
-                        cluster_m=3,
-                        cluster_n=4,
-                        m_warp=2,
-                        n_warp=2,
-                        scale_block=32,
-                        w_scale_32x32=True,
-                        a_preshuffle=True,
-                        l2_prefetch=True,
-                    )
-                else:
-                    mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
-                        xq, wq, xs, ws, out, bad_name, w_scale_32x32=w32
-                    )
+                self._spy_spec(name, m=576, n=1024, k=4096, **kw)
 
         for label, bad_name, block in (
             ("tile_m256", _BAD_TILE_L2PF, "32x32"),
@@ -474,6 +465,10 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                 )
 
     def test_k2048_k_tiles_class_parity_and_guards(self):
+        from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import compute_quad_src_c
+
+        self.assertTrue(compute_quad_src_c(128, 128, 2, True, -2))
+        self.assertFalse(compute_quad_src_c(128, 128, 2, True, 0))
         kt_cls_idx = _constexpr_names().index("k_tiles_class")
         for fuse_quant in (False, True):
             with self.subTest(k_tiles_class_parity_fuse_quant=fuse_quant):
@@ -485,6 +480,8 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
             ("w_scale_1x32", _K2048_NAME, {"w32": False}),
             ("tile_m256", _K2048_NAME.replace("t128x128", "t256x128"), {}),
             ("tile_n256", _K2048_NAME.replace("t128x128", "t128x256"), {}),
+            ("tile_k256", _K2048_NAME.replace("x128_mw", "x256_mw"), {"k": 4096}),
+            ("apre", _K2048_NAME, {"m": 512, "direct": {"a_preshuffle": True}}),
             ("nb3", _K2048_NAME.replace("_nb4_", "_nb3_"), {}),
             ("cn4", _K2048_NAME.replace("_cn2", "_cn4"), {}),
             ("batch2", _K2048_NAME, {"batch": 2, "m": 512}),

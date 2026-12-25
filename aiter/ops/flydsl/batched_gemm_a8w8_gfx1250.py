@@ -162,6 +162,8 @@ def _parse_bmm_mx32_kernel_name_cached(
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid tile/warp dimensions in {name!r}",
         )
+    if cfg["tile_n"] % 32:
+        return cfg, f"[FlyDSL gfx1250 bmm] tile_n must be a multiple of 32 in {name!r}"
     if not gemm_a8w8_k_pipe_valid(
         cfg["tile_m"],
         cfg["tile_n"],
@@ -570,12 +572,11 @@ def _check_bmm_operands(
 
 @functools.lru_cache(maxsize=1024)
 def fused_quant_kernel_ok(
-    name: str, n: int | None = None, *, w_scale_32x32: bool = True
+    name: str, n: int | None = None, *, w_scale_32x32: bool
 ) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
-    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel (with
-    ``n % tile_n == 0``, ``tile_n % 32 == 0``, and ``(n // tile_n) % cluster_n == 0``
-    when ``n`` is given), or an mxfp8_32 compute kernel in
+    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel with
+    whole cluster columns when ``n`` is given, or an mxfp8_32 compute kernel in
     ``COMPUTE_A8W8_PROFILES`` with split_k 1, valid cluster, ``n_grid_ok``
     (including ``cluster_n_pads`` for 32x32 ``w_scale``) when ``n`` is given,
     no persistent tiles, power-of-two ``m_run_cap >= 1``, row-major A/A-scale,
@@ -628,14 +629,7 @@ def fused_quant_kernel_ok(
             )
         )
     cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
-    return err is None and (
-        n is None
-        or (
-            n % cfg["tile_n"] == 0
-            and cfg["tile_n"] % 32 == 0
-            and (n // cfg["tile_n"]) % cfg["cluster_n"] == 0
-        )
-    )
+    return err is None and (n is None or n_grid_ok(n, cfg["tile_n"], cfg["cluster_n"]))
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -727,14 +721,15 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     if m > 0 and cm > 1:
         cm = resolve_cluster_m(m, tile_m, cm) or 1
     k_tail = k % tile_k != 0
-    if n % tile_n or tile_n % 32 or (k_tail and not w_scale_32x32):
+    if not n_grid_ok(n, tile_n, cn):
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs N%{tile_n}==0, tile_n%32==0 and "
-            f"K%{tile_k}==0 (or a 32x32 w_scale for a ragged K), got N={n}, K={k}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs N={n} to be a multiple of "
+            f"tile_n*cluster_n={tile_n}*{cn}"
         )
-    if (n // tile_n) % cn != 0:
+    if k_tail and not w_scale_32x32:
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs (N//{tile_n})%{cn}==0, got N={n}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs K%{tile_k}==0 or a 32x32 "
+            f"w_scale for a ragged K, got K={k}"
         )
     k_tiles = -(-k // tile_k)
     if k_tiles < cfg["num_buffers"]:
