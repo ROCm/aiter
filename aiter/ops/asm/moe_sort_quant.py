@@ -4,12 +4,14 @@
 
 import ctypes
 import functools
+import glob
 import os
 
 import torch
 
 from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.asm.asm_utils import (
     device_guard,
     get_function,
@@ -17,7 +19,7 @@ from aiter.ops.asm.asm_utils import (
     load_asm_cfg_csv,
 )
 
-_CSV = os.path.join(AITER_ASM_DIR, "gfx942", "moe_sort_quant", "moe_sort_quant.csv")
+_DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_sort_quant")
 ENABLED = os.environ.get("AITER_MOE_FP8_SORT_QUANT", "1") != "0"
 
 _PTRS = (
@@ -37,17 +39,20 @@ _PTRS = (
 class MoeSortQuantArgs(ctypes.Structure):
     _fields_ = [(n, ctypes.c_void_p) for n in _PTRS] + [
         (n, ctypes.c_int)
-        for n in ("M", "block_size", "transpose_scale", "S", "mode", "reserved")
+        for n in ("M", "block_size", "transpose_scale", "S", "reserved0", "reserved1")
     ]
 
 
 @functools.cache
 def _cfgs():
-    return tuple(load_asm_cfg_csv(_CSV)) if os.path.isfile(_CSV) else ()
+    tables = sorted(glob.glob(os.path.join(_DIR, "*.csv")))
+    return tuple(row for table in tables for row in load_asm_cfg_csv(table))
 
 
 @functools.cache
 def _shapes():
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return frozenset()
     return frozenset(
         (c["E"], m) for c in _cfgs() for m in range(c["m_lo"], c["m_hi"] + 1)
     )
@@ -104,7 +109,6 @@ def moe_sort_quant_fp8(
     topk_weights: torch.Tensor,
     hidden_states: torch.Tensor,
     block_size: int,
-    transpose_scale: bool,
     output: torch.Tensor | None = None,
 ):
     M, topk = topk_ids.shape
@@ -144,14 +148,14 @@ def moe_sort_quant_fp8(
         *[t.data_ptr() for t in tensors],
         M,
         block_size,
-        int(bool(transpose_scale)),
+        0,
         cfg["S"],
         0,
         0,
     )
     with device_guard(dev.index):
         func = get_function(
-            os.path.join(os.path.dirname(_CSV), cfg["co_name"]),
+            os.path.join(_DIR, cfg["co_name"]),
             cfg["knl_name"],
         )
         launch_co(
