@@ -291,11 +291,33 @@ def test_deterministic_zero_routing_weights(M):
 
 
 @_SKIP
+@pytest.mark.parametrize("expert", [32, 64, 2**31 - 1])
+@pytest.mark.parametrize("M", [1, 64, 300])
+def test_deterministic_out_of_range_experts_are_dropped(M, expert, monkeypatch):
+    """The sort leaves out expert ids of E and above, so their routes are never
+    written: they must give the bits of a dropped route (-1), whatever the memory
+    the call is given held before."""
+    p = _problem(M, 1024, 512, 32, 4)
+    p["topk_ids"][0, 3] = -1
+    want = _run(p, slice(None), ActivationType.Swiglu, True).clone()
+    empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        out = empty(*args, **kwargs)
+        return out.fill_(torch.nan) if out.is_floating_point() else out
+
+    monkeypatch.setattr(torch, "empty", nan_empty)
+    p["topk_ids"][0, 3] = expert
+    got = _run(p, slice(None), ActivationType.Swiglu, True)
+    assert torch.equal(got, want)
+
+
+@_SKIP
 @pytest.mark.parametrize("use_mask", [False, True])
 def test_reduction_skips_dropped_routes(use_mask):
     """The stage-2 reduction with skip_dropped leaves out slots whose topk_ids
-    are -1, whose rows are never written (NaN here), also together with the
-    expert-parallel mask."""
+    are -1 or, with route_experts, at or above it, whose rows are never written
+    (NaN here), also -1 together with the expert-parallel mask."""
     from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
 
     token, topk, model_dim, E = 64, 4, 512, 8
@@ -303,14 +325,16 @@ def test_reduction_skips_dropped_routes(use_mask):
     topk_ids = torch.randint(0, E, (token, topk), generator=gen, device="cuda")
     topk_ids[::2, 1:] = -1
     topk_ids[1::4, 0] = -1
+    if not use_mask:  # The mask is read at the id, so it takes only ids below E.
+        topk_ids[3::4, 1:] = torch.tensor([E, 2 * E, 2**31 - 1], device="cuda")
     topk_ids = topk_ids.to(dtypes.i32)
     # Small integers, so every sum is exact in bf16.
     target = torch.randint(
         1, 9, (token * topk, model_dim), generator=gen, device="cuda"
     ).to(dtypes.bf16)
-    target[topk_ids.view(-1) < 0] = float("nan")
+    keep = (topk_ids >= 0) & (topk_ids < E)
+    target[~keep.view(-1)] = float("nan")
     expert_mask = torch.tensor([1, 0] * (E // 2), dtype=dtypes.i32, device="cuda")
-    keep = topk_ids >= 0
     if use_mask:
         keep &= expert_mask[topk_ids.clamp(min=0).long()] != 0
     ref = torch.where(keep[..., None], target.view(token, topk, model_dim).float(), 0)
@@ -324,6 +348,7 @@ def test_reduction_skips_dropped_routes(use_mask):
         expert_mask=expert_mask if use_mask else None,
         topk_ids=topk_ids,
         skip_dropped=True,
+        route_experts=E,
     )
     assert torch.equal(out, ref.sum(1).to(dtypes.bf16))
 
@@ -381,8 +406,10 @@ def test_deterministic_rejects_unsupported():
         call(interleaved=False, gate_mode=GateMode.SEPARATED.value)
     with pytest.raises(NotImplementedError, match="gate/up-interleaved only"):
         call(interleaved=False)
-    with pytest.raises(NotImplementedError, match="block_size_M"):
-        call(block_size_M=128)
+    # The token count picks the tile: 64, the one this batch runs, is refused too.
+    for block_m in (64, 128):
+        with pytest.raises(NotImplementedError, match=f"block_size_M={block_m} "):
+            call(block_size_M=block_m)
     with pytest.raises(NotImplementedError, match="stage-2 activation dtype"):
         call(quant_dtype_a2=dtypes.fp4x2)
     with pytest.raises(NotImplementedError, match="hidden padding"):

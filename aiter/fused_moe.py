@@ -477,9 +477,7 @@ def fused_moe(
     =================  ==========================  ==============================
     ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or
                        (MXFP8)                     ``dtypes.fp8``
-    ``block_size_M``   unset, or the tile the      unset (any value is refused)
-                       mode runs: 64 up to 2,048
-                       tokens, then 128
+    ``block_size_M``   unset (values are refused)  unset (values are refused)
     Token count        no cap enforced             capped by the shape, see below
     =================  ==========================  ==============================
 
@@ -1497,7 +1495,6 @@ def _fused_moe_impl(
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             block_size_M=block_size_M,
-            tokens=M,
             model_dim=model_dim,
             inter_dim=inter_dim,
             hidden_pad=hidden_pad,
@@ -3625,7 +3622,6 @@ def _check_deterministic_supported(
     a1_scale,
     a2_scale,
     block_size_M,
-    tokens,
     model_dim,
     inter_dim,
     hidden_pad,
@@ -3685,11 +3681,12 @@ def _check_deterministic_supported(
                 "prequantized activations",
             ),
             (
-                block_size_M is not None
-                and int(block_size_M) != _deterministic_block_m(tokens),
+                # The token count picks the tile, as for FP8 weights: a value would
+                # be accepted at some token counts and refused at the others.
+                block_size_M is not None,
                 (
-                    f"block_size_M={block_size_M} "
-                    f"(uses {_deterministic_block_m(tokens)})"
+                    f"block_size_M={block_size_M} (the token count picks the "
+                    "tile; leave it unset)"
                 ),
             ),
             (
