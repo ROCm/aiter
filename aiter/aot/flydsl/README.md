@@ -99,20 +99,16 @@ need no AOT change.
 `mega_moe.py` does not restate MegaMoE's kernel selection either. For each rank
 of each deployment profile it builds the runtime's own `MegaMoEV2` inside
 `dry_run`, with FakeTensor expert weights, and calls `preload_aot_bundles()`:
-the method serving uses to load every Stage1/prepare, Stage2 and combine
-variant of the profile's bundle plan.
+the method serving uses to load every kernel of the profile's fused routes.
 
 - mori shmem, through which `MegaMoEV2` allocates its symmetric buffers and
   exchanges peer pointers, hands out FakeTensors and fake addresses, so no GPU,
   process group or mori install is needed.
 - The device reports itself as an MI355X, because the combine launch geometry
   is tuned per GPU model.
-- The input quant kernel is replayed too (through `quantize()`):
-  `preload_aot_bundles()` leaves it out, but fixed-slot `forward`, `quantize()`
-  and the per-stage benchmarks launch it.
-- The instance builds every route of its plan. Where the layout supports the
-  fused routes (`FUSED_LAYOUTS`: DeepSeek-V4-Pro EP8 and DeepSeek-V4.1-Flash
-  EP8 / EP4 / EP2), `preload_aot_bundles()` also loads the small-input kernel
+- The instance builds every route of its plan. For a layout within the fused
+  kernels' limits (`fused_limit_violation`; a tuned layout runs its tune, any
+  other the default config), `preload_aot_bundles()` loads the small-input kernel
   (a8w4 or a4w4) of every token bucket of each reachable small-input capacity
   (256 and 512), and, for an instance at an MTPR in `LARGE_M_MTPRS`
   (1024..32768, every layout), the large-input persistent kernel (a8w4 or
@@ -340,6 +336,13 @@ Set the same output switches before tuning, AOT and production:
 BN128/BN256 without bias. With both enabled, reduce uses FP8 and scatter uses
 FP4. Bias scatter retains BF16. Each switch is enabled only by the value `1`.
 
+A tuned row can also select FP8 route output by its stage 2 name, without the
+switch: a v1 reduce name with an `_fp8` suffix (`..._reduce_fp8`,
+`..._reduce_bnt2_fp8_sbm64`) or a v2 reduce name with `fp8` in the output field
+(`flydsl_moe2_layout_afp8_wfp4_fp8_..._reduce_...`). Tuning (`--flydsl-stage2-fp8`),
+AOT and production all read it from the name. `AITER_FLYDSL_STAGE2_FP8=1` remains
+a global override that turns FP8 route output on for every other reduce row.
+
 ```bash
 # Standalone compilation of a separately tuned limit-5, both-switches CSV.
 AITER_FLYDSL_STAGE2_FP8=1 AITER_MXFP4_INTERMEDIATE=1 \
@@ -353,7 +356,8 @@ passing only CSVs compatible with that activation limit.
 
 Production receives `swiglu_limit=5` through its explicit API and the same
 stage2 environment. The caller associates each winner CSV with those settings:
-CSV shape keys and names do not encode the limit or switches. A limit-5 tuning
+CSV shape keys and names do not encode the limit or switches (only FP8 route
+output can be named, as above). A limit-5 tuning
 run can silently skip a same-key default-limit row without `--all`, or replace
 that row with a valid retuned winner under `--all`; switch changes have the
 same collision. Use the intended configuration's separate winner file.
