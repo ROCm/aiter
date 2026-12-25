@@ -47,7 +47,6 @@ def land_row_bytes(I):
 
 
 XCD_CH = 40
-GATEUP_NAME = "a8w4_gateup_lm128_rs_g128"
 
 
 def _pin(value):
@@ -894,23 +893,6 @@ def _gateup_lm(spec):
     return body, FEW_AT + 2 * 2048
 
 
-def compile_gateup_lm(spec):
-    body, lds_bytes = _gateup_lm(spec)
-
-    @flyc.kernel(known_block_size=[512, 1, 1], name=GATEUP_NAME)
-    def a8w4_gateup_lm_xr(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_land: fx.Pointer, p_cnt: fx.Pointer,
-                          p_sorted_ids: fx.Pointer, p_sorted_experts: fx.Pointer, p_num_valid: fx.Pointer,
-                          p_w_scale: fx.Pointer, p_x_scale: fx.Pointer, p_tick: fx.Pointer, p_xrow: fx.Pointer,
-                          p_xneed: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, M: fx.Int32,
-                          rank: fx.Int32, limit: fx.Int32):
-        ptrs = _own_all(p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
-                        p_tick)
-        xr = _own_all(p_xrow, p_xneed, p_flags, p_epoch, p_err)
-        body(*_tid_lane_wave(), fx.Int32(gpu.block_id("x")), _lds_base(lds_bytes), ptrs, M, (*xr, rank, limit))
-
-    return launcher(a8w4_gateup_lm_xr, lambda a: (spec.CUS, 1, 1), (512, 1, 1), packed_fp32=False)
-
-
 def _rta2(lo, hi):
     return _perm(hi.bitcast(fx.Uint32) + fx.Uint32(0x8000), lo.bitcast(fx.Uint32) + fx.Uint32(0x8000), 0x07060302)
 
@@ -929,7 +911,8 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
     (two stages a K block). SHORT (P 4, 256 columns; tiles from compile_lm_tiles SPLIT): the tiles of at most two
     64-row blocks come last in the tile list and run in a second item loop with two stages a K block (the P 2
     schedule: weights loaded at pack 0, decoded at pack 1); both loops keep the item-to-item carry (next item's first
-    two A loads, first scales, its K block 0 weights in LDS)."""
+    two A loads, first scales, its K block 0 weights in LDS). With MERGED an item from another XCD's list may be a
+    longer one again, so a loop around both comes back to the first."""
     N, K, WORLD, XCDS, CUS = spec.HN, spec.W * spec.I, spec.W, spec.XCDS, spec.CUS
     PF, EPI_NEXT = (2, 1) if P == 2 else (1, 0)
     assert CB in CB_CHOICES and WHOLE in WHOLES, (CB, WHOLE)
@@ -956,7 +939,6 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
     A_RING = PACKS * A_LDS
     TK_AT = B_LDS + A_RING  # MERGED: two words, with EPI_NEXT in the staging area, used only in an item's first stages
     LDS_BYTES = B_LDS + A_RING + STG_LDS + 16 * (MERGED and not EPI_NEXT)
-    assert not (MERGED and SHORT)
     CPX = CUS // XCDS
     XCD_CH = CPX
     AW = 4 * PACKS
@@ -1044,11 +1026,19 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
         def item_of(k):
             return q_item(xcd, j0 + k * CPX)
 
-        def tile_word(item):
+        def tile_at(item):
             tile = item // NT
             if EXTRA >= 0:
                 tile = (item < n_tiles * NT).select(tile, item - n_tiles * (NT - 1) - n_extra)
-            return _load(tl_rsrc, fx.Int32(0), tile * 4, 1)[0]
+            return tile
+
+        def tile_word(item):
+            return _load(tl_rsrc, fx.Int32(0), tile_at(item) * 4, 1)[0]
+
+        def loop_of(item):
+            """MERGED: the loop that runs the item: 1, or 2 (SHORT: a tile of more than two blocks); 0: no item (-1)."""
+            loop = (tile_at(item) < n_long).select(fx.Int32(2), fx.Int32(1)) if SHORT else fx.Int32(1)
+            return (item >= 0).select(loop, fx.Int32(0))
 
         def split(item, word):
             w = _uniform(fx.Int32(word))
@@ -1308,7 +1298,7 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
                     _when(tid == 0, lambda t=ticket: resolve(home, fx.Int32(t)))
                 elif MERGED and s == look:
                     nxt["q"], it = ticket_read()
-                    nxt["valid"], item_n = [(it >= 0).select(v, fx.Int32(0)) for v in (fx.Int32(1), it)]
+                    nxt["loop"], item_n = loop_of(it), (it >= 0).select(it, fx.Int32(0))
                 if s == look:
                     nxt["word"] = tile_word(item_n)
                 elif s == look + 1:
@@ -1359,7 +1349,7 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
             if EPI_NEXT:
                 out += pack_old(acc, cs, (nt, b0, nb))
             if MERGED:
-                out += [_raw(nxt["q"]), _raw(nxt["valid"])]
+                out += [_raw(nxt["q"]), _raw(nxt["loop"])]
             return out
 
         def item(k, vals):
@@ -1405,8 +1395,13 @@ def _down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False, MERGED=False):
             if EPI_NEXT:
                 init += pack_old({}, None, (fx.Int32(0), fx.Int32(0), fx.Int32(0)))
             if MERGED:
-                vals = _while(init + [_raw(q0), _raw(fx.Int32(1))], lambda v: fx.Int32(v[-1]) != 0,
-                              lambda v: item(None, v))[:-2]
+                def items(v):
+                    if not SHORT:
+                        return item(None, v)
+                    v = _while(v, lambda v: fx.Int32(v[-1]) == 2, lambda v: item(None, v))
+                    return _while(v, lambda v: fx.Int32(v[-1]) == 1, lambda v: item_short(None, v))
+
+                vals = _while(init + [_raw(q0), _raw(loop_of(item0))], lambda v: fx.Int32(v[-1]) != 0, items)[:-2]
             elif SHORT:
                 vals = _carry(0, k_long, init, item)
                 vals = _carry(k_long, n_k, vals, item_short)
@@ -1449,11 +1444,11 @@ def merged_name(P, CB, CB0, NCB):
     return f"a8w4_gateup_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
 
 
-def compile_merged_lm(spec, *, P, CB, CB0, NCB, WHOLE=""):
+def compile_merged_lm(spec, *, P, CB, CB0, NCB, **kw):
     """Gate/Up and the first column group's Down in one kernel: a workgroup that finds no Gate/Up item left goes on with
     Down's instead of idling until the last one is done. p_tick: the counters of both."""
     gateup, gu_lds = _gateup_lm(spec)
-    down, dn_lds = _down_lm(spec, P=P, CB=CB, CB0=CB0, NCB=NCB, WHOLE=WHOLE, MERGED=True)
+    down, dn_lds = _down_lm(spec, P=P, CB=CB, CB0=CB0, NCB=NCB, MERGED=True, **kw)
 
     @flyc.kernel(known_block_size=[512, 1, 1], name=merged_name(P, CB, CB0, NCB))
     def a8w4_gateup_down_lm(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_land: fx.Pointer, p_cnt: fx.Pointer,

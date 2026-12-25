@@ -144,12 +144,11 @@ MODELS_MI308X = (
         (R(44), Stream(64, (8, 2, 8), rxcd=4)),
     ), graph_hi=2, chunks=True), ag_rs=Table((
         (1, Decode(eu=4)),
-        (64, Stream(16, (4, 2, 4))),
-        (R(9), Stream(16, (4, 2, 4), head=1)),
+        (R(5), Stream(16, (4, 2, 4))),
         (R(27), Stream(32, (4, 2, 4), head=1)),
-        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1, split=1)),
-        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64, merged=False)),
-        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64, merged=False)),
+        (R(80), Stream(64, (8, 2, 8), rxcd=4, head=1, split=1)),
+        (R(116), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
     ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), ar=Table((
         (1, Decode(pre=True, jb=2)),
@@ -161,10 +160,11 @@ MODELS_MI308X = (
     ), chunks=True), ag_rs=Table((
         (1, Decode(jb=2)),
         (R(6), Stream(16, (4, 2, 4))),
-        (R(25), Stream(32, (4, 2, 4), rxcd=4, head=1)),
-        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
-        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64, merged=False)),
-        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64, merged=False)),
+        (R(27), Stream(32, (4, 2, 4), rxcd=4, head=1)),
+        (R(54), Stream(64, (8, 2, 8), rxcd=4, head=1)),
+        (R(78), Stream(64, (8, 2, 8), rxcd=4, head=1, split=1)),
+        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
     ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), ar=Table((
         (1, Decode(pre=True)),
@@ -176,23 +176,28 @@ MODELS_MI308X = (
     ), graph_hi=3, chunks=True), ag_rs=Table((
         (2, Decode()),
         (32, Stream(16, (4, 2, 4))),
-        (R(25), Stream(32, (4, 2, 4), rxcd=4)),
-        (576, Stream(64, (4, 2, 8), rxcd=4, head=1, split=1)),
-        (R(125), Prefill(2, ((256, 3), (128, 1)), merged=False)),
-        (None, Prefill(4, ((256, 3), (128, 1)), merged=False)),
+        (R(12), Stream(32, (4, 2, 4), rxcd=4)),
+        (R(32), Stream(64, (4, 2, 8), rxcd=4, head=1)),
+        (R(100), Stream(64, (4, 2, 8), rxcd=4, head=1, split=1)),
+        (R(134), Prefill(2, ((256, 3), (128, 1)))),
+        (None, Prefill(4, ((256, 3), (128, 1)))),
     ))),
 )
 
 
 @dataclasses.dataclass(frozen=True)
 class DeviceConfig:
+    """down_short: prefill's Down with SHORT. down_few: the 64-row Down of ag_rs with stream._with_few, which makes
+    calls about 1% slower on MI308X (at most 3%)."""
+
     models: tuple
     sdma_engines: tuple = ()
     shared_xcd: bool = True
     down_short: bool = False
+    down_few: bool = True
 
 
-DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False, down_short=True)}
+DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False, down_short=True, down_few=False)}
 
 
 def device_config(cus: int) -> DeviceConfig:
@@ -771,7 +776,7 @@ class Executor:
         cus, xcds = _cu_count(layer.device), model.xcds
         dev = device_config(cus)
         self.sdma_engines, self.gateup = dev.sdma_engines, {} if dev.shared_xcd else {"SXCD": False}
-        self.down_short = dev.down_short
+        self.down_short, self.down_s = dev.down_short, {} if dev.down_few else {"FEW": False}
         unmet = [premise for ok, premise in device_premises(cus, xcds) if not ok]
         if unmet:
             raise ValueError(f"MegaMoeTPGfx942: {model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
@@ -858,7 +863,7 @@ class Executor:
         send = (ws.gsdma.desc, ws.htab, ws.gepoch, rank, cap)
         L._launch(st.label, gu, *args, *ag, ws.gcnt, qsync, L._err, limit, cs, *send, blocks)
         st = c.take("down_s")
-        down = self._kernel(stream.compile_down_s, sp, BM=bm, **dict(st.kw))
+        down = self._kernel(stream.compile_down_s, sp, BM=bm, **dict(st.kw), **self.down_s)
         routes = torch.empty((blocks * bm, hn), dtype=torch.bfloat16, device=dev)
         w2 = L._w2
         args = (ws.hland, w2[0], w2[1], routes, *sort, w2[2], M, ws.gflags, ws.gepoch, L._err, rank,
@@ -892,7 +897,7 @@ class Executor:
             gcols = hn // stream.down_groups(sp, kw["DOWN_H"])
             col0, ncols, gi = kw["G0"] * gcols, kw["NG"] * gcols, len(landed)
             if gi:
-                L._launch(st.label, self._kernel(stream.compile_down_s, sp, BM=bm, **kw), *args)
+                L._launch(st.label, self._kernel(stream.compile_down_s, sp, BM=bm, **kw, **self.down_s), *args)
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
             rs = self._kernel(xfer.compile_route_sum, N=ncols, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, PITCH=hn,
                               COL0=col0, TW=False)
@@ -995,8 +1000,6 @@ class Executor:
             L._gu_tick = torch.zeros((2 * prefill.TICK_WORDS,), dtype=torch.int32, device=dev)
         gu = (xq, w.w1, w.w1_delta, land, ws.gcnt, sort[0], sort[2], sort[3], w.w1_scale, xs, L._gu_tick, ws.xrow,
               ws.xneed, ws.gflags, ws.gepoch, L._err, M, rank, limit)
-        if c.next == "gateup_lm":
-            L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp), *gu)
         tiles = torch.empty((blocks,), dtype=torch.int32, device=dev)
         st = c.take("lm_tiles")
         P = dict(st.kw)["P"]
@@ -1009,8 +1012,7 @@ class Executor:
         cout = routes[:rows].view(-1)[: rows * hn].view(rows, hn)
         w2, sync = L._w2, (ws.gflags, ws.gepoch, L._err)
         ws.add_push(cfg.max_local_tokens * hn * 2)
-        stride, groups, landed = ws.gpush.shape[1], c.plan.row.groups, []
-        beside, last = groups[-2][0] != groups[-1][0] and not c.plan.row.merged, len(groups) - 1
+        stride, landed = ws.gpush.shape[1], []
         while c.next in ("merged_lm", "down_lm"):
             st = c.take(c.next)
             kw = dict(st.kw)
@@ -1027,18 +1029,10 @@ class Executor:
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
             rs = self._kernel(xfer.compile_route_sum, N=ncols, TOPK=sp.TOPK, COLS=cols, WGS=4 * sp.CUS,
                               WORLD=world, PITCH=hn, COL0=col0)
+            L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
             push = self._kernel(xfer.compile_push, sp, GROUP=gi)
-            side = beside and gi < last
-            if side:
-                done = torch.cuda.Event()
-                done.record(local.current)
-                local.side.wait_event(done)
-            elif beside:
-                local.current.wait_stream(local.side)
-            with torch.cuda.stream(local.side if side else local.current):
-                L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
-                L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank,
-                          m * ncols * 2, stride, m * col0 * 2)
+            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * ncols * 2,
+                      stride, m * col0 * 2)
             landed.append((col0, ncols, xfer.push_flag(world, gi)))
         y = self._kernel(xfer.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=tuple(landed), TOPK=sp.TOPK,
                          COLS=cols, WGS=4 * sp.CUS)

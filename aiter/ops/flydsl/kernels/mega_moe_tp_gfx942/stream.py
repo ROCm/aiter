@@ -676,16 +676,16 @@ def down_groups(spec, DOWN_H):
     return spec.HN // (16 * R * W)
 
 
-def down_rows(BM, MODE="ag_rs"):
-    return BM + 16 * (BM == 64 and MODE == "ag_rs")  # _with_few
+def down_rows(BM, MODE="ag_rs", FEW=True):
+    return BM + 16 * (FEW and BM == 64 and MODE == "ag_rs")  # _with_few
 
 
-def lds_bytes(spec, BM, MODE="ag_rs"):
-    return _LUT_LDS + down_rows(BM, MODE) * (spec.AROWB if MODE == "ar" else spec.SROWB) + 16
+def lds_bytes(spec, BM, MODE="ag_rs", FEW=True):
+    return _LUT_LDS + down_rows(BM, MODE, FEW) * (spec.AROWB if MODE == "ar" else spec.SROWB) + 16
 
 
 @functools.cache
-def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0):
+def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0, FEW=True):
     """NG > 0 (ag_rs): only the column groups [G0, G0 + NG) (the grid's x), so a launch per column range."""
     AR = MODE == "ar"
     assert MODE in ("ag_rs", "ar"), MODE
@@ -698,7 +698,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0)
     PAIRS = R // 2
     UNITS = NF + (T > 0)
     KP = spec.AROWB if AR else spec.SROWB
-    ROWS, LDS = down_rows(BM, MODE), lds_bytes(spec, BM, MODE)
+    ROWS, LDS = down_rows(BM, MODE, FEW), lds_bytes(spec, BM, MODE, FEW)
     assert LDS <= LDS_BYTES, LDS
     G = N // (16 * R * W)
     assert NG == 0 or (not AR and 0 <= G0 and 0 < NG and G0 + NG <= G), (G0, NG, G)

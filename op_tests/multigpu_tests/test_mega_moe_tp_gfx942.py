@@ -56,17 +56,13 @@ PARTS = {"DAR": "a8w4_decode_ar>shared_mixed", "DRS": "a8w4_decode_rs>shared_mix
     "a8w4_hsplit_cat_lamport" for b in (16, 32, 64)} | {
     f"WS{b}{k}": f"a8w4_quant_ag_stream{h}_sort_det>a8w4_gateup_stream_h_rs_bm{b}_sh{a}_q>a8w4_down_stream_h_rs_bm{b}"
     "_sh_g128>a8w4_route_sum_h_s>a8w4_sum_push>a8w4_hsplit_y_s" for b, k, h, a in (
-        (16, "", "", ""), (32, "", "", ""), (64, "", "_head", "_ag"), (16, "H", "_head", "_ag"),
-        (32, "H", "_head", "_ag"))} | {
-    "WP": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_sdma>a8w4_quant_ag_pq_head>shared_local_fork>"
+        (16, "", "", ""), (32, "", "", ""), (64, "", "_head", "_ag"), (32, "H", "_head", "_ag"))} | {
+    "WM": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_sdma>a8w4_quant_ag_pq_head>shared_local_fork>"
     "shared_local_gemm_gateup>shared_local_mid>a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_sdma>"
-    "a8w4_gateup_lm128_rs_g128>a8w4_lm_tiles>shared_local_after>shared_local_gemm_down"} | {
-    k + "4" * (lm == 256): f"a8w4_{d}down_lm{lm}_rs_bn256_{c}>a8w4_route_sum_h_wt_rs_c0>a8w4_sum_push>a8w4_down_lm{lm}"
-    f"_rs_bn{cb}_{c1}>a8w4_route_sum_h_wt_rs_c{c0}>a8w4_sum_push_g1>shared_join>a8w4_hsplit_y>hsplit_y"
-    for k, d, cb, c, c1, c0 in (("WPD", "", 128, "c03", "c61", 768), ("WFD", "", 256, "c04", "c41", 1024),
-                                ("WPM", "gateup_", 128, "c03", "c61", 768), ("WFM", "gateup_", 256, "c04", "c41", 1024))
-    for lm in (128, 256)}
-PARTS["WM"] = PARTS["WP"].replace("a8w4_gateup_lm128_rs_g128>", "")  # Gate/Up and the first Down in one kernel
+    "a8w4_lm_tiles>shared_local_after>shared_local_gemm_down"} | {
+    k + "4" * (lm == 256): f"a8w4_gateup_down_lm{lm}_rs_bn256_{c}>a8w4_route_sum_h_wt_rs_c0>a8w4_sum_push>"
+    f"a8w4_down_lm{lm}_rs_bn{cb}_{c1}>a8w4_route_sum_h_wt_rs_c{c0}>a8w4_sum_push_g1>shared_join>a8w4_hsplit_y>hsplit_y"
+    for k, cb, c, c1, c0 in (("WPM", 128, "c03", "c61", 768), ("WFM", 256, "c04", "c41", 1024)) for lm in (128, 256)}
 PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh_ag_q>a8w4_down_stream_h_rs_bm64_sh_"
           f"g128_{c}>a8w4_route_sum_h_s_c0>a8w4_sum_push>a8w4_down_stream_h_rs_bm64_sh_g128_{c1}>a8w4_route_sum_h_s_"
           f"c{c0}>a8w4_sum_push_g1>a8w4_hsplit_y_s"
@@ -85,14 +81,15 @@ pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 641:bgz:WM.W
 ROWS_MI308X = """
 ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32
 ds_layer_tp4   2048::HAR64 2817:bg:HAR32.HAR32 3713::HAR64.HAR32 4096::HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgzn:WS64F 1500:b:WP.WFD
-ds_dp4         2049:bG701zn:WP.WFD4 4097:bz:WP.WFD4
+ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 250:G1:WS32H 701:bgzn:WS64F 1500:b:WM.WFM
+ds_dp4         2049:bG701zn:WM.WFM4 4097:bz:WM.WFM4
 mtp_layer_tp4  1:b:DAR 4:g:DAR 7:blz:HAR16 29:bglz:HAR16 61::HAR16 133::HAR16 201::HAR16 333::HAR32 1195::HAR32
 mtp_layer_tp4  4096::HAR64 4097:g:HAR64.HAR64
-mtp_dp4        1:bgdz:DRS 3:bgz:WS16 23::WS16 37::WS16 53::WS16 129::WS32H 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
+mtp_dp4        1:bgdz:DRS 3:bgz:WS16 23::WS16 37::WS16 53::WS16 129::WS32H 517:bgz:WS64 701::WS64F 1201:bgz:WM.WFM
+mtp_dp4        1537::WM.WFM4
 pro_layer_tp8  1:bg:DAR 2:bgl:DAR 4:g:DAR 5:gz:HAR16 11:g:HAR16 77:bglz:HAR16 133:gl:HAR16 201:b:HAR32 611::HAR32
 pro_layer_tp8  1500:b:HAR64 2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-pro_dp8        1:bgz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64P 577:bgz:WP.WPD 2049:b:WP.WPD4
+pro_dp8        1:bgz:DRS 7:b:WS16 23::WS16 77::WS32 101:b:WS64 353:bgz:WS64P 801:bgz:WM.WPM 2049:b:WM.WPM4
 """
 
 
@@ -117,9 +114,9 @@ PEER |= {("pro_layer_tp8", 2817): (12, 12), ("pro_dp8", 1): (8, 10), ("pro_dp8",
 GRAPH_PATH_MI308X = {(s, 4): PARTS["HAR16"] for s in ("ds_layer_tp4", "pro_layer_tp8")}
 BOUNDS_MI308X = {"ds_layer_tp4": ((4, 128, 640, 1856, 2816, 3712, 3713), (2, 128, 640, 1856, 2816, 3712, 3713)),
                  "pro_layer_tp8": ((1, 4, 64, 128, 136, 256, 832, 2816), (1, 3, 64, 128, 136, 256, 832, 2816)),
-                 "ds_dp4": ((1, 32, 64, 144, 432, 1120, 2000),) * 2,
+                 "ds_dp4": ((1, 32, 80, 432, 1280, 1856),) * 2,
                  "mtp_layer_tp4": ((1, 4, 128, 136, 256, 1365, 4096),) * 2,
-                 "mtp_dp4": ((1, 32, 64, 266, 746, 1333),) * 2, "pro_dp8": ((2, 16, 32, 200, 576, 1000),) * 2}
+                 "mtp_dp4": ((1, 32, 64, 288, 576, 832, 1333),) * 2, "pro_dp8": ((2, 16, 32, 96, 256, 800, 1072),) * 2}
 PEER_MI308X = PEER | {("ds_dp4", 256): (8, 9), ("pro_layer_tp8", 5): (12, 12)}
 Expect = collections.namedtuple("Expect", "rows graph_path bounds peer")
 EXPECT = {304: Expect(ROWS, GRAPH_PATH, BOUNDS, PEER),
