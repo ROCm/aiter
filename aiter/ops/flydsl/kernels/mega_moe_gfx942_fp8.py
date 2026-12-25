@@ -29,7 +29,7 @@ from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .communication_ops_utils import hw_xcc_id
+from .communication_ops_utils import hw_xcc_id, memrealtime
 
 NB = 38
 TSN = 16  # timestamp slots per block (eager debug only)
@@ -177,20 +177,6 @@ def bld(rs, voff, n=4, aux=0, soff=0):
 
 def bldf(rs, voff):
     return bld(rs, voff, 1).bitcast(fx.Float32)
-
-
-def rtc():
-    from flydsl._mlir.dialects import llvm as _llvm
-
-    return fx.Int64(
-        _llvm.InlineAsmOp(
-            T.i64,
-            [],
-            "s_memrealtime $0\ns_waitcnt lgkmcnt(0)",
-            "=s",
-            has_side_effects=True,
-        ).result
-    )
 
 
 # Cross-rank flags (ld_sys / st_sys / ld64_sys / st64_sys, monotonic one-as) carry no release / acquire fence. Invariant
@@ -561,7 +547,7 @@ def build(H, INTER):
         fx.barrier()
 
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-            gst(a_ts + fx.Int64(b * TSN + 0) * 8, rtc(), fx.Int64)
+            gst(a_ts + fx.Int64(b * TSN + 0) * 8, memrealtime(), fx.Int64)
         # ---------------------------------------------------------------- zero the other parity's pool counters
         if b == fx.Int32(0):
             gst(
@@ -615,7 +601,7 @@ def build(H, INTER):
                     tag64(c_h | (mx_h << fx.Int32(16)), tgt),
                 )
             if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-                gst(a_ts + fx.Int64(b * TSN + 11) * 8, rtc(), fx.Int64)
+                gst(a_ts + fx.Int64(b * TSN + 11) * 8, memrealtime(), fx.Int64)
             fx.barrier()
 
         # ---------------------------------------------------------------- front
@@ -730,11 +716,11 @@ def build(H, INTER):
                             fx.Float32,
                         )
             if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-                gst(a_ts + fx.Int64(b * TSN + 8) * 8, rtc(), fx.Int64)
+                gst(a_ts + fx.Int64(b * TSN + 8) * 8, memrealtime(), fx.Int64)
             rel_xcd()
             fx.barrier()
             if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-                gst(a_ts + fx.Int64(b * TSN + 9) * 8, rtc(), fx.Int64)
+                gst(a_ts + fx.Int64(b * TSN + 9) * 8, memrealtime(), fx.Int64)
             if okt:
                 st64_sys(
                     pde + HEAP_OFF["ent"] + fx.Int64(segi) * 8,
@@ -742,7 +728,7 @@ def build(H, INTER):
                 )
 
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-            gst(a_ts + fx.Int64(b * TSN + 1) * 8, rtc(), fx.Int64)
+            gst(a_ts + fx.Int64(b * TSN + 1) * 8, memrealtime(), fx.Int64)
 
         # ---------------------------------------------------------------- expert block scales -> LDS (cached per expert:
         # LDS words L_HDR + 20 / + 24 name the expert whose w1 / w2 scales are staged)
@@ -1590,7 +1576,7 @@ def build(H, INTER):
                     sst(L + L_PLAN + 640 + (e_p + 1) * 4, acc_p)
         fx.barrier()
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-            gst(a_ts + fx.Int64(b * TSN + 10) * 8, rtc(), fx.Int64)
+            gst(a_ts + fx.Int64(b * TSN + 10) * 8, memrealtime(), fx.Int64)
 
         class _TP:
             """tile prefix tp[i] read from LDS at each use (holding all 17 in SGPRs spills)"""
@@ -2369,7 +2355,7 @@ def build(H, INTER):
             fx.barrier()
             acq_xcd()
             if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-                gst(a_ts + fx.Int64(b * TSN + 6) * 8, rtc(), fx.Int64)
+                gst(a_ts + fx.Int64(b * TSN + 6) * 8, memrealtime(), fx.Int64)
             if tid < fx.Int32(HT):
                 acc_4 = [f32(0.0) for _ in range(16)]
                 cb_4 = my + HEAP_OFF["comb"] + fx.Int64((par * MAXT + b) * 8) * (H * 2)
@@ -2401,7 +2387,7 @@ def build(H, INTER):
         if tid == fx.Int32(0):
             gst(a_st + fx.Int64(b) * 4, tgt)
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
-            gst(a_ts + fx.Int64(b * TSN + 7) * 8, rtc(), fx.Int64)
+            gst(a_ts + fx.Int64(b * TSN + 7) * 8, memrealtime(), fx.Int64)
 
     @flyc.jit
     def mega_moe_launch(
