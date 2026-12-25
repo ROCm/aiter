@@ -26,6 +26,11 @@ from aiter.ops.triton.attention.qsa import (
 from aiter.ops.triton.attention.qsa import (
     qsa_paged_mqa_logits as _triton_qsa_paged_mqa_logits,
 )
+from aiter.ops.triton.attention.qsa_indexer import (
+    QSA_INDEXER_GLUON_REQUIREMENT,
+    qsa_indexer_gluon_supports,
+    qsa_select_groups,
+)
 
 try:
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
@@ -148,8 +153,27 @@ def qsa_select_paged_tokens(
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
     stacked_decode: bool = False,
+    backend: str | None = None,
 ) -> torch.Tensor:
-    """Score, select and expand in one call."""
+    """Score, select and expand in one call.
+
+    ``backend`` selects the scorer and the top-k:
+
+    - ``None`` (default) or ``"triton"``: ``qsa_paged_mqa_logits`` (Triton,
+      or FlyDSL when ``allow_flydsl``) and ``top_k_per_row_prefill``.
+    - ``"gluon"``: the gfx950 Gluon indexer (``qsa_select_groups``). It
+      ignores ``allow_flydsl`` and ``stacked_decode``. Raises RuntimeError for
+      a call that it does not support (``QSA_INDEXER_GLUON_REQUIREMENT``).
+      The caller selects it: it is faster only for some shapes, for example
+      prefill of 1024 rows or more with 16384 columns or more.
+
+    Both top-k kernels give the selected groups in ascending order, and at
+    the threshold score they keep the smaller group ids. Thus the backends
+    select the same groups for the same scores. The scores of the backends
+    can differ in rounding.
+    """
+    if backend not in (None, "triton", "gluon"):
+        raise ValueError(f"Unknown backend {backend!r}; use None, 'triton' or 'gluon'")
     if compress_ratio <= 0 or token_topk <= 0 or token_topk % compress_ratio:
         raise ValueError("token_topk must be positive and divisible by compress_ratio")
     rows = q.shape[0]
@@ -173,6 +197,42 @@ def qsa_select_paged_tokens(
         out = out[:, :output_width]
     if rows == 0:
         return out
+
+    if backend == "gluon":
+        # A top-k clamped to the columns selects every visible column, so a
+        # power-of-two width gives the same groups in its first block_topk ids.
+        gluon_topk = block_topk
+        if block_topk == columns:
+            gluon_topk = max(16, 1 << (block_topk - 1).bit_length())
+        if not qsa_indexer_gluon_supports(
+            q, compressed_k_cache, page_table, gluon_topk, compressed_k_scale
+        ):
+            raise RuntimeError(
+                f"The Gluon backend requires {QSA_INDEXER_GLUON_REQUIREMENT}"
+            )
+        groups = torch.empty((rows, gluon_topk), dtype=torch.int32, device=q.device)
+        qsa_select_groups(
+            q,
+            compressed_k_cache,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            groups,
+            columns,
+            compress_ratio,
+            logits_workspace_bytes=logits_workspace_bytes,
+        )
+        return qsa_expand_block_indices(
+            groups[:, :block_topk],
+            query_positions,
+            context_lens,
+            token_to_request,
+            compress_ratio,
+            token_topk,
+            out,
+            output_width=output_width,
+        )
 
     rows_per_chunk = max(1, logits_workspace_bytes // max(columns * 4, 1))
     for row_start in range(0, rows, rows_per_chunk):
