@@ -29,6 +29,8 @@ from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from .communication_ops_utils import hw_xcc_id
+
 NB = 38
 TSN = 16  # timestamp slots per block (eager debug only)
 BH = 8 * NB - 1  # block that publishes this rank's per-expert row counts
@@ -2447,19 +2449,7 @@ def build(H, INTER):
 def xcc_probe(a_out: fx.Int64):
     """out[b] = XCC (die) index of workgroup b; the host checks the round-robin placement the kernel assumes."""
     if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
-        from flydsl._mlir.dialects import llvm as _llvm
-
-        # FlyDSL has no wrapper for s_getreg (same raw asm as kernels/communication_ops_utils.hw_xcc_id)
-        xcc = fx.Int32(
-            _llvm.InlineAsmOp(
-                T.i32,
-                [],
-                "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID, 0, 4)",
-                "=s",
-                has_side_effects=True,
-            ).result
-        )
-        gst(a_out + fx.Int64(fx.Int32(fx.block_idx.x)) * 4, xcc)
+        gst(a_out + fx.Int64(fx.Int32(fx.block_idx.x)) * 4, hw_xcc_id())
 
 
 @flyc.jit
