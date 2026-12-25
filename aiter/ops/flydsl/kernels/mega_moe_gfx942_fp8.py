@@ -30,7 +30,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .act import sigmoid_f32
-from .communication_ops_utils import hw_xcc_id, memrealtime
+from .communication_ops_utils import hw_xcc_id, invalidate_l1, memrealtime
 
 NB = 38
 TSN = 16  # timestamp slots per block (eager debug only)
@@ -213,10 +213,9 @@ def st_agt(addr, v):
     )
 
 
-def _asm(txt):
-    from flydsl._mlir.dialects import llvm as _llvm
-
-    _llvm.InlineAsmOp(None, [], txt, "~{memory}", has_side_effects=True)
+def cbar():
+    """Compiler-only memory barrier: no memory operation moves across it (a singlethread fence, no instruction)."""
+    fx.memory_fence(ordering=fx.AtomicOrdering.SeqCst, syncscope="singlethread")
 
 
 def sink(vals):
@@ -232,13 +231,25 @@ def sink(vals):
 
 
 def rel_xcd():
-    """HIP xcd_release: every store of this wave has completed (L2 of this XCD / remote memory)."""
-    _asm("s_waitcnt vmcnt(0)")
+    """HIP xcd_release: every store of this wave has completed (L2 of this XCD / remote memory).
+
+    s_waitcnt vmcnt(0) between compiler barriers. Not an agent / system release fence: on gfx942 those add a
+    buffer_wbl2 (L2 write-back) that the uncached heap does not need (see the cross-rank flag invariant above).
+    """
+    cbar()
+    rocdl.s_waitcnt(vmcnt=0)
+    cbar()
 
 
 def acq_xcd():
-    """HIP xcd_acquire: drop this CU's L1 so loads see the XCD's L2 (writers on the same XCD)."""
-    _asm("buffer_inv sc0\ns_waitcnt vmcnt(0)")
+    """HIP xcd_acquire: drop this CU's L1 so loads see the XCD's L2 (writers on the same XCD).
+
+    invalidate_l1 (buffer_inv sc0, s_waitcnt vmcnt(0)) between compiler barriers. Not an agent acquire fence: on
+    gfx942 that is buffer_inv sc1, which also drops the XCD's L2 (the weights the pre-touch pulled in).
+    """
+    cbar()
+    invalidate_l1()
+    cbar()
 
 
 def ld64_sys(addr):
