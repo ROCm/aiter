@@ -11,8 +11,8 @@ pairs gate with up. GEMM2 pairs adjacent blocks of hidden columns.
 Three LDS stages hold activation tiles. The prologue loads all activation
 scales into the LDS space after the ring, where they stay for the K loop.
 The two 128-K steps use separate VGPR slots and share the weight scale dwords.
-Both GEMMs prefetch W one 128-K step ahead. GEMM1 interleaves these
-loads with MFMA, while GEMM2 issues them before reading A from LDS.
+Both GEMMs interleave W loads with MFMA. GEMM1 prefetches one 128-K
+step ahead and GEMM2 prefetches two.
 
 MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
 the activations as operand B (FP8), so one instruction is a 16 (weight rows) x
@@ -82,6 +82,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     assert not gate_up or SC_ROW_BYTES % 16 == 0  # gathered rows need whole 16-byte vectors
     AHEAD = 1 if gate_up else min(K_TILES, LDS_STAGES - 1)
     STEADY = K_TILES - AHEAD
+    W_AHEAD = 1 if gate_up else 2
+    N_SLOTS = W_AHEAD + 1  # current step plus the prefetched W steps
 
     # As in gemm_ring, keep lane offsets local to this unit to avoid spills
     # when LLVM hoists address calculations out of the persistent loop.
@@ -120,8 +122,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
             [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(N_BLOCKS)],
         )
 
-    slots = [new_slot(), new_slot()]
-    # Both steps share a scale pair. GEMM1 can prefetch the next tile's pair before step 1 runs.
+    slots = [new_slot() for _ in range_constexpr(N_SLOTS)]
+    # The two steps share a scale pair. Keep the current and next tile's pairs separate.
     w_scale_slots = [
         [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_BLOCKS // 2)]
         for _ in range_constexpr(2)
@@ -161,7 +163,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
         step = kt * K_STEPS + ks
         for j in range_constexpr(N_BLOCKS // 2):
             pair = w_rows[j] // 16 if const_expr(gate_up) else w_rows[2 * j] // 32
-            # GEMM2 still needs the current scale pair when it refills slot 0.
+            # GEMM2 loads both scales with the second W step of each tile.
             if const_expr(ks == (0 if gate_up else 1)):
                 s_idx = pair * pair_dwords + kt * WAVE + lane
                 dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
@@ -194,7 +196,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     def mma_step(slot, ks, kt, interleave):
         a_frag, a_scales, w_frag = slot
         w_scales = w_scale_slots[kt % 2]
-        # In step 1, group W loads with only the first half of the MFMAs.
+        # On odd steps, group the W loads with only the first half of the MFMAs.
         scheduled_m = M_BLOCKS if ks == 0 else M_BLOCKS // 2
         for m in range_constexpr(M_BLOCKS):
             for j in range_constexpr(N_BLOCKS // 2):
@@ -209,33 +211,33 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
 
             if const_expr(interleave and m + 1 == scheduled_m):
                 schedule_b(scheduled_m)
-        if const_expr(gate_up and ks == 1):
+        if const_expr(ks == 1):
             rocdl.sched_barrier(0)
 
     def compute(kt, next_newer):
         """Compute one K tile. next_newer is None when there is no next tile."""
         for ks in range_constexpr(K_STEPS):
             last = ks + 1 == K_STEPS
-            interleave = gate_up and (not last or next_newer is not None)
+            step = kt * K_STEPS + ks
+            nxt = step + W_AHEAD
+            interleave = nxt < K_TILES * K_STEPS
             if const_expr(interleave):
-                next_ks = (ks + 1) % 2
                 rocdl.sched_barrier(0)
-                load_b(slots[next_ks], next_ks, kt + ks)
+                load_b(slots[nxt % N_SLOTS], nxt % K_STEPS, nxt // K_STEPS)
 
-            mma_step(slots[ks % 2], ks, kt, interleave)
+            mma_step(slots[step % N_SLOTS], ks, kt, interleave)
 
-            if const_expr(not gate_up and next_newer is not None):
-                load_b(slots[ks % 2], ks, kt + 1)
+            next_slot = slots[(step + 1) % N_SLOTS]
             if const_expr(not last):
-                load_a(slots[(ks + 1) % 2], ks + 1, kt)
+                load_a(next_slot, ks + 1, kt)
             elif const_expr(next_newer is not None):
-                load_a(slots[0], 0, kt + 1, next_newer)
+                load_a(next_slot, 0, kt + 1, next_newer)
 
     # Prologue: AHEAD counts A tiles. GEMM2 always primes both W steps.
     # BM32 opening schedule per wave, omitting A and scale loads.
     # W = weight buffer_load_dwordx4, M = MFMA, | = s_barrier
     # GEMM1   WWWW      | W MM W MM W MM W MM
-    # GEMM2   WWWW WWWW | MMMMMMMM
+    # GEMM2   WWWW WWWW | W MM W MM W MM W MM
     issue_ascales()
     for t in range_constexpr(AHEAD):
         issue(t, t)
