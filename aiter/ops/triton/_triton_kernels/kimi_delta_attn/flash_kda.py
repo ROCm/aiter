@@ -1625,11 +1625,39 @@ def flash_kda_fwd(
         raise NotImplementedError(
             "FlashKDA writes prefill checkpoints only on the Gluon pass C"
         )
-    # The gfx950 Gluon K1 reads beta at its token stride; every other kernel needs
-    # it packed.
+    onepass = False
+    if DEVICE_ARCH == "gfx1250" and norm and use_gluon_k1 and use_gluon_k2:
+        from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda_onepass import (
+            onepass_covers,
+            onepass_fwd,
+            onepass_plan,
+        )
+
+        onepass = onepass_covers(
+            q,
+            k,
+            g,
+            v,
+            beta,
+            out,
+            out_gate,
+            norm_weight=norm_weight,
+            state_cache=state_cache,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_state=checkpoint_state,
+            checkpoint_state_indices=checkpoint_state_indices,
+            lower_bound=lower_bound,
+            chunks_per_seg=chunks_per_seg,
+        )
+    # The gfx950 Gluon K1 and the gfx1250 one-pass kernel read beta at its token
+    # stride; every other kernel needs it packed.
     stride_beta = 0
     flat = B == 1 or beta.stride(0) == T * beta.stride(1)
-    if gluon_pipeline and beta.stride(-1) == 1 and flat:
+    if (gluon_pipeline or onepass) and beta.stride(-1) == 1 and flat:
         stride_beta = beta.stride(1)
     else:
         beta = beta.contiguous()
@@ -1698,6 +1726,35 @@ def flash_kda_fwd(
         seqs = host_seqs
     else:
         seqs = tuple((b * T, b * T + T) for b in range(B))
+
+    if onepass and onepass_plan(seqs, T, H) is None:
+        onepass = False
+        beta = beta.contiguous()
+        stride_beta = 0
+    if onepass:
+        return onepass_fwd(
+            q=q,
+            k=k,
+            g=g,
+            v=v,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            lower_bound=lower_bound,
+            seqs=seqs,
+            out=out,
+            state_cache=state_cache,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
+            out_gate=out_gate,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_state_indices=checkpoint_state_indices,
+            scope=scope,
+        )
 
     # Longest sequence in chunks: segmentation is judged per sequence, and
     # passing it as the segment length is what disables segmentation. Resolved
