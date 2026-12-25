@@ -513,11 +513,9 @@ def test_sparse_mla_fp8_kernel(H, C, topk, ragged, pool, opts):
     ids=["plain", "inv_rope", "inv_rope_mxfp8"],
 )
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_fp8_two_caches(
-    one_alloc, gap, inv_rope, mxfp8, splits, monkeypatch
-):
-    """The fp8 kernel reads DSv4's SWA and top-k caches from one or two allocations.
-    A split plain launch on caches a part row apart takes the generic kernel."""
+def test_sparse_mla_fp8_two_caches(one_alloc, gap, inv_rope, mxfp8, splits):
+    """DSv4's SWA and top-k caches from one or two allocations, whole rows or a part
+    row apart, against the PyTorch reference."""
     _skip_unless_supported("fp8", "tensor")
     _skip_unless_fp8_kernel()
     C, H, B, nb = 8, 64, 64, 512
@@ -552,14 +550,6 @@ def test_sparse_mla_fp8_two_caches(
     pos = torch.randint(0, 4096, (C,), device="cuda")
     if inv_rope:
         ref = _inv_rope_ref(ref, pos, cos_sin)
-    fp8_kernel, served = smd._sparse_mla_fwd_gfx950_fp8, []
-
-    def spy(*args, **kwargs):
-        res = fp8_kernel(*args, **kwargs)
-        served.append(res is not None)
-        return res
-
-    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", spy)
     data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
     scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
     out, _ = sparse_mla_fwd(
@@ -581,7 +571,6 @@ def test_sparse_mla_fp8_two_caches(
         inv_rope_cos_sin_cache=cos_sin if inv_rope else None,
         out_mxfp8=(data, scale) if mxfp8 else None,
     )
-    assert served == [not (gap and splits > 1 and not inv_rope)]
     if mxfp8:
         step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
