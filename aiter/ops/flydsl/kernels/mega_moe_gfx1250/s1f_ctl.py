@@ -203,6 +203,16 @@ _S1F_XCC_QUEUE_MAX_TILE_M = 0
 #: they ran the stage-1 kernel ~7% slower than the global order on unplaced
 #: weights, so smaller tiles keep the global order.
 _S1F_LOC_QUEUE_MIN_TILE_M = 128
+#: ... but at that tile_m only above these tokens per rank (a producer bucket
+#: edge). DSV4.1 Flash EP4 zipf 1.0, MoE per layer, domain queues vs global:
+#: 271.3 vs 263.2 us at 1536 tokens/rank, 289.2 vs 281.6 at 2048, 337.7 vs
+#: 336.2 at 2560, 377.9 vs 382.2 at 3072, 474.4 vs 478.4 at 4096. Up to 2048
+#: the loss is not in stage 1 but in the write of the next layer's normalized
+#: input into a just-reused buffer. It depends on what runs between two MoE
+#: layers: with one buffer per layer the domain queues are 2-3 us faster per
+#: layer at 1536 and 2048; with 16 / 64 / 256 MB read in between they are
+#: 14 / 5 / 2 us slower at 1536. The global order is the smaller risk.
+_S1F_LOC_QUEUE_MIN_TOKENS = 2048
 #: Placed W1 below _S1F_LOC_QUEUE_MIN_TILE_M without the fixed-stride walk
 #: (``_s1f_loc_static``) takes the per-XCC queues, kept domain-aware: DSV4.1
 #: Flash EP4 stage 1 at tpr 192 (tile_m 32) 83.4 vs 90.3 us and tpr 384
@@ -227,12 +237,17 @@ def _s1f_xcc_queues(tile_m: int, iod_loc: int = 0) -> int:
     return int(mode)
 
 
-def _s1f_loc_queues(tile_m: int, xcc_queues: int) -> int:
+def _s1f_loc_queues(tile_m: int, tokens: int, xcc_queues: int) -> int:
     """``AITER_MEGA_S1F_LOC_QUEUE``: auto (default), 0 or 1. Auto keeps the
     per-XCC queues domain-aware."""
     mode = _s1f_mode("AITER_MEGA_S1F_LOC_QUEUE")
     if mode == "auto":
-        return int(bool(xcc_queues) or int(tile_m) >= _S1F_LOC_QUEUE_MIN_TILE_M)
+        t = int(tile_m)
+        if xcc_queues or t > _S1F_LOC_QUEUE_MIN_TILE_M:
+            return 1
+        return int(
+            t == _S1F_LOC_QUEUE_MIN_TILE_M and int(tokens) > _S1F_LOC_QUEUE_MIN_TOKENS
+        )
     return int(mode)
 
 
@@ -739,7 +754,9 @@ class _Stage1Fusion:
         if loc_q and not loc_static:
             xcc_queues = _s1f_xcc_queues(tile_m, loc_q)
         loc_queues = (
-            int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
+            int(loc_static or _s1f_loc_queues(tile_m, tokens, xcc_queues))
+            if loc_q
+            else 0
         )
         key = (
             tile_m,
@@ -827,10 +844,15 @@ class _Stage1Fusion:
     def _variant_tokens(self):
         """One token count per distinct launch, in the same order for startup
         and the first collective: the producer variant and, for a placed W1,
-        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+        the side of the fixed-stride walk's and the domain queues' token bounds
+        (``_s1f_loc_static``, ``_s1f_loc_queues``)."""
         reps = {}
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            key = (
+                self._variant(n),
+                n <= _S1F_LOC_STATIC_MAX_TOKENS,
+                n <= _S1F_LOC_QUEUE_MIN_TOKENS,
+            )
             reps.setdefault(key, n)
         return sorted(reps.values())
 
