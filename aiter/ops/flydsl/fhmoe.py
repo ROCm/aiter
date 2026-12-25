@@ -41,6 +41,7 @@ def compile_flydsl_fhmoe_stage1(
     enable_bias: bool = False,
     a_scale_one: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
     shared_expert_id: int = -1,
@@ -83,6 +84,7 @@ def compile_flydsl_fhmoe_stage1(
         enable_bias=enable_bias,
         a_scale_one=a_scale_one,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=num_xcds,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
         shared_expert_id=shared_expert_id,
@@ -113,6 +115,7 @@ def compile_flydsl_fhmoe_stage2(
     inter_dim_pad: int = 0,
     enable_bias: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     shared_expert_id: int = -1,
     use_global_a: bool = True,
 ):
@@ -147,6 +150,7 @@ def compile_flydsl_fhmoe_stage2(
         inter_dim_pad=inter_dim_pad,
         enable_bias=enable_bias,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=num_xcds,
         shared_expert_id=shared_expert_id,
     )
 
@@ -408,8 +412,13 @@ def flydsl_fhmoe_stage2(
     shared_w2: torch.Tensor,
     shared_w2_scale: torch.Tensor,
     shared_expert_id: int,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> torch.Tensor:
-    """Run stage2 with MXFP4/MXFP8 routed and separately stored FP8 shared weights."""
+    """Run stage2 with MXFP4/MXFP8 routed and separately stored FP8 shared weights.
+
+    force_reduce, stage2_fp8, requires_reduce: as `flydsl_moe_stage2` takes them."""
     compile_kernel = functools.partial(
         compile_flydsl_fhmoe_stage2,
         shared_expert_id=shared_expert_id,
@@ -450,6 +459,9 @@ def flydsl_fhmoe_stage2(
         return_per_slot=return_per_slot,
         expert_mask=expert_mask,
         topk_ids=topk_ids,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
         _compile_kernel=compile_kernel,
         _build_mx_args=build_mx_args,
     )

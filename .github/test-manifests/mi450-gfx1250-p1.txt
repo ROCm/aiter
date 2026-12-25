@@ -19,8 +19,8 @@
 #     nodes): intermittently page-faults the GPU and aborts the process
 #     (#8078).
 #   test_f4gemm.py, test_mxfp8fp4gemm.py, test_mla_decode_pagesize64.py,
-#     test_pa_decode_bf16_asm.py: their gfx1250 ASM kernels are gated off on
-#     current hardware and raise instead of skipping (#7779).
+#     test_pa_decode_bf16_asm.py: their gfx1250 ASM kernels are B0-only, so
+#     they skip on MI450 A0 (#7779).
 #   test_mhc.py, test_inverse_rope_group_quant.py: benchmark scripts, not
 #     runnable as pytest (#7780).
 

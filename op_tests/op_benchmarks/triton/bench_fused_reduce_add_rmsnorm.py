@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import argparse
+import functools
 
 import torch
 import triton
@@ -9,7 +9,21 @@ import triton
 from aiter.ops.triton.normalization.fused_reduce_add_rmsnorm import (
     fused_reduce_add_rmsnorm,
 )
+from op_tests.op_benchmarks.triton.utils.argparse import (
+    get_do_bench_graph_kwargs,
+    get_parser,
+    get_rot_bufs_kwargs,
+    override_parser_action,
+)
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
+)
+from op_tests.triton_tests.normalization.test_fused_reduce_add_rmsnorm import (
+    generate_inputs,
+)
+
+_POOL_KEYS = ["x", "residual", "weight"]
 
 
 def get_x_vals():
@@ -30,26 +44,33 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext(),
         args={"metric": args.metric},
     )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_fused_reduce_add_rmsnorm(M, N, metric, **kwargs):
-        dtype = torch.bfloat16
-        if args.num_ksplit > 1:
-            x = torch.randn((args.num_ksplit, M, N), dtype=torch.float32, device="cuda")
-        else:
-            x = torch.randn((M, N), dtype=dtype, device="cuda")
-        residual = torch.randn((M, N), dtype=dtype, device="cuda")
-        weight = torch.randn((N,), dtype=dtype, device="cuda")
-        fn = lambda: fused_reduce_add_rmsnorm(
-            x, residual, weight, 1e-6, gemma_norm=args.gemma_norm
+        # --num-ksplit 1 means a reduced GEMM output, which generate_inputs calls 0.
+        num_ksplit = args.num_ksplit if args.num_ksplit > 1 else 0
+        bencher.build_pool(
+            [functools.partial(generate_inputs, M, N, num_ksplit)],
+            [_POOL_KEYS],
         )
-        ms = triton.testing.do_bench(fn, warmup=25, rep=100)
+
+        def fn(x, residual, weight):
+            fused_reduce_add_rmsnorm(
+                x, residual, weight, 1e-6, gemma_norm=args.gemma_norm
+            )
+
+        ms = bencher.bench(fn)
         # Read x, the residual and the norm weight; write out and residual_out.
-        nbytes = (
-            x.numel() * x.element_size()
-            + 3 * M * N * residual.element_size()
-            + weight.numel() * weight.element_size()
+        elem = torch.bfloat16.itemsize
+        x_bytes = (
+            args.num_ksplit * M * N * torch.float32.itemsize
+            if args.num_ksplit > 1
+            else M * N * elem
         )
+        nbytes = x_bytes + 3 * M * N * elem + N * elem
         if metric == "time":
             return ms * 1e3
         return nbytes / (ms * 1e-3) / 1e12
@@ -58,16 +79,15 @@ def run_benchmark(args):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(
-        prog="Benchmark fused split-K reduce + residual add + RMSNorm",
-        allow_abbrev=False,
-    )
+    parser = get_parser(kernel_name="fused split-K reduce + residual add + RMSNorm")
     parser.add_argument("--shape", type=int, nargs=2, metavar=("M", "N"))
     parser.add_argument(
         "--num-ksplit", type=int, default=3, help="1 = a reduced GEMM output"
     )
     parser.add_argument("--gemma-norm", action="store_true")
-    parser.add_argument("--metric", choices=["time", "bandwidth"], default="time")
+    override_parser_action(
+        parser, action="--metric", choices=["time", "bandwidth"], default="time"
+    )
     return parser.parse_args()
 
 

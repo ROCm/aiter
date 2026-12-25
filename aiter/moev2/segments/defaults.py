@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Default kernel parameters used when no tuned row applies.
+"""Default kernel parameters used when no tuned row applies, and the problems and
+block_m values the tuner tries.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module moved here from aiter/fused_moe.py and is shared with the legacy MoE path:
@@ -12,9 +13,21 @@ owners (@qli88). See aiter/moev2/README.md.
 import functools
 import os
 
-from aiter.jit.utils.chip_info import get_cu_num
+from aiter import QuantType
+from aiter.jit.utils.chip_info import get_cu_num, is_mi308x
+
+from .base import Params
 
 BLOCK_SIZE_M = 32
+# The block_m values the tuner tries.
+TUNE_BLOCK_MS = (16, 32, 64, 128)
+
+
+def tunable(p) -> bool:
+    """The problems the tuner lists candidates for, as legacy `FmoeTuner.tune()`: g1u1
+    only, per-1x32 only on gfx950. (Legacy also tunes gfx942 a8w4, over the `_g942`
+    stage 1 no segment runs.)"""
+    return p.is_g1u1 and (p.quant_type != QuantType.per_1x32 or p.arch == "gfx950")
 
 
 @functools.lru_cache(maxsize=2048)
@@ -40,6 +53,47 @@ def use_nt(token, topk, e):
     if use_nt != -1:
         return bool(use_nt)
     return (token * topk // e) < 64
+
+
+def default_block_m(quant_type, token, topk, expert, inter_dim, model_dim):
+    """The 2-stage `block_m` of the legacy default branch."""
+    if quant_type == QuantType.per_1x128:
+        # block_m=16 CK stage1 uses KPerBlock=256 (K=model_dim)
+        return 64 if token > 32 else 16 if model_dim % 256 == 0 else 32
+    if (
+        quant_type == QuantType.No
+        and expert >= 128
+        and inter_dim <= 1024
+        and is_mi308x()
+    ):
+        # MI308X: 128-row tiles are mostly padding; 64 pays off from ~40 rows/expert
+        return 32 if token * topk < 40 * expert else 64
+    return get_block_size_M(token, topk, expert, inter_dim)
+
+
+def default_ksplit(quant_type, token, topk, expert, inter_dim, model_dim):
+    """The 2-stage split-K of the legacy default branch."""
+    if quant_type in (QuantType.per_1x128, QuantType.per_1x32):
+        return get_ksplit(token, topk, expert, inter_dim, model_dim)
+    return 0
+
+
+def default_nt(p) -> bool:
+    s = p.shape
+    return use_nt(s.m, s.topk, s.experts)
+
+
+def default_stage1_params(p):
+    """The legacy default 2-stage branch (CK, ASM stage 1): the launcher's heuristic
+    kernel (an empty name), `default_block_m`, `default_ksplit` and `use_nt`."""
+    s = p.shape
+    dims = (p.quant_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim)
+    return Params(
+        kernel="",
+        block_m=default_block_m(*dims),
+        ksplit=default_ksplit(*dims),
+        nt=default_nt(p),
+    )
 
 
 @functools.lru_cache(maxsize=2048)
