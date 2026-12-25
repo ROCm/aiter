@@ -156,7 +156,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
         self.use_torch_symm_mem = False
 
-        # A reused communicator borrows the source's ca/qr comms; only the
+        # A reused communicator borrows the source's ca/qr/rs_ag comms; only the
         # owner may dispose them in destroy(), or a borrowed handle is freed
         # twice (double dispose / use-after-free).
         self._owns_comms = reuse_from is None
@@ -186,6 +186,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = reuse_from.pynccl_comm
             self.ca_comm = reuse_from.ca_comm
             self.qr_comm = reuse_from.qr_comm
+            self.rs_ag_comm = reuse_from.rs_ag_comm
             self.symm_mem_comm = reuse_from.symm_mem_comm
             self.gluon_ar = reuse_from.gluon_ar
             self.gluon_ar_plain = reuse_from.gluon_ar_plain
@@ -219,6 +220,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm = None
+        # FlyDSL Lamport reduce-scatter and all-gather (AITER_FLY_RS_AG).
+        self.rs_ag_comm = None
         self.symm_mem_comm = None
         # if use_torch_symm_mem and current_platform.is_cuda():
         #     self.symm_mem_comm = SymmMemCommunicator(
@@ -264,6 +267,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             #     # If it's a rocm, 'use_custom_allreduce==True' means it must
             #     # currently be an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+            # Every rank votes in the construction, whatever its environment,
+            # and all of them build or decline together.
+            from aiter.dist.device_communicators.flydsl_backends import (
+                FlyDSLQuickRsAg,
+            )
+
+            rs_ag = FlyDSLQuickRsAg(self.cpu_group, self.device)
+            self.rs_ag_comm = None if rs_ag.disabled else rs_ag
 
     def _create_all2all_manager(self, backend: str) -> All2AllManagerBase:
         if backend == "mori":
@@ -1281,6 +1293,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out_fp4, res_out, scale_out
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        rs_ag_comm = self.rs_ag_comm
+        if rs_ag_comm is not None and rs_ag_comm.should_fly_ag(input_, dim):
+            return rs_ag_comm.fly_ag(input_, dim)
         if dim < 0:
             dim += input_.dim()
         input_size = input_.size()
@@ -1334,6 +1349,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self, input_: torch.Tensor, output_: torch.Tensor, dim: int = -1
     ):
         world_size = self.world_size
+        rs_ag_comm = self.rs_ag_comm
+        if rs_ag_comm is not None and rs_ag_comm.should_fly_rs(input_, dim):
+            rs_ag_comm.fly_rs(input_, output_)
+            return
         ca_comm = self.ca_comm
         # Custom kernel supports scatter on first/last/mid dims; gate via
         # should_custom_rs which also rejects first-dim-non-vectorizable
@@ -1448,6 +1467,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if self._owns_comms:
                 self.qr_comm.close()
             self.qr_comm = None
+        if self.rs_ag_comm is not None:
+            if self._owns_comms:
+                self.rs_ag_comm.close()
+            self.rs_ag_comm = None
         if self.ca_comm is not None:
             if self._owns_comms:
                 self.ca_comm.close()

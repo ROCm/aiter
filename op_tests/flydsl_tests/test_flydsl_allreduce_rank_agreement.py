@@ -185,7 +185,7 @@ def _rank(rank: int, port: int, owner: str, env: dict, patches: dict) -> dict:
 
     from aiter.dist.device_communicators import custom_all_reduce as car
     from aiter.dist.device_communicators import flydsl_backends as backends
-    from aiter.ops.flydsl import allreduce_policy as fly_policy
+    from aiter.ops.flydsl import collectives_shared_policy as shared_policy
 
     dist.init_process_group(
         "gloo",
@@ -207,7 +207,7 @@ def _rank(rank: int, port: int, owner: str, env: dict, patches: dict) -> dict:
         with (
             mock.patch("aiter.jit.utils.chip_info.get_gfx_runtime", return_value=ARCH),
             mock.patch.object(
-                fly_policy, "detect_link", return_value=patches.get("link", LINK)
+                shared_policy, "detect_link", return_value=patches.get("link", LINK)
             ),
             mock.patch.object(module, engine, _FakeEngine),
             mock.patch.object(module, "_FLY_IMPORT_OK", patches.get("import_ok", True)),
@@ -280,7 +280,7 @@ def _prepare_rank(rank: int, port: int, how: str, fail: bool) -> dict:
     import torch.distributed as dist
 
     from aiter.dist.device_communicators import flydsl_backends as backends
-    from aiter.ops.flydsl import allreduce_policy as fly_policy
+    from aiter.ops.flydsl import collectives_shared_policy as shared_policy
 
     dist.init_process_group(
         "gloo",
@@ -295,7 +295,7 @@ def _prepare_rank(rank: int, port: int, how: str, fail: bool) -> dict:
     try:
         with (
             mock.patch("aiter.jit.utils.chip_info.get_gfx_runtime", return_value=ARCH),
-            mock.patch.object(fly_policy, "detect_link", return_value=LINK),
+            mock.patch.object(shared_policy, "detect_link", return_value=LINK),
             mock.patch.object(backends, "OneShotAllReduceRMSNorm", _FakeFusedEngine),
             mock.patch.object(backends, "_FLY_IMPORT_OK", True),
             mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),

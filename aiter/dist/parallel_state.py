@@ -1335,6 +1335,11 @@ class GroupCoordinator:
             return None
         return pynccl_comm
 
+    def _fly_rs_ag(self):
+        """The FlyDSL reduce-scatter / all-gather backend of this group's
+        device communicator (``FlyDSLQuickRsAg``), or None."""
+        return getattr(self.device_communicator, "rs_ag_comm", None)
+
     def _nccl_reduce_scatter(self, output_: torch.Tensor, input_: torch.Tensor):
         pynccl_comm = self._pynccl_comm(input_.dtype)
         if pynccl_comm is not None:
@@ -1374,6 +1379,10 @@ class GroupCoordinator:
         )
 
         output_ = input_.new_empty(out_shape)
+        # AITER_FLY_RS_AG opts in to the FlyDSL kernels whatever use_custom says.
+        fly = self._fly_rs_ag()
+        if fly is not None and fly.should_fly_rs(input_, dim):
+            return fly.fly_rs(input_, output_)
         if use_custom:
             outplace_reduce_scatter(
                 input_, output_, group_name=self.unique_name, dim=dim
@@ -1408,6 +1417,11 @@ class GroupCoordinator:
         assert (
             -input_.dim() <= dim < input_.dim()
         ), f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+
+        # AITER_FLY_RS_AG opts in to the FlyDSL kernels whatever use_custom says.
+        fly = self._fly_rs_ag()
+        if fly is not None and fly.should_fly_ag(input_, dim):
+            return fly.fly_ag(input_, dim)
 
         if dim < 0:
             dim += input_.dim()
