@@ -64,4 +64,5 @@ int moe_nvfp4_entry_gemm(int kernel,
                          int n_out,
                          int grid_x,
                          int grid_y,
+                         int num_xcds,
                          hipStream_t stream);

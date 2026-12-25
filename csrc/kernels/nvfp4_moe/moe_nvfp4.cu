@@ -249,6 +249,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(moe_nvfp4_gemm,
                                         (int)n_out,
                                         (int)grid_x,
                                         (int)grid_y,
+                                        (int)get_num_xcds_func(),
                                         stream);
     AITER_CHECK(rc == 0, "moe_nvfp4 gemm ", name, " failed: ", rc);
 }
