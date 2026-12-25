@@ -55,6 +55,11 @@ kernel_bench_callable = None
 # (custom-op schema). MegaMoE stashes the live context here for the grouped helper.
 _MEGA_DISPATCH_TLS = threading.local()
 
+# AITER_GROUPED_SPLIT_32_ROWS=1: 17..24 rows take the CSV's token=24 row when it has one (they round up to the
+# token=32 row otherwise), and every call of up to 64 rows logs the row it runs on.
+SPLIT_32_ROWS = os.environ.get("AITER_GROUPED_SPLIT_32_ROWS", "0") == "1"
+_ROW_LOG_CALLS = 0
+
 
 class MoeOutputEpilogue:
     """A pending ``out = out * scale + addend`` for the next grouped MoE call's
@@ -3141,6 +3146,9 @@ def grouped_gemm_gfx1250_a8w4(
             int(_cctx.max_tokens_per_rank) * int(_cctx.world_size)
         )
         _split_m = _csv_tokens
+    elif _cctx is None and SPLIT_32_ROWS and 16 < token_num <= 24:
+        # One more value for the lookup cache, not one per M.
+        _split_m = 24
     if token_num == 0:
         # No tokens to compute (common in EP when a rank receives 0 dispatched
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
@@ -3181,6 +3189,21 @@ def grouped_gemm_gfx1250_a8w4(
             ),
         )
         q_dtype_a, cfg_row, _tdm_kw = tiles.q_dtype_a, tiles.cfg_row, tiles.tdm_kw
+        if SPLIT_32_ROWS and token_num <= 64:
+            # One line per grouped MoE call (each layer, at warm-up and at capture): the row it really runs on. At
+            # warning level: servers run with AITER_LOG_LEVEL=WARNING, and the check of the log needs it.
+            global _ROW_LOG_CALLS
+            _ROW_LOG_CALLS += 1
+            logger.warning(
+                "grouped table row: call %d rows %d token=%s tile_n=%s n_warp=%s tdm_b_th=%s",
+                _ROW_LOG_CALLS,
+                token_num,
+                *(
+                    ("none",) * 4
+                    if cfg_row is None
+                    else (cfg_row.get(c) for c in ("token", "tile_n", "n_warp", "tdm_b_th"))
+                ),
+            )
         data_format = "fp4" if tiles.is_grouped_a4w4 else "a8w4"
         _grouped_dbg(lambda: f"eligible data_format={data_format}")
         if cfg_row is not None:

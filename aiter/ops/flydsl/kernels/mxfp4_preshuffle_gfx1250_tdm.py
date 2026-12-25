@@ -70,6 +70,10 @@ AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE = bool(
 # FlyDSL 0.5 moved the register-placement API into rocdl.experimental.
 sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
+# AITER_GROUPED_ENTRY_ONE_TRIP=1: a tile finds its expert, that expert's end and whether it has rows from one round
+# of psum loads (three dependent rounds otherwise). Same values; kernel names carry `_e1`. Read once, at import.
+ENTRY_ONE_TRIP = os.environ.get("AITER_GROUPED_ENTRY_ONE_TRIP", "0") == "1"
+
 
 def place_vgpr(storage, start):
     """Prefer the register partition without constraining every SSA copy."""
@@ -390,6 +394,13 @@ def build_gemm_a8w4_tdm_task(
         assert not (
             enable_ep_scatter and ep_quant_bits
         ), "persistent EP scatter requires an unquantized combine wire"
+    entry1 = (
+        ENTRY_ONE_TRIP
+        and n_experts > 0
+        and n_experts % 32 == 0
+        and cluster_m == 1
+        and not m_align
+    )
     # Resolve per-row settings before specializing the layout and cache key.
     assert lds_soa_load_interleave in (0, 1), "lds_soa_load_interleave must be 0 or 1"
     planar_lds_on = int(bool(PLANAR_LDS or lds_soa_load_interleave))
@@ -883,7 +894,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_interleaved_lds_load}{_persistent}"
         f"{_contiguous_chunks}{_resident_b}{_drain}"
         f"_et{int(tdm_early_timeout)}{_wmma_2x4}"
-        f"{_prefence}_earlyacc"
+        f"{_prefence}_earlyacc{'_e1' if entry1 else ''}"
         f"{_defer_output_store_wait}"
         f"{_packed_expert_map}"
         f"{_direct_expert_map}{_malign}{_kwaves}{_cpol}"
@@ -1024,6 +1035,29 @@ def build_gemm_a8w4_tdm_task(
             # Set by the route below (psum is this launch's output).
             has_work = blk_m < 0
             expert = blk_m * 0 + n_experts
+        elif const_expr(entry1 and not direct_expert_map):
+            # One round trip: psum is sorted, so the owning expert is the count
+            # of ends at or before blk_m, its end the least end past blk_m, and
+            # the tile has rows iff there is one.
+            e1_hits = fx.Int32(0)
+            e1_least = fx.Int32(0x7FFFFFFF)
+            e1_ends = [
+                tile_map[lane + e1_i * WAVE] for e1_i in range_constexpr(n_experts // WAVE)
+            ]
+            for e1_end in e1_ends:
+                e1_past = e1_end > blk_m
+                e1_hits = e1_hits + e1_past.select(0, 1)
+                e1_past_end = e1_past.select(e1_end, fx.Int32(0x7FFFFFFF))
+                e1_least = (e1_past_end < e1_least).select(e1_past_end, e1_least)
+            for e1_sh in range_constexpr(int.bit_length(WAVE) - 1):
+                e1_hits = e1_hits + e1_hits.shuffle_xor(
+                    fx.Int32(1 << e1_sh), fx.Int32(WAVE)
+                )
+                e1_peer = e1_least.shuffle_xor(fx.Int32(1 << e1_sh), fx.Int32(WAVE))
+                e1_least = (e1_peer < e1_least).select(e1_peer, e1_least)
+            expert = fx.Int32(rocdl.readfirstlane(T.i32, e1_hits))
+            expert_end = fx.Int32(rocdl.readfirstlane(T.i32, e1_least))
+            has_work = expert < n_experts
         else:
             valid_rows = tile_map[n_experts - 1]
             has_work = blk_m < valid_rows
@@ -1114,6 +1148,8 @@ def build_gemm_a8w4_tdm_task(
             mn_oob = blk_m * 0  # set by the route below
         elif const_expr(direct_expert_map and packed_expert_map):
             mn_oob = expert_end - blk_m
+        elif const_expr(entry1 and not direct_expert_map):
+            mn_oob = has_work.select(expert_end - blk_m, 0)
         else:
             mn_oob = (
                 tile_map[(expert < n_experts).select(expert, n_experts - 1)] - blk_m
