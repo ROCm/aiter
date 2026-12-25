@@ -12,7 +12,7 @@ from aiter.ops.triton.moe.moe_routing.routing import (
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk, topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from op_tests.triton_tests.moe.moe_test_utils import assert_close
+from op_tests.triton_tests.moe.moe_test_utils import assert_close, to_stable_order
 
 
 def _routing_block_m(n_tokens, n_expts_act, n_expts_tot):
@@ -110,15 +110,16 @@ def test_routing(n_tokens, n_expts_tot, n_expts_act, sm_first):
     tri_routing_data, tri_gather, tri_scatter = routing(
         tri_logits, n_expts_act, sm_first=sm_first
     )
+    tri_gate_scal, tri_gather, tri_scatter = to_stable_order(
+        tri_routing_data, tri_gather, tri_scatter
+    )
 
     def _assert_indx_equal(ref, tri):
         tri = tri.to(torch.int32)
         assert_equal(ref, tri[: len(ref)])
         assert torch.all(tri[len(ref) :] == -1)
 
-    assert_close(
-        ref_routing_data.gate_scal, tri_routing_data.gate_scal[:n_gates_raw], 2e-2, 4e-3
-    )
+    assert_close(ref_routing_data.gate_scal, tri_gate_scal[:n_gates_raw], 2e-2, 4e-3)
     assert_equal(ref_routing_data.expt_hist, tri_routing_data.expt_hist)
 
     ref_expt_data = ref_routing_data.expt_data
@@ -249,7 +250,10 @@ def _check_routing_data(ref_pack, tri_routing_data, tri_gather, tri_scatter):
     """Strict equality check: works when the triton sort and stable argsort
     agree on intra-bucket order (the sort_tokens / sort_tokens_fused path)."""
     ref_hist, ref_topk_indx, ref_gate_indx, ref_gate_scal, ref_expt_data = ref_pack
-    assert_close(ref_gate_scal, tri_routing_data.gate_scal, 2e-2, 4e-3)
+    tri_gate_scal, tri_gather, tri_scatter = to_stable_order(
+        tri_routing_data, tri_gather, tri_scatter
+    )
+    assert_close(ref_gate_scal, tri_gate_scal, 2e-2, 4e-3)
     assert_equal(ref_hist, tri_routing_data.expt_hist)
     assert_equal(ref_expt_data.hist, tri_routing_data.expt_data.hist)
     assert_equal(

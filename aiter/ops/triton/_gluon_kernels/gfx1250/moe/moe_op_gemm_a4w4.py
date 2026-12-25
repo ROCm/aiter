@@ -104,6 +104,17 @@ def _fp4_wmma_m():
     return 16 if get_arch() == "gfx1250-strict" else 32
 
 
+def _x_scales_copy_layout(block_m, mx_scale_block_k, num_warps, **kwargs):
+    rows_per_warp = min(32, max(1, block_m // num_warps))
+    return gl.BlockedLayout(
+        size_per_thread=[1, mx_scale_block_k],
+        threads_per_warp=[rows_per_warp, 32 // rows_per_warp],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+        **kwargs,
+    )
+
+
 @functools.lru_cache(maxsize=None)  # noqa: UP033
 def get_moe_a4w4_layouts_prefill(
     BLOCK_M,
@@ -240,11 +251,10 @@ def get_moe_a4w4_layouts_prefill(
             ),
         )
 
-    BLOCKED_LAYOUT_X_SCALES = gl.BlockedLayout(
-        size_per_thread=[1, MX_SCALE_BLOCK_K],
-        threads_per_warp=[32, 1],
-        warps_per_cta=[num_warps, 1],
-        order=[1, 0],
+    BLOCKED_LAYOUT_X_SCALES = _x_scales_copy_layout(
+        PACKED_BLOCK_M_X // ctas_per_cga[0],
+        MX_SCALE_BLOCK_K,
+        num_warps,
         cga_layout=CGA_A,
     )
 
@@ -437,11 +447,8 @@ def get_moe_a4w4_layouts_decode(
             ),
         )
 
-    BLOCKED_LAYOUT_X_SCALES = gl.BlockedLayout(
-        size_per_thread=[1, MX_SCALE_BLOCK_K],
-        threads_per_warp=[32, 1],
-        warps_per_cta=[num_warps, 1],
-        order=[1, 0],
+    BLOCKED_LAYOUT_X_SCALES = _x_scales_copy_layout(
+        PACKED_BLOCK_M_X, MX_SCALE_BLOCK_K, num_warps
     )
 
     # shared layouts
@@ -1411,6 +1418,7 @@ def _moe_gemm_a4w4_prefill(
     repr=_moe_gemm_a4w4_decode_repr,
 )
 def _moe_gemm_a4w4_decode(
+    ExptData,
     Y,
     stride_y_m,
     stride_y_n,
@@ -1441,7 +1449,6 @@ def _moe_gemm_a4w4_decode(
     ExptHist,
     ExptOffs,
     ExptOffsSum,
-    ExptData,
     # true grid size
     grid_m,
     grid_n,
@@ -1531,7 +1538,12 @@ def _moe_gemm_a4w4_decode(
         pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
     else:
         unpadded_m = grid_m
-    pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    if XCD_SWIZZLE == 1:
+        GRID_N: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
+        pid_m = pid // GRID_N
+        pid_n = pid % GRID_N
+    else:
+        pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
 
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
@@ -1572,7 +1584,7 @@ def _moe_gemm_a4w4_decode(
             0, PACKED_BLOCK_M_X, layout=GATHER_IDX_LAYOUT
         )
         mask_idx = offs_x_m < M
-        offs_x_m = offs_x_m % M
+        offs_x_m = gl.minimum(offs_x_m, M - 1)
         GatherIndx += start_m
         offs_x_m = gl.load(GatherIndx + offs_x_m) // N_EXPTS_ACT
         offs_x_m = gl.where(mask_idx, offs_x_m, oob_idx)
@@ -1588,7 +1600,7 @@ def _moe_gemm_a4w4_decode(
             PACKED_BLOCK_M_X,
             layout=gl.SliceLayout(1, X_SCALES_OFFS_LAYOUT),
         )
-        offs_x_m_scales = offs_x_m_scales % M
+        offs_x_m_scales = gl.minimum(offs_x_m_scales, M - 1)
         if GatherIndx is not None:
             offs_x_m_scales = gl.load(GatherIndx + offs_x_m_scales) // N_EXPTS_ACT
         offs_x_k_scales = gl.arange(

@@ -81,3 +81,31 @@ def assert_close(ref, tri, maxtol=None, rmstol=None, description="--", verbose=T
 
     assert max_err <= maxtol
     assert rms_err <= rmstol
+
+
+def to_stable_order(routing_data, gather_indx, scatter_indx):
+    gather_indx = gather_indx.to(torch.int64)
+    scatter_indx = scatter_indx.to(torch.int64)
+    n_gates = scatter_indx.numel()
+    offs = torch.arange(n_gates, device=scatter_indx.device)
+    assert torch.equal(
+        scatter_indx.sort().values, offs
+    ), "scatter_indx is not a permutation"
+    # argsort of a permutation is its inverse.
+    assert torch.equal(
+        gather_indx, torch.argsort(scatter_indx)
+    ), "gather_indx is not the inverse of scatter_indx"
+
+    # Expert e has the next hist[e] positions of the expert-sorted array.
+    hist = routing_data.expt_hist
+    expts = torch.arange(hist.numel(), device=hist.device)
+    sorted_expt_indx = torch.repeat_interleave(expts, hist)
+    assert sorted_expt_indx.numel() == n_gates, "expt_hist does not add up to n_gates"
+
+    # Undo the sort, then sort again with the stable argsort of routing_torch.
+    expt_indx = sorted_expt_indx[scatter_indx]
+    expt_scal = routing_data.gate_scal[scatter_indx]
+    topk_indx = torch.argsort(expt_indx, stable=True)
+    gate_indx = torch.argsort(topk_indx, stable=True)
+    gate_scal = expt_scal[topk_indx]
+    return gate_scal, topk_indx, gate_indx

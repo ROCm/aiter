@@ -4,6 +4,9 @@ from dataclasses import dataclass, field
 import torch
 import triton
 
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_routing.routing import (
+    _combined_routing_atomic,
+)
 from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _combined_routing,
     _combined_routing_fused,
@@ -11,7 +14,7 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _ep_scatter_atomic_expt_data_kernel,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
-from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -230,6 +233,95 @@ def sort_tokens_fused(
     )
 
 
+def _is_atomic_sort_supported(n_gates):
+    return get_arch() in ("gfx1250", "gfx1250-strict") and n_gates <= 8192
+
+
+def sort_tokens_atomic(
+    expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOCK_M
+):
+    """Sort the gates by expert in one workgroup.
+
+    Computes the outputs of ``sort_tokens`` in one launch and without the
+    bitmatrix. Each gate takes the next free sorted position of its expert
+    with an LDS atomic, so the order within an expert is not ascending by gate
+    index and can change on each call. ``hist``, ``token_offs_raw``,
+    ``token_offs_pad`` and ``block_pid_map`` are the same as those of
+    ``sort_tokens``.
+
+    Args:
+        expt_scal: ``(n_tokens, n_expts_act)`` contiguous top-k weights.
+        expt_indx: ``(n_tokens, n_expts_act)`` contiguous top-k expert ids,
+            each in ``[0, n_expts_tot)``.
+        n_expts_tot: number of experts.
+        bitmatrix: not used. The arguments are the same as those of
+            ``sort_tokens``, so that the routing functions can select this
+            function as ``sort_fn``.
+        block_m: rows of one GEMM tile, a power of two.
+        HIST_BLOCK_M: not used.
+
+    Returns:
+        ``(hist, topk_indx, gate_indx, gate_scal, token_offs_raw,
+        token_offs_pad, block_pid_map)``, with the shapes and dtypes of
+        ``sort_tokens``.
+    """
+    assert get_arch() in (
+        "gfx1250",
+        "gfx1250-strict",
+    ), f"sort_tokens_atomic requires gfx1250, got {get_arch()}"
+    num_warps = 16
+    num_threads = 32 * num_warps
+
+    device = expt_scal.device
+    dtype = expt_scal.dtype
+    n_tokens, n_expts_act = expt_scal.shape
+    n_gates = n_tokens * n_expts_act
+
+    # output, with the index dtype of sort_tokens
+    if n_gates <= 65536 - 1:
+        combined_indx = torch.empty(n_gates * 2, dtype=torch.uint16, device=device)
+    else:
+        combined_indx = torch.empty(n_gates * 2, dtype=torch.int32, device=device)
+    topk_indx = combined_indx[:n_gates]
+    gate_indx = combined_indx[n_gates:]
+    gate_scal = torch.empty(n_gates, dtype=dtype, device=device)
+    hist = torch.empty(n_expts_tot, dtype=torch.int32, device=device)
+    token_offs_raw, token_offs_pad, block_pid_map, _, _, block_m_log2 = (
+        _compute_expt_data_internal(n_expts_tot, n_gates, block_m, device)
+    )
+    max_num_tiles = block_pid_map.shape[0]
+
+    _combined_routing_atomic[(1,)](
+        expt_indx,
+        expt_scal,  # inputs
+        topk_indx,
+        gate_indx,
+        gate_scal,
+        hist,
+        token_offs_raw,
+        token_offs_pad,
+        block_pid_map,  # outputs
+        n_gates,
+        n_expts_tot,
+        max_num_tiles,
+        tile_dim_log2=block_m_log2,
+        GATE_BLOCK=max(num_threads, triton.next_power_of_2(n_gates)),
+        EXPT_BLOCK=max(num_threads, triton.next_power_of_2(n_expts_tot + 1)),
+        TILE_BLOCK=max(num_threads, triton.next_power_of_2(max_num_tiles)),
+        num_warps=num_warps,
+    )
+
+    return (
+        hist,
+        topk_indx,
+        gate_indx,
+        gate_scal,
+        token_offs_raw,
+        token_offs_pad,
+        block_pid_map,
+    )
+
+
 # --------------------------
 # expt_data
 # --------------------------
@@ -339,6 +431,8 @@ def routing(
             sort_fn = sort_tokens_fused
         else:
             sort_fn = sort_tokens
+        if _is_atomic_sort_supported(expt_scal.numel()):
+            sort_fn = sort_tokens_atomic
         (
             hist,
             topk_indx,
@@ -419,6 +513,8 @@ def routing(
     else:
         HIST_BLOCK_M = 32
         sort_fn = sort_tokens
+    if _is_atomic_sort_supported(expt_scal.numel()):
+        sort_fn = sort_tokens_atomic
     (
         hist,
         topk_indx,
@@ -455,8 +551,9 @@ def routing_from_hash(
     """All-Triton routing for the a8w4 path on DeepSeek-V4 hash layers.
 
     Single fused kernel ``hash_routing`` does tid2eid lookup + score transform
-    + gather + renorm + scale + bitmatrix in one launch, then
-    ``sort_tokens_fused`` (same as :func:`routing_a8w4`) produces ExptData.
+    + gather + renorm + scale + bitmatrix in one launch, then the sort of
+    :func:`routing` (``sort_tokens_atomic`` on gfx1250 when the gates fit)
+    produces ExptData.
 
     Replaces the Python ``_hash_topk`` + multi-kernel ``fused_routing_from_topk``
     counting-sort + ``compute_expt_data`` (with memset) chain entirely.
@@ -482,6 +579,8 @@ def routing_from_hash(
     else:
         HIST_BLOCK_M = 32
         sort_fn = sort_tokens
+    if _is_atomic_sort_supported(expt_scal.numel()):
+        sort_fn = sort_tokens_atomic
     (
         hist,
         topk_indx,
