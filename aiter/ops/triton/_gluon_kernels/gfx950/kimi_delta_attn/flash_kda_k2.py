@@ -138,8 +138,16 @@ def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr):
         qd_t, gl.convert_layout(h_op, gl.DotOperandLayout(1, MT, 8)), z
     )
     big_u, e = scale_to_fp16_range(big_u, 0)
-    e = gl.convert_layout(e, gl.SliceLayout(0, MT))[None, :]
     u_t = gl.convert_layout(_prow(big_u.to(mqk_a.dtype)), gl.DotOperandLayout(1, MT, 8))
+    # e reaches o's layout as ones @ (e / C in every row), exact in bf16. Converting
+    # e's layout instead goes through LDS and a barrier, which the copier waves of
+    # _cw_walk never reach.
+    C: gl.constexpr = big_u.shape[0]
+    e_t = _prow((big_u * 0 + e[None, :] * (1.0 / C)).to(gl.bfloat16))
+    ones = gl.full(mqk_a.shape, 1.0, gl.bfloat16, gl.DotOperandLayout(0, MT, 8))
+    e = gl.amd.cdna4.mfma(
+        ones, gl.convert_layout(e_t, gl.DotOperandLayout(1, MT, 8)), z
+    )
     o = gl.amd.cdna4.mfma(
         gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o * gl.exp2(-e)
     )

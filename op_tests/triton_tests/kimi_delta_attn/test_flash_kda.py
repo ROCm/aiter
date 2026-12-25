@@ -1388,6 +1388,53 @@ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
     assert rel_err(kw["out"], ref) < 1e-2
 
 
+@pytest.mark.parametrize("lens", [[256], [128] * 8])
+def test_large_incoming_state_copier_wave_walk(lens, monkeypatch):
+    """test_large_incoming_state on the call ATOM makes: paged, fused norm and
+    one segment per sequence, which the gfx950 Gluon K2 runs as the copier-wave
+    walk. There only the compute waves run the fp16 scaling, so it must not add
+    a barrier that the copier waves do not reach."""
+    _skip_without_gluon_k2(True)
+    H, T, n = 12, sum(lens), len(lens)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H, seed=3)
+    args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    gate = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
+    w = torch.rand(K_DIM, device=device) + 0.5
+    kw = _kimi_kwargs(
+        *args,
+        cu_seqlens=_varlen(lens).to(torch.int32),
+        out=torch.empty_like(v),
+        state_cache=cache,
+        state_indices=indices,
+        has_initial_state=torch.ones(n, device=device, dtype=torch.bool),
+        out_gate=gate,
+        norm_weight=w,
+        norm_eps=1e-3,
+    )
+    bufs = []
+    epoch_buf = _flash_kda._epoch_buf
+    monkeypatch.setattr(
+        _flash_kda, "_epoch_buf", lambda *a: bufs.append(a[0]) or epoch_buf(*a)
+    )
+    with _route(k1=True, k2=True):
+        chunk_kimi_delta_attn(**kw)
+    assert "cw" in bufs, "the call did not take the copier-wave walk"
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen(lens),
+    )
+    ref = o_gold * torch.rsqrt(o_gold.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w * torch.sigmoid(gate.float())
+    assert kw["out"].isfinite().all()
+    assert rel_err(kw["out"], ref) < 2e-2
+    assert rel_err(cache[indices], ht_gold) < 2e-2
+
+
 @pytest.mark.parametrize("norm", [False, True])
 @pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608]])
 def test_cuda_graph_replay_matches_eager(lens, norm):
