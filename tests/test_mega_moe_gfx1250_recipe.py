@@ -1807,7 +1807,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
 
 
-@pytest.mark.parametrize("placed", [(0, 1), (1, 2)])
+@pytest.mark.parametrize("placed", [(0, 1), (1, 2), (1, 4, "grouped")])
 def test_s1f_preload_uses_live_policy_without_launching(monkeypatch, placed):
     import inspect
     from types import SimpleNamespace as NS
@@ -1832,13 +1832,16 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch, placed):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: fx.Stream(0))
     monkeypatch.setattr(fusion, "_variant", lambda n: (4, 8 if n == 3502 else 2))
     monkeypatch.setattr(s1f_ctl, "gemm1_requant_disabled", lambda: False)
-    # The IOD-placed W1 a run with AITER_MOE_LOC launches on.
-    monkeypatch.setattr(iod_locality, "mode", lambda: int(placed[0] > 0))
+    # The IOD-placed W1 a run launches on: AITER_MOE_LOC's layout, or the
+    # grouped one of moe_shuffle_weight_scale.
+    grouped = placed[-1] == "grouped"
+    monkeypatch.setattr(iod_locality, "mode", lambda: int(placed == (1, 2)))
+    monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: placed[1] if grouped else 0)
     handles = {}
 
     def launcher(**kw):
         assert kw["placed"] == placed
-        key = (kw["tile_m"], kw["block_runs"])
+        key = (kw["tile_m"], fusion._variant(kw["tokens"])[1])
         return handles.setdefault(key, NS())
 
     built = []
@@ -1860,6 +1863,88 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch, placed):
     assert set(handles) == {(64, 2), (64, 8), (128, 2), (128, 8)}
     fusion._run(handles[64, 2], built[0])
     assert len(ran) == 1
+
+
+def _s1f_queues(monkeypatch, tile_m, tokens, placed, inter=2304):
+    """(xcc_queues, loc_queues, loc_static) the launcher builds stage 1 with."""
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_stage1
+
+    seen = {}
+    monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", lambda **kw: seen.update(kw))
+    monkeypatch.setattr(s1f_ctl, "_s1f_warps", lambda *args: (1, 4))
+    monkeypatch.setattr(s1f_ctl, "_s1f_gemm_opts", lambda *args: {})
+    config = NS(
+        rank=0,
+        world_size=4,
+        experts_per_rank=96,
+        topk=6,
+        hidden_dim=5120,
+        dispatch_token_nbytes=2560,
+        dispatch_scale_nbytes=160,
+        max_tokens_per_rank=8192,
+        geometry=NS(inter_dim=inter),
+    )
+    fusion = s1f_ctl._Stage1Fusion(
+        NS(
+            config=config,
+            compact=NS(wire_row=2816, cap=65536, max_routes=49152),
+            res=NS(arena=NS(offset=lambda name: 0)),
+        )
+    )
+    fusion.cu = 256
+    monkeypatch.setattr(fusion, "_variant", lambda n: (128, 8))
+    fusion._launcher(
+        tile_m=tile_m,
+        tokens=tokens,
+        group_m=8,
+        stage1_act=1,
+        quant_wmma_rep=1,
+        tdm_b_th=0,
+        placed=placed,
+    )
+    assert (seen["b_placed"], seen["loc_group"]) == placed[:2]
+    assert seen["grouped_layout"] == (placed[-1] == "grouped")
+    return seen["xcc_queues"], seen["loc_queues"], seen["loc_static"]
+
+
+_GROUPED = (1, 4, "grouped")
+
+
+def test_s1f_queue_policy(monkeypatch):
+    """The GEMM1 queues each step gets: domain queues for the grouped placed
+    W1 only, walked with a fixed stride on the small steps."""
+    for name in ("XCC_QUEUE", "LOC_QUEUE", "LOC_STATIC"):
+        monkeypatch.delenv(f"AITER_MEGA_S1F_{name}", raising=False)
+    for tile_m, tokens, want in (
+        (32, 192, (0, 1, 1)),
+        (96, 768, (0, 1, 1)),
+        (128, 1024, (0, 1, 1)),
+        (128, 1025, (0, 1, 0)),
+        (256, 512, (0, 1, 0)),
+        (64, 1536, (1, 1, 0)),
+    ):
+        assert _s1f_queues(monkeypatch, tile_m, tokens, _GROUPED) == want
+        # Unplaced, and the megakernels' layout: the global order.
+        assert _s1f_queues(monkeypatch, tile_m, tokens, (0, 1)) == (0, 0, 0)
+        assert _s1f_queues(monkeypatch, tile_m, tokens, (1, 2)) == (0, 0, 0)
+    # An odd n-tile count cannot be halved between the domains.
+    assert _s1f_queues(monkeypatch, 32, 192, _GROUPED, inter=2176) == (0, 0, 0)
+
+
+def test_s1f_queue_overrides(monkeypatch):
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_STATIC", "0")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (0, 1, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_QUEUE", "0")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (0, 0, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_XCC_QUEUE", "1")
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_QUEUE", "auto")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (1, 1, 0)
+    assert _s1f_queues(monkeypatch, 128, 192, (0, 1)) == (1, 0, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_XCC_QUEUE", "2")
+    with pytest.raises(ValueError, match="AITER_MEGA_S1F_XCC_QUEUE"):
+        _s1f_queues(monkeypatch, 128, 192, (0, 1))
 
 
 @pytest.mark.parametrize("post_norm", [False, True])
@@ -1935,9 +2020,8 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
             return handles.setdefault((tile_m, iod_loc), NS(loc=iod_loc))
 
         monkeypatch.setattr(fusion, "_launcher", launcher)
-        monkeypatch.setattr(fusion, "_variant", lambda n: (4, 2))
-        monkeypatch.setattr(fusion, "_variants", lambda: [(4, 2)])
-        monkeypatch.setattr(iod, "mode", lambda: 1)
+        monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
+        monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
         monkeypatch.setattr(s1f_ctl, "_s1f_expected_placement", lambda cfg: (0, 1))
         for layout in (first, second):
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
