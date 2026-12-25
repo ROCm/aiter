@@ -265,6 +265,63 @@ def _load_modules_from_config():
     return []
 
 
+def _gfx950_gemm_prebuild(modules, gfxs, prebuild, configs):
+    """Trim CK builds for single-target gfx950 wheels.
+
+    Keep the full recipes for JIT, mixed wheels and PREBUILD_KERNELS=2.
+    Direct users of omitted modules or FP16 outputs need a compiler on
+    first use. Use mode 2 to prebuild both output types.
+    """
+    if prebuild != 1 or set(gfxs) != {"gfx950"}:
+        return modules
+
+    # Plain preshuffle uses FlyDSL on gfx950. The fused GEMV is gfx942-only.
+    # CK BMM and CK DeepGEMM remain callable through their JIT bindings.
+    jit_only = {
+        "module_gemm_a8w8_bpreshuffle",
+        "module_gemm_a8w8_bpreshuffle_cktile",
+        "module_gemm_a8w8_bpreshuffle_fused_quant",
+        "module_batched_gemm_a8w8",
+        "module_batched_gemm_bf16",
+        "module_deepgemm",
+    }
+    bf16_only = {
+        "module_gemm_a8w8",
+        "module_gemm_a8w8_blockscale",
+        "module_gemm_a8w8_blockscale_cktile",
+        "module_gemm_a8w8_blockscale_bpreshuffle",
+        "module_gemm_a4w4_blockscale",
+    }
+    selected = []
+    for args in modules:
+        name = args["md_name"]
+        if name in jit_only:
+            continue
+        # Both layouts use the same CK Tile implementation with preshuffleB
+        # as a runtime argument. Export both bindings from one registry.
+        if name == "module_gemm_a8w8_blockscale_bpreshuffle_cktile":
+            continue
+        if name in bf16_only:
+            command = args["blob_gen_cmd"] + " --bf16-only"
+            if name == "module_gemm_a8w8_blockscale_cktile":
+                table = configs.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
+                command += f' --bpreshuffle-tune-file "{table}"'
+            # Never put a partial registry under the name of the full module.
+            args = dict(
+                args,
+                md_name=name + "_bf16",
+                blob_gen_cmd=command,
+                flags_extra_cc=[*args["flags_extra_cc"], "-DAITER_CK_GEMM_BF16_ONLY"],
+                srcs=[
+                    src
+                    for src in args["srcs"]
+                    if not src.endswith("gemm_a8w8_blockscale_lookup_fp16.cu")
+                ],
+            )
+        selected.append(args)
+    return selected
+
+
 def get_exclude_ops():
     all_modules = _load_modules_from_config()
     exclude_ops = []
@@ -350,13 +407,17 @@ if PREBUILD_KERNELS != 0:
 
             from jit.utils.chip_info import get_gfx_list
 
+            gfxs = get_gfx_list()
+            all_opts_args_build = _gfx950_gemm_prebuild(
+                all_opts_args_build, gfxs, PREBUILD_KERNELS, core.AITER_CONFIGS
+            )
             req_md_names = [
                 "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",
             ]
-            if "gfx942" in get_gfx_list():
+            if "gfx942" in gfxs:
                 req_md_names += [name + "_fixed_d128" for name in req_md_names]
             variants = get_mha_varlen_prebuild_variants_by_names(req_md_names, ck_dir)
             base_args = core.get_args_of_build("module_mha_varlen_fwd")

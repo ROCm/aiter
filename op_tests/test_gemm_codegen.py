@@ -28,6 +28,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -1138,6 +1139,39 @@ def test_cktile_tuning_lds_filter():
         sys.path[:] = saved_path
 
 
+def test_gfx950_bf16_codegen():
+    """Exercise the wheel flag on each generator with just the default kernels."""
+    _section("gfx950 BF16-only CK prebuild")
+    for script in (
+        "ck_gemm_a8w8/gen_instances.py",
+        "ck_gemm_a4w4_blockscale/gen_instances.py",
+        "ck_gemm_a8w8_blockscale/gen_instances.py",
+        "ck_gemm_a8w8_blockscale/gen_instances_cktile.py",
+        "ck_gemm_a8w8_blockscale_bpreshuffle/gen_instances.py",
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(_REPO_ROOT) / "csrc" / script),
+                    "--working_path",
+                    tmp,
+                    "--tune_file",
+                    str(root / "absent.csv"),
+                    "--bf16-only",
+                ],
+                env=dict(os.environ, GPU_ARCHS="gfx950", CU_NUM="0"),
+                check=True,
+            )
+            files = list((root / "instances").glob("*.cpp"))
+            _check(
+                f"{script} emits only BF16 outputs",
+                bool(files)
+                and all(p.name.endswith(("_eB16.cpp", "_eBF16.cpp")) for p in files),
+            )
+
+
 def test_target_num_xcds():
     _section("8. target_num_xcds() — die count per SKU")
     for cu_override in ("128", "256"):
@@ -1182,6 +1216,7 @@ if __name__ == "__main__":
     test_blockscale_kernel_name_forwarding()
     test_build_tune_dict_strict_unknown_kernel()
     test_target_num_xcds()
+    test_gfx950_bf16_codegen()
     test_cktile_tuning_lds_filter()
 
     print(f"\n{'='*60}")

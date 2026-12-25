@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU-only regression tests for per-source HIP flags in wheel prebuilds."""
+"""CPU-only regression tests for wheel prebuild recipes and GEMM dispatch."""
 
 import ast
+import csv
+import functools
 import json
 import os
 import tempfile
@@ -105,6 +107,112 @@ class TestPrebuildSourceFlags(unittest.TestCase):
         self.assertEqual(
             self.build_module.call_args.kwargs["flags_extra_hip_per_source"], {}
         )
+
+
+class TestGfx950GemmPrebuild(unittest.TestCase):
+    def setUp(self):
+        self.plan = load_function(REPO_ROOT / "setup.py", "_gfx950_gemm_prebuild", {})
+        self.config = SimpleNamespace(
+            AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE="preshuffle.csv"
+        )
+        recipes = json.loads(
+            (REPO_ROOT / "aiter/jit/optCompilerConfig.json").read_text(encoding="utf-8")
+        )
+        self.modules = [
+            {
+                "md_name": name,
+                "srcs": [src.rstrip("'") for src in recipe.get("srcs", [])],
+                "flags_extra_cc": recipe.get("flags_extra_cc", []),
+                "blob_gen_cmd": recipe.get("blob_gen_cmd", ""),
+            }
+            for name, recipe in recipes.items()
+        ]
+
+    def test_other_targets_and_modes(self):
+        for targets in ([], ["gfx942"], ["gfx1250"], ["gfx942", "gfx950"]):
+            self.assertIs(
+                self.plan(self.modules, targets, 1, self.config), self.modules
+            )
+        for mode in (0, 2, 3):
+            self.assertIs(
+                self.plan(self.modules, ["gfx950"], mode, self.config), self.modules
+            )
+
+    def test_gfx950_only(self):
+        before = {m["md_name"]: m for m in self.modules}
+        result = self.plan(self.modules, ["gfx950"], 1, self.config)
+        after = {m["md_name"]: m for m in result}
+        self.assertEqual(len(after), len(before) - 7)
+        self.assertEqual(len(result), len(after))
+        for name in (
+            "module_gemm_a8w8_bpreshuffle",
+            "module_gemm_a8w8_bpreshuffle_cktile",
+            "module_gemm_a8w8_bpreshuffle_fused_quant",
+            "module_batched_gemm_a8w8",
+            "module_batched_gemm_bf16",
+            "module_deepgemm",
+            "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
+        ):
+            self.assertIn(name, before)
+            self.assertNotIn(name, after)
+        self.assertEqual(after["module_deepgemm_opus"], before["module_deepgemm_opus"])
+        self.assertEqual(
+            after["module_batched_gemm_bf16_tune"],
+            before["module_batched_gemm_bf16_tune"],
+        )
+        variants = after.keys() - before.keys()
+        self.assertEqual(len(variants), 5)
+        for name in variants:
+            self.assertTrue(name.endswith("_bf16"))
+            original = before[name.removesuffix("_bf16")]
+            self.assertNotIn("--bf16-only", original["blob_gen_cmd"])
+            self.assertIn("--bf16-only", after[name]["blob_gen_cmd"])
+            self.assertIn("-DAITER_CK_GEMM_BF16_ONLY", after[name]["flags_extra_cc"])
+            self.assertFalse(any("lookup_fp16" in src for src in after[name]["srcs"]))
+        self.assertIn(
+            '--bpreshuffle-tune-file "preshuffle.csv"',
+            after["module_gemm_a8w8_blockscale_cktile_bf16"]["blob_gen_cmd"],
+        )
+
+    def test_runtime_uses_full_module_for_fp16_and_missing_prebuild(self):
+        core = SimpleNamespace(AITER_REBUILD=0, get_module=mock.Mock())
+        torch = SimpleNamespace(bfloat16=object(), float16=object())
+        with mock.patch.dict(
+            "sys.modules",
+            {"torch": torch, "aiter.jit": SimpleNamespace(core=core)},
+        ):
+            factory = load_function(
+                REPO_ROOT / "aiter/ops/gemm_op_common.py",
+                "_ck_gemm_prebuilt",
+                {"__package__": "aiter.ops", "functools": functools},
+            )
+            select = factory("gemm")
+            out = SimpleNamespace(dtype=torch.float16)
+            self.assertEqual(select(None, None, None, None, out), {})
+            core.get_module.assert_not_called()
+            out.dtype = torch.bfloat16
+            self.assertEqual(
+                select(None, None, None, None, Out=out), {"md_name": "gemm_bf16"}
+            )
+            core.get_module.assert_called_once_with("gemm_bf16")
+            out.dtype = torch.float16
+            self.assertEqual(select(None, None, None, None, out), {})
+            core.get_module.side_effect = ModuleNotFoundError
+            out.dtype = torch.bfloat16
+            self.assertEqual(factory("missing")(None, None, None, None, out), {})
+            core.AITER_REBUILD = 1
+            self.assertIsNone(factory("rebuild"))
+
+    def test_kimi_prebuild_follows_selected_table(self):
+        needs = load_function(
+            REPO_ROOT / ".github/scripts/prebuild_atom_kimi_k3.py",
+            "needs_cktile",
+            {"csv": csv, "EXPECTED_ARCH": "gfx950"},
+        )
+        table = "gfx,libtype\ngfx942,cktile\ngfx950,flydsl\n"
+        for extra in ("", "gfx950,cktile\n"):
+            with mock.patch("builtins.open", mock.mock_open(read_data=table + extra)):
+                self.assertEqual(needs("tuned.csv"), bool(extra))
 
 
 if __name__ == "__main__":

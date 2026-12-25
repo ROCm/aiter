@@ -26,11 +26,12 @@ from gemm_a8w8_common import (
 
 
 class gemm_a8w8_fwd_codegen:
-    def __init__(self, working_path, istune=False):
+    def __init__(self, working_path, istune=False, *, bf16_only=False):
         self.working_path = working_path
         self.impl_path = os.path.join(working_path, "impl")
         self.instances_path = os.path.join(working_path, "instances")
         self.istune = istune
+        self.bf16_only = bf16_only and not istune
 
     def gen_instance(self, k: kernelInstance):
         INSTANCE_IMPL = f"""// SPDX-License-Identifier: MIT
@@ -213,7 +214,8 @@ template torch::Tensor
                     )
                 ).write_text(INSTANCE_abF8)
         else:
-            for EDtype in ["B16", "F16"]:
+            outputs = ["B16"] if self.bf16_only else ["B16", "F16"]
+            for EDtype in outputs:
                 for ABDtype in ["I8", "F8"]:
                     for DDtype in ["F32", EDtype]:
                         intsance = INSTANCE_template.format(
@@ -358,8 +360,11 @@ if __name__ == "__main__":
     #         same: [same as out]"
     # )
 
+    parser.add_argument("--bf16-only", action="store_true")
     args = parser.parse_args()
-    codegen = gemm_a8w8_fwd_codegen(args.working_path, args.tune)
+    codegen = gemm_a8w8_fwd_codegen(
+        args.working_path, args.tune, bf16_only=args.bf16_only
+    )
 
     if args.tune:
         codegen.gen_instances(kernels_list)

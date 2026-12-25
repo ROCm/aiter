@@ -1,10 +1,38 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 
 from aiter import logger
 
 from ..jit.core import compile_ops
+
+
+def _ck_gemm_prebuilt(module):
+    """Use a BF16-only prebuild when present, otherwise keep the full recipe."""
+    import torch
+
+    from ..jit import core
+
+    if core.AITER_REBUILD:
+        return None
+
+    bf16_module = module + "_bf16"
+
+    @functools.cache
+    def available():
+        try:
+            core.get_module(bf16_module)
+        except ModuleNotFoundError:
+            return False
+        return True
+
+    def select(XQ, WQ, x_scale, w_scale, Out, *args, **kwargs):
+        if Out.dtype == torch.bfloat16 and available():
+            return {"md_name": bf16_module}
+        return {}
+
+    return select
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")
