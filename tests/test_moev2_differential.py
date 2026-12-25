@@ -279,6 +279,24 @@ def test_gptoss_swiglu_bias(gfx950_moe, monkeypatch):
     assert gfx950_moe.run_case("a16w4", case) is None
 
 
+def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
+    import torch
+
+    from aiter.fused_moe import fused_moe
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    case = (1, 3072, 512, 128, 4, "Swiglu", False, "bf16", False, "fp4", {"bias": True})
+    call = gfx950_moe._make_call("a16w4", case)
+    # One contributing route makes the atomic sum independent of arrival order.
+    call["topk_weight"][:, 1:] = 0
+    other = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        out = fused_moe(**call).clone()
+        assert torch.cuda.current_device() == other
+    assert torch.equal(out, fused_moe(**call))
+
+
 def test_a4w4_reduction_ignores_unwritten_slots(gfx950_moe):
     import torch
 

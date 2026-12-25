@@ -211,6 +211,20 @@ def _bias_ptrs(bias: torch.Tensor | None) -> tuple[int, ...]:
     return () if bias is None else (bias.data_ptr(),)
 
 
+def _launch_on_device(w_dtype: str, like: torch.Tensor, launch, *args) -> None:
+    # HIP loads and dispatches the module in the current device context,
+    # even when the launcher already has the correct device's stream.
+    if (
+        w_dtype == "fp4"
+        and like.is_cuda
+        and like.device.index != torch.cuda.current_device()
+    ):
+        with torch.cuda.device(like.device):
+            _run_compiled(launch, *args)
+    else:
+        _run_compiled(launch, *args)
+
+
 def flydsl_a16w4_gemm1(
     *,
     a_bf16,
@@ -407,7 +421,9 @@ def flydsl_a16w4_gemm1(
             sh_scale.data_ptr(),
             shared_inter_bf16.data_ptr(),
         )
-    _run_compiled(
+    _launch_on_device(
+        w_dtype,
+        a_bf16,
         launch,
         a_bf16.data_ptr(),
         w1_u8.data_ptr(),
@@ -587,7 +603,9 @@ def flydsl_a16w4_gemm2(
             fused_shared_w2.data_ptr(),
             sh_scale.data_ptr(),
         )
-    _run_compiled(
+    _launch_on_device(
+        w_dtype,
+        flat_out,
         launch,
         inter_sorted_bf16.data_ptr(),
         w2_u8.data_ptr(),
