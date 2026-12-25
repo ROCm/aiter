@@ -4374,6 +4374,13 @@ __global__ void moe_smooth_per_token_scaled_quant_kernel_v2(DTYPE_O* __restrict_
                 vec_input_f[j] = vec_input_f[j] * smscale[j];
                 absMax         = max(absMax, abs(vec_input_f[j]));
             }
+            // As in smooth_per_token_scaled_quant_kernel: every wave has read the previous token's
+            // partial maxima before this token's are written, also across block_idx iterations.
+            if constexpr(block_size > WARP_SIZE)
+            {
+                if(i > 0 || block_idx != static_cast<int>(blockIdx.x))
+                    __syncthreads();
+            }
             absMax = block_reduce<float, aiter::Max, block_size, true>(absMax, aiter::Max());
 
             float row_scale = std::is_same_v<DTYPE_O, opus::fp4_t>
