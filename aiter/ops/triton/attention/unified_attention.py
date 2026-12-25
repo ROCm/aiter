@@ -2130,12 +2130,11 @@ def _unified_attention_gfx950(
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
 
-    # Short windowed queries fit one block per sequence. Keep the original
-    # grid for wider heads, which can run slower with fewer programs.
+    # ONE_Q_BLOCK in the config turns on a grid with one program per sequence.
+    # That grid is only correct if every query of the batch fits in one block.
     one_q_block = (
-        not params.all_decode
-        and params.sliding_window > 0
-        and params.head_size == TILE_SIZE
+        config.get("ONE_Q_BLOCK", False)
+        and not params.all_decode
         and params.max_seqlen_q <= BLOCK_Q
     )
     if params.all_decode:
