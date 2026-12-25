@@ -1202,6 +1202,23 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     )
 
 
+def _check_a8w4_stage1_block_size(metadata, block_size_M, tokens):
+    # The a8w4 FlyDSL stage 1 (gfx950 and _g942) reads the sort in blocks of its
+    # tile, block_m, not the caller's block; a call without tokens runs no stage 1.
+    kname = str(getattr(metadata.stage1, "keywords", {}).get("kernelName", "") or "")
+    if (
+        tokens > 0
+        and kname.startswith("flydsl_moe1_afp8_wfp4_")
+        and block_size_M is not None
+        and int(block_size_M) != int(metadata.block_m)
+    ):
+        raise ValueError(
+            f"a8w4 block_size_M={block_size_M} does not match the stage-1 kernel "
+            f"tile {metadata.block_m}; the FlyDSL stage 1 reads the sort in blocks "
+            "of its tile"
+        )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values and the get_2stage_cfgs key in
 # aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
@@ -1886,19 +1903,7 @@ def _fused_moe_impl(
             f"a16w16 block_size_M={block_size_M} does not match kernel tile "
             f"{metadata.block_m}; moe_sorting and both gemm tiles share this size"
         )
-    # The a8w4 FlyDSL stage 1 (gfx950 and _g942) reads the sort in blocks of its
-    # tile, block_m, not the caller's block; a call without tokens runs no stage 1.
-    if (
-        M > 0
-        and _a16w16_kn1.startswith("flydsl_moe1_afp8_wfp4_")
-        and block_size_M is not None
-        and int(block_size_M) != int(metadata.block_m)
-    ):
-        raise ValueError(
-            f"a8w4 block_size_M={block_size_M} does not match the stage-1 kernel "
-            f"tile {metadata.block_m}; the FlyDSL stage 1 reads the sort in blocks "
-            "of its tile"
-        )
+    _check_a8w4_stage1_block_size(metadata, block_size_M, M)
     if any(getattr(t, "a8w4_gfx942_layout", False) for t in (w1, w1_scale)) and not any(
         k in _a16w16_kn1 for k in ("pertokenMXfp4Fp8_g1u1_novs_situv2", "_g942")
     ):
@@ -6404,6 +6409,7 @@ def fused_moe_2stages(
             "fused_moe_2stages cannot run a 1-stage MoE kernel "
             "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
         )
+    _check_a8w4_stage1_block_size(metadata, block_size_M, token_num)
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,

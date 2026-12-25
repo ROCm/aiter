@@ -735,6 +735,50 @@ def test_a8w4_flydsl_rejects_other_block_size_before_sorting(
         )
 
 
+# fused_moe_2stages takes the sorted inputs and their block size from the caller and
+# does not pass through _fused_moe_impl, so it refuses the same block sizes itself,
+# before quantization or the stage-1 launch.
+@_SKIP
+@pytest.mark.parametrize(
+    ("block_size_M", "want"), [(64, _Lookup), (128, ValueError)], ids=["64", "128"]
+)
+def test_a8w4_fused_moe_2stages_rejects_other_block_size(
+    monkeypatch, block_size_M, want
+):
+    def kernels():
+        raise _Lookup
+
+    monkeypatch.setattr(fused_moe_module, "_get_flydsl_moe_kernels", kernels)
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(tokens=16384)
+    match = None
+    if want is ValueError:
+        match = r"a8w4 block_size_M=128 does not match the stage-1 kernel tile 64\b"
+    get_2stage_cfgs.cache_clear()
+    try:
+        # `ids` stands in for the sorted inputs: the check raises before they are read.
+        with pytest.raises(want, match=match):
+            fused_moe_module.fused_moe_2stages(
+                hidden,
+                w1,
+                w2,
+                2,
+                ids,
+                weights,
+                ids,
+                ids,
+                torch.empty_like(hidden),
+                True,
+                block_size_M,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                q_dtype_a=dtypes.fp8,
+                q_dtype_w=dtypes.fp4x2,
+                gate_mode=GateMode.INTERLEAVE.value,
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
 @_SKIP
 def test_cktile_stage2_rejects_unsafe_mxfp4_shape(monkeypatch):
     monkeypatch.setattr(
