@@ -253,6 +253,38 @@ def _call_backend(
     raise ValueError(f"unknown backend {backend!r}")
 
 
+@pytest.mark.parametrize("k_dim,v_dim", [(32, 64), (96, 160)])
+def test_hip_split_inside_a_feature_tile(k_dim, v_dim):
+    """k_dim is not a multiple of the 64-feature tile, so a tile of the
+    token-contiguous kernel covers two outputs. The channel-last kernel, which
+    picks the output per feature, is the reference."""
+    dim, cu = 2 * k_dim + v_dim, [0, 8, 72]
+    x = torch.randn((dim, cu[-1]), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn((dim, 4), dtype=torch.bfloat16, device="cuda")
+    qsl = torch.tensor(cu, dtype=torch.int32, device="cuda")
+
+    def run(x_view):
+        states = torch.zeros((2, dim, 3), dtype=torch.bfloat16, device="cuda")
+        out = _call_backend(
+            "hip",
+            x=x_view,
+            weight=weight,
+            bias=None,
+            conv_states=states,
+            query_start_loc=qsl,
+            cache_indices=None,
+            has_initial_state=None,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            seq_lens_cpu=None,
+        )
+        return (*out, states)
+
+    ref = run(x.t().contiguous().t())
+    for name, want, got in zip(("q", "k", "v", "conv_states"), ref, run(x)):
+        assert torch.allclose(got.float(), want.float(), rtol=2e-2, atol=1e-2), name
+
+
 @pytest.mark.parametrize("cu", SHAPES)
 @pytest.mark.parametrize("with_is", [False, True])
 @pytest.mark.parametrize("backend", ["hip", "flydsl", "triton2d", "triton"])
