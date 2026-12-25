@@ -64,7 +64,6 @@ from .mega_moe_gfx942_fp8 import (
     ld_sys,
     mfma,
     mkrs,
-    mkrs_n,
     pack4_fp8,
     pack_bf2,
     peer,
@@ -594,7 +593,7 @@ def build(H, INTER, E, TK):
             w1_base = a_w1 + fx.Int64(e * NC1 + s) * W1C
             vw1 = (wave * 6 * 64 + lane) * 16
             # a slice made only of padded features (s * 96 >= IREAL) streams nothing: out-of-range loads return 0
-            rw1 = mkrs_n(
+            rw1 = mkrs(
                 w1_base,
                 (s * fx.Int32(96) < fx.Int32(IREAL)).select(
                     fx.Int32(0x7FFFFFFF), fx.Int32(0)
@@ -1034,7 +1033,7 @@ def build(H, INTER, E, TK):
                 ld_sw2(e)
             nblk = (s * 256 + wave * 64) >> fx.Int32(7)
             # padded k-steps (>= IREAL / 64) are out of range: no HBM traffic, zero weights
-            rw2 = mkrs_n(
+            rw2 = mkrs(
                 a_w2 + fx.Int64(e * NC2 + s) * W2C, fx.Int32((IREAL // 64) * 16384)
             )
             vw2 = (wave * 4 * 64 + lane) * 16

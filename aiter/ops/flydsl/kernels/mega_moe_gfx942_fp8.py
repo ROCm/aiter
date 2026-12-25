@@ -145,25 +145,8 @@ def peer(L, i):
 
 
 def mkrs(addr, nrec=0x7FFFFFFF):
-    """Raw buffer resource over a wave-uniform base address (made scalar with readfirstlane)."""
-    v = fx.Uint64(fx.Int64(addr))
-    lo = rocdl.readfirstlane(T.i32, fx.Uint32(v))
-    hi = rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
-    u = (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-    base = fx.to_llvm_ptr(
-        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Generic, 1), fx.Int64(u))
-    )
-    return rocdl.make_buffer_rsrc(
-        ir.Type.parse("!llvm.ptr<8>"),
-        base,
-        fx.Int16(0).ir_value(),
-        fx.Int64(nrec).ir_value(),
-        fx.Int32(0x00020000).ir_value(),
-    )
-
-
-def mkrs_n(addr, nrec):
-    """mkrs with a runtime (wave-uniform) num_records: 0 turns every load into an out-of-range no-op returning 0."""
+    """Raw buffer resource over a wave-uniform base address (made scalar with readfirstlane). nrec may be a runtime
+    (wave-uniform) value: 0 turns every load into an out-of-range no-op returning 0."""
     v = fx.Uint64(fx.Int64(addr))
     lo = rocdl.readfirstlane(T.i32, fx.Uint32(v))
     hi = rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
@@ -812,7 +795,7 @@ def build(H, INTER):
 
         def st_prefetch_w1():
             okp = eg >= fx.Int32(0)
-            rsp = mkrs_n(
+            rsp = mkrs(
                 a_w1 + fx.Int64(okp.select(ug, fx.Int32(0))) * W1C,
                 okp.select(fx.Int32(0x7FFFFFFF), fx.Int32(0)),
             )
