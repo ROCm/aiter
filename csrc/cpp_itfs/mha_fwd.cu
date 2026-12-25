@@ -213,6 +213,10 @@ float fmha_fwd_v3(mha_fwd_args a, const ck_tile::stream_config& s)
 {
     if(!a.use_asm_v3)
         return -1;
+    // The v3 asm kernels have no sink slot (fmha_fwd_v3_args carries none);
+    // a softmax with a sink term must take the CK path.
+    if(a.has_sink)
+        return -1;
 
     std::string arch_id = get_gpu_arch();
 
