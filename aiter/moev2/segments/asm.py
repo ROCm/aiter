@@ -36,7 +36,7 @@ from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
-from .base import Cap, Params, Segment
+from .base import FIXED_SWIGLU, Cap, Params, Segment
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
@@ -449,13 +449,16 @@ class AsmStage1(Stage1):
     @property
     def capabilities(self):
         # The kernel tables (`get_cfg` in asm_moe_2stage.cu): fp8 with or without
-        # doweight, int8 without; per-tensor runs as per-token; g1u1 only.
+        # doweight, int8 without; per-tensor runs as per-token; g1u1 only. `asm_stage1`
+        # clamps a SiLU only after a split-K reduction, and `build` passes no ksplit.
         int8 = tuple(
             replace(cap, features=cap.features - {"doweight_stage1"})
             for cap in int8_per_tensor_caps() + int8_per_token_caps()
         )
         caps = a8w8_per_tensor_caps() + a8w8_per_token_caps() + int8
-        return tuple(replace(cap, g1u1=frozenset({True})) for cap in caps)
+        return tuple(
+            replace(cap, g1u1=frozenset({True}), clamps=FIXED_SWIGLU) for cap in caps
+        )
 
     def reads(self, p):
         return (Buf("sorted", None), Buf("tokens", p.act_in))
@@ -473,11 +476,6 @@ class AsmStage1(Stage1):
             activation=p.activation.activation,
             quant_type=p.quant_type,
         )
-
-    def stage1_args(self, run, activation):
-        if run.stage1_func is asm_stage1 and activation.silu_limit is not None:
-            return {"swiglu_limit": activation.silu_limit}
-        return {}
 
     def param_space(self, p):
         if not (self.accepts(p) and tunable(p)):
@@ -503,7 +501,9 @@ class AsmStage1Blockscale(AsmStage1):
 
     @property
     def capabilities(self):
-        return a8w8_blockscale_caps()
+        return tuple(
+            replace(cap, clamps=FIXED_SWIGLU) for cap in a8w8_blockscale_caps()
+        )
 
     def param_space(self, p):
         """None where its stage 2, CK, does not build (`ck.ck_module_builds`)."""
@@ -574,7 +574,9 @@ def fmoe_1stage_formats(arch):
 
 
 def fmoe_1stage_caps():
-    """One `Cap` per format of `fmoe_1stage_formats`, on the arch that lists it."""
+    """One `Cap` per format of `fmoe_1stage_formats`, on the arch that lists it; with
+    padding off per-1x32 (the kernels get `intermediate_pad`, the padded weights are
+    zero)."""
     caps = []
     for arch in ("gfx942", "gfx950"):
         for key in sorted(fmoe_1stage_formats(arch), key=str):
@@ -596,6 +598,8 @@ def fmoe_1stage_caps():
                     gate_mode=frozenset({"separated"}),
                     g1u1=frozenset({g1u1}),
                     features=frozenset(features),
+                    pads=quant_type != QuantType.per_1x32,
+                    clamps=FIXED_SWIGLU,
                 )
             )
     return tuple(caps)

@@ -310,5 +310,12 @@
   "source": "aiter/ops/topk.py",
   "supersedes": [],
   "version": 1
+ },
+ "topk_gating_placed": {
+  "fingerprint": "d86931419a532b0e",
+  "signature": "topk_weights:positional:torch.Tensor, topk_indices:positional:torch.Tensor, gating_output:positional:torch.Tensor, correction_bias:positional:torch.Tensor | None, dispatch:positional:torch.Tensor, replica_count:positional:torch.Tensor, replicas:positional:torch.Tensor, load:positional:torch.Tensor | None=None, record_on:positional:torch.Tensor | None=None, dp_size:positional:int=1, dp_rank:positional:int=0, need_renorm:positional:bool=True, routed_scaling_factor:positional:float=1.0, score_func:positional:str='sqrtsoftplus', num_valid_rows:positional:torch.Tensor | None=None, -> None",
+  "source": "aiter/ops/topk.py",
+  "supersedes": [],
+  "version": 1
  }
 }
