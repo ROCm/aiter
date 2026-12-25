@@ -168,7 +168,7 @@ def _int8_e8m0_scale(amax):
     return (exponent > 254).select(fx.Int32(254), exponent)
 
 
-def _pack_int8_pair(first, second):
+def pack_int8_pair(first, second):
     packed = []
     for value in (first, second):
         rounded = fmath.roundeven(value)
@@ -224,7 +224,7 @@ def _transport_bytes(numel, codec):
     return numel * {"mxfp4": 4, "mxfp6": 6}.get(codec, 8) // 8
 
 
-def _transport_scale(amax, codec, fp8_fnuz):
+def transport_scale(amax, codec, fp8_fnuz):
     if codec == "int8":
         return _int8_e8m0_scale(amax)
     if codec == "mxfp6":
@@ -244,9 +244,9 @@ def _transport_scale(amax, codec, fp8_fnuz):
     )
 
 
-def _pack_transport_pair(first, second, codec):
+def pack_transport_pair(first, second, codec):
     if codec == "int8":
-        return _pack_int8_pair(first, second)
+        return pack_int8_pair(first, second)
     if codec == "mxfp6":
         low = fx.Uint32(emit_f32_to_e2m3(first.ir_value()))
         high = fx.Uint32(emit_f32_to_e2m3(second.ir_value()))
@@ -258,7 +258,7 @@ def _pack_transport_pair(first, second, codec):
     return emit_f32_to_fp8(first, second).to(fx.Int16)
 
 
-def _v4_fp8_scale(amax, fp8_fnuz):
+def v4_fp8_scale(amax, fp8_fnuz):
     # Match rotate_activation_mxfp8_quant, not native transport's RoundUp.
     exponent = ((amax.bitcast(fx.Int32) + 0x00200000) & 0x7F800000) >> 23
     scale = (exponent > (7 if fp8_fnuz else 8)).select(
@@ -267,9 +267,18 @@ def _v4_fp8_scale(amax, fp8_fnuz):
     return (exponent == 255).select(fx.Int32(254), scale)
 
 
-def _v4_fp6_scale(amax):
+def v4_fp6_scale(amax):
     exponent = ((amax.bitcast(fx.Int32) >> 23) & 255) - 2
     return (amax == 0.0).select(fx.Int32(127), exponent)
+
+
+def v4_fp4_scale(amax):
+    """The E8M0 exponent of an MXFP4 V group from its amax: rounded at half the mantissa,
+    clamped to [0, 255]."""
+    bits = fx.max(amax, fx.Float32(1.0e-12)).bitcast(fx.Int32)
+    scale = ((bits >> 23) & 255) - 2 + ((bits & 0x7FFFFF) > 0x400000).to(fx.Int32)
+    scale = (scale < 0).select(fx.Int32(0), scale)
+    return (scale > 255).select(fx.Int32(255), scale)
 
 
 def _pack_v4_fp6(values, reciprocal):
@@ -316,7 +325,16 @@ def fp6p_source_token(token):
     return (token & ~63) + frame_token
 
 
-def _k_fp6_scale_slot(token):
+# An MXFP6 K record per (head, 128-token tile): bands a and b, then the scale images A and
+# B, each a byte per (token, group).
+K_FP6_RECORD_BYTES = 17408
+K_FP6_IMAGES_AT = 16384
+K_FP6_IMAGE_BYTES = 512
+
+
+def k_fp6_scale_slot(token):
+    """A token's field in a scale image, without its group: (16, 2, 4):(16, 256, 4) over
+    the tile's 128 tokens."""
     return fx.Int32(
         fx.get_scalar(fx.crd2idx(token & 127, fx.make_layout((16, 2, 4), (16, 256, 4))))
     )
@@ -363,10 +381,10 @@ def _k_fp6_band_view(dst_words, tile_word, token, channel, words_per_token):
 
 
 def _k_fp6_scale_image(dst_bytes, tile_byte, image):
-    tail = _field_view(dst_bytes, tile_byte, 17408)
+    tail = _field_view(dst_bytes, tile_byte, K_FP6_RECORD_BYTES)
     images = fx.make_view(
-        fx.add_offset(fx.get_iter(tail), 16384),
-        fx.make_layout((2, 512), (512, 1)),
+        fx.add_offset(fx.get_iter(tail), K_FP6_IMAGES_AT),
+        fx.make_layout((2, K_FP6_IMAGE_BYTES), (K_FP6_IMAGE_BYTES, 1)),
     )
     return fx.slice(images, (image, None))
 
@@ -398,7 +416,7 @@ def _store_v4_fp6_k(words, scale, dst_words, dst_bytes, tile_word, seq, lane):
         tile_byte = _row_field_offset(tile_word, fx.Int32(0), 4)
         image_a = _k_fp6_scale_image(dst_bytes, tile_byte, 0)
         image_b = _k_fp6_scale_image(dst_bytes, tile_byte, 1)
-        scale_slot = _k_fp6_scale_slot(token)
+        scale_slot = k_fp6_scale_slot(token)
         buf_copy_store(
             image_a,
             _k_fp6_scale_field(scale_slot, group),
@@ -414,10 +432,10 @@ def _store_v4_fp6_k(words, scale, dst_words, dst_bytes, tile_word, seq, lane):
                 fx.Int8,
             )
         elif seq > 0:
-            previous_slot = _k_fp6_scale_slot(previous_token)
+            previous_slot = k_fp6_scale_slot(previous_token)
             previous_tile = _row_field_offset(tile_word, fx.Int32(0), 4) - (
                 token == 0
-            ).select(fx.Int32(17408), fx.Int32(0))
+            ).select(fx.Int32(K_FP6_RECORD_BYTES), fx.Int32(0))
             buf_copy_store(
                 _k_fp6_scale_image(dst_bytes, previous_tile, 1),
                 _k_fp6_scale_field(previous_slot, previous_channel),
@@ -426,7 +444,7 @@ def _store_v4_fp6_k(words, scale, dst_words, dst_bytes, tile_word, seq, lane):
             )
 
 
-def _pack_v4_v_pair(first, second):
+def pack_v4_v_pair(first, second):
     # The V4 Triton packer nudges nonzero magnitudes down one FP32 ULP before
     # conversion, so exact FP4 midpoints round toward zero rather than to even.
     codes = []
@@ -439,7 +457,7 @@ def _pack_v4_v_pair(first, second):
     return codes[0] | (codes[1] << 4)
 
 
-def _pack_transport_words(pairs, codec):
+def pack_transport_words(pairs, codec):
     if codec == "mxfp6":
         lo = pairs[0] | (pairs[1] << 12) | (pairs[2] << 24)
         hi = (pairs[2] >> 8) | (pairs[3] << 4)
@@ -579,6 +597,7 @@ def make_attention_a2a_kernel(
     partial_only=False,
     pc_reduce=False,
     spin_timeout_iters=0,
+    row_scaled=False,
 ):
     target_arch = flyc.get_backend().target.arch
     native_fp6 = (
@@ -859,7 +878,9 @@ def make_attention_a2a_kernel(
             trimmed_numel = valid_kv_len * heads_local * head_dim
             if const_expr(mode == "k" and codec != "mxfp8"):
                 dst_bytes_extent = (
-                    heads_local * k_tiles * (17408 if codec == "mxfp6" else 8192)
+                    heads_local
+                    * k_tiles
+                    * (K_FP6_RECORD_BYTES if codec == "mxfp6" else 8192)
                 )
             elif const_expr(mode == "k"):
                 dst_bytes_extent = _transport_bytes(trimmed_numel, codec)
@@ -966,12 +987,12 @@ def make_attention_a2a_kernel(
                         for shift in (1, 2):
                             amax = fx.max(amax, fx.gpu.shuffle_xor(amax, shift, 64))
                         scale = (
-                            _v4_fp6_scale(amax)
+                            v4_fp6_scale(amax)
                             if mode and codec == "mxfp6"
                             else (
-                                _v4_fp8_scale(amax, fp8_fnuz)
+                                v4_fp8_scale(amax, fp8_fnuz)
                                 if mode and codec == "mxfp8"
-                                else _transport_scale(amax, codec, fp8_fnuz)
+                                else transport_scale(amax, codec, fp8_fnuz)
                             )
                         )
                         reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
@@ -981,13 +1002,13 @@ def make_attention_a2a_kernel(
                             packed = []
                             for pair in range_constexpr(elements_per_chunk // 2):
                                 packed.append(
-                                    _pack_transport_pair(
+                                    pack_transport_pair(
                                         decoded[2 * pair] * reciprocal,
                                         decoded[2 * pair + 1] * reciprocal,
                                         codec,
                                     )
                                 )
-                            values.append(_pack_transport_words(packed, codec))
+                            values.append(pack_transport_words(packed, codec))
                         scales.append(scale.to(fx.Int8))
                     else:
                         values.append(raw)
@@ -1168,9 +1189,9 @@ def make_attention_a2a_kernel(
             for value in vals:
                 maximum = fx.max(maximum, fmath.absf(value))
             scale = (
-                _v4_fp6_scale(maximum)
+                v4_fp6_scale(maximum)
                 if v4_output
-                else _transport_scale(maximum, "mxfp6", fp8_fnuz)
+                else transport_scale(maximum, "mxfp6", fp8_fnuz)
             )
             if const_expr(scale_only):
                 if valid:
@@ -1286,14 +1307,14 @@ def make_attention_a2a_kernel(
                         tile_byte = _row_field_offset(tile_word, fx.Int32(0), 4)
                         image_a = _k_fp6_scale_image(output[3], tile_byte, 0)
                         image_b = _k_fp6_scale_image(output[3], tile_byte, 1)
-                        scale_slot = _k_fp6_scale_slot(token)
+                        scale_slot = k_fp6_scale_slot(token)
                         previous_token, previous_channel = _k_fp6_predecessor(
                             full_seq, channel
                         )
-                        previous_slot = _k_fp6_scale_slot(previous_token)
+                        previous_slot = k_fp6_scale_slot(previous_token)
                         previous_tile = _row_field_offset(tile_word, fx.Int32(0), 4) - (
                             token == 0
-                        ).select(fx.Int32(17408), fx.Int32(0))
+                        ).select(fx.Int32(K_FP6_RECORD_BYTES), fx.Int32(0))
                         if const_expr(staged):
                             tail_view = shared.k_tail.view(
                                 fx.make_layout(
@@ -1620,6 +1641,12 @@ def make_attention_a2a_kernel(
             scale_table = ptr_buf_tensor(addr_p2p_scale, fx.Int64)
             local_scale_base = buf_copy_load(scale_table, rank, fx.Int64)
             local_scales = ptr_buf_tensor(local_scale_base, fx.Float32)
+            if const_expr(row_scaled):
+                # Q/K launches carry no V partials; with row_scaled that slot holds the
+                # FP32 factor of each local row.
+                row_scales = ptr_buf_tensor(
+                    addr_p2p_partial, fx.Float32, num_records_bytes=seq_len * 4
+                )
             scale = fx.Float32(1.0)
             if const_expr(not v4_amax):
                 maximum = reduce_partial_amax(local_scales, dest_pe)
@@ -1670,6 +1697,7 @@ def make_attention_a2a_kernel(
                 seq0 = fx.Int32(seq0)
                 seqs = []
                 tiles = []
+                factors = []
                 # Preload the batch before compute to overlap load latency.
                 # sched_barrier(0) keeps the compiler from sinking loads into compute.
                 for load in range_constexpr(loads):
@@ -1703,11 +1731,17 @@ def make_attention_a2a_kernel(
                             )
                         ).to(fx.Float32)
                     )
+                    if const_expr(row_scaled):
+                        factors.append(buf_copy_load(row_scales, seq, fx.Float32))
                 fx.rocdl.sched_barrier(0)
                 current = state[0]
                 for load in range_constexpr(loads):
                     seq, valid = seqs[load]
                     values = tiles[load]
+                    if const_expr(row_scaled):
+                        values = values * fx.Vector.filled(
+                            vec, factors[load], fx.Float32
+                        )
                     if const_expr(codec == "e4m3" and hadamard):
                         # quantize_fp8_rotated materializes BF16 after normalized WHT;
                         # neither per-tensor recipe folds the MX Q multiplier.
@@ -1723,11 +1757,11 @@ def make_attention_a2a_kernel(
                     else:
                         pairs = [
                             (
-                                _pack_int8_pair(
+                                pack_int8_pair(
                                     values[2 * i] / scale, values[2 * i + 1] / scale
                                 )
                                 if codec == "int8"
-                                else _pack_transport_pair(
+                                else pack_transport_pair(
                                     values[2 * i] * (fx.Float32(1.0) / scale),
                                     values[2 * i + 1] * (fx.Float32(1.0) / scale),
                                     "e4m3",
@@ -1742,7 +1776,7 @@ def make_attention_a2a_kernel(
                             buf_copy_store(
                                 output,
                                 _row_field_offset(destination, fx.Int32(0), 2),
-                                _pack_transport_words(pairs, codec),
+                                pack_transport_words(pairs, codec),
                                 fx.Int32,
                                 2,
                             )
@@ -1922,7 +1956,7 @@ def make_attention_a2a_kernel(
                             buf_copy_load(input_q, source, fx.BFloat16, 8)
                         ).to(fx.Float32)
                         pairs = [
-                            _pack_transport_pair(
+                            pack_transport_pair(
                                 values[2 * i] / scales[2 * i],
                                 values[2 * i + 1] / scales[2 * i + 1],
                                 "e4m3",
@@ -1938,7 +1972,7 @@ def make_attention_a2a_kernel(
                         buf_copy_store(
                             output,
                             destination,
-                            _pack_transport_words(pairs, "e4m3"),
+                            pack_transport_words(pairs, "e4m3"),
                             fx.Int32,
                             2,
                         )
@@ -2032,7 +2066,7 @@ def make_attention_a2a_kernel(
                         )
                     ).to(fx.Float32)
                     pairs = [
-                        _pack_transport_pair(
+                        pack_transport_pair(
                             values[2 * i] * reciprocal,
                             values[2 * i + 1] * reciprocal,
                             "e4m3",
@@ -2050,7 +2084,7 @@ def make_attention_a2a_kernel(
                     buf_copy_store(
                         output,
                         _row_field_offset(destination, fx.Int32(0), 2),
-                        _pack_transport_words(pairs, "e4m3"),
+                        pack_transport_words(pairs, "e4m3"),
                         fx.Int32,
                         2,
                     )
@@ -2344,16 +2378,7 @@ def make_attention_a2a_kernel(
                                             buf_copy_load(pair_row, i, fx.Float32),
                                             buf_copy_load(peer_row, i, fx.Float32),
                                         )
-                                bits = fx.max(amax, fx.Float32(1.0e-12)).bitcast(
-                                    fx.Int32
-                                )
-                                scale = (
-                                    ((bits >> 23) & 255)
-                                    - 2
-                                    + ((bits & 0x7FFFFF) > 0x400000).to(fx.Int32)
-                                )
-                                scale = (scale < 0).select(fx.Int32(0), scale)
-                                scale = (scale > 255).select(fx.Int32(255), scale)
+                                scale = v4_fp4_scale(amax)
                                 reciprocals.append(
                                     ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
                                 )
@@ -2405,7 +2430,7 @@ def make_attention_a2a_kernel(
                                     )
                             for half in range_constexpr(2):
                                 pairs = [
-                                    _pack_v4_v_pair(
+                                    pack_v4_v_pair(
                                         values[half][2 * pair] * reciprocals[2 * pair],
                                         values[half][2 * pair + 1]
                                         * reciprocals[2 * pair + 1],
@@ -2465,7 +2490,7 @@ def make_attention_a2a_kernel(
                                     buf_copy_store(
                                         tile_words,
                                         word_offset,
-                                        _pack_transport_words(pairs, "mxfp4"),
+                                        pack_transport_words(pairs, "mxfp4"),
                                         fx.Int32,
                                     )
                             # All waves finish reading the reduction before its next use.
@@ -2607,7 +2632,7 @@ def make_attention_a2a_kernel(
                                             partials, paired_slot, fx.Float32
                                         ),
                                     )
-                            scale = _v4_fp6_scale(amax)
+                            scale = v4_fp6_scale(amax)
                             reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(
                                 fx.Float32
                             )
@@ -2887,6 +2912,7 @@ def make_attention_a2a_jit(
     spin_timeout_iters=0,
     flush_l2=False,
     n_xcd=0,
+    row_scaled=False,
 ):
     split_v_exchange = needs_split_v_exchange(v_pack, seq_len)
     pc_partial = v4_output == "v" and codec == "e4m3_pc" and v4_amax
@@ -2908,6 +2934,7 @@ def make_attention_a2a_jit(
         "v4_amax": v4_amax,
         "fp8_fnuz": fp8_fnuz,
         "spin_timeout_iters": spin_timeout_iters,
+        "row_scaled": row_scaled,
     }
     # The partial launch precedes the payload launch so no payload block waits
     # on a block of its own launch.
