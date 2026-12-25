@@ -1226,18 +1226,35 @@ def test_int8_defaults_run_asm_stage1_and_int4_runs_ck(monkeypatch):
     assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
 
 
+def _assert_pt_fp8_fallback(problem, resolution):
+    """v2 defers to the two FlyDSL per-token stages in legacy dispatch."""
+    assert resolution.plan is None
+    assert resolution.declined.endswith(
+        ": FlyDSL per_Token fp8 untuned default is not ported"
+    ), resolution.declined
+    args, kwargs = problem.legacy_key()
+    md = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    assert not md.run_1stage and md.ksplit == 0
+    assert md.stage1.func is legacy._flydsl_stage1_wrapper
+    assert md.stage2.func is legacy._flydsl_stage2_wrapper
+    assert md.stage1.keywords["activation"] == problem.activation.activation
+    for stage in (md.stage1, md.stage2):
+        assert stage.keywords["kernelName"].endswith("_pt")
+
+
 def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
     monkeypatch,
 ):
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok, a16w16
 
-    _patch_lookup(monkeypatch, lambda problem: None)
+    _both_read(monkeypatch, ({}, {}))
     i8, fp8, bf16 = dtypes.i8, dtypes.fp8, dtypes.bf16
-    # Legacy's heuristic: CK stage 1, ASM for int8 weights; no 1-stage kernel.
+    # Legacy uses the FlyDSL pair for per-token fp8, ASM stage 1 for int8,
+    # and CK stage 1 for the other calls. There is no 1-stage kernel.
     cases = (
         (a8w8_pt, QuantType.per_Tensor, fp8, fp8, "ck_moe_stage1"),
         (a8w8_pt, QuantType.per_Tensor, i8, i8, "asm_stage1"),
-        (a8w8_ptok, QuantType.per_Token, fp8, fp8, "ck_moe_stage1"),
+        (a8w8_ptok, QuantType.per_Token, fp8, fp8, "_flydsl_stage1_wrapper"),
         (a8w8_ptok, QuantType.per_Token, i8, i8, "asm_stage1"),
         (a8w8_ptok, QuantType.per_Token, fp8, torch.uint32, "ck_moe_stage1"),
         (a8w8_blockscale, QuantType.per_1x128, fp8, fp8, "ck_moe_stage1"),
@@ -1251,7 +1268,11 @@ def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
                 args += (False, 0, 0)
                 p = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
                 assert path.takes(p), (path.NAME, activation)
-                metadata = resolver.resolve(p, path.SEGMENTS).metadata
+                res = resolver.resolve(p, path.SEGMENTS)
+                if stage1 == "_flydsl_stage1_wrapper":
+                    _assert_pt_fp8_fallback(p, res)
+                    continue
+                metadata = res.metadata
                 case = (path.NAME, activation, token)
                 assert not metadata.run_1stage, case
                 assert metadata.stage1.func.__name__ == stage1, case
@@ -2097,11 +2118,11 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
     "quant", [QuantType.per_Tensor, QuantType.per_Token, QuantType.per_1x128]
 )
 def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
-    """CK and ASM apply Swiglu's built-in 7.0 only; legacy runs them for any limit
-    (a legacy bug), v2 declines another one (inf: none) where no kernel applies it."""
+    """CK and ASM apply Swiglu's built-in 7.0 only. The gfx950 per-token
+    FlyDSL pair applies the caller's clamp and runs through legacy dispatch."""
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
 
-    _patch_lookup(monkeypatch, lambda problem: None)
+    _both_read(monkeypatch, ({}, {}))
     path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
     args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8, quant, True)
     args += (ActivationType.Swiglu, False, 0, 0)
@@ -2110,7 +2131,9 @@ def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
             *args, arch="gfx950", cu_num=256, swiglu_limit=limit
         )
         res = resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
-        if limit in (3.0, math.inf):
+        if quant == QuantType.per_Token:
+            _assert_pt_fp8_fallback(p, res)
+        elif limit in (3.0, math.inf):
             assert res.plan is None, (limit, res.plan.structure())
         else:
             assert res.plan is not None, (limit, res.declined)
@@ -4637,7 +4660,7 @@ _DISCARD_1STAGE = "its kernels cannot run silu clamped at 7; using default heuri
         ("blockscale_heuristic", "", None),
         ("flydsl_default", "impl__flydsl_gfx942__16_128_64_False:default:0", None),
         ("flydsl_default_ep", None, None),
-        ("one_stage_heuristic", "", None),
+        ("one_stage_heuristic", "_pt", None),
         ("per_tensor", "", None),
     ],
 )
@@ -4647,7 +4670,8 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
     """A SiLU clamp (7.0) on the a8w8 paths runs on CK stage 1 without split-K, which
     the segments' caps say clamps it: its swiglu_limit table row, a row whose kernels
     cannot clamp it discarded with a warning (split-K, ASM 1-stage), else the CK
-    default; CK hands the clamp to its kernel. Where CK cannot clamp (inter_dim not a
+    default. On gfx950, the per-token FlyDSL pair takes over from 1-stage ASM
+    for a clamped SiLU. Where CK cannot clamp (inter_dim not a
     multiple of 128), a gfx942 per-token call runs the FlyDSL whole graph legacy runs
     there by default, and one under expert parallelism, which legacy runs on neither,
     is declined."""
@@ -4664,11 +4688,16 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
         _both_read_limit(monkeypatch, "swiglu_limit=7", {key: limit} if limit else {})
         out, logs = _outcome(path.LOCAL.dispatch_record, args, kwargs)
         res = resolver.resolve(p, path.SEGMENTS)
+        if kernel == "_pt":
+            assert out is None
+            _assert_pt_fp8_fallback(p, res)
     discards = [m for _, m in logs if "discarding" in m]
     if discarded is None:
         assert not discards
     else:
         assert len(discards) == 1 and discards[0].endswith(discarded)
+    if kernel == "_pt":
+        return
     if kernel is None:
         assert out is None
         assert res.declined.startswith("ranking ")
@@ -6835,7 +6864,13 @@ def test_asm_1stage_runs_the_formats_only_a_tuned_row_reaches(monkeypatch):
             assert one_stage.accepts(p) and not default_1stage(p), (arch, p)
             _patch_lookup(monkeypatch, lambda problem: None)
             res = resolver.resolve(p, segments)
-            assert "asm.fmoe_1stage" not in res.plan.structure()[0], (arch, p)
+            if arch == "gfx950" and quant == QuantType.per_Token and q == dtypes.fp8:
+                # A tuned row can run 1-stage GELU with stage-1 weights. Its
+                # untuned fallback on gfx950 is the FlyDSL pair.
+                monkeypatch.setattr(legacy, "cfg_2stages", ({}, {}))
+                _assert_pt_fp8_fallback(p, res)
+            else:
+                assert "asm.fmoe_1stage" not in res.plan.structure()[0], (arch, p)
             params = one_stage.param_space(p)[0]
             row = {
                 **_ROW_1STAGE,
