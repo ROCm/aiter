@@ -104,6 +104,8 @@ def _fuse_row(
     gfx950_tiled=False,
     coeffs=None,
     reload=False,
+    residual_bf16=None,
+    write_bf16=False,
 ):
     tid = fx.thread_idx.x
     if fx.const_expr(gfx950_tiled):
@@ -122,6 +124,13 @@ def _fuse_row(
         normalized_buf = ptr_buf_tensor(
             normalized, fx.BFloat16, n=hidden // _VECTOR_WIDTH, unit_elems=_VECTOR_WIDTH
         )
+        if fx.const_expr(write_bf16):
+            residual_bf16_buf = ptr_buf_tensor(
+                residual_bf16,
+                fx.BFloat16,
+                n=hidden // _VECTOR_WIDTH,
+                unit_elems=_VECTOR_WIDTH,
+            )
         stream_values = []
     else:
         reducer = fx.coop.BlockReduce[fx.Float32, block_size]
@@ -191,6 +200,21 @@ def _fuse_row(
             )
         else:
             _store_vector(residual + col, mixed, streaming)
+        if fx.const_expr(write_bf16):
+            # The optional BF16 copy of the residual, rounded to nearest even
+            # like torch's FP32 to BF16 cast. It is stored straight from the
+            # registers that already hold the row.
+            mixed_bf16 = mixed.to(fx.BFloat16)
+            if fx.const_expr(gfx950_tiled):
+                buf_copy_store(
+                    residual_bf16_buf,
+                    col // _VECTOR_WIDTH,
+                    mixed_bf16,
+                    fx.BFloat16,
+                    _VECTOR_WIDTH,
+                )
+            else:
+                _store_vector(residual_bf16 + col, mixed_bf16, streaming)
 
     if fx.const_expr(gfx950_tiled):
         pre_sum = _gfx950_row_sum(residual_square, scratch.pre.ptr, tid)
@@ -226,6 +250,7 @@ def _muse_norm_gate_vmem(
     post_weight: fx.Pointer,
     residual: fx.Pointer,
     normalized: fx.Pointer,
+    residual_bf16: fx.Pointer,
     hidden: fx.Constexpr[int],
     block_size: fx.Constexpr[int],
     post_eps: fx.Constexpr[float],
@@ -233,11 +258,15 @@ def _muse_norm_gate_vmem(
     weighted_post: fx.Constexpr[bool],
     streaming: fx.Constexpr[bool],
     gfx950_tiled: fx.Constexpr[bool],
+    write_bf16: fx.Constexpr[bool],
 ):
     row = fx.block_idx.x
     if fx.const_expr(gfx950_tiled):
         row = row * _VMEM_ROWS_PER_BLOCK_GFX950 + fx.thread_idx.x // block_size
     offset = fx.Int64(row) * hidden
+    row_bf16 = None
+    if fx.const_expr(write_bf16):
+        row_bf16 = residual_bf16 + offset
     _fuse_row(
         stream + offset,
         branch + offset,
@@ -255,6 +284,8 @@ def _muse_norm_gate_vmem(
         weighted_post,
         streaming,
         gfx950_tiled,
+        residual_bf16=row_bf16,
+        write_bf16=write_bf16,
     )
 
 
@@ -286,6 +317,7 @@ def _muse_norm_gate_tdm(
     post_weight: fx.Pointer,
     residual: fx.Tensor,
     normalized: fx.Tensor,
+    residual_bf16: fx.Pointer,
     hidden: fx.Constexpr[int],
     block_size: fx.Constexpr[int],
     post_eps: fx.Constexpr[float],
@@ -293,6 +325,7 @@ def _muse_norm_gate_tdm(
     weighted_post: fx.Constexpr[bool],
     prefetch_coeff: fx.Constexpr[bool],
     reload: fx.Constexpr[bool],
+    write_bf16: fx.Constexpr[bool],
 ):
     @fx.struct
     class TileStorage:
@@ -304,6 +337,12 @@ def _muse_norm_gate_tdm(
     x, y = storage.fp32.ptr, storage.bf16.ptr
     row = fx.block_idx.x
     waves = block_size // _WAVE_SIZE
+    # The optional BF16 copy goes to global memory directly, not through an LDS
+    # tile and a third TDM store: another 16 KiB tile per row would cost
+    # residency. Its row address is formed here, ahead of the row transfer.
+    row_bf16 = None
+    if fx.const_expr(write_bf16):
+        row_bf16 = residual_bf16 + fx.Int64(row) * hidden
 
     def load_rows():
         _tdm_move_row(stream, x, row, hidden, waves, False)
@@ -360,6 +399,8 @@ def _muse_norm_gate_tdm(
         False,
         coeffs=coeffs,
         reload=reload,
+        residual_bf16=row_bf16,
+        write_bf16=write_bf16,
     )
     fx.barrier()
     _tdm_move_row(residual, x, row, hidden, waves, True)
@@ -378,6 +419,7 @@ def _launch_vmem(
     post_weight: fx.Pointer,
     residual: fx.Pointer,
     normalized: fx.Pointer,
+    residual_bf16: fx.Pointer,
     n_rows: fx.Int32,
     hidden: fx.Constexpr[int],
     block_size: fx.Constexpr[int],
@@ -387,6 +429,7 @@ def _launch_vmem(
     streaming: fx.Constexpr[bool],
     gpu_stream: fx.Stream,
     gfx950_tiled: fx.Constexpr[bool] = False,
+    write_bf16: fx.Constexpr[bool] = False,
 ):
     rows_per_block = _VMEM_ROWS_PER_BLOCK_GFX950 if gfx950_tiled else 1
     kernel = _named_kernel(
@@ -397,6 +440,9 @@ def _launch_vmem(
         wp=weighted_post,
         nt=streaming,
         tl=gfx950_tiled,
+        # Only builds with the BF16 copy carry the suffix, so the names of
+        # the other builds stay as they were.
+        **({"rb": True} if write_bf16 else {}),
     )
     kernel(
         stream,
@@ -407,6 +453,7 @@ def _launch_vmem(
         post_weight,
         residual,
         normalized,
+        residual_bf16,
         hidden,
         block_size,
         post_eps,
@@ -414,6 +461,7 @@ def _launch_vmem(
         weighted_post,
         streaming,
         gfx950_tiled,
+        write_bf16,
     ).launch(
         grid=(n_rows // rows_per_block, 1, 1),
         block=(block_size * rows_per_block, 1, 1),
@@ -431,6 +479,7 @@ def _launch_tdm(
     post_weight: fx.Pointer,
     residual: fx.Tensor,
     normalized: fx.Tensor,
+    residual_bf16: fx.Pointer,
     n_rows: fx.Int32,
     hidden: fx.Constexpr[int],
     block_size: fx.Constexpr[int],
@@ -440,6 +489,7 @@ def _launch_tdm(
     prefetch_coeff: fx.Constexpr[bool],
     reload: fx.Constexpr[bool],
     gpu_stream: fx.Stream,
+    write_bf16: fx.Constexpr[bool] = False,
 ):
     kernel = _named_kernel(
         _muse_norm_gate_tdm,
@@ -449,6 +499,7 @@ def _launch_tdm(
         wp=weighted_post,
         pf=prefetch_coeff,
         rl=reload,
+        **({"rb": True} if write_bf16 else {}),
     )
     kernel(
         stream,
@@ -459,6 +510,7 @@ def _launch_tdm(
         post_weight,
         residual,
         normalized,
+        residual_bf16,
         hidden,
         block_size,
         post_eps,
@@ -466,4 +518,5 @@ def _launch_tdm(
         weighted_post,
         prefetch_coeff,
         reload,
+        write_bf16,
     ).launch(grid=(n_rows, 1, 1), block=(block_size, 1, 1), stream=gpu_stream)

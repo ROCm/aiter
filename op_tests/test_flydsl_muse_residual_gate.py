@@ -77,8 +77,10 @@ def test_muse_residual_gate(batch, weighted_post):
         logical_bytes += post_weight.nbytes
     flops = batch * _HIDDEN * (10 + int(weighted_post))
     result = {"gfx": get_gfx_runtime()}
+    outputs = {}
     for name, fn in candidates.items():
         (residual, normalized), us = run_perftest(fn, use_cuda_event=True)
+        outputs[name] = residual, normalized
         errors = [
             checkAllclose(expect.float(), actual.float(), rtol=2e-2, atol=3.2e-2)
             for expect, actual in ((expect_res, residual), (expect_norm, normalized))
@@ -100,6 +102,27 @@ def test_muse_residual_gate(batch, weighted_post):
         result[f"{name} TFLOPS"] = flops / us / 1e6
         result[f"{name} TB/s"] = logical_bytes / us / 1e6
         result[f"{name} err"] = max(errors)
+
+    # The optional BF16 residual copy, written into rows of a larger buffer: it
+    # matches torch's cast of the FP32 residual bit for bit, the other outputs
+    # are unchanged, and the neighbouring rows are untouched.
+    for name in modes:
+        residual, normalized = outputs[name]
+        buffer = torch.full(
+            (batch + 2, _HIDDEN), -3.0, dtype=torch.bfloat16, device=device
+        )
+        copy_residual, copy_normalized = flydsl_muse_residual_gate_rmsnorm(
+            *args, post_weight=post_weight, residual_bf16_out=buffer[1:-1], backend=name
+        )
+        assert torch.equal(copy_residual, residual) and torch.equal(
+            copy_normalized, normalized
+        ), f"{name} changed its outputs when writing residual_bf16_out"
+        assert torch.equal(
+            buffer[1:-1], residual.to(torch.bfloat16)
+        ), f"{name} residual_bf16_out differs from the residual cast to BF16"
+        assert torch.all(buffer[0] == -3.0) and torch.all(
+            buffer[-1] == -3.0
+        ), f"{name} wrote outside residual_bf16_out"
     return result
 
 

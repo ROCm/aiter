@@ -72,7 +72,9 @@ def _muse_residual_gate_fake(stream, branch, *args, **kwargs):
     return torch.empty_like(stream), torch.empty_like(branch)
 
 
-@torch_compile_guard(mutates_args=[], gen_fake=_muse_residual_gate_fake)
+@torch_compile_guard(
+    mutates_args=["residual_bf16_out"], gen_fake=_muse_residual_gate_fake
+)
 def flydsl_muse_residual_gate_rmsnorm(
     stream: torch.Tensor,
     branch: torch.Tensor,
@@ -83,6 +85,7 @@ def flydsl_muse_residual_gate_rmsnorm(
     post_weight: torch.Tensor | None = None,
     post_eps: float = 1e-8,
     pre_eps: float = 1e-5,
+    residual_bf16_out: torch.Tensor | None = None,
     backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse the Muse block boundary on gfx950 and gfx1250.
@@ -93,6 +96,13 @@ def flydsl_muse_residual_gate_rmsnorm(
     A supplied ``post_weight`` scales the branch in BF16 before its post-norm.
     The post-norm rounds to BF16 before the FP32 residual gate. The outputs are
     the FP32 residual and its BF16 pre-normalized activation.
+
+    ``residual_bf16_out``, when given, also receives the FP32 residual rounded
+    to BF16 (round to nearest even, as ``residual.to(torch.bfloat16)``), in
+    place. It is a contiguous BF16 tensor shaped like ``stream``, for example
+    rows of a speculative drafter's hidden-state buffer, and must not overlap
+    the inputs or outputs. This replaces a separate cast kernel that would
+    re-read the FP32 residual.
 
     By default, gfx950 uses ``vmem`` and gfx1250 uses ``tdm``. ``tdm`` needs
     128-byte-aligned activation rows. ``vmem`` also accepts unaligned views.
@@ -149,6 +159,21 @@ def flydsl_muse_residual_gate_rmsnorm(
         and post_weight.is_contiguous()
     ):
         raise ValueError("all inputs must be contiguous")
+    write_bf16 = residual_bf16_out is not None
+    if write_bf16:
+        if not (
+            residual_bf16_out.dtype == bf16
+            and residual_bf16_out.shape == stream.shape
+            and residual_bf16_out.device == device
+            and residual_bf16_out.is_contiguous()
+        ):
+            raise ValueError(
+                "residual_bf16_out must be a contiguous BF16 tensor shaped like "
+                "stream on its device"
+            )
+        # Each lane stores four BF16 values at once.
+        if residual_bf16_out.data_ptr() % 8:
+            raise ValueError("residual_bf16_out must be 8-byte aligned")
 
     residual, normalized = _muse_residual_gate_fake(stream, branch)
     n_rows = stream.numel() // hidden
@@ -170,7 +195,18 @@ def flydsl_muse_residual_gate_rmsnorm(
         ptr_arg(pre_weight, fx.BFloat16),
         ptr_arg(post_weight, fx.BFloat16),
     )
-    specialization = (device.index, hidden, post_eps, pre_eps, weighted_post)
+    # Without the BF16 copy the kernel gets an unused pointer and never reads it.
+    residual_bf16_ptr = ptr_arg(
+        residual_bf16_out if write_bf16 else normalized, fx.BFloat16
+    )
+    specialization = (
+        device.index,
+        hidden,
+        post_eps,
+        pre_eps,
+        weighted_post,
+        write_bf16,
+    )
     with on_device(device):
         gpu_stream = current_stream_arg(device)
         if backend == "tdm":
@@ -184,6 +220,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 *coeff_ptrs,
                 residual.view(n_rows, hidden),
                 normalized.view(n_rows, hidden),
+                residual_bf16_ptr,
                 n_rows,
                 hidden,
                 block_size,
@@ -193,6 +230,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 prefetch_coeff,
                 reload,
                 gpu_stream,
+                write_bf16,
                 # The row count is a launch argument: one launcher per config.
                 specialization_key=(
                     *specialization,
@@ -223,6 +261,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 *coeff_ptrs,
                 ptr_arg(residual, fx.Float32),
                 ptr_arg(normalized, fx.BFloat16),
+                residual_bf16_ptr,
                 n_rows,
                 hidden,
                 block_size,
@@ -232,6 +271,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 streaming,
                 gpu_stream,
                 gfx950_tiled,
+                write_bf16,
                 specialization_key=(
                     *specialization,
                     block_size,
