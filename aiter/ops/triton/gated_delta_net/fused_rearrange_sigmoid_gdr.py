@@ -12,9 +12,11 @@ import os
 import torch
 import triton
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.triton._triton_kernels.gated_delta_net.decode.fused_rearrange_sigmoid_gdr import (
     fused_rearrange_sigmoid_gated_delta_rule_update_kernel,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
 def _flydsl_gdr_enabled() -> bool:
@@ -276,8 +278,6 @@ def fused_rearrange_sigmoid_gated_delta_rule(
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
-    num_warps = 4
 
     if inplace_final_state and ssm_state_indices is None:
         raise ValueError(
@@ -297,6 +297,17 @@ def fused_rearrange_sigmoid_gated_delta_rule(
     else:
         st_dtype = initial_state.dtype if initial_state is not None else qkv.dtype
         final_state = qkv.new_empty(T, HV, V, K, dtype=st_dtype)
+
+    arch = get_gfx_runtime_for_device(qkv.device)
+    cfg_dir = resolve_config_dir(
+        "attention", "fused_rearrange_sigmoid_gdr", arch=arch
+    )
+    arch_cfg = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) or {}
+    dtype_key = str(final_state.dtype).removeprefix("torch.")
+    launch_cfg = arch_cfg.get(dtype_key) or arch_cfg.get("default") or {}
+    num_stages = int(launch_cfg.get("num_stages", 3))
+    num_warps = int(launch_cfg.get("num_warps", 4))
+    fast_bf16 = bool(launch_cfg.get("fast_bf16", False))
 
     stride_init_state_token = (
         int(initial_state.stride(0)) if initial_state is not None else 0
@@ -346,6 +357,7 @@ def fused_rearrange_sigmoid_gated_delta_rule(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        FAST_BF16=fast_bf16,
         num_warps=num_warps,
         num_stages=num_stages,
     )
