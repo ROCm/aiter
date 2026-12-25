@@ -75,10 +75,7 @@ def gemm_a16wfp4_(
         tuple(w_scales.shape),
     )
 
-    is_gfx1100 = arch_info.get_arch() == "gfx1100"
-    assert (
-        arch_info.is_any_fp4_avail() or is_gfx1100
-    ), "MXFP4 is not available on your device"
+    assert arch_info.is_any_fp4_avail(), "MXFP4 is not available on your device"
 
     M, K = x.shape
     N, K = w.shape
@@ -119,10 +116,6 @@ def gemm_a16wfp4_(
     else:
         config["SPLITK_BLOCK_SIZE"] = 2 * K
         y_pp = None
-
-    # The unshuffled kernel loads a full tile of weight scales.
-    if is_gfx1100 and (2 * K) % config["BLOCK_SIZE_K"]:
-        raise ValueError("gemm_a16wfp4 on gfx1100 requires full K tiles")
 
     grid = lambda META: (
         (
