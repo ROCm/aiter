@@ -532,6 +532,7 @@ def gemm_afp4wfp4_preshuffle(
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
         config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
             BLOCK_SIZE_K, GROUP_SIZE_M, NUM_KSPLIT, SPLITK_BLOCK_SIZE).
+            On gfx1250, a config without NUM_BUFFERS runs the Triton kernel.
         skip_reduce (Optional[bool]): skip reduction, y becomes (SPK, M, N) where SPK is determined by config
 
     Returns:
@@ -539,7 +540,11 @@ def gemm_afp4wfp4_preshuffle(
     """
 
     assert arch_info.is_fp4_avail(), "MXFP4 is not available on your device"
-    use_gluon = arch_info.get_arch() in _GLUON_PRESHUFFLE_ARCHS
+    # Gluon configs always set NUM_BUFFERS. A caller config without it is a
+    # Triton config (for example split-K), so run the Triton kernel.
+    use_gluon = arch_info.get_arch() in _GLUON_PRESHUFFLE_ARCHS and (
+        config is None or "NUM_BUFFERS" in config
+    )
 
     M, K_bytes = x_fp4.shape
     n16, _ = w_preshuf.shape
