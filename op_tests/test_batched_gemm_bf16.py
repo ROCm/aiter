@@ -11,6 +11,11 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.asm.batched_gemm_bf16_small_m import (
+    batched_gemm_bf16_small_m,
+    batched_gemm_bf16_small_m_pack,
+    batched_gemm_bf16_small_m_supports,
+)
 from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (
     batched_gemm_bf16 as batched_gemm_bf16_triton,
 )
@@ -124,7 +129,26 @@ def test_gemm(b, m, n, k, dtype, layout):
     return ret
 
 
+def test_small_m():
+    """Prebuilt kernels (gfx942, 304 CUs, up to 16 rows): exact, and what they refuse."""
+    b, n, k = 8, 1024, 4096
+    if not batched_gemm_bf16_small_m_supports(1, b, n, k):
+        return
+    assert not batched_gemm_bf16_small_m_supports(17, b, n, k)
+    weight = torch.randint(-15, 16, (b, n, k), dtype=dtypes.bf16)
+    packed = batched_gemm_bf16_small_m_pack(weight)
+    for m in (3, 13):
+        x = torch.randint(-20, 20, (m, b, k), dtype=dtypes.bf16)
+        # integers this small add up exactly in FP32, whatever the order
+        want = torch.einsum("mbk,bnk->mbn", x.float(), weight.float())
+        got = batched_gemm_bf16_small_m(x, packed, n)
+        assert torch.equal(got, want.to(dtypes.bf16)), f"small_m: wrong at {m} rows"
+    weight[0, 0, 0] = 17  # five significant bits, FP8 holds four
+    assert batched_gemm_bf16_small_m_pack(weight) is None
+
+
 def main():
+    test_small_m()
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="config input of test",
