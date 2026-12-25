@@ -3,6 +3,7 @@
 
 import functools
 import importlib.util
+import math
 import re
 
 import pandas as pd
@@ -22,13 +23,15 @@ from ..ops.gemm_op_common import get_padded_m
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
+# Tuned kernelName prefixes served by the gfx950 preshuffle adapter, never CK/ASM.
+_A4W4_PRESHUFFLE_PREFIXES = ("triton_", "flydsl_", "opus_")
 
 
 def _a4w4_fallback_config(row):
     # Optional CSV columns retain the old choice for unsupported calls / padded M.
     name = row.get("fallbackKernelName", "")
     name = name if isinstance(name, str) and name != "0" else ""
-    if name.startswith(("triton_", "flydsl_")):
+    if name.startswith(_A4W4_PRESHUFFLE_PREFIXES):
         raise ValueError("A4W4 fallbackKernelName must select CK or ASM")
     split = row.get("fallbackSplitK", 0)
     return {"kernelName": name, "splitK": 0 if pd.isna(split) else int(split)}
@@ -343,13 +346,96 @@ def gemm_a4w4_fake(
     return torch.empty((*A.shape[:-1], n), dtype=dtype, device=A.device)
 
 
-def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
+# gfx950 OPUS MXFP4 kernels: a tuned row named after an OPUS a4w4 kid runs opus_gemm.
+
+
+@functools.cache
+def _opus_a4w4_kid(name, gfx, cu_num, fp16):
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_BPRESHUFFLE_TAGS,
+        a4w4_bpreshuffle_co_kernels_declared,
+        get_registry,
+    )
+
+    # gemm_a4w4 passes bpreshuffle operands: a layout="plain" kid is no tuned row.
+    for kid, inst in get_registry("a4w4", gfx, cu_num).items():
+        if inst.name == name and inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
+            # A kid without its fp16 image cannot write an fp16 output.
+            return None if fp16 and "fp16_t" not in inst.output_dtypes else kid
+    # A declared .co kid without its image (the registry drops it) cannot launch.
+    if any(i.name == name for i in a4w4_bpreshuffle_co_kernels_declared.values()):
+        return None
+    raise ValueError(f"Invalid tuned OPUS a4w4 kernel {name!r}")
+
+
+def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
+    m, n, k = math.prod(A.shape[:-1]), B.shape[0], A.shape[-1] * 2
+    # Decline (-> CK/ASM fallback) what the OPUS launcher would reject.
+    if not (
+        out.dtype in (dtypes.bf16, dtypes.fp16)
+        and m > 0
+        and n > 0
+        and k > 0
+        and n % 16 == 0
+        and k % 256 == 0
+        and B.ndim == 2
+        and B.shape[-1] * 2 == k
+        and all(
+            t.is_contiguous() and t.element_size() == 1
+            for t in (A, B, A_scale, B_scale)
+        )
+        and A_scale.ndim == 2
+        and B_scale.ndim == 2
+        and A_scale.shape[-1] == k // 32
+        and B_scale.shape[-1] == k // 32
+        and A_scale.shape[0] % 32 == 0
+        and B_scale.shape[0] % 32 == 0
+        and A_scale.shape[0] >= m
+        and B_scale.shape[0] >= n
+        and max(A_scale.shape[0], B_scale.shape[0]) < 2**31
+    ):
+        return None
+    from .opus._arch import _device_arch_and_cu
+    from .opus.gemm_op_a4w4 import _a4w4_bpreshuffle_plan
+
+    # Decline when A is on a device the row was not tuned for.
+    gfx, cu_num = _device_arch_and_cu(A.device)
+    if (gfx, cu_num) != (get_gfx(), get_cu_num()):
+        return None
+    # A kid without its .co image and a shape its planner rejects decline too.
+    kid = _opus_a4w4_kid(name, gfx, cu_num, out.dtype == dtypes.fp16)
+    if kid is None:
+        return None
+    try:
+        _a4w4_bpreshuffle_plan(gfx, cu_num, kid, m, n, k, 1, split_k)
+    except ValueError:
+        return None
+    from .opus import opus_gemm
+
+    # out is padded to 32 rows, the kernel writes the first m; scales as uint8 views.
+    opus_gemm(
+        A.view(m, -1).view(dtypes.fp4x2),
+        B.view(dtypes.fp4x2),
+        out[:m],
+        kid=kid,
+        family="a4w4",
+        layout="bpreshuffle",
+        x_scale=A_scale.view(dtypes.u8),
+        w_scale=B_scale.view(dtypes.u8),
+        split_k=split_k,
+    )
+    return out[:m].view(*A.shape[:-1], n)
+
+
+def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name, split_k=0):
     """CSV/tuner adapter for gfx950 MXFP4 with default shuffled 1x32 scales.
 
     Only views change; no quantization or layout conversion. None means the
     call is unsupported. Compilation and kernel errors propagate.
     """
     name = str(kernel_name)
+    if name.startswith("opus_"):
+        return _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k)
     if name.startswith("triton_"):
         params = dict(_parse_triton_a4w4_kernel(name))
         output_dtype = dtypes.bf16
@@ -465,9 +551,11 @@ def gemm_a4w4(
             "gemm_a4w4 returns one plain-dtype tensor; use gemm_a4w4o8 (mxfp8) "
             "for low-precision output"
         )
-    m = A.numel() // A.shape[-1]
+    m = math.prod(A.shape[:-1])
     n = B.shape[0]
     k = A.shape[-1] * 2
+    if k == 0:
+        raise ValueError(f"gemm_a4w4 needs K > 0, got A {tuple(A.shape)}")
     gfx_arch = get_gfx()
     if gfx_arch in ["gfx1250", "gfx1250-strict"]:
         # FlyDSL serves plain MXFP4 with row-major A and a bf16 output; the rest is asm.
@@ -516,7 +604,7 @@ def gemm_a4w4(
         )
     ck_config = get_GEMM_config(m, n, k)
     if ck_config is not None and str(ck_config["kernelName"]).startswith(
-        ("triton_", "flydsl_")
+        _A4W4_PRESHUFFLE_PREFIXES
     ):
         if (
             gfx_arch == "gfx950"
@@ -528,8 +616,16 @@ def gemm_a4w4(
             and alpha in (None, 1.0)
             and beta in (None, 0.0)
         ):
+            # OPUS rows store the launcher split_k (0 = the kid's own default).
+            split_k = ck_config.get("splitK", 0)
             result = _gemm_a4w4_preshuffle(
-                A, B, A_scale, B_scale, out, ck_config["kernelName"]
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out,
+                ck_config["kernelName"],
+                0 if pd.isna(split_k) else int(split_k),
             )
             if result is not None:
                 return result

@@ -617,7 +617,10 @@ def _warm_up(name: str) -> str | None:
         if not os.path.isfile(table):
             return NO_JOB
         csv_paths = (table,)
-    stamp = _stamp(name, csv_paths, [arch, f"cu_num={cu}"], jit)
+    target = [arch, f"cu_num={cu}"]
+    if "shapes_env" in spec:
+        target.append(os.getenv(spec["shapes_env"], "").strip())
+    stamp = _stamp(name, csv_paths, target, jit)
     stamped = _stamped(stamp)
     if stamped:
         return stamped
