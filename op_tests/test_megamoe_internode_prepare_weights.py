@@ -367,5 +367,17 @@ def test_required_vmm_rejects_what_the_constructor_rejects(pinned_tile):
         )
 
 
+def test_swigluoai_needs_a_positive_swiglu_limit():
+    shape = {**_V41_FLASH, "quant": "a8w4", "max_tok_per_rank": 128}
+    args = dict(rank=0, gpus_per_node=8, fanout_masks=(), comm_quant="none", **shape)
+    MegaMoEInternode._validate_args(activation="swigluoai", swiglu_limit=7.0, **args)
+    with pytest.raises(ValueError, match="swigluoai requires a positive swiglu_limit"):
+        MegaMoEInternode._validate_args(
+            activation="swigluoai", swiglu_limit=0.0, **args
+        )
+    with pytest.raises(ValueError, match="act must be"):
+        MegaMoEInternode._validate_args(activation="gelu", swiglu_limit=0.0, **args)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
