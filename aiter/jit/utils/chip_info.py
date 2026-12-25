@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-import contextlib
 import functools
 import glob
 import logging
@@ -8,7 +7,6 @@ import os
 import re
 import subprocess
 import sys
-from typing import NamedTuple
 
 if __package__:
     from .build_targets import (
@@ -430,152 +428,62 @@ def get_gfx_runtime_device(device_index: int) -> str:
     return get_gfx_runtime_for_device(device_index)
 
 
-class PartitionInfo(NamedTuple):
-    """Compute partition and CU counts of one GPU.
-
-    The partition fields are None when the driver does not report them.
-    """
-
-    gfx: str
-    cu_num: int
-    full_chip_cu_num: int | None
-    compute_partition: str | None
-    num_partitions: int | None
-
-
 _SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
-_DEV_DRI = "/dev/dri"
 _PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
 
 
-def _rocr_gpus() -> list[dict[str, str]]:
-    """KFD properties of the GPUs that ROCr reports, in the order of ROCr.
+@functools.lru_cache(maxsize=1)
+@assume_constant_result
+def get_num_compute_partitions() -> int | None:
+    """Number of compute partitions of each GPU whose KFD nodes this process
+    can read, from the amdgpu driver. Unless CU_NUM is set, the full chip has
+    get_cu_num() (or get_cu_num_device(d)) times this many CUs.
 
-    As in libhsakmt, a GPU is a KFD node with SIMDs whose properties the
-    process can read and whose render node exists. KFD does not let a
-    container read the nodes of GPUs outside its device cgroup. As in ROCr,
-    ROCR_VISIBLE_DEVICES then selects GPUs by index or UUID prefix and stops
-    at the first invalid or repeated entry.
+    The mode is current_compute_partition of the PCI device of each of these
+    GPUs. All these GPUs must give one count. The driver makes one KFD node per
+    partition. Thus a GPU shows at most as many nodes as its mode has
+    partitions. It shows all of them when no node is hidden. In CPX, each node
+    has one XCC. The count is then the node count. Only a process that reads
+    every node knows it. None when the process reads no GPU node, or when a
+    mode is missing, unreadable or unknown. None also when these facts
+    disagree, and in an AOT replay. An AOT replay describes no GPU of this
+    node. Does not start HIP.
     """
-    gpus = []
-    nodes = glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*"))
-    for node in sorted(nodes, key=lambda node: int(os.path.basename(node))):
+    if os.getenv("AITER_AOT_REPLAY") == "1":
+        return None
+    gpus: dict[str, list[int]] = {}  # num_xcc of each KFD node, by PCI device
+    hidden = False
+    for path in glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*", "properties")):
+        # KFD fails the read of a node of a GPU outside the device cgroup.
         try:
-            with open(os.path.join(node, "properties")) as f:
-                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
-        except OSError:
-            continue
-        render = os.path.join(_DEV_DRI, f"renderD{props.get('drm_render_minor')}")
-        if int(props.get("simd_count", 0)) and os.path.exists(render):
-            gpus.append(props)
-    env = os.environ.get("ROCR_VISIBLE_DEVICES")
-    if env is None:
-        return gpus
-    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016X}" for gpu in gpus]
-    visible: list[int] = []
-    for token in env.split(","):
-        token = token.strip().upper()
-        if token.startswith("G"):
-            hits = [i for i, uuid in enumerate(uuids) if uuid.startswith(token)]
-            if len(hits) != 1:
-                break
-            index = hits[0]
-        else:
-            try:
-                index = int(token, 0)
-            except ValueError:
-                break
-        if not 0 <= index < len(gpus) or index in visible:
-            break
-        visible.append(index)
-    return [gpus[i] for i in visible]
-
-
-def _hip_gpus() -> list[dict[str, str]]:
-    """KFD properties of the GPUs that HIP reports, in the order of HIP.
-
-    As in CLR, HIP_VISIBLE_DEVICES, or CUDA_VISIBLE_DEVICES when it is not
-    set, selects ROCr GPUs by index or UUID. It skips repeated GPUs and stops
-    at the first invalid entry, so a set but empty value hides all GPUs.
-    """
-    gpus = _rocr_gpus()
-    env = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
-    if env is None:
-        return gpus
-    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016x}" for gpu in gpus]
-    selected: list[int] = []
-    for token in env.split(","):
-        if "GPU-" in token:
-            token = next(
-                (str(i) for i, uuid in enumerate(uuids) if token in uuid), token
-            )
-        if not token.isdigit() or str(int(token)) != token or int(token) >= len(gpus):
-            break
-        if int(token) not in selected:
-            selected.append(int(token))
-    return [gpus[i] for i in selected]
-
-
-def _current_device() -> int:
-    """HIP index of the current device. It is 0 until torch starts HIP."""
-    torch = sys.modules.get("torch")
-    if torch is not None and torch.cuda.is_initialized():
-        return torch.cuda.current_device()
-    return 0
-
-
-def get_partition_info(device: int | None = None) -> PartitionInfo:
-    """Compute partition and CU counts of a GPU, from KFD and amdgpu sysfs.
-
-    device is a HIP device index and defaults to the current device. This
-    function does not start HIP. cu_num is the CU count of the KFD node of the
-    GPU, which CU_NUM can lower. The mode is the current_compute_partition of
-    the PCI device of the GPU, which all its partitions share. Each partition
-    has an equal share of the CUs of the chip. In CPX, each active XCC is one
-    partition.
-    """
-    if device is None:
-        device = _current_device()
-    gpus = _hip_gpus()
-    if not 0 <= device < len(gpus):
-        raise RuntimeError(f"GPU {device} is not visible: KFD lists {len(gpus)} GPUs")
-    props = gpus[device]
-    physical = int(props["simd_count"]) // int(props["simd_per_cu"])
-    # location_id[15:0] is the PCI bus, device and function. A secondary
-    # partition has its index as the function, and function 0 is the GPU.
-    location = int(props["location_id"])
-    pci = os.path.join(
-        _SYSFS_PCI_DEVICES,
-        f"{int(props.get('domain', 0)):04x}:{location >> 8 & 0xFF:02x}:"
-        f"{location >> 3 & 0x1F:02x}.0",
-    )
-    try:
-        with open(os.path.join(pci, "current_compute_partition")) as f:
-            mode = f.read().strip() or None
-    except OSError:
-        mode = None
-    if mode == "CPX":
-        num_partitions = 0
-        for path in glob.glob(os.path.join(pci, "ip_discovery/die/*/GC/*/harvest")):
             with open(path) as f:
-                num_partitions += int(f.read(), 16) == 0
-    else:
-        num_partitions = _PARTITION_COUNTS.get(mode)
-    version = int(props["gfx_target_version"])
-    gfx = f"gfx{version // 10000}{version // 100 % 100}{version % 100:x}"
-    # Some ROCr versions name an A0 gfx1250 (ASIC revision 0) gfx1250-strict.
-    if gfx == "gfx1250" and not int(props["capability"]) >> 22 & 0xF:
-        with contextlib.suppress(Exception):
-            if ("gfx1250-strict", 0) in _rocminfo_gpu_agents():
-                gfx += "-strict"
-    cu_num = int(os.getenv("CU_NUM", "0"))
-    return PartitionInfo(
-        gfx=gfx,
-        cu_num=min(cu_num, physical) if cu_num > 0 else physical,
-        full_chip_cu_num=physical * num_partitions if num_partitions else None,
-        compute_partition=mode,
-        num_partitions=num_partitions or None,
-    )
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+            if not int(props["simd_count"]):
+                continue
+            location, domain = int(props["location_id"]), int(props["domain"])
+            num_xcc = int(props["num_xcc"])
+        except (OSError, KeyError, ValueError):
+            hidden = True
+            continue
+        # location_id[15:0] is the PCI BDF. A partition sets its index in the
+        # function bits; the GPU is .0.
+        pci = f"{domain:04x}:{location >> 8 & 0xFF:02x}:{location >> 3 & 0x1F:02x}.0"
+        gpus.setdefault(pci, []).append(num_xcc)
+    counts = set()
+    for pci, xccs in gpus.items():
+        path = os.path.join(_SYSFS_PCI_DEVICES, pci, "current_compute_partition")
+        try:
+            with open(path) as f:
+                mode = f.read().strip()
+        except (OSError, ValueError):
+            return None
+        count = _PARTITION_COUNTS.get(mode)
+        if mode == "CPX" and not hidden and set(xccs) == {1}:
+            count = len(xccs)
+        if count is None or len(xccs) > count or not hidden and len(xccs) < count:
+            return None
+        counts.add(count)
+    return counts.pop() if len(counts) == 1 else None
 
 
 def get_build_targets() -> list[tuple[str, int]]:
@@ -860,7 +768,7 @@ def _pci_chip_id_from_kfd_topology(device_id):
             f"hipDeviceGetPCIBusId failed with error {err} for device {device_id}"
         )
     # "dddd:bb:dd.f". KFD location_id[15:0] is the BDF (bus << 8 | device << 3 |
-    # function); partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    # function); a partition sets its index in the function bits.
     domain, bus, dev_fn = bus_id.value.decode().split(":")
     domain = int(domain, 16)
     location = (int(bus, 16) << 8) | (int(dev_fn.split(".")[0], 16) << 3)

@@ -87,6 +87,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
                 "tests/test_iod_locality_realign.py" \
                 "tests/test_multigpu_args.py" \
+                "tests/test_chip_info_partition.py" \
                 "tests/test_flydsl_warm_up_windows.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
             # needing the built package but no particular GPU (aiter_test.sh runs
@@ -94,8 +95,6 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
             # coordinate changes with its owners (@qli88), see aiter/moev2/README.md.
             find tests -maxdepth 1 -type f \
                 \( -name 'test_moev2_*.py' -o -name 'test_moe_dispatch_snapshot.py' \)
-            # Compute partition tests, with the partition mocked.
-            find tests -maxdepth 1 -type f -name 'test_chip_info_partition.py'
         } | LC_ALL=C sort -u
     )
 elif [[ "$TEST_TYPE" == "triton" ]]; then

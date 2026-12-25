@@ -1,245 +1,241 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Tests of get_partition_info: with a fake KFD topology and sysfs, and on the
-GPUs of this node against HIP."""
+"""CPU-only tests of get_num_compute_partitions: with a fake KFD topology and
+PCI sysfs, and on the sysfs of this node."""
 
 import errno
-import json
+import glob
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-import torch
 
+# Import the utilities directly, without importing GPU-dependent aiter ops.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aiter" / "jit" / "utils"))
 import chip_info
-
-GFX_TARGET_VERSIONS = {
-    "gfx942": 90402,
-    "gfx950": 90500,
-    "gfx90a": 90010,
-    "gfx1250": 120500,
-}
 
 
 @pytest.fixture
 def gpus(monkeypatch, tmp_path):
-    """Fake KFD nodes. Add the next node with gpus(gfx, cu, mode, ...).
-
-    torch has not started HIP, and a torch query that starts HIP fails.
-    """
-    for name in (
-        "CU_NUM",
-        "ROCR_VISIBLE_DEVICES",
-        "HIP_VISIBLE_DEVICES",
-        "CUDA_VISIBLE_DEVICES",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
-    for name in ("device_count", "current_device", "get_device_properties"):
-        monkeypatch.setattr(torch.cuda, name, lambda *_: pytest.fail("HIP"))
-    monkeypatch.setattr(
-        chip_info, "_rocminfo_gpu_agents", lambda: pytest.fail("rocminfo")
-    )
-    kfd, dri, pci = tmp_path / "kfd", tmp_path / "dri", tmp_path / "pci"
+    """Fake KFD topology and PCI sysfs. gpus(mode, xccs) adds a GPU with one
+    partition (KFD node) per entry of xccs, which is its XCC count. KFD fails
+    the read of a partition in hide, as for a GPU outside the device cgroup."""
+    kfd, pci = tmp_path / "kfd", tmp_path / "pci"
     monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(kfd))
-    monkeypatch.setattr(chip_info, "_DEV_DRI", str(dri))
     monkeypatch.setattr(chip_info, "_SYSFS_PCI_DEVICES", str(pci))
-    (kfd / "0").mkdir(parents=True)
-    (kfd / "0" / "properties").write_text("cpu_cores_count 64\nsimd_count 0\n")
-    dri.mkdir()
-    hidden = set()
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    monkeypatch.setattr(chip_info, "load_hip_runtime", lambda: pytest.fail("HIP"))
+    monkeypatch.setattr(chip_info, "_gpu_info_output", lambda: pytest.fail("rocminfo"))
+    unreadable = set()
 
     def kfd_open(path, *args, **kwargs):
-        """KFD fails a read of the node of a GPU outside the device cgroup."""
-        if str(path) in hidden:
-            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), path)
+        if str(path) in unreadable:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), str(path))
         return open(path, *args, **kwargs)
 
     monkeypatch.setattr(chip_info, "open", kfd_open, raising=False)
+    (kfd / "0").mkdir(parents=True)
+    (kfd / "0" / "properties").write_text("cpu_cores_count 96\nsimd_count 0\n")
+    pci.mkdir()
 
-    def add(
-        gfx,
-        cu,
-        mode=None,
-        bus=None,
-        partition=0,
-        kfd_readable=True,
-        render=True,
-        asic_revision=0,
-        domain=0,
-        device=0,
-        harvested=0,
-    ):
-        node = len(list(kfd.iterdir()))
-        bus = 0x0B + node if bus is None else bus
-        props = {
-            "simd_count": cu * 4,
-            "simd_per_cu": 4,
-            "gfx_target_version": GFX_TARGET_VERSIONS[gfx],
-            "location_id": bus << 8 | device << 3 | partition,
-            "domain": domain,
-            "drm_render_minor": 127 + node,
-            "unique_id": node * 0x1111111111111111,
-            "capability": asic_revision << 22,
-        }
-        properties = kfd / str(node) / "properties"
-        properties.parent.mkdir()
-        properties.write_text("".join(f"{k} {v}\n" for k, v in props.items()))
-        if not kfd_readable:
-            hidden.add(str(properties))
-        if render:
-            (dri / f"renderD{props['drm_render_minor']}").touch()
+    def add(mode, xccs, bus=None, domain=0, device=0, hide=(), high_bits=False):
+        bus = 0x0C + 0x16 * len(list(pci.iterdir())) if bus is None else bus
+        for k, xcc in enumerate(xccs):
+            node = kfd / str(len(list(kfd.iterdir())))
+            node.mkdir()
+            function = k << 28 if high_bits else k
+            (node / "properties").write_text(
+                f"cpu_cores_count 0\nsimd_count {xcc * 38 * 4}\nsimd_per_cu 4\n"
+                f"location_id {bus << 8 | device << 3 | function}\n"
+                f"domain {domain}\nnum_xcc {xcc}\nlines of other shapes\n"
+            )
+            if k in hide:
+                unreadable.add(str(node / "properties"))
         gpu = pci / f"{domain:04x}:{bus:02x}:{device:02x}.0"
-        for xcc in range(8):
-            gc = gpu / "ip_discovery" / "die" / "0" / "GC" / str(xcc)
-            gc.mkdir(parents=True, exist_ok=True)
-            (gc / "harvest").write_text(f"0x{int(xcc >= 8 - harvested)}\n")
+        gpu.mkdir()
         if mode is not None:
             (gpu / "current_compute_partition").write_text(f"{mode}\n")
+        return gpu
 
+    add.unreadable = unreadable
+    chip_info.get_num_compute_partitions.cache_clear()
     yield add
+    chip_info.get_num_compute_partitions.cache_clear()
 
 
 @pytest.mark.parametrize(
-    "gfx, cu, mode, pci, want",
+    "mode, xccs, count",
     [
-        ("gfx942", 304, "SPX", {}, (304, "SPX", 1)),
-        ("gfx942", 152, "DPX", {"domain": 0xA, "device": 2}, (304, "DPX", 2)),
-        ("gfx942", 76, "TPX", {}, (228, "TPX", 3)),
-        ("gfx950", 64, "QPX", {}, (256, "QPX", 4)),
-        ("gfx942", 38, "CPX", {}, (304, "CPX", 8)),
-        ("gfx950", 32, "CPX", {"harvested": 4}, (128, "CPX", 4)),
-        ("gfx90a", 104, None, {}, (None, None, None)),
+        ("SPX", [8], 1),  # MI300X
+        ("DPX", [4] * 2, 2),
+        ("TPX", [2] * 3, 3),  # MI300A
+        ("QPX", [2] * 4, 4),  # MI350X
+        ("CPX", [1] * 8, 8),
+        ("CPX", [1] * 4, 4),  # MI308X: 4 XCCs
     ],
 )
-def test_partition_from_sysfs(gpus, gfx, cu, mode, pci, want):
-    gpus(gfx, cu, mode, **pci)
-    info = chip_info.get_partition_info(0)
-    assert info.gfx == gfx and info.cu_num == cu
-    assert (info.full_chip_cu_num, info.compute_partition, info.num_partitions) == want
+def test_count_of_each_mode(gpus, mode, xccs, count):
+    gpus(mode, xccs)
+    gpus(mode, xccs)
+    assert chip_info.get_num_compute_partitions() == count
 
 
-def test_secondary_partition_reads_its_gpu(gpus):
-    """A container that gets only partition 1 of a DPX GPU reads the GPU's mode."""
-    gpus("gfx950", 128, "DPX", bus=0x83, kfd_readable=False)
-    gpus("gfx950", 128, bus=0x83, partition=1)
-    info = chip_info.get_partition_info(0)
-    assert info == ("gfx950", 128, 256, "DPX", 2)
+@pytest.mark.parametrize("high_bits", [False, True])
+def test_each_partition_reads_its_gpu(gpus, high_bits):
+    """The PCI device of a node has the domain, bus and device of location_id."""
+    gpus("CPX", [1] * 8, bus=0xDF, domain=0xA, device=0x12, high_bits=high_bits)
+    gpus("CPX", [1] * 8, bus=0xDF, domain=0xB, device=0x03, high_bits=high_bits)
+    assert chip_info.get_num_compute_partitions() == 8
 
 
 @pytest.mark.parametrize(
-    "env, cu_nums",
+    "mode, xccs, hide, count",
     [
-        ({}, [304, 152, 38]),
-        ({"ROCR_VISIBLE_DEVICES": "2,0"}, [38, 304]),
-        ({"ROCR_VISIBLE_DEVICES": "1,x,0"}, [152]),
-        ({"ROCR_VISIBLE_DEVICES": "0,0,2"}, [304]),
-        ({"ROCR_VISIBLE_DEVICES": "gpu-3"}, [152]),
-        ({"ROCR_VISIBLE_DEVICES": "GPU-"}, []),
-        ({"ROCR_VISIBLE_DEVICES": "2,0", "HIP_VISIBLE_DEVICES": "1"}, [304]),
-        ({"HIP_VISIBLE_DEVICES": "2,2,0"}, [38, 304]),
-        ({"HIP_VISIBLE_DEVICES": "GPU-bbbbbbbbbbbbbbbb,01"}, [38]),
-        ({"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "0"}, []),
-        ({"CUDA_VISIBLE_DEVICES": "1"}, [152]),
+        ("DPX", [4] * 2, {0}, 2),  # the pod of partition 1 of a DPX GPU in CI
+        ("QPX", [2] * 4, {1, 2}, 4),
+        ("SPX", [8], set(), 1),
     ],
 )
-def test_device_order_of_hip(gpus, monkeypatch, env, cu_nums):
-    """HIP numbers the GPUs that KFD, the render nodes, ROCr and HIP leave."""
-    gpus("gfx942", 304, "SPX")
-    gpus("gfx942", 76, "QPX", kfd_readable=False)
-    gpus("gfx942", 152, "DPX")
-    gpus("gfx942", 304, "SPX", render=False)
-    for _ in range(6):  # nodes 5 to 10, so that node 11 comes after node 3
-        gpus("gfx942", 76, "QPX", kfd_readable=False)
-    gpus("gfx942", 38, "CPX")
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    found = [chip_info.get_partition_info(d).cu_num for d in range(len(cu_nums))]
-    assert found == cu_nums
-    with pytest.raises(RuntimeError, match="not visible"):
-        chip_info.get_partition_info(len(cu_nums))
+def test_pod_reads_the_mode_of_its_gpu(gpus, mode, xccs, hide, count):
+    gpus(mode, xccs, hide=hide)
+    gpus("CPX", [1] * 8, hide=range(8))  # a GPU of another pod, in another mode
+    assert chip_info.get_num_compute_partitions() == count
+
+
+@pytest.mark.parametrize("hide", [{3}, set()])
+def test_cpx_count_needs_every_node(gpus, hide):
+    """Only a process that reads every KFD node knows the XCC count of a CPX
+    GPU. A hidden node can be a node of any GPU."""
+    gpus("CPX", [1] * 8, hide=hide)
+    gpus("SPX", [8], hide={0})
+    assert chip_info.get_num_compute_partitions() is None
 
 
 @pytest.mark.parametrize(
-    "asic_revision, agents, gfx",
+    "node",
     [
-        (0, [("gfx1250-strict", 0)], "gfx1250-strict"),
-        (0, [("gfx1250", 0)], "gfx1250"),
-        (0, OSError("no rocminfo"), "gfx1250"),
-        (1, [("gfx1250-strict", 0), ("gfx1250", 1)], "gfx1250"),
+        [("CPX", [1] * 8), ("SPX", [8])],
+        [("DPX", [4] * 2), ("QPX", [2] * 4)],
+        [("DPX", [4] * 2), (None, [8])],
+        [("DPX", [4] * 3)],
+        [("SPX", [4] * 2)],
+        [("DPX", [4])],
+        [("QPX", [1] * 3)],
+        [("CPX", [4] * 2)],
+        [("CPX", [1, 2])],
+        [("UNKNOWN", [8])],
+        [("", [8])],
+        [],
     ],
 )
-def test_a0_gfx1250_has_the_name_rocr_gives_it(
-    gpus, monkeypatch, asic_revision, agents, gfx
-):
-    """ROCr names an A0 gfx1250 gfx1250-strict or gfx1250, by its version."""
-
-    def rocminfo():
-        if isinstance(agents, Exception):
-            raise agents
-        return agents
-
-    monkeypatch.setattr(chip_info, "_rocminfo_gpu_agents", rocminfo)
-    gpus("gfx1250", 256, asic_revision=asic_revision)
-    assert chip_info.get_partition_info(0).gfx == gfx
+def test_facts_that_disagree_give_none(gpus, node):
+    for mode, xccs in node:
+        gpus(mode, xccs)
+    assert chip_info.get_num_compute_partitions() is None
 
 
-def test_default_device_is_the_current_device(gpus, monkeypatch):
-    """The default is device 0 until torch starts HIP, then torch's device."""
-    gpus("gfx942", 304, "SPX")
-    gpus("gfx942", 152, "DPX")
-    assert chip_info.get_partition_info().cu_num == 304
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    assert chip_info.get_partition_info().cu_num == 152
+def test_no_kfd_topology_gives_none(gpus, monkeypatch, tmp_path):
+    monkeypatch.setattr(chip_info, "_KFD_TOPOLOGY_NODES", str(tmp_path / "none"))
+    assert chip_info.get_num_compute_partitions() is None
 
 
-@pytest.mark.parametrize("cu_num_env, cu_num", [("80", 80), ("400", 152)])
-def test_cu_num_env_lowers_only_cu_num(gpus, monkeypatch, cu_num_env, cu_num):
-    monkeypatch.setenv("CU_NUM", cu_num_env)
-    gpus("gfx942", 152, "DPX")
-    info = chip_info.get_partition_info(0)
-    assert (info.cu_num, info.full_chip_cu_num, info.num_partitions) == (cu_num, 304, 2)
+@pytest.mark.parametrize("damage", ["unreadable", "binary", "directory"])
+def test_bad_mode_file_gives_none(gpus, damage):
+    gpus("DPX", [4] * 2)
+    mode = gpus("DPX", [4] * 2) / "current_compute_partition"
+    if damage == "unreadable":
+        gpus.unreadable.add(str(mode))
+    elif damage == "binary":
+        mode.write_bytes(b"\xff\xfe\n")
+    else:
+        mode.unlink()
+        mode.mkdir()
+    assert chip_info.get_num_compute_partitions() is None
 
 
-_PROBE = """
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-import chip_info
-kfd = []
-for d, gpu in enumerate(chip_info._hip_gpus()):
-    info = chip_info.get_partition_info(d)
-    bus = int(gpu["location_id"]) >> 8 & 0xFF
-    kfd.append([info.gfx, info.cu_num, int(gpu.get("domain", 0)), bus])
-if kfd:  # the default device, which must not start HIP either
-    chip_info.get_partition_info()
-fds = (os.path.realpath(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd"))
-kfd_open = "/dev/kfd" in fds
-import torch
-hip = []
-for d in range(torch.cuda.device_count()):
-    p = torch.cuda.get_device_properties(d)
-    cu = chip_info.torch_processor_count_to_cu(p.gcnArchName, p.multi_processor_count)
-    hip.append([p.gcnArchName.split(":")[0], cu, p.pci_domain_id, p.pci_bus_id])
-print(json.dumps([kfd_open, kfd, hip]))
-"""
+@pytest.mark.parametrize(
+    "properties",
+    [
+        "simd_count x\n",
+        "location_id 3072\ndomain 0\nnum_xcc 4\n",
+        "simd_count 608\nlocation_id 3072\nnum_xcc 4\n",
+        "simd_count 608\nlocation_id 3072\ndomain 0\n",
+        "simd_count 608\ndomain 0\nnum_xcc 4\n",
+        # A GPU of its own, in another mode, whose node has no num_xcc.
+        "simd_count 608\nlocation_id 8704\ndomain 0\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "mode, xccs, count", [("DPX", [4] * 2, 2), ("CPX", [1] * 8, None)]
+)
+def test_bad_kfd_node_counts_as_hidden(gpus, properties, mode, xccs, count):
+    gpus(mode, xccs)
+    gpus("SPX", [], bus=0x22)
+    node = Path(chip_info._KFD_TOPOLOGY_NODES) / "99"
+    node.mkdir()
+    (node / "properties").write_text(properties)
+    assert chip_info.get_num_compute_partitions() == count
+
+
+def test_aot_replay_has_no_partitions(gpus, monkeypatch):
+    gpus("DPX", [4] * 2)
+    monkeypatch.setenv("AITER_AOT_REPLAY", "1")
+    assert chip_info.get_num_compute_partitions() is None
+
+
+def test_count_is_read_once(gpus):
+    mode = gpus("DPX", [4] * 2) / "current_compute_partition"
+    assert chip_info.get_num_compute_partitions() == 2
+    mode.write_text("SPX\n")
+    assert chip_info.get_num_compute_partitions() == 2
+    chip_info.get_num_compute_partitions.cache_clear()
+    assert chip_info.get_num_compute_partitions() is None
+
+
+def test_count_is_a_constant_under_torch_compile(gpus):
+    torch = pytest.importorskip("torch")
+    gpus("DPX", [4] * 2)
+    torch._dynamo.reset()
+    scale = torch.compile(
+        lambda x: x * chip_info.get_num_compute_partitions(),
+        backend="eager",
+        fullgraph=True,
+    )
+    assert scale(torch.ones(1)).item() == 2
+    torch._dynamo.reset()
+
+
+_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
+
+
+def _reads_a_gpu_node():
+    for path in glob.glob(f"{chip_info._KFD_TOPOLOGY_NODES}/*/properties"):
+        try:
+            if "\nsimd_count 0\n" not in "\n" + Path(path).read_text():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 @pytest.mark.skipif(not os.path.exists("/dev/kfd"), reason="needs an AMD GPU")
-@pytest.mark.parametrize("reverse", [False, True])
-def test_gpus_of_this_node_match_hip(reverse):
-    """HIP device d is the GPU that get_partition_info(d) describes, and the
-    process does not open /dev/kfd for it."""
-    env = {k: v for k, v in os.environ.items() if k != "CU_NUM"}
-    if reverse:
-        env.pop("CUDA_VISIBLE_DEVICES", None)
-        indices = reversed(range(len(chip_info._rocr_gpus())))
-        env["HIP_VISIBLE_DEVICES"] = ",".join(map(str, indices))
-    probe = [sys.executable, "-c", _PROBE, os.path.dirname(chip_info.__file__)]
-    out = subprocess.run(probe, env=env, capture_output=True, text=True, check=True)
-    kfd_open, kfd, hip = json.loads(out.stdout.splitlines()[-1])
-    assert not kfd_open
-    assert kfd == hip
+def test_this_node(monkeypatch):
+    """On this node, the count is that of the mode which every GPU of the
+    amdgpu driver reports, or None without a mode. Needs neither HIP nor torch."""
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    modes = set()
+    for gpu in glob.glob("/sys/bus/pci/drivers/amdgpu/*:*"):
+        path = Path(gpu, "current_compute_partition")
+        modes.add(path.read_text().strip() if path.exists() else None)
+    if len(modes) != 1 or modes - {None, *_COUNTS}:
+        pytest.skip(f"the GPUs of this node report {modes}")
+    if not _reads_a_gpu_node():
+        pytest.skip("this process can read no KFD node of a GPU")
+    chip_info.get_num_compute_partitions.cache_clear()
+    try:
+        count = chip_info.get_num_compute_partitions()
+    finally:
+        chip_info.get_num_compute_partitions.cache_clear()
+    mode = modes.pop()
+    assert count == (_COUNTS[mode] if mode else None)
