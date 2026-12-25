@@ -1191,8 +1191,8 @@ OPUS_H_D constexpr auto slice(C&& container, S&&.../*ss*/) { return container; }
 OPUS_D bf16_t fp32_to_bf16_rtn_asm(const float& x) {
     union { float f; u32_t i; } u = {x}; constexpr u32_t f32_nan = 0x7fff0000; constexpr u32_t round_bias = 0x7fff; u32x2_t check_nan; u32_t tmp;
     asm volatile("\nv_cmp_u_f32 %0, %2, %2 \nv_bfe_u32 %1, %2, 16, 1 \nv_add3_u32 %1, %2, %1, %3 \nv_cndmask_b32 %2, %1, %4, %0 \nv_lshrrev_b32 %2, 16, %2 \n"
-                 : "=s"(check_nan), "+v"(tmp), "+v"(u.f) : "v"(round_bias), "v"(f32_nan));
-    return bf16_t(u.i);
+                 : "=&s"(check_nan), "=&v"(tmp), "+v"(u.f) : "v"(round_bias), "v"(f32_nan));
+    return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(u.i));
 }
 
 OPUS_D constexpr auto fp16_to_fp32(const fp16_t& x) { return static_cast<fp32_t>(x); }
@@ -1204,6 +1204,12 @@ OPUS_D constexpr unsigned short fp32_to_bf16_rtn_raw(float f)
     if(~bits & 0x7f800000) { bits += 0x7fff + ((bits >> 16) & 1); /* Round to nearest even */ }
     else if(bits & 0xffff) { bits |= 0x10000; /* Preserve signaling NaN */ }
     return static_cast<unsigned short>(bits >> 16);
+}
+
+OPUS_D constexpr unsigned short fp32_to_bf16_trunc_nan_raw(float f)
+{
+    u32_t z = __builtin_bit_cast(u32_t, f);
+    return static_cast<unsigned short>((z | (!(~z & 0x7f800000) && (z & 0xffff) ? 0x10000 : 0)) >> 16);
 }
 
 // Optimized software RNE, selected with rounding mode 5. Canonicalizes NaNs to 0x7fff.
@@ -1222,7 +1228,7 @@ OPUS_D constexpr auto fp32_to_bf16(const fp32_t& x, number<rm> = {}) { return st
 template<index_t rm = OPUS_FP32_to_BF16_DEFAULT> // 0:standard, 1:truncate_with_nan, 2:truncate, 3:standard asm, 4:rta_asm(round to nearest away), 5:optimized software RNE
 OPUS_D constexpr auto fp32_to_bf16(const fp32_t& x, number<rm> = {}) {
     if      constexpr (rm == 0) {return __builtin_bit_cast(bf16_t, fp32_to_bf16_rtn_raw(x)); }
-    else if constexpr (rm == 1) {u32_t z = __builtin_bit_cast(u32_t, x); return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(z | (!(~z & 0x7f800000) && (z & 0xffff) ? 0x10000 : 0) >> 16)); }
+    else if constexpr (rm == 1) { return __builtin_bit_cast(bf16_t, fp32_to_bf16_trunc_nan_raw(x)); }
     else if constexpr (rm == 2) {u32_t z = __builtin_bit_cast(u32_t, x); return __builtin_bit_cast(bf16_t, static_cast<unsigned short>(z >> 16)); }
     else if constexpr (rm == 3) { return fp32_to_bf16_rtn_asm(x); }
     else if constexpr (rm == 5) { return __builtin_bit_cast(bf16_t, fp32_to_bf16_rtn_fast_raw(x)); }
@@ -1307,24 +1313,42 @@ template<> struct finfo<e8m0_t> {
 #pragma clang diagnostic ignored "-Wc++20-extensions"
 template<typename S, index_t sel = 0, std::enable_if_t<std::is_same_v<S, fp32x2_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp32_to_fp8_packed_x2(const S& s, number<sel> = {}) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    // Pre-CDNA3 (gfx908/gfx90a) and RDNA3/3.5 (gfx1100/gfx115x) lack fp8-conversion-insts;
+    // compile-only stub so headers build. Trap loudly if ever reached at runtime on these arches.
+    (void)s; __builtin_trap(); return fp8x2_t{};
+#else
     int w ; w = __builtin_amdgcn_cvt_pk_fp8_f32(s[0], s[1], w, sel);
     return __builtin_bit_cast(fp8x2_t, static_cast<short>(w));
+#endif
 }
 template<typename S, std::enable_if_t<std::is_same_v<S, fp32x4_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp32_to_fp8_packed_x4(const S& s) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; __builtin_trap(); return fp8x4_t{};
+#else
     int w ; w = __builtin_amdgcn_cvt_pk_fp8_f32(s[0], s[1], w, 0); w = __builtin_amdgcn_cvt_pk_fp8_f32(s[2], s[3], w, 1);
     return __builtin_bit_cast(fp8x4_t, w);
+#endif
 }
 template<typename S, index_t sel = 0, std::enable_if_t<std::is_same_v<S, fp8x2_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp8_to_fp32_packed_x2(const S& s, number<sel> = {}) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; __builtin_trap(); return fp32x2_t{};
+#else
     union { int bitwise; S f8_packs[2]; } value; value.f8_packs[0] = s;
     return __builtin_amdgcn_cvt_pk_f32_fp8(value.bitwise, sel);
+#endif
 }
 template<typename S, std::enable_if_t<std::is_same_v<S, fp8x4_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp8_to_fp32_packed_x4(const S& s) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; __builtin_trap(); return fp32x4_t{};
+#else
     int bitwise = __builtin_bit_cast(int, s);
     auto x = __builtin_amdgcn_cvt_pk_f32_fp8(bitwise, 0); auto y = __builtin_amdgcn_cvt_pk_f32_fp8(bitwise, 1);
     return fp32x4_t{x[0], x[1], y[0], y[1]};
+#endif
 }
 
 namespace impl {

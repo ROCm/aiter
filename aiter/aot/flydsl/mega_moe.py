@@ -6,10 +6,12 @@
 """AOT pre-compilation for the MegaMoE A8W4 and A4W4 deployment profiles.
 
 Each job builds the runtime's own ``MegaMoEV2`` for a deployment profile and
-calls its ``preload_aot_bundles()``. The kernels take the rank at launch, so
-rank 0's instance builds the kernels of every rank. The runtime derives the
-bundle plan, sizes its buffers and loads every production Stage1/prepare,
-Stage2 and combine variant itself; inside
+calls its ``preload_aot_bundles()`` (after ``prepare_shared_in()`` for a
+profile whose calls pass ``shared_in``, so its shared-expert kernels too).
+The kernels take the rank at launch, so rank 0's instance builds the kernels
+of every rank. The runtime derives its
+fused routes, sizes its buffers and loads every production kernel of its
+small- and large-input routes itself; inside
 :func:`aiter.aot.flydsl.dry_run.dry_run` those kernels are compiled into the
 cache instead of launched. mori shmem, through which the runtime allocates
 symmetric buffers and exchanges peer pointers, hands out FakeTensors and fake
@@ -21,14 +23,14 @@ the MoE replay this one runs in a process of its own, started with
 ``GPU_ARCHS`` naming gfx950 and ``AITER_AOT_REPLAY=1``. It is skipped when
 ``GPU_ARCHS`` names targets without gfx950.
 
-The instance builds every route its plan has (the staged path, and the small-
-and large-input kernels where the layout and MTPR support them), and
+The instance builds every route its plan has (the small-input kernel at its
+small-input capacities, the large-input kernel at the capacities past them), and
 ``preload_aot_bundles()`` loads the kernels of all of them.
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
     # DSpark draft layers and their prefill with EPLB redundant experts (EP4 R=64, EP2 R=32), Kimi-K2.6,
-    # MiniMax-M3.1 EP4, Muse Spark)
+    # MiniMax-M3.1 EP4 / EP8, Muse Spark and DeepSeek-R1 / V3)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -83,9 +85,8 @@ K3_ACT = "situv2"
 K3_SITU_BETA = 4.0
 K3_SITU_LINEAR_BETA = 25.0
 # DeepSeek-V4.1-Flash EP4 deployment profile (epr96, d5120 / i2304). Its MTPRs
-# are those of ATOM's instances: decode (128: staged + small-input 256) and
-# prefill (8192, 16384 and 32768: staged + small-input + large-input, for a8w4
-# and a4w4).
+# are those of ATOM's instances: decode (128: small-input 256) and prefill
+# (8192, 16384 and 32768: small-input + large-input, for a8w4 and a4w4).
 V41_FLASH_WORLD_SIZE = 4
 V41_FLASH_EXPERTS_PER_RANKS = (96,)
 V41_FLASH_MODEL_DIM = 5120
@@ -108,6 +109,12 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
+# DeepSeek-R1 (a4w4) / DeepSeek-V3 (a8w4) deployment profile (EP8 / epr32, topk8, d7168 / i2048, SiLU without a
+# SwiGLU clamp).
+R1_EXPERTS_PER_RANKS = (32,)
+R1_TOPK = 8
+R1_MODEL_DIM = 7168
+R1_INTER_DIM = 2048
 # Muse Spark profiles (EP8 and EP4, a4w4): post-GEMM2 RMSNorm, separated W1, every large-input capacity.
 MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
 MUSE_SPARK_TOPK = 8
@@ -119,17 +126,17 @@ MUSE_SPARK_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
 # instance is the target layers' only), so only the prefill MTPRs; the plan adds
-# the small-input runtimes the layout has (EP8).
+# the layout's small-input runtimes.
 V41_FLASH_DRAFT_TOPK = 3
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
-# MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
-# clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
-# 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
-# no large-input route). ATOM asks for a BF16 combine wire: at 16384 that is
-# another staged Stage2 than the default FP8 one.
-M31_WORLD_SIZE = 4
-M31_EXPERTS_PER_RANKS = (32,)
+# MiniMax-M3.1 EP4 and EP8 deployment profiles ((world_size, experts_per_rank):
+# 128 experts, top-4, d6144 / i3072, SwiGLU-OAI clamped at 7). ATOM builds its
+# capacity as max_num_batched_tokens a rank: 512 (decode: small-input) and 16384
+# (small-input + large-input). The A8W4 profiles pass ``shared_in``: their
+# small-input runtimes also build the in-kernel SwiGLU-OAI shared expert (1x32
+# scales; the large-input route keeps it apart). ATOM asks for a BF16 combine wire.
+M31_PROFILES = ((4, 32), (8, 16))
 M31_TOPK = 4
 M31_MODEL_DIM = 6144
 M31_INTER_DIM = 3072
@@ -158,12 +165,15 @@ def default_jobs(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     combine_wire="auto",
+    shared_in=False,
     post_gemm2_rmsnorm=False,
     post_gemm2_rms_zero_centered=False,
     w1_gate_up="interleaved",
 ):
     """One job per (max tokens per rank, experts per rank, quant); the kernels
-    take the rank at launch, so one job serves every rank."""
+    take the rank at launch, so one job serves every rank. ``shared_in``: the
+    profile's calls pass ``shared_in`` (its shared-expert kernels are built
+    too)."""
     shape_suffix = ""
     if (world_size, topk, model_dim, inter_dim) != (
         WORLD_SIZE,
@@ -196,6 +206,7 @@ def default_jobs(
             "situ_beta": situ_beta,
             "situ_linear_beta": situ_linear_beta,
             "combine_wire": combine_wire,
+            "shared_in": shared_in,
             "post_gemm2_rmsnorm": post_gemm2_rmsnorm,
             "post_gemm2_rms_zero_centered": post_gemm2_rms_zero_centered,
             "w1_gate_up": w1_gate_up,
@@ -222,8 +233,11 @@ def production_jobs(
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
-    MiniMax-M3.1 EP4 (``m31_mtprs``) and Muse Spark (a4w4 in ``quants`` only,
-    ``muse_spark_mtprs``).
+    MiniMax-M3.1 EP4 / EP8 (``m31_mtprs``), DeepSeek-R1 / V3 and Muse Spark
+    (a4w4 in ``quants`` only, ``muse_spark_mtprs``). The V4.1-Flash target
+    layers' and the M3.1 A8W4 profiles pass ``shared_in`` (ATOM's
+    ``attach_mega_shared_expert``); the draft layers and the other models keep
+    their shared expert apart.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -257,6 +271,7 @@ def production_jobs(
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
+            shared_in=True,
         )
         jobs += default_jobs(
             V41_FLASH_DRAFT_MTPRS,
@@ -277,6 +292,7 @@ def production_jobs(
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
+            shared_in=True,
         )
     jobs += default_jobs(
         mtprs,
@@ -288,17 +304,30 @@ def production_jobs(
         inter_dim=K26_INTER_DIM,
         swiglu_limit=0.0,
     )
+    for m31_world_size, experts_per_rank in M31_PROFILES:
+        for quant in quants:
+            jobs += default_jobs(
+                m31_mtprs,
+                (experts_per_rank,),
+                quants=(quant,),
+                world_size=m31_world_size,
+                topk=M31_TOPK,
+                model_dim=M31_MODEL_DIM,
+                inter_dim=M31_INTER_DIM,
+                swiglu_limit=M31_SWIGLU_LIMIT,
+                act=M31_ACT,
+                combine_wire=M31_COMBINE_WIRE,
+                shared_in=quant == "a8w4",
+            )
     jobs += default_jobs(
-        m31_mtprs,
-        M31_EXPERTS_PER_RANKS,
+        mtprs,
+        R1_EXPERTS_PER_RANKS,
         quants=quants,
-        world_size=M31_WORLD_SIZE,
-        topk=M31_TOPK,
-        model_dim=M31_MODEL_DIM,
-        inter_dim=M31_INTER_DIM,
-        swiglu_limit=M31_SWIGLU_LIMIT,
-        act=M31_ACT,
-        combine_wire=M31_COMBINE_WIRE,
+        world_size=world_size,
+        topk=R1_TOPK,
+        model_dim=R1_MODEL_DIM,
+        inter_dim=R1_INTER_DIM,
+        swiglu_limit=0.0,
     )
     for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
         jobs += default_jobs(
@@ -372,7 +401,7 @@ def _weights(job: dict, device) -> dict:
     w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
-        # The staged MoE's W1: AITER's 16x16 shuffle of the [gate; up] rows.
+        # AITER's 16x16 shuffle of the [gate; up] rows.
         w1 = shuffle_weight(w1, (16, 16))
     else:
         w1 = shuffle_weight_a16w4(w1, 16, True)
@@ -403,7 +432,6 @@ def _moe_kwargs(job: dict) -> dict:
         "post_gemm2_rmsnorm": job["post_gemm2_rmsnorm"],
         "post_gemm2_rms_zero_centered": job["post_gemm2_rms_zero_centered"],
         "w1_gate_up": job["w1_gate_up"],
-        "routed": True,
     }
 
 
@@ -423,12 +451,9 @@ def compile_one_config(**job):
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
             moe = MegaMoEV2(**_moe_kwargs(job), **_weights(job, device))
+            if job["shared_in"]:
+                moe.prepare_shared_in()
             moe.preload_aot_bundles()
-            # preload_aot_bundles() leaves out the input quant kernel, which
-            # fixed-slot forward, quantize() and the per-stage benchmarks launch.
-            moe.quantize(
-                torch.empty((2, job["model_dim"]), dtype=torch.bfloat16, device=device)
-            )
         result["compile_time"] = time.time() - started
     except Exception as error:  # noqa: BLE001
         print(f"  [FAIL] {job['kernel_name']}: {type(error).__name__}: {error}")
@@ -469,10 +494,15 @@ def main():
     )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
-    # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in that builds the EP8 DSpark draft's large-input kernel (A4W4,
-    # max tokens a rank above 1024).
+    # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in FP8 combine rows of the EP8 DSpark draft's A4W4 large-input
+    # route.
     parser.add_argument(
         "--combine-wire", default="auto", choices=("auto", "bf16", "fp8")
+    )
+    parser.add_argument(
+        "--shared-in",
+        action="store_true",
+        help="the profile's calls pass shared_in: build its shared-expert kernels too",
     )
     parser.add_argument(
         "--quant",
@@ -499,9 +529,7 @@ def main():
         and args.inter_dim == INTER_DIM
     )
     if default_shape:
-        # Default build ships V4-Pro, Kimi-K3, V4.1-Flash EP4 / EP2 / EP8, Kimi-K2.6, M3.1 EP4
-        # and Muse Spark so none JITs online. An explicit --mtpr applies to the V4.1-Flash,
-        # M3.1 and Muse Spark profiles too.
+        # An explicit --mtpr also applies to V4.1-Flash, M3.1 EP4 / EP8 and Muse Spark.
         default_mtprs = list(args.mtpr) == list(DEFAULT_MTPRS)
         jobs = production_jobs(
             tuple(args.mtpr),
@@ -529,6 +557,7 @@ def main():
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
             combine_wire=args.combine_wire,
+            shared_in=args.shared_in,
         )
     results = run_jobs_parallel(compile_one_config, jobs)
     failed = sum(result["compile_time"] is None for result in results)

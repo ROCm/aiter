@@ -26,12 +26,65 @@ Test the performance, modify the test instance in `op_tests/test_gemm_a8w8_block
 `python3 op_tests/test_gemm_a8w8_blockscale.py`
 If you have built gemm_a8w8 kernels before tuning new GEMM shapes, please add `AITER_REBUILD=1` before your test cmd, such as `AITER_REBUILD=1 python3 op_tests/test_gemm_a8w8_blockscale.py`. It will rebuild kernels from `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE`, the default one will be results merged from `aiter/configs/a8w8_blockscale_tuned_gemm.csv` and tuned fmoe csv under `aiter/configs/model_configs/xx_a8w8_blockscale_tuned_gemm_xx.csv`, the merged result is store in `/tmp/aiter_configs/a8w8_blockscale_tuned_gemm.csv`.
 
+## Opt-in batch invariance on gfx942
+
+Repeatability at a fixed M does not guarantee the same bits across M: the
+tuner may change both the number of partitions and the MFMA instruction shape.
+For batch-invariant execution on gfx942, pass the flag on the call itself:
+
+```python
+y = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, deterministic=True)
+```
+
+This mode requires gfx942, plain weights, FP32 scales with 128x128 weight
+blocks, BF16 output and no `split_k` override. Unsupported configurations
+raise `NotImplementedError`. Both matrices must use `torch.float8_e4m3fnuz`
+or `uint8` views of native FNUZ bytes. Other dtypes raise `TypeError`.
+The op packs strided scales and matrices with non-unit inner strides.
+
+This mode bypasses providers and tuning tables and uses CK with `splitK=0`.
+For every `(N, K)`, it selects the 16x64x256 tile (ID 8) for `M <= 64` and
+the 32x64x256 tile (ID 13) for `M > 64`. Both use 16x16 MFMA and the same
+K accumulation order.
+
+The default `deterministic=False` keeps normal M-dependent dispatch
+regardless of PyTorch's global deterministic setting.
+
+**Performance cost:** Enable `deterministic=True` only when you need bitwise
+equality across batch sizes. On MI300X at `M=16384`, we measured the following
+latencies relative to the default tuned FlyDSL dispatch (median of five runs):
+
+- `(N, K) = (5120, 2048)`: 2.0×
+- `(N, K) = (7168, 2048)`: 2.2×
+- `(N, K) = (2112, 7168)`: 2.1×
+
+The cost depends on the shape and the tuned backend. Benchmark your workload
+before enabling this mode.
+
+Run the batch-invariance checks without the benchmark sweep:
+`python3 op_tests/test_gemm_a8w8_blockscale.py -m`.
+
 ## More Options
 
-### FlyDSL blockscale (gfx950)
+### FlyDSL blockscale (gfx950, gfx942)
 
 Use `--libtype flydsl` for FlyDSL only, or `--libtype all` to compare it with
-the other backends. Inputs are FP8 E4M3FN with FP32 scales; output is BF16.
+the other backends. Inputs are FP8 (E4M3FN on gfx950, E4M3FNUZ on gfx942) with
+FP32 scales; output is BF16. Each candidate runs only on its own arch
+(`kernel_fits_shape` in
+[flydsl_gemm_a8w8_blockscale_common.py](../../aiter/ops/flydsl/gemm_tune/flydsl_gemm_a8w8_blockscale_common.py)
+has the exact limits):
+
+| kernelId | kernelName | gfx | B | Shapes | Output |
+|---|---|---|---|---|---|
+| 0 | `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps0` | gfx950 | plain | K % 256 == 0, N % 8 == 0 | BF16, FP16 |
+| 1 | `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps1` | gfx950 | preshuffled | K % 256 == 0, N % 16 == 0 | BF16, FP16 |
+| 2 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps0` | gfx942 | plain | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 3 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps1` | gfx942 | preshuffled | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+
+IDs 2/3 are the gfx942 2x4-LDS pf1 kernel: a 256x256 tile on eight waves
+with A and B staged through 64 KiB of LDS. Like IDs 0/1, it rounds BF16 and
+FP16 output to nearest even, and its `B16` names serve FP16 calls too.
 
 - Plain B: row-major `x_scale[M, K/128]`; the adapter transposes it to
   `[K/128, M]` inside the timed call.
