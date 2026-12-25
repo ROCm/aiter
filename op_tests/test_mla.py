@@ -308,8 +308,7 @@ def check_gfx942_bf16_hip_decode():
                     f"batch {batch_size}, splits {num_kv_splits}: "
                     f"{num_diff} partial values differ from the asm kernel"
                 )
-        # Calls the shipped kernels do not cover keep the default path: the same
-        # output, or the same type of exception where that path raises.
+        # Calls not covered take the default path: same output or exception type.
         kv_indptr = torch.arange(5).int() * 2048
         kv_indices = torch.randint(0, num_kv, (4 * 2048,)).int()
         q = (torch.randn((4, nhead, qk_head_dim)) * 0.5).to(torch.bfloat16)
@@ -347,8 +346,7 @@ def check_gfx942_bf16_hip_decode():
             print(
                 f"{name}: default path", "runs" if torch.is_tensor(outs[0]) else outs[0]
             )
-        # One recorded call replayed with new queries: the kernels may not depend on
-        # what an earlier replay left in the scratch buffer.
+        # A recorded call replayed with new queries: no state left in the scratch.
         kv_lens = [1] * 15 + [131057]
         kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
         kv_indices = torch.randint(0, num_kv, (int(kv_indptr[-1]),)).int()
