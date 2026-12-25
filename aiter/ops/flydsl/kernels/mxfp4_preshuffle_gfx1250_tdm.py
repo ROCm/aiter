@@ -3562,7 +3562,6 @@ def make_gemm2_launcher(
             assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
         # The cache key follows only this body's globals, not the kernel's below.
         _ = launch_rotation, domain_tile, loc_sel, unit_offsets
-        defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
         if const_expr(bool(shared_down)):
             shared_occupancy = shared_occupancy_for_routed(
@@ -3583,9 +3582,14 @@ def make_gemm2_launcher(
             _kname += f"_{shared_name}"
 
         if const_expr(gemm2_combine_sync):
-            if not enable_ep_scatter or not persistent_workers or cluster_m != 1:
+            if (
+                not shared_down
+                or not enable_ep_scatter
+                or not persistent_workers
+                or cluster_m != 1
+            ):
                 raise ValueError(
-                    "gemm2_combine_sync requires persistent EP scatter, cluster_m=1"
+                    "gemm2_combine_sync requires persistent EP shared down with cluster_m=1"
                 )
             _kname += "_combine_sync"
 
@@ -3651,17 +3655,28 @@ def make_gemm2_launcher(
                     arg_m_expert_tile_map if direct_expert_map else 0,
                 )
 
-            if const_expr(persistent_workers > 0):
-                # Read the live route extent on every graph replay. The grid is
-                # fixed, but workers only visit populated tiles. The stride is a
-                # multiple of cluster_n so multicast peers remain in lockstep.
-                map_ptr_type = fx.PointerType.get(
-                    elem_ty=fx.Int32.ir_type,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=4,
+            def run_shared(task_id):
+                shared_task(
+                    arg_shared_out,
+                    arg_shared_a,
+                    arg_shared_b,
+                    arg_shared_sa,
+                    arg_shared_sb,
+                    arg_shared_out,  # BF16 down has no output scale.
+                    shared_m,
+                    shared_n,
+                    shared_k,
+                    task_id,
                 )
-                tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-                rows = tile_map[n_experts - 1]
+
+            # Plain routed grids launch gemm_task directly. Both schedules here
+            # need the live row count on replay, not the capacity in i32_m.
+            map_ptr_type = fx.PointerType.get(
+                fx.Int32.ir_type, fx.AddressSpace.Global, 4
+            )
+            tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
+            rows = tile_map[n_experts - 1]
+            if const_expr(persistent_workers > 0):
                 if const_expr(loc_sched):
                     cid = fx.Int32(fx.block_idx.x) // cluster_n
                     xr = (cid + launch_rotation()) & 7
@@ -3680,9 +3695,7 @@ def make_gemm2_launcher(
                             t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
                         )
                         run_task(mu, nt, t != crank)
-                    if const_expr(defer_output_store_wait_on):
-                        tdm_ops.tensor_wait(0)
-                    if const_expr(bool(shared_down) or bool(gemm2_combine_sync)):
+                    if const_expr(shared_down):
                         # An odd tail can give the domains different task counts.
                         # All workers must agree on one coordinator and rotation.
                         tasks = n_mu * n_nt // (2 * cluster_n)
@@ -3702,35 +3715,33 @@ def make_gemm2_launcher(
                     worker_end = worker_start + worker_count
                     for task_id in range(worker_start, worker_end, 1):
                         run_task(task_id, rows, task_id != worker_start)
-                    if const_expr(defer_output_store_wait_on):
-                        tdm_ops.tensor_wait(0)
                 else:
                     tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
                     for task_id in range(fx.block_idx.x, tasks, persistent_workers):
                         run_task(task_id, rows, task_id != fx.block_idx.x)
-                    if const_expr(defer_output_store_wait_on):
-                        tdm_ops.tensor_wait(0)
+                if const_expr(defer_output_store_wait):
+                    tdm_ops.tensor_wait(0)
                 if const_expr(layout["defer_c_wait"]):
                     tdm_ops.tensor_wait(0)
-                if const_expr(gemm2_combine_sync):
-                    combine_sync(
-                        fx.Int64(fx.ptrtoint(arg_sync_state)),
-                        persistent_workers,
-                        fx.Int64(ep_arena_handle),
-                        fx.Int64(fx.ptrtoint(arg_sync_phase)),
-                        gemm2_combine_sync[0],
-                        ep_world_size,
-                        gemm2_combine_sync[1],
-                        tasks % persistent_workers,
-                        block,
-                    )
                 if const_expr(shared_down):
-                    # Routed output may outlive its task when waits are deferred.
-                    # The waits above drain it; every wave must rendezvous before
-                    # the FP8 task reuses the same arena with a different layout.
-                    shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                     # Start shared work at the first worker with fewer routed tiles.
                     shared_offset = tasks % persistent_workers
+                    if const_expr(gemm2_combine_sync):
+                        combine_sync(
+                            fx.Int64(fx.ptrtoint(arg_sync_state)),
+                            persistent_workers,
+                            fx.Int64(ep_arena_handle),
+                            fx.Int64(fx.ptrtoint(arg_sync_phase)),
+                            gemm2_combine_sync[0],
+                            ep_world_size,
+                            gemm2_combine_sync[1],
+                            shared_offset,
+                            block,
+                        )
+                    else:
+                        # Without combine_sync, fence the shared LDS arena here.
+                        workgroup_barrier()
+                    shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                     shared_worker = (
                         fx.block_idx.x + persistent_workers - shared_offset
                     ) % persistent_workers
@@ -3747,34 +3758,12 @@ def make_gemm2_launcher(
                             shared_tasks, shared_worker - 1
                         )
                         shared_stride = persistent_workers - 1
-                    elif const_expr(not gemm2_combine_sync):
-                        workgroup_barrier()
                     for shared_task_id in range(
                         shared_worker, shared_tasks, shared_stride
                     ):
-                        shared_task(
-                            arg_shared_out,
-                            arg_shared_a,
-                            arg_shared_b,
-                            arg_shared_sa,
-                            arg_shared_sb,
-                            arg_shared_out,
-                            shared_m,
-                            shared_n,
-                            shared_k,
-                            shared_task_id,
-                        )
-            elif const_expr(shared_down):
-                # Place shared work after populated routed tiles, so padding CTAs
-                # do not delay it past the last routed scatters. Keep i32_m as the
-                # descriptor capacity and read the live extent on every replay.
-                map_ptr_type = fx.PointerType.get(
-                    elem_ty=fx.Int32.ir_type,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=4,
-                )
-                tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-                rows = tile_map[n_experts - 1]
+                        run_shared(shared_task_id)
+            else:
+                # Append shared tiles to the populated routed grid, before padding.
                 routed_x = ceildiv(ceildiv(rows, tile_m), cluster_m) * ceildiv(
                     i32_n, tile_n
                 )
@@ -3789,20 +3778,7 @@ def make_gemm2_launcher(
                     slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
                     shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                     if slab < shared_tiles:
-                        shared_task(
-                            arg_shared_out,
-                            arg_shared_a,
-                            arg_shared_b,
-                            arg_shared_sa,
-                            arg_shared_sb,
-                            arg_shared_out,
-                            shared_m,
-                            shared_n,
-                            shared_k,
-                            slab,
-                        )
-            else:
-                run_task(fx.block_idx.x, i32_m, 0)
+                        run_shared(slab)
 
         @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
         def kernel_routed(
@@ -3885,20 +3861,19 @@ def make_gemm2_launcher(
                 shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
                 shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
                 grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
-        if const_expr(bool(shared_down) or bool(gemm2_combine_sync)):
             launch_kernel = flyc.kernel(
                 kernel_body, name=_kname, known_block_size=[block, 1, 1]
             )
             launch_args = kargs + (
                 expert_map_ptr,
-                arg_shared_out if shared_down else arg_c,
-                arg_shared_a if shared_down else arg_c,
-                arg_shared_b if shared_down else arg_c,
-                arg_shared_sa if shared_down else arg_c,
-                arg_shared_sb if shared_down else arg_c,
-                shared_rows if shared_down else fx.Int32(0),
-                fx.Int32(shared_columns if shared_down else 0),
-                fx.Int32(shared_inner if shared_down else 0),
+                arg_shared_out,
+                arg_shared_a,
+                arg_shared_b,
+                arg_shared_sa,
+                arg_shared_sb,
+                shared_rows,
+                fx.Int32(shared_columns),
+                fx.Int32(shared_inner),
                 arg_sync_state if gemm2_combine_sync else arg_c,
                 arg_sync_phase if gemm2_combine_sync else arg_c,
             )
