@@ -3,8 +3,6 @@
 
 """The recipe's dispatch and combine stages over one shared arena."""
 
-import contextlib
-
 import torch
 
 from .arena import SymmetricArena, _ArenaLayout
@@ -230,11 +228,6 @@ class _EpDispatcher:
         if self._closed:
             return
         self._closed = True
-        for mk in (self.slots, self.compact):
-            if mk is not None:
-                # Diagnostics only (AITER_DMK_TRACE): never fail a close over them.
-                with contextlib.suppress(Exception):
-                    mk.report()
         try:
             # A launch still in flight (a graph replay, say) reads the window:
             # let it finish before anything it reads is freed.
