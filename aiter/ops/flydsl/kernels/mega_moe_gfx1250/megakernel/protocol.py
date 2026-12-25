@@ -20,6 +20,7 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
+from aiter.ops.flydsl.kernels.iod.device import launch_rotation
 
 from ..compact_plan import _wave32_inclusive_scan_i32
 from ..config import _WAVE_SIZE as WAVE
@@ -32,15 +33,9 @@ from ..s1f_stage1 import (
     _i32_lo,
     _now,
     _rawbar,
-    _store_i64_sys,
     _trap,
     _uniform,
 )
-
-try:  # with IOD placement (aiter.ops.flydsl.mega_iod_locality) only
-    from aiter.ops.flydsl.kernels.iod_loc_probe import launch_rotation
-except ImportError:
-    launch_rotation = None
 
 #: HIP ``kAmaxFloor`` (csrc/include/quant_amax_floor.h): the staged wire quant
 #: seeds every group's amax with it, so an all-zero group gets the same e8m0.
@@ -148,19 +143,6 @@ POLL_SLEEP = 32
 LEAD_SLEEP = 1
 #: A CTA polls only its own gate line, so a short sleep costs no one.
 GATE_SLEEP = 32
-
-#: Phase stamps per CTA under AITER_DMK_TRACE: start, ticket, produced,
-#: planned, GEMM1 done, GEMM2 done, combine flags seen, end. Slots 24-26 hold
-#: the CTA's GEMM item count, its last item's start and its first GEMM2
-#: item's start; slot 27 CTA 0's every-row-landed time (EARLY).
-TR_N = 33
-TR_ITEMS, TR_LAST_ITEM, TR_FIRST_G2, TR_LANDED = 24, 25, 26, 27
-#: STREAM: a producer CTA's pipeline start and end.
-TR_PROD0, TR_PROD1 = 28, 29
-#: Shared experts (megakernel.shared): a CTA's end of the items before the
-#: plan and after the close, and its item count after the close.
-TR_SH0, TR_SH1, TR_SH2 = 30, 31, 32
-RT_N = 1024
 
 #: slots' W1 prefetch: the fewest tokens of a step that runs it, and the 16 B
 #: loads each lane keeps in flight.
@@ -306,24 +288,12 @@ def device_fn(f):
 
 @device_fn
 def bind_base(kc):
-    """kc.peer_va / stamp / spin_end / alive / spin_fail."""
-    NOTRAP, TIMEOUT_TICKS, TRACE = kc.NOTRAP, kc.TIMEOUT_TICKS, kc.TRACE
-    TR_BASE, addr_ctl, bid, is_t0 = kc.TR_BASE, kc.addr_ctl, kc.bid, kc.is_t0
+    """kc.peer_va / spin_end / alive / spin_fail."""
+    NOTRAP, TIMEOUT_TICKS, addr_ctl = kc.NOTRAP, kc.TIMEOUT_TICKS, kc.addr_ctl
     lane, win_base, win_stride = kc.lane, kc.win_base, kc.win_stride
 
     def peer_va(pe, off):
         return win_base + fx.Int64(pe) * win_stride + fx.Int64(off)
-
-    def stamp(k, value=None):
-        if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-            if is_t0:
-                # Relaxed: a release store would flush L2 per stamp.
-                _store_i64_sys(
-                    addr_ctl
-                    + fx.Int64(TR_BASE * 4)
-                    + fx.Int64(bid * fx.Int32(TR_N * 8) + fx.Int32(k * 8)),
-                    _now() if value is None else value,
-                )
 
     def spin_end():
         return _now() + fx.Int64(TIMEOUT_TICKS)
@@ -340,7 +310,7 @@ def bind_base(kc):
         else:
             _trap()
 
-    kc.peer_va, kc.stamp, kc.spin_end = peer_va, stamp, spin_end
+    kc.peer_va, kc.spin_end = peer_va, spin_end
     kc.alive, kc.spin_fail = alive, spin_fail
 
 
@@ -352,8 +322,7 @@ def start(kc):
     G, STREAM, addr_ctl = kc.G, kc.STREAM, kc.addr_ctl
     SLOC = bool(kc.SLOC)
     bc, bid, is_t0, lane, rsrc_actl = kc.bc, kc.bid, kc.is_t0, kc.lane, kc.rsrc_actl
-    rsrc_ctl, stamp, wave = kc.rsrc_ctl, kc.stamp, kc.wave
-    stamp(0)
+    rsrc_ctl, wave = kc.rsrc_ctl, kc.wave
 
     # ---- entry ticket (u64) -> generation, parity ----
     # CTA b takes its ticket on counter b % N_TICKET, which G / N_TICKET
@@ -389,7 +358,6 @@ def start(kc):
     par = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(4))))
     tag16 = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(16))))
     other = fx.Int32(1) - par
-    stamp(1)
     # ---- CTA 0: reset the next launch's counters ----
     # The peers' slot atomics of the next launch land in
     # running[other] only after this rank's close, which counts this
@@ -480,7 +448,7 @@ def bind_protocol(kc):
     # Above 65535 possible rows per expert retain full 32-bit counts.
     N_REPS = 64 if SHORT else PLAN_REPS
     rsrc_actl, rsrc_ctl, spin_end = kc.rsrc_actl, kc.rsrc_ctl, kc.spin_end
-    spin_fail, stamp, wave = kc.spin_fail, kc.stamp, kc.wave
+    spin_fail, wave = kc.spin_fail, kc.wave
 
     def poll_peer_flags(flag_off, site):
         src = fx.Int32((lane < fx.Int32(npes)).select(lane, fx.Int32(0)))
@@ -625,11 +593,9 @@ def bind_protocol(kc):
                 live = alive(t_end)
             if bad != fx.Int32(0):
                 spin_fail(site)
-            stamp(9)
             pkw, _ = load_tagged_replica(slot_w)
         else:
             wait_gate(gate_w, GATE_STRIDE, site)
-            stamp(9)
             pkw = []
             for j2 in range_constexpr(2 if SHORT else REP_W):
                 raw = _load_i32_dev(rsrc_ctl, slot_w + fx.Int32(j2 * WAVE) + lane)
@@ -707,12 +673,11 @@ def publish_produced(kc, n_mine, n_routes):
     (``src_done``)."""
     SRC_OFF, addr_ctl, bid, gen, lane = kc.SRC_OFF, kc.addr_ctl, kc.bid, kc.gen, kc.lane
     npes, off_ctl, par, peer_va, rank = kc.npes, kc.off_ctl, kc.par, kc.peer_va, kc.rank
-    stamp, wave = kc.stamp, kc.wave
+    wave = kc.wave
     # Publish once this rank's last token has every route in place:
     # the stores above retire (SCOPE_SYS) before the count, and the
     # wave completing the count stores gen into every destination.
     rocdl.s_wait_storecnt(0)
-    stamp(11)
     done_before = fx.Int32(0)
     if (n_mine > fx.Int32(0)) & (lane == fx.Int32(0)):
         done_before = fx.Int32(
@@ -742,7 +707,7 @@ def plan(kc):
     bid, follower_plan, lane = kc.bid, kc.follower_plan, kc.lane
     lead_plan_lds, lead_plan_replicas = kc.lead_plan_lds, kc.lead_plan_replicas
     open_gates, par, poll_peer_flags = kc.open_gates, kc.par, kc.poll_peer_flags
-    rsrc_actl, stamp, wave = kc.rsrc_actl, kc.stamp, kc.wave
+    rsrc_actl, wave = kc.rsrc_actl, kc.wave
     # ======================== 2. PLAN ========================
     # CTA 0 alone polls the peers' src_done (hundreds of CTAs polling
     # the same uncached lines starve every access queued behind them).
@@ -756,15 +721,12 @@ def plan(kc):
             if const_expr(not STREAM):  # noqa: SIM102 - preserve DSL staging
                 if wave == fx.Int32(0):
                     poll_peer_flags(SRC_OFF, 2)
-                    stamp(14)
                     open_gates(GATE_P, GATE_STRIDE)
-                    stamp(17)
         else:
             if wave == fx.Int32(0):
                 # EARLY: the counters are final once every source
                 # reserved; the rows-landed gate opens further down.
                 poll_peer_flags(RS_OFF if EARLY else SRC_OFF, 2)
-                stamp(14)
                 cnts = []
                 for j in range_constexpr(EPR_CH):
                     e_ = lane + fx.Int32(j * WAVE)
@@ -780,7 +742,6 @@ def plan(kc):
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
-            stamp(15)
             # Every wave of CTA 0 writes a quarter of the replicas; wave
             # 0 then opens the gates (tagged replicas need none).
             lead_plan_replicas()
@@ -788,15 +749,12 @@ def plan(kc):
                 rocdl.s_wait_storecnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
-            stamp(16)
             if const_expr(not PLAN_TAG):  # noqa: SIM102 - preserve DSL staging
                 if wave == fx.Int32(0):
                     open_gates(GATE_P, GATE_STRIDE)
-            stamp(17)
             if const_expr(EARLY):  # noqa: SIM102 - preserve DSL staging
                 if wave == fx.Int32(0):
                     poll_peer_flags(SRC_OFF, 2)
-                    stamp(TR_LANDED)
                     open_gates(GATE_R, GATE_STRIDE)
     else:
         if wave == fx.Int32(0):
@@ -805,7 +763,6 @@ def plan(kc):
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
     n_mt = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(8))))
-    stamp(3)
     return n_mt
 
 
@@ -888,7 +845,7 @@ def gemm_queue(kc, n_mt):
     COMPACT, DEFER_SC, EARLY, EPR = kc.COMPACT, kc.DEFER_SC, kc.EARLY, kc.EPR
     EPR_CH, G, GATE_P, GATE_R, H = kc.EPR_CH, kc.G, kc.GATE_P, kc.GATE_R, kc.H
     MT_PER_E, N1, NT1, NT2 = kc.MT_PER_E, kc.N1, kc.NT1, kc.NT2
-    POLL_SL, TM, TRACE, addr_ctl = kc.POLL_SL, kc.TM, kc.TRACE, kc.addr_ctl
+    POLL_SL, TM, addr_ctl = kc.POLL_SL, kc.TM, kc.addr_ctl
     alive, arg_a2, arg_a2_scale = kc.alive, kc.arg_a2, kc.arg_a2_scale
     arg_disp, arg_disp_scale, arg_rowmap = kc.arg_disp, kc.arg_disp_scale, kc.arg_rowmap
     arg_w1, arg_w1_scale, arg_w2 = kc.arg_w1, kc.arg_w1_scale, kc.arg_w2
@@ -903,7 +860,7 @@ def gemm_queue(kc, n_mt):
     PSH = 8 if kc.STREAM else 0
     meta2_holder, par, ready1_holder = kc.meta2_holder, kc.par, kc.ready1_holder
     ready2_holder, rsrc_ctl, spin_end = kc.ready2_holder, kc.rsrc_ctl, kc.spin_end
-    spin_fail, stamp, wait_gate = kc.spin_fail, kc.stamp, kc.wait_gate
+    spin_fail, wait_gate = kc.spin_fail, kc.wait_gate
     STREAM, npes = kc.STREAM, kc.npes
     SPLIT, HALF = kc.SPLIT, kc.HALF
     CERTIFY = 4 if HALF else 0
@@ -1588,7 +1545,6 @@ def gemm_queue(kc, n_mt):
             paired = (ue >= band_p) & (ue < band_e)
             ue = fx.Int32(paired.select(mixed, tail))
         n_items = n_items + fx.Int32(1)
-        stamp(TR_LAST_ITEM)
         if const_expr(CERTIFY):  # noqa: SIM102 - preserve DSL staging
             # One opportunistic read, never a global spin. A wave can drop
             # the per-item dispatch polls only if ALL four source ranks have
@@ -1665,9 +1621,8 @@ def gemm_queue(kc, n_mt):
             e_, mt_idx, rows = decode_mtile(i)
             e_, w1, sc1, phase1 = item_weights(e_, arg_w1, arg_w1_scale, 0)
             if const_expr(STREAM):
-                first_item = n_items == fx.Int32(1)
 
-                def a_ready1(i=i, first=first_item, done=landed):
+                def a_ready1(i=i, done=landed):
                     # The m-tile's rows have landed: only A owners wait,
                     # the W1 prologue streams meanwhile.
                     if const_expr(CERTIFY):
@@ -1675,10 +1630,6 @@ def gemm_queue(kc, n_mt):
                             wait_tiles(i)
                     else:
                         wait_tiles(i)
-                    if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-                        if first:
-                            stamp(8)
-                    stamp(11)
 
                 set_meta1((e_, rows, phase1), a_ready1)
             elif const_expr(COMPACT or EARLY):
@@ -1740,9 +1691,6 @@ def gemm_queue(kc, n_mt):
                     )
                     comm_ops.atomic_add_agent(cnt_va, fx.Int32(-NT1))
         else:
-            if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-                if n2_done == fx.Int32(0):
-                    stamp(TR_FIRST_G2)
             n2_done = n2_done + fx.Int32(1)
             v = ue - U1
             if const_expr(SPLIT):
@@ -1779,7 +1727,6 @@ def gemm_queue(kc, n_mt):
                 wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
 
             def a_ready(i=i):
-                stamp(12)
                 rdy_w = fx.Int32(CTL_G1 + G1_READY) + i * fx.Int32(G1_STRIDE)
                 cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
                 t_end = spin_end()
@@ -1790,7 +1737,6 @@ def gemm_queue(kc, n_mt):
                     live = alive(t_end)
                 if cur != gen:
                     spin_fail(4)
-                stamp(13)
 
             set_meta2((e_, rows, phase2), a_ready)
             args2 = (
@@ -1854,8 +1800,6 @@ def gemm_queue(kc, n_mt):
         tdm_ops.tensor_wait(0)
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
-    stamp(4)
-    stamp(TR_ITEMS, fx.Int64(n_items))
     return n2_done, total_units
 
 
@@ -1884,7 +1828,7 @@ def close(kc, n2_done, total_units):
     """4. CLOSE: count this CTA's units; the last tells every peer."""
     CF_OFF, addr_ctl, bid, gen, lane = kc.CF_OFF, kc.addr_ctl, kc.bid, kc.gen, kc.lane
     npes, off_ctl, par, peer_va, rank = kc.npes, kc.off_ctl, kc.par, kc.peer_va, kc.rank
-    stamp, wave = kc.stamp, kc.wave
+    wave = kc.wave
     VOTE_W, is_t0 = kc.VOTE_W, kc.is_t0
 
     def close_units(n_units):
@@ -1927,7 +1871,6 @@ def close(kc, n2_done, total_units):
         n2_done = _uniform(subtotal)
     if (wave == fx.Int32(0)) & (n2_done > fx.Int32(0)):
         close_units(n2_done)
-    stamp(5)
 
 
 @device_fn
@@ -2049,7 +1992,7 @@ def reduce(kc):
     RED_B64 = kc.RED_B64
     comb_slot_stride, lane, off_comb_inp = kc.comb_slot_stride, kc.lane, kc.off_comb_inp
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
-    rank, rsrc_ids, stamp, tok = kc.rank, kc.rsrc_ids, kc.stamp, kc.tok
+    rank, rsrc_ids, tok = kc.rank, kc.rsrc_ids, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
     SE, run_shared = kc.RED_SHARED, kc.SE
     if const_expr(run_shared):
@@ -2068,7 +2011,6 @@ def reduce(kc):
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
-        stamp(6)
         reduce_rows(kc, peer_va(rank, off_comb_inp))
         if const_expr(kc.PEER_CLOSE == 1):  # noqa: SIM102 - preserve DSL staging
             # A rank with zero output, or no token addressed to a slow
@@ -2077,7 +2019,6 @@ def reduce(kc):
             # each CTA called close() before entering reduce().
             if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
                 wait_close(kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes))
-        stamp(7)
         return
     # CTA 0 alone polls the peers' comb_flag (and the shared experts' last
     # down tile), then opens the gates.
@@ -2085,15 +2026,12 @@ def reduce(kc):
         poll_peer_flags(CF_OFF, 5)
         if const_expr(run_shared):
             sh_wait_done()
-        stamp(18)
         open_gates(GATE_C, GATE_STRIDE)
-        stamp(19)
     if wave == fx.Int32(0):
         wait_gate(GATE_C, GATE_STRIDE, 6)
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
-    stamp(6)
     # RED_B64: each token's top-k slots get their own resource from its 64-bit
     # base (past ~14.6 k tokens x top-9 the region outgrows i32 offsets);
     # otherwise one resource and i32 offsets.
@@ -2198,4 +2136,3 @@ def reduce(kc):
                         rsrc_out,
                         o_dw + fx.Int32(WAVE * 4 * j),
                     )
-    stamp(7)

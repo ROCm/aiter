@@ -99,14 +99,12 @@ from .kernel import (
     make_megakernel,
 )
 from .protocol import (
-    TR_N,
     ctl_arena_bytes,
     ctl_words,
     epr_pad,
 )
 
 __all__ = [
-    "TR_N",
     "CompactMega",
     "CompactMegaSet",
     "MegaKernel",

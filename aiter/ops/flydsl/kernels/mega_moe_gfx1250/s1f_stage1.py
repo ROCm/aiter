@@ -67,8 +67,6 @@ producer block-claim heads 64 KB away.
 
 from __future__ import annotations
 
-import inspect
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
@@ -94,10 +92,6 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
 )
-
-#: Whether the GEMM builder reads IOD-placed weights (``b_placed``,
-#: aiter.ops.flydsl.mega_iod_locality); its task then takes their phase table.
-BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).parameters
 
 from . import tdm_prims as TDM
 from .compact_plan import (
@@ -1260,8 +1254,6 @@ def _placed_kw(b_placed, loc_group):
     """The builder's placed-B keywords for GEMM1 (none when W1 is unplaced)."""
     if not b_placed:
         return {}
-    if not BUILDER_LOC:
-        raise ValueError("this GEMM builder reads no IOD-placed weights")
     return {"b_placed": b_placed, "loc_group": loc_group}
 
 
@@ -1668,7 +1660,7 @@ def make_s1f_stage1(
             inp_cur_tok: fx.Int32,
             f32_swiglu_limit: fx.Float32,
             # Past the routed arguments, so every one of them keeps the offset
-            # it has without IOD placement (unused unless BUILDER_LOC).
+            # it has without IOD placement (unused when W1 is unplaced).
             arg_loc: fx.Pointer,
             arg_shared_out: fx.Pointer,
             arg_shared_a: fx.Pointer,
@@ -2334,7 +2326,7 @@ def make_s1f_stage1(
                     arg_a1,
                     arg_a2_scale,
                     arg_a1,
-                    *((arg_loc,) if BUILDER_LOC else ()),
+                    arg_loc,
                     i32_m,
                     n1,
                     f32_swiglu_limit,

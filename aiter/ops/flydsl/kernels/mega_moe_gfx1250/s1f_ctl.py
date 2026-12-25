@@ -239,10 +239,8 @@ def iod_placement_reason() -> str | None:
     decides, not whether a rank's weights were placed: a placement can fail on
     one rank only, and every rank has to take the same path.
     """
-    try:
-        from aiter.ops.flydsl import mega_iod_locality
-    except ImportError:
-        return None
+    from aiter.ops.flydsl import mega_iod_locality
+
     if not mega_iod_locality.mode():
         return None
     why = "AITER_MOE_LOC lays the MoE weights out for the grouped GEMM only"
@@ -254,36 +252,17 @@ def iod_placement_reason() -> str | None:
 
 
 _iod_warned = False
-#: aiter.ops.flydsl.mega_iod_locality.lookup, False without that module, None
-#: before the first look. Resolved once: a failed import is not cached by
-#: Python, and _w1_placement runs on every stage-1 launch.
-_iod_lookup_fn = None
-
-
-def _iod_lookup():
-    global _iod_lookup_fn
-    if _iod_lookup_fn is None:
-        try:
-            from aiter.ops.flydsl.mega_iod_locality import lookup
-        except ImportError:
-            lookup = False
-        _iod_lookup_fn = lookup
-    return _iod_lookup_fn
 
 
 def _s1f_reads_placed(config) -> bool:
     """Whether the stage-1 GEMM1 reads an IOD-placed W1: its 256 x 256 n/k
-    tiles serve the placed layout when the builder reads placed weights."""
+    tiles serve the placed layout."""
     from aiter.ops.flydsl import mega_iod_locality
-
-    from .s1f_stage1 import BUILDER_LOC
 
     layout = mega_iod_locality.w13_tile(
         2 * config.geometry.inter_dim, config.hidden_dim
     )
-    return bool(
-        BUILDER_LOC and mega_iod_locality.placed_ratio(layout, _S1F_TILE_N, _S1F_TILE_K)
-    )
+    return bool(mega_iod_locality.placed_ratio(layout, _S1F_TILE_N, _S1F_TILE_K))
 
 
 def _s1f_expected_placement(config) -> tuple:
@@ -802,17 +781,16 @@ class _Stage1Fusion:
     def _w1_placement(w, w_scales, N, K):
         """Return W1's table and tile layout. The grouped format adds a
         tag to distinguish its 256 x 128 units from megakernel tiles."""
-        from aiter.ops.flydsl import iod_locality
+        from aiter.ops.flydsl import iod_locality, mega_iod_locality
 
         table, bp, group = iod_locality.lookup(
             w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K
         )
         if table is not None:
             return table, (bp, group, "grouped")
-        lookup = _iod_lookup()
-        if not lookup:
-            return None, (0, 1)
-        table, bp, group = lookup(w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K)
+        table, bp, group = mega_iod_locality.lookup(
+            w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K
+        )
         return (None, (0, 1)) if table is None else (table, (bp, group or 1))
 
     def _precompile(self, keys, launch_args, shared_opts):

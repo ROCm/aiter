@@ -85,49 +85,18 @@ EP4_SLOTS_TOKENS = 128
 EP4_PREFILL_TOKENS = 8192
 
 
-def _dsv_ep4(config) -> bool:
-    """Eligibility at collective construction, before per-layer weights exist."""
+def _dsv_recipe(config, *worlds) -> bool:
+    """Whether this is DSV4.1 Flash at one of ``worlds`` ranks on a recipe the
+    STREAM kernels take: known at collective construction, before any rank's
+    weights exist."""
     geo = config.geometry
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
     if (
-        (config.world_size, config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
-        != (4, 5120, 2304, 384, 6)
-        or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
-        or not read_megakernel()
-        or not STREAM
-        or loc not in ("0", "1")
-        or (loc == "0" and geo.max_tokens_per_rank < EP4_PREFILL_TOKENS)
-    ):
-        return False
-    from aiter import ActivationType
-
-    from ..s1f_ctl import iod_placement_reason
-
-    return (
-        config.recipe.compute.activation == ActivationType.Silu
-        and config.combine_quant == "none"
-        and _mega_reason(config, COMPACT_TILES[-1][1]) is None
-        and (
-            loc == "0"
-            or (
-                iod_placement_reason() is not None
-                and _reads_placed(COMPACT_TILES[-1][1], config)
-            )
-        )
-    )
-
-
-def _dsv_stream(config) -> bool:
-    """DSV4.1 Flash EP8/16 STREAM eligibility, independent of rank-local weights."""
-    geo = config.geometry
-    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if (
-        config.world_size not in (8, 16)
+        config.world_size not in worlds
         or (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
         != (5120, 2304, 384, 6)
         or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
         or not read_megakernel()
-        or not STREAM
         or loc not in ("0", "1")
     ):
         return False
@@ -147,6 +116,19 @@ def _dsv_stream(config) -> bool:
             )
         )
     )
+
+
+def _dsv_ep4(config) -> bool:
+    """DSV4.1 Flash at EP4. Plain weights take it from EP4_PREFILL_TOKENS on."""
+    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
+    if loc == "0" and config.geometry.max_tokens_per_rank < EP4_PREFILL_TOKENS:
+        return False
+    return _dsv_recipe(config, 4)
+
+
+def _dsv_stream(config) -> bool:
+    """DSV4.1 Flash at EP8 / EP16."""
+    return _dsv_recipe(config, 8, 16)
 
 
 def ep4_shard(layout):
@@ -228,19 +210,6 @@ SLOTS_TILE_M64_TOKENS = {
     (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
     (5120, 2304, 8): 192,  # DSV4.1 Flash, EP8
     None: 256,
-}
-#: The same switch by rows an expert at the receive cap (tokens per rank x
-#: world x topk / experts, the fused shared experts counted in both), by
-#: (hidden, inter). 0 = by SLOTS_TILE_M64_TOKENS alone. Kimi-K3 has none: the
-#: tile is chosen per instance, from its receive cap (256 tokens per rank at
-#: EP8), so these rows must come from the real expert count. Its earlier
-#: 26 / 12-row thresholds were measured for 448 experts (896 is the real count).
-SLOTS_TILE_M64_ROWS = {
-    None: 0,
-}
-#: The 16-row tile's switch by rows an expert, likewise (see SLOTS_TILE_M64_ROWS).
-SLOTS_TILE_M32_ROWS = {
-    None: 0,
 }
 #: Slots' tile by step, for shapes whose best m tile changes within one
 #: instance: ((rows an expert up to which a step runs the tile, tile_m), ...),
@@ -438,32 +407,10 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     m64_tok = by_shape(SLOTS_TILE_M64_TOKENS, *wshape)
     if placed:
         m32_tok, m64_tok = SLOTS_TILE_M_TOKENS_PLACED.get(wshape, (m32_tok, m64_tok))
-    rows_m64 = SLOTS_TILE_M64_ROWS.get(shape, SLOTS_TILE_M64_ROWS[None])
-    rows_m32 = SLOTS_TILE_M32_ROWS.get(shape, SLOTS_TILE_M32_ROWS[None])
-    if tile_m == 64 or (
-        tile_m is None
-        and (
-            max_tokens_per_rank > m64_tok
-            or (
-                rows_m64
-                and max_tokens_per_rank * config.world_size * config.topk
-                > rows_m64 * config.geometry.experts
-            )
-        )
-    ):
+    if tile_m == 64 or (tile_m is None and max_tokens_per_rank > m64_tok):
         tile["tile_m"] = 64
         tile.update(by_shape(SLOTS_TILE_M64, *wshape))
-    elif tile_m == 32 or (
-        tile_m is None
-        and (
-            max_tokens_per_rank > m32_tok
-            or (
-                rows_m32
-                and max_tokens_per_rank * config.world_size * config.topk
-                > rows_m32 * config.geometry.experts
-            )
-        )
-    ):
+    elif tile_m == 32 or (tile_m is None and max_tokens_per_rank > m32_tok):
         tile["tile_m"] = 32
     else:
         tile.update(SLOTS_TILE_M16)
@@ -514,13 +461,10 @@ def slots_reason(config) -> str | None:
 
     tile = slots_tile(config)
     why = iod_placement_reason()
-    if why is not None:
-        # Placed weights stop slots only when its tiles cannot read them
-        # (GEMM1 256 x 256 and GEMM2 512 x 128 read the layouts as laid).
-        from .kernel import BUILDER_LOC
-
-        if not BUILDER_LOC or not _reads_placed(tile, config):
-            return why
+    # Placed weights stop slots only when its tiles cannot read them
+    # (GEMM1 256 x 256 and GEMM2 512 x 128 read the layouts as laid).
+    if why is not None and not _reads_placed(tile, config):
+        return why
     return _mega_reason(config, tile)
 
 
@@ -611,9 +555,7 @@ def _placed_reason(config, variants) -> str | None:
     why = iod_placement_reason()
     if why is None:
         return None
-    from .kernel import BUILDER_LOC
-
-    if not BUILDER_LOC or not all(_reads_placed(t, config) for _, _, t, _ in variants):
+    if not all(_reads_placed(t, config) for _, _, t, _ in variants):
         return why
     return None
 
@@ -959,7 +901,6 @@ def _split_g2_early(config, variants) -> list:
 #: into local wire rows, ``STREAM_PRODUCERS`` CTAs ship them a run (<= 8 rows
 #: of one destination flag tile) at a time and publish a flag per (flag tile,
 #: source), and each GEMM item waits only on its own m-tile's flags.
-STREAM = True
 STREAM_PRODUCERS = 128
 STREAM_RUN_ROWS = 8
 #: STREAM's large-tile settings by (hidden, inter): DSV4.1 Flash takes a third
@@ -1098,8 +1039,6 @@ def stream_reason(config, tile, ctas_per_cu) -> str | None:
     """Why this compact kernel cannot run STREAM, or None if it can."""
     from ..s1f_stage1 import s1f_producer_lds
 
-    if not STREAM:
-        return "STREAM is off"
     npes, tm = config.world_size, int(tile["tile_m"])
     fm = stream_flag_m(tm)
     if tm % fm or fm % STREAM_RUN_ROWS or (tm // fm) * npes > WAVE or npes > 16:

@@ -7,7 +7,6 @@ dispatch_compact) and then the shared protocol."""
 
 from __future__ import annotations
 
-import inspect
 import os
 
 import flydsl.compiler as flyc
@@ -29,17 +28,11 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     launch_gemm_a8w4_tdm,
 )
 
-#: Whether the GEMM builder reads IOD-placed weights (``b_placed``,
-#: aiter.ops.flydsl.mega_iod_locality); its task then takes their phase table.
-BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).parameters
-
 
 def _placed_kw(b_placed, loc_group):
     """The builder's placed-B keywords for one GEMM (none when unplaced)."""
     if not b_placed:
         return {}
-    if not BUILDER_LOC:
-        raise ValueError("this GEMM builder reads no IOD-placed weights")
     return {"b_placed": b_placed, "loc_group": loc_group}
 
 
@@ -57,13 +50,11 @@ from .protocol import (
     NOW_HZ,
     POLL_SLEEP,
     RED_ELEMS,
-    RT_N,
     SEG_BITS,
     TALLY_CHUNK,
     TALLY_MAX,
     TALLY_MAXR,
     TIMEOUT_S,
-    TR_N,
     KCtx,
     compact_scratch_bytes,
     ctl_arena_bytes,
@@ -155,7 +146,7 @@ def make_megakernel(
     ``swiglu_oai`` makes its activation SwiGLU-OAI (limit required); ``tile``
     is the shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp),
     shared.shared_tile by default. The host's control tensor then holds
-    shared.shared_ctl_words past the route stamps.
+    shared.shared_ctl_words past the control words.
 
     ``g2_early`` (compact STREAM with the XQ queue only; 0 = off): one CTA in
     ``g2_early`` of each XCC group leaves GEMM1 for GEMM2 after
@@ -163,7 +154,7 @@ def make_megakernel(
     sets it per step size from G2_EARLY_TILES.
 
     ``stream`` (compact only): the dispatch is S1F's producer pipeline
-    (config.STREAM).
+    (config.stream_reason).
 
     ``lds_interleave2``: GEMM2's builder ``lds_soa_load_interleave`` (config.STREAM_TILES
     sets it per shape).
@@ -334,9 +325,7 @@ def make_megakernel(
             ST_LAY=lay_s,
         )
         PROD_LDS = TBL_OFF + (SEG_COLS * NPOS2 + 32) * 4
-    TR_BASE = CTL_WORDS  # i64 stamps [G][TR_N] after the control words
-    RT_BASE = TR_BASE + 2 * G * TR_N  # i64 [RT_N][4] per-route stamps
-    # Shared experts' counters (megakernel.shared) past the route stamps.
+    # Shared experts' counters (megakernel.shared) past the control words.
     SE, SI = (int(v) for v in shared_experts[:2]) if shared_experts else (0, 0)
     SH_LIMIT = float(shared_experts[2]) if len(shared_experts or ()) > 2 else 0.0
     SH_OAI = bool(shared_experts[4]) if len(shared_experts or ()) > 4 else False
@@ -362,7 +351,7 @@ def make_megakernel(
             SH_NTU=2 * SI // SH_TN,
             SH_NTD=H // SH_TN,
             SH_MTS=-(-int(max_tok_per_rank) // SH_TM),
-            SH_BASE=RT_BASE + 8 * RT_N,
+            SH_BASE=CTL_WORDS,
             SH_WORDS=shared.shared_ctl_words(
                 max_tok_per_rank=max_tok_per_rank, tile_m=SH_TM
             ),
@@ -383,9 +372,6 @@ def make_megakernel(
     from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
 
     rep2 = get_wmma_m_rep(TM, int(tile_n2), 1, 4, "gemm2")
-    # Debug: AITER_DMK_TRACE=1 stamps each CTA's phase boundaries into the
-    # trace words after the control block.
-    TRACE = int(os.environ.get("AITER_DMK_TRACE", "0"))
     # Debug: AITER_DMK_NOTRAP=1 counts a timed-out wait in ctl[CTL_FAIL + site]
     # and goes on instead of trapping.
     NOTRAP = int(os.environ.get("AITER_DMK_NOTRAP", "0"))
@@ -696,7 +682,6 @@ def make_megakernel(
         REP_W=REP_W,
         ROW=ROW,
         RS_OFF=RS_OFF,
-        RT_BASE=RT_BASE,
         SEGS_PAD=SEGS_PAD,
         SEG_CNT_W=SEG_CNT_W,
         SRC_OFF=SRC_OFF,
@@ -704,8 +689,6 @@ def make_megakernel(
         STREAM=STREAM,
         TIMEOUT_TICKS=TIMEOUT_TICKS,
         TM=TM,
-        TRACE=TRACE,
-        TR_BASE=TR_BASE,
         T_CHUNK=TALLY_CHUNK,
         T_MAX=T_MAX,
         comb_slot_stride=comb_slot_stride,
@@ -1041,8 +1024,8 @@ def make_megakernel(
                 arg_w2=arg_w2,
                 arg_w2_scale=arg_w2_scale,
                 arg_rowmap=arg_rowmap,
-                loc1=(arg_loc1,) if BUILDER_LOC else (),
-                loc2=(arg_loc2,) if BUILDER_LOC else (),
+                loc1=(arg_loc1,),
+                loc2=(arg_loc2,),
                 arena=arena,
                 addr_x=addr_x,
                 addr_ids=addr_ids,
@@ -1073,7 +1056,7 @@ def make_megakernel(
                 kc.phase1 = fx.Int64(fx.ptrtoint(arg_loc1)) + fx.Int64(EPR * 9 * 32)
                 kc.phase2 = fx.Int64(fx.ptrtoint(arg_loc2)) + fx.Int64(EPR * 10 * 32)
             protocol.bind_base(kc)
-            peer_va, stamp = kc.peer_va, kc.stamp
+            peer_va = kc.peer_va
 
             my_ctl = peer_va(rank, off_ctl)
             rsrc_ctl = create_buffer_resource_from_addr(
@@ -1111,12 +1094,10 @@ def make_megakernel(
                 if const_expr(GROUP_RESERVE):
                     dispatch_slots.reserve_grouped(kc, n_routes)
                 n_mine, n_routes = dispatch_slots.produce(kc, n_mine)
-            stamp(10)
             if const_expr(EARLY and not GROUP_RESERVE):
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
-            stamp(2)
             if const_expr(SE):
                 sh_work = kc.sh_work
                 planned = fx.Int32(0)
