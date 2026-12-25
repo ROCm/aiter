@@ -295,8 +295,8 @@ LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b, scalar_t* out_c, cons
     const int num_warps = blockDim.x / WARP_SIZE;
     const int qwarpid   = threadid / num_warps;
     const int qthreadid = threadid % num_warps;
-    float4 rowA_elem4[NUM_A_ROWS_PER_BLOCK];
-    scalar2_t colB_elem4x, colB_elem4y, colB_elem4z, colB_elem4w;
+    float4 rowA_elem4[NUM_A_ROWS_PER_BLOCK] = {};
+    scalar2_t colB_elem4x{}, colB_elem4y{}, colB_elem4z{}, colB_elem4w{};
     float acc[NUM_A_ROWS_PER_BLOCK];
     fmul2_out_t acch2;
     scalar2_t oval;
@@ -311,12 +311,11 @@ LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b, scalar_t* out_c, cons
             // rowA_elem4[i] holds 8 * half numbers seen as a single float4.
             rowA_elem4[i] = load_ntmprl(&af4[row_addr + threadid + K / 8 * i]);
         }
+        colB_elem4x = bf4[threadid * 4 + 0];
+        colB_elem4y = bf4[threadid * 4 + 1];
+        colB_elem4z = bf4[threadid * 4 + 2];
+        colB_elem4w = bf4[threadid * 4 + 3];
     }
-
-    colB_elem4x = bf4[threadid * 4 + 0];
-    colB_elem4y = bf4[threadid * 4 + 1];
-    colB_elem4z = bf4[threadid * 4 + 2];
-    colB_elem4w = bf4[threadid * 4 + 3];
 
     scalar2_t Af2;
     [[maybe_unused]] scalar2_t Bf2;
@@ -390,11 +389,11 @@ void LLGemm1(void* in_a,
              const int rows_per_block,
              const AiterDtype scalar_type)
 {
-    // NUM_TREADS need to be a multiple of WARP_SIZE, as we are using warp shuffle
-    // operations.
-    const int NUM_THREADS = K * 2 / 16 % WARP_SIZE == 0
-                                ? K * 2 / 16
-                                : K * 2 / 16 + (WARP_SIZE - K * 2 / 16 % WARP_SIZE);
+    // NUM_THREADS needs to be WARP_SIZE times a power of two: the kernel sums across
+    // the warp and then across the warps with __shfl_xor butterflies.
+    int NUM_THREADS = WARP_SIZE;
+    while(NUM_THREADS < K * 2 / 16)
+        NUM_THREADS *= 2;
 
     int NUM_BLOCKS = M / rows_per_block;
 
