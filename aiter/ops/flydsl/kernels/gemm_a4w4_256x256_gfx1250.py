@@ -19,6 +19,7 @@ from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    DS_WAIT_LIMIT,
     make_gemm_grid,
     make_lds_copy_ops,
     pipeline_fence,
@@ -438,7 +439,7 @@ def launch_gemm_a4w4_256x256(
         class _DsOrder:
             """Counts issued DS loads so waits name a producer instead of a raw dscnt."""
 
-            LIMIT = 63
+            LIMIT = DS_WAIT_LIMIT
 
             def __init__(self):
                 self.issued = 0

@@ -10,6 +10,7 @@ Usage:
   python test_moe_topk_gating.py --section softmax --topk 8
   python test_moe_topk_gating.py --section sigmoid,softmax --num-tokens 64,1024
   python test_moe_topk_gating.py --section ties,eplb
+  python test_moe_topk_gating.py --section rounded-grouped --num-tokens 1,2048,12288
   python test_moe_topk_gating.py --section biased-sigmoid --num-experts 896 \
       --num-tokens 1,8,32,128 --topk 16 --dtype bf16
 """
@@ -18,7 +19,11 @@ import argparse
 import itertools
 import math
 import os
+import signal
 import sys
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
 import pandas as pd
 import torch
@@ -26,7 +31,10 @@ import torch
 import aiter
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.topk import (
+    biased_grouped_topk,
     biased_grouped_topk_hip,
+    biased_grouped_topk_torch,
+    grouped_topk,
     topk_gating_fwd,
 )
 from aiter.ops.triton.moe.moe_routing.topk_gating import exact_sigmoid_biased_topk
@@ -1274,9 +1282,644 @@ def bench_topk_gating_flydsl_sqrtsoftplus_device(num_experts, topk, num_tokens):
     return {"E": num_experts, "k": topk, "T": num_tokens, "bad": bad}
 
 
+def _placement_copies(num_experts, layout, seed):
+    """Copies of each logical expert (int32 [experts]) for a placement layout:
+    ``single``, one each (no redundancy); ``eplb``, one each and a second copy
+    of 8 (384 experts) or 4 (128 experts) of them, as an EPLB with a few
+    redundant slots lays them out; ``mixed``, 1, 2 or 3 each, so that many
+    experts -- and so many selected, forced-remote ones -- have 2 and 3 real
+    copies."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    copies = torch.ones(num_experts, dtype=torch.int32, device="cpu")
+    if layout == "eplb":
+        redundant = 8 if num_experts == 384 else 4
+        copies[torch.randperm(num_experts, generator=g, device="cpu")[:redundant]] = 2
+    elif layout == "mixed":
+        copies = torch.randint(
+            1, 4, (num_experts,), generator=g, dtype=torch.int32, device="cpu"
+        )
+    return copies
+
+
+def _placement_tables(copies, ep, rank, seed):
+    """An expert placement over ``ep`` ranks: logical expert ``e`` gets
+    ``copies[e]`` physical slots, all slots shuffled; rank ``q`` owns slots
+    ``[q * per_rank, (q + 1) * per_rank)``. Returns ``dispatch`` (this rank's
+    slot of each expert, -1 where it holds none: forced remote), ``replicas``
+    (int32 [experts, max copies]: ``e``'s slots in slot order, -1 padded),
+    ``replica_count`` (= ``copies``) and the slot count."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    num_experts = copies.numel()
+    num_physical = int(copies.sum())
+    per_rank = num_physical // ep
+    p2l = torch.repeat_interleave(torch.arange(num_experts, device="cpu"), copies)
+    p2l = p2l[torch.randperm(num_physical, generator=g, device="cpu")]
+    width = int(copies.max())
+    l2p = torch.full((num_experts, width), -1, dtype=torch.int32, device="cpu")
+    cnt = torch.zeros(num_experts, dtype=torch.int32, device="cpu")
+    for slot, e in enumerate(p2l.tolist()):
+        l2p[e, cnt[e]] = slot
+        cnt[e] += 1
+    dispatch = torch.full((num_experts,), -1, dtype=torch.int32, device="cpu")
+    for e in range(num_experts):
+        for r in range(int(cnt[e])):
+            if rank * per_rank <= l2p[e, r] < (rank + 1) * per_rank:
+                dispatch[e] = l2p[e, r]
+                break
+    return dispatch.cuda(), l2p.cuda(), cnt.cuda(), num_physical
+
+
+def _placed_reference(ids, dispatch, l2p, cnt, dp_size, dp_rank, num_physical):
+    """The physical slots and load counts the placement defines, in torch, and
+    the (replica count, replica index) pairs the forced-remote picks of live
+    rows took."""
+    rows = ids.shape[0]
+    live = ids >= 0
+    e = ids.clamp(min=0).long()
+    token = torch.arange(rows, device=ids.device).long() * dp_size + dp_rank
+    hashed = (token * 2654435769) & 0xFFFFFFFF
+    count = cnt.long()[e].clamp(min=1)
+    replica = hashed.view(rows, 1) % count
+    remote = l2p.long()[e, replica]
+    local = dispatch.long()[e]
+    phys = torch.where(local >= 0, local, remote)
+    phys = torch.where(live, phys, ids.long()).to(torch.int32)
+    counted = phys[(phys >= 0) & (phys < num_physical)].long()
+    load = torch.bincount(counted, minlength=num_physical).to(torch.int32)
+    picked = live & (local < 0)
+    picks = set(zip(count[picked].tolist(), replica[picked].tolist()))
+    return phys, load, picks
+
+
+# (placement layout, (dp_size, dp_rank), pad 3 rows): the EPLB-like layout, and
+# mixed 1/2/3-copy layouts under an even dp_size with an odd rank (odd tokens
+# only), an odd dp_size (both parities) and no DP (token = row), so that a
+# replica pick other than h % count -- the last replica, the token without the
+# hash, h & 1, another multiplier -- writes a different slot somewhere.
+_PLACEMENT_CASES = (
+    ("eplb", (4, 1), False),
+    ("mixed", (8, 7), True),
+    ("mixed", (3, 2), False),
+    ("mixed", (1, 0), True),
+    ("single", (1, 0), False),
+)
+# Every replica of a 2- and a 3-copy expert is picked by some forced-remote row
+# of the cases above, from this many rows on.
+_PLACEMENT_PICKS = {(2, 0), (2, 1), (3, 0), (3, 1), (3, 2)}
+_PLACEMENT_PICKS_MIN_ROWS = 100
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_placement(
+    num_experts, topk, num_tokens, kind
+):
+    """The FlyDSL router with an expert placement (``ExpertPlacement``), through
+    ``sqrtsoftplus_topk`` and the public ``aiter.topk_gating_placed``: the
+    weights are those without it bit for bit, the ids are the physical slots
+    the placement defines and the load counts are theirs; with the record flag
+    off, or no load buffer, nothing is counted. From
+    ``_PLACEMENT_PICKS_MIN_ROWS`` rows on, the forced-remote rows must have
+    picked every replica of a 2- and a 3-copy expert (``_PLACEMENT_PICKS``), so
+    that a wrong replica pick cannot pass. Also in a CUDA graph that follows
+    the flag, and the time against the unplaced launch. ``kind``: the logits
+    (``_sqrtsoftplus_logits``; ``special`` holds NaN and +-Inf rows)."""
+    from aiter.ops.flydsl.sqrtsoftplus_topk import (
+        ExpertPlacement,
+        expert_placement_supported,
+        sqrtsoftplus_topk,
+    )
+
+    logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens)
+    g = torch.Generator(device="cuda").manual_seed(num_tokens + 3)
+    bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
+    bad = 0
+    picks = set()
+
+    def outputs():
+        return (
+            torch.full((num_tokens, topk), 7.0, device="cuda"),
+            torch.full((num_tokens, topk), 7, dtype=torch.int32, device="cuda"),
+        )
+
+    for n, (layout, (dp_size, dp_rank), pad) in enumerate(_PLACEMENT_CASES):
+        seed = num_tokens * 16 + n
+        dispatch, l2p, cnt, num_physical = _placement_tables(
+            _placement_copies(num_experts, layout, seed), 4, dp_rank % 4, seed
+        )
+        nvr = (
+            torch.tensor([max(1, num_tokens - 3)], dtype=torch.int32, device="cuda")
+            if pad
+            else None
+        )
+        w_ref, i_ref = outputs()
+        sqrtsoftplus_topk(w_ref, i_ref, logits, bias, True, 2.5, nvr)
+        phys_ref, load_ref, case_picks = _placed_reference(
+            i_ref, dispatch, l2p, cnt, dp_size, dp_rank, num_physical
+        )
+        picks |= case_picks
+        for record, flag in ((True, 1), (True, 0), (False, 0)):
+            load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+            on = torch.tensor([flag], dtype=torch.int32, device="cuda")
+            placement = ExpertPlacement(
+                dispatch,
+                cnt,
+                l2p,
+                load if record else None,
+                on if record else None,
+                dp_size,
+                dp_rank,
+            )
+            bad += not expert_placement_supported(placement, logits)
+            w, i = outputs()
+            sqrtsoftplus_topk(w, i, logits, bias, True, 2.5, nvr, placement)
+            bad += not torch.equal(i, phys_ref)
+            bad += not torch.equal(w.view(torch.int32), w_ref.view(torch.int32))
+            want = load_ref if record and flag else torch.zeros_like(load_ref)
+            bad += not torch.equal(load, want)
+            # The public entry: the same query answer, ids, weights and counts.
+            tables = (logits, bias, dispatch, cnt, l2p)
+            entry_kw = {
+                "load": load if record else None,
+                "record_on": on if record else None,
+                "dp_size": dp_size,
+                "dp_rank": dp_rank,
+                "routed_scaling_factor": 2.5,
+                "num_valid_rows": nvr,
+            }
+            w, i = outputs()
+            load.zero_()
+            bad += not aiter.topk_gating_placed_supported(w, i, *tables, **entry_kw)
+            aiter.topk_gating_placed(w, i, *tables, **entry_kw)
+            bad += not torch.equal(i, phys_ref)
+            bad += not torch.equal(w.view(torch.int32), w_ref.view(torch.int32))
+            bad += not torch.equal(load, want)
+    picks_ok = num_tokens < _PLACEMENT_PICKS_MIN_ROWS or _PLACEMENT_PICKS <= picks
+    bad += not picks_ok
+
+    # A captured graph (of the public entry) follows the record flag.
+    dispatch, l2p, cnt, num_physical = _placement_tables(
+        _placement_copies(num_experts, "mixed", 1), 4, 1, 1
+    )
+    load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+    on = torch.ones(1, dtype=torch.int32, device="cuda")
+    placement = ExpertPlacement(dispatch, cnt, l2p, load, on, 4, 1)
+    w, i = outputs()
+    entry = (w, i, logits, bias, dispatch, cnt, l2p, load, on, 4, 1, True, 2.5)
+    aiter.topk_gating_placed(*entry)
+    torch.cuda.synchronize()
+    load.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        aiter.topk_gating_placed(*entry)
+    counts = []
+    for flag in (1, 0, 1):
+        on.fill_(flag)
+        graph.replay()
+        torch.cuda.synchronize()
+        counts.append(int(load.sum()))
+    per_pass = num_tokens * topk
+    bad += counts != [per_pass, per_pass, 2 * per_pass]
+
+    w, i = outputs()
+    _, us_plain = run_perftest(sqrtsoftplus_topk, w, i, logits, bias, True, 2.5)
+    on.fill_(1)
+    _, us_rec = run_perftest(
+        sqrtsoftplus_topk, w, i, logits, bias, True, 2.5, None, placement
+    )
+    on.fill_(0)
+    _, us_off = run_perftest(
+        sqrtsoftplus_topk, w, i, logits, bias, True, 2.5, None, placement
+    )
+    return {
+        "E": num_experts,
+        "k": topk,
+        "T": num_tokens,
+        "input": kind,
+        "plain us": us_plain,
+        "placed+record us": us_rec,
+        "placed, record off us": us_off,
+        "replica picks": " ".join(f"{c}:{r}" for c, r in sorted(picks) if c > 1),
+        "picks ok": picks_ok,
+        "bad": bad,
+    }
+
+
+def check_flydsl_sqrtsoftplus_placement_rejects():
+    """Calls the placed kernel cannot serve raise ValueError before any launch,
+    through ``sqrtsoftplus_topk`` and the public ``aiter.topk_gating_placed``
+    (whose ``topk_gating_placed_supported`` says False), and leave the outputs
+    untouched: other (experts, top-k) shapes, and placements
+    ``expert_placement_supported`` rejects, lazy negative and sparse tables
+    included. Nothing is compiled."""
+    from aiter.ops.flydsl.sqrtsoftplus_topk import ExpertPlacement, sqrtsoftplus_topk
+
+    def placement(experts, **kw):
+        t = {
+            "dispatch": torch.full((experts,), -1, dtype=torch.int32, device="cuda"),
+            "replica_count": torch.ones(experts, dtype=torch.int32, device="cuda"),
+            "replicas": torch.arange(experts, dtype=torch.int32, device="cuda").view(
+                experts, 1
+            ),
+            "load": torch.zeros(experts, dtype=torch.int32, device="cuda"),
+            "record_on": torch.ones(1, dtype=torch.int32, device="cuda"),
+        }
+        t.update(kw)
+        return ExpertPlacement(**t)
+
+    cases = []
+    # (experts, top-k) the kernel has no build for, placed and recording
+    for experts, topk in ((384, 8), (256, 6), (128, 6), (384, 3)):
+        cases.append((f"shape {experts}/{topk}", experts, topk, placement(experts)))
+    E = 384
+    cases += [
+        (
+            "int64 dispatch",
+            E,
+            6,
+            placement(E, dispatch=torch.full((E,), -1, device="cuda")),
+        ),
+        (
+            "int64 replicas",
+            E,
+            6,
+            placement(E, replicas=torch.zeros(E, 1, dtype=torch.int64, device="cuda")),
+        ),
+        ("tables for 128 experts", E, 6, placement(128)),
+        (
+            "cpu tables",
+            E,
+            6,
+            placement(
+                E, dispatch=torch.full((E,), -1, dtype=torch.int32, device="cpu")
+            ),
+        ),
+        (
+            "non-contiguous replicas",
+            E,
+            6,
+            placement(
+                E, replicas=torch.zeros(2, E, dtype=torch.int32, device="cuda").t()
+            ),
+        ),
+        (
+            "zero replica columns",
+            E,
+            6,
+            placement(E, replicas=torch.zeros(E, 0, dtype=torch.int32, device="cuda")),
+        ),
+        ("load without record_on", E, 6, placement(E, record_on=None)),
+        ("dp_rank >= dp_size", E, 6, placement(E, dp_size=4, dp_rank=4)),
+        ("dp_size 0", E, 6, placement(E, dp_size=0, dp_rank=0)),
+    ]
+    # Tables whose data_ptr() does not hold their values: a lazy negative view
+    # is contiguous int32 (the kernel would read +1 where it means -1), and a
+    # sparse one has no strided data at all; both must be rejected, not raise.
+    # Only the query and sqrtsoftplus_topk see them as passed: at the registered
+    # aiter.topk_gating_placed op, torch's dispatcher handles them before any
+    # AITER code runs (as for topk_gating), so the entry call is skipped below.
+    unwrapped = len(cases)
+    ones = torch.ones(E, dtype=torch.int32, device="cuda")
+    for field, table in (
+        ("dispatch", ones),
+        ("replica_count", ones),
+        ("replicas", ones.view(E, 1)),
+        ("load", torch.zeros(E, dtype=torch.int32, device="cuda")),
+        ("record_on", torch.ones(1, dtype=torch.int32, device="cuda")),
+    ):
+        cases.append(
+            (
+                f"_neg_view {field}",
+                E,
+                6,
+                placement(E, **{field: torch._neg_view(table)}),
+            )
+        )
+    for field, table in (("dispatch", -ones), ("replicas", ones.view(E, 1))):
+        cases.append(
+            (f"sparse {field}", E, 6, placement(E, **{field: table.to_sparse()}))
+        )
+
+    def outcome_of(call, *args, **kwargs):
+        try:
+            call(*args, **kwargs)
+            return "no error"
+        except ValueError:
+            return "ValueError"
+        # What a wrong accept raises before or at launch, recorded as a bad row
+        # so the table still covers every case: a None table read
+        # (AttributeError), a sparse table's data_ptr() or another torch
+        # / HIP error (RuntimeError; c10::Error and AcceleratorError are
+        # subclasses), a bad argument type or shape (TypeError, IndexError,
+        # NotImplementedError). Any other exception stops the test.
+        except (
+            AttributeError,
+            IndexError,
+            NotImplementedError,
+            RuntimeError,
+            TypeError,
+        ) as e:
+            return type(e).__name__
+
+    rows = []
+    for n, (name, experts, topk, pl) in enumerate(cases):
+        logits = torch.randn(16, experts, device="cuda").to(torch.bfloat16)
+        bias = torch.zeros(experts, device="cuda")
+        w = torch.full((16, topk), 7.0, device="cuda")
+        i = torch.full((16, topk), 7, dtype=torch.int32, device="cuda")
+        outcome = outcome_of(sqrtsoftplus_topk, w, i, logits, bias, True, 1.0, None, pl)
+        # The public entry: its query says no, and the call raises.
+        entry = (w, i, logits, bias, pl.dispatch, pl.replica_count, pl.replicas)
+        entry += (pl.load, pl.record_on, pl.dp_size, pl.dp_rank)
+        supported = outcome_of(aiter.topk_gating_placed_supported, *entry)
+        if supported == "no error":
+            supported = aiter.topk_gating_placed_supported(*entry)
+        entry_outcome = "not called"
+        if n < unwrapped:
+            entry_outcome = outcome_of(aiter.topk_gating_placed, *entry)
+        torch.cuda.synchronize()
+        untouched = bool((i == 7).all()) and bool((w == 7.0).all())
+        rows.append(
+            {
+                "case": name,
+                "outcome": outcome,
+                "entry supported": supported,
+                "entry outcome": entry_outcome,
+                "outputs untouched": untouched,
+                "bad": int(
+                    outcome != "ValueError"
+                    or supported is not False
+                    or entry_outcome not in ("ValueError", "not called")
+                    or not untouched
+                ),
+            }
+        )
+    return rows
+
+
+def _grouped_round_reference(x, bias, scale):
+    weights, ids = biased_grouped_topk_torch(x, bias, 8, True, 8, 4)
+    ids, order = ids.sort(dim=-1)
+    return weights.gather(1, order) * scale, ids
+
+
+def _grouped_round_inputs(rows, valid):
+    x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+    # Separate group and expert cutoffs to keep the independent reference
+    # insensitive to ties. The unbiased scores still depend on the logits.
+    bias = torch.zeros(8, 32, device=x.device, dtype=x.dtype)
+    bias[:, :2] = (2 + 2 * torch.arange(8, device=x.device))[:, None]
+    count = torch.tensor([valid], device=x.device, dtype=torch.int32)
+    return x, bias.flatten(), count
+
+
+def _grouped_round_buffers(x, pitch):
+    shape = (x.shape[0], pitch)
+    weights = torch.full(shape, -0.1234567, device=x.device, dtype=torch.float32)
+    ids = torch.full(shape, -77, device=x.device, dtype=torch.int32)
+    return weights, ids
+
+
+def _grouped_round(x, bias, count, weights, ids, scale=2.5):
+    biased_grouped_topk(x, bias, weights[:, :8], ids[:, :8], 8, 4, True, scale, count)
+    return weights, ids
+
+
+@benchmark()
+def bench_grouped_round(rows, pitch):
+    # DeepSeek-R1 selects 8 of 256 experts in 4 of 8 groups. The views
+    # may be followed by a shared expert and an EP sentinel column.
+    torch.manual_seed(4567)
+    valid = rows - min(3, rows // 2)
+    x, bias, count = _grouped_round_inputs(rows, valid)
+    ref, selected = _grouped_round_reference(x[:valid], bias, 2.5)
+    buffers = _grouped_round_buffers(x, pitch)
+    rounded = os.environ.get("AITER_R1_TOPK_BF16_ROUND") == "1"
+    mode = "round" if rounded else "fp32"
+    (w, ids), us = run_perftest(lambda: _grouped_round(x, bias, count, *buffers))
+    actual, order = ids[:valid, :8].sort(dim=-1)
+    assert torch.equal(actual, selected)
+    got = w[:valid, :8].gather(1, order)
+    # BF16 has at most 2^-8 relative rounding error for normal values.
+    err = checkAllclose(ref, got, rtol=4e-3 if rounded else 1e-4, atol=5e-6, msg=mode)
+    assert err == 0, f"{mode}: {err:.2%} invalid routed weights"
+    assert torch.equal(got, got.bfloat16().float()) == rounded
+    assert (w[valid:, :8] == 0).all() and (ids[valid:, :8] == -1).all()
+    assert (w[:, 8:] == -0.1234567).all() and (ids[:, 8:] == -77).all()
+    nbytes = (
+        (valid + 1) * 256 * x.element_size()
+        + rows * 8 * (w.element_size() + ids.element_size())
+        + count.element_size()
+    )
+    # Logical sigmoid, bias, group sums and normalization / scaling.
+    flops = valid * (5 * 256 + 8 + 7 + 2 * 8)
+    return {
+        "gfx": get_gfx_runtime(),
+        f"{mode} us": us,
+        f"{mode} TFLOPS": flops / us / 1e6,
+        f"{mode} TB/s": nbytes / us / 1e6,
+        f"{mode} err": err,
+    }
+
+
+def _check_grouped_strides(x, bias):
+    # Compare independently pitched views with packed rows, including the
+    # pad-row stores. The extra row catches a write past a shorter pitch.
+    x = x[:4]
+    count = torch.tensor([2], device=x.device, dtype=torch.int32)
+
+    def check(logits, b, groups, selected):
+        def run(w, ids):
+            if b is None:
+                grouped_topk(logits, w, ids, groups, selected, True, True, 2.5, count)
+            else:
+                biased_grouped_topk_hip(
+                    logits, b, w, ids, groups, selected, True, 2.5, count
+                )
+
+        ref, indices = _grouped_round_buffers(logits, 8)
+        run(ref, indices)
+        assert (ref[2:] == 0).all() and (indices[2:] == -1).all()
+        for wp, ip in ((9, 8), (8, 9)):
+            w = ref.new_full((5, wp), -0.1234567)
+            ids = indices.new_full((5, ip), -77)
+            run(w[:4, :8], ids[:4, :8])
+            assert torch.equal(w[:4, :8], ref) and torch.equal(ids[:4, :8], indices)
+            assert (w[:, 8:] == -0.1234567).all() and (w[4] == -0.1234567).all()
+            assert (ids[:, 8:] == -77).all() and (ids[4] == -77).all()
+
+        return ref, indices
+
+    check(x, bias, 8, 4)  # wave64 opt-sort or wave32 register path
+    # Four BF16 elements of offset force the wave32 grouped fallback.
+    fallback = check(torch.nn.functional.pad(x, (4, 0))[:, 4:], bias, 8, 4)
+    check(x.repeat(1, 2), bias.repeat(2), 1, 1)  # wave32 multi-wave
+    check(x, None, 8, 4)  # unbiased grouped
+    check(x, None, 1, 1)  # unbiased register
+    # 256 tied scores exceed the 64-candidate limit in topk_reg_kernel.
+    # Row 1 takes the fallback at a nonzero offset, where the pitches differ.
+    tied = x.clone()
+    tied[1].zero_()
+    check(tied, None, 1, 1)
+    return tuple(t.cpu() for t in fallback)
+
+
+def _check_grouped_views(x, bias):
+    # Broadcast and overlapping logit rows are read-only. A single output
+    # row does not need a pitch. The trailing bias values are unused.
+    for logits, b, pitch in (
+        (x, bias[None, :], 8),
+        (x[:1].expand(4, -1), bias, 8),
+        (x.as_strided((4, 256), (128, 1)), bias, 8),
+        (x, torch.nn.functional.pad(bias, (0, 1)), 8),
+        (x[:1], bias, 9),
+        (x.as_strided((1, 256), (0, 1)), bias, 9),
+        (x[:0], bias, 9),
+    ):
+        ref, ids = _grouped_round_buffers(logits, 8)
+        _grouped_round(logits.contiguous(), bias, None, ref, ids)
+        w, _ = _grouped_round_buffers(logits, pitch)
+        out = torch.empty_like(ids)
+        _grouped_round(logits, b, None, w, out)
+        assert torch.equal(w[:, :8], ref) and torch.equal(ids, out)
+        assert (w[:, 8:] == -0.1234567).all()
+
+    ref, ids = _grouped_round_buffers(x[:2], 8)
+    _grouped_round(x[:2], bias, None, ref, ids)
+    packed = ref.new_empty((3, 16))
+    left, right = packed[:2, :8], packed.view(torch.int32)[:2, 8:]
+    _grouped_round(x[:2], bias, None, left, right)
+    assert torch.equal(left, ref) and torch.equal(right, ids)
+    w, idx = _grouped_round_buffers(x, 9)
+    gap = idx[0, 8:9].fill_(1)
+    _grouped_round(x, bias, gap, w, idx)
+    assert torch.equal(w[0, :8], ref[0]) and torch.equal(idx[0, :8], ids[0])
+    assert (w[1:, :8] == 0).all() and (idx[1:, :8] == -1).all() and gap.item() == 1
+
+    if torch.cuda.device_count() > 1:
+        other = (x.device.index + 1) % torch.cuda.device_count()
+        for route in (biased_grouped_topk, biased_grouped_topk_hip):
+            out, indices = _grouped_round_buffers(x[:2], 8)
+            with torch.cuda.device(other), torch.cuda.stream(
+                torch.cuda.default_stream(other)
+            ):
+                route(x[:2], bias, out, indices, 8, 4, True, 2.5)
+                assert torch.cuda.current_device() == other
+            assert torch.equal(out, ref) and torch.equal(indices, ids)
+
+
+def _grouped_round_samples(rounded):
+    torch.manual_seed(4567)
+    x, bias, count = _grouped_round_inputs(64, 64)
+    bias.normal_(std=0.01)
+    w, ids = _grouped_round_buffers(x, 9)
+    _grouped_round(x, bias, count, w, ids)
+    assert torch.equal(w[:, :8], w[:, :8].bfloat16().float()) == rounded
+    fallback = _check_grouped_strides(x, bias)
+    _check_grouped_views(x, bias)
+
+    y, idx = _grouped_round_buffers(x, 9)
+    torch.compile(_grouped_round, backend="inductor", fullgraph=True)(
+        x, bias, count, y, idx
+    )
+    assert torch.equal(y, w) and torch.equal(idx, ids)
+    samples = [(w[:, :8].cpu(), ids[:, :8].cpu()), fallback]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _grouped_round(x, bias, count, y, idx, 1.3125)
+    for valid in (64, 13, 0):
+        count.fill_(valid)
+        x.normal_()
+        graph.replay()
+        _grouped_round(x, bias, count, w, ids, 1.3125)
+        assert torch.equal(y, w) and torch.equal(idx, ids)
+        assert (y[:, 8] == -0.1234567).all() and (idx[:, 8] == -77).all()
+        assert (y[valid:, :8] == 0).all() and (idx[valid:, :8] == -1).all()
+        samples.append((w[:, :8].cpu(), ids[:, :8].cpu()))
+
+    # Supported controls stay FP32. Mixed dtypes are checked separately.
+    controls = []
+    for logits, b, groups, selected, norm, k, scale in (
+        (x.half(), bias.half(), 8, 4, True, 8, 2.5),
+        (x.repeat(1, 2), bias.repeat(2), 8, 4, True, 8, 2.5),
+        (x, bias, 8, 2, True, 8, 2.5),
+        (x, bias, 4, 4, True, 8, 2.5),
+        (x, bias, 8, 4, False, 8, 2.5),
+        (x, bias, 8, 4, True, 4, 2.5),
+        (x, bias, 8, 4, True, 8, -1.25),
+    ):
+        biased_grouped_topk(
+            logits, b, w[:, :k], ids[:, :k], groups, selected, norm, scale
+        )
+        assert not torch.equal(w[:, :k], w[:, :k].bfloat16().float())
+        controls.append((w[:, :k].cpu(), ids[:, :k].cpu()))
+    return samples, controls
+
+
+def _mixed_grouped_call(device, flag, logits_dtype, bias_dtype, error_path):
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with open(error_path, "w") as err:
+        os.dup2(err.fileno(), 2)
+    os.environ["AITER_R1_TOPK_BF16_ROUND"] = flag
+    torch.cuda.set_device(device)
+    x, bias, _ = _grouped_round_inputs(1, 1)
+    w, ids = _grouped_round_buffers(x, 8)
+    biased_grouped_topk_hip(
+        x.to(logits_dtype), bias.to(bias_dtype), w, ids, 8, 4, True, 2.5
+    )
+
+
+def _check_mixed_grouped_dtypes():
+    # The native grouped path aborts on mixed dtypes. Dropping either BF16
+    # check would let the rounded specialization bypass that rejection.
+    ctx = get_context("spawn")
+    pairs = ((torch.float16, torch.bfloat16), (torch.bfloat16, torch.float32))
+    for flag, (logits, bias) in itertools.product(("0", "1"), pairs):
+        with tempfile.NamedTemporaryFile() as err:
+            child = ctx.Process(
+                target=_mixed_grouped_call,
+                args=(torch.cuda.current_device(), flag, logits, bias, err.name),
+            )
+            child.start()
+            child.join(120)
+            if child.is_alive():
+                child.kill()
+                child.join()
+                raise TimeoutError(f"Mixed Top-K timed out: {flag}, {logits}, {bias}")
+            message = err.read().decode(errors="replace")
+            assert child.exitcode == -signal.SIGABRT and (
+                "Mixed bias dtype requires the register top-k path" in message
+            ), (flag, logits, bias, child.exitcode, message)
+
+
+def _other_grouped_mode(rounded, device):
+    os.environ["AITER_R1_TOPK_BF16_ROUND"] = "1" if rounded else "0"
+    torch.cuda.set_device(device)
+    return _grouped_round_samples(rounded)
+
+
+def check_grouped_round():
+    # HIP caches the selection on first use. Run the other precision in a
+    # fresh interpreter and compare identical inputs without changing this one.
+    enabled = os.environ.get("AITER_R1_TOPK_BF16_ROUND") == "1"
+    here = _grouped_round_samples(enabled)
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+        other = pool.submit(
+            _other_grouped_mode, not enabled, torch.cuda.current_device()
+        ).result()
+    (fp, control), (rounded, unchanged) = (other, here) if enabled else (here, other)
+    for (w, ids), (y, idx) in zip(fp, rounded):
+        assert torch.equal(y.view(torch.int32), w.bfloat16().float().view(torch.int32))
+        assert torch.equal(ids, idx)
+    for (w, ids), (y, idx) in zip(control, unchanged):
+        assert torch.equal(w, y) and torch.equal(ids, idx)
+    _check_mixed_grouped_dtypes()
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
+    arch = get_gfx_runtime()
+    if arch not in SUPPORTED_GFX:
+        aiter.logger.warning("topk_gating unsupported on %s; skipping", arch)
         return
 
     parser = argparse.ArgumentParser(
@@ -1318,6 +1961,7 @@ def main():
         type=lambda s: [x.strip() for x in s.split(",")],
         default=[
             "sigmoid",
+            "rounded-grouped",
             "softplus",
             "softmax",
             "nan",
@@ -1329,11 +1973,15 @@ def main():
             "flydsl-sqrtsoftplus",
             "flydsl-sqrtsoftplus-scale",
             "flydsl-sqrtsoftplus-device",
+            "flydsl-sqrtsoftplus-placement",
+            "flydsl-sqrtsoftplus-placement-rejects",
         ],
         help="Comma-separated list of sections to run: "
-        "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
+        "sigmoid,biased-sigmoid,rounded-grouped,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
         "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
-        "flydsl-sqrtsoftplus-device (default: all except biased-sigmoid). "
+        "flydsl-sqrtsoftplus-device,flydsl-sqrtsoftplus-placement,"
+        "flydsl-sqrtsoftplus-placement-rejects "
+        "(default: all except biased-sigmoid). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
         "eplb, pad-rows and unaligned "
         "each sweep all score functions. --score-func is a deprecated alias.",
@@ -1346,8 +1994,14 @@ def main():
     num_experts_list = to_list(args.num_experts)
     num_tokens_list = to_list(args.num_tokens)
     topk_list = to_list(args.topk)
-    dtype_list = to_list(args.dtype)
+    # str2Dtype returns a tuple for comma-separated values within one argument.
+    dtype_list = [dtype for value in args.dtype for dtype in to_list(value)]
     sections = args.section
+    if sections == ["rounded-grouped"] and torch.bfloat16 not in dtype_list:
+        parser.error("--section rounded-grouped requires bf16 in --dtype")
+    run_rounded = "rounded-grouped" in sections and torch.bfloat16 in dtype_list
+    if run_rounded and (not num_tokens_list or min(num_tokens_list) <= 0):
+        parser.error("--section rounded-grouped requires positive --num-tokens")
 
     failed_sections: list[str] = []
 
@@ -1369,6 +2023,17 @@ def main():
             print(f"\nERROR: {len(errors)} sigmoid config(s) had errors > 1%!")
             print(errors.to_string(index=False))
             failed_sections.append("sigmoid")
+
+    if run_rounded:
+        check_grouped_round()
+        results = [
+            bench_grouped_round(*case)
+            for case in itertools.product(num_tokens_list, (8, 9, 10))
+        ]
+        aiter.logger.info(
+            "Grouped Top-K weight precision (markdown):\n%s",
+            pd.DataFrame(results).to_markdown(index=False),
+        )
 
     # -- gfx1250 caller-owned biased sigmoid: Triton versus HIP -------------
     # The Triton kernel keeps the wave32 tie order, which wave64 HIP does not.
@@ -1697,6 +2362,46 @@ def main():
                 )
                 print(errors.to_string(index=False))
                 failed_sections.append("flydsl-sqrtsoftplus-device")
+
+    # -- FlyDSL sqrtsoftplus router with an expert placement (EPLB) ---------
+    if "flydsl-sqrtsoftplus-placement-rejects" in sections:
+        # Rejected before any build: runs on any GPU with FlyDSL.
+        df = pd.DataFrame(check_flydsl_sqrtsoftplus_placement_rejects())
+        aiter.logger.info(
+            "FlyDSL sqrtsoftplus placement rejects (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
+        if (df["bad"] > 0).any():
+            print(df[df["bad"] > 0].to_string(index=False))
+            failed_sections.append("flydsl-sqrtsoftplus-placement-rejects")
+
+    if "flydsl-sqrtsoftplus-placement" in sections:
+        if get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus-placement needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus_placement(E, k, T, kind)
+                    for (E, k), T, kind in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
+                        (1, 5, 100, 600, 1024, 4096),
+                        ("ties", "special"),
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus with an expert placement "
+                "(markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[df["bad"] > 0]
+            if len(errors) > 0:
+                print(
+                    f"\nERROR: {len(errors)} flydsl-sqrtsoftplus-placement "
+                    "config(s) failed!"
+                )
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus-placement")
 
     if failed_sections:
         print(

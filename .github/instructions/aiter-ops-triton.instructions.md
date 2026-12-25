@@ -162,6 +162,8 @@ In MOE dispatch tables, flag:
 In unified attention configs, flag:
 
 - A table without an `"any"` entry.
+- An `attn_2d_deterministic` entry other than `"any"`. Deterministic prefill
+  must use the same config for every batch.
 - A dtype tag that is not `bf16`, `fp8` or `nvfp4`. fp16 uses `bf16`.
 - A three-dtype key (`DT_<q>_<k>_<v>`) with `any` in it, or with the same V
   and K tags. The loader tries a three-dtype key only when the V cache dtype
@@ -169,6 +171,15 @@ In unified attention configs, flag:
 - A change to the `DT` fallback order (`DT_<q>_<k>_<v>`, `DT_<q>_<k>`,
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
+
+In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
+
+- A rule without `H`, `Hg`, `K`, `V`, `BT` and `config`, or a `config` without
+  `BK`, `BV`, `num_warps` and `num_stages`.
+- A rule in a tree whose CU count was not measured. The rules match exact
+  shapes and apply only on that tree's devices.
+- A change to the matching (exact shape, `min_programs`, autotuning off only)
+  without an update to `configs/AGENTS.md` and `aiter/ops/triton/README.md`.
 
 ## Configs: Python code
 
