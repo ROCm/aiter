@@ -216,16 +216,18 @@ def _check(ex, rows):
 
 def _check_race(ex, rows=RACE_ROWS, iters=RACE_ITERS):
     """Calls back to back with new data in the same buffers and no host sync:
-    a rank overwriting a peer's input or output too early corrupts a result."""
+    a rank overwriting a peer's input or output too early corrupts a result.
+    The inputs are made up front, so the next call stages its input into the
+    send region right after the last one returns: a put of the last call still
+    reading it would send the new bytes."""
+    xs = [ex.data(rows, seed=100 + it) for it in range(iters)]
     for m in ex.methods():
         if m in ("rccl", "allgather"):
             continue
-        xs, outs = [], []
-        for it in range(iters):
-            x = ex.data(rows, seed=100 + it)
+        outs = []
+        for x in xs:
             ex.stage(m, x)
             outs.append(ex.call(m, x, rows).clone())
-            xs.append(x)
         torch.cuda.synchronize()
         for it, (x, out) in enumerate(zip(xs, outs)):
             assert torch.equal(out, ex.call("rccl", x, rows)), f"{m}: iter {it} differs"

@@ -7,7 +7,8 @@ a rank's input is ``world`` equal chunks, chunk j going to rank j; its output is
 ``world`` chunks, chunk i the one rank i sent it. No CU moves the bytes: a
 one-workgroup kernel posts the puts on MORI's SDMA queues (``SdmaComm``,
 ``num_queues`` per peer, each chunk split across them), a second one waits for
-every peer's puts to land. The rank's own chunk is a same-device copy, by
+every peer's puts to land and for its own puts to finish reading the send
+region. The rank's own chunk is a same-device copy, by
 default a CU copy (``own_copy="cu"``: ~20 us for 47 MiB, overlapping the SDMA
 transfers). ``own_copy="sdma"`` uses ``hipMemcpyAsync`` of kind
 ``hipMemcpyDeviceToDeviceNoCU`` instead, but on gfx1250 that copy next to
@@ -51,7 +52,11 @@ Contract (as MORI's SdmaAllGatherOp): construction is collective; every rank
 makes the same calls in the same order with the same chunk size; when a rank
 calls again it is done reading its previous output. The post kernel stores
 "ready for epoch e" into every peer and writes into a peer only once that peer
-has said the same, so a late reader is never overwritten.
+has said the same, so a late reader is never overwritten. The wait kernel
+returns only once this rank's own puts have drained, so its send region may be
+written again right after it (the copy-in of the next call, or a producer
+writing ``send_view``): a put still reading it would otherwise send the next
+call's bytes.
 
 No ``from __future__ import annotations`` here: FlyDSL reads the kernels'
 ``fx.Int64`` annotations as objects; as strings they become 32-bit arguments.
@@ -99,9 +104,9 @@ def _hip():
 
 
 @functools.cache
-def _has_put2d_ptr() -> bool:
+def _bitcode_has(symbol: str) -> bool:
     with open(sdma_bitcode(), "rb") as f:
-        return b"cco_sdma_put2d_ptr__thread" in f.read()
+        return symbol.encode() in f.read()
 
 
 @functools.cache
@@ -136,6 +141,12 @@ def _kernels(rank: int, world: int, nq: int):
     )
     sig_slot = link_extern(
         ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
+        bitcode_path=bc,
+    )
+    # drains one of this rank's (peer, queue) SDMA queues: every put posted on
+    # it has finished, so it no longer reads the send region
+    quiet_queue = link_extern(
+        ffi("cco_sdma_quiet_queue", ["uint64", "int32", "int32"], "int32"),
         bitcode_path=bc,
     )
     put2d_ptr = link_extern(
@@ -277,24 +288,39 @@ def _kernels(rank: int, world: int, nq: int):
             if tid == i32(0):
                 g_st_sys(ctrl + fx.Int64(4 * _EPOCH), epoch)
 
+    # wait: one thread per (peer, queue) -- more than _BLOCK pairs take a
+    # second lap. A thread waits for the peer's put on that queue to land here,
+    # then drains its own put to the peer on that queue: wait returns only once
+    # the send region is no longer read, so the next call (or a producer
+    # writing send_view) may overwrite it. The puts both ways start on the same
+    # READY round trip and move the same chunk, so the drain mostly finds the
+    # queue idle: one read of its pointers. After a fault (a peer never
+    # arrived) the drain is skipped: MORI's has no bound, and the outputs are
+    # invalid anyway.
+    pairs = world * nq
+    laps = (pairs + _BLOCK - 1) // _BLOCK
+
     @flyc.kernel(name=f"aiter_sdma_a2a_wait_{tag}", known_block_size=[_BLOCK, 1, 1])
     def wait_kernel(dc: fx.Int64, base: fx.Int64, off_ctrl: fx.Int64, live: fx.Int32):
         tid = fx.Int32(gpu.thread_id("x"))
         ctrl = base + off_ctrl
         fault = ctrl + fx.Int64(4 * _FAULT)
-        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
-            if tid < i32(world):  # noqa: SIM102 (each `if` is a device branch)
-                if tid != i32(rank):
-                    for q in range_constexpr(nq):
-                        word = _READY + world + q
+        if live == i32(1):
+            for lap in range_constexpr(laps):
+                t = tid + i32(lap * _BLOCK)
+                p = t // i32(nq)
+                q = t - p * i32(nq)
+                if t < i32(pairs):  # noqa: SIM102 (each `if` is a device branch)
+                    if p != i32(rank):
+                        # EXPECT[p][q]: one put per (peer, queue) a call
                         cnt = ctrl + (
-                            fx.Int64(word) + fx.Int64(tid) * fx.Int64(nq)
+                            fx.Int64(_READY + world) + fx.Int64(t)
                         ) * fx.Int64(4)
-                        want = g_ld_sys(cnt) + i32(
-                            1
-                        )  # one put per (peer, queue) a call
-                        spin_until(fx.Int64(sig_slot(dc, tid, i32(q))), want, fault)
+                        want = g_ld_sys(cnt) + i32(1)
+                        spin_until(fx.Int64(sig_slot(dc, p, q)), want, fault)
                         g_st_sys(cnt, want)
+                        if g_ld_sys(fault) == i32(0):
+                            quiet_queue(dc, p, q)
         gpu.barrier()
 
     @flyc.jit
@@ -389,7 +415,14 @@ class SdmaAllToAll:
             raise ValueError(f"layout={layout!r}: 'stacked' or 'rows'")
         if layout == "rows" and own_copy != "cu":
             raise ValueError("layout='rows' copies the own chunk with the CU")
-        if layout == "rows" and not _has_put2d_ptr():
+        if not _bitcode_has("cco_sdma_quiet_queue"):
+            # checked up front, as the 2D put below: a kernel that fails to load
+            # leaves a HIP error that the next torch launch reports as its own
+            raise RuntimeError(
+                "SdmaAllToAll needs MORI's cco_sdma_quiet_queue, not in "
+                + sdma_bitcode()
+            )
+        if layout == "rows" and not _bitcode_has("cco_sdma_put2d_ptr__thread"):
             # checked up front: a kernel that fails to load leaves a HIP error
             # that the next torch launch reports as its own
             raise RuntimeError(
@@ -556,7 +589,8 @@ class SdmaAllToAll:
             )
 
     def wait(self, stream=None) -> None:
-        """Enqueue the wait for every peer's chunk of the last ``start``."""
+        """Enqueue the wait for every peer's chunk of the last ``start``, and for
+        this rank's own puts to drain (the send region is free once it returns)."""
         stream = stream or torch.cuda.current_stream()
         _, _, off_ctrl = self._offs
         self._wait(
