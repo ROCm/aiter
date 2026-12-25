@@ -38,6 +38,7 @@ from ..segments.ck_tile import (
     cktile_relu2,
     cktile_split_k,
     flydsl_mxfp4,
+    fp8_gate_up_unsupported,
 )
 from ..segments.defaults import BLOCK_SIZE_M
 from ..segments.whole_graph import flydsl_clamps_by_default
@@ -210,6 +211,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "fp8_gate_up_unsupported": fp8_gate_up_unsupported,
     "flydsl_clamps_by_default": flydsl_clamps_by_default,
     "swiglu_other_clamp": _swiglu_other_clamp,
 }

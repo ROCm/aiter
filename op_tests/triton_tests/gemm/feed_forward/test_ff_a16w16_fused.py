@@ -7,7 +7,10 @@ import triton
 from aiter.ops.triton._triton_kernels.gemm.feed_forward.ff_a16w16_fused_ungated import (
     _get_config,
 )
-from aiter.ops.triton.gemm.feed_forward._utils import _ff_fused_output
+from aiter.ops.triton.gemm.feed_forward._utils import (
+    _ff_fused_output,
+    _ff_fused_reduce,
+)
 from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_gated import (
     ff_a16w16_fused_gated,
 )
@@ -110,6 +113,8 @@ _RETUNED_GATED_SHAPES = [
 _RETUNED_UNGATED_SHAPES = [
     (8, 1280, 16384),  # N=16384,K=1280 M_LEQ_8
     (64, 1280, 16384),  # N=16384,K=1280 M_LEQ_64
+    (512, 4096, 12288),  # N=12288,K=4096 M_LEQ_512
+    (1024, 4096, 12288),  # N=12288,K=4096 M_LEQ_1024
 ]
 
 
@@ -163,7 +168,7 @@ def test_ff_a16w16_fused_ungated_m8_launch(batch, hidden_dim, intermediate_dim, 
 def _programs_along_n(batch, n, k):
     # Programs along N with the config that the wrapper loads for (M, N, K) of
     # w_up. The tests below check that the shipped config gives the path they
-    # cover: one program along N (y can be stored) or several (atomic adds).
+    # cover: one program along N (y can be stored) or several (partial sums).
     config, _ = _get_config(batch, n, k)
     return triton.cdiv(n, config["BLOCK_SIZE_N"])
 
@@ -181,7 +186,7 @@ def _biases(bias, hidden_dim, intermediate_dim, dtype):
 # and gfx942, the first three shapes have one program along N and the last
 # three have several: (17, 200 -> 384) has a ragged K tail, (7, 512 -> 1120) a
 # ragged N tail and (64, 1024 -> 4096) 16 programs along N. With y given
-# (output=True) every shape takes the atomic path; without it the one-program
+# (output=True) every shape takes the partial-sum path; without it the one-program
 # shapes take the store path.
 _BIAS_SHAPES = [
     (8, 32, 256, True),
@@ -232,7 +237,7 @@ def test_ff_a16w16_fused_ungated_bias(shape, dtype, output, activation, bias):
 
 # fp32 biases with bf16 x: the kernel adds each bias in fp32, so the wrapper
 # accepts the dtype of x or float32. Both bias flags, on a shape with one
-# program along N without y (store path) and one with several (atomic adds).
+# program along N without y (store path) and one with several (partial sums).
 @pytest.mark.parametrize(
     "shape, output", [((8, 32, 256, True), False), ((17, 200, 384, False), True)]
 )
@@ -256,17 +261,17 @@ def test_ff_a16w16_fused_ungated_fp32_bias(shape, output):
     )
 
 
-# With y not given and one program along N, the kernel stores y instead of adding
-# to a zero-filled y. Each element gets one partial product either way, so the
-# two paths must give the same bits. Every shape has one program along N with
-# the shipped configs of gfx950 and gfx942; on gfx950 the last one has four
-# programs along M.
+# With y not given and one program along N, the kernel stores y directly. Given
+# y with accumulate, the kernel writes an fp32 partial and y is added to it.
+# Each element gets one partial product either way, so the two paths must give
+# the same bits. Every shape has one program along N with the shipped configs of
+# gfx950 and gfx942; on gfx950 the last one has four programs along M.
 @pytest.mark.parametrize(
     "batch, hidden_dim, intermediate_dim",
     [(8, 32, 256), (16, 64, 256), (1, 128, 256), (3, 5, 2), (64, 32, 128)],
 )
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_ff_a16w16_fused_ungated_store_matches_atomic(
+def test_ff_a16w16_fused_ungated_store_matches_add(
     batch, hidden_dim, intermediate_dim, with_bias
 ):
     assert _programs_along_n(batch, intermediate_dim, hidden_dim) == 1
@@ -289,9 +294,7 @@ def test_ff_a16w16_fused_ungated_store_matches_atomic(
 @pytest.mark.parametrize(
     "batch, hidden_dim, intermediate_dim", [(8, 32, 128), (64, 64, 128)]
 )
-def test_ff_a16w16_fused_gated_store_matches_atomic(
-    batch, hidden_dim, intermediate_dim
-):
+def test_ff_a16w16_fused_gated_store_matches_add(batch, hidden_dim, intermediate_dim):
     assert _programs_along_n(batch, 2 * intermediate_dim, hidden_dim) == 1
     torch.manual_seed(0)
     x, w1, w2, out_dtype, _, y = generate_ff_inputs(
@@ -310,7 +313,7 @@ def test_ff_a16w16_fused_gated_store_matches_atomic(
 
 # A given y: accumulate=True (the default) adds the result to it,
 # accumulate=False overwrites it, with stores (one program along N) or with
-# atomic adds after a zero fill (several programs along N).
+# the fixed-order sum of the partials (several programs along N).
 @pytest.mark.parametrize(
     "gated, intermediate_dim, one_program_n",
     [(False, 256, True), (False, 1024, False), (True, 128, True), (True, 512, False)],
@@ -330,10 +333,7 @@ def test_ff_a16w16_fused_y_accumulate(gated, intermediate_dim, one_program_n):
     y = y0.clone()
     out = fn(x, w1, w2, out_dtype, y=y, accumulate=False, activation="gelu_tanh")
     assert out is y
-    if one_program_n:
-        assert torch.equal(out, result)
-    else:
-        torch.testing.assert_close(out, result, atol=1e-2, rtol=1e-2)
+    assert torch.equal(out, result)
 
     y = y0.clone()
     out = fn(x, w1, w2, out_dtype, y=y, activation="gelu_tanh")
@@ -341,35 +341,71 @@ def test_ff_a16w16_fused_y_accumulate(gated, intermediate_dim, one_program_n):
     torch.testing.assert_close(out, y0 + result, atol=5e-2, rtol=5e-2)
 
 
-# _ff_fused_output is host code: which y the kernel writes and whether it
-# stores (atomic_y False) or adds (atomic_y True).
-@pytest.mark.parametrize("one_program_n", [True, False])
+# _ff_fused_output and _ff_fused_reduce are host code: where the kernel writes
+# (out, or fp32 partials per program along N) and how the partials are summed.
+@pytest.mark.parametrize("n_programs", [1, 3])
 @pytest.mark.parametrize(
     "given_y, accumulate", [(False, True), (True, True), (True, False)]
 )
-def test_ff_fused_output(given_y, accumulate, one_program_n):
+def test_ff_fused_output(given_y, accumulate, n_programs):
     shape, dtype, device = (3, 5), torch.bfloat16, torch.device("cuda", 0)
     y0 = torch.full(shape, 2.0, dtype=dtype, device=device) if given_y else None
     y_in = None if y0 is None else y0.clone()
-    y, atomic_y = _ff_fused_output(
-        y_in, accumulate, one_program_n, shape, dtype, device
-    )
-    assert y.shape == shape and y.dtype == dtype and y.device == device
-    if given_y:
-        assert y is y_in
-    if given_y and accumulate:
-        # The result is added to the given y, which keeps its values.
-        assert atomic_y
-        assert torch.equal(y, y0)
-    elif one_program_n:
-        # Each element gets one partial product, so the kernel stores it.
-        assert not atomic_y
+    out, partials = _ff_fused_output(y_in, accumulate, n_programs, shape, dtype, device)
+    if n_programs == 1 and not (given_y and accumulate):
+        # One partial product per element: the kernel stores into out.
+        assert partials is None
+        assert out.shape == shape and out.dtype == dtype and out.device == device
         if given_y:
-            assert torch.equal(y, y0)
-    else:
-        # Several programs add to y, which must start at zero.
-        assert atomic_y
-        assert torch.equal(y, torch.zeros(shape, dtype=dtype, device=device))
+            assert out is y_in
+            assert torch.equal(out, y0)
+        return
+    assert partials.shape == (n_programs, *shape)
+    assert partials.dtype == dtype
+    # Each program along N contributes 0.5 to every element.
+    partials.fill_(0.5)
+    result = _ff_fused_reduce(y_in, partials, accumulate)
+    expected = torch.full(shape, 0.5 * n_programs, dtype=dtype, device=device)
+    if given_y and accumulate:
+        expected += y0
+    if given_y:
+        assert result is y_in
+    assert result.dtype == dtype and result.device == device
+    assert torch.equal(result, expected)
+
+
+# The same inputs give the same bits on every call: the partials are summed in a
+# fixed order, with no atomic adds.
+@pytest.mark.parametrize(
+    "fn, batch, hidden_dim, intermediate_dim",
+    [
+        (ff_a16w16_fused_ungated, 17, 200, 384),
+        (ff_a16w16_fused_ungated, 64, 1024, 4096),
+        (ff_a16w16_fused_ungated, 1795, 4096, 12288),
+        (ff_a16w16_fused_gated, 64, 1024, 4096),
+    ],
+)
+def test_ff_a16w16_fused_deterministic(fn, batch, hidden_dim, intermediate_dim):
+    gated = fn is ff_a16w16_fused_gated
+    torch.manual_seed(0)
+    x, w1, w2, out_dtype, _, _ = generate_ff_inputs(
+        batch,
+        hidden_dim,
+        intermediate_dim,
+        torch.bfloat16,
+        gating=gated,
+        output=False,
+    )
+    first = fn(x, w1, w2, out_dtype, activation="gelu_tanh")
+    for _ in range(3):
+        assert torch.equal(fn(x, w1, w2, out_dtype, activation="gelu_tanh"), first)
+    # With a given y (accumulate), the sum is added to it in the same way.
+    y0 = torch.randn(batch, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    first_add = fn(x, w1, w2, out_dtype, y=y0.clone(), activation="gelu_tanh")
+    for _ in range(3):
+        y = y0.clone()
+        out = fn(x, w1, w2, out_dtype, y=y, activation="gelu_tanh")
+        assert torch.equal(out, first_add)
 
 
 # Small FFNs with their own gfx950 config file, keyed by the (N, K) of w_up:

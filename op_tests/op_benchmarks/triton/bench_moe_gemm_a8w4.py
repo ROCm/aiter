@@ -44,6 +44,15 @@ Everything except the GEMMs -- gating, routing, and the activation quantization
 that feeds each layer -- is built once outside the timed region, so the numbers
 cover the two projections and nothing else.
 
+--ep simulates one rank of an expert-parallel layer: --experts TOTAL is the
+global count, this process holds TOTAL/EP experts, and tokens are routed over
+all TOTAL. moe2 then does not reduce its rows. It delivers them to a combine
+window through `EpCombineScatter`, as the EP combine does. The window here is
+a local buffer with the row layout of the symmetric window (EP regions of
+`ceil(batch / EP) * TOPK` rows). --ep-scatter selects how the rows get there:
+`fused` stores them from the GEMM epilogue, and `standalone` runs the separate
+`_scatter_grouped` kernel after the GEMM.
+
 moe_gemm_a8w4 defaults to the gluon kernels on gfx1250 and the triton kernel
 everywhere else; --backend pins one instead (gluon needs gfx1250). Under gluon
 the variant follows routing's block_m *and* the projection's K -- persistent
@@ -65,10 +74,16 @@ import torch
 from aiter.ops.shuffle import shuffle_weight_gfx1250
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
-from aiter.ops.triton.moe.moe_routing.routing import _USE_HERD, routing
+from aiter.ops.triton.moe.moe_routing.routing import (
+    _USE_HERD,
+    EpScatterGeometry,
+    routing,
+)
 from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp, downcast_to_static_fp8
+from aiter.ops.triton.moe.reduce import EpCombineScatter
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.shuffle import shuffle_scale_moe
+from op_tests.op_benchmarks.triton.bench_moe_gemm_a4w4 import ep_routing
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
     get_parser,
@@ -82,6 +97,8 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 LAYERS = ("moe1", "moe2", "total")
 # activation formats --act-dtype accepts; the weights are always mxfp4
 ACT_DTYPES = ("fp8", "mx8")
+# how moe2 delivers its rows under --ep; see the module docstring
+EP_SCATTER_MODES = ("fused", "standalone")
 
 
 def compute_roofline(
@@ -300,6 +317,8 @@ _POOL_FIELDS = [
     "x2_static_scale",
     "b2",
     "scatter_indx",
+    "gate_valid",
+    "ep_scatter",
     "swizzle_mx_scale2",
     "y1_bytes",
 ]
@@ -323,6 +342,8 @@ def _generate_pool_inputs(
     alpha,
     limit,
     swiglu_add_residual,
+    ep,
+    ep_scatter_mode,
 ):
     """One full weight-init draw: weights, routing, and the layer-1 swiglu
     output layer 2 reads. Regenerated per pool entry, so replaying through the
@@ -332,19 +353,21 @@ def _generate_pool_inputs(
     """
     rank = 0
     dev = f"cuda:{rank}"
+    # under --ep this rank holds one shard of the experts
+    n_expts_local = n_expts_tot // ep
 
     # -- init data --
     # weights
     wg = torch.randn((dim1, n_expts_tot), dtype=torch.float32, device=dev)
-    w1 = torch.randn((n_expts_tot, dim1, dim2 // TP), dtype=torch.float32, device=dev)
+    w1 = torch.randn((n_expts_local, dim1, dim2 // TP), dtype=torch.float32, device=dev)
     w2 = torch.randn(
-        (n_expts_tot, dim2 // TP // 2, dim1), dtype=torch.float32, device=dev
+        (n_expts_local, dim2 // TP // 2, dim1), dtype=torch.float32, device=dev
     )
     # biases
     bg = torch.randn((n_expts_tot,), dtype=torch.float32, device=dev)
     if bias:
-        b1 = torch.randn((n_expts_tot, dim2 // TP), dtype=torch.float32, device=dev)
-        b2 = torch.randn((n_expts_tot, dim1), dtype=torch.float32, device=dev)
+        b1 = torch.randn((n_expts_local, dim2 // TP), dtype=torch.float32, device=dev)
+        b2 = torch.randn((n_expts_local, dim1), dtype=torch.float32, device=dev)
     else:
         b1 = b2 = None
 
@@ -362,10 +385,33 @@ def _generate_pool_inputs(
 
     # -- routing + layer-1 activations --
     x = torch.randn((batch, dim1), dtype=torch.bfloat16, device=dev)
+    # A kernel module load with the weight setup still in flight can wait
+    # without end on gfx1250, so finish that work first.
+    torch.cuda.synchronize(dev)
     logits = gemm_a16w16(x, wg.T, bg)
     if routed_experts is not None:
         logits, _ = pin_routed_experts(logits, routed_experts, n_expts_act)
-    rdata, gather_indx, scatter_indx = routing(logits, n_expts_act)
+    gate_valid = None
+    ep_scatter = None
+    if ep == 1:
+        rdata, gather_indx, scatter_indx = routing(logits, n_expts_act)
+    else:
+        # The window has one region of peer_rows rows for each rank, as the
+        # symmetric combine window does.
+        max_tokens_per_rank = -(-batch // ep)
+        peer_rows = max_tokens_per_rank * n_expts_act
+        geometry = EpScatterGeometry(
+            src_token_map=torch.arange(batch, dtype=torch.int32, device=dev),
+            max_tokens_per_rank=max_tokens_per_rank,
+            peer_rows=peer_rows,
+        )
+        rdata, gather_indx, scatter_indx, gate_valid, dst_row = ep_routing(
+            logits, n_expts_act, n_expts_local, rank=rank, ep_scatter_geometry=geometry
+        )
+        window = torch.zeros((ep * peer_rows, dim1), dtype=torch.bfloat16, device=dev)
+        ep_scatter = EpCombineScatter(
+            out=window, dst_row=dst_row, fused=ep_scatter_mode == "fused"
+        )
 
     if static_fp8:
         x1_scales = None
@@ -439,6 +485,8 @@ def _generate_pool_inputs(
         x2_static_scale,
         b2,
         scatter_indx,
+        gate_valid,
+        ep_scatter,
         swizzle_mx_scale2,
         y1_bytes,
     )
@@ -491,6 +539,8 @@ def _layer2_fn(preshuffle, backend):
         b2,
         rdata,
         scatter_indx,
+        gate_valid,
+        ep_scatter,
         swizzle_mx_scale2,
         **_,
     ):
@@ -507,6 +557,9 @@ def _layer2_fn(preshuffle, backend):
             swizzle_mx_scale=swizzle_mx_scale2,
             preshuffled=preshuffle,
             backend=backend,
+            # under --ep the other ranks own most gate slots
+            gate_valid=gate_valid,
+            ep_scatter=ep_scatter,
         )
 
     return _fn
@@ -537,8 +590,21 @@ def bench_mlp(
     routed_experts,
     layers=LAYERS,
     num_weight_inits=1,
+    ep=1,
+    ep_scatter_mode="fused",
 ):
     assert dim2 % TP == 0, f"{dim2=}, {TP=}, dim2 must be divisible by TP"
+    assert ep >= 1, f"--ep must be positive, got {ep}"
+    assert (
+        n_expts_tot % ep == 0
+    ), f"--experts TOTAL ({n_expts_tot}) must be a multiple of --ep ({ep})"
+    assert ep_scatter_mode in EP_SCATTER_MODES, f"unknown {ep_scatter_mode=}"
+    assert (
+        ep == 1 or routed_experts is None
+    ), "--routed-experts pins the global expert set; it is not supported with --ep"
+    n_expts_local = n_expts_tot // ep
+    # Same routing in each run, so that runs of two revisions compare.
+    torch.manual_seed(0)
     assert x_dtype in ACT_DTYPES, f"{x_dtype=} must be one of {ACT_DTYPES}"
     assert w_dtype == "mx4", f"a8w4 weights are mxfp4 (E2M1), got {w_dtype}"
     if preshuffle:
@@ -590,6 +656,8 @@ def bench_mlp(
         alpha,
         limit,
         swiglu_add_residual,
+        ep,
+        ep_scatter_mode,
     )
 
     rot_bufs = bencher.build_pool(
@@ -612,14 +680,16 @@ def bench_mlp(
     # shapes are identical across entries even though the routed count can
     # drift slightly with the random draw.
     sample = rot_bufs[0]
-    n_tokens = sample["gather_indx"].shape[0]  # routed rows == batch * n_expts_act
+    # Rows this rank computes: batch * n_expts_act at --ep 1. Under --ep the
+    # slots of the other ranks get no tile.
+    n_tokens = int(sample["rdata"].expt_data.hist.sum())
     routed = int((sample["rdata"].expt_data.hist > 0).sum())  # experts w/ >= 1 token
 
     def w_bytes(w):
-        return (w.numel() * w.element_size() // n_expts_tot) * routed
+        return (w.numel() * w.element_size() // n_expts_local) * routed
 
     def w_scale_bytes(w):
-        return (w.numel() * w.element_size() * 2 // 32 // n_expts_tot) * routed
+        return (w.numel() * w.element_size() * 2 // 32 // n_expts_local) * routed
 
     x1, w1, x2, w2 = sample["x1"], sample["w1"], sample["x2"], sample["w2"]
     moe1_flops = 2 * n_tokens * (dim2 // TP) * dim1  # N = dim2 // TP, K = dim1
@@ -633,7 +703,7 @@ def bench_mlp(
         moe1_bytes += x1.numel() // 32
     if bias:
         b1 = sample["b1"]
-        moe1_bytes += (b1.numel() * b1.element_size() // n_expts_tot) * routed
+        moe1_bytes += (b1.numel() * b1.element_size() // n_expts_local) * routed
     moe2_flops = 2 * n_tokens * dim1 * (dim2 // TP // 2)  # N = dim1, K = dim2/TP/2
     # y2 is the scatter-compressed [batch, dim1] result; the GEMM writes the
     # uncompressed [n_tokens, dim1] rows the reduction then combines. Computed
@@ -649,7 +719,7 @@ def bench_mlp(
         moe2_bytes += x2.numel() // 32
     if bias:
         b2 = sample["b2"]
-        moe2_bytes += (b2.numel() * b2.element_size() // n_expts_tot) * routed
+        moe2_bytes += (b2.numel() * b2.element_size() // n_expts_local) * routed
 
     # the two projections have the same block_m but different K, so they can
     # land on different gluon variants
@@ -705,6 +775,8 @@ def roofline_mlp(
     routed_experts,
     layers=LAYERS,
     num_weight_inits=1,
+    ep=1,
+    ep_scatter_mode="fused",
     name="",
 ):
     # Put all outputs under logs/<name>/ and write a CSV file (not a directory-as-stem).
@@ -719,6 +791,8 @@ def roofline_mlp(
     )
     if routed_experts is not None:
         stem += f"-routed={routed_experts}"
+    if ep > 1:
+        stem += f"-ep={ep}-{ep_scatter_mode}"
     stem += f"-{backend_name(backend)}"
     if preshuffle:
         stem += "-preshuffled"
@@ -743,6 +817,8 @@ def roofline_mlp(
         routed_experts,  # fixed args
         layers,
         num_weight_inits,
+        ep,
+        ep_scatter_mode,
         bench_fn=bench_mlp,  # function to benchmark
         intensity_proxy_name="batch",  # intensity proxy name
         intensity_proxy_values=batch_sizes,  # intensity proxy values to sweep
@@ -824,6 +900,22 @@ def parse_args(args: list[str] | None = None):
         "i.e. random routing over all experts.",
     )
     parser.add_argument(
+        "--ep",
+        type=int,
+        default=1,
+        help="Expert-parallel world size to simulate. --experts TOTAL is then "
+        "the global count and this process benches one rank with TOTAL/EP "
+        "experts. Tokens are routed over all TOTAL, and moe2 delivers its "
+        "un-reduced rows to a local combine window. Default 1 (no sharding).",
+    )
+    parser.add_argument(
+        "--ep-scatter",
+        choices=list(EP_SCATTER_MODES),
+        default="fused",
+        help="With --ep > 1, how moe2 delivers its rows: fused (from the GEMM "
+        "epilogue) or standalone (the separate scatter kernel). Default: fused.",
+    )
+    parser.add_argument(
         "--layers",
         nargs="+",
         choices=LAYERS,
@@ -885,6 +977,8 @@ def main(args: list[str] | None = None) -> None:
         # dedupe, keeping the canonical report order rather than argv order
         layers=tuple(n for n in LAYERS if n in parsed_args.layers),
         num_weight_inits=parsed_args.num_weight_inits,
+        ep=parsed_args.ep,
+        ep_scatter_mode=parsed_args.ep_scatter,
         name="moe_gemm_a8w4",
     )
 
