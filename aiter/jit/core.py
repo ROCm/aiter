@@ -2,8 +2,10 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import glob
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import logging
@@ -1165,8 +1167,13 @@ def get_user_jit_dir() -> str:
             return this_dir
     home_jit_dir = f"{os.path.expanduser('~')}/.aiter/{os.path.basename(this_dir)}"
     if not os.path.exists(home_jit_dir):
-        shutil.copytree(this_dir, home_jit_dir)
+        shutil.copytree(this_dir, home_jit_dir, ignore=shutil.ignore_patterns("build"))
     return home_jit_dir
+
+
+def _is_read_only_install():
+    """Whether builds go to the user JIT dir while imports use the package."""
+    return "AITER_JIT_DIR" not in os.environ and get_user_jit_dir() != this_dir
 
 
 bd_dir = f"{get_user_jit_dir()}/build"
@@ -1176,6 +1183,62 @@ if multiprocessing.current_process().name == "MainProcess":
     # if os.path.exists(f"{bd_dir}/ck/library"):
     #     shutil.rmtree(f"{bd_dir}/ck/library")
 # CK_DIR = f"{bd_dir}/ck"
+
+
+@functools.lru_cache(maxsize=2)
+def _package_id(jit_dir):
+    """Identity of the installed package. A wheel's RECORD hashes all its files."""
+    digest = hashlib.sha256(sys.implementation.cache_tag.encode())
+    if jit_dir != this_dir:
+        # Installs at different paths share the user JIT dir.
+        digest.update(this_dir.encode())
+    root = glob.escape(AITER_ROOT_DIR)
+    for record in sorted(glob.glob(f"{root}/*aiter*.dist-info/RECORD")):
+        digest.update(Path(record).read_bytes())
+    try:
+        digest.update(importlib.metadata.version("torch").encode())
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return digest.hexdigest()
+
+
+def _build_stamp(md_name, jit_dir):
+    """The stamp file of a JIT build, and the size and mtime of its .so."""
+    so = os.stat(os.path.join(jit_dir, f"{md_name}{JIT_LIB_EXT}"))
+    stamp = Path(jit_dir) / "build" / f"{md_name}.package"
+    return stamp, f"{so.st_size} {int(so.st_mtime)}"
+
+
+def _stamp_build(md_name):
+    jit_dir = get_user_jit_dir()
+    stamp, artifact = _build_stamp(md_name, jit_dir)
+    stamp.write_text(f"{_package_id(jit_dir)} {artifact}", encoding="utf-8")
+
+
+def _is_current_build(md_name, jit_dir=None):
+    """Whether this package JIT-built the .so in jit_dir.
+
+    JIT builds outlive package upgrades. None means the .so has no stamp of its
+    own: it is missing, came with a package, or AITER_JIT_DIR manages it. By
+    default, check the file that would be loaded.
+    """
+    if "AITER_JIT_DIR" in os.environ:
+        return None
+    jit_dir = jit_dir or os.path.dirname(_module_path(md_name))
+    try:
+        stamp, artifact = _build_stamp(md_name, jit_dir)
+        package, _, stamped = stamp.read_text(encoding="utf-8").partition(" ")
+    except OSError:
+        return None
+    return package == _package_id(jit_dir) if stamped == artifact else None
+
+
+def _module_path(md_name):
+    """The built file to load for md_name, which may not exist yet."""
+    jit_dir = get_user_jit_dir()
+    if _is_read_only_install() and not _is_current_build(md_name, jit_dir):
+        jit_dir = this_dir
+    return os.path.join(jit_dir, f"{md_name}{JIT_LIB_EXT}")
 
 
 def validate_and_update_archs():
@@ -1428,6 +1491,12 @@ def get_module_custom_op(md_name: str) -> None:
     if md_name not in __mds:
         if "AITER_JIT_DIR" in os.environ:
             __mds[md_name] = importlib.import_module(md_name)
+        elif os.path.dirname(_module_path(md_name)) != this_dir:
+            name = f"{__package__}.{md_name}"
+            spec = importlib.util.spec_from_file_location(name, _module_path(md_name))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules[name] = __mds[md_name] = module
         else:
             __mds[md_name] = importlib.import_module(f"{__package__}.{md_name}")
         logger.info(f"import [{md_name}] under {__mds[md_name].__file__}")
@@ -1525,19 +1594,20 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     )
 
 
-def _needs_arch_rebuild(md_name, jit_dir=None):
+def _needs_arch_rebuild(md_name):
     # a prebuilt .so is a valid host extension on any GPU, so importing one
     # built for the wrong arch succeeds and only faults later at kernel launch.
     # if the .so carries device code for other arches but NOT the running GPU,
     # force a JIT rebuild for the native arch instead.
-    # jit_dir is where the .so will be loaded from, by default the user JIT dir.
+    # a JIT build left by another version of this package also needs one.
+    if _is_current_build(md_name) is False:
+        return True
     try:
         cur = get_gfx_runtime()
     except Exception:  # noqa: BLE001
         # running arch undetectable (e.g. no GPU) -> keep normal behaviour
         return False
-    so_path = os.path.join(jit_dir or get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
-    built = _so_offload_archs(so_path)
+    built = _so_offload_archs(_module_path(md_name))
     if not built or cur in built:
         return False
     logger.warning(
@@ -1550,39 +1620,10 @@ def _needs_arch_rebuild(md_name, jit_dir=None):
 @functools.lru_cache(maxsize=1024)
 def get_module(md_name):
     check_numa()
-    if md_name not in __mds:
-        # Check the file get_module_custom_op() imports. In a read-only install
-        # that is the packaged .so, not its copy in the user JIT dir.
-        load_dir = None if "AITER_JIT_DIR" in os.environ else this_dir
-        if _needs_arch_rebuild(md_name, load_dir):
-            raise ModuleNotFoundError(md_name)
+    if _needs_arch_rebuild(md_name):
+        raise ModuleNotFoundError(md_name)
     get_module_custom_op(md_name)
     return __mds[md_name]
-
-
-def _get_built_module(md_name):
-    """Import the artifact build_module() has just installed.
-
-    A read-only install builds into the user JIT dir, which is not on the
-    package path. Load that file by path, and only after a build: the directory
-    outlives package upgrades, so whatever else it holds may be stale.
-    """
-    jit_dir = get_user_jit_dir()
-    if (
-        md_name not in __mds
-        and "AITER_JIT_DIR" not in os.environ
-        and jit_dir != this_dir
-    ):
-        name = f"{__package__}.{md_name}"
-        spec = importlib.util.spec_from_file_location(
-            name, os.path.join(jit_dir, f"{md_name}{JIT_LIB_EXT}")
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
-        __mds[md_name] = module
-        logger.info(f"import [{md_name}] under {module.__file__}")
-    return get_module(md_name)
 
 
 rebuilded_list = []
@@ -1752,7 +1793,11 @@ def build_module(
         clone_3rdparty(tp)
 
     def MainFunc():
-        if AITER_REBUILD == 1:
+        # Ninja does not track every header, so objects left by another package
+        # version cannot seed this build. Read-only installs always stamp theirs.
+        current = _is_current_build(md_name, get_user_jit_dir())
+        stale = current is False or (current is None and _is_read_only_install())
+        if AITER_REBUILD == 1 or stale:
             rm_module(md_name)
             clear_build(md_name)
         elif AITER_REBUILD >= 2:
@@ -2008,6 +2053,8 @@ def build_module(
                 artifact_path,
                 validate=validate_generation,
             )
+            if is_python_module and not is_standalone:
+                _stamp_build(md_name)
         except Exception as error:  # noqa: BLE001
             raise_build_error(error)
 
@@ -2274,8 +2321,7 @@ def _is_union(origin):
 
 
 def build_ctypes_module(md_name: str) -> str:
-    so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
-    if not os.path.exists(so_path) or _needs_arch_rebuild(md_name):
+    if not os.path.exists(_module_path(md_name)) or _needs_arch_rebuild(md_name):
         d_args = get_args_of_build(md_name)
         d_args["torch_exclude"] = True
         build_module(
@@ -2293,7 +2339,7 @@ def build_ctypes_module(md_name: str) -> str:
             d_args.get("third_party", []),
             flags_extra_hip_per_source=d_args.get("flags_extra_hip_per_source", {}),
         )
-    return so_path
+    return _module_path(md_name)
 
 
 def _ctypes_call(func, fc_name, md_name):
@@ -2739,8 +2785,12 @@ def compile_ops(
                     md_name = _md_name
                     try:
                         module = None
+                        build_args = None
                         if gen_func is not None:
-                            custom_build_args.update(gen_func(*args, **kwargs))
+                            # None selects the module's own recipe.
+                            build_args = gen_func(*args, **kwargs)
+                        if build_args is not None:
+                            custom_build_args.update(build_args)
                         elif AITER_REBUILD and md_name not in rebuilded_list:
                             rebuilded_list.append(md_name)
                             raise ModuleNotFoundError("start rebuild")
@@ -2800,7 +2850,7 @@ def compile_ops(
                                 os.environ.pop("HIP_CLANG_PATH", None)
 
                         if is_python_module:
-                            module = _get_built_module(md_name)
+                            module = get_module(md_name)
                         if md_name not in __mds:
                             __mds[md_name] = module
 

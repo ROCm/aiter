@@ -4,6 +4,8 @@
 
 import ast
 import functools
+import glob
+import hashlib
 import importlib.util
 import json
 import logging
@@ -139,19 +141,13 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             for name, recipe in recipes.items()
         ]
 
-    def test_other_targets_and_modes(self):
+    def test_other_targets(self):
         for targets in ([], ["gfx942"], ["gfx1250"], ["gfx942", "gfx950"]):
-            self.assertIs(
-                self.plan(self.modules, targets, 1, self.config), self.modules
-            )
-        for mode in (0, 2, 3):
-            self.assertIs(
-                self.plan(self.modules, ["gfx950"], mode, self.config), self.modules
-            )
+            self.assertIs(self.plan(self.modules, targets, self.config), self.modules)
 
     def test_gfx950_only(self):
         before = {m["md_name"]: m for m in self.modules}
-        result = self.plan(self.modules, ["gfx950"], 1, self.config)
+        result = self.plan(self.modules, ["gfx950"], self.config)
         after = {m["md_name"]: m for m in result}
         self.assertEqual(len(after), len(before) - 6)
         self.assertEqual(len(result), len(after))
@@ -188,9 +184,19 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
 
     def test_runtime_pairs_fp16_jit_with_bf16_prebuild(self):
         recipes = {m["md_name"]: m for m in self.modules}
+        built = {m["md_name"] for m in self.plan(self.modules, ["gfx950"], self.config)}
+
+        rebuilt = set()
+
+        def load(name):
+            if name not in built:
+                raise ModuleNotFoundError(name)
+
         core = SimpleNamespace(
             AITER_REBUILD=0,
-            get_module=mock.Mock(),
+            rebuilded_list=[],
+            get_module=mock.Mock(side_effect=load),
+            _is_current_build=lambda name: name in rebuilt,
             AITER_CONFIGS=self.config,
             get_args_of_build=mock.Mock(side_effect=recipes.__getitem__),
         )
@@ -205,7 +211,7 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
                 {**self.recipes, "__package__": "aiter.ops", "functools": functools},
             )
             out = SimpleNamespace(dtype=torch.float16)
-            for module in self.plan(self.modules, ["gfx950"], 1, self.config):
+            for module in self.plan(self.modules, ["gfx950"], self.config):
                 if module["md_name"] in recipes:
                     continue
                 name = module["md_name"].removesuffix("_bf16")
@@ -234,13 +240,31 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
                 core.get_module.reset_mock()
                 core.get_args_of_build.reset_mock()
 
-            core.get_module.side_effect = ModuleNotFoundError
-            select = factory("missing")
-            for out.dtype in (torch.float16, torch.bfloat16):
-                self.assertEqual(select(None, None, None, None, out), {})
-            core.get_args_of_build.assert_not_called()
-            core.AITER_REBUILD = 1
-            self.assertIsNone(factory("rebuild"))
+            tile = "module_gemm_a8w8_blockscale_cktile"
+            shuffled = "module_gemm_a8w8_blockscale_bpreshuffle_cktile"
+
+            def names(select):
+                result = []
+                for out.dtype in (torch.float16, torch.bfloat16, object()):
+                    args = select(None, None, None, None, out)
+                    result.append(args and args["md_name"])
+                return result
+
+            variants = [tile + "_fp16", tile + "_bf16", tile + "_bf16"]
+            select = factory(shuffled, registry=tile)
+            self.assertEqual(names(select), variants)
+            self.assertEqual(names(factory("no_variants")), [None] * 3)
+            # A tuner turns rebuilds on after import and off after its run.
+            core.AITER_REBUILD = 2
+            self.assertEqual(names(select), [None] * 3)
+            core.rebuilded_list.append(shuffled)
+            core.AITER_REBUILD = 0
+            self.assertEqual(names(select), [None] * 3)
+            # Later processes keep using the rebuilt module, for its layout only.
+            core.rebuilded_list.clear()
+            rebuilt.add(shuffled)
+            self.assertEqual(names(factory(shuffled, registry=tile)), [None] * 3)
+            self.assertEqual(names(factory(tile)), variants)
 
 
 class TestReadOnlyInstall(unittest.TestCase):
@@ -261,7 +285,10 @@ class TestReadOnlyInstall(unittest.TestCase):
         for path in (self.wheel, self.wheel.parent):
             (path / "__init__.py").touch()
         self.cache = root / "home/.aiter/jit"
-        self.writable = False
+        self.record = root / "amd_aiter-1.dist-info/RECORD"
+        self.record.parent.mkdir()
+        self.record.write_text("one", encoding="utf-8")
+        self.writable = self.build_fails = False
         for patch in (
             mock.patch.object(sys, "path", [str(root), *sys.path]),
             mock.patch.object(sys, "dont_write_bytecode", True),
@@ -292,7 +319,12 @@ class TestReadOnlyInstall(unittest.TestCase):
 
         def build_module(name, *_args, **_kwargs):
             self.builds.append(name)
-            self.stub(Path(self.core["get_user_jit_dir"]()), name, "built")
+            if self.build_fails:
+                return  # as for a rank that waited on a failed build
+            jit_dir = Path(self.core["get_user_jit_dir"]())
+            (jit_dir / "build").mkdir(exist_ok=True)
+            self.stub(jit_dir, name, "built")
+            self.core["_stamp_build"](name)
             importlib.invalidate_caches()
 
         def offload_archs(path):
@@ -316,13 +348,17 @@ class TestReadOnlyInstall(unittest.TestCase):
             "__mds": {},
             "AITER_LOG_MORE": 0,
             "AITER_REBUILD": 0,
+            "AITER_ROOT_DIR": str(self.wheel.parents[1]),
             "Any": typing.Any,
             "Callable": typing.Callable,
             "JIT_LIB_EXT": ".py",
+            "Path": Path,
             "_so_offload_archs": offload_archs,
             "build_module": build_module,
             "check_numa": lambda: None,
             "functools": functools,
+            "glob": glob,
+            "hashlib": hashlib,
             "get_args_of_build": lambda _name: {
                 **dict.fromkeys(build_args),
                 "is_python_module": True,
@@ -340,10 +376,15 @@ class TestReadOnlyInstall(unittest.TestCase):
         }
         for name in (
             "get_user_jit_dir",
+            "_is_read_only_install",
+            "_package_id",
+            "_build_stamp",
+            "_stamp_build",
+            "_is_current_build",
+            "_module_path",
             "get_module_custom_op",
             "_needs_arch_rebuild",
             "get_module",
-            "_get_built_module",
             "compile_ops",
         ):
             load_function(REPO_ROOT / "aiter/jit/core.py", name, self.core)
@@ -364,13 +405,22 @@ class TestReadOnlyInstall(unittest.TestCase):
         self.assertFalse((self.wheel / "module_stub_fp16.py").exists())
         self.assertTrue((self.cache / "module_stub_fp16.py").is_file())
 
-    def test_stale_cache_is_rebuilt_before_use(self):
+    def test_cache_is_reused_until_the_package_changes(self):
         self.cache.mkdir(parents=True)
         self.stub(self.cache, "module_stub", "stale")
-        for _ in range(2):
-            self.start_process()
-            self.assertEqual(self.call()[0], "built")
-            self.assertEqual(self.builds, ["module_stub"])
+        for version in ("one", "two"):
+            self.record.write_text(version, encoding="utf-8")
+            for builds in (["module_stub"], []):
+                self.start_process()
+                self.assertEqual(self.call()[0], "built")
+                self.assertEqual(self.builds, builds)
+
+    def test_failed_peer_build_does_not_expose_stale_cache(self):
+        self.cache.mkdir(parents=True)
+        self.stub(self.cache, "module_stub", "stale")
+        self.build_fails = True
+        with self.assertRaises(ModuleNotFoundError):
+            self.call()
 
     def test_stale_cache_does_not_shadow_the_package(self):
         self.cache.mkdir(parents=True)
@@ -381,23 +431,65 @@ class TestReadOnlyInstall(unittest.TestCase):
 
     def test_packaged_module_for_another_arch(self):
         self.stub(self.wheel, "module_stub", "wheel", "gfx942")
-        for _ in range(2):
+        for builds in (["module_stub"], []):
             self.start_process()
             self.assertEqual(self.call(), ("built", "gfx950"))
-            self.assertEqual(self.builds, ["module_stub"])
+            self.assertEqual(self.builds, builds)
 
     def test_requested_rebuild(self):
         self.stub(self.wheel, "module_stub", "wheel")
-        self.core["AITER_REBUILD"] = 1
-        for _ in range(2):
-            self.assertEqual(self.call()[0], "built")
-        self.assertEqual(self.builds, ["module_stub"])
+        self.assertEqual(self.call()[0], "wheel")
+        for rebuild, builds in ((1, ["module_stub"]), (0, [])):
+            self.start_process()
+            self.core["AITER_REBUILD"] = rebuild
+            for _ in range(2):
+                self.assertEqual(self.call()[0], "built")
+            self.assertEqual(self.builds, builds)
 
     def test_writable_install(self):
         self.writable = True
-        self.assertEqual(self.call()[0], "built")
-        self.assertTrue((self.wheel / "module_stub.py").is_file())
+        for version in ("one", "two"):
+            self.record.write_text(version, encoding="utf-8")
+            for builds in (["module_stub"], []):
+                self.start_process()
+                self.assertEqual(self.call()[0], "built")
+                self.assertEqual(self.builds, builds)
+        # An upgrade that ships the module replaces the JIT build.
+        self.stub(self.wheel, "module_stub", "new wheel")
+        self.record.write_text("three", encoding="utf-8")
+        self.start_process()
+        self.assertEqual(self.call()[0], "new wheel")
         self.assertFalse(self.cache.exists())
+
+    def test_read_only_process_uses_stamps_from_the_installer(self):
+        for version, origin in (("one", "installer"), ("two", "built")):
+            self.start_process()
+            self.writable = True
+            self.record.write_text("one", encoding="utf-8")
+            self.stub(self.wheel, "module_stub", "installer")
+            (self.wheel / "build").mkdir(exist_ok=True)
+            self.core["_stamp_build"]("module_stub")
+
+            self.start_process()
+            self.writable = False
+            self.record.write_text(version, encoding="utf-8")
+            self.assertEqual(self.call()[0], origin)
+            current = self.core["_is_current_build"]("module_stub")
+            self.assertTrue(current)
+
+    def test_moved_source_tree_keeps_its_builds(self):
+        self.record.unlink()
+        self.writable = True
+        self.call()
+        root = self.wheel.parents[1]
+        moved = root.with_name(root.name + "_moved")
+        root.rename(moved)
+        self.addCleanup(shutil.rmtree, moved)
+        self.wheel = moved / self.PACKAGE / "jit"
+        sys.path.insert(0, str(moved))
+        self.start_process()
+        self.assertEqual(self.call()[0], "built")
+        self.assertEqual(self.builds, [])
 
     def test_jit_dir_override(self):
         override = self.cache.parent / "override"

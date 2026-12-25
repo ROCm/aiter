@@ -265,14 +265,14 @@ def _load_modules_from_config():
     return []
 
 
-def _gfx950_gemm_prebuild(modules, gfxs, prebuild, configs):
-    """Trim CK builds for single-target gfx950 wheels.
+def _gfx950_gemm_prebuild(modules, gfxs, configs):
+    """Trim mode 1 CK builds for single-target gfx950 wheels.
 
     Keep the full recipes for JIT, mixed wheels and PREBUILD_KERNELS=2.
     Direct users of omitted modules or FP16 outputs need a compiler on
     first use. Use mode 2 to prebuild both output types.
     """
-    if prebuild != 1 or set(gfxs) != {"gfx950"}:
+    if set(gfxs) != {"gfx950"}:
         return modules
 
     # Keep plain preshuffle CK Tile prebuilt for eager and padding tests
@@ -395,7 +395,7 @@ if PREBUILD_KERNELS != 0:
 
             gfxs = get_gfx_list()
             all_opts_args_build = _gfx950_gemm_prebuild(
-                all_opts_args_build, gfxs, PREBUILD_KERNELS, core.AITER_CONFIGS
+                all_opts_args_build, gfxs, core.AITER_CONFIGS
             )
             req_md_names = [
                 "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",

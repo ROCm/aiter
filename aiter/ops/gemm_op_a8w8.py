@@ -798,7 +798,10 @@ def gen_gemm_a8w8_blockscale_bpreshuffle_cktile_fake_tensors(
 
 @compile_ops(
     "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
-    gen_func=_ck_gemm_prebuilt("module_gemm_a8w8_blockscale_cktile"),
+    gen_func=_ck_gemm_prebuilt(
+        "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
+        registry="module_gemm_a8w8_blockscale_cktile",
+    ),
     fc_name="gemm_a8w8_blockscale_bpreshuffle_cktile",
     gen_fake=gen_gemm_a8w8_blockscale_bpreshuffle_cktile_fake_tensors,
 )

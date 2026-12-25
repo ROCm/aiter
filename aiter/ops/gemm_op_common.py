@@ -9,39 +9,39 @@ from ..jit.core import compile_ops
 from ..jit.utils.gemm_recipes import ck_gemm_variant
 
 
-def _ck_gemm_prebuilt(module):
-    """Pair a BF16-only prebuild with FP16-only JIT when present."""
+def _ck_gemm_prebuilt(module, registry=None):
+    """Use the wheel's BF16-only build and its FP16-only JIT counterpart.
+
+    registry names the recipe both variants come from, by default module. The
+    selector returns None to use the full module, which a wheel with variants
+    omits. If this package has built it anyway, a rebuild replaced the variants.
+    """
     import torch
 
     from ..jit import core
 
-    if core.AITER_REBUILD:
-        return None
-
-    bf16_module = module + "_bf16"
+    registry = registry or module
 
     @functools.cache
-    def available():
+    def has_variants():
         try:
-            core.get_module(bf16_module)
+            core.get_module(registry + "_bf16")
         except ModuleNotFoundError:
             return False
-        return True
+        return not core._is_current_build(module)
 
     @functools.cache
     def fp16_recipe():
         return ck_gemm_variant(
-            module, core.get_args_of_build(module), "fp16", core.AITER_CONFIGS
+            registry, core.get_args_of_build(registry), "fp16", core.AITER_CONFIGS
         )
 
     def select(XQ, WQ, x_scale, w_scale, Out, *args, **kwargs):
-        if not available():
-            return {}
-        if Out.dtype == torch.bfloat16:
-            return {"md_name": bf16_module}
+        if core.AITER_REBUILD or module in core.rebuilded_list or not has_variants():
+            return None
         if Out.dtype == torch.float16:
             return fp16_recipe()
-        return {}
+        return {"md_name": registry + "_bf16"}
 
     return select
 
