@@ -77,12 +77,13 @@ EP16_SPLIT_AFTER = 2048
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
 # collective: a layer can fail to place one of its weights on just one rank.
 # The compact X1 exchange, not a host-side lookup, decides whether that
-# layer may move work to another rank. Plain weights retain the stock
-# selection below the staged cutoff. A placed W1/W2 pair can also use the
-# slots and three-CTA compact schedules tuned for skewed decode steps.
+# layer may move work to another rank. Plain weights keep the stock selection
+# unless all ranks opt in to the skewed M64 schedule before arena sizing.
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128
 EP4_PREFILL_TOKENS = 8192
+EP4_SKEWED_MIN_TOKENS = 256
+EP4_COMPACT_SMALL_MAX = 512
 EP4_COMPACT_SMALL = dict(  # noqa: C408 - the builder's keyword names
     tile_m=64,
     tile_n=256,
@@ -92,6 +93,16 @@ EP4_COMPACT_SMALL = dict(  # noqa: C408 - the builder's keyword names
     tile_k2=256,
     num_buffers2=2,
 )
+
+
+def _ep4_skewed(config) -> bool:
+    """Offline hint, not a runtime skew detector. Keep intermediate capacities
+    on their original path: enabling EP4 there would also change M128."""
+    cap = config.geometry.max_tokens_per_rank
+    return os.environ.get("AITER_EP4_SKEWED") == "1" and (
+        EP4_SKEWED_MIN_TOKENS <= cap <= EP4_COMPACT_SMALL_MAX
+        or cap >= EP4_PREFILL_TOKENS
+    )
 
 
 def _dsv_ep4(config) -> bool:
@@ -105,7 +116,11 @@ def _dsv_ep4(config) -> bool:
         or not read_megakernel()
         or not STREAM
         or loc not in ("0", "1")
-        or (loc == "0" and geo.max_tokens_per_rank < EP4_PREFILL_TOKENS)
+        or (
+            loc == "0"
+            and geo.max_tokens_per_rank < EP4_PREFILL_TOKENS
+            and not _ep4_skewed(config)
+        )
     ):
         return False
     from aiter import ActivationType
@@ -585,10 +600,10 @@ def _compact_tiles(config):
     bounded row: the next row serves their steps."""
     from ..s1f_ctl import iod_placement_reason
 
-    if _dsv_ep4(config) and iod_placement_reason() is not None:
+    if _dsv_ep4(config) and (iod_placement_reason() is not None or _ep4_skewed(config)):
         # The generic small tile cannot read the placed layout. Two K256
         # stages of both GEMMs fit beside the producer at three CTAs/CU.
-        return ((512, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
+        return ((EP4_COMPACT_SMALL_MAX, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
     if config.world_size == 16 and _dsv_stream(config):
@@ -673,6 +688,11 @@ def slots_tokens(config) -> int:
             (config.hidden_dim, config.geometry.inter_dim, config.world_size),
             SLOTS_RECV,
         )
+        if _ep4_skewed(config) and _dsv_ep4(config):
+            # Plain EP4: compact M64 (3 CTAs/CU) beats slots at 256-512
+            # tokens/rank for Zipf(1), but not uniform. The shared receive
+            # bound selects the path; never inspect local routing in forward.
+            recv = min(recv, config.world_size * (EP4_SKEWED_MIN_TOKENS - 1))
     else:
         recv = by_shape(
             SLOTS_RECV_PLACED,
@@ -885,6 +905,15 @@ def compact_variants(config) -> list:
         layout = "plain" if iod_placement_reason() is None else "iod"
         for _, _, tile, ctas in out:
             if stream_reason(config, tile, ctas) is None:
+                # Reuse only the M64 tile, not the placed EP4 close protocol.
+                # The generic STREAM path retains its all-peer reduce gate.
+                if (
+                    ep4
+                    and layout == "plain"
+                    and tile["tile_m"] == 64
+                    and _ep4_skewed(config)
+                ):
+                    continue
                 tile["ep4"] = layout
                 if (
                     ep4
