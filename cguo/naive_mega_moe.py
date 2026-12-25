@@ -407,6 +407,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     st128(stage, (r * C2_PITCH + wave * 64 + j * 16 + g * 4) * 4, val.bitcast(fx.Int32))
             fx.barrier()
             # Thread t sends pieces t, t + BLOCK, ... of 8 BF16 values each.
+            # Prepare all peer addresses and values before issuing the masked stores.
+            stores = []
             for p in range_constexpr(bm * G2_COLS // 8 // BLOCK):
                 piece = p * BLOCK + tid
                 r = piece // (G2_COLS // 8)
@@ -414,13 +416,17 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 at = (r * C2_PITCH + q * 8) * 4
                 bf8 = cat8(ld128(stage, at), ld128(stage, at + 16)).bitcast(fx.Float32).to(fx.BFloat16)
                 info = route[r]
-                if info >= 0:
-                    src_row = info & 0xFFFFFF
-                    src = src_row // mtpr
-                    dst_row = (src_row % mtpr) * topk + (info >> 24)
-                    col = n_tile * G2_COLS + q * 8
-                    dst = peer_base[src] + (fx.Int64(dst_row) * D + fx.Int64(col)) * 2
-                    _store_global_128(dst, bf8.bitcast(fx.Int32))
+                valid = info >= 0
+                info = valid.select(info, 0)  # Keep the peer_base lookup in bounds for padding.
+                src_row = info & 0xFFFFFF
+                src = src_row // mtpr
+                dst_row = (src_row % mtpr) * topk + (info >> 24)
+                col = n_tile * G2_COLS + q * 8
+                dst = peer_base[src] + (fx.Int64(dst_row) * D + fx.Int64(col)) * 2
+                stores.append((valid, dst, bf8.bitcast(fx.Int32)))
+            for valid, dst, value in stores:
+                if valid:
+                    _store_global_128(dst, value)
 
         def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s):
             # Each workgroup takes the same round-robin walk over (M tile, N tile).
