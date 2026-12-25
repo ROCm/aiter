@@ -189,7 +189,8 @@ class CommDispatchGfx1250(Segment):
         return (CALL_INPUT,)
 
     def produces(self, p, params):
-        return Buf("tokens", WIRE_FORMATS[params.dispatch_wire], layout=params.layout)
+        rows = "received" if params.layout == "token_major" else params.layout
+        return Buf("tokens", WIRE_FORMATS[params.dispatch_wire], rows=rows)
 
     def build(self, p, params):
         return self.dispatch
@@ -359,7 +360,7 @@ class CommCombineGfx1250(Segment):
 
     def reads(self, p):
         if self.dispatch.recipe.combine.value == "mori":
-            return (Buf("routed_out", ScaleSpec(dtypes.bf16), layout=STAGED),)
+            return (Buf("routed_out", ScaleSpec(dtypes.bf16), rows=STAGED),)
         return (Buf("p2p_scatter", None),)
 
     def produces(self, p, params):

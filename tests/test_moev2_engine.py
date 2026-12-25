@@ -885,6 +885,34 @@ def test_local_template_resolves_every_bucket(gfx950):
     assert (layout.shuffle, layout.gate_mode) == ("none", "separated")
 
 
+def test_the_engine_reads_legacys_table_while_its_variable_is_set(
+    gfx950, tmp_path, monkeypatch
+):
+    """With no legacy code to hand its calls back to, the engine reads the file the
+    legacy code reads (`tuned_table._live`) instead of failing."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import tuned
+
+    def prepared():
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+        e = MoeEngine.create(LocalTemplate(_meta_weights(), topk=2), max_tokens=300)
+        e.prepare()
+        return e.explain(), e.template.digests()
+
+    explained, digests = prepared()
+    named = tmp_path / "tuned_fmoe.csv"
+    named.write_bytes(pathlib.Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE).read_bytes())
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(named))
+    try:
+        legacy_explained, legacy_digests = prepared()
+    finally:
+        monkeypatch.delenv("AITER_CONFIG_FMOE")
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+    assert legacy_explained == explained and legacy_digests != digests
+
+
 def test_local_template_resolves_as_the_path_dispatches(gfx950):
     template = LocalTemplate(_meta_weights(), topk=2)
     plan = template.resolve(64, graph_capture=False)
@@ -894,6 +922,44 @@ def test_local_template_resolves_as_the_path_dispatches(gfx950):
     assert plan.description == f"{path.name}: {resolution.plan.describe()}"
     assert plan.identity == engine._canonical(resolution.metadata)
     assert "0x" not in plan.identity  # no object addresses: the same on every rank
+
+
+def test_the_local_template_agrees_on_the_tuned_table(gfx950, tmp_path, monkeypatch):
+    from aiter.moev2 import envs
+    from aiter.moev2.dispatch import tuned, tuned_plans
+
+    template = LocalTemplate(_meta_weights(), topk=2)
+
+    def digests(name, text=None):
+        if name is None:
+            monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE, raising=False)
+            monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, raising=False)
+        else:
+            (tmp_path / name).write_text(text)
+            monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(tmp_path / name))
+            monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
+        tuned.clear_cache()
+        return template.digests()
+
+    empty = ",".join(tuned_plans.COLUMNS) + "\n"
+    other = ",".join(tuned_plans.COLUMNS + tuned_plans.INFO_COLUMNS) + "\n"
+    unset = digests(None)
+    assert set(unset) == {"tuned_table"}
+    a = digests("a.csv", empty)
+    assert a != unset
+    template.resolve(1, graph_capture=False)
+    (tmp_path / "a.csv").write_text(other)
+    assert template.digests() == a  # of the read the plans came from
+    assert digests("same.csv", empty) == a  # the content, not the path
+    b = digests("b.csv", other)
+    record = {"aiter": "v", "buckets": [], "memory": [0, 0], "memory_budget": None}
+    for theirs in (b, unset):
+        with pytest.raises(PlanDisagreement, match="tuned_table differ"):
+            engine._check_agreement(
+                [{**record, "digests": a}, {**record, "digests": theirs}]
+            )
+    engine._check_agreement([{**record, "digests": a}, {**record, "digests": dict(a)}])
+    digests(None)
 
 
 def test_local_template_checks_the_weights(gfx950):

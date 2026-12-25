@@ -8,10 +8,21 @@ modes back to back, and a HIP graph replayed with new data. All ranks must
 get the same bits. Runs on 2, 4 and 8 gfx950 GPUs, with one-shot forced up to
 4 MB, and with each rank seeing only its own GPU (device 0 in every process).
 
+Arguments (script; pytest runs every case of CASES, bf16 and fp16, and the
+time-out check):
+  default  one case: the largest world size of 2 / 4 / 8 that fits (8 with 8
+           GPUs), bf16, the default one-shot range, every GPU visible to every
+           rank: one process group (what CI runs).
+  --full   every case of CASES that fits, bf16 and fp16, then the time-out
+           check (two ranks).
+  -t / -d given explicitly override the world sizes / dtypes.
+
     python3 op_tests/multigpu_tests/triton_test/test_triton_ar.py
+    python3 op_tests/multigpu_tests/triton_test/test_triton_ar.py --full
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_ar.py
 """
 
+import argparse
 import multiprocessing as mp
 import os
 
@@ -22,7 +33,11 @@ import torch.distributed as dist
 from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    resolve_multigpu_args,
+)
 
 # Elements. One-shot is <= 32768 bf16 elements (64 KB); 32776, 65544, 1048584
 # give uneven two-shot parts.
@@ -53,11 +68,13 @@ CASES = [
     (8, 4 << 20, False),
 ]
 
+ALL_DTYPES = (torch.bfloat16, torch.float16)
+
 SKIP = arch_info.get_arch() != "gfx950"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
 
 
-def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
+def _worker(rank, world, init_method, one_shot_bytes, own_gpu, dtypes):
     from aiter.ops.triton.comms.triton_ar import TritonAllReduce
 
     local = 0 if own_gpu else rank
@@ -107,7 +124,7 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
             if not all(torch.equal(parts[0], p) for p in parts):
                 failures.append(f"rank {rank} {tag} n={n}: ranks differ")
 
-        for dtype in (torch.bfloat16, torch.float16):
+        for dtype in dtypes:
             tag = str(dtype).split(".")[-1]
             cases = [inputs(n, i, dtype) for i, n in enumerate(SIZES)]
             outs = [ar(x) for x, _ in cases]
@@ -153,7 +170,7 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
         dist.destroy_process_group()
 
 
-def _run(world, one_shot_bytes, own_gpu):
+def _run(world, one_shot_bytes, own_gpu, dtypes=ALL_DTYPES):
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
@@ -176,7 +193,7 @@ def _run(world, one_shot_bytes, own_gpu):
                 os.environ["HIP_VISIBLE_DEVICES"] = visible[r]
             p = ctx.Process(
                 target=_proc,
-                args=(queue, r, world, init_method, one_shot_bytes, own_gpu),
+                args=(queue, r, world, init_method, one_shot_bytes, own_gpu, dtypes),
             )
             p.start()
             procs.append(p)
@@ -272,22 +289,34 @@ def test_triton_ar(world, one_shot_bytes, own_gpu):
 
 
 if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
-    if SKIP:
-        logger.warning("test_triton_ar skipped: needs gfx950 GPUs")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_multigpu_args(
+        parser,
+        tp_choices=(2, 4, 8),
+        dtypes=("bf16", "fp16"),
+        tp_flags=("-t", "--world-size"),
+    )
+    args = parser.parse_args()
+    tps, dts = resolve_multigpu_args(args)
+    if SKIP or not tps:
+        logger.warning("test_triton_ar skipped: needs 2 or more gfx950 GPUs")
     else:
-        for world, one_shot_bytes, own_gpu in CASES:
-            if torch.cuda.device_count() < world:
-                logger.warning(
-                    "test_triton_ar: %d GPUs skipped, not enough GPUs", world
-                )
-                continue
-            test_triton_ar(world, one_shot_bytes, own_gpu)
+        if args.full:
+            cases = [c for c in CASES if c[0] in tps]
+        else:
+            cases = [(world, None, False) for world in tps]
+        for world, one_shot_bytes, own_gpu in cases:
+            failures = _run(world, one_shot_bytes, own_gpu, tuple(dts))
+            assert not failures, "\n".join(failures[:20])
             logger.info(
-                "test_triton_ar: %d GPUs, one_shot_bytes=%s, own_gpu=%s passed",
+                "test_triton_ar: %d GPUs, one_shot_bytes=%s, own_gpu=%s, %s passed",
                 world,
                 one_shot_bytes,
                 own_gpu,
+                [str(d).split(".")[-1] for d in dts],
             )
-        if torch.cuda.device_count() >= 2:
+        if args.full:
             test_triton_ar_timeout()
             logger.info("test_triton_ar_timeout passed")

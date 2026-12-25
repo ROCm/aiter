@@ -122,7 +122,12 @@ def test_a_rebound_sort_implementation_is_not_run_by_a_v2_whole_graph_call(
     )
     metadata = SimpleNamespace(full_impl=backend_impl, ksplit=0)
     run = SimpleNamespace(
-        c=call, metadata=metadata, block_size_M=None, q_dtype_a=None, values={}
+        c=call,
+        metadata=metadata,
+        token_num=topk_ids.shape[0],
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
     )
     fm._warn_sort_impl_rebound.cache_clear()
     try:

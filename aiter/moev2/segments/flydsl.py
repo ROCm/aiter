@@ -32,6 +32,10 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
+from csrc.opus_moe.opus_moe_common import (
+    OPUS_A8W4_STAGE1_INSTANCES,
+    opus_a8w4_stage1_output_cols_per_tile,
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -39,6 +43,70 @@ def _get_flydsl_moe_kernels():
     from aiter.ops.flydsl import moe_kernels
 
     return moe_kernels
+
+
+def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_bias):
+    """The trailing columns of `intermediate_pad` that stage 1 may leave unwritten.
+
+    Stage 1 leaves its uninitialized output unwritten in those columns, so it gets only
+    the columns its stage 2 skips: the Opus stage 2 reads the unpadded width, the v1
+    FlyDSL one skips whole 128-column blocks of the last K tile it runs with
+    (resolve_flydsl_stage2_tile_k), and the v2 layout, CK, bf16-activation v1 FlyDSL
+    (a16w-mix) and biased v1 FlyDSL (_get_padding_for_flydsl) ones read every column.
+    CK-Tile gets 0 too: its fp8-activation (a8w4) pipeline takes no k_pad_zeros, and its
+    bf16-activation one skips them only in the tail of an even number of K loops. Stage
+    1 computes the columns it is not given: zero from w1's zero padding, times w2's zero
+    padding.
+    """
+    if not intermediate_pad:
+        return 0
+    if _opus_a8w4.is_opus_a8w4_stage2_kernel(kernelName2):
+        return intermediate_pad
+    if not isinstance(kernelName2, str):
+        return 0
+    if kernelName2.startswith("flydsl_") and not kernelName2.startswith(
+        "flydsl_moe2_layout_"
+    ):
+        flydsl_moe_kernels = _get_flydsl_moe_kernels()
+        params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
+        if params2 is None:
+            raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
+        if params2["a_dtype"] == "bf16" or has_stage2_bias:
+            return 0
+        tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
+            inter_dim, params2["tile_k"], warn=False
+        )
+        return min(tile_k2, intermediate_pad // 128 * 128)
+    return 0
+
+
+_OPUS_STAGE1_BY_NAME = {
+    name: inst
+    for inst in OPUS_A8W4_STAGE1_INSTANCES
+    for name in (inst.name, inst.profile_name)
+}
+
+
+def _opus_stage1_inter_dim_pad(
+    kernelName1, kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+):
+    """`_stage1_inter_dim_pad` for the Opus stage 1 `kernelName1`.
+
+    It writes `inter_dim - inter_dim_pad` columns in whole tiles of output columns,
+    and its host check rejects a pad that leaves a partial tile. Where
+    `_stage1_inter_dim_pad` is below `intermediate_pad`, this is the largest pad up to
+    it that leaves whole tiles, so stage 1 still writes every column stage 2 reads. A
+    tuned row has one: its tuner ran the kernel at pad 0. Without one, the host check
+    rejects the launch.
+    """
+    pad = _stage1_inter_dim_pad(
+        kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+    )
+    inst = _OPUS_STAGE1_BY_NAME.get(kernelName1)
+    if pad == intermediate_pad or inst is None:
+        return pad
+    fit = pad - (pad - inter_dim) % opus_a8w4_stage1_output_cols_per_tile(inst)
+    return fit if fit >= 0 else pad
 
 
 def _is_flydsl_stage2(stage2: Callable) -> bool:
@@ -127,14 +195,26 @@ def _stage2_uses_fp8_route_output(
     """Return whether runtime reduce output uses packed FP8 value/scale rows."""
     if stage2_fp8 is None:
         stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
-    if not stage2_fp8 or return_per_slot:
-        return False
-    if not _stage2_honors_runtime_reduce_override(stage2):
+    if return_per_slot or not _stage2_honors_runtime_reduce_override(stage2):
         return False
     kernel_name = getattr(stage2, "keywords", {}).get("kernelName", "")
     parsed = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name)
     assert parsed is not None
+    if not stage2_fp8 and parsed.get("route_out_dtype") != "fp8":
+        return False
     return parsed.get("b_dtype") in ("fp4", "fp8")
+
+
+def _flydsl_v2_stage2_fp8_route_out(
+    cfg: dict | None, stage2_fp8: bool | None = None
+) -> bool:
+    """Return whether a parsed v2 GEMM2 name writes FP8 route rows; `stage2_fp8`
+    (None: AITER_FLYDSL_STAGE2_FP8) selects them for every reduce name."""
+    if cfg is None or cfg["epilog"] != "reduce":
+        return False
+    if stage2_fp8 is None:
+        stage2_fp8 = _flydsl_stage2_fp8_enabled()
+    return cfg["out_dtype"] == "fp8" or stage2_fp8
 
 
 def _flydsl_route_output_nbytes(
@@ -380,6 +460,7 @@ def _flydsl_stage2_wrapper(
         topk_ids=topk_ids,
         skip_dropped_routes=skip_dropped_routes,
         use_valid_token_count=use_valid_token_count,
+        fp8_route_out=parsed.get("route_out_dtype") == "fp8",
         fused_shared_w2=fused_shared_w2,
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
@@ -600,9 +681,22 @@ def _flydsl_v2_stage2_wrapper(
             f"(model_dim={model_dim_runtime}, topk={topk})"
         )
     target = out
-    _s2_fp8_inter = epilog == "reduce" and stage2_fp8
-    if _s2_fp8_inter:
-        _s2_fp8_inter = sorted_weights is not None and topk_weights is not None
+    if cfg["out_dtype"] not in ("bf16", "fp8") or (
+        cfg["out_dtype"] == "fp8" and epilog != "reduce"
+    ):
+        raise ValueError(
+            f"FlyDSL v2 GEMM2 {kernelName}: out_dtype must be bf16, or fp8 "
+            "with epilog='reduce'"
+        )
+    _s2_fp8_inter = _flydsl_v2_stage2_fp8_route_out(cfg, stage2_fp8)
+    if _s2_fp8_inter and (sorted_weights is None or topk_weights is None):
+        if cfg["out_dtype"] == "fp8":
+            raise ValueError(
+                f"FlyDSL v2 GEMM2 {kernelName} applies the route weights in the "
+                "reduction and requires sorted_weights and topk_weights "
+                "(doweight_stage1=0)"
+            )
+        _s2_fp8_inter = False
     # AITER_MXFP4_INTERMEDIATE: the same deferred-weight route rows, values in MXFP4.
     _s2_fp4_inter = (
         not _s2_fp8_inter
@@ -649,7 +743,7 @@ def _flydsl_v2_stage2_wrapper(
 
             if model_dim_runtime % FP8OUT_SCALE_BLK_MIN != 0:
                 raise ValueError(
-                    "AITER_FLYDSL_STAGE2_FP8 requires model_dim to be divisible "
+                    "FP8 route output requires model_dim to be divisible "
                     f"by {FP8OUT_SCALE_BLK_MIN}"
                 )
             _fp8_scale_blk = fp8out_scale_blk(model_dim_runtime)
@@ -783,6 +877,11 @@ def _flydsl_v2_stage2_wrapper(
 
 
 def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=None):
+    # FlyDSL's fp8-activation stage-1 kernels (MXFP4 and MXFP8 weights) read the
+    # gate/up-interleaved preshuffle only: the registry builds each of them with
+    # gate_mode "interleave" (the "_gui" names), whatever w1 is tagged with.
+    if q_dtype_a == dtypes.fp8 and gate_mode != GateMode.INTERLEAVE:
+        return False
     if gate_up_interleave is not None:
         return (gate_up_interleave is False and gate_mode == GateMode.SEPARATED) or (
             gate_up_interleave is True and gate_mode == GateMode.INTERLEAVE
@@ -790,6 +889,64 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     return (
         q_dtype_a in (dtypes.bf16, dtypes.fp4x2) and gate_mode == GateMode.SEPARATED
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
+
+
+def _fp8_gate_up_unsupported(
+    arch, q_type, q_dtype_a, q_dtype_w, gate_mode, gate_up_interleave=None
+):
+    """fp8 activations into MXFP4 or MXFP8 weights on gfx950 whose gate/up layout
+    FlyDSL's fp8 stage 1 does not read. Past that fallback only CK is left, which has
+    no kernel for them there: CK2stages builds no fp8-activation MXFP4 instance and its
+    MXFP8 module does not compile, and CK-Tile builds no fp8-activation split-K. Tuned
+    MXMOE rows, which read either layout, still run them."""
+    return (
+        arch == "gfx950"
+        and q_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w in (dtypes.fp4x2, dtypes.fp8)
+        and not _flydsl_mxfp4_layout_is_compatible(
+            q_dtype_a, gate_mode, gate_up_interleave
+        )
+    )
+
+
+def _opus_a8w4_stage1_layout_mismatch(gate_mode, gate_up_interleave=None):
+    """Why an Opus a8w4 stage 1 cannot read this call's w1, or None. It takes no
+    gate_mode and reads the gate/up-interleaved preshuffle only, and the tuned tables
+    have no gate_mode column, so a tuned row may name it for separated gate/up."""
+    if gate_mode == GateMode.INTERLEAVE and gate_up_interleave in (None, True):
+        return None
+    return (
+        f"it reads {GateMode.INTERLEAVE.value} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
+def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=None):
+    """Why FlyDSL stage 1 `kernel_name` cannot read this call's w1, or None.
+
+    It reads w1 in the gate/up layout of its registry entry (the fp8-activation "_gui"
+    kernels: interleaved) whatever gate_mode the call passes, and the tuned tables
+    have no gate_mode column, so a tuned row may name a kernel for the other layout.
+    """
+    params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name) or {}
+    # The gfx942 a8w4 ("_g942") kernels read w1 relaid by shuffle_weight_a8w4_gfx942,
+    # which refuses interleaved gate/up, and check_a8w4_gfx942_inputs refuses any
+    # other w1, so their layout is checked where the weights are relaid.
+    if _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(params):
+        return None
+    kernel_gate_mode = params.get("gate_mode")
+    if kernel_gate_mode not in (GateMode.SEPARATED.value, GateMode.INTERLEAVE.value):
+        return None
+    kernel_interleave = kernel_gate_mode == GateMode.INTERLEAVE.value
+    if kernel_interleave == (gate_mode == GateMode.INTERLEAVE) and (
+        gate_up_interleave in (None, kernel_interleave)
+    ):
+        return None
+    return (
+        f"it reads {kernel_gate_mode} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
 
 
 def _needs_swiglu_bias_support(dtype, quant_type):
