@@ -353,6 +353,7 @@ def fwd(
                 rotary_sin=rotary_sin,
                 rotary_interleaved=rotary_interleaved,
                 seqlens_rotary=seqlens_rotary,
+                use_fa3_config=True,
             )
 
     if DEBUG:
