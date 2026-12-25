@@ -12,34 +12,98 @@ Kernel properties (see the reference host file sched2/pa_ps.cpp):
   * persistent / split-KV; GPT-OSS style attention sink (no-op here).
 
 Style mirrors op_tests/test_pa_ps.py: a torch host reference is compared against
-the kernel via aiter.test_common.checkAllclose (no pytest), driven by argparse
+the kernel via aiter.test_common.checkAllclose, driven by argparse
 over a config grid.  Supports arbitrary kv_len (multi-page) via split-KV.
 
 The gfx1250 split-KV reduce kernel is WIP, so the PA stage runs on GPU and the
 LSE merge runs on host in cpu_reduce (which matches aiter csrc/kernels/mla/reduce.cu).
+
+--layout head_major: pa_decode_bf16(..., kv_layout="head_major") -- a [pages, 2, Hkv, 16384] FP8 cache of
+256-token pages whose KV heads are contiguous (K = kv_cache[:, 0], V = kv_cache[:, 1]), persistent
+kernels on GPU / host metadata (mtp 0 / 7), the sliding-window verify kernels (window_left >= 0, no
+metadata) and the fused epilogue out = head_RMSNorm(o) * sigmoid(gate). The default run (no --layout, i.e.
+--layout all) is the kv_layout="default" test above followed by the head_major checks (no perf)
+when the head_major objects are installed; --layout default runs only the former, --layout
+head_major only the head_major checks (and perf unless --skip-perf).
+Off gfx1250 B0+ (e.g. the MI35X CI lane) the default run skips the kv_layout="default" test and runs
+the head_major checks that need no PA kernel: layout, writers, host metadata, the SWA kernel rule and
+the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
+The pytest node test_head_major runs the same checks as --layout head_major --skip-perf.
+head_major Checks
+  * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
+    the documented formulas; writer round trip (bf16 with scale and clamp to the fp8 max, fp8 input, slot
+    -1 skipped, other bytes untouched, no valid slot); pa_decode_bf16_from_paged places every
+    token of 64- and 128-token source pages at the layout's bytes;
+  * host metadata: the work items of every request partition its (window) chunks exactly, kv_indptr =
+    4 x cumsum(ceil(len / 256)), the q8 first-item records match work_info;
+  * refusals: get_pa_decode_bf16_metadata, pa_decode_bf16_from_paged and
+    pa_decode_bf16(kv_layout="head_major") reject unsupported arguments before conversion or PA
+    dispatch (invalid source page sizes, window_left other than -1 / 2047 with metadata, lengths
+    < q_len on the host generator, invalid scheduled pages in check mode, ...);
+  * GPU metadata (one-workgroup kernel): every table bitwise equal to the host generator's on model
+    shapes and random problems (q_len 8 / 1, Hkv 4 / 2, window -1 / 2047, worker counts, cluster
+    padding, item charges incl. aiter's serial generator); zero-length padding ends the batch,
+    num_requests bounds it, block-table mode (row_stride); a request with a length in [1, q_len) or
+    above row_stride pages is dropped (status 6): the tables are the host's for the other requests
+    (with their request indices and kv_indptr); launches leave the dropped rows untouched, compute the
+    others, and check=True raises;
+  * every output element against an FP64 dense reference (per-request K / V, independent of the
+    cache layout) within the error bound of the kernel's P (approximate exp, P_REL / P_ABS) and
+    BF16 rounding: q_len 8 / 1, Hkv 4 / 2, full / window 2047, ragged lengths incl. page-boundary
+    cases, sinks, kernel-argument scales, model-scale data (unit-RMS q / k, q_scale 5.473), objects q8
+    / main / h2, GPU and host metadata, forced worker counts, wait / last; cache
+    padding (page tails, unused chunks / pages) holds FP8 NaN, so any unmasked read poisons the
+    output;
+  * fused epilogue: the fused output against the epilogue applied in PyTorch (torch.compile order:
+    fp32 x * rsqrt(mean(x^2) + eps) * sigmoid(g), one bf16 rounding; x = the plain bf16 attention
+    output of the same launch configuration) and, when available, torch.compile of the model's own code:
+    at most 1 bf16 ulp on a tiny fraction of the elements; the gate is a column slice of a
+    qkvg-like projection whose other columns are NaN; gate None == the plain output;
+  * bitwise stability: repeated launches on the shared counters (counters zero after every launch),
+    q8 records on / off, the q8 object == the main object and the h2 object == the main object on
+    the same metadata, a q8 merge across two full 32-piece chunks and a tail with relocated partial
+    rows, GPU metadata == host metadata outputs, verify == decode (full and window, model-scale data);
+  * sliding-window entry: FP64 reference (Hkv 4 / 2, window 2047 and 100, ragged lengths around the
+    window and page borders, model-scale data), the four objects bitwise equal and repeatable, the
+    default object across batch sizes (q4 / rs / rv / plain), zero-length padding requests, block-table
+    kv_indptr, epilogue;
+  * non-resident workgroups: wait mode on a CU-masked stream with a 1 ms poll limit is bitwise equal
+    to last-arrival mode on all CUs, counters zero;
+  * CUDA graphs: padded requests get no work and their rows stay untouched; one capture of {GPU
+    metadata update, full-attention launch with the epilogue, sliding-window launch} replayed with
+    changing lengths / batch sizes (inputs rewritten in place, zero-length padding) is bitwise equal
+    to eager launches on fresh metadata; the host-generator graph path (update between replays).
+Perf (--perf-shapes, unless --skip-perf): CUDA-graph replays, cold KV (rotating copies >= 2 GiB, or one
+copy above), interleaved rounds; data randn / model (unit-RMS q / k, q_scale 5.473) / const; full shapes
+use decode-weighted long-context lengths (Hkv 4, q_len 8) on the persistent kernels with GPU metadata
+(the metadata kernel timed separately), SWA shapes on the sliding-window kernels; "+gate" rows add the
+fused epilogue, "+torch" / "+compile" rows the epilogue as separate eager / torch.compile'd PyTorch ops
+in the same graph. Use full_c36_b48,swa_c36_b48 for 36 active requests in a 48-slot graph.
 """
 
 import argparse
+import dataclasses
+import functools
 import itertools
+import math
 import os
 import random
+import statistics
 import sys
+import warnings
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.build_targets import is_gfx1250_family
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, perftest
-
-current_gfx = aiter.get_gfx()
-if current_gfx != "gfx1250" or not aiter.is_gfx1250_asm_supported():
-    print(
-        f"Skipping test_pa_decode_bf16_asm.py: requires gfx1250 B0+, got {current_gfx}"
-    )
-    sys.exit(0)
-
-torch.set_default_device("cuda")
 
 PA_HEAD_DIM = 64
 PA_PAGE_SIZE = 256
@@ -1227,7 +1291,2163 @@ def test_pa_decode_vmask(
     }
 
 
-if __name__ == "__main__":
+# ===========================================================================
+# kv_layout="head_major" (--layout head_major)
+# ===========================================================================
+FP8 = dtypes.fp8
+DIM, GQA, P256, CHUNK = 64, 8, 256, 64
+HEAD_BYTES = P256 * DIM
+NAN_FP8 = 0x7F
+EPS = 1e-5
+TRACE = [249250, 315438, 295399, 68036, 157358, 142716, 26298, 39036, 333757,
+         52145, 236547, 193191, 47231, 117780, 231219, 171885, 302781]  # fmt: skip
+RAGGED = [8, 9, 63, 64, 65, 255, 256, 257, 1000, 2047, 2055, 4100, 9000, 70001]
+SWA = [2047, 2048, 2049, 2055, 2115, 2311, 5000, 9000, 50000]
+SWA_EDGE = [
+    8,
+    9,
+    63,
+    64,
+    65,
+    100,
+    255,
+    257,
+    2054,
+    2056,
+    2063,
+    2112,
+    2113,
+    2118,
+    2119,
+    4161,
+    33333,
+]
+MODEL_SCALES = (0.125, 5.473, 1.0, 1.0)
+# Error of one P element in the reference bound. The kernels compute P with a Schraudolph exp in f16
+# (linear mantissa) converted to FP8 with round-to-nearest: P_REL = 1/12 relative (exact FP8
+# rounding: 1/16; measured: 1/12 needs no absolute term on these tests). A row's reference max may sit up
+# to the NaN-redo margin (32, i.e. 32 log2(e) / 8 octaves) above its max, so P below the FP8 normal range
+# can be off by half a subnormal step relative to the row: P_ABS = 2^(32 log2(e) / 8 - 18) ~ 2^-12.2.
+P_REL = 1 / 12
+P_ABS = 2.0 ** (32 * math.log2(math.e) / 8 - 18)
+
+
+def bits(t):
+    return t.view(torch.int16)
+
+
+class Inputs:
+    """Random FP8 K / V per request (dense, the reference's view) written into a head_major cache
+    with shuffled 256-token pages (one spare page) by pa_decode_bf16_write_kv; every other byte of
+    the cache is FP8 NaN. model: q and k at unit RMS per head (the target model's QK-norm without
+    weights; with q_scale 5.473 the logits are 43.8 cos(q, k)). const_v: V = 1 (every output is 1).
+    """
+
+    def __init__(self, lengths, q_len, kv_heads, seed=0, model=False, const_v=False):
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        self.lengths, self.q_len, self.kv_heads = list(lengths), q_len, kv_heads
+        batch = len(lengths)
+        n256 = [-(-n // P256) for n in lengths]
+        total = sum(n256)
+        perm = torch.randperm(total + 1, generator=gen, device="cuda")[:total].to(
+            torch.int32
+        )
+        self.kv_indices = perm
+        self.kv_lens = torch.tensor(lengths, dtype=torch.int32)
+        self.kv = aiter.pa_decode_bf16_kv_cache(
+            total + 1, kv_heads, "cuda", fill=NAN_FP8
+        )
+        self.k, self.v = [], []
+        start = 0
+        for n, p in zip(lengths, n256):
+            k = torch.rand(n, kv_heads, DIM, generator=gen) * 4 - 2
+            if model:
+                k = k * torch.rsqrt(k.pow(2).mean(-1, keepdim=True))
+            v = torch.rand(n, kv_heads, DIM, generator=gen) * 4 - 2
+            if const_v:
+                v = torch.ones_like(v)
+            k8, v8 = k.to(FP8), v.to(FP8)
+            tok = torch.arange(n)
+            slots = perm[start + tok // P256].long() * P256 + tok % P256
+            aiter.pa_decode_bf16_write_kv(k8, v8, self.kv, slots)
+            self.k.append(k8)
+            self.v.append(v8)
+            start += p
+        q = torch.rand(batch * q_len, kv_heads * GQA, DIM, generator=gen) * 4 - 2
+        if model:
+            q = q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True))
+        self.q = q.to(FP8)
+
+
+def reference(inp, window_left, sinks=None, scales=None, rows=None):
+    """FP64 dense attention and the per-element error bound of the kernels' P (P_REL, P_ABS), [rows, heads, 64].
+    scales: (softmax, q, k, v) as passed to pa_decode_bf16 (None: 1/8, 1, 1, 1).
+    """
+    sm, sq, sk, sv = scales or (0.125, 1.0, 1.0, 1.0)
+    q_len, hkv = inp.q_len, inp.kv_heads
+    out = torch.empty(inp.q.shape, dtype=torch.float64)
+    bound = torch.empty(inp.q.shape, dtype=torch.float64)
+    sink = None if sinks is None else sinks.double().view(hkv, GQA, 1)
+    for b, length in enumerate(inp.lengths):
+        kb, vb = inp.k[b].double(), inp.v[b].double()  # [L, Hkv, 64]
+        for i in range(q_len):
+            pos = length - q_len + i
+            first = 0 if window_left < 0 else max(0, pos - window_left)
+            qi = inp.q[b * q_len + i].double().view(hkv, GQA, DIM)
+            s = torch.einsum("kgd,tkd->kgt", qi, kb[first : pos + 1]) * (sm * sq * sk)
+            m = s.amax(dim=-1, keepdim=True)
+            if sink is not None:
+                m = torch.maximum(m, sink)
+            e = torch.exp(s - m)
+            den = e.sum(dim=-1, keepdim=True)
+            if sink is not None:
+                den = den + torch.exp(sink - m)
+            p = e / den
+            vs = vb[first : pos + 1]
+            out[b * q_len + i] = sv * torch.einsum("kgt,tkd->kgd", p, vs).reshape(
+                -1, DIM
+            )
+            bound[b * q_len + i] = sv * torch.einsum(
+                "kgt,tkd->kgd", p * P_REL + P_ABS, vs.abs()
+            ).reshape(-1, DIM)
+    return out, bound
+
+
+# Relative RMS error limit of a whole output (||out - ref|| / ||ref||). The per-element bound grows
+# with P_ABS per token, so on long rows it alone would accept far-off rows (e.g. all zeros); this
+# norm check is not vacuous at any length (FP8 P rounding alone gives ~0.04 on random data).
+REL_RMS = 0.1
+WITHIN_MAX = {"rel_rms": 0.0}
+
+
+def within(out, ref, bound):
+    """(every element within its bound and the relative RMS error <= REL_RMS, largest err / tol)."""
+    err = (out.double() - ref).abs()
+    tol = bound + 2e-3 + 8e-3 * ref.abs()
+    rel = (err.pow(2).sum() / ref.pow(2).sum().clamp_min(1e-30)).sqrt().item()
+    WITHIN_MAX["rel_rms"] = max(WITHIN_MAX["rel_rms"], rel)
+    return (
+        bool(torch.isfinite(out).all()) and bool((err <= tol).all()) and rel <= REL_RMS,
+        (err / tol).max().item(),
+    )
+
+
+def make_sinks(heads, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed + 99)
+    return torch.rand(heads, generator=gen, dtype=torch.float32) * 8 - 2
+
+
+def make_gate(rows, kv_heads, seed):
+    """A gate as a fused qkvg projection yields it: the last q columns of a [rows, q + 2 kv + q]
+    bf16 tensor (row stride = the projection width); the other columns are NaN (any read outside the
+    gate shows up). Values N(0, 2), every 61st x6."""
+    gen = torch.Generator(device="cuda").manual_seed(seed + 7)
+    q, kv = kv_heads * GQA * DIM, kv_heads * DIM
+    proj = torch.full((rows, 2 * q + 2 * kv), float("nan"), dtype=torch.bfloat16)
+    g = torch.randn((rows, q), generator=gen) * 2
+    g.view(-1)[::61] *= 6
+    proj[:, q + 2 * kv :] = g.to(torch.bfloat16)
+    return proj[:, q + 2 * kv :]
+
+
+def epilogue_ref(o, gate, eps=EPS):
+    """The model epilogue in torch.compile order: fp32 x * rsqrt(mean(x^2) + eps) * sigmoid(g), one
+    bf16 rounding (x = the bf16 attention output)."""
+    x = o.float().view(-1, DIM)
+    r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    g = gate.float().reshape(-1, DIM)
+    return (x * r * torch.sigmoid(g)).to(torch.bfloat16).view(o.shape)
+
+
+_COMPILED = {}
+
+
+def epilogue_compiled(o, gate, eps=EPS):
+    """Muse Spark's own epilogue code (atom muse_spark.py: muse_rms per 64-wide head, bf16, times
+    sigmoid(gate)) under torch.compile; None if torch.compile is not available here."""
+    if "fn" not in _COMPILED:
+
+        def model(o, gate):
+            x = o.reshape(-1, DIM).float()
+            n = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+            return n.reshape(o.shape).to(torch.bfloat16) * torch.sigmoid(gate)
+
+        try:
+            torch._dynamo.config.recompile_limit = 1024
+            fn = torch.compile(model)
+            fn(o, gate.reshape(o.shape))
+            _COMPILED["fn"] = fn
+        except (RuntimeError, ImportError, OSError, AssertionError) as e:
+            print(
+                f"note: torch.compile unavailable ({type(e).__name__}); compiled epilogue check skipped"
+            )
+            _COMPILED["fn"] = None
+    fn = _COMPILED["fn"]
+    return None if fn is None else fn(o, gate.reshape(o.shape))
+
+
+def ulp_diff(a, b):
+    """(elements that differ, largest difference in bf16 ulps) of two bf16 tensors."""
+    ia, ib = bits(a).int(), bits(b).int()
+    ia = torch.where(ia < 0, -32768 - ia, ia)
+    ib = torch.where(ib < 0, -32768 - ib, ib)
+    d = (ia - ib).abs()
+    return int((d > 0).sum()), int(d.max()) if d.numel() else 0
+
+
+def epilogue_ok(fused, plain, gate, what):
+    """Fused epilogue == epilogue_ref(plain): <= 1 ulp on <= 1e-3 of the elements (and against the
+    compiled model code when available)."""
+    n, mx = ulp_diff(fused, epilogue_ref(plain, gate))
+    ok = mx <= 1 and n <= 1e-3 * fused.numel()
+    txt = f"epilogue vs torch-order ref: {n}/{fused.numel()} differ, max {mx} ulp"
+    comp = epilogue_compiled(plain, gate)
+    if comp is not None:
+        nc, mc = ulp_diff(fused, comp)
+        ok &= mc <= 1 and nc <= 1e-3 * fused.numel()
+        txt += f"; vs torch.compile(model): {nc} differ, max {mc} ulp"
+    return ok, txt
+
+
+def lens_txt(lengths):
+    return (
+        str(lengths)
+        if len(lengths) <= 6
+        else f"{len(lengths)} x [{min(lengths)}..{max(lengths)}]"
+    )
+
+
+def hm_attn(q, kv, lens, idx, kv_indptr=None, q_len=8, metadata=None, out=None, sinks=None,
+            scales=None, gate=None, window_left=-1, kernel=None):  # fmt: skip
+    """pa_decode_bf16 with kv_layout="head_major" on a [pages, 2, Hkv, 16384] cache (K / V views).
+    scales: (softmax, q, k, v) by value (None: 1/8, 1, 1, 1)."""
+    sm, sq, sk, sv = scales or (None,) * 4
+    args = (q, kv[:, 0], kv[:, 1], idx, lens, 0.125 if sm is None else sm, kv_indptr)
+    kw = {
+        "mtp": q_len - 1, "query_scale": sq, "key_scale": sk, "value_scale": sv, "sink": sinks,
+        "out": out, "kv_layout": "head_major", "window_left": window_left, "gate": gate,
+        "metadata": metadata,
+    }  # fmt: skip
+    if kernel is not None:
+        return aiter.pa_decode_bf16_asm(*args, kernelName=kernel, **kw)
+    return aiter.pa_decode_bf16(*args, **kw)
+
+
+def hm_persistent(inp, window_left, meta, out=None, sinks=None, scales=None, gate=None, fuse_mode=None,
+         records=True, timeout_us=None, check=None):  # fmt: skip
+    """The persistent kernels on `meta`; fuse_mode / records / timeout_us / check are metadata
+    fields (dataclasses.replace), meta.last_launch is updated."""
+    launch = {"fuse_mode": fuse_mode, "timeout_us": timeout_us, "check": check}
+    launch = {k: v for k, v in launch.items() if v is not None}
+    if not records:
+        launch["records"] = None
+    m = dataclasses.replace(meta, **launch) if launch else meta
+    o = hm_attn(inp.q, inp.kv, inp.kv_lens, inp.kv_indices, None, inp.q_len, m, out, sinks,
+                scales, gate, window_left)  # fmt: skip
+    meta.last_launch = m.last_launch
+    return o
+
+
+def pa_manifest():
+    from aiter.jit.core import AITER_ASM_DIR
+
+    return os.path.join(
+        AITER_ASM_DIR, "gfx1250", "pa_decode_bf16", "pa_decode_bf16.csv"
+    )
+
+
+@functools.cache
+def swa_kernels():
+    """Read expected symbols independently of the dispatcher's object-code order."""
+    rows = pd.read_csv(pa_manifest())
+    return {
+        row.variant.removeprefix("swa_"): row.knl_name
+        for row in rows.itertuples()
+        if row.head_major == 1
+        and row.variant.startswith("swa_")
+        and row.qdtype == row.kvdtype == "fp8"
+        and (row.hdim, row.page_size, row.gqa) == (DIM, P256, GQA)
+    }
+
+
+def test_swa_manifest():
+    """Only compatible rows count towards the unique variant, even without a GPU."""
+    from aiter.jit import core
+    from aiter.ops.asm.asm_utils import load_asm_cfg_csv
+    from aiter.ops.attention import _pa_hm_swa_kernels
+
+    rows = pd.read_csv(pa_manifest())
+    names = swa_kernels()
+    plain = rows[rows.knl_name == names["plain"]]
+
+    def lookup(frame):
+        with TemporaryDirectory() as root, patch.object(core, "AITER_ASM_DIR", root):
+            path = Path(pa_manifest())
+            path.parent.mkdir(parents=True)
+            frame.to_csv(path, index=False)
+            _pa_hm_swa_kernels.cache_clear()
+            try:
+                return _pa_hm_swa_kernels()
+            finally:
+                _pa_hm_swa_kernels.cache_clear()
+                load_asm_cfg_csv.cache_clear()
+
+    other = [
+        plain.assign(head_major=0),
+        plain.assign(qdtype="bf16"),
+        plain.assign(kvdtype="bf16"),
+        plain.assign(hdim=128),
+        plain.assign(page_size=128),
+        plain.assign(gqa=4),
+    ]
+    assert lookup(pd.concat([*other, rows])) == tuple(
+        names[k] for k in ("plain", "rs", "rv", "q4")
+    ), "SWA lookup must ignore other layouts, dtypes and geometries"
+    with pytest.raises(RuntimeError, match="expected a unique kernel for swa_plain"):
+        lookup(rows.drop(plain.index))
+    with pytest.raises(RuntimeError, match="expected a unique kernel for swa_plain"):
+        lookup(pd.concat([rows, plain.assign(knl_name="another_plain")]))
+    with pytest.raises(RuntimeError, match="expected a unique kernel for swa_plain"):
+        lookup(pd.concat([rows.drop(plain.index), plain.assign(knl_name="")]))
+    rs = rows[rows.knl_name == names["rs"]]
+    with pytest.raises(RuntimeError, match="expected a unique kernel for swa_rs"):
+        lookup(pd.concat([rows.drop(rs.index), rs.assign(knl_name=names["plain"])]))
+
+
+def swa_rule(n, cus):
+    """The documented sliding-window object for N = B * Hkv (request, KV head) items on cus CUs."""
+    return (
+        "q4" if 4 * n <= cus else "rs" if 2 * n <= cus else "rv" if n < cus else "plain"
+    )
+
+
+def page_indptr(lengths, device="cuda"):
+    """Request starts in 256-token pages (the sliding-window kernels' kv_indptr)."""
+    ptr = [0]
+    for n in lengths:
+        ptr.append(ptr[-1] + -(-n // P256))
+    return torch.tensor(ptr, dtype=torch.int32, device=device)
+
+
+def swa(
+    inp, window_left=2047, out=None, scales=None, gate=None, kv_indptr=None, object=None
+):
+    ptr = page_indptr(inp.lengths) if kv_indptr is None else kv_indptr
+    return hm_attn(inp.q, inp.kv, inp.kv_lens, inp.kv_indices, ptr, 8, None, out, None, scales,
+                   gate, window_left, None if object is None else swa_kernels()[object])  # fmt: skip
+
+
+def gpu_meta(lengths, q_len, kv_heads, fixed=False, **kw):
+    """GPU metadata of `lengths`; fixed: the build-time schedule of long contexts (as a graph
+    built before any lengths are known), then one update."""
+    lens = torch.tensor(lengths, dtype=torch.int32)
+    if not fixed:
+        return aiter.get_pa_decode_bf16_metadata(
+            lens, q_len, kv_heads, generator="gpu", **kw
+        )
+    m = aiter.get_pa_decode_bf16_metadata(None, q_len, kv_heads, **kw)
+    return aiter.update_pa_decode_bf16_metadata_(m, lens, kw.get("num_requests"))
+
+
+# ------------------------------------------------------------------ layout / writer
+def check_layout():
+    k_off, v_off = aiter.pa_decode_bf16_kv_offsets()
+    ok = all(
+        torch.equal(o.flatten().sort().values, torch.arange(HEAD_BYTES, device="cpu"))
+        for o in (k_off, v_off)
+    )
+    for t in range(P256):
+        for d in (0, 1, 15, 16, 31, 32, 47, 63):
+            j, tau = t // 64, t % 64
+            tt, r, c, hh, i = tau // 16, tau % 16, d // 32, (d % 32) // 16, d % 16
+            ok &= (
+                int(k_off[t, d])
+                == 4096 * j + (2 * tt + c) * 512 + 16 * (r + 16 * hh) + i
+            )
+            ch, dd, n16, hv, kk = tau // 16, d // 16, d % 16, (tau % 16) // 8, tau % 8
+            v_ref = (
+                4096 * j
+                + (2 * dd + ch // 2) * 512
+                + 16 * (n16 + 16 * hv)
+                + 8 * (ch % 2)
+                + kk
+            )
+            ok &= int(v_off[t, d]) == v_ref
+    print(
+        f"{'PASS' if ok else 'FAIL'} layout: K / V offsets are permutations of a 16 KiB head block, T3b-i formulas"
+    )
+    return ok
+
+
+def check_writer(kv_heads):
+    ok = True
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    pages = 6
+    k_off, v_off = aiter.pa_decode_bf16_kv_offsets("cuda")
+    # the writer clamps to the fp8 max: 448 (e4m3fn), 240 (e4m3fnuz, gfx942)
+    fmax = torch.finfo(FP8).max
+    for dtype in (torch.bfloat16, FP8):
+        cache = aiter.pa_decode_bf16_kv_cache(pages, kv_heads, "cuda", fill=0x55)
+        before = cache.view(torch.uint8).clone()
+        n = 300
+        slots = torch.randperm(pages * P256, generator=gen, device="cuda")[:n]
+        slots[::7] = -1
+        k = torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 200
+        v = torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 200
+        if dtype == FP8:
+            k8, v8 = k.clamp(-fmax, fmax).to(FP8), v.clamp(-fmax, fmax).to(FP8)
+            aiter.pa_decode_bf16_write_kv(k8, v8, cache, slots)
+        else:
+            k8 = (k.to(dtype).float() / 2).clamp(-fmax, fmax).to(FP8)
+            v8 = (v.to(dtype).float() / 2).clamp(-fmax, fmax).to(FP8)
+            aiter.pa_decode_bf16_write_kv(
+                k.to(dtype),
+                v.to(dtype).reshape(n, -1),
+                cache,
+                slots,
+                k_scale=2.0,
+                v_scale=2.0,
+            )
+        expect = before.clone().view(-1)
+        valid = slots >= 0
+        s = slots[valid]
+        page, t = (s // P256).view(-1, 1), s % P256
+        for h in range(kv_heads):
+            kb = (page * 2 * kv_heads + h) * HEAD_BYTES
+            vb = (page * 2 * kv_heads + kv_heads + h) * HEAD_BYTES
+            expect[kb + k_off[t]] = k8.view(torch.uint8)[valid, h]
+            expect[vb + v_off[t]] = v8.view(torch.uint8)[valid, h]
+        ok &= torch.equal(cache.view(torch.uint8).view(-1), expect)
+    before = cache.view(torch.uint8).clone()
+    aiter.pa_decode_bf16_write_kv(
+        k[:5], v[:5], cache, torch.full((5,), -1, device="cuda")
+    )
+    ok &= torch.equal(cache.view(torch.uint8), before)
+    # CUDA-graph capture: static inputs refilled between replays (incl. padded and all-padded
+    # slot sets) must write exactly what eager calls write.
+    n = 64
+    st_k = torch.empty((n, kv_heads, DIM), dtype=torch.bfloat16, device="cuda")
+    st_v = torch.empty_like(st_k)
+    st_s = torch.zeros(n, dtype=torch.int64, device="cuda")
+    g_cache = aiter.pa_decode_bf16_kv_cache(pages, kv_heads, "cuda", fill=0x55)
+    e_cache = g_cache.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        aiter.pa_decode_bf16_write_kv(st_k, st_v, g_cache, st_s)  # warm-up
+    torch.cuda.current_stream().wait_stream(stream)
+    g_cache.copy_(e_cache)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        aiter.pa_decode_bf16_write_kv(st_k, st_v, g_cache, st_s)
+    for rep in range(4):
+        s = torch.randperm(pages * P256, generator=gen, device="cuda")[:n]
+        if rep == 1:
+            s[::3] = -1
+        if rep == 2:
+            s[:] = -1
+        st_s.copy_(s)
+        st_k.copy_(torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 50)
+        st_v.copy_(torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 50)
+        graph.replay()
+        aiter.pa_decode_bf16_write_kv(st_k, st_v, e_cache, st_s)
+        torch.cuda.synchronize()
+        ok &= torch.equal(g_cache.view(torch.uint8), e_cache.view(torch.uint8))
+    print(
+        f"{'PASS' if ok else 'FAIL'} writer Hkv={kv_heads}: bf16 (scale 2, clamp to the fp8 max {fmax:g}) / fp8 inputs, "
+        f"slots -1 skipped, other bytes untouched, all-skipped call is a no-op, CUDA-graph replays == eager"
+    )
+    return ok
+
+
+def check_from_paged(src_page_size):
+    """Check every source page, including the last page's unused tail."""
+    gen = torch.Generator(device="cuda").manual_seed(21)
+    lengths, hkv = [5, 300, 1000], 4
+    src_ptr = [0]
+    for n in lengths:
+        src_ptr.append(src_ptr[-1] + ceil_div(n, src_page_size))
+    shape = (src_ptr[-1] + 2, src_page_size, hkv, DIM)
+    src_k, src_v = torch.randint(
+        0, 256, (2, *shape), generator=gen, device="cuda", dtype=torch.uint8
+    )
+    src_idx = torch.randperm(shape[0], generator=gen, device="cuda")[: src_ptr[-1]].to(
+        torch.int32
+    )
+    cache, idx, ptr = aiter.pa_decode_bf16_from_paged(
+        src_k.view(FP8),
+        src_v.view(FP8),
+        lengths,
+        src_ptr,
+        src_idx,
+        page_ids=[3, 0, 6, 5, 1, 4, 2],
+        num_pages=8,
+    )
+    k_off, v_off = aiter.pa_decode_bf16_kv_offsets("cuda")
+    flat = cache.view(torch.uint8)
+    ok = idx.tolist() == [3, 0, 6, 5, 1, 4, 2] and ptr.tolist() == [0, 1, 3, 7]
+    for r, n in enumerate(lengths):
+        tok = torch.arange(ceil_div(n, src_page_size) * src_page_size)
+        src_page = src_idx[src_ptr[r] + tok // src_page_size].long()
+        src_token = tok % src_page_size
+        pg = idx[ptr[r] + tok // P256].long()
+        t = tok % P256
+        for h in range(hkv):
+            ok &= torch.equal(
+                flat[pg, 0, h].gather(1, k_off[t]), src_k[src_page, src_token, h]
+            )
+            ok &= torch.equal(
+                flat[pg, 1, h].gather(1, v_off[t]), src_v[src_page, src_token, h]
+            )
+    print(
+        f"{'PASS' if ok else 'FAIL'} pa_decode_bf16_from_paged: page-{src_page_size} tokens at the layout's bytes"
+    )
+    return ok
+
+
+# ------------------------------------------------------------------ metadata
+def check_metadata(lengths, q_len, kv_heads, window_left=-1, **kw):
+    """Items of every request partition its window chunks exactly; kv_indptr
+    and the q8 first-item records."""
+    m = aiter.get_pa_decode_bf16_metadata(
+        lengths, q_len, kv_heads, window_left=window_left, **kw
+    )
+    ptr = [0]
+    for n in lengths:
+        ptr.append(ptr[-1] + 4 * -(-n // P256))
+    ok = m.kv_indptr[: len(lengths) + 1].tolist() == ptr
+    ok &= bool((m.kv_indptr[len(lengths) + 1 :] == ptr[-1]).all())
+    info = m.work_info[: m.num_items].cpu().tolist()
+    wi = m.work_indptr.cpu().tolist()
+    ok &= wi[-1] == m.num_items and all(wi[i] <= wi[i + 1] for i in range(len(wi) - 1))
+    for b, n in enumerate(lengths):
+        first = max(0, n - q_len - window_left) // CHUNK if window_left >= 0 else 0
+        want = list(range(ptr[b] + first, ptr[b] + -(-n // CHUNK)))
+        got = []
+        for w in info:
+            if w[0] == b:
+                got.extend(range(w[4], w[5]))
+        ok &= sorted(got) == want
+    rec = m.records.cpu()
+    for w in range(rec.shape[0]):
+        a, z = wi[w], wi[w + 1]
+        ok &= int(rec[w, 8]) == a and int(rec[w, 9]) == z
+        if z > a:
+            bi = info[a][0]
+            ok &= (
+                rec[w, :8].tolist() == info[a]
+                and int(rec[w, 10]) == ptr[bi]
+                and int(rec[w, 11]) == lengths[bi]
+            )
+    print(
+        f"{'PASS' if ok else 'FAIL'} metadata q_len={q_len} Hkv={kv_heads} window={window_left} "
+        f"B={len(lengths)} items={m.num_items} workers={m.num_workers}: items "
+        f"partition the window chunks, kv_indptr, q8 records"
+    )
+    return ok
+
+
+def tables(m, batch):
+    """The tables a launch reads, trimmed to what this batch uses (host / GPU comparison)."""
+    info = m.info.tolist()
+    items, splits, groups = info[2], info[1] // m.q_len, info[3]
+    return {
+        "info": info[:6],
+        "work_indptr": m.work_indptr.tolist(),
+        "work_info": m.work_info[:items].tolist(),
+        "reduce_indptr": m.reduce_indptr[: groups + 1].tolist(),
+        "reduce_final_map": m.reduce_final_map[:groups].tolist(),
+        "reduce_partial_map": m.reduce_partial_map[:splits].tolist(),
+        "request_table": m.request_table[:batch].tolist(),
+        "records": m.records.tolist(),
+        "kv_indptr": m.kv_indptr[: batch + 1].tolist(),
+    }
+
+
+def gpu_vs_host(lengths, q_len, kv_heads, window_left=-1, workers=256, cluster=16, item_pages=None,
+                max_batch=None, pad_zeros=0):  # fmt: skip
+    """GPU tables == host tables (same workers / cluster / charge); returns (ok, first difference)."""
+    kw = {
+        "num_workers": workers,
+        "cluster": cluster,
+        "item_pages": item_pages,
+        "window_left": window_left,
+    }
+    mb = max_batch or len(lengths) + pad_zeros
+    host = aiter.get_pa_decode_bf16_metadata(
+        lengths,
+        q_len,
+        kv_heads,
+        generator="host",
+        use_h2=False,
+        max_batch=mb,
+        **kw,
+    )
+    lens = torch.tensor(list(lengths) + [0] * pad_zeros, dtype=torch.int32)
+    dev = aiter.get_pa_decode_bf16_metadata(
+        lens, q_len, kv_heads, generator="gpu", use_h2=False, max_batch=mb, **kw
+    )
+    a, b = tables(host, len(lengths)), tables(dev, len(lengths))
+    a["info"][0] = 0
+    for k in a:
+        if a[k] != b[k]:
+            return False, f"{k}: host {str(a[k])[:120]} gpu {str(b[k])[:120]}"
+    return True, f"items={b['info'][2]} groups={b['info'][3]} balanced={b['info'][5]}"
+
+
+def check_gpu_metadata_shapes(cus):
+    ok, n, bad = True, 0, []
+    shapes = [(TRACE, 8, 4), (TRACE, 1, 4), (TRACE, 8, 2), (RAGGED, 8, 4), (RAGGED, 1, 2),
+              (SWA, 8, 4), ([632000] * 36, 8, 4), ([131072] * 64, 8, 4)]  # fmt: skip
+    shapes += [(model_contexts(b), 8, 4) for b in (1, 8, 16, 36, 48, 64)]
+    for lengths, q_len, h in shapes:
+        for win in (-1, 2047):
+            for workers, cluster, ip in ((cus, 16, None), (cus // 2, 16, None), (7, 0, None),
+                                         (2 * cus, 16, None), (cus, 16, 0.0), (cus, 0, 3.0)):  # fmt: skip
+                good, why = gpu_vs_host(
+                    lengths, q_len, h, win, workers, cluster, ip, pad_zeros=3
+                )
+                ok &= good
+                n += 1
+                if not good:
+                    bad.append(
+                        f"{lens_txt(lengths)} q{q_len} h{h} w{win} W{workers} C{cluster}: {why}"
+                    )
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata == host metadata bitwise on {n} model / bench problems "
+        f"(q_len 8 / 1, Hkv 4 / 2, window -1 / 2047, workers CUs / CUs/2 / 7 / 2 CUs, cluster 16 / 0, "
+        f"charges 16 / 12 / 0 (aiter serial) / 3, zero-length padding){'; ' + bad[0] if bad else ''}"
+    )
+    return ok
+
+
+def check_gpu_metadata_random(count, cus, seed=11):
+    rng = random.Random(seed)
+    ok, bad = True, []
+    for i in range(count):
+        q_len = rng.choice((1, 8))
+        batch = rng.choice((1, 2, 3, 5, 8, 17, 36, 64, 100, 257))
+        mode = rng.random()
+        if mode < 0.3:
+            lengths = [rng.randint(q_len, 3000) for _ in range(batch)]
+        elif mode < 0.6:
+            lengths = [rng.randint(q_len, 1 << 20) for _ in range(batch)]
+        else:
+            lengths = [
+                rng.choice((q_len, 64, 255, 257, 2048, 65536, 300000, 1000000))
+                for _ in range(batch)
+            ]
+        workers = rng.choice((1, 3, 16, 100, cus // 2, cus, 2 * cus, 1000))
+        cluster = rng.choice((0, 16))
+        if cluster and -(-workers // 16) * 16 > 1024:
+            cluster = 0
+        ip = rng.choice((None, 0.0, 1.0, 5.0, 40.0))
+        win = rng.choice((-1, -1, 2047))
+        good, why = gpu_vs_host(lengths, q_len, rng.choice((2, 4)), win, workers, cluster, ip,
+                                pad_zeros=rng.choice((0, 0, 4)))  # fmt: skip
+        ok &= good
+        if not good:
+            bad.append(
+                f"case {i} B={batch} q{q_len} W{workers} C{cluster} ip={ip} w{win}: {why}"
+            )
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata == host metadata bitwise on {count} random problems "
+        f"(B 1..257, lengths q_len..1M, workers 1..1000, cluster 0 / 16, charges, windows){'; ' + bad[0] if bad else ''}"
+    )
+    return ok
+
+
+def check_gpu_metadata_short():
+    # At caps just below 94 and 66 the host takes one fewer chunk on a shared
+    # worker than a plain integer fill. Check all records, including mergers.
+    cases = (
+        ([1370, 4492], 1, 63, 12),
+        ([2862, 365, 155, 763], 8, 64, 16),
+        ([1], 1, 33, 12),
+        ([45, 1, 1, 50], 8, 32, 0),
+    )
+    for chunks, q_len, workers, charge in cases:
+        ok, why = gpu_vs_host(
+            [n * 64 - 1 for n in chunks],
+            q_len,
+            4,
+            workers=workers,
+            item_pages=charge,
+            max_batch=8,
+            pad_zeros=4 - len(chunks),
+        )
+        if not ok:
+            print(f"FAIL short GPU metadata {chunks} q{q_len} W{workers}: {why}")
+            return False
+    print(
+        "PASS short GPU metadata: rounded caps, shared workers, padding, serial split"
+    )
+    return True
+
+
+def check_gpu_metadata_edges(cus):
+    """Zero-length padding, num_requests, empty batch, block-table mode (kv_indptr[b] = 4 b
+    row_stride, items shifted with it); tables only."""
+    ok = True
+    lengths = [5000, 70000, 300, 131072]
+    m = gpu_meta(lengths + [0, 0], 8, 4, fixed=True, max_batch=8)
+    ref = gpu_meta(lengths, 8, 4, fixed=True, max_batch=8)
+    ok &= tables(m, 4) == tables(ref, 4)
+    nreq = torch.tensor([3], dtype=torch.int32)
+    m3 = gpu_meta(lengths, 8, 4, fixed=True, max_batch=8, num_requests=nreq)
+    ok &= tables(m3, 3) == tables(
+        gpu_meta(lengths[:3], 8, 4, fixed=True, max_batch=8), 3
+    )
+    aiter.update_pa_decode_bf16_metadata_(m, torch.zeros(6, dtype=torch.int32))
+    st = aiter.pa_decode_bf16_metadata_info(m)
+    ok &= st["status"] == 0 and st["items"] == 0 and not bool(m.work_indptr.any())
+    ok &= st["dropped"] == 0 and st["first_dropped"] == -1
+    ok &= not bool(m.records[:, 9].any())
+    stride = 600
+    bt = gpu_meta(lengths, 8, 4, fixed=True, max_batch=8, row_stride=stride)
+    flat = tables(ref, 4)
+    blk = tables(bt, 4)
+    ok &= blk["kv_indptr"] == [4 * b * stride for b in range(5)]
+    shift = [blk["kv_indptr"][b] - flat["kv_indptr"][b] for b in range(4)]
+    ok &= all(
+        w2[:4] == w1[:4]
+        and w2[4] - w1[4] == shift[w1[0]]
+        and w2[5] - w1[5] == shift[w1[0]]
+        for w1, w2 in zip(flat["work_info"], blk["work_info"])
+    )
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata edges: zero-length padding ends the batch, num_requests, "
+        f"empty batch (no work, status 0), block-table mode (kv_indptr = 4 b row_stride, items shifted)"
+    )
+    return ok
+
+
+def kept_requests(lengths, q_len, row_stride=0):
+    """Requests the GPU generator schedules (the batch ends at the first length <= 0): length >= q_len
+    and, with row_stride, at most row_stride pages."""
+    keep = []
+    for b, n in enumerate(lengths):
+        if n <= 0:
+            break
+        if n >= q_len and not (row_stride and -(-n // P256) > row_stride):
+            keep.append(b)
+    return keep
+
+
+def gpu_vs_host_dropped(lengths, q_len, kv_heads, window_left=-1, workers=256, cluster=16,
+                        item_pages=None, row_stride=0):  # fmt: skip
+    """GPU tables of a batch with dropped requests == the host generator's tables of the kept
+    requests, renumbered to their request indices (work_info / records / final map / request table)
+    and kv_indptr (the GPU's: the dropped requests keep their table space); info: status 6, the
+    dropped count and the first dropped request. Returns (ok, first difference)."""
+    batch = len(lengths)
+    keep = kept_requests(lengths, q_len, row_stride)
+    end = next((b for b, n in enumerate(lengths) if n <= 0), batch)
+    kw = {"num_workers": workers, "cluster": cluster, "item_pages": item_pages, "window_left": window_left}  # fmt: skip
+    dev = aiter.get_pa_decode_bf16_metadata(
+        torch.tensor(lengths, dtype=torch.int32), q_len, kv_heads, generator="gpu",
+        use_h2=False, max_batch=batch, row_stride=row_stride, **kw,
+    )  # fmt: skip
+    st = aiter.pa_decode_bf16_metadata_info(dev)
+    dropped = [b for b in range(end) if b not in keep]
+    if (st["status"], st["dropped"], st["first_dropped"]) != (
+        6 if dropped else 0,
+        len(dropped),
+        dropped[0] if dropped else -1,
+    ):
+        return False, f"info {st}, dropped {dropped}"
+    if row_stride:
+        ptr = [4 * b * row_stride for b in range(end + 1)]
+    else:
+        ptr = [0]
+        for n in lengths[:end]:
+            ptr.append(ptr[-1] + 4 * -(-n // P256))
+    got = tables(dev, end)
+    if not keep:
+        good = not any(got["work_indptr"]) and got["info"][1:] == [0] * 5
+        return good, "all dropped: empty schedule" if good else f"all dropped: {got}"
+    host = aiter.get_pa_decode_bf16_metadata(
+        [lengths[b] for b in keep], q_len, kv_heads, generator="host", use_h2=False,
+        max_batch=len(keep), **kw,
+    )  # fmt: skip
+    h = tables(host, len(keep))
+    hp = h["kv_indptr"]
+
+    def item(w):
+        b = keep[w[0]]
+        s = ptr[b] - hp[w[0]]
+        return [b, w[1], b * q_len, b * q_len + q_len, w[4] + s, w[5] + s, w[6], w[7]]
+
+    want = dict(h)
+    want["info"] = [6 if dropped else 0] + h["info"][1:]
+    want["work_info"] = [item(w) for w in h["work_info"]]
+    want["records"] = [
+        (
+            item(r[:8]) + r[8:10] + [ptr[keep[r[0]]], lengths[keep[r[0]]]] + r[12:]
+            if r[9] > r[8]
+            else r
+        )
+        for r in h["records"]
+    ]
+    want["reduce_final_map"] = [
+        [keep[a // q_len] * q_len, keep[a // q_len] * q_len + q_len]
+        for a, _ in h["reduce_final_map"]
+    ]
+    table = [[-1, 0, 0, 0] for _ in range(end)]
+    for b, row in enumerate(h["request_table"]):
+        table[keep[b]] = row
+    want["request_table"] = table
+    want["kv_indptr"] = ptr
+    for k, v in want.items():
+        if v != got[k]:
+            return False, f"{k}: want {str(v)[:120]} gpu {str(got[k])[:120]}"
+    return True, f"kept {len(keep)}/{end}"
+
+
+def check_gpu_metadata_drop(cus, count=40, seed=5):
+    """A request with a length in [1, q_len) (CUDA-graph padding with length 1, anywhere in the
+    batch) or above row_stride pages is dropped, the others get the host generator's schedule
+    (gpu_vs_host_dropped); all dropped: an empty schedule with status 6."""
+    ok, bad, n = True, [], 0
+    cases = [
+        ([5000, 3, 70000, 300], 8, 4, -1, {}),
+        ([5000, 70000, 300, 1], 8, 4, -1, {}),  # graph padding with length 1
+        ([5000, 70000, 300, 1, 1, 0, 9000], 8, 4, -1, {}),  # ... then 0 ends the batch
+        ([1, 9000, 7, 131072, 2], 8, 2, 2047, {}),
+        ([3, 5], 8, 4, -1, {}),  # every request dropped
+        ([5000, 600 * P256 + 1, 300], 8, 4, -1, {"row_stride": 600}),
+        ([600 * P256 + 1, 5000, 4, 70000], 8, 4, 2047, {"row_stride": 600}),
+        ([5000, 600 * P256 + 1, 300, 131072], 1, 4, -1, {"row_stride": 600}),
+        ([5000, 600 * P256 + 1, 300], 1, 2, 2047, {"row_stride": 600}),
+    ]
+    rng = random.Random(seed)
+    for _ in range(count):
+        q_len = rng.choice((1, 8))
+        batch = rng.choice((2, 5, 17, 64, 200))
+        row_stride = rng.choice((0, 0, 40))
+        lengths = []
+        for _ in range(batch):
+            r = rng.random()
+            if q_len == 8 and r < 0.15:
+                lengths.append(rng.randint(1, 7))
+            elif row_stride and r < 0.3:
+                lengths.append(
+                    rng.randint(row_stride * P256 + 1, 4 * row_stride * P256)
+                )
+            else:
+                lengths.append(
+                    rng.randint(q_len, row_stride * P256 if row_stride else 300000)
+                )
+        cases.append((lengths, q_len, rng.choice((2, 4)), rng.choice((-1, 2047)),
+                      {"row_stride": row_stride, "workers": rng.choice((7, cus // 2, cus, 2 * cus)),
+                       "cluster": rng.choice((0, 16)), "item_pages": rng.choice((None, 0.0, 5.0))}))  # fmt: skip
+    for lengths, q_len, h, win, kw in cases:
+        kw = {"workers": cus, **kw}
+        good, why = gpu_vs_host_dropped(lengths, q_len, h, win, **kw)
+        ok &= good
+        n += 1
+        if not good:
+            bad.append(f"{lens_txt(lengths)} q{q_len} h{h} w{win} {kw}: {why}")
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata drops only the bad requests on {n} problems (lengths in "
+        f"[1, q_len) incl. length-1 graph padding, above row_stride pages, all dropped): status 6, dropped "
+        f"count / first, the other requests' tables == host's{'; ' + bad[0] if bad else ''}"
+    )
+    return ok
+
+
+def check_gpu_metadata_launch_edges():
+    """Block-table launch == flattened launch; dropped requests (a length < q_len, a request above
+    row_stride pages): their rows untouched, the others within the FP64 reference, counters zero,
+    check=True raises; check=True on clean GPU metadata does not; an empty schedule (bad lengths)
+    writes nothing and check=True raises."""
+    ok = True
+    inp = Inputs([5000, 300, 70000], 8, 4, seed=17)
+    stride = 300
+    table = torch.full((4, stride), -1, dtype=torch.int32)
+    ptr = page_indptr(inp.lengths).tolist()
+    for b in range(3):
+        table[b, : ptr[b + 1] - ptr[b]] = inp.kv_indices[ptr[b] : ptr[b + 1]]
+    lens = torch.cat([inp.kv_lens.cuda(), torch.zeros(1, dtype=torch.int32)])
+    mt = aiter.get_pa_decode_bf16_metadata(None, 8, 4, max_batch=4, row_stride=stride)
+    aiter.update_pa_decode_bf16_metadata_(mt, lens)
+    q = torch.cat(
+        [inp.q.view(torch.uint8), torch.zeros_like(inp.q.view(torch.uint8)[:8])]
+    ).view(FP8)
+    # Check only scheduled pages: the gaps between rows and the padding row are -1.
+    out = hm_attn(q, inp.kv, lens, table, metadata=dataclasses.replace(mt, check=True))
+    mf = aiter.get_pa_decode_bf16_metadata(None, 8, 4, max_batch=4)
+    aiter.update_pa_decode_bf16_metadata_(mf, lens)
+    flat_out = hm_attn(q, inp.kv, lens, inp.kv_indices, metadata=mf)
+    ok &= torch.equal(bits(out[:24]), bits(flat_out[:24]))
+    clean = hm_attn(
+        q, inp.kv, lens, inp.kv_indices, metadata=dataclasses.replace(mf, check=True)
+    )
+    ok &= torch.equal(bits(clean[:24]), bits(flat_out[:24]))
+
+    def dropped_launch(data, meta, lens, idx, drop):
+        """Rows of the dropped request `drop` (and the padding rows) untouched (NaN), the others
+        within the FP64 reference, counters zero; check=True raises on the same launch.
+        """
+        ref, bound = reference(data, -1)
+        qd = torch.cat([data.q.view(torch.uint8), q.view(torch.uint8)[24:]]).view(FP8)
+        out = torch.full(qd.shape, float("nan"), dtype=torch.bfloat16)
+        hm_attn(qd, data.kv, lens, idx, metadata=meta, out=out)
+        rows = [r for b in range(3) if b != drop for r in range(8 * b, 8 * b + 8)]
+        good, _ = within(out[rows], ref[rows], bound[rows])
+        good &= bool(out[8 * drop : 8 * drop + 8].isnan().all())
+        good &= bool(out[24:].isnan().all()) and not bool(meta.counters.any())
+        st = aiter.pa_decode_bf16_metadata_info(meta)
+        good &= st["status"] == 6 and st["dropped"] == 1 and st["first_dropped"] == drop
+        try:
+            hm_attn(
+                qd, data.kv, lens, idx, metadata=dataclasses.replace(meta, check=True)
+            )
+            good = False
+        except RuntimeError as e:
+            good &= "status 6" in str(e)
+        return good
+
+    # a length < q_len (3; graph padding with length 1): only that request is dropped. Request 1
+    # keeps its table space in the flattened kv_indptr (ceil(3 / 256) = ceil(200 / 256) = 1 page).
+    short = Inputs([5000, 200, 70000], 8, 4, seed=19)
+    for bad in ([5000, 3, 70000, 0], [5000, 1, 70000, 0]):
+        lens_bad = torch.tensor(bad, dtype=torch.int32)
+        aiter.update_pa_decode_bf16_metadata_(mf, lens_bad)
+        ok &= dropped_launch(short, mf, lens_bad, short.kv_indices, 1)
+    # a request with more pages than its block-table row: only that request is dropped
+    over = torch.tensor([5000, stride * P256 + 1, 70000, 0], dtype=torch.int32)
+    aiter.update_pa_decode_bf16_metadata_(mt, over)
+    ok &= dropped_launch(inp, mt, over, table.view(-1), 1)
+    # a length above 2^30 is not dropped but fails the batch: an empty schedule, nothing written
+    huge = torch.tensor([5000, (1 << 30) + 1, 70000, 0], dtype=torch.int32)
+    aiter.update_pa_decode_bf16_metadata_(mf, huge)
+    st = aiter.pa_decode_bf16_metadata_info(mf)
+    ok &= st["status"] == 1 and not bool(mf.work_indptr.any())
+    out = torch.full(q.shape, float("nan"), dtype=torch.bfloat16)
+    hm_attn(q, inp.kv, huge, inp.kv_indices, metadata=mf, out=out)
+    ok &= bool(out.isnan().all()) and not bool(mf.counters.any())
+    try:
+        hm_attn(
+            q,
+            inp.kv,
+            huge,
+            inp.kv_indices,
+            metadata=dataclasses.replace(mf, check=True),
+        )
+        ok = False
+    except RuntimeError as e:
+        ok &= "status 1" in str(e)
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata launches: block table == flattened, check=True quiet on "
+        f"clean metadata; a length < q_len (3, graph padding 1) / a request above row_stride pages: only "
+        f"its rows untouched, the others within the reference, check=True raises; a length > 2^30: empty "
+        f"schedule (status 1), nothing written, check=True raises"
+    )
+    return ok
+
+
+def check_api_edges(cus):
+    """dataclasses.replace(cluster=...) keeps the allocated grid padding across GPU updates (the
+    launch only changes); generator=None falls back to the host beyond the GPU capacity; the KV
+    offset tables are never built during graph capture; the writer accepts a zero-page cache.
+    """
+    ok = True
+    workers = cus - 3  # not a multiple of the cluster: the grid is padded
+    lengths, lengths2 = [5000, 70000, 300, 131072], [9000, 2048, 100000]
+    m = gpu_meta(
+        lengths, 8, 4, fixed=True, max_batch=8, num_workers=workers, cluster=16
+    )
+    plain = dataclasses.replace(m, cluster=0)
+    aiter.update_pa_decode_bf16_metadata_(
+        plain, torch.tensor(lengths2, dtype=torch.int32)
+    )
+    ref = gpu_meta(
+        lengths2, 8, 4, fixed=True, max_batch=8, num_workers=workers, cluster=16
+    )
+    ok &= tables(plain, 3) == tables(ref, 3)
+    inp = Inputs(lengths2, 8, 4, seed=23)
+    o_plain = hm_attn(inp.q, inp.kv, inp.kv_lens, inp.kv_indices, metadata=plain)
+    o_ref = hm_attn(inp.q, inp.kv, inp.kv_lens, inp.kv_indices, metadata=ref)
+    ok &= plain.last_launch["cluster"] == 0 and torch.equal(bits(o_plain), bits(o_ref))
+    big = aiter.get_pa_decode_bf16_metadata(
+        torch.full((1100,), 300, dtype=torch.int32), 8, 4
+    )
+    ok &= big.generator == "host"
+    try:
+        aiter.get_pa_decode_bf16_metadata(
+            torch.full((1100,), 300, dtype=torch.int32), 8, 4, generator="gpu"
+        )
+        ok = False
+    except ValueError:
+        pass
+    cache = aiter.ops.attention._PA_HM_OFFSETS
+    key = str(torch.device("cuda", torch.cuda.current_device()))
+    saved = cache.pop(key)
+    raised = False
+    try:
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            aiter.pa_decode_bf16_kv_offsets("cuda")
+    except RuntimeError as e:
+        raised = "capture" in str(e)
+    cache[key] = saved
+    ok &= raised and key in cache
+    empty = aiter.pa_decode_bf16_kv_cache(0, 4, "cuda")
+    k = torch.zeros(3, 4, 64, dtype=torch.bfloat16)
+    aiter.pa_decode_bf16_write_kv(k, k, empty, torch.full((3,), -1, dtype=torch.int64))
+    torch.cuda.synchronize()
+    print(
+        f"{'PASS' if ok else 'FAIL'} API edges: replace(cluster=0) keeps the grid padding (tables and "
+        f"output == cluster 16), generator=None beyond the GPU capacity -> host ('gpu' raises), offset "
+        f"tables not built during capture, writer on a zero-page cache"
+    )
+    return ok
+
+
+def check_refusals():
+    """Unsupported arguments raise before cache conversion or PA dispatch on any GPU."""
+    hkv, lens = 4, torch.tensor([300], dtype=torch.int32)
+    kv = aiter.pa_decode_bf16_kv_cache(4, hkv, "cuda", fill=0)
+    K, V = kv[:, 0], kv[:, 1]
+    q8 = torch.zeros((8, hkv * GQA, DIM), dtype=torch.uint8).view(FP8)
+    q1 = q8[:1]
+    idx = torch.tensor([0, 1], dtype=torch.int32)
+    ptr = torch.tensor([0, 2], dtype=torch.int32)
+    m8 = aiter.get_pa_decode_bf16_metadata([300], 8, hkv, generator="host")
+    m1 = aiter.get_pa_decode_bf16_metadata([300], 1, hkv, generator="host")
+    m8w = aiter.get_pa_decode_bf16_metadata([300], 8, hkv, window_left=2047, generator="host")  # fmt: skip
+    m2 = aiter.get_pa_decode_bf16_metadata([300, 300], 8, hkv, generator="host")
+    swa_name = swa_kernels()["plain"]
+
+    def pa(q=q8, mtp=7, metadata=m8, kv_indptr=None, fn=aiter.pa_decode_bf16, pages=idx, **kw):  # fmt: skip
+        kw.setdefault("kv_layout", "head_major")
+        return fn(
+            q, K, V, pages, lens, 0.125, kv_indptr, mtp=mtp, metadata=metadata, **kw
+        )
+
+    def from_paged(k_size, v_size):
+        k = torch.zeros((1, k_size, hkv, DIM), dtype=torch.uint8, device=kv.device)
+        v = torch.zeros((1, v_size, hkv, DIM), dtype=torch.uint8, device=kv.device)
+        return aiter.pa_decode_bf16_from_paged(
+            k.view(FP8), v.view(FP8), [1], [0, 1], [0]
+        )
+
+    meta = aiter.get_pa_decode_bf16_metadata
+    cases = {
+        # pa_decode_bf16_from_paged
+        "source page size 96 does not divide 256": lambda: from_paged(96, 96),
+        "K/V page size mismatch": lambda: from_paged(64, 128),
+        "zero source page size": lambda: from_paged(0, 0),
+        # get_pa_decode_bf16_metadata
+        "q_len 2": lambda: meta([300], 2, hkv, generator="host"),
+        "kv_heads 3": lambda: meta([300], 8, 3, generator="host"),
+        "window_left 100 (persistent: -1 / 2047)": lambda: meta([300], 8, hkv, window_left=100, generator="host"),
+        "window_left -2": lambda: meta([300], 8, hkv, window_left=-2, generator="host"),
+        "generator 'cpu'": lambda: meta([300], 8, hkv, generator="cpu"),
+        "cluster 17": lambda: meta([300], 8, hkv, cluster=17, generator="host"),
+        "max_batch < batch": lambda: meta([300, 300], 8, hkv, max_batch=1, generator="host"),
+        "empty batch": lambda: meta([], 8, hkv, generator="host"),
+        "context_lens None, host": lambda: meta(None, 8, hkv, max_batch=4, generator="host"),
+        "row_stride, host": lambda: meta([300], 8, hkv, row_stride=8, generator="host"),
+        "GPU: 1100 requests": lambda: meta(torch.full((1100,), 300, dtype=torch.int32), 8, hkv, generator="gpu"),
+        "GPU: stall_pages": lambda: meta(None, 8, 2, max_batch=4, stall_pages=8.0),
+        "GPU: item_pages 2.5": lambda: meta(None, 8, hkv, max_batch=4, item_pages=2.5),
+        "GPU: row_stride overflows int32": lambda: meta(None, 8, hkv, max_batch=1024, row_stride=1 << 20),
+        # pa_decode_bf16(kv_layout="head_major")
+        "kv_layout 'x'": lambda: pa(kv_layout="x"),
+        "default layout + window_left": lambda: pa(kv_layout="default", window_left=2047, metadata=None),
+        "default layout + metadata": lambda: pa(kv_layout="default"),
+        "gqa 4": lambda: pa(gqa=4),
+        "mtp 3": lambda: pa(mtp=3),
+        "qo_indptr": lambda: pa(qo_indptr=ptr),
+        "K not a [pages, Hkv, 16384] view": lambda: aiter.pa_decode_bf16(
+            q8, kv, kv, idx, lens, 0.125, None, mtp=7, kv_layout="head_major", metadata=m8),
+        "Q not [rows, Hkv 8, 64]": lambda: pa(q=q8.view(torch.uint8)[:, :, :32].contiguous().view(FP8)),
+        "out fp32": lambda: pa(out=torch.empty(q8.shape, dtype=torch.float32)),
+        "gate fp32": lambda: pa(gate=torch.zeros((8, hkv * GQA * DIM))),
+        "gate_eps -1": lambda: pa(gate_eps=-1.0),
+        "key_scale -1": lambda: pa(key_scale=-1.0),
+        "query_scale nan": lambda: pa(query_scale=float("nan")),
+        "query_scale 2-element tensor": lambda: pa(query_scale=torch.ones(2)),
+        "swa: no kv_indptr": lambda: pa(metadata=None, window_left=2047),
+        "swa: sink": lambda: pa(metadata=None, window_left=2047, kv_indptr=ptr, sink=torch.zeros(hkv * GQA)),
+        "swa: window_left 4096": lambda: pa(metadata=None, window_left=4096, kv_indptr=ptr),
+        "swa: unknown kernelName": lambda: pa(metadata=None, window_left=2047, kv_indptr=ptr,
+                                              fn=aiter.pa_decode_bf16_asm, kernelName="x"),
+        "persistent: kernelName": lambda: pa(fn=aiter.pa_decode_bf16_asm, kernelName=swa_name),
+        "persistent: kv_indptr": lambda: pa(kv_indptr=ptr),
+        "persistent: window_left 100": lambda: pa(q=q1, mtp=0, metadata=m1, window_left=100),
+        "persistent: window_left 100, no metadata": lambda: pa(q=q1, mtp=0, metadata=None, window_left=100),
+        "metadata q_len 8, mtp 0": lambda: pa(q=q1, mtp=0),
+        "metadata window 2047, launch -1": lambda: pa(metadata=m8w),
+        "metadata for more requests": lambda: pa(metadata=m2),
+        "check: truncated table": lambda: pa(q=q1, mtp=0, metadata=dataclasses.replace(m1, check=True), pages=idx[:1]),
+        "check: negative page": lambda: pa(metadata=dataclasses.replace(m8, check=True), pages=idx - 1),
+        "check: page past cache": lambda: pa(metadata=dataclasses.replace(m8, check=True), pages=idx + 3),
+        "fuse_mode 'x'": lambda: pa(metadata=dataclasses.replace(m8, fuse_mode="x")),
+    }  # fmt: skip
+    missed = []
+    for name, call in cases.items():
+        try:
+            call()
+            missed.append(f"{name}: no error")
+        except ValueError:
+            pass
+        except (RuntimeError, TypeError) as e:
+            missed.append(f"{name}: {type(e).__name__}: {str(e)[:100]}")
+    # the host generator refuses a length < q_len (the GPU generator drops the request instead)
+    try:
+        meta([300, 3], 8, hkv, generator="host")
+        missed.append("host: length < q_len: no error")
+    except RuntimeError as e:
+        if "q_len" not in str(e):
+            missed.append(f"host: length < q_len: {str(e)[:100]}")
+    torch.cuda.synchronize()
+    ok = not missed
+    print(
+        f"{'PASS' if ok else 'FAIL'} refusals: {len(cases) + 1} unsupported argument combinations of "
+        "get_pa_decode_bf16_metadata / pa_decode_bf16_from_paged / "
+        "pa_decode_bf16(kv_layout='head_major') raise before cache conversion or PA dispatch"
+        f"{'; ' + '; '.join(missed[:3]) if missed else ''}"
+    )
+    return ok
+
+
+def check_swa_rule(cus):
+    """pa_decode_bf16_swa_kernel (the launch's own rule, from C++): q4 while 4 B Hkv <= CUs, rs while
+    2 B Hkv <= CUs, rv while B Hkv < CUs, else plain, for this device's CUs and others.
+    """
+    test_swa_manifest()
+    short = {v: k for k, v in swa_kernels().items()}
+    ok, seen = True, []
+    for num_cu in (None, 256, 80, 304):
+        n_cu = cus if num_cu is None else num_cu
+        for kv_heads in (4, 2):
+            for batch in (1, 8, 16, 17, 32, 33, 40, 41, 63, 64, 76, 80, 81, 160):
+                got = short[aiter.pa_decode_bf16_swa_kernel(batch, kv_heads, num_cu)]
+                ok &= got == swa_rule(batch * kv_heads, n_cu)
+                if num_cu is None and kv_heads == 4 and batch in (16, 17, 33, 64):
+                    seen.append(f"B{batch}:{got}")
+    print(
+        f"{'PASS' if ok else 'FAIL'} swa kernel rule (C++, {cus} CUs here: {' '.join(seen)}; num_cu 256 / 80 / 304)"
+    )
+    return ok
+
+
+# ------------------------------------------------------------------ outputs
+def check(
+    lengths, q_len, kv_heads, window_left=-1, window_meta=True, workers=None, sinks=False,
+    scales=None, model=False, fuse_mode=None, seed=0, repeats=3, expect=None,
+    generator=None, gate=False,
+):  # fmt: skip
+    """FP64 reference bound; repeated launches (shared counters) and records on / off bitwise
+    equal; counters zero; with gate: the fused epilogue against the PyTorch epilogue of the plain
+    output, gate None == the plain output."""
+    inp = Inputs(lengths, q_len, kv_heads, seed=seed, model=model)
+    sink_t = make_sinks(kv_heads * GQA, seed) if sinks else None
+    mwin = window_left if window_meta else -1
+    lens = inp.kv_lens.cuda() if generator == "gpu" else inp.kv_lens
+    meta = aiter.get_pa_decode_bf16_metadata(
+        lens,
+        q_len,
+        kv_heads,
+        workers,
+        window_left=mwin,
+        generator=generator,
+    )
+    outs = []
+    for i in range(repeats):
+        out = torch.full(inp.q.shape, float("nan"), dtype=torch.bfloat16)
+        hm_persistent(
+            inp,
+            window_left,
+            meta,
+            out,
+            sink_t,
+            scales,
+            fuse_mode=fuse_mode,
+            records=i != 1,
+        )
+        outs.append(out)
+    launch = dict(meta.last_launch)
+    stable = all(torch.equal(bits(o), bits(outs[0])) for o in outs)
+    counters0 = not bool(meta.counters.any())
+    ref, bound = reference(inp, window_left, sink_t, scales)
+    in_bound, ratio = within(outs[0], ref, bound)
+    ok = in_bound and stable and counters0
+    if expect is not None:
+        ok &= all(launch[k] == v for k, v in expect.items())
+    epi = ""
+    if gate:
+        g = make_gate(inp.q.shape[0], kv_heads, seed)
+        fused = hm_persistent(
+            inp, window_left, meta, None, sink_t, scales, gate=g, fuse_mode=fuse_mode
+        )
+        good, epi = epilogue_ok(fused, outs[0], g, "persistent")
+        fused2 = hm_persistent(
+            inp, window_left, meta, None, sink_t, scales, gate=g, fuse_mode=fuse_mode
+        )
+        ok &= (
+            good
+            and torch.equal(bits(fused), bits(fused2))
+            and meta.last_launch["epilogue"]
+        )
+        epi = " | " + epi
+    print(
+        f"{'PASS' if ok else 'FAIL'} q_len={q_len} Hkv={kv_heads} window={window_left:5d} "
+        f"meta_window={mwin:5d} gen={meta.generator} workers={meta.num_workers:3d} sinks={int(sinks)}"
+        f"{f' scales={scales}' if scales else ''}{' model-data' if model else ''} "
+        f"fuse={fuse_mode or 'auto'} lens={lens_txt(lengths)} err/tol={ratio:.3f} | "
+        f"mode={launch['mode']} q8={int(launch['q8'])} h2={int(launch['h2'])} "
+        f"cluster={launch['cluster']} repeats/records bitwise={stable} counters0={counters0}{epi}"
+    )
+    return ok
+
+
+def check_same_metadata(
+    lengths, q_len, kv_heads, window_left=-1, workers=None, sinks=False
+):
+    """The same metadata launched on two objects: the q8 (or h2) metadata also on the main object
+    (last-arrival mode); the rows must be bitwise equal."""
+    inp = Inputs(lengths, q_len, kv_heads, seed=13)
+    sink_t = make_sinks(kv_heads * GQA, 13) if sinks else None
+    meta = aiter.get_pa_decode_bf16_metadata(
+        inp.kv_lens, q_len, kv_heads, workers, window_left=window_left, generator="host"
+    )
+    first = hm_persistent(inp, window_left, meta, sinks=sink_t)
+    used = dict(meta.last_launch)
+    main = dataclasses.replace(meta, use_q8=False, use_h2=False, fuse_mode="last")
+    second = hm_persistent(inp, window_left, main, sinks=sink_t)
+    ok = torch.equal(bits(first), bits(second)) and (used["q8"] or used["h2"])
+    ok &= not main.last_launch["q8"] and not main.last_launch["h2"]
+    ok &= not bool(meta.counters.any())
+    obj = "q8" if used["q8"] else "h2" if used["h2"] else "main"
+    print(
+        f"{'PASS' if ok else 'FAIL'} same metadata, {obj} ({used['mode']}) == main object (last) bitwise "
+        f"q_len={q_len} Hkv={kv_heads} window={window_left} workers={meta.num_workers} sinks={int(sinks)} "
+        f"lens={lens_txt(lengths)}"
+    )
+    return ok
+
+
+def check_q8_partial_map():
+    """Moving partials without changing their reduction order must not change the result."""
+    pieces = 65
+    lengths = [pieces * 4 * CHUNK - 1]
+    inp = Inputs(lengths, 8, 4, seed=17, model=True)
+    meta = gpu_meta(lengths, 8, 4, num_workers=pieces, cluster=0, pipe=1)
+    assert int(meta.request_table[0, 1]) == pieces
+    gate = make_gate(8, 4, 17)
+    ref = hm_persistent(inp, -1, meta, scales=MODEL_SCALES, gate=gate)
+    ok = meta.last_launch["q8"] and not bool(meta.counters.any())
+
+    # Keep both endpoints of the second chunk unchanged, but move one interior piece
+    # into spare capacity. Reading the old location would now consume NaNs.
+    spare = pieces * meta.q_len
+    assert spare + meta.q_len <= meta.split_o.shape[0]
+    meta.reduce_partial_map[47] = spare
+    meta.work_info[47, 1] = spare
+    meta.split_o.fill_(float("nan"))
+    meta.split_lse.fill_(float("nan"))
+    out = hm_persistent(inp, -1, meta, scales=MODEL_SCALES, gate=gate, records=False)
+    ok &= bool(ref.isfinite().all()) and torch.equal(bits(out), bits(ref))
+    ok &= not bool(meta.counters.any())
+    print(
+        f"{'PASS' if ok else 'FAIL'} q8 merge: {pieces} pieces, relocated partial rows"
+    )
+    return ok
+
+
+def check_gpu_vs_host_output(lengths, q_len, kv_heads, window_left=-1, model=False):
+    """The same launch on GPU and on host metadata (same schedule): bitwise equal rows."""
+    inp = Inputs(lengths, q_len, kv_heads, seed=31, model=model)
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    kw = {"num_workers": cus, "window_left": window_left}
+    dev = gpu_meta(lengths, q_len, kv_heads, **kw)
+    host = aiter.get_pa_decode_bf16_metadata(
+        inp.kv_lens, q_len, kv_heads, generator="host", use_h2=dev.use_h2,
+        stall_pages=0.0, **kw,
+    )  # fmt: skip
+    scales = MODEL_SCALES if model else None
+    a, b = hm_persistent(inp, window_left, host, scales=scales), hm_persistent(
+        inp, window_left, dev, scales=scales
+    )
+    ok = torch.equal(bits(a), bits(b)) and host.last_launch == dev.last_launch
+    print(
+        f"{'PASS' if ok else 'FAIL'} GPU metadata output == host metadata output bitwise q_len={q_len} "
+        f"Hkv={kv_heads} window={window_left} lens={lens_txt(lengths)}{' model-data' if model else ''} "
+        f"({dev.last_launch})"
+    )
+    return ok
+
+
+def check_verify_vs_decode(
+    lengths, kv_heads, window_left, scales=None, model=False, generator="host"
+):
+    """Verify rows (one worker) bitwise == the q_len 1 decode rows."""
+    q_len = 8
+    inp = Inputs(lengths, q_len, kv_heads, seed=3, model=model)
+    lens = inp.kv_lens.cuda() if generator == "gpu" else inp.kv_lens
+    meta = aiter.get_pa_decode_bf16_metadata(
+        lens, q_len, kv_heads, num_workers=1, item_pages=0, window_left=window_left,
+        generator=generator,
+    )  # fmt: skip
+    verify = hm_persistent(inp, window_left, meta, scales=scales)
+    launch = dict(meta.last_launch)
+    ptr = page_indptr(lengths).tolist()
+    ok = True
+    for i in range(q_len):
+        short = [n - (q_len - 1 - i) for n in lengths]
+        idx = torch.cat(
+            [
+                inp.kv_indices[ptr[r] : ptr[r] + -(-n // P256)]
+                for r, n in enumerate(short)
+            ]
+        )
+        rows = torch.arange(len(lengths)) * q_len + i
+        dmeta = aiter.get_pa_decode_bf16_metadata(
+            torch.tensor(short, dtype=torch.int32), 1, kv_heads, num_workers=1, item_pages=0,
+            window_left=window_left, generator=generator,
+        )  # fmt: skip
+        one = hm_attn(
+            inp.q.view(torch.uint8)[rows].view(FP8), inp.kv, torch.tensor(short, dtype=torch.int32),
+            idx, None, 1, dmeta, scales=scales, window_left=window_left,
+        )  # fmt: skip
+        ok &= torch.equal(bits(one), bits(verify[rows]))
+    obj = "q8" if launch["q8"] else "h2" if launch["h2"] else "main"
+    print(
+        f"{'PASS' if ok else 'FAIL'} verify == decode bitwise Hkv={kv_heads} window={window_left} "
+        f"gen={meta.generator} lens={lengths}{f' scales={scales}' if scales else ''}"
+        f"{' model-data' if model else ''} (verify object {obj}, {meta.num_workers} workers)"
+    )
+    return ok
+
+
+def _hip():
+    import ctypes
+
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if "libamdhip64.so" in line:
+                return ctypes.CDLL(line.split()[-1])
+    return ctypes.CDLL("libamdhip64.so")
+
+
+def cu_masked_stream(cu_count):
+    """A torch stream whose kernels may only use the first `cu_count` CUs (plus its destructor)."""
+    import ctypes
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    words = (ctypes.c_uint32 * ((cus + 31) // 32))()
+    for c in range(cu_count):
+        words[c // 32] |= 1 << (c % 32)
+    hip, handle = _hip(), ctypes.c_void_p()
+    rc = hip.hipExtStreamCreateWithCUMask(
+        ctypes.byref(handle), ctypes.c_uint32(len(words)), words
+    )
+    assert rc == 0, f"hipExtStreamCreateWithCUMask failed ({rc})"
+    return torch.cuda.ExternalStream(handle.value), lambda: hip.hipStreamDestroy(handle)
+
+
+def check_nonresident(lengths, q_len, kv_heads, cu_count, workers=None):
+    """Wait mode with only `cu_count` CUs and a 1 ms poll limit: bitwise equal to last-arrival mode
+    on all CUs, counters zero, check=True warns about timed-out mergers."""
+    inp = Inputs(lengths, q_len, kv_heads, seed=21)
+    meta = aiter.get_pa_decode_bf16_metadata(
+        inp.kv_lens.cuda(), q_len, kv_heads, workers
+    )
+    ref = hm_persistent(inp, -1, meta, fuse_mode="last")
+    torch.cuda.synchronize()
+    stream, destroy = cu_masked_stream(cu_count)
+    ok, warned = meta.fuse_mode == "wait", 0
+    try:
+        for _ in range(2):
+            out = torch.full(inp.q.shape, float("nan"), dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with torch.cuda.stream(stream):
+                    hm_persistent(inp, -1, meta, out, timeout_us=1000, check=True)
+                    stream.synchronize()
+            warned += sum("timed out" in str(w.message) for w in caught)
+            ok &= (
+                torch.equal(bits(out), bits(ref)) and meta.last_launch["mode"] == "wait"
+            )
+            ok &= meta.last_launch["cluster"] == 0
+    finally:
+        torch.cuda.synchronize()
+        destroy()
+    st = aiter.pa_decode_bf16_status(meta)
+    ok &= st["counter_groups_nonzero"] == 0 and (warned > 0) == (
+        st["timed_out_mergers"] > 0
+    )
+    after = hm_persistent(inp, -1, meta)
+    ok &= torch.equal(bits(after), bits(ref)) and not bool(meta.counters.any())
+    print(
+        f"{'PASS' if ok else 'FAIL'} non-resident wait mode: {cu_count} CUs, timeout 1 ms, q_len={q_len} "
+        f"Hkv={kv_heads} B={len(lengths)} workers={meta.num_workers} gen={meta.generator} "
+        f"q8={int(meta.use_q8)} h2={int(meta.use_h2)}: == last mode bitwise, counters zero, timed-out "
+        f"mergers {st['timed_out_mergers']}, fallback merges {st['fallback_merges']}, warned {warned}x"
+    )
+    return ok
+
+
+def check_padded_rows(
+    lengths, q_len, kv_heads, window_left=-1, pad=5, generator="host"
+):
+    """context_lens / Q padded with `pad` requests past the metadata's batch (CUDA-graph padding;
+    GPU metadata: zero lengths): the real rows are the unpadded launch's, the padded rows are not
+    written."""
+    inp = Inputs(lengths, q_len, kv_heads, seed=9)
+    kw = {
+        "window_left": window_left,
+        "max_batch": len(lengths) + pad,
+        "generator": generator,
+    }
+    meta = aiter.get_pa_decode_bf16_metadata(inp.kv_lens, q_len, kv_heads, **kw)
+    ref = hm_persistent(inp, window_left, meta)
+    rows = len(lengths) * q_len
+    q = torch.cat(
+        [
+            inp.q.view(torch.uint8),
+            torch.full((pad * q_len,) + inp.q.shape[1:], 0x38, dtype=torch.uint8),
+        ]
+    ).view(FP8)
+    if generator == "gpu":
+        lens = torch.cat([inp.kv_lens.cuda(), torch.zeros(pad, dtype=torch.int32)])
+        aiter.update_pa_decode_bf16_metadata_(meta, lens)
+    else:
+        lens = torch.cat(
+            [inp.kv_lens.cuda(), torch.full((pad,), 7777777, dtype=torch.int32)]
+        )
+    out = torch.full(q.shape, float("nan"), dtype=torch.bfloat16)
+    hm_attn(
+        q, inp.kv, lens, inp.kv_indices, None, q_len, meta, out, window_left=window_left
+    )
+    ok = torch.equal(bits(out[:rows]), bits(ref)) and bool(out[rows:].isnan().all())
+    print(
+        f"{'PASS' if ok else 'FAIL'} padded rows q_len={q_len} Hkv={kv_heads} window={window_left} "
+        f"B={len(lengths)}+{pad} gen={meta.generator}: real rows bitwise, padded rows untouched "
+        f"(q8={int(meta.use_q8)})"
+    )
+    return ok
+
+
+# ------------------------------------------------------------------ sliding-window entry
+def check_swa(
+    lengths, kv_heads, window_left=2047, model=False, scales=None, gate=False, seed=0
+):
+    """FP64 reference; the four objects bitwise equal and repeatable; the fused epilogue."""
+    inp = Inputs(lengths, 8, kv_heads, seed=seed, model=model)
+    ref, bound = reference(inp, window_left, None, scales)
+    outs, ratio, ok = {}, 0.0, True
+    for obj in swa_kernels():
+        for rep in range(2):
+            out = torch.full(inp.q.shape, float("nan"), dtype=torch.bfloat16)
+            swa(inp, window_left, out, scales, object=obj)
+            if rep:
+                ok &= torch.equal(bits(out), bits(outs[obj]))
+            outs[obj] = out
+        good, r = within(outs[obj], ref, bound)
+        ok &= good
+        ratio = max(ratio, r)
+    same = all(torch.equal(bits(outs[o]), bits(outs["plain"])) for o in outs)
+    ok &= same
+    epi = ""
+    if gate:
+        g = make_gate(inp.q.shape[0], kv_heads, seed)
+        fused = {o: swa(inp, window_left, None, scales, gate=g, object=o) for o in outs}
+        good, epi = epilogue_ok(fused["plain"], outs["plain"], g, "swa")
+        ok &= good and all(
+            torch.equal(bits(fused[o]), bits(fused["plain"])) for o in fused
+        )
+        epi = " | " + epi
+    print(
+        f"{'PASS' if ok else 'FAIL'} swa Hkv={kv_heads} window={window_left} lens={lens_txt(lengths)}"
+        f"{f' scales={scales}' if scales else ''}{' model-data' if model else ''} err/tol={ratio:.3f} "
+        f"objects plain / rs / rv / q4 bitwise={same}, repeatable{epi}"
+    )
+    return ok
+
+
+def check_swa_choice(cus):
+    """Default kernel by batch (pa_decode_bf16_swa_kernel: q4 while 4 B Hkv <= CUs, rs while 2 B Hkv
+    <= CUs, rv while B Hkv < CUs, else plain); the default launch == that kernel pinned == the plain
+    kernel.
+    """
+    ok, seen = True, []
+    short = {v: k for k, v in swa_kernels().items()}
+    for kv_heads in (4, 2):
+        for batch in (1, 8, 16, 17, 32, 33, 40, 41, 63, 64, 80, 81, 160):
+            want = short[aiter.pa_decode_bf16_swa_kernel(batch, kv_heads, cus)]
+            ok &= want == swa_rule(batch * kv_heads, cus)
+            if batch > 64 and kv_heads == 4:
+                continue
+            lengths = [2048 + 977 * i for i in range(batch)]
+            inp = Inputs(lengths, 8, kv_heads, seed=batch)
+            auto = swa(inp)
+            pinned = swa(inp, object=want)
+            plain = swa(inp, object="plain")
+            ok &= torch.equal(bits(auto), bits(pinned)) and torch.equal(
+                bits(auto), bits(plain)
+            )
+            seen.append(f"H{kv_heads}B{batch}:{want}")
+    print(
+        f"{'PASS' if ok else 'FAIL'} swa default object by batch, == plain bitwise ({' '.join(seen)})"
+    )
+    return ok
+
+
+def check_swa_padding_and_table():
+    """Zero-length padding requests (no KV read) leave the real rows bitwise unchanged; a block-table
+    kv_indptr (b * row_stride) gives the same rows as the cumulative one."""
+    lengths = [2047, 5000, 9000, 300]
+    inp = Inputs(lengths, 8, 4, seed=4)
+    ref = swa(inp)
+    pad = 3
+    q = torch.cat(
+        [
+            inp.q.view(torch.uint8),
+            torch.full((pad * 8,) + inp.q.shape[1:], 0x38, dtype=torch.uint8),
+        ]
+    ).view(FP8)
+    lens = torch.cat([inp.kv_lens.cuda(), torch.zeros(pad, dtype=torch.int32)])
+    ptr = torch.cat(
+        [page_indptr(lengths)[:-1], torch.full((pad,), 1 << 20, dtype=torch.int32)]
+    )
+    out = hm_attn(q, inp.kv, lens, inp.kv_indices, ptr, window_left=2047)
+    torch.cuda.synchronize()
+    ok = torch.equal(bits(out[: 8 * len(lengths)]), bits(ref))
+    stride = 40
+    ptr = page_indptr(lengths).tolist()
+    table = torch.full((len(lengths), stride), inp.kv.shape[0] + 99, dtype=torch.int32)
+    for b, n in enumerate(lengths):
+        n256 = -(-n // P256)
+        table[b, :n256] = inp.kv_indices[ptr[b] : ptr[b] + n256]
+        first = max(0, n - 8 - 2047) // P256
+        table[b, :first] = -1  # never read: before the window
+    bt = hm_attn(
+        inp.q, inp.kv, inp.kv_lens.cuda(), table.view(-1),
+        torch.arange(len(lengths), dtype=torch.int32) * stride, window_left=2047,
+    )  # fmt: skip
+    ok &= torch.equal(bits(bt), bits(ref))
+    print(
+        f"{'PASS' if ok else 'FAIL'} swa: zero-length padding requests leave the real rows bitwise, "
+        f"block-table kv_indptr (b x {stride}, entries before the window -1) == cumulative"
+    )
+    return ok
+
+
+def check_const_v(lengths, kv_heads):
+    """V = 1 on long contexts: every output element is 1 exactly in the reference, so a far-off row
+    (e.g. zeros) fails even where the per-element bound is loose; persistent decode / verify (GPU
+    metadata) and the sliding-window kernels, |out - 1| <= 1/16."""
+    ok, worst = True, 0.0
+    for q_len in (1, 8):
+        inp = Inputs(lengths, q_len, kv_heads, seed=41, const_v=True)
+        outs = [hm_persistent(inp, -1, gpu_meta(lengths, q_len, kv_heads))]
+        if q_len == 8:
+            outs.append(swa(inp))
+        for o in outs:
+            dev = (o.double() - 1).abs().max().item()
+            worst = max(worst, dev)
+            ok &= bool(torch.isfinite(o).all()) and dev <= 1 / 16
+    print(
+        f"{'PASS' if ok else 'FAIL'} constant V Hkv={kv_heads} lens={lens_txt(lengths)}: full "
+        f"q_len 1 / 8 and sliding window all 1 (largest |out - 1| {worst:.4f})"
+    )
+    return ok
+
+
+# ------------------------------------------------------------------ CUDA graphs
+def check_graph(q_len, kv_heads, window_left, length_sets):
+    """Host generator: one CUDA graph captured on capacity metadata (max_batch = the largest set; Q /
+    context_lens / kv_indices / KV cache fixed buffers, requests past each set's batch padded); for
+    every set the inputs are rewritten in place, update_pa_decode_bf16_metadata_ refreshes the
+    metadata, the graph is replayed: real rows bitwise equal to an eager launch on freshly built
+    metadata (same capacity), within the reference bound, padded rows untouched, no allocation,
+    counters zero."""
+    max_b = max(len(s) for s in length_sets)
+    inps = [Inputs(s, q_len, kv_heads, seed=60 + i) for i, s in enumerate(length_sets)]
+    pages = max(i.kv.shape[0] for i in inps)
+    kv = aiter.pa_decode_bf16_kv_cache(pages, kv_heads, "cuda", fill=NAN_FP8)
+    q = torch.zeros((max_b * q_len, kv_heads * GQA, DIM), dtype=torch.uint8)
+    lens = torch.full((max_b,), q_len, dtype=torch.int32)
+    idx = torch.zeros(max(i.kv_indices.numel() for i in inps), dtype=torch.int32)
+    out = torch.empty(q.shape, dtype=torch.bfloat16)
+
+    def load(inp):
+        kv.view(torch.uint8).fill_(NAN_FP8)
+        kv[: inp.kv.shape[0]].copy_(inp.kv)
+        n = len(inp.lengths)
+        q.zero_()
+        q[: n * q_len].copy_(inp.q.view(torch.uint8))
+        lens.fill_(q_len)
+        lens[:n].copy_(inp.kv_lens)
+        idx[: inp.kv_indices.numel()].copy_(inp.kv_indices)
+
+    kw = {
+        "window_left": window_left,
+        "max_batch": max_b,
+        "generator": "host",
+    }
+    meta = aiter.get_pa_decode_bf16_metadata(length_sets[0], q_len, kv_heads, **kw)
+
+    def launch():
+        hm_attn(
+            q.view(FP8), kv, lens, idx, None, q_len, meta, out, window_left=window_left
+        )
+
+    load(inps[0])
+    launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    ok, used = True, []
+    for inp in inps:
+        load(inp)
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_allocated()
+        aiter.update_pa_decode_bf16_metadata_(meta, inp.lengths)
+        ok &= torch.cuda.memory_allocated() == allocated
+        graph.replay()
+        torch.cuda.synchronize()
+        n = len(inp.lengths) * q_len
+        fresh = aiter.get_pa_decode_bf16_metadata(inp.lengths, q_len, kv_heads, **kw)
+        eager = hm_persistent(inp, window_left, fresh)
+        ref, bound = reference(inp, window_left)
+        ok &= torch.equal(bits(out[:n]), bits(eager)) and within(out[:n], ref, bound)[0]
+        ok &= bool(out[n:].isnan().all()) and not bool(meta.counters.any())
+        used.append(
+            f"B{len(inp.lengths)}:{meta.num_workers}w/{meta.num_items}i/{meta.groups}g"
+        )
+    print(
+        f"{'PASS' if ok else 'FAIL'} graph + host metadata update q_len={q_len} Hkv={kv_heads} "
+        f"window={window_left} max_batch={max_b} grid={meta.work_indptr.numel() - 1} q8={int(meta.use_q8)} "
+        f"h2={int(meta.use_h2)} mode={meta.fuse_mode}: one capture, replays bitwise "
+        f"eager and within the reference bound, padded rows untouched, no allocation ({', '.join(used)})"
+    )
+    return ok
+
+
+def check_graph_gpu(kv_heads, length_sets, q_len=8, gate=True):
+    """One CUDA graph = {GPU metadata update from the device context_lens, full-attention launch (with
+    the epilogue), sliding-window launch (with the epilogue, q_len 8)}, captured once on capacity
+    buffers; for every set the inputs are rewritten in place (padding requests: length 0) and the
+    graph replayed: the full rows bitwise equal to an eager launch on fresh GPU metadata, the SWA
+    rows bitwise equal to an eager launch, padded full rows untouched, no host work between replays,
+    counters zero."""
+    max_b = max(len(s) for s in length_sets)
+    inps = [Inputs(s, q_len, kv_heads, seed=80 + i) for i, s in enumerate(length_sets)]
+    pages = max(i.kv.shape[0] for i in inps)
+    kv = aiter.pa_decode_bf16_kv_cache(pages, kv_heads, "cuda", fill=NAN_FP8)
+    rows = max_b * q_len
+    q = torch.zeros((rows, kv_heads * GQA, DIM), dtype=torch.uint8)
+    lens = torch.zeros(max_b, dtype=torch.int32)
+    idx = torch.zeros(max(i.kv_indices.numel() for i in inps), dtype=torch.int32)
+    ptr = torch.zeros(max_b + 1, dtype=torch.int32)
+    g = make_gate(rows, kv_heads, 5) if gate else None
+    out = torch.empty(q.shape, dtype=torch.bfloat16)
+    out_swa = torch.empty(q.shape, dtype=torch.bfloat16)
+    meta = aiter.get_pa_decode_bf16_metadata(None, q_len, kv_heads, max_batch=max_b)
+
+    def load(inp):
+        kv.view(torch.uint8).fill_(NAN_FP8)
+        kv[: inp.kv.shape[0]].copy_(inp.kv)
+        n = len(inp.lengths)
+        q.zero_()
+        q[: n * q_len].copy_(inp.q.view(torch.uint8))
+        lens.zero_()
+        lens[:n].copy_(inp.kv_lens)
+        idx[: inp.kv_indices.numel()].copy_(inp.kv_indices)
+        ptr.zero_()
+        ptr[: n + 1].copy_(page_indptr(inp.lengths))
+
+    def step():
+        aiter.update_pa_decode_bf16_metadata_(meta, lens)
+        hm_attn(q.view(FP8), kv, lens, idx, None, q_len, meta, out, gate=g)
+        if q_len == 8:
+            hm_attn(
+                q.view(FP8),
+                kv,
+                lens,
+                idx,
+                ptr,
+                8,
+                out=out_swa,
+                gate=g,
+                window_left=2047,
+            )
+
+    load(inps[0])
+    step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    ok, used = True, []
+    for inp in inps:
+        load(inp)
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        torch.cuda.synchronize()
+        ok &= torch.cuda.memory_allocated() == allocated
+        n = len(inp.lengths) * q_len
+        st = aiter.pa_decode_bf16_metadata_info(meta)
+        fresh = gpu_meta(inp.lengths, q_len, kv_heads, fixed=True, max_batch=max_b)
+        gn = None if g is None else g[:n]
+        eager = hm_persistent(inp, -1, fresh, gate=gn)
+        plain = hm_persistent(inp, -1, fresh)
+        ref, bound = reference(inp, -1)
+        ok &= st["status"] == 0 and torch.equal(bits(out[:n]), bits(eager))
+        ok &= within(plain, ref, bound)[0] and bool(out[n:].isnan().all())
+        ok &= not bool(meta.counters.any())
+        if q_len == 8:
+            ok &= torch.equal(bits(out_swa[:n]), bits(swa(inp, gate=gn)))
+        used.append(f"B{len(inp.lengths)}:{st['items']}i/{st['groups']}g")
+    print(
+        f"{'PASS' if ok else 'FAIL'} graph {{GPU metadata update, full{'+gate' if gate else ''}"
+        f"{', swa' + ('+gate' if gate else '') if q_len == 8 else ''}}} q_len={q_len} Hkv={kv_heads} "
+        f"max_batch={max_b} grid={meta.work_indptr.numel() - 1} q8={int(meta.use_q8)}: one capture, "
+        f"replays with new lengths bitwise eager (fresh metadata), padded rows untouched, no allocation "
+        f"({', '.join(used)})"
+    )
+    return ok
+
+
+# ------------------------------------------------------------------ perf
+CONTEXT_KNOTS = [(0, 1024), (0.049, 8192), (0.062, 32768), (0.10, 51600), (0.137, 65536),
+              (0.25, 109000), (0.305, 131072), (0.50, 220000), (0.564, 262144), (0.75, 427000),
+              (0.90, 632000), (0.99, 889000), (1.0, 997000)]  # fmt: skip
+
+
+def model_contexts(batch):
+    """Decode-step weighted long-context lengths (stratified inverse CDF)."""
+    rng = random.Random(20261207 + batch)
+    lens = []
+    for i in range(batch):
+        u = (i + rng.random()) / batch
+        k = 1
+        while k + 1 < len(CONTEXT_KNOTS) and CONTEXT_KNOTS[k][0] < u:
+            k += 1
+        (u0, x0), (u1, x1) = CONTEXT_KNOTS[k - 1], CONTEXT_KNOTS[k]
+        lens.append(max(8, round(x0 + (u - u0) / (u1 - u0) * (x1 - x0))))
+    rng.shuffle(lens)
+    return lens
+
+
+# name: (lengths, q_len, kv_heads, window_left); window shapes run the sliding-window kernels
+PERF_SHAPES = {
+    "trace": (TRACE, 8, 4, -1),
+    "traced": (TRACE, 1, 4, -1),
+    "b64v": ([131072] * 64, 8, 4, -1),
+    "trace_h2": (TRACE, 8, 2, -1),
+    "full_c36_b48": (model_contexts(36) + [0] * 12, 8, 4, -1),
+    "swa_c36_b48": (model_contexts(36) + [0] * 12, 8, 4, 2047),
+    "full_b36_p90": ([632000] * 36, 8, 4, -1),
+    "full_b16_1m": ([1000000] * 16, 8, 4, -1),
+    "decode_b1024": ([16384] * 1024, 1, 4, -1),
+    **{
+        f"{kind}_b{batch}": (model_contexts(batch), 8, 4, window)
+        for kind, window in (("full", -1), ("swa", 2047))
+        for batch in (1, 2, 4, 8, 16, 32, 36, 48, 64)
+    },
+}
+
+
+def gpu_time(graph, launches, reps=5):
+    """Median per-launch time (us) of a graph replay holding `launches` launches."""
+    start = torch.cuda.Event(enable_timing=True)
+    stop = torch.cuda.Event(enable_timing=True)
+    times = []
+    for _ in range(reps):
+        start.record()
+        graph.replay()
+        stop.record()
+        stop.synchronize()
+        times.append(start.elapsed_time(stop) * 1e3 / launches)
+    return statistics.median(times)
+
+
+def capture(fn, copies, launches):
+    graph = torch.cuda.CUDAGraph()
+    fn(0)  # warm-up / JIT outside the capture
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        for i in range(launches):
+            fn(i % copies)
+    torch.cuda.synchronize()
+    return graph
+
+
+def fill_fp8(t, gen, data):
+    """Random FP8 bytes: randn (N(0, 1)), model (unit RMS per 64 values, QK-norm), const (1.0)."""
+    u = t.view(torch.uint8).view(-1)
+    for c in range(0, u.numel(), 1 << 28):
+        e = min(u.numel(), c + (1 << 28))
+        if data == "const":
+            u[c:e] = torch.ones(1, device="cuda").to(FP8).view(torch.uint8)
+            continue
+        x = torch.randn(e - c, generator=gen, device="cuda")
+        if data == "model":
+            x = x.view(-1, 64)
+            x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).view(-1)
+        u[c:e] = x.to(FP8).view(torch.uint8)
+
+
+def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
+    """Random caches with randomly placed pages; only the pages holding window chunks exist for
+    SWA shapes (the page-table entries before the window point at a spare page no launch reads).
+    One graph per variant: none = PA alone, gate = fused epilogue, torch = PA + the epilogue as
+    eager PyTorch ops, compile = PA + the model's epilogue under torch.compile (what the model runs);
+    full shapes also time the GPU metadata kernel alone (20 back-to-back updates) and in front of every
+    PA launch (one graph node more per launch)."""
+    lengths, q_len, kv_heads, window_left = PERF_SHAPES[name]
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    batch = len(lengths)
+    first = [
+        max(0, n - q_len - window_left) // CHUNK if window_left >= 0 else 0
+        for n in lengths
+    ]
+    kv_bytes = sum(n - CHUNK * f for n, f in zip(lengths, first)) * kv_heads * DIM * 2
+    f256 = [f // 4 for f in first]
+    n256 = [-(-n // P256) for n in lengths]
+    win256 = sum(a - f for a, f in zip(n256, f256))
+    copy_bytes = win256 * 2 * kv_heads * HEAD_BYTES
+    copies = max(1, -(-(2 << 30) // copy_bytes))
+    if copies > 1:
+        copies = max(2, copies)
+    kv = aiter.pa_decode_bf16_kv_cache(1 + copies * win256, kv_heads, "cuda")
+    fill_fp8(kv, gen, data)
+    ptr = [0]
+    for c in n256:
+        ptr.append(ptr[-1] + c)
+    indices = []
+    for c in range(copies):
+        perm = (
+            torch.randperm(win256, generator=gen, device="cuda", dtype=torch.int32)
+            + 1
+            + c * win256
+        )
+        idx = torch.zeros(ptr[-1], dtype=torch.int32)
+        o = 0
+        for r in range(batch):
+            w = n256[r] - f256[r]
+            idx[ptr[r] + f256[r] : ptr[r + 1]] = perm[o : o + w]
+            o += w
+        indices.append(idx)
+    kv_lens = torch.tensor(lengths, dtype=torch.int32)
+    query = torch.empty((batch * q_len, kv_heads * GQA, DIM), dtype=FP8)
+    fill_fp8(query, gen, data)
+    scales = MODEL_SCALES if data == "model" else (None,) * 4
+    out = torch.empty(query.shape, dtype=torch.bfloat16)
+    gate = make_gate(batch * q_len, kv_heads, 1)
+    page_ptr = torch.tensor(ptr, dtype=torch.int32)
+    is_swa = window_left >= 0
+    meta = (
+        None if is_swa else aiter.get_pa_decode_bf16_metadata(kv_lens, q_len, kv_heads)
+    )
+    launches = max(copies, 20 // copies * copies) if copies > 1 else 4
+
+    def attn(c, g):
+        if is_swa:
+            return hm_attn(query, kv, kv_lens, indices[c], page_ptr, q_len, None, out,
+                           scales=scales, gate=g, window_left=window_left)  # fmt: skip
+        return hm_attn(query, kv, kv_lens, indices[c], None, q_len, meta, out, scales=scales,
+                       gate=g)  # fmt: skip
+
+    variants = {
+        "none": lambda c: attn(c, None),
+        "gate": lambda c: attn(c, gate),
+        "torch": lambda c: epilogue_ref(attn(c, None), gate),
+        "compile": lambda c: epilogue_compiled(attn(c, None), gate),
+    }
+    if "compile" in gate_modes and epilogue_compiled(out, gate) is None:
+        gate_modes = tuple(m for m in gate_modes if m != "compile")
+    # the baseline graph is always timed: every other variant is reported against it
+    gate_modes = ("none",) + tuple(m for m in gate_modes if m != "none")
+    graphs = {k: capture(variants[k], copies, launches) for k in gate_modes}
+    if meta is not None:
+        mg = capture(
+            lambda c: aiter.update_pa_decode_bf16_metadata_(meta, kv_lens), 1, 20
+        )
+        graphs["meta"] = mg
+
+        def meta_attn(c):
+            aiter.update_pa_decode_bf16_metadata_(meta, kv_lens)
+            return attn(c, None)
+
+        graphs["meta+pa"] = capture(meta_attn, copies, launches)
+    times = {k: [] for k in graphs}
+    order = list(graphs)
+    for r in range(rounds + 1):
+        random.Random(r).shuffle(order)
+        for k in order:
+            t = gpu_time(graphs[k], 20 if k == "meta" else launches)
+            if r:
+                times[k].append(t)
+    med = {k: statistics.median(v) for k, v in times.items()}
+    obj = (
+        aiter.pa_decode_bf16_swa_kernel(batch, kv_heads)
+        if is_swa
+        else (
+            "q8"
+            if meta.last_launch["q8"]
+            else "h2" if meta.last_launch["h2"] else "main"
+        )
+    )
+    t = med["none"]
+    extra = "".join(
+        f" | +{k} {med[k]:7.1f} us ({med[k] - t:+.2f})"
+        for k in ("gate", "torch", "compile")
+        if k in med
+    )
+    if "meta" in med:
+        extra += (
+            f" | GPU metadata {med['meta']:.1f} us alone, "
+            f"{med['meta+pa'] - t:+.2f} us in front of the PA launch"
+        )
+    print(
+        f"perf {name:14s} {data:5s} q_len={q_len} Hkv={kv_heads} B={batch} window={window_left} "
+        f"{kv_bytes / 1e9:.3f} GB KV, cold ({copies} copies), {'swa ' if is_swa else ''}object={obj}: "
+        f"{t:8.1f} us {kv_bytes / t / 1e6:6.2f} TB/s{extra}"
+    )
+    return name, med
+
+
+def head_major_objects_installed():
+    """Every head_major code object of the csv (rows with head_major 1) is installed."""
+    csv = pa_manifest()
+    d = os.path.dirname(csv)
+    if not os.path.exists(csv):
+        return False
+    rows = pd.read_csv(csv)
+    if "head_major" not in rows:
+        return False
+    names = rows[rows["head_major"] == 1]["co_name"].tolist()
+    return bool(names) and all(os.path.exists(os.path.join(d, n)) for n in names)
+
+
+def has_pa_kernels(gfx):
+    return gfx == "gfx1250" and aiter.is_gfx1250_asm_supported()
+
+
+def run_head_major(args):
+    """Run the portable checks, GPU metadata on any gfx1250, and PA kernels on B0+."""
+    current_gfx = get_gfx_runtime()
+    has_gpu_metadata = is_gfx1250_family(current_gfx)
+    has_kernels = has_pa_kernels(current_gfx)
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    results = []
+    if not args.skip_check:
+        # no gfx1250 kernel: layout, writers, host metadata, the SWA kernel rule, refusals
+        results.append(check_layout())
+        for h in (4, 2):
+            results.append(check_writer(h))
+        for src_page_size in (64, 128):
+            results.append(check_from_paged(src_page_size))
+        for q_len in (8, 1):
+            for h in (4, 2):
+                for win in (-1, 2047):
+                    results.append(
+                        check_metadata(RAGGED, q_len, h, win, generator="host")
+                    )
+        results.append(
+            check_metadata(
+                TRACE, 8, 4, -1, num_workers=cus, max_batch=40, generator="host"
+            )
+        )
+        results.append(check_swa_rule(cus))
+        results.append(check_refusals())
+        if has_gpu_metadata:
+            results.append(check_gpu_metadata_shapes(cus))
+            results.append(
+                check_gpu_metadata_random(
+                    30 if args.quick else args.random_metadata, cus
+                )
+            )
+            results.append(check_gpu_metadata_short())
+            results.append(check_gpu_metadata_edges(cus))
+            results.append(check_gpu_metadata_drop(cus, 10 if args.quick else 40))
+        if not has_kernels:
+            print(
+                f"{current_gfx}: the head_major PA kernels need gfx1250 B0+; ran the checks without "
+                f"them{'' if has_gpu_metadata else ' (and without the GPU metadata kernel)'}"
+            )
+    if not args.skip_check and has_kernels:
+        results.append(check_gpu_metadata_launch_edges())
+        results.append(check_api_edges(cus))
+        # full attention (GPU metadata by default)
+        for q_len in (8, 1):
+            for h in (4, 2):
+                results.append(check(RAGGED, q_len, h))
+                results.append(check(RAGGED, q_len, h, gate=True))
+                results.append(
+                    check(
+                        RAGGED, q_len, h, workers=7, fuse_mode="last", generator="host"
+                    )
+                )
+                results.append(check(RAGGED, q_len, h, sinks=True, generator="host"))
+                if not args.quick:
+                    results.append(check(TRACE, q_len, h, repeats=2))
+        results.append(check(RAGGED, 8, 4, workers=cus, expect={"q8": True}, gate=True))
+        results.append(
+            check(
+                [300, 70000, 200000],
+                8,
+                4,
+                workers=cus,
+                sinks=True,
+                expect={"q8": True},
+                gate=True,
+            )
+        )
+        results.append(
+            check(RAGGED, 8, 2, workers=2 * cus, expect={"h2": True}, generator="host")
+        )
+        results.append(
+            check(
+                RAGGED,
+                8,
+                2,
+                workers=2 * cus,
+                expect={"h2": True},
+                generator="host",
+                gate=True,
+            )
+        )
+        results.append(check(RAGGED, 8, 4, workers=2 * cus, expect={"q8": False}))
+        results.append(check(RAGGED, 8, 4, scales=(0.1, 1.5, 0.75, 2.0)))
+        results.append(check(RAGGED, 8, 4, scales=MODEL_SCALES, model=True, gate=True))
+        results.append(
+            check(
+                [300, 70000, 200000],
+                8,
+                4,
+                workers=cus,
+                scales=MODEL_SCALES,
+                model=True,
+                gate=True,
+            )
+        )
+        results.append(check(RAGGED, 1, 4, scales=MODEL_SCALES, model=True, gate=True))
+        # window metadata on the persistent kernels (decode steps of window layers; verify too)
+        for h in (4, 2):
+            results.append(check(SWA, 8, h, 2047))
+            results.append(check(SWA, 1, h, 2047))
+            results.append(check(SWA, 1, h, 2047, generator="gpu", gate=True))
+            results.append(check(SWA, 8, h, 2047, generator="host", gate=True))
+            results.append(check(SWA, 8, h, 2047, generator="host", sinks=True))
+        results.append(check(SWA, 8, 4, 2047, window_meta=False))
+        results.append(check(SWA, 8, 4, 2047, workers=cus, expect={"q8": True}))
+        if not args.quick:
+            results.append(check(TRACE, 8, 4, 2047, repeats=2))
+            results.append(check(TRACE, 1, 4, 2047, repeats=2))
+        # sliding-window entry (no metadata)
+        for h in (4, 2):
+            results.append(check_swa(SWA, h))
+            results.append(check_swa(SWA_EDGE, h, gate=True))
+            results.append(check_swa(SWA_EDGE, h, window_left=100))
+        # Each row sees just its own token, including pairs that straddle a chunk.
+        results.append(check_swa(SWA_EDGE, 4, window_left=0, gate=True))
+        results.append(check_swa(SWA, 4, model=True, scales=MODEL_SCALES, gate=True))
+        results.append(
+            check_swa(model_contexts(36), 4, model=True, scales=MODEL_SCALES, gate=True)
+        )
+        if not args.quick:
+            results.append(check_swa(TRACE, 4, gate=True))
+        results.append(check_swa_choice(cus))
+        results.append(check_swa_padding_and_table())
+        for h in (4, 2):
+            results.append(check_const_v([9000, 70001, 300000], h))
+        # bitwise across objects / generators on the same split points, verify == decode
+        results.append(check_q8_partial_map())
+        results.append(check_same_metadata(RAGGED, 8, 4, workers=cus))
+        results.append(
+            check_same_metadata([300, 70000, 200000], 8, 4, workers=cus, sinks=True)
+        )
+        results.append(check_same_metadata(RAGGED, 8, 2, workers=2 * cus))
+        results.append(
+            check_same_metadata(SWA, 8, 2, window_left=2047, workers=2 * cus)
+        )
+        for q_len, h, win in ((8, 4, -1), (1, 4, -1), (8, 2, -1), (8, 4, 2047)):
+            results.append(check_gpu_vs_host_output(TRACE, q_len, h, win))
+        results.append(
+            check_gpu_vs_host_output(model_contexts(36), 8, 4, -1, model=True)
+        )
+        dec = [2047, 2048, 2049, 4100, 9000]
+        # One worker crosses the six-slot refill threshold and wraps across items.
+        results.append(
+            check_verify_vs_decode(
+                [320, 321, 384, 385, 767, 768, 769], 4, -1, MODEL_SCALES, model=True
+            )
+        )
+        results.append(check_verify_vs_decode(dec, 4, -1))
+        results.append(check_verify_vs_decode(dec, 4, -1, generator="gpu"))
+        results.append(check_verify_vs_decode(dec, 4, 2047))
+        results.append(check_verify_vs_decode(dec, 2, -1))
+        results.append(check_verify_vs_decode(dec, 2, 2047))
+        results.append(
+            check_verify_vs_decode(
+                [2047, 2115, 5000, 30000],
+                4,
+                -1,
+                scales=MODEL_SCALES,
+                model=True,
+                generator="gpu",
+            )
+        )
+        results.append(
+            check_verify_vs_decode(
+                [2047, 2115, 5000, 30000],
+                4,
+                2047,
+                scales=MODEL_SCALES,
+                model=True,
+            )
+        )
+        # robustness, CUDA-graph padding and replays
+        results.append(check_nonresident([131072], 8, 4, cus // 2))
+        results.append(check_nonresident([131072] + [4096] * 64, 8, 4, cus // 4))
+        results.append(check_nonresident([65536] * 4, 1, 2, cus // 2))
+        results.append(check_padded_rows(RAGGED, 8, 4))
+        results.append(check_padded_rows(RAGGED, 8, 4, generator="gpu"))
+        results.append(check_padded_rows(SWA, 8, 4, 2047))
+        results.append(check_padded_rows(RAGGED, 1, 4, 2047, generator="gpu"))
+        sets = [
+            [300, 70000, 5000, 9000],
+            [100000, 2048],
+            [8, 8, 8, 8, 8, 40000],
+            [257, 9000, 2049],
+        ]
+        results.append(check_graph(8, 4, -1, sets))
+        results.append(check_graph(8, 4, 2047, sets))
+        results.append(check_graph(1, 4, 2047, sets))
+        results.append(check_graph(8, 2, -1, sets))
+        big = [[300000, 200000, 150000], [500000, 9000], [250000, 260000, 3000, 270000]]
+        results.append(check_graph_gpu(4, sets + big))
+        results.append(check_graph_gpu(2, sets))
+        results.append(check_graph_gpu(4, sets, q_len=1, gate=True))
+        results.append(check_graph_gpu(4, big, gate=False))
+        print(
+            f"largest relative RMS error of the reference checks: {WITHIN_MAX['rel_rms']:.4f}"
+        )
+    if not args.skip_check:
+        print(f"{sum(results)}/{len(results)} checks passed")
+        print("ALL PASS" if all(results) else "SOME CHECKS FAILED")
+    if not args.skip_perf and has_kernels:
+        modes = tuple(m for m in args.perf_epilogue.split(",") if m)
+        for data in [d for d in args.perf_data.split(",") if d]:
+            for name in [s for s in args.perf_shapes.split(",") if s]:
+                perf(name, args.rounds, data, modes)
+    return 0 if all(results) else 1
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="config input of pa_decode_bf16_asm test",
@@ -1307,7 +3527,55 @@ if __name__ == "__main__":
         WMMA. Exits non-zero if any config mismatches. Use ctx_len values that are NOT a
         multiple of 256 so a padding region exists, e.g. -c 7 100 260 777 4097.""",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--layout",
+        choices=("default", "head_major", "all"),
+        default="all",
+        help="""KV layout under test: default (the tq16 kernel, the run above), head_major
+        (the head-major page-256 kernels: all checks below, then perf unless --skip-perf) or
+        all (default: the default-layout run, then the head_major checks without perf when the
+        head_major objects are installed).""",
+    )
+    head_major = parser.add_argument_group("--layout head_major")
+    head_major.add_argument("--skip-perf", action="store_true")
+    head_major.add_argument("--skip-check", action="store_true")
+    head_major.add_argument(
+        "--quick", action="store_true", help="a subset of the checks"
+    )
+    head_major.add_argument(
+        "--perf-shapes",
+        default="trace,full_b8,full_b36,full_b64,swa_b8,swa_b36,swa_b64",
+    )
+    head_major.add_argument("--perf-data", default="randn", help="randn,model,const")
+    head_major.add_argument("--perf-epilogue", default="none,gate,torch,compile")
+    head_major.add_argument("--rounds", type=int, default=5)
+    head_major.add_argument("--random-metadata", type=int, default=300)
+    return parser.parse_args(argv)
+
+
+def test_head_major():
+    args = parse_args(["--layout", "head_major", "--skip-perf"])
+    with torch.device("cuda"):
+        assert run_head_major(args) == 0, "head_major checks failed"
+
+
+if __name__ == "__main__":
+    torch.set_default_device("cuda")
+    args = parse_args()
+    if args.layout == "head_major":
+        sys.exit(run_head_major(args))
+    current_gfx = get_gfx_runtime()
+    if not has_pa_kernels(current_gfx):
+        # the kv_layout="default" kernels need gfx1250 B0+; the head_major checks without kernels
+        # run anywhere (the CI lanes off gfx1250 exercise those)
+        print(
+            f"test_pa_decode_bf16_asm.py: kv_layout='default' test skipped, requires gfx1250 B0+, "
+            f"got {current_gfx}"
+        )
+        if args.layout == "default" or args.vmask:
+            sys.exit(0)
+        args.skip_perf = True
+        sys.exit(run_head_major(args))
 
     # An explicit context_lens vector defines a single shape: batch = its length, the
     # kv_lens are the exact values. Collapse the -b/-c sweep to that one config (kv_head
@@ -1382,3 +3650,10 @@ if __name__ == "__main__":
         df_md = df.to_markdown(index=False)
         aiter.logger.info("pa_decode_bf16_asm summary (markdown):\n%s", df_md)
         df.to_csv("pa_decode_bf16_asm.csv")
+
+    if args.layout == "all" and not args.vmask:
+        if head_major_objects_installed():
+            # the default run also covers head_major: every check (~30 s), no perf
+            args.skip_perf = True
+            sys.exit(run_head_major(args))
+        print("head_major code objects not installed: head_major checks skipped")

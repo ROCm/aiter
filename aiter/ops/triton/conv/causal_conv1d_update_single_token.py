@@ -19,6 +19,7 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d_update_single_token imp
     _causal_conv1d_update_single_token_kernel,
     _reshape_causal_conv1d_update_single_token_kernel,
 )
+from aiter.ops.triton.utils.conv_config_utils import get_conv_config
 
 
 def _default_conv_state_indices(batch: int, device: torch.device) -> torch.Tensor:
@@ -103,6 +104,8 @@ def causal_conv1d_update_single_token(
         state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
 
+    config = get_conv_config("CAUSAL_CONV1D_UPDATE_SINGLE_TOKEN")
+
     def grid(META):
         return (batch, triton.cdiv(dim, META["BLOCK_N"]))
 
@@ -139,7 +142,7 @@ def causal_conv1d_update_single_token(
         IS_APC_ENABLED=block_idx_last_scheduled_token is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        **config,
     )
     if unsqueeze:
         out = out.squeeze(-1)
