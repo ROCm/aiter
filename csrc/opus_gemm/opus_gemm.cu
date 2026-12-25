@@ -574,7 +574,7 @@ static void opus_gemm_a8w8_mxfp8_run(
   // Scales have ceil(K / 32) columns (the last 1x32 group over the K % 32 elements left), or more: a K that is not
   // a multiple of 256 carries the zeroed groups of its last K tiles (the kid launcher checks how many, and which K
   // it runs).
-  AITER_CHECK(K > 0, entry, ": K must be positive (got K=", K, ")");
+  AITER_CHECK(N > 0 && K > 0, entry, ": N and K must be positive (got N=", N, " K=", K, ")");
   const int64_t groups_k = (K + 31) / 32;
   auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
     AITER_CHECK(s.dtype() == AITER_DTYPE_fp8_e8m0 || s.dtype() == AITER_DTYPE_u8,

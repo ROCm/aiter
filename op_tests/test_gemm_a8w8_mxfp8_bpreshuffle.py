@@ -38,7 +38,7 @@ the kid launchers, and the three are checked apart:
   M / N / K tails are here (check_opus_native_tails), nothing copied on the host.
 - OPUS with adaptation: a host copy before the kid runs. The plain API pads an
   N below 8 and the scales of a ragged K (check_opus_api_adapters); the
-  bpreshuffle route packs a strided XQ / WQ and writes a strided out through a
+  bpreshuffle route packs strided inputs and writes a strided out through a
   dense temporary (check_opus_route_paths).
 - FlyDSL fallback: a tuned "opus" row whose bpreshuffle kid does not run the
   shape (its alignment checks are not the plain "np" kids'), or an out that is
@@ -64,6 +64,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
@@ -816,7 +817,7 @@ def check_opus_route_paths():
       out. The row's kid, in the bpreshuffle family, on the caller's XQ / WQ /
       scales / out.
     - OPUS with adaptation: the row's kid, behind a copy the route makes. A
-      strided XQ / WQ is packed, a strided out is written through a dense
+      strided XQ / WQ or scale is packed, a strided out is written through a dense
       temporary, and the scales of a K that is not a multiple of 256 are
       padded with zeroed groups. Everything else still reaches the launcher as
       passed.
@@ -853,6 +854,15 @@ def check_opus_route_paths():
         ("strided XQ", tiles_m, 768, tiles_m, np_row, "XQ", (np_kid, ["XQ"])),
         ("strided WQ", tiles_m, 768, tiles_m, np_row, "WQ", (np_kid, ["WQ"])),
         (
+            "strided scales",
+            tiles_m,
+            768,
+            tiles_m,
+            np_row,
+            "scales",
+            (np_kid, ["w_scale", "x_scale"]),
+        ),
+        (
             "K % 256 != 0",
             tiles_m,
             288,
@@ -875,6 +885,12 @@ def check_opus_route_paths():
         if variant == "WQ":
             shuffled, b = b, torch.empty(n, k + 64, dtype=b.dtype)[:, :k]
             b.copy_(shuffled)
+        if variant == "scales":
+            # Keep the 1x32 shapes but leave a gap after every row. K needs no
+            # padding, so only the production route can make the scales dense.
+            x_scale = x_scale.new_empty(m, k // 32 + 1)[:, :-1].copy_(x_scale)
+            w_scale = w_scale.new_empty(n, k // 32 + 1)[:, :-1].copy_(w_scale)
+            assert not x_scale.is_contiguous() and not w_scale.is_contiguous()
         # NaN sentinel around the caller's buffer: one row past M, and for a
         # strided out the gap past N of every row.
         dtype = dtypes.fp16 if variant == "fp16" else dtypes.bf16
@@ -952,6 +968,9 @@ def check_opus_rejects():
     # The "np" kids store C 16 bytes at a time: N >= 8 (the API pads below).
     _, x_scale_t, _, w_scale_t, a_t, b_t = opus_inputs(120, 4, 768, "TT")
     # The bpreshuffle family has the NT image only.
+    bp_kid = next(
+        i for i, k in opus_registry(BPRESHUFFLE).items() if k.co_variant == "np"
+    )
     _, _, _, _, a_nn, b_nn = opus_inputs(304, 416, 768, "NN")
     cases = {
         "non-dense XQ strides": (padded, b, x_scale, w_scale, PLAIN, np_kid, 0),
@@ -973,7 +992,7 @@ def check_opus_rejects():
             x_scale,
             w_scale,
             BPRESHUFFLE,
-            np_kid,
+            bp_kid,
             0,
         ),
     }
@@ -984,7 +1003,9 @@ def check_opus_rejects():
             run_opus(a, bb, y, xs, ws, kid, split_k, family)
             torch.cuda.synchronize()
             rejected = False
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as e:
+            if family == BPRESHUFFLE:
+                assert "takes K-contiguous XQ / WQ only (NT)" in str(e), str(e)
             rejected = True
         assert rejected, f"OPUS accepted: {case}"
         rows.append({"case": case, "kid": kid, "rejected": rejected})
@@ -999,6 +1020,10 @@ def check_opus_rejects():
     pitch = not a8w8_mxfp8_kid_runs(kids[np_kid], 1 << 28, 16, 32)
     assert pitch, "scale row offset past 2^31 accepted"
     rows.append({"case": "M=2^28 on K=32 scales", "kid": np_kid, "rejected": pitch})
+    # The scales and each tile fit, but the total tile count exceeds int32.
+    grid = not a8w8_mxfp8_kid_runs(kids[np_kid], (1 << 28) - 1, 1 << 20, 256)
+    assert grid, "tile count past int32 accepted"
+    rows.append({"case": "tiles > INT32_MAX", "kid": np_kid, "rejected": grid})
     # A K past int32 would be truncated by the launcher.
     big_k = not a8w8_mxfp8_kid_runs(kids[np_kid], 16, 16, (1 << 32) + 256, 0, "TN")
     assert big_k, "K past int32 accepted"
@@ -1176,6 +1201,104 @@ def check_opus_raw_split_k():
                 ),
             }
         )
+    return rows
+
+
+def check_opus_launch_contract():
+    """Logical versus raw scales, write ranges and void dispatch for both families."""
+    from aiter.ops.opus import gemm_a8w8_mxfp8_opus
+
+    rows = []
+    m = n = 16
+    y = torch.empty(m, n, dtype=dtypes.bf16)
+    public = aiter.gemm_a8w8_mxfp8_bpreshuffle
+    for family, name in OPUS_LAUNCHERS.items():
+        raw = getattr(torch.ops.aiter, name).default
+        writes = {
+            a.name
+            for a in raw._schema.arguments
+            if a.alias_info and a.alias_info.is_write
+        }
+        assert writes == {"Y", "workspace"} and not raw._schema.returns
+        kids = opus_registry(family)
+        kid = next(i for i, inst in kids.items() if inst.co_variant == "np")
+        sk = next(i for i, inst in kids.items() if inst.co_variant == "sk")
+        for k, launch, split in ((65, kid, 0), (256, kid, 0), (512, sk, 2)):
+            # Ones are their own weight shuffle. Read/read aliases are valid.
+            a = torch.ones(m, k).to(dtypes.fp8)
+            s = torch.full((m, -(-k // 32)), 127, dtype=torch.uint8)
+            padded = torch.nn.functional.pad(s, (4, 1))
+            with mock.patch.object(
+                torch, "empty", side_effect=AssertionError("allocated workspace")
+            ):
+                for bad in (s[:, :-1].contiguous(), s[:-1], padded):
+                    for xs, ws in ((bad, s), (s, bad)):
+                        with pytest.raises(
+                            ValueError, match="x_scale / w_scale must be"
+                        ):
+                            run_opus(a, a, y, xs, ws, launch, split, family)
+            if k == 65 and family == BPRESHUFFLE:
+                continue  # Only plain can run a partial 1x32 group.
+            assert run_opus(a, a, y, s, s, launch, split, family) is y
+            assert bool((y == k).all())
+            if k == 65:
+                # The raw NT image takes four leading zero groups.
+                y.zero_()
+                assert (
+                    raw(a[None], a[None], y[None], padded, padded, None, kid, 0) is None
+                )
+                assert bool((y == k).all())
+                with pytest.raises(ValueError, match="Y must not overlap x_scale"):
+                    run_opus(a, a, y, y.view(torch.uint8)[:, :3], s, kid, 0)
+            rows.append({"family": family, "K": k, "kid": launch, "ok": True})
+
+        # K=512: N=0 must never reach a zero grid. Only production returns out.
+        empty = y[:, :0]
+        with pytest.raises(ValueError, match="M, N, K > 0"):
+            run_opus(a, a[:0], empty, s, s[:0], kid, 0, family)
+        with pytest.raises(RuntimeError, match="must be positive"):
+            raw(a[None], a[None, :0], empty[None], s, s[:0], None, kid, 0)
+        args = (a[None], a.clone()[None], y[None], s, s.clone(), None, kid, 0)
+        torch.library.opcheck(raw, args, test_utils=("test_faketensor",))
+
+        # Overlap each input with either write, at unequal addresses.
+        used = 2 * kids[sk].B_M * kids[sk].B_N
+        work = torch.zeros(used + m * n, dtype=torch.float32)
+        data = work.view(torch.uint8)
+        out = data[: y.nbytes].view(y.dtype).view_as(y)
+        for i, label in enumerate(("XQ", "WQ", "x_scale", "w_scale")):
+            inputs = [a, a, s, s]
+            t = inputs[i]
+            if family == PLAIN and i < 2:
+                t = t.T.contiguous().T  # dense transposed
+            inputs[i] = data[32:].view(t.dtype).as_strided(t.shape, t.stride())
+            x, w, xs, ws = inputs
+            with pytest.raises(RuntimeError, match=f"Y must not overlap {label}"):
+                run_opus(x, w, out, xs, ws, kid, 0, family)
+            with pytest.raises(
+                RuntimeError, match=f"workspace must not overlap {label}"
+            ):
+                raw(x[None], w[None], y[None], xs, ws, work, sk, 2)
+        assert not work.count_nonzero()
+        # One row inside the writable prefix, then adjacent in the same storage.
+        out = work.view(y.dtype)[2 * used - n :].view(-1, n)
+        with pytest.raises(RuntimeError, match="workspace must not overlap Y"):
+            raw(a[None], a[None], out[None, :m], s, s, work, sk, 2)
+        raw(a[None], a[None], out[None, 1 : m + 1], s, s, work, sk, 2)
+        assert bool((out[1 : m + 1] == k).all())
+
+        # Neither packing inputs nor copying back from a temporary may hide aliases.
+        b = a.clone()
+        if family == PLAIN:
+            with pytest.raises(ValueError, match="Y must not overlap WQ"):
+                gemm_a8w8_mxfp8_opus(a, b[:5], s, s[:5], out=b.view(y.dtype)[:, :5])
+        else:
+            assert public(a, b[:0], s, s[:0], out=empty) is empty
+            with opus_tuned_rows({(m, n, k): (kids[kid].name, 1)}):
+                with pytest.raises(ValueError, match="Y must not overlap XQ"):
+                    public(a, b, s, s, out=a.view(y.dtype)[:, :n])
+                with pytest.raises(ValueError, match="Y must not overlap w_scale"):
+                    public(a, b, s, y.view(torch.uint8)[:, :n], out=y)
     return rows
 
 
@@ -1510,20 +1633,29 @@ def check_opus_api():
     padded = torch.empty(416, 1024 + 64, dtype=wq.dtype)[:, :1024]
     padded.copy_(wq)
     cases = {
-        "non-dense WQ": (xq, padded, x_scale, w_scale, "needs dense"),
+        "fractional kernelId": (
+            xq,
+            wq,
+            x_scale,
+            w_scale,
+            sk + 0.5,
+            "kernelId must be an integer",
+        ),
+        "non-dense WQ": (xq, padded, x_scale, w_scale, None, "needs dense"),
         # ceil(1025 / 32) = 33 scale groups, not K // 32 = 32.
         "K=1025 with K // 32 scale groups": (
             a_k,
             b_k,
             x_scale_k[:, : k // 32].contiguous(),
             w_scale_k,
+            None,
             "x_scale / w_scale must be",
         ),
     }
-    for case, (aa, bb, xs, ws, match) in cases.items():
+    for case, (aa, bb, xs, ws, kid, match) in cases.items():
         try:
             with opus_launch_spy() as launched:
-                gemm_a8w8_mxfp8_opus(aa, bb, xs, ws)
+                gemm_a8w8_mxfp8_opus(aa, bb, xs, ws, kernelId=kid)
             rejected = False
         except ValueError as e:
             rejected = match in str(e) and not launched
@@ -2352,6 +2484,7 @@ def main():
         check_opus_route_paths(),
     )
     summarize("OPUS MXFP8 1x32 rejects", check_opus_rejects())
+    summarize("OPUS MXFP8 1x32 launch contract", check_opus_launch_contract())
     summarize(
         "OPUS MXFP8 1x32 split-K launchers called directly", check_opus_raw_split_k()
     )

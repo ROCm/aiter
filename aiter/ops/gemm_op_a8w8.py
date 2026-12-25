@@ -3945,7 +3945,13 @@ def gemm_a8w8_mxfp8_bpreshuffle(
                 and tuple(w_scale.shape) == (N, K // 32)
             ):
                 from .opus import opus_gemm
+                from .opus.gemm_op_a8w8 import _check_a8w8_mxfp8_out
 
+                # Packing or copy-back hides aliases from the native launcher.
+                if out is not None and not all(
+                    t.is_contiguous() for t in (Y, XQ, WQ, x_scale, w_scale)
+                ):
+                    _check_a8w8_mxfp8_out(Y, XQ, WQ, x_scale, w_scale)
                 # The OPUS kids take dense operands: a strided out is written
                 # through a dense one, as the 8-wave rows these replace did.
                 dense = Y if Y.is_contiguous() else Y.new_empty(M, N)

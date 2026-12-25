@@ -4204,6 +4204,7 @@ def gen_a8w8_mxfp8_co_instance(
                     "{k.name}: split-K workspace of splitK=", S, " exceeds 4 GiB");
         kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32,
                                                ws_segment * S, 256, "{k.name}");
+        check_writes(workspace.value(), ws_segment * S, "workspace");
     }}
     // One block per (tile, K segment). S > 1: the workspace limit above bounds S * tiles * {k.B_M} * {k.B_N} * 4 bytes,
     // so tiles * S is below 2^16.
@@ -4315,6 +4316,24 @@ void
     const int64_t tiles64 = tiles_m * tiles_n * batch;
     AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
     const int tiles = (int)tiles64;
+    // All views are dense (including transposes). data_ptr includes the view offset;
+    // compare unsigned distances, not unrelated pointers or potentially wrapping ends.
+    auto check_writes = [&](const aiter_tensor_t& dst, size_t count, const char* name) {{
+        const auto start = reinterpret_cast<std::uintptr_t>(dst.data_ptr());
+        const size_t bytes = count * dst.element_size();
+        auto check = [&](const aiter_tensor_t& src, const char* other) {{
+            const auto p = reinterpret_cast<std::uintptr_t>(src.data_ptr());
+            const size_t n = src.numel() * src.element_size();
+            AITER_CHECK(start <= p ? p - start >= bytes : start - p >= n,
+                        "{k.name}: ", name, " must not overlap ", other);
+        }};
+        check(XQ, "XQ");
+        check(WQ, "WQ");
+        check(x_scale, "x_scale");
+        check(w_scale, "w_scale");
+        if (&dst != &Y) check(Y, "Y");
+    }};
+    check_writes(Y, Y.numel(), "Y");
     static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
     static std::once_flag kLoaded[4];                // once per layout, whichever host thread launches it first
     std::call_once(kLoaded[layout], [&] {{

@@ -24,6 +24,7 @@ from csrc.opus_gemm.opus_gemm_common import (
 )
 
 from ...jit.core import compile_ops
+from ...jit.utils.torch_guard import torch_compile_guard
 from ._arch import _device_arch_and_cu
 from .launch_plan import (
     _A8W8_BLOCKSCALE_FAMILY,
@@ -157,23 +158,10 @@ def _opus_gemm_a8w8_blockscale_bpreshuffle_launch_raw(
 ) -> Tensor: ...
 
 
-def _gen_opus_gemm_a8w8_mxfp8_launch_fake_tensors(
-    XQ: Tensor,
-    WQ: Tensor,
-    Y: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    workspace: Tensor | None,
-    kid: int,
-    split_k: int,
-) -> Tensor:
-    return Y
-
-
 @compile_ops(
     "module_deepgemm_opus",
     fc_name="opus_gemm_a8w8_mxfp8_launch",
-    gen_fake=_gen_opus_gemm_a8w8_mxfp8_launch_fake_tensors,
+    mutates_args=["Y", "workspace"],
     develop=True,
 )
 def _opus_gemm_a8w8_mxfp8_launch_raw(
@@ -185,13 +173,13 @@ def _opus_gemm_a8w8_mxfp8_launch_raw(
     workspace: Tensor | None,
     kid: int,
     split_k: int,
-) -> Tensor: ...
+) -> None: ...
 
 
 @compile_ops(
     "module_deepgemm_opus",
     fc_name="opus_gemm_a8w8_mxfp8_bpreshuffle_launch",
-    gen_fake=_gen_opus_gemm_a8w8_mxfp8_launch_fake_tensors,
+    mutates_args=["Y", "workspace"],
     develop=True,
 )
 def _opus_gemm_a8w8_mxfp8_bpreshuffle_launch_raw(
@@ -203,7 +191,7 @@ def _opus_gemm_a8w8_mxfp8_bpreshuffle_launch_raw(
     workspace: Tensor | None,
     kid: int,
     split_k: int,
-) -> Tensor: ...
+) -> None: ...
 
 
 def opus_gemm_a8w8_blockscale_bpreshuffle_tune(
@@ -946,6 +934,46 @@ def _a8w8_mxfp8_scale_groups(K: int) -> int:
     return K // 32 if K % _MXFP8_K_ALIGN == 0 else -(-K // _MXFP8_K_ALIGN) * 8
 
 
+def _check_a8w8_mxfp8_shape(
+    M: int, N: int, K: int, x_scale: Tensor, w_scale: Tensor
+) -> None:
+    # Only the raw ABI accepts pre-padded scales.
+    if min(M, N, K) <= 0:
+        raise ValueError(f"OPUS MXFP8 needs M, N, K > 0, got {M}, {N}, {K}")
+    if x_scale is None or w_scale is None:
+        raise ValueError("OPUS MXFP8 requires x_scale and w_scale")
+    groups = -(-K // 32)
+    if x_scale.shape != (M, groups) or w_scale.shape != (N, groups):
+        raise ValueError(
+            f"x_scale / w_scale must be [{M}, {groups}] / [{N}, {groups}] for K={K}, "
+            f"got {tuple(x_scale.shape)} / {tuple(w_scale.shape)}"
+        )
+
+
+# Keep pointer inspection inside a runtime op, not in a traced graph.
+@torch_compile_guard(mutates_args=[], gen_fake=lambda *args: None)
+def _check_a8w8_mxfp8_out(
+    Y: Tensor, XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor
+) -> None:
+    """Check original views when an adapter hides them from the raw launcher."""
+
+    def span(t):
+        start = t.data_ptr()
+        # Adapter inputs can be strided; include any gaps between rows.
+        last = sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+        return start, start + (last + 1) * t.element_size()
+
+    lo, hi = span(Y)
+    for name, t in (("XQ", XQ), ("WQ", WQ), ("x_scale", x_scale), ("w_scale", w_scale)):
+        start, end = span(t)
+        if lo < end and start < hi:
+            raise ValueError(f"Y must not overlap {name}")
+
+
+# Keep the runtime alias check even though it produces no tensors.
+torch.fx.node.has_side_effect(torch.ops.aiter._check_a8w8_mxfp8_out.default)
+
+
 def _a8w8_mxfp8_scale(scale: Tensor, K: int, prepend: bool = False) -> Tensor:
     """``scale`` [rows, ceil(K / 32)] with the zeroed groups of a ragged K
     appended (a copy of ceil(K / 32) bytes per row); returned as is when K is
@@ -1010,7 +1038,8 @@ def _launch_a8w8_mxfp8_gemm(
     """Launch logical 2D MXFP8 x MXFP8 GEMM (1x32 e8m0 scales, gfx950) on a kid
     of ``family`` (a8w8_mxfp8 or a8w8_mxfp8_bpreshuffle). The kid's launcher
     checks the shape / stride / workspace contract and picks the layout image
-    from the XQ / WQ strides.
+    from the XQ / WQ strides. Y and the used workspace prefix must be disjoint
+    from each other and from all inputs, including the logical scales.
     ``split_k``: split-K kids only, 0 = auto (see :func:`_a8w8_mxfp8_plan`)."""
     if any(tensor.dim() != 2 for tensor in (XQ, WQ, Y, x_scale, w_scale)):
         raise ValueError(
@@ -1035,6 +1064,7 @@ def _launch_a8w8_mxfp8_gemm(
         instance = get_registry(family, arch, cu_num)[resolved_kid]
     m, k = XQ.shape
     n = WQ.shape[0]
+    _check_a8w8_mxfp8_shape(m, n, k, x_scale, w_scale)
     abi_split_k, ws_numel = _a8w8_mxfp8_plan(instance, m, n, k, int(split_k), cu_num)
     direction = _mxfp8_direction(XQ, WQ)
     if ws_numel and workspace is None:
@@ -1049,6 +1079,9 @@ def _launch_a8w8_mxfp8_gemm(
                 f"{tuple(XQ.stride())} / WQ strides {tuple(WQ.stride())}"
             )
         workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
+    # Only padded scales can hide aliases. Split-K always runs aligned K.
+    if k % _MXFP8_K_ALIGN and x_scale.size(1) < _a8w8_mxfp8_scale_groups(k):
+        _check_a8w8_mxfp8_out(Y, XQ, WQ, x_scale, w_scale)
     prepend = direction is not None and _a8w8_mxfp8_k_prepend(
         instance, direction, m, n, k
     )
@@ -1253,14 +1286,7 @@ def gemm_a8w8_mxfp8_opus(
     N = int(WQ.shape[0])
     if int(WQ.shape[1]) != K:
         raise ValueError(f"XQ is [{M}, {K}] but WQ is {tuple(WQ.shape)}")
-    if min(M, N, K) <= 0:
-        raise ValueError(f"gemm_a8w8_mxfp8_opus needs M, N, K > 0, got {M}, {N}, {K}")
-    groups = -(-K // 32)
-    if tuple(x_scale.shape) != (M, groups) or tuple(w_scale.shape) != (N, groups):
-        raise ValueError(
-            f"x_scale / w_scale must be [{M}, {groups}] / [{N}, {groups}] for K={K}, "
-            f"got {tuple(x_scale.shape)} / {tuple(w_scale.shape)}"
-        )
+    _check_a8w8_mxfp8_shape(M, N, K, x_scale, w_scale)
     if out is not None and (tuple(out.shape) != (M, N) or out.dtype != dtype):
         raise ValueError(
             f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
@@ -1277,6 +1303,8 @@ def gemm_a8w8_mxfp8_opus(
     # The kernels store C 16 bytes (8 columns) at a time.
     run_n = max(N, _MXFP8_MIN_N)
     if run_n != N:
+        if out is not None:
+            _check_a8w8_mxfp8_out(out, XQ, WQ, x_scale, w_scale)
         WQ = _a8w8_mxfp8_restored(WQ, direction[1] == "N", run_n)
         w_scale = _a8w8_mxfp8_scale_rows(w_scale, run_n)
     padded_out = run_n != N
