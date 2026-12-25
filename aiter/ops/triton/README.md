@@ -132,6 +132,7 @@ aiter/ops/triton/
 ├── conv/              convolution kernels
 ├── gated_delta_net/   Gated DeltaNet ops
 ├── kimi_delta_attn/   Kimi Delta Attention
+├── mamba/             Mamba2 state space ops
 ├── gluon/             Gluon wrappers
 ├── _triton_kernels/   Triton kernel bodies, same paths as the wrappers;
 │                      shared device helpers in common/
@@ -174,8 +175,8 @@ configs/<arch>/<backend>/<op>/<d_type>/DEFAULT.json
 configs/<arch>/<backend>/<op>/<d_type>/<CONFIG_NAME>-<suffix>.json
 ```
 
-`<op>` is `gemm`, `moe`, `conv`, `mhc`, `attention`, `gmm`, `fusions`, `quant`
-or `normalization`.
+`<op>` is `gemm`, `moe`, `conv`, `mhc`, `attention`, `gmm`, `fusions`, `quant`,
+`normalization` or `mamba`.
 
 The plain `<arch>/` folder holds the configs of the CU count the arch was
 tuned on. A family tuned on another CU count has its own tree,

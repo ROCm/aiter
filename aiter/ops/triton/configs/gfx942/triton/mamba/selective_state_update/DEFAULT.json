@@ -1,0 +1,7 @@
+{
+    "DSTATE_LEQ_16": { "BLOCK_SIZE_M": 32, "num_warps": 4 },
+    "DSTATE_LEQ_32": { "BLOCK_SIZE_M": 16, "num_warps": 4 },
+    "DSTATE_LEQ_64": { "BLOCK_SIZE_M": 8, "num_warps": 4 },
+    "DSTATE_LEQ_128": { "BLOCK_SIZE_M": 4, "num_warps": 4 },
+    "any": { "BLOCK_SIZE_M": 4, "num_warps": 8 }
+}
