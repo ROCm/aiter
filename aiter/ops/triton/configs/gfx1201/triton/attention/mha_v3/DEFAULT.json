@@ -270,5 +270,189 @@
     "PRE_LOAD_V": true,
     "num_warps": 8,
     "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ4096_SK4096_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_bf16_B2_SQ4096_SK4096_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_fp16_B2_SQ1024_SK1024_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B8_SQ1024_SK1024_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ4096_SK4096_H16_D88": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ4096_SK4096_H16_D88": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ2304_SK2304_H16_D88": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "packed_bf16_B1_SQ4096_SK4096_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "packed_fp16_B1_SQ4096_SK4096_H16_D72": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B2_SQ4096_SK4096_H8_D80": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ126_SK1024_H32_D64": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ8160_SK126_H32_D64": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ8160_SK126_H32_D64": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 64,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ126_SK8160_H32_D64": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 32,
+    "waves_per_eu": 4,
+    "PRE_LOAD_V": true,
+    "num_warps": 4,
+    "num_stages": 2
+  },
+  "bshd_fp16_B1_SQ126_SK8160_H32_D64": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "waves_per_eu": 6,
+    "PRE_LOAD_V": true,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ1288_SK1288_H12_D256": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 16,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "bshd_fp16_B1_SQ1288_SK1288_H12_D256": {
+    "BLOCK_M": 64,
+    "BLOCK_N": 16,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 4,
+    "num_stages": 1
+  },
+  "bshd_bf16_B1_SQ4360_SK4360_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_fp16_B1_SQ4360_SK4360_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 1
+  },
+  "bshd_bf16_B2_SQ1288_SK1288_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_fp16_B2_SQ1288_SK1288_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_bf16_B2_SQ4360_SK4360_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 2
+  },
+  "bshd_fp16_B2_SQ4360_SK4360_H12_D256": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 32,
+    "waves_per_eu": 2,
+    "PRE_LOAD_V": false,
+    "num_warps": 8,
+    "num_stages": 2
   }
 }
