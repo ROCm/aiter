@@ -94,6 +94,7 @@ MANUAL_SCHEMA_OPS = [
     "mha_batch_prefill",
     "_mha_batch_prefill_cpp",
     "_hipb_findallsols",
+    "_hipb_heuristic_sol",
     "_rocb_findallsols",
     "_ActivationType",
     "_QuantType",
