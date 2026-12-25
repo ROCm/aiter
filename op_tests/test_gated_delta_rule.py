@@ -4,6 +4,7 @@ import argparse
 import importlib
 import itertools
 import os
+import sys
 
 os.environ.setdefault("AITER_TRITON_ONLY", "1")
 os.environ.setdefault("AITER_USE_SYSTEM_TRITON", "1")
@@ -45,6 +46,13 @@ from aiter.ops.triton.gated_delta_net import (
     fused_recurrent_gated_delta_rule,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
+
+# CI runs this file as a script, which puts only op_tests/ on sys.path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from op_tests.triton_tests.utils.gated_delta_rule_ref import (
+    recurrent_gated_delta_rule_ref,
+)
 
 SUPPORTED_GFX = ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250")
 
@@ -136,43 +144,6 @@ def test_solve_tril_recompute_auto_dispatch_is_backward_compatible(
 def test_solve_tril_recompute_rejects_unknown_execution_mode() -> None:
     with pytest.raises(ValueError, match="execution_mode"):
         fused_solve_module._should_use_split_path("invalid", 128, False)
-
-
-def recurrent_gated_delta_rule_ref(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    g: torch.Tensor,
-    scale: float | None = None,
-    initial_state: torch.Tensor = None,
-    output_final_state: bool = False,
-):
-    q, k, v, beta, g = (
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in [q, k, v, beta, g]
-    )
-    B, H, T, K, V = *k.shape, v.shape[-1]
-    o = torch.zeros(B, H, T, V).to(v)
-    h = torch.zeros(B, H, K, V).to(v)
-    if initial_state is not None:
-        h = initial_state
-    if scale is None:
-        scale = 1 / (q.shape[-1] ** 0.5)
-    q = q * scale
-    for i in range(T):
-        b_q = q[:, :, i]
-        b_k = k[:, :, i]
-        b_v = v[:, :, i].clone()
-        h = h.clone() * g[:, :, i].exp()[..., None, None]
-        b_beta = beta[:, :, i]
-        b_v = b_v - (h.clone() * b_k[..., None]).sum(-2)
-        b_v = b_v * b_beta[..., None]
-        h = h.clone() + b_k.unsqueeze(-1) * b_v.unsqueeze(-2)
-        o[:, :, i] = torch.einsum("bhd,bhdm->bhm", b_q, h)
-    if not output_final_state:
-        h = None
-    o = o.transpose(1, 2).contiguous()
-    return o, h
 
 
 def chunk_gated_delta_rule_ref(
