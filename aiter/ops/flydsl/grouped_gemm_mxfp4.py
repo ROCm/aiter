@@ -309,11 +309,17 @@ def flydsl_grouped_gemm_a8w4_masked(
         # Workgroups in all, four per CU by default: fewer leave the tail
         # of the per-domain task list on too few CUs (measured on 256 CUs,
         # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
+        # Fused combine_sync requires a resident grid (at most 1 WG/CU).
+        needs_sync = (
+            stage2_scatter is not None
+            and stage2_scatter.shared_gemm2 is not None
+            and stage2_scatter.shared_gemm2[1] is not None
+        )
         pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
         if not pw:
             from aiter.jit.utils.chip_info import get_cu_num
 
-            pw = 4 * int(get_cu_num())
+            pw = (1 if needs_sync else 4) * int(get_cu_num())
         # The grid's x extent, whole groups of 8 clusters.
         step = 8 * cluster_n
         persistent_workers = max(step, pw // cluster_m // step * step)
@@ -434,6 +440,15 @@ def flydsl_grouped_gemm_a8w4_masked(
         shared, sync = stage2_scatter.shared_gemm2
         if not persistent_workers or cluster_m != 1:
             sync = None
+        elif sync is not None and loc_sched:
+            from aiter.jit.utils.chip_info import get_cu_num
+
+            try:
+                cu_num = int(get_cu_num())
+            except RuntimeError:
+                cu_num = None
+            if cu_num is not None and persistent_workers > cu_num:
+                sync = None
         if sync is not None:
             sync_spec = (int(sync.rank), int(sync.barrier_offset))
             sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
