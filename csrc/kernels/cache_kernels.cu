@@ -3635,7 +3635,9 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
       const int64_t qH_per_kH = num_heads;
       const int64_t kv_lora_dim = 512; // extend: = kv_lora_rank
       const int64_t head_size = kv_lora_dim + pe_dim;
-      const int32_t oob_i             = (kv_lora_dim * num_kv_heads + ooba_i - 1) / ooba_i * ooba_i;
+      const int64_t kv_input_span =
+          (num_kv_heads - 1) * static_cast<int64_t>(kv_c_stride_1) + kv_lora_dim;
+      const int64_t oob_i             = (kv_input_span + ooba_i - 1) / ooba_i * ooba_i;
       const int32_t oob_o             = (head_size * num_kv_heads + ooba_o - 1) / ooba_o * ooba_o;
       int32_t nope_offset = 0;
       if constexpr (!is_nope_first) {
@@ -3948,7 +3950,9 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
       // Use kv_lora_rank parameter instead of hardcoded 512
       const int64_t kv_lora_dim = kv_lora_rank;
       const int64_t head_size = kv_lora_dim + pe_dim;
-      const int32_t oob_i = (kv_lora_dim * num_kv_heads + ooba_i - 1) / ooba_i * ooba_i;
+      const int64_t kv_input_span =
+          (num_kv_heads - 1) * static_cast<int64_t>(kv_c_stride_1) + kv_lora_dim;
+      const int64_t oob_i = (kv_input_span + ooba_i - 1) / ooba_i * ooba_i;
       const int32_t oob_o = (head_size * num_kv_heads + ooba_o - 1) / ooba_o * ooba_o;
       
       int32_t nope_offset = 0;
