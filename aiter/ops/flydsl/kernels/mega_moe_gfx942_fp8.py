@@ -175,10 +175,6 @@ def bld(rs, voff, n=4, aux=0, soff=0):
     return fx.Int32(r) if n == 1 else Vec(r)
 
 
-def bldf(rs, voff):
-    return bld(rs, voff, 1).bitcast(fx.Float32)
-
-
 # Cross-rank flags (ld_sys / st_sys / ld64_sys / st64_sys, monotonic one-as) carry no release / acquire fence. Invariant
 # that makes them sufficient: every cross-rank address is in mori's symmetric heap, which mori allocates uncached
 # (hipDeviceMallocUncached: its default static heap; the host checks the heap's allocation flags), so P2P stores and
@@ -277,32 +273,12 @@ def add_agt(addr, v):
     return fx.Int32(fx.atomic_add(gp(addr), fx.Int32(v), syncscope=AGT))
 
 
-def fence_rel(scope):
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope=scope)
-
-
-def fence_acq(scope):
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope=scope)
-
-
-def ep_ge(v, t):
-    return (fx.Int32(v) - fx.Int32(t)) >= fx.Int32(0)
-
-
 @flyc.jit
 def spin_sys(addr, tgt):
     cur = ld_sys(addr)
     while (cur - tgt) < fx.Int32(0):
         rocdl.s_sleep(1)
         cur = ld_sys(addr)
-
-
-@flyc.jit
-def spin64_sys(addr, tgt):
-    cur = ld64_sys(addr)
-    while (fx.Int32(cur) - tgt) < fx.Int32(0):
-        rocdl.s_sleep(1)
-        cur = ld64_sys(addr)
 
 
 @flyc.jit
