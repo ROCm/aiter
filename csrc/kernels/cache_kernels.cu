@@ -5134,7 +5134,9 @@ void concat_and_cache_mla(aiter_tensor_t& kv_c,         // [num_tokens, kv_lora_
     if((pe_dim & 0x7) == 0 && (kv_lora_rank & 0x7) == 0)
     {
         dim3 grid(num_tokens);
-        dim3 block(std::min(kv_lora_rank, 1024) / 8);
+        // The kernel copies k_pe with one vector per thread and no loop.
+        const int vec_size = kv_c.dtype() == AITER_DTYPE_fp32 ? 4 : 8;
+        dim3 block(std::max(std::min(kv_lora_rank, 1024) / 8, pe_dim / vec_size));
         DISPATCH_BY_KV_CACHE_DTYPE_OPUS_rmTorch(kv_c.dtype(), kv_cache_dtype, CALL_CONCAT_AND_CACHE_MLA_OPT);
     }
     else
