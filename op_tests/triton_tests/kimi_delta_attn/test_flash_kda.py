@@ -1340,6 +1340,38 @@ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
     assert rel_err(kw["out"], ref) < 1e-2
 
 
+@pytest.mark.parametrize("lens", [[384, 384], [512] * 4, [1024, 700, 333]])
+def test_copier_walk_past_ten_chunks(lens, monkeypatch):
+    """gfx950's copier-wave walk (paged cache, fused norm, unsegmented) on
+    sequences past 10 chunks: the output is the norm of the plain call's, and
+    the final state is the plain call's."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the copier-wave walk is gfx950 only")
+    monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", "0")
+    names, epoch_buf = [], _flash_kda._epoch_buf
+
+    def record(name, *args):
+        names.append(name)
+        return epoch_buf(name, *args)
+
+    monkeypatch.setattr(_flash_kda, "_epoch_buf", record)
+    _, kw, _ = _checkpoint_call(lens)
+    gate = torch.randn(1, sum(lens), 12, K_DIM, device=device, dtype=dtype)
+    w = torch.rand(K_DIM, device=device) + 0.5
+    cache, rows = kw["state_cache"], kw["state_indices"]
+    cache0 = cache.clone()
+    chunk_kimi_delta_attn(**kw)
+    o, state = kw["out"].float(), cache[rows].clone()
+    cache.copy_(cache0)
+    names.clear()
+    chunk_kimi_delta_attn(**kw, out_gate=gate, norm_weight=w, norm_eps=1e-3)
+    assert "cw" in names, "the call did not take the copier-wave walk"
+    ref = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w * torch.sigmoid(gate.float())
+    assert rel_err(kw["out"], ref) < 1e-2
+    assert rel_err(cache[rows], state) < 1e-3
+
+
 @pytest.mark.parametrize("norm", [False, True])
 @pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608]])
 def test_cuda_graph_replay_matches_eager(lens, norm):
