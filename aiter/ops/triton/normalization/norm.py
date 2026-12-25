@@ -69,6 +69,8 @@ def _layernorm_forward_with_add(
         rstd,
         x.stride(0),
         y.stride(0),
+        res_in.stride(0),
+        res_out.stride(0),
         M,
         N,
         epsilon,
@@ -179,6 +181,10 @@ class _LayerNorm(torch.autograd.Function):
             tensor.requires_grad for tensor in [x, weight, bias]
         )
 
+        # The kernels read each row with a unit column stride; a row stride
+        # (e.g. a slice of a wider tensor) needs no copy.
+        if x.stride(1) != 1:
+            x = x.contiguous()
         y = torch.empty_like(x)
         M = x.shape[0]
         mean = torch.empty((M,), dtype=torch.float32, device=x.device)
@@ -252,7 +258,8 @@ def layer_norm(
     Applies Layer Normalization over a mini-batch of inputs.
 
     Key parameters:
-    - input: The input tensor to be normalized with shape (M, N).
+    - input: The input tensor to be normalized with shape (M, N). An input whose
+      column stride is not 1 is copied to a contiguous tensor first.
     - weight: The learnable weights tensor with shape (N, ).
     - bias: The learnable bias tensor with shape (N, )
     - eps: A value added to the denominator for numerical stability.
@@ -501,6 +508,8 @@ def layernorm2d_fwd_with_add_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        residual_in.stride(0),
+        residual_out.stride(0),
         M,
         N,
         epsilon,
@@ -575,6 +584,8 @@ def layernorm2d_fwd_with_add_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0),
+        residual_in.stride(0),
+        residual_out.stride(0),
         M,
         N,
         epsilon,

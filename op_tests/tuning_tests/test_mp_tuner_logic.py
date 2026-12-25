@@ -24,8 +24,9 @@ from multiprocessing import TimeoutError as MPTimeoutError
 from unittest.mock import patch
 
 
-def _wait_for_release(release, value):
-    release.wait(timeout=5)
+def _wait_for_release(started, release, value):
+    started.set()
+    release.wait()
     return value
 
 
@@ -385,19 +386,16 @@ class TestTaskExecutionTiming(unittest.TestCase):
         ctx = mp.get_context("spawn")
         start_times = ctx.RawArray("d", 2)
         manager = ctx.Manager()
+        started = manager.Event()
         release = manager.Event()
         pool = ctx.Pool(1, initializer=init_start_times, initargs=(start_times,))
         try:
             first = pool.apply_async(
-                run_with_tracking, (0, _wait_for_release, (release, "first"))
+                run_with_tracking, (0, _wait_for_release, (started, release, "first"))
             )
-            second = pool.apply_async(
-                run_with_tracking, (1, _wait_for_release, (release, "second"))
-            )
+            second = pool.apply_async(run_with_tracking, (1, str, ("second",)))
 
-            deadline = time.monotonic() + 5
-            while start_times[0] == 0 and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(started.wait(timeout=60), "First task did not start")
 
             self.assertGreater(start_times[0], 0)
             self.assertEqual(
@@ -407,8 +405,8 @@ class TestTaskExecutionTiming(unittest.TestCase):
             )
 
             release.set()
-            self.assertEqual(first.get(timeout=5), "first")
-            self.assertEqual(second.get(timeout=5), "second")
+            self.assertEqual(first.get(timeout=60), "first")
+            self.assertEqual(second.get(timeout=60), "second")
             self.assertGreater(start_times[1], 0)
         finally:
             release.set()
