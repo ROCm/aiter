@@ -269,6 +269,57 @@ def check_graph(decode):
     aiter.logger.info("graph replay: one plan per batch, same bits as eager")
 
 
+def rewrite_rows(kv_indptr, kv_indices, new):
+    kv_indices.copy_(new)
+
+
+def rewrite_both(kv_indptr, kv_indices, new):
+    kv_indptr[1:] = torch.cumsum(kv_indptr.diff(), dim=0)
+    kv_indices.data.copy_(new)
+
+
+def check_rewrite_between_calls(decode):
+    kv_lens = torch.randint(1, 2049, (64,)).tolist()
+    q, first = random_inputs(kv_lens)
+    rows = [first, first.flip(0), torch.cat((first[-777:], first[:-777]))]
+    want = [[decode.eager(on, q, kv_lens, r) for r in rows] for on in (False, True)]
+    fast.set_enabled(True)
+    for rewrite in (None, rewrite_rows, rewrite_both):
+        ptrs, kv_indices = indptrs(kv_lens), first.clone()
+        outs = torch.empty((3, *want[0][0].shape), dtype=torch.bfloat16)
+        decode.calls = decode.plans = 0
+        graph = torch.cuda.CUDAGraph()
+        with capture(graph):
+            for layer, out in enumerate(outs):
+                if rewrite:
+                    rewrite(ptrs[1], kv_indices, rows[layer])
+                decode(q, ptrs, kv_indices, out=out)
+        for _ in range(2):
+            outs.fill_(math.nan)
+            graph.replay()
+            for layer, out in enumerate(outs):
+                on = not (rewrite and layer)
+                expected = want[on][layer if rewrite else 0]
+                assert torch.equal(out, expected), f"layer {layer}: {rewrite}"
+        calls = 1 if rewrite else 3
+        assert (decode.calls, decode.plans) == (calls, 1), (rewrite, decode.calls)
+    ptrs, kv_indices = indptrs(kv_lens), first.clone()
+    graph = torch.cuda.CUDAGraph()
+    with fast.planned(ptrs[1], kv_indices), capture(graph):
+        decode(q, ptrs, kv_indices, out=outs[0])
+    kv_indices.copy_(rows[1])
+    graph.replay()
+    assert torch.equal(outs[0], want[1][1]), "capture inside planned: stale rows"
+    with torch.inference_mode():
+        ptrs, kv_indices = indptrs(kv_lens), first.clone()
+        decode.calls = 0
+        with capture(torch.cuda.CUDAGraph()):
+            decode(q, ptrs, kv_indices, out=outs[0])
+        with fast.planned(ptrs[1], kv_indices):
+            decode(q, ptrs, kv_indices, out=outs[0])
+        assert decode.calls == 0, "tensors without a version took the fast kernel"
+
+
 def check_graphs_in_turn(decode, replays=200):
     fast.set_enabled(True)
     graphs = []
@@ -322,6 +373,7 @@ def main():
             check_eager_default(decode)
             check_other_calls(decode)
             check_graph(decode)
+            check_rewrite_between_calls(decode)
             check_graphs_in_turn(decode)
             check_routes_and_error(decode)
             check_empty_requests(decode)

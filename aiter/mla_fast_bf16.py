@@ -30,7 +30,6 @@ PARTIAL_BYTES, LSE_BYTES = 1 << 27, 1 << 21
 LOG2_MERGE_GROUPS, PLAN_GROUPS = 2, 152
 MAX_KV_ROWS = (1 << 32) // 72
 _on = os.environ.get("AITER_MLA_DECODE_GFX942_FAST", "0") == "1"
-_PLANNED = -1
 _tables = {}
 _workspaces = {}
 
@@ -130,13 +129,30 @@ def _key(kv_indptr, kv_indices):
     return kv_indptr.data_ptr(), kv_indices.data_ptr(), kv_indptr.numel() - 1
 
 
+def _version(tensor):
+    if tensor.is_inference():
+        return None
+    base = tensor._base if tensor._is_view() else tensor
+    return id(base), tensor._version
+
+
+def _versions(kv_indptr, kv_indices):
+    return _version(kv_indptr), _version(kv_indices)
+
+
 @contextlib.contextmanager
 def planned(kv_indptr, kv_indices):
-    if not (_on and _supported(kv_indptr.numel() - 1, kv_indptr.device)):
+    versions = _versions(kv_indptr, kv_indices)
+    if (
+        not _on
+        or None in versions
+        or not _supported(kv_indptr.numel() - 1, kv_indptr.device)
+    ):
         yield
         return
     key = _key(kv_indptr, kv_indices)
-    _tables[key] = (_PLANNED, (kv_indptr, kv_indices), plan(kv_indptr, kv_indices))
+    held = (kv_indptr, kv_indices)
+    _tables[key] = (0, held, plan(kv_indptr, kv_indices), versions)
     try:
         yield
     finally:
@@ -146,12 +162,16 @@ def planned(kv_indptr, kv_indices):
 def _table(kv_indptr, kv_indices):
     key = _key(kv_indptr, kv_indices)
     capture = _capture_id(kv_indptr.device.index)
-    entry = _tables.get(key)
-    if entry is None or entry[0] not in (capture, _PLANNED):
-        if not capture:
+    entry, versions = _tables.get(key), _versions(kv_indptr, kv_indices)
+    if entry is None or entry[0] != capture:
+        if not capture or None in versions:
             return None
         held = (kv_indptr, kv_indices)
-        entry = _tables[key] = (capture, held, plan(kv_indptr, kv_indices))
+        entry = (capture, held, plan(kv_indptr, kv_indices), versions)
+        _tables[key] = entry
+    elif entry[3] != versions:
+        _tables[key] = (*entry[:3], ())
+        return None
     return entry[2]
 
 
