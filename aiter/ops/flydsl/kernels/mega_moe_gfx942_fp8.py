@@ -31,6 +31,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from .act import sigmoid_f32
 from .communication_ops_utils import hw_xcc_id, invalidate_l1, memrealtime
+from .qsa.sparse_prefill_common import hold
 
 NB = 38
 TSN = 16  # timestamp slots per block (eager debug only)
@@ -99,7 +100,7 @@ SYS = "one-as"
 SC1 = 16  # buffer intrinsic aux bit 4: sc1 (device-scope load on gfx942: coherent across XCDs)
 VOL = (
     -2147483648
-)  # buffer intrinsic aux bit 31: volatile (keeps an unused pre-touch load)
+)  # buffer intrinsic aux bit 31: volatile (gfx942: sc0 sc1 and a wait after the load; an unused one is still dropped)
 D1 = 2  # GEMM1 register ring depth (k-blocks of 128)
 D2 = 2  # GEMM2 register ring depth (k-steps of 64), divides 6
 AGT = fx.rocdl.SyncScope.Agent
@@ -219,15 +220,14 @@ def cbar():
 
 
 def sink(vals):
-    """Keep pre-touch loads alive: xor them and feed the result to an empty asm statement."""
-    from flydsl._mlir.dialects import llvm as _llvm
+    """Keep pre-touch loads alive: xor them and feed the result to an empty asm statement.
 
+    qsa's hold: a register use with side effects, so the loads are waited for here and never dropped (an unused
+    buffer load is dropped even when volatile)."""
     x = vals[0]
     for v in vals[1:]:
         x = x ^ v
-    _llvm.InlineAsmOp(
-        None, [fx.Int32(x).ir_value()], "; sink $0", "v", has_side_effects=True
-    )
+    hold(fx.Int32(x).bitcast(fx.Float32))
 
 
 def rel_xcd():
