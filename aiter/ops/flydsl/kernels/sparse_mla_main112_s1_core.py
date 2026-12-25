@@ -36,15 +36,15 @@ assert ELEMENTS * 2 == 296960
 # the honest high-bank resource marker require the actual emitted IR/CO audit.
 CONSTRAINTS = ",".join(
     ["=&{s[0:1]}", "=&{v0}", "=&{s103}", "=&{s104}",
-     "=&{v4}", "0", "1", "2", "3", "4", "i"]
+     "0", "1", "2", "3", "X", "i"]
     + ["~{s" + str(register) + "}" for register in range(2, 103)]
-    + ["~{v" + str(register) + "}" for register in (*range(1, 4), *range(5, 256))]
+    + ["~{v" + str(register) + "}" for register in range(1, 256)]
     + ["~{scc}", "~{vcc}", "~{exec}", "~{memory}"]
 )
 
 
 def _result_type():
-    return _ir.Type.parse("!llvm.struct<(i64, i32, i32, i32, i32)>")
+    return _ir.Type.parse("!llvm.struct<(i64, i32, i32, i32)>")
 
 
 def _kernarg_pointer():
