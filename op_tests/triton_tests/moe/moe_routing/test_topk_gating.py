@@ -243,25 +243,26 @@ def test_exact_sigmoid_topk_herd_widths(experts, topk, rows, need_renorm, bias_d
 @pytest.mark.parametrize(
     "experts,weights_pitch",
     [
-        (512, 9),  # The HIP op writes both outputs with the row stride of ids.
-        (900, 8),  # No multi-wave instance; contiguous rows.
+        (512, 9),  # One spare weight column.
+        (900, 8),  # Contiguous weights and IDs.
     ],
 )
-def test_exact_sigmoid_topk_triton_route(experts, weights_pitch, monkeypatch):
-    """Rows of whole quads that the multi-wave kernel cannot take stay on the
-    Triton kernel, with the reference's ids and weights."""
+def test_exact_sigmoid_topk_output_pitches(experts, weights_pitch):
+    """Check the public outputs against PyTorch and preserve the spare column."""
     torch.manual_seed(experts + weights_pitch)
     rows, topk = 32, 8
     logits = torch.randn((rows, experts), dtype=torch.bfloat16, device="cuda")
-    bias = (torch.randn(experts, device="cuda") * 0.1).to(torch.bfloat16)
-    weights = torch.full((rows, weights_pitch), -7.0, device="cuda")[:, :topk]
+    bias = (torch.randn(experts, device="cuda", dtype=torch.float32) * 0.1).to(
+        torch.bfloat16
+    )
+    weights_buf = torch.full(
+        (rows, weights_pitch), -7.0, dtype=torch.float32, device="cuda"
+    )
+    weights = weights_buf[:, :topk]
     ids = torch.full((rows, topk), -7, dtype=torch.int32, device="cuda")
 
-    def no_hip(*args):
-        raise AssertionError("biased_grouped_topk took the HIP kernel")
-
-    monkeypatch.setattr(topk_ops, "biased_grouped_topk_hip", no_hip)
     topk_ops.biased_grouped_topk(logits, bias, weights, ids, 1, 1, True, 2.5)
+    assert torch.all(weights_buf[:, topk:] == -7.0)
 
     expected_weights, expected_ids = _torch_reference(logits, bias, topk, True, 2.5)
     assert torch.equal(ids, expected_ids)

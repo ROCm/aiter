@@ -10,10 +10,19 @@ same bits. Also checks that TL2_CHECK_REPLICATED=1 rejects a residual that
 differs between ranks (the op requires a replicated residual). Runs on 2, 4
 and 8 gfx950 GPUs, and with a 2-rank group on devices 2-3 (group rank != device).
 
+Arguments (script; pytest runs every case of CASES):
+  default  one case: the largest world size of 2 / 4 / 8 that fits (8 with 8
+           GPUs), the first row list (one-shot and two-shot rows), bf16 and fp8
+           output: one process group (what CI runs).
+  --full   every case of CASES that fits: both row lists at 2, 4 and 8 GPUs and
+           the 2-rank group on devices 2-3.
+  -t given explicitly overrides the world sizes.
+
     python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
 """
 
+import argparse
 import multiprocessing as mp
 import os
 
@@ -24,7 +33,11 @@ import torch.distributed as dist
 from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    resolve_multigpu_args,
+)
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
 # Row counts: one-shot is <= 4 rows by default. The second list has odd counts
@@ -203,10 +216,24 @@ def test_all_reduce_add_rmsnorm(world, rows_idx, offset):
 
 
 if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
-    if SKIP:
-        logger.warning("test_all_reduce_add_rmsnorm skipped: needs gfx950 GPUs")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-t", "--world-size")
+    )
+    args = parser.parse_args()
+    tps, _ = resolve_multigpu_args(args)
+    if SKIP or not tps:
+        logger.warning(
+            "test_all_reduce_add_rmsnorm skipped: needs 2 or more gfx950 GPUs"
+        )
     else:
-        for world, rows_idx, offset in CASES:
+        if args.full:
+            cases = [c for c in CASES if c[0] in tps]
+        else:
+            cases = [(world, 0, 0) for world in tps]
+        for world, rows_idx, offset in cases:
             if torch.cuda.device_count() < world + offset:
                 logger.warning(
                     f"test_all_reduce_add_rmsnorm: {world} GPUs skipped, not enough GPUs"
