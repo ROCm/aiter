@@ -226,7 +226,7 @@ def worker(
     catastrophic_check=True,
     policy=None,
 ):
-    from aiter.test_common import run_perftest
+    from aiter.test_common import perftest_cold_fallback, run_perftest
     from aiter.utility.selection_policy import LATENCY
 
     policy = LATENCY if policy is None else policy
@@ -282,6 +282,8 @@ def worker(
             max_err_ratio = 1.0
             status = "zero_time"
             detail = f"timed 0 us in {max_retries + 1} runs"
+        if status == "ok" and perftest_cold_fallback():
+            status, detail = "ok_warm", perftest_cold_fallback()
         torch.cuda.synchronize()
         if us == -1 or res is None:
             return _format_worker_result(info, us, max_err_ratio, status, detail)
@@ -616,7 +618,9 @@ def mp_tuner(
         error_ratio), with ``.watts`` when the power policy measured it, NaN
         otherwise. With return_status, ``(results, statuses)``: statuses holds
         one (status, detail) per result, in the same order, where status is
-        one of ok, mismatch, unsupported, crash, timeout, zero_time,
+        one of ok, ok_warm (timed, but the cold setup did not fit in free
+        memory, so its inputs may have come from cache), mismatch,
+        unsupported, crash, timeout, zero_time,
         oom_runtime, oom_preflight (outside a candidate's run, e.g. generating
         inputs) or not_run (never run: its group kept faulting before
         measuring anything).
