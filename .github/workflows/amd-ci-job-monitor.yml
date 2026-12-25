@@ -46,10 +46,10 @@ jobs:
       workflow_list: ${{ steps.parse.outputs.workflow_list }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
 
@@ -58,12 +58,15 @@ jobs:
 
       - name: Parse workflow files
         id: parse
+        env:
+          WORKFLOWS_INPUT: ${{ github.event.inputs.workflows || '' }}
+          EXCLUDE_JOBS_INPUT: ${{ github.event.inputs.exclude_jobs || 'call-gate,check-changes,pr-test-amd-finish,cancel,check-all-jobs' }}
         run: |
           python .github/scripts/list_jobs.py \
             --workflow-dir ".github/workflows" \
-            --workflows "${{ github.event.inputs.workflows || '' }}" \
+            --workflows "${WORKFLOWS_INPUT}" \
             --exclude-workflows "amd-ci-job-monitor.yml" \
-            --exclude-jobs "${{ github.event.inputs.exclude_jobs || 'call-gate,check-changes,pr-test-amd-finish,cancel,check-all-jobs' }}" \
+            --exclude-jobs "${EXCLUDE_JOBS_INPUT}" \
             --out-matrix matrix.json \
             --out-workflow-map workflow_map.json
 
@@ -94,10 +97,10 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
 
@@ -105,16 +108,20 @@ jobs:
         run: pip install requests tabulate
 
       - name: Generate custom report
+        env:
+          WORKFLOWS_INPUT: ${{ github.event.inputs.workflows || '' }}
+          JOB_FILTER_INPUT: ${{ github.event.inputs.job_filter }}
+          HOURS_INPUT: ${{ github.event.inputs.hours || '24' }}
         run: |
-          if [ -z "${{ github.event.inputs.workflows || '' }}" ]; then
+          if [ -z "${WORKFLOWS_INPUT}" ]; then
             echo "Error: 'workflows' input is required when 'job_filter' is set."
             exit 1
           fi
           python .github/scripts/query_job_status.py \
             --repo "${{ github.repository }}" \
-            --workflows "${{ github.event.inputs.workflows }}" \
-            --job "${{ github.event.inputs.job_filter }}" \
-            --hours "${{ github.event.inputs.hours || '24' }}" \
+            --workflows "${WORKFLOWS_INPUT}" \
+            --job "${JOB_FILTER_INPUT}" \
+            --hours "${HOURS_INPUT}" \
             --summary
 
   fetch-actions-snapshot:
@@ -126,10 +133,10 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
 
@@ -137,16 +144,23 @@ jobs:
         run: pip install requests tabulate
 
       - name: Fetch snapshot
+        env:
+          HOURS_INPUT: ${{ github.event.inputs.hours || '24' }}
+          WORKFLOW_LIST: ${{ needs.parse-workflows.outputs.workflow_list }}
         run: |
-          HOURS="${{ github.event_name == 'pull_request' && '1' || (github.event.inputs.hours || '24') }}"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            HOURS="1"
+          else
+            HOURS="${HOURS_INPUT}"
+          fi
           python .github/scripts/query_job_status.py \
             --repo "${{ github.repository }}" \
-            --workflows "${{ needs.parse-workflows.outputs.workflow_list }}" \
+            --workflows "${WORKFLOW_LIST}" \
             --hours "${HOURS}" \
             --snapshot-out actions-snapshot.json
 
       - name: Upload snapshot
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: actions-job-snapshot
           path: actions-snapshot.json
@@ -163,10 +177,10 @@ jobs:
         include: ${{ fromJson(needs.parse-workflows.outputs.matrix) }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
 
@@ -174,7 +188,7 @@ jobs:
         run: pip install requests tabulate
 
       - name: Download actions snapshot
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: actions-job-snapshot
@@ -196,10 +210,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
 
@@ -207,7 +221,7 @@ jobs:
         run: pip install requests tabulate pyyaml
 
       - name: Download actions snapshot
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: actions-job-snapshot
@@ -225,7 +239,7 @@ jobs:
           cat runner-fleet-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload runner fleet report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-fleet-report
           path: runner-fleet-report.md

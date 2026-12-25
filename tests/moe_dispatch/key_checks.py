@@ -5,7 +5,8 @@
 For every `get_2stage_cfgs` key of the snapshot, on every simulated arch:
 
 - `MoeProblem`: the key builds a problem; `legacy_key()` maps it back to a key that
-  builds an equal problem with the same hash and that legacy dispatches identically;
+  builds an equal problem with the same hash and that legacy dispatches identically,
+  unless `intended_differences` covers the key;
 - v2's tuned table (`tuned_table.lookup`, the frozen inputs' conversion) gives the cells
   (`convert.cells`) of the row the legacy lookup returns from the frozen inputs, or no
   row where legacy has none, for every key a path takes (fallbacks included).
@@ -23,6 +24,7 @@ the PR.
 import argparse
 import pathlib
 import sys
+from collections import Counter
 
 _HERE = pathlib.Path(__file__).resolve().parent
 
@@ -51,11 +53,11 @@ def check_arch(arch):
     from aiter.moev2 import api
     from aiter.moev2.dispatch import convert, tuned_table
     from aiter.moev2.problem import MoeProblem
-    from moe_dispatch import arch_sim, record, snapshot
+    from moe_dispatch import arch_sim, intended_differences, record, snapshot
     from moe_dispatch.differential import captured_logs
 
     problems = []
-    counts = {"keys": 0, "rows": 0, "untaken": 0}
+    counts = {"keys": 0, "rows": 0, "untaken": 0, "intended": Counter()}
     with arch_sim.simulated_arch(arch) as (gfx, cu_num), captured_logs():
         keys = snapshot.dispatch_keys(gfx, cu_num)
         if keys:
@@ -85,9 +87,15 @@ def check_arch(arch):
                 if _legacy_record(fm, record, back_args, back_kwargs) != _legacy_record(
                     fm, record, args, kwargs
                 ):
-                    problems.append(
-                        f"{label}: legacy dispatches legacy_key() differently"
+                    intended = intended_differences.find(
+                        problem, kwargs.get("swiglu_limit")
                     )
+                    if intended is not None:
+                        counts["intended"][intended.name] += 1
+                    else:
+                        problems.append(
+                            f"{label}: legacy dispatches legacy_key() differently"
+                        )
 
                 config_file = kwargs.get("config_file")
                 if config_file is not None:
@@ -138,6 +146,8 @@ def main(argv=None):
             f"{arch}: {counts['keys']} keys, {counts['rows']} tuned rows, "
             f"{counts['untaken']} keys no path takes, {len(problems)} problems"
         )
+        for name, n in sorted(counts["intended"].items()):
+            print(f"  intended: {name}: {n}")
         for line in problems[:40]:
             print("  " + line)
         failed |= bool(problems)
