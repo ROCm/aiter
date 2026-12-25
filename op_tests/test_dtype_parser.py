@@ -6,6 +6,8 @@ import subprocess
 import sys
 import textwrap
 
+# DO NOT MERGE: CI probe for main-wheel reuse fallback after ROCm/aiter#10274.
+
 
 def _test_env():
     env = os.environ.copy()
