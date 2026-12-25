@@ -1531,27 +1531,31 @@ def test_flash_attn_kvcache_paged_graph(mha_type):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "batch,seq,heads,dim,packed",
+    "batch,sq,sk,heads,dim,packed",
     [
-        (2, 256, 8, 160, False),
-        (2, 257, 8, 160, False),
-        (1, 4250, 24, 64, True),
+        (2, 256, 256, 8, 160, False),
+        (2, 257, 257, 8, 160, False),
+        (1, 4250, 4250, 24, 64, True),
+        (1, 8160, 8160, 32, 128, False),
+        (1, 4032, 8128, 32, 128, False),
     ],
 )
-def test_flash_attn_dense_prefill(batch, seq, heads, dim, packed, dtype):
-    """Check dense prefill for contiguous inputs, a tail and packed QKV views."""
+def test_flash_attn_dense_prefill(batch, sq, sk, heads, dim, packed, dtype):
+    """Check dense prefill with packed QKV, unequal lengths and tail blocks."""
     torch.manual_seed(SEED)
-    shape = (batch, seq, heads, dim)
     if packed:
         q, k, v = torch.randn(
-            batch, seq, 3, heads, dim, device="cuda", dtype=dtype
+            batch, sq, 3, heads, dim, device="cuda", dtype=dtype
         ).unbind(2)
     else:
-        q, k, v = (torch.randn(shape, device="cuda", dtype=dtype) for _ in range(3))
+        q, k, v = (
+            torch.randn(batch, length, heads, dim, device="cuda", dtype=dtype)
+            for length in (sq, sk, sk)
+        )
 
     out = flash_attn_func(q, k, v, causal=False)
     # Include both ends of the sequence without allocating a full score matrix.
-    rows = [0, seq // 2, seq - 1]
+    rows = [0, sq // 2, sq - 1]
     ref = torch.nn.functional.scaled_dot_product_attention(
         q[:, rows].transpose(1, 2).float(),
         k.transpose(1, 2).float(),

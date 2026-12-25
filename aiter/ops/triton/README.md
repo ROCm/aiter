@@ -113,8 +113,9 @@ dispatch. The Dao-AI varlen LSE layout remains `(heads, total_q)`.
 
 On gfx1201, `attention.mha_v3.flash_attn_func` checks
 `attention/mha_v3/DEFAULT.json` for dense, non-causal FP16 and BF16
-self-attention. The key includes the layout, batch, sequence length, head
-count and head dimension. A missing key keeps the existing launch.
+attention. The key includes the layout, dtype, batch, query length, KV
+length, head count and head dimension. A missing key keeps the existing
+launch, even when the other dtype has a tuned entry.
 Explicit configs and runtime autotuning take precedence.
 
 KV-cache attention uses the existing public Triton wrapper. It does not support

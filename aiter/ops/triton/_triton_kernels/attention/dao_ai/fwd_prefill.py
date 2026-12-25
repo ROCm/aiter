@@ -1397,27 +1397,32 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
-def _fa3_self_attention_tile(q, k, v):
-    """Look up measured BSHD self-attention shapes. Both 16-bit dtypes use the same tiles."""
+def _fa3_prefill_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    """Match only measured dense layouts, sequence lengths and input dtypes."""
     if q.dtype not in (torch.float16, torch.bfloat16) or not (
         q.dtype == k.dtype == v.dtype
     ):
         return None
-    if not (q.shape == k.shape == v.shape and q.stride() == k.stride() == v.stride()):
+    b, sq, h, d = q.shape
+    sk = k.shape[1]
+    if k.shape != (b, sk, h, d) or v.shape != k.shape:
         return None
-    b, s, h, d = q.shape
-    if q.is_contiguous():
+    if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
         layout = "bshd"
-    elif q.stride() == (s * 3 * h * d, 3 * h * d, d, 1):
+    elif (
+        sq == sk
+        and q.stride() == k.stride() == v.stride() == (sq * 3 * h * d, 3 * h * d, d, 1)
+    ):
         layout = "packed"
     else:
         return None
 
+    dtype = "fp16" if q.dtype == torch.float16 else "bf16"
     default = fwd_prefill_autotune_configs[0]
     tile = get_tuned_kernel_config(
         "attention",
         "MHA_V3",
-        f"{layout}_B{b}_S{s}_H{h}_D{d}",
+        f"{layout}_{dtype}_B{b}_SQ{sq}_SK{sk}_H{h}_D{d}",
         fallback=default,
         warn_on_miss=False,
     )
@@ -1851,7 +1856,7 @@ def attention_forward_prefill_triton_impl(
         and rotary_cos is None
         and rotary_sin is None
     ):
-        tile = _fa3_self_attention_tile(q, k, v)
+        tile = _fa3_prefill_tile(q, k, v)
 
     # A pinned tile supplies the launch arguments for this call only.
     kernel = attn_fwd if tile is None else attn_fwd.fn
