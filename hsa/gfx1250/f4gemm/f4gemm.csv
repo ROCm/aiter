@@ -10,3 +10,7 @@ tile_m,tile_n,intype,a_preshuffle,cluster_x,cluster_y,scale,outtype,knl_name,co_
 256,256,nvfp4,0,4,4,1,bf16,_ZN5aiter44f4gemm_bf16_nvfp4_BpreShuffle_256x256_4x4_psE,f4gemm_bf16_nvfp4_BpreShuffle_256x256_4x4_ps.co,1
 256,256,nvfp4,0,4,4,1,fp8,_ZN5aiter43f4gemm_fp8_nvfp4_BpreShuffle_256x256_4x4_psE,f4gemm_fp8_nvfp4_BpreShuffle_256x256_4x4_ps.co,1
 192,256,mxfp4,0,4,4,1,bf16,_ZN5aiter41f4gemm_bf16_mxfp4_BpreShuffle_192x256_4x4E,f4gemm_bf16_mxfp4_BpreShuffle_192x256_4x4.co,0
+256,256,mxfp4,1,4,2,1,bf16,_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x2_ps_pf3E,f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x2_ps_pf3.co,1
+256,256,mxfp4,1,4,4,1,bf16,_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_pf3E,f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_pf3.co,1
+256,256,mxfp4,1,4,4,1,bf16,_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_iodE,f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_iod.co,1
+256,256,mxfp4,1,4,4,1,bf16,_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_tapE,f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_tap.co,1
