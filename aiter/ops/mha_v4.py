@@ -2025,7 +2025,9 @@ def mha_v4_packed(
     mha_v4_kv_splits(causal=True). Without causal, kv_splits does the same at head dimension
     256 for operands that have such a row, on it and under a block holding every key, which
     masks nothing: for at least as many keys as queries, without seqlens_k or a block LUT.
-    "auto" stays whole where that does not hold.
+    "auto" stays whole where that does not hold. Per-tensor operands (BF16, BF16/FP8, INT8/FP8
+    and FP8/FP8) split instead as mha_v4 splits them: over key ranges folded into the batch, or
+    under "auto" only a lone tail tile's rows.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -2126,7 +2128,7 @@ def mha_v4_packed(
 
     if softmax_scale is None:
         softmax_scale = logical_head_dim**-0.5
-    slices = 1
+    slices = splits = 1
     if causal:
         if lut is not None:
             raise NotImplementedError(
@@ -2166,6 +2168,24 @@ def mha_v4_packed(
         raise ValueError(
             "causal_block sizes mha_v4_packed's causal mask; pass causal=True"
         )
+    elif kv_splits != 1 and _kv_splits_fold(
+        recipe := _resolve_raw_recipe(
+            q_format, k_format, v_format, *scale_modes, sparse=lut is not None
+        ),
+        v_format,
+    ):
+        splits = _resolve_kv_splits(
+            "auto" if kv_splits == _KV_SPLITS_AT_LAUNCH else kv_splits,
+            recipe,
+            q_format,
+            k_format,
+            v_format,
+            q,
+            k,
+            lut is not None,
+            seqlens_k is not None,
+            return_lse,
+        )
     elif kv_splits != 1:
         slices = _dense_slices(
             kv_splits,
@@ -2204,6 +2224,7 @@ def mha_v4_packed(
             raise ValueError("seqlens_k needs one entry per batch")
         if not seqlens_k.is_contiguous():
             raise ValueError("seqlens_k must be contiguous")
+    out_given = out is not None
     if out is None:
         out = torch.empty(
             (batch, query_length, query_heads, logical_head_dim),
@@ -2214,6 +2235,28 @@ def mha_v4_packed(
         raise ValueError("out has the wrong shape for MHA v4")
     elif out.dtype != torch.bfloat16 or out.device != q.device:
         raise ValueError("out must be a BF16 tensor on the same device as Q")
+
+    if splits != 1:
+        out, lse = _run_kv_splits(
+            q,
+            k,
+            v,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            k_format,
+            v_format,
+            *scale_modes,
+            softmax_scale,
+            v_pack,
+            splits,
+            out,
+            out_given,
+            lse if return_lse else None,
+            return_lse,
+        )
+        return (out, lse) if return_lse else out
 
     if lse is None or not return_lse:
         lse = _empty_lse(q, return_lse)
@@ -2803,7 +2846,9 @@ def _resolve_kv_splits(
     if kv_splits == 1:
         return 1
     if sparse:
-        raise NotImplementedError("kv_splits does not combine with block_mask yet")
+        raise NotImplementedError(
+            "kv_splits does not combine with block_mask or a block LUT yet"
+        )
     if key_lengths:
         raise NotImplementedError("kv_splits does not combine with seqlens_k yet")
     if not capable:
@@ -3050,6 +3095,82 @@ def _split_kv_op_fake(
     lse = _empty_lse(q, return_lse)
     out = torch.empty_like(q, dtype=torch.bfloat16)
     return out, q.new_empty(0, dtype=torch.float32) if lse is None else lse
+
+
+def _run_kv_splits(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    q_format: AttentionFormat,
+    k_format: AttentionFormat,
+    v_format: AttentionFormat,
+    q_scale_mode: AttentionScaleMode,
+    k_scale_mode: AttentionScaleMode,
+    v_scale_mode: AttentionScaleMode,
+    softmax_scale: Optional[float],  # noqa: UP045
+    v_pack: AttentionPack,
+    splits: int,
+    out: Tensor,
+    out_given: bool,
+    lse: Optional[Tensor],  # noqa: UP045
+    return_lse: bool,
+) -> tuple[Tensor, Optional[Tensor]]:  # noqa: UP045
+    """_split_kv_launch, as _split_kv_op under torch.compile; returns (out, lse or None).
+
+    out_given says `out` is the caller's buffer, which the compiled op's result is copied into.
+    """
+    operands = (
+        q,
+        k,
+        v,
+        None if q_descale is q else q_descale,
+        None if k_descale is k else k_descale,
+        None if v_descale is v else v_descale,
+    )
+    if not torch.compiler.is_compiling():
+        if lse is None:
+            lse = _empty_lse(q, return_lse)
+        _split_kv_launch(
+            *operands,
+            q_format,
+            k_format,
+            v_format,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
+            softmax_scale,
+            v_pack,
+            splits,
+            out,
+            lse,
+        )
+        return out, lse
+    split_out, split_lse = _split_kv_op(
+        *operands,
+        int(q_format),
+        int(k_format),
+        int(v_format),
+        int(q_scale_mode),
+        int(k_scale_mode),
+        int(v_scale_mode),
+        softmax_scale,
+        int(v_pack),
+        splits,
+        return_lse,
+    )
+    if out_given:
+        out.copy_(split_out)
+    else:
+        out = split_out
+    if not return_lse:
+        return out, None
+    if lse is None:
+        return out, split_lse
+    lse.copy_(split_lse)
+    return out, lse
 
 
 def _k_mean(k: Tensor, kind: _RawRecipeKind) -> Optional[Tensor]:  # noqa: UP045
@@ -3655,48 +3776,27 @@ def mha_v4(
         return out
 
     if splits != 1:
-        split_operands = (
+        out, lse_out = _run_kv_splits(
             q_quantized,
             k_quantized,
             v_quantized,
-            None if q_descale is q_quantized else q_descale,
-            None if k_descale is k_quantized else k_descale,
-            None if v_descale is v_quantized else v_descale,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            k_format,
+            v_format,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
+            softmax_scale,
+            recipe.v_pack,
+            splits,
+            out,
+            out_given,
+            None,
+            return_lse,
         )
-        if torch.compiler.is_compiling():
-            split_out, lse_out = _split_kv_op(
-                *split_operands,
-                int(q_format),
-                int(k_format),
-                int(v_format),
-                int(q_scale_mode),
-                int(k_scale_mode),
-                int(v_scale_mode),
-                softmax_scale,
-                int(recipe.v_pack),
-                splits,
-                return_lse,
-            )
-            if out_given:
-                out.copy_(split_out)
-            else:
-                out = split_out
-        else:
-            lse_out = _empty_lse(q, return_lse)
-            _split_kv_launch(
-                *split_operands,
-                q_format,
-                k_format,
-                v_format,
-                q_scale_mode,
-                k_scale_mode,
-                v_scale_mode,
-                softmax_scale,
-                recipe.v_pack,
-                splits,
-                out,
-                lse_out,
-            )
         if return_lse:
             return out, _restore_k_mean_in_lse(lse_out, q, k_mean_lse, softmax_scale)
         return out
