@@ -225,8 +225,9 @@ def test_build_declines_what_dispatch_declines():
     other = {**combo, "flydsl.gemm2": stage2.replace(kernel=stage2.kernel + "_x")}
     res = resolver.build(_mx(dtypes.fp4x2), s.structure, other)
     assert res.declined == "flydsl.gemm2 runs no candidate: not a candidate"
-    # Only the fused-quant stage 1 writes the v2 intermediate some Opus GEMM2s read.
-    p = _mx(dtypes.fp8)
+    # Only the fused-quant stage 1 writes the v2 intermediate some Opus GEMM2s read
+    # (FlyDSL's fp8 stage 1 reads interleaved gate/up only).
+    p = _mx(dtypes.fp8, gate_mode="interleave", gate_up_interleave=True)
     found, _ = tc.structures(p, a8w4.SEGMENTS)
     (s,) = [
         s for s in found if s.name.endswith("flydsl.gemm1 | quant.inter | opus.gemm2")
@@ -580,6 +581,16 @@ def test_inputs_decline_what_they_cannot_build():
         *args, True, "interleave", arch="gfx950", cu_num=256
     )
     assert tin._fhmoe_format(api.fhmoe_problem(dsv4)) == "fp4"
+    # a8w4 and MXFP8 build w1 with gate and up interleaved, the others separated.
+    assert tin._format(dsv4) == "a8w4"
+    mxfp8 = MoeProblem.from_legacy_key(
+        *args[:7], dtypes.fp8, *args[8:], True, "interleave", arch="gfx950", cu_num=256
+    )
+    assert tin._format(mxfp8) == "mxfp8"
+    with pytest.raises(tin.Unsupported, match="no input builder for gate mode sep"):
+        tin._format(_mx(dtypes.fp8))
+    with pytest.raises(tin.Unsupported, match="no input builder for gate mode inter"):
+        tin._format(_mx(dtypes.fp4x2, gate_mode="interleave", gate_up_interleave=True))
     fp4_act = MoeProblem.from_legacy_key(
         *args[:6],
         dtypes.fp4x2,
@@ -624,6 +635,24 @@ def test_inputs_hand_the_call_and_the_reference_the_callers_limit(monkeypatch):
         built = tin.build(p, device="cpu")
         assert built.call["swiglu_limit"] == limit
         assert seen[-1] == limit
+
+
+@pytest.mark.parametrize("q_dtype_w", ["torch.float4_e2m1fn_x2", "torch.float8_e4m3fn"])
+def test_inputs_call_a_table_s_fp8_mx_key_with_gate_up_interleaved(q_dtype_w):
+    """The tuner reads an fp8-activation MXFP4 or MXFP8 key from a table as gfx950
+    dispatch reads it, gate and up interleaved (`convert.problem_of`), and builds the
+    call it keys: w1 interleaved and tagged so, and the gate mode named."""
+    from aiter.moev2.dispatch import convert
+    from aiter.moev2.tuning import cli
+    from aiter.moev2.tuning import inputs as tin
+
+    values = ("16", "512", "256", "8", "2", "ActivationType.Silu", "torch.bfloat16")
+    values += ("torch.float8_e4m3fn", q_dtype_w, "QuantType.per_1x32", "1", "0")
+    problem = cli.problem_of(dict(zip(convert.KEY_FIELDS, values)), "gfx950", 256)
+    built = tin.build(problem, device="cpu")
+    assert built.call["gate_mode"] == "interleave"
+    assert built.call["w1"].gate_up_interleave is True
+    assert tin.problem_of(built.call, "gfx950", 256).gate_mode == problem.gate_mode
 
 
 def test_a_task_restarts_its_worker_when_the_device_is_gone(monkeypatch):
