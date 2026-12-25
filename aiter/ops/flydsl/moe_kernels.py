@@ -6,6 +6,7 @@
 import functools
 import os
 import re
+from collections.abc import Callable
 
 import torch
 
@@ -1834,6 +1835,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    pre_act_hook: Callable[[torch.Tensor], None] | None = None,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1892,6 +1894,11 @@ def _flydsl_moe_stage1_impl(
     else:
         torch_out_dtype = dtypes.bf16 if out_dtype == "bf16" else dtypes.fp16
     _is_splitk = k_batch > 1
+    if pre_act_hook is not None and not _is_splitk:
+        raise ValueError(
+            "pre_act_hook requires split-K (k_batch > 1): without it the kernel "
+            "activates gate/up itself and never writes them out"
+        )
     gate_up_interleave = gate_mode == "interleave"
 
     _v2_output_layout = _fuse_any_quant and not _is_splitk and v2_output_layout
@@ -2221,6 +2228,8 @@ def _flydsl_moe_stage1_impl(
         compile_kwargs["v2_output_layout"] = True
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
+    if pre_act_hook is not None:
+        pre_act_hook(tmp_out)
 
     num_sorted_rows = sorted_token_ids.shape[0]
     use_splitk_bias = _is_splitk and bias is not None
@@ -2407,6 +2416,7 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    pre_act_hook: Callable[[torch.Tensor], None] | None = None,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2423,6 +2433,14 @@ def flydsl_moe_stage1(
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
     gate_mode controls the gate/up computation strategy (see GateMode enum).
+
+    pre_act_hook: optional, split-K only. Called once with the pre-activation
+    gate/up (token_num, topk, 2*inter_dim), bf16 (or f16 for f16 output), after
+    the GEMM is launched and before bias and activation; rows no expert here
+    computes are zero. A row is the gate then the up columns, or, for
+    gate_mode="interleave", the two alternating every 16 columns. In-place edits
+    are what gets activated; GPU work the hook launches must go on the current
+    stream.
 
     Returns:
         Basic:                      out
@@ -2471,6 +2489,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        pre_act_hook=pre_act_hook,
     )
 
 

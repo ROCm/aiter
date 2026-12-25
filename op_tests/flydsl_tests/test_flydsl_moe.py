@@ -778,6 +778,81 @@ def test_flydsl_e2e_a8w4_gui(inter_dim):
     _check_close(data["ref_stage2"], out, f"e2e_a8w4_gui_i{inter_dim}")
 
 
+def test_flydsl_stage1_pre_act_hook_requires_split_k():
+    """Without split-K there is no pre-activation buffer: refused before anything
+    runs, not ignored. Host-only."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
+
+    calls = []
+    ids = torch.zeros(32, dtype=torch.int32)
+    with pytest.raises(ValueError, match="pre_act_hook requires split-K"):
+        flydsl_moe_stage1(
+            a=torch.zeros(1, 256),
+            w1=torch.zeros(1, 512, 128),
+            sorted_token_ids=ids,
+            sorted_expert_ids=ids[:1],
+            num_valid_ids=ids[:1],
+            k_batch=1,
+            pre_act_hook=calls.append,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize("out_dtype", ["bf16", "fp8"])
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_stage1_pre_act_hook(out_dtype):
+    """The hook is handed the complete gate/up, and what it writes is activated."""
+    from aiter.fused_moe import swiglu
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
+
+    token, model_dim, inter_dim, E, topk, block_m = 16, 512, 256, 8, 2, 32
+    data = _generate_a8w4_gui_data(token, model_dim, inter_dim, E, topk, block_m)
+    cols = torch.arange(inter_dim, device="cuda")
+    gate = cols // 16 * 32 + cols % 16
+    up = gate + 16
+    activated = []
+
+    def hook(h):
+        assert h.shape == (token, topk, 2 * inter_dim)
+        assert h.dtype == torch.bfloat16
+        activated.append(swiglu(h[..., gate].float(), h[..., up].float()))
+        h[..., gate] += 1.0
+        h[..., up] *= -2.0
+        activated.append(swiglu(h[..., gate].float(), h[..., up].float()))
+
+    out = flydsl_moe_stage1(
+        a=data["a_q"],
+        w1=data["w1_shuf"],
+        sorted_token_ids=data["sorted_ids"],
+        sorted_expert_ids=data["sorted_expert_ids"],
+        num_valid_ids=data["num_valid_ids"],
+        topk=topk,
+        tile_m=32,
+        tile_n=128,
+        tile_k=256,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        out_dtype=out_dtype,
+        act="swiglu",
+        gate_mode="interleave",
+        w1_scale=data["w1_scale_shuf"],
+        a1_scale=data["a_scale_sort"],
+        k_batch=2,
+        pre_act_hook=hook,
+    )
+    torch.cuda.synchronize()
+    assert len(activated) == 2, "the hook runs once per call"
+    before, after = activated
+    _check_close(data["ref_stage1"].float(), before, "pre_act_hook input", atol=0.05)
+    if out_dtype == "fp8":
+        out, _ = out
+        after, _ = per_1x32_f8_scale_f8_quant(
+            after, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+        )
+        after = after.view(out.shape)
+    _check_close(after.float(), out.float(), f"pre_act_hook {out_dtype}", atol=0.05)
+
+
 # ---------------------------------------------------------------------------
 # SiTUv2 activation fused into the FlyDSL MXFP4 MoE stage1 (a8w4 + host ref).
 # Migrated from the former test_flydsl_moe_situv2.py.
