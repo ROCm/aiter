@@ -14,7 +14,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr.rocdl import experimental
 from flydsl.expr.typing import T
 
 
@@ -8085,6 +8084,20 @@ ASM_BODY = r"""    s_version UC_VERSION_GFX12|UC_VERSION_W32_BIT
 
 
 def _kernarg_pointer():
+    owner = ir.InsertionPoint.current.block.owner
+    assert owner.operation.name == "gpu.func"
+    assert len(owner.regions[0].blocks[0].arguments) == 29
+    # Preserve the stock pipeline and all existing target options.
+    gpu_module = owner.operation.parent
+    assert gpu_module.name == 'gpu.module'
+    targets = []
+    for attribute in ir.ArrayAttr(gpu_module.attributes['targets']):
+        text = str(attribute)
+        assert text.startswith('#rocdl.target<') and 'gfx1250' in text
+        assert 'triple =' not in text, text
+        text = text.replace('<', '<triple = "amdgpu12.50-amd-amdhsa", ', 1)
+        targets.append(ir.Attribute.parse(text))
+    gpu_module.attributes['targets'] = ir.ArrayAttr.get(targets)
     pointer = llvm.call_intrinsic(
         ir.Type.parse("!llvm.ptr<4>"), "llvm.amdgcn.kernarg.segment.ptr", [], [], [])
     return llvm.PtrToIntOp(T.i64, pointer).result
@@ -8093,9 +8106,9 @@ def _kernarg_pointer():
 # The complete terminal ASM may overwrite these real compiler live-ins.
 # Tied early-clobber outputs describe that overwrite without extra GPU args.
 CONSTRAINTS = ",".join(
-    ["=&{s[0:1]}", "=&{v0}", "=&{s104}", "=&{v[4:7]}", "0", "1", "2", "3"]
+    ["=&{s[0:1]}", "=&{v0}", "=&{s104}", "=&{V[908:911]}", "0", "1", "2"]
     + ["~{s" + str(index) + "}" for index in range(2, 104)]
-    + ["~{v" + str(index) + "}" for index in (*range(1, 4), *range(8, 256))]
+    + ["~{v" + str(index) + "}" for index in range(1, 256)]
     + ["~{scc}", "~{vcc}", "~{exec}", "~{memory}"]
 )
 
@@ -8164,13 +8177,9 @@ def build_main_full_physical29(
         tile = shared.values.peek().view(fx.make_layout(LDS_ELEMENTS, 1))
         pointer = fx.to_llvm_ptr(fx.add_offset(fx.get_iter(tile), 0))
         shared_address = llvm.PtrToIntOp(T.i32, pointer).result
-        # Native BF16 uses912 physical VGPRs. A real scheduled SSA marker
-        # reserves its top four registers; it is not a new user argument.
-        marker = fx.Vector.filled(4, 0, fx.Int32)
-        marker = fx.Vector(experimental.sched_vgpr(marker, 908, soft=False))
         llvm.inline_asm(
             ir.Type.parse("!llvm.struct<(i64, i32, i32, vector<4xi32>)>"),
-            [raw_kernarg, thread_x, shared_address, marker.ir_value()],
+            [raw_kernarg, thread_x, shared_address],
             ASM_PREFIX + ASM_BODY, CONSTRAINTS, has_side_effects=True,
         )
 
