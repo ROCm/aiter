@@ -1209,6 +1209,7 @@ _LATE_KNOBS = (
     "early_presend",
     "decode",
     "decode_shared",
+    "decode_short",
     "source_plan",
     "exact_chunks",
     "wave_tasks",
@@ -2781,6 +2782,51 @@ def _large_m_kernels(moe):
         for config in rt._bucket_configs
     ]
     return rt.mtpr, rt._g1_cap, rt._bucket_configs, specs
+
+
+def test_v41_ep8_a4w4_short_decode():
+    """R=8 adds one AOT variant, selected by the padded EP maximum, not this rank's rows."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
+
+    moe = _offline_moe(8, 49, 5120, 2304, quant="a4w4", topk=6, max_tok_per_rank=1024)
+    rt = moe._large_m
+    normal = select_fused_config(
+        LARGE_M_MIN_TOKENS, 1024, quant="a4w4", **_v41_flash_shape(8, 8)
+    )
+    short = rt.launch_config(264)
+    assert short.gemm1_knobs.decode and short.gemm1_knobs.decode_short
+    assert large_m_runtime_knobs(short) == large_m_runtime_knobs(normal)
+    assert short.gemm1.num_dispatch_cu == 64
+    assert short.gemm1_knobs.skew_min_tiles == 3
+    assert (short.gemm2_knobs.m_group, short.gemm2_knobs.xcd_chunk) == (8, 16)
+    assert short.gemm1_knobs.decode_shared[10] == 2
+    _, _, configs, specs = _large_m_kernels(moe)
+    assert configs == (normal, short)
+    assert "decode_short" not in dict(specs[0][0])
+    assert dict(specs[1][0])["decode_short"] == 1
+    for maximum in (256, 257, 264, 320, 383, 384, 408, 409, 512, 630, 648, 720, 1024):
+        for local in (0, 256, maximum):
+            assert moe._route(local, maximum) == (ROUTE_LARGE_M, 1024)
+        assert rt.launch_config(maximum) == (short if 256 < maximum <= 408 else normal)
+
+
+@pytest.mark.parametrize(
+    "epr,quant,topk,mtpr,cus",
+    [
+        (48, "a4w4", 6, 1024, 256),
+        (50, "a4w4", 6, 1024, 256),
+        (49, "a8w4", 6, 1024, 256),
+        (49, "a4w4", 8, 1024, 256),
+        (49, "a4w4", 6, 2048, 256),
+        (49, "a4w4", 6, 1024, 192),
+    ],
+)
+def test_v41_ep8_short_decode_exclusions(epr, quant, topk, mtpr, cus):
+    rt = _offline_moe(
+        8, epr, 5120, 2304, quant=quant, topk=topk, max_tok_per_rank=mtpr, num_cu=cus
+    )._large_m
+    assert not any(c.gemm1_knobs.decode_short for c in rt._bucket_configs)
+    assert rt.launch_config(320) == rt.launch_config(LARGE_M_MIN_TOKENS)
 
 
 def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):

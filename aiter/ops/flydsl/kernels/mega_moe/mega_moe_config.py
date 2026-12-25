@@ -552,6 +552,8 @@ class Gemm1Knobs:
     decode: bool = False
     # shared_fused with decode (shared_fused itself serves the launches without it).
     decode_shared: tuple = ()
+    # Short EP8 decode: compact GEMM1 claim groups, with isolated 1..16-row experts last in both GEMMs.
+    decode_short: bool = False
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
@@ -2167,6 +2169,27 @@ def _tune_v41_flash_ep8_a4w4_large(
         ),
     )
     return config
+
+
+def v41_flash_ep8_short_decode(config: MegaMoEConfig) -> MegaMoEConfig:
+    """A4W4, R=8, 257..408 EP-wide rows on a full gfx950. Keep the decode wire and tile sizes."""
+    # Eight header CTAs per destination cover its 49 experts. The other 127 non-sender CTAs can
+    # quantize and start shared GEMM1. The workers staying in GEMM1 take a shared unit before GEMM2.
+    return replace(
+        config,
+        gemm1=replace(config.gemm1, num_dispatch_cu=64),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
+            decode_short=True,
+            decode_shared=(128, 128, 256, 127, 2, 0, 0, 0, 0, 0, 2, 1, 0),
+            # EPLB spreads the hot experts across ranks, but a replica with three m-tiles
+            # still benefits from sharing W2 across both halves of each full tile.
+            skew_min_tiles=3,
+        ),
+        # The prefix ahead of GEMM2's shared tail is often only 80..160 units. Smaller
+        # chunks let more XCDs start on that prefix before the last GEMM1 tiles finish.
+        gemm2_knobs=replace(config.gemm2_knobs, m_group=8, xcd_chunk=16),
+    )
 
 
 def _tune_v41_flash_ep8_a8w4_large(

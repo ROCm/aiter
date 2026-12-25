@@ -88,6 +88,7 @@ from .mega_moe_config import (
     large_m_post_norm,
     large_m_runtime_knobs,
     select_fused_config,
+    v41_flash_ep8_short_decode,
 )
 from .mega_moe_fused_gemm import (
     AddrBuffer,
@@ -479,11 +480,17 @@ def _plan_tiles(
     g2_skip_bm,
     g2_fold_mark,
     src_plan=False,
+    tiny_order=None,
 ):
     """_plan_expert_slice's per-tile entries (plan_spread): every lane holds its expert's counts and takes tiles
     first, first + step, ... of that expert, so an expert's tiles are written `step` per iteration.
     """
     base_tile = row_base // tile_m
+    claim_base = base_tile
+    if const_expr(tiny_order is not None):
+        # Stable partition of experts, not individual tiles: both GEMMs keep any folded pair together.
+        prior, tail = tiny_order
+        claim_base = (total <= fx.Int32(16)).select(tail + prior, base_tile - prior)
     chunk = fx.Int32(payload_chunk_rows)
     for t_it in range(fx.Int32(0), stop, step):
         tile = t_it + first
@@ -545,7 +552,7 @@ def _plan_tiles(
                 position = (num_tiles >= fx.Int32(8)).select(position, tile)
                 if const_expr(gate_new is not None):
                     position = gate_new.select(position, tile)
-                store_at(tile_index, AddrBuffer(a_tile_order), base_tile + position)
+                store_at(tile_index, AddrBuffer(a_tile_order), claim_base + position)
             if const_expr(not src_plan):
                 store_at(fx.Int32(0), AddrBuffer(a_tile_ready), tile_index)
             store_at(expected_chunks, AddrBuffer(a_tile_expected), tile_index)
@@ -599,19 +606,20 @@ def _plan_expert_slice(
     gate=None,
     spread=False,
     wave_headers=False,
+    tiny_last=False,
 ):
     """emit_dispatch_plan's per-expert plan for wave `wave`'s slice of the local experts.
 
     gate = (min_tiles, big_rows, spare head address) (sched_gate): the plan picks this launch's GEMM1 schedule, word
     1 of a_max_expert_tiles: 1 (claims by XCD and n-tile, a_tile_order's arrival order) when the largest expert holds
     at least 1/8 of the m-tiles (1/gate[3] when set) and at least min_tiles of them, or the rank holds at least big_rows
-    rows; else 0 (the
-    original claims: a_tile_order is the index order and the spare claim head is set past any work).
+    rows; else 0 (the base schedule: index order within each expert and the spare claim head past any work).
 
     a_tile_order (ordered_claim): also writes the m-tile of every claim position. An expert's sorted rows are its
     sources' buckets one after the other while the ordered row senders of every source walk their buckets together,
     so the expert's tiles complete round-robin over the sources: an expert of at least 8 tiles is claimed in that
-    order (tile a of each source's run of tiles in turn), a smaller one in index order.
+    order (tile a of each source's run of tiles in turn), a smaller one in index order. With tiny_last, experts
+    of at most 16 rows come last in the claim order only: the physical rows and headers stay in expert order.
 
     Every wave sums the padded rows of the experts before its slice itself (no cross-wave exchange), and the
     payload chunks each tile waits for are counted in registers rather than by read-modify-write chains.
@@ -700,6 +708,13 @@ def _plan_expert_slice(
         max_expert_tiles = (chunk_max > max_expert_tiles).select(
             chunk_max, max_expert_tiles
         )
+        if const_expr(tiny_last):
+            # One lane per expert, using the counts already loaded for the row prefix. Each set bit
+            # represents exactly one tile; neither empty experts nor tails of larger experts count.
+            assert fz_epr <= 64 and spread and a_tile_order is not None
+            tiny = (total_count > fx.Int32(0)) & (total_count <= fx.Int32(16))
+            # FlyDSL 0.6 has no high-level wave ballot; use the same wave64 mask as the header scan.
+            tiny_mask = fx.Int64(rocdl.ballot(T.i64, tiny))
 
     def _gate_new():
         den = (gate[3] if len(gate) > 3 else 0) or 8
@@ -746,6 +761,14 @@ def _plan_expert_slice(
             return out
 
         t_tiles = valid_expert.select(num_tiles, fx.Int32(0))
+        tiny_order = None
+        if const_expr(tiny_last):
+            # Subtract earlier tiny experts from the prefix and append them in slot order.
+            slot = (slice_begin + t_slot) & fx.Int32(63)
+            lower = (fx.Int64(1) << fx.Int64(slot)) - fx.Int64(1)
+            prior = fx.Int32(fx.math.ctpop(tiny_mask & lower))
+            tail = row_total // tile_m - fx.Int32(fx.math.ctpop(tiny_mask))
+            tiny_order = (prior, tail)
         _plan_tiles(
             lane // fx.Int32(t_slots),
             fx.Int32(
@@ -775,6 +798,7 @@ def _plan_expert_slice(
             g2_skip_bm=g2_skip_bm,
             g2_fold_mark=g2_fold_mark,
             src_plan=src_plan,
+            tiny_order=tiny_order,
         )
         if valid_expert:
             store_at(
@@ -1090,7 +1114,7 @@ def emit_dispatch_plan(
     bucket_pairs=False, keep_group_done=False,
     payload_small=None,
     payload_max_blocks=0,
-    ordered_rows=False, ordered_claim=False, sched_gate=None, plan_spread=False, wave_headers=False,
+    ordered_rows=False, ordered_claim=False, sched_gate=None, plan_spread=False, wave_headers=False, tiny_last=False,
 ):
 # fmt: on
     """Build a destination-owned compact plan in one producer-only CTA.
@@ -1400,7 +1424,7 @@ def emit_dispatch_plan(
             "g2_fold_mark": g2_fold_mark, "hoist_loads": lean_plan,
             "count_tag": _count_tag(expected, parity, fz_npes) if tag_counts else None,
             "a_tile_order": dp(DispatchSlot.TILE_ORDER) if ordered_claim else None, "spread": plan_spread,
-            "wave_headers": wave_headers,
+            "wave_headers": wave_headers, "tiny_last": tiny_last,
             "gate": None if sched_gate is None else (
                 sched_gate[0], sched_gate[1], dp(DispatchSlot.WORK_HEAD) + fx.Int64(sched_gate[2] * 4),
                 sched_gate[3] if len(sched_gate) > 3 else 0)}
@@ -3625,6 +3649,9 @@ def large_m_kernel_specs(
         assert not (k2.a_ahead or k2.fast_next or k2.xcd_n or k2.ret_merge)
         # The word of the per-slot counters where the quantizing workgroups' flags start (_allocate_fused_counters).
         g2_spec += (("decode", quant_flags_offset(num_valid_max)),)
+        if k1.decode_short:
+            assert k1.plan_spread and k1.ordered_claim and experts_per_rank == 49
+            g2_spec += (("decode_short", 1),)
     if k1.source_plan:
         assert k1.early_counts and k1.parallel_plan and k1.peer_hoist and k1.batch_rows and k1.bucket_pairs
         assert not k1.ordered_rows or k1.presend_all_tokens >= mtpr, "the ordered senders' snapshot is not covered"
@@ -3906,6 +3933,7 @@ def compile_mega_moe_large_m(
     # The decode spec holds the word offset of the quantizing workgroups' flags.
     QUANT_FLAGS = int(_g2.get("decode", 0))
     DECODE = QUANT_FLAGS > 0
+    DECODE_SHORT = bool(_g2.get("decode_short", 0))
     DECODE_QUANT = _decode_quantizes(DECODE, a_dtype, shared_add=shared_add)
     if DECODE:
         assert not SH or (SH_FRONT + _DECODE_SENDERS < launch_grid_x - dispatch_blocks and not SH_PROD
@@ -3970,7 +3998,7 @@ def compile_mega_moe_large_m(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_m_group_base", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "decode")
+            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "decode", "decode_short")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -4033,7 +4061,9 @@ def compile_mega_moe_large_m(
     XCDN_GROUP, XCDN_TASKS = (16, 24) if G1_XCDN2 else (8, N_TILES)
     if DECODE:
         assert G1_XCDN and N_TILES == 9
-        XCDN_GROUP, XCDN_TASKS = 16, 18
+        # Short decode keeps groups of 8 m-tiles: one column per XCD, the ninth split eight ways.
+        if not DECODE_SHORT:
+            XCDN_GROUP, XCDN_TASKS = 16, 18
     assert not G1_XCDN or (8 <= N_TILES <= 15 and G1_FOLD and not bool(_g2.get("g1_team", 0)))
     G1_TEAM = bool(_g2.get("g1_team", 0))
     G1_TEAM_SIZE = 8
@@ -5073,7 +5103,7 @@ def compile_mega_moe_large_m(
                 early_counts=PLAN_EARLY_COUNTS, src_plan=DISP_SRC_PLAN, count_parity=DISP_FREE_LAUNCH,
                 keep_group_done=bool(DISP_FAST_GATE),
                 exact_chunks=DISP_EXACT_CHUNKS,
-                plan_spread=PLAN_SPREAD, wave_headers=DECODE,
+                plan_spread=PLAN_SPREAD, wave_headers=DECODE, tiny_last=DECODE_SHORT,
             )
 
         presend_limit = None
@@ -5560,7 +5590,7 @@ def compile_mega_moe_large_m(
                         if x_t < x_full:
                             x_q = x_t // fx.Int32(XCDN_TASKS)
                             x_r = x_t - x_q * fx.Int32(XCDN_TASKS)
-                            if const_expr(DECODE):
+                            if const_expr(DECODE and not DECODE_SHORT):
                                 # Split the 16x9 rectangle into three 16x3 column bands. Each XCD
                                 # claims 18 consecutive units, reusing both A rows and W1 stripes.
                                 idx = x_y * fx.Int32(XCDN_TASKS) + x_r
@@ -6994,6 +7024,14 @@ class LargeMRuntime:
         self._bucket_configs = tuple(
             dict.fromkeys(self._select_config(b) for b in large_m_buckets(self.mtpr))
         )
+        # The normal 512 bucket also serves longer calls. Preload the short schedule separately so
+        # they keep their original kernel and a graph can capture either path without a cache miss.
+        self._short_decode_config = None
+        floor = self._bucket_configs[0]
+        if (floor.gemm1_knobs.decode and self._a_dtype == "fp4" and self.epr == 49
+                and not (post_gemm2_rmsnorm or w1_gate_up_separated) and self._combine_wire == "auto"):
+            self._short_decode_config = v41_flash_ep8_short_decode(floor)
+            self._bucket_configs += (self._short_decode_config,)
         if any(large_m_runtime_knobs(c) != runtime_knobs for c in self._bucket_configs):
             raise ValueError("the large-input configs of a capacity must agree on large_m_runtime_knobs")
         # The combine input (mtpr x topk return rows) is one buffer resource: its byte offsets are 32-bit.
@@ -7308,8 +7346,11 @@ class LargeMRuntime:
     def launch_config(self, max_tokens: int) -> MegaMoEConfig:
         """Config of a call whose largest EP rank has ``max_tokens`` rows. Launch geometry, tile_m and producer
         counts are part of the cross-rank wire protocol, so every rank selects the config of the call's EP-wide
-        max_tokens, at least LARGE_M_MIN_TOKENS."""
-        return self._config_for(max(int(max_tokens), LARGE_M_MIN_TOKENS))
+        max_tokens. Outside the short decode window, use at least LARGE_M_MIN_TOKENS."""
+        max_tokens = int(max_tokens)
+        if self._short_decode_config is not None and 256 < max_tokens <= 408:
+            return self._short_decode_config
+        return self._config_for(max(max_tokens, LARGE_M_MIN_TOKENS))
 
     def _run_fused(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
         comb_out=None, shared=None, post_norm=None):
