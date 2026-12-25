@@ -2850,7 +2850,7 @@ def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig
 
 
 def _tune_kimi_k3_ep8_large(
-    config: MegaMoEConfig, expert_waves: int, bucket: int
+    config: MegaMoEConfig, expert_waves: int, bucket: int, quant: str
 ) -> MegaMoEConfig:
     """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
     (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
@@ -2863,6 +2863,8 @@ def _tune_kimi_k3_ep8_large(
     are not told apart, so no bucket of the instance may mix them. Up to 2048 tokens the dispatch is the long part:
     more producers, only the payload rounds the counts need, every row by the presend, and two waves a reduce.
     Up to 1024 tokens most experts have one m-tile, which streams W1; an expert with more keeps it cached.
+    A8W4 calls of 513 to 2048 tokens follow the routing recorded from a full network: a launch counts as skewed from
+    an expert of 1/4 of the m-tiles, and in the 2048 bucket a rank of more than 1024 tokens keeps the ordered senders.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
@@ -2870,6 +2872,7 @@ def _tune_kimi_k3_ep8_large(
     epi_lean = config.gemm1_knobs.epi_lean | 32 | (0 if trim else 4)
     few = bucket <= 2048
     stream = bucket <= 1024
+    recorded = quant == "a8w4" and bucket in (1024, 2048)
     return replace(
         config,
         gemm1=replace(
@@ -2888,7 +2891,8 @@ def _tune_kimi_k3_ep8_large(
             free_launch=True,
             early_counts=True,
             exact_chunks=few,
-            presend_all_tokens=2048 if few else 0,
+            presend_all_tokens=(1024 if recorded else 2048) if few else 0,
+            skew_den=4 if recorded else config.gemm1_knobs.skew_den,
             multi_tile_cached_w=stream,
             tail_cached_w=stream,
         ),
@@ -3049,7 +3053,7 @@ def _layout_fused_config(
         elif layout == R1_EP8_LAYOUT:
             config = _tune_r1_ep8_large(config, expert_waves)
         elif layout == K3_EP8_LAYOUT:
-            config = _tune_kimi_k3_ep8_large(config, expert_waves, bucket)
+            config = _tune_kimi_k3_ep8_large(config, expert_waves, bucket, quant)
         if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
             # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
             config = _tune_v4_pro_large(config, bucket)

@@ -2372,7 +2372,7 @@ _A4W4_FUSED_DIGESTS = {
     "kimi_k3_ep8": "b7292f9def905c8cbbed6eb8e63534079c0b11d4936683343581c36e7479892f",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "86ca68c1f8308319628c1617c6220251aa0871344fd5cb42674af031f35f8761",
+    "kimi_k3_ep8": "1083afbbd77825f59cf027a86027921d6d6276bce46a04a549c8961d922f900d",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
