@@ -66,17 +66,21 @@ def _kernels():
 
 @functools.cache
 def _ranges():
-    return tuple(
-        (r["bs_min"], r["bs_max"], r["kv_min"], r["kv_max"])
-        for r in load_asm_cfg_csv(os.path.join(_DIR, "mla_a16w16_qh16_select.csv"))
-    )
+    out = {}
+    for r in load_asm_cfg_csv(os.path.join(_DIR, "mla_a16w16_qh16_select.csv")):
+        for b in range(r["bs_min"], r["bs_max"] + 1):
+            out.setdefault(b, []).append(
+                (r["kv_min"] * b, r["kv_max"] * b, r["ns_max"])
+            )
+    return out
 
 
 def supported(batch, total_kv):
-    return any(
-        lo <= batch <= hi and kmin * batch <= total_kv <= kmax * batch
-        for lo, hi, kmin, kmax in _ranges()
-    )
+    """Highest first-stage kernel to use for this call, 0 for none."""
+    for lo, hi, ns_max in _ranges().get(batch, ()):
+        if lo <= total_kv <= hi:
+            return ns_max
+    return 0
 
 
 def fwd(
@@ -114,7 +118,7 @@ def fwd(
         rows, a1 = num_kv_splits, _Stage1Args(*args)
     else:
         num_cu = torch.cuda.get_device_properties(q.device).multi_processor_count
-        co1, n1 = k[2 if batch * num_kv_splits > num_cu else 1]
+        co1, n1 = k[supported(batch, total_kv) if batch * num_kv_splits > num_cu else 1]
         rows = max(num_kv_splits, -(-num_cu // batch)) if batch >= 12 else num_kv_splits
         scratch = torch.empty(
             512 * batch * rows + 4352 * (total_kv // 64 + batch),

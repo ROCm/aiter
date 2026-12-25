@@ -733,7 +733,6 @@ def _use_mla_decode_a16w16_qh16_gfx942(
     qo_indptr,
     kv_indptr,
     kv_indices,
-    nhead,
     nhead_kv,
     max_seqlen_q,
     page_size,
@@ -742,26 +741,21 @@ def _use_mla_decode_a16w16_qh16_gfx942(
     kv_scale,
     cp_world_size,
     kv_shuffled_flag,
-    return_lse,
     g_kv_indptr,
 ):
     return (
-        env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
-        and get_gfx_runtime() == "gfx942"
-        and q.dtype == dtypes.bf16
-        and kv_buffer.dtype == dtypes.bf16
-        and o.dtype == dtypes.bf16
-        and nhead == 16
-        and nhead_kv == 1
+        q_scale is None
+        and kv_scale is None
+        and g_kv_indptr is None
+        and not kv_shuffled_flag
         and max_seqlen_q == 1
         and page_size == 1
+        and nhead_kv == 1
         and logit_cap <= 0
-        and q_scale is None
-        and kv_scale is None
         and cp_world_size <= 1
-        and not kv_shuffled_flag
-        and not return_lse
-        and g_kv_indptr is None
+        and q.dtype == dtypes.bf16
+        and o.dtype == dtypes.bf16
+        and get_gfx_runtime() == "gfx942"
         and q.shape == (qo_indptr.shape[0] - 1, 16, 576)
         and kv_buffer.shape[-1] == 576
         and o.shape[0] == q.shape[0]
@@ -769,13 +763,15 @@ def _use_mla_decode_a16w16_qh16_gfx942(
         and q.is_contiguous()
         and kv_buffer.is_contiguous()
         and o.is_contiguous()
+        and o.data_ptr() % 4 == 0
         and qo_indptr.dtype == dtypes.i32
         and kv_indptr.dtype == dtypes.i32
         and kv_indices.dtype == dtypes.i32
         and qo_indptr.is_contiguous()
         and kv_indptr.is_contiguous()
         and kv_indices.is_contiguous()
-        and _mla_a16w16_qh16_gfx942.supported(q.shape[0], kv_indices.shape[0])
+        and q.device == kv_buffer.device == kv_indices.device == o.device
+        and env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
     )
 
 
@@ -1550,25 +1546,28 @@ def _mla_decode_fwd_native(
                     * num_kv_splits
                 )
         elif (
-            num_kv_splits is None or num_kv_splits_indptr is None
-        ) and _use_mla_decode_a16w16_qh16_gfx942(
-            q,
-            kv_buffer,
-            o,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-            nhead,
-            nhead_kv,
-            max_seqlen_q,
-            page_size,
-            logit_cap,
-            q_scale,
-            kv_scale,
-            cp_world_size,
-            kv_shuffled_flag,
-            return_lse,
-            g_kv_indptr,
+            nhead == 16
+            and not return_lse
+            and kv_buffer.dtype == dtypes.bf16
+            and _mla_a16w16_qh16_gfx942.supported(bs, total_kv)
+            and (num_kv_splits is None or num_kv_splits_indptr is None)
+            and _use_mla_decode_a16w16_qh16_gfx942(
+                q,
+                kv_buffer,
+                o,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                nhead_kv,
+                max_seqlen_q,
+                page_size,
+                logit_cap,
+                q_scale,
+                kv_scale,
+                cp_world_size,
+                kv_shuffled_flag,
+                g_kv_indptr,
+            )
         ):
             num_kv_splits = _get_num_kv_splits(
                 num_kv_splits, bs, total_kv, nhead, max_seqlen_q, q.dtype

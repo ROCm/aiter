@@ -231,29 +231,33 @@ def check_gfx942_bf16_hip_decode():
     cases = [
         ([1024], True),
         ([2048] * 4, True),
-        ([8193] * 8, False),
+        ([1536] * 8, True),
         ([0, 1, 63, 64, 65, 4096, 1000, 2000], True),
         ([3000] * 16, True),
         ([1024] * 32, True),
         ([600] * 128, True),
         (torch.randint(1024, 3000, (24,)).tolist(), True),
-        ([8192], False),
-        ([1536] * 8, False),
+        ([8192], True),
+        ([1537] * 8, False),
         ([4097, 77, 2049], True),
-        ([4096] * 3, False),
+        ([4096] * 5, False),
         ([8193] * 64, True),
         ([256] * 64, False),
         ([1] * 15 + [131057], True),
         ([20000, 300, 1] * 8, True),
         ([1] * 11 + [18421], True),
-        ([2048] * 48, False),
+        ([2048] * 48, True),
+        ([4097] * 48, False),
+        ([1537] * 96, False),
+        ([2048] * 128, False),
+        ([3072] * 128, True),
     ]
     old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
     try:
         for (kv_lens, listed), decode_qlen, num_kv_splits in itertools.product(
             cases, (1, 2), (None, 1, 16)
         ):
-            assert sel.supported(len(kv_lens), sum(kv_lens)) == listed, kv_lens[:4]
+            assert bool(sel.supported(len(kv_lens), sum(kv_lens))) == listed
             if decode_qlen > 1 and min(kv_lens) < decode_qlen:
                 continue  # every query needs a KV row to see
             batch_size = len(kv_lens)
@@ -346,42 +350,51 @@ def check_gfx942_bf16_hip_decode():
             print(
                 f"{name}: default path", "runs" if torch.is_tensor(outs[0]) else outs[0]
             )
-        # A recorded call replayed with new queries: no state left in the scratch.
-        kv_lens = [1] * 15 + [131057]
-        kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
-        kv_indices = torch.randint(0, num_kv, (int(kv_indptr[-1]),)).int()
-        q = torch.empty((16, nhead, qk_head_dim), dtype=torch.bfloat16)
-        out = torch.empty((16, nhead, kv_lora_rank), dtype=torch.bfloat16)
-        args = (
-            kv_buffer.view(-1, 1, 1, qk_head_dim),
-            out,
-            torch.arange(17).int(),
-            kv_indptr,
-            kv_indices,
-            torch.ones(16, dtype=torch.int),
-            1,
-        )
-        q.normal_(0, 0.5)
-        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "1"
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
-        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "0"
-        for replay in range(4):
+        # Replays with new queries; the second buffer is longer than the KV tokens.
+        for kv_lens, capacity, listed in (
+            ([1] * 15 + [131057], 131072, True),
+            ([300, 8000] * 8, 16 * 8193, True),
+            ([8193] + [64] * 63, 64 * 8193, True),
+            ([1024, 8192] * 64, 128 * 8193, True),
+            ([300, 8000] * 32, 64 * 16385, False),
+        ):
+            batch_size = len(kv_lens)
+            kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+            kv_indices = torch.zeros(capacity).int()
+            kv_indices[: sum(kv_lens)].random_(num_kv)
+            q = torch.empty((batch_size, nhead, qk_head_dim), dtype=torch.bfloat16)
+            out = torch.empty((batch_size, nhead, kv_lora_rank), dtype=torch.bfloat16)
+            args = (
+                kv_buffer.view(-1, 1, 1, qk_head_dim),
+                out,
+                torch.arange(batch_size + 1).int(),
+                kv_indptr,
+                kv_indices,
+                torch.ones(batch_size, dtype=torch.int),
+                1,
+            )
             q.normal_(0, 0.5)
-            graph.replay()
-            torch.cuda.synchronize()
-            got = out.view(torch.int16).clone()
-            aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
-            num_diff = int((out.view(torch.int16) != got).sum())
-            assert num_diff == 0, f"replay {replay}: {num_diff} output values differ"
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "1"
+            calls[0] = 0
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
+            assert calls[0] == int(listed), ("graph", batch_size, capacity)
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "0"
+            for replay in range(4):
+                q.normal_(0, 0.5)
+                graph.replay()
+                torch.cuda.synchronize()
+                got = out.view(torch.int16).clone()
+                aiter.mla.mla_decode_fwd(q, *args, sm_scale=0.1352337788608801)
+                num_diff = int((out.view(torch.int16) != got).sum())
+                assert num_diff == 0, f"replay {replay}: {num_diff} values differ"
     finally:
         sel.fwd = hip_fwd
         if old is None:
             os.environ.pop("AITER_MLA_DECODE_GFX942_HIP", None)
         else:
             os.environ["AITER_MLA_DECODE_GFX942_HIP"] = old
-    print("gfx942 bf16/bf16 shipped decode kernels: bit-identical to asm")
 
 
 def cal_diff(
@@ -1781,18 +1794,10 @@ parser.add_argument(
     action="store_true",
     help="Run gfx950 FP8 non-persistent uniform/long-tail checks (KV=2048, split=1).",
 )
-parser.add_argument(
-    "--gfx942-hip",
-    action="store_true",
-    help="Check the gfx942 bf16/bf16 HIP decode against the asm kernel bit for bit.",
-)
 
 
 def main():
     args = parser.parse_args()
-    if args.gfx942_hip:
-        check_gfx942_bf16_hip_decode()
-        return
     if args.softmax_underflow:
         from op_tests.test_mla_persistent import test_mla_fp8_softmax_underflow
 
@@ -1819,6 +1824,9 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
+    if get_gfx_runtime() == "gfx942" and args == parser.parse_args([]):
+        check_gfx942_bf16_hip_decode()
+        aiter.logger.info("gfx942 bf16/bf16 prebuilt decode: passed")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":
         check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
