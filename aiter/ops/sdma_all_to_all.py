@@ -28,8 +28,10 @@ instead of exchanging them).
 sender but strided on the receiver, so a linear copy needs a permute afterwards
 that costs as much as the transfer (R=768, C=32320 bf16: 118 us + 108 us). One
 2D SDMA copy per peer writes it in place instead: R rows of C * 2 bytes, source
-pitch C * 2, destination pitch world * C * 2, in 16-byte elements so both
-pitches fit the gfx1250 rect packet's 16-bit fields. MORI exposes the 2D copy
+pitch C * 2, destination pitch world * C * 2. MORI cuts a copy past one gfx1250
+rect packet into packets (64Ki elements a row, 64Ki rows, 16Ki once a pitch
+past the 16-bit field takes the slice pitch), so the guard only keeps the
+output pitch under 2^31 bytes. MORI exposes the 2D copy
 on raw pointers, with a remote signal, only as ``cco_sdma_put2d_ptr__thread``
 (ROCm/mori#1202); the constructor checks MORI's device bitcode for it. One
 queue a peer: more add a 2D submission each and no bandwidth (R=768: 118.8 us

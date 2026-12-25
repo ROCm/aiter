@@ -3486,12 +3486,15 @@ class CustomAllreduce:
     # MI355X TP4, see op_tests/multigpu_tests/test_custom_all_to_all.py. The
     # gfx1250 launch sizes itself (CustomAllreduce::all_to_all).
     _A2A_BLOCKS: ClassVar[int] = 32
+    # Group sizes a2a_gfx1250 takes: the ones its test has run (4x MI455X). The
+    # kernel is built for 2, 4, 6 and 8; other sizes keep NCCL until run.
+    _A2A_GFX1250_WORLD_SIZES: ClassVar[tuple[int, ...]] = (2, 4)
 
     def _a2a_transport_ok(self) -> bool:
         """gfx9: the sp_head_exchange kernel, on the IPC transport only.
-        gfx1250: a2a_gfx1250 (custom_all_reduce_gfx1250.cuh), on every gfx1250
-        transport -- it reads the peers through the same RankData as the
-        gfx1250 all-gather."""
+        gfx1250: a2a_gfx1250 (custom_all_reduce_gfx1250.cuh), at the group
+        sizes of _A2A_GFX1250_WORLD_SIZES, on every gfx1250 transport -- it
+        reads the peers through the same RankData as the gfx1250 all-gather."""
         if (
             self.disabled
             or self.world_size not in CustomAllreduce._GATHER_SCATTER_WORLD_SIZES
@@ -3499,7 +3502,10 @@ class CustomAllreduce:
         ):
             return False
         if self._is_gfx1250:
-            return getattr(self, "_ops_all_to_all", None) is not None
+            return (
+                self.world_size in CustomAllreduce._A2A_GFX1250_WORLD_SIZES
+                and getattr(self, "_ops_all_to_all", None) is not None
+            )
         return not self._use_vmm and not self._use_symm_mem
 
     @staticmethod

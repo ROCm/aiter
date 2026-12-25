@@ -1509,10 +1509,11 @@ class GroupCoordinator:
         `[rows / W, W * C]` and `[rows / W, W * C / 32]` in one launch. Returns
         `(out, scales_out)` then.
 
-        Fast path (custom_all_reduce kernel, 2, 4 or 8 ranks): 2D contiguous
-        matrices, scatter_dim 0, gather_dim 0 or last, 16-byte rows; gfx9 on
-        its IPC transport (with or without `scales`), gfx1250 on any of its
-        transports (without `scales`). Anything else uses NCCL. Every rank
+        Fast path (custom_all_reduce kernel): 2D contiguous matrices,
+        scatter_dim 0, gather_dim 0 or last, 16-byte rows; gfx9 at 2, 4 or 8
+        ranks on its IPC transport (with or without `scales`), gfx1250 at 2 or
+        4 ranks on any of its transports (without `scales`). Anything else uses
+        NCCL. Every rank
         must pass the same shapes and flags. With `registered=True` the inputs
         are not copied: they are views from `all_to_all_buffer` (written by the
         producer, right before the call).
