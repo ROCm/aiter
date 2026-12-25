@@ -2256,6 +2256,19 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_fused_ar_short_conv": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_ar_short_conv_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_ar_short_conv.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_fused_ar_mhc": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/fused_ar_mhc_post_pybind.cu'",

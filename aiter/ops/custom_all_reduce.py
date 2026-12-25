@@ -5,10 +5,16 @@
 import torch
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 
 MD_NAME = "module_custom_all_reduce"
 GFX1250_MD_NAME = "module_custom_all_reduce_gfx1250"
 FUSED_AR_MHC_MD_NAME = "module_fused_ar_mhc"
+FUSED_AR_SHORT_CONV_MD_NAME = "module_fused_ar_short_conv"
+# The archs fused_allreduce_short_conv runs on. It takes _fa as the
+# CustomAllreduce of custom_all_reduce.cuh; on gfx1250, _fa is the class of
+# custom_all_reduce_gfx1250.cuh.
+FUSED_AR_SHORT_CONV_GFX = ("gfx942", "gfx950")
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
@@ -753,3 +759,91 @@ def launch_fused_allreduce_mhc_post_split(
         reg_ptr=reg_ptr,
         reg_bytes=reg_bytes,
     )
+
+
+@compile_ops(FUSED_AR_SHORT_CONV_MD_NAME, develop=True)
+def fused_allreduce_short_conv(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    attention: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_state_indices: torch.Tensor,
+    has_state: torch.Tensor,
+    scale: float,
+    partial: torch.Tensor | None = None,
+    track_mask: torch.Tensor | None = None,
+    track_indices: torch.Tensor | None = None,
+    reg_ptr: int = 0,
+    reg_bytes: int = 0,
+) -> None: ...
+
+
+def launch_fused_allreduce_short_conv(
+    _fa: int,
+    inp: torch.Tensor,
+    attention: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_state_indices: torch.Tensor,
+    has_state: torch.Tensor,
+    scale: float,
+    *,
+    partial: torch.Tensor | None = None,
+    track_mask: torch.Tensor | None = None,
+    track_indices: torch.Tensor | None = None,
+    reg_ptr: int = 0,
+    reg_bytes: int = 0,
+) -> torch.Tensor:
+    """Launch fused custom AllReduce + short convolution decode step.
+
+    inp is this rank's bf16 [rows, dim]; the ranks' sum in fp32 feeds a width-4
+    causal short convolution with its input added back, scaled by scale, then
+    added to attention (and partial): returns partial + attention + conv
+    (attention + conv without partial) in attention's dtype, and shifts each
+    row's window in conv_state [slots, 3, dim] by one, keeping the sum, also
+    into slot track_indices[r] where track_mask[r]. Rows where has_state is
+    False, or whose slot is outside 1..slots-1 (0 is the padding slot), read
+    zeros and write no state, and no track copy goes to such a slot. The
+    result is that of custom_all_reduce(inp, out_dtype=torch.float32) followed
+    by the same fp32 steps in a separate kernel
+    (csrc/kernels/fused_ar_short_conv.cu).
+    has_state and track_mask are bool (or uint8), one per row. reg_ptr /
+    reg_bytes: the registered input buffer inp is first copied into, or 0 when
+    inp itself is registered (graph capture). A registered inp must be 8B
+    aligned and must not overlap conv_state. In a capture,
+    CustomAllreduce._capture_upcast_input(inp) gives the inp to pass and
+    whether it is registered; on the registered path that inp is a copy where
+    inp is not 8B aligned. Raises RuntimeError on an arch outside
+    FUSED_AR_SHORT_CONV_GFX, before any launch.
+    """
+    gfx = get_gfx_runtime()
+    if gfx not in FUSED_AR_SHORT_CONV_GFX:
+        raise RuntimeError(
+            "launch_fused_allreduce_short_conv runs on "
+            f"{', '.join(FUSED_AR_SHORT_CONV_GFX)}, not {gfx}"
+        )
+
+    def as_u8(mask):
+        # torch.bool has no AiterDtype; other dtypes pass on for the op to reject
+        return mask.view(torch.uint8) if mask.dtype == torch.bool else mask
+
+    out = torch.empty_like(attention, memory_format=torch.contiguous_format)
+    fused_allreduce_short_conv(
+        _fa,
+        inp,
+        out,
+        attention,
+        weight,
+        conv_state,
+        conv_state_indices,
+        as_u8(has_state),
+        scale,
+        partial,
+        None if track_mask is None else as_u8(track_mask),
+        track_indices,
+        reg_ptr,
+        reg_bytes,
+    )
+    return out

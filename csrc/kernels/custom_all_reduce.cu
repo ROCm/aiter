@@ -617,6 +617,10 @@ void all_reduce(fptr_t _fa,
                 bool use_new, bool open_fp8_quant,
                 int64_t reg_inp_ptr, int64_t reg_inp_bytes)
 {
+    // An fp32 out (below): before the guard, whose hipSetDevice aborts on a CPU
+    // tensor's device id (-1).
+    if(out.dtype() != inp.dtype() && !inp.is_gpu())
+        throw std::runtime_error("all_reduce: with an fp32 out, inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto dtype     = inp.dtype();
@@ -625,6 +629,64 @@ void all_reduce(fptr_t _fa,
 
     void* actual_inp = inp.data_ptr();
     void* actual_out = out.data_ptr();
+
+    // An fp32 out with an fp16 / bf16 inp: the fp32 all-reduce of inp upcast,
+    // bit for bit, on the 1-/2-stage upcast kernels
+    // (CustomAllreduce::allreduce_upcast), which read the registered input or
+    // the copy-in pool and write out directly. open_fp8_quant does not apply,
+    // as with an fp32 inp.
+    if(out.dtype() != dtype)
+    {
+        if(out.dtype() != AITER_DTYPE_fp32 ||
+           (dtype != AITER_DTYPE_fp16 && dtype != AITER_DTYPE_bf16) || out.numel() != inp.numel())
+            throw std::runtime_error("all_reduce: out must match inp's size, and its dtype or, "
+                                     "for an fp16 / bf16 inp, fp32");
+        if(!use_new)
+            throw std::runtime_error("all_reduce: an fp32 out with an fp16 / bf16 inp needs use_new");
+        if(out.device_id != inp.device_id)
+            throw std::runtime_error("all_reduce: an fp32 out must be on inp's device");
+        if(numel > std::numeric_limits<int>::max())
+            throw std::runtime_error("all_reduce: an fp32 out takes at most INT_MAX elements");
+        // the kernels and the copy into the pool read inp densely
+        if(!inp.is_contiguous())
+            throw std::runtime_error("all_reduce: with an fp32 out, inp must be contiguous");
+        if(!out.is_contiguous())
+            throw std::runtime_error("all_reduce: an fp32 out must be contiguous");
+        if(reinterpret_cast<uintptr_t>(actual_out) % 16 != 0)
+            throw std::runtime_error("all_reduce: an fp32 out must be 16B aligned");
+        auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+        fa->check_upcast(numel);
+        if(reg_inp_ptr == 0)
+        {
+            // inp is registered: every rank loads it in place (aiter::bytes_overlap)
+            if(reinterpret_cast<uintptr_t>(actual_inp) % aiter::kUpcastLoadBytes != 0)
+                throw std::runtime_error("all_reduce: a registered inp with an fp32 out must be " +
+                                         std::to_string(aiter::kUpcastLoadBytes) + "B aligned");
+            if(aiter::bytes_overlap(actual_inp, data_bytes, actual_out, numel * sizeof(float)))
+                throw std::runtime_error(
+                    "all_reduce: an fp32 out must not overlap a registered inp");
+        }
+        else if(data_bytes > reg_inp_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        // As the fused op, nothing to launch for no elements: a grid of 0 blocks
+        // fails, and the next launch would report it.
+        if(numel == 0)
+            return;
+        if(reg_inp_ptr != 0)
+        {
+            HIP_CALL(hipMemcpyAsync((void*)reg_inp_ptr, actual_inp, data_bytes,
+                                    hipMemcpyDeviceToDevice, stream));
+            actual_inp = (void*)reg_inp_ptr;
+        }
+        auto* out32 = reinterpret_cast<opus::fp32_t*>(actual_out);
+        if(dtype == AITER_DTYPE_fp16)
+            fa->allreduce_upcast<opus::fp16_t>(
+                stream, reinterpret_cast<opus::fp16_t*>(actual_inp), out32, numel);
+        else
+            fa->allreduce_upcast<opus::bf16_t>(
+                stream, reinterpret_cast<opus::bf16_t*>(actual_inp), out32, numel);
+        return;
+    }
 
     // reg_inp_ptr == 0 means the input tensor itself is IPC-registered
     // (graph mode), so the write-mode kernel can directly write to peer
