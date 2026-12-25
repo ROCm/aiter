@@ -47,5 +47,7 @@ def gemm_a16w8_asm(
         )
     if out is None:
         out = torch.empty(A.shape[0], B.shape[0], dtype=dtypes.bf16, device=A.device)
+    if A.shape[0] == 0:
+        return out
     _gemm_a16w8_asm(A, B, B_scale, out)
     return out

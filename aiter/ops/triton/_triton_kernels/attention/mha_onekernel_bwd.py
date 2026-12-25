@@ -32,6 +32,7 @@ _bwd_preprocess_repr = make_kernel_repr(
         "BLOCK_D_MODEL",
         "IS_VARLEN",
         "IS_FP8",
+        "USE_INT64_STRIDES",
     ],
 )
 
@@ -41,17 +42,17 @@ def _bwd_preprocess(
     o_ptr,
     do_ptr,
     delta_ptr,
-    stride_o_b,
-    stride_o_h,
-    stride_o_m,
+    stride_o_b_in,
+    stride_o_h_in,
+    stride_o_m_in,
     stride_o_k,
-    stride_do_b,
-    stride_do_h,
-    stride_do_m,
+    stride_do_b_in,
+    stride_do_h_in,
+    stride_do_m_in,
     stride_do_k,
-    stride_delta_b,
-    stride_delta_h,
-    stride_delta_m,
+    stride_delta_b_in,
+    stride_delta_h_in,
+    stride_delta_m_in,
     stride_descale_do_z,
     cu_seqlens_q,
     max_seqlen_q,
@@ -61,7 +62,29 @@ def _bwd_preprocess(
     BLOCK_D_MODEL_POW2: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_FP8: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
 ):
+    if USE_INT64_STRIDES:
+        stride_o_b = tl.cast(stride_o_b_in, tl.int64)
+        stride_o_h = tl.cast(stride_o_h_in, tl.int64)
+        stride_o_m = tl.cast(stride_o_m_in, tl.int64)
+        stride_do_b = tl.cast(stride_do_b_in, tl.int64)
+        stride_do_h = tl.cast(stride_do_h_in, tl.int64)
+        stride_do_m = tl.cast(stride_do_m_in, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b_in, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h_in, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m_in, tl.int64)
+    else:
+        stride_o_b = stride_o_b_in
+        stride_o_h = stride_o_h_in
+        stride_o_m = stride_o_m_in
+        stride_do_b = stride_do_b_in
+        stride_do_h = stride_do_h_in
+        stride_do_m = stride_do_m_in
+        stride_delta_b = stride_delta_b_in
+        stride_delta_h = stride_delta_h_in
+        stride_delta_m = stride_delta_m_in
+
     pid_m = tl.program_id(0)  # seqlen
     bid = tl.program_id(1)  # batch
     hid = tl.program_id(2)  # head

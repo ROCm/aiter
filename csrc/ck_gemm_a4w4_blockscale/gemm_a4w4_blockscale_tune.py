@@ -126,11 +126,40 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
     }
 
 
+def opus_candidates(M, N, K):
+    """gfx950 OPUS a4w4 kids as {instance name: (local kid, splitK)}; tuned rows
+    store all three. splitK is the K segments the kid picks (1: no split)."""
+    from aiter.ops.opus._arch import _device_arch_and_cu
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_bpreshuffle_plan
+    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
+
+    if min(M, N, K) <= 0 or N % 16 or K % 256:
+        return {}
+    gfx, cu_num = _device_arch_and_cu(torch.cuda.current_device())
+    try:
+        registry = get_registry("a4w4", gfx, cu_num)
+    except ValueError:  # no OPUS a4w4 table for this CU count (e.g. a CPX partition)
+        return {}
+
+    def split_k(kid):
+        try:
+            return _a4w4_bpreshuffle_plan(gfx, cu_num, kid, M, N, K, 1, 0)[0]
+        except ValueError:  # the kid does not run this shape: its candidate fails
+            return 1
+
+    # The namespace also holds the layout="plain" kids, which gemm_a4w4 cannot run.
+    return {
+        inst.name: (kid, split_k(kid))
+        for kid, inst in sorted(registry.items())
+        if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+    }
+
+
 def preshuffle_candidates(M, N, K, backends, split_k):
     """Reuse the FlyDSL catalog; sweep Triton tiles/splits with replayable names."""
+    names = list(opus_candidates(M, N, K)) if "opus" in backends else []
     if M < 32 or N % 16 or K % 256:
-        return []
-    names = []
+        return names
     if "flydsl" in backends:
         from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
             candidates_for,
@@ -203,8 +232,8 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
     def _setup_specific_arguments(self):
         self.parser.add_argument(
             "--backends",
-            default="ck,asm",
-            help="Comma-separated candidates: ck,asm,triton,flydsl (gfx950 preshuffle)",
+            default="ck,asm,opus",
+            help="Comma-separated candidates: ck,asm,opus,triton,flydsl (gfx950 preshuffle)",
         )
 
     def run_config(self, args):
@@ -321,7 +350,7 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         ref_keys = ["x", "w", "x_scales", "w_scales"]
         seed = 0
         backends = set(args.backends.split(","))
-        if not backends or not backends <= {"ck", "asm", "triton", "flydsl"}:
+        if not backends or not backends <= {"ck", "asm", "opus", "triton", "flydsl"}:
             raise ValueError(f"Unknown --backends: {args.backends}")
         for shape_idx in range(len(untunedf)):
             row = untunedf.iloc[shape_idx]
@@ -431,10 +460,12 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
                     asm_kernels_id = asm_kernels_id + 1
 
                     total_kernel_nums = total_kernel_nums + 1
+            opus_kids = opus_candidates(M, N, K) if "opus" in backends else {}
             for candidate_id, name in enumerate(
                 preshuffle_candidates(M, N, K, backends, useSplitK)
             ):
-                info = ((gfx, cu_num, M, N, K), 100000 + candidate_id, 0, name)
+                kernel_id, split_k = opus_kids.get(name, (100000 + candidate_id, 0))
+                info = ((gfx, cu_num, M, N, K), kernel_id, split_k, name)
                 task.append(
                     (
                         info,

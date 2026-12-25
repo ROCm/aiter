@@ -158,6 +158,16 @@ DINLINE O downcast(V val)
     }
 }
 
+#ifdef USE_ROCM
+// A peer's flag may already be one barrier ahead of expected, and the uint32
+// counter wraps past zero. Arrived means equal or ahead in the same 2^31
+// window. A previous barrier's value is behind and must still wait.
+DINLINE bool flag_reached(uint32_t observed, uint32_t expected)
+{
+    return static_cast<uint32_t>(observed - expected) < 0x80000000u;
+}
+#endif
+
 // This function is meant to be used as the first synchronization in the all
 // reduce kernel. Thus, it doesn't need to make any visibility guarantees for
 // prior memory accesses. Note: volatile writes will not be reordered against
@@ -181,9 +191,11 @@ DINLINE void start_sync(const RankSignals& sg,
                                 __ATOMIC_RELAXED,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->start[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
     }
     __syncthreads();
@@ -233,9 +245,11 @@ DINLINE void end_sync(const RankSignals& sg,
                                 final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->end[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
         // Pair with the peer's release once, after the flag is observed.
         if constexpr(!final_sync)
@@ -1555,12 +1569,13 @@ __global__ void __launch_bounds__(512, 1) reduce_scatter_cross_device_store(
             *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id) = add_rslt;
         }
         __syncthreads();
-        if(!active)
-            continue;
-
-        // cross device store
-        P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
-        tmps[warp_id][rank * part + idx] = rslt;
+        if(active)
+        {
+            // cross device store
+            P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
+            tmps[warp_id][rank * part + idx] = rslt;
+        }
+        __syncthreads();
     }
     // NOTE: must use final_sync=false (RELEASE/ACQUIRE) here. Stage 2
     // (local_device_load_rmsnorm*) on each rank reads `tmps` on the
@@ -2751,6 +2766,7 @@ __global__ void __launch_bounds__(1024, 1)
             vec                    = tmp_smem[lane_id];
             tmps[warp_id][idx_pack] = vec;
         }
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3218,6 +3234,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3368,6 +3385,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -5603,10 +5621,11 @@ class CustomAllreduce
     // elements, none keeps the original dispatch. Every rank must get the same
     // answer, so it depends only on the message and the group.
     //
-    // Ranges come from CUDA-graph sweeps (test_custom_allreduce_lamport.py,
-    // bf16, H 7168 / 8192, registered and copy-in capture) on MI308X (gfx942)
-    // and MI350X (gfx950). One set of ranges serves both archs, bounded by
-    // gfx950, where the original dispatch catches up on large messages:
+    // Ranges come from CUDA-graph sweeps (the lamport suite of
+    // test_custom_allreduce.py --full; bf16, H 7168 / 8192, registered and
+    // copy-in capture) on MI308X (gfx942) and MI350X (gfx950). One set of
+    // ranges serves both archs, bounded by gfx950, where the original
+    // dispatch catches up on large messages:
     //   TP2        one-shot up to 128KB (8 tokens), two-shot up to 2MB
     //   TP4 / TP8  one-shot up to 64KB (4 tokens),  two-shot up to 1MB
     // Registered input, lamport over the original dispatch inside the ranges:
