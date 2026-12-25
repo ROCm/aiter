@@ -1315,12 +1315,10 @@ def _run_skewed_route_switch(
 
 
 def _small_route(moe, max_tokens):
-    """The route of a call of up to small_m_mtpr rows: the small-input one up to the layout's last small-input
-    max_tokens, the large-input kernel above it."""
-    plan = moe._bundle_plan
-    if plan.large_m and max_tokens > plan.small_m_max_tokens:
-        return ROUTE_LARGE_M
-    return ROUTE_SMALL_M
+    """Expected route when a small-input capacity covers the call's EP-wide maximum."""
+    return (
+        ROUTE_SMALL_M if moe._bundle_plan.prefers_small_m(max_tokens) else ROUTE_LARGE_M
+    )
 
 
 def _routed(moe, x, weights, ids, max_tokens, expect=None, **forward_kw):
@@ -1847,6 +1845,9 @@ def _routes_m_tile(ctx, args):
         points |= {mid - 1, mid}
     for capacity in moe._bundle_plan.small_m_mtprs:
         points |= {capacity, capacity + 1}
+    window = moe._bundle_plan.small_m_window
+    if window:
+        points |= {window.start - 1, window.start, window.stop - 1, window.stop}
     points = sorted(p for p in points if 1 <= p <= moe.mtpr)
     x, w, ids = _make_inputs(
         moe.mtpr,

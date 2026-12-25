@@ -471,7 +471,7 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 256 with A4W4."""
+    """EP8 V4.1-Flash at capacity 1024: first large-input call at 384 rows with A8W4, 256 with A4W4."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
@@ -503,6 +503,36 @@ def test_small_route_max_tokens():
             assert other.route_for(408) == (ROUTE_SMALL_M, 512)
             assert other.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
+
+
+@pytest.mark.parametrize("epr,last", [(48, 304), (49, 384)])
+def test_v41_ep8_a4w4_small_512_window(epr, last):
+    """The 512-row runtime wins again just above 256, but only when built."""
+    layout = dict(V41_FLASH_EP8, experts=8 * epr, quant="a4w4")
+    plan = _plan(1024, layout)
+    assert plan.route_for(255) == (ROUTE_SMALL_M, 256)
+    assert plan.route_for(256) == (ROUTE_LARGE_M, 1024)
+    for rows in range(257, 409):
+        expected = (ROUTE_SMALL_M, 512) if rows <= last else (ROUTE_LARGE_M, 1024)
+        assert plan.route_for(rows) == expected, rows
+    assert plan.route_for(409) == (ROUTE_LARGE_M, 1024)
+    for capacities in ((), (256,)):
+        limited = _plan(1024, layout, small=capacities)
+        for rows in (256, 257, 264, last):
+            assert limited.route_for(rows) == (ROUTE_LARGE_M, 1024)
+    assert _plan(1024, layout, small=(512,)).route_for(257) == (ROUTE_SMALL_M, 512)
+    assert _plan(2048, layout).route_for(408) == (ROUTE_SMALL_M, 512)
+    assert _plan(1024, dict(layout, topk=4)).route_for(408) == (ROUTE_SMALL_M, 512)
+    assert _plan(1024, dict(layout, quant="a8w4")).route_for(384) == (
+        ROUTE_LARGE_M,
+        1024,
+    )
+    assert _plan(1024, dict(layout, experts=400)).route_for(264) == (
+        ROUTE_LARGE_M,
+        1024,
+    )
+    partition = instance_bundle_plan(1024, num_cu=192, **layout)
+    assert partition.route_for(264) == (ROUTE_LARGE_M, 1024)
 
 
 # Gemm1Knobs of the decode schedule at their defaults.
@@ -1961,7 +1991,9 @@ def test_routed_instance_routes(layout, quant, mtpr):
         if max_tokens > mtpr:
             continue
         route, capacity = moe._route(min(max_tokens, 1), max_tokens)
-        if max_tokens <= min(small[-1], plan.small_m_max_tokens):
+        if max_tokens <= small[-1] and (
+            max_tokens <= plan.small_m_max_tokens or max_tokens in plan.small_m_window
+        ):
             assert route == ROUTE_SMALL_M, max_tokens
             assert capacity == min(m for m in small if m >= max_tokens)
         else:
@@ -1991,7 +2023,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
 def test_every_call_takes_a_built_route():
     """Every production profile (aiter.aot.flydsl.mega_moe), borrowed-tune, routed and untuned layout, routed as ATOM
     builds it at every power-of-two capacity up to 32768: each call takes a route the instance built -- the small-input
-    route up to its capacities (and small_m_max_tokens), the large-input route for the rest -- launching a config its
+    route within its configured intervals and capacities, the large-input route for the rest -- launching a config its
     kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call (at its first
     capacity on an instance of a smaller one). Route and token bucket change only at the probed edges.
     """
@@ -2049,10 +2081,13 @@ def test_every_call_takes_a_built_route():
                     continue
                 raise
             small = plan.small_m_mtprs
+            route_edges = (
+                plan.small_m_max_tokens,
+                plan.small_m_window.start,
+                plan.small_m_window.stop,
+            )
             probes = {
-                e + d
-                for e in (*edges, *small, plan.small_m_max_tokens, mtpr)
-                for d in (-1, 0, 1)
+                e + d for e in (*edges, *small, *route_edges, mtpr) for d in (-1, 0, 1)
             }
             probes = sorted(p for p in probes if 0 <= p <= mtpr)
             launched = set()
@@ -2061,7 +2096,11 @@ def test_every_call_takes_a_built_route():
                 if (
                     small
                     and t <= small[-1]
-                    and (t <= plan.small_m_max_tokens or not plan.large_m)
+                    and (
+                        t <= plan.small_m_max_tokens
+                        or t in plan.small_m_window
+                        or not plan.large_m
+                    )
                 ):
                     capacity = min(m for m in small if m >= t)
                     assert route == (ROUTE_SMALL_M, capacity), (net, mtpr, t)
@@ -2793,7 +2832,7 @@ def test_v41_ep8_a4w4_short_decode():
     normal = select_fused_config(
         LARGE_M_MIN_TOKENS, 1024, quant="a4w4", **_v41_flash_shape(8, 8)
     )
-    short = rt.launch_config(264)
+    short = rt.launch_config(408)
     assert short.gemm1_knobs.decode and short.gemm1_knobs.decode_short
     assert large_m_runtime_knobs(short) == large_m_runtime_knobs(normal)
     assert short.gemm1.num_dispatch_cu == 64
@@ -2804,9 +2843,13 @@ def test_v41_ep8_a4w4_short_decode():
     assert configs == (normal, short)
     assert "decode_short" not in dict(specs[0][0])
     assert dict(specs[1][0])["decode_short"] == 1
-    for maximum in (256, 257, 264, 320, 383, 384, 408, 409, 512, 630, 648, 720, 1024):
+    for maximum in (*range(256, 410), 512, 630, 648, 720, 1024):
+        expected = (
+            (ROUTE_SMALL_M, 512) if 256 < maximum <= 384 else (ROUTE_LARGE_M, 1024)
+        )
         for local in (0, 256, maximum):
-            assert moe._route(local, maximum) == (ROUTE_LARGE_M, 1024)
+            assert moe._route(local, maximum) == expected
+        # A large-only instance still needs the short kernel for the whole original window.
         assert rt.launch_config(maximum) == (short if 256 < maximum <= 408 else normal)
 
 

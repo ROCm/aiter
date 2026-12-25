@@ -196,12 +196,20 @@ GFX950_CUS = 256
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# Last max_tokens for the small-input route on gfx950, keyed by (layout, capacity, quant).
+# First small-input cutoff on gfx950, keyed by (base layout, capacity, quant).
 # An optional top-k overrides the layout cutoff only for the tuned decode kernel.
 SMALL_M_ROUTE_MAX_TOKENS: dict = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
     (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+}
+# At 256 rows large_m beats small_m@256. Above 256 the small runtime
+# changes to small_m@512. On gfx950 decode replay large_m wins again
+# from 385 with R=8 and earlier without replicas. Use the physical
+# layout here, not fused_base_layout, which folds all R into R=0.
+_SMALL_M_ROUTE_WINDOWS = {
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): range(257, 305),
+    ((8, 49, 5120, 2304), 1024, "a4w4", 6): range(257, 385),
 }
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
@@ -866,13 +874,22 @@ class MegaMoEBundlePlan:
     mtpr: int
     small_m_mtprs: tuple[int, ...]
     large_m_mtpr: int
-    # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
+    # Initial small-input interval, and an optional second one for the next capacity.
     small_m_max_tokens: int = SMALL_M_MAX_MTPR
+    small_m_window: range = range(0)
 
     @property
     def large_m(self) -> bool:
         """Whether the instance builds the large-input kernel."""
         return self.large_m_mtpr > 0
+
+    def prefers_small_m(self, max_tokens: int) -> bool:
+        """Whether to use the small-input route if a built capacity covers the EP-wide maximum."""
+        return (
+            not self.large_m
+            or max_tokens <= self.small_m_max_tokens
+            or max_tokens in self.small_m_window
+        )
 
     def route_for(self, max_tokens: int) -> tuple[str, int]:
         """(route, capacity) of a call whose largest EP rank has ``max_tokens`` rows.
@@ -882,7 +899,7 @@ class MegaMoEBundlePlan:
         """
         if not 0 <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [0, {self.mtpr}]")
-        if max_tokens <= self.small_m_max_tokens or not self.large_m:
+        if self.prefers_small_m(max_tokens):
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
@@ -1092,7 +1109,7 @@ def small_m_cu_supported(num_cu: int) -> bool:
 def small_m_route_max_tokens(
     mtpr: int, layout: tuple, quant: str, *, topk: int | None = None
 ) -> int:
-    """Prefer a top-k-specific cutoff, then the layout cutoff, then the largest small-input capacity."""
+    """First cutoff: prefer a top-k-specific one, then the layout's, then the largest small-input capacity."""
     key = (fused_base_layout(*layout), mtpr, quant)
     default = SMALL_M_ROUTE_MAX_TOKENS.get(key, small_m_max_mtpr(*layout))
     return SMALL_M_ROUTE_MAX_TOKENS.get((*key, topk), default)
@@ -1188,6 +1205,7 @@ def instance_bundle_plan(
     )
     if not small_m_cu_supported(num_cu):
         small = ()
+    window = _SMALL_M_ROUTE_WINDOWS.get((layout, mtpr, quant, topk), range(0))
     return MegaMoEBundlePlan(
         mtpr=mtpr,
         small_m_mtprs=small,
@@ -1200,6 +1218,7 @@ def instance_bundle_plan(
             inter_dim=inter_dim,
         ),
         small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant, topk=topk),
+        small_m_window=window if 512 in small else range(0),
     )
 
 
