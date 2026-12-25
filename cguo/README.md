@@ -47,11 +47,13 @@
 | dispatch | workgroup 1–224 各发一个 token：量化成 MXFP8，给每个目标 rank 发一次整行；每条路由在目标 rank 占一个固定槽位；最后一个 producer 给 8 个 rank 写 done flag | 同。行的存储布局也相同，每条 store 指令 64 个 lane 写连续 1 KB |
 | plan | 每个 workgroup 等 8 个 done flag，读计数，在 LDS 建表 | 同 |
 | GEMM1 | 864 个单元（48 个 m-tile × 18 个 n-tile），按 XCD 分片动态领取；权重预取，LDS DMA 环形流水 | 864 个单元，静态轮转（workgroup c 做 c、c+512）；调用 `naive_gemm.gemm` |
-| GEMM1 → GEMM2 | 每个 m-tile 一个 ready 计数，GEMM2 可以和 GEMM1 尾部重叠 | 全网格一个 barrier |
+| GEMM1 → GEMM2 | 每个 m-tile 一个 ready 计数，GEMM2 可以和 GEMM1 尾部重叠 | 八卡路径按 M tile 等待。单卡隔离测试保留全网格 barrier |
 | GEMM2 | 960 个单元（48 × 20），尾声把 BF16 结果行写回源 rank | 960 个单元，静态轮转，同一个 `gemm`；尾声写回方式同原 kernel |
 | combine | 写回落地后取票；最后一张票的 workgroup 给 8 个 rank 写完成 flag；按票序最后 256 个 workgroup 当 reducer，等齐 8 个 flag 后求 top-k 行之和 | 同 |
 
-[tile_rows](naive_mega_moe.py#L223) 把同一专家的路由轮流分配给它的 M tile。每个 tile 最多 32 个有效行时计算 BM32，超过 32 行时计算 BM64。例如，一个专家的 65 行分到两个 tile，分别有 33 和 32 行。两段 GEMM 对同一 tile 选择相同的高度，plan 和 `a2` 仍按每 tile 64 行寻址。
+[tile_rows](naive_mega_moe.py#L227) 把同一专家的路由轮流分配给它的 M tile。每个 tile 最多 32 个有效行时计算 BM32，超过 32 行时计算 BM64。例如，一个专家的 65 行分到两个 tile，分别有 33 和 32 行。两段 GEMM 对同一 tile 选择相同的高度，plan 和 `a2` 仍按每 tile 64 行寻址。
+
+八卡路径中，每个 GEMM1 单元写完 A2 和 scale 后，将对应 M tile 的计数加一。GEMM2 在首次读取 A2 前等该计数达到 `I // G1_COLS`（本例为 18）。其它 M tile 可以继续算 GEMM1。下文早期测量中的全网格 barrier 属于改动前的版本。
 
 两段 GEMM 都要求 K 为 256 的正整数倍。每个 K tile 固定处理 256 个元素，包含两个 128-K 的 MFMA 步。
 
@@ -151,9 +153,9 @@ producer 两行是摊到全部 512 个 workgroup 的平均值，224 个 producer
   - naive 把权重放 A、激活放 B，结果 lane l 的 4 个值是激活第 l%16 行、权重第 4g..4g+3 行。
 - `bind_weights` 接收行主序权重，在绑定时按 small_m 的布局预排 W1、W2 和各自的 E8M0 scale。W1 按 gate/up 配对，W2 按相邻的 16 行块配对。W1、W1 scale 和 W2 都用 `sc0 nt`，W2 scale 保持默认缓存策略。
 - **跨 rank 地址**：所有对称张量都用 mori 对称堆分配，每个 rank 上的偏移相同，所以 peer 地址 = 本地地址 + `peer_delta[peer]`。构造时对每个张量都断言过这一点。
-- **计数器不清零**：除 epoch 外，状态字都是单调递增的，每次 launch 用 epoch 推算目标值。路由计数分两半，按 epoch 奇偶轮换使用，由拿到最后一张 combine 票的 workgroup 清掉本次用过的那一半。
+- **计数器复用**。生产和取票计数随 launch 累加。拿到最后一张 combine 票的 workgroup 清掉本次用过的路由计数区和所有已用 M tile 的完成计数。
 - **FlyDSL 改写规则**：在运行时 `if` 里给 LDS 或 buffer 下标写值时，被写的对象必须是当前函数的局部变量。所以 `tile_rows` 把三张 LDS 表作为参数传进来，远端 scale 写之前也先把 buffer view 存进局部变量。
-- **所有 workgroup 必须同时驻留**：kernel 里有自旋等待和全网格 barrier，grid 固定为 2 × CU 数。
+- **所有 workgroup 必须同时驻留**。工作组之间仍有自旋等待，grid 固定为 2 × CU 数。
 
 ## 8. 测量方法
 

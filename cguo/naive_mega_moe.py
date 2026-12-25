@@ -14,7 +14,7 @@ combine -- in the phases of small_m::
               done flags, builds the plan in LDS
     GEMM1     864 units (48 M tiles x 18 N tiles),     864 units, workgroup c takes
               per-XCD queues, prefetch + LDS DMA ring   c, c + grid, ...; naive_gemm.gemm
-    1 -> 2    one ready count per M tile               one grid barrier
+    1 -> 2    one ready count per M tile               same, except in the isolated GEMM benchmark
     GEMM2     960 units (48 x 20), the epilogue        960 units, naive_gemm.gemm,
               writes rows back to their source ranks    same epilogue
     combine   ticket; the last workgroup flags every   same protocol (timed to match)
@@ -75,11 +75,10 @@ G2_COLS = 256  # hidden columns of one GEMM2 unit
 BYPASS = 17  # sc0 | sc1: the buffer access skips L1 and L2 (small_m's _SC0_SC1_CACHE)
 LOG2E = 1.4426950408889634
 
-# Words of the per-rank state array. All but EPOCH only ever grow; a launch
-# derives its targets from the epoch, so nothing is reset between launches.
+# Per-rank state header. EP appends one GEMM1 completion counter per M tile.
 ST_EPOCH = 0  # the last finished launch; its last workgroup writes it
 ST_PRODUCED = 1  # producer workgroups whose sends have landed
-ST_G1_DONE = 2  # workgroups done with GEMM1 (the grid barrier)
+ST_G1_DONE = 2  # grid barrier for the isolated GEMM benchmark only
 ST_TICKET = 3  # combine tickets
 STATE_WORDS = 16
 
@@ -163,7 +162,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         peer_base: fx.Array[fx.Int64, npes, 16]  # GEMM2 scatter: comb_inp address on each source rank
         word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
 
-    # The grid barrier requires both workgroups on each gfx950 CU to be resident.
+    # Cross-workgroup waits require both workgroups on each gfx950 CU to be resident.
     lds_bytes = dsl_size_of(SharedStorage)
     assert 2 * lds_bytes <= 160 * 1024, f"Two workgroups need {2 * lds_bytes} bytes of LDS per CU"
 
@@ -190,7 +189,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         disp_flag: fx.Pointer,  # sym [npes] int32: epoch of src rank's landed dispatch
         comb_inp: fx.Pointer,  # sym [mtpr * topk, D] bf16: GEMM2 rows, row = token * topk + k
         comb_flag: fx.Pointer,  # sym [npes] int32: epoch of src rank's landed GEMM2 rows
-        state: fx.Pointer,  # [STATE_WORDS] int32
+        state: fx.Pointer,  # header plus max_tiles int32 counters (header only for local_gemms)
         send_cnt: fx.Pointer,  # [E] int32: this rank's routes to each global expert
         a2: fx.Pointer,  # [M tiles * 64, I] FP8: GEMM2's A
         a2s: fx.Pointer,  # [M tiles * 64, I/32] E8M0
@@ -221,6 +220,9 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         half = epoch & 1  # the expert counters come in two halves, used on alternate epochs
         if const_expr(local_gemms):
             half = fx.Int32(0)  # one prefilled set of route counts, reused by every replay
+
+        def g1_count_addr(m_tile):
+            return addr(state) + fx.Int64(STATE_WORDS + m_tile) * 4
 
         def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
             """Fill the LDS row tables and return the expert and half-height predicate.
@@ -254,6 +256,11 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     a_rows[tid] = m_tile * TILE_M + tid
                 else:  # GEMM1: the received token row (row 0 for an empty row)
                     a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
+            if const_expr(a_is_a2 and not local_gemms):
+                # Only this M tile's N1 columns must be visible before the first A2 DMA.
+                if tid == 0:
+                    comm.spin_until_eq_i32(g1_count_addr(m_tile), fx.Int32(N1))
+                    comm.fence_agent_acquire()
             fx.barrier()
             return e, half_height
 
@@ -449,7 +456,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             for unit in range(bid, num_tiles * n_tiles, fx.Int32(grid)):
                 if const_expr(use_a2):
                     ktrace.range_push("g2_unit")
-                    ktrace.mark("g2_go")
+                    if const_expr(local_gemms):
+                        ktrace.mark("g2_go")
                 else:
                     ktrace.range_push("g1_unit")
 
@@ -458,6 +466,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 expert, half_height = tile_rows(m_tile, use_a2, a_rows, route, route_wt)
                 e = fx.Int64(expert)
                 if const_expr(use_a2):
+                    if const_expr(not local_gemms):
+                        ktrace.mark("g2_go")
                     col0 = n_tile * G2_COLS + wave * 64
                     w_rows = [col0 + 16 * j for j in range_constexpr(4)]
                 else:
@@ -482,7 +492,14 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     run_tile(TILE_M // 2)
                 else:
                     run_tile(TILE_M)
+                if const_expr(not use_a2 and not local_gemms):
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 fx.barrier()
+                if const_expr(not use_a2 and not local_gemms):
+                    # Round-robin work spans XCDs. Publish A2 and its scales before counting.
+                    if tid == 0:
+                        comm.fence_agent_release()
+                        comm.atomic_add_agent(g1_count_addr(m_tile), fx.Int32(1))
                 ktrace.range_pop()
 
             if const_expr(use_a2):
@@ -490,8 +507,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             else:
                 ktrace.mark("p3_g1_done")
 
-        def wait_for_gemm1():
-            # Publish all a2 writes before any workgroup starts GEMM2.
+        def local_gemm_barrier():
+            # Keep the isolated benchmark's GEMM timing intervals disjoint.
             rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             fx.barrier()
             if tid == 0:
@@ -500,9 +517,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 comm.spin_until_eq_i32(addr(state) + ST_G1_DONE * 4, epoch * grid)
                 comm.fence_agent_acquire()
             fx.barrier()
-            ktrace.mark("p4_plan_nv")
 
-        def combine(comb_inp, word):
+        def combine(comb_inp, word, num_tiles):
             # Each workgroup takes a ticket once its own remote stores have landed. The last ticket (every
             # workgroup of this rank is done) flags every rank, then resets this launch's counters and
             # writes the epoch back. The last `reducers` tickets wait for every rank's flag and sum each
@@ -530,6 +546,9 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     idx = tid + i * BLOCK
                     if idx < E:
                         buf_copy_store(send_cnt_t, idx, fx.Int32(0), cache_modifier=BYPASS)
+                # All GEMM2 readers have retired. Reset every tile used by this plan.
+                for m in range(tid, num_tiles, fx.Int32(BLOCK)):
+                    buf_copy_store(state_t, STATE_WORDS + m, fx.Int32(0), cache_modifier=BYPASS)
                 if tid == 0:
                     buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
             first_reducer = grid - reducers
@@ -566,14 +585,16 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             dispatch()
         num_tiles = plan(rows, incl, before, word, peer_base)
         run_gemm(num_tiles, False, a_rows, route, route_wt, a2, a2s)
-        wait_for_gemm1()
+        if const_expr(local_gemms):
+            local_gemm_barrier()
+        ktrace.mark("p4_plan_nv")
         run_gemm(num_tiles, True, a_rows, route, route_wt, a2, a2s)
         if const_expr(local_gemms):
             # The grid barrier above ensures every workgroup has read the old epoch.
             if (bid == 0) & (tid == 0):
                 buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
         else:
-            combine(comb_inp, word)
+            combine(comb_inp, word, num_tiles)
 
     value_attrs = {"rocdl.waves_per_eu": 2, "rocdl.flat_work_group_size": f"{BLOCK},{BLOCK}"}
 
@@ -636,7 +657,7 @@ class NaiveMegaMoE:
                 assert ms.shmem_ptr_p2p(t.data_ptr(), rank, p) - t.data_ptr() == delta[p], "heap offsets differ"
         self.peer_delta = torch.tensor(delta, dtype=torch.int64, device=self.device)
         # Local
-        self.state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=self.device)
+        self.state = torch.zeros(STATE_WORDS + max_tiles, dtype=torch.int32, device=self.device)
         self.send_cnt = torch.zeros(npes * epr, dtype=torch.int32, device=self.device)
         self.a2 = torch.zeros((max_tiles * TILE_M, I), dtype=torch.uint8, device=self.device)
         self.a2s = torch.zeros((max_tiles * TILE_M, I // 32), dtype=torch.uint8, device=self.device)

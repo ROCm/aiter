@@ -5,7 +5,7 @@
 
 读取和单 launch 的统计直接复用同目录的 analyze_small_m_ktrace.py（两个 kernel 用同一套标记名）。
 原 small_m 的打点数据不在仓库里，默认读 /shared_nfs/cguo/megamoe/bench_logs/v41_flash_ep8_ktrace/run1,run2。
-naive 版本里 "p4_plan_nv" 标的是 GEMM1→GEMM2 的全网格 barrier，GEMM2 单元没有逐 m-tile 的等待。
+naive 的 p4_plan_nv 标记本工作组进入 GEMM2。g2_unit 开始到 g2_go 包含行表准备和等待对应 M tile 就绪。
 """
 import glob
 import importlib.util
@@ -86,7 +86,9 @@ def main():
     for k in keys:
         label = k
         if k.startswith("08"):
-            label = "08 原: 等 owner 的 plan 字 / naive: GEMM1→GEMM2 全网格 barrier"
+            label = "08 工作组切换到 GEMM2（p3 到 p4）"
+        elif k.startswith("09"):
+            label = "09 GEMM2 单元准备及等待对应 M tile 就绪"
         print(f"| {label} | {mean_of(ref, k, 'acc'):.1f} | {mean_of(naive, k, 'acc'):.1f} |")
 
 
